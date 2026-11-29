@@ -31,7 +31,7 @@ import { geometryFailureReceipt } from '../../rhino/rhinoGeometryRecovery';
 import { firstRequestTitle } from '../model/chatConversationTitle';
 import { RhinoDocumentGeometryWriteError } from '../../rhino/rhinoDocumentGeometry';
 import { ensureRhinoRuntimeLoaded } from '../../rhino/rhinoRuntime';
-import { RHINO_VISUAL_REFINEMENT_MARKER } from '../../rhino/rhinoVisualFidelity';
+import { isRhinoVisualRefinementTool, RHINO_VISUAL_REFINEMENT_MARKER } from '../../rhino/rhinoVisualFidelity';
 import { collectGhPythonComponentIds,isRhinoViewportObservationTool,splitRhinoVisionObservation,VERIFY_GH_TOOL } from '../../rhino/rhinoGhSafety';
 import { isChatFileDeliveryRequest } from '../presentations/chatPresentation';
 import { estimateDataUrlBytes, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
@@ -229,7 +229,7 @@ type ChatRetry = {
 };
 
 type PendingApprovalRun = {
-  dsh: { settle:(result:DshToolResult)=>void; signal:AbortSignal; dispatched:boolean; allowedPluginBundles:Set<string> };
+  dsh: { settle:(result:DshToolResult)=>void; signal:AbortSignal; dispatched:boolean; retryGraphSolve?: boolean; allowedPluginBundles:Set<string> };
   conversationId: string;
   assistantMessageId: string;
   userText: string;
@@ -1471,7 +1471,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             },
             executor: async (name, finalArgs, context) => {
               if (reusedFile) return { reusedCompletedFile: true, originalToolCallId: reusedFile.id };
-              const previous = native && completedRhinoWriteReceipt(
+              const previous = native && !run.dsh.retryGraphSolve && completedRhinoWriteReceipt(
                 getConversationMessages(run.conversationId).find(message => message.id === run.assistantMessageId)?.toolCalls || [], native, finalArgs, refiningRhino,
               );
               if (previous) return { ...JSON.parse(previous.resultJson!), reusedCompletedReceipt: true, originalToolCallId: previous.id };
@@ -1744,6 +1744,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if(dshTurns.current.has(conversationId))throw new Error('当前会话已有 DSH 任务。');
     dshTurns.current.set(conversationId,controller);
     const activeRequest: ActiveChatRequest = {requestId,conversationId,messageId:assistantMessageId,streamed:false,streamedContent:false,streamedReasoning:false};
+    const rhinoProgress: string[] = [];
     activeRequestsRef.current.set(conversationId,activeRequest);
     const check=()=>{controller.signal.throwIfAborted();if(dshTurns.current.get(conversationId)!==controller)throw new Error('DSH 任务已经结束。');};
     const activeCalls=new Map<string,ChatToolCall>();
@@ -1775,8 +1776,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return typeof url === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(url) && estimateDataUrlBytes(url) <= MAX_INLINE_VISION_BYTES;
       });
       let referenceReview: DshRhinoTurn['referenceReview'];
+      let canRefine = false;
       let visualDelivery: DshRhinoVisualDelivery | undefined;
-      const rhinoTurn = () => ({ conversationId, messageId: assistantMessageId, userText, hasReferenceImage, referenceReview, calls: [...activeCalls.values()] });
+      const rhinoTurn = () => ({ conversationId, messageId: assistantMessageId, userText, hasReferenceImage, canRefine, referenceReview, calls: [...activeCalls.values()] });
       const history = turnHistory();
       const rhinoProductDemand = rhino ? productRequest(userText, history) : '';
       const rhinoProductIssue = (calls: ChatToolCall[]) => {
@@ -1924,6 +1926,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (delegationEnabled) tools.push(...dshDelegationTools);
       if (rhino && inlineReferences && tools.some(t => isRhinoViewportObservationTool(t.function.name))) {
         tools.push(rhino.dshRhinoVisualReviewTool);
+        canRefine = permission !== 'read_only' && !prefs.planning && tools.some(tool => {
+          const native = getRhinoNativeTool(tool.function.name, conversationId);
+          return native && isRhinoVisualRefinementTool(native);
+        });
       }
       tools.push({ type: 'function', function: { name: 'finish_task',
         description: 'Finish the turn once the preceding work has returned. When the requested deliverables will be complete after this batch, include this as its final call. The host checks actual receipts and displays the result without another model request. Omit it when you still need to inspect, verify or act on a tool result. For ordinary text answers reply directly.',
@@ -2081,7 +2087,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           // Persist before acknowledging the native/wallet result or beginning an action.
           await Promise.all(calls.map(upsertChatToolCall));check();flushStreamDelta(assistantMessageId);
           const visible = calls.length && activeRequest.verifyContentBeforeDisplay ? '' : normalizeVisibleChatText(groundMediaClaims(receipt.content));
-          const isProgress = productProfile === 'chat' && calls.length > 0;
+          const stageNote = rhino && calls.length ? normalizeVisibleChatText(receipt.content).trim() : '';
+          if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
+          const isProgress = (productProfile === 'chat' || !!rhino) && calls.length > 0;
           const content = !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
@@ -2404,7 +2412,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               await upsertChatToolCall(call);
               patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
               await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
-              return { output: parseArguments(call.resultJson || '{}'), isError: !verdict.accepted };
+              const assessment = parseArguments(call.resultJson || '{}');
+              return { output: verdict.accepted && verdict.correction ? { ...assessment, instruction: verdict.correction } : assessment,
+                isError: !verdict.accepted };
             }
             const decision = rhino.guardDshRhinoTool(rhinoTurn(), call);
             if (!decision.allow) {
@@ -2473,6 +2483,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                   viewportRound: frame.round, viewportCallId: call.id, referenceImagesDelivered: inlineReferences,
                   viewportImagesDelivered: receipt.observationImages.length };
               }
+              const terminalIssue = rhino?.dshRhinoTerminalRecoveryIssue(rhinoTurn());
+              if (terminalIssue) endAtReceipt('error', terminalIssue);
               const advice = rhino?.getDshRhinoReceiptAdvice(rhinoTurn(), call);
               if (advice && receipt.output && typeof receipt.output === 'object' && !Array.isArray(receipt.output)) {
                 receipt = { ...receipt, output: { ...receipt.output, verificationAdvice: advice } };
@@ -2517,7 +2529,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               } else resolve(receipt);
             };
             const run:PendingApprovalRun={conversationId,assistantMessageId,userText:currentUserText,executionSource,canvasId,requestModel,providerMessages:messages,
-              calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,signal:controller.signal,dispatched:false,allowedPluginBundles}};
+              calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,signal:controller.signal,dispatched:false,allowedPluginBundles, retryGraphSolve: rhino?.dshRhinoIsGraphRecoverySolve(rhinoTurn(), call)}};
             if(call.toolName==='batch_image_operation'){
               // Paid batch confirmation belongs to the product; never execute it just because the model asked.
               call.status='awaiting-approval';pendingApprovalsRef.current.set(conversationId,run);
@@ -2543,8 +2555,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       const unfinishedRepair = !cancelled && !authoredPluginResponse() && pendingPluginRepair([...activeCalls.values()]);
       const status = productStop?.status ?? (cancelled ? 'cancelled' : unfinishedRepair ? 'completed' : 'error');
-      const content = productStop?.content ?? (cancelled ? '已停止 DSH 任务，保留已执行的工具结果。'
+      const failureContent = productStop?.content ?? (cancelled ? '已停止 DSH 任务，保留已执行的工具结果。'
         : unfinishedRepair ? UNSAVED_PLUGIN_DRAFT : visibleChatRequestError(error));
+      const content = !cancelled && executionSource === 'rhino' && rhinoProgress.length
+        ? ['任务未完成。以下是中途记录，最终状态以工具回执为准。', ...rhinoProgress, failureContent, '已执行的工具步骤已保留。'].join('\n\n') : failureContent;
       patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content,toolCalls:mergePresentationToolCalls(m.toolCalls,[...activeCalls.values()])},status),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
     } finally {

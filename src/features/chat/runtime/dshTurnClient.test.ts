@@ -645,7 +645,7 @@ describe('DSH transient Rhino observation images', () => {
     // PNG signature plus enough valid base64 to exercise the ASCII wire-size boundary.
     const uri = limit === 'total bytes' ? png + 'A'.repeat(2_700_000) : png;
     const batches = limit === 'per reply' ? [[uri, uri, uri]] :
-      limit === 'total count' ? [[uri, uri], [uri, uri], [uri]] : [[uri, uri], [uri]];
+      limit === 'total count' ? [[uri, uri], [uri, uri], [uri, uri], [uri, uri], [uri]] : [[uri, uri], [uri]];
     const failed = expect(turn).rejects.toThrow(/observation image/);
     for (const [idx, observationImages] of batches.entries()) {
       ipc.onTool.mockResolvedValueOnce({ output: { ...metadata, viewportImageCount: observationImages.length }, isError: false, observationImages });

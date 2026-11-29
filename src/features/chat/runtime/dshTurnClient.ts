@@ -436,7 +436,9 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           if (images) {
             imageCount += images.length;
             imageBytes += images.reduce((size, uri) => size + uri.length, 0);
-            if (imageCount > 4 || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
+            // One viewport and one possible recheck for each of the four Rhino revisions.
+            const limit = viewportTools.has(name) ? 8 : 4;
+            if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
           }
           if (closed) return;
           outputBytes += json.bytes;

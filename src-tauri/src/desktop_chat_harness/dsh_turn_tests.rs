@@ -1542,7 +1542,7 @@ fn viewport_grants_require_current_successful_native_receipts_and_bounded_real_r
             live.pending
                 .insert((1, "view".into()), (case != "wrong-tool").then_some(ObservationTarget::Rhino));
             if case == "turn-count" {
-                live.image_count = 4;
+                live.image_count = 8;
             }
             if case == "turn-bytes" {
                 live.image_bytes = MAX_OBSERVATION_BYTES;

@@ -178,6 +178,24 @@ describe('native GH and reference acceptance', () => {
     expect(final([solve])).toMatchObject({canClaimCompleted:false,reason:expect.stringContaining('Guid has no X')});
     expect(guard([solve],call(graph)).allow).toBe(false);
   });
+  it('requires a fresh bound graph read before one edit and one corrective solve', () => {
+    const solve = 'rhino_native_g1_solve_graph', graphRead = 'rhino_native_g1_get_canvas_graph';
+    const failed = call(solve, {}, 'error', { documentId: 12, statuses: [{ name: 'Curve', messages: ['Invalid loop'] }] });
+    const snapshot = (documentId: number, result = { objects: [{ id: component }], wires: [] }) =>
+      call(graphRead, {}, 'completed', { ...native, documentId, content: JSON.stringify(result) });
+    const edit = (status: ChatToolCall['status'] = 'pending') =>
+      call('rhino_native_g1_apply_graph', { operations: [{ op: 'update', id: component }] }, status, native);
+    expect(guard([failed, snapshot(13)], edit()).allow).toBe(false);
+    expect(guard([failed, snapshot(12)], call(solve)).allow).toBe(false);
+    expect(guard([failed, snapshot(12)], edit()).allow).toBe(true);
+    const repaired = [failed, snapshot(12), edit('completed')];
+    expect(guard(repaired, edit()).allow).toBe(false);
+    expect(guard(repaired, call(solve)).allow).toBe(true);
+    const solved = [...repaired, call(solve, {}, 'completed', { ...native, solved: true })];
+    expect(final(solved).canClaimCompleted).toBe(false);
+    expect(guard(solved, call(solve)).allow).toBe(false);
+    expect(final([...solved, snapshot(12)]).canClaimCompleted).toBe(true);
+  });
   it('requires an image after the current revision and a host-bound assessment after the image', () => {
     const built = written(), ok = verdict(built.id), fail = verdict(built.id,['握把偏粗']), view = shot();
     const binding = { writeId:built.id, viewportCallId:view.id, assessmentCallId:ok.id };

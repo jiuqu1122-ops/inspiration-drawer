@@ -377,6 +377,12 @@ impl Turns {
                 .ok_or(NOT_PENDING)?;
             let urls = &reply.observation_images;
             if !urls.is_empty() {
+                // Rhino can capture each of four reviewed revisions twice. Desktop keeps its four-image limit.
+                let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino)) {
+                    8
+                } else {
+                    4
+                };
                 let scoped = match observation {
                     Some(ObservationTarget::Rhino) => fresh_viewport_receipt(&reply.output, urls.len()),
                     Some(ObservationTarget::Desktop { app_id, window_id }) => {
@@ -388,7 +394,7 @@ impl Turns {
                 };
                 if !scoped || reply.is_error
                     || urls.len() > 2
-                    || live.image_count + urls.len() > 4
+                    || live.image_count + urls.len() > image_limit
                     || urls.iter().any(|url| url.len() > MAX_OBSERVATION_URI)
                     || urls.iter().map(String::len).sum::<usize>()
                         > MAX_OBSERVATION_BYTES - live.image_bytes
