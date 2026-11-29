@@ -75,7 +75,13 @@ async function buildHost() {
   }
   await cp(modules, join(runtime, 'node_modules'), {
     recursive: true,
-    filter: path => !['node-win-x64', '.bin'].includes(path.split(/[\\/]/).at(-1)),
+    filter: path => {
+      const name = path.split(/[\\/]/).at(-1);
+      if (['node-win-x64', '.bin'].includes(name)) return false;
+      // NSIS uses the full source path when reading resources on Windows.
+      // Long dependency paths are typically source maps or compiler declarations.
+      return staging || !/(?:\.map|\.d\.[cm]?ts)$/i.test(name);
+    },
   });
   await build({
     entryPoints: [join(modules, '@deepseek-ai/dsh-api-session-controller/src/commands.ts')],
