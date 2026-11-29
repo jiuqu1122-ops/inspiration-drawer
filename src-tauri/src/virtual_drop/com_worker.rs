@@ -174,7 +174,7 @@ fn process_job_inner(
     let data_object = data_guard.as_ptr();
 
     let descriptor_started = Instant::now();
-    let descriptors = match read_file_group_descriptors(data_object) {
+    let mut descriptors = match read_file_group_descriptors(data_object) {
         Ok(value) => value,
         Err(err) => {
             diagnostics::log_duration(&job.id, "read FileGroupDescriptor", descriptor_started);
@@ -189,6 +189,18 @@ fn process_job_inner(
         }
     };
     diagnostics::log_duration(&job.id, "read FileGroupDescriptor", descriptor_started);
+    descriptors.retain(|descriptor| !is_web_shortcut(&descriptor.name));
+    if descriptors.is_empty() {
+        cleanup_job_dir(&job.target_directory);
+        emit_terminal(
+            context,
+            &job,
+            VirtualDropStatus::Failed,
+            VirtualDropTerminalState::Failed,
+            "拖到的是网页链接，可以从图片本身拖入。".to_string(),
+        );
+        return Err((job.id, VirtualDropTerminalState::Failed));
+    }
     diagnostics::log(
         &job.id,
         format!(
@@ -339,10 +351,10 @@ fn process_job_inner(
         "native-drop",
         NativeDropPayload {
             source: job.source.clone(),
-            drop_position: job.drop_position,
             paths,
             web_images: Vec::new(),
             texts: Vec::new(),
+            drop_position: job.drop_position,
         },
     );
     let _ = context.completion_tx.send(WorkerCompletion {
@@ -351,6 +363,26 @@ fn process_job_inner(
     });
 
     Ok(())
+}
+
+fn is_web_shortcut(file_name: &str) -> bool {
+    std::path::Path::new(file_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["url", "website", "webloc"]
+                .iter()
+                .any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn recognizes_virtual_shortcuts_without_skipping_images() {
+    assert!(is_web_shortcut("访问网站.URL"));
+    assert!(is_web_shortcut("site.website"));
+    assert!(!is_web_shortcut("site.url.webp"));
+    assert!(!is_web_shortcut("cover"));
 }
 
 fn emit_terminal(

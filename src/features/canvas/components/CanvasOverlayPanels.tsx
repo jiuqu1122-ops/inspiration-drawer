@@ -1,10 +1,9 @@
 import { motion } from 'framer-motion';
+import { useLayoutEffect, useRef } from 'react';
 import { BookOpen,Box,Brush,Check,CheckSquare,Clipboard,Compass,Copy,Download,Edit3,File as FileIcon,Film,Image as ImageIcon,Layers,LayoutGrid,Link,Maximize2,Minimize2,RefreshCw,Sparkles,Trash2,Type,Unplug,Upload,X } from 'lucide-react';
-import { CanvasAiSettingsPanel } from '../../../components/CanvasAiSettingsPanel';
 import { CanvasNavigator } from '../../../components/CanvasNavigator';
 import { CanvasToolbar } from '../../../components/CanvasToolbar';
 import { CANVAS_AI_PROMPT_PRESET_ADD_VALUE,CANVAS_AI_PROMPT_PRESET_MANAGE_VALUE,CANVAS_AI_PROMPT_PRESET_PLACEHOLDER,CANVAS_WORKFLOW_MANAGE_VALUE,CANVAS_WORKFLOW_SAVE_SELECTION_VALUE,CANVAS_WORKFLOW_SELECT_PLACEHOLDER } from '../../../services/canvasTemplateStorage';
-import { CANVAS_AI_PROVIDER_SELECT_OPTIONS,getCanvasAiApiKeyPlaceholder,getCanvasAiEndpointPlaceholder,getStoredCanvasAiApiKey,getStoredCanvasAiApiProvider,getStoredCanvasAiEndpoint,getStoredCanvasAiHeadersText,isCanvasAiEndpointVisible,isCanvasAiRemoteModelProvider,normalizeCanvasAiProvider } from '../../../utils/canvasAiConfig';
 import { canUseCanvasItemAsAiTarget,canUseCanvasItemAsImageEnhancementInput,canUseCanvasItemAsInputForTarget,getCanvasInputTargetLabel,getCanvasItemNavSource,getCanvasWorkflowTemplateFromNode,hasCanvasAiGeneratedResults,isCanvasAgentTextTarget } from '../../../utils/canvasItemSelectors';
 import { CANVAS_AI_PROMPT_PRESETS,CANVAS_BUILT_IN_WORKFLOWS } from '../../../utils/canvasWorkflowDefinitions';
 import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
@@ -42,77 +41,41 @@ export type CanvasOverlayPanelsScope = Record<string, any> & {
   setIsCanvasChromeHidden: React.Dispatch<React.SetStateAction<boolean>>;
 };
 
-export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope }) {
+export function CanvasOverlayPanels({ scope, showAccountStatus }: {
+  scope: CanvasOverlayPanelsScope;
+  showAccountStatus: boolean;
+}) {
   const cloudAccountContext = useCloudAccount();
-  const { addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, applyCanvasScaleStyles, CANVAS_GENERATED_LIST_RENDER_LIMIT, canvasAiApiKey, canvasAiCanRefreshModels, canvasAiEndpoint, canvasAiHasApiCredential, canvasAiHeadersText, canvasAiNewApiVideoKey, canvasAiOpenAiModelError, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasAiProvider, canvasAiRemoteModelCount, canvasAiRemoteModelEmptyHint, canvasAiXaisBalance, canvasAiXaisBalanceText, canvasClipboardRef, canvasContextMenu, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasItems, canvasItemsById, canvasNavigatorPanelRef, canvasNavItems, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasReferenceDragState, canvasScale, canvasScaleRef, canvasSelectedIds, canvasSelectedIdsSet, canvasSizeRef, canvasSurfaceRef, canvasToolbarRef, canvasToolbarTop, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowTemplates, canvasWorkingTimerTick, centerCanvasItemInView, checkCanvasAiXaisBalance, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalVideosForCanvasGenerator, closeCanvasPresetEditor, closeCanvasWorkflowManager, cloudAccount, collapseCanvasWorkflowGroup, commitCanvasScaleSoon, connectCanvasItemsToGenerator, copyCanvasItemsToAvailableClipboards, createCanvasGroup, customCanvasAiPromptPresets, customCanvasWorkflows, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, downloadBufferItems, downloadCanvasItemsByIds, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiProvider, ENABLE_THREE_SCENE_CREATION, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fitCanvasViewToItems, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasItemNavPreview, getCanvasPrimaryImageItem, importCanvasTemplateFile, isCanvasAiLicenseManaged, isCanvasAiPanelOpen, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPresetEditorOpen, isCanvasWorkflowManagerOpen, isCloudAccountLoading, isRefreshingCanvasAiOpenAiModels, licenseAiAccess, managedCanvasAiProviderLabel, openCanvasBrushEditor, openCanvasPresetEditor, openCanvasPresetManager, openCanvasWorkflowManager, openInspirationSpace, organizeCanvasItems, pasteCanvasItems, refreshCanvasAiOpenAiModels, removeCanvasConnection, removeCanvasItemsByIds, renameCanvasGroup, replaceCanvasWorkflowManagerWithSelection, runCanvasTextAgentNode, runSelectedCanvasWorkflowModules, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, setCanvasAiApiKey, setCanvasAiApiProvider, setCanvasAiEndpoint, setCanvasAiHeadersText, setCanvasAiNewApiVideoKey, setCanvasAiProvider, setCanvasContextMenu, setCanvasGeneratedSelectedIds, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setIsCanvasAiPanelOpen, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, showToast, ungroupCanvasItems, updateCanvasSelection, zoomCanvasAt } = scope;
+  const { addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, applyCanvasScaleStyles, CANVAS_GENERATED_LIST_RENDER_LIMIT, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasClipboardRef, canvasContextMenu, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasItems, canvasItemsById, canvasNavigatorPanelRef, canvasNavItems, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasReferenceDragState, canvasScale, canvasScaleRef, canvasSelectedIds, canvasSelectedIdsSet, canvasSizeRef, canvasSurfaceRef, canvasToolbarRef, canvasToolbarTop, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowTemplates, canvasWorkingTimerTick, centerCanvasItemInView, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalVideosForCanvasGenerator, closeCanvasPresetEditor, closeCanvasWorkflowManager, cloudAccount, collapseCanvasWorkflowGroup, commitCanvasScaleSoon, connectCanvasItemsToGenerator, copyCanvasItemsToAvailableClipboards, createCanvasGroup, customCanvasAiPromptPresets, customCanvasWorkflows, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, downloadBufferItems, downloadCanvasItemsByIds, ENABLE_THREE_SCENE_CREATION, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fitCanvasViewToItems, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasItemNavPreview, getCanvasPrimaryImageItem, importCanvasTemplateFile, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPresetEditorOpen, isCanvasWorkflowManagerOpen, isCloudAccountLoading, openCanvasBrushEditor, openCanvasPresetEditor, openCanvasPresetManager, openCanvasWorkflowManager, openInspirationSpace, organizeCanvasItems, pasteCanvasItems, removeCanvasConnection, removeCanvasItemsByIds, renameCanvasGroup, replaceCanvasWorkflowManagerWithSelection, runCanvasTextAgentNode, runSelectedCanvasWorkflowModules, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, setCanvasContextMenu, setCanvasGeneratedSelectedIds, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, showToast, ungroupCanvasItems, updateCanvasSelection, zoomCanvasAt } = scope;
+  const contextMenuElement = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = contextMenuElement.current;
+    if (!menu || !canvasContextMenu) return;
+    const { x, y } = canvasContextMenu;
+    const place = () => {
+      const gutter = 8;
+      const { width, height } = menu.getBoundingClientRect();
+      const right = window.innerWidth - gutter;
+      const bottom = window.innerHeight - gutter;
+      const left = x + width <= right ? x : x - width;
+      const top = y + height <= bottom ? y : y - height;
+      menu.style.left = `${Math.max(gutter, Math.min(left, right - width))}px`;
+      menu.style.top = `${Math.max(gutter, Math.min(top, bottom - height))}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    window.addEventListener('resize', place);
+    return () => { observer.disconnect(); window.removeEventListener('resize', place); };
+  }, [canvasContextMenu, isCanvasMode]);
   return (
 <>
-{isCanvasMode && !isCanvasChromeHidden && (
+{showAccountStatus && isCanvasMode && !isCanvasChromeHidden && (
   <CanvasAccountStatus
     cloudAccount={cloudAccountContext.account ?? cloudAccount ?? null}
     loading={cloudAccountContext.loading || Boolean(isCloudAccountLoading)}
   />
 )}
-{isCanvasMode && isCanvasAiPanelOpen && (
-                    <CanvasAiSettingsPanel
-                      licenseManaged={isCanvasAiLicenseManaged}
-                      managedProviderLabel={managedCanvasAiProviderLabel}
-                      providerValue={effectiveCanvasAiProvider}
-                      providerOptions={CANVAS_AI_PROVIDER_SELECT_OPTIONS}
-                      onProviderChange={(value) => {
-                        const provider = normalizeCanvasAiProvider(value);
-                        setCanvasAiProvider(provider);
-                        setCanvasAiApiKey(getStoredCanvasAiApiKey(provider));
-                        setCanvasAiHeadersText(getStoredCanvasAiHeadersText(provider));
-                        setCanvasAiApiProvider(getStoredCanvasAiApiProvider(provider));
-                        const endpoint = getStoredCanvasAiEndpoint(provider);
-                        if (endpoint) setCanvasAiEndpoint(endpoint);
-                      }}
-                      apiProviderValue={effectiveCanvasAiApiProvider}
-                      onApiProviderChange={(value) => {
-                        if (!isCanvasAiLicenseManaged) setCanvasAiApiProvider(value);
-                      }}
-                      apiKeyType={isCanvasAiLicenseManaged ? 'text' : 'password'}
-                      apiKeyValue={isCanvasAiLicenseManaged
-                        ? `由高级版授权提供${licenseAiAccess?.canvas_api_key_last4 ? ` · ****${licenseAiAccess.canvas_api_key_last4}` : ''}`
-                        : canvasAiApiKey}
-                      onApiKeyChange={(value) => {
-                        if (!isCanvasAiLicenseManaged) setCanvasAiApiKey(value);
-                      }}
-                      apiKeyPlaceholder={isCanvasAiLicenseManaged
-                        ? 'API 配置由高级版授权提供'
-                        : getCanvasAiApiKeyPlaceholder(canvasAiProvider)}
-                      showVideoKey={!isCanvasAiLicenseManaged && effectiveCanvasAiProvider === 'new-api'}
-                      videoKeyValue={canvasAiNewApiVideoKey}
-                      onVideoKeyChange={setCanvasAiNewApiVideoKey}
-                      showBalance={isCanvasAiRemoteModelProvider(effectiveCanvasAiProvider)}
-                      balanceStatus={canvasAiXaisBalance.status}
-                      balanceText={canvasAiXaisBalanceText}
-                      canCheckBalance={canvasAiHasApiCredential}
-                      onCheckBalance={() => void checkCanvasAiXaisBalance()}
-                      showEndpoint={isCanvasAiEndpointVisible(effectiveCanvasAiProvider)}
-                      endpointValue={isCanvasAiLicenseManaged ? effectiveCanvasAiEndpoint : canvasAiEndpoint}
-                      onEndpointChange={(value) => {
-                        if (!isCanvasAiLicenseManaged) setCanvasAiEndpoint(value);
-                      }}
-                      endpointPlaceholder={isCanvasAiLicenseManaged
-                        ? 'API Base URL 由高级版授权提供'
-                        : getCanvasAiEndpointPlaceholder(canvasAiProvider)}
-                      showRemoteModels={isCanvasAiRemoteModelProvider(effectiveCanvasAiProvider)}
-                      isRefreshingModels={isRefreshingCanvasAiOpenAiModels}
-                      canRefreshModels={canvasAiCanRefreshModels}
-                      onRefreshModels={() => refreshCanvasAiOpenAiModels(false)}
-                      modelHint={canvasAiOpenAiModelError
-                        || (canvasAiRemoteModelCount > 0
-                          ? `已读取 ${canvasAiRemoteModelCount} 个模型`
-                          : canvasAiRemoteModelEmptyHint)}
-                      modelError={!!canvasAiOpenAiModelError}
-                      showHeaders={!isCanvasAiLicenseManaged}
-                      headersValue={canvasAiHeadersText}
-                      onHeadersChange={setCanvasAiHeadersText}
-                      onClose={() => setIsCanvasAiPanelOpen(false)}
-                    />
-                  )}
                   {isCanvasMode && isCanvasPresetEditorOpen && (
                     <motion.div
                       data-no-drag="true"
@@ -127,7 +90,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         right: getCanvasChatOffsetRight(100),
                       }}
                       data-canvas-chat-offset-base="100"
-                      className="absolute z-[100070] w-[500px] rounded-[16px] border border-stone-200/85 bg-white/96 p-3 text-stone-700 shadow-[0_18px_48px_rgba(15,23,42,0.16)] backdrop-blur-2xl dark:border-stone-700/80 dark:bg-stone-950/96 dark:text-stone-200"
+                      className="absolute z-[100070] w-[500px] rounded-[var(--ui-radius-panel)] border border-stone-200/85 bg-white/96 p-3 text-stone-700 shadow-[0_18px_48px_rgba(15,23,42,0.16)] backdrop-blur-2xl dark:border-stone-700/80 dark:bg-stone-950/96 dark:text-stone-200"
                       onPointerDown={(event) => event.stopPropagation()}
                       onMouseDown={(event) => event.stopPropagation()}
                       onWheel={(event) => event.stopPropagation()}
@@ -150,7 +113,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         <button
                           type="button"
                           onClick={() => void importCanvasTemplateFile('preset')}
-                          className="rounded-[13px] bg-stone-100 px-2.5 py-1 text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-white/10 dark:text-stone-200 dark:hover:bg-white/14"
+                          className="rounded-[var(--ui-radius-panel)] bg-stone-100 px-2.5 py-1 text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-white/10 dark:text-stone-200 dark:hover:bg-white/14"
                         >
                           批量导入
                         </button>
@@ -158,7 +121,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           <button
                             type="button"
                             onClick={exportCurrentCanvasPreset}
-                            className="rounded-[13px] bg-cyan-50 px-2.5 py-1 text-[10px] font-black text-cyan-700 transition-colors hover:bg-cyan-100 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/16"
+                            className="rounded-[var(--ui-radius-panel)] bg-cyan-50 px-2.5 py-1 text-[10px] font-black text-cyan-700 transition-colors hover:bg-cyan-100 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/16"
                           >
                             导出当前
                           </button>
@@ -166,14 +129,14 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         <button
                           type="button"
                           onClick={exportAllCanvasPresets}
-                          className="rounded-[13px] bg-cyan-50 px-2.5 py-1 text-[10px] font-black text-cyan-700 transition-colors hover:bg-cyan-100 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/16"
+                          className="rounded-[var(--ui-radius-panel)] bg-cyan-50 px-2.5 py-1 text-[10px] font-black text-cyan-700 transition-colors hover:bg-cyan-100 dark:bg-cyan-400/10 dark:text-cyan-100 dark:hover:bg-cyan-400/16"
                         >
                           批量导出
                         </button>
                       </div>
                       <div className="grid gap-2">
                         {canvasPresetEditorMode === 'manage' && (
-                          <div data-canvas-manager-list="true" className="grid gap-1.5 rounded-[12px] border border-stone-200/80 bg-stone-50/80 p-2 dark:border-stone-700/80 dark:bg-white/5">
+                          <div data-canvas-manager-list="true" className="grid gap-1.5 rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-stone-50/80 p-2 dark:border-stone-700/80 dark:bg-white/5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[10px] font-black uppercase tracking-wide text-stone-500 dark:text-stone-400">节点预设列表</span>
                               <div className="flex items-center gap-1">
@@ -197,7 +160,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             </div>
                             <div className="grid max-h-52 gap-1 overflow-y-auto pr-1">
                               {canvasAiPromptPresets.length === 0 ? (
-                                <div className="rounded-[10px] border border-dashed border-stone-300/80 bg-white/70 px-3 py-4 text-center text-[11px] font-bold text-stone-400 dark:border-stone-700 dark:bg-white/5 dark:text-stone-500">
+                                <div className="rounded-[var(--ui-radius-card)] border border-dashed border-stone-300/80 bg-white/70 px-3 py-4 text-center text-[11px] font-bold text-stone-400 dark:border-stone-700 dark:bg-white/5 dark:text-stone-500">
                                   暂无节点预设
                                 </div>
                               ) : canvasAiPromptPresets.map(preset => {
@@ -219,7 +182,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                         selectCanvasPresetForEdit(preset.id);
                                       }
                                     }}
-                                    className={`grid cursor-pointer grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2 rounded-[10px] border px-2.5 py-2 text-left transition-colors ${
+                                    className={`grid cursor-pointer grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2 rounded-[var(--ui-radius-card)] border px-2.5 py-2 text-left transition-colors ${
                                       isEditing
                                         ? 'border-stone-900 bg-white text-stone-900 shadow-sm dark:border-stone-100 dark:bg-white/10 dark:text-stone-50'
                                         : 'border-stone-200/70 bg-white/72 text-stone-700 hover:border-stone-300 hover:bg-white dark:border-white/10 dark:bg-stone-950/30 dark:text-stone-200 dark:hover:bg-white/8'
@@ -238,7 +201,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                             : [...prev, preset.id]
                                         ));
                                       }}
-                                      className={`flex h-5 w-5 items-center justify-center rounded-[7px] border transition-colors ${
+                                      className={`flex h-5 w-5 items-center justify-center rounded-[var(--ui-radius-control)] border transition-colors ${
                                         isSelectedForDelete
                                           ? 'border-red-400 bg-red-500 text-white'
                                           : 'border-stone-300 bg-white/80 text-transparent hover:border-red-300 dark:border-stone-700 dark:bg-stone-950/40'
@@ -253,7 +216,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                         {preset.hint || preset.aspectRatio || '节点预设'}
                                       </div>
                                     </div>
-                                    <span className="rounded-[7px] bg-stone-100 px-2 py-0.5 text-[9px] font-black text-stone-500 dark:bg-white/8 dark:text-stone-400">
+                                    <span className="rounded-[var(--ui-radius-control)] bg-stone-100 px-2 py-0.5 text-[9px] font-black text-stone-500 dark:bg-white/8 dark:text-stone-400">
                                       {isBuiltIn && isCustom ? '已修改' : isBuiltIn ? '内置' : '自定义'}
                                     </span>
                                   </div>
@@ -269,7 +232,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           onChange={(event) => setCanvasPresetNameDraft(event.target.value)}
                           placeholder="预设名称"
                           maxLength={24}
-                          className="h-9 rounded-[10px] border border-stone-200/80 bg-white px-3 text-xs font-bold text-stone-700 outline-none transition focus:border-cyan-300 focus:ring-2 focus:ring-cyan-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:focus:border-cyan-700 dark:focus:ring-cyan-900/30"
+                          className="h-9 rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white px-3 text-xs font-bold text-stone-700 outline-none transition focus:border-cyan-300 focus:ring-2 focus:ring-cyan-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:focus:border-cyan-700 dark:focus:ring-cyan-900/30"
                         />
                         <textarea
                           data-no-drag="true"
@@ -278,7 +241,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           onChange={(event) => setCanvasPresetPromptDraft(event.target.value)}
                           onWheel={(event) => event.stopPropagation()}
                           placeholder="写入这个预设的隐藏 Prompt。创建预设卡片时，节点输入框会保持空白。"
-                          className="h-36 resize-y rounded-[10px] border border-stone-200/80 bg-white px-3 py-2 text-xs leading-5 text-stone-700 outline-none transition focus:border-cyan-300 focus:ring-2 focus:ring-cyan-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-cyan-700 dark:focus:ring-cyan-900/30"
+                          className="h-36 resize-y rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white px-3 py-2 text-xs leading-5 text-stone-700 outline-none transition focus:border-cyan-300 focus:ring-2 focus:ring-cyan-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-cyan-700 dark:focus:ring-cyan-900/30"
                         />
                         <div data-canvas-manager-footer="true" className="flex items-center justify-between gap-2">
                           <div>
@@ -287,7 +250,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                 type="button"
                                 onClick={deleteSelectedCanvasPromptPresets}
                                 disabled={selectedCanvasPresetDeleteIds.length === 0}
-                                className="rounded-[15px] bg-red-50 px-3 py-1.5 text-xs font-bold text-red-500 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-300 dark:bg-red-400/10 dark:text-red-200 dark:hover:bg-red-400/16 dark:disabled:bg-stone-800 dark:disabled:text-stone-600"
+                                className="rounded-[var(--ui-radius-panel)] bg-red-50 px-3 py-1.5 text-xs font-bold text-red-500 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-300 dark:bg-red-400/10 dark:text-red-200 dark:hover:bg-red-400/16 dark:disabled:bg-stone-800 dark:disabled:text-stone-600"
                                 title="删除已勾选的节点预设"
                               >
                                 {selectedCanvasPresetDeleteIds.length > 0 ? `删除已选 ${selectedCanvasPresetDeleteIds.length}` : '删除'}
@@ -298,7 +261,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           <button
                             type="button"
                             onClick={closeCanvasPresetEditor}
-                            className="rounded-[15px] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+                            className="rounded-[var(--ui-radius-panel)] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
                           >
                             取消
                           </button>
@@ -306,7 +269,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             type="button"
                             onClick={saveCanvasAiCustomPromptPreset}
                             data-canvas-manager-primary="true"
-                            className="rounded-[15px] bg-cyan-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 dark:bg-cyan-400 dark:text-stone-950 dark:hover:bg-cyan-300"
+                            className="rounded-[var(--ui-radius-panel)] bg-cyan-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-cyan-500/20 transition-colors hover:bg-cyan-400 dark:bg-cyan-400 dark:text-stone-950 dark:hover:bg-cyan-300"
                           >
                             {canvasPresetEditorMode === 'manage' ? '保存修改' : '保存'}
                           </button>
@@ -329,7 +292,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         right: getCanvasChatOffsetRight(100),
                       }}
                       data-canvas-chat-offset-base="100"
-                      className="absolute z-[100070] w-[520px] rounded-[16px] border border-stone-200/85 bg-white/96 p-3 text-stone-700 shadow-[0_18px_48px_rgba(15,23,42,0.16)] backdrop-blur-2xl dark:border-stone-700/80 dark:bg-stone-950/96 dark:text-stone-200"
+                      className="absolute z-[100070] w-[520px] rounded-[var(--ui-radius-panel)] border border-stone-200/85 bg-white/96 p-3 text-stone-700 shadow-[0_18px_48px_rgba(15,23,42,0.16)] backdrop-blur-2xl dark:border-stone-700/80 dark:bg-stone-950/96 dark:text-stone-200"
                       onPointerDown={(event) => event.stopPropagation()}
                       onMouseDown={(event) => event.stopPropagation()}
                       onWheel={(event) => event.stopPropagation()}
@@ -352,27 +315,27 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         <button
                           type="button"
                           onClick={() => void importCanvasTemplateFile('workflow')}
-                          className="rounded-[13px] bg-stone-100 px-2.5 py-1 text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-white/10 dark:text-stone-200 dark:hover:bg-white/14"
+                          className="rounded-[var(--ui-radius-panel)] bg-stone-100 px-2.5 py-1 text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-white/10 dark:text-stone-200 dark:hover:bg-white/14"
                         >
                           批量导入
                         </button>
                         <button
                           type="button"
                           onClick={exportCurrentCanvasWorkflow}
-                          className="rounded-[13px] bg-emerald-50 px-2.5 py-1 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
+                          className="rounded-[var(--ui-radius-panel)] bg-emerald-50 px-2.5 py-1 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
                         >
                           导出当前
                         </button>
                         <button
                           type="button"
                           onClick={exportAllCanvasWorkflows}
-                          className="rounded-[13px] bg-emerald-50 px-2.5 py-1 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
+                          className="rounded-[var(--ui-radius-panel)] bg-emerald-50 px-2.5 py-1 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
                         >
                           批量导出
                         </button>
                       </div>
                       <div className="grid gap-2">
-                        <div data-canvas-manager-list="true" className="grid gap-1.5 rounded-[12px] border border-stone-200/80 bg-stone-50/80 p-2 dark:border-stone-700/80 dark:bg-white/5">
+                        <div data-canvas-manager-list="true" className="grid gap-1.5 rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-stone-50/80 p-2 dark:border-stone-700/80 dark:bg-white/5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[10px] font-black uppercase tracking-wide text-stone-500 dark:text-stone-400">工作流列表</span>
                             <div className="flex items-center gap-1">
@@ -396,7 +359,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           </div>
                           <div className="grid max-h-52 gap-1 overflow-y-auto pr-1">
                             {canvasWorkflowTemplates.length === 0 ? (
-                              <div className="rounded-[10px] border border-dashed border-stone-300/80 bg-white/70 px-3 py-4 text-center text-[11px] font-bold text-stone-400 dark:border-stone-700 dark:bg-white/5 dark:text-stone-500">
+                              <div className="rounded-[var(--ui-radius-card)] border border-dashed border-stone-300/80 bg-white/70 px-3 py-4 text-center text-[11px] font-bold text-stone-400 dark:border-stone-700 dark:bg-white/5 dark:text-stone-500">
                                 暂无工作流
                               </div>
                             ) : canvasWorkflowTemplates.map(workflow => {
@@ -419,7 +382,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                       selectCanvasWorkflowForEdit(workflow.id);
                                     }
                                   }}
-                                  className={`grid cursor-pointer grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2 rounded-[10px] border px-2.5 py-2 text-left transition-colors ${
+                                  className={`grid cursor-pointer grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2 rounded-[var(--ui-radius-card)] border px-2.5 py-2 text-left transition-colors ${
                                     isEditing
                                       ? 'border-stone-900 bg-white text-stone-900 shadow-sm dark:border-stone-100 dark:bg-white/10 dark:text-stone-50'
                                       : 'border-stone-200/70 bg-white/72 text-stone-700 hover:border-stone-300 hover:bg-white dark:border-white/10 dark:bg-stone-950/30 dark:text-stone-200 dark:hover:bg-white/8'
@@ -438,7 +401,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                           : [...prev, workflow.id]
                                       ));
                                     }}
-                                    className={`flex h-5 w-5 items-center justify-center rounded-[7px] border transition-colors ${
+                                    className={`flex h-5 w-5 items-center justify-center rounded-[var(--ui-radius-control)] border transition-colors ${
                                       isSelectedForDelete
                                         ? 'border-red-400 bg-red-500 text-white'
                                         : 'border-stone-300 bg-white/80 text-transparent hover:border-red-300 dark:border-stone-700 dark:bg-stone-950/40'
@@ -453,7 +416,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                       {workflow.nodes.length} 个节点 / {aiNodeCount} 个生图节点
                                     </div>
                                   </div>
-                                  <span className="rounded-[7px] bg-stone-100 px-2 py-0.5 text-[9px] font-black text-stone-500 dark:bg-white/8 dark:text-stone-400">
+                                  <span className="rounded-[var(--ui-radius-control)] bg-stone-100 px-2 py-0.5 text-[9px] font-black text-stone-500 dark:bg-white/8 dark:text-stone-400">
                                     {isBuiltIn && isCustom ? '已修改' : isBuiltIn ? '内置' : '自定义'}
                                   </span>
                                 </div>
@@ -468,7 +431,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           onChange={(event) => setCanvasWorkflowNameDraft(event.target.value)}
                           placeholder="工作流名称"
                           maxLength={32}
-                          className="h-9 rounded-[10px] border border-stone-200/80 bg-white px-3 text-xs font-bold text-stone-700 outline-none transition focus:border-emerald-300 focus:ring-2 focus:ring-emerald-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:focus:border-emerald-700 dark:focus:ring-emerald-900/30"
+                          className="h-9 rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white px-3 text-xs font-bold text-stone-700 outline-none transition focus:border-emerald-300 focus:ring-2 focus:ring-emerald-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:focus:border-emerald-700 dark:focus:ring-emerald-900/30"
                         />
                         <textarea
                           data-no-drag="true"
@@ -478,7 +441,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           onWheel={(event) => event.stopPropagation()}
                           placeholder="工作流说明"
                           maxLength={80}
-                          className="h-20 resize-y rounded-[10px] border border-stone-200/80 bg-white px-3 py-2 text-xs leading-5 text-stone-700 outline-none transition focus:border-emerald-300 focus:ring-2 focus:ring-emerald-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-emerald-700 dark:focus:ring-emerald-900/30"
+                          className="h-20 resize-y rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white px-3 py-2 text-xs leading-5 text-stone-700 outline-none transition focus:border-emerald-300 focus:ring-2 focus:ring-emerald-200/50 dark:border-stone-700 dark:bg-stone-950/60 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-emerald-700 dark:focus:ring-emerald-900/30"
                         />
                         <div data-canvas-manager-stats="true" className="flex flex-wrap gap-1.5 text-[10px] font-black text-stone-500 dark:text-stone-400">
                           <span className="rounded-full bg-stone-100 px-2 py-1 dark:bg-white/10">{canvasWorkflowEditingNodeCount} 个节点</span>
@@ -488,7 +451,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           type="button"
                           onClick={replaceCanvasWorkflowManagerWithSelection}
                           data-canvas-manager-replace="true"
-                          className="flex h-8 items-center justify-center gap-1.5 rounded-[14px] border border-emerald-200/80 bg-emerald-50 px-3 text-[11px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
+                          className="flex h-8 items-center justify-center gap-1.5 rounded-[var(--ui-radius-panel)] border border-emerald-200/80 bg-emerald-50 px-3 text-[11px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-100 dark:hover:bg-emerald-400/16"
                           title="用当前框选的节点替换这个工作流的内部结构；内置工作流会保存为本地修改"
                         >
                           <LayoutGrid className="h-3.5 w-3.5" />
@@ -498,7 +461,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           <button
                             type="button"
                             onClick={deleteSelectedCanvasWorkflows}
-                            className="rounded-[15px] bg-red-50 px-3 py-1.5 text-xs font-bold text-red-500 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-300 dark:bg-red-400/10 dark:text-red-200 dark:hover:bg-red-400/16 dark:disabled:bg-stone-800 dark:disabled:text-stone-600"
+                            className="rounded-[var(--ui-radius-panel)] bg-red-50 px-3 py-1.5 text-xs font-bold text-red-500 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-300 dark:bg-red-400/10 dark:text-red-200 dark:hover:bg-red-400/16 dark:disabled:bg-stone-800 dark:disabled:text-stone-600"
                             disabled={selectedCanvasWorkflowDeleteIds.length === 0}
                             title="删除已勾选的工作流预设"
                           >
@@ -508,7 +471,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             <button
                               type="button"
                               onClick={closeCanvasWorkflowManager}
-                              className="rounded-[15px] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+                              className="rounded-[var(--ui-radius-panel)] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
                             >
                               取消
                             </button>
@@ -516,7 +479,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                               type="button"
                               onClick={saveCanvasWorkflowManagerChanges}
                               data-canvas-manager-primary="true"
-                              className="rounded-[15px] bg-emerald-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-emerald-500/20 transition-colors hover:bg-emerald-400 dark:bg-emerald-400 dark:text-stone-950 dark:hover:bg-emerald-300"
+                              className="rounded-[var(--ui-radius-panel)] bg-emerald-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-emerald-500/20 transition-colors hover:bg-emerald-400 dark:bg-emerald-400 dark:text-stone-950 dark:hover:bg-emerald-300"
                             >
                               保存修改
                             </button>
@@ -540,13 +503,13 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         animate={{ opacity: 1, scale: 1.08, rotate: 2 }}
                         exit={{ opacity: 0, scale: 0.92, rotate: 0 }}
                         transition={{ duration: 0.12 }}
-                        className="relative h-16 w-16 overflow-hidden rounded-[16px] border-2 border-white bg-stone-100 shadow-[0_18px_42px_rgba(15,23,42,0.34)] ring-2 ring-blue-500/65 dark:border-stone-900 dark:bg-stone-900 dark:ring-blue-300/70"
+                        className="relative h-16 w-16 overflow-hidden rounded-[var(--ui-radius-panel)] border-2 border-white bg-stone-100 shadow-[0_18px_42px_rgba(15,23,42,0.34)] ring-2 ring-blue-500/65 dark:border-stone-900 dark:bg-stone-900 dark:ring-blue-300/70"
                       >
                         {canvasReferenceDragState.previewSource ? (
                           <img
                             src={canvasReferenceDragState.previewSource}
                             alt=""
-                            className="block h-full w-full rounded-[14px] object-cover"
+                            className="block h-full w-full rounded-[var(--ui-radius-panel)] object-cover"
                             style={canvasReferenceDragState.rotation ? {
                               transform: `rotate(${canvasReferenceDragState.rotation}deg)`,
                             } : undefined}
@@ -557,7 +520,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             <ImageIcon className="h-5 w-5" />
                           </span>
                         )}
-                        <span className="absolute left-1.5 top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-stone-950/82 px-1 text-[10px] font-black text-white shadow-sm">
+                        <span className="absolute left-1.5 top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[var(--ui-radius-control)] bg-stone-950/82 px-1 text-[10px] font-black text-white shadow-sm">
                           {canvasReferenceDragState.inputIndex + 1}
                         </span>
                       </motion.div>
@@ -568,11 +531,8 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                       data-no-drag="true"
                       data-canvas-floating-layer="true"
                       data-canvas-context-menu="true"
-                      className="fixed z-[100080] max-h-[calc(100vh-24px)] min-w-[176px] overflow-y-auto rounded-[16px] border border-white/55 bg-stone-950/86 p-1.5 text-stone-100 shadow-[0_18px_46px_rgba(0,0,0,0.28)] backdrop-blur-2xl dark:border-stone-700/70"
-                      style={{
-                        left: Math.min(canvasContextMenu.x, window.innerWidth - 196),
-                        top: Math.max(12, Math.min(canvasContextMenu.y, window.innerHeight - 420)),
-                      }}
+                      ref={contextMenuElement}
+                      className="canvas-context-menu"
                       onPointerDown={(event) => event.stopPropagation()}
                       onMouseDown={(event) => event.stopPropagation()}
                       onWheel={(event) => event.stopPropagation()}
@@ -588,10 +548,10 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                 ));
                                 return (
                                   <>
-                                    <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-white/38">已选节点</div>
+                                    <div className="canvas-context-menu__heading">已选节点</div>
                                     <button
                                       type="button"
-                                      className="group/menu-action flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-all hover:bg-violet-500/16 hover:text-violet-100 active:scale-[0.985]"
+                                      className="canvas-context-menu__item"
                                       onClick={() => {
                                         if (selectedGroup) void renameCanvasGroup(canvasSelectedIds);
                                         else void createCanvasGroup(canvasSelectedIds);
@@ -599,144 +559,144 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                       }}
                                     >
                                       {selectedGroup
-                                        ? <Edit3 className="h-3.5 w-3.5 text-violet-300" />
-                                        : <Layers className="h-3.5 w-3.5 text-violet-300" />}
+                                        ? <Edit3 aria-hidden="true" />
+                                        : <Layers aria-hidden="true" />}
                                       <span>{selectedGroup ? '重命名编组' : selectionHasGroup ? '重新编组' : '编组'}</span>
-                                      <span className="ml-auto font-mono text-[9px] font-medium tracking-normal text-stone-400">Ctrl G</span>
+                                      <span className="canvas-context-menu__shortcut">Ctrl G</span>
                                     </button>
                                     {selectionHasGroup && (
                                       <button
                                         type="button"
-                                        className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-all hover:bg-white/10 active:scale-[0.985]"
+                                        className="canvas-context-menu__item"
                                         onClick={() => {
                                           ungroupCanvasItems(canvasSelectedIds);
                                           setCanvasContextMenu(null);
                                         }}
                                       >
-                                        <Unplug className="h-3.5 w-3.5 text-stone-400" />
+                                        <Unplug aria-hidden="true" />
                                         <span>取消编组</span>
                                       </button>
                                     )}
-                                    <div className="my-1 h-px bg-white/10" />
+                                    <div className="canvas-context-menu__separator" />
                                   </>
                                 );
                               })()}
-                              <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-white/38">创建</div>
+                              <div className="canvas-context-menu__heading">创建</div>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-cyan-500/18 hover:text-cyan-200"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasAiGeneratorNodeAtWorld({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+                                <Sparkles aria-hidden="true" />
                                 AI 生图节点
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-fuchsia-500/18 hover:text-fuchsia-200"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasImageFusionNodeAtWorld({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Layers className="h-3.5 w-3.5 text-fuchsia-300" />
+                                <Layers aria-hidden="true" />
                                 AI 溶图节点
                               </button>
-                              <button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold text-stone-100 hover:bg-cyan-500/18"
+                              <button type="button" className="canvas-context-menu__item"
                                 onClick={() => { scope.canvasLayersUi.addCanvasLayerOperation({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY }); setCanvasContextMenu(null); }}>
-                                <Layers className="h-3.5 w-3.5 text-cyan-300" />图层拆分 / 交互编辑
+                                <Layers aria-hidden="true" />图层拆分 / 交互编辑
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-emerald-500/18 hover:text-emerald-200"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasAiVideoGeneratorNodeAtWorld({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Film className="h-3.5 w-3.5 text-emerald-300" />
+                                <Film aria-hidden="true" />
                                 AI 视频节点
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasFrameInterpolationNodeAtWorld({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <RefreshCw className="h-3.5 w-3.5 text-cyan-300" />
+                                <RefreshCw aria-hidden="true" />
                                 视频补帧节点
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-violet-500/18 hover:text-violet-200"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasEnhancementNodeAtWorld('image', { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <ImageIcon className="h-3.5 w-3.5 text-violet-300" />
+                                <ImageIcon aria-hidden="true" />
                                 图片清晰度增强
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-violet-500/18 hover:text-violet-200"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasEnhancementNodeAtWorld('video', { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Film className="h-3.5 w-3.5 text-violet-300" />
+                                <Film aria-hidden="true" />
                                 视频清晰度增强
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasTextItemAtWorld({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Type className="h-3.5 w-3.5 text-amber-300" />
+                                <Type aria-hidden="true" />
                                 文字节点
                               </button>
                               {canvasClipboardRef.current.length > 0 && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                  className="canvas-context-menu__item"
                                   onClick={() => {
                                     pasteCanvasItems({ x: canvasContextMenu.x, y: canvasContextMenu.y });
                                     setCanvasContextMenu(null);
                                   }}
                                 >
-                                  <Clipboard className="h-3.5 w-3.5 text-emerald-300" />
+                                  <Clipboard aria-hidden="true" />
                                   粘贴
                                 </button>
                               )}
-                              <div className="my-1 h-px bg-white/10" />
+                              <div className="canvas-context-menu__separator" />
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   fitCanvasViewToItems();
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Compass className="h-3.5 w-3.5 text-amber-300" />
+                                <Compass aria-hidden="true" />
                                 适配全部
                               </button>
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   organizeCanvasItems();
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <LayoutGrid className="h-3.5 w-3.5 text-cyan-300" />
+                                <LayoutGrid aria-hidden="true" />
                                 一键整理
                               </button>
                             </>
@@ -751,116 +711,116 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             ));
                             return (
                               <>
-                                <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-white/38">节点</div>
+                                <div className="canvas-context-menu__heading">节点</div>
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                  className="canvas-context-menu__item"
                                   onClick={() => {
                                     void copyCanvasItemsToAvailableClipboards(actionIds);
                                     setCanvasContextMenu(null);
                                   }}
                                 >
-                                  <Copy className="h-3.5 w-3.5 text-cyan-300" />
+                                  <Copy aria-hidden="true" />
                                   复制
                                 </button>
                                 {actionIds.length > 1 && !commonCanvasGroup && (
                                   <button
                                     type="button"
-                                    className="group/menu-action flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-all hover:bg-violet-500/16 hover:text-violet-100 active:scale-[0.985]"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       void createCanvasGroup(actionIds);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Layers className="h-3.5 w-3.5 text-violet-300" />
+                                    <Layers aria-hidden="true" />
                                     <span>{hasCanvasGroup ? '重新编组' : '编组'}</span>
-                                    <span className="ml-auto font-mono text-[9px] font-medium tracking-normal text-stone-400 transition-colors group-hover/menu-action:text-violet-300">Ctrl G</span>
+                                    <span className="canvas-context-menu__shortcut">Ctrl G</span>
                                   </button>
                                 )}
                                 {commonCanvasGroup && (
                                   <button
                                     type="button"
-                                    className="group/menu-action flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-all hover:bg-violet-500/16 hover:text-violet-100 active:scale-[0.985]"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       void renameCanvasGroup(actionIds);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Edit3 className="h-3.5 w-3.5 text-violet-300" />
+                                    <Edit3 aria-hidden="true" />
                                     <span>重命名编组</span>
                                   </button>
                                 )}
                                 {hasCanvasGroup && (
                                   <button
                                     type="button"
-                                    className="group/menu-action flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-all hover:bg-white/10 active:scale-[0.985]"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       ungroupCanvasItems(actionIds);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Unplug className="h-3.5 w-3.5 text-stone-400" />
+                                    <Unplug aria-hidden="true" />
                                     <span>取消编组</span>
-                                    <span className="ml-auto font-mono text-[9px] font-medium tracking-normal text-stone-400">Ctrl ⇧ G</span>
+                                    <span className="canvas-context-menu__shortcut">Ctrl ⇧ G</span>
                                   </button>
                                 )}
                                 {target?.item.type !== 'three-scene' && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       void downloadCanvasItemsByIds(actionIds);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Download className="h-3.5 w-3.5 text-sky-300" />
+                                    <Download aria-hidden="true" />
                                     下载
                                   </button>
                                 )}
                                 {target?.item.type === 'image' && (!target.layerResult || target.layerResult.status === 'success') && (
-                                  <button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold text-stone-100 hover:bg-cyan-500/18"
+                                  <button type="button" className="canvas-context-menu__item"
                                     onClick={() => { scope.canvasLayersUi.addCanvasLayerOperation({ x: target.x + target.width + 75, y: target.y }, [target.id]); setCanvasContextMenu(null); }}>
-                                    <Layers className="h-3.5 w-3.5 text-cyan-300" />图层拆分 / 交互编辑
+                                    <Layers aria-hidden="true" />图层拆分 / 交互编辑
                                   </button>
                                 )}
                                 {ENABLE_THREE_SCENE_CREATION && target?.item.type === 'image' && actionIds.length === 1 && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       setCanvasContextMenu(null);
                                       addCanvasThreeSceneGeneratorNode(undefined, [target.id]);
                                     }}
                                   >
-                                    <Box className="h-3.5 w-3.5 text-stone-300" />
+                                    <Box aria-hidden="true" />
                                     新建 3D 场景节点
                                   </button>
                                 )}
                                 {isCanvasAgentTextTarget(target) && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-blue-500/18 hover:text-blue-200"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       if (!target) return;
                                       void runCanvasTextAgentNode(target.id);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Sparkles className="h-3.5 w-3.5 text-blue-300" />
+                                    <Sparkles aria-hidden="true" />
                                     运行 Agent
                                   </button>
                                 )}
                                 {isCanvasAiGeneratorType(target?.ai?.type) && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-cyan-500/18 hover:text-cyan-200"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       if (!target) return;
                                       void generateCanvasAiGeneratorNode(target.id);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    {getCanvasAiMediaType(target?.ai) === 'video' ? <Film className="h-3.5 w-3.5 text-emerald-300" /> : <Sparkles className="h-3.5 w-3.5 text-cyan-300" />}
+                                    {getCanvasAiMediaType(target?.ai) === 'video' ? <Film aria-hidden="true" /> : <Sparkles aria-hidden="true" />}
                                     {hasCanvasAiGeneratedResults(target) ? '再次生成' : '生成'}
                                   </button>
                                 )}
@@ -868,36 +828,36 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                   <>
                                     <button
                                       type="button"
-                                      className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-emerald-500/18 hover:text-emerald-200"
+                                      className="canvas-context-menu__item"
                                       onClick={() => {
                                         void generateCanvasWorkflowModuleNode(target.id);
                                         setCanvasContextMenu(null);
                                       }}
                                     >
-                                      <Link className="h-3.5 w-3.5 text-emerald-300" />
+                                      <Link aria-hidden="true" />
                                       {hasCanvasAiGeneratedResults(target) ? '再次运行工作流' : '运行工作流'}
                                     </button>
                                     <button
                                       type="button"
-                                      className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                      className="canvas-context-menu__item"
                                       onClick={() => {
                                         expandCanvasWorkflowModuleForEdit(target.id);
                                         setCanvasContextMenu(null);
                                       }}
                                     >
-                                      <Edit3 className="h-3.5 w-3.5 text-amber-300" />
+                                      <Edit3 aria-hidden="true" />
                                       {hasCanvasAiGeneratedResults(target) ? '展开工作流' : '修改工作流'}
                                     </button>
                                     {getCanvasWorkflowInternalSlotNodes(getCanvasWorkflowTemplateFromNode(target)).length > 0 && (
                                       <button
                                         type="button"
-                                        className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                        className="canvas-context-menu__item"
                                         onClick={() => {
                                           void exportCanvasWorkflowModuleInstance(target.id);
                                           setCanvasContextMenu(null);
                                         }}
                                       >
-                                        <Download className="h-3.5 w-3.5 text-sky-300" />
+                                        <Download aria-hidden="true" />
                                         导出实例（含槽位图片）
                                       </button>
                                     )}
@@ -906,34 +866,34 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                 {targetWorkflowGroup && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-emerald-500/18 hover:text-emerald-200"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       collapseCanvasWorkflowGroup(canvasContextMenu.itemId || '');
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <Link className="h-3.5 w-3.5 text-emerald-300" />
+                                    <Link aria-hidden="true" />
                                     折叠工作流
                                   </button>
                                 )}
                                 {target?.ai?.type !== 'workflow' && target?.item.type !== 'three-scene' && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       updateCanvasSelection(actionIds);
                                       saveSelectedCanvasWorkflow();
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <BookOpen className="h-3.5 w-3.5 text-violet-300" />
+                                    <BookOpen aria-hidden="true" />
                                     保存为工作流
                                   </button>
                                 )}
                                 {target?.item.type === 'image' && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onPointerDown={(event) => {
                                       event.preventDefault();
                                       event.stopPropagation();
@@ -945,45 +905,45 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                       event.stopPropagation();
                                     }}
                                   >
-                                    <Brush className="h-3.5 w-3.5 text-blue-300" />
+                                    <Brush aria-hidden="true" />
                                     画笔标记
                                   </button>
                                 )}
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                  className="canvas-context-menu__item"
                                   onClick={() => {
                                     fitCanvasViewToItems(actionIds);
                                     setCanvasContextMenu(null);
                                   }}
                                 >
-                                  <Compass className="h-3.5 w-3.5 text-amber-300" />
+                                  <Compass aria-hidden="true" />
                                   适配选中
                                 </button>
                                 {actionIds.length > 1 && (
                                   <button
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       organizeCanvasItems(actionIds);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
-                                    <LayoutGrid className="h-3.5 w-3.5 text-cyan-300" />
+                                    <LayoutGrid aria-hidden="true" />
                                     整理选中
                                   </button>
                                 )}
-                                <div className="my-1 h-px bg-white/10" />
+                                <div className="canvas-context-menu__separator" />
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-red-300 transition-colors hover:bg-red-500/18"
+                                  className="canvas-context-menu__item canvas-context-menu__item--danger"
                                   onClick={() => {
                                     const removedCount = removeCanvasItemsByIds(actionIds);
                                     if (removedCount > 0) showToast(`已从画布移除 ${removedCount} 个节点，抽屉素材已保留`);
                                     setCanvasContextMenu(null);
                                   }}
                                 >
-                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <Trash2 aria-hidden="true" />
                                   从画布移除
                                 </button>
                               </>
@@ -1003,21 +963,21 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           .slice(0, 6);
                         return (
                           <>
-                            <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-white/38">连接到</div>
+                            <div className="canvas-context-menu__heading">连接到</div>
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-cyan-500/18 hover:text-cyan-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasAiGeneratorNodeForSources(sourceIds, { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+                              <Sparkles aria-hidden="true" />
                               新建 AI 生图节点
                             </button>
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-fuchsia-500/18 hover:text-fuchsia-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasImageFusionNodeAtWorld(
                                   { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY },
@@ -1026,28 +986,28 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <Layers className="h-3.5 w-3.5 text-fuchsia-300" />
+                              <Layers aria-hidden="true" />
                               新建 AI 溶图节点
                             </button>
-                            <button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold text-stone-100 hover:bg-cyan-500/18"
+                            <button type="button" className="canvas-context-menu__item"
                               onClick={() => { scope.canvasLayersUi.addCanvasLayerOperation({ x: canvasContextMenu.worldX, y: canvasContextMenu.worldY }, sourceIds); setCanvasContextMenu(null); }}>
-                              <Layers className="h-3.5 w-3.5 text-cyan-300" />图层拆分 / 交互编辑
+                              <Layers aria-hidden="true" />图层拆分 / 交互编辑
                             </button>
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-emerald-500/18 hover:text-emerald-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasAiVideoGeneratorNodeForSources(sourceIds, { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <Film className="h-3.5 w-3.5 text-emerald-300" />
+                              <Film aria-hidden="true" />
                               新建 AI 视频节点
                             </button>
                             {ENABLE_THREE_SCENE_CREATION && sourceIds.some((sourceId: string) => canUseCanvasItemAsImageEnhancementInput(canvasItemsById.get(sourceId))) && (
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                className="canvas-context-menu__item"
                                 onClick={() => {
                                   addCanvasThreeSceneGeneratorNode(
                                     { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY },
@@ -1056,65 +1016,65 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                   setCanvasContextMenu(null);
                                 }}
                               >
-                                <Box className="h-3.5 w-3.5 text-stone-300" />
+                                <Box aria-hidden="true" />
                                 新建 3D 场景节点
                               </button>
                             )}
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-cyan-500/18 hover:text-cyan-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasFrameInterpolationNodeForSources(sourceIds, { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <RefreshCw className="h-3.5 w-3.5 text-cyan-300" />
+                              <RefreshCw aria-hidden="true" />
                               新建视频补帧节点
                             </button>
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-violet-500/18 hover:text-violet-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasEnhancementNodeForSources(sourceIds, 'image', { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <ImageIcon className="h-3.5 w-3.5 text-violet-300" />
+                              <ImageIcon aria-hidden="true" />
                               新建图片增强节点
                             </button>
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-violet-500/18 hover:text-violet-200"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasEnhancementNodeForSources(sourceIds, 'video', { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <Film className="h-3.5 w-3.5 text-violet-300" />
+                              <Film aria-hidden="true" />
                               新建视频增强节点
                             </button>
                             {targetNodes.length > 0 && (
                               <>
-                                <div className="my-1 h-px bg-white/10" />
+                                <div className="canvas-context-menu__separator" />
                                 {targetNodes.map(target => (
                                   <button
                                     key={target.id}
                                     type="button"
-                                    className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                                    className="canvas-context-menu__item"
                                     onClick={() => {
                                       connectCanvasItemsToGenerator(sourceIds, target.id);
                                       setCanvasContextMenu(null);
                                     }}
                                   >
                                     {isCanvasAgentTextTarget(target)
-                                      ? <Type className="h-3.5 w-3.5 text-amber-300" />
+                                      ? <Type aria-hidden="true" />
                                       : target.item.type === 'three-scene'
-                                        ? <Box className="h-3.5 w-3.5 text-stone-300" />
+                                        ? <Box aria-hidden="true" />
                                       : target.ai?.type === 'workflow'
-                                        ? <Link className="h-3.5 w-3.5 text-emerald-300" />
+                                        ? <Link aria-hidden="true" />
                                         : getCanvasAiMediaType(target.ai) === 'video'
-                                          ? <Film className="h-3.5 w-3.5 text-emerald-300" />
-                                          : <Sparkles className="h-3.5 w-3.5 text-cyan-300" />}
+                                          ? <Film aria-hidden="true" />
+                                          : <Sparkles aria-hidden="true" />}
                                     <span className="max-w-[138px] truncate">{getCanvasInputTargetLabel(target)}</span>
                                   </button>
                                 ))}
@@ -1141,59 +1101,59 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         const canUploadWorkflowFiles = target?.ai?.type === 'workflow' && workflowUserInput?.acceptFiles === true;
                         return (
                         <>
-                          <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-white/38">新增输入</div>
+                          <div className="canvas-context-menu__heading">新增输入</div>
                           {!isMediaToolInput && (
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 addCanvasTextInputForGenerator(canvasContextMenu.targetId || '', { x: canvasContextMenu.worldX, y: canvasContextMenu.worldY });
                                 setCanvasContextMenu(null);
                               }}
                             >
-                              <Type className="h-3.5 w-3.5 text-amber-300" />
+                              <Type aria-hidden="true" />
                               文字说明
                             </button>
                           )}
                           {!isVideoOnlyInput && canUploadWorkflowImages && (
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 const targetId = canvasContextMenu.targetId || '';
                                 setCanvasContextMenu(null);
                                 chooseLocalImagesForCanvasGenerator(targetId);
                               }}
                             >
-                              <Upload className="h-3.5 w-3.5 text-cyan-300" />
+                              <Upload aria-hidden="true" />
                               上传图片
                             </button>
                           )}
                           {canUploadWorkflowFiles && (
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 const targetId = canvasContextMenu.targetId || '';
                                 setCanvasContextMenu(null);
                                 chooseLocalFilesForCanvasWorkflow(targetId);
                               }}
                             >
-                              <FileIcon className="h-3.5 w-3.5 text-violet-300" />
+                              <FileIcon aria-hidden="true" />
                               上传文件
                             </button>
                           )}
                           {canUploadReferenceVideo && (
                             <button
                               type="button"
-                              className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-stone-100 transition-colors hover:bg-white/10"
+                              className="canvas-context-menu__item"
                               onClick={() => {
                                 const targetId = canvasContextMenu.targetId || '';
                                 setCanvasContextMenu(null);
                                 void chooseLocalVideosForCanvasGenerator(targetId);
                               }}
                             >
-                              <Film className="h-3.5 w-3.5 text-emerald-300" />
+                              <Film aria-hidden="true" />
                               上传视频
                             </button>
                           )}
@@ -1203,7 +1163,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                       {canvasContextMenu.type === 'connection' && (
                         <button
                           type="button"
-                          className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-xs font-bold text-red-300 transition-colors hover:bg-red-500/18"
+                          className="canvas-context-menu__item canvas-context-menu__item--danger"
                           onClick={() => {
                             if (canvasContextMenu.targetId && canvasContextMenu.sourceId && removeCanvasConnection(canvasContextMenu.targetId, canvasContextMenu.sourceId)) {
                               showToast('已删除连接线');
@@ -1211,7 +1171,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             setCanvasContextMenu(null);
                           }}
                         >
-                          <Unplug className="h-3.5 w-3.5" />
+                          <Unplug aria-hidden="true" />
                           删除连接线
                         </button>
                       )}
@@ -1315,18 +1275,15 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                     <div
                       data-no-drag="true"
                       data-canvas-generated-panel="true"
-                      className="absolute bottom-4 left-4 z-[100050] flex max-h-[42vh] w-[292px] flex-col rounded-[14px] border border-stone-200 bg-white p-2.5 text-stone-700 shadow-[0_10px_28px_rgba(24,24,27,0.10)] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+                      className="canvas-generated-panel absolute z-[100050] flex max-h-[42vh] w-[280px] flex-col"
                       onPointerDown={(event) => event.stopPropagation()}
                       onMouseDown={(event) => event.stopPropagation()}
                       onWheel={(event) => event.stopPropagation()}
                     >
-                      <div className="flex items-center justify-between gap-2 px-0.5">
-                        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-black">
-                          <ImageIcon className="h-3.5 w-3.5 text-stone-500" />
-                          <span>已生成</span>
-                          <span className="rounded-[6px] bg-stone-100 px-1.5 py-0.5 font-mono text-[9px] text-stone-600 dark:bg-stone-800 dark:text-stone-300">
-                            {canvasGeneratedItemsForList.length}
-                          </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="canvas-generated-heading">
+                          <h3>已生成</h3>
+                          {canvasGeneratedItemsForList.length > 0 && <span>{canvasGeneratedItemsForList.length}</span>}
                         </div>
                         <div className="flex items-center gap-1">
                           {canvasGeneratedDownloadableItems.length > 0 && (
@@ -1338,11 +1295,8 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                   return !prev;
                                 });
                               }}
-                              className={`flex h-[22px] items-center gap-1 rounded-[7px] px-1.5 text-[9px] font-black transition-colors ${
-                                isCanvasGeneratedMultiSelect
-                                  ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-950'
-                                  : 'text-stone-400 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-stone-100'
-                              }`}
+                              className="canvas-generated-action px-1.5"
+                              aria-pressed={isCanvasGeneratedMultiSelect}
                               title={isCanvasGeneratedMultiSelect ? '退出多选' : '批量选择下载'}
                             >
                               <CheckSquare className="h-3 w-3" />
@@ -1353,7 +1307,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             <button
                               type="button"
                               onClick={() => fitCanvasViewToItems(canvasGeneratedItemsForList.map(entry => entry.canvasItem.id))}
-                              className="flex h-[18px] w-[18px] items-center justify-center rounded-[7px] text-stone-400 transition-colors hover:bg-stone-100 hover:text-cyan-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-cyan-200"
+                              className="canvas-generated-action"
                               title="适配全部已生成内容"
                             >
                               <LayoutGrid className="h-2.5 w-2.5" />
@@ -1362,7 +1316,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           <button
                             type="button"
                             onClick={() => setIsCanvasGeneratedListVisible(false)}
-                            className="flex h-[18px] w-[18px] items-center justify-center rounded-[7px] text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+                            className="canvas-generated-action"
                             title="隐藏已生成列表"
                           >
                             <X className="h-2.5 w-2.5" />
@@ -1370,7 +1324,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                         </div>
                       </div>
                       {isCanvasGeneratedMultiSelect && (
-                        <div className="mt-2 flex items-center justify-between gap-2 rounded-[10px] bg-stone-100 px-2 py-1.5 dark:bg-stone-800">
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-[var(--ui-radius-card)] bg-stone-100 px-2 py-1.5 dark:bg-stone-800">
                           <button
                             type="button"
                             onClick={() => {
@@ -1380,7 +1334,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             }}
                             className="flex items-center gap-1 text-[9px] font-black text-cyan-700 hover:text-cyan-900 dark:text-cyan-200 dark:hover:text-white"
                           >
-                            <span className={`flex h-3.5 w-3.5 items-center justify-center rounded-[4px] border ${
+                            <span className={`flex h-3.5 w-3.5 items-center justify-center rounded-[var(--ui-radius-small)] border ${
                               canvasGeneratedDownloadableItems.length > 0
                               && canvasGeneratedDownloadableItems.every(entry => canvasGeneratedSelectedIdSet.has(entry.id))
                                 ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950'
@@ -1402,7 +1356,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                             onClick={() => {
                               void downloadBufferItems(canvasGeneratedSelectedDownloadItems, { feature: 'commercial_export' });
                             }}
-                            className="flex h-6 items-center gap-1 rounded-[7px] bg-stone-900 px-2 text-[9px] font-semibold text-white transition-colors hover:bg-stone-700 disabled:cursor-not-allowed disabled:bg-stone-300 dark:bg-stone-100 dark:text-stone-950 dark:hover:bg-white dark:disabled:bg-stone-700"
+                            className="flex h-6 items-center gap-1 rounded-[var(--ui-radius-control)] bg-stone-900 px-2 text-[9px] font-semibold text-white transition-colors hover:bg-stone-700 disabled:cursor-not-allowed disabled:bg-stone-300 dark:bg-stone-100 dark:text-stone-950 dark:hover:bg-white dark:disabled:bg-stone-700"
                           >
                             <Download className="h-3 w-3" />
                             下载
@@ -1414,12 +1368,9 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           为保持流畅，仅显示最近 {CANVAS_GENERATED_LIST_RENDER_LIMIT} 条
                         </div>
                       )}
-                      <div className="mt-2 min-h-0 overflow-y-auto pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                      <div className="mt-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                         {canvasGeneratedItemsForList.length === 0 ? (
-                          <div className="flex h-24 flex-col items-center justify-center gap-1 rounded-[14px] border border-dashed border-stone-200/80 bg-white/52 text-center text-[10px] font-bold text-stone-400 dark:border-stone-700/70 dark:bg-stone-950/36 dark:text-stone-500">
-                            <Sparkles className="h-4 w-4 text-cyan-400" />
-                            暂无生成内容
-                          </div>
+                          <p className="canvas-generated-empty">暂无生成内容</p>
                         ) : (
                           <div className="grid gap-1.5">
                             {canvasGeneratedItemsForRender.map(generatedItem => {
@@ -1470,18 +1421,13 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                     }
                                     centerCanvasItemInView(generatedItem.canvasItem, { select: true });
                                   }}
-                                  className={`group/generated flex w-full cursor-pointer items-center gap-2 rounded-[14px] border p-1.5 text-left transition-colors ${
-                                    isCanvasGeneratedMultiSelect && canvasGeneratedSelectedIdSet.has(generatedItem.id)
-                                      ? 'border-stone-900 bg-stone-100 ring-1 ring-stone-300/60 dark:border-stone-100 dark:bg-stone-800'
-                                      : canvasSelectedIdsSet.has(generatedItem.canvasItem.id)
-                                      ? 'border-stone-400 bg-stone-100 dark:border-stone-500 dark:bg-stone-800'
-                                      : 'border-white/70 bg-white/58 hover:bg-white/90 dark:border-stone-700/60 dark:bg-stone-950/28 dark:hover:bg-stone-800/70'
-                                  }`}
+                                  className="canvas-generated-row group/generated flex w-full cursor-pointer items-center gap-2 text-left transition-colors"
+                                  data-selected={isCanvasGeneratedMultiSelect && canvasGeneratedSelectedIdSet.has(generatedItem.id) || canvasSelectedIdsSet.has(generatedItem.canvasItem.id)}
                                   title={prompt || generatedItem.item.name || '定位已生成内容'}
                                 >
-                                  <div className="relative h-12 w-14 shrink-0 overflow-hidden rounded-[10px] bg-stone-900/8 dark:bg-white/8">
+                                  <div className="canvas-generated-thumbnail relative h-12 w-14 shrink-0 overflow-hidden">
                                     {isCanvasGeneratedMultiSelect && (
-                                      <span className={`absolute left-1 top-1 z-10 flex h-4 w-4 items-center justify-center rounded-[5px] border shadow-sm ${
+                                      <span className={`absolute left-1 top-1 z-10 flex h-4 w-4 items-center justify-center rounded-[var(--ui-radius-small)] border shadow-sm ${
                                         canvasGeneratedSelectedIdSet.has(generatedItem.id)
                                           ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950'
                                           : isPending || isError
@@ -1492,7 +1438,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                       </span>
                                     )}
                                     {isPending || isError ? (
-                                      <div className={`flex h-full w-full items-center justify-center ${isError ? 'bg-red-500/12 text-red-500' : 'bg-cyan-500/10 text-cyan-500'}`}>
+                                      <div className="canvas-generated-placeholder flex h-full w-full items-center justify-center" data-error={isError}>
                                         <Sparkles className={`h-4 w-4 ${isPending && !isError ? 'animate-pulse' : ''}`} />
                                       </div>
                                     ) : generatedItem.item.type === 'video' && source && !/^data:image\//i.test(source) ? (
@@ -1506,7 +1452,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                           className="h-full w-full object-cover"
                                         />
                                       ) : (
-                                        <div className="flex h-full w-full items-center justify-center text-emerald-500">
+                                        <div className="canvas-generated-placeholder flex h-full w-full items-center justify-center">
                                           <Film className="h-4 w-4" />
                                         </div>
                                       )
@@ -1523,17 +1469,11 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                   </div>
                                   <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-1.5">
-                                      <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[8px] font-black ${
-                                        isError
-                                          ? 'bg-red-100 text-red-600 dark:bg-red-400/16 dark:text-red-200'
-                                          : isPending
-                                            ? 'bg-cyan-100 text-cyan-700 dark:bg-cyan-400/16 dark:text-cyan-200'
-                                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-400/16 dark:text-emerald-200'
-                                      }`}>
+                                      <span className="canvas-generated-tag" data-error={isError}>
                                         {isError ? '失败' : isPending ? (generatedElapsedText ? `生成中 ${generatedElapsedText}` : '生成中') : '完成'}
                                       </span>
                                       {generatedItem.source === 'chat' && (
-                                        <span className="shrink-0 rounded-full bg-violet-100/80 px-1.5 py-0.5 text-[8px] font-bold text-violet-600 dark:bg-violet-400/12 dark:text-violet-200">
+                                        <span className="canvas-generated-tag">
                                           Chat
                                         </span>
                                       )}
@@ -1561,7 +1501,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                               event.preventDefault();
                                               event.stopPropagation();
                                             }}
-                                            className="flex h-5 w-5 items-center justify-center rounded-[8px] text-stone-400 opacity-0 transition-all hover:bg-blue-100 hover:text-blue-700 group-hover/generated:opacity-100 dark:hover:bg-blue-400/14 dark:hover:text-blue-200"
+                                            className="canvas-generated-action opacity-0 group-hover/generated:opacity-100 focus-visible:opacity-100"
                                             title="画笔标记"
                                           >
                                             <Brush className="h-3 w-3" />
@@ -1574,7 +1514,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                                             event.stopPropagation();
                                             void downloadBufferItems([generatedItem.item], { feature: 'commercial_export' });
                                           }}
-                                          className="flex h-5 w-5 items-center justify-center rounded-[8px] text-stone-400 opacity-0 transition-all hover:bg-cyan-100 hover:text-cyan-700 group-hover/generated:opacity-100 dark:hover:bg-cyan-400/14 dark:hover:text-cyan-200"
+                                          className="canvas-generated-action opacity-0 group-hover/generated:opacity-100 focus-visible:opacity-100"
                                           title="下载"
                                         >
                                           <Download className="h-3 w-3" />
@@ -1595,7 +1535,7 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                       type="button"
                       data-no-drag="true"
                       onClick={() => setIsCanvasGeneratedListVisible(true)}
-                      className="absolute bottom-4 left-4 z-[100050] flex h-9 items-center gap-1.5 rounded-[10px] border border-stone-200 bg-white px-3 text-[11px] font-semibold text-stone-700 shadow-[0_4px_14px_rgba(24,24,27,0.08)] transition-colors hover:bg-stone-100 hover:text-stone-950 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+                      className="canvas-generated-toggle absolute z-[100050]"
                       title="显示已生成列表"
                     >
                       <ImageIcon className="h-3.5 w-3.5" />
@@ -1614,12 +1554,13 @@ export function CanvasOverlayPanels({ scope }: { scope: CanvasOverlayPanelsScope
                           canvasSurfaceRef.current?.focus({ preventScroll: true });
                         });
                       }}
-                      className="absolute bottom-4 z-[100050] flex h-10 w-10 items-center justify-center rounded-[10px] border border-stone-700 bg-stone-900 text-white shadow-[0_6px_18px_rgba(24,24,27,0.16)] transition-colors hover:bg-stone-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/50 dark:border-stone-600 dark:bg-stone-100 dark:text-stone-950 dark:hover:bg-white"
+                      className="canvas-view-toggle absolute bottom-4 z-[100050]"
+                      aria-pressed={isCanvasChromeHidden}
                       style={{ right: getCanvasChatOffsetRight(16) }}
                       data-canvas-chat-offset-base="16"
                       title={isCanvasChromeHidden ? '显示菜单栏 (Tab)' : '隐藏菜单栏，画布全屏 (Tab)'}
                     >
-                      {isCanvasChromeHidden ? <Minimize2 className="h-[18px] w-[18px]" /> : <Maximize2 className="h-[18px] w-[18px]" />}
+                      {isCanvasChromeHidden ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
                     </button>
                   )}
 </>

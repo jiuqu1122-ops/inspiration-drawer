@@ -9,6 +9,10 @@ export const isDataImageSource = (value?: unknown) => (
   /^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(String(value || '').trim())
 );
 
+export const isGifImageSource = (value?: string | null) => (
+  /^data:image\/gif[;,]|\.gif(?:[?#]|$)/i.test((value || '').trim())
+);
+
 export const isHttpImageSource = (value?: unknown) => (
   /^https?:\/\//i.test(String(value || '').trim())
 );

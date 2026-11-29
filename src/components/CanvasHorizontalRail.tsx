@@ -194,7 +194,7 @@ export function CanvasHorizontalRail({
       <span
         ref={viewportRef}
         data-canvas-horizontal-rail-viewport={fitContent ? 'fit-content' : 'full'}
-        className={`flex h-[51px] items-center overflow-x-auto overflow-y-hidden overscroll-x-contain rounded-[11px] bg-stone-950/[0.025] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:bg-white/[0.025] ${
+        className={`flex h-[51px] items-center overflow-x-auto overflow-y-hidden overscroll-x-contain rounded-[var(--ui-radius-card)] bg-stone-950/[0.025] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:bg-white/[0.025] ${
           fitContent ? 'w-fit max-w-full min-w-0' : 'w-full min-w-0'
         }`}
         onScroll={syncMetrics}
@@ -220,7 +220,7 @@ export function CanvasHorizontalRail({
       )}
       <span
         ref={trackRef}
-        className={`absolute inset-x-1 bottom-[1px] z-30 h-[4px] cursor-pointer rounded-[2px] bg-stone-300/45 transition-opacity dark:bg-white/10 ${
+        className={`absolute inset-x-1 bottom-[1px] z-30 h-[4px] cursor-pointer rounded-[var(--ui-radius-mark)] bg-stone-300/45 transition-opacity dark:bg-white/10 ${
           metrics.scrollable ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
         onPointerDown={handleTrackPointerDown}
@@ -230,7 +230,7 @@ export function CanvasHorizontalRail({
         }}
       >
         <span
-          className="absolute inset-y-0 cursor-grab rounded-[2px] bg-stone-500/72 shadow-[0_1px_3px_rgba(41,37,36,0.14)] transition-[background-color] hover:bg-stone-600/82 active:cursor-grabbing active:bg-stone-700 dark:bg-white/38 dark:hover:bg-white/58 dark:active:bg-white/72"
+          className="absolute inset-y-0 cursor-grab rounded-[var(--ui-radius-mark)] bg-stone-500/72 shadow-[0_1px_3px_rgba(41,37,36,0.14)] transition-[background-color] hover:bg-stone-600/82 active:cursor-grabbing active:bg-stone-700 dark:bg-white/38 dark:hover:bg-white/58 dark:active:bg-white/72"
           style={{
             left: metrics.thumbLeft,
             width: metrics.thumbWidth,

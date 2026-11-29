@@ -1,0 +1,93 @@
+diff --git a/entry/DesktopExecutor.cs b/entry/DesktopExecutor.cs
+index a3fcba8..9dca9eb 100644
+--- a/entry/DesktopExecutor.cs
++++ b/entry/DesktopExecutor.cs
+@@ -81,7 +81,7 @@ internal sealed class DesktopExecutor(MtaDispatcher mta, StaDispatcher sta) : IA
+                 var locked = DesktopSession.Locked();
+                 return new { permissions = new { accessibility = locked == false,
+                     screenRecording = locked == false && WindowCapture.IsSupported },
+-                    sessionLocked = locked };
++                    sessionLocked = locked, activateWindowVersion = 1 };
+             }
+             if (request.Method == "getActionSchema") return PatternActions.Schema(String(parameters, "action"));
+             if (request.Method is "requestPermission" or "openPermissionSettings")
+@@ -150,7 +150,14 @@ internal sealed class DesktopExecutor(MtaDispatcher mta, StaDispatcher sta) : IA
+                     return await mta.Invoke(() => Accessibility.State(app, target.Id, parameters.GetProperty("maxElements").GetInt32(),
+                         parameters.GetProperty("maxDepth").GetInt32(), Flag(parameters, "includeMenus"), Flag(parameters, "details"), context), cancellation);
+                 }
+-                case "activate": Windows.Activate(app, null, context); return ActionResult(foreground);
++                case "activateWindow":
++                {
++                    var target = Selected(app, parameters, context);
++                    Windows.Activate(app, target, context);
++                    Windows.RequireForeground(app, target, context);
++                    return new { dispatched = true, windowId = target.Id.ToString(CultureInfo.InvariantCulture),
++                        foregroundChanged = foreground == 0 ? (bool?)null : foreground != target.Handle };
++                }
+                 case "show": return Windows.Show(app, WindowId(parameters), context);
+                 case "typeText":
+                 {
+diff --git a/entry/packages.lock.json b/entry/packages.lock.json
+index 54809c8..8c8947c 100644
+--- a/entry/packages.lock.json
++++ b/entry/packages.lock.json
+@@ -2,6 +2,12 @@
+   "version": 1,
+   "dependencies": {
+     "net10.0-windows10.0.19041": {
++      "Microsoft.NET.ILLink.Tasks": {
++        "type": "Direct",
++        "requested": "[10.0.15, )",
++        "resolved": "10.0.15",
++        "contentHash": "u0WnRcZgBZYHlVFpbe/3Adpmb9rmNJ8/fmEwqc/xjB7fFppq+gfaLJd3Sdaw+J02zV0eP/T9dneQ3Dv5jWw6bw=="
++      },
+       "PolySharp": {
+         "type": "Direct",
+         "requested": "[1.15.0, )",
+diff --git a/protocol.schema.json b/protocol.schema.json
+index a0f3e7e..062d537 100644
+--- a/protocol.schema.json
++++ b/protocol.schema.json
+@@ -127,7 +127,7 @@
+         },
+         "method": {
+           "type": "string",
+-          "const": "activate"
++          "const": "activateWindow"
+         },
+         "params": {
+           "type": "object",
+@@ -135,10 +135,15 @@
+             "appHandle": {
+               "type": "string",
+               "minLength": 1
++            },
++            "windowId": {
++              "type": "string",
++              "pattern": "^[1-9][0-9]{0,18}$"
+             }
+           },
+           "required": [
+-            "appHandle"
++            "appHandle",
++            "windowId"
+           ],
+           "additionalProperties": false
+         }
+diff --git a/protocol/packages.lock.json b/protocol/packages.lock.json
+index 31188c4..91b252c 100644
+--- a/protocol/packages.lock.json
++++ b/protocol/packages.lock.json
+@@ -11,6 +11,12 @@
+           "JsonPointer.Net": "7.0.2"
+         }
+       },
++      "Microsoft.NET.ILLink.Tasks": {
++        "type": "Direct",
++        "requested": "[10.0.15, )",
++        "resolved": "10.0.15",
++        "contentHash": "u0WnRcZgBZYHlVFpbe/3Adpmb9rmNJ8/fmEwqc/xjB7fFppq+gfaLJd3Sdaw+J02zV0eP/T9dneQ3Dv5jWw6bw=="
++      },
+       "PolySharp": {
+         "type": "Direct",
+         "requested": "[1.15.0, )",

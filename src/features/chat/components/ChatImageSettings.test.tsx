@@ -52,9 +52,15 @@ describe('Chat image settings layout markup',()=>{
     expect(menu).toContain('font-weight: var(--chat-picker-font-weight)');
     expect(menu).toContain('min-height: var(--chat-picker-option-height)');
   }
-  expect(stylesheet).toContain('--chat-picker-font-size: 8px');
+  expect(stylesheet).toContain('--chat-picker-font-size: var(--workbench-body');
   expect(stylesheet).toContain('--chat-picker-height: 27px');
   expect(block('.chat-image-setting-menu .chat-model-option-copy small')).toContain('font-size: var(--chat-picker-meta-size)');
+ });
+ it('uses the same workbench model label scale before and after the first turn, including canvas chat',()=>{
+  const rule = stylesheet.match(/\.chat-composer--workbench \.chat-composer__tools \.chat-model-trigger \{([^}]+)\}/)?.[1];
+  expect(rule).toContain('font-size: var(--workbench-meta, 11px)');
+  expect(rule).toContain('font-weight: var(--workbench-regular, 400)');
+  expect(stylesheet).not.toMatch(/\.chat-main--welcome[^{}]*\.chat-model-trigger\s*\{/);
  });
  it('raises the active footer stacking context above the image settings rather than offsetting the menu',()=>{
   expect(stylesheet).toContain('.chat-composer__footer.is-menu-open {\n  z-index: var(--chat-layer-active)');
@@ -72,5 +78,17 @@ describe('Chat image settings layout markup',()=>{
  it('disables all current image-setting pickers during generation',()=>{
   const html=renderToStaticMarkup(<ChatImageSettings {...props} busy/>);
   expect(html.match(/disabled=""/g)).toHaveLength(3);
+ });
+ it('omits repeated captions in the canvas model list while preserving local model information', () => {
+  const modelOptions = [
+    { value: 'auto', label: '自动选择（推荐）', meta: '智能匹配', hint: '根据本轮任务选择模型' },
+    { value: 'image', label: 'Image model', meta: '账号额度' },
+    { value: 'local', label: 'Local model', meta: '本地 API' },
+  ];
+  const html = renderToStaticMarkup(<ChatImageSettings {...props} modelOptions={modelOptions} openPicker="model" compactModelList />);
+  expect(html).toContain('自动选择（推荐）');
+  expect(html).toContain('本地 API');
+  expect(html).not.toContain('账号额度');
+  expect(html).not.toContain('智能匹配');
  });
 });

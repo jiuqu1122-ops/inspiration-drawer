@@ -47,7 +47,22 @@ describe('inspiration Chat tool executor', () => {
     });
     await executor('web_search', { query: '今天的 AI 新闻', limit: 99 }, context);
     expect(searchWeb).toHaveBeenCalledWith('今天的 AI 新闻', 8);
+    await executor('web_search', { query: '新闻', sourceDomain: null }, context);
+    expect(searchWeb).toHaveBeenLastCalledWith('新闻', 6);
+    await executor('web_search', { query: '  annual outlook  ', limit: 4, sourceDomain: 'Research.Example.ORG.' }, context);
+    expect(searchWeb).toHaveBeenLastCalledWith('annual outlook', 4, 'research.example.org');
   });
+
+  it.each(['', 'https://example.org', 'example.org:443', 'example.org/path', 'example.org other.org', 'example.org@other.org', '127.0.0.1', 'site:example.org', 42])(
+    'rejects invalid source domain %j without making an unrestricted search', async sourceDomain => {
+      const searchWeb = vi.fn();
+      const executor = createInspirationChatToolExecutor({
+        executeExistingTool: vi.fn(), generateMedia: vi.fn(), listWorkflowDescriptors: () => [], searchWeb, createFile: vi.fn(),
+      });
+      await expect(executor('web_search', { query: 'outlook', sourceDomain }, context)).rejects.toThrow('sourceDomain');
+      expect(searchWeb).not.toHaveBeenCalled();
+    },
+  );
 
   it('reuses the existing canvas context executor', async () => {
     const executeExistingTool = vi.fn(async () => ({ selected: [] }));

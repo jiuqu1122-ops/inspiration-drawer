@@ -9,6 +9,7 @@ export type ChatImageModelSettingOption = {
   resolutions?: string[];
   supportedQualities?: string[];
   supportsMask?: boolean;
+  outputFormats?: string[];
 };
 
 export type ChatImageGenerationSettings = {
@@ -25,6 +26,18 @@ export type ChatImageGenerationSettings = {
 
 const normalized = (value: unknown) => String(value || '').trim();
 const isAuto = (value: unknown) => normalized(value).toLowerCase() === CHAT_AUTO_IMAGE_SETTING;
+
+export function isHistoricalLocalImageChoice(value: unknown): boolean {
+  if (typeof value !== 'string' || !value.trimStart().startsWith('[')) return false;
+  try {
+    const choice: unknown = JSON.parse(value);
+    if (!Array.isArray(choice)) return false;
+    const candidates: unknown = choice[4];
+    return choice[0] === 'local' || (Array.isArray(candidates) && candidates.some(candidate => candidate?.source === 'local'));
+  } catch {
+    return false;
+  }
+}
 
 const resolutionRank = (value: string) => {
   const match = value.toLowerCase().match(/(\d+(?:\.\d+)?)k/);
@@ -56,7 +69,7 @@ const inferResolution = (prompt: string, options: string[]) => {
 };
 
 const chooseModel = (prompt: string, options: ChatImageModelSettingOption[], requireMask = false) => {
-  const available = options.filter(option => option.value && !isAuto(option.value) && (!requireMask || option.supportsMask === true));
+  const available = options.filter(option => option.value && !isHistoricalLocalImageChoice(option.value) && !isAuto(option.value) && (!requireMask || option.supportsMask === true));
   if (available.length === 0) return undefined;
   const highDetail = /(?:排版|文字|海报|幻灯片|方案板|细节|高清|清晰|印刷|presentation|layout|typography|poster|text|detail|high.?res|print)/i.test(prompt);
   const fast = /(?:草图|快速|草案|预览|draft|sketch|quick|fast|preview)/i.test(prompt);
@@ -77,26 +90,40 @@ export const applyChatImageGenerationSettings = (
   args: Record<string, unknown>,
   settings: ChatImageGenerationSettings,
 ) => {
+  const gifRequested = args.outputFormat === 'gif';
+  if (!gifRequested && (isHistoricalLocalImageChoice(settings.imageModel) || isHistoricalLocalImageChoice(args.model))) {
+    throw new Error('当前选择保留了旧 API 模型，请重新选择钱包模型后再运行');
+  }
   const prompt = normalized(args.prompt);
   const options = settings.imageModelOptions || [];
   const requestedModel = normalized(args.model);
   const configuredModel = normalized(settings.imageModel);
   const maskMode = settings.imageMaskMode === 'on' ? 'on' : 'off';
   const requestedOption = options.find(option => option.value === requestedModel || option.label?.toLowerCase() === requestedModel.toLowerCase());
-  const selectedModel = requestedModel && !isAuto(requestedModel)
-    ? requestedOption?.value || requestedModel
-    : isAuto(requestedModel) || isAuto(configuredModel)
-      ? chooseModel(prompt, options, maskMode === 'on')
-      : configuredModel || undefined;
+  const gifModels = gifRequested ? options.filter(option => option.outputFormats?.some(format => format.trim().toLowerCase() === 'gif')) : [];
+  const selectedModel = gifRequested
+    ? gifModels.find(option => !isHistoricalLocalImageChoice(option.value) && (maskMode === 'off' || option.supportsMask === true))?.value
+    : requestedModel && !isAuto(requestedModel)
+      ? requestedOption?.value || requestedModel
+      : isAuto(requestedModel) || isAuto(configuredModel)
+        ? chooseModel(prompt, options, maskMode === 'on')
+        : configuredModel || undefined;
+  if (gifRequested && !selectedModel) throw new Error('当前账号暂无可用的 GIF 图片模型，请在模型中心启用支持 GIF 的图片渠道后刷新模型列表。');
+  if (isHistoricalLocalImageChoice(selectedModel)) {
+    throw new Error('当前选择保留了旧 API 模型，请重新选择钱包模型后再运行');
+  }
   const selectedOption = options.find(option => option.value === selectedModel);
   const configuredRatio = normalized(settings.imageAspectRatio);
   const configuredResolution = normalized(settings.imageResolution);
   const modelResolutions = selectedOption?.resolutions?.length ? selectedOption.resolutions : settings.imageResolutionOptions || [];
-  const resolution = normalized(args.resolution) && !isAuto(args.resolution)
+  const requestedResolution = normalized(args.resolution) && !isAuto(args.resolution)
     ? normalized(args.resolution)
     : isAuto(args.resolution) || isAuto(configuredResolution)
       ? inferResolution(prompt, modelResolutions)
       : configuredResolution || undefined;
+  const resolution = gifRequested && selectedOption?.resolutions?.length
+    && !selectedOption.resolutions.some(value => value.toLowerCase() === requestedResolution?.toLowerCase())
+    ? inferResolution(prompt, selectedOption.resolutions) : requestedResolution;
   const resolutionKey = normalized(resolution).toLowerCase();
   const resolutionRatios = resolutionKey ? selectedOption?.aspectRatiosByResolution?.[resolutionKey] : undefined;
   const modelRatios = resolutionRatios?.length
@@ -104,12 +131,15 @@ export const applyChatImageGenerationSettings = (
     : selectedOption?.aspectRatios?.length
       ? selectedOption.aspectRatios
       : settings.imageAspectRatioOptions || [];
-  const aspectRatio = normalized(args.aspectRatio) && !isAuto(args.aspectRatio)
+  const requestedRatio = normalized(args.aspectRatio) && !isAuto(args.aspectRatio)
     ? normalized(args.aspectRatio)
     : isAuto(args.aspectRatio) || isAuto(configuredRatio)
       ? inferAspectRatio(prompt, modelRatios)
       : configuredRatio || undefined;
-  const quality = normalized(args.quality) || (isAuto(settings.imageQuality) ? '' : normalized(settings.imageQuality));
+  const aspectRatio = gifRequested && modelRatios.length && !modelRatios.includes(requestedRatio || '')
+    ? inferAspectRatio(prompt, modelRatios) : requestedRatio;
+  const requestedQuality = normalized(args.quality) || (isAuto(settings.imageQuality) ? '' : normalized(settings.imageQuality));
+  const quality = gifRequested && !selectedOption?.supportedQualities?.includes(requestedQuality) ? undefined : requestedQuality;
   if (maskMode === 'on' && selectedOption?.supportsMask !== true) {
     throw new Error('当前生图模型/线路未声明支持 Mask，请先由服务端能力目录明确开启。');
   }

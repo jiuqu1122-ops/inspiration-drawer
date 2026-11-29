@@ -1,5 +1,4 @@
 import React from 'react';
-import { Sparkles } from 'lucide-react';
 import {
   AI_CLASSIFICATION_DIMENSIONS,
   type AiClassificationDimension,
@@ -26,38 +25,24 @@ export const DrawerAiClassificationBar = React.memo(function DrawerAiClassificat
   return (
     <div
       data-ai-classification-bar="true"
-      className="z-10 shrink-0 border-b border-stone-200 bg-white px-3 py-2.5 dark:border-stone-800 dark:bg-stone-950"
-      onMouseDown={event => event.stopPropagation()}
+      className="workbench-library-classification"
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="flex shrink-0 items-center gap-1.5 text-[10px] font-semibold text-stone-700 dark:text-stone-200">
-          <Sparkles className="h-3.5 w-3.5" /> AI 分类
-        </span>
-        <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-[10px] border border-stone-200 bg-stone-100 p-1 dark:border-stone-700 dark:bg-stone-900">
-          {AI_CLASSIFICATION_DIMENSIONS.map(option => (
-            <button
-              key={option.id}
-              type="button"
-              aria-pressed={dimension === option.id}
-              onClick={() => {
-                onDimensionChange(option.id);
-                onLabelChange('all');
-              }}
-              className={`h-7 truncate rounded-[7px] px-2 text-[10px] font-semibold transition-colors ${dimension === option.id ? 'bg-stone-900 text-white shadow-sm dark:bg-stone-100 dark:text-stone-950' : 'text-stone-500 hover:bg-white hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100'}`}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="mt-2 flex w-full gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <select aria-label="智能分类维度" value={dimension} onChange={event => {
+        const option = AI_CLASSIFICATION_DIMENSIONS.find(candidate => candidate.id === event.currentTarget.value);
+        if (!option) return;
+        onDimensionChange(option.id);
+        onLabelChange('all');
+      }}>
+        {AI_CLASSIFICATION_DIMENSIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+      </select>
+      <div className="workbench-library-classification__labels" role="group" aria-label="分类标签">
         <button
           type="button"
           aria-pressed={activeLabel === 'all'}
           onClick={() => onLabelChange('all')}
-          className={`flex h-7 shrink-0 items-center gap-1 rounded-[8px] border px-2.5 text-[10px] font-semibold transition-colors ${activeLabel === 'all' ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950' : 'border-stone-200 bg-white text-stone-500 hover:border-stone-300 hover:bg-stone-100 hover:text-stone-900 dark:border-stone-700 dark:bg-stone-950 dark:text-stone-400 dark:hover:bg-stone-900 dark:hover:text-stone-100'}`}
+          className="workbench-control"
         >
-          全部 <span className="opacity-70">{total}</span>
+          全部 <span>{total}</span>
         </button>
         {groups.map(group => (
           <button
@@ -65,9 +50,9 @@ export const DrawerAiClassificationBar = React.memo(function DrawerAiClassificat
             type="button"
             aria-pressed={activeLabel === group.label}
             onClick={() => onLabelChange(group.label)}
-            className={`flex h-7 shrink-0 items-center gap-1 rounded-[8px] border px-2.5 text-[10px] font-semibold transition-colors ${activeLabel === group.label ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950' : 'border-stone-200 bg-white text-stone-500 hover:border-stone-300 hover:bg-stone-100 hover:text-stone-900 dark:border-stone-700 dark:bg-stone-950 dark:text-stone-400 dark:hover:bg-stone-900 dark:hover:text-stone-100'}`}
+            className="workbench-control"
           >
-            {group.label} <span className="opacity-65">{group.count}</span>
+            {group.label} <span>{group.count}</span>
           </button>
         ))}
       </div>

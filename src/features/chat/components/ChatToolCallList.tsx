@@ -1,52 +1,48 @@
-import { useState } from 'react';
-import { ChevronDown, ListChecks } from 'lucide-react';
-import type { ChatToolCall } from '../model/chatTypes';
-import { rhinoStepPreviewCount } from './ChatRhinoStepPreview';
+import { Check, CircleAlert, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
+import { parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
+import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
+import { isInternalPluginRepair } from '../tools/chatPluginDraft';
+import { isPluginAdaptationPreflight } from '../tools/chatDrawerAdaptation';
+import { isProjectPluginReview } from '../tools/chatProjectPluginEvents';
 import { ChatToolCallCard } from './ChatToolCallCard';
+import { rhinoStepPreviewCount } from './ChatRhinoStepPreview';
 
-const hiddenByPresentation = (call: ChatToolCall) => call.toolName === 'batch_image_operation'
-  && (call.status === 'awaiting-approval' || call.status === 'declined');
-const isActive = (call: ChatToolCall) => ['pending', 'running', 'awaiting-approval'].includes(call.status);
-
-type HistoryProps = { calls: ChatToolCall[]; onResolve: (id: string, approved: boolean) => void };
-
-export function ChatToolCallList({ messageId, ...props }: HistoryProps & { messageId: string }) {
-  return <ToolCallHistory key={messageId} {...props} />;
+function internalTraceCall(call: ChatToolCall) {
+  if (isInternalPluginRepair(call) || isPluginAdaptationPreflight(call) || isProjectPluginReview(call)) return true;
+  return call.status === 'error' && call.toolName.startsWith('dsh_plugin__')
+    && typeof (parseChatToolResult(call.resultJson ?? '') as { reusedUnsupportedPageCallId?: unknown } | null)?.reusedUnsupportedPageCallId === 'string';
 }
 
-function ToolCallHistory({ calls, onResolve }: HistoryProps) {
-  const [manualView, setManualView] = useState<'closed' | 'all' | null>(null);
-  const visible = calls.filter(call => !hiddenByPresentation(call));
-  if (!visible.length) return null;
+export function visibleTraceCalls(calls: ChatToolCall[]) {
+  return calls.filter(call => call.toolName !== CHAT_TASK_PLAN_TOOL && !internalTraceCall(call) && !(call.toolName === 'batch_image_operation' && (call.status === 'awaiting-approval' || call.status === 'declined')));
+}
+const statusLabel = { completed: '已完成', cancelled: '已停止', error: '失败', pending: '准备中', running: '进行中', 'awaiting-approval': '等待确认' };
 
-  const hasActive = visible.some(isActive);
-  const failures = visible.filter(call => call.status === 'error' || call.status === 'declined').length;
-  const previews = new Set(visible.filter(call => rhinoStepPreviewCount(call) > 0));
-  const rows = manualView === 'closed' ? [] : manualView === 'all' ? visible
-    : previews.size ? visible.filter(call => previews.has(call) || isActive(call))
-      : hasActive ? visible : [];
-  const collapsed = rows.length === 0;
+function Step({ step }: { step: ChatThinkingStep }) {
+  const Icon = step.status === 'error' ? CircleAlert : step.type === 'attachment' ? FileText : step.type === 'context' ? ListChecks
+    : step.status === 'running' ? LoaderCircle : step.status === 'completed' ? Check : SquareTerminal;
+  return <div className={`chat-trace__event chat-trace__event--${step.status}`}>
+    <Icon size={14} aria-hidden="true" />
+    <div><span>{step.title}</span>{step.detail && <span className="chat-trace__event-note">{step.detail}</span>}</div>
+    {step.status !== 'completed' && <small>{statusLabel[step.status]}</small>}
+  </div>;
+}
 
-  return (
-    <section className={`chat-tool-call-group ${collapsed ? 'is-collapsed' : ''}`} aria-label="工具执行记录" data-canvas-edit-control="true">
-      <button type="button" className="chat-tool-call-group__toggle" aria-expanded={!collapsed}
-        onClick={() => setManualView(collapsed ? 'all' : 'closed')}>
-        <ListChecks size={13} aria-hidden="true" />
-        <span>工具记录 · {visible.length} 步</span>
-        {failures > 0 && <span className="chat-tool-call-group__failures">{failures} 项失败</span>}
-        {hasActive && <span className="chat-tool-call-group__active">处理中</span>}
-        <ChevronDown size={13} className={collapsed ? '' : 'is-open'} aria-hidden="true" />
-      </button>
-      {!collapsed && (
-        <div className="chat-tool-call-group__items">
-          {rows.map(call => <ChatToolCallCard key={call.id} call={call} onResolve={onResolve} />)}
-          {rows.length < visible.length && (
-            <button type="button" className="chat-tool-call-group__show-all" onClick={() => setManualView('all')}>
-              查看全部 {visible.length} 步
-            </button>
-          )}
-        </div>
-      )}
-    </section>
-  );
+export function ChatToolCallList({ message, previewsOnly = false }: { message: ChatMessage; previewsOnly?: boolean }) {
+  const hiddenSteps = new Set(message.toolCalls.filter(internalTraceCall)
+    .map(call => `${message.id}:thinking:tool-${call.id}`));
+  const steps = previewsOnly ? [] : (message.thinkingSteps ?? []).filter(step => step.type !== 'progress' && !hiddenSteps.has(step.id));
+  const visibleCalls = visibleTraceCalls(message.toolCalls);
+  const calls = previewsOnly ? visibleCalls.filter(call => rhinoStepPreviewCount(call) > 0) : visibleCalls;
+  const hasSummaries = steps.some(step => step.id.startsWith(`${message.id}:thinking:model-summary-`));
+  const events = [
+    ...steps.filter(step => calls.length ? step.id.endsWith(':public-page-read') || step.id.endsWith(':project-plugin-review') || step.type === 'attachment'
+      : !hasSummaries || step.id !== `${message.id}:thinking:reasoning`)
+      .map(step => ({ key: `step:${step.id}`, time: step.startedAt ?? 0, element: <Step step={step} /> })),
+    ...calls.map(call => ({ key: `call:${call.id}`, time: call.createdAt, element: <ChatToolCallCard call={call} /> })),
+  ].sort((a, b) => a.time - b.time);
+  if (!events.length) return null;
+  return <ol className="chat-trace__steps" aria-label={previewsOnly ? "Rhino 视口预览" : "执行步骤"}>
+    {events.map(event => <li className="chat-trace__item" key={event.key}>{event.element}</li>)}
+  </ol>;
 }

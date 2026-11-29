@@ -1,32 +1,45 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
 import type { ChatMessage } from '../model/chatTypes';
 import lettering from '../tools/fixtures/reference-lettering.svg?raw';
-const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as Array<Record<string, unknown>>, requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>() }));
+const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as DshTestModelResult[], requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>() }));
 vi.mock('react', () => ({ useEffect: () => {}, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => { let value = typeof initial === 'function' ? initial() : initial; return [value, (next: unknown) => { value = typeof next === 'function' ? next(value) : next; }]; }, useCallback: (callback: unknown) => callback, useMemo: (factory: () => unknown) => factory() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
+vi.mock('@tauri-apps/api/core', async () => ({
+  invoke: h.invoke, Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel,
+}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('../../designMemory/context', async original => ({ ...await original<typeof import('../../designMemory/context')>(), recallDesignMemoryForTurn: vi.fn(async () => null), validateDesignMemoryMessages: vi.fn(async () => {}), designMemoryKindsInMessages: () => [], getDesignMemoryTurnReport: () => null }));
 vi.mock('../../designMemory/sources', () => ({ rememberExplicitChatDesign: vi.fn(async () => {}), designMemoryProjectId: (id: string) => id, beginChatDesignSummaryMemory: vi.fn(async () => null), completeChatDesignSummaryMemory: vi.fn(async () => {}) }));
 import { useChatRuntime } from './useChatRuntime';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 const createFile=vi.fn(); const generateMedia=vi.fn();
-const setup=(cloudWalletMode=false)=>useChatRuntime({cloudWalletMode,model:'fixture',approvalMode:'auto',resolveAttachmentUrl:async()=> 'data:image/png;base64,reference-fixture',executeTool:createInspirationChatToolExecutor({executeExistingTool:vi.fn(),generateMedia,createFile,listWorkflowDescriptors:()=>[],searchWeb:vi.fn()})});
+const setup=()=>useChatRuntime({model:'fixture',approvalMode:'auto',resolveAttachmentUrl:async()=> 'data:image/png;base64,reference-fixture',executeTool:createInspirationChatToolExecutor({executeExistingTool:vi.fn(),generateMedia,createFile,listWorkflowDescriptors:()=>[],searchWeb:vi.fn()})});
 const call=(content=lettering,id='svg-create')=>({content:'',toolCalls:[{id,name:'create_svg',arguments:JSON.stringify({fileName:'reference.svg',content})}]});
 const finalReply={content:'已交付参考图的矢量重绘文件。细小细节和字体匹配仍需核对。',toolCalls:[]};
 beforeEach(()=>{
- const storage=new Map();vi.stubGlobal('localStorage',{getItem:(k:string)=>storage.get(k)||null,setItem:(k:string,v:string)=>storage.set(k,v)});vi.stubGlobal('window',{dispatchEvent:vi.fn(),setTimeout:()=>1,clearTimeout:()=>{}});
+ const storage=new Map();vi.stubGlobal('localStorage',{getItem:(k:string)=>storage.get(k)||null,setItem:(k:string,v:string)=>storage.set(k,v)});vi.stubGlobal('window',{addEventListener:vi.fn(),removeEventListener:vi.fn(),dispatchEvent:vi.fn(),setTimeout:()=>1,clearTimeout:()=>{}});
  h.messages.clear();h.replies.length=0;h.requests.length=0;h.invoke.mockReset();createFile.mockReset();generateMedia.mockReset();
  createFile.mockResolvedValue({files:[{id:'svg-result',name:'reference.svg',path:'fixture/reference.svg',format:'svg',mimeType:'image/svg+xml',size:lettering.length}]});
- h.invoke.mockImplementation(async(command:string,args:Record<string,any>)=>{
-  if(command==='agent_openai_chat'){h.requests.push(args.request);const next=h.replies.shift();if(!next)throw Error('Unexpected extra model request');return {requestId:args.request.requestId,...next};}
-  if(command==='chat_list_messages')return {messages:[...h.messages.values()],hasMore:false};
-  if(command==='chat_upsert_message'){h.messages.set(args.message.id,args.message);return args.message;}
-  if(command==='chat_upsert_conversation')return args.conversation;
-  if(command==='chat_upsert_tool_call')return args.call;
-  if(command==='chat_upsert_attachment')return args.attachment;
-  if(command==='github_skills_request')return [];
-  return null;
- });
+ const transport = createDshTestTransport({
+    forward(request) {
+      h.requests.push(request);
+      return h.replies.shift();
+    },
+    async fallback(command, args) {
+      if (command === 'desktop_harness_permission') return 'workspace';
+      if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
+      if (command === 'chat_upsert_message') {
+        h.messages.set(args.message.id, structuredClone(args.message));
+        return args.message;
+      }
+      if (command === 'chat_upsert_conversation') return args.conversation;
+      if (command === 'chat_upsert_tool_call') return args.call;
+      if (command === 'chat_upsert_attachment') return args.attachment;
+      if (command === 'github_skills_request') return [];
+      return null;
+    },
+  });
+  h.invoke.mockImplementation(transport.invoke);
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
@@ -68,8 +81,8 @@ describe('multi-turn Chat vision requests', () => {
   });
 });
 describe('reference image to SVG in real Chat runtime with local mocked IPC, never paid media',()=>{
- it.each([false,true])('passes actual reference pixels, creates a real file receipt, and continues in custom/wallet mode %s',async wallet=>{
-  h.replies.push(call(),finalReply);const runtime=setup(wallet);
+ it('passes actual reference pixels, creates a real file receipt, and continues in wallet mode',async ()=>{
+  h.replies.push(call(),finalReply);const runtime=setup();
   await runtime.sendMessage('帮我把图片转换成矢量图 svg文件',[attachment]);
   expect(h.requests[0].tools.some((t:any)=>t.function.name==='create_svg')).toBe(true);
   expect(JSON.stringify(h.requests[0].messages)).toContain('data:image/png;base64,reference-fixture');expect(JSON.stringify(h.requests[0].messages)).toContain('"detail":"high"');
@@ -77,14 +90,33 @@ describe('reference image to SVG in real Chat runtime with local mocked IPC, nev
   expect(createFile).toHaveBeenCalledWith(expect.objectContaining({format:'svg',content:lettering}));expect(generateMedia).not.toHaveBeenCalled();
   expect(last().status).toBe('completed');expect(last().toolCalls[0].status).toBe('completed');
   expect(JSON.parse(last().toolCalls[0].resultJson!).files[0].format).toBe('svg');
-  expect(h.requests).toHaveLength(1); // The real file card is a complete delivery; no extra model round is needed.
+  expect(h.requests).toHaveLength(2);
+  const fileReceipt = h.requests[1].messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'svg-create');
+  expect(JSON.parse(fileReceipt.content).files[0]).toMatchObject({id:'svg-result',format:'svg'});
+  expect(last().content).toBe(finalReply.content);
+  expect(createFile).toHaveBeenCalledTimes(1);
+ });
+ it('keeps the delivered file when the model supplies no final receipt', async () => {
+  h.replies.push(call());
+  await setup().sendMessage('Create an SVG from this image.', [attachment]);
+  expect(last().status).toBe('error');
+  expect(h.requests).toHaveLength(2);
+  const acknowledged = h.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task');
+  expect(acknowledged.map(([,args]) => args.requestId)).toEqual([h.requests[0].requestId]);
+  expect(last().toolCalls[0].status).toBe('completed');
+  expect(JSON.parse(last().toolCalls[0].resultJson!).files[0].id).toBe('svg-result');
+  expect(createFile).toHaveBeenCalledTimes(1);
+  expect(generateMedia).not.toHaveBeenCalled();
  });
  it('keeps reference pixels and an actionable native error available for a corrected SVG call',async()=>{
   createFile.mockRejectedValueOnce(Error('SVG 不支持属性 unsupported-property'));
   h.replies.push(call(lettering.replace('paint-order="stroke fill"','unsupported-property="x"'),'svg-bad'),call(lettering,'svg-fixed'),finalReply);
   await setup().sendMessage('请按参考图重绘为SVG，不要改变文字和描边',[attachment]);
   expect(last().toolCalls.map(t=>t.status)).toEqual(['error','completed']);expect(createFile).toHaveBeenCalledTimes(2);expect(generateMedia).not.toHaveBeenCalled();
-  const feedback=h.requests[1].messages.find((m:any)=>m.role==='tool'&&m.tool_call_id==='svg-bad');expect(feedback.content).toContain('unsupported-property');expect(feedback.content).toContain('保留参考图构图');
+  expect(last().content).toBe(finalReply.content);
+  const feedback=h.requests[1].messages.find((m:any)=>m.role==='tool'&&m.tool_call_id==='svg-bad');
+  expect(JSON.parse(feedback.content).isError).toBe(true);
+  expect(feedback.content).toContain('unsupported-property');expect(feedback.content).toContain('保留参考图构图');
   expect(JSON.stringify(h.requests[1].messages)).toContain('data:image/png;base64,reference-fixture');
  });
 });

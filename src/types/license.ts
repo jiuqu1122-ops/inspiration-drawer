@@ -1,4 +1,3 @@
-import type { AiGatewayKind } from '../features/agentModel';
 import type { CanvasAiCreditPricing } from '../features/canvasGenerationCredits';
 
 export type LicenseState = 'unlicensed' | 'trial' | 'pro' | 'enterprise' | 'expired';
@@ -25,20 +24,6 @@ export type LicenseStatus = {
   expire_at?: string | null;
   features: string[];
   needs_email_registration: boolean;
-  ai_access?: {
-    mode: 'byok' | 'license_managed';
-    allow_user_api: boolean;
-    managed_gateway_kind?: AiGatewayKind | null;
-    managed_provider?: string | null;
-    managed_base_url?: string | null;
-    managed_model?: string | null;
-    api_key_last4?: string | null;
-    canvas_gateway_kind?: AiGatewayKind | null;
-    canvas_provider?: string | null;
-    canvas_base_url?: string | null;
-    canvas_model?: string | null;
-    canvas_api_key_last4?: string | null;
-  } | null;
   message?: string | null;
   error_code?: LicenseErrorCode | null;
 };

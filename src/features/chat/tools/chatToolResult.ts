@@ -1,3 +1,55 @@
+export type ChatSearchResultItem = {
+  title: string;
+  url: string;
+  snippet?: string;
+  content?: string;
+  publishedAt?: string | null;
+  readStatus?: 'read' | 'discovery_only';
+  readNote?: string;
+  leadOnly?: true;
+  documentLinks?: Array<{ title: string; url: string }>;
+};
+
+const searchText = (value: unknown, limit: number) => {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text.length > limit ? `${text.slice(0, limit)}…` : text || undefined;
+};
+
+const searchLink = (value: unknown) => {
+  if (!value || typeof value !== 'object') return;
+  const item = value as Record<string, unknown>;
+  const title = searchText(item.title, 240);
+  const url = typeof item.url === 'string' ? item.url.trim() : '';
+  if (!title || url.length > 1800 || !/^https?:\/\//i.test(url)) return;
+  try {
+    const parsed = new URL(url);
+    if (!parsed.username && !parsed.password) return { title, url };
+  } catch { return; }
+};
+
+export const readChatSearchResultItem = (value: unknown): ChatSearchResultItem | undefined => {
+  const link = searchLink(value);
+  if (!link) return;
+  const item = value as Record<string, unknown>;
+  const readNote = searchText(item.readNote, 120);
+  if (readNote === 'no_query_overlap') return;
+  const readStatus = item.readStatus === 'read' || item.readStatus === 'discovery_only' ? item.readStatus : undefined;
+  const content = readStatus === 'discovery_only' ? undefined : searchText(item.content, 1400);
+  const documentLinks = Array.isArray(item.documentLinks)
+    ? item.documentLinks.slice(0, 3).map(searchLink).filter(link => link !== undefined)
+    : [];
+  return {
+    ...link,
+    snippet: searchText(item.snippet, 520),
+    content,
+    publishedAt: item.publishedAt === null ? null : searchText(item.publishedAt, 80),
+    ...(readStatus && { readStatus }),
+    ...(readNote && { readNote }),
+    ...(readStatus && !content && { leadOnly: true }),
+    ...(documentLinks.length && { documentLinks }),
+  };
+};
+
 export const compactChatToolResult = (name: string, value: unknown): unknown => {
   if (!value || typeof value !== 'object') return value;
   const record = value as Record<string, unknown>;
@@ -11,24 +63,12 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
   // Skill text is budgeted/paginated before execution. Never silently clip instructions or resources.
   if (name === 'web_search') {
     const results = Array.isArray(record.results) ? record.results : [];
-    const clip = (value: unknown, limit: number) => {
-      const text = String(value || '').trim();
-      return text.length > limit ? `${text.slice(0, limit)}…` : text || undefined;
-    };
     return {
       query: record.query,
       provider: record.provider,
       searchedAt: record.searchedAt,
-      results: results.slice(0, 5).map(value => {
-        const item = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-        return {
-          title: item.title,
-          url: item.url,
-          snippet: clip(item.snippet, 520),
-          content: clip(item.content, 1_400),
-          publishedAt: item.publishedAt,
-        };
-      }),
+      ...(record.error ? { error: record.error } : {}),
+      results: results.map(readChatSearchResultItem).filter(item => item !== undefined).slice(0, 5),
     };
   }
   if (name === 'search_assets') {
@@ -62,6 +102,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
       succeeded: Number(record.succeeded) || 0,
       failed: Number(record.failed) || 0,
       cancelled: record.cancelled === true,
+      ...(record.canvasInsertion ? { canvasInsertion: record.canvasInsertion } : {}),
       results: results.map(value => {
         const item = value && typeof value === 'object' ? value as Record<string, unknown> : {};
         const media = Array.isArray(item.media) ? item.media : [];
@@ -100,6 +141,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
       succeeded: Number(record.succeeded) || 0,
       failed: Number(record.failed) || 0,
       cancelled: record.cancelled === true,
+      ...(record.canvasInsertion ? { canvasInsertion: record.canvasInsertion } : {}),
       results: results.map(value => {
         const item = value && typeof value === 'object' ? value as Record<string, unknown> : {};
         const media = Array.isArray(item.media) ? item.media : [];

@@ -6,6 +6,7 @@ export type ChatThinkingStepType =
   | 'queued'
   | 'reasoning'
   | 'context'
+  | 'progress'
   | 'tool'
   | 'search'
   | 'attachment'
@@ -74,6 +75,7 @@ export type ChatGeneratedFile = {
   slideCount?: number;
   svgSource?: string;
   warnings?: string[];
+  pluginInstallation?: string;
 };
 
 export type ChatImageModelOption = {
@@ -86,6 +88,8 @@ export type ChatImageModelOption = {
 
 export type ChatMessage = {
   id: string;
+  /** Original native turn registered for this assistant generation. */
+  dshTurnId?: string;
   conversationId: string;
   role: ChatRole;
   content: string;
@@ -148,11 +152,17 @@ export type ChatExecutionSource = 'desktop' | 'rhino';
 export type ChatToolExecutionContext = {
   userText: string;
   executionSource?: ChatExecutionSource;
+  productProfile?: 'chat' | 'canvas';
+  canvasId?: string;
   conversationId: string;
   messageId: string;
+  toolCallId?: string;
   recentMessages: ChatMessage[];
   currentUserAttachments?: ChatAttachment[];
+  workspacePermission?: import('../runtime/chatWorkspace').WorkspacePermission;
   approvedLayeredPsd?: import('../tools/chatLayeredPsd').LayeredPsdProposal;
+  approvedPluginDraftRoot?: string;
+  installPluginDraft?: boolean;
   signal?: AbortSignal;
   onProgress?: (value: unknown) => void | Promise<void>;
 };
@@ -209,7 +219,8 @@ export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGenerated
 };
 
 export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGeneratedFile[] => {
-  if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export'].includes(call.toolName) || call.status !== 'completed') return [];
+  if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export',
+    'present', 'office_convert', 'office_recalculate', 'create_dsh_plugin'].includes(call.toolName) || call.status !== 'completed') return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!parsed || typeof parsed !== 'object') return [];
   const files = Array.isArray((parsed as Record<string, unknown>).files)
@@ -229,6 +240,10 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
       mimeType: String(file.mimeType || '').trim() || undefined,
       size: Number.isFinite(Number(file.size)) ? Number(file.size) : undefined,
       slideCount: Number.isSafeInteger(file.slideCount) && Number(file.slideCount) > 0 ? Number(file.slideCount) : undefined,
+      pluginInstallation: call.toolName === 'create_dsh_plugin' && 'installation' in parsed
+        && parsed.installation && typeof parsed.installation === 'object'
+        && 'installed' in parsed.installation && parsed.installation.installed === true
+        && 'message' in parsed.installation && typeof parsed.installation.message === 'string' ? parsed.installation.message : undefined,
       svgSource: String(file.format||'').toLowerCase()==='svg'&&typeof (parsed as Record<string,unknown>).svgSource==='string'?(parsed as Record<string,unknown>).svgSource as string:undefined,
       warnings: Array.isArray((parsed as Record<string, unknown>).warnings)
         ? ((parsed as Record<string, unknown>).warnings as unknown[]).filter((value): value is string => typeof value === 'string').slice(0, 8)

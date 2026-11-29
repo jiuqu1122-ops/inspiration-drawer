@@ -1,7 +1,6 @@
 import type { AgentCanvasVisualReference } from './agentModel';
 
 type PrepareCanvasAgentVisualReferencesOptions = {
-  provider: 'openai-compatible' | 'codex';
   toModelDataUrl: (source: string) => Promise<string>;
   maxReferences?: number;
 };
@@ -20,10 +19,6 @@ export async function prepareAgentVisualReferences(
 
   for (const reference of references.filter(item => item.mediaType === 'image').slice(0, maxReferences)) {
     const source = (reference.source || reference.thumbnail || '').trim();
-    if (options.provider === 'codex' && reference.path) {
-      prepared.push(reference);
-      continue;
-    }
     if (!source) continue;
 
     const canUseDirectly = isPublicHttpSource(source);
@@ -38,9 +33,6 @@ export async function prepareAgentVisualReferences(
       if (dataUrl) prepared.push({ ...reference, source: dataUrl });
     } catch (error) {
       console.warn('Agent visual reference preparation failed:', error);
-      if (options.provider === 'codex' && /^data:image\//i.test(source)) {
-        prepared.push(reference);
-      }
     }
   }
 

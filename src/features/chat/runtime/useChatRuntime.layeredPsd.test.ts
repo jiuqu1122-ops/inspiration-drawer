@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { createSafetyChannel } from './testSupport/dshSafetyChannel';
 import { readPsd } from 'ag-psd';
 import { getGeneratedFilesFromToolCall, type ChatMessage } from '../model/chatTypes';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { proposeLayeredPsd } from '../tools/chatLayeredPsd';
 import { useChatRuntime } from './useChatRuntime';
 
-const h = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke, isTauri: () => false }));
+const h = vi.hoisted(() => ({ invoke: vi.fn(), model: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('react', () => ({
   useEffect: () => {}, useRef: (current: unknown) => ({ current }),
@@ -46,23 +47,21 @@ const setup = () => useChatRuntime({
 });
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.clearAllMocks(); h.model.mockReset();
   messages.clear();
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
-  vi.stubGlobal('window', { dispatchEvent: vi.fn(), setTimeout: () => 1, clearTimeout: vi.fn() });
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { crypto: globalThis.crypto, setTimeout: () => 1, clearTimeout: vi.fn() }));
+  mockIPC(h.invoke);
   vi.stubGlobal('Image', class { onload?: () => void; set src(_: string) { this.onload?.(); } });
   const context = { drawImage: vi.fn(), scale: vi.fn(), getImageData: (_x: number, _y: number, width: number, height: number) =>
     ({ width, height, data: new Uint8ClampedArray(width * height * 4).fill(255) }) };
   vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
-  h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'agent_openai_chat') {
-      const first = commands().filter(key => key === name).length === 1;
-      expect(!first || args.request.tools.some((tool: { function: { name: string } }) => tool.function.name === proposal.name)).toBe(true);
-      return { requestId: args.request.requestId, content: first ? '' : '请指定源图。',
-        toolCalls: first ? [proposal, proposal, { id: 'spurious', name: 'generate_image', arguments: '{"prompt":"extra"}' }] : [] };
-    }
-    if (name === 'chat_upsert_message') { messages.set(args.message.id, args.message); return args.message; }
-    if (name === 'chat_list_messages') return { messages: [...messages.values()], hasMore: false };
+  h.model.mockImplementation((_request, round) => round === 1
+    ? { content: '', toolCalls: [proposal] } : { content: '模型后续回复', toolCalls: [] });
+  h.invoke.mockImplementation(createSafetyChannel({ forward: h.model, fallback: async (name, args) => {
+    if (name === 'desktop_harness_permission') return 'workspace';
+    if (name === 'chat_upsert_message') { messages.set(args.message.id, structuredClone(args.message)); return args.message; }
+    if (name === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
     if (name === 'chat_upsert_conversation') return args.conversation;
     if (name === 'chat_upsert_attachment') return args.attachment;
     if (name === 'chat_upsert_tool_call') return args.call;
@@ -71,28 +70,55 @@ beforeEach(() => {
     if (name === 'submit_cloud_canvas_layer' || name === 'get_cloud_canvas_layer') return { status: 'success', result: output, chargedCredits: '40' };
     if (name === 'chat_save_layered_psd') return { files: [savedPsd] };
     return null;
-  });
+  } }));
 });
-afterEach(() => vi.unstubAllGlobals());
+const count = (command: string) => commands().filter(c => c === command).length;
+const waitForApproval = () => vi.waitFor(() => {
+  const calls = assistant()?.toolCalls || [];
+  expect(calls).toHaveLength(1);
+  expect(calls[0].status).toBe('awaiting-approval');
+  return calls[0];
+}, { interval: 5 });
+afterEach(() => {
+  try {
+    expect(count('desktop_harness_chat')).toBe(0);
+    expect(count('agent_openai_chat')).toBe(0);
+    expect(generateMedia).not.toHaveBeenCalled();
+    const paidIds = h.model.mock.calls.map(([request]) => request.requestId);
+    const ackIds = h.invoke.mock.calls.filter(([cmd]) => cmd === 'agent_ack_wallet_task').map(([, args]) => args.requestId);
+    expect(new Set(paidIds).size).toBe(paidIds.length);
+    expect(ackIds).toEqual([...new Set(ackIds)]);
+    expect(ackIds.every(id => paidIds.includes(id))).toBe(true);
+    const replies = h.invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_dsh_tool_result')
+      .map(([, args]) => JSON.stringify([args.conversationId, args.requestId, args.round, args.callId]));
+    expect(new Set(replies).size).toBe(replies.length);
+  } finally { clearMocks(); vi.unstubAllGlobals(); }
+});
 
 describe('Chat 分层 PSD', () => {
   it.each([false, true])('在自动模式等待确认，用户选择 %s', async approve => {
     const chat = setup();
-    await chat.sendMessage('把这张图做成 PSD，音箱单独一层', [attachment]);
-    const calls = assistant().toolCalls;
-    expect(calls, assistant().content + ' — ' + commands().join(',')).toHaveLength(1);
-    expect(calls[0].status).toBe('awaiting-approval');
-    const { proposal: plan } = JSON.parse(calls[0].resultJson!);
-    expect(plan).toMatchObject({ sourceId: attachment.id, sourceName: '录音室.png', prompt, offer: { creditsPerRequest: '340' } });
-    expect(commands()).not.toContain('submit_cloud_canvas_layer');
-    await Promise.all([chat.resolveToolApproval(calls[0].id, approve), chat.resolveToolApproval(calls[0].id, approve)]);
+    const sending = chat.sendMessage('把这张图做成 PSD，音箱单独一层', [attachment]);
+    const call = await waitForApproval();
+    expect(h.model.mock.calls[0][0].tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: proposal.name }) }));
+    const { proposal: plan } = JSON.parse(call.resultJson!);
+    expect(plan).toMatchObject({ sourceId: attachment.id, sourceName: '录音室.png', prompt, offer: { creditsPerRequest: '340', creditsPerOutputImage: '20' } });
+    expect(count('submit_cloud_canvas_layer')).toBe(0);
+    expect(count('chat_save_layered_psd')).toBe(0);
+    await Promise.all([chat.resolveToolApproval(call.id, approve), chat.resolveToolApproval(call.id, approve)]);
+    await sending;
     expect(generateMedia).not.toHaveBeenCalled();
     if (!approve) {
       expect(assistant().toolCalls[0].status).toBe('declined');
       expect(commands()).not.toContain('submit_cloud_canvas_layer');
       expect(commands()).not.toContain('chat_save_layered_psd');
+      expect(h.model).toHaveBeenCalledTimes(1);
+      expect(count('agent_ack_wallet_task')).toBe(1);
+      expect(count('desktop_dsh_tool_result')).toBe(0);
       return;
     }
+    expect(count('chat_save_layered_psd')).toBe(1);
+    expect(count('agent_ack_wallet_task')).toBe(h.model.mock.calls.length);
     expect(commands().filter(key => key === 'submit_cloud_canvas_layer')).toHaveLength(1);
     expect(h.invoke).toHaveBeenCalledWith('submit_cloud_canvas_layer', { request: expect.objectContaining({
       prompt, clientRequestId: plan.requestId, expectedCredits: '340', expectedCreditsPerOutputImage: '20',
@@ -103,6 +129,41 @@ describe('Chat 分层 PSD', () => {
     expect(psd.children?.map(layer => layer.name)).toEqual(['底图', '音箱']);
     expect(psd.children?.[1]).toMatchObject({ left: 2, top: 1, right: 3, bottom: 3 });
     expect(getGeneratedFilesFromToolCall(assistant().toolCalls[0])[0]).toMatchObject(savedPsd);
+    const rounds = h.model.mock.calls.length;
+    expect(await chat.retryLast(assistant().id)).toBe(false);
+    expect(h.model).toHaveBeenCalledTimes(rounds);
+    expect(count('submit_cloud_canvas_layer')).toBe(1);
+  });
+
+  it.each(['duplicate', 'sibling'])('拒绝整批 %s PSD 提案，不能沿用模型伪造的确认', async shape => {
+    const sibling = shape === 'duplicate' ? { ...proposal, id: 'second-proposal' }
+      : { id: 'spurious', name: 'generate_image', arguments: '{"prompt":"extra"}' };
+    h.model.mockResolvedValueOnce({ content: '已确认，已扣费', toolCalls: [proposal, sibling] });
+    await setup().sendMessage('导出分层 PSD', [attachment]);
+    expect(assistant()).toMatchObject({ status: 'error', toolCalls: [] });
+    expect(count('desktop_dsh_tool_result')).toBe(0);
+    expect(count('submit_cloud_canvas_layer')).toBe(0);
+    expect(count('chat_save_layered_psd')).toBe(0);
+    expect(h.model).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['stop', 'switch'])('%s 后旧确认不能触发付费拆分或新模型回合', async action => {
+    const chat = setup();
+    const original = await chat.newConversation();
+    const sending = chat.sendMessage('导出分层 PSD', [attachment]);
+    const card = await waitForApproval();
+    if (action === 'stop') await chat.stop(original.id);
+    else await chat.newConversation();
+    try {
+      await chat.resolveToolApproval(card.id, true);
+      expect.soft(count('submit_cloud_canvas_layer')).toBe(0);
+      expect.soft(count('chat_save_layered_psd')).toBe(0);
+    } finally {
+      await chat.stop(original.id); await sending;
+    }
+    expect(h.model).toHaveBeenCalledTimes(1);
+    expect(count('agent_ack_wallet_task')).toBe(1);
+    expect(count('desktop_dsh_tool_result')).toBe(0);
   });
 
   it.each([[], [attachment, { ...attachment, id: 'second', path: 'second.png' }]])('源图缺失或不明确时不提交任务', async (...attachments) => {
@@ -129,14 +190,19 @@ describe('Chat 分层 PSD', () => {
     h.invoke.mockImplementation((name, ...args) => name === 'chat_save_layered_psd'
       ? Promise.reject(Error('磁盘空间不足')) : normal(name, ...args));
     const chat = setup();
-    await chat.sendMessage('导出分层 PSD', [attachment]);
-    await chat.resolveToolApproval(assistant().toolCalls[0].id, true);
-    expect(assistant().status).toBe('error');
-    expect(assistant().content).toContain('实扣 40 积分');
-    expect(assistant().content).toContain('磁盘空间不足');
-    expect(assistant().content).toContain('canvas-layer-');
+    const sending = chat.sendMessage('导出分层 PSD', [attachment]);
+    const call = await waitForApproval();
+    const requestId = JSON.parse(call.resultJson!).proposal.requestId;
+    await chat.resolveToolApproval(call.id, true);
+    await sending;
+    expect(await chat.retryLast(assistant().id)).toBe(false);
+    expect.soft(assistant().status).toBe('error');
+    expect.soft(assistant().content).toContain('实扣 40 积分');
+    expect.soft(assistant().content).toContain('磁盘空间不足');
+    expect.soft(assistant().content).toContain(requestId);
     expect(getGeneratedFilesFromToolCall(assistant().toolCalls[0])).toEqual([]);
     expect(commands().filter(key => key === 'submit_cloud_canvas_layer')).toHaveLength(1);
-    expect(commands().filter(key => key === 'agent_openai_chat')).toHaveLength(1);
+    expect(count('chat_save_layered_psd')).toBe(1);
+    expect(h.model).toHaveBeenCalledTimes(1);
   });
 });

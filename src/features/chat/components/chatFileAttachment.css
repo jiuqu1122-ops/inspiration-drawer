@@ -1,0 +1,46 @@
+/* Generated files belong to the reply: a file glyph, two lines of type and one action. */
+.chat-file-attachment {
+  display: grid;
+  grid-template-columns: 25px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 10px;
+  width: 100%;
+  min-width: 0;
+  margin-block: 9px 2px;
+  padding-block: 4px;
+  color: var(--chat-text);
+  text-align: start;
+}
+.chat-file-attachment + .chat-file-attachment { border-block-start: 1px solid var(--chat-border); margin-block-start: 4px; padding-block-start: 10px; }
+.chat-file-attachment__glyph { justify-self: start; color: var(--chat-text-soft); }
+.chat-file-attachment__glyph[data-format="sketch"] { color: #966524; }
+.dark .chat-file-attachment__glyph[data-format="sketch"] { color: #dcb573; }
+.chat-file-attachment__copy { min-width: 0; }
+.chat-file-attachment__copy > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(13px * var(--app-font-scale, 1)); font-weight: 600; line-height: 1.45; }
+.chat-file-attachment__meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 9px; color: var(--chat-text-soft); font-size: calc(11px * var(--app-font-scale, 1)); line-height: 1.55; }
+.chat-file-attachment .chat-file-attachment__notes-toggle { display: inline-flex; align-items: center; gap: 2px; padding: 0; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; }
+.chat-file-attachment__notes-toggle:hover { text-decoration: underline; text-underline-offset: 2px; }
+.chat-file-attachment__notes-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.chat-file-attachment__actions { display: flex; align-items: center; gap: 2px; }
+.chat-file-attachment__actions > button { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; border: 0; border-radius: var(--ui-radius-control, 6px); background: transparent; color: var(--chat-text-soft); font: inherit; font-size: calc(12px * var(--app-font-scale, 1)); cursor: pointer; }
+.chat-file-attachment__actions .chat-file-attachment__primary { gap: 5px; padding: 0 7px; color: var(--chat-text); white-space: nowrap; }
+.chat-file-attachment__actions .chat-file-attachment__more { width: 29px; padding: 0; }
+.chat-file-attachment__actions > button:hover:enabled,
+.chat-file-attachment__actions > button[aria-expanded="true"] { color: var(--chat-text); background: var(--chat-soft); }
+.chat-file-attachment__actions > button:disabled { opacity: .55; cursor: default; }
+.chat-file-attachment__notes-toggle:focus-visible, .chat-file-attachment__actions > button:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
+.chat-file-attachment__notes, .chat-file-attachment__saved, .chat-file-attachment__error { grid-column: 2 / -1; overflow-wrap: anywhere; color: var(--chat-text-soft); font-size: calc(11px * var(--app-font-scale, 1)); line-height: 1.55; }
+.chat-file-attachment__notes:not([hidden]) { border-inline-start: 1px solid var(--chat-border); margin-top: 6px; padding-inline-start: 9px; }
+.chat-file-attachment__notes p { margin: 2px 0; }
+.chat-file-attachment__saved { display: flex; align-items: center; gap: 4px; margin: 4px 0 0; }
+.chat-file-attachment__error { margin: 4px 0 0; color: var(--chat-error, #b54236); }
+.dark .chat-file-attachment__error { color: #eca198; }
+.chat-file-attachment__thumbnail { grid-column: 1 / -1; display: grid; place-items: center; width: 100%; max-height: 150px; margin-top: 8px; padding: 4px; border: 0; border-radius: var(--ui-radius-control); background: repeating-conic-gradient(#eeeeec 0% 25%, #fff 0% 50%) 50% / 18px 18px; }
+button.chat-file-attachment__thumbnail { cursor: zoom-in; }
+.chat-file-attachment__thumbnail img { max-width: 100%; max-height: 138px; object-fit: contain; }
+@container (max-width: 360px) {
+  .chat-file-attachment { grid-template-columns: 21px minmax(0, 1fr) auto; column-gap: 6px; }
+  .chat-file-attachment__glyph { width: 20px; }
+  .chat-file-attachment__actions { gap: 0; }
+  .chat-file-attachment__actions .chat-file-attachment__primary { padding-inline: 4px; }
+}

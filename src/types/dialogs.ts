@@ -1,7 +1,7 @@
 export type ConfirmDialogAction = {
   label: string;
   onClick: () => void | Promise<void>;
-  className?: string;
+  tone?: 'primary' | 'neutral' | 'danger';
   title?: string;
 };
 

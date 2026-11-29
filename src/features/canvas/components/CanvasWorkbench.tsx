@@ -1,5 +1,5 @@
 import { CANVAS_CONTENT_TRANSFORM } from '../canvasImagePresentation';
-import { File as FileIcon,Film,Image as ImageIcon,LayoutGrid,Link,Music,Upload } from 'lucide-react';
+import { File as FileIcon,Film,Image as ImageIcon,Link,Music,Upload } from 'lucide-react';
 import { CanvasNodeRenderGate } from '../../../components/CanvasNodeRenderGate';
 import { canUseCanvasItemAsAiInput,canUseCanvasItemAsAiTarget,getCanvasInputTargetLabel,getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
 import { isSeedanceLikeVideoModel } from '../../canvasAiImage';
@@ -23,8 +23,9 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                     <div
                       ref={canvasSurfaceRef}
                       data-canvas-surface="true"
+                      data-chrome-hidden={isCanvasChromeHidden ? 'true' : undefined}
                       tabIndex={-1}
-                      className={`relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-[radial-gradient(circle_at_1px_1px,rgba(113,113,122,0.16)_1px,transparent_0)] bg-[length:26px_26px] bg-stone-50 outline-none [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:bg-stone-950 ${isCanvasChromeHidden ? 'rounded-none border-0' : 'rounded-[18px] border border-stone-200 dark:border-stone-800'}`}
+                      className={`relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-[length:26px_26px] outline-none [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${isCanvasChromeHidden ? 'border-0' : 'border'}`}
                       style={{
                         touchAction: 'auto',
                         overflowAnchor: 'none',
@@ -160,15 +161,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                           }}
                         >
                         {canvasItems.length === 0 && (
-                          <div className="absolute left-10 top-10 w-[320px] rounded-[14px] border border-dashed border-stone-300 bg-white p-5 text-stone-500 shadow-sm dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300">
-                            <div className="flex items-center gap-2 text-sm font-black text-stone-800 dark:text-stone-100">
-                              <LayoutGrid className="h-4 w-4 text-stone-500 dark:text-stone-400" />
-                              无限画布
-                            </div>
-                            <p className="mt-2 text-xs leading-5">
-                              把图片拖进这里，按住图片即可移动排列。切回抽屉会保留现场；删除侧边栏里的画布时，可选择把元素保存到抽屉。
-                            </p>
-                          </div>
+                          <p className="canvas-start-hint absolute left-3 top-28">拖入图片或文件开始整理，按住素材即可移动。</p>
                         )}
                         {canvasConnectionsForRender.length > 0 && (
                           <CanvasNodeRenderGate
@@ -312,12 +305,12 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                 top: group.bounds.y,
                                 width: group.bounds.width,
                                 height: group.bounds.height,
-                                borderRadius: 10,
+                                borderRadius: 'var(--ui-radius-card)',
                                 borderWidth: 1 / Math.max(0.25, canvasRenderScale),
                               }}
                             >
                               <div
-                                className={`pointer-events-auto absolute left-1 top-[-7px] flex h-7 max-w-[260px] cursor-grab select-none items-center gap-2 rounded-[7px] border px-2.5 text-[11px] font-semibold tracking-[-0.01em] shadow-[0_3px_10px_rgba(41,37,36,0.08)] backdrop-blur-md transition-[border-color,background-color,box-shadow] duration-200 active:cursor-grabbing active:shadow-[0_2px_6px_rgba(41,37,36,0.1)] ${
+                                className={`pointer-events-auto absolute left-1 top-[-7px] flex h-7 max-w-[260px] cursor-grab select-none items-center gap-2 rounded-[var(--ui-radius-control)] border px-2.5 text-[11px] font-semibold tracking-[-0.01em] shadow-[0_3px_10px_rgba(41,37,36,0.08)] backdrop-blur-md transition-[border-color,background-color,box-shadow] duration-200 active:cursor-grabbing active:shadow-[0_2px_6px_rgba(41,37,36,0.1)] ${
                                   isSelected
                                     ? 'border-stone-300 bg-white/95 text-stone-800 dark:border-stone-600 dark:bg-stone-800/95 dark:text-stone-100'
                                     : 'border-stone-200/90 bg-white/88 text-stone-600 dark:border-stone-700 dark:bg-stone-900/88 dark:text-stone-300'
@@ -468,7 +461,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                             <div
                               key={`canvas-input-menu-${canvasItem.id}`}
                               data-canvas-floating-layer="true"
-                              className="pointer-events-auto absolute z-[120] w-36 rounded-[18px] border border-white/70 bg-white/94 p-1.5 text-[11px] font-bold text-stone-700 shadow-2xl shadow-black/18 backdrop-blur-xl dark:border-white/10 dark:bg-stone-950/94 dark:text-white"
+                              className="pointer-events-auto absolute z-[120] w-36 rounded-[var(--ui-radius-dialog)] border border-white/70 bg-white/94 p-1.5 text-[11px] font-bold text-stone-700 shadow-2xl shadow-black/18 backdrop-blur-xl dark:border-white/10 dark:bg-stone-950/94 dark:text-white"
                               style={{
                                 left: referenceLeft + referenceSize + 10 * menuScale,
                                 top: referenceTop,
@@ -492,7 +485,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               {!isVideoOnlyInput && canUploadWorkflowImages && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -506,7 +499,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               {canUploadWorkflowFiles && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -520,7 +513,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               {canUploadReferenceVideo && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -535,7 +528,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               {canUploadReferenceAudio && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -550,7 +543,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               {canUploadWorkflowImages && (
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -565,7 +558,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               )}
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[12px] px-2.5 py-2 text-left text-stone-500 hover:bg-stone-100 hover:text-stone-950 dark:text-white/65 dark:hover:bg-white/10 dark:hover:text-white"
+                                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-500 hover:bg-stone-100 hover:text-stone-950 dark:text-white/65 dark:hover:bg-white/10 dark:hover:text-white"
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -582,13 +575,13 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                         {canvasSingleSelectedBoxForRender && canvasSingleSelectedItemForRender && !canvasSingleSelectedItemForRender.layerResult?.group && (
                           <div
                             data-canvas-selection-frame="true"
-                            className="pointer-events-none absolute z-[60] border-2 border-stone-900/80 bg-stone-900/[0.025] shadow-[0_0_0_3px_rgba(255,255,255,0.42)] dark:border-stone-100/70 dark:bg-white/[0.035] dark:shadow-[0_0_0_3px_rgba(0,0,0,0.24)]"
+                            className="canvas-selection-outline pointer-events-none absolute z-[60]"
                             style={{
                               left: canvasSingleSelectedBoxForRender.x - 12,
                               top: canvasSingleSelectedBoxForRender.y - 12,
                               width: canvasSingleSelectedBoxForRender.width + 24,
                               height: canvasSingleSelectedBoxForRender.height + 24,
-                              borderRadius: canvasScaledSelectionRadius,
+                              borderRadius: `calc(${canvasScaledNodeRadius} + 12px)`,
                             }}
                           >
                             {!canvasAiPromptEditorSessions?.[canvasSingleSelectedItemForRender.id] && <CanvasItemResizeHandles
@@ -598,7 +591,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                         {canvasSelectedBounds && (
                           <div
                             data-canvas-selection-frame="true"
-                            className="pointer-events-none absolute z-[60] border-2 border-stone-900/80 bg-stone-900/[0.025] dark:border-stone-100/70 dark:bg-white/[0.035]"
+                            className="canvas-selection-outline pointer-events-none absolute z-[60]"
                             style={{
                               left: canvasSelectedBounds.x,
                               top: canvasSelectedBounds.y,
@@ -626,7 +619,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                 onPointerDown={(event) => startCanvasGroupResize(event, corner)}
                                 title="整体缩放"
                               >
-                                <span className="h-3 w-3 rounded-[3px] border-2 border-white bg-stone-900 shadow-[0_2px_8px_rgba(24,24,27,0.28)] dark:border-stone-950 dark:bg-stone-100" />
+                                <span className="canvas-selection-grip" />
                               </button>
                             ))}
                           </div>

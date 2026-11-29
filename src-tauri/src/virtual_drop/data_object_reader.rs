@@ -84,16 +84,18 @@ impl StgMediumGuard {
         self.medium.tymed
     }
 
-    pub unsafe fn hglobal(&mut self) -> HGLOBAL {
-        *(*self.medium.u).hGlobal()
+    // The Windows SDK stores these values in an inline union. WinAPI models
+    // that pointer-sized slot as `*mut STGMEDIUM_u`, but there is no outer pointer.
+    pub fn hglobal(&self) -> HGLOBAL {
+        self.medium.u.cast()
     }
 
-    pub unsafe fn istream(&mut self) -> *mut IStream {
-        *(*self.medium.u).pstm()
+    pub fn istream(&self) -> *mut IStream {
+        self.medium.u.cast()
     }
 
-    pub unsafe fn file_name(&mut self) -> Option<PathBuf> {
-        let ptr = *(*self.medium.u).lpszFileName();
+    pub unsafe fn file_name(&self) -> Option<PathBuf> {
+        let ptr = self.medium.u.cast::<u16>();
         if ptr.is_null() {
             return None;
         }
@@ -114,6 +116,30 @@ impl Drop for StgMediumGuard {
         unsafe {
             ReleaseStgMedium(&mut self.medium);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winapi::um::combaseapi::CreateStreamOnHGlobal;
+
+    #[test]
+    fn medium_exposes_the_native_stream_without_dereferencing_the_union_slot() {
+        let mut stream = null_mut();
+        assert!(unsafe { CreateStreamOnHGlobal(null_mut(), 1, &mut stream) } >= 0);
+        let medium = StgMediumGuard::new(STGMEDIUM {
+            tymed: TYMED_ISTREAM_VALUE,
+            u: stream.cast(),
+            pUnkForRelease: null_mut(),
+        });
+
+        assert_eq!(medium.istream(), stream);
+        let data = b"dropped image";
+        let mut written = 0;
+        let result = unsafe { (*medium.istream()).Write(data.as_ptr().cast(), data.len() as u32, &mut written) };
+        assert!(result >= 0);
+        assert_eq!(written, data.len() as u32);
     }
 }
 
@@ -202,7 +228,7 @@ pub fn read_file_group_descriptors(
     let mut out = Vec::new();
 
     if let Some(format) = register_clipboard_format("FileGroupDescriptorW") {
-        if let Ok(mut medium) = get_data(data, format, -1, TYMED_HGLOBAL_VALUE) {
+        if let Ok(medium) = get_data(data, format, -1, TYMED_HGLOBAL_VALUE) {
             let bytes = unsafe {
                 hglobal_to_bytes_limited(
                     medium.hglobal(),
@@ -215,7 +241,7 @@ pub fn read_file_group_descriptors(
 
     if out.is_empty() {
         if let Some(format) = register_clipboard_format("FileGroupDescriptor") {
-            if let Ok(mut medium) = get_data(data, format, -1, TYMED_HGLOBAL_VALUE) {
+            if let Ok(medium) = get_data(data, format, -1, TYMED_HGLOBAL_VALUE) {
                 let bytes = unsafe {
                     hglobal_to_bytes_limited(
                         medium.hglobal(),

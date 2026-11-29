@@ -1,19 +1,23 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { hasSuccessfulSearchToolReceipt } from '../runtime/chatSearchContinuation';
-import { Check, Copy, RotateCcw, Square, PanelsTopLeft } from 'lucide-react';
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { Check, Copy, RotateCcw, PanelsTopLeft } from 'lucide-react';
+import { useChatLinkNavigation } from './chatLinkNavigation';
 import { memo, useState } from 'react';
+import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
-import { ChatToolCallList } from './ChatToolCallList';
+import type { ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
+import { ChatTaskPlan } from './ChatTaskPlan';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
+const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 function ChatMessageText({ content }: { content: string }) {
+  const openLink = useChatLinkNavigation();
   const parts: Array<string | { label: string; url: string }> = [];
   let cursor = 0;
   for (const match of content.matchAll(LINK_PATTERN)) {
@@ -32,7 +36,7 @@ function ChatMessageText({ content }: { content: string }) {
           key={`${part.url}-${index}`}
           onClick={event => {
             event.preventDefault();
-            void openUrl(part.url);
+            openLink(part.url);
           }}
           title={part.url}
         >
@@ -45,27 +49,34 @@ function ChatMessageText({ content }: { content: string }) {
 
 export const ChatMessage = memo(function ChatMessage({
   message,
-  onResolveTool,
   onRetry,
+  retryDisabled,
   onAddToCanvas,
   onRegenerateMedia,
   onEditMedia,
-  onStop,
+  onPreviewMedia,
   onPreviewHtml,
+  onPreviewDocument,
 }: {
   message: ChatMessageType;
-  onResolveTool: (id: string, approved: boolean) => void;
-  onRetry?: () => void;
+  onRetry?: (messageId: string) => void;
+  retryDisabled?: boolean;
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
-  onRegenerateMedia?: (media: ChatGeneratedMedia) => void;
+  onRegenerateMedia?: (media: ChatGeneratedMedia, messageId: string) => void;
   onEditMedia?: (media: ChatGeneratedMedia) => void;
-  onStop?: () => void;
+  onPreviewMedia?: (media: ChatGeneratedMedia) => void;
   onPreviewHtml?: (id: string) => void;
+  onPreviewDocument?: (source: ChatDocumentSource, conversationId: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const progress = message.role === 'assistant' ? message.thinkingSteps?.filter(step =>
+    step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
+  ) : undefined;
   const generated = message.toolCalls.flatMap(getGeneratedMediaFromToolCall);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const generatedFiles = message.toolCalls.flatMap(getGeneratedFilesFromToolCall);
+  const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
+  const retryHint = onRetry ? '可以重新生成或发送补充要求。' : '本轮记录已保留，可以发送补充要求继续处理。';
   const copy = async () => {
     if (!message.content.trim()) return;
     await navigator.clipboard.writeText(message.content).catch(() => {});
@@ -75,8 +86,10 @@ export const ChatMessage = memo(function ChatMessage({
   return (
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
-        <ChatAttachmentList attachments={message.attachments} compact />
-        {message.role === 'assistant' && <ChatThinkingPanel message={message} />}
+        <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
+        {!!progress?.length && <div className="chat-message__progress">
+          {progress.map(step => <ChatMarkdown key={step.id} content={step.detail || ''} />)}
+        </div>}
         {message.content && (
           message.role === 'assistant'
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml} />
@@ -85,38 +98,42 @@ export const ChatMessage = memo(function ChatMessage({
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
-        {message.role === 'assistant' && message.status === 'streaming' && !message.content && message.toolCalls.length === 0 && !(message.thinkingSteps?.length) && (
-          <div className="chat-thinking" aria-label="正在生成"><i /><i /><i /></div>
-        )}
-        <ChatToolCallList messageId={message.id} calls={message.toolCalls} onResolve={onResolveTool} />
+        {message.role === 'assistant' && <ChatThinkingPanel message={message} />}
+        {message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
+        {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
           <ChatGeneratedImageCard
             key={media.id}
             media={media}
             onAddToCanvas={onAddToCanvas}
-            onRegenerate={onRegenerateMedia}
+            onRegenerate={onRegenerateMedia ? media => onRegenerateMedia(media, message.id) : undefined}
             onEdit={onEditMedia}
+            onPreview={onPreviewMedia}
           />
         ))}
         {generatedFiles.map(file => {
           const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
-          return <ChatGeneratedFileCard key={file.id} file={file} onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined} />;
+          return <ChatGeneratedFileCard key={file.id} file={file}
+            onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
+            onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
         {message.role === 'assistant' && message.status === 'error' && (
           <div className="chat-message__error">{hasSuccessfulSearchToolReceipt(message.toolCalls)
-            ? '检索步骤已完成，但后续回答或文件生成未完成。可重试或更换 Chat 模型。'
-            : '请求失败，你可以直接重试。'}</div>
+            ? `检索步骤已完成，后续处理未完成。${retryHint}`
+            : retryHint}</div>
         )}
-        {message.role === 'assistant' && (message.content || message.status === 'error') && (
+        {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className="chat-message__actions">
-            <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>
-            {onRetry && message.status !== 'streaming' && <button type="button" onClick={onRetry}><RotateCcw size={12} />重新生成</button>}
+            {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}
+            {onRetry && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
+            {message.status !== 'streaming' && sentTime && <time>{sentTime}</time>}
           </div>
         )}
-        {message.role === 'assistant' && message.status === 'streaming' && onStop && (
-          <button type="button" className="chat-message__stop" onClick={onStop}><Square size={10} />停止生成</button>
-        )}
       </div>
+      {message.role === 'user' && (sentTime || message.content.trim()) && <div className="chat-message__meta">
+        {sentTime && <time>{sentTime}</time>}
+        {message.content.trim() && <button type="button" onClick={() => void copy()} aria-label={copied ? '已复制' : '复制消息'} title={copied ? '已复制' : '复制消息'}>{copied ? <Check size={13} /> : <Copy size={13} />}</button>}
+      </div>}
     </article>
   );
 });

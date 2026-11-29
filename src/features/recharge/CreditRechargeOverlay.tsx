@@ -87,11 +87,11 @@ export function CreditRechargeOverlay({
         aria-label="积分充值"
         aria-modal="true"
         role="dialog"
-        className="relative h-[min(820px,calc(100vh-64px))] w-[min(1080px,calc(100vw-48px))] overflow-hidden rounded-[18px] border border-stone-200/90 bg-[#f7f7f4] shadow-[0_30px_100px_rgba(28,25,23,0.3)] dark:border-stone-700 dark:bg-stone-950"
+        className="relative h-[min(820px,calc(100vh-64px))] w-[min(1080px,calc(100vw-48px))] overflow-hidden rounded-[var(--ui-radius-dialog)] border border-stone-200/90 bg-[#f7f7f4] shadow-[0_30px_100px_rgba(28,25,23,0.3)] dark:border-stone-700 dark:bg-stone-950"
       >
         <div className="flex h-12 items-center justify-between border-b border-stone-200/80 bg-white px-4 dark:border-stone-800 dark:bg-stone-900">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[9px] bg-blue-600 text-white">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[var(--ui-radius-card)] bg-blue-600 text-white">
               <ShieldCheck className="h-3.5 w-3.5" />
             </span>
             <div className="min-w-0">
@@ -103,7 +103,7 @@ export function CreditRechargeOverlay({
             type="button"
             aria-label="关闭充值页面"
             onClick={closeRecharge}
-            className="grid h-8 w-8 place-items-center rounded-[9px] text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+            className="grid h-8 w-8 place-items-center rounded-[var(--ui-radius-card)] text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
           >
             <X className="h-4 w-4" />
           </button>
@@ -131,10 +131,10 @@ export function CreditRechargeOverlay({
                 <div className="mt-3 h-3 w-64 max-w-full rounded bg-stone-200/80 dark:bg-stone-800/80" />
                 <div className="mt-8 grid gap-3 sm:grid-cols-3">
                   {[0, 1, 2].map((item) => (
-                    <div key={item} className="h-32 rounded-[16px] bg-white shadow-sm dark:bg-stone-900" />
+                    <div key={item} className="h-32 rounded-[var(--ui-radius-panel)] bg-white shadow-sm dark:bg-stone-900" />
                   ))}
                 </div>
-                <div className="mt-5 h-12 rounded-[14px] bg-stone-200/80 dark:bg-stone-800/80" />
+                <div className="mt-5 h-12 rounded-[var(--ui-radius-panel)] bg-stone-200/80 dark:bg-stone-800/80" />
               </div>
             </div>
           )}
@@ -150,7 +150,7 @@ export function CreditRechargeOverlay({
                 <button
                   type="button"
                   onClick={() => setRequestVersion((value) => value + 1)}
-                  className="mt-5 inline-flex h-9 items-center justify-center gap-2 rounded-[10px] bg-stone-900 px-4 text-[11px] font-bold text-white transition-colors hover:bg-stone-700 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
+                  className="mt-5 inline-flex h-9 items-center justify-center gap-2 rounded-[var(--ui-radius-card)] bg-stone-900 px-4 text-[11px] font-bold text-white transition-colors hover:bg-stone-700 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   重新加载

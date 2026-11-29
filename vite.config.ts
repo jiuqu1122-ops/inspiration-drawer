@@ -1,11 +1,24 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
-import { existsSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import type { Plugin } from "vite";
 
 const modelPublicDir = resolve(__dirname, "public", "models");
 const modelDistDir = resolve(__dirname, "dist", "models");
 const transformersDistDir = resolve(__dirname, "dist", "transformers");
+
+const bundlePdfResources = (): Plugin => ({
+  name: "bundle-pdf-resources",
+  apply: "build",
+  writeBundle(output) {
+    const outputDirectory = resolve(output.dir || "dist", "pdfjs-assets");
+    mkdirSync(outputDirectory, { recursive: true });
+    for (const asset of ["cmaps", "standard_fonts", "wasm", "iccs", "LICENSE"]) {
+      cpSync(resolve(__dirname, "node_modules", "pdfjs-dist", asset), resolve(outputDirectory, asset), { recursive: true });
+    }
+  },
+});
 
 const excludeBundledLocalModels = () => ({
   name: "exclude-bundled-local-models",
@@ -29,7 +42,7 @@ const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [excludeBundledLocalModels(), react()],
+  plugins: [excludeBundledLocalModels(), react(), bundlePdfResources()],
   build: {
     rollupOptions: {
       input: {

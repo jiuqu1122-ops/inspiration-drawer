@@ -108,7 +108,7 @@ where
     })?;
 
     let get_data_started = Instant::now();
-    let mut medium = {
+    let medium = {
         let _cancel_guard = ComCallCancellation::new();
         get_data(
             options.data_object,

@@ -1,3 +1,4 @@
+import { hasHistoricalLocalMediaRoute } from '../../canvasModel';
 import { CanvasStandaloneImageNode } from './CanvasStandaloneImageNode';
 import { isStandaloneCanvasImage } from '../canvasNodeRenderDependencies';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
@@ -66,6 +67,8 @@ export function CanvasNode({ scope, canvasItem, canvasItemsRef: latestCanvasItem
     onContextMenu={event => { if (!canvasSelectedIdsRef.current.includes(canvasItem.id)) updateCanvasSelection([canvasItem.id]); openCanvasContextMenu(event, 'item', { itemId: canvasItem.id }); }}
   />;
 const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlainMode, canvasDesignAgentConfig, isCanvasFrameInterpolationItem, isCanvasImageEnhancementItem, isCanvasVideoEnhancementItem, isQuickVideoEnhancementItem, isCanvasEnhancementItem, isCanvasSingleVideoInputItem, isCanvasWorkflowItem, isCanvasReferenceBridgeItem, isCanvasAiNodeItem, isCanvasThreeSceneItem, canvasThreeSceneReferences, canvasAiMediaType, canvasAiItemProvider, canvasAiItemModel, canvasAiItemCapabilities, canvasAiItemProviderCandidates, canvasAiCandidateImageResolutionValues, canvasAiSupportsImageResolution, canvasAiImageResolutionOptions, canvasAiItemImageResolution, isCanvasAiNewApiVideo, isCanvasAiSeedanceVideo, isCanvasAiSeedanceLikeVideo, isCanvasAiMiniMaxVideo, isCanvasAiMikotoVideo, isCanvasAiMikotoKlingVideo, canvasAiVideoResolutionOptions, canvasAiVideoResolution, canvasAiVideoDurationOptions, canvasAiVideoDuration, canvasAiVideoSupportsFirstLastFrame, canvasAiOutputFormat, canvasAiOutputFormatOptions, canvasAiAspectRatioValues, canvasAiCountOptions, canvasAiCatalogModel, canvasAiResolvedImageCapabilities, canvasAiResolvedVideoCapabilities, canvasWalletVideoModelContext, canvasVideoResolutionRequired, isCanvasWorkflowAllOutputMode, canvasWorkflow, canvasWorkflowInternalSlots, canvasExpandedWorkflowGroup, canvasExpandedInternalSlot, canvasVideoCreditEstimate, canvasRunCreditLabel, canvasRunCreditTitle, canvasWorkflowUserInput, canvasWorkflowAllowsImages, canvasWorkflowAllowsFiles, showCanvasAiAttachmentControl, canvasAiOutputs, canvasAiImagePreviewGallery, isCanvasAiOutputsExpanded, canvasAiVisibleOutputs, canvasAiHiddenOutputCount, showCanvasAiOutputPreview, canvasImageSource, hasCanvasImageBackingSource, isGeneratedMediaItem, isGeneratedVideoItem, isGeneratedMediaPending, isGeneratedMediaError, rawCanvasInputPreviewItems, canvasBridgeInputItems, canvasAiNodeDesignSize, canvasAiPromptEditorLayout, isImageRulePanelExpanded, canvasAiOutputTileLayout, canvasAiNodeScale, canvasAiMenuScale, canvasRenderedItemWidth, canvasAiPromptHeight, canvasVideoReferenceSlots, canvasVideoInputMode, canvasVideoReferenceSlotLabels, canvasAllowsSeedanceOmniReferences, isCanvasVeoIngredientMode } = buildCanvasNodeViewModel(scope, canvasItem);
+                          const needsWalletSelection = (canvasItem.ai?.type === 'image-generator' || canvasItem.ai?.type === 'video-generator')
+                            && hasHistoricalLocalMediaRoute(canvasItem.ai);
                           const canvasAiVideoCatalogModels = canvasAiCredentialSource === 'wallet'
                             ? getAiCatalogModels(canvasAiCloudImageModels, 'video')
                             : [];
@@ -460,7 +463,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                             setCanvasReferenceReplacement(null);
                                             setCanvasInputMenuForId((prev: string | null) => prev === canvasItem.id ? null : canvasItem.id);
                                           }}
-                                          className={`group/reference relative flex h-[58px] min-w-0 ${canvasAiMediaType === 'video' ? 'w-fit max-w-full shrink overflow-hidden' : 'max-w-[330px] shrink-0 overflow-visible'} items-center justify-start rounded-[12px] text-stone-400 transition-colors hover:text-stone-600 dark:text-white/38 dark:hover:text-white/64`}
+                                          className={`group/reference relative flex h-[58px] min-w-0 ${canvasAiMediaType === 'video' ? 'w-fit max-w-full shrink overflow-hidden' : 'max-w-[330px] shrink-0 overflow-visible'} items-center justify-start rounded-[var(--ui-radius-card)] text-stone-400 transition-colors hover:text-stone-600 dark:text-white/38 dark:hover:text-white/64`}
                                           title={isCanvasWorkflowItem ? '添加或管理工作流素材' : canvasImageReferencesAllowed ? '添加或管理参考图' : '已连接输入'}
                                         >
                                           {canvasAiMediaType === 'video' ? (
@@ -492,7 +495,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 return (
                                                   <span
                                                     key={inputItem?.id || `video-reference-${inputIndex}`}
-                                                    className={`group/reference-thumbnail relative flex h-[49px] ${isCanvasVeoIngredientMode ? 'w-[68px]' : canvasVideoInputMode === 'FLF' || isVideoReferenceSlot || isAudioReferenceSlot ? 'w-14' : 'w-12'} shrink-0 items-center justify-center overflow-hidden rounded-[11px] text-stone-400 transition-colors hover:z-10 dark:text-white/60`}
+                                                    className={`group/reference-thumbnail relative flex h-[49px] ${isCanvasVeoIngredientMode ? 'w-[68px]' : canvasVideoInputMode === 'FLF' || isVideoReferenceSlot || isAudioReferenceSlot ? 'w-14' : 'w-12'} shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-card)] text-stone-400 transition-colors hover:z-10 dark:text-white/60`}
                                                     aria-label={inputItem ? `${slotLabel}，双击移除输入` : `添加${slotLabel}`}
                                                     title={inputItem ? `${slotLabel} · 双击移除输入` : `添加${slotLabel}`}
                                                     onPointerDown={(event) => event.stopPropagation()}
@@ -510,28 +513,28 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                         alt=""
                                                         loading="lazy"
                                                         decoding="async"
-                                                        className="h-full w-full rounded-[14px] border border-stone-200/32 object-cover mix-blend-multiply shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:mix-blend-normal dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
+                                                        className="h-full w-full rounded-[var(--ui-radius-panel)] border border-stone-200/32 object-cover mix-blend-multiply shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:mix-blend-normal dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
                                                         draggable={false}
                                                         onDragStart={preventCanvasNativeDrag}
                                                       />
                                                     ) : inputSourceNode && (isCanvasAiGeneratorType(inputSourceNode.ai?.type) || inputSourceNode.ai?.type === 'workflow') ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         {getCanvasAiMediaType(inputSourceNode.ai) === 'video' ? <Film className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
                                                       </span>
                                                     ) : inputItem && isCanvasAudioReferencePreviewItem(inputItem) ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-fuchsia-500 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-fuchsia-300 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-fuchsia-500 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-fuchsia-300 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         <Music className="h-4 w-4" />
                                                       </span>
                                                     ) : inputItem && isCanvasVideoReferencePreviewItem(inputItem) ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         <Film className="h-4 w-4" />
                                                       </span>
                                                     ) : inputItem ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         <Type className="h-4 w-4" />
                                                       </span>
                                                     ) : (
-                                                      <span className="flex h-full w-full flex-col items-center justify-center gap-0.5 rounded-[14px] border border-dashed border-stone-300/48 px-1 text-center text-[9px] font-black leading-[11px] text-stone-400 transition-colors group-hover/reference:border-stone-400/70 group-hover/reference:text-stone-500 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/reference:border-white/24 dark:group-hover/reference:text-white/52">
+                                                      <span className="flex h-full w-full flex-col items-center justify-center gap-0.5 rounded-[var(--ui-radius-panel)] border border-dashed border-stone-300/48 px-1 text-center text-[9px] font-black leading-[11px] text-stone-400 transition-colors group-hover/reference:border-stone-400/70 group-hover/reference:text-stone-500 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/reference:border-white/24 dark:group-hover/reference:text-white/52">
                                                         <span className="text-[10px] leading-none">+</span>
                                                         {isAudioReferenceSlot ? <Music className="h-3 w-3" /> : isVideoReferenceSlot ? <Film className="h-3 w-3" /> : null}
                                                         <span>{slotLabel}</span>
@@ -578,7 +581,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               })}
                                               {canvasVideoReferenceOverflowCount > 0 && (
                                                 <span
-                                                  className="flex h-[49px] w-12 shrink-0 items-center justify-center rounded-[11px] bg-red-500/10 text-[11px] font-black text-red-600 ring-1 ring-red-500/20 dark:text-red-200"
+                                                  className="flex h-[49px] w-12 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] bg-red-500/10 text-[11px] font-black text-red-600 ring-1 ring-red-500/20 dark:text-red-200"
                                                   title={`${canvasVideoReferenceOverflowCount} 个连接不适用于当前模型，生成时不会发送`}
                                                 >
                                                   +{canvasVideoReferenceOverflowCount}
@@ -602,7 +605,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                     key={inputItem.id}
                                                     data-canvas-reference-target-id={canvasImageReferencesAllowed ? canvasItem.id : undefined}
                                                     data-canvas-reference-input-id={canvasImageReferencesAllowed ? inputItem.disconnectId : undefined}
-                                                    className={`group/reference-thumbnail relative flex h-[49px] w-[49px] shrink-0 items-center justify-center rounded-[14px] text-stone-400 transition-[transform,opacity,box-shadow] dark:text-white/60 ${
+                                                    className={`group/reference-thumbnail relative flex h-[49px] w-[49px] shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] text-stone-400 transition-[transform,opacity,box-shadow] dark:text-white/60 ${
                                                       isDraggingReference ? 'z-20 scale-[0.94] opacity-25' : 'hover:z-10 hover:scale-[1.03]'
                                                     } ${isReferenceDropTarget && !isDraggingReference ? 'ring-2 ring-blue-500/75 ring-offset-1 ring-offset-white dark:ring-blue-300/75 dark:ring-offset-stone-900' : ''}`}
                                                   >
@@ -610,7 +613,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                       data-no-drag="true"
                                                       type="button"
                                                       disabled={!canvasImageReferencesAllowed}
-                                                      className={`relative isolate flex h-full w-full touch-none items-center justify-center overflow-hidden rounded-[14px] bg-stone-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/80 dark:bg-stone-900 ${
+                                                      className={`relative isolate flex h-full w-full touch-none items-center justify-center overflow-hidden rounded-[var(--ui-radius-panel)] bg-stone-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/80 dark:bg-stone-900 ${
                                                         canSortReference ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
                                                       }`}
                                                       aria-label={isImageReference ? `${canvasImageReferencesAllowed ? '替换参考图' : '已连接参考图'} ${inputIndex + 1}` : `管理输入 ${inputIndex + 1}`}
@@ -655,7 +658,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                           alt=""
                                                           loading="lazy"
                                                           decoding="async"
-                                                          className="block h-full w-full rounded-[14px] object-cover shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
+                                                          className="block h-full w-full rounded-[var(--ui-radius-panel)] object-cover shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
                                                           style={inputSourceNode.rotation ? {
                                                             transform: `rotate(${inputSourceNode.rotation}deg)`,
                                                           } : undefined}
@@ -678,7 +681,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                       <span className="pointer-events-none absolute left-1 top-1 z-10 flex h-4 min-w-4 items-center justify-center rounded bg-black/68 px-1 text-[9px] font-black leading-none text-white shadow-sm">
                                                         {inputIndex + 1}
                                                       </span>
-                                                      <span className="pointer-events-none absolute inset-0 rounded-[14px] ring-1 ring-inset ring-stone-950/10 dark:ring-white/10" />
+                                                      <span className="pointer-events-none absolute inset-0 rounded-[var(--ui-radius-panel)] ring-1 ring-inset ring-stone-950/10 dark:ring-white/10" />
                                                     </button>
                                                     <button
                                                       data-no-drag="true"
@@ -704,7 +707,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               {canvasImageReferencesAllowed && <button
                                                 data-no-drag="true"
                                                 type="button"
-                                                className="group/add-reference flex h-[49px] w-[49px] shrink-0 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-[14px] border border-dashed border-stone-300/65 bg-white/42 text-[8px] font-black text-stone-400 transition-[border-color,color,background-color,transform] hover:scale-[1.03] hover:border-blue-400/75 hover:bg-blue-50/70 hover:text-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70 dark:border-white/[0.16] dark:bg-white/[0.025] dark:text-white/42 dark:hover:border-blue-300/60 dark:hover:bg-blue-400/10 dark:hover:text-blue-200"
+                                                className="group/add-reference flex h-[49px] w-[49px] shrink-0 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-[var(--ui-radius-panel)] border border-dashed border-stone-300/65 bg-white/42 text-[8px] font-black text-stone-400 transition-[border-color,color,background-color,transform] hover:scale-[1.03] hover:border-blue-400/75 hover:bg-blue-50/70 hover:text-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70 dark:border-white/[0.16] dark:bg-white/[0.025] dark:text-white/42 dark:hover:border-blue-300/60 dark:hover:bg-blue-400/10 dark:hover:text-blue-200"
                                                 aria-label="添加参考图"
                                                 title="添加参考图"
                                                 onPointerDown={(event) => event.stopPropagation()}
@@ -745,20 +748,20 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                         alt=""
                                                         loading="lazy"
                                                         decoding="async"
-                                                        className="h-full w-full rounded-[14px] border border-stone-200/32 object-cover mix-blend-multiply shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:mix-blend-normal dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
+                                                        className="h-full w-full rounded-[var(--ui-radius-panel)] border border-stone-200/32 object-cover mix-blend-multiply shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:mix-blend-normal dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]"
                                                         draggable={false}
                                                         onDragStart={preventCanvasNativeDrag}
                                                       />
                                                     ) : isCanvasAiGeneratorType(inputSourceNode.ai?.type) || inputSourceNode.ai?.type === 'workflow' ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         {getCanvasAiMediaType(inputSourceNode.ai) === 'video' ? <Film className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
                                                       </span>
                                                     ) : inputSourceNode.item.type === 'file' ? (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         <FileIcon className="h-4 w-4" />
                                                       </span>
                                                     ) : (
-                                                      <span className="flex h-full w-full items-center justify-center rounded-[14px] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
+                                                      <span className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-panel)] border border-stone-200/32 text-stone-400 shadow-[0_2px_5px_rgba(15,23,42,0.07)] dark:border-white/[0.07] dark:text-white/58 dark:shadow-[0_3px_7px_rgba(0,0,0,0.18)]">
                                                         <Type className="h-4 w-4" />
                                                       </span>
                                                     )}
@@ -796,7 +799,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               })}
                                               {canvasVideoReferenceOverflowCount > 0 && (
                                                 <span
-                                                  className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[14px] bg-red-500/10 text-[11px] font-black text-red-600 ring-1 ring-red-500/20 dark:text-red-200"
+                                                  className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] bg-red-500/10 text-[11px] font-black text-red-600 ring-1 ring-red-500/20 dark:text-red-200"
                                                   title={`${canvasVideoReferenceOverflowCount} 个连接不适用于当前模型，生成时不会发送`}
                                                 >
                                                   +{canvasVideoReferenceOverflowCount}
@@ -804,7 +807,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               )}
                                             </span>
                                           ) : (
-                                            <span className="flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-[14px] border border-dashed border-stone-300/48 text-[9px] font-black text-stone-400 transition-colors group-hover/reference:border-stone-400/70 group-hover/reference:text-stone-500 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/reference:border-white/24 dark:group-hover/reference:text-white/52">
+                                            <span className="flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-[var(--ui-radius-panel)] border border-dashed border-stone-300/48 text-[9px] font-black text-stone-400 transition-colors group-hover/reference:border-stone-400/70 group-hover/reference:text-stone-500 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/reference:border-white/24 dark:group-hover/reference:text-white/52">
                                               {isCanvasWorkflowItem && !canvasWorkflowAllowsImages && canvasWorkflowAllowsFiles
                                                 ? <FileIcon className="h-3.5 w-3.5 shrink-0" />
                                                 : <ImageIcon className="h-3.5 w-3.5 shrink-0" />}
@@ -844,7 +847,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                       {isCanvasWorkflowItem && canvasWorkflowInternalSlots.length > 0 && (
                                         <div
                                           data-no-drag="true"
-                                          className="flex shrink-0 flex-col gap-2 rounded-[18px] border border-stone-950/[0.045] bg-stone-950/[0.025] p-2.5 dark:border-white/[0.06] dark:bg-white/[0.025]"
+                                          className="flex shrink-0 flex-col gap-2 rounded-[var(--ui-radius-dialog)] border border-stone-950/[0.045] bg-stone-950/[0.025] p-2.5 dark:border-white/[0.06] dark:bg-white/[0.025]"
                                           onPointerDown={(event) => event.stopPropagation()}
                                         >
                                           <div className="flex items-center justify-between px-0.5 text-[10px] font-black text-stone-500 dark:text-white/48">
@@ -864,7 +867,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                             return (
                                               <div
                                                 key={slot.id}
-                                                className="group/workflow-slot flex min-h-[66px] items-center gap-2 rounded-[14px] bg-white/72 px-2.5 py-2 ring-1 ring-stone-950/[0.045] transition-colors hover:bg-white dark:bg-black/16 dark:ring-white/[0.06] dark:hover:bg-white/[0.055]"
+                                                className="group/workflow-slot flex min-h-[66px] items-center gap-2 rounded-[var(--ui-radius-panel)] bg-white/72 px-2.5 py-2 ring-1 ring-stone-950/[0.045] transition-colors hover:bg-white dark:bg-black/16 dark:ring-white/[0.06] dark:hover:bg-white/[0.055]"
                                                 title={slot.description || slot.emptyHint || slot.label}
                                                 onDragEnter={(event) => {
                                                   event.preventDefault();
@@ -894,7 +897,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                   }}
                                                   title="使用画布或灵感抽屉当前选中的图片"
                                                 >
-                                                  <span className="flex h-11 min-w-11 max-w-[188px] items-center gap-1 overflow-x-auto rounded-[10px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                                                  <span className="flex h-11 min-w-11 max-w-[188px] items-center gap-1 overflow-x-auto rounded-[var(--ui-radius-card)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                                                     {assets.length > 0 ? assets.map((asset, assetIndex) => {
                                                       const source = asset.thumbnail
                                                         || asset.url
@@ -905,7 +908,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                         <span
                                                           key={`${slot.id}:${assetIndex}:${asset.updatedAt}`}
                                                           draggable={slot.multiple}
-                                                          className={`group/slot-asset relative h-11 w-11 shrink-0 overflow-hidden rounded-[10px] bg-stone-100 dark:bg-white/[0.06] ${slot.multiple ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                                                          className={`group/slot-asset relative h-11 w-11 shrink-0 overflow-hidden rounded-[var(--ui-radius-card)] bg-stone-100 dark:bg-white/[0.06] ${slot.multiple ? 'cursor-grab active:cursor-grabbing' : ''}`}
                                                           onDragStart={(dragEvent) => {
                                                             if (!slot.multiple) return;
                                                             dragEvent.stopPropagation();
@@ -980,7 +983,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                         </span>
                                                       ) : null;
                                                     }) : (
-                                                      <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[10px] border border-dashed border-stone-300 text-stone-400 dark:border-white/16 dark:text-white/34">
+                                                      <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] border border-dashed border-stone-300 text-stone-400 dark:border-white/16 dark:text-white/34">
                                                         <ImageIcon className="h-4 w-4" />
                                                       </span>
                                                     )}
@@ -1088,7 +1091,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               event.stopPropagation();
                                               updateCanvasSelection([canvasItem.id]);
                                             }}
-                                            className="flex h-full w-full items-center justify-center rounded-[20px] border border-dashed border-stone-300/46 bg-white/[0.28] text-[11px] font-black text-stone-400 transition-colors hover:border-stone-400/64 hover:bg-white/[0.42] hover:text-stone-500 dark:border-white/[0.11] dark:bg-white/[0.025] dark:text-white/30 dark:hover:border-white/22 dark:hover:bg-white/[0.045] dark:hover:text-white/48"
+                                            className="flex h-full w-full items-center justify-center rounded-[var(--ui-radius-dialog)] border border-dashed border-stone-300/46 bg-white/[0.28] text-[11px] font-black text-stone-400 transition-colors hover:border-stone-400/64 hover:bg-white/[0.42] hover:text-stone-500 dark:border-white/[0.11] dark:bg-white/[0.025] dark:text-white/30 dark:hover:border-white/22 dark:hover:bg-white/[0.045] dark:hover:text-white/48"
                                             title={canvasAiMediaType === 'video' ? '生成后视频会显示在这里' : '生成后图片会显示在这里'}
                                           >
                                             <span className="flex flex-col items-center gap-2">
@@ -1104,7 +1107,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         </div>
                                       )}
                                       {showCanvasAiOutputPreview && canvasAiOutputTileLayout && (
-                                        <div className="rounded-[18px] border border-transparent bg-stone-950/[0.035] p-2 dark:bg-white/[0.035]">
+                                        <div className="rounded-[var(--ui-radius-dialog)] border border-transparent bg-stone-950/[0.035] p-2 dark:bg-white/[0.035]">
                                           <div className="mb-2 flex items-center justify-between text-[10px] font-black text-stone-400 dark:text-white/38">
                                             <span>{isCanvasWorkflowAllOutputMode ? '全部节点输出' : '输出'} {canvasAiOutputs.length}</span>
                                             <div className="flex items-center gap-1.5">
@@ -1207,7 +1210,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                       galleryIndex: outputGalleryIndex >= 0 ? outputGalleryIndex : undefined,
                                                     });
                                                   }}
-                                                  className={`group/output-tile relative overflow-hidden rounded-[14px] border text-center transition-colors ${
+                                                  className={`group/output-tile relative overflow-hidden rounded-[var(--ui-radius-panel)] border text-center transition-colors ${
                                                     isOutputError
                                                       ? 'border-red-300/20 bg-red-500/12 text-red-100'
                                                       : 'border-white/60 bg-white/58 text-stone-500 hover:bg-white/82 dark:border-white/[0.08] dark:bg-black/16 dark:text-white/56 dark:hover:bg-white/[0.06]'
@@ -1375,7 +1378,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         </div>
                                       )}
                                       {isCanvasWorkflowItem ? (
-                                        <div className="shrink-0 rounded-[14px] px-0.5 py-1 text-[13px] font-semibold leading-6 text-stone-500 dark:text-white/54">
+                                        <div className="shrink-0 rounded-[var(--ui-radius-panel)] px-0.5 py-1 text-[13px] font-semibold leading-6 text-stone-500 dark:text-white/54">
                                           <div className="flex items-center gap-2 text-stone-600 dark:text-white/68">
                                             <Link className="h-4 w-4 shrink-0" />
                                             <span className="min-w-0 flex-1 truncate">{canvasWorkflow?.label || canvasItem.ai?.presetLabel || '未命名工作流'}</span>
@@ -1409,7 +1412,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 onPointerDown={(event) => event.stopPropagation()}
                                                 onWheel={(event) => event.stopPropagation()}
                                                 placeholder={canvasWorkflowUserInput?.placeholder || '描述你希望这个工作流完成的任务…'}
-                                                className="h-[62px] w-full resize-none overflow-y-auto rounded-[11px] border border-stone-950/[0.055] bg-white/42 px-2.5 py-1.5 text-[12px] font-semibold leading-5 text-stone-700 outline-none placeholder:text-stone-400 focus:border-blue-300 focus:bg-white/68 dark:border-white/[0.075] dark:bg-white/[0.035] dark:text-white/74 dark:placeholder:text-white/30 dark:focus:border-blue-300/35 dark:focus:bg-white/[0.055]"
+                                                className="h-[62px] w-full resize-none overflow-y-auto rounded-[var(--ui-radius-card)] border border-stone-950/[0.055] bg-white/42 px-2.5 py-1.5 text-[12px] font-semibold leading-5 text-stone-700 outline-none placeholder:text-stone-400 focus:border-blue-300 focus:bg-white/68 dark:border-white/[0.075] dark:bg-white/[0.035] dark:text-white/74 dark:placeholder:text-white/30 dark:focus:border-blue-300/35 dark:focus:bg-white/[0.055]"
                                               />
                                             </div>
                                           ) : (
@@ -1419,7 +1422,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           )}
                                         </div>
                                       ) : isCanvasFrameInterpolationItem ? (
-                                        <div data-canvas-local-tool-panel="true" className="shrink-0 rounded-[16px] border border-stone-950/[0.055] bg-stone-950/[0.025] px-3.5 py-3 text-[12px] font-semibold leading-5 text-stone-600 dark:border-white/[0.075] dark:bg-white/[0.045] dark:text-white/64">
+                                        <div data-canvas-local-tool-panel="true" className="shrink-0 rounded-[var(--ui-radius-panel)] border border-stone-950/[0.055] bg-stone-950/[0.025] px-3.5 py-3 text-[12px] font-semibold leading-5 text-stone-600 dark:border-white/[0.075] dark:bg-white/[0.045] dark:text-white/64">
                                           <div className="flex items-center justify-between gap-3">
                                             <div className="flex min-w-0 items-center gap-2 text-[13px] font-black text-stone-800 dark:text-white/82">
                                               <RefreshCw className="h-4 w-4 text-cyan-500" />
@@ -1441,7 +1444,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               {frameInterpolationMetaText || '首次使用会把 RIFE 和缺失的 ffmpeg / ffprobe 下载到安装目录。'}
                                             </div>
                                             {showFrameInterpolationProgress && (
-                                              <div className="grid gap-1 rounded-[11px] bg-white/70 px-2.5 py-1.5 ring-1 ring-stone-950/[0.04] dark:bg-black/14 dark:ring-white/[0.055]">
+                                              <div className="grid gap-1 rounded-[var(--ui-radius-card)] bg-white/70 px-2.5 py-1.5 ring-1 ring-stone-950/[0.04] dark:bg-black/14 dark:ring-white/[0.055]">
                                                 <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] font-black text-stone-500 dark:text-white/50">
                                                   <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
                                                     <Download className="h-3 w-3 shrink-0 text-cyan-500" />
@@ -1461,7 +1464,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           </div>
                                         </div>
                                       ) : isCanvasEnhancementItem ? (
-                                        <div data-canvas-local-tool-panel="true" className="shrink-0 rounded-[16px] border border-stone-950/[0.055] bg-stone-950/[0.025] px-3.5 py-3 text-[12px] font-semibold leading-5 text-stone-600 dark:border-white/[0.075] dark:bg-white/[0.045] dark:text-white/64">
+                                        <div data-canvas-local-tool-panel="true" className="shrink-0 rounded-[var(--ui-radius-panel)] border border-stone-950/[0.055] bg-stone-950/[0.025] px-3.5 py-3 text-[12px] font-semibold leading-5 text-stone-600 dark:border-white/[0.075] dark:bg-white/[0.045] dark:text-white/64">
                                           <div className="flex items-center justify-between gap-3">
                                             <div className="flex min-w-0 items-center gap-2 text-[13px] font-black text-stone-800 dark:text-white/82">
                                               {isCanvasVideoEnhancementItem
@@ -1489,7 +1492,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 : enhancementMetaText || '首次使用会把 Real-ESRGAN 和缺失的 ffmpeg / ffprobe 下载到安装目录。'}
                                             </div>
                                             {showEnhancementProgress && (
-                                              <div className="grid gap-1 rounded-[11px] bg-white/70 px-2.5 py-1.5 ring-1 ring-stone-950/[0.04] dark:bg-black/14 dark:ring-white/[0.055]">
+                                              <div className="grid gap-1 rounded-[var(--ui-radius-card)] bg-white/70 px-2.5 py-1.5 ring-1 ring-stone-950/[0.04] dark:bg-black/14 dark:ring-white/[0.055]">
                                                 <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] font-black text-stone-500 dark:text-white/50">
                                                   <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
                                                     <Download className="h-3 w-3 shrink-0 text-violet-500" />
@@ -1557,7 +1560,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 event.stopPropagation();
                                                 void optimizeCanvasPrompt(canvasItem.id);
                                               }}
-                                              className="group/prompt-optimize absolute bottom-1.5 right-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[8px] border border-transparent bg-transparent text-stone-400 transition-[border-color,background-color,color,transform] hover:border-cyan-500/15 hover:bg-cyan-500/[0.07] hover:text-cyan-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/30 disabled:cursor-wait disabled:opacity-55 dark:text-white/36 dark:hover:border-cyan-300/15 dark:hover:bg-cyan-300/[0.08] dark:hover:text-cyan-200 motion-reduce:transition-colors"
+                                              className="group/prompt-optimize absolute bottom-1.5 right-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[var(--ui-radius-control)] border border-transparent bg-transparent text-stone-400 transition-[border-color,background-color,color,transform] hover:border-cyan-500/15 hover:bg-cyan-500/[0.07] hover:text-cyan-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/30 disabled:cursor-wait disabled:opacity-55 dark:text-white/36 dark:hover:border-cyan-300/15 dark:hover:bg-cyan-300/[0.08] dark:hover:text-cyan-200 motion-reduce:transition-colors"
                                               title={canvasPromptOptimizingId === canvasItem.id ? '正在优化提示词' : '使用 Agent 优化提示词'}
                                               aria-label={canvasPromptOptimizingId === canvasItem.id ? '正在优化提示词' : '优化提示词'}
                                             >
@@ -1572,13 +1575,13 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         canvasItem.ai?.type,
                                         canvasWalletVideoModelContext?.capabilityStatus,
                                       ) && (
-                                        <div className="rounded-[12px] bg-amber-500/10 px-2.5 py-2 text-[10px] font-semibold leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-100">
+                                        <div className="rounded-[var(--ui-radius-card)] bg-amber-500/10 px-2.5 py-2 text-[10px] font-semibold leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-100">
                                           模型能力尚未加载，请刷新模型
                                         </div>
                                       )}
                                       {canvasItem.ai?.error && (
                                         <div
-                                          className={`max-h-16 overflow-y-auto rounded-[12px] px-2.5 py-2 text-[10px] leading-4 ${canvasImageNeedsRecovery(canvasItem.ai) ? 'bg-amber-500/10 text-amber-700 dark:bg-amber-400/10 dark:text-amber-100' : 'bg-red-500/10 text-red-600 dark:bg-red-500/14 dark:text-red-100'}`}
+                                          className={`max-h-16 overflow-y-auto rounded-[var(--ui-radius-card)] px-2.5 py-2 text-[10px] leading-4 ${canvasImageNeedsRecovery(canvasItem.ai) ? 'bg-amber-500/10 text-amber-700 dark:bg-amber-400/10 dark:text-amber-100' : 'bg-red-500/10 text-red-600 dark:bg-red-500/14 dark:text-red-100'}`}
                                           title={canvasItem.ai.error}
                                         >
                                           {getCanvasAiErrorSummary(canvasItem.ai.error)}
@@ -1629,13 +1632,14 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                             <CanvasGeneratorControls
                                               mediaType={canvasAiMediaType}
                                               menuScale={canvasAiMenuScale}
-                                              modelValue={canvasAiMediaType === 'image'
+                                              modelValue={needsWalletSelection ? '' : canvasAiMediaType === 'image'
                                                 ? canvasAiImageModelValue
                                                 : canvasAiCatalogModel?.id || getCanvasAiVideoModelOptionValue(canvasAiItemModel)}
-                                              modelOptions={canvasAiMediaType === 'image'
-                                                ? canvasAiImageModelOptions
-                                                : canvasAiVideoModelOptions}
-                                              modelTitle={`模型：${canvasAiMediaType === 'image'
+                                              modelOptions={needsWalletSelection
+                                                ? [{ value: '', label: '请选择钱包模型', hiddenInMenu: true }, ...(canvasAiMediaType === 'image'
+                                                  ? canvasAiUnifiedImageModelOptions : canvasAiVideoModelOptions)]
+                                                : canvasAiMediaType === 'image' ? canvasAiImageModelOptions : canvasAiVideoModelOptions}
+                                              modelTitle={needsWalletSelection ? '运行前请选择钱包模型' : `模型：${canvasAiMediaType === 'image'
                                                 ? canvasAiImageModelLabel
                                                 : canvasAiCatalogModel?.displayName || canvasAiVideoModelOptions.find(option => option.value === getCanvasAiVideoModelOptionValue(canvasAiItemModel))?.label || canvasAiItemModel}`}
                                               onModelChange={(value) => {
@@ -1660,6 +1664,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 const choice = canvasAiMediaType === 'image'
                                                   ? parseCanvasAiModelChoiceValue(value)
                                                   : null;
+                                                if (canvasAiMediaType === 'image' && choice?.source !== 'wallet') return;
                                                 const videoCandidates = canvasAiMediaType === 'video'
                                                   ? getCanvasAiVideoModelCandidates(
                                                     value,
@@ -1734,7 +1739,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                     providerCandidates: choice.providerCandidates,
                                                   } : canvasAiMediaType === 'video' ? {
                                                     provider,
-                                                    credentialSource: canvasAiCredentialSource,
+                                                    credentialSource: 'wallet',
                                                     providerChannelId: selectedVideoCandidate?.providerChannelId,
                                                     providerCandidates: videoCandidates.length > 0 ? videoCandidates : undefined,
                                                   } : {}),
@@ -1907,7 +1912,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         </>
                                       )}
                                       <CanvasAiRunButton
-                                        disabled={canvasItem.ai?.status === 'working'
+                                        disabled={needsWalletSelection || canvasItem.ai?.status === 'working'
                                           || isLocalMediaBenchmarking
                                           || canvasWalletVideoModelContext?.capabilityStatus === 'unresolved'
                                           || canvasVideoResolutionRequired
@@ -1940,7 +1945,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                     style={{ borderRadius: canvasScaledNodeRadius }}
                                   >
                                     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stone-950/[0.045] px-3 text-[11px] font-black text-stone-500 dark:border-white/[0.055] dark:text-white/58">
-                                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[7px] bg-stone-950/[0.055] text-stone-500 dark:bg-white/[0.07] dark:text-white/62">
+                                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] bg-stone-950/[0.055] text-stone-500 dark:bg-white/[0.07] dark:text-white/62">
                                         <Type className="h-3.5 w-3.5" />
                                       </span>
                                       <span className="truncate">{canvasItem.item.name || '文字卡片'}</span>
@@ -2002,7 +2007,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                   style={{ borderRadius: canvasScaledNodeRadius }}
                                 >
                                   <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stone-950/[0.045] px-3 text-[11px] font-black text-stone-500 dark:border-white/[0.055] dark:text-white/58">
-                                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[7px] bg-stone-950/[0.055] text-stone-500 dark:bg-white/[0.07] dark:text-white/62">
+                                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] bg-stone-950/[0.055] text-stone-500 dark:bg-white/[0.07] dark:text-white/62">
                                       {canvasDesignAgentConfig.agentRole === 'seedance_video_analyzer'
                                         ? <Film className="h-3.5 w-3.5" />
                                         : <Type className="h-3.5 w-3.5" />}
@@ -2116,7 +2121,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               key={inputItem.id}
                                               data-no-drag="true"
                                               type="button"
-                                              className="group/text-ref relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[14px] border border-stone-200/70 bg-white/72 text-stone-400 shadow-sm transition-transform hover:scale-[1.03] dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/52"
+                                              className="group/text-ref relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-panel)] border border-stone-200/70 bg-white/72 text-stone-400 shadow-sm transition-transform hover:scale-[1.03] dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/52"
                                               title="双击移除这个上游产物"
                                               onPointerDown={(event) => event.stopPropagation()}
                                               onDoubleClick={(event) => {
@@ -2149,7 +2154,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           );
                                         })}
                                         {canvasTextMediaInputItems.length > 6 && (
-                                          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[14px] bg-stone-950/[0.045] text-[11px] font-black text-stone-500 dark:bg-white/[0.06] dark:text-white/60">
+                                          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] bg-stone-950/[0.045] text-[11px] font-black text-stone-500 dark:bg-white/[0.06] dark:text-white/60">
                                             +{canvasTextMediaInputItems.length - 6}
                                           </span>
                                         )}
@@ -2210,7 +2215,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                       onPointerDown={(event) => event.stopPropagation()}
                                       onWheel={(event) => event.stopPropagation()}
                                       placeholder="输入你要 Agent 生成什么，比如：基于参考图写 8 秒产品展示脚本..."
-                                      className="h-20 w-full resize-none overflow-y-auto rounded-[14px] border border-transparent bg-stone-100/72 px-3 py-2 text-[12px] font-semibold leading-5 text-stone-700 outline-none transition-colors placeholder:text-stone-400 hover:bg-stone-100/88 focus:border-stone-300/70 focus:bg-stone-100/90 focus:ring-2 focus:ring-stone-200/55 dark:border-white/[0.06] dark:bg-white/[0.055] dark:text-white/74 dark:placeholder:text-white/30 dark:hover:bg-white/[0.075] dark:focus:border-white/[0.14] dark:focus:bg-white/[0.08] dark:focus:ring-white/[0.08]"
+                                      className="h-20 w-full resize-none overflow-y-auto rounded-[var(--ui-radius-panel)] border border-transparent bg-stone-100/72 px-3 py-2 text-[12px] font-semibold leading-5 text-stone-700 outline-none transition-colors placeholder:text-stone-400 hover:bg-stone-100/88 focus:border-stone-300/70 focus:bg-stone-100/90 focus:ring-2 focus:ring-stone-200/55 dark:border-white/[0.06] dark:bg-white/[0.055] dark:text-white/74 dark:placeholder:text-white/30 dark:hover:bg-white/[0.075] dark:focus:border-white/[0.14] dark:focus:bg-white/[0.08] dark:focus:ring-white/[0.08]"
                                     />
                                     <div className="mt-2 flex items-center gap-2">
                                       <span className="min-w-0 flex-1 truncate text-[10px] font-bold text-stone-400 dark:text-white/32">
@@ -2230,13 +2235,13 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           event.stopPropagation();
                                           void runCanvasTextAgentNode(canvasItem.id);
                                         }}
-                                        title={canvasRunCreditTitle || '使用 Agent API 运行此文字节点'}
-                                        className="ml-auto flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-[11px] px-2.5 text-[12px] font-black text-stone-500 transition-colors hover:bg-stone-950/[0.05] hover:text-stone-900 disabled:cursor-wait disabled:opacity-45 dark:text-white/58 dark:hover:bg-white/[0.07] dark:hover:text-white"
+                                        title={canvasRunCreditTitle || '使用钱包模型运行此文字节点'}
+                                        className="ml-auto flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-[var(--ui-radius-card)] px-2.5 text-[12px] font-black text-stone-500 transition-colors hover:bg-stone-950/[0.05] hover:text-stone-900 disabled:cursor-wait disabled:opacity-45 dark:text-white/58 dark:hover:bg-white/[0.07] dark:hover:text-white"
                                       >
                                         <Play className={'h-4 w-4 fill-current ' + (isCanvasTextAgentRunning ? 'animate-pulse' : '')} />
                                         {isCanvasTextAgentRunning ? '运行中' : (canvasItem.item.remark ? '再次运行' : '运行')}
                                         {!isCanvasTextAgentRunning && canvasRunCreditLabel && (
-                                          <span className="whitespace-nowrap text-[10px] font-bold text-amber-600 dark:text-amber-300">
+                                          <span className="whitespace-nowrap text-[9px] font-medium tabular-nums text-stone-500 dark:text-stone-400">
                                             · {canvasRunCreditLabel}
                                           </span>
                                         )}
@@ -2246,9 +2251,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                 </div>
                                 )
                               ) : isCanvasReferenceBridgeItem ? (
-                                <div className="flex h-full w-full flex-col overflow-hidden rounded-[18px] border border-cyan-200/70 bg-white/90 text-stone-700 shadow-[0_10px_26px_rgba(15,23,42,0.10)] transition-[box-shadow,border-color] hover:border-cyan-300/80 hover:shadow-[0_14px_32px_rgba(15,23,42,0.12)] dark:border-cyan-300/16 dark:bg-stone-900/90 dark:text-white/78 dark:hover:border-cyan-300/28">
+                                <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--ui-radius-dialog)] border border-cyan-200/70 bg-white/90 text-stone-700 shadow-[0_10px_26px_rgba(15,23,42,0.10)] transition-[box-shadow,border-color] hover:border-cyan-300/80 hover:shadow-[0_14px_32px_rgba(15,23,42,0.12)] dark:border-cyan-300/16 dark:bg-stone-900/90 dark:text-white/78 dark:hover:border-cyan-300/28">
                                   <div className="flex items-center gap-2 border-b border-stone-950/[0.045] bg-cyan-50/70 px-3 py-2 dark:border-white/[0.06] dark:bg-cyan-300/[0.08]">
-                                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] bg-cyan-500/10 text-cyan-600 dark:bg-cyan-300/12 dark:text-cyan-200">
+                                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] bg-cyan-500/10 text-cyan-600 dark:bg-cyan-300/12 dark:text-cyan-200">
                                       <Link className="h-4 w-4" />
                                     </span>
                                     <div className="min-w-0 flex-1">
@@ -2267,7 +2272,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           return (
                                             <div
                                               key={inputItem.id || `${canvasItem.id}-bridge-input-${inputIndex}`}
-                                              className="relative flex aspect-[4/3] min-h-0 items-center justify-center overflow-hidden rounded-[12px] border border-stone-200/70 bg-stone-100/70 text-stone-400 dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/42"
+                                              className="relative flex aspect-[4/3] min-h-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-200/70 bg-stone-100/70 text-stone-400 dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/42"
                                               title={inputItem.name || inputItem.content || '参考图'}
                                             >
                                               {previewSource ? (
@@ -2288,7 +2293,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         })}
                                       </div>
                                     ) : (
-                                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-[14px] border border-dashed border-cyan-200/80 bg-cyan-50/42 px-3 text-center text-stone-400 dark:border-cyan-300/16 dark:bg-cyan-300/[0.045] dark:text-white/38">
+                                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-[var(--ui-radius-panel)] border border-dashed border-cyan-200/80 bg-cyan-50/42 px-3 text-center text-stone-400 dark:border-cyan-300/16 dark:bg-cyan-300/[0.045] dark:text-white/38">
                                         <ImageIcon className="h-5 w-5 text-cyan-500 dark:text-cyan-200" />
                                         <span className="text-[11px] font-bold">等待接入参考图</span>
                                       </div>
@@ -2317,9 +2322,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                               ) : isCanvasAudioBufferItem(canvasItem.item) ? (
                                 <CanvasAudioContent item={canvasItem.item} source={canvasImageSource} onDownload={() => { void downloadBufferItems([canvasItem.item]); }} />
                               ) : canvasItem.item.type === 'file' ? (
-                                <div className="flex h-full w-full flex-col overflow-hidden rounded-[18px] border border-violet-200/70 bg-white/92 text-stone-700 shadow-[0_10px_26px_rgba(15,23,42,0.10)] dark:border-violet-300/16 dark:bg-stone-900/92 dark:text-white/78">
+                                <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--ui-radius-dialog)] border border-violet-200/70 bg-white/92 text-stone-700 shadow-[0_10px_26px_rgba(15,23,42,0.10)] dark:border-violet-300/16 dark:bg-stone-900/92 dark:text-white/78">
                                   <div className="flex items-center gap-2 border-b border-stone-950/[0.045] bg-violet-50/72 px-3 py-2 dark:border-white/[0.06] dark:bg-violet-300/[0.08]">
-                                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-violet-500/10 text-violet-600 dark:bg-violet-300/12 dark:text-violet-200">
+                                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] bg-violet-500/10 text-violet-600 dark:bg-violet-300/12 dark:text-violet-200">
                                       <FileIcon className="h-4 w-4" />
                                     </span>
                                     <div className="min-w-0 flex-1">
@@ -2412,13 +2417,13 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                             {canvasItem.item.type === 'image' && canvasImageSource && !isGeneratedMediaPending && !isGeneratedMediaError && (
                               <div
                                 data-no-drag="true"
-                                className="absolute left-1.5 top-1.5 z-50 flex items-center gap-0.5 rounded-[10px] border border-white/72 bg-white/88 p-0.5 text-stone-500 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,transform] focus-within:opacity-100 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/68 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)]"
+                                className="absolute left-1.5 top-1.5 z-50 flex items-center gap-0.5 rounded-[var(--ui-radius-card)] border border-white/72 bg-white/88 p-0.5 text-stone-500 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,transform] focus-within:opacity-100 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/68 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)]"
                                 style={isCanvasAiNodeItem ? { left: 6, top: 6 } : undefined}
                                 onPointerDown={(event) => event.stopPropagation()}
                               >
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -2431,7 +2436,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                 </button>
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -2444,7 +2449,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                 </button>
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -2460,7 +2465,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                             {canvasExpandedInternalSlot && canvasExpandedWorkflowGroup && (
                               <div
                                 data-no-drag="true"
-                                className="absolute inset-x-2 bottom-2 z-50 flex items-center gap-1.5 rounded-[12px] bg-black/72 px-2 py-1.5 text-white opacity-0 shadow-lg backdrop-blur-md transition-opacity group-hover/canvas-item:opacity-100"
+                                className="absolute inset-x-2 bottom-2 z-50 flex items-center gap-1.5 rounded-[var(--ui-radius-card)] bg-black/72 px-2 py-1.5 text-white opacity-0 shadow-lg backdrop-blur-md transition-opacity group-hover/canvas-item:opacity-100"
                                 onPointerDown={(event) => event.stopPropagation()}
                                 onDragEnter={(event) => {
                                   event.preventDefault();
@@ -2539,7 +2544,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                             {!canvasExpandedInternalSlot && <button
                               data-no-drag="true"
                               type="button"
-                              className="absolute right-1.5 top-1.5 z-50 flex h-7 w-7 items-center justify-center rounded-[10px] border border-white/72 bg-white/88 text-stone-400 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,color,background-color,transform] hover:bg-red-50 hover:text-red-500 active:scale-95 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/50 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)] dark:hover:bg-red-500/14 dark:hover:text-red-300"
+                              className="absolute right-1.5 top-1.5 z-50 flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-card)] border border-white/72 bg-white/88 text-stone-400 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,color,background-color,transform] hover:bg-red-50 hover:text-red-500 active:scale-95 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/50 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)] dark:hover:bg-red-500/14 dark:hover:text-red-300"
                               style={isCanvasAiNodeItem ? {
                                 left: Math.max(6, canvasRenderedItemWidth - 34),
                                 right: 'auto',

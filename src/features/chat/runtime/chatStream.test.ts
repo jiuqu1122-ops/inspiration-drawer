@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
-import { acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion } from './chatStream';
+import { acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion, requestHarnessCompletion } from './chatStream';
 import { MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 
 describe('normalized Chat stream events', () => {
@@ -72,6 +72,23 @@ describe('Chat request recovery', () => {
       tools: [],
     })).rejects.toThrow('401');
     expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it.each(['chat-conversation-test', 'harness-chat-conversation-test', 'rhino-chat-conversation-test'])(
+    'recovers %s with the same Harness conversation, wallet request and tool context', async conversationId => {
+    invoke.mockRejectedValueOnce(new Error('connection reset'))
+      .mockResolvedValueOnce({ requestId: 'harness-request', content: '继续', toolCalls: [] });
+    const messages = [{ role: 'system', content: '使用已经选中的工具与附件。' }, { role: 'user', content: '继续' }];
+    const tools = [{ type: 'function', function: { name: 'generate_image', parameters: { type: 'object' } } }];
+    await requestHarnessCompletion(conversationId, {
+      requestId: 'harness-request', messages, tools, usageContext: 'chat',
+    });
+    expect(invoke.mock.calls.slice(0, 2)).toEqual([
+      ['desktop_harness_chat', expect.objectContaining({ conversationId, request: expect.objectContaining({ requestId: 'harness-request', messages, tools, usageContext: 'chat' }) })],
+      ['desktop_harness_chat', expect.objectContaining({ conversationId, request: expect.objectContaining({ requestId: 'harness-request', messages, tools, usageContext: 'chat' }) })],
+    ]);
+    expect(invoke).toHaveBeenLastCalledWith('agent_ack_wallet_task', { requestId: 'harness-request' });
+    expect(invoke).toHaveBeenCalledTimes(3);
   });
 
   it('retains ordinary Chat inline image protection by default', async () => {

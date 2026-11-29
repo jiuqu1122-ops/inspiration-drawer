@@ -25,42 +25,47 @@ const message = (
 });
 
 describe('Chat context builder', () => {
-  it('sends the local attachment body with its display name and reloads it for follow-ups', async () => {
-    const latest = message('message-1', 'user', '能看到这个文件吗', {
-      attachments: [{
-        id: 'design-file', messageId: 'message-1', type: 'file',
-        path: 'C:/private/cache-123.md', metadataJson: '{"fileName":"设计提示词.md"}', createdAt: 1,
-      }],
-    });
-    const resolveFileAttachment = vi.fn(async () => ({ text: '项目编号 DRAWER-7347' }));
-    const first = await buildChatContext({ messages: [latest], latestUserMessage: latest, resolveFileAttachment });
-    const request = first[first.length - 1];
-    expect(request.content).toEqual([
-      { type: 'text', text: latest.content },
-      { type: 'text', text: expect.stringContaining('项目编号 DRAWER-7347') },
-    ]);
-    expect(JSON.stringify(request)).toContain('设计提示词.md');
-    expect(JSON.stringify(request)).not.toContain('C:/private');
-    const followUp = message('message-3', 'user', '项目编号是多少？');
-    const second = await buildChatContext({ messages: [latest, followUp], latestUserMessage: followUp, resolveFileAttachment });
-    expect(JSON.stringify(second[second.length - 1])).toContain('历史文件附件');
-    expect(JSON.stringify(second[second.length - 1])).toContain('DRAWER-7347');
-    expect(resolveFileAttachment).toHaveBeenCalledTimes(2);
-  });
-
-  it('makes attachment read failures visible to the user and explicit in model context', async () => {
-    const latest = message('message-1', 'user', '能看到文件吗', {
-      attachments: [{ id: 'missing', messageId: 'message-1', type: 'file', path: 'C:/cache/设计.pdf', createdAt: 1 }],
-    });
-    const onFileAttachmentNotice = vi.fn();
+  it('keeps the previous plugin identifiable for follow-ups after compaction', async () => {
+    const latest = message('message-3', 'user', '这个咋用？需要时会自动用吗？');
+    const previous = message('message-2', 'assistant', '已保存插件包。', { toolCalls: [{
+      id: 'tool-1', messageId: 'message-2', toolName: 'create_dsh_plugin', status: 'completed', createdAt: 2,
+      argumentsJson: JSON.stringify({
+        name: 'design-bridge', description: '复用 UI 设计知识库',
+        drawer: { entries: [{ label: '查找 UI 设计', placement: 'composer', prompt: 'DO_NOT_COPY_DRAFT_PROMPT' }] },
+      }),
+      resultJson: JSON.stringify({
+        saved: true, name: 'design-bridge', version: '0.1.0',
+        installation: { installed: true, message: '已安装并启用' }, installSpec: 'file:private-path',
+      }),
+    }] });
     const context = await buildChatContext({
-      messages: [latest], latestUserMessage: latest, onFileAttachmentNotice,
-      resolveFileAttachment: async () => { throw new Error('无法打开附件。'); },
+      messages: [previous, latest], latestUserMessage: latest,
+      summary: { conversationId: latest.conversationId, throughMessageId: previous.id, summary: '已交付', updatedAt: 2 },
     });
-    expect(JSON.stringify(context[context.length - 1])).toContain('未能读取文件内容');
-    expect(onFileAttachmentNotice).toHaveBeenCalledWith('设计.pdf：无法打开附件。');
+    expect(context[context.length - 1]).toMatchObject({ role: 'user', content: latest.content });
+    const receipt = String(context[context.length - 2]?.content);
+    expect(receipt).toContain('design-bridge');
+    expect(receipt).toContain('已安装并启用');
+    expect(receipt).toContain('查找 UI 设计');
+    expect(receipt).not.toMatch(/DO_NOT_COPY_DRAFT_PROMPT|private-path/);
   });
 
+  it('includes attached notes in model context and labels files without extracted text', async () => {
+    const latest = message('message-1', 'user', '根据附件整理重点', {
+      attachments: [
+        { id: 'notes', messageId: 'message-1', type: 'file', path: 'C:\\docs\\notes.md',
+          metadataJson: JSON.stringify({ text: '外壳用可回收铝材', truncated: true }), createdAt: 1 },
+        { id: 'drawing', messageId: 'message-1', type: 'file', path: 'C:\\docs\\drawing.pdf', createdAt: 2 },
+      ],
+    });
+    const context = await buildChatContext({ messages: [latest], latestUserMessage: latest, textAttachmentPaging: true });
+    expect(context[context.length - 1]).toMatchObject({ role: 'user', content: [
+      { type: 'text', text: '根据附件整理重点' },
+      { type: 'text', text: expect.stringContaining('notes.md（节选）\n以下是用户附加的资料内容：\n外壳用可回收铝材') },
+      { type: 'text', text: expect.stringContaining('drawing.pdf\nattachmentId: drawing\n本轮未内联正文。') },
+    ] });
+    expect(JSON.stringify(context)).not.toContain('C:\\\\docs');
+  });
   it('adds the selected agent instructions to this turn while preserving the core prompt', async () => {
     const latest = message('message-1', 'user', '请做一个产品方案');
     const context = await buildChatContext({

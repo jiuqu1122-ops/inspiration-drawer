@@ -4,9 +4,7 @@ import type { CloudAccountSummary, CloudMembershipQuota } from '../../../types/l
 import {
   CanvasAccountStatus,
   formatCompactChineseTokens,
-  formatMembershipQuotaUsage,
   getDisplayMembershipQuotas,
-  membershipQuotaBadgeSummary,
 } from './CanvasAccountStatus';
 
 const quota = (patch: Partial<CloudMembershipQuota> = {}): CloudMembershipQuota => ({
@@ -57,13 +55,15 @@ describe('CanvasAccountStatus', () => {
   });
 
   it('formats daily and monthly image quotas with integer counts', () => {
-    expect(formatMembershipQuotaUsage(quota())).toBe('今日剩余 13 / 20 张');
-    expect(formatMembershipQuotaUsage(quota({
+    const quotas = [quota(), quota({
       period: 'MONTHLY',
       limit: 300,
       used: 180,
       remaining: 120,
-    }))).toBe('本月剩余 120 / 300 张');
+    })];
+    const html = renderToStaticMarkup(<CanvasAccountStatus cloudAccount={account(membership(quotas))} initiallyExpanded />);
+    expect(html).toContain('今日剩余 13 / 20 张');
+    expect(html).toContain('本月剩余 120 / 300 张');
   });
 
   it('uses compact Chinese token counts without long numbers', () => {
@@ -82,16 +82,18 @@ describe('CanvasAccountStatus', () => {
       '100万',
       '1200万',
     ]);
-    expect(formatMembershipQuotaUsage(quota({
+    const tokenQuota = quota({
       type: 'LLM_TOKENS',
       modelName: 'GPT-5.6 Sol',
       period: 'MONTHLY',
       remaining: 573_000,
       limit: 1_000_000,
-    }))).toBe('本月剩余 57.3万 / 100万 Token');
+    });
+    const html = renderToStaticMarkup(<CanvasAccountStatus cloudAccount={account(membership([tokenQuota]))} initiallyExpanded />);
+    expect(html).toContain('本月剩余 57.3万 / 100万 Token');
   });
 
-  it('shows a compact free-quota badge and expands into the full quota list', () => {
+  it('keeps the collapsed readout to credits and expands into a compact list', () => {
     const quotas = [
       quota(),
       quota({ canonicalModelId: 'gpt-image', modelName: 'GPT Image 2.5', period: 'MONTHLY' }),
@@ -104,19 +106,20 @@ describe('CanvasAccountStatus', () => {
     const expanded = renderToStaticMarkup(
       <CanvasAccountStatus cloudAccount={account(membership(quotas))} initiallyExpanded />,
     );
-    expect(collapsed).toContain('免费');
-    expect(collapsed).toContain('13');
-    expect(collapsed).toContain('张');
-    expect(collapsed).toContain('57');
-    expect(collapsed).toContain('%');
-    expect(collapsed).not.toContain('详情');
+    expect(collapsed).toContain('123.00');
+    expect(collapsed).not.toContain('张');
+    expect(collapsed).not.toContain('Token');
     expect(collapsed).not.toContain('Seedream 5 Pro');
-    expect(expanded).toContain('免费额度');
+    expect(collapsed).toContain('aria-expanded="false"');
+    expect(expanded).toMatch(/aria-controls="([^"]+)".*id="\1" class="canvas-account-status__details"/);
+    expect(expanded).toContain('role="region" aria-label="免费剩余额度"');
+    expect(expanded).toContain('title="今日剩余 13 / 20 张"');
+    expect(expanded).toContain('<span aria-hidden="true">13 张</span>');
+    expect(expanded).toContain('<span aria-hidden="true">573 Token</span>');
     expect(expanded).toContain('Seedream 5 Pro');
     expect(expanded).toContain('GPT Image 2.5');
     expect(expanded).toContain('GPT-5.6 Sol');
     expect(expanded).toContain('GPT-6');
-    expect(membershipQuotaBadgeSummary(quotas)).toEqual({ imageRemaining: 13, tokenPercent: 57 });
   });
 
   it('accepts old account responses that omit quotas', () => {
@@ -140,17 +143,12 @@ describe('CanvasAccountStatus', () => {
     expect(after).toContain('data-canvas-account-status="true"');
   });
 
-  it('marks itself as a canvas floating interaction layer with light and dark styles', () => {
+  it('marks itself as a canvas floating interaction layer and shows a readout without quota controls', () => {
     const html = renderToStaticMarkup(<CanvasAccountStatus cloudAccount={account()} />);
     expect(html).toContain('data-no-drag="true"');
     expect(html).toContain('data-canvas-floating-layer="true"');
-    expect(html).toContain('max-w-[238px]');
-    expect(html).not.toContain('inset-0');
-    expect(html).toContain('bg-white/95');
-    expect(html).toContain('dark:bg-stone-900/95');
-    expect(html).not.toContain('backdrop-blur-2xl');
-    expect(html).toContain('dark:text-stone-100');
-    expect(html).not.toContain('text-amber');
-    expect(html).not.toContain('text-emerald');
+    expect(html).toContain('积分');
+    expect(html).toContain('123.00');
+    expect(html).not.toContain('<button');
   });
 });

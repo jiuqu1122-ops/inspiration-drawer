@@ -10,12 +10,11 @@ import type { DrawerTabType,FolderContextMenuState } from '../../types/drawer';
 import { type CanvasWorkflowSaveDraft } from '../canvasTemplates';
 import { DRAWER_ANIM_MS } from '../drawerPrefs';
 import { shouldReuseStartupDrawerAfterOverlay } from '../startup';
-import { type TriggerMode } from '../triggerModel';
 
-type windowSnipEffectContext = { isStartupOverlayActive: boolean; snipMode: { active: boolean; bg: string; }; active: boolean; isSnipSessionActive: boolean; closeTimerRef: React.RefObject<any>; startupAutoCloseTimerRef: React.RefObject<any>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; triggerModeRef: React.RefObject<TriggerMode>; startupOverlayWasActiveRef: React.RefObject<boolean>; snipExitInFlightRef: React.RefObject<boolean>; isDrawerActive: boolean; isAntiTouchMode: boolean; handleSnipSelection: (payload: any) => Promise<void>; handleSnipWindowCaptured: (payload: any) => Promise<void>; finishSnipWindowSession: (_restoreTrigger?: boolean) => Promise<void>; showToast: (message: string) => void; resetSnipSessionState: () => void; selectedImage: string | null; closeSelectedImagePreview: () => void; selectedImageGallery: { items: BufferItem[]; index: number; } | null; items: BufferItem[]; stepSelectedImageGallery: (direction: -1 | 1) => void; showTextInput: boolean; showWebImageCollector: boolean; showFolderModal: boolean; isSearchActive: boolean; isTextEntryActive: () => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; activeFolderId: string; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; invalidateDrawerAssetQueryForImport: () => void; prependAssetsAndPersist: (newAssets: BufferItem[]) => Promise<void>; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; enqueueAutoAiTaggingForItems: (incomingItems: BufferItem[]) => void; createTextOrUrlItem: (rawText: string, defaultName?: string) => BufferItem; showLaunchIntro: boolean; setIsSplashVisible: React.Dispatch<React.SetStateAction<boolean>>; isSplashVisibleRef: React.RefObject<boolean>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; STARTUP_CONSENT_DELAY_MS: 15000; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; finishLaunchIntro: (manualOrEvent?: boolean | React.MouseEvent, acceptDisclaimer?: boolean) => void; drawerAutoCloseBlockRef: React.RefObject<boolean>; isDraggingTitleRef: React.RefObject<boolean>; isGlobalMouseDown: React.RefObject<boolean>; isResizingState: React.RefObject<boolean>; isDraggingOver: boolean; isCanvasWorkbenchActive: boolean; isPinned: boolean; canvasBrushEditor: CanvasBrushEditorState | null; selectedVideo: { url: string; path: string; fromCanvas?: boolean; } | null; isDrawerAgentOpen: boolean; isCreditRechargeOpen: boolean; showMoveFolderModal: boolean; showMoveExistingFolderModal: boolean; folderContextMenu: FolderContextMenuState | null; editingFolderId: string | null; textInputDialog: TextInputDialogState; confirmDialog: ConfirmDialogState; isSplashVisible: boolean; showUpdateLog: boolean; isCanvasMode: boolean; blurCanvasActiveTextEntry: (nextTarget?: EventTarget | null) => boolean; shouldRouteShortcutToDoodle: (event: Event) => boolean; isCanvasModeRef: React.RefObject<boolean>; undoLastCanvasChange: () => boolean; undoLastDrawerChange: () => void; isSelectMode: boolean; isUtilityActiveTab: boolean; displayItems: BufferItem[]; showSettings: boolean; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; canvasWorkflowSaveDraft: CanvasWorkflowSaveDraft | null; closeCanvasWorkflowSaveDialog: () => void; holdDrawerForPanelInteraction: (duration?: number) => void; appWindow: import('@tauri-apps/api/window').Window; lastDrawerPointerDownAtRef: React.RefObject<number>; isOpen: boolean; shouldBlockAutoClose: () => boolean; isMainWorkbenchActiveRef: React.RefObject<boolean>; drawerState: "closed" | "pre_open" | "open" | "closing"; snipModeActiveRef: React.RefObject<boolean>; showLaunchIntroRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; clearIdleAutoClose: () => void; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; shouldBlockIdleAutoClose: () => boolean; scheduleIdleAutoClose: (delay?: number) => void; };
+type windowSnipEffectContext = { isStartupOverlayActive: boolean; snipMode: { active: boolean; bg: string; }; active: boolean; isSnipSessionActive: boolean; closeTimerRef: React.RefObject<any>; startupAutoCloseTimerRef: React.RefObject<any>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; startupOverlayWasActiveRef: React.RefObject<boolean>; snipExitInFlightRef: React.RefObject<boolean>; isDrawerActive: boolean; isAntiTouchMode: boolean; handleSnipSelection: (payload: any) => Promise<void>; handleSnipWindowCaptured: (payload: any) => Promise<void>; finishSnipWindowSession: () => Promise<void>; showToast: (message: string) => void; resetSnipSessionState: () => void; selectedImage: string | null; closeSelectedImagePreview: () => void; selectedImageGallery: { items: BufferItem[]; index: number; } | null; items: BufferItem[]; stepSelectedImageGallery: (direction: -1 | 1) => void; showTextInput: boolean; showWebImageCollector: boolean; showFolderModal: boolean; isSearchActive: boolean; isTextEntryActive: () => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; activeFolderId: string; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; invalidateDrawerAssetQueryForImport: () => void; prependAssetsAndPersist: (newAssets: BufferItem[]) => Promise<void>; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; enqueueAutoAiTaggingForItems: (incomingItems: BufferItem[]) => void; createTextOrUrlItem: (rawText: string, defaultName?: string) => BufferItem; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; drawerAutoCloseBlockRef: React.RefObject<boolean>; isDraggingTitleRef: React.RefObject<boolean>; isGlobalMouseDown: React.RefObject<boolean>; isResizingState: React.RefObject<boolean>; isDraggingOver: boolean; isCanvasWorkbenchActive: boolean; isPinned: boolean; canvasBrushEditor: CanvasBrushEditorState | null; selectedVideo: { url: string; path: string; fromCanvas?: boolean; } | null; isDrawerAgentOpen: boolean; isCreditRechargeOpen: boolean; showMoveFolderModal: boolean; showMoveExistingFolderModal: boolean; folderContextMenu: FolderContextMenuState | null; editingFolderId: string | null; textInputDialog: TextInputDialogState; confirmDialog: ConfirmDialogState; showUpdateLog: boolean; isCanvasMode: boolean; blurCanvasActiveTextEntry: (nextTarget?: EventTarget | null) => boolean; shouldRouteShortcutToDoodle: (event: Event) => boolean; isCanvasModeRef: React.RefObject<boolean>; undoLastCanvasChange: () => boolean; undoLastDrawerChange: () => void; isSelectMode: boolean; isUtilityActiveTab: boolean; displayItems: BufferItem[]; showSettings: boolean; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; canvasWorkflowSaveDraft: CanvasWorkflowSaveDraft | null; closeCanvasWorkflowSaveDialog: () => void; holdDrawerForPanelInteraction: (duration?: number) => void; appWindow: import('@tauri-apps/api/window').Window; lastDrawerPointerDownAtRef: React.RefObject<number>; isOpen: boolean; shouldBlockAutoClose: () => boolean; isMainWorkbenchActiveRef: React.RefObject<boolean>; drawerState: "closed" | "pre_open" | "open" | "closing"; snipModeActiveRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; clearIdleAutoClose: () => void; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; shouldBlockIdleAutoClose: () => boolean; scheduleIdleAutoClose: (delay?: number) => void; };
 
-export const runWindowSnipEffect01 = (ctx: Pick<windowSnipEffectContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isSnipSessionActive' | 'isStartupOverlayActive' | 'setDrawerState' | 'setIsOpen' | 'snipMode' | 'startupAutoCloseTimerRef' | 'triggerModeRef'>) => {
-  const { closeTimerRef, drawerHeightRef, drawerWidthRef, isSnipSessionActive, isStartupOverlayActive, setDrawerState, setIsOpen, snipMode, startupAutoCloseTimerRef, triggerModeRef } = ctx;
+export const runWindowSnipEffect01 = (ctx: Pick<windowSnipEffectContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isSnipSessionActive' | 'isStartupOverlayActive' | 'setDrawerState' | 'setIsOpen' | 'snipMode' | 'startupAutoCloseTimerRef'>) => {
+  const { closeTimerRef, drawerHeightRef, drawerWidthRef, isSnipSessionActive, isStartupOverlayActive, setDrawerState, setIsOpen, snipMode, startupAutoCloseTimerRef } = ctx;
     if (!isStartupOverlayActive || snipMode.active || isSnipSessionActive) return;
 
     if (closeTimerRef.current) {
@@ -33,7 +32,6 @@ export const runWindowSnipEffect01 = (ctx: Pick<windowSnipEffectContext, 'closeT
     invoke('open_drawer', {
       width: drawerWidthRef.current,
       height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
     }).catch(() => {});
     invoke('set_topmost', { topmost: true }).catch(() => {});
 
@@ -47,8 +45,8 @@ export const runWindowSnipEffect01 = (ctx: Pick<windowSnipEffectContext, 'closeT
 
 };
 
-export const runWindowSnipEffect02 = (ctx: Pick<windowSnipEffectContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isDrawerActive' | 'isSnipSessionActive' | 'isStartupOverlayActive' | 'setDrawerState' | 'snipExitInFlightRef' | 'snipMode' | 'startupOverlayWasActiveRef' | 'triggerModeRef'>) => {
-  const { closeTimerRef, drawerHeightRef, drawerWidthRef, isDrawerActive, isSnipSessionActive, isStartupOverlayActive, setDrawerState, snipExitInFlightRef, snipMode, startupOverlayWasActiveRef, triggerModeRef } = ctx;
+export const runWindowSnipEffect02 = (ctx: Pick<windowSnipEffectContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isDrawerActive' | 'isSnipSessionActive' | 'isStartupOverlayActive' | 'setDrawerState' | 'snipExitInFlightRef' | 'snipMode' | 'startupOverlayWasActiveRef'>) => {
+  const { closeTimerRef, drawerHeightRef, drawerWidthRef, isDrawerActive, isSnipSessionActive, isStartupOverlayActive, setDrawerState, snipExitInFlightRef, snipMode, startupOverlayWasActiveRef } = ctx;
   let cancelled = false;
   let timer: any = null;
   let frame: number | null = null;
@@ -87,7 +85,6 @@ export const runWindowSnipEffect02 = (ctx: Pick<windowSnipEffectContext, 'closeT
       await invoke('open_drawer', {
         width: drawerWidthRef.current,
         height: drawerHeightRef.current,
-        mode: triggerModeRef.current,
       }).catch(() => {});
       await invoke('set_topmost', { topmost: true }).catch(() => {});
 
@@ -102,7 +99,7 @@ export const runWindowSnipEffect02 = (ctx: Pick<windowSnipEffectContext, 'closeT
         if (cancelled) return;
         if (isDrawerResizeActive()) await cancelDrawerResize();
         if (cancelled) return;
-        await invoke('close_drawer', { mode: triggerModeRef.current }).catch(() => {});
+        await invoke('close_drawer').catch(() => {});
 
         if (cancelled) return;
         setDrawerState('closed');
@@ -118,31 +115,6 @@ export const runWindowSnipEffect02 = (ctx: Pick<windowSnipEffectContext, 'closeT
     if (timer) clearTimeout(timer);
     if (frame !== null) cancelAnimationFrame(frame);
   };
-
-};
-
-export const runWindowSnipEffect03 = (ctx: Pick<windowSnipEffectContext, 'drawerHeightRef' | 'isAntiTouchMode' | 'isDrawerActive' | 'isSnipSessionActive' | 'isStartupOverlayActive' | 'snipExitInFlightRef' | 'snipMode' | 'triggerModeRef'>) => {
-  const { drawerHeightRef, isAntiTouchMode, isDrawerActive, isSnipSessionActive, isStartupOverlayActive, snipExitInFlightRef, snipMode, triggerModeRef } = ctx;
-    if (
-      snipMode.active ||
-      isSnipSessionActive ||
-      snipExitInFlightRef.current ||
-      isStartupOverlayActive ||
-      isDrawerActive ||
-      isAntiTouchMode
-    ) return;
-
-    const timers = [120, 700].map(delay => window.setTimeout(() => {
-      if (isDrawerResizeActive()) return;
-      invoke('show_edge', {
-        height: drawerHeightRef.current,
-        mode: triggerModeRef.current,
-      }).catch(() => {});
-    }, delay));
-
-    return () => {
-      timers.forEach(timer => window.clearTimeout(timer));
-    };
 
 };
 
@@ -166,12 +138,12 @@ export const runWindowSnipEffect04 = (ctx: Pick<windowSnipEffectContext, 'finish
       void handleSnipWindowCaptured(event.payload);
     }));
     addSnipListener(listen('snip-cancelled', () => {
-      void finishSnipWindowSession(true);
+      void finishSnipWindowSession();
     }));
     addSnipListener(listen('snip-failed', (event: any) => {
       console.warn('snip window capture failed:', event.payload);
       showToast('截图失败');
-      void finishSnipWindowSession(true);
+      void finishSnipWindowSession();
     }));
     addSnipListener(listen('snip-recovered', () => {
       resetSnipSessionState();
@@ -247,44 +219,8 @@ export const runWindowSnipEffect06 = (ctx: Pick<windowSnipEffectContext, 'active
 
 };
 
-export const runWindowSnipEffect07 = (ctx: Pick<windowSnipEffectContext, 'STARTUP_CONSENT_DELAY_MS' | 'finishLaunchIntro' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isSplashVisibleRef' | 'setIsPinned' | 'setIsSplashVisible' | 'showLaunchIntro' | 'startupAutoCloseSuppressedRef'>) => {
-  const { STARTUP_CONSENT_DELAY_MS, finishLaunchIntro, isPinnedRef, isPointerInsideDrawerRef, isSplashVisibleRef, setIsPinned, setIsSplashVisible, showLaunchIntro, startupAutoCloseSuppressedRef } = ctx;
-    if (!showLaunchIntro) {
-      setIsSplashVisible(false);
-      isSplashVisibleRef.current = false;
-      return;
-    }
-
-    // 不要在这里标记启动动画完成；React StrictMode / Tauri dev 会重挂载，
-    // 提前写入会让第二次挂载误以为动画已完成，启动瞬间就缩回。
-    startupAutoCloseSuppressedRef.current = true;
-    isPointerInsideDrawerRef.current = false;
-    setIsSplashVisible(true);
-    isSplashVisibleRef.current = true;
-
-    // 后端启动锁：启动欢迎页期间即使有旧的 close_drawer / drawer-closed，
-    // Rust 层也直接忽略，避免主窗口被真实隐藏。
-    invoke('set_startup_close_lock', { ms: STARTUP_CONSENT_DELAY_MS + 1000 }).catch(() => {});
-
-    // 启动欢迎页期间临时钉住，避免任何自动关闭事件把抽屉收回。
-    // 倒计时结束或用户手动跳过时，再在 finishLaunchIntro 里恢复普通打开态。
-    setIsPinned(true);
-    isPinnedRef.current = true;
-    invoke('toggle_pin', { pinned: true }).catch(() => {});
-
-    // 真实窗口打开和 pre_open -> open 动画统一由上方的启动覆盖层 effect 控制。
-    // 此处只维护欢迎页锁定与倒计时，避免同一轮启动重播滑入动画。
-
-    const timer = window.setTimeout(() => finishLaunchIntro(false, true), STARTUP_CONSENT_DELAY_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-
-};
-
-export const runWindowSnipEffect08 = (ctx: Pick<windowSnipEffectContext, 'isCreditRechargeOpen' | 'canvasBrushEditor' | 'confirmDialog' | 'drawerAutoCloseBlockRef' | 'editingFolderId' | 'folderContextMenu' | 'isCanvasWorkbenchActive' | 'isDraggingOver' | 'isDraggingTitleRef' | 'isDrawerAgentOpen' | 'isGlobalMouseDown' | 'isPinned' | 'isResizingState' | 'isSearchActive' | 'isSnipSessionActive' | 'isSplashVisible' | 'isTextEntryActive' | 'selectedImage' | 'selectedVideo' | 'showFolderModal' | 'showLaunchIntro' | 'showMoveExistingFolderModal' | 'showMoveFolderModal' | 'showTextInput' | 'showUpdateLog' | 'showWebImageCollector' | 'snipMode' | 'startupAutoCloseSuppressedRef' | 'textInputDialog'>) => {
-  const { isCreditRechargeOpen, canvasBrushEditor, confirmDialog, drawerAutoCloseBlockRef, editingFolderId, folderContextMenu, isCanvasWorkbenchActive, isDraggingOver, isDraggingTitleRef, isDrawerAgentOpen, isGlobalMouseDown, isPinned, isResizingState, isSearchActive, isSnipSessionActive, isSplashVisible, isTextEntryActive, selectedImage, selectedVideo, showFolderModal, showLaunchIntro, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showUpdateLog, showWebImageCollector, snipMode, startupAutoCloseSuppressedRef, textInputDialog } = ctx;
+export const runWindowSnipEffect08 = (ctx: Pick<windowSnipEffectContext, 'isCreditRechargeOpen' | 'canvasBrushEditor' | 'confirmDialog' | 'drawerAutoCloseBlockRef' | 'editingFolderId' | 'folderContextMenu' | 'isCanvasWorkbenchActive' | 'isDraggingOver' | 'isDraggingTitleRef' | 'isDrawerAgentOpen' | 'isGlobalMouseDown' | 'isPinned' | 'isResizingState' | 'isSearchActive' | 'isSnipSessionActive' | 'isTextEntryActive' | 'selectedImage' | 'selectedVideo' | 'showFolderModal' | 'showMoveExistingFolderModal' | 'showMoveFolderModal' | 'showTextInput' | 'showUpdateLog' | 'showWebImageCollector' | 'snipMode' | 'startupAutoCloseSuppressedRef' | 'textInputDialog'>) => {
+  const { isCreditRechargeOpen, canvasBrushEditor, confirmDialog, drawerAutoCloseBlockRef, editingFolderId, folderContextMenu, isCanvasWorkbenchActive, isDraggingOver, isDraggingTitleRef, isDrawerAgentOpen, isGlobalMouseDown, isPinned, isResizingState, isSearchActive, isSnipSessionActive, isTextEntryActive, selectedImage, selectedVideo, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showUpdateLog, showWebImageCollector, snipMode, startupAutoCloseSuppressedRef, textInputDialog } = ctx;
     drawerAutoCloseBlockRef.current = (
       isCreditRechargeOpen ||
       isDraggingTitleRef.current ||
@@ -309,8 +245,6 @@ export const runWindowSnipEffect08 = (ctx: Pick<windowSnipEffectContext, 'isCred
       editingFolderId !== null ||
       textInputDialog.isOpen ||
       confirmDialog.isOpen ||
-      showLaunchIntro ||
-      isSplashVisible ||
       showUpdateLog ||
       snipMode.active ||
       isSnipSessionActive
@@ -430,8 +364,8 @@ export const runWindowSnipEffect13 = (ctx: Pick<windowSnipEffectContext, 'confir
 
 };
 
-export const runWindowSnipEffect14 = (ctx: Pick<windowSnipEffectContext, 'appWindow' | 'clearIdleAutoClose' | 'closeTimerRef' | 'drawerState' | 'isDraggingOver' | 'isDraggingTitleRef' | 'isMainWorkbenchActiveRef' | 'isOpen' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isResizingState' | 'isSelectMode' | 'isSnipSessionActive' | 'isSplashVisibleRef' | 'lastDrawerPointerDownAtRef' | 'lastSelectedDrawerItemIdRef' | 'setIsOpen' | 'setIsPinned' | 'setIsSelectMode' | 'setSelectedIds' | 'shouldBlockAutoClose' | 'showLaunchIntroRef' | 'showUpdateLogRef' | 'snipExitInFlightRef' | 'snipModeActiveRef'>) => {
-  const { appWindow, clearIdleAutoClose, closeTimerRef, drawerState, isDraggingOver, isDraggingTitleRef, isMainWorkbenchActiveRef, isOpen, isPinnedRef, isPointerInsideDrawerRef, isResizingState, isSelectMode, isSnipSessionActive, isSplashVisibleRef, lastDrawerPointerDownAtRef, lastSelectedDrawerItemIdRef, setIsOpen, setIsPinned, setIsSelectMode, setSelectedIds, shouldBlockAutoClose, showLaunchIntroRef, showUpdateLogRef, snipExitInFlightRef, snipModeActiveRef } = ctx;
+export const runWindowSnipEffect14 = (ctx: Pick<windowSnipEffectContext, 'appWindow' | 'clearIdleAutoClose' | 'closeTimerRef' | 'drawerState' | 'isDraggingOver' | 'isDraggingTitleRef' | 'isMainWorkbenchActiveRef' | 'isOpen' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isResizingState' | 'isSelectMode' | 'isSnipSessionActive' | 'lastDrawerPointerDownAtRef' | 'lastSelectedDrawerItemIdRef' | 'setIsOpen' | 'setIsPinned' | 'setIsSelectMode' | 'setSelectedIds' | 'shouldBlockAutoClose' | 'showUpdateLogRef' | 'snipExitInFlightRef' | 'snipModeActiveRef'>) => {
+  const { appWindow, clearIdleAutoClose, closeTimerRef, drawerState, isDraggingOver, isDraggingTitleRef, isMainWorkbenchActiveRef, isOpen, isPinnedRef, isPointerInsideDrawerRef, isResizingState, isSelectMode, isSnipSessionActive, lastDrawerPointerDownAtRef, lastSelectedDrawerItemIdRef, setIsOpen, setIsPinned, setIsSelectMode, setSelectedIds, shouldBlockAutoClose, showUpdateLogRef, snipExitInFlightRef, snipModeActiveRef } = ctx;
     let disposed = false;
     let unlistenFocusChanged: (() => void) | undefined;
     let closeFrame: number | null = null;
@@ -473,8 +407,6 @@ export const runWindowSnipEffect14 = (ctx: Pick<windowSnipEffectContext, 'appWin
             isDraggingTitleRef.current ||
             isResizingState.current ||
             isDraggingOver ||
-            showLaunchIntroRef.current ||
-            isSplashVisibleRef.current ||
             showUpdateLogRef.current
           ) {
             return;

@@ -45,10 +45,12 @@ export function AppToastHost() {
       {toast.visible && (
         <motion.div
           key={toast.id}
-          initial={{ opacity: 0, y: -20, scale: 0.9 }}
-          animate={{ opacity: 1, y: 16, scale: 1 }}
-          exit={{ opacity: 0, y: -20, scale: 0.9 }}
-          className="pointer-events-none absolute right-1/2 top-0 z-[999999] flex translate-x-1/2 items-center gap-2 rounded-full border border-white/10 bg-stone-800/90 px-4 py-2 text-[11px] font-bold text-white shadow-2xl backdrop-blur-md will-change-transform dark:border-stone-800/10 dark:bg-white/90 dark:text-stone-800"
+          role="status"
+          initial={{ opacity: 0, y: 5 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 5 }}
+          transition={{ duration: 0.14 }}
+          className="workbench-toast"
         >
           {toast.message}
         </motion.div>

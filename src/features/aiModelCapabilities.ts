@@ -5,7 +5,7 @@ import type {
   AiModelModality,
   CloudImageModelsResult,
 } from '../types/license';
-import type { CanvasImageItem } from './canvasModel';
+import { hasHistoricalLocalMediaRoute, type CanvasImageItem } from './canvasModel';
 
 type CapabilitySource = AiModelCapabilities | null | undefined;
 
@@ -702,7 +702,7 @@ export const reconcileStaleCanvasAiModels = (
       : ai?.type === 'video-generator'
         ? 'video'
         : ai?.type === 'music-generator' ? 'audio' : null;
-    if (!modality || !ai || ai.credentialSource === 'local') return item;
+    if (!modality || !ai || hasHistoricalLocalMediaRoute(ai)) return item;
     const catalog = modality === 'image' ? imageCatalog : modality === 'audio' ? audioCatalog : videoCatalog;
     if (catalog.length === 0) return item;
     const requestedCanonicalModel = ai.providerCandidates

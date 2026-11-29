@@ -207,14 +207,11 @@ export const analyzeImagesToThreeSceneResult = async (input: {
       { role: 'user', content },
     ];
     const requestCompletion = input.requestCompletion || requestChatCompletion;
-    let effectiveModel = input.model;
     const request = (completion: Parameters<typeof requestChatCompletion>[0]) => (
       runInternalAgentModelRequest({
-        savedModel: effectiveModel,
         usageContext: 'three_scene_analysis',
         requestId: completion.requestId,
         createRequestId,
-        onFallback: resolution => { effectiveModel = resolution.resolvedModel; },
         request: requestModel => requestCompletion({
           ...completion,
           requestId: requestModel.requestId,
@@ -227,7 +224,6 @@ export const analyzeImagesToThreeSceneResult = async (input: {
     try {
       providerResult = await request({
         requestId: createRequestId(),
-        model: input.model,
         stream: false,
         messages,
         tools: [sceneAnalysisTool],
@@ -235,7 +231,8 @@ export const analyzeImagesToThreeSceneResult = async (input: {
       });
     } catch (structuredError) {
       if (
-        isUnavailableChatModelError(structuredError)
+        !/\b(tool_choice|tools?|function calling)\b.{0,60}\b(unsupported|not supported)\b|\b(unsupported|does not support)\b.{0,60}\b(tool_choice|tools?|function calling)\b/i.test(String(structuredError))
+        || isUnavailableChatModelError(structuredError)
         || isAgentModelFallbackExhaustedError(structuredError)
       ) {
         throw structuredError;
@@ -244,7 +241,6 @@ export const analyzeImagesToThreeSceneResult = async (input: {
       try {
         providerResult = await request({
           requestId: createRequestId(),
-          model: effectiveModel,
           stream: false,
           messages: [...messages, { role: 'system', content: THREE_SCENE_ANALYSIS_JSON_ONLY_PROMPT }],
           tools: [],
@@ -266,7 +262,6 @@ export const analyzeImagesToThreeSceneResult = async (input: {
         analysis = await repairSceneAnalysis({
           rawResponse: rawAnalysis,
           parseError,
-          model: effectiveModel,
           requestCompletion: request,
         });
       } catch (repairError) {

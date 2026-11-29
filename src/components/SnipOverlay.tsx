@@ -2,8 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
-import { getStoredDrawerSize } from '../features/drawerPrefs';
-import { getStoredTriggerMode } from '../features/triggerModel';
 import { acquireTimedLocalLock, localLockKeyPart } from '../features/localLock';
 
 export const SNIP_RESTORE_DRAWER_STORAGE_KEY = 'drawer_snip_restore_drawer';
@@ -21,17 +19,12 @@ export function SnipOverlay() {
 
 
   const recoverAfterSnip = async () => {
-    const size = getStoredDrawerSize();
-    const mode = getStoredTriggerMode();
     const restoreDrawer = localStorage.getItem(SNIP_RESTORE_DRAWER_STORAGE_KEY) === 'true';
     const frozenBackgroundPath = backgroundPathRef.current;
     backgroundPathRef.current = '';
     setBackgroundPath('');
     await invoke('recover_after_snip', {
       restoreDrawer,
-      width: size.width,
-      height: size.height,
-      mode,
       backgroundPath: frozenBackgroundPath || null,
     }).catch(() => invoke('hide_snip_window').catch(() => invoke('diagnostic_hide_window').catch(() => {})));
   };
@@ -110,15 +103,10 @@ export function SnipOverlay() {
       viewportHeight: window.innerHeight,
     };
     try {
-      const size = getStoredDrawerSize();
-      const mode = getStoredTriggerMode();
       const restoreDrawer = localStorage.getItem(SNIP_RESTORE_DRAWER_STORAGE_KEY) === 'true';
       await invoke('complete_snip_selection', {
         ...payload,
         restoreDrawer,
-        drawerWidth: size.width,
-        drawerHeight: size.height,
-        mode,
         backgroundPath: backgroundPathRef.current || null,
       });
     } catch (err) {
@@ -174,7 +162,7 @@ export function SnipOverlay() {
             <div className="absolute left-0 right-0 bottom-0 bg-black/38" style={{ top: selection.y + selection.h }} />
           </div>
           <div
-            className="absolute pointer-events-none rounded-[4px] outline outline-2 outline-emerald-400 -outline-offset-0 shadow-[0_0_0_1px_rgba(255,255,255,0.7)]"
+            className="absolute pointer-events-none rounded-[var(--ui-radius-small)] outline outline-2 outline-emerald-400 -outline-offset-0 shadow-[0_0_0_1px_rgba(255,255,255,0.7)]"
             style={{ left: selection.x, top: selection.y, width: selection.w, height: selection.h }}
           >
             <div className="absolute inset-0 bg-white/10" />

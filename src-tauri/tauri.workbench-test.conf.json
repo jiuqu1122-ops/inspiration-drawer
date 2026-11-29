@@ -1,0 +1,19 @@
+{
+  "identifier": "com.inspirationdrawer.workbench-test",
+  "productName": "Inspiration Drawer Workbench Test",
+  "mainBinaryName": "inspiration-drawer-workbench-test",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "installerHooks": null,
+        "startMenuFolder": "Inspiration Drawer Workbench Test"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": []
+    }
+  }
+}

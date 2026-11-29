@@ -30,24 +30,39 @@ export const resolveAvailableChatModels = (
   models.forEach(value => {
     const model = normalizeSupportedChatModel(value);
     const key = model.toLowerCase();
-    if (!model || seen.has(key)) return;
+    if (!model || isAutomaticChatModel(model) || seen.has(key)) return;
     seen.add(key);
     available.push(model);
   });
-  available.reverse();
 
-  const concreteModels = available.filter(model => !isAutomaticChatModel(model));
-  const automaticModels = available.filter(model => isAutomaticChatModel(model));
   const current = normalizeSupportedChatModel(currentModel);
-  const currentKey = current.toLowerCase();
-  // A non-empty remote catalog is authoritative. Only preserve a missing
-  // concrete selection while the catalog has not loaded successfully.
-  if (current && !seen.has(currentKey)) {
-    if (isAutomaticChatModel(current)) automaticModels.push(current);
-    else if (available.length === 0) concreteModels.push(current);
-  }
-  return [...concreteModels, ...automaticModels];
+  return !models.length && current && !isAutomaticChatModel(current) ? [current] : available;
 };
+
+const lastModelKey = 'drawer_chat_last_selected_model_v1';
+const lastModelChanged = 'drawer-chat-model-changed';
+
+export function readLastChatModel() {
+  try { return localStorage.getItem(lastModelKey) ?? ''; }
+  catch { return ''; }
+}
+
+export function rememberChatModel(value: string) {
+  const model = normalizeChatModelSelection(value);
+  if (!model || isAutomaticChatModel(model)) return;
+  try { localStorage.setItem(lastModelKey, model); }
+  catch { return; }
+  window.dispatchEvent(new Event(lastModelChanged));
+}
+
+export function subscribeLastChatModel(notify: () => void) {
+  window.addEventListener(lastModelChanged, notify);
+  window.addEventListener('storage', notify);
+  return () => {
+    window.removeEventListener(lastModelChanged, notify);
+    window.removeEventListener('storage', notify);
+  };
+}
 
 export const resolveChatRequestModel = (
   selectedModel?: string | null,

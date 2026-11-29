@@ -126,7 +126,7 @@ export const acknowledgeChatCompletion = async (requestId: string) => {
   }
 };
 
-export const requestChatCompletion = (input: {
+type ChatCompletionInput = {
   requestId: string;
   messages: Array<Record<string, unknown>>;
   tools: Array<Record<string, unknown>>;
@@ -138,14 +138,16 @@ export const requestChatCompletion = (input: {
   acknowledgeResult?: boolean;
   /** Preserve references already prepared by a dedicated canvas input pipeline. */
   preservePreparedMessages?: boolean;
-}) => {
+};
+
+const requestProviderCompletion = (input: ChatCompletionInput, conversationId?: string) => {
   const messages = input.preservePreparedMessages ? input.messages : protectChatProviderRequest({
     messages: input.messages,
     tools: input.tools,
     model: input.model,
   }).messages;
-  const invokeRequest = () => invoke<ChatProviderResult>('agent_openai_chat', {
-    request: {
+  const invokeRequest = () => {
+    const request = {
       requestId: input.requestId,
       messages,
       tools: input.tools,
@@ -153,8 +155,11 @@ export const requestChatCompletion = (input: {
       model: input.model,
       stream: input.stream !== false,
       usageContext: input.usageContext,
-    },
-  });
+    };
+    return conversationId !== undefined
+      ? invoke<ChatProviderResult>('desktop_harness_chat', { conversationId, request })
+      : invoke<ChatProviderResult>('agent_openai_chat', { request });
+  };
   const requestWithRecovery = invokeRequest().catch(async error => {
     const friendly = friendlyChatRequestError(error);
     if (!isRecoverableChatRequestError(friendly)) throw friendly;
@@ -174,5 +179,10 @@ export const requestChatCompletion = (input: {
     return result;
   });
 };
+
+export const requestChatCompletion = (input: ChatCompletionInput) => requestProviderCompletion(input);
+
+export const requestHarnessCompletion = (conversationId: string, input: ChatCompletionInput) =>
+  requestProviderCompletion(input, conversationId);
 
 export const cancelChatCompletion = (requestId: string) => invoke('agent_cancel_openai', { requestId });

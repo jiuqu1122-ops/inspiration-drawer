@@ -31,10 +31,6 @@ import { parseCanvasAspectRatioValue } from './canvasAiNodeLayout';
 export const CANVAS_AI_PROVIDER_STORAGE_KEY = 'drawer_canvas_ai_provider';
 export const CANVAS_AI_PROVIDER_DEFAULT_VERSION_STORAGE_KEY = 'drawer_canvas_ai_provider_default_version';
 export const CANVAS_AI_PROVIDER_DEFAULT_VERSION = 'xais-chat-default';
-export const CANVAS_AI_API_KEY_STORAGE_PREFIX = 'drawer_canvas_ai_api_key_';
-export const CANVAS_AI_NEW_API_VIDEO_KEY_STORAGE_KEY = 'drawer_canvas_ai_new_api_video_key';
-export const CANVAS_AI_ENDPOINT_STORAGE_KEY = 'drawer_canvas_ai_endpoint';
-export const CANVAS_AI_ENDPOINT_STORAGE_PREFIX = 'drawer_canvas_ai_endpoint_';
 export const CANVAS_AI_OPENAI_MODELS_STORAGE_KEY = 'drawer_canvas_ai_openai_models';
 export const CANVAS_AI_NEW_API_MODELS_STORAGE_KEY = 'drawer_canvas_ai_new_api_models';
 export const CANVAS_AI_XAIS_MODELS_STORAGE_KEY = 'drawer_canvas_ai_xais_models';
@@ -348,23 +344,6 @@ export const getCanvasAiEndpointForModels = (provider: CanvasAiProvider, endpoin
   return /\/v1$/i.test(base) ? base : `${base}/v1`;
 };
 
-export const getCanvasAiXaisUserProfileEndpoint = (endpoint: string) => {
-  const base = normalizeCanvasAiXaisEndpoint(endpoint)
-    .replace(/\/v1$/i, '')
-    .replace(/\/xais(?:\/userProfile)?$/i, '');
-  return `${base || XAIS_CHAT_ENDPOINT_DEFAULT}/xais/userProfile`;
-};
-
-const CANVAS_AI_XAIS_BALANCE_SCALE = 10000;
-export const formatCanvasAiXaisBalance = (balance?: number) => (
-  Number.isFinite(balance)
-    ? new Intl.NumberFormat('zh-CN', {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format((balance as number) / CANVAS_AI_XAIS_BALANCE_SCALE)
-    : '未知'
-);
-
 export const isCanvasAiXaisImageModel = (model: string) => {
   const normalized = normalizeXaisImage2Model(model);
   return XAIS_CHAT_IMAGE_MODEL_OPTIONS.some(option => option.value === normalized);
@@ -412,41 +391,4 @@ export const normalizeCanvasAiProvider = (provider?: string | null): CanvasAiPro
   CANVAS_AI_PROVIDER_VALUES.includes(provider as CanvasAiProvider)
     ? provider as CanvasAiProvider
     : CANVAS_AI_DEFAULT_PROVIDER
-);
-
-export const getStoredCanvasAiProvider = () => {
-  const storedProvider = localStorage.getItem(CANVAS_AI_PROVIDER_STORAGE_KEY);
-  return normalizeCanvasAiProvider(storedProvider);
-};
-
-export const getCanvasAiApiKeyStorageKey = (provider: CanvasAiProvider) => (
-  `${CANVAS_AI_API_KEY_STORAGE_PREFIX}${provider}`
-);
-export const getCanvasAiEndpointStorageKey = (provider: CanvasAiProvider) => (
-  `${CANVAS_AI_ENDPOINT_STORAGE_PREFIX}${provider}`
-);
-
-export const getStoredCanvasAiApiKey = (provider: CanvasAiProvider) => {
-  const scopedKey = localStorage.getItem(getCanvasAiApiKeyStorageKey(provider));
-  if (scopedKey !== null) return scopedKey;
-  return '';
-};
-
-export const getStoredCanvasAiEndpoint = (provider: CanvasAiProvider) => {
-  const scopedEndpoint = (localStorage.getItem(getCanvasAiEndpointStorageKey(provider)) || '').trim();
-  if (scopedEndpoint) return scopedEndpoint;
-  const storedProvider = normalizeCanvasAiProvider(localStorage.getItem(CANVAS_AI_PROVIDER_STORAGE_KEY));
-  const legacyEndpoint = (localStorage.getItem(CANVAS_AI_ENDPOINT_STORAGE_KEY) || '').trim();
-  if (storedProvider === provider && legacyEndpoint) return legacyEndpoint;
-  return getCanvasAiDefaultEndpoint(provider);
-};
-
-export const getCanvasAiApiKeyPlaceholder = (provider: CanvasAiProvider) => (
-  provider === 'xais-chat'
-    ? 'Xais / DCHAI API Key'
-    : provider === 'new-api'
-      ? 'New API Key'
-      : provider === 'mikoto'
-        ? 'Mikoto API Key'
-      : 'API Key'
 );

@@ -28,7 +28,7 @@ describe('real prototype delivery and conversation artifacts',()=>{
   });
   it('exposes prototype capability for semantic decisions and follow-ups without executing it',()=>{
     expect(getChatToolDefinitions('做个可以导入figma的交互原型').map(t=>t.function.name)).toContain('create_ui_prototype');
-    expect(getChatToolDefinitions('右边改小一点',false,false,false,0,false,false,'右边改小一点',false,false,true).map(t=>t.function.name)).toContain('create_ui_prototype');
+    expect(getChatToolDefinitions('右边改小一点',false,true,0,false,false,'右边改小一点',false,false,true).map(t=>t.function.name)).toContain('create_ui_prototype');
     expect(getChatToolDefinitions('你好').map(t=>t.function.name)).toContain('create_ui_prototype');
   });
   it('routes through the normal validation/execution boundary without Rhino access',async()=>{

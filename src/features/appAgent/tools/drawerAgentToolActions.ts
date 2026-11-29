@@ -481,6 +481,19 @@ if (name === 'analyze_inspiration') {
           }
           return [...resolved.values()];
         };
+        if (action === 'create_text_note') {
+          const content = typeof args.content === 'string' ? args.content.trim() : '';
+          const name = typeof args.name === 'string' ? args.name.trim() || '桌面便签' : '桌面便签';
+          if (content.length > 32000 || name.length > 120) throw new Error('便签标题或正文过长');
+          const folderId = String(args.folderId || '').trim() || undefined;
+          if (folderId && !foldersRef.current.some(folder => folder.id === folderId)) throw new Error('目标文件夹不存在');
+          const item: BufferItem = { id: createAssetId(), type: 'text', name, content, folderId, createdAt: Date.now() };
+          pushDrawerUndoSnapshot('新增桌面便签');
+          const created = await createFloatingNote(item, { topmost: args.enabled === true, silent: true });
+          if (!created) throw new Error('便签未能打开，请检查便签数量和窗口状态');
+          setItems(previous => [item, ...previous]);
+          return { action, itemId: item.id, noteLabel: created.noteLabel, name };
+        }
         const targets = await resolveDrawerTargets(targetIds);
         if (action === 'create_text') {
           const content = String(args.content || '').trim();
@@ -678,9 +691,11 @@ if (name === 'analyze_inspiration') {
 
       if (name === 'calendar_manage') {
         const action = String(args.action || '');
-        if (isCanvasModeRef.current) leaveCanvasToDrawer();
-        setActiveTab('calendar');
-        setIsOpen(true);
+        if (['open', 'jump_today', 'select_date', 'convert_text_notes_to_schedule'].includes(action)) {
+          if (isCanvasModeRef.current) leaveCanvasToDrawer();
+          setActiveTab('calendar');
+          setIsOpen(true);
+        }
         const requestedIds = Array.isArray(args.targetIds) ? args.targetIds.map(String) : [];
         const fallbackDrawerIds = hasSelectionSnapshot && snapshotSurface === 'drawer'
           ? snapshotSelectedIds
@@ -706,8 +721,26 @@ if (name === 'analyze_inspiration') {
           setCalendarMonth(new Date(new Date(date).getFullYear(), new Date(date).getMonth(), 1).getTime());
           return { action, activeDate: date };
         }
+        if (action === 'list_schedules') {
+          const nextDay = new Date(date);
+          nextDay.setDate(nextDay.getDate() + 1);
+          const events = calendarEvents.filter(({ schedule }) => schedule.startAt !== undefined
+            && schedule.startAt >= date && schedule.startAt < nextDay.getTime());
+          return { action, date, total: events.length, events: events.slice(0, 50).map(({ schedule, noteLabel }) => ({
+            scheduleId: schedule.id, noteLabel, text: schedule.text, startAt: schedule.startAt,
+            allDay: schedule.allDay, done: schedule.done, priority: schedule.priority,
+          })) };
+        }
+        const time = typeof args.time === 'string' ? args.time.trim() : '';
+        const withTime = (day: number, clock: string) => {
+          if (!clock) return day;
+          if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(clock)) throw new Error('请用 HH:mm 格式指定日程时间');
+          const [hours, minutes] = clock.split(':').map(Number);
+          return new Date(day).setHours(hours, minutes, 0, 0);
+        };
         if (action === 'add_schedule') {
           if (!text) throw new Error('日程内容不能为空');
+          const startAt = withTime(date, time);
           const requestedTargetLabel = String(args.noteLabel || calendarTargetNoteLabel || CALENDAR_NEW_NOTE_TARGET);
           const target = ensureCalendarScheduleNote(requestedTargetLabel);
           if (!target) throw new Error('没有可用的日程便签');
@@ -727,8 +760,8 @@ if (name === 'analyze_inspiration') {
             text,
             done: false,
             priority,
-            startAt: date,
-            allDay: true,
+            startAt,
+            allDay: !time,
             tagIds,
             sourceItemId: targetSnapshot.itemId,
             createdAt: now,
@@ -744,7 +777,7 @@ if (name === 'analyze_inspiration') {
           if (requestedTargetLabel === CALENDAR_NEW_NOTE_TARGET) setCalendarTargetNoteLabel(target.label);
           setCalendarSelectedDate(date);
           setCalendarMonth(new Date(new Date(date).getFullYear(), new Date(date).getMonth(), 1).getTime());
-          return { action, noteLabel: target.label, scheduleId: nextItem.id, text, date };
+          return { action, noteLabel: target.label, scheduleId: nextItem.id, text, date, startAt, allDay: nextItem.allDay };
         }
         if (action === 'update_schedule') {
           const noteLabel = String(args.noteLabel || '').trim();
@@ -755,7 +788,16 @@ if (name === 'analyze_inspiration') {
           const patch: Partial<FloatingNoteScheduleItem> = {};
           if (typeof args.done === 'boolean') patch.done = args.done;
           if (text) patch.text = text;
-          if (args.date !== undefined && args.date !== null) patch.startAt = date;
+          const hasTime = Object.prototype.hasOwnProperty.call(args, 'time');
+          if (args.date != null || hasTime) {
+            const existingStart = event.schedule.startAt;
+            const day = args.date != null || existingStart == null ? date : startOfLocalDay(existingStart);
+            const existingClock = existingStart != null && event.schedule.allDay === false
+              ? new Date(existingStart).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
+            const nextTime = hasTime ? time : existingClock;
+            patch.startAt = withTime(day, nextTime);
+            patch.allDay = !nextTime;
+          }
           if (args.priority) patch.priority = priority;
           if (tagId) patch.tagIds = [tagId];
           if (Object.keys(patch).length === 0) throw new Error('没有提供要修改的日程字段');

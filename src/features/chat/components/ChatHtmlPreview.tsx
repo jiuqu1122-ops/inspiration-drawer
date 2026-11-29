@@ -18,9 +18,10 @@ export type ChatHtmlPreviewProps = {
   onSelect: (id: string) => void;
   onFollowLatest: (follow: boolean) => void;
   onClose: () => void;
+  docked?: boolean;
 };
 
-export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversationId, onSelect, onFollowLatest, onClose }: ChatHtmlPreviewProps) {
+export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversationId, onSelect, onFollowLatest, onClose, docked = false }: ChatHtmlPreviewProps) {
   const artifact = (followLatest ? artifacts[artifacts.length - 1] : artifacts.find(item => item.id === selectedId)) || artifacts[artifacts.length - 1];
   const [mode, setMode] = useState<'preview' | 'code'>('preview');
   const [mobile, setMobile] = useState(false);
@@ -65,18 +66,19 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
     return () => window.clearInterval(timer);
   }, [live, artifact?.id, artifact?.streaming]);
   useEffect(() => {
+    if (docked) return;
     const resize = () => setPosition(previous => ({
       x: Math.max(8, Math.min(previous.x, window.innerWidth - (panelRef.current?.offsetWidth || 320) - 8)),
       y: Math.max(8, Math.min(previous.y, window.innerHeight - (panelRef.current?.offsetHeight || 320) - 8)),
     }));
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
-  }, []);
+  }, [docked]);
   const source = snapshot.id === artifact?.id ? snapshot.source : artifact?.source || '';
   const tooLarge = source.length > MAX_CHAT_HTML_LENGTH;
   const srcDoc = useMemo(() => source && !tooLarge ? buildChatHtmlPreviewDocument(source) : '', [source, tooLarge]);
   const startDrag = (event: PointerEvent<HTMLElement>) => {
-    if (expanded || event.button !== 0 || (event.target as HTMLElement).closest('button,select,input,label')) return;
+    if (docked || expanded || event.button !== 0 || (event.target as HTMLElement).closest('button,select,input,label')) return;
     dragRef.current = { ...position, pointerX: event.clientX, pointerY: event.clientY };
     event.currentTarget.setPointerCapture(event.pointerId);
     event.preventDefault();
@@ -114,14 +116,14 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
     catch (cause) { setError(String(cause || 'Figma 设计文件导出失败')); }
     finally { setExporting(false); }
   };
-  return createPortal(
-    <section ref={panelRef} className={`chat-html-preview ${expanded ? 'is-expanded' : ''}`} role="dialog" aria-label="Canvas HTML 预览"
-      style={expanded ? undefined : { left: position.x, top: position.y }}
+  const panel = (
+    <section ref={panelRef} className={`chat-html-preview ${docked ? 'is-docked' : expanded ? 'is-expanded' : ''}`} role={docked ? 'region' : 'dialog'} aria-label="Canvas HTML 预览"
+      style={expanded || docked ? undefined : { left: position.x, top: position.y }}
       onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose(); } }}>
       <header className="chat-html-preview__header" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={() => { dragRef.current = null; }} onPointerCancel={() => { dragRef.current = null; }}>
         <div className="chat-html-preview__title"><Code2 size={16} /><strong>Canvas</strong><span>交互预览</span></div>
         <div className="chat-html-preview__actions">
-          <button type="button" onClick={() => setExpanded(value => !value)} aria-label={expanded ? '还原预览窗口' : '展开预览窗口'}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
+          {!docked && <button type="button" onClick={() => setExpanded(value => !value)} aria-label={expanded ? '还原预览窗口' : '展开预览窗口'}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>}
           <button ref={closeRef} type="button" onClick={onClose} aria-label="关闭预览"><X size={15} /></button>
         </div>
       </header>
@@ -157,6 +159,7 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
       {captureNotice && <div className="chat-html-preview__prototype-info" role="status">{captureNotice}</div>}
       {error && <div className="chat-html-preview__error" role="alert">{error}</div>}
       <footer className="chat-html-preview__footer"><span>{artifact?.streaming ? '生成中 · 每秒更新' : !live ? '自动刷新已暂停' : '可直接点击页面进行交互'}</span><span title="预览脚本与应用隔离，不能访问本地文件、MCP 或联网 API。外部资源可能无法显示。">隔离预览 · 仅内联资源</span></footer>
-    </section>, document.body,
+    </section>
   );
+  return docked ? panel : createPortal(panel, document.body);
 }

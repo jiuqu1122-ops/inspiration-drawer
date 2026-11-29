@@ -1,4 +1,3 @@
-use crate::renderer_diagnostics::{window_action, WindowAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -437,12 +436,6 @@ impl BrowserExtensionManagerState {
             active.payload
         };
         materialize_browser_drag_data(app, &mut payload)?;
-        let drag_id = payload.drag_id.clone();
-        let _ = app.emit_to(
-            "edge",
-            "browser-extension-image-drop-committed",
-            json!({ "dragId": drag_id }),
-        );
         app.emit_to("main", "browser-extension-image-drop-committed", payload)
             .map_err(|error| error.to_string())?;
         Ok(true)
@@ -899,9 +892,6 @@ fn route_bridge_request(
                 &replaced_drag_id,
             );
         }
-        if let Some(edge_window) = app.get_webview_window("edge") {
-            let _ = window_action(&edge_window, WindowAction::Show, "route_bridge_request");
-        }
         emit_drag_lifecycle_event(&app, "browser-extension-image-drag-started", &drag_id);
         return (200, json!({ "ok": true, "dragId": drag_id }));
     }
@@ -1113,8 +1103,7 @@ fn copy_directory(source: &Path, target: &Path) -> Result<(), String> {
 
 fn emit_drag_lifecycle_event(app: &AppHandle, event: &str, drag_id: &str) {
     let payload = json!({ "dragId": drag_id });
-    let _ = app.emit_to("main", event, payload.clone());
-    let _ = app.emit_to("edge", event, payload);
+    let _ = app.emit_to("main", event, payload);
 }
 
 fn materialize_browser_drag_data(

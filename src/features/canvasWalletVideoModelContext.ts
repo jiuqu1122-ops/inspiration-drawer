@@ -1,3 +1,5 @@
+import { hasHistoricalLocalMediaRoute } from './canvasModel';
+export { hasHistoricalLocalMediaRoute } from './canvasModel';
 import type { AiCatalogModel,CloudImageModelsResult } from '../types/license';
 import {
   findAiCatalogModel,
@@ -143,7 +145,7 @@ export const resolveCanvasWalletVideoModelContext = (
   const persistedCandidates = ai?.providerCandidates || [];
   const persistedCandidate = selectRouteCandidate(persistedCandidates, ai);
   const serverDriven = credentialSource === 'wallet'
-    && ai?.credentialSource !== 'local'
+    && !hasHistoricalLocalMediaRoute(ai)
     && hasServerAiCatalog(snapshot);
 
   if (!serverDriven) {
@@ -210,7 +212,7 @@ export const reconcileCanvasWalletVideoModels = (
 ) => {
   let changed = false;
   const next = items.map(item => {
-    if (item.ai?.type !== 'video-generator' || item.ai.credentialSource === 'local') return item;
+    if (item.ai?.type !== 'video-generator' || hasHistoricalLocalMediaRoute(item.ai)) return item;
     const context = resolveCanvasWalletVideoModelContext(item.ai, snapshot, 'wallet');
     if (context.capabilityStatus !== 'resolved' || !context.canonicalModelId) return item;
     const selectedCandidate = context.selectedCandidate;

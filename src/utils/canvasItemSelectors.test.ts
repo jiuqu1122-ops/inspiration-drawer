@@ -13,6 +13,7 @@ import {
   getCanvasAiInputSourceCandidates,
   getCanvasAiOutputSize,
   getCanvasAiOutputDisplaySource,
+  getCanvasAiOutputThumbnailSource,
   getCanvasAiSuccessfulOutputs,
   getCanvasBufferItemNavPreview,
   getCanvasImageUpgradeFailureKey,
@@ -82,6 +83,11 @@ describe('canvas item selectors', () => {
       url: 'https://api.unmind.art/v1/ai/image-results/result.png',
       path: 'C:\\cache\\result.png',
     })).toBe('asset://converted/C:\\cache\\result.png');
+  });
+
+  it('uses the original animated GIF in an output tile with a static thumbnail', () => {
+    const url = 'https://api.example.test/v1/ai/image-results/loop.gif';
+    expect(getCanvasAiOutputThumbnailSource({ id: 'gif', status: 'success', url, thumbnail: 'asset://static.png' })).toBe(url);
   });
 
   it('preserves display, initial, original, and upgrade source rules', () => {

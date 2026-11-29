@@ -121,7 +121,7 @@ describe('drawer left resize actions and native contract', () => {
     expect(native.outerPosition).toHaveBeenCalledOnce();
     expect(native.scaleFactor).toHaveBeenCalledOnce();
     expect(handle.count() + eventWindow.count() + eventDocument.count()).toBe(0);
-    ctx.applyWindowBounds(1004, 612); frame(); await tick();
+    ctx.applyWindowBounds(984, 612); frame(); await tick();
     expect(resizes()).toHaveLength(2); // No post-gesture unanchored reapplication.
   });
 
@@ -147,7 +147,7 @@ describe('drawer left resize actions and native contract', () => {
   it('drains an earlier ordinary resize before collecting geometry, not concurrently', async () => {
     const previous = deferred();
     native.invoke.mockImplementation((command: string) => command === 'resize_drawer' ? previous.promise : Promise.resolve());
-    const ctx = context(); ctx.applyWindowBounds(980, 600); frame(); await tick();
+    const ctx = context(); ctx.applyWindowBounds(960, 600); frame(); await tick();
     actions.startResizingWidthImpl(ctx, down()); eventWindow.emit('pointerup', point(960, 800)); await tick();
     expect(native.outerPosition).not.toHaveBeenCalled();
     previous.resolve(); await tick();
@@ -208,7 +208,7 @@ describe('drawer left resize actions and native contract', () => {
     expect(resizes()).toEqual([['resize_drawer_anchored', { rightAnchorPx: 900, topAnchorPx: 0, widthPx: 900, heightPx: 600 }]]);
     expect(ctx.drawerWidthRef.current).toBe(720);
     expect(ctx.drawerHeightRef.current).toBe(480);
-    ctx.applyWindowBounds(740, 480); frame(); await tick();
+    ctx.applyWindowBounds(720, 480); frame(); await tick();
     expect(resizes()).toHaveLength(1);
   });
 
@@ -252,11 +252,11 @@ describe('drawer left resize actions and native contract', () => {
     expect(resizes()).toEqual([]);
   });
 
-  it('keeps normal height/right resize commands, subtracts the edge strip at minimum, and respects snip mode', async () => {
+  it('keeps normal height/right resize commands, preserves the requested width at minimum, and respects snip mode', async () => {
     const ctx = context();
-    ctx.applyWindowBounds(900, 560); frame(); await tick();
+    ctx.applyWindowBounds(880, 560); frame(); await tick();
     expect(resizes()).toEqual([['resize_drawer', { width: 880, height: 560 }]]);
-    ctx.applyWindowBounds(1020, 650, 'left'); frame(); await tick();
+    ctx.applyWindowBounds(1000, 650, 'left'); frame(); await tick();
     expect(resizes()[1]).toEqual(['resize_drawer_from_right', { width: 1000, height: 650 }]);
     ctx.snipMode.active = true; ctx.applyWindowBounds(1320, 800); frame(); await tick();
     expect(resizes()).toHaveLength(2);

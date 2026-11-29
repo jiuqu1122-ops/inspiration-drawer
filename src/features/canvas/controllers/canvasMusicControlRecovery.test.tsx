@@ -37,7 +37,7 @@ function controlScenario() {
     if (node?.ai) node.ai = { ...node.ai, ...patch };
     return node;
   };
-  const runTargetContext = { canvasItemsRef: ref } as Parameters<typeof runCanvasAiGeneratorTargetImpl>[0];
+  const runTargetContext = { canvasItemsRef: ref, canvasAiCredentialSource: 'wallet' } as Parameters<typeof runCanvasAiGeneratorTargetImpl>[0];
   const runNode = (id: string) => runCanvasAiGeneratorNodeImpl({
     activeCanvasIdRef, canvasItemsRef: ref, canvasAiRunTokensRef: tokens,
     canvasSessionItemsRef: sessions, getCanvasSessionItems: () => ref.current,

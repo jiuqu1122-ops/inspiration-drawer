@@ -14,6 +14,7 @@ function ImageSettingPicker({
   onChange,
   disabled,
   wide = false,
+  compact = false,
 }: {
   name: ChatImagePickerName;
   label: string;
@@ -24,6 +25,7 @@ function ImageSettingPicker({
   onChange: (value: string) => void;
   disabled: boolean;
   wide?: boolean;
+  compact?: boolean;
 }) {
   const selected = options.find(option => option.value === value) || options[0];
   const open = openPicker === name;
@@ -36,35 +38,37 @@ function ImageSettingPicker({
         onClick={() => setOpenPicker(open ? null : name)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        title={`${label}：${selected?.label || '自动'}`}
-        aria-label={`${label}：${selected?.label || '自动'}`}
+        title={`${label}：${selected?.label || '暂无可用项'}`}
+        aria-label={`${label}：${selected?.label || '暂无可用项'}`}
       >
         <span className="chat-image-setting-trigger__label">{label}</span>
-        <span className="chat-image-setting-trigger__value">{selected?.label || '自动'}</span>
+        <span className="chat-image-setting-trigger__value">{selected?.label || '暂无可用项'}</span>
         <ChevronDown size={12} className={open ? 'is-open' : ''} />
       </button>
       {open && (
         <div className="chat-image-setting-menu" role="listbox" aria-label={`选择${label}`}>
-          {options.map(option => (
-            <button
-              type="button"
-              role="option"
-              aria-selected={option.value === value}
-              className={option.value === value ? 'is-selected' : ''}
-              key={option.value || 'auto'}
-              onClick={() => {
-                onChange(option.value);
-                setOpenPicker(null);
-              }}
-              title={option.hint || option.label}
-            >
-              <span className="chat-model-option-copy">
-                <strong>{option.label}</strong>
-                {(option.meta || option.hint) && <small>{option.meta || option.hint}</small>}
-              </span>
-              {option.value === value && <Check size={12} />}
-            </button>
-          ))}
+          {options.map(option => {
+            const caption = compact && (option.meta === '账号额度' || option.meta === '智能匹配')
+              ? undefined : option.meta || option.hint;
+            return <button
+                type="button"
+                role="option"
+                aria-selected={option.value === value}
+                className={option.value === value ? 'is-selected' : ''}
+                key={option.value || 'auto'}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpenPicker(null);
+                }}
+                title={option.hint || option.label}
+              >
+                <span className="chat-model-option-copy">
+                  <strong>{option.label}</strong>
+                  {caption && <small>{caption}</small>}
+                </span>
+                {option.value === value && <Check size={12} />}
+              </button>;
+          })}
         </div>
       )}
     </div>
@@ -73,6 +77,7 @@ function ImageSettingPicker({
 
 export function ChatImageSettings({
   model,
+  compactModelList = false,
   modelOptions,
   onModelChange,
   aspectRatio,
@@ -92,6 +97,7 @@ export function ChatImageSettings({
   onOpenPickerChange,
 }: {
   model: string;
+  compactModelList?: boolean;
   modelOptions: ChatImageModelOption[];
   onModelChange: (value: string) => void;
   aspectRatio: string;
@@ -151,6 +157,7 @@ export function ChatImageSettings({
             onChange={onModelChange}
             disabled={busy}
             wide
+            compact={compactModelList}
           />
           <ImageSettingPicker
             name="aspect-ratio"

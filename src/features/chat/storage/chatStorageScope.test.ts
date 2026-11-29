@@ -25,6 +25,16 @@ describe('chat conversation scope isolation', () => {
     expect(chatConversationInScope(legacyRhino, 'desktop')).toBe(false);
     expect(chatConversationInScope(legacyRhino, 'rhino')).toBe(true);
   });
+
+  it('keeps new canvas history independent and leaves older shared conversations in Chat', () => {
+    const canvas = conversation('canvas-chat-conversation-work', 'Rhino 对话草稿');
+    const earlier = conversation('chat-conversation-earlier', 'Old work');
+    expect(chatConversationInScope(canvas, 'canvas')).toBe(true);
+    expect(chatConversationInScope(canvas, 'desktop')).toBe(false);
+    expect(chatConversationInScope(canvas, 'rhino')).toBe(false);
+    expect(chatConversationInScope(earlier, 'canvas')).toBe(false);
+    expect(chatConversationInScope(earlier, 'desktop')).toBe(true);
+  });
 });
 
 it('purges only the thumbnails of successfully deleted chats, including batch deletion',async()=>{

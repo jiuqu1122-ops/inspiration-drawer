@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import {
   DEFAULT_DESIGN_MEMORY_SETTINGS, memorySwitch,
   type DesignMemoryDraft, type DesignMemoryInvalidation, type DesignMemoryKind,
-  type DesignMemoryLease, type DesignMemoryPage, type DesignMemoryQuery,
+  type DesignMemoryLease, type DesignMemoryListFilter, type DesignMemoryPage, type DesignMemoryQuery,
   type DesignMemoryRecall, type DesignMemoryRecord, type DesignMemorySettings, type DesignMemoryTransport,
 } from './types';
 
@@ -141,8 +141,8 @@ export class DesignMemoryClient {
       && snapshot.settings && memorySwitch(snapshot.settings, record.kind).generation === memorySwitch(this.settings, record.kind).generation
     ));
   }
-  list(kind?: DesignMemoryKind, offset = 0, limit = 30) {
-    return this.transport<DesignMemoryPage>('design_memory_list', { kind: kind ?? null, offset, limit });
+  list(kind?: DesignMemoryKind, offset = 0, limit = 30, filter?: DesignMemoryListFilter) {
+    return this.transport<DesignMemoryPage>('design_memory_list', { kind: kind ?? null, offset, limit, ...(filter && { filter }) });
   }
   async correct(record: DesignMemoryRecord, content: string) {
     this.invalidate({ kinds: [record.kind], reason: 'edit' });

@@ -208,6 +208,10 @@ export type CanvasRifeEngineProgress = {
   progress?: number;
 };
 
+export const hasHistoricalLocalMediaRoute = (ai?: Pick<CanvasAiItemData, 'credentialSource' | 'providerCandidates'> | null) => (
+  ai?.credentialSource === 'local' || ai?.providerCandidates?.some(candidate => candidate.source === 'local') === true
+);
+
 export type CanvasAiItemData = {
   /** Pending music receipts are recovered by GET; never submit another paid POST. */
   musicClientRequestId?: string;

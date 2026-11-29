@@ -21,6 +21,8 @@ pub enum Request {
         action: String,
         #[serde(default)]
         use_in_current_conversation: bool,
+        #[serde(default)]
+        conversation_id: Option<String>,
     },
     Read {
         skill_id: String,
@@ -84,6 +86,12 @@ pub async fn github_skills_request(
         }
         requests.insert(request_id.clone(), cancel.clone());
     }
+    let session_authorized = if let Request::Install { conversation_id: Some(id), action, .. } = &request {
+        use crate::agent::desktop_harness::{desktop_harness_permission, HarnessPermission};
+        action == "install" && id.starts_with("chat-conversation-")
+            && desktop_harness_permission(window.clone(), app.clone(), app.state(), id.clone(), None)
+                .is_ok_and(|permission| permission == HarnessPermission::Full)
+    } else { false };
     let done = service.clone();
     let done_id = request_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -118,6 +126,7 @@ pub async fn github_skills_request(
                 skill_id,
                 action,
                 use_in_current_conversation,
+                ..
             } => serde_json::to_value(service.store.install(
                 &remote()?,
                 &preview_id,
@@ -125,7 +134,7 @@ pub async fn github_skills_request(
                 &action,
                 &cancel,
                 |message| {
-                    confirm(&format!(
+                    session_authorized || confirm(&format!(
                         "{message}\n会话使用：{}",
                         if use_in_current_conversation {
                             "用户确认安装后还将请求在当前对话使用此固定技能；不覆盖已选其他技能。"

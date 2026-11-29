@@ -4,12 +4,20 @@
 
 ## 下载
 
-当前已发布版本：**9.0.8**
+当前已发布版本：**10.0.0**
 
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v9.0.8/Inspiration.Drawer_9.0.8_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v9.0.8)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.0/Inspiration.Drawer_10.0.0_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.0)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.0.0 更新
+
+- **内置图片和 UI 设计插件**。安装后可以从对话首页或插件工作区直接打开。
+- **首页快捷入口**。长按可以移除入口，点加号可以添加日程、便签等侧边栏组件，也可以添加已安装的插件。
+- **开源许可与声明**。在「帮助与关于」查看 DeepSeek Harness 和内置插件的许可证。
+- **对话调用应用功能**。可以在对话中创建日程和便签，以及调用支持的应用功能。
+- **画布生图和通知**。画布根据服务端模型能力显示输出格式。点击生图完成通知可以打开画布。
 
 ## 9.0.8 更新
 

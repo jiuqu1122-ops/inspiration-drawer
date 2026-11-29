@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Github, LoaderCircle, RefreshCw, X } from 'lucide-react';
+import { ChevronDown, Github, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { inspectGithubSkills, installGithubSkill, manageGithubSkill, refreshGithubSkills, type GithubSkillInspection, type GithubSkillPackage, type InstalledGithubSkill } from '../skills/githubSkillClient';
 import { selectChatSkill } from '../skills/chatSkills';
 
@@ -18,8 +18,13 @@ export function GithubSkillDetails({ value }: { value: GithubSkillPackage }) {
     <details><summary>完整文件清单与校验信息</summary><ul>{value.files.map(f => <li key={f.path}><code>{f.path}</code> · {f.size} B<small>{f.sha256 ? `SHA256 ${f.sha256}` : `Git blob ${f.blob}`}</small></li>)}</ul></details>
   </div>;
 }
-export function GithubSkillManager({ conversationId, selectedId, onChange }: { conversationId: string; selectedId?: string; onChange: () => void }) {
-  const [open, setOpen] = useState(false);
+export function GithubSkillManager({ conversationId, selectedId, onChange, open, onOpenChange }: {
+  conversationId: string;
+  selectedId?: string;
+  onChange: () => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const [url, setUrl] = useState(''); const [reference, setReference] = useState(''); const [directory, setDirectory] = useState('');
   const [list, setList] = useState<InstalledGithubSkill[]>([]);
   const [inspection, setInspection] = useState<GithubSkillInspection | null>(null);
@@ -51,16 +56,21 @@ export function GithubSkillManager({ conversationId, selectedId, onChange }: { c
   const update = (p: InstalledGithubSkill) => run('正在检查更新，不会静默替换…', async signal => {
     const result = await inspectGithubSkills(`https://github.com/${p.package.repository}`, p.package.originalRef, p.package.directory, signal);
     if (result.commit === p.package.commit) { setInspection(null); setNotice('当前已是该 ref 的最新版本。固定 commit ref 不会跟随分支更新。'); return; }
-    setAction('update'); setInspection(result); setOpen(true);
+    setAction('update'); setInspection(result); onOpenChange(true);
   });
+  if (!open && !list.length && !inspection && !busy && !error && !notice) return null;
   return <section className="github-skills" aria-label="GitHub 技能管理">
-    <div className="github-skills__heading"><span><Github size={14} />GitHub Skills</span><button type="button" disabled={!!busy} onClick={() => setOpen(v => !v)}><Download size={12} />从 GitHub 安装</button></div>
-    {open && <div className="github-skills__source">
-      <label>公开仓库或技能目录链接<input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://github.com/owner/repo" disabled={!!busy} /></label>
-      <div className="github-skills__fields"><label>ref（可选）<input value={reference} onChange={e => setReference(e.target.value)} placeholder="默认分支 / feature/a / tag / commit" disabled={!!busy} /></label><label>技能目录（可选）<input value={directory} onChange={e => setDirectory(e.target.value)} placeholder="skills/example" disabled={!!busy} /></label></div>
-      <small>不需要 Git 或 Token。歧义链接请用仓库根链接和明确 ref；不假定默认分支名。</small>
-      <button className="is-primary" type="button" disabled={!!busy || !url.trim()} onClick={() => void check()}>检查仓库</button>
-    </div>}
+    {open && <form className="github-skills__source" onSubmit={event => {
+      event.preventDefault();
+      if (!busy && url.trim()) void check();
+    }}>
+      <label>公开仓库或技能目录链接<input autoFocus value={url} onChange={event => setUrl(event.target.value)} placeholder="https://github.com/owner/repo" disabled={!!busy} /></label>
+      <div className="github-skills__fields">
+        <label>ref（可选）<input value={reference} onChange={event => setReference(event.target.value)} placeholder="分支 / 标签 / commit" disabled={!!busy} /></label>
+        <label>技能目录（可选）<input value={directory} onChange={event => setDirectory(event.target.value)} placeholder="skills/example" disabled={!!busy} /></label>
+      </div>
+      <button className="is-primary" type="submit" disabled={!!busy || !url.trim()}>检查仓库</button>
+    </form>}
     {busy && <div className="github-skills__status" role="status"><LoaderCircle size={13} className="chat-spin" /><span>{busy}</span><button type="button" onClick={() => controller.current?.abort()}><X size={12} />取消</button></div>}
     {error && <p className="chat-agent-panel__error" role="alert">{error}</p>}
     {notice && <p className="chat-agent-panel__notice" role="status">{notice}</p>}
@@ -73,17 +83,32 @@ export function GithubSkillManager({ conversationId, selectedId, onChange }: { c
           {action === 'update' && previous && <p>旧版本 {previous.commit.slice(0, 12)} → {p.commit.slice(0, 12)}；新增/改动 {changed} 个，删除 {previous.files.filter(f => !p.files.some(n => n.path === f.path)).length} 个文件。旧版保留可回退。</p>}
           <button type="button" className="is-primary" disabled={!!busy} onClick={() => void install(p)}>{action === 'update' ? '确认更新…' : '确认安装…'}</button></article>;
       })}</div>}
-    <div className="github-skills__installed"><strong>已安装（{list.length}）</strong>
-      {!list.length && <p className="chat-agent-panel__empty">尚未安装 GitHub 技能。也可在 Chat 中让 AI 帮你寻找并检查。</p>}
-      {list.map(p => <article className="github-skills__installed-item" key={p.package.id}>
-        <button className="github-skills__title" type="button" onClick={() => setDetail(v => v === p.package.id ? '' : p.package.id)}><strong>{p.package.name}</strong><small>{p.enabled ? '已启用' : '已禁用'} · {p.package.commit.slice(0, 12)}{selectedId === p.package.id ? ' · 本会话选用' : ''}</small></button>
-        <small>{p.package.repository} / {p.package.directory || '根目录'} · {compatibilityLabel(p.package.compatibility.level)}</small>
-        <div className="github-skills__buttons"><button type="button" disabled={!!busy || !p.enabled} onClick={() => { selectChatSkill(conversationId, p.package.id); onChange(); }}>本会话使用</button>
-          <button type="button" disabled={!!busy} onClick={() => void manage(p, p.enabled ? 'disable' : 'enable')}>{p.enabled ? '禁用' : '启用'}</button>
-          <button type="button" disabled={!!busy} onClick={() => void update(p)}><RefreshCw size={11} />检查更新</button>
-          <button type="button" disabled={!!busy} onClick={() => void manage(p, 'uninstall')}>卸载…</button></div>
-        {detail === p.package.id && <><GithubSkillDetails value={p.package} /><small>安装时间：{new Date(p.package.installedAt).toLocaleString()}</small>{p.versions.filter(v => v !== p.package.commit).map(v => <button key={v} type="button" disabled={!!busy} onClick={() => void manage(p, 'rollback', v)}>回退到 {v.slice(0, 12)}…</button>)}</>}
-      </article>)}
-    </div>
+    {list.length > 0 && <div className="github-skills__installed">
+      <h3>GitHub 技能</h3>
+      {list.map(p => {
+        const expanded = detail === p.package.id;
+        const selected = selectedId === p.package.id;
+        return <article className="github-skills__installed-item" key={p.package.id}>
+          <div className="github-skills__row">
+            <button className="github-skills__title" type="button" aria-expanded={expanded} onClick={() => setDetail(expanded ? '' : p.package.id)}>
+              <Github size={14} aria-hidden="true" />
+              <span><strong>{p.package.name}</strong><small>{p.enabled ? '已启用' : '已禁用'} · {p.package.commit.slice(0, 12)}</small></span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+            <button type="button" aria-pressed={selected} disabled={!!busy || !p.enabled} onClick={() => { selectChatSkill(conversationId, p.package.id); onChange(); }}>{selected ? '本会话选用' : '本会话使用'}</button>
+          </div>
+          {expanded && <>
+            <GithubSkillDetails value={p.package} />
+            <small>安装时间：{new Date(p.package.installedAt).toLocaleString()}</small>
+            <div className="github-skills__buttons">
+              <button type="button" disabled={!!busy} onClick={() => void manage(p, p.enabled ? 'disable' : 'enable')}>{p.enabled ? '禁用' : '启用'}</button>
+              <button type="button" disabled={!!busy} onClick={() => void update(p)}><RefreshCw size={11} />检查更新</button>
+              <button type="button" disabled={!!busy} onClick={() => void manage(p, 'uninstall')}>卸载…</button>
+              {p.versions.filter(v => v !== p.package.commit).map(v => <button key={v} type="button" disabled={!!busy} onClick={() => void manage(p, 'rollback', v)}>回退到 {v.slice(0, 12)}…</button>)}
+            </div>
+          </>}
+        </article>;
+      })}
+    </div>}
   </section>;
 }

@@ -1,3 +1,5 @@
+export const DRAWER_ITEM_DRAG_TYPE = 'application/drawer-item-id';
+
 const decodeHtmlEntities = (value: string) => {
   if (typeof document !== 'undefined') {
     const textarea = document.createElement('textarea');

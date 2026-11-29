@@ -145,14 +145,14 @@ fn token_cache_lifetime(response: &EmailVerificationResponse) -> Duration {
     Duration::from_secs(seconds.saturating_sub(margin))
 }
 
+pub(crate) fn cloud_account_subject(token: &str) -> Option<String> {
+    let bytes = general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("sub")?.as_str().map(str::to_owned)
+}
+
 pub(crate) fn cloud_tokens_same_account(original: &str, current: &str) -> bool {
-    let subject = |token: &str| -> Option<String> {
-        let bytes = general_purpose::URL_SAFE_NO_PAD
-            .decode(token.split('.').nth(1)?)
-            .ok()?;
-        let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        claims.get("sub")?.as_str().map(str::to_owned)
-    };
+    let subject = cloud_account_subject;
     match (subject(original), subject(current)) {
         (Some(a), Some(b)) => a == b,
         _ => true,
@@ -433,6 +433,35 @@ struct CreditRedemptionResponse {
 pub struct CreditRedemptionResult {
     redeemed_credits: String,
     account: CloudAccountSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMusicGenerationRequest {
+    client_request_id: String,
+    model: String,
+    prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum CanvasLayerSelection {
+    Point { x: f64, y: f64 },
+    Rect { x: f64, y: f64, width: f64, height: f64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCanvasLayerRequest {
+    client_request_id: String,
+    operation: String,
+    image: String,
+    prompt: String,
+    expected_credits: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_credits_per_output_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<CanvasLayerSelection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2155,6 +2184,20 @@ async fn post_cloud_with_bearer<T: for<'de> Deserialize<'de>>(
     .await
 }
 
+pub(crate) async fn wallet_web_search<T: for<'de> Deserialize<'de>>(
+    app_handle: &tauri::AppHandle,
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+    expected_account: Option<&str>,
+) -> Result<T, String> {
+    let token = cloud_access_token(app_handle).await?;
+    if expected_account.is_some_and(|expected| cloud_account_subject(&token).as_deref() != Some(expected)) {
+        return Err("钱包账户已切换，请重新打开 DSH Web。".into());
+    }
+    post_cloud_with_bearer_timeout(app_handle, path, &token, body, timeout).await
+}
+
 async fn post_cloud_with_bearer_timeout<T: for<'de> Deserialize<'de>>(
     app_handle: &tauri::AppHandle,
     path: &str,
@@ -2764,7 +2807,7 @@ pub async fn redeem_credit_code(
 }
 
 #[tauri::command]
-pub async fn generate_cloud_music(app_handle: tauri::AppHandle, request: serde_json::Value) -> Result<serde_json::Value, String> {
+pub async fn generate_cloud_music(app_handle: tauri::AppHandle, request: CloudMusicGenerationRequest) -> Result<serde_json::Value, String> {
     let access_token = cloud_access_token(&app_handle).await.map_err(|error| music_not_submitted_before_request(&error))?;
     post_cloud_with_bearer_timeout::<serde_json::Value>(&app_handle, "/v1/ai/music/generations", &access_token, &request, std::time::Duration::from_secs(900)).await
 }
@@ -2905,7 +2948,7 @@ pub async fn cloud_canvas_layer_catalog(app_handle: tauri::AppHandle) -> Result<
 }
 
 #[tauri::command]
-pub async fn submit_cloud_canvas_layer(app_handle: tauri::AppHandle, request: serde_json::Value) -> Result<serde_json::Value, String> {
+pub async fn submit_cloud_canvas_layer(app_handle: tauri::AppHandle, request: CloudCanvasLayerRequest) -> Result<serde_json::Value, String> {
     let token = cloud_access_token(&app_handle).await?;
     post_cloud_with_bearer_timeout(&app_handle, "/v1/ai/canvas-layers", &token, &request, Duration::from_secs(17 * 60)).await
 }
@@ -3233,7 +3276,7 @@ mod tests {
         normalize_cloud_image_references, parse_cloud_image_reference, parse_retry_after,
         validate_display_name, validate_email, CloudCreditUsageResult, CloudImageGenerationRequest,
         CloudImageModelsResponse, CloudImageReference, CloudVideoGenerationRequest, CloudImageGenerationLookup,
-        EmailSyncRequestError,
+        CloudCanvasLayerRequest, CloudMusicGenerationRequest, EmailSyncRequestError,
     };
     use base64::Engine as _;
     use std::fs;
@@ -3286,6 +3329,41 @@ mod tests {
     }
 
     #[test]
+    fn strips_stale_credentials_without_changing_music_or_layer_billing_inputs() {
+        use serde_json::json;
+
+        let music = json!({"clientRequestId": "music-fixture", "model": "from-catalog", "prompt": "piano"});
+        let mut stale = music.clone();
+        stale["apiKey"] = json!("fixture");
+        stale["baseUrl"] = json!("https://provider.invalid");
+        let request: CloudMusicGenerationRequest = serde_json::from_value(stale).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), music);
+
+        for selection in [
+            json!(null),
+            json!({"kind": "point", "x": 0.2, "y": 0.4}),
+            json!({"kind": "rect", "x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4}),
+        ] {
+            let mut layer = json!({
+                "clientRequestId": "layer-fixture", "operation": "split", "image": "reference-images/fixture",
+                "prompt": "split", "expectedCredits": "35", "expectedCreditsPerOutputImage": "5",
+            });
+            if !selection.is_null() {
+                layer["operation"] = json!("edit");
+                layer["selection"] = selection;
+            }
+            let mut stale = layer.clone();
+            stale["headers"] = json!({"Authorization": "fixture"});
+            stale["providerChannelId"] = json!("old-channel");
+            if let Some(selected) = stale.get_mut("selection") {
+                selected["apiKey"] = json!("fixture");
+            }
+            let request: CloudCanvasLayerRequest = serde_json::from_value(stale).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), layer);
+        }
+    }
+
+    #[test]
     fn strips_legacy_wallet_route_hints_from_image_requests() {
         let request: CloudImageGenerationRequest = serde_json::from_value(serde_json::json!({
             "clientRequestId": "canvas-image-request-1",
@@ -3307,7 +3385,7 @@ mod tests {
     }
 
     #[test]
-    fn video_submission_receipt_keeps_the_request_id_and_accepts_legacy_responses() {
+    fn wallet_video_submission_receipt_keeps_the_request_id_and_accepts_legacy_responses() {
         let mut response = serde_json::json!({
             "results": [], "provider": "managed", "model": "minimax-h3", "chargedCredits": "0",
             "requestId": "wallet-video-request-id"

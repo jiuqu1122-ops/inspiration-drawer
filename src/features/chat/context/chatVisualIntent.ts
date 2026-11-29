@@ -43,6 +43,20 @@ export const isVisualRevisionFollowup = (text: string) => {
   );
 };
 
+export function isAnimatedGifRequest(text: string): boolean {
+  const current = latestVisualInstruction(text);
+  if (defersVisualGeneration(current) || isImagePromptTextRequest(current)
+    || /(?:怎么|如何|怎样|why|what is|how to).{0,16}(?:制作|生成|create|make|generate)?[^，。；！？]{0,12}(?:动图|GIF)/i.test(current)
+    || /(?:动图|\bGIF\b).{0,18}(?:的代码|示例代码|教程|制作步骤)/i.test(current)) return false;
+  const gif = '(?:动图|动态图片|动画图片|(?:animated\\s+)?gifs?\\b)';
+  const excluded = new RegExp(`(?:不要|别|无需|不用|不需要|instead of|no)\\s*(?:生成|做|用|出)?\\s*${gif}`, 'i');
+  if (excluded.test(current)) return false;
+  const produce = '(?:生成|制作|做成|做|输出|出|转成|导出|渲染|来|给我|变成|create|make|generate|render|export|convert.{0,60}to)';
+  return new RegExp(`${produce}[^，。；！？,;!?\\n]{0,55}?${gif}`, 'i').test(current)
+    || new RegExp(`(?:需要|想要|要)(?:一[张个幅份]|一个)?\\s*${gif}`, 'i').test(current)
+    || new RegExp(`\\b${gif}\\s+(?:please|version)\\b`, 'i').test(current);
+}
+
 /** Evaluate the latest user instruction, never a stale generation request above it. */
 export const latestVisualInstruction = (text: string) => text.split(/\n\n\[Rhino /)[0].trim();
 

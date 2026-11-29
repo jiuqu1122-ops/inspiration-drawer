@@ -205,7 +205,7 @@ function referenceRunScenario(capabilities: AiModelCapabilities, savedCapabiliti
   const inputContext: Parameters<typeof getCanvasImageInputsForNodeImpl>[0] = {
     canvasAiProvider: 'new-api', getCanvasAiErrorSummary: message => message || '', getCanvasImageInputBufferItemsForNode: readReferences,
     prepareCanvasAiInputSource: async item => ({ source: item.url || '', remoteFallback: undefined, usedRemoteFirst: false }),
-    uploadWalletReferenceInputs: upload, uploadXaisReferenceInputs: vi.fn(async sources => sources),
+    uploadWalletReferenceInputs: upload,
     publishLocalAiInputs: vi.fn(async sources => ({ urls: sources, shareIds: [] })), stopTemporaryReferenceShares: vi.fn(async () => {}),
   };
   type PrepareReferences = Parameters<typeof runCanvasAiGeneratorTargetImpl>[0]['getCanvasImageInputsForNode'];
@@ -281,16 +281,16 @@ describe('live published references through media reading and actual generation'
     expect(state.target.ai?.status).toBe('success');
   });
 
-  it('keeps local candidates independent of disabled server capabilities', async () => {
+  it('retains local references for history and refuses their execution before upload or billing', async () => {
     const state = referenceRunScenario({ supportsReferenceImages: false, maxReferenceImages: 0 }, { supportsReferenceImages: true, maxReferenceImages: 3 });
     state.target.ai!.credentialSource = 'local';
     state.target.ai!.providerCandidates![0].source = 'local';
     expect(state.readReferences(state.target)).toHaveLength(1);
-    state.context.canvasAiCredentialSource = 'local';
     state.context.canvasAiApiKey = 'fixture-key';
     await state.run();
     expect(state.upload).not.toHaveBeenCalled();
-    expect(generateCanvasAiProviderImages).toHaveBeenCalledWith(expect.objectContaining({ cloudWallet: false, inputImages: ['https://fixture.test/reference-0.png'] }));
-    expect(state.target.ai?.status).toBe('success');
+    expect(generateCanvasAiProviderImages).not.toHaveBeenCalled();
+    expect(state.target.ai?.error).toContain('重新选择钱包模型');
+    expect(state.prepare).not.toHaveBeenCalled();
   });
 });

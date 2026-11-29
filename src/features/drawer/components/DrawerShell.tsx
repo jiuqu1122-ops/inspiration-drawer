@@ -1,29 +1,329 @@
 import { invoke } from '@tauri-apps/api/core';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { AnimatePresence,motion } from 'framer-motion';
-import { X } from 'lucide-react';
+import { Archive, Cable, CalendarDays, Camera, ChevronRight, FilePlus2, FolderPlus, Gift, Globe2, ImagePlus, Info, Layers3, Link2, List, LocateFixed, LogOut, PanelLeft, Plus, QrCode, ScanLine, Settings, SquarePen, StickyNote, Sun, Trash2, Wallet, Workflow } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clamp } from '../../common';
+import { APP_DISPLAY_NAME, APP_ICON_URL } from '../../../app/appBrand';
+import { DrawerAssetWindow } from './DrawerAssetWindow';
 import { DrawerMain } from './DrawerMain';
-import { DrawerSidebar } from './DrawerSidebar';
+import { DrawerSidebar, type DrawerSidebarScope } from './DrawerSidebar';
+import { useWorkbenchWindowMaximized, WorkbenchRail, WorkbenchWindowControls, WorkbenchWindowResizeHandles, type WorkbenchPage, type WorkbenchPanel } from './WorkbenchRail';
+import { useWorkbenchPluginCatalog, WorkbenchPluginList, WorkbenchPluginWorkspace, type WorkbenchPluginDraft } from './WorkbenchPluginWorkspace';
+import { WorkbenchPluginAdaptation } from './WorkbenchHarnessSettings';
+import type { BrowserOpenRequest } from '../../chat/components/ChatWorkbenchPreview';
+import type { ChatHostProps } from '../../chat/components/ChatHost';
+import { WorkbenchAutomation } from './WorkbenchAutomation';
+import { CmfWorkbench } from '../../cmf/CmfWorkbench';
+import { getOriginalMediaSource } from '../../mediaSources';
+import type { BufferItem } from '../../../types';
+import { requestAutomationConversation, type AutomationEditorPreset } from '../drawerAutomation';
+import { startOfLocalDay } from '../../calendarModel';
+import { chatBrowserBookmarkLabel, useChatBrowserBookmarks } from '../../chat/storage/chatBrowserBookmarks';
+import type { WorkbenchAccountMenuOptions } from './WorkbenchAccountMenu';
+import type { WorkbenchAppearance } from './WorkbenchSettings';
 
 
 
 export type DrawerShellScope = Record<string, any>;
 
-export function DrawerShell({ scope, canvasItemsRef }: { scope: DrawerShellScope; canvasItemsRef: { current: any[] } }) {
-  const { activateSearch, activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, activeDrawerAiClassificationLabel, activeFolderId, activeSettingCategory, activeTab, activeThreeSceneId, activeThreeSceneIdRef, addCalendarScheduleItem, addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasSearchMediaCandidate, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, addChatMediaToCanvas, addWebImageCollectorTag, agentCustomApiKey, agentCustomBaseUrl, agentCustomProvider, agentCustomSaving, agentModels, agentModelsLoading, aiGeneratedImageFolderIds, analyzeCanvasThreeSceneNode, applyCanvasScaleStyles, appVersion, assetWindowOffset, assignDrawerImageToCanvasWorkflowSlot, assignSelectedImagesToCanvasWorkflowSlot, autoAiAnalysisProgress, autoScrollCanvasNearEdge, beginDrawerTextEditUndo, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, broadcastFloatingNoteTextUpdate, broadcastFloatingNoteTitleUpdate, buildCanvasAgentSelectedItems, calendarDraftPriority, calendarDraftText, calendarEvents, calendarEventsByDay, calendarMonth, calendarMonthDays, calendarNotificationsEnabled, calendarOpenCount, calendarPageStyle, calendarScheduleNoteOptions, calendarSelectedDate, calendarTagFilter, calendarTagFilterLabel, calendarTagOptions, calendarTargetNoteLabel, cancelByokCustomization, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_GENERATED_LIST_RENDER_LIMIT, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, canvasAiApiKey, canvasAiCanRefreshModels, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiEndpoint, canvasAiExpandedOutputNodeIds, canvasAiHasApiCredential, canvasAiHeadersText, canvasAiNewApiVideoKey, canvasAiOpenAiModelError, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiRemoteModelCount, canvasAiRemoteModelEmptyHint, canvasAiUnifiedImageModelOptions, canvasAiUsesCloudImageModels, canvasAiXaisBalance, canvasAiXaisBalanceText, canvasBrushEditor, canvasClipboardRef, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasContextMenu, canvasDrawerSourceItemIds, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasListItems, canvasNavigatorPanelRef, canvasNavItems, canvasPanRef, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasPromptOptimizingId, canvasRailItems, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasScaleRef, canvasSearchCandidateLimit, canvasSearchMediaResults, canvasSelectedBounds, canvasSelectedIds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasShortcut, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizeRef, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasToolbarRef, canvasToolbarTop, canvasTrashCount, canvasUploadInputRef, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowFileInputRef, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowSingleEditGroupIds, canvasWorkflowSlotPickTarget, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, cardMediaHeight, cardWidth, centerCanvasItemInView, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, checkCanvasAiXaisBalance, checkLocalVisionModelStatus, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, chooseReferenceImageForCollector, clearIdleAutoClose, clearWebImageCollectorTags, closeAllFloatingNotes, closeCanvasPresetEditor, closeCanvasWorkflowManager, closeFloatingNoteByLabel, closeFolderModal, closeTimerRef, closeWebImageCollector, cloudAccount, cloudAccountSyncError, collapseCanvasWorkflowGroup, collectWebImagesToDrawer, commitCanvasAiPromptDraft, commitCanvasScaleSoon, commitCanvasTextDraft, commitCanvasTextOutputDraft, commitQuickText, completeChatBatchCanvasGroup, confirmCloudAccountLogout, connectCanvasItemsToGenerator, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasItemsToAvailableClipboards, copyCanvasTextOutput, createBlankFloatingNote, createCanvasGroup, createChatBatchCanvasGroup, createFloatingNote, createFolderAndMoveSelected, createNewCanvasPage, creditRedemptionCode, creditRedemptionError, customCanvasAiPromptPresets, customCanvasWorkflows, deferredSearchQuery, deletedCanvasItems, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, displayItems, downloadBufferItems, downloadCanvasItemsByIds, draggingItemId, dragOverFolderId, DRAWER_TOOL_BUTTON_BASE_CLASS, DRAWER_VIRTUALIZATION_THRESHOLD, drawerAgentSelectedItems, drawerAiAnalysisSummary, drawerAiClassificationDimension, drawerAiClassificationGroups, drawerAssetQueryKey, drawerCardActionContext, drawerClassificationView, drawerFolderSidebarWidth, drawerHeight, drawerScopedItems, drawerScrollNode, drawerShellClassName, drawerShellTransform, drawerSidebarClassName, drawerState, eagleImportMode, eagleImportStatus, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiProvider, ENABLE_THREE_SCENE_CREATION, enableCanvasWorkflowSingleEditForItem, endDrawerTextEditUndo, endThreeSceneInteraction, ensureMediaThumbnail, enterCanvasMode, executeChatTool, exitThreeSceneInteraction, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fillChatBatchCanvasSlot, filteredCalendarEvents, finishMainDrawerPress, fitCanvasViewToItems, focusFloatingNote, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folderRailHeight, folders, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, generatedImageCachePendingIdsRef, generateQueryAndCollectFromReference, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemNavPreview, getCanvasItemRenderedBox, getCanvasPrimaryImageItem, getQuickAccessVisual, getStableCanvasImageSource, handleAddFolder, handleAppUpdatePromptClick, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, handleCloseTextInput, handleDrawerCardWheel, handleDrawerFolderPointerEnter, handleDrawerFolderPointerLeave, handleDrawerFolderPointerUp, handleDrawerItemDragLeaveFolder, handleDrawerItemDragOverFolder, handleDrawerItemDropToFolder, handleDrawerItemSelect, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, handleExportSelectedItems, handleOpenFolderModal, handleOpenTextInput, handleRecordShortcut, handleTogglePin, hasLocalXaisAccount, hasMoreAssets, hasRemoteImageSearch, importCanvasTemplateFile, importFromEagle, importFromEagleLibrary, installOllamaSilently, isAssetPageLoading, isAutoStart, isAutoStartChanging, isByokUnlocked, isCanvasAiLicenseManaged, isCanvasAiPanelOpen, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPointerInsideRef, isCanvasPresetEditorOpen, isCanvasSpacePressedRef, isCanvasTrashOpen, isCanvasWorkbenchActive, isCanvasWorkbenchMode, isCanvasWorkflowManagerOpen, isCheckingAppUpdate, isCloudAccountLoading, isCloudAccountLoggingOut, isCollectingWebImages, isCreatingBlankNote, isDark, isDataLoaded, isDrawerActive, isDrawerAgentOpen, isDrawerAiClassificationMode, isDrawerWorkbenchActive, isDrawerWorkbenchMode, isFolderSidebarLayout, isGeneratingWebImageQuery, isInstallingOllama, isInvalidFolderMoveTarget, isLicenseGateActive, isLicenseLoading, isLoadingCanvasTrash, isLocalVisionModelChecking, isMainWorkbenchActive, isMainWorkbenchActiveRef, isMobileConnected, isMovingFolders, isOpen, isPinned, isPointerInsideDrawerRef, isRecording, isRecordingCanvas, isRecordingNote, isRecordingSearch, isRecordingSnip, isRecordingText, isRecordingTrigger, isRedeemingCredits, isRefreshingCanvasAiOpenAiModels, isResizingCards, isSearchActive, isSelectMode, isShortcutReveal, isStartupOverlayActive, isTestingCanvasAiConnection, isUtilityActiveTab, items, jumpCalendarToday, lastCanvasDragClientRef, lastDrawerPointerDownAtRef, lastSelectedDrawerItemIdRef, LICENSE_EDITION_LABELS, LICENSE_STATE_LABELS, licenseAiAccess, licenseStatus, loadNextDrawerAssetPage, loadPreviousDrawerAssetPage, localVisionModelDownload, localVisionModelLastError, localVisionModelReadyRef, mainDrawerItemCount, mainDrawerLongPressTriggeredRef, managedCanvasAiProviderLabel, moveCalendarMonth, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, normalizedDeferredSearchQuery, noteShortcut, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasPresetEditor, openCanvasPresetManager, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openCanvasTrash, openCanvasWorkflowManager, openCloudCreditUsage, openFloatingNoteCount, openFloatingNoteEntries, openInspirationSpace, openOllamaDownloadPage, openQuickAccessItem, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, orderedFolderEntries, organizeCanvasItems, pasteCanvasItems, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, pushDrawerUndoSnapshot, quickAccessItems, quickRailMode, quickText, redeemCloudCredits, refreshAgentModels, refreshCanvasAiOpenAiModels, refreshCloudAccount, refreshNoteManager, refreshVisibleBalances, removeCanvasConnection, removeCanvasItemsByIds, removeDrawerItemsFromDrawer, removeWebImageCollectorTag, renameCanvasGroup, renderCalendarEvent, renderDrawerFolderListItem, renderDrawerFolderRailItem, replaceCanvasWorkflowManagerWithSelection, replaceCanvasWorkflowSlotAssets, requestAddFolderMediaToCanvas, requestDeleteDrawerItems, requestExitCanvasMode, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, retryLocalVisionModelDownload, rotateCanvasImageClockwise, runCanvasTextAgentNode, runCanvasWorkbenchWindowAction, runDrawerWorkbenchWindowAction, runSelectedCanvasWorkflowModules, saveAgentCustomApi, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, scheduleAutoClose, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, screenshotAutoPinNote, searchInputRef, searchQuery, searchShortcut, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCalendarEvents, selectedCalendarOpenCount, selectedCanvasAiGenerator, selectedCanvasConnectableCount, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, selectedIds, selectedImage, selectedVideo, setActiveDrawerAiClassificationLabel, setActiveFolderId, setActiveSettingCategory, setActiveTab, setAgentCustomApiKey, setAgentCustomBaseUrl, setAgentCustomProvider, setCalendarDraftPriority, setCalendarDraftText, setCalendarMonth, setCalendarSelectedDate, setCalendarTagFilter, setCalendarTargetNoteLabel, setCanvasAgentSidebarWidth, setCanvasAiApiKey, setCanvasAiApiProvider, setCanvasAiCredentialSource, setCanvasAiEndpoint, setCanvasAiHeadersText, setCanvasAiNewApiVideoKey, setCanvasAiPromptEditingId, setCanvasAiProvider, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasGeneratedSelectedIds, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasReferenceReplacement, setCanvasSearchCandidateLimit, setCanvasShortcut, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setCanvasWorkflowOutputMode, setCanvasWorkflowSlotPickTarget, setCardMediaHeight, setCardWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setCreditRedemptionCode, setCreditRedemptionError, setDrawerAiClassificationDimension, setDrawerClassificationView, setDrawerItemQuickAccess, setDrawerScrollElement, setEagleImportMode, setFolderMoveTargetId, setIsCanvasAiPanelOpen, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setIsCanvasTrashOpen, setIsDark, setIsDrawerAgentOpen, setIsRecording, setIsRecordingCanvas, setIsRecordingNote, setIsRecordingSearch, setIsRecordingSnip, setIsRecordingText, setIsRecordingTrigger, setIsResizingCards, setIsSearchActive, setIsSelectMode, setItems, setMoveFolderName, setNewFolderName, setNoteShortcut, setQuickRailMode, setQuickText, setSearchQuery, setSearchShortcut, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, setSelectedIds, setShortcut, setShowAboutSoftware, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowQR, setShowSettings, setShowStoragePath, setSnipShortcut, setTextShortcut, setTriggerShortcut, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, setWebImageCollectorTagDraft, shortcut, shouldBlockAutoClose, shouldShowLegacyAiSettings, showAboutSoftware, showAppUpdatePromptArrow, showContact, showFolderModal, showHelp, showMoveExistingFolderModal, showMoveFolderModal, showQR, showSettings, showStoragePath, showTextInput, showToast, showWebImageCollector, snipMode, snipShortcut, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startDrawerItemPointerDrag, startDrawerTitleDrag, startMainDrawerLongPress, startPickCanvasImageForGenerator, startPreviewWindowDrag, startResizingCorner, startResizingFolderSidebarWidth, startResizingHeight, startResizingRightCorner, startResizingSidebarAreas, startResizingWidth, startupAutoCloseSuppressedRef, switchAgentFundingSource, TABS, testCanvasAiConnection, textShortcut, threeSceneAnalyzingIds, toggleAutoStartSetting, toggleCalendarNotificationsSetting, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, toggleCanvasWorkbenchMode, toggleDrawerSidebarLayout, toggleDrawerWorkbenchMode, toggleScreenshotAutoPinNoteSetting, toggleSettings, toggleTriggerMode, totalAssetCount, transitionStyle, triggerMode, triggerShortcut, ungroupCanvasItems, unscheduledCalendarEvents, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, updateWebImageCollectorTag, visibleFolderEntries, visibleFolderRailEntryCount, webImageCacheDir, webImageCollectorPanelRef, webImageCollectorQuery, webImageCollectorReference, webImageCollectorStatus, webImageCollectorTagDraft, webImageCollectorTags, WORKFLOW_SLOT_ASSET_DRAG_MIME, zoomCanvasAt } = scope;
+export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPluginsOpenChange, onSnip, onUpdate, onDismissQuickTools, onImportMaterials, onCollectWebImages, appearance, getActiveCanvasId }: {
+  scope: DrawerShellScope;
+  getActiveCanvasId?: ChatHostProps['getActiveCanvasId'];
+  appearance: WorkbenchAppearance;
+  canvasItemsRef: { current: any[] };
+  home: { active: boolean; setActive: (active: boolean) => void };
+  pluginsOpen: boolean;
+  onPluginsOpenChange: (open: boolean) => void;
+  onSnip: () => Promise<unknown>;
+  onUpdate: () => void;
+  onDismissQuickTools: () => void;
+  onImportMaterials: () => Promise<void>;
+  onCollectWebImages: () => void;
+}) {
+  const { activateSearch, activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, activeDrawerAiClassificationLabel, activeFolderId, activeSettingCategory, activeTab, activeThreeSceneId, activeThreeSceneIdRef, addCalendarScheduleItem, addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasSearchMediaCandidate, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, addChatMediaToCanvas, addWebImageCollectorTag, agentModels, agentModelsLoading, aiGeneratedImageFolderIds, analyzeCanvasThreeSceneNode, applyCanvasScaleStyles, appVersion, assetWindowOffset, assignDrawerImageToCanvasWorkflowSlot, assignSelectedImagesToCanvasWorkflowSlot, autoAiAnalysisProgress, autoScrollCanvasNearEdge, beginDrawerTextEditUndo, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, broadcastFloatingNoteTextUpdate, broadcastFloatingNoteTitleUpdate, buildCanvasAgentSelectedItems, calendarDraftPriority, calendarDraftText, calendarEvents, calendarEventsByDay, calendarMonth, calendarMonthDays, calendarNotificationsEnabled, calendarOpenCount, calendarPageStyle, calendarScheduleNoteOptions, calendarSelectedDate, calendarTagFilter, calendarTagFilterLabel, calendarTagOptions, calendarTargetNoteLabel, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_GENERATED_LIST_RENDER_LIMIT, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiExpandedOutputNodeIds, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasBrushEditor, canvasClipboardRef, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasContextMenu, canvasDrawerSourceItemIds, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasListItems, canvasNavigatorPanelRef, canvasNavItems, canvasPanRef, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasPromptOptimizingId, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasScaleRef, canvasSearchCandidateLimit, canvasSearchMediaResults, canvasSelectedBounds, canvasSelectedIds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasShortcut, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizeRef, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasToolbarRef, canvasToolbarTop, canvasTrashCount, canvasUploadInputRef, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowFileInputRef, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowSingleEditGroupIds, canvasWorkflowSlotPickTarget, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, cardMediaHeight, cardWidth, centerCanvasItemInView, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, chooseReferenceImageForCollector, clearIdleAutoClose, clearWebImageCollectorTags, closeAllFloatingNotes, closeCanvasPresetEditor, closeCanvasWorkflowManager, closeFloatingNoteByLabel, closeFolderModal, closeTimerRef, closeWebImageCollector, cloudAccount, cloudAccountSyncError, collapseCanvasWorkflowGroup, collectWebImagesToDrawer, commitCanvasAiPromptDraft, commitCanvasScaleSoon, commitCanvasTextDraft, commitCanvasTextOutputDraft, commitQuickText, completeChatBatchCanvasGroup, confirmCloudAccountLogout, connectCanvasItemsToGenerator, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasItemsToAvailableClipboards, copyCanvasTextOutput, createBlankFloatingNote, createCanvasGroup, createChatBatchCanvasGroup, createFloatingNote, createFolderAndMoveSelected, createNewCanvasPage, creditRedemptionCode, creditRedemptionError, customCanvasAiPromptPresets, customCanvasWorkflows, deferredSearchQuery, deletedCanvasItems, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, displayItems, downloadBufferItems, downloadCanvasItemsByIds, draggingItemId, DRAWER_TOOL_BUTTON_BASE_CLASS, DRAWER_VIRTUALIZATION_THRESHOLD, drawerAgentSelectedItems, drawerAiAnalysisSummary, drawerAiClassificationDimension, drawerAiClassificationGroups, drawerAssetQueryKey, drawerCardActionContext, drawerClassificationView, drawerHeight, drawerScopedItems, drawerScrollNode, drawerShellClassName, drawerShellTransform, drawerState, eagleImportMode, eagleImportStatus, ENABLE_THREE_SCENE_CREATION, enableCanvasWorkflowSingleEditForItem, endDrawerTextEditUndo, endThreeSceneInteraction, ensureMediaThumbnail, enterCanvasMode, executeChatTool, exitThreeSceneInteraction, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fillChatBatchCanvasSlot, filteredCalendarEvents, fitCanvasViewToItems, focusFloatingNote, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, generatedImageCachePendingIdsRef, generateQueryAndCollectFromReference, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemNavPreview, getCanvasItemRenderedBox, getCanvasPrimaryImageItem, getStableCanvasImageSource, handleAddFolder, handleAppUpdatePromptClick, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, handleCloseTextInput, handleDrawerCardWheel, handleDrawerItemSelect, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, handleExportSelectedItems, handleOpenFolderModal, handleOpenTextInput, handleRecordShortcut, handleTogglePin, hasMoreAssets, hasRemoteImageSearch, importCanvasTemplateFile, importFromEagle, importFromEagleLibrary, installOllamaSilently, isAssetPageLoading, isAutoStart, isAutoStartChanging, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPointerInsideRef, isCanvasPresetEditorOpen, isCanvasSpacePressedRef, isCanvasTrashOpen, isCanvasWorkbenchActive, isCanvasWorkbenchMode, isCanvasWorkflowManagerOpen, isCheckingAppUpdate, isCloudAccountLoading, isCloudAccountLoggingOut, isCollectingWebImages, isCreatingBlankNote, isDark, isDataLoaded, isDrawerActive, isDrawerAgentOpen, isDrawerAiClassificationMode, isDrawerWorkbenchActive, isDrawerWorkbenchMode, isFolderSidebarLayout, isGeneratingWebImageQuery, isInstallingOllama, isInvalidFolderMoveTarget, isLicenseGateActive, isLicenseLoading, isLoadingCanvasTrash, isMainWorkbenchActive, isMainWorkbenchActiveRef, isMobileConnected, isMovingFolders, isOpen, isPinned, isPointerInsideDrawerRef, isRecording, isRecordingCanvas, isRecordingNote, isRecordingSearch, isRecordingSnip, isRecordingText, isRedeemingCredits, isResizingCards, isSearchActive, isSelectMode, isShortcutReveal, isStartupOverlayActive, isUtilityActiveTab, items, jumpCalendarToday, lastCanvasDragClientRef, lastDrawerPointerDownAtRef, lastSelectedDrawerItemIdRef, LICENSE_EDITION_LABELS, LICENSE_STATE_LABELS, licenseStatus, loadNextDrawerAssetPage, loadPreviousDrawerAssetPage, localVisionModelDownload, localVisionModelLastError, localVisionModelReadyRef, moveCalendarMonth, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, normalizedDeferredSearchQuery, noteShortcut, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasPresetEditor, openCanvasPresetManager, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openCanvasTrash, openCanvasWorkflowManager, openCloudCreditUsage, openFloatingNoteCount, openFloatingNoteEntries, openInspirationSpace, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, orderedFolderEntries, organizeCanvasItems, pasteCanvasItems, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, pushDrawerUndoSnapshot, quickAccessItems, quickText, redeemCloudCredits, refreshAgentModels, refreshCloudAccount, refreshNoteManager, removeCanvasConnection, removeCanvasItemsByIds, removeDrawerItemsFromDrawer, removeWebImageCollectorTag, renameCanvasGroup, renderCalendarEvent, replaceCanvasWorkflowManagerWithSelection, replaceCanvasWorkflowSlotAssets, requestDeleteDrawerItems, requestExitCanvasMode, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, retryLocalVisionModelDownload, rotateCanvasImageClockwise, runCanvasTextAgentNode, runCanvasWorkbenchWindowAction, runDrawerWorkbenchWindowAction, runSelectedCanvasWorkflowModules, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, scheduleAutoClose, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, screenshotAutoPinNote, searchInputRef, searchQuery, searchShortcut, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCalendarEvents, selectedCalendarOpenCount, selectedCanvasAiGenerator, selectedCanvasConnectableCount, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, selectedIds, selectedImage, selectedVideo, setActiveDrawerAiClassificationLabel, setActiveSettingCategory, setActiveTab, setCalendarDraftPriority, setCalendarDraftText, setCalendarMonth, setCalendarSelectedDate, setCalendarTagFilter, setCalendarTargetNoteLabel, setCanvasAgentSidebarWidth, setCanvasAiPromptEditingId, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasGeneratedSelectedIds, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasReferenceReplacement, setCanvasSearchCandidateLimit, setCanvasShortcut, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setCanvasWorkflowOutputMode, setCanvasWorkflowSlotPickTarget, setCardMediaHeight, setCardWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setCreditRedemptionCode, setCreditRedemptionError, setDrawerAiClassificationDimension, setDrawerClassificationView, setDrawerItemQuickAccess, setDrawerScrollElement, setEagleImportMode, setFolderMoveTargetId, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setIsCanvasTrashOpen, setIsDark, setIsDrawerAgentOpen, setIsRecording, setIsRecordingCanvas, setIsRecordingNote, setIsRecordingSearch, setIsRecordingSnip, setIsRecordingText, setIsResizingCards, setIsSearchActive, setIsSelectMode, setItems, setMoveFolderName, setNewFolderName, setNoteShortcut, setQuickText, setSearchQuery, setSearchShortcut, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, setSelectedIds, setShortcut, setShowAboutSoftware, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowQR, setShowSettings, setShowStoragePath, setSnipShortcut, setTextShortcut, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, setWebImageCollectorTagDraft, shortcut, shouldBlockAutoClose, showAboutSoftware, showAppUpdatePromptArrow, showContact, showFolderModal, showHelp, showMoveExistingFolderModal, showMoveFolderModal, showQR, showSettings, showStoragePath, showTextInput, showToast, showWebImageCollector, snipMode, snipShortcut, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startDrawerItemPointerDrag, startDrawerTitleDrag, startPickCanvasImageForGenerator, startPreviewWindowDrag, startResizingCorner, startResizingHeight, startResizingRightCorner, startResizingWidth, startupAutoCloseSuppressedRef, TABS, textShortcut, threeSceneAnalyzingIds, toggleAutoStartSetting, toggleCalendarNotificationsSetting, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, toggleCanvasWorkbenchMode, toggleDrawerSidebarLayout, toggleDrawerWorkbenchMode, toggleScreenshotAutoPinNoteSetting, toggleSettings, totalAssetCount, transitionStyle, ungroupCanvasItems, unscheduledCalendarEvents, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, updateWebImageCollectorTag, webImageCacheDir, webImageCollectorPanelRef, webImageCollectorQuery, webImageCollectorReference, webImageCollectorStatus, webImageCollectorTagDraft, webImageCollectorTags, WORKFLOW_SLOT_ASSET_DRAG_MIME, zoomCanvasAt } = scope;
+  const [hoverPanel, setPanel] = useState<WorkbenchPanel | null>(null);
+  const [browserRequest, setBrowserRequest] = useState<BrowserOpenRequest>();
+  const [browserTarget, setBrowserTarget] = useState<HTMLDivElement | null>(null);
+  const browserBookmarks = useChatBrowserBookmarks();
+  const [floatingDrawer, setFloatingDrawer] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [cmfOpen, setCmfOpen] = useState(false);
+  const [cmfVisited, setCmfVisited] = useState(false);
+  const [cmfSelectedImage, setCmfSelectedImage] = useState('');
+  const [automationPreset, setAutomationPreset] = useState<AutomationEditorPreset>();
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('drawer_workbench_sidebar_open'));
+  const [chatHistoryTarget, setChatHistoryTarget] = useState<HTMLDivElement | null>(null);
+  const [newConversationRequested, setNewConversationRequested] = useState(false);
+  const clearNewConversationRequest = useCallback(() => setNewConversationRequested(false), []);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 720);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 719px)');
+    const change = () => setNarrow(media.matches);
+    media.addEventListener('change', change);
+    return () => media.removeEventListener('change', change);
+  }, []);
+  const [selectedPlugin, setSelectedPlugin] = useState<string | null>(null);
+  const [homePluginPickerOpen, setHomePluginPickerOpen] = useState(false);
+  const searchingMaterials = !isCanvasMode && Boolean(scope.isSearchActive);
+  const page = isCanvasMode ? 'canvas' : searchingMaterials ? 'drawer' : home.active ? 'chat' : pluginsOpen ? 'plugins'
+    : cmfOpen ? 'cmf' : automationOpen ? 'automation' : toolsOpen ? 'tools' : activeTab === 'notes' ? 'notes' : activeTab === 'calendar' ? 'calendar' : 'drawer';
+  const showWindowChrome = !isCanvasMode || !isCanvasChromeHidden;
+  const workbenchMaximized = useWorkbenchWindowMaximized();
+  const pluginCatalog = useWorkbenchPluginCatalog(page === 'plugins' || (page === 'chat' && homePluginPickerOpen), isDark);
+  const [pluginDraft, setPluginDraft] = useState<WorkbenchPluginDraft>();
+  const receivedPluginDraft = useRef('');
+  const pluginEntry = pluginCatalog.catalog?.entries.find(entry => entry.id === selectedPlugin);
+  const [pluginSidebarOpen,setPluginSidebarOpen] = useState(!narrow);
+  const sidebarExpanded = !showSettings && page !== 'cmf' && (page === 'plugins' ? pluginSidebarOpen
+    : sidebarOpen !== null ? sidebarOpen === 'true' : !narrow && (page === 'drawer'
+      ? localStorage.getItem('drawer_workbench_library_sidebar') !== 'false'
+      : page === 'chat' && localStorage.getItem('drawer_workbench_history_open') === 'true'));
+  const panel = showSettings ? null : sidebarExpanded ? page : hoverPanel;
+  useEffect(() => {
+    if (panel !== 'canvas' && isCanvasTrashOpen) setIsCanvasTrashOpen(false);
+  }, [panel, isCanvasTrashOpen, setIsCanvasTrashOpen]);
+  useEffect(() => {
+    if (!searchingMaterials) return;
+    if (activeTab === 'notes' || activeTab === 'calendar') setActiveTab('all');
+    setToolsOpen(false);
+    setAutomationOpen(false);
+    setCmfOpen(false);
+    onPluginsOpenChange(false);
+  }, [searchingMaterials, activeTab, setActiveTab, onPluginsOpenChange]);
+  const toggleSidebar = () => {
+    if (page === 'plugins') {
+      setPanel(null); setPluginSidebarOpen(!pluginSidebarOpen); return;
+    }
+    const next = String(!sidebarExpanded);
+    setPanel(null);
+    setSidebarOpen(next);
+    localStorage.setItem('drawer_workbench_sidebar_open', next);
+  };
+  const navigate = (next: WorkbenchPage) => {
+    clearNewConversationRequest();
+    setFloatingDrawer(false);
+    setPanel(null);
+    if (next === 'plugins') {
+      setBrowserRequest(undefined);
+    }
+    setToolsOpen(next === 'tools');
+    setAutomationOpen(next === 'automation');
+    setCmfOpen(next === 'cmf');
+    if (next === 'cmf') {
+      setCmfVisited(true);
+      if (page === 'canvas') {
+        const item = scope.canvasItemsById.get(scope.canvasSelectedIds[0])?.item;
+        setCmfSelectedImage(item?.type === 'image' ? getOriginalMediaSource(item) : '');
+      } else if (page === 'drawer') {
+        const item = scope.items.find((entry: BufferItem) => entry.type === 'image' && scope.selectedIds.includes(entry.id));
+        setCmfSelectedImage(getOriginalMediaSource(item));
+      }
+    }
+    if (next !== 'automation') setAutomationPreset(undefined);
+    onPluginsOpenChange(next === 'plugins');
+    setShowSettings(false);
+    onDismissQuickTools();
+    setShowFolderModal(false);
+    setIsDrawerAgentOpen(false);
+    if (next === 'canvas') {
+      home.setActive(false);
+      if (!isCanvasMode) {
+        setIsSearchActive(false);
+        setSearchQuery('');
+        enterCanvasMode();
+      }
+      if (isCanvasChromeHidden) setIsCanvasChromeHidden(false);
+      return;
+    }
+    if (isCanvasMode) requestExitCanvasMode();
+    setIsSearchActive(false);
+    setSearchQuery('');
+    home.setActive(next === 'chat');
+    if (next === 'notes') refreshNoteManager();
+    if (next === 'drawer' && page === 'drawer') return;
+    setActiveTab(next === 'notes' || next === 'calendar' ? next : 'all');
+  };
+  const openBrowser = (url?: string) => {
+    setPanel(null);
+    setBrowserRequest({ url });
+  };
+  const openPluginAdaptation = (prompt: string) => {
+    setPluginDraft({ id: crypto.randomUUID(), prompt, autoSend: true });
+    navigate('chat');
+  };
+  const nextPluginDraft = pluginCatalog.catalog?.draft;
+  useEffect(() => {
+    if (page !== 'plugins' || isLicenseGateActive || !nextPluginDraft
+      || receivedPluginDraft.current === nextPluginDraft.id) return;
+    receivedPluginDraft.current = nextPluginDraft.id;
+    setPluginDraft(nextPluginDraft);
+    navigate('chat');
+    void invoke('desktop_harness_capability', {
+      request: { operation: 'plugin_ui_draft_ack', draftId: nextPluginDraft.id },
+    }).catch(() => {});
+  }, [page, isLicenseGateActive, nextPluginDraft]);
+  const openChatFromHistory = () => {
+    navigate('chat');
+    setPanel(null);
+  };
+  const openLibraryFolder = (id: string) => {
+    if (page !== 'drawer') navigate('drawer');
+    scope.setActiveFolderId(id);
+    setPanel(null);
+  };
+  const librarySidebarScope: DrawerSidebarScope = {
+    activeFolderId: scope.activeFolderId,
+    canvasMode: isCanvasMode,
+    mainDrawerItemCount: scope.mainDrawerItemCount,
+    grid: !scope.isFolderSidebarLayout,
+    visibleFolderEntries: scope.visibleFolderEntries,
+    allFolderEntries: scope.orderedFolderEntries,
+    renderFolder: scope.renderDrawerFolderListItem,
+    onOpenFolder: openLibraryFolder,
+    onCreateFolder: () => { if (page !== 'drawer') navigate('drawer'); setPanel(null); handleOpenFolderModal(); },
+    onMainPointerEnter: () => scope.handleDrawerFolderPointerEnter('all'),
+    onMainPointerLeave: () => scope.handleDrawerFolderPointerLeave('all'),
+    onMainPointerUp: () => scope.handleDrawerFolderPointerUp(undefined),
+    onMainPointerDown: scope.startMainDrawerLongPress,
+    finishMainPress: scope.finishMainDrawerPress,
+    onMainDragOver: event => scope.handleDrawerItemDragOverFolder(event, 'all'),
+    onMainDragLeave: event => scope.handleDrawerItemDragLeaveFolder(event, 'all'),
+    onMainDrop: event => scope.handleDrawerItemDropToFolder(event, undefined),
+    onOpenMain: event => {
+      if (scope.mainDrawerLongPressTriggeredRef.current) return;
+      if (isCanvasMode) {
+        const rect = event.currentTarget.getBoundingClientRect();
+        scope.requestAddFolderMediaToCanvas(undefined, '主抽屉', { x: rect.right + 10, y: rect.top });
+        return;
+      }
+      openLibraryFolder('all');
+    },
+    quickAccessItems,
+    onOpenQuickAccess: scope.openQuickAccessItem,
+    onRemoveQuickAccess: item => {
+      scope.pushDrawerUndoSnapshot('取消快速访问');
+      scope.setDrawerItemQuickAccess(item, false);
+    },
+  };
+  const openSettingsAt = (category: string) => {
+    setPanel(null);
+    setShowSettings(true);
+    setActiveSettingCategory(category);
+  };
+  const accountLabel = String(cloudAccount?.displayName || cloudAccount?.email || licenseStatus?.customer || '账户');
+  const inviteCode = cloudAccount?.referral?.inviteCode;
+  const account: WorkbenchAccountMenuOptions = {
+    name: accountLabel,
+    initial: (cloudAccount || licenseStatus?.customer) ? Array.from(accountLabel.trim())[0]?.toUpperCase() || '访' : '访',
+    membership: cloudAccount?.membership?.plan?.name || (cloudAccount ? '普通用户' : undefined),
+    actions: [
+      { label: '管理账号与额度', icon: Wallet, run: () => openSettingsAt('license') },
+      ...(inviteCode ? [{ label: '复制邀请码', icon: Gift, run: () => {
+        void writeText(inviteCode).then(() => showToast('邀请码已复制'), () => showToast('邀请码复制失败'));
+      } }] : []),
+      { label: '外观', icon: Sun, run: () => openSettingsAt('appearance') },
+      { label: '设置', icon: Settings, run: () => openSettingsAt('') },
+      { label: '帮助与关于', icon: Info, separator: true, run: () => { setShowSettings(false); setShowAboutSoftware(true); } },
+      ...(cloudAccount ? [{ label: '退出登录', icon: LogOut, disabled: isCloudAccountLoggingOut, run: confirmCloudAccountLogout }] : []),
+    ],
+  };
+  const toolGroups = [
+    { title: '采集与整理', items: [
+      { title: '截屏', icon: Camera, run: () => void onSnip() },
+      { title: '导入素材', icon: FolderPlus, run: () => { navigate('drawer'); void onImportMaterials().catch(error => showToast(String(error))); } },
+      { title: '网页图片采集', icon: ScanLine, run: () => { navigate('drawer'); onCollectWebImages(); } },
+      { title: '写下灵感', icon: SquarePen, run: () => { navigate('drawer'); handleOpenTextInput(); } },
+      { title: '灵感空间', icon: Archive, run: openInspirationSpace },
+    ] },
+    { title: '画布', items: [
+      { title: '画布工作流', icon: Workflow, run: () => { navigate('canvas'); openCanvasWorkflowManager(); } },
+      { title: '画布提示词预设', icon: ImagePlus, run: () => { navigate('canvas'); openCanvasPresetManager(); } },
+    ] },
+    { title: '设备与集成', items: [
+      { title: '手机配对', icon: QrCode, run: () => setShowQR(true) },
+      { title: 'Rhino 插件', icon: Cable, run: () => { setShowSettings(true); setActiveSettingCategory('rhino-plugin'); } },
+      { title: '浏览器扩展', icon: Link2, run: () => { setShowSettings(true); setActiveSettingCategory('browser-extension'); } },
+    ] },
+  ];
+  const renderPanel = (current: WorkbenchPanel) => {
+    if (current === 'plugins') return <WorkbenchPluginList {...pluginCatalog} selected={selectedPlugin}
+      onSelect={id => { setSelectedPlugin(id); setPanel(null); setBrowserRequest(undefined); }} />;
+    if (current === 'browser') return <>
+      <div className="workbench-panel__header">
+        <h2>常用网页</h2>
+        <button type="button" className="workbench-icon-button" aria-label="打开浏览器新标签页" title="打开浏览器新标签页" onClick={() => openBrowser()}><Plus /></button>
+      </div>
+      <div className="workbench-panel__list">
+        {browserBookmarks.map(url => <button type="button" className="workbench-panel__item workbench-panel__bookmark"
+          key={url} title={url} onClick={() => openBrowser(url)}>
+          <Globe2 className="workbench-panel__item-icon" aria-hidden="true" /><span>{chatBrowserBookmarkLabel(url)}</span>
+        </button>)}
+        {!browserBookmarks.length && <p className="workbench-panel__detail">用地址栏的星标保存网页。</p>}
+      </div>
+    </>;
+    if (current === 'chat') return <div className="workbench-panel__chat" ref={setChatHistoryTarget} />;
+    if (current === 'drawer') return <DrawerSidebar scope={librarySidebarScope} overlay={!sidebarExpanded} />;
+    if (current === 'canvas') return (
+      <>
+        <div className="workbench-panel__header"><h2>画布</h2><button type="button" className="workbench-icon-button" aria-label="新建画布" title="新建画布" onClick={() => { setPanel(null); void createNewCanvasPage(); }}><Plus /></button></div>
+        <div className="workbench-panel__list workbench-canvas-list">
+          {canvasListItems}
+          <section className="workbench-canvas-trash">
+            <button type="button" className="workbench-library-row" aria-expanded={isCanvasTrashOpen}
+              onClick={() => { if (isCanvasTrashOpen) setIsCanvasTrashOpen(false); else void openCanvasTrash(); }}>
+              <Trash2 /><span>画布回收站</span>{canvasTrashCount > 0 && <small>{canvasTrashCount}</small>}<ChevronRight className="workbench-canvas-trash__arrow" />
+            </button>
+            {isCanvasTrashOpen && (isLoadingCanvasTrash ? <p className="workbench-panel__detail">读取中…</p> : deletedCanvasItems.length ? deletedCanvasItems : <p className="workbench-panel__detail">回收站为空</p>)}
+          </section>
+        </div>
+      </>
+    );
+    const panelContent = {
+      notes: { title: '便签', actions: [
+        { title: '新建桌面便签', icon: FilePlus2, run: () => void createBlankFloatingNote() },
+        { title: '打开便签列表', icon: List, run: () => navigate('notes') },
+        ...openFloatingNoteEntries.map(({ label, snapshot }: { label: string; snapshot: { title?: string } | null }) => ({
+          title: snapshot?.title || '桌面便签', icon: StickyNote, run: () => void focusFloatingNote(label),
+        })),
+      ] },
+      calendar: { title: '日程', actions: [
+        { title: '打开日历', icon: CalendarDays, run: () => navigate('calendar') },
+        { title: '查看今天', icon: LocateFixed, run: () => { navigate('calendar'); jumpCalendarToday(); } },
+      ] },
+      automation: { title: '自动化', actions: [{ title: '打开任务列表', icon: List, run: () => navigate('automation') }] },
+      cmf: { title: 'CMF', actions: [{ title: '打开 CMF 工作台', icon: Layers3, run: () => navigate('cmf') }] },
+      tools: { title: '工具', actions: toolGroups.flatMap(group => group.items) },
+    }[current];
+    return (
+      <>
+        <div className="workbench-panel__header"><h2>{panelContent.title}</h2></div>
+        <div className="workbench-panel__list">
+          {panelContent.actions.map(({ title, icon: Icon, run }, index) => (
+            <button key={`${title}-${index}`} type="button" className="workbench-panel__item"
+              onClick={() => { setPanel(null); run(); }}>
+              <Icon className="workbench-panel__item-icon" aria-hidden="true" />
+              {title}
+            </button>
+          ))}
+        </div>
+      </>
+    );
+  };
   return (
 <>
 {/* 🌟 抽屉主体窗口：主窗口里不再包含小条，关闭时直接隐藏整个 main 窗口 */}
       <div
         data-drawer-shell="true"
+        data-workbench-panel-open={panel && !sidebarExpanded ? 'true' : undefined}
+        data-workbench-chrome={showWindowChrome ? 'true' : undefined}
         className={drawerShellClassName}
         style={{
           opacity: isLicenseGateActive ? 0.42 : snipMode.active ? 0 : 1,
           transform: drawerShellTransform,
           transition: transitionStyle,
           filter: isLicenseGateActive ? 'grayscale(1) saturate(0)' : undefined,
-          borderRadius: 16,
-          clipPath: 'inset(0 round 16px)',
           contain: 'paint',
           pointerEvents: !isLicenseGateActive && isDrawerActive && (isStartupOverlayActive || (drawerState !== 'closed' && drawerState !== 'closing')) ? 'auto' : 'none',
         }}
@@ -70,10 +370,13 @@ export function DrawerShell({ scope, canvasItemsRef }: { scope: DrawerShellScope
           scheduleAutoClose(isLeftEdge || isBottomEdge ? 500 : 180);
         }}
       >
-            {(isOpen || isPinned || !!canvasBrushEditor || !!selectedImage || !!selectedVideo || showHelp || showQR || showStoragePath || showAboutSoftware || showContact) && <div className="absolute left-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-emerald-400/50 z-[100001] transition-colors rounded-l-[30px]" onPointerDown={startResizingWidth} />}
-            {(isOpen || isPinned || !!canvasBrushEditor || !!selectedImage || !!selectedVideo || showHelp || showQR || showStoragePath || showAboutSoftware || showContact) && <div className="absolute bottom-0 left-0 right-0 h-2 cursor-row-resize hover:bg-emerald-400/50 z-[100001] transition-colors rounded-b-[30px]" onPointerDown={startResizingHeight} />}
-            {(isOpen || isPinned || !!canvasBrushEditor || !!selectedImage || !!selectedVideo || showHelp || showQR || showStoragePath || showAboutSoftware || showContact) && <div className="absolute bottom-0 left-0 w-6 h-6 cursor-sw-resize hover:bg-emerald-400/50 z-[100002] transition-colors rounded-bl-[30px]" onPointerDown={startResizingCorner} />}
-            {(isOpen || isPinned || !!canvasBrushEditor || !!selectedImage || !!selectedVideo || showHelp || showQR || showStoragePath || showAboutSoftware || showContact) && <div className="absolute bottom-0 right-0 w-8 h-8 cursor-nwse-resize hover:bg-emerald-400/50 z-[100002] transition-colors rounded-br-[30px]" onPointerDown={startResizingRightCorner} />}
+            {isMainWorkbenchActive && !workbenchMaximized && !isLicenseGateActive && !snipMode.active && <WorkbenchWindowResizeHandles />}
+            {!isMainWorkbenchActive && (isOpen || isPinned || !!canvasBrushEditor || !!selectedImage || !!selectedVideo || showHelp || showQR || showStoragePath || showAboutSoftware || showContact) && <>
+              <div className="absolute left-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-emerald-400/50 z-[100001] transition-colors rounded-l-[var(--ui-radius-dialog)]" onPointerDown={startResizingWidth} />
+              <div className="absolute bottom-0 left-0 right-0 h-2 cursor-row-resize hover:bg-emerald-400/50 z-[100001] transition-colors rounded-b-[var(--ui-radius-dialog)]" onPointerDown={startResizingHeight} />
+              <div className="absolute bottom-0 left-0 w-6 h-6 cursor-sw-resize hover:bg-emerald-400/50 z-[100002] transition-colors rounded-bl-[var(--ui-radius-dialog)]" onPointerDown={startResizingCorner} />
+              <div className="absolute bottom-0 right-0 w-8 h-8 cursor-nwse-resize hover:bg-emerald-400/50 z-[100002] transition-colors rounded-br-[var(--ui-radius-dialog)]" onPointerDown={startResizingRightCorner} />
+            </>}
 
             <AnimatePresence>
               {false && localVisionModelDownload.visible && (
@@ -95,47 +398,103 @@ export function DrawerShell({ scope, canvasItemsRef }: { scope: DrawerShellScope
               )}
             </AnimatePresence>
 
-<DrawerSidebar
-  scope={{ activeCanvasId: scope.activeCanvasId, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addCanvasMusicGeneratorNode: scope.addCanvasMusicGeneratorNode, activeFolderId, activeTab, canvasListItems, canvasRailItems, canvasTrashCount, closeFloatingNoteByLabel, createBlankFloatingNote, createNewCanvasPage, deletedCanvasItems, dragOverFolderId, drawerFolderSidebarWidth, drawerSidebarClassName, finishMainDrawerPress, focusFloatingNote, folderRailHeight, getQuickAccessVisual, handleDrawerFolderPointerEnter, handleDrawerFolderPointerLeave, handleDrawerFolderPointerUp, handleDrawerItemDragLeaveFolder, handleDrawerItemDragOverFolder, handleDrawerItemDropToFolder, handleOpenFolderModal, isCanvasMode, isCanvasTrashOpen, isCreatingBlankNote, isFolderSidebarLayout, isLoadingCanvasTrash, mainDrawerItemCount, mainDrawerLongPressTriggeredRef, noteShortcut, openCanvasTrash, openFloatingNoteCount, openFloatingNoteEntries, openQuickAccessItem, pushDrawerUndoSnapshot, quickAccessItems, quickRailMode, refreshNoteManager, renderDrawerFolderListItem, renderDrawerFolderRailItem, requestAddFolderMediaToCanvas, setActiveFolderId, setActiveTab, setDrawerItemQuickAccess, setIsCanvasTrashOpen, setQuickRailMode, showFolderModal, startMainDrawerLongPress, startResizingFolderSidebarWidth, startResizingSidebarAreas, visibleFolderEntries, visibleFolderRailEntryCount }}
-/>
-
-            {isCanvasTrashOpen && !isFolderSidebarLayout && (
-              <div
-                data-no-drag="true"
-                className="absolute left-[76px] top-4 z-[100070] w-[248px] rounded-[14px] border border-stone-200/90 bg-white/96 p-3 text-stone-800 shadow-xl dark:border-stone-700/80 dark:bg-stone-900/96 dark:text-stone-100"
-              >
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-black">画布回收站</span>
-                  <button
-                    type="button"
-                    onClick={() => setIsCanvasTrashOpen(false)}
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-700 dark:hover:text-white"
-                    title="关闭回收站"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="max-h-[52vh] overflow-y-auto pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  {isLoadingCanvasTrash ? (
-                    <div className="rounded-[10px] border border-dashed border-stone-200 px-2 py-3 text-center text-[11px] font-semibold text-stone-400 dark:border-stone-700 dark:text-stone-500">
-                      读取中...
-                    </div>
-                  ) : deletedCanvasItems.length > 0 ? (
-                    <div className="flex flex-col gap-2">{deletedCanvasItems}</div>
-                  ) : (
-                    <div className="rounded-[10px] border border-dashed border-stone-200 px-2 py-3 text-center text-[11px] font-semibold text-stone-400 dark:border-stone-700 dark:text-stone-500">
-                      回收站为空
-                    </div>
-                  )}
-                </div>
+            {showWindowChrome && <header className="workbench-titlebar"
+              onPointerDown={startDrawerTitleDrag}
+              onDoubleClick={event => {
+                if (!(event.target as Element).closest('button, input, select, a, [data-no-drag]')) runDrawerWorkbenchWindowAction('maximize');
+              }}>
+              <button type="button" className="workbench-titlebar__toggle" onClick={toggleSidebar} disabled={showSettings || page === 'cmf'}
+                title={sidebarExpanded ? '折叠侧栏' : '展开侧栏'} aria-label={sidebarExpanded ? '折叠侧栏' : '展开侧栏'}
+                aria-controls={panel ? 'workbench-panel' : undefined} aria-expanded={sidebarExpanded}>
+                <PanelLeft aria-hidden="true" />
+              </button>
+              <div className="workbench-titlebar__brand">
+                <img src={APP_ICON_URL} alt="" draggable={false} />
+                {APP_DISPLAY_NAME}
               </div>
-            )}
+              <WorkbenchWindowControls action={runDrawerWorkbenchWindowAction} maximized={workbenchMaximized} />
+            </header>}
+{floatingDrawer && <DrawerAssetWindow initialFolder={activeFolderId} onClose={() => setFloatingDrawer(false)}
+              onExpand={id => { navigate('drawer'); scope.setActiveFolderId(id); }}/>}
+<WorkbenchRail
+              page={page} panel={panel} docked={sidebarExpanded} onPanelChange={setPanel} onNavigate={next => {
+                if (next === 'chat') {
+                  navigate('chat');
+                  setNewConversationRequested(true);
+                } else if (next === 'drawer') {
+                  setPanel(null);
+                  setFloatingDrawer(open => !open);
+                } else navigate(next);
+              }} renderPanel={renderPanel} settingsOpen={showSettings}
+               onBrowser={() => openBrowser()}
+               onSettings={() => { setPanel(null); toggleSettings(); }}
+              onUpdate={onUpdate}
+              checkingUpdate={isCheckingAppUpdate}
+              account={account}
+              quotaAccount={cloudAccount} onQuotaUsage={openCloudCreditUsage}
+            />
 
             {/* ====== 右侧主内容区开始 ====== */}
+<WorkbenchPluginAdaptation.Provider value={openPluginAdaptation}>
 <DrawerMain
+  getActiveCanvasId={getActiveCanvasId}
+  appearance={appearance}
   canvasItemsRef={canvasItemsRef}
-  scope={{ canvasLayersUi: scope.canvasLayersUi, openDesignMemorySource: scope.openDesignMemorySource, activeCanvasId: scope.activeCanvasId, canvasSnapshotViewport: scope.canvasSnapshotViewport, addCanvasMusicGeneratorNode: scope.addCanvasMusicGeneratorNode, activateSearch, activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, activeDrawerAiClassificationLabel, activeFolderId, activeSettingCategory, activeTab, activeThreeSceneId, activeThreeSceneIdRef, addCalendarScheduleItem, addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasSearchMediaCandidate, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, addChatMediaToCanvas, addWebImageCollectorTag, agentCustomApiKey, agentCustomBaseUrl, agentCustomProvider, agentCustomSaving, agentModels, agentModelsLoading, aiGeneratedImageFolderIds, analyzeCanvasThreeSceneNode, applyCanvasScaleStyles, appVersion, assetWindowOffset, assignDrawerImageToCanvasWorkflowSlot, assignSelectedImagesToCanvasWorkflowSlot, autoAiAnalysisProgress, autoScrollCanvasNearEdge, beginDrawerTextEditUndo, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, broadcastFloatingNoteTextUpdate, broadcastFloatingNoteTitleUpdate, buildCanvasAgentSelectedItems, calendarDraftPriority, calendarDraftText, calendarEvents, calendarEventsByDay, calendarMonth, calendarMonthDays, calendarNotificationsEnabled, calendarOpenCount, calendarPageStyle, calendarScheduleNoteOptions, calendarSelectedDate, calendarTagFilter, calendarTagFilterLabel, calendarTagOptions, calendarTargetNoteLabel, cancelByokCustomization, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_GENERATED_LIST_RENDER_LIMIT, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, canvasAiApiKey, canvasAiCanRefreshModels, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiEndpoint, canvasAiExpandedOutputNodeIds, canvasAiHasApiCredential, canvasAiHeadersText, canvasAiNewApiVideoKey, canvasAiOpenAiModelError, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiRemoteModelCount, canvasAiRemoteModelEmptyHint, canvasAiUnifiedImageModelOptions, canvasAiUsesCloudImageModels, canvasAiXaisBalance, canvasAiXaisBalanceText, canvasClipboardRef, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasContextMenu, canvasDrawerSourceItemIds, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasNavigatorPanelRef, canvasNavItems, canvasPanRef, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasPromptOptimizingId, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasScaleRef, canvasSearchCandidateLimit, canvasSearchMediaResults, canvasSelectedBounds, canvasSelectedIds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasShortcut, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizeRef, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasToolbarRef, canvasToolbarTop, canvasUploadInputRef, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowFileInputRef, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowSingleEditGroupIds, canvasWorkflowSlotPickTarget, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, cardMediaHeight, cardWidth, centerCanvasItemInView, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, checkCanvasAiXaisBalance, checkLocalVisionModelStatus, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, chooseReferenceImageForCollector, clearWebImageCollectorTags, closeAllFloatingNotes, closeCanvasPresetEditor, closeCanvasWorkflowManager, closeFloatingNoteByLabel, closeFolderModal, closeWebImageCollector, cloudAccount, cloudAccountSyncError, collapseCanvasWorkflowGroup, collectWebImagesToDrawer, commitCanvasAiPromptDraft, commitCanvasScaleSoon, commitCanvasTextDraft, commitCanvasTextOutputDraft, commitQuickText, completeChatBatchCanvasGroup, confirmCloudAccountLogout, connectCanvasItemsToGenerator, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasItemsToAvailableClipboards, copyCanvasTextOutput, createBlankFloatingNote, createCanvasGroup, createChatBatchCanvasGroup, createFloatingNote, createFolderAndMoveSelected, creditRedemptionCode, creditRedemptionError, customCanvasAiPromptPresets, customCanvasWorkflows, deferredSearchQuery, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, displayItems, downloadBufferItems, downloadCanvasItemsByIds, draggingItemId, DRAWER_TOOL_BUTTON_BASE_CLASS, DRAWER_VIRTUALIZATION_THRESHOLD, drawerAgentSelectedItems, drawerAiAnalysisSummary, drawerAiClassificationDimension, drawerAiClassificationGroups, drawerAssetQueryKey, drawerCardActionContext, drawerClassificationView, drawerScopedItems, drawerScrollNode, eagleImportMode, eagleImportStatus, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiProvider, ENABLE_THREE_SCENE_CREATION, enableCanvasWorkflowSingleEditForItem, endDrawerTextEditUndo, endThreeSceneInteraction, ensureMediaThumbnail, enterCanvasMode, executeChatTool, exitThreeSceneInteraction, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fillChatBatchCanvasSlot, filteredCalendarEvents, fitCanvasViewToItems, focusFloatingNote, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, generatedImageCachePendingIdsRef, generateQueryAndCollectFromReference, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemNavPreview, getCanvasItemRenderedBox, getCanvasPrimaryImageItem, getStableCanvasImageSource, handleAddFolder, handleAppUpdatePromptClick, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, handleCloseTextInput, handleDrawerCardWheel, handleDrawerItemSelect, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, handleExportSelectedItems, handleOpenTextInput, handleRecordShortcut, handleTogglePin, hasLocalXaisAccount, hasMoreAssets, hasRemoteImageSearch, importCanvasTemplateFile, importFromEagle, importFromEagleLibrary, installOllamaSilently, isAssetPageLoading, isAutoStart, isAutoStartChanging, isByokUnlocked, isCanvasAiLicenseManaged, isCanvasAiPanelOpen, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPointerInsideRef, isCanvasPresetEditorOpen, isCanvasSpacePressedRef, isCanvasWorkbenchActive, isCanvasWorkbenchMode, isCanvasWorkflowManagerOpen, isCheckingAppUpdate, isCloudAccountLoading, isCloudAccountLoggingOut, isCollectingWebImages, isCreatingBlankNote, isDark, isDataLoaded, isDrawerAgentOpen, isDrawerAiClassificationMode, isDrawerWorkbenchActive, isDrawerWorkbenchMode, isFolderSidebarLayout, isGeneratingWebImageQuery, isInstallingOllama, isInvalidFolderMoveTarget, isLicenseLoading, isLocalVisionModelChecking, isMainWorkbenchActive, isMobileConnected, isMovingFolders, isPinned, isRecording, isRecordingCanvas, isRecordingNote, isRecordingSearch, isRecordingSnip, isRecordingText, isRecordingTrigger, isRedeemingCredits, isRefreshingCanvasAiOpenAiModels, isResizingCards, isSearchActive, isSelectMode, isShortcutReveal, isTestingCanvasAiConnection, isUtilityActiveTab, items, jumpCalendarToday, lastCanvasDragClientRef, lastSelectedDrawerItemIdRef, LICENSE_EDITION_LABELS, LICENSE_STATE_LABELS, licenseAiAccess, licenseStatus, loadNextDrawerAssetPage, loadPreviousDrawerAssetPage, localVisionModelDownload, localVisionModelLastError, localVisionModelReadyRef, managedCanvasAiProviderLabel, moveCalendarMonth, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, normalizedDeferredSearchQuery, noteShortcut, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasPresetEditor, openCanvasPresetManager, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openCanvasWorkflowManager, openCloudCreditUsage, openFloatingNoteCount, openFloatingNoteEntries, openInspirationSpace, openOllamaDownloadPage, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, orderedFolderEntries, organizeCanvasItems, pasteCanvasItems, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, pushDrawerUndoSnapshot, quickText, redeemCloudCredits, refreshAgentModels, refreshCanvasAiOpenAiModels, refreshCloudAccount, refreshVisibleBalances, removeCanvasConnection, removeCanvasItemsByIds, removeDrawerItemsFromDrawer, removeWebImageCollectorTag, renameCanvasGroup, renderCalendarEvent, replaceCanvasWorkflowManagerWithSelection, replaceCanvasWorkflowSlotAssets, requestDeleteDrawerItems, requestExitCanvasMode, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, retryLocalVisionModelDownload, rotateCanvasImageClockwise, runCanvasTextAgentNode, runCanvasWorkbenchWindowAction, runDrawerWorkbenchWindowAction, runSelectedCanvasWorkflowModules, saveAgentCustomApi, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, screenshotAutoPinNote, searchInputRef, searchQuery, searchShortcut, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCalendarEvents, selectedCalendarOpenCount, selectedCanvasAiGenerator, selectedCanvasConnectableCount, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, selectedIds, setActiveDrawerAiClassificationLabel, setActiveSettingCategory, setActiveTab, setAgentCustomApiKey, setAgentCustomBaseUrl, setAgentCustomProvider, setCalendarDraftPriority, setCalendarDraftText, setCalendarMonth, setCalendarSelectedDate, setCalendarTagFilter, setCalendarTargetNoteLabel, setCanvasAgentSidebarWidth, setCanvasAiApiKey, setCanvasAiApiProvider, setCanvasAiCredentialSource, setCanvasAiEndpoint, setCanvasAiHeadersText, setCanvasAiNewApiVideoKey, setCanvasAiPromptEditingId, setCanvasAiProvider, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasGeneratedSelectedIds, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasReferenceReplacement, setCanvasSearchCandidateLimit, setCanvasShortcut, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setCanvasWorkflowOutputMode, setCanvasWorkflowSlotPickTarget, setCardMediaHeight, setCardWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setCreditRedemptionCode, setCreditRedemptionError, setDrawerAiClassificationDimension, setDrawerClassificationView, setDrawerItemQuickAccess, setDrawerScrollElement, setEagleImportMode, setFolderMoveTargetId, setIsCanvasAiPanelOpen, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setIsDark, setIsDrawerAgentOpen, setIsRecording, setIsRecordingCanvas, setIsRecordingNote, setIsRecordingSearch, setIsRecordingSnip, setIsRecordingText, setIsRecordingTrigger, setIsResizingCards, setIsSearchActive, setIsSelectMode, setItems, setMoveFolderName, setNewFolderName, setNoteShortcut, setQuickText, setSearchQuery, setSearchShortcut, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, setSelectedIds, setShortcut, setShowAboutSoftware, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowQR, setShowSettings, setShowStoragePath, setSnipShortcut, setTextShortcut, setTriggerShortcut, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, setWebImageCollectorTagDraft, shortcut, shouldShowLegacyAiSettings, showAppUpdatePromptArrow, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showSettings, showTextInput, showToast, showWebImageCollector, snipShortcut, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startDrawerItemPointerDrag, startDrawerTitleDrag, startPickCanvasImageForGenerator, startPreviewWindowDrag, switchAgentFundingSource, TABS, testCanvasAiConnection, textShortcut, threeSceneAnalyzingIds, toggleAutoStartSetting, toggleCalendarNotificationsSetting, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, toggleCanvasWorkbenchMode, toggleDrawerSidebarLayout, toggleDrawerWorkbenchMode, toggleScreenshotAutoPinNoteSetting, toggleSettings, toggleTriggerMode, totalAssetCount, triggerMode, triggerShortcut, ungroupCanvasItems, unscheduledCalendarEvents, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, updateWebImageCollectorTag, webImageCacheDir, webImageCollectorPanelRef, webImageCollectorQuery, webImageCollectorReference, webImageCollectorStatus, webImageCollectorTagDraft, webImageCollectorTags, WORKFLOW_SLOT_ASSET_DRAG_MIME, zoomCanvasAt }}
+  page={page}
+  cmfPage={cmfVisited && <CmfWorkbench selectedImage={cmfSelectedImage} />}
+  onOpenPlugins={() => navigate('plugins')}
+  onBrowserTarget={setBrowserTarget}
+  onImportMaterials={onImportMaterials}
+  pluginPage={page === 'plugins' && <WorkbenchPluginWorkspace entry={pluginEntry} activeId={pluginCatalog.catalog?.selected}
+    obscured={isLicenseGateActive || showSettings || !!browserRequest || !!snipMode.active || (!sidebarExpanded && hoverPanel !== null)} />}
+  openAutomation={preset => { setAutomationPreset(preset); navigate('automation'); }}
+  automationPage={page === 'automation' && <WorkbenchAutomation preset={automationPreset}
+    openConversation={id => { requestAutomationConversation(id); navigate('chat'); }}
+    openCalendar={instant => {
+      navigate('calendar');
+      const date = new Date(instant);
+      setCalendarSelectedDate(startOfLocalDay(date.getTime()));
+      setCalendarMonth(new Date(date.getFullYear(), date.getMonth(), 1).getTime());
+    }} />}
+  toolPage={<div className="workbench-tools-page" aria-label="工具工作区">
+    {toolGroups.map(group => <section key={group.title}>
+      <h3>{group.title}</h3>
+      {group.items.map(({ title, icon: Icon, run }) => <button className="workbench-library-row" key={title} type="button" onClick={run}><Icon />{title}</button>)}
+    </section>)}
+  </div>}
+  workbenchChat={{
+    active: home.active,
+    newConversationRequested,
+    onNewConversationHandled: clearNewConversationRequest,
+    pluginDraft,
+    onPluginDraftApplied: id => setPluginDraft(current => current?.id === id ? undefined : current),
+    historyTarget: chatHistoryTarget,
+    onHistorySelect: openChatFromHistory,
+    onOpenModule: module => module === 'browser' ? openBrowser() : module === 'drawer' ? setFloatingDrawer(true) : navigate(module),
+    onNavigateModule: module => {
+      if (module === 'browser') openBrowser();
+      else if (module === 'settings') {
+        setPanel(null);
+        setShowSettings(true);
+      } else navigate(module);
+    },
+    homePlugins: {
+      entries: pluginCatalog.catalog?.entries,
+      error: pluginCatalog.error,
+      onRetry: pluginCatalog.retry,
+      onPickerChange: setHomePluginPickerOpen,
+      onOpen: id => { setSelectedPlugin(id); navigate('plugins'); },
+    },
+    floatingBrowser: browserRequest && browserTarget && !isLicenseGateActive && !snipMode.active ? {
+      request: browserRequest, target: browserTarget, onClose: () => {
+        setBrowserRequest(undefined);
+        browserTarget.parentElement?.querySelector<HTMLButtonElement>('[data-workbench-browser-trigger]')?.focus({ preventScroll: true });
+      },
+    } : undefined,
+  }}
+  scope={{ canvasLayersUi: scope.canvasLayersUi, openDesignMemorySource: scope.openDesignMemorySource, activeCanvasId: scope.activeCanvasId, canvasSnapshotViewport: scope.canvasSnapshotViewport, addCanvasMusicGeneratorNode: scope.addCanvasMusicGeneratorNode, activateSearch, activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, activeDrawerAiClassificationLabel, activeFolderId, activeSettingCategory, activeTab, activeThreeSceneId, activeThreeSceneIdRef, addCalendarScheduleItem, addCanvasAiGeneratorNode, addCanvasAiGeneratorNodeAtWorld, addCanvasAiGeneratorNodeForSources, addCanvasAiVideoGeneratorNode, addCanvasAiVideoGeneratorNodeAtWorld, addCanvasAiVideoGeneratorNodeForSources, addCanvasEnhancementNode, addCanvasEnhancementNodeAtWorld, addCanvasEnhancementNodeForSources, addCanvasFrameInterpolationNode, addCanvasFrameInterpolationNodeAtWorld, addCanvasFrameInterpolationNodeForSources, addCanvasImageFusionNode, addCanvasImageFusionNodeAtWorld, addCanvasSearchMediaCandidate, addCanvasTextInputForGenerator, addCanvasTextItem, addCanvasTextItemAtWorld, addCanvasThreeSceneGeneratorNode, addCanvasWorkflowTemplate, addChatMediaToCanvas, addWebImageCollectorTag, agentModels, agentModelsLoading, aiGeneratedImageFolderIds, analyzeCanvasThreeSceneNode, applyCanvasScaleStyles, appVersion, assetWindowOffset, assignDrawerImageToCanvasWorkflowSlot, assignSelectedImagesToCanvasWorkflowSlot, autoAiAnalysisProgress, autoScrollCanvasNearEdge, beginDrawerTextEditUndo, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, broadcastFloatingNoteTextUpdate, broadcastFloatingNoteTitleUpdate, buildCanvasAgentSelectedItems, calendarDraftPriority, calendarDraftText, calendarEvents, calendarEventsByDay, calendarMonth, calendarMonthDays, calendarNotificationsEnabled, calendarOpenCount, calendarPageStyle, calendarScheduleNoteOptions, calendarSelectedDate, calendarTagFilter, calendarTagFilterLabel, calendarTagOptions, calendarTargetNoteLabel, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_GENERATED_LIST_RENDER_LIMIT, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiExpandedOutputNodeIds, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptPresets, canvasAiPromptPresetSelectOptions, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasClipboardRef, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasContextMenu, canvasDrawerSourceItemIds, canvasGeneratedDownloadableItems, canvasGeneratedItemsForList, canvasGeneratedItemsForRender, canvasGeneratedSelectedDownloadItems, canvasGeneratedSelectedIdSet, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasNavigatorPanelRef, canvasNavItems, canvasPanRef, canvasPresetEditingId, canvasPresetEditorMode, canvasPresetEditorTitle, canvasPresetNameDraft, canvasPresetPromptDraft, canvasPromptOptimizingId, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasScaleRef, canvasSearchCandidateLimit, canvasSearchMediaResults, canvasSelectedBounds, canvasSelectedIds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasShortcut, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizeRef, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasToolbarRef, canvasToolbarTop, canvasUploadInputRef, canvasWorkflowEditingAiCount, canvasWorkflowEditingId, canvasWorkflowEditingNodeCount, canvasWorkflowFileInputRef, canvasWorkflowHintDraft, canvasWorkflowNameDraft, canvasWorkflowSelectOptions, canvasWorkflowSingleEditGroupIds, canvasWorkflowSlotPickTarget, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, cardMediaHeight, cardWidth, centerCanvasItemInView, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, chooseReferenceImageForCollector, clearWebImageCollectorTags, closeAllFloatingNotes, closeCanvasPresetEditor, closeCanvasWorkflowManager, closeFloatingNoteByLabel, closeFolderModal, closeWebImageCollector, cloudAccount, cloudAccountSyncError, collapseCanvasWorkflowGroup, collectWebImagesToDrawer, commitCanvasAiPromptDraft, commitCanvasScaleSoon, commitCanvasTextDraft, commitCanvasTextOutputDraft, commitQuickText, completeChatBatchCanvasGroup, confirmCloudAccountLogout, connectCanvasItemsToGenerator, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasItemsToAvailableClipboards, copyCanvasTextOutput, createBlankFloatingNote, createCanvasGroup, createChatBatchCanvasGroup, createFloatingNote, createFolderAndMoveSelected, creditRedemptionCode, creditRedemptionError, customCanvasAiPromptPresets, customCanvasWorkflows, deferredSearchQuery, deleteSelectedCanvasPromptPresets, deleteSelectedCanvasWorkflows, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, displayItems, downloadBufferItems, downloadCanvasItemsByIds, draggingItemId, DRAWER_TOOL_BUTTON_BASE_CLASS, DRAWER_VIRTUALIZATION_THRESHOLD, drawerAgentSelectedItems, drawerAiAnalysisSummary, drawerAiClassificationDimension, drawerAiClassificationGroups, drawerAssetQueryKey, drawerCardActionContext, drawerClassificationView, drawerScopedItems, drawerScrollNode, eagleImportMode, eagleImportStatus, ENABLE_THREE_SCENE_CREATION, enableCanvasWorkflowSingleEditForItem, endDrawerTextEditUndo, endThreeSceneInteraction, ensureMediaThumbnail, enterCanvasMode, executeChatTool, exitThreeSceneInteraction, expandCanvasWorkflowModuleForEdit, exportAllCanvasPresets, exportAllCanvasWorkflows, exportCanvasWorkflowModuleInstance, exportCurrentCanvasPreset, exportCurrentCanvasWorkflow, fillChatBatchCanvasSlot, filteredCalendarEvents, fitCanvasViewToItems, focusFloatingNote, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, generatedImageCachePendingIdsRef, generateQueryAndCollectFromReference, getCachedCanvasNavThumbnailSource, getCanvasActionIds, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemNavPreview, getCanvasItemRenderedBox, getCanvasPrimaryImageItem, getStableCanvasImageSource, handleAddFolder, handleAppUpdatePromptClick, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, handleCloseTextInput, handleDrawerCardWheel, handleDrawerItemSelect, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, handleExportSelectedItems, handleOpenTextInput, handleRecordShortcut, handleTogglePin, hasMoreAssets, hasRemoteImageSearch, importCanvasTemplateFile, importFromEagle, importFromEagleLibrary, installOllamaSilently, isAssetPageLoading, isAutoStart, isAutoStartChanging, isCanvasChromeHidden, isCanvasGeneratedListVisible, isCanvasGeneratedMultiSelect, isCanvasMode, isCanvasNavigatorVisible, isCanvasPointerInsideRef, isCanvasPresetEditorOpen, isCanvasSpacePressedRef, isCanvasWorkbenchActive, isCanvasWorkbenchMode, isCanvasWorkflowManagerOpen, isCheckingAppUpdate, isCloudAccountLoading, isCloudAccountLoggingOut, isCollectingWebImages, isCreatingBlankNote, isDark, isDataLoaded, isDrawerAgentOpen, isDrawerAiClassificationMode, isDrawerWorkbenchActive, isDrawerWorkbenchMode, isFolderSidebarLayout, isGeneratingWebImageQuery, isInstallingOllama, isInvalidFolderMoveTarget, isLicenseLoading, isMainWorkbenchActive, isMobileConnected, isMovingFolders, isPinned, isRecording, isRecordingCanvas, isRecordingNote, isRecordingSearch, isRecordingSnip, isRecordingText, isRedeemingCredits, isResizingCards, isSearchActive, isSelectMode, isShortcutReveal, isUtilityActiveTab, items, jumpCalendarToday, lastCanvasDragClientRef, lastSelectedDrawerItemIdRef, LICENSE_EDITION_LABELS, LICENSE_STATE_LABELS, licenseStatus, loadNextDrawerAssetPage, loadPreviousDrawerAssetPage, localVisionModelLastError, localVisionModelReadyRef, moveCalendarMonth, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, normalizedDeferredSearchQuery, noteShortcut, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasPresetEditor, openCanvasPresetManager, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openCanvasWorkflowManager, openCloudCreditUsage, openFloatingNoteCount, openFloatingNoteEntries, openInspirationSpace, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, orderedFolderEntries, organizeCanvasItems, pasteCanvasItems, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, pushDrawerUndoSnapshot, quickText, redeemCloudCredits, refreshAgentModels, refreshCloudAccount, removeCanvasConnection, removeCanvasItemsByIds, removeDrawerItemsFromDrawer, removeWebImageCollectorTag, renameCanvasGroup, renderCalendarEvent, replaceCanvasWorkflowManagerWithSelection, replaceCanvasWorkflowSlotAssets, requestDeleteDrawerItems, requestExitCanvasMode, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, retryLocalVisionModelDownload, rotateCanvasImageClockwise, runCanvasTextAgentNode, runCanvasWorkbenchWindowAction, runDrawerWorkbenchWindowAction, runSelectedCanvasWorkflowModules, saveCanvasAiCustomPromptPreset, saveCanvasWorkflowManagerChanges, saveSelectedCanvasWorkflow, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, screenshotAutoPinNote, searchInputRef, searchQuery, searchShortcut, selectCanvasPresetForEdit, selectCanvasWorkflowForEdit, selectedCalendarEvents, selectedCalendarOpenCount, selectedCanvasAiGenerator, selectedCanvasConnectableCount, selectedCanvasPresetDeleteIds, selectedCanvasWorkflowDeleteIds, selectedIds, setActiveDrawerAiClassificationLabel, setActiveSettingCategory, setActiveTab, setCalendarDraftPriority, setCalendarDraftText, setCalendarMonth, setCalendarSelectedDate, setCalendarTagFilter, setCalendarTargetNoteLabel, setCanvasAgentSidebarWidth, setCanvasAiPromptEditingId, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasGeneratedSelectedIds, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasPresetNameDraft, setCanvasPresetPromptDraft, setCanvasReferenceReplacement, setCanvasSearchCandidateLimit, setCanvasShortcut, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowHintDraft, setCanvasWorkflowNameDraft, setCanvasWorkflowOutputMode, setCanvasWorkflowSlotPickTarget, setCardMediaHeight, setCardWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setCreditRedemptionCode, setCreditRedemptionError, setDrawerAiClassificationDimension, setDrawerClassificationView, setDrawerItemQuickAccess, setDrawerScrollElement, setEagleImportMode, setFolderMoveTargetId, setIsCanvasChromeHidden, setIsCanvasGeneratedListVisible, setIsCanvasGeneratedMultiSelect, setIsCanvasNavigatorVisible, setIsDark, setIsDrawerAgentOpen, setIsRecording, setIsRecordingCanvas, setIsRecordingNote, setIsRecordingSearch, setIsRecordingSnip, setIsRecordingText, setIsResizingCards, setIsSearchActive, setIsSelectMode, setItems, setMoveFolderName, setNewFolderName, setNoteShortcut, setQuickText, setSearchQuery, setSearchShortcut, setSelectedCanvasPresetDeleteIds, setSelectedCanvasWorkflowDeleteIds, setSelectedIds, setShortcut, setShowAboutSoftware, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowQR, setShowSettings, setShowStoragePath, setSnipShortcut, setTextShortcut, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, setWebImageCollectorTagDraft, shortcut, showAppUpdatePromptArrow, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showSettings, showTextInput, showToast, showWebImageCollector, snipShortcut, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startDrawerItemPointerDrag, startDrawerTitleDrag, startPickCanvasImageForGenerator, startPreviewWindowDrag, TABS, textShortcut, threeSceneAnalyzingIds, toggleAutoStartSetting, toggleCalendarNotificationsSetting, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, toggleCanvasWorkbenchMode, toggleDrawerSidebarLayout, toggleDrawerWorkbenchMode, toggleScreenshotAutoPinNoteSetting, toggleSettings, totalAssetCount, ungroupCanvasItems, unscheduledCalendarEvents, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, updateWebImageCollectorTag, webImageCacheDir, webImageCollectorPanelRef, webImageCollectorQuery, webImageCollectorReference, webImageCollectorStatus, webImageCollectorTagDraft, webImageCollectorTags, WORKFLOW_SLOT_ASSET_DRAG_MIME, zoomCanvasAt }}
 />
+</WorkbenchPluginAdaptation.Provider>
         </div>
 </>
   );

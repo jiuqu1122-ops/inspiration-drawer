@@ -20,26 +20,30 @@ describe('Chat batch canvas grouping', () => {
       canvasItemsRef.current = updater(canvasItemsRef.current);
       return canvasItemsRef.current;
     };
-    await addChatMediaToCanvasImpl({
+    const executeExternalTool = vi.fn();
+    const createMediaNode = vi.fn(async () => {
+      canvasItemsRef.current = [added];
+      return added.id;
+    });
+    const receipt = await addChatMediaToCanvasImpl({
       canvasItemsRef,
       isCanvasModeRef: { current: true },
-      enterCanvasMode: vi.fn(),
+      getActiveCanvasId: () => 'original-board',
+      createMediaNode,
       scheduleCanvasFocusItemById: vi.fn(),
       showToast: vi.fn(),
       updateCanvasItemsImmediate,
-      canvasAgent: {
-        executeExternalTool: vi.fn(async () => {
-          canvasItemsRef.current = [added];
-          return { added: 1 };
-        }),
-      } as never,
+      canvasAgent: { executeExternalTool } as never,
     }, {
       id: 'chat-media',
       assetId: 'drawer-asset',
       type: 'image',
       prompt: '产品图',
-    }, { autoFocus: true });
+    }, { autoFocus: true, canvasId: 'original-board' });
 
+    expect(receipt).toBe(added.id);
+    expect(createMediaNode).toHaveBeenCalledWith('drawer-asset', 'original-board');
+    expect(executeExternalTool).not.toHaveBeenCalled();
     expect(canvasItemsRef.current[0]?.chatGeneratedMedia).toMatchObject({
       mediaId: 'chat-media',
       assetId: 'drawer-asset',

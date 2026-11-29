@@ -7,12 +7,18 @@ import { createPrototypePackage } from '../prototypes/prototypePackage';
 import { parsePrototype } from '../prototypes/prototypeSchema';
 import { canUseCanvasItemAsFrameInterpolationVideoInput, canUseCanvasItemAsImageEnhancementInput, canUseCanvasItemAsVideoEnhancementInput } from '../../../utils/canvasItemSelectors';
 import type { CanvasImageItem } from '../../canvasModel';
-import { getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatToolExecutor, type ChatToolExecutionContext } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatGeneratedMedia, type ChatToolExecutor, type ChatToolExecutionContext } from '../model/chatTypes';
 import { executeBatchImageOperation } from './batchImageOperation';
 import { executeImageVariantOperation } from './imageVariantOperation';
 import { normalizeChatToolName } from './chatToolNames';
+import { CREATE_DSH_PLUGIN, executeChatPluginDraft } from './chatPluginDraft';
+import { readWebSearchSourceDomain, type searchChatWeb } from './chatWebSearch';
+import { isDshDrawerAction } from './dshDrawerActions';
+import { listAvailableDshCanvasPlugins, setAvailableDshCanvasPlugin } from './dshCanvasPlugins';
 import { preparePresentationFileRequest } from '../presentations/preparePresentationRequest';
-import { createChatSkill, importChatSkillMarkdown, loadChatSkills, saveChatSkill, selectChatSkill } from '../skills/chatSkills';
+import { createChatSkill, importChatSkillMarkdown, loadChatSkills, saveChatSkill, selectChatSkill, setCanvasInstalledChatSkill } from '../skills/chatSkills';
+import { getSelectedDshSkill, selectDshSkill } from '../skills/dshSelectedSkill';
+import { importChatAgentKnowledgeAttachment, removeChatAgentKnowledgeFiles, resolveAgentKnowledgeAttachments, type ChatAgentKnowledgeFile } from '../skills/chatAgentKnowledge';
 
 type WorkflowDescriptor = { id: string; label: string; hint?: string };
 
@@ -87,17 +93,18 @@ export const createInspirationChatToolExecutor = (input: {
   executeExistingTool: (
     name: string,
     args: Record<string, unknown>,
-    execution: { userRequest: string },
+    execution: { userRequest: string; verifyCanvasTarget?: () => void },
   ) => Promise<unknown>;
   generateMedia: (
     name: 'generate_image' | 'edit_image' | 'generate_video',
     args: Record<string, unknown>,
   ) => Promise<unknown>;
   listWorkflowDescriptors: () => WorkflowDescriptor[];
-  searchWeb: (query: string, limit: number) => Promise<unknown>;
+  searchWeb: typeof searchChatWeb;
   createPrototype?: typeof createPrototypePackage;
   createFile: (request: Record<string, unknown>) => Promise<unknown>;
   getCanvasItems?: () => CanvasImageItem[];
+  getActiveCanvasId?: () => string | undefined;
   getSelectedCanvasIds?: () => string[];
 }): ChatToolExecutor => {
  const withImageSlot = withChatImageSlot;
@@ -116,11 +123,93 @@ export const createInspirationChatToolExecutor = (input: {
   }
   if (isGithubSkillTool(name)) return executeGithubSkillTool(name, args, context, input.searchWeb);
   const execution = { userRequest: context.userText };
+  const assertCanvas = () => {
+    if (!context.canvasId || context.canvasId !== input.getActiveCanvasId?.()) {
+      throw new Error('目标画布已切换，请回到原画布后重新发起。');
+    }
+    return context.canvasId;
+  };
+  if (name === 'canvas_list_plugins') {
+    const canvasId = assertCanvas();
+    const plugins = await listAvailableDshCanvasPlugins(canvasId, context.conversationId);
+    assertCanvas();
+    return { canvasId, plugins };
+  }
+  if (name === 'canvas_enable_plugin') {
+    context.signal?.throwIfAborted();
+    return setAvailableDshCanvasPlugin(assertCanvas(), context.conversationId, String(args.pluginId), args.enabled !== false);
+  }
+  if (name === 'canvas_list_installable_skills') {
+    const canvasId = assertCanvas();
+    return { canvasId, skills: loadChatSkills().filter(skill => !skill.disabled && skill.github?.enabled !== false)
+      .slice(0, 50).map(skill => ({ id: skill.id, name: skill.name, description: skill.description, version: skill.github?.version })) };
+  }
+  if (name === 'canvas_install_skill') {
+    context.signal?.throwIfAborted();
+    const canvasId = assertCanvas();
+    const skillId = String(args.skillId);
+    if (skillId.startsWith('project:') && !loadChatSkills().some(skill => skill.id === skillId)) {
+      const call = context.recentMessages.filter(message => message.role === 'assistant' && message.conversationId === context.conversationId)
+        .flatMap(message => message.toolCalls)
+        .find(call => call.toolName === 'skill' && call.status === 'completed' && `project:${call.id}` === skillId);
+      const loaded = parseChatToolResult(call?.resultJson) as Record<string, unknown> | undefined;
+      if (!loaded || loaded.source !== 'project-skill' || loaded.installationId !== skillId
+        || typeof loaded.name !== 'string' || !/^[a-z\d][a-z\d-]{0,63}$/.test(loaded.name)
+        || typeof loaded.content !== 'string' || !loaded.content.trim() || loaded.content.length > 32768) {
+        throw new Error('项目 Skill 需要先取得本会话的 DSH 加载回执。');
+      }
+      saveChatSkill({ id: skillId, name: loaded.name, description: '由 DSH 从项目加载', instructions: loaded.content, triggers: [],
+        source: 'imported', sourceFile: 'project:SKILL.md', conversionNotes: [], updatedAt: Date.now() });
+    }
+    return { ...setCanvasInstalledChatSkill(canvasId, skillId), installed: true };
+  }
+  if (name === 'canvas_get_context') {
+    const canvasId = input.getActiveCanvasId?.();
+    if (context.canvasId) assertCanvas();
+    const result = await input.executeExistingTool(name, args, execution);
+    if (canvasId !== input.getActiveCanvasId?.()) throw new Error('读取期间画布已切换。');
+    return input.getActiveCanvasId
+      ? { canvasId, context: result,
+        workflows: (input.getCanvasItems?.() || []).filter(item => item.ai?.type === 'workflow')
+          .slice(0, 60).map(item => ({ nodeId: item.id, name: item.item.name, status: item.ai?.status })) }
+      : result;
+  }
+  if (name === 'canvas_run_workflow') {
+    context.signal?.throwIfAborted();
+    const canvasId = assertCanvas();
+    const nodeIds = args.nodeIds;
+    if (!Array.isArray(nodeIds) || nodeIds.length !== 1 || typeof nodeIds[0] !== 'string') throw new Error('缺少明确的工作流节点。');
+    const nodeId = nodeIds[0];
+    const before = input.getCanvasItems?.().find(item => item.id === nodeId && item.ai?.type === 'workflow');
+    if (!before) throw new Error('目标画布上没有这个工作流节点。');
+    if (before.ai?.status === 'working') throw new Error('该工作流已在运行。');
+    const receipt = await input.executeExistingTool(name, { nodeIds }, { ...execution, verifyCanvasTarget: () => {
+      context.signal?.throwIfAborted();
+      assertCanvas();
+    } }) as { status?: string; requestedNodeId?: string; nodeId?: string; error?: string } | undefined;
+    if (receipt?.requestedNodeId !== nodeId || !receipt.nodeId || receipt.status !== 'success') {
+      throw new Error(receipt?.error || '尚未收到该工作流本次运行成功的回执。');
+    }
+    return { ...receipt, canvasId };
+  }
+  if (isDshDrawerAction(name)) {
+    if (context.executionSource !== 'desktop') throw new Error('此软件操作需要桌面聊天会话。');
+    if (input.getActiveCanvasId && name.startsWith('canvas_')) assertCanvas();
+    if (name === 'canvas_create_text_agent' && input.getActiveCanvasId) {
+      const canvasId = assertCanvas();
+      const receipt = await input.executeExistingTool(name, { ...args, autoRun: false }, execution);
+      if (!receipt || typeof receipt !== 'object' || !('nodeId' in receipt) || typeof receipt.nodeId !== 'string' || !receipt.nodeId) {
+        throw new Error('画布未确认创建智能体节点。');
+      }
+      return { ...receipt, canvasId };
+    }
+    return input.executeExistingTool(name, args, execution);
+  }
   if (name === 'web_search') {
-    return input.searchWeb(
-      String(args.query || '').trim(),
-      Math.min(8, Math.max(1, Number(args.limit) || 6)),
-    );
+    const query = String(args.query || '').trim();
+    const limit = Math.min(8, Math.max(1, Number(args.limit) || 6));
+    const sourceDomain = readWebSearchSourceDomain(args);
+    return sourceDomain === undefined ? input.searchWeb(query, limit) : input.searchWeb(query, limit, sourceDomain);
   }
   if (name === 'get_ui_prototype' || name === 'animate_ui_prototype') {
     const allowed=name==='get_ui_prototype'?['artifactId','offset','limit']:['artifactId','motions','replace'];
@@ -156,9 +245,13 @@ export const createInspirationChatToolExecutor = (input: {
     const result=await input.createFile({...preparePresentationFileRequest(args,context),conversationId:context.conversationId});
     return args.format==='svg'&&result&&typeof result==='object'?{...result,svgSource:args.content}:result;
   }
+  if (name === CREATE_DSH_PLUGIN) return executeChatPluginDraft(args, context);
   if (name === 'create_agent') {
+    context.signal?.throwIfAborted();
     const agentName = String(args.name || '').trim();
-    const existing = loadChatSkills().find(skill => skill.name.toLocaleLowerCase() === agentName.toLocaleLowerCase());
+    const findExisting = () => loadChatSkills().find(skill => skill.name.toLocaleLowerCase() === agentName.toLocaleLowerCase());
+    const existing = findExisting();
+    const requestedKnowledge = resolveAgentKnowledgeAttachments(args.knowledgeAttachmentIds, context);
     const skill = existing || (() => {
       const adapted = importChatSkillMarkdown(String(args.instructions || ''), 'chat-created.md');
       return {
@@ -171,17 +264,48 @@ export const createInspirationChatToolExecutor = (input: {
         conversionNotes: adapted.conversionNotes,
       };
     })();
-    if (!existing) saveChatSkill(skill);
-    const activate = args.activate === true && /(?:启用|使用|切换|开始用|马上用|立即用|activate|use\s+(?:it|this))/i.test(context.userText);
-    if (activate) selectChatSkill(context.conversationId, skill.id);
+    if (!existing) {
+      const imported: ChatAgentKnowledgeFile[] = [];
+      try {
+        for (const file of requestedKnowledge) {
+          context.signal?.throwIfAborted();
+          try {
+            imported.push(await importChatAgentKnowledgeAttachment(context.conversationId, file.attachmentId));
+          } catch (error) {
+            throw new Error(`无法将“${file.fileName}”加入知识库。${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        context.signal?.throwIfAborted();
+        if (findExisting()) throw new Error('同名智能体已由其他操作创建，请打开现有智能体检查。');
+        if (imported.length) skill.knowledgeFiles = imported;
+        saveChatSkill(skill);
+      } catch (error) {
+        const unused = imported.filter(file => !loadChatSkills().some(saved => saved.knowledgeFiles?.some(knowledge => knowledge.id === file.id)));
+        await removeChatAgentKnowledgeFiles(unused.map(file => file.id)).catch(() => {});
+        throw error;
+      }
+      if (!loadChatSkills().some(saved => saved.id === skill.id && saved.instructions === skill.instructions
+        && imported.every(file => saved.knowledgeFiles?.some(knowledge => knowledge.id === file.id)))) {
+        throw new Error('未能从列表读回已保存的智能体和知识库。');
+      }
+    }
+    const enabled = !skill.disabled && skill.github?.enabled !== false;
+    const activate = enabled && (skill.source !== 'github' || context.productProfile !== 'chat') && args.activate === true
+      && /(?:启用|使用|切换|开始用|马上用|立即用|activate|use\s+(?:it|this))/i.test(context.userText);
+    if (activate) {
+      selectChatSkill(context.conversationId, skill.id);
+      if (getSelectedDshSkill(context.conversationId)) selectDshSkill(context.conversationId);
+    }
     return {
       created: !existing,
       id: skill.id,
+      ...(enabled && { installationId: skill.id }),
       name: skill.name,
       description: skill.description,
       triggers: skill.triggers,
+      ...(skill.knowledgeFiles?.length && { knowledgeFiles: skill.knowledgeFiles.map(file => file.name) }),
       activated: activate,
-      message: existing ? '同名智能体已存在，未重复创建。' : '智能体已保存到列表。',
+      message: existing ? '同名智能体已存在，未重复创建或修改其知识库。' : '智能体已保存到列表。',
     };
   }
   if (name === 'get_canvas_selection') {
@@ -278,6 +402,7 @@ export const createInspirationChatToolExecutor = (input: {
     };
   }
   if (name === 'run_workflow') {
+    if (input.getActiveCanvasId) assertCanvas();
     const applied = await input.executeExistingTool('canvas_apply_workflow', {
       workflowId: args.workflowId,
       inputIds: Array.isArray(args.inputIds) ? args.inputIds : [],
@@ -285,7 +410,16 @@ export const createInspirationChatToolExecutor = (input: {
     }, execution) as Record<string, unknown>;
     const nodeId = String(applied.nodeId || '').trim();
     if (!nodeId) throw new Error('工作流没有创建可运行节点');
-    const result = await input.executeExistingTool('canvas_run_workflow', { nodeIds: [nodeId] }, execution);
+    if (input.getActiveCanvasId) assertCanvas();
+    const verifiedTarget = input.getActiveCanvasId ? { verifyCanvasTarget: () => {
+      context.signal?.throwIfAborted();
+      assertCanvas();
+    } } : {};
+    const result = await input.executeExistingTool('canvas_run_workflow', { nodeIds: [nodeId] }, { ...execution, ...verifiedTarget });
+    if (input.getActiveCanvasId && (!result || typeof result !== 'object' || !('status' in result) || result.status !== 'success')) {
+      const error = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' ? result.error : undefined;
+      throw new Error(error || '尚未收到该工作流本次运行成功的回执。');
+    }
     return { ...applied, result };
   }
   throw new Error(`不支持的 Chat 工具：${name}`);

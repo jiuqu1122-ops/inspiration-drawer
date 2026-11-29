@@ -1,4 +1,5 @@
 import { normalizeVisibleChatText } from './chatVisibleText';
+import { readWebSearchSourceDomain } from '../tools/chatWebSearch';
 
 export const MAX_WEB_SEARCH_QUERIES_PER_TURN = 4;
 export const MAX_TOOL_ROUNDS = 8;
@@ -64,11 +65,14 @@ export const buildRhinoTurnInstruction = () => [
 
 export const normalizeWebSearchQuery = (argumentsJson: string): string | null => {
   try {
-    const query = String((JSON.parse(argumentsJson || '{}') as Record<string, unknown>).query || '')
+    const args = JSON.parse(argumentsJson || '{}') as Record<string, unknown>;
+    const query = String(args.query || '')
       .trim()
       .replace(/\s+/g, ' ')
       .toLocaleLowerCase();
-    return query || null;
+    if (!query) return null;
+    const sourceDomain = readWebSearchSourceDomain(args);
+    return sourceDomain ? `site:${sourceDomain} ${query}` : query;
   } catch (_) {
     return null;
   }
@@ -103,7 +107,7 @@ export const buildWebSearchTurnInstruction = (
         ? `RHINO_WEB_SEARCH_DECISION_V1: ${normalizedCount} distinct web search(es) completed; ${remainingSearches} remain. Judge whether the sources already suffice for the actual Rhino task. If they do, stop searching and continue modeling; if not, issue only a genuinely new query.`
         : 'Search limit reached. Continue the Rhino task using available evidence; state uncertainty instead of inventing external facts.'
     : normalizedCount === 0
-      ? `\u672c\u8f6e\u6700\u591a\u5141\u8bb8 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} \u6b21\u4e0d\u540c\u5173\u952e\u8bcd\u7684\u8054\u7f51\u641c\u7d22\u3002\u5148\u8c03\u7528\u4e00\u6b21 web_search\uff1b\u7ed3\u679c\u8db3\u591f\u65f6\u76f4\u63a5\u56de\u7b54\uff0c\u4ec5\u5728\u8d44\u6599\u660e\u663e\u7f3a\u5931\u3001\u6b67\u4e49\u6216\u5173\u952e\u8bcd\u9519\u8bef\u65f6\u7ee7\u7eed\u6362\u7528\u4e0d\u540c\u5173\u952e\u8bcd\u3002`
+      ? `需要实时信息、核实来源或用户明确要求搜索时，按需调用 web_search。普通问答可直接回答；用户要求离线或限定只用现有资料时，遵从该要求。本轮最多使用 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 个不同的搜索词。`
       : remainingSearches > 0
         ? `\u672c\u8f6e\u5df2\u5b8c\u6210 ${normalizedCount} \u6b21\u4e0d\u540c\u5173\u952e\u8bcd\u7684\u8054\u7f51\u641c\u7d22\uff0c\u6700\u591a\u8fd8\u53ef\u4f7f\u7528 ${remainingSearches} \u6b21\u3002\u7ed3\u679c\u8db3\u591f\u65f6\u76f4\u63a5\u56de\u7b54\uff1b\u4ec5\u5728\u8d44\u6599\u660e\u663e\u4e0d\u8db3\u65f6\u6362\u7528\u4e0d\u540c\u5173\u952e\u8bcd\uff0c\u7981\u6b62\u91cd\u590d\u539f\u5173\u952e\u8bcd\u3002`
         : '\u672c\u8f6e\u8054\u7f51\u641c\u7d22\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u57fa\u4e8e\u5df2\u53d6\u5f97\u8d44\u6599\u76f4\u63a5\u5b8c\u6210\u56de\u7b54\uff0c\u4e0d\u8981\u58f0\u79f0\u65e0\u6cd5\u56de\u7b54\u3002';
@@ -112,6 +116,6 @@ export const buildWebSearchTurnInstruction = (
     searchInstruction,
     options.semanticDecision
       ? 'If web search was used, synthesize relevant findings into the Rhino task and cite the sources. If not, do not imply that external research was performed.'
-      : '\u56de\u7b54\u5fc5\u987b\u7efc\u5408\u641c\u7d22\u7ed3\u679c\u4e2d\u7684\u6458\u8981\u3001\u6b63\u6587\u6458\u5f55\u3001\u53d1\u5e03\u65f6\u95f4\uff0c\u5e76\u7528 Markdown \u94fe\u63a5\u6807\u6ce8\u6765\u6e90\u3002\u4e0d\u8981\u53ea\u7ed9\u7528\u6237\u4e00\u7ec4\u94fe\u63a5\u3002',
+      : '使用了搜索结果时，综合来源内容并用 Markdown 链接标注。未搜索时直接回答。',
   ].join('\n');
 };

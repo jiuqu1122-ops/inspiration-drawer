@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArchiveRestore, Layers, MoreVertical, Trash2 } from 'lucide-react';
+import { ArchiveRestore, Ellipsis, Layers, MoreVertical, Trash2 } from 'lucide-react';
 import type { CanvasRecord } from '../services/canvasApi';
 
 export type CanvasActionMenuPlacement = 'floating' | 'inline' | 'plain';
@@ -26,28 +26,24 @@ const sameCanvasForList = (previous: CanvasRecord, next: CanvasRecord) => (
 export type CanvasListItemProps = {
   canvas: CanvasRecord;
   isActive: boolean;
-  canDelete: boolean;
   isSwitching: boolean;
   isMenuOpen: boolean;
   onReorder?: (sourceId: string, targetId: string) => void;
   onOpen: (canvasId: string) => void;
   onOpenMenu: (canvasId: string) => void;
   onToggleMenu: (canvasId: string) => void;
-  onDelete: (canvas: CanvasRecord) => void;
   renderMenu: (canvas: CanvasRecord, placement: CanvasActionMenuPlacement) => React.ReactNode;
 };
 
 export const CanvasListItem = React.memo(function CanvasListItem({
   canvas,
   isActive,
-  canDelete,
   isSwitching,
   isMenuOpen,
   onOpen,
   onReorder,
   onOpenMenu,
   onToggleMenu,
-  onDelete,
   renderMenu,
 }: CanvasListItemProps) {
   const reordered = React.useRef(false);
@@ -78,49 +74,19 @@ export const CanvasListItem = React.memo(function CanvasListItem({
   };
   return (
     <div className="group/canvas w-full shrink-0" data-canvas-list-item="true" data-canvas-order-id={canvas.id} onPointerDown={beginReorder} data-active={isActive ? 'true' : 'false'}>
-      <div className="relative">
-        <button
-          type="button"
-          disabled={isSwitching}
+      <div className="workbench-canvas-row">
+        <button type="button" disabled={isSwitching} aria-current={isActive ? 'page' : undefined}
+          className="workbench-library-row workbench-canvas-row__label" title={canvas.name}
           onClick={() => { if (!reordered.current) onOpen(canvas.id); reordered.current = false; }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onOpenMenu(canvas.id);
-          }}
-          className={`flex h-9 w-full min-w-0 items-center gap-2 rounded-[8px] px-2 pr-16 text-left text-[12px] font-semibold transition-colors ${isActive ? 'bg-blue-50 text-blue-700 dark:bg-blue-400/14 dark:text-blue-200' : 'text-stone-700 hover:bg-stone-100 hover:text-stone-950 dark:text-stone-300 dark:hover:bg-white/[0.07] dark:hover:text-white'} disabled:cursor-wait disabled:opacity-60`}
-          title={canvas.name}
-        >
-          <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] ${isActive ? 'text-blue-600 dark:text-blue-300' : 'text-stone-500 dark:text-stone-400'}`}>
-            <Layers className="h-3.5 w-3.5" />
-          </span>
-          <span className="min-w-0 flex-1 truncate">{canvas.name || '画布'}</span>
-          {canvas.isSnapshot && <span className={`shrink-0 rounded-[5px] px-1.5 py-0.5 text-[9px] font-semibold ${isActive ? 'bg-blue-100 text-blue-600 dark:bg-blue-400/20 dark:text-blue-200' : 'bg-stone-200 text-stone-500 dark:bg-stone-700 dark:text-stone-300'}`}>快照</span>}
+          onContextMenu={event => { event.preventDefault(); event.stopPropagation(); onOpenMenu(canvas.id); }}>
+          <Layers />
+          <span className="workbench-library-row__name">{canvas.name || '画布'}</span>
+          {canvas.isSnapshot && <small>快照</small>}
         </button>
-        <button
-          type="button"
-          disabled={!canDelete}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onDelete(canvas);
-          }}
-          className="absolute right-8 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] bg-white text-stone-400 opacity-0 ring-1 ring-stone-200 transition-opacity hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:text-stone-300 disabled:opacity-0 group-hover/canvas:opacity-100 dark:bg-stone-800 dark:text-stone-400 dark:ring-stone-700 dark:hover:bg-red-950/35 dark:hover:text-red-200 dark:disabled:text-stone-600"
-          title={canDelete ? '删除画布' : '正在切换画布'}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onToggleMenu(canvas.id);
-          }}
-          className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] bg-white text-stone-500 opacity-0 ring-1 ring-stone-200 transition-opacity hover:bg-stone-50 hover:text-stone-900 group-hover/canvas:opacity-100 dark:bg-stone-800 dark:text-stone-300 dark:ring-stone-700 dark:hover:text-white"
-          title="画布菜单"
-        >
-          <MoreVertical className="h-3.5 w-3.5" />
+        <button type="button" className="workbench-icon-button workbench-canvas-row__menu"
+          aria-label="画布菜单" aria-expanded={isMenuOpen} title="画布菜单"
+          onClick={event => { event.stopPropagation(); onToggleMenu(canvas.id); }}>
+          <Ellipsis />
         </button>
       </div>
       {isMenuOpen && renderMenu(canvas, 'inline')}
@@ -129,18 +95,16 @@ export const CanvasListItem = React.memo(function CanvasListItem({
 }, (previous, next) => (
   sameCanvasForList(previous.canvas, next.canvas)
   && previous.isActive === next.isActive
-  && previous.canDelete === next.canDelete
   && previous.isSwitching === next.isSwitching
   && previous.isMenuOpen === next.isMenuOpen
   && previous.onReorder === next.onReorder
   && previous.onOpen === next.onOpen
   && previous.onOpenMenu === next.onOpenMenu
   && previous.onToggleMenu === next.onToggleMenu
-  && previous.onDelete === next.onDelete
   && previous.renderMenu === next.renderMenu
 ));
 
-export type CanvasRailItemProps = Omit<CanvasListItemProps, 'canDelete' | 'onDelete'>;
+export type CanvasRailItemProps = Omit<CanvasListItemProps, 'onReorder'>;
 
 export const CanvasRailItem = React.memo(function CanvasRailItem({
   canvas,
@@ -163,7 +127,7 @@ export const CanvasRailItem = React.memo(function CanvasRailItem({
           event.stopPropagation();
           onOpenMenu(canvas.id);
         }}
-        className={`mb-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-[16px] border transition-colors ${isActive ? 'border-indigo-300 bg-indigo-500 text-white dark:bg-indigo-400 dark:text-stone-950' : 'border-white/70 bg-white/65 text-indigo-500 hover:bg-indigo-50 dark:border-stone-700/60 dark:bg-stone-800/65 dark:text-indigo-200 dark:hover:bg-indigo-400/12'} disabled:cursor-wait disabled:opacity-60`}
+        className={`mb-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] border transition-colors ${isActive ? 'border-indigo-300 bg-indigo-500 text-white dark:bg-indigo-400 dark:text-stone-950' : 'border-white/70 bg-white/65 text-indigo-500 hover:bg-indigo-50 dark:border-stone-700/60 dark:bg-stone-800/65 dark:text-indigo-200 dark:hover:bg-indigo-400/12'} disabled:cursor-wait disabled:opacity-60`}
         title={canvas.name}
       >
         <Layers className="h-5 w-5" />
@@ -213,9 +177,9 @@ export const CanvasTrashListItem = React.memo(function CanvasTrashListItem({
   onPermanentlyDelete,
 }: CanvasTrashListItemProps) {
   return (
-    <div className="rounded-[10px] border border-stone-200/80 bg-white/70 p-2 text-stone-700 dark:border-stone-700/70 dark:bg-stone-900/50 dark:text-stone-200">
+    <div className="rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white/70 p-2 text-stone-700 dark:border-stone-700/70 dark:bg-stone-900/50 dark:text-stone-200">
       <div className="flex items-start gap-2">
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-300">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] bg-stone-100 text-stone-500 dark:bg-stone-800 dark:text-stone-300">
           <Layers className="h-3.5 w-3.5" />
         </span>
         <div className="min-w-0 flex-1">
@@ -229,7 +193,7 @@ export const CanvasTrashListItem = React.memo(function CanvasTrashListItem({
         <button
           type="button"
           onClick={() => onRestore(canvas)}
-          className="inline-flex h-7 items-center justify-center gap-1 rounded-[8px] bg-emerald-50 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/12 dark:text-emerald-200 dark:hover:bg-emerald-400/20"
+          className="inline-flex h-7 items-center justify-center gap-1 rounded-[var(--ui-radius-control)] bg-emerald-50 text-[10px] font-black text-emerald-700 transition-colors hover:bg-emerald-100 dark:bg-emerald-400/12 dark:text-emerald-200 dark:hover:bg-emerald-400/20"
         >
           <ArchiveRestore className="h-3 w-3" />
           恢复
@@ -237,7 +201,7 @@ export const CanvasTrashListItem = React.memo(function CanvasTrashListItem({
         <button
           type="button"
           onClick={() => onPermanentlyDelete(canvas)}
-          className="inline-flex h-7 items-center justify-center gap-1 rounded-[8px] bg-red-50 text-[10px] font-black text-red-600 transition-colors hover:bg-red-100 dark:bg-red-400/12 dark:text-red-200 dark:hover:bg-red-400/20"
+          className="inline-flex h-7 items-center justify-center gap-1 rounded-[var(--ui-radius-control)] bg-red-50 text-[10px] font-black text-red-600 transition-colors hover:bg-red-100 dark:bg-red-400/12 dark:text-red-200 dark:hover:bg-red-400/20"
         >
           <Trash2 className="h-3 w-3" />
           永久删除

@@ -2,6 +2,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { generateCanvasAiProviderImages } from '../../canvasAiImage';
 import { cloneCanvasAiGeneratorForRerunImpl, generateCanvasAiGeneratorNodeImpl, runCanvasAiGeneratorNodeImpl, runCanvasAiGeneratorTargetImpl } from './canvasGenerationActions';
+import {
+  generateCanvasWorkflowModuleNodeImpl,
+  retryCanvasCollapsedWorkflowOutputImpl,
+  retryCanvasExpandedWorkflowOutputImpl,
+  runCanvasExpandedWorkflowFromNodeImpl,
+  runCanvasWorkflowModuleNodeImpl,
+} from './canvasWorkflowRuntimeActions';
+import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
+import { CANVAS_BUILT_IN_WORKFLOWS } from '../../../utils/canvasWorkflowDefinitions';
 import { createCanvasAiOutputDraftsImpl } from './canvasMediaActions';
 import { getCanvasImageInputsForNodeImpl, uploadWalletReferenceInputsImpl } from './canvasInputActions';
 import type { CanvasImageItem } from '../../canvasModel';
@@ -35,7 +44,6 @@ function fixture(outputMode: 'single_asset' | 'multiple_assets' = 'multiple_asse
     canvasItemsRef: { current: [target] }, activeCanvasIdRef: { current: 'canvas' }, canvasesRef: { current: [] },
     canvasAiCredentialSource: 'wallet', canvasAiProvider: 'new-api', canvasAiUnifiedImageModelOptions: [],
     canvasAiCloudImageModels: { catalog: [{ id: 'arbitrary-image', displayName: 'Configured image', modality: 'image', capabilities }] },
-    canvasAiApiKey: '', canvasAiNewApiVideoKey: '', canvasAiEndpoint: '', canvasAiHeadersText: '{}',
     getCanvasAiResolvedModel: (_provider: string, model: string) => model,
     getCanvasTextInputsForNode: () => [], getCanvasImageInputBufferItemsForNode: () => [],
     getCanvasImageInputsForNode: async () => ({ images: [], videos: [], audios: [], temporaryShareIds: [], usedRemoteFirst: false }),
@@ -182,20 +190,21 @@ it('passes a new receipt to the native cloud POST for each completed-node UI rer
 });
 
 it.each([
-  ['gpt-image-2-5', 'max', true], ['gpt-image-2-5', 'max', false],
-  ['gpt-image-2-5-sunburst', undefined, true], ['gpt-image-2-5-sunburst', undefined, false],
-] as const)('preserves the canonical SKU, quality and staged references for %s (quality %s, reference %s)', async (model, quality, withReference) => {
+  ['gpt-image-2-5', 'max', true, 'new-api'], ['gpt-image-2-5', 'max', false, 'new-api'],
+  ['gpt-image-2-5-sunburst', undefined, true, 'new-api'], ['gpt-image-2-5-sunburst', undefined, false, 'new-api'],
+  ['gpt-image-2-5', 'max', true, 'openai-compatible'],
+] as const)('preserves the canonical SKU, quality and staged references for %s (quality %s, reference %s, provider %s)', async (model, quality, withReference, provider) => {
   const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
   vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
   const { target, ctx, updateAi } = fixture('single_asset');
   const capabilities = { supportedQualities: quality ? ['high', 'xhigh', 'max'] : [], qualityParameter: 'quality',
     minReferenceImages: 0, maxReferenceImages: 9, supportsReferenceImages: true,
     resolutions: ['2k'], aspectRatios: ['16:9'], supportedOutputFormats: ['jpg'], maxOutputs: 4 };
-  target.ai = { ...target.ai!, model, quality, resolution: '2k', aspectRatio: '16:9', outputFormat: 'jpg',
-    providerCandidates: [{ source: 'wallet', provider: 'new-api', model: 'image2', canonicalModelId: model, modelCapabilities: capabilities }] };
+  target.ai = { ...target.ai!, provider, model, quality, resolution: '2k', aspectRatio: '16:9', outputFormat: 'jpg',
+    providerCandidates: [{ source: 'wallet', provider, model: 'image2', canonicalModelId: model, modelCapabilities: capabilities }] };
   const references = withReference ? [{ id: 'reference', type: 'image' as const, content: '', createdAt: 0, path: 'reference.png' }] : [];
   target.inputs = references.map(item => item.id);
-  ctx.canvasAiCloudImageModels = { provider: 'new-api', models: [model], catalog: [{ id: model, displayName: model, modality: 'image', capabilities }] };
+  ctx.canvasAiCloudImageModels = { provider, models: [model], catalog: [{ id: model, displayName: model, modality: 'image', capabilities }] };
   ctx.getCanvasImageInputBufferItemsForNode = () => references;
   ctx.getCanvasImageInputsForNode = (node, mode = 'stable', delivery = 'auto', sources = [], format = 'any', preference = 'cloudflared-first', portable = false, provider) => (
     getCanvasImageInputsForNodeImpl({
@@ -203,7 +212,7 @@ it.each([
       getCanvasImageInputBufferItemsForNode: () => references,
       prepareCanvasAiInputSource: async () => ({ source: 'data:image/png;base64,fixture', remoteFallback: undefined, usedRemoteFirst: false }),
       uploadWalletReferenceInputs: sources => uploadWalletReferenceInputsImpl({}, sources),
-      uploadXaisReferenceInputs: vi.fn(), publishLocalAiInputs: vi.fn(), stopTemporaryReferenceShares: vi.fn(),
+      publishLocalAiInputs: vi.fn(), stopTemporaryReferenceShares: vi.fn(),
     }, node, mode, delivery, sources, format, preference, portable, provider)
   );
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -315,4 +324,113 @@ it('creates a fresh receipt and output IDs for each completed generation', async
   expect(target.ai?.imageClientRequestId).not.toBe(firstRequest);
   expect(second[0].id).not.toBe(first[0].id);
   expect(vi.mocked(generateCanvasAiProviderImages).mock.calls.map(([input]) => input.clientRequestId)).toEqual([firstRequest, target.ai?.imageClientRequestId]);
+});
+
+it.each(['image-generator', 'video-generator', 'music-generator'] as const)(
+  'requires wallet reselection before submitting a historical %s with mixed routes',
+  async type => {
+    const { target, ctx, updateAi } = fixture();
+    const ai = target.ai!;
+    ai.type = type;
+    ai.credentialSource = 'wallet';
+    ai.providerCandidates = [...ai.providerCandidates!, { source: 'local', provider: 'custom', model: 'archived-model' }];
+    await runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi });
+    expect(updateAi).toHaveBeenCalledWith({ status: 'error', error: expect.stringContaining('重新选择钱包模型') });
+    expect(ai.providerCandidates[1].model).toBe('archived-model');
+    expect(invoke).not.toHaveBeenCalled();
+    expect(generateCanvasAiProviderImages).not.toHaveBeenCalled();
+  },
+);
+
+it('submits once through the wallet after an old image node explicitly selects its wallet route', async () => {
+  const { target, ctx, updateAi } = fixture('single_asset', 1);
+  const ai = target.ai!;
+  const walletRoutes = ai.providerCandidates!;
+  const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+  vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'append_ai_debug_log') return;
+    if (command !== 'generate_cloud_images') throw new Error(String(command));
+    return { images: ['https://cdn.example/restored.png'], model: 'arbitrary-image', chargedCredits: '2' };
+  });
+  ai.credentialSource = 'local';
+  ai.providerCandidates = [{ ...walletRoutes[0], source: 'local' }];
+  await runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi });
+  expect(invoke).not.toHaveBeenCalled();
+  Object.assign(ai, { credentialSource: 'wallet', providerCandidates: walletRoutes });
+  await runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi });
+  expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(['generate_cloud_images', 'append_ai_debug_log']);
+  expect(invoke).toHaveBeenCalledWith('generate_cloud_images', expect.objectContaining({
+    request: expect.objectContaining({ model: 'arbitrary-image', clientRequestId: expect.any(String) }),
+  }));
+  expect(ai.outputs?.[0]?.url).toBe('https://cdn.example/restored.png');
+});
+
+it('preserves a completed historical node when its run control is used again', async () => {
+  const scenario = realControlScenario();
+  const outputs = [{ id: 'saved-image', status: 'success' as const, url: 'https://cdn.example/saved.png' }];
+  Object.assign(scenario.target.ai!, { credentialSource: 'local', status: 'success', outputs });
+  handleCanvasAiRunClickImpl(scenario.control,
+    scenario.event as unknown as Parameters<typeof handleCanvasAiRunClickImpl>[1], scenario.target.id);
+  await Promise.all(scenario.pending);
+  expect(scenario.ref.current).toEqual([scenario.target]);
+  expect(scenario.target.ai?.outputs).toBe(outputs);
+  expect(scenario.tokens.current.size).toBe(0);
+  expect(invoke).not.toHaveBeenCalled();
+  expect(generateCanvasAiProviderImages).not.toHaveBeenCalled();
+});
+
+it('blocks full and single-output workflow runs before cloning, clearing outputs or submitting', async () => {
+  const { target: walletNode, ctx } = fixture();
+  const builtin = CANVAS_BUILT_IN_WORKFLOWS[0]!;
+  const outputs = [{ id: 'saved', status: 'success' as const, url: 'https://cdn.example/saved.png' }];
+  const legacyNode: CanvasImageItem = {
+    ...walletNode, id: 'legacy', inputs: [walletNode.id],
+    ai: { ...walletNode.ai!, credentialSource: 'local', status: 'success', outputs },
+  };
+  const moduleNode: CanvasImageItem = {
+    ...walletNode, id: 'module',
+    ai: {
+      type: 'workflow', presetId: builtin.id, status: 'success', outputs,
+      workflow: {
+        id: builtin.id, label: builtin.label, hint: builtin.hint, builtin: true,
+        nodes: [legacyNode],
+      },
+    },
+  };
+  const showToast = vi.fn();
+  const runGenerator = vi.fn((...args: [CanvasImageItem, Parameters<typeof runCanvasAiGeneratorTargetImpl>[2]]) =>
+    runCanvasAiGeneratorTargetImpl(ctx, ...args));
+  const canvasItemsRef = { current: [moduleNode] };
+  const common = {
+    activeCanvasIdRef: ctx.activeCanvasIdRef, canvasItemsRef, commitCanvasAiPromptDraft: vi.fn(),
+    canvasSessionItemsRef: { current: new Map<string, CanvasImageItem[]>() },
+    getCanvasSessionItems: () => canvasItemsRef.current,
+    getCanvasWorkflowExpandedGroupItems: (groupId: string, items: CanvasImageItem[] = canvasItemsRef.current) =>
+      items.filter(item => getCanvasWorkflowGroup(item)?.groupId === groupId),
+    runCanvasAiGeneratorTarget: runGenerator, showToast,
+    appendCanvasItems: vi.fn(), cloneCanvasWorkflowModuleForRerun: vi.fn(), runCanvasWorkflowModuleNode: vi.fn(),
+    updateCanvasItemsImmediate: vi.fn(), updateCanvasAiGeneratorDataForCanvas: vi.fn(),
+  };
+
+  await runCanvasWorkflowModuleNodeImpl(common as unknown as Parameters<typeof runCanvasWorkflowModuleNodeImpl>[0], moduleNode.id);
+  await generateCanvasWorkflowModuleNodeImpl(common, moduleNode.id);
+  await retryCanvasCollapsedWorkflowOutputImpl(common as unknown as Parameters<typeof retryCanvasCollapsedWorkflowOutputImpl>[0], moduleNode.id, 0);
+  expect(common.cloneCanvasWorkflowModuleForRerun).not.toHaveBeenCalled();
+  expect(common.appendCanvasItems).not.toHaveBeenCalled();
+  expect(moduleNode.ai?.outputs).toBe(outputs);
+
+  for (const node of [walletNode, legacyNode]) {
+    node.workflowGroup = { groupId: 'group', templateId: node.id, workflowId: builtin.id, module: moduleNode };
+  }
+  canvasItemsRef.current = [walletNode, legacyNode];
+  await runCanvasExpandedWorkflowFromNodeImpl(common as unknown as Parameters<typeof runCanvasExpandedWorkflowFromNodeImpl>[0], walletNode.id);
+  await retryCanvasExpandedWorkflowOutputImpl(common as unknown as Parameters<typeof retryCanvasExpandedWorkflowOutputImpl>[0], legacyNode.id, 0);
+  expect(common.updateCanvasItemsImmediate).not.toHaveBeenCalled();
+  expect(common.updateCanvasAiGeneratorDataForCanvas).not.toHaveBeenCalled();
+  expect(legacyNode.ai?.outputs).toBe(outputs);
+  expect(showToast).toHaveBeenCalledTimes(5);
+  expect(showToast.mock.calls.every(([message]) => String(message).includes('重新选择钱包模型'))).toBe(true);
+  expect(runGenerator).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
 });

@@ -1,7 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { isUncertainVideoSubmit, waitForWalletVideoRequest, type WalletVideoRequest } from './cloudVideoTasks';
+import { isUncertainVideoSubmit, waitForWalletVideoRequest, WalletVideoRecoveryPendingError, type WalletVideoRequest, type WalletVideoTask } from './cloudVideoTasks';
 import { getCanvasAiLookupRetryDelay, isCanvasAiLookupTerminalError } from './canvasAiTimedOutRecovery';
-import type { AiGatewayKind } from './agentModel';
 import type {
   CanvasAiCredentialSource,
   CanvasAiModelCandidate,
@@ -530,28 +529,13 @@ export const isOpenAiLikeCanvasAiProvider = (provider?: string | null) => (
 );
 
 export type CanvasAiBaseImageOptions = {
-  apiKey: string;
   cloudWallet?: boolean;
-  providerChannelId?: string;
-  providerCandidates?: CanvasAiModelCandidate[];
-  providerRuntime?: Record<string, {
-    apiKey?: string;
-    endpoint?: string;
-    headers?: Record<string, string>;
-    apiProvider?: string;
-    gatewayKind?: AiGatewayKind;
-    licenseManaged?: boolean;
-  }>;
-  gatewayKind?: AiGatewayKind;
-  apiProvider?: string;
-  licenseManaged?: boolean;
   prompt: string;
   negativePrompt?: string;
   preserveReferenceIdentity?: boolean;
   model?: string;
   inputImages?: string[];
   maskImage?: string;
-  prepareInputImagesForCandidate?: (candidate: CanvasAiModelCandidate) => Promise<string[]>;
   aspectRatio?: string;
   resolution?: string;
   outputFormat?: string;
@@ -559,7 +543,6 @@ export type CanvasAiBaseImageOptions = {
   imageCapabilities?: ResolvedImageModelCapabilities;
   quality?: string;
   videoCapabilities?: ResolvedVideoModelCapabilities;
-  headers?: Record<string, string>;
 };
 
 type CloudImageGenerationResult = {
@@ -644,12 +627,31 @@ export const getCloudWalletVideoStatus = async (
   ...(clientRequestId?.trim() ? { clientRequestId: clientRequestId.trim() } : {}),
 });
 
-export const getCloudWalletVideoByRequest = (clientRequestId: string) =>
-  invoke<WalletVideoRequest>('get_cloud_video_by_request', { clientRequestId: clientRequestId.trim() });
+export const getCloudWalletVideoByRequest = async (clientRequestId: string) => {
+  const id = clientRequestId.trim();
+  const receipt = await invoke<WalletVideoRequest>('get_cloud_video_by_request', { clientRequestId: id });
+  if (receipt?.clientRequestId !== id || !Array.isArray(receipt.tasks)
+    || !['processing', 'succeeded', 'failed'].includes(receipt.status)
+    || receipt.tasks.some(task => !task || !task.taskId || !Number.isInteger(task.outputIndex)
+      || task.outputIndex < 0 || !['processing', 'succeeded', 'failed'].includes(task.status))) {
+    throw new Error('cloud_invalid_response: 视频请求回执无效');
+  }
+  return receipt;
+};
 
 const watchedWalletVideoRequests = new Set<string>();
 export const isCloudWalletVideoRequestWatched = (clientRequestId: string) =>
   watchedWalletVideoRequests.has(clientRequestId);
+
+export const getWalletVideoTaskResult = (task: WalletVideoTask) => (
+  task.status === 'succeeded' && typeof task.resultUrl === 'string' && isCloudWalletVideoResultSource(task.resultUrl)
+    ? task.resultUrl : undefined
+);
+
+export const getHistoricalWalletVideoResult = (request: WalletVideoRequest, outputIndex: number) => {
+  const source = request.results?.[outputIndex];
+  return typeof source === 'string' && isCloudWalletVideoResultSource(source) ? source : undefined;
+};
 
 type CloudVideoGenerationResult = {
   requestId?: string | null;
@@ -665,7 +667,7 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
   const model = String(options.model || '').trim();
   let finished = false;
   try {
-    const outputFormat = options.imageCapabilities?.outputFormats.length
+    const outputFormat = options.outputFormat === 'gif' ? 'gif' : options.imageCapabilities?.outputFormats.length
       ? normalizeCapabilityOption(
         options.imageCapabilities.outputFormats,
         options.outputFormat,
@@ -683,16 +685,17 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
       resolution: options.resolution?.trim() || undefined,
       aspectRatio,
     });
+    const inputImages = (options.inputImages || []).filter(Boolean).slice(
+      0, options.imageCapabilities?.referenceImageLimit ?? (options.provider === 'new-api' ? 9 : 8),
+    );
+    if (options.maskImage && !inputImages.length) throw new Error('Mask 编辑需要至少一张基础参考图。');
     const requestPromise = invoke<CloudImageGenerationResult>('generate_cloud_images', {
       request: {
         clientRequestId,
         model,
         prompt: options.prompt.trim(),
         negativePrompt: options.negativePrompt?.trim() || undefined,
-        inputImages: (options.inputImages || []).filter(Boolean).slice(
-          0,
-          options.imageCapabilities?.referenceImageLimit ?? (options.provider === 'new-api' ? 9 : 8),
-        ),
+        inputImages,
         maskImage: options.maskImage || undefined,
         aspectRatio,
         resolution: options.resolution?.trim() || undefined,
@@ -832,10 +835,9 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
     inputAudios.length,
   );
   if (referenceError) throw new Error(referenceError);
+  if (watchedWalletVideoRequests.has(clientRequestId)) throw new WalletVideoRecoveryPendingError();
   watchedWalletVideoRequests.add(clientRequestId);
   try {
-    // One deadline covers submit plus every status request.  A phase change
-    // must not silently restart the 25-minute generation budget.
     const generationDeadline = Date.now() + (options.timeoutSecs ?? 25 * 60) * 1000;
     const duration = serverDriven
       ? normalizeVideoDurationSelection(options.videoCapabilities!, options.duration)
@@ -870,8 +872,6 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
         count: requestCount,
       },
     }).catch((error: unknown) => {
-      // The same ID is used for recovery. Never make another POST on a
-      // transport timeout, duplicate receipt or inconclusive upstream error.
       if (isUncertainVideoSubmit(error)) return null;
       throw error;
     });
@@ -883,11 +883,13 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
       });
       const output = request.tasks.length
         ? [...request.tasks].sort((a, b) => a.outputIndex - b.outputIndex)
-          .flatMap(task => task.status === 'succeeded' && task.resultUrl && isCloudWalletVideoResultSource(task.resultUrl)
-            ? [task.resultUrl] : [])
+          .map(getWalletVideoTaskResult).filter((source): source is string => Boolean(source))
         : (request.results ?? []).filter((value): value is string =>
           typeof value === 'string' && isCloudWalletVideoResultSource(value));
       if (output.length) return output.slice(0, requestCount);
+      if (request.status === 'succeeded' && (!request.tasks.length || request.tasks.some(task => task.status !== 'failed'))) {
+        throw new WalletVideoRecoveryPendingError();
+      }
       throw new Error(request.error || request.tasks.find(task => task.error)?.error || '视频生成失败');
     }
     const directOutput: string[] = [];
@@ -907,6 +909,13 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
         initialTaskStatuses.set(taskId, currentTask);
       }
     }
+    if (taskIds.length === 1) {
+      try {
+        await options.onLegacyTaskId?.(taskIds[0]);
+      } catch {
+        throw new WalletVideoRecoveryPendingError();
+      }
+    }
     const initialOutput = () => [
       ...directOutput,
       ...taskIds.flatMap(id => taskOutputById.get(id) || []),
@@ -918,10 +927,13 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
       throw new Error('云端视频渠道没有返回任务 ID 或视频地址');
     }
     const taskFailures: string[] = [];
+    let hasPendingTask = false;
     await Promise.all(taskIds.map(async taskId => {
+      if (taskOutputById.has(taskId)) return;
       let lastStatus: unknown = initialTaskStatuses.get(taskId) ?? null;
       while (Date.now() < generationDeadline) {
-        await delay(getCloudVideoPollAfterMs(lastStatus));
+        await delay(Math.min(getCloudVideoPollAfterMs(lastStatus), generationDeadline - Date.now()));
+        if (Date.now() >= generationDeadline) break;
         let statusResponse: unknown;
         try {
           statusResponse = await invoke<unknown>('get_cloud_video_status', {
@@ -933,7 +945,8 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
           // Keep polling the same task after its requested backoff; only clear
           // authentication/validation failures escape as terminal errors.
           if (!isRetryableServerError(error)) {
-            taskFailures.push(getErrorMessage(error));
+            // A failed status read cannot prove the already-submitted task failed.
+            hasPendingTask = true;
             return;
           }
           lastStatus = error;
@@ -951,8 +964,8 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
         lastStatus = selectCloudWalletVideoTaskPayload(statusResponse, taskId);
         const statusState = getNewApiVideoTaskState(lastStatus);
         if (isNewApiVideoFailureState(statusState)) {
-          taskFailures.push(getNewApiVideoFailureMessage(lastStatus) || `云端视频任务失败：${taskId}`);
-          break;
+          taskFailures.push(getNewApiVideoFailureMessage(lastStatus) || '云端视频任务失败：' + taskId);
+          return;
         }
         if (!isNewApiVideoResultReady(lastStatus)) continue;
         const ready = collectVideoStrings(lastStatus)
@@ -965,10 +978,12 @@ const generateCloudWalletVideos = async (options: CanvasAiVideoOptions) => {
       }
       const failure = getNewApiVideoFailureMessage(lastStatus);
       if (failure && !taskFailures.includes(failure)) taskFailures.push(failure);
+      if (Date.now() >= generationDeadline && !taskOutputById.has(taskId)) hasPendingTask = true;
     }));
     const output = initialOutput();
     if (output.length === 0) {
-      throw new Error(taskFailures.join('；') || '云端视频任务超时或没有返回视频地址');
+      if (hasPendingTask) throw new WalletVideoRecoveryPendingError();
+      throw new Error(taskFailures.join('；') || '云端视频任务没有返回视频地址');
     }
     // URL presentation de-duplication is intentionally not used for completion
     // accounting: two valid outputs may point at the same CDN URL.
@@ -984,18 +999,12 @@ export type CanvasAiVideoInputMode = 'REF' | 'FLF';
 
 export type CanvasAiImageOptions = CanvasAiBaseImageOptions & {
   provider: CanvasAiImageProvider;
-  endpoint?: string;
-  imageProtocol?: NewApiImageProtocol;
   clientRequestId?: string;
-  endpointProtocol?: NewApiImageProtocol;
-  referenceHost?: string;
-  referenceReadyDurationMs?: number;
-  isFirstRequest?: boolean;
-  singleAttempt?: boolean;
-  timeoutSecs?: number;
 };
 
 export type CanvasAiVideoOptions = CanvasAiImageOptions & {
+  timeoutSecs?: number;
+  onLegacyTaskId?: (taskId: string) => Promise<void>;
   duration?: number;
   inputMode?: CanvasAiVideoInputMode;
   inputVideos?: string[];
@@ -1026,8 +1035,6 @@ const getErrorMessage = (error: unknown) => {
     return String(error);
   }
 };
-
-const isUnauthorizedError = (error: unknown) => /(?:HTTP\s*)?401|unauthorized|invalid api key|invalid token/i.test(getErrorMessage(error));
 const isRetryableServerError = (error: unknown) => /HTTP\s*5\d\d|internal server error|bad gateway|service unavailable|gateway timeout|connection|error sending request|timed?\s*out|timeout|network|dns|reset|closed|连接|超时|断开/i.test(getErrorMessage(error));
 
 export const isNewApiImageProtocolUnsupportedError = (error: unknown) => {
@@ -1068,68 +1075,6 @@ export const formatNewApiImageProtocolError = (
   return `NewAPI ${label} 请求失败：${message}`;
 };
 
-export type NewApiReferenceReadiness = {
-  readyDurationMs: number;
-  referenceHosts: string[];
-};
-
-type NewApiImageProtocolExecutor<T> = {
-  ensureReferencesReady: (urls: string[]) => Promise<NewApiReferenceReadiness>;
-  chatCompletions: (readiness: NewApiReferenceReadiness) => Promise<T>;
-  imagesEdits: (readiness: NewApiReferenceReadiness) => Promise<T>;
-  imagesGenerations: (readiness: NewApiReferenceReadiness) => Promise<T>;
-  asyncTask?: (readiness: NewApiReferenceReadiness) => Promise<T>;
-};
-
-export const executeNewApiImageProtocol = async <T>(
-  protocol: NewApiImageProtocol,
-  cloudflareReferenceUrls: string[],
-  executor: NewApiImageProtocolExecutor<T>,
-) => {
-  const readiness = cloudflareReferenceUrls.length > 0
-    ? await executor.ensureReferencesReady(cloudflareReferenceUrls)
-    : { readyDurationMs: 0, referenceHosts: [] };
-  if (protocol === 'chat_completions') return executor.chatCompletions(readiness);
-  if (protocol === 'images_edits') return executor.imagesEdits(readiness);
-  if (protocol === 'images_generations') return executor.imagesGenerations(readiness);
-  if (executor.asyncTask) return executor.asyncTask(readiness);
-  throw new Error('NewAPI 图片异步任务协议尚未配置提交端点。');
-};
-
-const isRemoteHttpImageSource = (source?: string | null) => (
-  /^https?:\/\//i.test(String(source || '').trim()) && !/asset\.localhost|localhost|127\.0\.0\.1/i.test(String(source || ''))
-);
-
-const isXaisAttachmentImageRef = (source?: string | null) => {
-  const value = String(source || '').trim();
-  return value.length > 0
-    && value.length <= 512
-    && !/^(?:https?:|data:|asset:|file:)/i.test(value)
-    && !/^[a-zA-Z]:[\\/]/.test(value)
-    && !/^\\\\/.test(value)
-    && /^[A-Za-z0-9_-]+\/[A-Za-z0-9_./-]+\.(?:png|jpe?g|webp)$/i.test(value);
-};
-
-const buildPromptWithOptions = (prompt: string, aspectRatio?: string, resolution?: string) => {
-  const constraints = [
-    aspectRatio ? `must output exactly ${aspectRatio} aspect ratio` : '',
-    resolution ? `target resolution ${resolution}` : '',
-  ].filter(Boolean);
-  if (constraints.length === 0) return prompt.trim();
-  return `${prompt.trim()}\n\nStrict image constraints: ${constraints.join(', ')}. Do not crop or pad to a different aspect ratio.`;
-};
-
-const normalizeNegativePrompt = (_value?: string | null) => '';
-
-const buildChinesePromptWithOptions = (prompt: string, aspectRatio?: string, resolution?: string) => {
-  const constraints = [
-    aspectRatio ? `图片长宽比:${aspectRatio}` : '',
-    resolution ? `输出清晰度:${resolution}` : '',
-  ].filter(Boolean);
-  if (constraints.length === 0) return prompt.trim();
-  return `${prompt.trim()}\n${constraints.join('，')}`;
-};
-
 export const buildCanvasAiIndexedReferencePrompt = (prompt: string, referenceCount: number) => {
   // Generic generation entry points preserve the user's prompt verbatim.
   // Provider-specific reference numbering belongs in the corresponding
@@ -1153,16 +1098,6 @@ const normalizeOutputFormat = (format?: string | null) => (
   String(format || '').trim().toLowerCase() === 'png' ? 'png' : 'jpg'
 );
 
-const outputMimeFromFormat = (format?: string | null) => (
-  normalizeOutputFormat(format) === 'png' ? 'image/png' : 'image/jpeg'
-);
-
-const normalizeOpenAiEndpoint = (endpoint: string, path: 'images/generations' | 'images/edits') => {
-  const trimmed = (endpoint || OPENAI_COMPATIBLE_ENDPOINT_DEFAULT).trim().replace(/\/+$/, '');
-  if (/\/(?:images\/generations|images\/edits)$/i.test(trimmed)) return trimmed;
-  return `${trimmed}/${path}`;
-};
-
 export const normalizeNewApiBaseEndpoint = (endpoint: string) => {
   let trimmed = String(endpoint || '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -1173,170 +1108,6 @@ export const normalizeNewApiBaseEndpoint = (endpoint: string) => {
   return /\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/v1`;
 };
 
-const normalizeNewApiEndpoint = (
-  endpoint: string,
-  path: 'images/generations' | 'images/edits' | 'chat/completions' | 'videos'
-) => {
-  const base = normalizeNewApiBaseEndpoint(endpoint);
-  if (!base) throw new Error('Please enter New API Base URL first, for example https://your-new-api.example.com/v1');
-  return `${base}/${path}`;
-};
-
-const normalizeChatCompletionsEndpoint = (endpoint: string) => {
-  const trimmed = (endpoint || XAIS_CHAT_ENDPOINT_DEFAULT).trim().replace(/\/+$/, '');
-  if (/\/v1\/chat\/completions$/i.test(trimmed)) return trimmed;
-  if (/\/v1$/i.test(trimmed)) return `${trimmed}/chat/completions`;
-  return `${trimmed}/v1/chat/completions`;
-};
-
-const normalizeImageGenerationsEndpoint = (endpoint: string) => {
-  const trimmed = (endpoint || XAIS_CHAT_ENDPOINT_DEFAULT).trim().replace(/\/+$/, '');
-  if (/\/v1\/images\/generations$/i.test(trimmed)) return trimmed;
-  if (/\/v1$/i.test(trimmed)) return `${trimmed}/images/generations`;
-  return `${trimmed}/v1/images/generations`;
-};
-
-const normalizeXaisWorkerEndpoint = (endpoint: string) => {
-  const fallback = `${XAIS_CHAT_ENDPOINT_DEFAULT}/xais`;
-  let trimmed = (endpoint || fallback).trim().replace(/\/+$/, '');
-  if (!trimmed) return fallback;
-  trimmed = trimmed
-    .replace(/\/v1\/(?:models|images\/generations|images\/edits|chat\/completions)$/i, '')
-    .replace(/\/workerTask(?:Start|Wait)$/i, '')
-    .replace(/\/attUrls$/i, '')
-    .replace(/\/v1$/i, '')
-    .replace(/\/models$/i, '')
-    .replace(/\/+$/, '');
-  if (/\/xais$/i.test(trimmed)) return trimmed;
-  if (/(?:xais|sg2c?)\.dchai\.cn$/i.test(trimmed)) return `${trimmed}/xais`;
-  return trimmed;
-};
-
-type CanvasAiRequestContext = Pick<
-  CanvasAiImageOptions,
-  | 'provider'
-  | 'gatewayKind'
-  | 'apiProvider'
-  | 'model'
-  | 'headers'
-  | 'clientRequestId'
-  | 'endpointProtocol'
-  | 'referenceHost'
-  | 'referenceReadyDurationMs'
-  | 'isFirstRequest'
-  | 'singleAttempt'
-  | 'timeoutSecs'
->;
-
-const requestProfileArgs = (context?: CanvasAiRequestContext) => ({
-  gatewayKind: context?.gatewayKind,
-  provider: context?.apiProvider || context?.provider,
-  model: context?.model,
-  headers: context?.headers,
-  clientRequestId: context?.clientRequestId,
-  endpointProtocol: context?.endpointProtocol,
-  referenceHost: context?.referenceHost,
-  referenceReadyDurationMs: context?.referenceReadyDurationMs,
-  isFirstRequest: context?.isFirstRequest,
-  singleAttempt: context?.singleAttempt,
-  timeoutSecs: context?.timeoutSecs,
-});
-
-const postJsonViaTauri = async (
-  url: string,
-  apiKey: string,
-  body: unknown,
-  context?: CanvasAiRequestContext,
-) => {
-  try {
-    return await invoke<unknown>('post_ai_json', {
-      url,
-      apiKey,
-      body,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
-};
-
-const postTextViaTauri = async (
-  url: string,
-  apiKey: string,
-  body: unknown,
-  context?: CanvasAiRequestContext,
-) => {
-  try {
-    return await invoke<string>('post_ai_text', {
-      url,
-      apiKey,
-      body,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
-};
-
-const postImageEditViaTauri = async (
-  url: string,
-  apiKey: string,
-  payload: {
-    model: string;
-    prompt: string;
-    n: number;
-    size?: string;
-    quality?: string;
-    responseFormat?: string;
-    aspectRatio?: string;
-    outputResolution?: string;
-    imageSize?: string;
-    outputFormat?: string;
-    background?: string;
-    images: string[];
-    maskImage?: string;
-    asyncTask?: boolean;
-    stream?: boolean;
-    repeatImageField?: boolean;
-  },
-  context?: CanvasAiRequestContext,
-) => {
-  try {
-    return await invoke<unknown>('post_ai_image_edit', {
-      url,
-      apiKey,
-      ...payload,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
-};
-
-const getJsonViaTauri = async (url: string, apiKey: string, context?: CanvasAiRequestContext) => {
-  try {
-    return await invoke<unknown>('get_ai_json', {
-      url,
-      apiKey,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
-};
-
-const getTextViaTauri = async (url: string, apiKey: string, context?: CanvasAiRequestContext) => {
-  try {
-    return await invoke<string>('get_ai_text', {
-      url,
-      apiKey,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
-};
-
 const imageSizeFromAspectRatio = (aspectRatio?: string) => {
   switch (aspectRatio) {
     case '9:16': return '1024x1792';
@@ -1344,34 +1115,6 @@ const imageSizeFromAspectRatio = (aspectRatio?: string) => {
     case '3:4': return '1024x1536';
     case '4:3': return '1536x1024';
     default: return '1024x1024';
-  }
-};
-
-const getRemoteReferenceHosts = (sources: string[]) => Array.from(new Set(sources.flatMap(source => {
-  try {
-    const parsed = new URL(source);
-    return /^https?:$/.test(parsed.protocol) && parsed.hostname ? [parsed.hostname.toLowerCase()] : [];
-  } catch (_) {
-    return [];
-  }
-})));
-
-const getCloudflareReferenceUrls = (sources: string[]) => sources.filter(source => {
-  try {
-    return new URL(source).hostname.toLowerCase().endsWith('.trycloudflare.com');
-  } catch (_) {
-    return false;
-  }
-});
-
-const ensureNewApiReferenceUrlsReady = async (urls: string[]): Promise<NewApiReferenceReadiness> => {
-  try {
-    return await invoke<NewApiReferenceReadiness>('check_newapi_reference_urls_ready', {
-      urls,
-      maxWaitMs: 5000,
-    });
-  } catch (error) {
-    throw new Error(`Cloudflare 参考图尚未就绪，未提交生图任务：${getErrorMessage(error)}`);
   }
 };
 
@@ -1459,18 +1202,6 @@ export const gptImage2SizeFromAspectRatio = (aspectRatio?: string, resolution?: 
     },
   };
   return sizes[normalizedResolution][normalizeImageAspectRatio(aspectRatio)];
-};
-
-const getImageContentViaTauri = async (url: string, apiKey: string, context?: CanvasAiRequestContext) => {
-  try {
-    return await invoke<string>('get_ai_image_content', {
-      url,
-      apiKey,
-      ...requestProfileArgs(context),
-    });
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
 };
 
 const newApiSizeFromAspectRatio = (model?: string | null, aspectRatio?: string, resolution?: string) => (
@@ -2447,28 +2178,6 @@ export const reconcileWalletImageCandidates = (
     : candidates;
 };
 
-const refreshWalletImageCandidatePriority = async (candidates: CanvasAiModelCandidate[]) => {
-  if (!candidates.some(candidate => candidate.source === 'wallet' && candidate.providerChannelId)) {
-    return candidates;
-  }
-  try {
-    const result = await invoke<{ channels?: WalletImageChannelSnapshot[] }>('get_cloud_image_models', {
-      provider: null,
-    });
-    const channels = result.channels || [];
-    const refreshedCandidates = reconcileWalletImageCandidates(candidates, channels);
-    const orderedChannelIds = channels
-      .map(channel => String(channel.id || '').trim())
-      .filter(Boolean);
-    return orderedChannelIds.length > 0
-      ? sortCanvasAiImageCandidatesByChannelPriority(refreshedCandidates, orderedChannelIds)
-      : refreshedCandidates;
-  } catch (error) {
-    console.warn('Unable to refresh wallet image channel priority; using the current route order.', error);
-    return candidates;
-  }
-};
-
 /** Rate limits are user-visible; do not amplify them with more paid submissions. */
 export const isCanvasAiImageRateLimitError = (error: unknown) => {
   const message = getErrorMessage(error).trim();
@@ -2561,72 +2270,6 @@ export const resolveXaisImage2Ratio = (model?: string | null, aspectRatio?: stri
   }, options[0]);
 };
 
-const xaisImage2QualityFromModel = (model?: string | null) => (
-  /高画质/.test(normalizeXaisImage2Model(model)) ? 'high' : 'medium'
-);
-
-const isXaisNanoImageModel = (model?: string | null) => (
-  /^Xais Nano/i.test(normalizeXaisImage2Model(model))
-);
-
-const isXaisNanoLiteImageModel = (model?: string | null) => (
-  normalizeXaisImage2Model(model) === 'Xais Nano_Lite_1K'
-);
-
-const XAIS_IMAGE_TASK_MAX_WAIT_MS = 15 * 60 * 1000;
-const XAIS_IMAGE_TASK_POLL_INTERVAL_MS = 2200;
-
-const collectImageStrings = (value: unknown, output: string[] = []): string[] => {
-  if (!value) return output;
-
-  if (typeof value === 'string') {
-    const dataUrls = value.match(/data:image\/[a-zA-Z0-9.+-]+;base64,[a-zA-Z0-9+/=]+/g);
-    if (dataUrls) output.push(...dataUrls);
-    const markdownUrls = Array.from(value.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g))
-      .map(match => match[1])
-      .filter(Boolean);
-    output.push(...markdownUrls);
-    const urls = value.match(/https?:\/\/[^\s"'<>)}\]]+/gi);
-    if (urls) {
-      output.push(...urls.map(url => url.replace(/[.,;，。；]+$/g, '')));
-    }
-    return output;
-  }
-
-  if (Array.isArray(value)) {
-    value.forEach(item => collectImageStrings(item, output));
-    return output;
-  }
-
-  if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const inlineMime = record.mime_type ?? record.mimeType;
-    const inlineData = record.data;
-    if (typeof inlineMime === 'string' && inlineMime.startsWith('image/') && typeof inlineData === 'string') {
-      output.push(`data:${inlineMime};base64,${inlineData.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')}`);
-    }
-    for (const [key, nested] of Object.entries(record)) {
-      const normalizedKey = key.toLowerCase();
-      if (typeof nested === 'string') {
-        if (normalizedKey === 'b64_json' || normalizedKey === 'image_base64' || normalizedKey === 'base64') {
-          output.push(`data:image/png;base64,${nested.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')}`);
-          continue;
-        }
-        if (
-          /^https?:\/\//i.test(nested) &&
-          /(url|uri|href|download|output|image|file|result)/i.test(normalizedKey)
-        ) {
-          output.push(nested);
-          continue;
-        }
-      }
-      collectImageStrings(nested, output);
-    }
-  }
-
-  return output;
-};
-
 const cleanExtractedMediaUrl = (value: string) => (
   String(value || '')
     .trim()
@@ -2634,11 +2277,6 @@ const cleanExtractedMediaUrl = (value: string) => (
     .replace(/["'`\\]+$/g, '')
     .replace(/[.,;，。；]+$/g, '')
 );
-
-const hasImageFileExtension = (value: string) => {
-  const clean = cleanExtractedMediaUrl(value).split(/[?#]/)[0] || '';
-  return /\.(?:jpe?g|png|webp|gif|bmp|svg)$/i.test(clean);
-};
 
 export const collectVideoStrings = (value: unknown, output: string[] = []): string[] => {
   if (!value) return output;
@@ -2784,33 +2422,6 @@ export const getCloudWalletVideoDeliveredResults = (value: unknown, taskId: stri
   return findCloudWalletVideoDeliveredResults(value, expectedTaskId);
 };
 
-const collectXaisWorkerMediaStrings = (value: unknown, mediaType: 'image' | 'video') => (
-  mediaType === 'video' ? collectVideoStrings(value) : collectImageStrings(value)
-);
-
-const parseAiResponseText = (text: string): unknown => {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return '';
-  const sseValues = Array.from(trimmed.matchAll(/^data:\s*(.+)$/gmi))
-    .map(match => match[1]?.trim())
-    .filter(value => value && !/^\[DONE\]$/i.test(value));
-  if (sseValues.length > 0) {
-    const parsedValues = sseValues.map(value => {
-      try {
-        return JSON.parse(value);
-      } catch (_) {
-        return value;
-      }
-    });
-    return parsedValues.length === 1 ? parsedValues[0] : parsedValues;
-  }
-  try {
-    return JSON.parse(trimmed);
-  } catch (_) {
-    return trimmed;
-  }
-};
-
 const getTaskIdFromResponse = (value: unknown): string => {
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -2845,352 +2456,6 @@ const getTaskIdFromResponse = (value: unknown): string => {
 
 const delay = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
 
-const getTextViaTauriWithRetry = async (
-  url: string,
-  apiKey: string,
-  label: string,
-  attempts = 4,
-  delayMs = 1400,
-  context?: CanvasAiRequestContext,
-) => {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      return await getTextViaTauri(url, apiKey, context);
-    } catch (error) {
-      lastError = error;
-      if (isUnauthorizedError(error) || (!isRetryableServerError(error) && /HTTP\s*4\d\d/i.test(getErrorMessage(error)))) {
-        throw error;
-      }
-      if (attempt < attempts - 1) {
-        await delay(delayMs * (attempt + 1));
-      }
-    }
-  }
-  throw new Error(`${label}失败：${getErrorMessage(lastError)}`);
-};
-
-const isXaisWorkerTaskModel = (model?: string | null) => {
-  const normalized = normalizeXaisImage2Model(model);
-  return XAIS_CHAT_IMAGE_MODEL_OPTIONS.some(option => option.value === normalized);
-};
-
-const collectXaisAttachmentIds = (value: unknown, output: string[] = [], trusted = false): string[] => {
-  const pushAttachment = (raw: unknown) => {
-    const text = String(raw || '').trim().replace(/^"+|"+$/g, '');
-    if (!text || /^https?:\/\//i.test(text) || /^data:(?:image|video)\//i.test(text) || text.length > 512) return;
-    output.push(text);
-  };
-
-  if (typeof value === 'string' || typeof value === 'number') {
-    if (trusted) pushAttachment(value);
-    return output;
-  }
-
-  if (Array.isArray(value)) {
-    value.forEach(item => collectXaisAttachmentIds(item, output, trusted));
-    return output;
-  }
-
-  if (value && typeof value === 'object') {
-    Object.entries(value as Record<string, unknown>).forEach(([key, nested]) => {
-      const isAttachmentKey = /^(result|results|att|atts|attachment|attachments|output|outputs|file|files|url|urls|uri|uris|href|download|downloads)$/i.test(key);
-      collectXaisAttachmentIds(nested, output, trusted || isAttachmentKey);
-    });
-  }
-
-  return Array.from(new Set(output));
-};
-
-const resolveXaisAttachmentUrls = async (
-  endpoint: string,
-  apiKey: string,
-  attachments: string[],
-  mediaType: 'image' | 'video' = 'image',
-  context?: CanvasAiRequestContext,
-) => {
-  const mediaUrls: string[] = [];
-  for (const att of Array.from(new Set(attachments.filter(Boolean)))) {
-    const raw = await getTextViaTauriWithRetry(
-      `${endpoint}/attUrls?att=${encodeURIComponent(att)}`,
-      apiKey,
-      'Xais 结果链接解析',
-      4,
-      1400,
-      context,
-    );
-    const parsed = parseAiResponseText(raw);
-    const parsedMedia = collectXaisWorkerMediaStrings(parsed, mediaType);
-    if (parsedMedia.length > 0) {
-      mediaUrls.push(...parsedMedia);
-      continue;
-    }
-    const directUrl = String(raw || '').trim();
-    if (/^https?:\/\//i.test(directUrl)) mediaUrls.push(directUrl);
-  }
-  return Array.from(new Set(mediaUrls));
-};
-
-const resolveXaisVideoAttachmentUrls = async (
-  endpoint: string,
-  apiKey: string,
-  attachments: string[],
-  context?: CanvasAiRequestContext,
-) => {
-  const mediaUrls: string[] = [];
-  const cleanAttachments = Array.from(new Set(attachments
-    .map(att => att.trim())
-    .filter(Boolean)));
-  const pushResolvedMedia = (raw: string) => {
-    const parsed = parseAiResponseText(raw);
-    const parsedMedia = collectXaisWorkerMediaStrings(parsed, 'video');
-    if (parsedMedia.length > 0) {
-      mediaUrls.push(...parsedMedia);
-      return true;
-    }
-    const directUrl = String(raw || '').trim().replace(/^"+|"+$/g, '');
-    if (/^https?:\/\//i.test(directUrl)) {
-      mediaUrls.push(directUrl);
-      return true;
-    }
-    return false;
-  };
-
-  if (cleanAttachments.length > 1) {
-    const batchUrls = Array.from(new Set([
-      `${endpoint}/attUrls?att=${encodeURIComponent(JSON.stringify(cleanAttachments))}`,
-      `${endpoint}/attUrls?att=${encodeURIComponent(cleanAttachments.join(','))}`,
-    ]));
-    for (const url of batchUrls) {
-      try {
-        const raw = await getTextViaTauriWithRetry(url, apiKey, 'Xais video result link resolve', 2, 1000, context);
-        if (pushResolvedMedia(raw)) {
-          debugXaisVideo('attUrls batch resolved', {
-            count: cleanAttachments.length,
-            urls: mediaUrls.map(value => value.slice(0, 180)),
-          });
-          break;
-        }
-      } catch (error) {
-        if (isUnauthorizedError(error)) throw error;
-        debugXaisVideo('attUrls batch warning', getErrorMessage(error));
-      }
-    }
-  }
-
-  for (const att of cleanAttachments) {
-    const cleanAtt = att.trim();
-    const urls = Array.from(new Set([
-      `${endpoint}/attUrls?att=${encodeURIComponent(cleanAtt)}`,
-      `${endpoint}/attUrls?att=${cleanAtt}`,
-      `${endpoint}/attUrls?att=${encodeURIComponent(JSON.stringify([cleanAtt]))}`,
-    ]));
-    let lastError: unknown = null;
-    for (const url of urls) {
-      let raw = '';
-      try {
-        raw = await getTextViaTauriWithRetry(url, apiKey, 'Xais video result link resolve', 2, 1000, context);
-      } catch (error) {
-        lastError = error;
-        if (isUnauthorizedError(error)) throw error;
-        continue;
-      }
-      if (pushResolvedMedia(raw)) {
-        break;
-      }
-    }
-    if (lastError) {
-      debugXaisVideo('attUrls fallback warning', {
-        att: cleanAtt,
-        error: getErrorMessage(lastError),
-      });
-    }
-  }
-  return Array.from(new Set(mediaUrls));
-};
-
-const generateXaisWorkerTaskImages = async (options: CanvasAiImageOptions, count: number) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('请先填写 Xais API Key');
-  if (!prompt) throw new Error('请输入生图提示词');
-
-  const model = normalizeXaisImage2Model(options.model || XAIS_CHAT_IMAGE_MODEL_DEFAULT);
-  const requestModel = resolveXaisImageRequestModel(model);
-  const endpoint = normalizeXaisWorkerEndpoint(options.endpoint || '');
-  const requestCount = Math.max(1, Math.min(4, count));
-  const referenceInputs = (options.inputImages || [])
-    .map(image => String(image || '').trim())
-    .filter(Boolean)
-    .slice(0, 8);
-  const inputImages = referenceInputs
-    .filter(image => isRemoteHttpImageSource(image) || isXaisAttachmentImageRef(image));
-  if (referenceInputs.length > 0 && inputImages.length === 0) {
-    throw new Error('XAIS 收到的参考图格式不兼容，已停止本次请求，避免错误地按纯文字生成。');
-  }
-  const isNanoModel = isXaisNanoImageModel(model);
-  const isNanoLiteModel = isXaisNanoLiteImageModel(model);
-  const requestRatio = getXaisImage2RatioOptions(model).length > 0
-    ? resolveXaisImage2Ratio(model, options.aspectRatio)
-    : normalizeImageAspectRatio(options.aspectRatio);
-  const promptText = prompt;
-  const negativePrompt = normalizeNegativePrompt(options.negativePrompt);
-  const output: string[] = [];
-
-  const runOneTask = async () => {
-    const customField: Record<string, unknown> = {
-      outputFormat: outputMimeFromFormat(options.outputFormat),
-    };
-    if (!isNanoModel || isNanoLiteModel) {
-      customField.quality = xaisImage2QualityFromModel(model);
-    }
-
-    const taskBody: Record<string, unknown> = {
-      prompt: promptText,
-      model: requestModel,
-      custom_field: customField,
-    };
-    if (negativePrompt) taskBody.negative_prompt = negativePrompt;
-    taskBody.ratio = requestRatio;
-    if (!isNanoModel) taskBody.client = 'XAIS';
-    if (inputImages.length > 0) {
-      taskBody.ref = inputImages;
-    }
-
-    debugXaisImage2('workerTaskStart request', {
-      clientRequestId: options.clientRequestId,
-      endpoint,
-      model,
-      requestModel,
-      ratio: requestRatio,
-      referenceInputCount: referenceInputs.length,
-      refCount: inputImages.length,
-      refs: inputImages.map(image => isXaisAttachmentImageRef(image) ? image : '[remote-url]'),
-      custom_field: customField,
-    });
-    let startedRaw = '';
-    let started: unknown = null;
-    let startFailure = '';
-    let startError: unknown = null;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      try {
-        if (attempt > 0) await delay(1800 * attempt);
-        startedRaw = await postTextViaTauri(`${endpoint}/workerTaskStart`, apiKey, taskBody, options);
-        debugXaisImage2('workerTaskStart response', {
-          attempt: attempt + 1,
-          raw: trimDebugText(startedRaw),
-        });
-        started = parseAiResponseText(startedRaw);
-        startFailure = getXaisWorkerTaskFailureMessage(started);
-        if (!startFailure || !isXaisWorkerTaskOverloadMessage(startFailure) || attempt >= 3) break;
-      } catch (error) {
-        startError = error;
-        const message = getErrorMessage(error);
-        debugXaisImage2('workerTaskStart error', {
-          attempt: attempt + 1,
-          message: trimDebugText(message),
-        });
-        if (!isXaisWorkerTaskOverloadMessage(message) || attempt >= 3) {
-          throw new Error(isXaisWorkerTaskOverloadMessage(message)
-            ? `Xais ${model} 当前模型繁忙，请稍后再试或切换模型：${message}`
-            : message);
-        }
-      }
-    }
-    if (startFailure) throw new Error(isXaisWorkerTaskOverloadMessage(startFailure)
-      ? `Xais ${model} 当前模型繁忙，请稍后再试或切换模型：${startFailure}`
-      : `Xais ${model} 任务启动失败：${startFailure}`);
-    if (!started && startError) throw new Error(getErrorMessage(startError));
-    const immediateImages = collectImageStrings(started);
-    if (immediateImages.length > 0) return immediateImages;
-
-    const taskId = getTaskIdFromResponse(started);
-    if (!taskId) {
-      throw new Error(`Xais ${model} 没有返回任务 ID：${String(startedRaw).slice(0, 180)}`);
-    }
-
-    let lastWait: unknown = null;
-    const waitStartedAt = Date.now();
-    for (let attempt = 0; Date.now() - waitStartedAt < XAIS_IMAGE_TASK_MAX_WAIT_MS; attempt += 1) {
-      if (attempt > 0) await delay(XAIS_IMAGE_TASK_POLL_INTERVAL_MS);
-      const waitedRaw = await getTextViaTauriWithRetry(
-        `${endpoint}/workerTaskWait?json=1&id=${encodeURIComponent(taskId)}`,
-        apiKey,
-        `Xais ${model} 任务等待`,
-        4,
-        1400,
-        options,
-      );
-      const waited = parseAiResponseText(waitedRaw);
-      debugXaisImage2('workerTaskWait response', {
-        attempt: attempt + 1,
-        taskId,
-        raw: trimDebugText(waitedRaw),
-      });
-      lastWait = waited;
-      const waitFailure = getXaisWorkerTaskFailureMessage(waited);
-      if (waitFailure) throw new Error(`Xais ${model} task failed: ${waitFailure}`);
-      const waitedImages = collectImageStrings(waited);
-      if (waitedImages.length > 0) return waitedImages;
-
-      const attachments = collectXaisAttachmentIds(waited);
-      if (attachments.length > 0) {
-        const urls = await resolveXaisAttachmentUrls(endpoint, apiKey, attachments, 'image', options);
-        if (urls.length > 0) return urls;
-      }
-    }
-
-    throw new Error(`Xais ${model} 任务完成但没有返回图片 URL：${getErrorMessage(lastWait)}`);
-  };
-
-  let lastError: unknown = null;
-  while (output.length < requestCount) {
-    try {
-      output.push(...await runOneTask());
-    } catch (error) {
-      lastError = error;
-      if (output.length === 0) throw error;
-      break;
-    }
-  }
-
-  const unique = Array.from(new Set(output));
-  if (unique.length === 0) {
-    throw new Error(lastError ? getErrorMessage(lastError) : `Xais ${model} 没有返回图片`);
-  }
-  return unique.slice(0, requestCount);
-};
-
-const normalizeXaisVideoInputMode = (mode?: string | null): CanvasAiVideoInputMode => (
-  String(mode || '').trim().toUpperCase() === 'FLF' ? 'FLF' : 'REF'
-);
-
-const normalizeXaisVideoDuration = (duration?: number | string | null, model?: string | null) => {
-  const numeric = Number(duration);
-  const safeValue = Number.isFinite(numeric) ? numeric : 15;
-  const minimum = isSeedance20VideoModel(model) ? 4 : 1.8;
-  const maximum = isSeedance20VideoModel(model) ? 15 : 15.2;
-  const clamped = Math.max(minimum, Math.min(maximum, safeValue));
-  return Number(clamped.toFixed(1));
-};
-
-const normalizeXaisVideoResolution = (resolution?: string | null) => {
-  const trimmed = String(resolution || '').trim();
-  return ['480p', '720p', '1080p'].includes(trimmed) ? trimmed : '720p';
-};
-
-const XAIS_VIDEO_TASK_MAX_WAIT_MS = 25 * 60 * 1000;
-const XAIS_VIDEO_TASK_POLL_INTERVAL_MS = 2200;
-const XAIS_VIDEO_TASK_FAILURE_CONFIRM_MS = 15000;
-const XAIS_VIDEO_TASK_FAILURE_CONFIRM_COUNT = 3;
-const XAIS_VIDEO_REF_MODE_MAX_REFERENCES = 13;
-const XAIS_DEBUG_PREFIX = '[canvas:xais-video]';
-
-const trimDebugText = (value: unknown, max = 900) => {
-  const text = typeof value === 'string' ? value : getErrorMessage(value);
-  return text.length > max ? `${text.slice(0, max)}...` : text;
-};
-
 export const debugXaisImage2 = (label: string, value?: unknown) => {
   try {
     if (typeof console === 'undefined') return;
@@ -3204,627 +2469,6 @@ export const debugXaisImage2 = (label: string, value?: unknown) => {
   } catch (_) {
     // Best-effort diagnostics only.
   }
-};
-
-const debugXaisVideo = (label: string, value?: unknown) => {
-  try {
-    if (typeof console === 'undefined') return;
-    const at = new Date().toISOString();
-    if (typeof window !== 'undefined') {
-      const target = window as unknown as {
-        __lastCanvasXaisVideoDebug?: Array<{ at: string; label: string; value?: unknown }>;
-      };
-      const previous = Array.isArray(target.__lastCanvasXaisVideoDebug)
-        ? target.__lastCanvasXaisVideoDebug
-        : [];
-      target.__lastCanvasXaisVideoDebug = [
-        ...previous.slice(-79),
-        { at, label, value },
-      ];
-    }
-    const line = JSON.stringify({ at, label, value }, (_key, nested) => (
-      typeof nested === 'string' && nested.length > 4000 ? `${nested.slice(0, 4000)}...` : nested
-    ));
-    void invoke('append_ai_debug_log', { name: 'xais-video', line }).catch(() => {});
-    if (value === undefined) console.info(XAIS_DEBUG_PREFIX, label);
-    else console.info(XAIS_DEBUG_PREFIX, label, value);
-  } catch (_) {
-    // Best-effort diagnostics only.
-  }
-};
-
-const isXaisWorkerTaskPendingMessage = (message: string) => (
-  /(?:pending|queued|queue|running|processing|in[_\s-]?progress|progress|waiting|not\s+ready|not\s+finished|unfinished|no\s+result|no\s+output|empty\s+result|result\s+empty|暂无|无结果|没有结果|未返回|进行中|生成中|排队|处理中|等待|未完成)/i.test(message)
-);
-
-const isXaisWorkerTaskOverloadMessage = (message: string) => (
-  /TASK_MODEL_OVERLOAD|model[_\s-]?overload|overload|模型.*(?:繁忙|过载|拥挤|排队)/i.test(message)
-);
-
-const getXaisWorkerTaskFailureMessage = (value: unknown): string => {
-  if (!value) return '';
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const failure = getXaisWorkerTaskFailureMessage(item);
-      if (failure) return failure;
-    }
-    return '';
-  }
-  if (typeof value === 'string') {
-    if (/^unknown error$/i.test(value.trim())) return '';
-    return /(?:fail|failed|failure|error|exception|失败|错误)/i.test(value) ? value : '';
-  }
-  if (typeof value !== 'object') return '';
-  const record = value as Record<string, unknown>;
-  const successValue = record.success ?? record.ok;
-  if (successValue === false) {
-    const message = getErrorMessage(record.error || record.message || record.msg || record.detail || value);
-    if (/^unknown error$/i.test(message.trim())) return '';
-    if (isXaisWorkerTaskPendingMessage(message)) return '';
-    return message;
-  }
-  const statusText = String(record.status || record.state || record.code || '').trim().toLowerCase();
-  if (/^(?:fail|failed|failure|error|exception|cancelled|canceled)$/i.test(statusText)) {
-    const message = getErrorMessage(record.error || record.message || record.msg || record.detail || value);
-    if (/^unknown error$/i.test(message.trim())) return '';
-    return message;
-  }
-  const rawMessage = record.error || record.message || record.msg || record.detail;
-  if (record.error) {
-    const message = getErrorMessage(record.error);
-    if (/^unknown error$/i.test(message.trim())) return '';
-    if (isXaisWorkerTaskPendingMessage(message)) return '';
-    return message;
-  }
-  const numericCode = Number(record.code ?? record.statusCode ?? record.errorCode ?? record.errcode);
-  if (rawMessage && Number.isFinite(numericCode) && numericCode !== 0 && numericCode !== 200) {
-    const message = getErrorMessage(rawMessage);
-    if (/^unknown error$/i.test(message.trim())) return '';
-    if (isXaisWorkerTaskPendingMessage(message)) return '';
-    return message;
-  }
-  if (!rawMessage) {
-    for (const nested of Object.values(record)) {
-      const failure = getXaisWorkerTaskFailureMessage(nested);
-      if (failure) return failure;
-    }
-    return '';
-  }
-  const message = getErrorMessage(rawMessage);
-  if (/^unknown error$/i.test(message.trim())) return '';
-  return message && /(?:fail|failed|failure|error|exception|失败|错误)/i.test(message) ? message : '';
-};
-
-const isFatalXaisWorkerTaskFailure = (message: string) => (
-  /(?:InvalidParameter|CreateAsset|DownloadFailed|Failed to download media|Name must be no more|Bad Gateway|fetch-object|unsupported|forbidden|not accessible)/i.test(message)
-);
-
-const generateXaisWorkerTaskVideos = async (options: CanvasAiVideoOptions) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('请先填写 Xais API Key');
-  if (!prompt) throw new Error('请输入视频提示词');
-  if (options.provider !== 'xais-chat') throw new Error('视频模型当前使用 XAIS 异步接口，请切换到 Xais / DCHAI 中转');
-
-  const model = (options.model || XAIS_CHAT_VIDEO_MODEL_DEFAULT).trim() || XAIS_CHAT_VIDEO_MODEL_DEFAULT;
-  const endpoint = normalizeXaisWorkerEndpoint(options.endpoint || '');
-  const requestCount = Math.max(1, Math.min(options.videoCapabilities?.maxOutputs ?? 4, Math.round(options.count || 1)));
-  const isSeedance = isSeedance20VideoModel(model);
-  const inputMode = normalizeXaisVideoInputMode(
-    options.inputMode === 'FLF' && options.videoCapabilities?.firstLastFrame === false
-      ? 'REF'
-      : options.inputMode,
-  );
-  const maxReferenceCount = inputMode === 'FLF'
-    ? 2
-    : options.videoCapabilities?.referenceImages ?? (isSeedance ? 9 : XAIS_VIDEO_REF_MODE_MAX_REFERENCES);
-  const inputRefs = (options.inputImages || [])
-    .filter(source => isRemoteHttpImageSource(source))
-    .slice(0, maxReferenceCount);
-  const inputVideoRefs = inputMode !== 'FLF' && (options.videoCapabilities ? options.videoCapabilities.referenceVideos > 0 : isSeedance)
-    ? (options.inputVideos || []).filter(source => isRemoteHttpImageSource(source)).slice(0, options.videoCapabilities?.referenceVideos ?? 3)
-    : [];
-  const inputAudioRefs = inputMode !== 'FLF' && (options.videoCapabilities ? options.videoCapabilities.referenceAudios > 0 : isSeedance)
-    ? (options.inputAudios || []).filter(source => isRemoteHttpImageSource(source)).slice(0, options.videoCapabilities?.referenceAudios ?? 3)
-    : [];
-  if (inputRefs.length + inputVideoRefs.length + inputAudioRefs.length === 0) {
-    throw new Error('seedance2 参考模式没有拿到公网参考素材 URL：请确认视频节点已连接参考图/参考视频，且 cloudflared 公网分享可用');
-  }
-  if (inputMode === 'FLF' && inputRefs.length < 2) {
-    throw new Error('seedance2 首尾帧模式需要 2 张公网参考图：请分别连接首帧和尾帧');
-  }
-  const output: string[] = [];
-  const allInputRefs = [...inputRefs, ...inputVideoRefs, ...inputAudioRefs];
-  const inputRefSet = new Set(allInputRefs.map(cleanExtractedMediaUrl));
-  const isVideoOutputCandidate = (url: string) => {
-    const trimmed = cleanExtractedMediaUrl(url);
-    if (!/^https?:\/\//i.test(trimmed) && !/^data:video\//i.test(trimmed)) return false;
-    if (inputRefSet.has(trimmed)) return false;
-    if (hasImageFileExtension(trimmed)) return false;
-    return true;
-  };
-  const collectVideoOutputCandidates = (value: unknown) => (
-    Array.from(new Set(
-      collectVideoStrings(value)
-        .map(cleanExtractedMediaUrl)
-        .filter(url => isVideoOutputCandidate(url))
-    ))
-  );
-
-  const runOneTask = async () => {
-    const customField: Record<string, unknown> = {
-      res: normalizeXaisVideoResolution(options.resolution),
-      input: inputMode,
-      duration: String(normalizeXaisVideoDuration(options.duration, model)),
-      outputFormat: 'video/mp4',
-    };
-
-    const taskBody: Record<string, unknown> = {
-      prompt,
-      model,
-      ref: allInputRefs,
-      custom_field: customField,
-    };
-    if (options.aspectRatio) taskBody.ratio = options.aspectRatio;
-    debugXaisVideo('start request', {
-      endpoint,
-      model,
-      refCount: inputRefs.length,
-      refs: allInputRefs.map((value, index) => `${index + 1}:${value.slice(0, 120)}`),
-      imageRefCount: inputRefs.length,
-      videoRefCount: inputVideoRefs.length,
-      audioRefCount: inputAudioRefs.length,
-      custom_field: customField,
-      ratio: taskBody.ratio,
-    });
-
-    const startedRaw = await postTextViaTauri(`${endpoint}/workerTaskStart`, apiKey, taskBody, options);
-    const started = parseAiResponseText(startedRaw);
-    debugXaisVideo('start response', trimDebugText(startedRaw));
-    const startFailure = getXaisWorkerTaskFailureMessage(started);
-    if (startFailure) throw new Error(`Xais ${model} 视频任务启动失败：${startFailure}`);
-    const immediateVideos = collectVideoOutputCandidates(started);
-    if (immediateVideos.length > 0) return immediateVideos;
-
-    const taskId = getTaskIdFromResponse(started);
-    if (!taskId) {
-      throw new Error(`Xais ${model} 没有返回任务 ID：${String(startedRaw).slice(0, 180)}`);
-    }
-
-    let lastWait: unknown = null;
-    let lastWaitRaw = '';
-    let firstFailureAt = 0;
-    let failureCount = 0;
-    let lastFailure = '';
-    debugXaisVideo('task id', taskId);
-    const resolveTaskIdAttachmentUrls = async (label: string) => {
-      try {
-        const urls = await resolveXaisVideoAttachmentUrls(endpoint, apiKey, [taskId], options);
-        debugXaisVideo(label, urls.map(url => url.slice(0, 180)));
-        return urls
-          .map(cleanExtractedMediaUrl)
-          .filter(url => isVideoOutputCandidate(url));
-      } catch (error) {
-        if (isUnauthorizedError(error)) throw error;
-        debugXaisVideo(`${label} warning`, getErrorMessage(error));
-        return [] as string[];
-      }
-    };
-    const waitUntil = Date.now() + XAIS_VIDEO_TASK_MAX_WAIT_MS;
-    let attempt = 0;
-    while (Date.now() <= waitUntil) {
-      if (attempt > 0) await delay(XAIS_VIDEO_TASK_POLL_INTERVAL_MS);
-      attempt += 1;
-      const waitUrls = [
-        `${endpoint}/workerTaskWait?json=1&id=${encodeURIComponent(taskId)}`,
-        `${endpoint}/workerTaskWait?id=${encodeURIComponent(taskId)}`,
-      ];
-      let waitedRaw = '';
-      let waitError: unknown = null;
-      for (const waitUrl of waitUrls) {
-        try {
-          waitedRaw = await getTextViaTauriWithRetry(
-            waitUrl,
-            apiKey,
-            `Xais ${model} 视频任务等待`,
-            2,
-            1200,
-            options,
-          );
-          break;
-        } catch (error) {
-          waitError = error;
-        }
-      }
-      if (!waitedRaw) {
-        const waitErrorMessage = getErrorMessage(waitError);
-        lastWaitRaw = waitErrorMessage;
-        debugXaisVideo(`wait #${attempt} warning`, waitErrorMessage);
-        if (isUnauthorizedError(waitError)) {
-          throw new Error(`Xais ${model} 视频任务等待失败：${waitErrorMessage}`);
-        }
-        if (attempt % 8 === 0) {
-          const taskIdVideos = await resolveTaskIdAttachmentUrls(`task-id urls #${attempt}`);
-          if (taskIdVideos.length > 0) return taskIdVideos;
-        }
-        continue;
-      }
-      const waited = parseAiResponseText(waitedRaw);
-      lastWait = waited;
-      lastWaitRaw = waitedRaw;
-      if (attempt === 1 || attempt % 20 === 0 || /result|att|url|done|fail|error|失败|错误/i.test(waitedRaw)) {
-        debugXaisVideo(`wait #${attempt}`, trimDebugText(waitedRaw));
-      }
-      const failure = getXaisWorkerTaskFailureMessage(waited);
-      if (failure) {
-        if (!firstFailureAt) firstFailureAt = Date.now();
-        failureCount += 1;
-        lastFailure = failure;
-        debugXaisVideo(`failure candidate #${attempt}`, { failure, failureCount });
-        if (
-          isFatalXaisWorkerTaskFailure(failure)
-          || isFatalXaisWorkerTaskFailure(waitedRaw)
-          ||
-          failureCount >= XAIS_VIDEO_TASK_FAILURE_CONFIRM_COUNT
-          || Date.now() - firstFailureAt >= XAIS_VIDEO_TASK_FAILURE_CONFIRM_MS
-        ) {
-          throw new Error(`Xais ${model} 视频任务失败：${failure}`);
-        }
-        continue;
-      }
-      const attachments = collectXaisAttachmentIds(waited);
-      if (attachments.length > 0) {
-        debugXaisVideo(`attachments #${attempt}`, attachments);
-        const urls = await resolveXaisVideoAttachmentUrls(endpoint, apiKey, attachments, options);
-        debugXaisVideo(`resolved urls #${attempt}`, urls.map(url => url.slice(0, 180)));
-        const videoUrls = urls
-          .map(cleanExtractedMediaUrl)
-          .filter(url => isVideoOutputCandidate(url));
-        if (videoUrls.length > 0) return videoUrls;
-      }
-
-      const waitedVideos = collectVideoOutputCandidates(waited);
-      if (waitedVideos.length > 0) return waitedVideos;
-
-      if (attempt % 8 === 0) {
-        const taskIdVideos = await resolveTaskIdAttachmentUrls(`task-id urls #${attempt}`);
-        if (taskIdVideos.length > 0) return taskIdVideos;
-      }
-
-      firstFailureAt = 0;
-      failureCount = 0;
-      lastFailure = '';
-    }
-
-    throw new Error(`Xais ${model} 视频任务超时或没有返回视频 URL：${trimDebugText(lastFailure || lastWaitRaw || lastWait, 260)}`);
-  };
-
-  let lastError: unknown = null;
-  while (output.length < requestCount) {
-    try {
-      output.push(...await runOneTask());
-    } catch (error) {
-      lastError = error;
-      if (output.length === 0) throw error;
-      break;
-    }
-  }
-
-  const unique = Array.from(new Set(output));
-  if (unique.length === 0) {
-    throw new Error(lastError ? getErrorMessage(lastError) : `Xais ${model} 没有返回视频`);
-  }
-  return unique.slice(0, requestCount);
-};
-
-const generateOpenAiCompatibleImages = async (options: CanvasAiImageOptions) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('请先填写 API Key');
-  if (!prompt) throw new Error('请输入生图提示词');
-
-  const inputImages = (options.inputImages || []).filter(Boolean).slice(0, 8);
-  const model = (options.model || OPENAI_COMPATIBLE_IMAGE_MODEL_DEFAULT).trim();
-  const count = Math.max(1, Math.min(4, Math.round(options.count || 1)));
-  const supportsResolution = isGptImage2LikeModel(model);
-  const size = supportsResolution
-    ? gptImage2SizeFromAspectRatio(options.aspectRatio, options.resolution)
-    : imageSizeFromAspectRatio(options.aspectRatio);
-  const quality = supportsResolution
-    ? normalizeCanvasAiImageResolution(options.resolution) === '4k' ? 'high' : 'standard'
-    : undefined;
-
-  if (inputImages.length > 0) {
-    const data = await postImageEditViaTauri(normalizeOpenAiEndpoint(options.endpoint || '', 'images/edits'), apiKey, {
-      model,
-      prompt: buildPromptWithOptions(prompt, options.aspectRatio, options.resolution),
-      n: count,
-      size,
-      ...(quality ? { quality } : {}),
-      images: inputImages,
-      ...(options.maskImage ? { maskImage: options.maskImage } : {}),
-    }, options);
-    const images = Array.from(new Set(collectImageStrings(data)));
-    if (images.length > 0) return images.slice(0, count);
-    if (options.maskImage) throw new Error('Mask 编辑接口未返回图片，已阻止回退为普通文生图。');
-  }
-
-  if (options.maskImage) throw new Error('Mask 编辑需要至少一张参考图，并且必须使用 images/edits 协议。');
-
-  const data = await postJsonViaTauri(normalizeOpenAiEndpoint(options.endpoint || '', 'images/generations'), apiKey, {
-    model,
-    prompt: buildPromptWithOptions(prompt, options.aspectRatio, options.resolution),
-    n: count,
-    size,
-    ...(quality ? { quality } : {}),
-    response_format: 'b64_json',
-  }, options);
-  const images = Array.from(new Set(collectImageStrings(data)));
-  if (images.length === 0) throw new Error('接口没有返回图片数据');
-  return images.slice(0, count);
-};
-
-const generateNewApiImages = async (options: CanvasAiImageOptions) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('Please enter New API Key first.');
-  if (!prompt) throw new Error('Please enter an image prompt.');
-
-  const endpoint = normalizeNewApiBaseEndpoint(options.endpoint || '');
-  if (!endpoint) throw new Error('Please enter New API Base URL first, for example https://your-new-api.example.com/v1');
-  const inputImages = (options.inputImages || []).filter(Boolean).slice(0, 9);
-  const model = (options.model || NEW_API_IMAGE_MODEL_DEFAULT).trim() || NEW_API_IMAGE_MODEL_DEFAULT;
-  const count = Math.max(1, Math.min(4, Math.round(options.count || 1)));
-  const imageParams = newApiImageRequestParams(model, count, options.aspectRatio, options.resolution, options.outputFormat);
-  const promptText = buildPromptWithOptions(prompt, options.aspectRatio, options.resolution);
-  const negativePrompt = normalizeNegativePrompt(options.negativePrompt);
-  const defaultProtocol = options.maskImage
-    ? 'images_edits'
-    : getDefaultNewApiImageProtocol(model, inputImages.length > 0);
-  const protocol = options.maskImage
-    ? 'images_edits'
-    : (options.imageProtocol === 'images_edits' || options.imageProtocol === 'images_generations'
-      ? options.imageProtocol
-      : defaultProtocol);
-  const useAsync = !options.maskImage && (options.imageProtocol === 'async_task'
-    || normalizeCanvasAiImageResolution(options.resolution) === '4k'
-    || inputImages.length > 1
-    || count > 1);
-  const cloudflareReferenceUrls = getCloudflareReferenceUrls(inputImages);
-  const referenceHosts = getRemoteReferenceHosts(inputImages);
-  const clientRequestId = options.clientRequestId?.trim()
-    || `canvas-image-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const requestContext = (readiness: NewApiReferenceReadiness): CanvasAiImageOptions => ({
-    ...options,
-    clientRequestId,
-    endpointProtocol: useAsync ? 'async_task' : protocol,
-    referenceHost: (readiness.referenceHosts.length > 0 ? readiness.referenceHosts : referenceHosts).join(','),
-    referenceReadyDurationMs: readiness.readyDurationMs,
-    isFirstRequest: true,
-    singleAttempt: true,
-    timeoutSecs: NEW_API_IMAGE_REQUEST_TIMEOUT_SECS,
-  });
-  const generationEndpoint = normalizeNewApiEndpoint(endpoint, 'images/generations');
-  const collectResults = (value: unknown) => {
-    const inputSet = new Set(inputImages.map(image => image.trim()));
-    return Array.from(new Set(collectImageStrings(value)
-      .map(image => image.trim())
-      .filter(image => image && !inputSet.has(image))));
-  };
-  const resolveResponse = async (started: unknown, readiness: NewApiReferenceReadiness) => {
-    const immediate = collectResults(started);
-    if (immediate.length > 0) return immediate.slice(0, count);
-
-    const taskId = getTaskIdFromResponse(started);
-    if (!taskId) return [];
-    const taskContext = requestContext(readiness);
-    const deadline = Date.now() + NEW_API_IMAGE_TASK_MAX_WAIT_MS;
-    let lastStatus: unknown = started;
-    while (Date.now() <= deadline) {
-      await delay(NEW_API_IMAGE_TASK_POLL_INTERVAL_MS);
-      lastStatus = await getJsonViaTauri(
-        `${generationEndpoint}/${encodeURIComponent(taskId)}`,
-        apiKey,
-        taskContext,
-      );
-      const images = collectResults(lastStatus);
-      if (images.length > 0) return images.slice(0, count);
-      const state = getNewApiVideoTaskState(lastStatus);
-      if (isNewApiVideoFailureState(state)) {
-        throw new Error(getNewApiVideoFailureMessage(lastStatus) || `NewAPI image task failed: ${taskId}`);
-      }
-      if (/^(?:completed|complete|succeeded|success|finished|done)$/.test(state)) {
-        const content = await getImageContentViaTauri(
-          `${endpoint}/images/${encodeURIComponent(taskId)}/content`,
-          apiKey,
-          taskContext,
-        );
-        const contentImages = collectResults(parseAiResponseText(content));
-        if (contentImages.length > 0) return contentImages.slice(0, count);
-      }
-    }
-    const failure = getNewApiVideoFailureMessage(lastStatus);
-    throw new Error(failure || `NewAPI image task timed out: ${taskId}`);
-  };
-
-  try {
-    const data = await executeNewApiImageProtocol(protocol, cloudflareReferenceUrls, {
-      ensureReferencesReady: ensureNewApiReferenceUrlsReady,
-      chatCompletions: () => {
-        throw new Error('NewAPI chat/completions image generation is deprecated.');
-      },
-      imagesEdits: async (readiness) => {
-        if (inputImages.length === 0) {
-          throw new Error('images/edits 需要至少一张参考图。');
-        }
-        const started = await postImageEditViaTauri(normalizeNewApiEndpoint(endpoint, 'images/edits'), apiKey, {
-          model,
-          prompt: promptText,
-          n: imageParams.n,
-          ...('size' in imageParams ? { size: imageParams.size } : {}),
-          ...('quality' in imageParams ? { quality: imageParams.quality } : {}),
-          ...('aspect_ratio' in imageParams ? { aspectRatio: imageParams.aspect_ratio } : {}),
-          ...('output_resolution' in imageParams ? { outputResolution: imageParams.output_resolution } : {}),
-          ...('image_size' in imageParams ? { imageSize: imageParams.image_size } : {}),
-          ...('output_format' in imageParams ? { outputFormat: imageParams.output_format } : {}),
-          ...('background' in imageParams ? { background: imageParams.background } : {}),
-          responseFormat: NEW_API_IMAGE_RESPONSE_FORMAT,
-          images: inputImages,
-          ...(options.maskImage ? { maskImage: options.maskImage } : {}),
-          ...(useAsync ? { asyncTask: true } : {}),
-          stream: false,
-          repeatImageField: true,
-        }, requestContext(readiness));
-        return resolveResponse(started, readiness);
-      },
-      imagesGenerations: async (readiness) => {
-        if (options.maskImage) throw new Error('Mask 编辑不能回退到 images/generations。');
-        const started = await postJsonViaTauri(
-          generationEndpoint,
-          apiKey,
-          {
-            model,
-            prompt: promptText,
-            ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-            ...imageParams,
-            ...(inputImages.length === 1 ? { image: inputImages[0] } : {}),
-            ...(inputImages.length > 1 ? { images: inputImages } : {}),
-            response_format: NEW_API_IMAGE_RESPONSE_FORMAT,
-            ...(useAsync ? { async: true } : {}),
-            stream: false,
-          },
-          requestContext(readiness),
-        );
-        return resolveResponse(started, readiness);
-      },
-    });
-    const images = Array.from(new Set(Array.isArray(data) ? data : collectImageStrings(data)));
-    if (images.length === 0) {
-      throw new Error(`${newApiImageProtocolLabel(protocol)} did not return image data.`);
-    }
-    return images.slice(0, count);
-  } catch (error) {
-    const message = getErrorMessage(error);
-    if (/Cloudflare 参考图尚未就绪，未提交生图任务/.test(message)) throw error;
-    throw new Error(formatNewApiImageProtocolError(protocol, error));
-  }
-};
-
-const generateXaisChatImages = async (options: CanvasAiImageOptions) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('请先填写 Xais API Key');
-  if (!prompt) throw new Error('请输入生图提示词');
-
-  const model = normalizeXaisImage2Model(options.model || XAIS_CHAT_IMAGE_MODEL_DEFAULT);
-  const requestModel = resolveXaisImageRequestModel(model);
-  const count = Math.max(1, Math.min(4, Math.round(options.count || 1)));
-  if (isXaisWorkerTaskModel(model)) {
-    return generateXaisWorkerTaskImages({ ...options, model }, count);
-  }
-  const inputImages = (options.inputImages || []).filter(Boolean).slice(0, 8);
-  const promptText = buildChinesePromptWithOptions(prompt, options.aspectRatio, options.resolution);
-  const negativePrompt = normalizeNegativePrompt(options.negativePrompt);
-  const imageEndpoint = normalizeImageGenerationsEndpoint(options.endpoint || '');
-  const chatEndpoint = normalizeChatCompletionsEndpoint(options.endpoint || '');
-  const requestImages = async (label: string, url: string, body: unknown, repeatCount: number) => {
-    const output: string[] = [];
-    let lastError: unknown = null;
-    for (let index = 0; index < repeatCount && Array.from(new Set(output)).length < repeatCount; index += 1) {
-      try {
-        const data = await postJsonViaTauri(url, apiKey, body, options);
-        output.push(...collectImageStrings(data));
-      } catch (error) {
-        lastError = error;
-        if (output.length > 0) break;
-        throw new Error(isUnauthorizedError(error)
-          ? 'Xais / DCHAI 鉴权失败：请填写这个中转自己的 API Key'
-          : `${label}失败：${getErrorMessage(error)}`);
-      }
-    }
-    const unique = Array.from(new Set(output));
-    if (unique.length === 0) {
-      throw new Error(lastError ? `${label}没有返回图片：${getErrorMessage(lastError)}` : `${label}没有返回图片链接`);
-    }
-    return unique.slice(0, repeatCount);
-  };
-
-  const errors: string[] = [];
-  if (inputImages.length === 0) {
-    try {
-      return await requestImages('Xais Images 接口', imageEndpoint, {
-        model: requestModel,
-        prompt: promptText,
-        ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-        n: count,
-        size: imageSizeFromAspectRatio(options.aspectRatio),
-        response_format: 'url',
-      }, count);
-    } catch (imageError) {
-      if (isUnauthorizedError(imageError)) {
-        throw new Error(getErrorMessage(imageError));
-      }
-      errors.push(getErrorMessage(imageError));
-    }
-  }
-
-  const content = inputImages.length > 0
-    ? [
-      { type: 'text', text: promptText },
-      ...inputImages.map(image => ({
-        type: 'image_url',
-        image_url: { url: image },
-      })),
-    ]
-    : promptText;
-  const urlTextImages = inputImages.filter(image => isRemoteHttpImageSource(image));
-  const urlTextContent = urlTextImages.length > 0
-    ? `${promptText}\n\n参考图片 URL：\n${urlTextImages.join('\n')}`
-    : promptText;
-  const chatBodies = [
-    {
-      label: 'Xais Chat 接口',
-      body: {
-        model: requestModel,
-        ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-        messages: [
-          {
-            role: 'user',
-            content,
-          },
-        ],
-        stream: false,
-        max_tokens: 8192,
-      },
-    },
-    ...(urlTextImages.length > 0 ? [{
-      label: 'Xais Chat URL 文本接口',
-      body: {
-        model: requestModel,
-        ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-        messages: [
-          {
-            role: 'user',
-            content: urlTextContent,
-          },
-        ],
-        stream: false,
-        max_tokens: 8192,
-      },
-    }] : []),
-  ];
-
-  for (const item of chatBodies) {
-    try {
-      return await requestImages(item.label, chatEndpoint, item.body, count);
-    } catch (error) {
-      if (isUnauthorizedError(error)) throw new Error(getErrorMessage(error));
-      errors.push(getErrorMessage(error));
-      if (!isRetryableServerError(error) && inputImages.length === 0) break;
-    }
-  }
-
-  throw new Error(`Xais 调用失败：${errors.filter(Boolean).join('；') || '接口没有返回图片链接'}`);
 };
 
 const NEW_API_VIDEO_FAILURE_STATES = new Set([
@@ -4118,243 +2762,13 @@ export const formatNewApiVideoFailureMessage = (message?: string | null) => {
   return raw;
 };
 
-const collectNewApiVideoResults = (value: unknown, inputImages: string[]) => {
-  const inputSet = new Set(inputImages.map(cleanExtractedMediaUrl));
-  return Array.from(new Set(collectVideoStrings(value)
-    .map(cleanExtractedMediaUrl)
-    .filter(url => (
-      (/^https?:\/\//i.test(url) || /^data:video\//i.test(url))
-      && !inputSet.has(url)
-      && !hasImageFileExtension(url)
-    ))));
-};
-
-const NEW_API_VIDEO_TASK_MAX_WAIT_MS = 25 * 60 * 1000;
-const NEW_API_VIDEO_TASK_POLL_INTERVAL_MS = 2500;
-
-const generateNewApiVideos = async (options: CanvasAiVideoOptions) => {
-  const apiKey = options.apiKey.trim();
-  const prompt = options.prompt.trim();
-  const model = String(options.model || '').trim();
-  if (!apiKey && !options.licenseManaged) throw new Error('请先填写 New API Key 或视频 API Key');
-  if (!prompt) throw new Error('请输入视频提示词');
-  if (!model) throw new Error('请先在视频节点选择 NewAPI 视频模型');
-
-  const endpoint = normalizeNewApiEndpoint(options.endpoint || '', 'videos');
-  const inputImages = (options.inputImages || []).filter(Boolean).slice(
-    0,
-    options.inputMode === 'FLF' && (options.videoCapabilities?.firstLastFrame ?? true)
-      ? 2
-      : options.videoCapabilities?.referenceImages ?? (isSeedance20VideoModel(model) ? 9 : 8),
-  );
-  const inputVideos = !(options.inputMode === 'FLF' && (options.videoCapabilities?.firstLastFrame ?? true))
-    && (options.videoCapabilities ? options.videoCapabilities.referenceVideos > 0 : isSeedance20VideoModel(model))
-    ? (options.inputVideos || []).filter(Boolean).slice(0, options.videoCapabilities?.referenceVideos ?? 3)
-    : [];
-  const inputAudios = !(options.inputMode === 'FLF' && (options.videoCapabilities?.firstLastFrame ?? true))
-    && (options.videoCapabilities ? options.videoCapabilities.referenceAudios > 0 : isSeedance20VideoModel(model))
-    ? (options.inputAudios || []).filter(Boolean).slice(0, options.videoCapabilities?.referenceAudios ?? 3)
-    : [];
-  const referenceError = validateCanvasAiVideoReferences(
-    model,
-    options.inputMode,
-    inputImages.length,
-    options.videoCapabilities,
-    inputVideos.length,
-    inputAudios.length,
-  );
-  if (referenceError) throw new Error(referenceError);
-  const requestCount = Math.max(1, Math.min(options.videoCapabilities?.maxOutputs ?? 4, Math.round(options.count || 1)));
-  const output: string[] = [];
-
-  for (let index = 0; index < requestCount; index += 1) {
-    const body = newApiVideoRequestParams({
-      model,
-      prompt,
-      inputImages,
-      inputVideos,
-      inputAudios,
-      aspectRatio: options.aspectRatio,
-      resolution: options.resolution,
-      duration: options.duration,
-      inputMode: options.inputMode,
-      count: 1,
-      capabilities: options.videoCapabilities,
-    });
-    const started = await postJsonViaTauri(endpoint, apiKey, body, options);
-    const immediate = collectNewApiVideoResults(started, [...inputImages, ...inputVideos, ...inputAudios]);
-    if (isNewApiVideoResultReady(started) && immediate.length > 0) {
-      output.push(...immediate);
-      continue;
-    }
-    const taskId = getTaskIdFromResponse(started);
-    if (!taskId) throw new Error('NewAPI 视频接口没有返回 task_id');
-
-    const waitUntil = Date.now() + NEW_API_VIDEO_TASK_MAX_WAIT_MS;
-    let lastStatus: unknown = started;
-    while (Date.now() <= waitUntil) {
-      await delay(NEW_API_VIDEO_TASK_POLL_INTERVAL_MS);
-      const status = await getJsonViaTauri(`${endpoint}/${encodeURIComponent(taskId)}`, apiKey, options);
-      lastStatus = status;
-      const videos = isNewApiVideoResultReady(status)
-        ? collectNewApiVideoResults(status, [...inputImages, ...inputVideos, ...inputAudios])
-        : [];
-      if (videos.length > 0) {
-        output.push(...videos);
-        break;
-      }
-      const state = getNewApiVideoTaskState(status);
-      if (isNewApiVideoFailureState(state)) {
-        const failure = formatNewApiVideoFailureMessage(getNewApiVideoFailureMessage(status));
-        throw new Error(failure || `NewAPI 视频任务失败：${taskId}`);
-      }
-    }
-    if (output.length <= index) {
-      const failure = formatNewApiVideoFailureMessage(getNewApiVideoFailureMessage(lastStatus));
-      throw new Error(`NewAPI 视频任务超时或没有返回视频：${failure || taskId}`);
-    }
-  }
-
-  return Array.from(new Set(output)).slice(0, requestCount);
-};
-
 export const generateCanvasAiProviderImages = async (options: CanvasAiImageOptions): Promise<string[]> => {
-  if (options.maskImage) {
-    if (options.imageCapabilities?.supportsMask !== true) {
-      throw new Error('当前模型/线路能力目录未声明支持 Mask，已阻止发送。');
-    }
-    if ((options.inputImages || []).length === 0) {
-      throw new Error('Mask 编辑需要至少一张基础参考图。');
-    }
-    if (!options.cloudWallet && options.provider !== 'new-api' && options.provider !== 'openai-compatible') {
-      throw new Error('当前图片服务适配器尚不支持 Mask multipart 请求。');
-    }
-  }
-  if (options.cloudWallet) {
-    return generateCloudWalletImages({
-      ...options,
-      providerChannelId: undefined,
-      providerCandidates: undefined,
-      prepareInputImagesForCandidate: undefined,
-    });
-  }
-  if (!options.singleAttempt && options.providerCandidates && options.providerCandidates.length > 0) {
-    const prioritizedCandidates = await refreshWalletImageCandidatePriority(options.providerCandidates);
-    const candidates = selectCanvasAiImageCandidatesForResolution(
-      prioritizedCandidates,
-      options.resolution,
-    );
-    let lastError: unknown = null;
-    for (const candidate of candidates) {
-      let candidateError: unknown = null;
-      let candidateInputImages = options.inputImages || [];
-      try {
-        candidateInputImages = await resolveCanvasAiCandidateInputImages(
-          options.inputImages,
-          candidate,
-          options.prepareInputImagesForCandidate,
-        );
-      } catch (error) {
-        candidateError = error;
-      }
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (candidateError) break;
-        try {
-          const runtime = options.providerRuntime?.[candidate.provider];
-          return await generateCanvasAiProviderImages({
-            ...options,
-            provider: candidate.provider,
-            model: getCanvasAiCandidateRequestModel(candidate),
-            providerChannelId: candidate.providerChannelId,
-            cloudWallet: candidate.source === 'wallet',
-            apiKey: runtime?.apiKey ?? options.apiKey,
-            endpoint: runtime?.endpoint ?? options.endpoint,
-            headers: runtime?.headers ?? options.headers,
-            apiProvider: runtime?.apiProvider ?? options.apiProvider,
-            gatewayKind: runtime?.gatewayKind ?? options.gatewayKind,
-            licenseManaged: runtime?.licenseManaged ?? options.licenseManaged,
-            inputImages: candidateInputImages,
-            providerCandidates: undefined,
-            prepareInputImagesForCandidate: undefined,
-          });
-        } catch (error) {
-          candidateError = error;
-          if (attempt === 0 && shouldRetrySameCanvasAiImageCandidate(error)) {
-            console.warn('Canvas AI preferred channel is temporarily busy; retrying the same channel', candidate, error);
-            // Clear only a retryable attempt error, not preparation failures.
-            // Otherwise the next iteration's "if (candidateError) break" skips the retry.
-            candidateError = null;
-            await delay(1_200);
-            continue;
-          }
-          break;
-        }
-      }
-      if (!shouldTryNextCanvasAiImageCandidate(candidateError)) throw candidateError;
-      lastError = candidateError;
-      console.warn('Canvas AI model candidate failed, trying next candidate', candidate, candidateError);
-    }
-    throw lastError instanceof Error ? lastError : new Error(getErrorMessage(lastError));
-  }
-  const outputFormat = normalizeCanvasAiOutputFormat(options.provider, options.model, options.outputFormat);
-  const requestOptions = {
-    ...options,
-    outputFormat,
-    prompt: options.prompt.trim(),
-  };
-  if (requestOptions.provider === 'xais-chat') return generateXaisChatImages(requestOptions);
-  if (requestOptions.provider === 'new-api') return generateNewApiImages(requestOptions);
-  return generateOpenAiCompatibleImages(requestOptions);
+  if (options.cloudWallet !== true) throw new Error('画布生图需要使用云钱包。');
+  if (options.maskImage && options.imageCapabilities?.supportsMask !== true) throw new Error('当前模型/线路能力目录未声明支持 Mask，已阻止发送。');
+  return generateCloudWalletImages(options);
 };
 
 export const generateCanvasAiProviderVideos = async (options: CanvasAiVideoOptions): Promise<string[]> => {
-  if (options.cloudWallet) {
-    return generateCloudWalletVideos({
-      ...options,
-      providerChannelId: undefined,
-      providerCandidates: undefined,
-    });
-  }
-  const compatibleCandidates = filterCanvasAiVideoModelCandidates(
-    options.model,
-    options.providerCandidates,
-  );
-  if (!options.singleAttempt && compatibleCandidates.length > 0) {
-    let lastError: unknown = null;
-    for (const candidate of compatibleCandidates) {
-      try {
-        const runtime = options.providerRuntime?.[candidate.provider];
-        return await generateCanvasAiProviderVideos({
-          ...options,
-          provider: candidate.provider,
-          model: getCanvasAiCandidateRequestModel(candidate),
-          providerChannelId: candidate.providerChannelId,
-          cloudWallet: candidate.source === 'wallet',
-          apiKey: runtime?.apiKey ?? options.apiKey,
-          endpoint: runtime?.endpoint ?? options.endpoint,
-          headers: runtime?.headers ?? options.headers,
-          apiProvider: runtime?.apiProvider ?? options.apiProvider,
-          gatewayKind: runtime?.gatewayKind ?? options.gatewayKind,
-          licenseManaged: runtime?.licenseManaged ?? options.licenseManaged,
-          providerCandidates: undefined,
-        });
-      } catch (error) {
-        lastError = error;
-        console.warn('Canvas AI video candidate failed, trying next candidate', candidate, error);
-      }
-    }
-    throw lastError instanceof Error ? lastError : new Error(getErrorMessage(lastError));
-  }
-  if (isMiniMaxH3VideoModel(options.model) && options.provider !== 'minimax') {
-    return generateCanvasAiProviderVideos({
-      ...options,
-      provider: 'minimax',
-      model: MINIMAX_H3_VIDEO_MODEL,
-      providerChannelId: undefined,
-      providerCandidates: undefined,
-    });
-  }
-  if (options.provider === 'xais-chat') return generateXaisWorkerTaskVideos(options);
-  if (options.provider === 'new-api') return generateNewApiVideos(options);
-  throw new Error(`当前 Gateway 不支持视频生成：${options.provider}`);
+  if (options.cloudWallet !== true) throw new Error('画布视频生成需要使用云钱包。');
+  return generateCloudWalletVideos(options);
 };

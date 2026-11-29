@@ -1,12 +1,41 @@
 import { refreshGithubSkills } from '../skills/githubSkillClient';
-import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
+import { collectChatHtmlArtifacts, type ChatHtmlArtifact } from '../html/chatHtmlArtifacts';
 import { ChatHtmlPreview } from './ChatHtmlPreview';
+import { ChatDocumentPreview, canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentPreview';
+import { attachmentGalleryImage } from './ChatAttachmentList';
+import { ChatImageGallery } from './ChatImageGallery';
+import { ChatActivityRing } from './ChatActivityRing';
+import { ChatWorkbenchHistory } from './ChatWorkbenchHistory';
+import { ChatHomeShortcuts, type ChatHomeModule, type ChatHomePlugins } from './ChatHomeShortcuts';
+import { ChatWorkbenchPreview, type BrowserOpenRequest, type WorkbenchDocumentTab, type WorkspaceRenderer, type WorkspaceTab } from './ChatWorkbenchPreview';
+import { ChatPermissionPicker, ChatWorkspaceControls } from './ChatWorkspaceControls';
+import { ChatBrowserStartPage, ChatWorkspaceHome } from './ChatWorkspaceHome';
+import { ChatFloatingBrowserWindow } from './ChatFloatingBrowserWindow';
+import { publicPageFollowupAnchor } from '../runtime/chatPublicPageSource';
+import { matchesVisibleUiReference, prepareEmbeddedBrowserHandoff, resolveEmbeddedBrowserIntent, standaloneBrowserDraft } from '../browser/chatEmbeddedBrowserIntent';
+import { useChatBrowserPreview } from '../browser/useChatBrowserPreview';
+import { ChatProjectDialog } from './ChatProjectDialog';
+import { goalPrompt } from '../tools/dshGoalProgress';
+import { ChatProjectGit } from './ChatProjectGit';
+import { addChatProject, assignChatProject, readChatHistoryPreferences, updateChatHistoryPreferences, useChatHistoryPreferences } from '../storage/chatWorkbenchHistoryPreferences';
 import { conversationDisplayTitle } from '../model/chatConversationTitle';
-import { Bot, Check, MessageSquarePlus, PanelLeft, PanelsTopLeft, Sparkles, Trash2, Workflow, X } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Bot, Check, Database, FolderOpen, Gauge, MessageSquarePlus, PanelLeft, PanelRight, Sparkles, Trash2, Upload, Workflow, X } from 'lucide-react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
+import type { WorkbenchPluginDraft } from '../../drawer/components/WorkbenchPluginWorkspace';
+import { useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { createPortal } from 'react-dom';
 import type { AgentCanvasSelectionItem, WorkflowResultCardData } from '../../agentModel';
-import type { ChatGeneratedMedia, ChatImageModelOption, PendingChatAttachment } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatImageModelOption, type ChatMessage, type PendingChatAttachment } from '../model/chatTypes';
 import { getVisibleSelectionChatAttachments, selectionToChatAttachments } from '../attachments/chatSelectionAttachments';
+import { getAssetById } from '../../../services/assetsApi';
+import type { BufferItem } from '../../../types';
+import { createDrawerChatAttachments, drawerAttachmentSource, CHAT_ATTACHMENT_DROP, CHAT_ATTACHMENT_HOVER, createPendingChatAttachments, type ChatAttachmentDrop } from '../attachments/chatLocalFileAttachments';
+import { saveChatAttachmentFiles } from '../attachments/chatClipboardAttachments';
+import { ChatLinkNavigation } from './chatLinkNavigation';
+import { CHAT_OPEN_LINK, type ChatOpenLink } from '../browser/chatOpenLink';
+import { DRAWER_ITEM_DRAG_TYPE, getWebImageFromDataTransfer } from '../../dragData';
 import {
   createCanvasWorkflowSnapshot,
   createWorkflowAttachment,
@@ -17,22 +46,49 @@ import {
 import { clearChatWorkflowDraft, loadChatWorkflowDraft, saveChatWorkflowDraft } from '../attachments/chatWorkflowDraftStore';
 import { setCanvasChatSidebarWidth } from '../runtime/canvasChatVisibility';
 import { CHAT_SKILLS_CHANGED_EVENT, getSelectedChatSkill, loadChatSkills, selectChatSkill, suggestChatSkill, type ChatSkill } from '../skills/chatSkills';
-import { normalizeSupportedChatModel, resolveAvailableChatModels } from '../runtime/chatModelSelection';
+import { normalizeSupportedChatModel, readLastChatModel, rememberChatModel, resolveAvailableChatModels, subscribeLastChatModel } from '../runtime/chatModelSelection';
 import type { useChatRuntime } from '../runtime/useChatRuntime';
-import { ChatComposer } from './ChatComposer';
+import type { ChatWorkbenchModule } from '../tools/chatWorkbenchActions';
+import { ChatComposer, type WorkspaceCommand } from './ChatComposer';
+import { ChatTaskPlan } from './ChatTaskPlan';
+import { syncChatPlanningWorkspace } from '../tools/chatTaskPlan';
+import { ChatQuestionPanel } from '../interaction/ChatQuestionPanel';
+import { ChatToolApproval } from './ChatToolApproval';
+import { reviewChatApproval } from '../runtime/chatHarnessApproval';
+import { getSelectedDshSkill } from '../skills/dshSelectedSkill';
+import { getWorkspacePermission, readWorkspacePreferences, saveWorkspacePreferences, type WorkspacePermission, type WorkspacePreferences } from '../runtime/chatWorkspace';
+import { exportChatWorkspace } from '../storage/chatWorkspaceExport';
+import { listChatMessages, readChatHistory } from '../storage/chatStorage';
 import { ChatAgentPanel } from './ChatAgentPanel';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { ChatMessageList } from './ChatMessageList';
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { confirm, open } from '@tauri-apps/plugin-dialog';
 import { selectConversationRange } from '../model/conversationSelection';
 import './chat.css';
 
 type ChatRuntime = ReturnType<typeof useChatRuntime>;
+type HtmlPreviewSelection = { conversationId: string; selectedId?: string; followLatest: boolean };
+type DocumentPreviewSelection = { conversationId: string; tabs: WorkbenchDocumentTab[]; activeId: string };
 const WorkflowIcon = () => <Workflow size={14} />;
+
+export type ChatWorkbenchProps = {
+  active: boolean;
+  historyTarget: HTMLElement | null;
+  onHistorySelect: () => void;
+  newConversationRequested?: boolean;
+  onNewConversationHandled?: () => void;
+  pluginDraft?: WorkbenchPluginDraft;
+  onPluginDraftApplied?: (id: string) => void;
+  onOpenModule?: (module: ChatHomeModule) => void;
+  onNavigateModule?: (module: ChatWorkbenchModule) => void;
+  homePlugins?: ChatHomePlugins;
+  floatingBrowser?: { request: BrowserOpenRequest; target: HTMLElement; onClose: () => void };
+};
 
 export type ChatViewProps = {
   runtime: ChatRuntime;
   variant: 'canvas' | 'drawer';
+  workbench?: ChatWorkbenchProps;
   visible?: boolean;
   width?: number;
   topOffset?: number;
@@ -70,6 +126,7 @@ const CANVAS_CHAT_EDGE_GAP = 8;
 export const ChatView = memo(function ChatView({
   runtime,
   variant,
+  workbench,
   visible = true,
   width,
   topOffset = 0,
@@ -100,36 +157,212 @@ export const ChatView = memo(function ChatView({
   workflowResult,
   workflowAttachmentOptions = [],
 }: ChatViewProps) {
-  const [input, setInput] = useState('');
-  const htmlArtifacts = useMemo(() => collectChatHtmlArtifacts(runtime.messages, runtime.activeConversationId || ''), [runtime.messages, runtime.activeConversationId]);
-  const [htmlPreview, setHtmlPreview] = useState<{ conversationId: string; selectedId?: string; followLatest: boolean } | null>(null);
+  const inWorkbench = variant === 'drawer' && workbench?.active;
+  const inCanvas = variant === 'canvas';
+  const useWorkbenchStyle = Boolean(inWorkbench || inCanvas);
+  const [workspace, setWorkspace] = useState<{ id: string; path: string }>();
+  const [workspaceError, setWorkspaceError] = useState('');
+  const [attachmentImports, setAttachmentImports] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const attachmentImportControllers = useRef(new Map<string, AbortController>());
+  useEffect(() => () => {
+    for (const controller of attachmentImportControllers.current.values()) controller.abort();
+  }, []);
+  const [workspaceNotice, setWorkspaceNotice] = useState('');
+  const [permissionSelection, setPermissionSelection] = useState<{ id: string; value: WorkspacePermission }>();
+  const [preferenceSelection, setPreferenceSelection] = useState<{ id: string; value: WorkspacePreferences }>();
+  const [permissionOpen, setPermissionOpen] = useState(false);
+  const [workspaceDialog, setWorkspaceDialog] = useState<'goal' | 'feedback' | 'reference' | null>(null);
+  const [workspaceDraft, setWorkspaceDraft] = useState('');
+  const [workspaceJob, setWorkspaceJob] = useState(false);
+  const [projectDialogAnchor, setProjectDialogAnchor] = useState<HTMLElement | null>(null);
+  const projects = useChatHistoryPreferences();
+  const [referenceQuery, setReferenceQuery] = useState('');
+  const sessionId = runtime.activeConversationId || '';
+  const activeConversationIdRef = useRef(runtime.activeConversationId);
+  activeConversationIdRef.current = runtime.activeConversationId;
+  const preferences = preferenceSelection?.id === sessionId ? preferenceSelection.value : readWorkspacePreferences(sessionId);
+  const permission = permissionSelection?.id === sessionId ? permissionSelection.value : 'workspace';
+  const choosingWorkspace = useRef(false);
+  useEffect(() => {
+    if (!visible || !runtime.activeConversationId) return;
+    let current = true;
+    const id = runtime.activeConversationId;
+    setWorkspaceError('');
+    void invoke<string | null>('desktop_harness_project', { conversationId: id }).then(path => {
+      if (current) setWorkspace(path ? { id, path } : undefined);
+    }).catch(error => { if (current) setWorkspaceError(String(error)); });
+    return () => { current = false; };
+  }, [visible, runtime.activeConversationId]);
+  useEffect(() => {
+    if (!visible || !sessionId || !inWorkbench) return;
+    let current = true;
+    void getWorkspacePermission(sessionId).then(value => {
+      if (current) setPermissionSelection({ id: sessionId, value });
+    }).catch(error => { if (current) setWorkspaceError(String(error)); });
+    return () => { current = false; };
+  }, [visible, sessionId, inWorkbench]);
+  const projectPath = workspace?.id === runtime.activeConversationId ? workspace.path : '';
+  const projectName = projects.projects.find(project => project === projects.assignment[sessionId]) || '';
+  const chooseWorkspace = async (id = runtime.activeConversationId) => {
+    setWorkspaceError('');
+    try {
+      const path = await invoke<string | null>('desktop_harness_choose_project', { conversationId: id });
+      if (path) setWorkspace({ id, path });
+    } catch (error) { setWorkspaceError(String(error)); }
+  };
+  const shellRef = useRef<HTMLElement>(null);
+  const browserPreview = useChatBrowserPreview(sessionId, visible, shellRef, workbench?.floatingBrowser);
+  const browserPreviewRef = useRef(browserPreview);
+  browserPreviewRef.current = browserPreview;
+  const floatingBrowser = browserPreview.window;
+  const creatingBrowserSession = useRef(false);
+  const browserReview = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => browserReview.current?.abort(), [sessionId, visible]);
+  const [previewWidth, setPreviewWidth] = useState(45);
+  const [previewMode, setPreviewMode] = useState<WorkspaceTab>('workspace');
+  const [floatingMode, setFloatingMode] = useState<WorkspaceTab>('workspace');
+  const [localInput, setLocalInput] = useState('');
+  const [workbenchInputs, setWorkbenchInputs] = useState(() => new Map<string, string>());
+  const handlingNewConversation = useRef(false);
+  const newConversationRequested = workbench?.newConversationRequested;
+  const onNewConversationHandled = workbench?.onNewConversationHandled;
+  const { activeConversation, activeConversationId, activityById, loading, messages, newConversation } = runtime;
+  useEffect(() => {
+    if (!visible || !inWorkbench || loading || !newConversationRequested || handlingNewConversation.current) return;
+    handlingNewConversation.current = true;
+    const reuseDraft = activeConversationId && activeConversation?.title === '新对话'
+      && !activeConversation.firstUserMessage && !messages.length && !activityById?.has(activeConversationId)
+      && !projects.assignment[activeConversationId] && !projects.sectionAssignment[activeConversationId]
+      && !projects.pinned.includes(activeConversationId);
+    void (async () => {
+      if (!reuseDraft) await newConversation();
+      requestAnimationFrame(() => shellRef.current?.querySelector<HTMLTextAreaElement>('[data-chat-composer-input]')?.focus());
+    })().catch(error => setWorkspaceError(String(error))).finally(() => {
+      handlingNewConversation.current = false;
+      onNewConversationHandled?.();
+    });
+  }, [visible, inWorkbench, loading, newConversationRequested, activeConversation, activeConversationId, activityById, messages,
+    newConversation, projects, onNewConversationHandled]);
+  const hasWorkbench = Boolean(workbench);
+  const input = hasWorkbench ? workbenchInputs.get(sessionId) ?? '' : localInput;
+  const latestDraft = useRef(input);
+  latestDraft.current = input;
+  const setInput = useCallback((update: SetStateAction<string>) => {
+    if (!hasWorkbench) {
+      setLocalInput(update);
+      return;
+    }
+    setWorkbenchInputs(previous => {
+      const current = previous.get(sessionId) ?? '';
+      const next = typeof update === 'function' ? update(current) : update;
+      if (next === current) return previous;
+      const drafts = new Map(previous);
+      if (next) drafts.set(sessionId, next);
+      else drafts.delete(sessionId);
+      return drafts;
+    });
+  }, [hasWorkbench, sessionId]);
+  const [localPage, setLocalPage] = useState<{ conversationId: string; artifact: ChatHtmlArtifact }>();
+  const htmlArtifacts = useMemo(() => [
+    ...collectChatHtmlArtifacts(runtime.messages, sessionId),
+    ...(localPage?.conversationId === sessionId ? [localPage.artifact] : []),
+  ], [runtime.messages, sessionId, localPage]);
+  const [htmlPreview, setHtmlPreview] = useState<HtmlPreviewSelection | null>(null);
+  useEffect(() => {
+    if (!inWorkbench || !visible || !sessionId || !runtime.registerUiReferenceReader || !isTauri()) return;
+    let attached = true;
+    const unregister = runtime.registerUiReferenceReader(async (requested, conversationId, signal) => {
+      const current = () => attached && !signal.aborted && activeConversationIdRef.current === conversationId;
+      if (!current()) return;
+      const preview = browserPreviewRef.current;
+      if (!matchesVisibleUiReference(requested, preview.getVisibleUrl())) {
+        preview.open(requested, conversationId, () => setHtmlPreview({ conversationId, followLatest: false }));
+      }
+      const deadline = Date.now() + 9000;
+      while (current() && Date.now() < deadline) {
+        const panel = browserPreviewRef.current;
+        const url = panel.getVisibleUrl();
+        if (url && matchesVisibleUiReference(requested, url)) {
+          const structure = await panel.readVisibleStructure(url).catch(() => undefined);
+          if (!current()) return;
+          if (structure && browserPreviewRef.current.getVisibleUrl() === url) return JSON.parse(structure);
+        }
+        await new Promise(resolve => window.setTimeout(resolve, 250));
+      }
+    });
+    return () => { attached = false; unregister(); };
+  }, [inWorkbench, visible, sessionId, runtime.registerUiReferenceReader]);
+  const [documentPreview, setDocumentPreview] = useState<DocumentPreviewSelection | null>(null);
+  const documents = documentPreview?.conversationId === sessionId ? documentPreview : null;
+  const activeDocument = documents?.tabs.find(tab => tab.id === documents.activeId);
+  useEffect(() => {
+    setDocumentPreview(current => current?.conversationId === sessionId ? current : null);
+  }, [sessionId]);
   const openHtmlPreview = useCallback((id?: string) => {
+    setPreviewMode('html');
     setHtmlPreview({ conversationId: runtime.activeConversationId || '', selectedId: id, followLatest: !id || id === htmlArtifacts[htmlArtifacts.length - 1]?.id });
   }, [runtime.activeConversationId, htmlArtifacts]);
-  useEffect(() => { setHtmlPreview(null); }, [runtime.activeConversationId]);
+  const isCurrentDocumentSession = () => activeConversationIdRef.current === sessionId
+    && runtime.getConversationState().activeConversationId === sessionId;
+  const openDocumentPreview = (source: ChatDocumentSource, originConversationId = sessionId) => {
+    if (!sessionId || originConversationId !== sessionId || !isCurrentDocumentSession()
+      || (source.kind !== 'changes' && !canPreviewChatDocument(source.name))) return;
+    const id = JSON.stringify([source.kind, source.path, ...(source.kind === 'changes' ? [source.index] : [])]);
+    setDocumentPreview(current => {
+      const tabs = inWorkbench && current?.conversationId === sessionId ? current.tabs : [];
+      return { conversationId: sessionId, tabs: tabs.some(tab => tab.id === id) ? tabs : [...tabs, { id, source }], activeId: id };
+    });
+    if (inWorkbench) setHtmlPreview(current => current?.conversationId === sessionId
+      ? current : { conversationId: sessionId, followLatest: true });
+    setPreviewMode('document');
+  };
+  const selectDocument = (id: string) => {
+    if (!isCurrentDocumentSession() || !documents?.tabs.some(tab => tab.id === id)) return;
+    setDocumentPreview({ ...documents, activeId: id });
+    setPreviewMode('document');
+  };
+  const closeDocument = (id: string) => {
+    if (!documents || !isCurrentDocumentSession()) return;
+    const index = documents.tabs.findIndex(tab => tab.id === id);
+    if (index < 0) return;
+    const tabs = documents.tabs.filter(tab => tab.id !== id);
+    const activeId = documents.activeId === id ? (tabs[index] || tabs[index - 1])?.id : documents.activeId;
+    setDocumentPreview(activeId ? { ...documents, tabs, activeId } : null);
+    if (!activeId && previewMode === 'document') setPreviewMode(inWorkbench ? 'workspace' : 'html');
+  };
+  const closePreview = () => {
+    setHtmlPreview(current => current?.conversationId === sessionId ? null : current);
+    setDocumentPreview(current => current?.conversationId === sessionId ? null : current);
+  };
   const [selectedConversationIds, setSelectedConversationIds] = useState<string[]>([]);
   const conversationSelectionAnchor = useRef('');
   const deleteSelectedConversations = async (ids: string[]) => {
-    if (!ids.length || !await confirm(`确认删除 ${ids.length} 个对话？`, { title: '删除对话', kind: 'warning' })) return;
+    if (!ids.length || !await confirm(`确认删除 ${ids.length} 个对话？`, { title: '删除对话', kind: 'warning' })) return [];
     const deleted = await runtime.deleteConversations(ids);
     setSelectedConversationIds(current => current.filter(id => !deleted.includes(id)));
+    return deleted;
   };
   useEffect(() => { setSelectedConversationIds(current => current.filter(id => runtime.conversations.some(item => item.id === id))); }, [runtime.conversations]);
   const [skills, setSkills] = useState<ChatSkill[]>(loadChatSkills);
-  useEffect(() => { void refreshGithubSkills().catch(() => {}); }, []);
+  useEffect(() => {
+    if (inCanvas && visible) void refreshGithubSkills().catch(() => {});
+  }, [inCanvas, visible]);
   const [skillRevision, setSkillRevision] = useState(0);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  const creatingAgentSession = useRef(false);
+  const [attachmentDragging, setAttachmentDragging] = useState(false);
   const [suggestedSkill, setSuggestedSkill] = useState<ChatSkill | null>(null);
   const [attachments, setAttachments] = useState<PendingChatAttachment[]>([]);
+  const displacedDraftAttachments = useRef(new Map<string, PendingChatAttachment[]>());
+  const attachmentTargetRef = useRef<HTMLDivElement>(null);
   const [ignoredSelectionAttachmentIds, setIgnoredSelectionAttachmentIds] = useState<string[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [workflowPickerOpen, setWorkflowPickerOpen] = useState(false);
   const [workflowCandidateActive, setWorkflowCandidateActive] = useState(false);
   const [workflowCandidateBaselineKey, setWorkflowCandidateBaselineKey] = useState('');
-  const workflowDraftLoadedRef = useRef(false);
+  const attachmentOwnerRef = useRef(runtime.activeConversationId);
+  const [loadedAttachmentOwner, setLoadedAttachmentOwner] = useState<string>();
   const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const activeConversationIdRef = useRef(runtime.activeConversationId);
-  activeConversationIdRef.current = runtime.activeConversationId;
   useEffect(() => {
     const refresh = () => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); };
     window.addEventListener(CHAT_SKILLS_CHANGED_EVENT, refresh);
@@ -137,24 +370,82 @@ export const ChatView = memo(function ChatView({
     return () => { window.removeEventListener(CHAT_SKILLS_CHANGED_EVENT, refresh); window.removeEventListener('storage', refresh); };
   }, []);
   const selectedSkill = useMemo(
-    () => getSelectedChatSkill(runtime.activeConversationId),
-    [runtime.activeConversationId, skillRevision],
+    () => {
+      const skill = getSelectedChatSkill(runtime.activeConversationId);
+      return inCanvas || skill?.source !== 'github' ? skill : undefined;
+    },
+    [inCanvas, runtime.activeConversationId, skillRevision],
   );
+  const nativeSkill = getSelectedDshSkill(runtime.activeConversationId);
+  const activeSkillName = selectedSkill?.name ?? nativeSkill?.name;
+  const resolveAgentSession = async () => {
+    if (runtime.loading || creatingAgentSession.current) return;
+    const activeId = runtime.getConversationState().activeConversationId;
+    if (activeId !== sessionId) return;
+    if (activeId) return activeId;
+    creatingAgentSession.current = true;
+    try {
+      const { id } = await runtime.newConversation();
+      if (runtime.getConversationState().activeConversationId === id) return id;
+    } catch (error) {
+      setWorkspaceError(String(error));
+    } finally {
+      creatingAgentSession.current = false;
+    }
+  };
+  const toggleAgentPanel = async () => {
+    if (agentPanelOpen) setAgentPanelOpen(false);
+    else if (await resolveAgentSession()) setAgentPanelOpen(true);
+  };
   useEffect(() => { setSuggestedSkill(null); }, [runtime.activeConversationId]);
   useEffect(() => {
-    workflowDraftLoadedRef.current = false;
+    const previousOwner = attachmentOwnerRef.current;
+    if (previousOwner && previousOwner !== runtime.activeConversationId && attachments.length) {
+      const draft = displacedDraftAttachments.current.get(previousOwner) ?? [];
+      displacedDraftAttachments.current.set(previousOwner, [...new Map([...draft, ...attachments].map(item => [item.path, item])).values()]);
+    }
+    attachmentOwnerRef.current = runtime.activeConversationId;
     setWorkflowCandidateActive(false);
     setWorkflowCandidateBaselineKey('');
     setWorkflowPickerOpen(false);
-    const draft = loadChatWorkflowDraft(runtime.activeConversationId);
-    workflowDraftLoadedRef.current = true;
-    setAttachments(draft);
-  }, [runtime.activeConversationId]);
+    const saved = inCanvas ? loadChatWorkflowDraft(runtime.activeConversationId) : [];
+    const displaced = displacedDraftAttachments.current.get(runtime.activeConversationId || '') ?? [];
+    const draft = [...new Map([...saved, ...displaced].map(item => [item.path, item])).values()];
+    displacedDraftAttachments.current.delete(runtime.activeConversationId || '');
+    // The first Canvas conversation can be created from the composer or Skill panel.
+    setAttachments(previous => !previousOwner && previous.length ? previous : draft);
+    setLoadedAttachmentOwner(runtime.activeConversationId);
+  }, [inCanvas, runtime.activeConversationId]);
+  const appliedPluginDraft = useRef('');
+  const incomingPluginDraft = workbench?.pluginDraft;
+  const acknowledgePluginDraft = workbench?.onPluginDraftApplied;
   useEffect(() => {
-    if (!workflowDraftLoadedRef.current) return;
+    if (!visible || !inWorkbench || runtime.loading || !incomingPluginDraft
+      || appliedPluginDraft.current === incomingPluginDraft.id) return;
+    appliedPluginDraft.current = incomingPluginDraft.id;
+    if (sessionId && attachments.length) displacedDraftAttachments.current.set(sessionId, attachments);
+    void runtime.newConversation().then(async conversation => {
+      setWorkbenchInputs(previous => new Map(previous).set(conversation.id, incomingPluginDraft.prompt));
+      if (incomingPluginDraft.autoSend) {
+        await runtime.sendMessage(incomingPluginDraft.prompt, [], undefined, () => {
+          setWorkbenchInputs(previous => new Map(previous).set(conversation.id, ''));
+        }, undefined, 'desktop', conversation.id);
+        return;
+      }
+      requestAnimationFrame(() => shellRef.current?.querySelector<HTMLTextAreaElement>('[data-chat-composer-input]')?.focus());
+    }).catch(error => setWorkspaceError(`无法打开插件草稿：${String(error)}`))
+      .finally(() => acknowledgePluginDraft?.(incomingPluginDraft.id));
+  }, [visible, inWorkbench, runtime.loading, runtime.newConversation, runtime.sendMessage, sessionId, attachments, incomingPluginDraft, acknowledgePluginDraft]);
+  useEffect(() => {
+    if (!inCanvas || loadedAttachmentOwner !== runtime.activeConversationId) return;
     saveChatWorkflowDraft(runtime.activeConversationId, attachments);
-  }, [attachments, runtime.activeConversationId]);
-  const model = runtime.activeConversation?.model || '';
+  }, [attachments, inCanvas, loadedAttachmentOwner, runtime.activeConversationId]);
+  const [nextModel, setNextModel] = useState<{ id: string; value: string }>();
+  const [queuedTurns, setQueuedTurns] = useState<{ id: string; conversationId: string; text: string; draft?: string; sourceAnchor?: string;
+    attachments: PendingChatAttachment[]; model: string; createdAt: number; inserting?: boolean }[]>([]);
+  const drainingTurn = useRef(false);
+  const lastModel = useSyncExternalStore(subscribeLastChatModel, readLastChatModel, () => '');
+  const model = lastModel || (!modelOptions.length ? runtime.activeConversation?.model : '') || '';
   const chatModelOptions = useMemo(
     () => resolveAvailableChatModels(modelOptions, model),
     [model, modelOptions],
@@ -162,7 +453,7 @@ export const ChatView = memo(function ChatView({
   const normalizedModel = normalizeSupportedChatModel(model);
   const effectiveModel = chatModelOptions.find(option => (
     option.toLowerCase() === normalizedModel.toLowerCase()
-  )) || (modelOptions.length > 0 ? 'default' : normalizedModel || chatModelOptions[0] || 'default');
+  )) || chatModelOptions[0] || '';
   const selectionAttachments = useMemo(() => selectionToChatAttachments(selectedItems), [selectedItems]);
   const selectionAttachmentIds = useMemo(
     () => new Set(selectionAttachments.map(item => item.id)),
@@ -175,9 +466,42 @@ export const ChatView = memo(function ChatView({
       ignoredSelectionAttachmentIds,
     );
     return [...visibleSelectionAttachments, ...attachments.filter(item => !selectionAttachmentIds.has(item.id))]
-      .filter((item, index, items) => items.findIndex(candidate => candidate.path === item.path) === index)
-      .slice(0, 6);
+      .filter((item, index, items) => items.findIndex(candidate => candidate.path === item.path) === index);
   }, [attachments, ignoredSelectionAttachmentIds, selectionAttachmentIds, selectionAttachments, workflowCandidateActive]);
+  const addDroppedAttachments = useCallback(({ paths, imageUrls, drawerAsset }: ChatAttachmentDrop & { drawerAsset?: BufferItem }, source: 'drop' | 'paste' = 'drop') => {
+    const urls = imageUrls?.filter(url => /^(?:https?:\/\/|data:image\/)/i.test(url)) || [];
+    const sources = drawerAsset ? [drawerAttachmentSource(drawerAsset)].filter(Boolean) : [...paths, ...urls];
+    const added = drawerAsset ? createDrawerChatAttachments([drawerAsset], composerAttachments)
+      : createPendingChatAttachments(sources, composerAttachments);
+    if (added.length) {
+      setSuggestedSkill(null);
+      setAttachments(current => [
+        ...current,
+        ...added.filter(item => !current.some(existing => existing.path === item.path))
+          .map(item => urls.includes(item.path) ? { ...item, type: 'image', mimeType: undefined } : item),
+      ]);
+    }
+    if (!sources.length) setWorkspaceError(source === 'paste' ? '剪贴板里没有支持的图片或文件。' : '拖入的内容没有可添加的图片或文件。');
+  }, [composerAttachments]);
+  useEffect(() => {
+    const target = attachmentTargetRef.current;
+    if (!visible || !target) return;
+    const onHover = (event: Event) => setAttachmentDragging((event as CustomEvent<boolean>).detail);
+    const onDrop = (event: Event) => {
+      event.preventDefault();
+      setAttachmentDragging(false);
+      addDroppedAttachments((event as CustomEvent<ChatAttachmentDrop>).detail);
+    };
+    target.addEventListener(CHAT_ATTACHMENT_HOVER, onHover);
+    target.addEventListener(CHAT_ATTACHMENT_DROP, onDrop);
+    return () => {
+      target.removeEventListener(CHAT_ATTACHMENT_DROP, onDrop);
+      target.removeEventListener(CHAT_ATTACHMENT_HOVER, onHover);
+    };
+  }, [addDroppedAttachments, visible]);
+  useEffect(() => {
+    if (!visible) setAttachmentDragging(false);
+  }, [visible]);
   const selectedWorkflowAttachmentLabel = useMemo(
     () => getSelectedWorkflowAttachmentLabel(selectedItems),
     [selectedItems],
@@ -188,7 +512,7 @@ export const ChatView = memo(function ChatView({
   );
   const addWorkflowAttachment = useCallback((option: ChatWorkflowAttachmentOption) => {
     const attachment = createWorkflowAttachment(option.snapshot, option.label);
-    setAttachments(current => current.some(item => item.path === attachment.path) ? current : [...current, attachment].slice(0, 6));
+    setAttachments(current => current.some(item => item.path === attachment.path) ? current : [...current, attachment]);
     setWorkflowCandidateActive(false);
     setWorkflowCandidateBaselineKey('');
     setWorkflowPickerOpen(false);
@@ -215,7 +539,7 @@ export const ChatView = memo(function ChatView({
     const attachment = createWorkflowAttachment(snapshot);
     setAttachments(current => current.some(item => item.path === attachment.path)
       ? current
-      : [...current, attachment].slice(0, 6));
+      : [...current, attachment]);
     setIgnoredSelectionAttachmentIds(current => Array.from(new Set([
       ...current,
       ...selectionAttachments.map(item => item.id),
@@ -240,21 +564,158 @@ export const ChatView = memo(function ChatView({
     if (variant !== 'canvas') return;
     setCanvasChatSidebarWidth(canvasRenderedWidth + CANVAS_CHAT_EDGE_GAP);
   }, [canvasRenderedWidth, variant]);
-  const send = async (skipSuggestion = false) => {
-    if (runtime.busy) {
+  const activeQueue = queuedTurns.filter(turn => turn.conversationId === runtime.activeConversationId);
+  const queuedCount = activeQueue.length;
+  const insertingCount = activeQueue.filter(turn => turn.inserting).length;
+  const visibleMessages = useMemo(() => {
+    const existing = new Set(runtime.messages.map(message => message.id));
+    const additions: ChatMessage[] = [];
+    for (const turn of queuedTurns) {
+      const id = `chat-user-steering-${turn.id}`;
+      if (!turn.inserting || turn.conversationId !== runtime.activeConversationId || existing.has(id)) continue;
+      additions.push({
+        id, conversationId: turn.conversationId, role: 'user', content: turn.text || '请查看附件。',
+        status: 'completed', createdAt: turn.createdAt, toolCalls: [],
+        attachments: turn.attachments.map(attachment => ({ ...attachment, messageId: id, createdAt: turn.createdAt })),
+      });
+    }
+    const timeline = [...runtime.messages, ...additions];
+    const ordered: ChatMessage[] = [];
+    let finishedReply: ChatMessage | undefined;
+    for (const [index, message] of timeline.entries()) {
+      const supplement = message.role === 'user' && message.id.startsWith('chat-user-steering-');
+      const next = timeline[index + 1];
+      if (message.role === 'assistant' && message.status !== 'streaming'
+        && next?.role === 'user' && next.id.startsWith('chat-user-steering-')) {
+        finishedReply = message;
+        continue;
+      }
+      ordered.push(message);
+      if (supplement && finishedReply && !(next?.role === 'user' && next.id.startsWith('chat-user-steering-'))) {
+        ordered.push(finishedReply);
+        finishedReply = undefined;
+      }
+    }
+    return ordered;
+  }, [queuedTurns, runtime.activeConversationId, runtime.messages]);
+  useEffect(() => {
+    if (runtime.busy || runtime.canInsertIntoActiveTurn || runtime.loading || drainingTurn.current) return;
+    const turn = queuedTurns.find(item => item.conversationId === runtime.activeConversationId);
+    if (!turn) return;
+    drainingTurn.current = true;
+    const removeFromQueue = () => setQueuedTurns(current => current.filter(item => item.id !== turn.id));
+    const dispatch = async () => {
+      try {
+        const lostSource = turn.sourceAnchor && publicPageFollowupAnchor(turn.text, turn.conversationId, runtime.messages) !== turn.sourceAnchor;
+        if (lostSource || !await runtime.sendMessage(turn.text, turn.attachments, turn.model, removeFromQueue, undefined, 'desktop', turn.conversationId)) {
+          if (activeConversationIdRef.current === turn.conversationId) {
+            setInput(current => current || turn.draft || turn.text);
+            setAttachments(current => current.length ? current : turn.attachments);
+          }
+          setWorkspaceError(lostSource ? '排队期间网页上下文已改变。请确认目标页面后重新发送追问。' : '追加消息发送失败，请重新发送。');
+        }
+      } finally {
+        drainingTurn.current = false;
+        removeFromQueue();
+      }
+    };
+    void dispatch().catch(error => setWorkspaceError(String(error)));
+  }, [queuedTurns, runtime.activeConversationId, runtime.busy, runtime.canInsertIntoActiveTurn, runtime.loading, runtime.messages, runtime.sendMessage, setInput]);
+  const standaloneDraft = useMemo(() => input.trim() ? standaloneBrowserDraft(input, sessionId, runtime.messages) : null,
+    [input, sessionId, runtime.messages]);
+  const sourceAnchor = !inCanvas && !composerAttachments.length && (!standaloneDraft || standaloneDraft.kind === 'clarify')
+    ? publicPageFollowupAnchor(input, sessionId, runtime.messages) : undefined;
+  const canSteerDraft = runtime.canAppendToActiveTurn && !sourceAnchor && !standaloneDraft && !queuedCount && !composerAttachments.length
+    && nextModel?.id !== runtime.activeConversationId;
+  const canInsertDraft = runtime.canInsertIntoActiveTurn && !sourceAnchor && !standaloneDraft
+    && nextModel?.id !== runtime.activeConversationId && new TextEncoder().encode(input.trim()).length <= 12_000;
+  const send = async (skipSuggestion = false, targetConversationId?: string) => {
+    if (attachmentImports.has(sessionId)) return;
+    let sourceConversationId = targetConversationId || sessionId;
+    let content = input;
+    let browser = resolveEmbeddedBrowserIntent({ text: input, conversationId: sessionId, messages: runtime.messages, getVisibleUrl: browserPreview.getVisibleUrl });
+    if (browser.kind !== 'none') {
+      if (browserReview.current) return;
+      const controller = new AbortController();
+      browserReview.current = controller;
+      try {
+        if (!await runtime.reviewRequestRoute('embedded-browser', input, runtime.messages, effectiveModel, controller.signal)) browser = { kind: 'none' };
+        if (controller.signal.aborted || runtime.getConversationState().activeConversationId !== sessionId || latestDraft.current !== input) return;
+      } catch (error) {
+        if (!controller.signal.aborted) setWorkspaceError(String(error));
+        return;
+      } finally {
+        browserReview.current = undefined;
+      }
+    }
+    if (browser.kind === 'clarify') { setWorkspaceNotice(browser.message); return; }
+    if (browser.kind === 'open') {
+      if (runtime.loading || runtime.getConversationState().activeConversationId !== sessionId) {
+        setWorkspaceNotice('对话正在切换，请稍后重新发送。'); return;
+      }
+      const handoff = prepareEmbeddedBrowserHandoff(input, browser.url, sessionId, inCanvas, Boolean(composerAttachments.length));
+      if (!sourceConversationId && 'content' in handoff) {
+        if (creatingBrowserSession.current) return;
+        creatingBrowserSession.current = true;
+        try { sourceConversationId = (await runtime.newConversation()).id; }
+        catch (error) { setWorkspaceError(String(error)); return; }
+        finally { creatingBrowserSession.current = false; }
+        if (runtime.getConversationState().activeConversationId !== sourceConversationId) return;
+      }
+      if (browser.source !== 'visible' || sourceConversationId !== sessionId) browserPreview.open(browser.url, sourceConversationId, inWorkbench ? () => {
+        setHtmlPreview({ conversationId: sourceConversationId, followLatest: false });
+      } : undefined);
+      if ('notice' in handoff) { setWorkspaceNotice(handoff.notice); return; }
+      setWorkspaceNotice('');
+      content = handoff.content;
+    }
+    if (runtime.busy || runtime.canInsertIntoActiveTurn || queuedCount || drainingTurn.current) {
       const nextRequirement = input.trim();
-      if (!nextRequirement || !runtime.canAppendToActiveTurn) return;
-      if (await runtime.appendToActiveTurn(nextRequirement)) setInput(current => current.trim() === nextRequirement ? '' : current);
+      if (!nextRequirement && !composerAttachments.length) return;
+      const conversationId = runtime.activeConversationId;
+      if (!conversationId || activeConversationIdRef.current !== conversationId) return;
+      if (standaloneDraft?.kind === 'source') {
+        if (inCanvas || composerAttachments.length) {
+          setWorkspaceNotice('请在工作台聊天中单独发送不带附件的网页源码请求。草稿已保留。'); return;
+        }
+        content = standaloneDraft.content;
+      }
+      setInput(current => current.trim() === nextRequirement ? '' : current);
+      // A browser request needs its own tool-free source read, never a steering message in a desktop run.
+      if (canSteerDraft && await runtime.appendToActiveTurn(nextRequirement)) return;
+      const id = crypto.randomUUID();
+      const inserting = Boolean(canInsertDraft && browser.kind === 'none');
+      setQueuedTurns(current => [...current, { id, conversationId, sourceAnchor, text: content.trim(), draft: content !== input ? input : undefined,
+        attachments: composerAttachments, model: effectiveModel, createdAt: Date.now(), inserting }]);
+      if (inserting) {
+        const applied = () => setQueuedTurns(current => current.filter(turn => turn.id !== id));
+        const submission = composerAttachments.length
+          ? runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied, composerAttachments)
+          : runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied);
+        void submission.then(accepted => {
+          if (!accepted) setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: false } : turn));
+        });
+      }
+      if (activeConversationIdRef.current === conversationId) {
+        setAttachments([]);
+        const usedSelection = composerAttachments.filter(item => selectionAttachmentIds.has(item.id));
+        if (usedSelection.length > 0) {
+          setIgnoredSelectionAttachmentIds(current => Array.from(new Set([
+            ...current,
+            ...usedSelection.map(item => item.id),
+          ])));
+          onClearSelectedItems?.();
+        }
+      }
       return;
     }
-    if (!skipSuggestion && input.trim()
+    if (inCanvas && browser.kind === 'none' && !skipSuggestion && input.trim()
       && !isChatAgentCreationRequest(input)
       && !isChatAgentCreationFollowup(runtime.messages, input)) {
       const candidate = suggestChatSkill(input, skills);
       if (candidate && candidate.id !== selectedSkill?.id) { setSuggestedSkill(candidate); return; }
     }
     setSuggestedSkill(null);
-    const sourceConversationId = runtime.activeConversationId;
     const pendingInput = input;
     const pendingAttachments = composerAttachments;
     const sentSelectionAttachmentIds = pendingAttachments
@@ -267,7 +728,7 @@ export const ChatView = memo(function ChatView({
     setWorkflowPickerOpen(false);
     clearChatWorkflowDraft(sourceConversationId);
     const sent = await runtime.sendMessage(
-      pendingInput,
+      content,
       pendingAttachments,
       effectiveModel,
       () => {
@@ -278,6 +739,7 @@ export const ChatView = memo(function ChatView({
         ])));
         onClearSelectedItems?.();
       },
+      undefined, undefined, browser.kind === 'open' || targetConversationId ? sourceConversationId : undefined,
     );
     if (!sent && activeConversationIdRef.current === sourceConversationId) {
       setInput(current => current || pendingInput);
@@ -286,18 +748,32 @@ export const ChatView = memo(function ChatView({
         : pendingAttachments.filter(item => !selectionAttachmentIds.has(item.id)));
     }
   };
+  // Hosts without in-card continuation can start a new message from the saved answer.
+  const answeredMessage = runtime.messages[runtime.messages.length-1];
+  const canContinueAnswer = !runtime.dshQuestionsContinue && !inCanvas && !runtime.busy && !runtime.loading && !input.trim() && !composerAttachments.length && !queuedCount
+    && answeredMessage?.role==='assistant' && answeredMessage.status==='completed' && answeredMessage.conversationId===sessionId
+    && answeredMessage.toolCalls.some(c=>c.toolName==='ask_user_question' && c.status==='completed');
+  const continuingAnswer = useRef('');
+  const continueAnswer = async () => {
+    if(!canContinueAnswer || !sessionId || continuingAnswer.current===answeredMessage.id || runtime.getConversationState().activeConversationId!==sessionId) return;
+    continuingAnswer.current=answeredMessage.id;
+    try { await runtime.sendMessage('按刚才的回答继续完成原任务。', [], effectiveModel, undefined, undefined, 'desktop', sessionId); }
+    finally { if(continuingAnswer.current===answeredMessage.id) continuingAnswer.current=''; }
+  };
   const loadOlderMessages = useCallback(() => {
     void runtime.loadOlderMessages();
   }, [runtime.loadOlderMessages]);
-  const resolveToolApproval = useCallback((id: string, approved: boolean) => {
-    void runtime.resolveToolApproval(id, approved);
-  }, [runtime.resolveToolApproval]);
-  const retryLastMessage = useCallback(() => {
-    void runtime.retryLast();
+  const retryLastMessage = useCallback((messageId: string) => {
+    void runtime.retryLast(messageId, reason => confirm(
+      reason === 'upstream'
+        ? '上一轮结果尚未确认。重新生成会发起新请求，可能再次消耗积分。是否继续？'
+        : '上一轮包含工具操作。重新生成可能再次执行操作或消耗积分。是否继续？',
+      { title: '重新生成', kind: 'warning' },
+    ));
   }, [runtime.retryLast]);
-  const regenerateMedia = useCallback((media: ChatGeneratedMedia) => {
-    void runtime.sendMessage(`请重新生成上一张图片。保持主题不变。原提示：${media.prompt || ''}`);
-  }, [runtime.sendMessage]);
+  const regenerateMedia = useCallback((_media: ChatGeneratedMedia, messageId: string) => {
+    retryLastMessage(messageId);
+  }, [retryLastMessage]);
   const editMedia = useCallback((media: ChatGeneratedMedia) => {
     setInput('继续编辑这张图：');
     if (media.path || media.url) {
@@ -308,21 +784,425 @@ export const ChatView = memo(function ChatView({
         thumbnailPath: media.thumbnail,
       }]);
     }
-  }, []);
+  }, [setInput]);
   const shellStyle = variant === 'canvas'
     ? { width: canvasRenderedWidth, top: `var(--canvas-chat-top, ${topOffset}px)` }
     : undefined;
+  const showHtmlPreview = visible && htmlPreview?.conversationId === sessionId;
+  const showDocumentPreview = visible && previewMode === 'document' && Boolean(activeDocument);
+  const showPreview = showHtmlPreview || showDocumentPreview;
+  const previewResults = useMemo(() => {
+    const calls = runtime.messages.flatMap(message => message.toolCalls);
+    const media = calls.flatMap(getGeneratedMediaFromToolCall);
+    const files = showPreview ? runtime.messages.filter(message => message.conversationId === sessionId)
+      .flatMap(message => message.toolCalls.flatMap(getGeneratedFilesFromToolCall))
+      .filter(file => !['html', 'htm'].includes(file.format)) : [];
+    return {
+      media: [...new Map(media.map(item => [item.id, item])).values()],
+      files: [...new Map(files.map(item => [item.id, item])).values()],
+    };
+  }, [runtime.messages, sessionId, showPreview]);
+  const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string }>();
+  const sentImagePreview = imagePreview?.id.startsWith('attachment:');
+  const galleryImages = useMemo(() => sentImagePreview
+    ? runtime.messages.filter(message => message.conversationId === sessionId)
+      .flatMap(message => message.attachments.filter(item => item.type === 'image' && item.path).map(attachmentGalleryImage))
+    : previewResults.media.filter(item => item.type === 'image'), [sentImagePreview, runtime.messages, sessionId, previewResults.media]);
+  const openImagePreview = useCallback((media: ChatGeneratedMedia) => {
+    setImagePreview({ conversationId: runtime.activeConversationId, id: media.id });
+  }, [runtime.activeConversationId]);
+  const updatePreviewWidth = (width: number) => setPreviewWidth(Math.max(32, Math.min(66, width)));
+  const newWorkbenchConversation = async (directory?: string, onCreated?: (id: string) => void) => {
+    const conversation = await runtime.newConversation();
+    workbench?.onHistorySelect();
+    if (directory) {
+      setWorkspaceError('');
+      const path = await invoke<string>('desktop_harness_choose_project', { conversationId: conversation.id, directory });
+      if (runtime.getConversationState().activeConversationId === conversation.id) setWorkspace({ id: conversation.id, path });
+    }
+    onCreated?.(conversation.id);
+  };
+  const welcome = useWorkbenchStyle && !runtime.loading && !runtime.messages.length && !workflowResult;
+  const planMessage = runtime.busy
+    ? [...runtime.messages].reverse().find(message => message.role === 'assistant' && message.status === 'streaming')
+    : undefined;
+  const lastAssistant = [...runtime.messages].reverse().find(message => message.role === 'assistant' && message.status === 'completed' && message.usage);
+  const lastUsage = lastAssistant?.usage;
+  const elapsed = (lastAssistant?.generationCompletedAt || 0) - (lastAssistant?.generationStartedAt || 0);
+  const tokensPerSecond = lastUsage?.outputTokens && elapsed >= 100 && !lastAssistant?.toolCalls.length
+    ? Math.round(1000 * lastUsage.outputTokens / elapsed) : undefined;
+  const ensureWorkbenchSession = async () => runtime.getConversationState().activeConversationId || (await runtime.newConversation()).id;
+  const bindProjectFolder = async (id: string, directory?: string) => {
+    const path = await invoke<string | null>('desktop_harness_choose_project', { conversationId: id, directory, clear: !directory });
+    if (runtime.getConversationState().activeConversationId === id) setWorkspace(path ? { id, path } : undefined);
+  };
+  const moveToProject = async (id: string, name: string) => {
+    const { projectFolders } = readChatHistoryPreferences();
+    await bindProjectFolder(id, name && Object.prototype.hasOwnProperty.call(projectFolders, name) ? projectFolders[name] : undefined);
+    updateChatHistoryPreferences(current => assignChatProject(current, id, name));
+  };
+  const selectProject = async (name: string) => {
+    if (choosingWorkspace.current || (!name && !sessionId)) return;
+    choosingWorkspace.current = true;
+    setWorkspaceError('');
+    try { await moveToProject(await ensureWorkbenchSession(), name); }
+    catch (error) { setWorkspaceError(String(error)); }
+    finally { choosingWorkspace.current = false; }
+  };
+  const createProject = async (name: string, folder: string) => {
+    if (readChatHistoryPreferences().projects.some(project => project.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      throw new Error('这个名称已存在。');
+    }
+    if (inWorkbench) {
+      const id = await ensureWorkbenchSession();
+      await bindProjectFolder(id, folder || undefined);
+      addChatProject(name, folder);
+      updateChatHistoryPreferences(current => assignChatProject(current, id, name));
+    } else addChatProject(name, folder);
+  };
+  const dismissProjectDialog = () => {
+    const anchor = projectDialogAnchor;
+    setProjectDialogAnchor(null);
+    requestAnimationFrame(() => anchor?.focus({ preventScroll: true }));
+  };
+  const openWorkbenchProject = async () => {
+    if (choosingWorkspace.current || runtime.loading) return;
+    choosingWorkspace.current = true;
+    try {
+      if (inWorkbench) {
+        const path = await open({ directory: true, multiple: false, title: '添加项目文件夹' });
+        if (typeof path !== 'string') return;
+        const id = await ensureWorkbenchSession();
+        const { projects, projectFolders } = readChatHistoryPreferences();
+        const existing = projects.find(project => projectFolders[project] === path);
+        await bindProjectFolder(id, path);
+        const base = path.split(/[\\/]/).filter(Boolean).pop() || '本地文件夹';
+        let name = existing ?? base;
+        if (!existing) {
+          for (let suffix = 2; projects.some(project => project.toLocaleLowerCase() === name.toLocaleLowerCase()); suffix++) name = `${base} (${suffix})`;
+          addChatProject(name, path);
+        }
+        updateChatHistoryPreferences(current => assignChatProject(current, id, name));
+        return;
+      }
+      const id = await ensureWorkbenchSession();
+      await chooseWorkspace(id);
+    } catch (error) {
+      setWorkspaceError(String(error));
+    } finally {
+      choosingWorkspace.current = false;
+    }
+  };
+  const startDraft = (prompt: string) => {
+    setInput(prompt);
+    setSuggestedSkill(null);
+    shellRef.current?.querySelector<HTMLTextAreaElement>('[data-chat-composer-input]')?.focus();
+  };
+  const preferenceWrites = useRef(new Map<string, Promise<void>>());
+  const applyPreferences = async (id: string, patch: Partial<WorkspacePreferences>) => {
+    // Serialize rapid plan/goal edits per conversation; the local preference
+    // store persists the official projection, it does not impersonate it.
+    const prior = preferenceWrites.current.get(id) ?? Promise.resolve();
+    const write = prior.catch(() => {}).then(async () => {
+      let value = { ...readWorkspacePreferences(id), ...patch };
+      if ('planning' in patch || 'goal' in patch) {
+        const projected = await syncChatPlanningWorkspace(id, value);
+        value = { ...value, ...projected };
+      }
+      saveWorkspacePreferences(id, value);
+      if (activeConversationIdRef.current === id) setPreferenceSelection({ id, value });
+    });
+    preferenceWrites.current.set(id, write);
+    try { await write; }
+    finally { if (preferenceWrites.current.get(id) === write) preferenceWrites.current.delete(id); }
+  };
+  const updatePreferences = async (patch: Partial<WorkspacePreferences>) => {
+    try { await applyPreferences(await ensureWorkbenchSession(), patch); }
+    catch (error) { setWorkspaceError(String(error)); }
+  };
+  const activeGoals = useRef(new Map<string, AbortController>());
+  const [goalStatuses, setGoalStatuses] = useState<ReadonlyMap<string, { running: boolean; detail: string }>>(() => new Map());
+  const goalStatus = goalStatuses.get(sessionId);
+  const showGoalStatus = (id: string, running: boolean, detail: string) =>
+    setGoalStatuses(current => new Map(current).set(id, { running, detail }));
+  useEffect(() => () => {
+    for (const controller of activeGoals.current.values()) controller.abort();
+  }, []);
+  async function startGoal(goal: string) {
+    if (runtime.busy || preferences.planning || !goal || queuedCount) return;
+    try {
+      const id = await ensureWorkbenchSession();
+      if (activeGoals.current.has(id)) return;
+      const run = new AbortController();
+      const running = activeGoals.current;
+      running.set(id, run);
+      setWorkspaceDialog(null);
+      showGoalStatus(id, true, '正在保存目标');
+      let detail = '目标推进已暂停。';
+      try {
+        await applyPreferences(id, { goal });
+        for (let round = 1; !run.signal.aborted; round += 1) {
+          const current = readWorkspacePreferences(id);
+          if (current.goal !== goal || current.planning || !runtime.getConversationState().conversations.some(item => item.id === id && !item.archived)) break;
+          showGoalStatus(id, true, `目标推进 · 第 ${round} 轮`);
+          const before = new Set(runtime.messagesForConversation(id).map(message => message.id));
+          const sent = await runtime.sendMessage(`${goalPrompt}（第 ${round} 轮）。请依据现有结果推进。`, [], effectiveModel, undefined, undefined, 'desktop', id);
+          const reply = [...runtime.messagesForConversation(id)].reverse().find(message => message.role === 'assistant' && !before.has(message.id));
+          if (run.signal.aborted) break;
+          if (!sent || reply?.status !== 'completed') {
+            detail = '本轮未能完成，请查看执行记录。';
+            break;
+          }
+          const call = reply.toolCalls.find(call => call.toolName === 'goal_progress' && call.status === 'completed');
+          const status = JSON.parse(call?.resultJson || '{}') as { state?: string; detail?: string };
+          if (status.state !== 'continue') {
+            const label = status.state === 'completed' ? '目标已完成' : '目标推进已暂停';
+            detail = status.detail ? `${label} · ${status.detail}` : label;
+            break;
+          }
+        }
+      } catch (error) {
+        detail = `目标推进已暂停 · ${String(error)}`;
+      } finally {
+        running.delete(id);
+        showGoalStatus(id, false, detail);
+      }
+    } catch (error) { setWorkspaceError(String(error)); }
+  }
+  const pauseGoal = () => {
+    const run = activeGoals.current.get(sessionId);
+    if (!run) return;
+    run.abort();
+    void runtime.stop(sessionId);
+  };
+  const choosePermission = async (value: WorkspacePermission) => {
+    try {
+      const id = await ensureWorkbenchSession();
+      const saved = await getWorkspacePermission(id, value);
+      setPermissionSelection({ id, value: saved });
+      if (saved !== 'read_only' && readWorkspacePreferences(id).planning) {
+        await applyPreferences(id, { planning: false });
+      }
+    } catch (error) { setWorkspaceError(String(error)); }
+  };
+  const showWorkspace = (query = '') => {
+    setReferenceQuery(query);
+    setPreviewMode('workspace');
+    setHtmlPreview({ conversationId: sessionId, followLatest: true });
+  };
+  const applyReference = (reference: string) => {
+    setWorkspaceDialog(null);
+    startDraft((/^@[^\n]*$/.test(input) ? '' : input.trimEnd() + (input.trim() ? '\n\n' : '')) + reference + '\n');
+  };
+  const referenceConversation = async (id: string, title: string) => {
+    setWorkspaceJob(true);
+    try {
+      const { messages } = await listChatMessages(id, { limit: 8 });
+      const excerpt = messages.filter(message => message.status === 'completed' && ['user', 'assistant'].includes(message.role))
+        .map(message => `${message.role === 'user' ? '用户' : '助手'}：${message.content}`).join('\n\n').slice(-6000);
+      if (!excerpt) throw new Error('该会话还没有可引用的消息');
+      applyReference(`参考会话「${title}」最近的对话，仅作背景资料\n${excerpt}`);
+    } catch (error) { setWorkspaceError(String(error)); }
+    finally { setWorkspaceJob(false); }
+  };
+  const exportConversation = async (item: Parameters<typeof exportChatWorkspace>[0]) => {
+    try {
+      const result = await exportChatWorkspace(item);
+      if (!result) return;
+      setWorkspaceNotice(`会话已导出，包含 ${result.files} 个附件原件。`);
+      if (result.missing.length) setWorkspaceError(`未能打包以下附件：${result.missing.join('、')}`);
+    } catch (error) { setWorkspaceError(`导出失败：${String(error)}`); }
+  };
+  const runWorkspaceCommand = async (command: WorkspaceCommand) => {
+    setWorkspaceNotice('');
+    setWorkspaceError('');
+    if (command === 'permission') { setPermissionOpen(true); return; }
+    if (command === 'plan') { await updatePreferences({ planning: !preferences.planning }); return; }
+    if (command === 'goal' || command === 'feedback') {
+      setWorkspaceDraft(command === 'goal' ? preferences.goal : localStorage.getItem(`drawer_chat_feedback_v1:${sessionId}`) || '');
+      setWorkspaceDialog(command);
+      return;
+    }
+    if (!runtime.activeConversation || workspaceJob) return;
+    setWorkspaceJob(true);
+    try {
+      if (command === 'compact') {
+        const compacted = await runtime.compactConversation(sessionId);
+        setWorkspaceNotice(compacted ? '已更新会话摘要，历史消息仍可查看。' : '当前没有需要压缩的消息。');
+      }
+      if (command === 'export') await exportConversation(runtime.activeConversation);
+    } catch (error) { setWorkspaceError(String(error)); }
+    finally { setWorkspaceJob(false); }
+  };
+  const liveApproval = useRef(runtime.pendingToolApproval);
+  liveApproval.current = runtime.pendingToolApproval;
+  const resolvePresentedApproval = async (id: string, allow: boolean, installPluginDraft?: boolean, allowPluginForTurn?: boolean) => {
+    const call = liveApproval.current;
+    if (!call || call.id !== id || !sessionId || activeConversationIdRef.current !== sessionId) return;
+    const approved = await reviewChatApproval(sessionId, call, allow);
+    if (liveApproval.current !== call || activeConversationIdRef.current !== sessionId) return;
+    await runtime.resolveToolApproval(id, approved, installPluginDraft, allowPluginForTurn);
+  };
+  const workspaceControls = inWorkbench && <ChatWorkspaceControls busy={runtime.loading} projectPath={projectPath} projectName={projectName} projects={projects.projects} preferences={preferences}
+    onMode={mode => void updatePreferences({ mode })} onProject={name => void selectProject(name)} onAddFolder={() => void openWorkbenchProject()} onNewProject={setProjectDialogAnchor}
+    onPlan={() => void runWorkspaceCommand('plan')} onGoal={() => void runWorkspaceCommand('goal')}
+    git={inWorkbench && !inCanvas && sessionId && projectPath ? <ChatProjectGit key={`${sessionId}:${projectPath}`}
+      conversationId={sessionId} projectPath={projectPath} writable={!preferences.planning && permission !== 'read_only'}
+      busy={runtime.busy || runtime.canInsertIntoActiveTurn} bind={path => bindProjectFolder(sessionId, path)} /> : undefined} />;
+  const htmlPreviewPanel = showHtmlPreview && htmlPreview && <ChatHtmlPreview
+    docked={inWorkbench}
+    key={htmlPreview.conversationId} artifacts={htmlArtifacts} selectedId={htmlPreview.selectedId} followLatest={htmlPreview.followLatest}
+    conversationId={htmlPreview.conversationId} onClose={() => setHtmlPreview(null)}
+    onSelect={id => setHtmlPreview(current => current && { ...current, selectedId: id, followLatest: false })}
+    onFollowLatest={followLatest => setHtmlPreview(current => current && { ...current, followLatest })}
+  />;
+  const nativeExtensions = useDrawerNativeExtensions(Boolean(visible && inWorkbench && !inCanvas && isTauri()));
+  const nativeActions = (placement: NativePluginEntry['placement']) => nativeExtensions.flatMap(plugin =>
+    plugin.entries.filter(entry => entry.placement === placement).map(entry => ({
+      id: `${plugin.name}:${entry.id}`, label: entry.label, plugin: plugin.name,
+      run: () => {
+        if ((activeConversationIdRef.current || '') !== sessionId) return;
+        setInput(previous => previous.trim() ? `${previous.trimEnd()}\n\n${entry.prompt}` : entry.prompt);
+        setSuggestedSkill(null);
+      },
+    })));
+  const composerPluginActions = nativeActions('composer');
+  const workspaceHome: WorkspaceRenderer = (onOpenUrl, onOpenCode, bookmarks) => <ChatWorkspaceHome key={sessionId}
+    conversationId={sessionId} projectPath={projectPath} permission={permission} planning={preferences.planning}
+    initialQuery={referenceQuery} onChooseProject={() => void openWorkbenchProject()} onCreateSession={ensureWorkbenchSession}
+    onOpenUrl={onOpenUrl} onOpenCode={onOpenCode} onPreviewDocument={openDocumentPreview} bookmarks={bookmarks} nativeActions={nativeActions('sidebar')}
+    onReferenceFile={path => applyReference(`参考工作区文件 ${JSON.stringify(path)}，请在回答前读取它。`)}
+    onPreviewPage={artifact => {
+      const conversationId = runtime.getConversationState().activeConversationId;
+      setLocalPage({ conversationId, artifact });
+      setHtmlPreview({ conversationId, selectedId: artifact.id, followLatest: false });
+      setPreviewMode('html');
+    }} />;
+  const gallery = visible && imagePreview?.conversationId === runtime.activeConversationId && galleryImages.some(item => item.id === imagePreview.id) && (
+    <ChatImageGallery images={galleryImages} selectedId={imagePreview.id} onSelect={id => setImagePreview({ ...imagePreview, id })}
+      onClose={() => setImagePreview(undefined)} onEdit={editMedia} />
+  );
+  const acceptsAttachmentDrag = (event: DragEvent<HTMLElement>) => (
+    event.dataTransfer.types.includes(DRAWER_ITEM_DRAG_TYPE) || event.dataTransfer.types.includes('Files') || event.dataTransfer.types.includes('text/uri-list')
+  );
+  const importAttachments = async (files: File[], source: 'drop' | 'paste') => {
+    if (attachmentImportControllers.current.has(sessionId)) {
+      setWorkspaceError('已有附件正在添加，可以等它完成后继续。');
+      return;
+    }
+    const controller = new AbortController();
+    const imports = attachmentImportControllers.current;
+    const stillCurrent = () => (activeConversationIdRef.current || '') === sessionId;
+    const showProgress = (fraction?: number) => setAttachmentImports(current => {
+      const next = new Map(current);
+      if (fraction === undefined) next.delete(sessionId);
+      else next.set(sessionId, fraction);
+      return next;
+    });
+    imports.set(sessionId, controller);
+    showProgress(0);
+    try {
+      const result = files.length
+        ? await saveChatAttachmentFiles(files, controller.signal, showProgress)
+        : { paths: await invoke<string[]>('read_chat_clipboard_file_paths'), error: '', cancelled: controller.signal.aborted };
+      if (!stillCurrent()) {
+        if (result.paths.length) {
+          const draft = displacedDraftAttachments.current.get(sessionId) ?? [];
+          displacedDraftAttachments.current.set(sessionId, [...draft, ...createPendingChatAttachments(result.paths, draft)]);
+        }
+        return;
+      }
+      if (!files.length && !result.paths.length) return;
+      setWorkspaceError('');
+      if (result.paths.length) addDroppedAttachments({ paths: result.paths }, source);
+      if (result.error) setWorkspaceError(`部分附件添加失败：${result.error}`);
+      if (result.cancelled) setWorkspaceNotice(result.paths.length ? '已取消剩余附件，已完成的文件已添加。' : '已取消添加附件。');
+    } catch (cause) {
+      if (stillCurrent() && !controller.signal.aborted) setWorkspaceError(`添加附件失败：${String(cause)}`);
+    } finally {
+      imports.delete(sessionId);
+      showProgress();
+    }
+  };
+  const handleAttachmentPaste = async (files: File[]) => {
+    if (!visible || (!files.length && !isTauri()) || (activeConversationIdRef.current || '') !== sessionId) return;
+    await importAttachments(files, 'paste');
+  };
+  const handleAttachmentDrop = async (event: DragEvent<HTMLElement>) => {
+    setAttachmentDragging(false);
+    const drawerItemId = event.dataTransfer.getData(DRAWER_ITEM_DRAG_TYPE);
+    const files = Array.from(event.dataTransfer.files);
+    const image = !drawerItemId && !files.length ? getWebImageFromDataTransfer(event.dataTransfer) : null;
+    if (!drawerItemId && !files.length && !image?.url) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const conversationId = activeConversationIdRef.current;
+    try {
+      if (drawerItemId) {
+        const asset = await getAssetById(drawerItemId);
+        if (activeConversationIdRef.current !== conversationId) return;
+        if (!asset || asset.isDirectory || !['image', 'video', 'file'].includes(asset.type) || !drawerAttachmentSource(asset)) {
+          setWorkspaceError('这条抽屉素材没有可添加的原文件。');
+          return;
+        }
+        setWorkspaceError('');
+        addDroppedAttachments({ paths: [], drawerAsset: asset });
+      } else if (image?.url) {
+        addDroppedAttachments({ paths: [], imageUrls: [image.url] });
+      } else {
+        await importAttachments(files, 'drop');
+      }
+    } catch (cause) {
+      if (activeConversationIdRef.current === conversationId) setWorkspaceError(`添加附件失败：${String(cause)}`);
+    }
+  };
+  const openChatLink = inWorkbench ? (url: string) => browserPreview.openDock(url, sessionId, () => {
+    setPreviewMode('browser');
+    setHtmlPreview({ conversationId: sessionId, followLatest: true });
+  }) : undefined;
+  useEffect(() => {
+    if (!visible || !openChatLink) return;
+    const handleOpen = (event: Event) => {
+      const detail = (event as CustomEvent<ChatOpenLink>).detail;
+      if (detail.conversationId === sessionId && openChatLink(detail.url)) event.preventDefault();
+    };
+    window.addEventListener(CHAT_OPEN_LINK, handleOpen);
+    return () => window.removeEventListener(CHAT_OPEN_LINK, handleOpen);
+  }, [openChatLink, sessionId, visible]);
   return (
+    <ChatLinkNavigation.Provider value={openChatLink}>
     <section
-      className={`chat-shell chat-shell--${variant} ${historyOpen ? 'is-history-open' : 'is-history-closed'}`}
-      style={{ ...shellStyle, ...(visible ? {} : { visibility: 'hidden', pointerEvents: 'none' }) }}
+      ref={shellRef}
+      className={`chat-shell chat-shell--${inWorkbench ? 'workbench' : variant}${useWorkbenchStyle ? ' chat-shell--styled' : ''} ${historyOpen ? 'is-history-open' : 'is-history-closed'}${showPreview ? ' has-preview' : ''}`}
+      style={{ ...shellStyle, ...(inWorkbench && showPreview ? { gridTemplateColumns: `minmax(0, 1fr) 7px minmax(0, ${previewWidth}%)` } : {}), ...(visible ? {} : { visibility: 'hidden', pointerEvents: 'none' }) }}
       data-chat-view="true"
       aria-hidden={!visible}
     >
       {variant === 'canvas' && onWidthChange && (
         <div className="chat-resize" onPointerDown={event => { resizeRef.current = { startX: event.clientX, startWidth: width || 480 }; }} />
       )}
-      <aside className={`chat-history ${historyOpen ? 'is-open' : ''}`}>
+      {workbench?.historyTarget && createPortal(
+        <ChatWorkbenchHistory conversations={runtime.conversations} activeId={runtime.activeConversationId} activityById={runtime.activityById}
+          emptyActive={!runtime.loading && !runtime.messages.length}
+          onNew={newWorkbenchConversation}
+          onNewProject={setProjectDialogAnchor} onMoveProject={moveToProject}
+          onSelect={id => { runtime.selectConversation(id); workbench.onHistorySelect(); }}
+          onRename={runtime.renameConversation} onArchive={runtime.archiveConversation} onRestore={runtime.restoreConversation}
+          onExport={exportConversation}
+          onCopy={async (item, text) => {
+            const title = conversationDisplayTitle(item);
+            const messages = text ? await readChatHistory(item.id) : [];
+            await writeText([title, ...messages.filter(message => message.content.trim()).map(message => (
+              `${message.role === 'user' ? '你' : '助手'}\n${message.content}`
+            ))].join('\n\n'));
+          }}
+          onError={setWorkspaceError}
+          onDelete={async id => (await deleteSelectedConversations([id])).includes(id)} />,
+        workbench.historyTarget,
+      )}
+      {projectDialogAnchor && createPortal(<ChatProjectDialog onDismiss={dismissProjectDialog} onCreate={createProject} />,
+        shellRef.current?.closest('.drawer-theme') || document.body)}
+      {!inWorkbench && <aside className={`chat-history ${historyOpen ? 'is-open' : ''}`}>
         <div className="chat-history__head">
           <button type="button" className="chat-new" onClick={() => void runtime.newConversation()}><MessageSquarePlus size={14} />新对话</button>
           {variant === 'drawer' && <button type="button" className="chat-icon-button" onClick={() => setHistoryOpen(false)}><X size={14} /></button>}
@@ -337,55 +1217,115 @@ export const ChatView = memo(function ChatView({
                 setSelectedConversationIds([]);
                 runtime.selectConversation(conversation.id); if (variant === 'drawer') setHistoryOpen(false);
               }}>
-                <span>{conversationDisplayTitle(conversation)}</span><small>{new Date(conversation.updatedAt).toLocaleDateString()}</small>
+                <span>{conversationDisplayTitle(conversation)}</span><ChatActivityRing phase={runtime.activityById?.get(conversation.id)} /><small>{new Date(conversation.updatedAt).toLocaleDateString()}</small>
               </button>
               <button type="button" className="chat-history__delete" onClick={() => void deleteSelectedConversations([conversation.id])} title="删除会话"><Trash2 size={12} /></button>
             </div>
           ))}
         </div>
-      </aside>
-      {variant === 'drawer' && historyOpen && <button type="button" className="chat-history-backdrop" onClick={() => setHistoryOpen(false)} aria-label="关闭会话列表" />}
-      <div className="chat-main">
+      </aside>}
+      {!inWorkbench && variant === 'drawer' && historyOpen && <button type="button" className="chat-history-backdrop" onClick={() => setHistoryOpen(false)} aria-label="关闭会话列表" />}
+      <div ref={attachmentTargetRef} data-chat-attachment-target={visible ? '' : undefined}
+        className={`chat-main${welcome ? ' chat-main--welcome' : ''}`}
+        onDragOver={event => {
+          if (!acceptsAttachmentDrag(event)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
+          setAttachmentDragging(true);
+        }}
+        onDragLeave={event => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setAttachmentDragging(false);
+        }}
+        onDrop={event => { void handleAttachmentDrop(event); }}>
+        {attachmentDragging && <div className="chat-attachment-highlight" role="status">
+          <span><Upload size={14} aria-hidden="true" />松开添加附件</span>
+        </div>}
         <header className="chat-header">
           <div className="chat-header__title">
-            <button
+            {!inWorkbench && <button
               type="button"
               className="chat-icon-button chat-history-toggle"
               onPointerDown={event => event.stopPropagation()}
               onClick={() => setHistoryOpen(value => !value)}
               title="会话历史"
               aria-label={historyOpen ? '收起会话历史' : '展开会话历史'}
-            ><PanelLeft size={16} /></button>
+            ><PanelLeft size={16} /></button>}
             <span className="chat-brand"><Bot size={15} /></span>
-            <div><strong>{runtime.activeConversation?.title || '新对话'}</strong><small>{selectedSkill ? `智能体 · ${selectedSkill.name}` : '通用 AI Chat'}</small></div>
+            <div className="chat-header__conversation">
+              <strong>{welcome ? 'Chat' : runtime.activeConversation ? conversationDisplayTitle(runtime.activeConversation) : 'Chat'}</strong>
+              {selectedSkill && !inWorkbench && <small>{selectedSkill.name}</small>}
+            </div>
+            {!welcome && !runtime.loading && workspaceControls}
           </div>
           <div className="chat-header__actions">
-            <button type="button" className="chat-agent-trigger" onClick={() => openHtmlPreview()} title="打开 HTML / UI 原型预览" aria-label="打开 Canvas 预览"><PanelsTopLeft size={14} /><span>Canvas</span></button>
-            <button type="button" className={`chat-agent-trigger ${selectedSkill ? 'is-active' : ''}`} onClick={() => setAgentPanelOpen(value => !value)} title="选择或管理智能体" aria-label="选择或管理智能体" aria-expanded={agentPanelOpen}><Sparkles size={14} /><span>智能体</span></button>
-            <button type="button" className="chat-icon-button" onClick={onClose} title="关闭聊天"><X size={16} /></button>
+            {!inWorkbench && <button type="button" className={inCanvas ? 'chat-icon-button' : 'chat-agent-trigger chat-workspace-trigger'} onClick={() => void openWorkbenchProject()}
+              disabled={runtime.loading} title={projectPath || '选择本地项目文件夹'} aria-label="选择本地项目文件夹">
+              <FolderOpen size={14} />{!inCanvas && <span>{projectPath.split(/[\\/]/).filter(Boolean).pop() || '本地项目'}</span>}
+            </button>}
+            <button type="button" className={useWorkbenchStyle ? 'chat-icon-button chat-workspace-toggle' : 'chat-agent-trigger'} onClick={() => {
+              if (showPreview) return closePreview();
+              if (inWorkbench) showWorkspace(); else openHtmlPreview();
+            }} title={inWorkbench ? '工作区面板' : '成果预览'} aria-label={inWorkbench ? '工作区面板' : '成果预览'} aria-expanded={showPreview}><PanelRight size={15} />{!useWorkbenchStyle && <span>预览</span>}</button>
+            {(inCanvas || inWorkbench) && <button type="button" className={`chat-icon-button ${activeSkillName ? 'is-active' : ''}`} disabled={runtime.loading} onClick={() => void toggleAgentPanel()} title={activeSkillName ? `Skill · ${activeSkillName}` : '选择智能体和 Skills'} aria-label="选择智能体和 Skills" aria-expanded={agentPanelOpen}><Sparkles size={14} /></button>}
+            {!inWorkbench && <button type="button" className="chat-icon-button" onClick={onClose} title="关闭聊天"><X size={16} /></button>}
           </div>
         </header>
-        {agentPanelOpen && <ChatAgentPanel conversationId={runtime.activeConversationId} skills={skills} selectedSkill={selectedSkill} onClose={() => setAgentPanelOpen(false)} onChange={() => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); }} />}
-        <ChatMessageList
-          messages={runtime.messages}
+        {(inCanvas || inWorkbench) && agentPanelOpen && <ChatAgentPanel key={runtime.activeConversationId} canvas={inCanvas} conversationId={runtime.activeConversationId} skills={skills} selectedSkill={selectedSkill} onClose={() => setAgentPanelOpen(false)} onChange={() => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); }} />}
+        {welcome ? <h1 className="chat-workbench-welcome">{inCanvas ? '在画布上聊点什么？' : '今天想做什么？'}</h1> : <ChatMessageList
+          messages={visibleMessages}
           visible={visible}
           loading={runtime.loading}
           loadingOlder={runtime.loadingOlder}
           hasMore={runtime.hasMoreMessages}
           onLoadOlder={loadOlderMessages}
           onPreviewHtml={openHtmlPreview}
-          onResolveTool={resolveToolApproval}
+          onPreviewDocument={openDocumentPreview}
           onRetry={retryLastMessage}
+          retryDisabled={runtime.busy}
+          onOpenBrowser={openChatLink}
           onAddToCanvas={onAddGeneratedToCanvas}
           onRegenerateMedia={regenerateMedia}
+          onPreviewMedia={openImagePreview}
           onEditMedia={editMedia}
-          onStop={runtime.stoppable ? () => void runtime.stop() : undefined}
           workflowResult={workflowResult}
-        />
+        />}
         <div className="chat-composer-wrap">
+          {workspaceError && <div className="chat-agent-import-feedback" role="status">{workspaceError}<button type="button" onClick={() => setWorkspaceError('')} aria-label="关闭提示"><X size={12} /></button></div>}
+          {workspaceNotice && <div className="chat-agent-import-feedback" role="status">{workspaceNotice}<button type="button" onClick={() => setWorkspaceNotice('')} aria-label="关闭通知"><X size={12} /></button></div>}
+          {workspaceDialog && <div className="chat-workspace-dialog" role="dialog" aria-label={workspaceDialog === 'reference' ? '引用文件或会话' : workspaceDialog === 'goal' ? '会话目标' : '记录反馈'}
+            onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.stopPropagation(); setWorkspaceDialog(null); } }}>
+            <header><strong>{workspaceDialog === 'reference' ? '引用文件或会话' : workspaceDialog === 'goal' ? '会话目标' : '记录反馈'}</strong><button type="button" onClick={() => setWorkspaceDialog(null)} aria-label="关闭"><X size={14} /></button></header>
+            {workspaceDialog === 'reference' ? <>
+              <input autoFocus aria-label="查找会话" placeholder="查找会话" value={workspaceDraft} onChange={event => setWorkspaceDraft(event.target.value)} />
+              <button type="button" onClick={() => { setWorkspaceDialog(null); showWorkspace(workspaceDraft); }}><FolderOpen size={14} />查找项目文件</button>
+              {runtime.conversations.filter(item => item.id !== sessionId && item.title.toLowerCase().includes(workspaceDraft.toLowerCase())).slice(0, 6).map(item =>
+                <button type="button" disabled={workspaceJob} key={item.id} onClick={() => void referenceConversation(item.id, conversationDisplayTitle(item))}>{conversationDisplayTitle(item)}</button>)}
+            </> : <form onSubmit={event => {
+              event.preventDefault();
+              if (workspaceDialog === 'goal') void updatePreferences({ goal: workspaceDraft.trim() });
+              else void ensureWorkbenchSession().then(id => {
+                localStorage.setItem(`drawer_chat_feedback_v1:${id}`, workspaceDraft.trim());
+                setWorkspaceNotice('反馈已保存到本机。');
+              }).catch(error => setWorkspaceError(String(error)));
+              setWorkspaceDialog(null);
+            }}>
+              <textarea rows={3} autoFocus aria-label={workspaceDialog === 'goal' ? '长期目标' : '反馈内容'} maxLength={4000} value={workspaceDraft} onChange={event => setWorkspaceDraft(event.target.value)} placeholder={workspaceDialog === 'goal' ? '这段会话最终要完成什么？' : '记录当前会话的问题或建议'} />
+              {workspaceDialog === 'goal' && inWorkbench && !inCanvas && <button type="button"
+                disabled={runtime.busy || goalStatus?.running || preferences.planning || !workspaceDraft.trim()}
+                onClick={() => void startGoal(workspaceDraft.trim())}>自动推进</button>}
+              <button type="submit" disabled={workspaceDialog === 'feedback' && !workspaceDraft.trim()}>{workspaceDialog === 'goal' && !workspaceDraft.trim() ? '清除目标' : '保存'}</button>
+            </form>}
+          </div>}
+          {goalStatus && <div className="chat-composer-queue chat-goal-status" role="status">
+            <span>{goalStatus.detail}</span>{goalStatus.running && <button type="button" onClick={pauseGoal}>暂停</button>}
+          </div>}
           {suggestedSkill && <div className="chat-agent-suggestion" role="status">
             <span>这条消息可能适合 <strong>{suggestedSkill.name}</strong>。是否{selectedSkill ? '切换' : '启用'}？</span>
-            <button type="button" onClick={() => { selectChatSkill(runtime.activeConversationId, suggestedSkill.id); void send(true); }}><Check size={12} />{selectedSkill ? '切换' : '启用'}并发送</button>
+            <button type="button" onClick={() => void resolveAgentSession().then(conversationId => {
+              if (!conversationId) return;
+              selectChatSkill(conversationId, suggestedSkill.id);
+              return send(true, conversationId);
+            })}><Check size={12} />{selectedSkill ? '切换' : '启用'}并发送</button>
             <button type="button" onClick={() => void send(true)}>{selectedSkill ? '保持当前并发送' : '直接发送'}</button>
             <button type="button" onClick={() => setSuggestedSkill(null)} aria-label="取消发送"><X size={12} /></button>
           </div>}
@@ -395,10 +1335,40 @@ export const ChatView = memo(function ChatView({
             {workflowAttachmentOptions.map(option => <button type="button" key={option.id} onClick={() => addWorkflowAttachment(option)}><WorkflowIcon />{option.label}<span>{option.source} · {option.snapshot.nodes.length} 个节点</span></button>)}
             {!workflowCandidateActive && selectedItems.length === 0 && workflowAttachmentOptions.length === 0 && <p>请先选择画布节点或导入模板。</p>}
           </div>}
+          {useWorkbenchStyle && <ChatTaskPlan key={planMessage?.id} message={planMessage} />}
+          {queuedCount > 0 && <p className="chat-composer-queue" role="status">{[
+            insertingCount > 0 && `${insertingCount} 条追加需求将在下一步插入`,
+            queuedCount > insertingCount && `${queuedCount - insertingCount} 条追加消息等待发送`,
+          ].filter(Boolean).join(' · ')}</p>}
+          {!runtime.loading && !runtime.pendingToolApproval && runtime.pendingQuestion?.conversationId === sessionId && <ChatQuestionPanel
+            key={runtime.pendingQuestion.callId} card={runtime.pendingQuestion} onAnswer={runtime.answerQuestion} onCancel={runtime.cancelQuestion}
+          />}
+          {canContinueAnswer && <button className="chat-continue-answer" type="button" onClick={() => void continueAnswer()}>按刚才的回答继续任务 →</button>}
+          {!runtime.loading && runtime.pendingToolApproval && <ChatToolApproval
+            key={`${sessionId}:${runtime.pendingToolApproval.id}`}
+            call={runtime.pendingToolApproval}
+            onResolve={resolvePresentedApproval}
+          />}
+          {composerPluginActions.length > 0 && <div className="chat-native-plugin-actions" aria-label="输入区插件操作">
+            {composerPluginActions.map(action => <button type="button" key={action.id} title={action.plugin} onClick={action.run}>{action.label}</button>)}
+          </div>}
           <ChatComposer
+            workbench={useWorkbenchStyle}
+            canvas={inCanvas}
+            workbenchWelcome={Boolean(welcome)}
+            workspaceContext={welcome && workspaceControls}
+            permissionControl={inWorkbench && <ChatPermissionPicker permission={permission} planning={preferences.planning} disabled={runtime.loading}
+              open={permissionOpen} onOpen={setPermissionOpen} onChange={value => void choosePermission(value)} />}
+            onWorkspaceCommand={inWorkbench ? command => void runWorkspaceCommand(command) : undefined}
+            nativeMenuActions={nativeActions('menu')}
+            onReference={inWorkbench ? query => { setWorkspaceDraft(query); setWorkspaceDialog('reference'); } : undefined}
             value={input}
             onChange={value => { setInput(value); setSuggestedSkill(null); }}
             attachments={composerAttachments}
+            onPasteAttachments={handleAttachmentPaste}
+            importingAttachments={attachmentImports.has(sessionId)}
+            attachmentImportProgress={attachmentImports.get(sessionId)}
+            onCancelAttachmentImport={() => attachmentImportControllers.current.get(sessionId)?.abort()}
             onAttachmentsChange={next => {
               setSuggestedSkill(null);
               const nextIds = new Set(next.map(item => item.id));
@@ -410,14 +1380,18 @@ export const ChatView = memo(function ChatView({
             }}
             onSend={() => void send()}
             onStop={() => void runtime.stop()}
-            busy={runtime.busy}
-            canAppendToActiveTurn={runtime.canAppendToActiveTurn}
+            busy={runtime.busy || runtime.canInsertIntoActiveTurn}
+            canAppendToActiveTurn={canSteerDraft || canInsertDraft}
             stoppable={runtime.stoppable}
             model={effectiveModel}
             modelOptions={chatModelOptions}
             modelOptionsLoading={modelOptionsLoading}
             onRefreshModelOptions={onRefreshModelOptions}
-            onModelChange={value => void runtime.setConversationModel(value)}
+            onModelChange={value => {
+              rememberChatModel(value);
+              if (runtime.busy && runtime.activeConversationId) setNextModel({ id: runtime.activeConversationId, value });
+              else { setNextModel(undefined); void runtime.setConversationModel(value); }
+            }}
             imageModel={imageModel}
             imageModelOptions={imageModelOptions}
             onImageModelChange={onImageModelChange}
@@ -434,22 +1408,58 @@ export const ChatView = memo(function ChatView({
             imageResolution={imageResolution}
             imageResolutionOptions={imageResolutionOptions}
             onImageResolutionChange={onImageResolutionChange}
-            webSearchEnabled={runtime.webSearchEnabled}
-            onWebSearchEnabledChange={runtime.setWebSearchEnabled}
-            onChooseWorkflow={() => {
+            onChooseWorkflow={inCanvas ? () => {
               setWorkflowCandidateBaselineKey(workflowSelectionKey);
               setWorkflowCandidateActive(true);
               setWorkflowPickerOpen(true);
-            }}
+            } : undefined}
           />
+          {welcome && inWorkbench && workbench.onOpenModule && (
+            <ChatHomeShortcuts onOpenModule={workbench.onOpenModule} plugins={workbench.homePlugins} />
+          )}
+          {useWorkbenchStyle && !welcome && !runtime.busy && lastUsage && <div className="chat-workspace-usage" aria-label="最近一轮用量">
+            {Boolean(tokensPerSecond) && <span title="最近一轮平均输出速度"><Gauge size={13} />{tokensPerSecond} tok/s</span>}
+            {lastUsage.cachedTokens != null && Boolean(lastUsage.inputTokens) && <span title="上游返回的缓存命中率"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens!)}%</span>}
+            {Boolean(lastUsage.inputTokens) && <span title="最近一轮输入 Token"><Activity size={13} />{lastUsage.inputTokens?.toLocaleString()} 输入 Token</span>}
+            {lastUsage.outputTokens != null && <span title="最近一轮输出 Token">{lastUsage.outputTokens.toLocaleString()} 输出 Token</span>}
+          </div>}
         </div>
       </div>
-      {visible && htmlPreview && htmlPreview.conversationId === (runtime.activeConversationId || '') && <ChatHtmlPreview
-        key={htmlPreview.conversationId} artifacts={htmlArtifacts} selectedId={htmlPreview.selectedId} followLatest={htmlPreview.followLatest}
-        conversationId={htmlPreview.conversationId} onClose={() => setHtmlPreview(null)}
-        onSelect={id => setHtmlPreview(current => current ? { ...current, selectedId: id, followLatest: false } : null)}
-        onFollowLatest={followLatest => setHtmlPreview(current => current ? { ...current, followLatest } : null)}
-      />}
+      {inWorkbench && showPreview && <div className="chat-preview-divider" role="separator" tabIndex={0}
+        aria-label="调整预览宽度" aria-orientation="vertical" aria-valuemin={32} aria-valuemax={66} aria-valuenow={Math.round(previewWidth)}
+        onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+        onPointerMove={event => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const bounds = shellRef.current?.getBoundingClientRect();
+          if (bounds) updatePreviewWidth((bounds.right - event.clientX) / bounds.width * 100);
+        }}
+        onKeyDown={event => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+          event.preventDefault();
+          updatePreviewWidth(previewWidth + (event.key === 'ArrowLeft' ? 3 : -3));
+        }} />}
+      {inWorkbench && showPreview ? <ChatWorkbenchPreview key={sessionId} ref={browserPreview.attachDock}
+        mode={previewMode === 'document' && !activeDocument ? 'workspace' : previewMode} onModeChange={setPreviewMode}
+        onExpand={() => setPreviewWidth(width => width < 60 ? 66 : 45)}
+        browserObscured={Boolean(floatingBrowser)} workspace={workspaceHome}
+        onClose={closePreview} html={htmlPreviewPanel} {...previewResults}
+        documents={{ conversationId: sessionId, tabs: documents?.tabs ?? [], activeId: documents?.activeId,
+          onOpen: openDocumentPreview, onSelect: selectDocument, onClose: closeDocument }}
+        onAddToCanvas={onAddGeneratedToCanvas} onEdit={editMedia} onPreviewMedia={openImagePreview} />
+        : showDocumentPreview && activeDocument ? <ChatDocumentPreview key={`${sessionId}:${activeDocument.id}`}
+          conversationId={sessionId} source={activeDocument.source} onClose={() => closeDocument(activeDocument.id)} />
+        : htmlPreviewPanel}
+      {floatingBrowser && createPortal(
+        <ChatFloatingBrowserWindow host={floatingBrowser.target}>{(expanded, toggleExpanded) => (
+          <ChatWorkbenchPreview key={sessionId} ref={browserPreview.floatingRef} mode={floatingMode} onModeChange={setFloatingMode} browserRequest={floatingBrowser.request} expanded={expanded}
+            onClose={floatingBrowser.onClose} onExpand={toggleExpanded}
+            workspace={(onOpenUrl, _onOpenCode, bookmarks) => <ChatBrowserStartPage onOpenUrl={onOpenUrl} bookmarks={bookmarks} />} />
+        )}</ChatFloatingBrowserWindow>, floatingBrowser.target,
+      )}
+      {gallery}
     </section>
+    </ChatLinkNavigation.Provider>
   );
-}, (previous, next) => previous.visible === false && next.visible === false);
+}, (previous, next) => previous.visible === false && next.visible === false
+  && !previous.workbench?.historyTarget && !next.workbench?.historyTarget
+  && !previous.workbench?.floatingBrowser && !next.workbench?.floatingBrowser);

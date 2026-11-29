@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatThinkingPanel } from '../components/ChatThinkingPanel';
+import { ChatThinkingDetails, ChatThinkingPanel } from '../components/ChatThinkingPanel';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
@@ -124,7 +124,9 @@ describe('design memory at the final provider request boundary (synthetic only)'
     const visible = upsertChatThinkingStep(assistant, 'design-memory', { type: 'context', ...trace, status: 'completed' });
     expect(visible.thinkingSteps?.find(step => step.id.endsWith(':design-memory'))?.detail).toContain('[记忆:drawer-image:fixture-image] drawer-image / fixture-image / 合成图片来源');
     expect(trace.detail).toContain('记忆本身不附原图');
-    const html = renderToStaticMarkup(createElement(ChatThinkingPanel, { message: visible }));
+    const collapsed = renderToStaticMarkup(createElement(ChatThinkingPanel, { message: visible }));
+    expect(collapsed).not.toContain('合成图片来源');
+    const html = renderToStaticMarkup(createElement(ChatThinkingDetails, { message: visible }));
     expect(html).toContain('已注入 2 条设计记忆（文字）');
     expect(html).toContain('[记忆:drawer-image:fixture-image]');
     expect(html).toContain('合成图片来源');

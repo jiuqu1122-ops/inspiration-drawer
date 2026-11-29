@@ -73,7 +73,7 @@ const TextAsset = ({ title, content }: { title: string; content: string }) => {
   };
 
   return (
-    <details className="group/asset rounded-[12px] border border-stone-100 bg-white/72 px-2.5 py-2 dark:border-white/[0.07] dark:bg-white/[0.035]">
+    <details className="group/asset rounded-[var(--ui-radius-card)] border border-stone-100 bg-white/72 px-2.5 py-2 dark:border-white/[0.07] dark:bg-white/[0.035]">
       <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[9px] font-bold text-stone-600 dark:text-stone-200">
         <FileText className="h-3 w-3 shrink-0 text-blue-500" />
         <span className="min-w-0 flex-1 truncate">{title}</span>
@@ -121,9 +121,9 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
     ? Math.min(100, Math.max(0, result.completedSteps / result.totalSteps * 100))
     : 0;
   return (
-    <article className="overflow-hidden rounded-[12px] border border-stone-200/85 bg-white shadow-none dark:border-white/[0.09] dark:bg-[#20201f]">
+    <article className="overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-200/85 bg-white shadow-none dark:border-white/[0.09] dark:bg-[#20201f]">
       <header className="relative flex items-start gap-2.5 border-b border-stone-100 px-3 py-2.5 dark:border-white/[0.07]">
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-blue-50 text-blue-600 dark:bg-blue-400/10 dark:text-blue-200">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] bg-blue-50 text-blue-600 dark:bg-blue-400/10 dark:text-blue-200">
           <Layers3 className="h-3.5 w-3.5" />
         </span>
         <div className="min-w-0 flex-1">
@@ -131,7 +131,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
             <h3 className="min-w-0 flex-1 truncate text-[11px] font-semibold tracking-[-0.015em] text-stone-800 dark:text-white/88">
               {result.title || result.workflowName}
             </h3>
-            <span className={`flex shrink-0 items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[8px] font-semibold ${status.badge}`}>
+            <span className={`flex shrink-0 items-center gap-1 rounded-[var(--ui-radius-small)] px-1.5 py-0.5 text-[8px] font-semibold ${status.badge}`}>
               {isRunning && <LoaderCircle className="h-2.5 w-2.5 animate-spin" />}
               {status.label}
             </span>
@@ -150,14 +150,14 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
               <span>任务进度</span>
               <span className="tabular-nums text-stone-400 dark:text-white/30">{result.completedSteps}/{result.totalSteps}</span>
             </div>
-            <div className="overflow-hidden rounded-[9px] border border-stone-100 bg-stone-50/45 dark:border-white/[0.07] dark:bg-white/[0.025]">
+            <div className="overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-100 bg-stone-50/45 dark:border-white/[0.07] dark:bg-white/[0.025]">
               {result.tasks.map((task, index) => {
                 const isDone = task.status === 'success';
                 const isActive = task.status === 'running';
                 const isFailed = task.status === 'failed' || task.status === 'skipped';
                 return (
                   <div key={task.id} className={`flex min-h-7 items-center gap-2 border-b border-stone-100 px-2 py-1.5 last:border-b-0 dark:border-white/[0.06] ${isActive ? 'bg-blue-50/70 dark:bg-blue-400/[0.06]' : ''}`}>
-                    <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] text-[7px] font-semibold ${
+                    <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--ui-radius-small)] text-[7px] font-semibold ${
                       isDone
                         ? 'bg-emerald-500 text-white'
                         : isActive
@@ -188,7 +188,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
             <div className="space-y-2">
               {result.stages.map((stage, index) => (
                 <div key={`${stage.stage}:${stage.nodeId || index}`} className="flex items-start gap-2">
-                  <span className="mt-0.5 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-[5px] bg-stone-100 text-[7px] font-semibold text-stone-500 dark:bg-white/[0.07] dark:text-white/45">
+                  <span className="mt-0.5 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-[var(--ui-radius-small)] bg-stone-100 text-[7px] font-semibold text-stone-500 dark:bg-white/[0.07] dark:text-white/45">
                     {index + 1}
                   </span>
                   <div className="min-w-0 flex-1">
@@ -233,7 +233,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
             </div>
             <div className={`grid ${columns} gap-1.5`}>
               {result.inspirationReferences.map(reference => (
-                <div key={reference.id} className="overflow-hidden rounded-[11px] border border-stone-100 bg-white/72 dark:border-white/[0.07] dark:bg-white/[0.035]">
+                <div key={reference.id} className="overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-100 bg-white/72 dark:border-white/[0.07] dark:bg-white/[0.035]">
                   <div className="flex aspect-[4/3] items-center justify-center overflow-hidden bg-stone-100 dark:bg-white/[0.04]">
                     {reference.thumbnail ? (
                       <img src={reference.thumbnail} alt="" loading="lazy" className="h-full w-full object-cover" />
@@ -265,7 +265,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
               {result.generationResults.map(output => {
                 const source = output.thumbnail || output.url;
                 return (
-                  <div key={output.id} className="overflow-hidden rounded-[11px] border border-stone-100 bg-white/72 dark:border-white/[0.07] dark:bg-white/[0.035]">
+                  <div key={output.id} className="overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-100 bg-white/72 dark:border-white/[0.07] dark:bg-white/[0.035]">
                     <div className="flex aspect-[4/3] items-center justify-center overflow-hidden bg-stone-100 dark:bg-white/[0.04]">
                       {source ? (
                         output.assetType === 'audio'
@@ -286,7 +286,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
         )}
 
         {result.nextSteps.length > 0 && (
-          <section className="rounded-[13px] border border-blue-100/80 bg-blue-50/65 px-2.5 py-2 dark:border-blue-300/12 dark:bg-blue-400/[0.055]">
+          <section className="rounded-[var(--ui-radius-panel)] border border-blue-100/80 bg-blue-50/65 px-2.5 py-2 dark:border-blue-300/12 dark:bg-blue-400/[0.055]">
             <div className="mb-1.5 flex items-center gap-1.5 text-[9px] font-black text-blue-700 dark:text-blue-200">
               <ArrowRight className="h-3.5 w-3.5" />下一步建议
             </div>
@@ -297,7 +297,7 @@ export function WorkflowResultCard({ result, compact = false }: WorkflowResultCa
         )}
 
         {result.error && (
-          <div className="flex items-start gap-1.5 rounded-[12px] bg-red-50 px-2.5 py-2 text-[8px] leading-4 text-red-600 dark:bg-red-400/8 dark:text-red-200">
+          <div className="flex items-start gap-1.5 rounded-[var(--ui-radius-card)] bg-red-50 px-2.5 py-2 text-[8px] leading-4 text-red-600 dark:bg-red-400/8 dark:text-red-200">
             <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
             <span>{result.error}</span>
           </div>

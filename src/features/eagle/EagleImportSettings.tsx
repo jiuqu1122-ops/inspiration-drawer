@@ -28,12 +28,12 @@ export function EagleImportSettings({
 
   return (
     <>
-      <div className="mx-2 grid grid-cols-2 gap-1 rounded-[14px] border border-stone-200/80 bg-stone-50/70 p-1 text-[10px] dark:border-stone-600/70 dark:bg-stone-800/60">
+      <div className="mx-2 grid grid-cols-2 gap-1 rounded-[var(--ui-radius-panel)] border border-stone-200/80 bg-stone-50/70 p-1 text-[10px] dark:border-stone-600/70 dark:bg-stone-800/60">
         <button
           type="button"
           disabled={busy}
           onClick={() => onModeChange('reference')}
-          className={'rounded-[10px] px-2 py-1.5 font-bold transition-colors ' + (
+          className={'rounded-[var(--ui-radius-card)] px-2 py-1.5 font-bold transition-colors ' + (
             mode === 'reference'
               ? 'bg-white text-orange-600 shadow-sm dark:bg-stone-700 dark:text-orange-300'
               : 'text-stone-500 hover:text-stone-800 dark:text-stone-400 dark:hover:text-stone-200'
@@ -46,7 +46,7 @@ export function EagleImportSettings({
           type="button"
           disabled={busy}
           onClick={() => onModeChange('copy')}
-          className={'rounded-[10px] px-2 py-1.5 font-bold transition-colors ' + (
+          className={'rounded-[var(--ui-radius-card)] px-2 py-1.5 font-bold transition-colors ' + (
             mode === 'copy'
               ? 'bg-white text-orange-600 shadow-sm dark:bg-stone-700 dark:text-orange-300'
               : 'text-stone-500 hover:text-stone-800 dark:text-stone-400 dark:hover:text-stone-200'
@@ -60,7 +60,7 @@ export function EagleImportSettings({
         type="button"
         onClick={onOnlineImport}
         disabled={busy}
-        className="group flex min-h-[42px] w-full items-center justify-between gap-3 rounded-[16px] border border-transparent px-2.5 py-2 text-left transition-all hover:border-stone-200/80 hover:bg-stone-50/85 active:scale-[0.995] disabled:cursor-wait disabled:opacity-70 dark:hover:border-stone-600/70 dark:hover:bg-stone-700/50"
+        className="group flex min-h-[42px] w-full items-center justify-between gap-3 rounded-[var(--ui-radius-panel)] border border-transparent px-2.5 py-2 text-left transition-all hover:border-stone-200/80 hover:bg-stone-50/85 active:scale-[0.995] disabled:cursor-wait disabled:opacity-70 dark:hover:border-stone-600/70 dark:hover:bg-stone-700/50"
         title="依次检测 127.0.0.1:41595 的 Eagle V2 / V1 本地 API"
       >
         <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-stone-600 dark:text-stone-300">
@@ -95,7 +95,7 @@ export function EagleImportSettings({
         type="button"
         onClick={onOfflineImport}
         disabled={busy}
-        className="group flex min-h-[42px] w-full items-center justify-between gap-3 rounded-[16px] border border-transparent px-2.5 py-2 text-left transition-all hover:border-stone-200/80 hover:bg-stone-50/85 active:scale-[0.995] disabled:cursor-wait disabled:opacity-70 dark:hover:border-stone-600/70 dark:hover:bg-stone-700/50"
+        className="group flex min-h-[42px] w-full items-center justify-between gap-3 rounded-[var(--ui-radius-panel)] border border-transparent px-2.5 py-2 text-left transition-all hover:border-stone-200/80 hover:bg-stone-50/85 active:scale-[0.995] disabled:cursor-wait disabled:opacity-70 dark:hover:border-stone-600/70 dark:hover:bg-stone-700/50"
         title="选择本机 .library 目录进行只读离线导入"
       >
         <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-stone-600 dark:text-stone-300">
@@ -105,14 +105,14 @@ export function EagleImportSettings({
         <ChevronRight className="w-3.5 h-3.5 text-stone-400 transition-transform group-hover:translate-x-0.5" />
       </button>
       {status.phase !== 'idle' && (
-        <div className={'mx-2 rounded-[14px] border px-2.5 py-2 text-[10px] leading-4 ' + (
+        <div className={'mx-2 rounded-[var(--ui-radius-panel)] border px-2.5 py-2 text-[10px] leading-4 ' + (
           status.phase === 'error'
             ? 'border-red-200/80 bg-red-50/70 text-red-600 dark:border-red-400/20 dark:bg-red-400/10 dark:text-red-200'
             : 'border-orange-100 bg-orange-50/55 text-orange-700 dark:border-orange-800/35 dark:bg-orange-900/18 dark:text-orange-200'
         )}>
           <div className="font-bold">{status.message || '准备导入 Eagle 素材'}</div>
           {status.phase === 'error' && status.diagnostics && (
-            <div className="mt-2 grid gap-1 rounded-[10px] border border-red-100 bg-white/60 px-2 py-1.5 text-stone-600 dark:border-red-400/15 dark:bg-stone-900/35 dark:text-stone-300">
+            <div className="mt-2 grid gap-1 rounded-[var(--ui-radius-card)] border border-red-100 bg-white/60 px-2 py-1.5 text-stone-600 dark:border-red-400/15 dark:bg-stone-900/35 dark:text-stone-300">
               <div>Eagle 是否打开：<b>{status.diagnostics.eagleOpen ? '是' : '未检测到'}</b></div>
               <div>41595 端口是否可访问：<b>{status.diagnostics.portAccessible ? '是' : '否'}</b></div>
               <div>当前是否打开资料库：<b>{status.diagnostics.libraryOpen === true ? '是' : status.diagnostics.libraryOpen === false ? '否' : '无法确认'}</b></div>
@@ -122,7 +122,7 @@ export function EagleImportSettings({
               <button
                 type="button"
                 onClick={onOfflineImport}
-                className="mt-1 flex items-center justify-center gap-1 rounded-[9px] bg-amber-100 px-2 py-1 font-bold text-amber-700 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
+                className="mt-1 flex items-center justify-center gap-1 rounded-[var(--ui-radius-card)] bg-amber-100 px-2 py-1 font-bold text-amber-700 hover:bg-amber-200 dark:bg-amber-400/15 dark:text-amber-200"
               >
                 <Upload className="h-3 w-3" /> 选择 .library 离线导入
               </button>

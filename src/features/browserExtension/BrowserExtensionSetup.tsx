@@ -96,7 +96,7 @@ export function BrowserExtensionSetup({
     <section
       data-settings-section="true"
       data-active={expanded ? 'true' : 'false'}
-      className="overflow-hidden rounded-[8px] border border-stone-200/80 bg-white/80 shadow-[0_5px_18px_rgba(28,25,23,0.04)] dark:border-stone-700/70 dark:bg-stone-800/80"
+      className="overflow-hidden rounded-[var(--ui-radius-control)] border border-stone-200/80 bg-white/80 shadow-[0_5px_18px_rgba(28,25,23,0.04)] dark:border-stone-700/70 dark:bg-stone-800/80"
     >
       <button
         type="button"
@@ -166,7 +166,7 @@ export function BrowserExtensionSetup({
                         event.stopPropagation();
                         void runAction(browser, action);
                       }}
-                      className="flex h-7 shrink-0 items-center gap-1 rounded-[5px] border border-stone-200 bg-white px-2 text-[10px] font-semibold text-stone-600 transition-colors hover:border-stone-300 hover:bg-stone-50 disabled:opacity-50 dark:border-stone-600 dark:bg-stone-700 dark:text-stone-200 dark:hover:bg-stone-600"
+                      className="flex h-7 shrink-0 items-center gap-1 rounded-[var(--ui-radius-small)] border border-stone-200 bg-white px-2 text-[10px] font-semibold text-stone-600 transition-colors hover:border-stone-300 hover:bg-stone-50 disabled:opacity-50 dark:border-stone-600 dark:bg-stone-700 dark:text-stone-200 dark:hover:bg-stone-600"
                     >
                       {busy ? <LoaderCircle className="h-3 w-3 animate-spin" /> : action === 'open' ? <ExternalLink className="h-3 w-3" /> : action === 'reconnect' ? <RefreshCw className="h-3 w-3" /> : <Puzzle className="h-3 w-3" />}
                       {action === 'open' ? '扩展页面' : action === 'reconnect' ? '重新连接' : status === 'outdated' ? '更新' : '安装'}
@@ -181,7 +181,7 @@ export function BrowserExtensionSetup({
           </div>
 
           {installResult && (
-            <div className="mt-2 flex items-start gap-2 rounded-[6px] bg-stone-50 px-2.5 py-2 text-[10px] leading-4 text-stone-600 dark:bg-stone-900/45 dark:text-stone-300">
+            <div className="mt-2 flex items-start gap-2 rounded-[var(--ui-radius-control)] bg-stone-50 px-2.5 py-2 text-[10px] leading-4 text-stone-600 dark:bg-stone-900/45 dark:text-stone-300">
               <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-300" />
               <div className="min-w-0 flex-1">
                 <p>{installResult.instruction}</p>
@@ -202,7 +202,7 @@ export function BrowserExtensionSetup({
           )}
 
           {error && (
-            <div className="mt-2 rounded-[6px] bg-red-50 px-2.5 py-2 text-[10px] text-red-600 dark:bg-red-400/10 dark:text-red-200">
+            <div className="mt-2 rounded-[var(--ui-radius-control)] bg-red-50 px-2.5 py-2 text-[10px] text-red-600 dark:bg-red-400/10 dark:text-red-200">
               {error}
             </div>
           )}

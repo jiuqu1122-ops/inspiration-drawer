@@ -16,6 +16,14 @@ describe('ChatMarkdown', () => {
     expect(html).not.toContain('**AI 应用**');
   });
 
+  it('keeps comparison tables keyboard scrollable with semantic headers and numeric alignment', () => {
+    const content = ['| 分支 | 领先 |', '| --- | ---: |', '| main | 12 |'].join('\n');
+    const html = renderToStaticMarkup(<ChatMarkdown content={content} />);
+    expect(html).toContain('aria-label="回复表格" tabindex="0"');
+    expect(html).toContain('<th scope="col" style="text-align:right">领先</th>');
+    expect(html).toContain('text-align:right">12</td>');
+  });
+
   it('does not execute or render raw HTML', () => {
     const html = renderToStaticMarkup(
       <ChatMarkdown content={'安全文本<script>alert(1)</script><iframe src="https://example.com"></iframe>\n\n[危险链接](javascript:alert(1))\n\n[安全链接](https://example.com)'} />,

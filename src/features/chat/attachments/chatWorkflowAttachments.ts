@@ -1,6 +1,5 @@
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
-import { chatLocalAttachmentName } from './chatLocalFileAttachments';
 
 export type ChatWorkflowAttachmentSource = 'canvas' | 'selection' | 'template' | 'file';
 
@@ -99,6 +98,13 @@ export const parseWorkflowAttachmentSnapshot = (attachment: PendingChatAttachmen
   }
 };
 
+const attachmentPathName = (path: string) => {
+  const normalized = String(path || '').trim();
+  if (!normalized) return '';
+  const name = normalized.split(/[\\/]/).pop() || '';
+  return name.trim();
+};
+
 /**
  * Returns the user-facing label for an attachment without changing its
  * persisted shape. Workflow attachments use the snapshot label because their
@@ -110,5 +116,12 @@ export const getChatAttachmentDisplayName = (attachment: PendingChatAttachment) 
     const label = String(snapshot?.label || '').trim();
     if (label) return label;
   }
-  return chatLocalAttachmentName(attachment);
+  if (attachment.metadataJson) {
+    try {
+      const info = JSON.parse(attachment.metadataJson);
+      if (info?.drawerItemId && typeof info.name === 'string' && info.name.trim()) return info.name.trim();
+    } catch { /* Older attachments can have plain-text metadata. */ }
+  }
+  if (/^(data:|blob:)/i.test(attachment.path)) return attachment.type === 'image' ? '图片' : '附件';
+  return attachmentPathName(attachment.path) || '附件';
 };

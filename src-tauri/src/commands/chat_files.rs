@@ -1,8 +1,5 @@
 use super::chat_presentation::{ChatPresentation, PresentationImage};
 use super::chat_presentation_assets::resolve_presentation_images;
-use printpdf::{
-    Mm, Op, ParsedFont, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt, TextItem,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,11 +17,62 @@ const MAX_ROWS: usize = 20_000;
 const MAX_COLUMNS: usize = 100;
 const MAX_CELL_CHARS: usize = 32_000;
 
+mod document;
+pub use document::ChatDocumentImage;
+pub mod preview;
+
+mod xlsx_formula;
+#[cfg(test)]
+mod xlsx_tests;
+
+// Scalars retain their JSON wire representation. The only object we deserialize
+// as an active cell is this exact tagged variant (in particular, no cached value).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(try_from = "Value", tag = "type", rename_all = "lowercase")]
+pub enum ChatSpreadsheetCell {
+    Formula {
+        formula: String,
+    },
+    #[serde(untagged)]
+    Text(String),
+    #[serde(untagged)]
+    Number(serde_json::Number),
+    #[serde(untagged)]
+    Boolean(bool),
+    #[serde(untagged)]
+    Blank,
+}
+
+// Serde's derived tagged-struct deserializer also accepts positional JSON arrays.
+// Gate on the JSON shape itself: ["formula", "=..."] is NOT a formula cell.
+impl TryFrom<Value> for ChatSpreadsheetCell {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Null => Ok(Self::Blank),
+            Value::String(text) => Ok(Self::Text(text)),
+            Value::Number(n) => Ok(Self::Number(n)),
+            Value::Bool(b) => Ok(Self::Boolean(b)),
+            Value::Object(mut fields)
+                if fields.len() == 2
+                    && fields.get("type").and_then(Value::as_str) == Some("formula") =>
+            {
+                match fields.remove("formula") {
+                    Some(Value::String(formula)) => Ok(Self::Formula { formula }),
+                    _ => Err("Excel 公式对象需要字符串 formula"),
+                }
+            }
+            _ => Err("Excel 单元格必须是标量或仅含 type=\"formula\" 和字符串 formula 的对象"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSpreadsheetSheet {
     pub name: String,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: Vec<Vec<ChatSpreadsheetCell>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,6 +82,8 @@ pub struct ChatCreateFileRequest {
     pub file_name: String,
     pub format: String,
     pub content: Option<String>,
+    #[serde(default)]
+    pub document_images: Option<Vec<ChatDocumentImage>>,
     pub sheets: Option<Vec<ChatSpreadsheetSheet>>,
     #[serde(default)]
     pub presentation: Option<ChatPresentation>,
@@ -50,6 +100,8 @@ pub struct ChatGeneratedFile {
     size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     slide_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedded_image_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,81 +272,6 @@ fn add_zip_text(zip: &mut ZipWriter<File>, name: &str, content: &str) -> Result<
         .map_err(|error| format!("写入文件内容失败：{error}"))
 }
 
-fn docx_paragraph(line: &str) -> String {
-    if line.trim().is_empty() {
-        return "<w:p/>".to_string();
-    }
-    let trimmed = line.trim();
-    let (style, text) = if let Some(value) = trimmed.strip_prefix("### ") {
-        (Some("Heading3"), value.to_string())
-    } else if let Some(value) = trimmed.strip_prefix("## ") {
-        (Some("Heading2"), value.to_string())
-    } else if let Some(value) = trimmed.strip_prefix("# ") {
-        (Some("Heading1"), value.to_string())
-    } else if let Some(value) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-    {
-        (Some("ListParagraph"), format!("• {value}"))
-    } else {
-        (None, line.to_string())
-    };
-    let style_xml = style
-        .map(|value| format!("<w:pPr><w:pStyle w:val=\"{value}\"/></w:pPr>"))
-        .unwrap_or_default();
-    format!(
-        "<w:p>{style_xml}<w:r><w:rPr><w:rFonts w:ascii=\"Aptos\" w:hAnsi=\"Aptos\" w:eastAsia=\"Microsoft YaHei\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-        xml_escape(&strip_inline_markdown(&text))
-    )
-}
-
-fn write_docx(path: &Path, title: &str, content: &str) -> Result<(), String> {
-    let file = File::create(path).map_err(|error| format!("创建 Word 文件失败：{error}"))?;
-    let mut zip = ZipWriter::new(file);
-    add_zip_text(
-        &mut zip,
-        "[Content_Types].xml",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#,
-    )?;
-    add_zip_text(
-        &mut zip,
-        "_rels/.rels",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#,
-    )?;
-    add_zip_text(
-        &mut zip,
-        "word/_rels/document.xml.rels",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
-    )?;
-    add_zip_text(
-        &mut zip,
-        "word/styles.xml",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos" w:eastAsia="Microsoft YaHei"/><w:sz w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="360" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="360" w:hanging="240"/></w:pPr></w:style></w:styles>"#,
-    )?;
-    let paragraphs = content.lines().map(docx_paragraph).collect::<String>();
-    let document = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
-    );
-    add_zip_text(&mut zip, "word/document.xml", &document)?;
-    let now = chrono::Utc::now().to_rfc3339();
-    add_zip_text(
-        &mut zip,
-        "docProps/core.xml",
-        &format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>{}</dc:title><dc:creator>Inspiration Drawer AI</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created></cp:coreProperties>"#,
-            xml_escape(title)
-        ),
-    )?;
-    add_zip_text(
-        &mut zip,
-        "docProps/app.xml",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Inspiration Drawer</Application></Properties>"#,
-    )?;
-    zip.finish()
-        .map_err(|error| format!("完成 Word 文件失败：{error}"))?;
-    Ok(())
-}
-
 fn excel_column_name(mut index: usize) -> String {
     let mut name = String::new();
     index += 1;
@@ -306,29 +283,60 @@ fn excel_column_name(mut index: usize) -> String {
     name
 }
 
-fn cell_display_text(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
+fn worksheet_xml(
+    sheet: &ChatSpreadsheetSheet,
+    name: &str,
+    sheet_names: &[String],
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    use ChatSpreadsheetCell::*;
 
-fn worksheet_xml(rows: &[Vec<Value>]) -> String {
-    let column_count = rows
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(0)
-        .min(MAX_COLUMNS);
+    let rows = &sheet.rows;
+    let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![10usize; column_count];
-    for row in rows.iter().take(MAX_ROWS) {
-        for (index, value) in row.iter().take(MAX_COLUMNS).enumerate() {
-            let width = cell_display_text(value).chars().count().clamp(4, 40) + 2;
-            widths[index] = widths[index].max(width);
+    let mut sheet_rows = String::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let row_number = row_index + 1;
+        let style = if row_index == 0 { " s=\"1\"" } else { "" };
+        write!(sheet_rows, "<row r=\"{row_number}\">").unwrap();
+        for (column_index, value) in row.iter().enumerate() {
+            let address = format!("{}{row_number}", excel_column_name(column_index));
+            write!(sheet_rows, "<c r=\"{address}\"{style}").unwrap();
+            let width = match value {
+                Blank => {
+                    sheet_rows.push_str("/>");
+                    0
+                }
+                Boolean(b) => {
+                    write!(sheet_rows, " t=\"b\"><v>{}</v></c>", u8::from(*b)).unwrap();
+                    5
+                }
+                Number(n) => {
+                    let text = n.to_string();
+                    write!(sheet_rows, "><v>{text}</v></c>").unwrap();
+                    text.len()
+                }
+                Text(text) => {
+                    let text = text.chars().take(MAX_CELL_CHARS).collect::<String>();
+                    write!(
+                        sheet_rows,
+                        " t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                        xml_escape(&text)
+                    )
+                    .unwrap();
+                    text.chars().take(40).count()
+                }
+                Formula { formula } => {
+                    let expr = xlsx_formula::normalize(formula, sheet_names)
+                        .map_err(|reason| format!("Excel {name}!{address} 公式无效：{reason}"))?;
+                    // The reader calculates the result (including its type). Never invent <v>.
+                    write!(sheet_rows, "><f>{}</f></c>", xml_escape(&expr)).unwrap();
+                    14
+                }
+            };
+            widths[column_index] = widths[column_index].max(width.clamp(4, 40) + 2);
         }
+        sheet_rows.push_str("</row>");
     }
     let columns = widths
         .iter()
@@ -340,32 +348,6 @@ fn worksheet_xml(rows: &[Vec<Value>]) -> String {
                 index + 1,
                 width
             )
-        })
-        .collect::<String>();
-    let sheet_rows = rows
-        .iter()
-        .take(MAX_ROWS)
-        .enumerate()
-        .map(|(row_index, row)| {
-            let cells = row
-                .iter()
-                .take(MAX_COLUMNS)
-                .enumerate()
-                .map(|(column_index, value)| {
-                    let reference = format!("{}{}", excel_column_name(column_index), row_index + 1);
-                    let style = if row_index == 0 { " s=\"1\"" } else { "" };
-                    match value {
-                        Value::Null => format!("<c r=\"{reference}\"{style}/>"),
-                        Value::Bool(value) => format!("<c r=\"{reference}\" t=\"b\"{style}><v>{}</v></c>", if *value { 1 } else { 0 }),
-                        Value::Number(value) => format!("<c r=\"{reference}\"{style}><v>{value}</v></c>"),
-                        _ => {
-                            let text = cell_display_text(value).chars().take(MAX_CELL_CHARS).collect::<String>();
-                            format!("<c r=\"{reference}\" t=\"inlineStr\"{style}><is><t xml:space=\"preserve\">{}</t></is></c>", xml_escape(&text))
-                        }
-                    }
-                })
-                .collect::<String>();
-            format!("<row r=\"{}\">{cells}</row>", row_index + 1)
         })
         .collect::<String>();
     let frozen = if rows.len() > 1 {
@@ -382,9 +364,35 @@ fn worksheet_xml(rows: &[Vec<Value>]) -> String {
     } else {
         String::new()
     };
-    format!(
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{frozen}<cols>{columns}</cols><sheetData>{sheet_rows}</sheetData>{auto_filter}</worksheet>"#
-    )
+    ))
+}
+
+// Use the same comparison for de-duplication and formula reference resolution.
+fn same_sheet_name(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+fn invalid_sheet_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '[' | ']' | ':' | '*' | '?' | '/' | '\\' | '\u{fffe}' | '\u{ffff}'
+        )
+}
+
+fn sheet_name_prefix(name: &str, max_utf16: usize) -> &str {
+    let mut units = 0;
+    for (i, c) in name.char_indices() {
+        units += c.len_utf16();
+        if units > max_utf16 {
+            return &name[..i];
+        }
+    }
+    name
 }
 
 fn unique_sheet_names(sheets: &[ChatSpreadsheetSheet]) -> Vec<String> {
@@ -394,39 +402,25 @@ fn unique_sheet_names(sheets: &[ChatSpreadsheetSheet]) -> Vec<String> {
         .take(MAX_SHEETS)
         .enumerate()
         .map(|(index, sheet)| {
-            let base = sheet
+            let clean: String = sheet
                 .name
                 .chars()
-                .map(|character| {
-                    if matches!(character, '[' | ']' | ':' | '*' | '?' | '/' | '\\') {
-                        '_'
-                    } else {
-                        character
-                    }
-                })
                 .take(31)
-                .collect::<String>()
-                .trim_matches('\'')
-                .trim()
-                .to_string();
+                .map(|c| if invalid_sheet_char(c) { '_' } else { c })
+                .collect();
+            let base = sheet_name_prefix(&clean, 31)
+                .trim_matches(|c: char| c == '\'' || c.is_whitespace());
             let base = if base.is_empty() {
                 format!("Sheet{}", index + 1)
             } else {
-                base
+                base.to_owned()
             };
             let mut candidate = base.clone();
             let mut suffix = 2usize;
-            while used
-                .iter()
-                .any(|value| value.eq_ignore_ascii_case(&candidate))
-            {
+            while used.iter().any(|value| same_sheet_name(value, &candidate)) {
                 let suffix_text = format!(" ({suffix})");
-                let keep = 31usize.saturating_sub(suffix_text.chars().count());
-                candidate = format!(
-                    "{}{}",
-                    base.chars().take(keep).collect::<String>(),
-                    suffix_text
-                );
+                let keep = 31 - suffix_text.len(); // ASCII suffix
+                candidate = format!("{}{suffix_text}", sheet_name_prefix(&base, keep));
                 suffix += 1;
             }
             used.push(candidate.clone());
@@ -453,9 +447,16 @@ fn write_xlsx(path: &Path, sheets: &[ChatSpreadsheetSheet]) -> Result<(), String
     {
         return Err(format!("Excel 文件每行最多支持 {MAX_COLUMNS} 列"));
     }
+    let sheet_names = unique_sheet_names(sheets);
+    // Validate against the final sheet names (including forward references) before
+    // touching the destination, so even an error on the last sheet leaves no XLSX.
+    let worksheets = sheets
+        .iter()
+        .zip(&sheet_names)
+        .map(|(sheet, name)| worksheet_xml(sheet, name, &sheet_names))
+        .collect::<Result<Vec<_>, _>>()?;
     let file = File::create(path).map_err(|error| format!("创建 Excel 文件失败：{error}"))?;
     let mut zip = ZipWriter::new(file);
-    let sheet_names = unique_sheet_names(sheets);
     let overrides = sheets
         .iter()
         .take(MAX_SHEETS)
@@ -490,7 +491,7 @@ fn write_xlsx(path: &Path, sheets: &[ChatSpreadsheetSheet]) -> Result<(), String
         &mut zip,
         "xl/workbook.xml",
         &format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{workbook_sheets}</sheets></workbook>"#
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{workbook_sheets}</sheets><calcPr calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>"#
         ),
     )?;
     let workbook_rels = sheets
@@ -511,11 +512,11 @@ fn write_xlsx(path: &Path, sheets: &[ChatSpreadsheetSheet]) -> Result<(), String
         "xl/styles.xml",
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Aptos"/><family val="2"/></font><font><b/><sz val="11"/><name val="Aptos"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#,
     )?;
-    for (index, sheet) in sheets.iter().take(MAX_SHEETS).enumerate() {
+    for (index, xml) in worksheets.into_iter().enumerate() {
         add_zip_text(
             &mut zip,
             &format!("xl/worksheets/sheet{}.xml", index + 1),
-            &worksheet_xml(&sheet.rows),
+            &xml,
         )?;
     }
     let now = chrono::Utc::now().to_rfc3339();
@@ -536,163 +537,10 @@ fn write_xlsx(path: &Path, sheets: &[ChatSpreadsheetSheet]) -> Result<(), String
     Ok(())
 }
 
-#[derive(Debug)]
-struct PdfTextLine {
-    text: String,
-    size: f32,
-    height: f32,
-}
-
-fn wrap_text(value: &str, max_width: usize) -> Vec<String> {
-    if value.trim().is_empty() {
-        return vec![String::new()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut width = 0usize;
-    for character in value.chars() {
-        let char_width = if character.is_ascii() { 1 } else { 2 };
-        if width + char_width > max_width && !current.is_empty() {
-            lines.push(current.trim_end().to_string());
-            current.clear();
-            width = 0;
-        }
-        current.push(character);
-        width += char_width;
-    }
-    if !current.is_empty() {
-        lines.push(current.trim_end().to_string());
-    }
-    lines
-}
-
-fn pdf_text_lines(content: &str) -> Vec<PdfTextLine> {
-    let mut output = Vec::new();
-    for raw in content.lines() {
-        let trimmed = raw.trim();
-        let (text, size, height, width) = if let Some(value) = trimmed.strip_prefix("### ") {
-            (value.to_string(), 14.0, 20.0, 74)
-        } else if let Some(value) = trimmed.strip_prefix("## ") {
-            (value.to_string(), 17.0, 24.0, 62)
-        } else if let Some(value) = trimmed.strip_prefix("# ") {
-            (value.to_string(), 22.0, 30.0, 48)
-        } else if let Some(value) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            (format!("• {value}"), 11.0, 17.0, 84)
-        } else {
-            (raw.to_string(), 11.0, 17.0, 88)
-        };
-        for line in wrap_text(&strip_inline_markdown(&text), width) {
-            output.push(PdfTextLine {
-                text: line,
-                size,
-                height,
-            });
-        }
-    }
-    if output.is_empty() {
-        output.push(PdfTextLine {
-            text: String::new(),
-            size: 11.0,
-            height: 17.0,
-        });
-    }
-    output
-}
-
-fn pdf_font_candidates() -> Vec<(PathBuf, usize)> {
-    let mut candidates = Vec::new();
-    if let Some(windows_dir) = std::env::var_os("WINDIR") {
-        let fonts = PathBuf::from(windows_dir).join("Fonts");
-        candidates.extend([
-            (fonts.join("msyh.ttc"), 0),
-            (fonts.join("simhei.ttf"), 0),
-            (fonts.join("simsun.ttc"), 0),
-        ]);
-    }
-    candidates.extend([
-        (PathBuf::from("/System/Library/Fonts/PingFang.ttc"), 0),
-        (
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            0,
-        ),
-        (
-            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            0,
-        ),
-    ]);
-    candidates
-}
-
-fn write_pdf(path: &Path, title: &str, content: &str) -> Result<(), String> {
-    let mut font_warnings = Vec::new();
-    let font = pdf_font_candidates()
-        .into_iter()
-        .filter(|(path, _)| path.is_file())
-        .find_map(|(path, index)| {
-            let bytes = fs::read(path).ok()?;
-            ParsedFont::from_bytes(&bytes, index, &mut font_warnings)
-        })
-        .ok_or_else(|| "未找到可用于生成 PDF 的系统字体".to_string())?;
-    let mut document = PdfDocument::new(title);
-    let font_id = document.add_font(&font);
-    let mut pages = Vec::new();
-    let lines = pdf_text_lines(content);
-    let mut page_lines = Vec::<PdfTextLine>::new();
-    let mut remaining_height = 730.0f32;
-    for line in lines {
-        if line.height > remaining_height && !page_lines.is_empty() {
-            pages.push(std::mem::take(&mut page_lines));
-            remaining_height = 730.0;
-        }
-        remaining_height -= line.height;
-        page_lines.push(line);
-    }
-    if !page_lines.is_empty() {
-        pages.push(page_lines);
-    }
-    let pdf_pages = pages
-        .into_iter()
-        .map(|lines| {
-            let mut operations = vec![
-                Op::StartTextSection,
-                Op::SetTextCursor {
-                    pos: Point::new(Mm(20.0), Mm(277.0)),
-                },
-            ];
-            for line in lines {
-                operations.push(Op::SetFont {
-                    font: PdfFontHandle::External(font_id.clone()),
-                    size: Pt(line.size),
-                });
-                operations.push(Op::SetLineHeight {
-                    lh: Pt(line.height),
-                });
-                operations.push(Op::ShowText {
-                    items: vec![TextItem::Text(if line.text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.text
-                    })],
-                });
-                operations.push(Op::AddLineBreak);
-            }
-            operations.push(Op::EndTextSection);
-            PdfPage::new(Mm(210.0), Mm(297.0), operations)
-        })
-        .collect::<Vec<_>>();
-    let mut warnings = Vec::new();
-    let bytes = document
-        .with_pages(pdf_pages)
-        .save(&PdfSaveOptions::default(), &mut warnings);
-    fs::write(path, bytes).map_err(|error| format!("写入 PDF 文件失败：{error}"))
-}
-
 #[derive(Default)]
 struct FileWriteSummary {
     slide_count: Option<usize>,
+    embedded_image_count: Option<usize>,
     warnings: Vec<String>,
 }
 
@@ -702,6 +550,10 @@ fn write_generated_file(
     request: &ChatCreateFileRequest,
     images: &HashMap<String, PresentationImage>,
 ) -> Result<FileWriteSummary, String> {
+    let figures = request.document_images.as_deref().unwrap_or_default();
+    if !figures.is_empty() && !matches!(format, GeneratedFormat::Docx | GeneratedFormat::Pdf) {
+        return Err("documentImages 仅适用于 DOCX 和 PDF".into());
+    }
     if format == GeneratedFormat::Pptx {
         let presentation = request.presentation.as_ref().ok_or_else(|| {
             "生成 PPT 需要 presentation 和 slides，不是将文本改成 .pptx 后缀".to_string()
@@ -717,6 +569,7 @@ fn write_generated_file(
             FileWriteSummary {
                 slide_count: Some(summary.slide_count),
                 warnings: summary.warnings,
+                ..Default::default()
             }
         });
     }
@@ -741,6 +594,10 @@ fn write_generated_file(
             ));
         }
     }
+    if matches!(format, GeneratedFormat::Docx | GeneratedFormat::Pdf) {
+        let count = document::write(path, format, &request.file_name, content, figures, images)?;
+        return Ok(FileWriteSummary { embedded_image_count: Some(count), ..Default::default() });
+    }
     match format {
         GeneratedFormat::Text | GeneratedFormat::Markdown | GeneratedFormat::Html => {
             fs::write(path, content).map_err(|error| format!("写入文本文件失败：{error}"))
@@ -761,10 +618,8 @@ fn write_generated_file(
                 .map_err(|error| format!("整理 JSON 内容失败：{error}"))?;
             fs::write(path, pretty).map_err(|error| format!("写入 JSON 文件失败：{error}"))
         }
-        GeneratedFormat::Docx => write_docx(path, &request.file_name, content),
         GeneratedFormat::Xlsx => write_xlsx(path, request.sheets.as_deref().unwrap_or_default()),
-        GeneratedFormat::Pdf => write_pdf(path, &request.file_name, content),
-        GeneratedFormat::Pptx => unreachable!("handled before ordinary document rendering"),
+        GeneratedFormat::Docx | GeneratedFormat::Pdf | GeneratedFormat::Pptx => unreachable!("handled above"),
     }
     .map(|()| FileWriteSummary::default())
 }
@@ -775,74 +630,93 @@ pub async fn chat_create_file(
     request: ChatCreateFileRequest,
 ) -> Result<ChatGeneratedFileResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let format = GeneratedFormat::parse(&request.format)?;
-        let images: HashMap<String, PresentationImage> = if format == GeneratedFormat::Pptx {
-            let presentation = request.presentation.as_ref().ok_or_else(|| {
-                "生成 PPT 需要 presentation 和非空 slides，不能只提供大纲正文".to_string()
-            })?;
-            let bytes = serde_json::to_vec(presentation).map_err(|error| error.to_string())?;
-            if bytes.len() > MAX_SOURCE_BYTES {
-                return Err("PPT 结构化内容不能超过 2MB".to_string());
-            }
-            if presentation.slides.is_empty() || presentation.slides.len() > 40 {
-                return Err("PPT 需要 1～40 个页面，请减少页数或拆分文件".to_string());
-            }
-            if presentation.slides.iter().any(|slide| {
-                slide
-                    .image_attachment_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty())
-            }) {
-                let conn = crate::db::connection::open_connection(&app_handle)?;
-                resolve_presentation_images(&conn, &request.conversation_id, presentation)?
-            } else {
-                HashMap::new()
-            }
-        } else {
-            HashMap::new()
-        };
-        let file_name = normalized_file_name(&request.file_name, format);
-        let conversation = sanitize_component(&request.conversation_id, "conversation", 80);
-        let directory = generated_root(&app_handle)?.join(conversation);
-        fs::create_dir_all(&directory).map_err(|error| format!("创建文件目录失败：{error}"))?;
-        let id = format!(
-            "file-{}-{:08x}",
-            chrono::Utc::now().timestamp_millis(),
-            rand::random::<u32>()
-        );
-        let path = directory.join(format!("{}-{}", &id[5..], file_name));
-        let summary = match write_generated_file(&path, format, &request, &images) {
-            Ok(summary) => summary,
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                return Err(error);
-            }
-        };
-        let size = fs::metadata(&path)
-            .map_err(|error| format!("读取生成文件信息失败：{error}"))?
-            .len();
-        if size > MAX_OUTPUT_BYTES {
-            let _ = fs::remove_file(&path);
-            return Err(format!(
-                "生成文件不能超过 {} MB",
-                MAX_OUTPUT_BYTES / 1_000_000
-            ));
-        }
-        Ok(ChatGeneratedFileResult {
-            files: vec![ChatGeneratedFile {
-                id,
-                name: file_name,
-                path: path.to_string_lossy().to_string(),
-                format: format.extension().to_string(),
-                mime_type: format.mime_type().to_string(),
-                size,
-                slide_count: summary.slide_count,
-            }],
-            warnings: summary.warnings,
+        create_file_in(&generated_root(&app_handle)?, &request, || {
+            crate::db::connection::open_connection(&app_handle)
         })
     })
     .await
     .map_err(|error| format!("文件生成任务失败：{error}"))?
+}
+
+fn create_file_in(
+    root: &Path,
+    request: &ChatCreateFileRequest,
+    open_connection: impl FnOnce() -> Result<rusqlite::Connection, String>,
+) -> Result<ChatGeneratedFileResult, String> {
+    let format = GeneratedFormat::parse(&request.format)?;
+    let images: HashMap<String, PresentationImage> = if format == GeneratedFormat::Pptx {
+        let presentation = request.presentation.as_ref().ok_or_else(|| {
+            "生成 PPT 需要 presentation 和非空 slides，不能只提供大纲正文".to_string()
+        })?;
+        let bytes = serde_json::to_vec(presentation).map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Err("PPT 结构化内容不能超过 2MB".to_string());
+        }
+        if presentation.slides.is_empty() || presentation.slides.len() > 40 {
+            return Err("PPT 需要 1～40 个页面，请减少页数或拆分文件".to_string());
+        }
+        if presentation.slides.iter().any(|slide| {
+            slide
+                .image_attachment_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        }) {
+            let conn = open_connection()?;
+            resolve_presentation_images(&conn, &request.conversation_id, presentation)?
+        } else {
+            HashMap::new()
+        }
+    } else if matches!(format, GeneratedFormat::Docx | GeneratedFormat::Pdf) {
+        let figures = request.document_images.as_deref().unwrap_or_default();
+        if figures.is_empty() {
+            HashMap::new()
+        } else {
+            document::validate_inputs(request.content.as_deref().unwrap_or_default(), figures)?;
+            document::resolve_images(&open_connection()?, &request.conversation_id, figures)?
+        }
+    } else {
+        HashMap::new()
+    };
+    let file_name = normalized_file_name(&request.file_name, format);
+    let conversation = sanitize_component(&request.conversation_id, "conversation", 80);
+    let directory = root.join(conversation);
+    fs::create_dir_all(&directory).map_err(|error| format!("创建文件目录失败：{error}"))?;
+    let id = format!(
+        "file-{}-{:08x}",
+        chrono::Utc::now().timestamp_millis(),
+        rand::random::<u32>()
+    );
+    let path = directory.join(format!("{}-{}", &id[5..], file_name));
+    let summary = match write_generated_file(&path, format, request, &images) {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+    };
+    let size = fs::metadata(&path)
+        .map_err(|error| format!("读取生成文件信息失败：{error}"))?
+        .len();
+    if size > MAX_OUTPUT_BYTES {
+        let _ = fs::remove_file(&path);
+        return Err(format!(
+            "生成文件不能超过 {} MB",
+            MAX_OUTPUT_BYTES / 1_000_000
+        ));
+    }
+    Ok(ChatGeneratedFileResult {
+        files: vec![ChatGeneratedFile {
+            id,
+            name: file_name,
+            path: path.to_string_lossy().to_string(),
+            format: format.extension().to_string(),
+            mime_type: format.mime_type().to_string(),
+            size,
+            slide_count: summary.slide_count,
+            embedded_image_count: summary.embedded_image_count,
+        }],
+        warnings: summary.warnings,
+    })
 }
 
 #[tauri::command]
@@ -882,7 +756,7 @@ fn write_chat_psd(directory: &Path, name: &str, bytes: &[u8]) -> Result<ChatGene
     Ok(ChatGeneratedFileResult {
         files: vec![ChatGeneratedFile {
             id, name, path: path.to_string_lossy().into_owned(), format: "psd".into(),
-            mime_type: "image/vnd.adobe.photoshop".into(), size: bytes.len() as u64, slide_count: None,
+            mime_type: "image/vnd.adobe.photoshop".into(), size: bytes.len() as u64, slide_count: None, embedded_image_count: None,
         }],
         warnings: vec![],
     })
@@ -900,7 +774,15 @@ pub fn chat_copy_generated_file(
         fs::canonicalize(&root).map_err(|error| format!("读取文件生成目录失败：{error}"))?;
     let source =
         fs::canonicalize(&source_path).map_err(|error| format!("生成文件不存在：{error}"))?;
-    if !source.is_file() || !source.starts_with(&resolved_root) {
+    let office_root = crate::get_user_data_dir(&app_handle).join("harness").join("local-features").join("office");
+    let office_delivery = fs::canonicalize(office_root).is_ok_and(|root| {
+        let Ok(relative) = source.strip_prefix(root) else { return false; };
+        let parts = relative.components().map(|value| value.as_os_str().to_str().unwrap_or_default()).collect::<Vec<_>>();
+        matches!(parts.as_slice(), [scope, folder, name]
+            if scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
+                && folder.starts_with("artifact-") && !name.is_empty())
+    });
+    if !source.is_file() || !(source.starts_with(&resolved_root) || office_delivery) {
         return Err("只能另存由 AI Chat 生成的文件".to_string());
     }
     let destination = PathBuf::from(destination_path);
@@ -934,7 +816,7 @@ mod tests {
     }
 
     use super::{
-        normalized_file_name, write_docx, write_pdf, write_xlsx, write_generated_file, ChatCreateFileRequest, ChatSpreadsheetSheet,
+        normalized_file_name, write_xlsx, write_generated_file, ChatCreateFileRequest, ChatSpreadsheetSheet,
         GeneratedFormat,
     };
     use serde_json::json;
@@ -943,7 +825,7 @@ mod tests {
     use std::path::PathBuf;
     use zip::ZipArchive;
 
-    fn temp_path(extension: &str) -> PathBuf {
+    pub(super) fn temp_path(extension: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "inspiration-chat-file-{}-{}.{}",
             std::process::id(),
@@ -1004,7 +886,8 @@ mod tests {
     #[test]
     fn creates_valid_docx_package() {
         let path = temp_path("docx");
-        write_docx(&path, "测试报告", "# 标题\n\n- 第一项\n正文").unwrap();
+        let req = serde_json::from_value(json!({"conversationId":"plain","format":"docx","fileName":"测试报告","content":"# 标题\n\n- 第一项\n正文"})).unwrap();
+        assert_eq!(write_generated_file(&path, GeneratedFormat::Docx, &req, &HashMap::new()).unwrap().embedded_image_count, Some(0));
         let file = fs::File::open(&path).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
         assert!(archive.by_name("word/document.xml").is_ok());
@@ -1017,13 +900,10 @@ mod tests {
         let path = temp_path("xlsx");
         write_xlsx(
             &path,
-            &[ChatSpreadsheetSheet {
-                name: "数据".to_string(),
-                rows: vec![
-                    vec![json!("名称"), json!("数量")],
-                    vec![json!("示例"), json!(3)],
-                ],
-            }],
+            &[serde_json::from_value::<ChatSpreadsheetSheet>(json!({
+                "name": "数据", "rows": [["名称", "数量"], ["示例", 3]]
+            }))
+            .unwrap()],
         )
         .unwrap();
         let file = fs::File::open(&path).unwrap();
@@ -1036,12 +916,8 @@ mod tests {
     #[test]
     fn creates_pdf_with_chinese_text() {
         let path = temp_path("pdf");
-        write_pdf(
-            &path,
-            "测试报告",
-            "# 中文报告\n\n这是一段用于验证中文字体嵌入的正文。",
-        )
-        .unwrap();
+        let req = serde_json::from_value(json!({"conversationId":"plain","format":"pdf","fileName":"测试报告","content":"# 中文报告\n\n这是一段用于验证中文字体嵌入的正文。"})).unwrap();
+        assert_eq!(write_generated_file(&path, GeneratedFormat::Pdf, &req, &HashMap::new()).unwrap().embedded_image_count, Some(0));
         let bytes = fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(bytes.len() > 1_000);

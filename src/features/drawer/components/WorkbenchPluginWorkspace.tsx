@@ -1,0 +1,293 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Image, Puzzle, Settings2, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { requestWorkbenchBundleRemoval, WorkbenchHarnessSettings, type Bundle } from './WorkbenchHarnessSettings';
+
+export type WorkbenchPluginEntry = { id: string; title: string; module?: string };
+export const workbenchPluginIcon = (id: string) => id === 'images' ? Image : Puzzle;
+export type WorkbenchPluginDraft = { id: string; prompt: string; autoSend?: boolean };
+type Catalog = { entries: WorkbenchPluginEntry[]; selected: string | null; draft?: WorkbenchPluginDraft };
+type Bounds = { x: number; y: number; width: number; height: number };
+type SurfaceRequest = { operation: 'select'; id: string } | { operation: 'bounds'; bounds: Bounds }
+  | { operation: 'theme'; dark: boolean } | { operation: 'hide' | 'close' };
+const surface = (request: SurfaceRequest) => invoke<void>('workbench_plugin_surface', { request });
+const capability = <T,>(operation: string) => invoke<T>('desktop_harness_capability', { request: { operation } });
+
+// Native window creation and teardown must stay ordered across retries and remounts.
+let surfaceLifetime = Promise.resolve();
+
+export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [openedRevision, setOpenedRevision] = useState<number>();
+
+  // The hidden native surface belongs to the workbench, so it survives navigation.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live = true;
+    const start = () => {
+      surfaceLifetime = surfaceLifetime.then(async () => {
+        if (!live) return;
+        await capability('plugin_ui_open');
+        if (live) setOpenedRevision(revision);
+      }).catch(reason => { if (live) setError(String(reason)); });
+    };
+    const idle = window.requestIdleCallback(start, { timeout: 1000 });
+    return () => {
+      live = false;
+      window.cancelIdleCallback(idle);
+      surfaceLifetime = surfaceLifetime.then(() => surface({ operation: 'close' })).catch(() => {});
+    };
+  }, [revision]);
+
+  useEffect(() => {
+    if (openedRevision !== revision) return;
+    let live = true;
+    let timer: number | undefined;
+    let reported: string | undefined;
+    const deadline = Date.now() + 30_000;
+    const poll = async () => {
+      if (!live) return;
+      try {
+        const next = await capability<Catalog | null>('plugin_ui_catalog');
+        if (!live) return;
+        const signature = JSON.stringify(next);
+        if (reported !== signature) {
+          reported = signature;
+          setCatalog(previous => JSON.stringify(previous) === signature ? previous : next);
+          setError('');
+        }
+        if (!next && Date.now() >= deadline) {
+          setError('插件列表加载超时。');
+          return;
+        }
+        if (!next || active) timer = window.setTimeout(() => void poll(), next ? 450 : 220);
+      } catch (reason) { if (live) setError(String(reason)); }
+    };
+    void poll();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [active, openedRevision, revision]);
+
+  const hasCatalog = catalog !== null;
+  useEffect(() => {
+    // A catalog report means the plugin client has registered its theme listener.
+    if (hasCatalog && openedRevision === revision) {
+      void surface({ operation: 'theme', dark }).catch(error => console.warn('Plugin theme sync failed', error));
+    }
+  }, [hasCatalog, openedRevision, revision, dark]);
+
+  const retry = () => {
+    setCatalog(null);
+    setError('');
+    setRevision(value => value + 1);
+  };
+  return { catalog, error, retry };
+}
+
+export function removableBundleForPanel(entry: WorkbenchPluginEntry, bundles: Bundle[]) {
+  const owners = bundles.filter(bundle => bundle.installed && (
+    entry.module
+      ? bundle.name === entry.module || bundle.rows?.some(row => row.moduleName === entry.module)
+      : bundle.rows?.some(row => row.rowId === entry.id)
+  ));
+  return owners.length === 1 && owners[0].removable ? owners[0] : undefined;
+}
+
+export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect }: ReturnType<typeof useWorkbenchPluginCatalog> & {
+  selected: string | null;
+  onSelect: (id: string | null) => void;
+}) {
+  const popover = useRef<HTMLDivElement>(null);
+  const menuRequest = useRef(0);
+  const [menu, setMenu] = useState<{ entry: WorkbenchPluginEntry; name: string; x: number; y: number }>();
+  const [removing, setRemoving] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; failed: boolean }>();
+
+  useEffect(() => () => { menuRequest.current += 1; }, []);
+  useEffect(() => {
+    if (!menu) return;
+    const popup = popover.current;
+    popup?.showPopover();
+    popup?.querySelector('button')?.focus();
+  }, [menu]);
+
+  const openMenu = async (event: MouseEvent<HTMLButtonElement>, entry: WorkbenchPluginEntry) => {
+    event.preventDefault();
+    if (removing) return;
+    const request = ++menuRequest.current;
+    popover.current?.hidePopover();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX || bounds.left;
+    const y = event.clientY || bounds.bottom;
+    try {
+      const inventory = await capability<{ bundles: Bundle[] }>('plugin_list');
+      if (request !== menuRequest.current) return;
+      const bundle = removableBundleForPanel(entry, inventory.bundles);
+      if (bundle) setMenu({ entry, name: bundle.name,
+        x: Math.max(4, Math.min(x, bounds.right - 154)),
+        y: Math.max(4, Math.min(y, window.innerHeight - 47)) });
+    } catch (reason) {
+      if (request === menuRequest.current) setFeedback({ text: String(reason), failed: true });
+    }
+  };
+  const remove = async () => {
+    if (!menu || removing) return;
+    const { entry, name } = menu;
+    popover.current?.hidePopover();
+    setRemoving(true);
+    setFeedback(undefined);
+    try {
+      const result = await requestWorkbenchBundleRemoval(name, entry.title);
+      if (result === undefined || result?.application === 'cancelled') return;
+      if (result?.application === 'failed') {
+        setFeedback({ text: result.error?.diagnostic || result.error?.message || '移除插件失败。', failed: true });
+      } else if (result?.application === 'overridden' || result?.restartReason || result?.application === 'restart-required') {
+        setFeedback({ text: result.application === 'overridden' ? '插件仍由优先级更高的配置启用。' : '重启应用后生效。', failed: false });
+      } else if (entry.id === selected) {
+        onSelect(null);
+      }
+    } catch (reason) {
+      setFeedback({ text: String(reason), failed: true });
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  return <>
+    <div className="workbench-panel__header">
+      <h2>插件</h2>
+      <button type="button" className="workbench-icon-button" aria-label="插件管理" title="插件管理"
+        onClick={() => onSelect(null)}><Settings2 aria-hidden="true" /></button>
+    </div>
+    <div className="workbench-panel__list workbench-plugin-list">
+      {catalog?.entries.map(entry => {
+        const { id, title } = entry;
+        const Icon = workbenchPluginIcon(id);
+        return <button type="button" key={id} title={title} className="workbench-panel__item workbench-plugin-list__item"
+          aria-current={id === selected ? 'page' : undefined} onClick={() => onSelect(id)}
+          onContextMenu={event => void openMenu(event, entry)}>
+          <Icon className="workbench-panel__item-icon" aria-hidden="true" /><span>{title}</span>
+        </button>;
+      })}
+      {error ? <div className="workbench-panel__detail">
+        <p role="alert">{error}</p>
+        <button type="button" className="workbench-control" onClick={retry}>重试</button>
+      </div> : !catalog ? <p className="workbench-panel__detail" role="status">正在加载插件…</p>
+        : !catalog.entries.length && <p className="workbench-panel__detail">暂无带界面的插件</p>}
+      {feedback && <p className="workbench-panel__detail" role={feedback.failed ? 'alert' : 'status'}>{feedback.text}</p>}
+    </div>
+    <div ref={popover} popover="auto" className="workbench-account-menu workbench-plugin-menu" role="menu" aria-label="插件操作"
+      style={menu ? { left: menu.x, top: menu.y } : undefined}>
+      <div className="workbench-account-menu__action">
+        <button type="button" role="menuitem" disabled={removing} onClick={() => void remove()}>
+          <Trash2 aria-hidden="true" />移除插件
+        </button>
+      </div>
+    </div>
+  </>;
+}
+
+function visibleBounds(el: HTMLDivElement): Bounds | null {
+  if (document.hidden) return null;
+  const { x, y, width, height } = el.getBoundingClientRect();
+  if (width < 1 || height < 1) return null;
+  const insetX = Math.min(8, width / 2);
+  const insetY = Math.min(8, height / 2);
+  const middleX = x + width / 2;
+  const middleY = y + height / 2;
+  // Use the panel interior and edge midpoints, away from window corner chrome.
+  const samples = [[middleX, middleY], [middleX, y + insetY], [middleX, y + height - insetY],
+    [x + insetX, middleY], [x + width - insetX, middleY]];
+  return samples.every(([left, top]) => el.contains(document.elementFromPoint(left, top)))
+    ? { x, y, width, height } : null;
+}
+
+function WorkbenchPluginSurface({ visible }: { visible: boolean }) {
+  const target = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const el = target.current;
+    if (!visible || !el) return;
+    let live = true;
+    let frame = 0;
+    let last = '';
+    setError('');
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const bounds = visibleBounds(el);
+        const signature = JSON.stringify(bounds);
+        if (signature === last) return;
+        last = signature;
+        void surface(bounds ? { operation: 'bounds', bounds } : { operation: 'hide' }).then(() => {
+          if (live && last === signature) setError('');
+        }).catch(reason => {
+          if (live && last === signature) setError(String(reason));
+        });
+      });
+    };
+    const resize = new ResizeObserver(sync);
+    resize.observe(el);
+    const overlays = new MutationObserver(sync);
+    overlays.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'hidden', 'data-browser-obscured'] });
+    window.addEventListener('resize', sync);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      live = false;
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      overlays.disconnect();
+      window.removeEventListener('resize', sync);
+      document.removeEventListener('visibilitychange', sync);
+      void surface({ operation: 'hide' }).catch(() => {});
+    };
+  }, [visible, revision]);
+  return <div ref={target} className="workbench-plugin-workspace__surface">
+    {visible && error && <div className="workbench-plugin-workspace__status">
+      <p role="alert">插件界面显示失败。{error}</p>
+      <button type="button" className="workbench-control" onClick={() => setRevision(value => value + 1)}>重试</button>
+    </div>}
+  </div>;
+}
+
+export function WorkbenchPluginWorkspace({ entry, activeId, obscured }: {
+  entry: WorkbenchPluginEntry | undefined;
+  activeId: string | null | undefined;
+  obscured: boolean;
+}) {
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const id = entry?.id;
+  const ready = id !== undefined && id === activeId;
+  useEffect(() => {
+    if (!id || ready) return;
+    let live = true;
+    setError('');
+    const timer = window.setTimeout(() => { if (live) setError('插件界面未能打开。'); }, 12_000);
+    void surface({ operation: 'select', id }).catch(reason => {
+      if (live) setError(String(reason));
+    });
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, ready, revision]);
+  return <section className="workbench-plugin-workspace" aria-label={entry?.title ?? '插件管理'} inert={obscured}>
+    {entry ? <>
+      {!ready && (error
+        ? <div className="workbench-plugin-workspace__status"><p role="alert">{error}</p>
+          <button type="button" className="workbench-control" onClick={() => setRevision(value => value + 1)}>重试</button></div>
+        : <p className="workbench-plugin-workspace__status" role="status">正在打开{entry.title}…</p>)}
+      <WorkbenchPluginSurface visible={ready && !obscured} />
+    </> : <>
+      <header className="workbench-page-header" data-drawer-header="true"><h2 className="workbench-page-title">插件管理</h2></header>
+      <div className="workbench-plugin-workspace__management"><WorkbenchHarnessSettings mode="plugins" /></div>
+    </>}
+  </section>;
+}

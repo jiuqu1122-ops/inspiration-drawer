@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Tag, Star, FolderMinus, FolderOpen, Download, Copy,
-  Check, X, ShieldCheck, Film, Play, File as FileIcon, Link, StickyNote
+  Check, Ellipsis, X, ShieldCheck, Film, Play, File as FileIcon, Link, StickyNote
 } from 'lucide-react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -305,6 +305,7 @@ function BufferItemCard({
   const [isHovered, setIsHovered] = useState(false);
   const [isAnalysisHoverReady, setIsAnalysisHoverReady] = useState(false);
   const analysisHoverRef = useRef<ReturnType<typeof createDelayedHover> | null>(null);
+  const actionMenuRef = useRef<HTMLDivElement>(null);
   if (!analysisHoverRef.current) analysisHoverRef.current = createDelayedHover(setIsAnalysisHoverReady);
   useEffect(() => {
     analysisHoverRef.current?.leave();
@@ -646,12 +647,11 @@ function BufferItemCard({
   const isSmallCard = cardWidth < 200;
   const visualScale = Math.max(0.56, Math.min(1.16, (Number(cardWidth) || 320) / 320));
   const scaleSize = (value: number, min = 1) => Math.max(min, Math.round(value * visualScale));
-  const cardRadius = scaleSize(12, 8);
-  const panelRadius = scaleSize(16, 8);
-  const chipRadius = scaleSize(14, 7);
+  const cardRadius = 'var(--ui-radius-card)';
+  const chipRadius = 'var(--ui-radius-small)';
   const paletteDotSize = scaleSize(18, 10);
   const paletteGap = scaleSize(6, 4);
-  const btnClass = `${isSmallCard ? 'p-1 rounded-[7px]' : 'p-1.5 rounded-[8px]'} border border-white/55 bg-white/88 dark:border-stone-600/70 dark:bg-stone-800/90 backdrop-blur-xl text-stone-500 dark:text-stone-300 hover:text-stone-950 hover:bg-white dark:hover:bg-stone-700 dark:hover:text-white shadow-[0_2px_8px_rgba(0,0,0,0.08)] transition-all pointer-events-auto`;
+  const btnClass = `${isSmallCard ? 'p-1 rounded-[var(--ui-radius-control)]' : 'p-1.5 rounded-[var(--ui-radius-control)]'} border border-white/55 bg-white/88 dark:border-stone-600/70 dark:bg-stone-800/90 backdrop-blur-xl text-stone-500 dark:text-stone-300 hover:text-stone-950 hover:bg-white dark:hover:bg-stone-700 dark:hover:text-white shadow-[0_2px_8px_rgba(0,0,0,0.08)] transition-all pointer-events-auto`;
   const iconClass = isSmallCard ? 'w-3 h-3' : 'w-3.5 h-3.5';
   const hasCompactAiTerms = item.type === 'image'
     && (imageAnalysisTerms.length > 0 || imageAnalysisPalette.length > 0);
@@ -677,8 +677,9 @@ function BufferItemCard({
     containIntrinsicSize: `${Math.max(120, resolvedMediaHeight + 48)}px`,
     borderRadius: cardRadius,
   } : { borderRadius: cardRadius };
-  const roundedTopStyle = { borderTopLeftRadius: cardRadius, borderTopRightRadius: cardRadius };
-  const roundedBottomStyle = { borderBottomLeftRadius: cardRadius, borderBottomRightRadius: cardRadius };
+  const cardEdgeRadius = 'calc(var(--ui-radius-card) - var(--ui-stroke))';
+  const roundedTopStyle = { borderTopLeftRadius: cardEdgeRadius, borderTopRightRadius: cardEdgeRadius };
+  const roundedBottomStyle = { borderBottomLeftRadius: cardEdgeRadius, borderBottomRightRadius: cardEdgeRadius };
   const mediaFrameStyle: React.CSSProperties = mediaAspectRatio
     ? { aspectRatio: `${assetOriginalSize!.width} / ${assetOriginalSize!.height}`, ...roundedTopStyle }
     : { height: mediaHeight, ...roundedTopStyle };
@@ -810,6 +811,7 @@ function BufferItemCard({
 return (
     <motion.div
       data-asset-card="true"
+      data-asset-selected={Boolean(isSelectMode && isSelected)}
       layout={!optimizeLargeList}
       transition={optimizeLargeList ? { duration: 0.12 } : { layout: { type: 'tween', duration: isResizing ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }, default: { type: 'tween', duration: 0.2, ease: [0.16, 1, 0.3, 1] } }}
       initial={optimizeLargeList ? false : { opacity: 0, scale: 0.98 }} animate={{ opacity: 1, scale: 1 }} exit={optimizeLargeList ? undefined : { opacity: 0, scale: 0.98 }}
@@ -821,21 +823,36 @@ return (
       style={cardStyle}
     >
       {!isSelectMode && (
-        <div className="absolute bottom-0 right-0 w-7 h-7 cursor-nwse-resize z-[40] flex items-end justify-end p-2 opacity-0 group-hover:opacity-100 transition-opacity rounded-br-[22px]" style={{ borderBottomRightRadius: cardRadius }} onMouseDown={startResizingCard} title="拖动调整所有卡片尺寸">
+        <div className="absolute bottom-0 right-0 w-7 h-7 cursor-nwse-resize z-[40] flex items-end justify-end p-2 opacity-0 group-hover:opacity-100 transition-opacity rounded-br-[var(--ui-radius-dialog)]" style={{ borderBottomRightRadius: cardRadius }} onMouseDown={startResizingCard} title="拖动调整所有卡片尺寸">
           <svg viewBox="0 0 6 6" className="w-2.5 h-2.5 text-stone-400/80 dark:text-stone-500/80"><path d="M6 0 L6 6 L0 6 Z" fill="currentColor"/></svg>
         </div>
       )}
 
-      {isSelectMode && <div data-asset-selection-overlay="true" className="absolute inset-0 z-50 bg-black/[0.03] dark:bg-black/20 cursor-pointer flex items-start justify-end p-2.5" style={{ borderRadius: cardRadius }} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(e); }}><div className={`w-4 h-4 rounded-[5px] shadow-sm border flex items-center justify-center transition-colors ${isSelected ? 'bg-blue-600 border-blue-600' : 'border-stone-300 dark:border-stone-500 bg-white/90 dark:bg-stone-800/90'}`}>{isSelected && <Check className="w-3 h-3 text-white" strokeWidth={3} />}</div></div>}
+      {isSelectMode && <div data-asset-selection-overlay="true" className="absolute inset-0 z-50 bg-black/[0.03] dark:bg-black/20 cursor-pointer flex items-start justify-end p-2.5" style={{ borderRadius: cardRadius }} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(e); }}><div className={`w-4 h-4 rounded-[var(--ui-radius-small)] shadow-sm border flex items-center justify-center transition-colors ${isSelected ? 'bg-blue-600 border-blue-600' : 'border-stone-300 dark:border-stone-500 bg-white/90 dark:bg-stone-800/90'}`}>{isSelected && <Check className="w-3 h-3 text-white" strokeWidth={3} />}</div></div>}
 
-      {!isSelectMode && (
-        <div data-card-action-toolbar="true" data-no-drag="true" onPointerDown={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} className="absolute inset-x-2 top-2 z-[80] flex min-w-0 flex-wrap justify-end gap-1.5 opacity-0 transition-opacity group-hover:opacity-100 pointer-events-auto">
+      {!isSelectMode && <>
+        <button type="button" data-no-drag="true" className="drawer-asset-more" title="素材操作" aria-label={`素材操作 ${item.name || ''}`}
+          onPointerDown={event => event.stopPropagation()}
+          onClick={event => {
+            event.stopPropagation();
+            const menu = actionMenuRef.current;
+            if (!menu) return;
+            const { right, bottom } = event.currentTarget.getBoundingClientRect();
+            menu.style.left = `${Math.max(5, right - 155)}px`;
+            menu.style.top = `${Math.min(bottom + 4, window.innerHeight - 245)}px`;
+            menu.togglePopover();
+          }}><Ellipsis size={16} /></button>
+        <div ref={actionMenuRef} popover="auto" className="drawer-asset-menu" data-no-drag="true"
+          onPointerDown={event => event.stopPropagation()} onMouseDown={event => event.stopPropagation()}
+          onClickCapture={event => {
+            if ((event.target as Element).closest('button')) actionMenuRef.current?.hidePopover();
+          }}>
           <button
             onMouseDown={beginNewRemark}
             onClick={e => { e.preventDefault(); e.stopPropagation(); }} title="新增标签备注" className={btnClass}
-          ><Tag className={iconClass} /></button>
+          ><Tag className={iconClass} />添加备注</button>
 
-          <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); onTogglePin(); }} title={item.isQuickAccess ? "取消快速访问" : "固定到快速访问"} className={`${btnClass} ${item.isQuickAccess ? 'text-amber-500' : ''}`}><Star className={`${iconClass} ${item.isQuickAccess ? 'fill-amber-400 text-amber-500' : ''}`} /></button>
+          <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); onTogglePin(); }} title={item.isQuickAccess ? "取消快速访问" : "固定到快速访问"} className={`${btnClass} ${item.isQuickAccess ? 'text-amber-500' : ''}`}><Star className={`${iconClass} ${item.isQuickAccess ? 'fill-amber-400 text-amber-500' : ''}`} />{item.isQuickAccess ? '取消快速访问' : '固定到快速访问'}</button>
 
           {typeof onCreateFloatingNote === 'function' && (
             <button
@@ -845,7 +862,7 @@ return (
               onClick={(e) => { e.preventDefault(); e.stopPropagation(); onCreateFloatingNote(item); }}
               title="固定为桌面便签"
               className={`${btnClass} hover:text-amber-600`}
-            ><StickyNote className={iconClass} /></button>
+            ><StickyNote className={iconClass} />固定为便签</button>
           )}
 
           {item.folderId && (
@@ -853,19 +870,19 @@ return (
               onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRemoveFromFolder(); }}
               title="移出当前文件夹"
               className={`${btnClass} hover:text-amber-500`}
-            ><FolderMinus className={iconClass} /></button>
+            ><FolderMinus className={iconClass} />移出文件夹</button>
           )}
 
-          {canShowInFolder && <button onClick={handleShowInFolder} title="在文件夹中显示（原文件优先，丢失则定位缓存）" className={`${btnClass} hover:text-blue-600`}><FolderOpen className={iconClass} /></button>}
-          <button onClick={handleSaveFile} title="另存为文件" className={`${btnClass} hover:text-blue-500`}><Download className={iconClass} /></button>
-          <button type="button" data-no-drag="true" onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }} onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }} onClick={handleCopy} title="复制 (Ctrl+C)" className={`${btnClass} hover:text-emerald-600`}>{copied ? <Check className={`${iconClass} text-emerald-500`} /> : <Copy className={iconClass} />}</button>
+          {canShowInFolder && <button onClick={handleShowInFolder} title="在文件夹中显示（原文件优先，丢失则定位缓存）" className={`${btnClass} hover:text-blue-600`}><FolderOpen className={iconClass} />在文件夹中显示</button>}
+          <button onClick={handleSaveFile} title="另存为文件" className={`${btnClass} hover:text-blue-500`}><Download className={iconClass} />另存为</button>
+          <button type="button" data-no-drag="true" onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }} onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }} onClick={handleCopy} title="复制 (Ctrl+C)" className={`${btnClass} hover:text-emerald-600`}>{copied ? <Check className={`${iconClass} text-emerald-500`} /> : <Copy className={iconClass} />}复制</button>
           <button
             onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRemove(); }}
             title={item.isQuickAccess ? "该项目已锁定保护" : "删除"}
             className={`${btnClass} ${item.isQuickAccess ? 'text-amber-500 dark:text-amber-400 cursor-default opacity-80 hover:text-amber-500' : 'hover:text-red-600'}`}
-          >{item.isQuickAccess ? <ShieldCheck className={iconClass} /> : <X className={iconClass} />}</button>
+          >{item.isQuickAccess ? <ShieldCheck className={iconClass} /> : <X className={iconClass} />}{item.isQuickAccess ? '已锁定保护' : '删除'}</button>
         </div>
-      )}
+      </>}
 
       {item.type === 'image' && (
         <div data-asset-media="true" className="relative w-full overflow-hidden" style={mediaFrameStyle}>
@@ -891,24 +908,13 @@ return (
               原文件暂不可用
             </div>
           )}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-[20] bg-gradient-to-b from-black/50 via-black/16 to-transparent px-3 pb-7 pt-2.5" style={roundedTopStyle}>
-            <div className="min-w-0 pr-12">
-              <div
-                data-asset-title="true"
-                className="truncate text-[11px] font-medium leading-4 text-white/95 drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]"
-                title={imageDisplayName}
-              >
-                {imageDisplayName}
-              </div>
-            </div>
-          </div>
         </div>
       )}
 
       {item.type === 'video' && (
         <div
           data-asset-media="true"
-          className="relative w-full group/video cursor-pointer bg-stone-900 rounded-t-[22px] overflow-hidden"
+          className="relative w-full group/video cursor-pointer bg-stone-900 rounded-t-[var(--ui-radius-dialog)] overflow-hidden"
           style={mediaFrameStyle}
           onClick={(e) => { e.preventDefault(); e.stopPropagation(); !isSelectMode && onVideoClick?.(item); }}
           title="悬停预览，点击在抽屉内播放"
@@ -941,20 +947,9 @@ return (
               )}
             />
           ) : <div className="w-full h-full bg-gradient-to-br from-stone-800 to-stone-900 flex items-center justify-center"><Film className="w-12 h-12 text-stone-700/60" /></div>}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-[20] bg-gradient-to-b from-black/50 via-black/16 to-transparent px-3 pb-7 pt-2.5" style={roundedTopStyle}>
-            <div className="min-w-0 pr-12">
-              <div
-                data-asset-title="true"
-                className="truncate text-[11px] font-medium leading-4 text-white/95 drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]"
-                title={videoDisplayName}
-              >
-                {videoDisplayName}
-              </div>
-            </div>
-          </div>
           {!canPreviewVideoInline && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/10 transition-colors group-hover/video:bg-black/20">
-              <div className="flex h-10 w-10 items-center justify-center rounded-[16px] border border-white/20 bg-white/20 text-white shadow-lg backdrop-blur-md transition-transform group-hover/video:scale-105">
+              <div className="flex h-10 w-10 items-center justify-center rounded-[var(--ui-radius-panel)] border border-white/20 bg-white/20 text-white shadow-lg backdrop-blur-md transition-transform group-hover/video:scale-105">
                 <Play className="ml-0.5 h-4 w-4 fill-white opacity-90" />
               </div>
             </div>
@@ -963,8 +958,11 @@ return (
       )}
 
       {isInlineMediaCard && (
-        <div data-asset-metadata="true" className="flex h-9 shrink-0 items-center justify-between gap-2 border-t border-stone-200/80 bg-white px-3 text-[11px] text-stone-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400">
-          <span className="min-w-0 truncate font-medium tabular-nums">
+        <div data-asset-metadata="true" className="flex min-h-9 shrink-0 flex-col justify-center border-t border-stone-200/80 bg-white px-2.5 text-[11px] text-stone-500 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400">
+          <span data-asset-title="true" className="truncate" title={item.type === 'image' ? imageDisplayName : videoDisplayName}>
+            {item.type === 'image' ? imageDisplayName : videoDisplayName}
+          </span>
+          <span className="truncate tabular-nums">
             {assetTypeLabel}{assetOriginalSize ? ` · ${assetOriginalSize.width} × ${assetOriginalSize.height}` : ''}
           </span>
         </div>
@@ -1011,7 +1009,7 @@ return (
                     }
                   }}
                   placeholder="编辑文本内容..."
-                  className="min-h-[96px] w-full resize-y rounded-[14px] border border-stone-200 bg-stone-50/80 p-2.5 text-xs leading-5 text-stone-700 outline-none transition-colors placeholder:text-stone-500 focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/10 dark:border-stone-700 dark:bg-stone-900/45 dark:text-stone-200 dark:placeholder:text-stone-400 dark:focus:border-blue-500/55 dark:focus:bg-stone-900"
+                  className="min-h-[96px] w-full resize-y rounded-[var(--ui-radius-panel)] border border-stone-200 bg-stone-50/80 p-2.5 text-xs leading-5 text-stone-700 outline-none transition-colors placeholder:text-stone-500 focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/10 dark:border-stone-700 dark:bg-stone-900/45 dark:text-stone-200 dark:placeholder:text-stone-400 dark:focus:border-blue-500/55 dark:focus:bg-stone-900"
                 />
                 <div className="text-[10px] text-stone-400 dark:text-stone-500">Ctrl + Enter 保存，Esc 取消；失焦自动保存</div>
               </div>
@@ -1020,7 +1018,7 @@ return (
                 onClick={handleOpenSourceUrl}
                 onDoubleClick={startTextEditFromCard}
                 title="单击打开网址，双击编辑文本"
-                className="group/link flex items-center gap-2 text-left rounded-[16px] bg-sky-50/80 dark:bg-sky-900/20 border border-sky-100 dark:border-sky-800/40 px-3 py-2 hover:bg-sky-100 dark:hover:bg-sky-900/35 transition-colors"
+                className="group/link flex items-center gap-2 text-left rounded-[var(--ui-radius-panel)] bg-sky-50/80 dark:bg-sky-900/20 border border-sky-100 dark:border-sky-800/40 px-3 py-2 hover:bg-sky-100 dark:hover:bg-sky-900/35 transition-colors"
               >
                 <Link className="w-4 h-4 text-sky-500 dark:text-sky-400 shrink-0" />
                 <span className="text-xs font-medium text-sky-700 dark:text-sky-300 leading-relaxed truncate underline-offset-2 group-hover/link:underline">{webSourceUrl}</span>
@@ -1028,7 +1026,7 @@ return (
             ) : (
               <p className={`text-xs text-stone-600 dark:text-stone-300 leading-relaxed ${isExpanded ? 'whitespace-pre-wrap' : 'line-clamp-5'}`}>{item.content}</p>
             )}
-            {!isEditingText && !isUrlText && isLongText && <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); setIsExpanded(!isExpanded); }} className="relative z-10 mt-1.5 inline-flex w-fit shrink-0 self-start rounded-[8px] px-2 py-1 text-left text-[11px] font-semibold text-black transition-colors hover:bg-stone-100 hover:text-black dark:text-white dark:hover:bg-white/10 dark:hover:text-white">{isExpanded ? '收起全文' : '展开阅读全文...'}</button>}
+            {!isEditingText && !isUrlText && isLongText && <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); setIsExpanded(!isExpanded); }} className="relative z-10 mt-1.5 inline-flex w-fit shrink-0 self-start rounded-[var(--ui-radius-control)] px-2 py-1 text-left text-[11px] font-semibold text-black transition-colors hover:bg-stone-100 hover:text-black dark:text-white dark:hover:bg-white/10 dark:hover:text-white">{isExpanded ? '收起全文' : '展开阅读全文...'}</button>}
             </div>
           )}
         </div>
@@ -1048,7 +1046,7 @@ return (
             exit={{ height: 0, opacity: 0 }}
             transition={{ type: 'tween', duration: 0.14, ease: 'easeOut' }}
           >
-            <div className="rounded-[16px] border border-stone-200/70 dark:border-stone-700/60 bg-stone-50/75 dark:bg-stone-900/28 px-2.5 py-2 shadow-sm" style={{ borderRadius: panelRadius }}>
+            <div className="rounded-[var(--ui-radius-control)] border border-stone-200/70 dark:border-stone-700/60 bg-stone-50/75 dark:bg-stone-900/28 px-2.5 py-2 shadow-sm">
               {imageAnalysisPalette.length > 0 && (
                 <div className="flex items-center" style={{ gap: paletteGap }}>
                   {imageAnalysisPalette.map((swatch) => (
@@ -1085,7 +1083,7 @@ return (
           <motion.div
             key={`remark-editor-${editingRemarkIndex ?? 'new'}`}
             initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ type: 'tween', duration: 0.14, ease: 'easeOut' }}
-            className="overflow-hidden rounded-b-[22px] will-change-transform mt-auto shrink-0" style={roundedBottomStyle} onClick={e => { e.preventDefault(); e.stopPropagation(); }}
+            className="overflow-hidden rounded-b-[var(--ui-radius-dialog)] will-change-transform mt-auto shrink-0" style={roundedBottomStyle} onClick={e => { e.preventDefault(); e.stopPropagation(); }}
           >
             <div className="px-3 pb-3 pt-1">
               <textarea
@@ -1104,7 +1102,7 @@ return (
                 }}
                 placeholder="新增标签备注..."
                 rows={3}
-                className="min-h-[72px] max-h-40 w-full resize-y whitespace-pre-wrap break-words rounded-[14px] border border-stone-200 bg-stone-50/85 p-2 text-xs leading-5 text-stone-800 outline-none transition-colors placeholder:text-stone-500 focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/10 dark:border-stone-700 dark:bg-stone-900/60 dark:text-stone-100 dark:placeholder:text-stone-400 dark:focus:border-blue-500/55 dark:focus:bg-stone-900"
+                className="min-h-[72px] max-h-40 w-full resize-y whitespace-pre-wrap break-words rounded-[var(--ui-radius-panel)] border border-stone-200 bg-stone-50/85 p-2 text-xs leading-5 text-stone-800 outline-none transition-colors placeholder:text-stone-500 focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/10 dark:border-stone-700 dark:bg-stone-900/60 dark:text-stone-100 dark:placeholder:text-stone-400 dark:focus:border-blue-500/55 dark:focus:bg-stone-900"
                 style={{ borderRadius: chipRadius }}
               />
             </div>
@@ -1115,7 +1113,7 @@ return (
           <motion.div
             key="remark-display"
             initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ type: 'tween', duration: 0.14, ease: 'easeOut' }}
-            className="overflow-hidden rounded-b-[22px] will-change-transform mt-auto shrink-0"
+            className="overflow-hidden rounded-b-[var(--ui-radius-dialog)] will-change-transform mt-auto shrink-0"
             style={roundedBottomStyle}
           >
             <div className="px-3 pb-3 pt-1">
@@ -1123,7 +1121,7 @@ return (
                 {shouldShowRemarkToggle && (
                   <button
                     type="button"
-                    className="absolute right-0 top-0 z-10 flex h-6 w-6 items-center justify-center rounded-[8px] border border-stone-200 bg-white text-stone-500 shadow-none transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400 dark:hover:border-blue-500/35 dark:hover:bg-blue-400/10 dark:hover:text-blue-300"
+                    className="absolute right-0 top-0 z-10 flex h-6 w-6 items-center justify-center rounded-[var(--ui-radius-control)] border border-stone-200 bg-white text-stone-500 shadow-none transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400 dark:hover:border-blue-500/35 dark:hover:bg-blue-400/10 dark:hover:text-blue-300"
                     onClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -1146,7 +1144,7 @@ return (
                     <button
                       key={`${index}-${remark.slice(0, 24)}`}
                       type="button"
-                      className={`inline-flex max-w-full min-w-0 items-start gap-1.5 rounded-[14px] border px-2.5 py-1.5 text-left shadow-sm transition-colors ${
+                      className={`inline-flex max-w-full min-w-0 items-start gap-1.5 rounded-[var(--ui-radius-panel)] border px-2.5 py-1.5 text-left shadow-sm transition-colors ${
                         editingRemarkIndex === index && isEditingRemark
                           ? 'border-blue-300 bg-blue-50 dark:border-blue-500/55 dark:bg-blue-400/12'
                           : 'border-stone-200 bg-stone-50 hover:border-blue-200 hover:bg-blue-50/70 dark:border-stone-700 dark:bg-stone-800/70 dark:hover:border-blue-500/35 dark:hover:bg-blue-400/10'

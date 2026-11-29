@@ -24,6 +24,42 @@ describe('Chat tool-result compaction', () => {
     expect(serializeChatToolResult(compacted).length).toBeLessThan(11_000);
   });
 
+  it('carries native provenance through the local receipt and provider compaction', () => {
+    const document = { title: 'Download report', url: 'https://example.com/report.pdf' };
+    const source = {
+      results: [
+        { title: 'Report page', url: 'https://example.com/report', content: 'Visible report text.',
+          readStatus: 'read', readNote: 'selected_excerpt', publishedAt: null, documentLinks: [document] },
+        { title: 'Indexed title', url: 'https://example.com/indexed', snippet: 'Index summary',
+          content: 'Unexpected text', readStatus: 'discovery_only', readNote: 'document_links_only',
+          documentLinks: [document, { title: 'Local file', url: 'file:///private.pdf' }] },
+        { title: 'Unrelated page', url: 'https://example.com/unrelated', readStatus: 'discovery_only', readNote: 'no_query_overlap' },
+        { title: 'Legacy result', url: 'https://example.com/legacy', snippet: 'Historical snippet' },
+      ],
+    };
+    const receipt = compactChatToolResult('web_search', source);
+    const provider = compactChatToolResultForProvider('web_search', receipt);
+    const expected = { results: [
+      { title: 'Report page', url: 'https://example.com/report', content: 'Visible report text.',
+        readStatus: 'read', readNote: 'selected_excerpt', publishedAt: null, documentLinks: [document] },
+      { title: 'Indexed title', url: 'https://example.com/indexed', snippet: 'Index summary',
+        readStatus: 'discovery_only', readNote: 'document_links_only', leadOnly: true, documentLinks: [document] },
+      { title: 'Legacy result', url: 'https://example.com/legacy', snippet: 'Historical snippet' },
+    ] };
+    expect(JSON.parse(serializeChatToolResult(receipt))).toEqual(expected);
+    expect(JSON.parse(serializeChatToolResult(provider))).toEqual(expected);
+  });
+
+  it('excludes off-topic results before applying the result limit and preserves old errors', () => {
+    const offTopic = Array.from({ length: 5 }, (_, i) => ({
+      title: 'Off-topic hit', url: `https://example.com/off-topic/${i}`, readStatus: 'discovery_only', readNote: 'no_query_overlap',
+    }));
+    const relevant = { title: 'Relevant page', url: 'https://example.com/relevant', readStatus: 'read', content: 'Article.' };
+    expect(compactChatToolResult('web_search', { results: offTopic })).toMatchObject({ results: [] });
+    expect(compactChatToolResult('web_search', { results: [...offTopic, relevant] })).toMatchObject({ results: [relevant] });
+    expect(compactChatToolResult('web_search', { error: 'index unavailable' })).toMatchObject({ error: 'index unavailable', results: [] });
+  });
+
   it('keeps batch media usable locally while hiding paths and inline data from the provider', () => {
     const source = {
       ok: true,

@@ -1,6 +1,13 @@
 use crate::db::connection::open_connection;
 use crate::repositories::chat_repository::*;
 
+mod attachment_page;
+pub(crate) use attachment_page::{
+    attachment_pdf_snapshot, confirm_version, extract_office_attachment, file_attachment_version,
+    open_attachment, open_user_file_attachment, read_attachment_page, AttachmentFileVersion,
+    ChatAttachmentPage,
+};
+
 fn repository(app_handle: &tauri::AppHandle) -> Result<ChatRepository, String> {
     Ok(ChatRepository::new(open_connection(app_handle)?).with_memory_notifier(app_handle.clone()))
 }
@@ -24,7 +31,13 @@ pub fn upsert_conversation(
 }
 
 pub fn delete_conversation(app_handle: tauri::AppHandle, id: String) -> Result<bool, String> {
-    repository(&app_handle)?.delete_conversation(&id)
+    let directory = crate::agent::desktop_harness::dsh_turn::conversation_reviews(&app_handle, &id)?;
+    let removed = repository(&app_handle)?.delete_conversation(&id)?;
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => Ok(removed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(removed),
+        Err(e) => Err(format!("清理本轮文件变更记录时出错：{e}")),
+    }
 }
 
 pub fn list_messages(
@@ -37,8 +50,10 @@ pub fn list_messages(
 pub fn upsert_message(
     app_handle: tauri::AppHandle,
     message: ChatMessageRecord,
+    replace_assistant: bool,
 ) -> Result<ChatMessageRecord, String> {
-    repository(&app_handle)?.upsert_message(message)
+    let repo = repository(&app_handle)?;
+    if replace_assistant { repo.replace_assistant_message(message) } else { repo.upsert_message(message) }
 }
 
 pub fn upsert_attachment(

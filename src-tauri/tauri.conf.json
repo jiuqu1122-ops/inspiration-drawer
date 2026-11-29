@@ -1,45 +1,28 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Inspiration Drawer",
-  "version": "9.0.8",
+  "version": "10.0.0",
   "identifier": "com.inspirationdrawer.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:chat-harness && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "label": "edge",
-        "title": "灵感抽屉-触发条",
-        "width": 20,
-        "height": 800,
-        "minWidth": 1,
-        "minHeight": 1,
-        "resizable": false,
-        "fullscreen": false,
-        "transparent": true,
-        "decorations": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "visible": false,
-        "shadow": false,
-        "dragDropEnabled": false
-      },
-      {
         "label": "main",
-        "title": "灵感抽屉",
-        "width": 960,
-        "height": 800,
+        "title": "灵感harness",
+        "width": 1280,
+        "height": 920,
         "minWidth": 880,
         "minHeight": 560,
         "resizable": false,
         "fullscreen": false,
         "transparent": true,
         "decorations": false,
-        "alwaysOnTop": true,
+        "alwaysOnTop": false,
         "skipTaskbar": true,
         "visible": false,
         "shadow": false,
@@ -118,6 +101,7 @@
     "resources": {
       "../cloudflared.exe": "cloudflared.exe",
       "../browser-extension/build/": "browser-extension/",
+      "resources/chat-harness/": "chat-harness/",
       "resources/rhino-headless/": "rhino-headless/"
     },
     "icon": [
@@ -134,6 +118,7 @@
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "windows/installer-hooks.nsh",
+        "installerIcon": "icons/icon.ico",
         "languages": [
           "SimpChinese",
           "English"

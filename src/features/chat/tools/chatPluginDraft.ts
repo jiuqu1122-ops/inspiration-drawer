@@ -1,0 +1,229 @@
+import { invoke } from '@tauri-apps/api/core';
+import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
+import { drawerBundlesChanged, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+
+export const CREATE_DSH_PLUGIN = 'create_dsh_plugin';
+export const PLUGIN_DRAFT_REPAIR = 'plugin_draft_repair';
+export const MAX_PLUGIN_DRAFT_REPAIRS = 2;
+export const UNSAVED_PLUGIN_DRAFT = '这次还没生成可保存的插件包，现有插件未改动。';
+
+type DraftIssue = { section: 'draft' | 'source' | 'panel'; line?: number; message: string };
+export class ChatPluginDraftRepairError extends Error {
+  constructor(public readonly issue: DraftIssue) {
+    super(issue.message);
+  }
+}
+
+const legacySyntaxError = /插件(界面|源码)的 JavaScript 语法有误/u;
+
+export function isInternalPluginRepair(call: ChatToolCall) {
+  if (call.status !== 'error' || (call.toolName !== CREATE_DSH_PLUGIN && call.toolName !== 'finish_task')) return false;
+  const result = parseChatToolResult(call.resultJson ?? '') as { kind?: unknown; error?: unknown } | null;
+  return result?.kind === PLUGIN_DRAFT_REPAIR || (call.toolName === CREATE_DSH_PLUGIN
+    && typeof result?.error === 'string' && legacySyntaxError.test(result.error));
+}
+const packageName = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const callbackName = /^[a-z][\w-]{0,63}$/i;
+const callbackToolField = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' };
+
+export const chatPluginDraftTool = {
+  type: 'function' as const,
+  function: {
+    name: CREATE_DSH_PLUGIN,
+    description: 'Propose a new installable plugin for 灵感抽屉 using its DeepSeek Harness runtime. Use only when the user wants the plugin built and 灵感抽屉 is established as its host by the latest request or relevant conversation. If the host is unclear, ask before proposing a bundle. For a reference-based panel, first inspect the supplied screenshots or call read_ui_design_guidance with the supplied website address. Implement the requested regions, states and interactions before packaging. A valid package is not proof of visual or functional testing. Use complete code: panel for an embedded page or visual controls, source for tools callable from Chat, or both. The host chooses the destination and lets the user save the package or save and install it from the same confirmation. Use the actual receipt to report the outcome.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      required: ['name', 'description'],
+      properties: {
+        name: { type: 'string', pattern: packageName.source, description: 'New lowercase npm package name using only letters, digits and hyphens. Do not reuse an existing bundle name.' },
+        description: { type: 'string', minLength: 1, maxLength: 300, description: 'The concrete purpose of this Harness plugin.' },
+        source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Optional host-side JavaScript ESM for Chat tools. Export const inject = ["tools"] and export function apply(ctx). Register with ctx.tools.register({name,description,parameters,output,execute}); parameters are field schemas, output has a schema and render(_args,value) returning text blocks. No external dependencies or Markdown fences.' },
+        panel: {
+          type: 'object', additionalProperties: false, required: ['title', 'source'],
+          description: 'Optional embedded plugin page. The host registers the sidebar entry and page.',
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: 60, description: 'The short visible name for the plugin sidebar and page.' },
+            source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences or trailing semicolon. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
+          },
+        },
+        readme: { type: 'string', minLength: 1, maxLength: 2400, description: 'Optional Markdown explaining the input, behavior, example and expected output.' },
+        drawer: {
+          type: 'object', additionalProperties: false, required: ['version'],
+          description: 'Optional native integration. Draft entries are available in Drawer UI. Optional observer/reviewer tool names must be registered by this same source module. After a user enables project callbacks, each receives phase, workspace, conversationId, requestId, receipts. Return an object with optional feedback and (review only) needsReview. This is a diagnostic callback, with no user approvals or commands delegated inside it.',
+          properties: {
+            version: { type: 'integer', enum: [1] }, observeTool: callbackToolField, reviewTool: callbackToolField,
+            entries: { type: 'array', maxItems: 8, items: { type: 'object', additionalProperties: false,
+              required: ['id', 'label', 'placement', 'prompt'], properties: { id: callbackToolField,
+                label: { type: 'string', maxLength: 50 }, placement: { type: 'string', enum: ['sidebar', 'composer', 'menu'] },
+                prompt: { type: 'string', maxLength: 1200, description: 'Draft text inserted only when the user clicks this entry.' } } } },
+          },
+        },
+      },
+    },
+  },
+};
+
+const validText = (value: unknown, length: number, bytes: number): value is string => typeof value === 'string'
+  && !!value.trim() && !value.includes('\0') && value.length <= length && new TextEncoder().encode(value).length <= bytes;
+
+function validateDrawerDeclaration(value: unknown) {
+  if (value === undefined) return undefined;
+  const invalid = () => new ChatPluginDraftRepairError({ section: 'draft', message: '请使用有效的原生插件入口和回调声明。' });
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+  const { version, observeTool, reviewTool, entries = [], ...extra } = value as Record<string, unknown>;
+  if (version !== 1 || Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
+    || [observeTool, reviewTool].some(tool => tool !== undefined && (typeof tool !== 'string' || !callbackName.test(tool)))) throw invalid();
+  const seen = new Set<string>();
+  const checked = entries.map((entry): NativePluginEntry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw invalid();
+    const { id, label, placement, prompt, ...extra } = entry;
+    if (Object.keys(extra).length || typeof id !== 'string' || !callbackName.test(id) || seen.has(id)
+      || !validText(label, 50, 200) || !validText(prompt, 1200, 4800) || !['sidebar', 'composer', 'menu'].includes(placement)) throw invalid();
+    seen.add(id);
+    return { id, label: label.trim(), placement, prompt: prompt.trim() };
+  });
+  return { version: 1, ...(typeof observeTool === 'string' && { observeTool }), ...(typeof reviewTool === 'string' && { reviewTool }), entries: checked };
+}
+
+export function validateChatPluginDraft(args: Record<string, unknown>) {
+  const { name, description, source, readme, panel } = args;
+  const drawer = validateDrawerDeclaration(args.drawer);
+  if (Object.keys(args).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
+    || typeof name !== 'string' || !packageName.test(name)
+    || !validText(description, 300, 900) || (source !== undefined && !validText(source, 32000, 64000))
+    || (source === undefined && ((panel === undefined && !drawer?.entries.length) || drawer?.observeTool || drawer?.reviewTool))
+    || (readme !== undefined && !validText(readme, 2400, 8000))) throw new ChatPluginDraftRepairError({ section: 'draft', message: '请提供合法的包名、用途和完整的工具或界面源码。只使用工具声明中的字段并遵守长度限制。' });
+  let checkedPanel: { title: string; source: string } | undefined;
+  if (panel !== undefined) {
+    if (!panel || typeof panel !== 'object' || Array.isArray(panel)) {
+      throw new ChatPluginDraftRepairError({ section: 'panel', message: 'panel 必须是包含 title 和 source 的对象。' });
+    }
+    const { title, source: panelSource } = panel as Record<string, unknown>;
+    if (Object.keys(panel).some(key => key !== 'title' && key !== 'source')
+      || !validText(title, 60, 180) || !validText(panelSource, 32000, 64000)
+      || !/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
+      throw new ChatPluginDraftRepairError({ section: 'panel', message: '请提供标题和完整的 function Panel(...) 主体。去掉 JSX、模块导入和 Markdown 代码围栏。' });
+    }
+    checkedPanel = { title, source: panelSource };
+  }
+  return { name, description, ...(source !== undefined && { source }), ...(readme !== undefined && { readme }),
+    ...(checkedPanel && { panel: checkedPanel }), ...(drawer && { drawer }) };
+}
+
+export async function getChatPluginDraftWorkspace(conversationId: string) {
+  return invoke<string>('desktop_harness_capability', {
+    conversationId, request: { operation: 'plugin_draft_workspace' },
+  });
+}
+
+type PluginDraftContext = Pick<ChatToolExecutionContext, 'conversationId' | 'messageId' | 'toolCallId' | 'signal'>;
+
+function callPluginDraft<T>(operation: 'plugin_draft_prepare' | 'plugin_draft_create',
+  draft: ReturnType<typeof validateChatPluginDraft>, project: string, context: PluginDraftContext) {
+  const { conversationId, messageId, toolCallId: callId, signal } = context;
+  signal?.throwIfAborted();
+  if (!callId) throw new Error('插件草稿缺少有效的聊天调用。');
+  return invoke<T>('desktop_harness_capability', { conversationId, request: {
+    operation, messageId, callId, expectedRoot: project, draft,
+  } });
+}
+
+export async function prepareChatPluginDraft(draft: ReturnType<typeof validateChatPluginDraft>, project: string, context: PluginDraftContext) {
+  let proposal: { prepared: boolean; repair?: DraftIssue };
+  try {
+    proposal = await callPluginDraft<typeof proposal>('plugin_draft_prepare', draft, project, context);
+  } catch (reason) {
+    const legacy = legacySyntaxError.exec(String(reason));
+    if (legacy) throw new ChatPluginDraftRepairError({ section: legacy[1] === '界面' ? 'panel' : 'source', message: 'JavaScript 语法有误，请重新检查完整源码。' });
+    throw reason;
+  }
+  if (proposal?.prepared === false && proposal.repair) throw new ChatPluginDraftRepairError(proposal.repair);
+  if (proposal?.prepared !== true) throw new Error('未能准备这个插件草稿，请重新发起。');
+}
+
+export type ChatPluginDraftReceipt = {
+  saved: true;
+  name: string;
+  version: string;
+  panelTitle?: string;
+  installSpec: string;
+  files: ChatGeneratedFile[];
+  installation?: { installed: boolean; message: string };
+};
+
+export function describeSavedChatPlugin(call: ChatToolCall) {
+  if (call.toolName !== CREATE_DSH_PLUGIN || call.status !== 'completed') return;
+  const receipt = parseChatToolResult(call.resultJson ?? '') as Partial<ChatPluginDraftReceipt> | null;
+  if (receipt?.saved !== true || typeof receipt.name !== 'string' || !packageName.test(receipt.name)
+    || typeof receipt.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(receipt.version)) return;
+  const draft = parseChatToolResult(call.argumentsJson) as {
+    name?: unknown; description?: unknown; drawer?: { entries?: unknown };
+  } | null;
+  const entries = draft?.name === receipt.name && Array.isArray(draft.drawer?.entries)
+    ? (draft.drawer.entries as Partial<NativePluginEntry>[]).slice(0, 8).flatMap(entry =>
+      typeof entry?.label === 'string' && ['sidebar', 'composer', 'menu'].includes(entry.placement ?? '')
+        ? [{ label: entry.label.slice(0, 50), placement: entry.placement }]
+        : [])
+    : [];
+  return {
+    name: receipt.name,
+    version: receipt.version,
+    saved: true,
+    installationReceipt: typeof receipt.installation?.message === 'string' ? receipt.installation.message.slice(0, 200) : undefined,
+    description: draft?.name === receipt.name && typeof draft.description === 'string' ? draft.description.slice(0, 300) : undefined,
+    nativeDraftEntries: entries,
+  };
+}
+
+export function isChatPluginArchive(file: ChatGeneratedFile) {
+  const archiveId = /^plugin-draft-([a-f0-9]{20})$/u.exec(file.id)?.[1];
+  return Boolean(archiveId && file.format === 'tgz' && /^[a-z0-9][a-z0-9-]{1,47}-0\.1\.0\.tgz$/u.test(file.name)
+    && /^[A-Za-z]:[\\/]/u.test(file.path) && file.path.replace(/\\/g, '/').endsWith(`/dsh-plugins/${archiveId}/${file.name}`));
+}
+
+export async function installChatPluginArchive(file: ChatGeneratedFile): Promise<NonNullable<ChatPluginDraftReceipt['installation']>> {
+  if (!isChatPluginArchive(file)) throw new Error('无法识别这个聊天插件包。');
+  const result = await invoke<{ application: string; enabled?: boolean; error?: { message?: string; diagnostic?: string } }>(
+    'desktop_harness_capability', { request: { operation: 'plugin_install_authored', archiveId: file.id.slice('plugin-draft-'.length), path: file.path } },
+  );
+  if (typeof window !== 'undefined' && ['applied', 'already-installed', 'overridden'].includes(result?.application)) {
+    window.dispatchEvent(new Event(drawerBundlesChanged));
+  }
+  switch (result?.application) {
+    case 'applied': return { installed: true, message: '已安装并启用，可在侧边栏「插件」使用。' };
+    case 'already-installed': return { installed: true, message: result.enabled ? '插件已安装，可在侧边栏「插件」使用。' : '插件已安装，目前已停用。' };
+    case 'restart-required': return { installed: true, message: '插件已安装，重启后生效。' };
+    case 'overridden': return { installed: true, message: '插件配置已保存，请在插件管理中查看启用状态。' };
+    case 'cancelled': return { installed: false, message: '安装已取消。' };
+    default: throw new Error(result?.error?.diagnostic || result?.error?.message || '未收到有效的插件安装回执。');
+  }
+}
+
+export async function executeChatPluginDraft(args: Record<string, unknown>, context: ChatToolExecutionContext): Promise<ChatPluginDraftReceipt> {
+  const { approvedPluginDraftRoot } = context;
+  if (!approvedPluginDraftRoot) throw new Error('请先确认插件草稿和保存工作区。');
+  const draft = validateChatPluginDraft(args);
+  const receipt = await callPluginDraft<ChatPluginDraftReceipt>('plugin_draft_create', draft, approvedPluginDraftRoot, context);
+  const file = receipt?.files?.[0];
+  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== '0.1.0' || receipt.files?.length !== 1
+    || receipt.panelTitle !== draft.panel?.title.trim()
+    || file?.name !== `${receipt.name}-${receipt.version}.tgz` || file.format !== 'tgz'
+    || typeof file.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(file.path)
+    || receipt.installSpec !== `file:${file.path}`) throw new Error('没有收到有效的插件包保存回执，请检查工作区。');
+  if (!context.installPluginDraft) return receipt;
+  try {
+    context.signal?.throwIfAborted();
+    return { ...receipt, installation: await installChatPluginArchive(file) };
+  } catch (reason) {
+    return { ...receipt, installation: { installed: false, message: `安装未完成。${reason instanceof Error ? reason.message : String(reason)}` } };
+  }
+}
+
+export function chatPluginDraftReceiptText(receipt: ChatPluginDraftReceipt) {
+  return [
+    `已保存插件包 **${receipt.name}**，版本 ${receipt.version}。`,
+    ...(receipt.installation ? [receipt.installation.message] : []),
+    ...(!receipt.installation?.installed ? ['点击下方文件卡的「安装插件」即可安装并启用。'] : []),
+    ...(receipt.panelTitle ? [`启用后，可从侧边栏「插件」打开「${receipt.panelTitle}」。`] : []),
+  ].join('\n\n');
+}

@@ -2,6 +2,7 @@ pub mod chat_prototypes;
 pub mod assets;
 pub mod canvas;
 pub mod chat;
+pub mod chat_agent_knowledge;
 pub mod chat_files;
 pub mod chat_svg;
 pub mod chat_presentation;

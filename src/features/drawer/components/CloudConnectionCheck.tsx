@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { Activity, Copy } from 'lucide-react';
 import { useState } from 'react';
 
 type ConnectionProbe = {
@@ -31,17 +32,16 @@ export function CloudConnectionCheck() {
       setMessage('已复制检测结果');
     } catch { setMessage('复制失败，可截图发给支持人员。'); }
   };
-  return <div className="mt-3 text-[11px] leading-5 text-stone-500 dark:text-stone-400">
-    <div className="flex flex-wrap items-center gap-2">
-      <button type="button" disabled={checking} onClick={() => void check()}
-        className="rounded-lg border border-stone-200 px-2.5 py-1 hover:bg-stone-50 disabled:opacity-45 dark:border-stone-600 dark:hover:bg-stone-700">
-        {checking ? '正在检测…' : '检测云端连接'}
+  return <div className="workbench-account__connection">
+    <div className="workbench-account__actions">
+      <button type="button" disabled={checking} onClick={() => void check()} className="workbench-account__button">
+        <Activity /> {checking ? '正在检测…' : '检测云端连接'}
       </button>
       {result.length > 0 && <button type="button" onClick={() => void copy()}
-        className="rounded-lg px-2 py-1 hover:bg-stone-50 dark:hover:bg-stone-700">复制结果</button>}
+        className="workbench-account__button"><Copy /> 复制结果</button>}
     </div>
-    <div role="status">
-      {result.map(probe => <p key={probe.route} className="mt-1 tabular-nums">{probeSummary(probe)}</p>)}
+    <div className="workbench-account__connection-result" role="status">
+      {result.map(probe => <p key={probe.route}>{probeSummary(probe)}</p>)}
       {result.some(probe => !probe.error) && <p>检测的是云端入口。生成任务仍可能在上传或等待结果时超时。</p>}
       {message && <p>{message}</p>}
     </div>

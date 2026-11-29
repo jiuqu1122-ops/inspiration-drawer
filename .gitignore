@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 dist/
 dist-generator/
 dist-updater/
@@ -54,3 +54,5 @@ integrations/rhino/artifacts/
 release-assets/
 
 src-tauri/target-*/
+src-tauri/resources/chat-harness/runtime/
+__pycache__/

@@ -1,21 +1,53 @@
 export const PROTOTYPE_DELIVERY_RECOVERY = 'Prototype delivery continuation issued.';
 
-// Tool visibility is broader than this bounded delivery check: the model still
-// judges intent from the complete conversation, not a fixed list of UI subjects.
-export const requestsPrototypeArtifact = (text: string) => {
-  if (/(?:\bsvg\b|\bvector\b|矢量)/i.test(text) && !/(?:figma|sketch|交互原型|UI\s*原型)/i.test(text)) return false;
-  if (!/(?:figma|sketch|\bfig\b|交互原型|可编辑.{0,8}(?:设计|图层)|UI\s*原型)/i.test(text)) return false;
-  if (/(?:只(?:能|要)|必须).{0,12}\.?fig\b|(?:不要|不接受).{0,12}sketch|(?:only|must).{0,12}\.fig\b|(?:no|not|without).{0,8}sketch/i.test(text)) return false;
-  if (/(?:不要|不需要|先别|暂不).{0,12}(?:生成|制作|导出|创建)|(?:只|仅).{0,6}(?:讲解|讨论|分析|提示词|代码)|(?:how\s+(?:can|do|to)|what\s+is|explain|能不能|是否可以|如何|怎么).{0,40}(?:figma|sketch|原型|导出)/i.test(text)) return false;
-  return /(?:制作|生成|创建|导出|交付|给我|帮我|做一个|做一套|设计一个|设计一套|create|make|build|export|deliver)/i.test(text);
-};
+export const INTERACTIVE_HTML_DELIVERY_RULE = '普通交互原型、可点击流程默认用 create_file(format="html") 交付一个可直接打开的完整 HTML 文件。用内联 CSS/JS、内嵌资源和内存数据，让用户从首屏操作到与任务有关的可见结果：选择或输入的值应影响后续状态；需要时能返回、更改、重试。不要把主要操作做成静态卡片、空按钮、跳到 # 或仅弹出“开发中”的提示。不要依赖联网、CDN、本地路径、表单外发或持久化存储。';
+
+const htmlDelivery = { toolName: 'create_file', format: 'html' } as const;
+const sketchDelivery = { toolName: 'create_ui_prototype', format: 'sketch' } as const;
+
+// This is a conservative *delivery/recovery* decision for the current request,
+// not a tool visibility filter. Ambiguous edits still use conversation context.
+const creation = /(?:制作|生成|创建|导出|交付|输出|给我|帮我|做(?:个|一|套|份|版|出)|设计(?:个|一|套)|我(?:想)?要|需要(?:一|个)|\b(?:create|make|build|design|generate|export|deliver|give me|i (?:need|want))\b)/i;
+const discussionOnly = /(?:不要|不需要|先别|暂不).{0,8}(?:生成|制作|导出|创建)|(?:只|仅)(?:想|需要|要|用|是|看|做|输出|给我|提供)*\s*(?:讲解|讨论|分析|说明|提示词|代码)|(?:如何|怎么|能不能|是否可以).{0,35}(?:figma|sketch|原型|导出)|\b(?:how (?:can|do|to|would)|what is|explain|(?:prompt|code|discussion)[ -]only|(?:just|only) (?:discuss|explain|(?:the )?(?:prompt|code)))\b/i;
+const interactiveBrief = /交互(?:式)?(?:的)?\s*(?:UI\s*)?(?:原型|流程|演示|HTML|页面|文档)|互动(?:式)?原型|可(?:点击|操作|交互|运行|演示)(?:的)?[^，。；\n]{0,16}(?:原型|设计稿|流程)|\b(?:interactive|clickable|working|runnable)\b[^,;.\n]{0,45}\b(?:prototype|flow|demo|mockup|wireframe|html)\b/i;
+const editor = /figma|\.fig\b|fig(?=\s*文件)|\.sketch\b|\bsketch\b/i;
+const editableDesign = /可编辑(?:的)?\s*(?:UI\s*)?(?:设计(?:稿|源?文件)|分层设计稿)|\beditable (?:ui )?design (?:file|layers?)\b/i;
+const rejectsSketch = /(?:不要|不用|无需|不需要|不接受|不能用|不允许)\s*(?:导出|生成|使用)?\s*\.?sketch|\b(?:no|not|without)\s+(?:an?\s+)?\.?sketch\b/i;
+const nativeFigOnly = /(?:只(?:能|要|接受|允许)|仅(?:限|接受|要)?|必须)\s*(?:交付|生成|导出|用|是|原生|native|\s)*\.?fig\b|\b(?:only|must)\s+(?:(?:export|deliver|be|a|native)\s+)*\.fig\b|\.fig\s+only\b/i;
+
+function withoutEditorReferences(text: string) {
+  // A source/reference, a design style or an excluded format isn't a request
+  // to export that file. Strip the mention, not a later positive output clause.
+  return text
+    .replace(/(?:参考|参照|基于|仿照|模仿|不要|不需要|不用|无需|不是|而非)\s*(?:现有的?|已有的?|导出|提供|使用|生成|制作)?\s*\.?(?:figma|sketch|fig\b)(?:\s*[/、或和]\s*\.?(?:figma|sketch))?/gi, ' ')
+    .replace(/(?:figma|sketch)\s*(?:风格|样式|为参考|作为参考|[- ](?:style|like|inspired)\b)|\b(?:like|inspired by|based on|from|without|not|no)\s+(?:(?:an?|the|this|my)\s+)?\.?(?:figma|sketch|fig)\b/gi, ' ');
+}
+
+export function resolvePrototypeDelivery(text: string) {
+  const output = withoutEditorReferences(text);
+  if (discussionOnly.test(output) || nativeFigOnly.test(text)) return null;
+  const concise = output.trim().replace(/[。.!！]$/, '');
+  if (!creation.test(output) && !/^(?:(?:交互式?|互动|UI\s*)原型|(?:interactive|clickable|ui) prototype)$/i.test(concise)) return null;
+  const namesEditor = editor.test(output) && !/\b(?:pencil sketch|sketch (?:me |an? |of ))/i.test(output);
+  const otherArtwork = /\b(?:svg|vector|psd|photoshop)\b|矢量/i.test(text);
+  if (namesEditor || (!otherArtwork && editableDesign.test(output))) return rejectsSketch.test(text) ? null : sketchDelivery;
+  if (!otherArtwork && (interactiveBrief.test(output) || /(?:UI|UX|HTML)\s*原型|\b(?:ui|ux|html)\s+prototype\b/i.test(output))) return htmlDelivery;
+  return null;
+}
+
+// The existing runtime uses this predicate specifically to force a .sketch
+// retry. Never return true here for ordinary interactive HTML.
+export const requestsPrototypeArtifact = (text: string) => resolvePrototypeDelivery(text)?.format === 'sketch';
+export const requestsInteractivePrototype = (text: string) => interactiveBrief.test(text) && !/(?:不要|不需要|无需|没有)\s*交互|\b(?:static only|no interactions?)\b/i.test(text);
 
 export const prototypeCapabilityInstruction = (toolNames: string[]) => {
-  if (!toolNames.includes('create_ui_prototype')) return '';
-  return [
-    'Available application capability: create_ui_prototype is an actual callable tool in this request, not quoted conversation content. The host creates a real editable .sketch file and an interactive Canvas preview after a valid tool result.',
-    'A user asking for a Figma file or .fig usually wants an editable design deliverable. Native .fig export is unavailable, but .sketch export for import into Figma is available. Briefly disclose this format substitution and use the real tool when the user requests creation. Do not reject the entire design task merely because the exact .fig extension is unavailable.',
+  const rules: string[] = [];
+  if (toolNames.includes('create_file')) rules.push(INTERACTIVE_HTML_DELIVERY_RULE);
+  if (toolNames.includes('create_ui_prototype')) rules.push(
+    'create_ui_prototype is an actual callable tool for an explicitly requested editable design file (Figma/Sketch) or an edit to such an artifact. Its availability does not turn a generic interactive prototype or a Figma style reference into a Sketch export.',
+    'A user asking for a Figma file or .fig usually wants an editable design deliverable. Native .fig export is unavailable, but .sketch export for import into Figma is available. Disclose the substitution; never claim native .fig, access to Figma or lossless interactions. Respect requests that disallow Sketch alternatives.',
     'General SVG/vector artwork belongs to create_svg, not create_ui_prototype. An editable vector illustration is not a Figma/UI prototype merely because it has editable layers.',
-    'Do not claim a native .fig, Figma account access, lossless interactions or a completed download before a successful tool receipt. Respect requests that explicitly disallow Sketch alternatives. Questions, plans and prompt-only requests remain text; tool visibility is not permission to create files.',
-  ].join('\n');
+  );
+  if (rules.length) rules.push('Questions, plans and prompt-only requests remain text. Only report delivery after a successful tool receipt.');
+  return rules.join('\n');
 };

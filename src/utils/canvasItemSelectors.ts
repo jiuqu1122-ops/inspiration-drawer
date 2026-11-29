@@ -1,8 +1,9 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
 import type { BufferItem } from '../types';
+import { isGifImageSource } from '../features/mediaSources';
 import type { CanvasNavPreview } from '../types/canvasMedia';
 import type { CanvasWorkflowExpandedGroup } from '../types/canvasWorkflow';
-import type { CanvasAiGeneratedOutput, CanvasImageItem } from '../features/canvasModel';
+import { hasHistoricalLocalMediaRoute, type CanvasAiGeneratedOutput, type CanvasImageItem } from '../features/canvasModel';
 import {
   getCanvasAiMediaType,
   getCanvasAiNodeTitle,
@@ -70,7 +71,9 @@ export const getCanvasAiOutputDisplaySource = (output?: CanvasAiGeneratedOutput 
 );
 
 export const getCanvasAiOutputThumbnailSource = (output?: CanvasAiGeneratedOutput | null) => (
-  output?.thumbnail || getCanvasAiOutputDisplaySource(output)
+  [output?.path, output?.url, output?.sourceUrl].some(isGifImageSource)
+    ? getCanvasAiOutputDisplaySource(output)
+    : output?.thumbnail || getCanvasAiOutputDisplaySource(output)
 );
 
 export const getCanvasAiSuccessfulOutputs = (canvasItem?: CanvasImageItem | null) => (
@@ -328,6 +331,8 @@ export const getCanvasAiOutputSize = (aspectRatio = CANVAS_AI_DEFAULT_ASPECT_RAT
 export const getCanvasWorkflowTemplateFromNode = (canvasItem?: CanvasImageItem | null) => {
   if (canvasItem?.ai?.type !== 'workflow') return null;
   const snapshot = normalizeCanvasWorkflowTemplate(canvasItem.ai.workflow);
+  // Keep the stored model selection visible until the user replaces the historical route.
+  if (snapshot?.nodes.some(node => hasHistoricalLocalMediaRoute(node.ai))) return snapshot;
   const builtInWorkflow = canvasItem.ai.presetId
     ? CANVAS_BUILT_IN_WORKFLOWS.find(workflow => workflow.id === canvasItem.ai?.presetId)
     : null;

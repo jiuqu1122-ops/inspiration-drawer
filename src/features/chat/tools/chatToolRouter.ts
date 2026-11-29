@@ -1,3 +1,6 @@
+import { ToolInputIssue } from '../../toolInputIssue';
+import { ASK_USER_QUESTION } from '../interaction/chatInteraction';
+import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { validateSvgToolArguments } from './chatSvgTool';
 import { proposeLayeredPsd } from './chatLayeredPsd';
 import { isGithubSkillTool, mayUseGithubSkillTool, validateGithubSkillTool } from '../skills/githubSkillTools';
@@ -16,6 +19,17 @@ import { normalizeImageVariants } from './imageVariantNormalization';
 import { normalizeChatToolName } from './chatToolNames';
 import { getRhinoNativeTool, isRhinoNativeTool, isRhinoReadTool } from '../../rhino/rhinoProtocol';
 import { validateRhinoNativeArguments } from '../../rhino/rhinoWorkflow';
+import { canUseHarnessLocalTools, executeHarnessLocalTool, isHarnessLocalTool, LOCAL_COMPUTER, validateHarnessLocalTool } from './chatHarnessTools';
+import { CHAT_TASK_PLAN_TOOL, updateChatTaskPlan } from './chatTaskPlan';
+import { drawerActionPermission, isDshDrawerAction } from './dshDrawerActions';
+import { invokeDshInstalledPluginTool, isDshInstalledPluginTool, isDshPluginManagementTool, type PluginRunProposal } from './dshInstalledPlugins';
+import { READ_CHAT_ATTACHMENT, readChatAttachmentBatch } from '../attachments/chatAttachmentPages';
+import { agentKnowledgeAttachmentIntent, resolveAgentKnowledgeAttachments } from '../skills/chatAgentKnowledge';
+import { CREATE_DSH_PLUGIN, getChatPluginDraftWorkspace, prepareChatPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
+import { APPLY_DRAWER_THEME } from './chatDrawerAdaptation';
+import { applyDrawerTheme, parseDrawerTheme } from '../../drawer/drawerVisualStyle';
+import { defaultAutomationTimeZone, describeAutomation, listAutomation, saveAutomation } from '../../drawer/drawerAutomation';
+import { parseAutomationProposal, SCHEDULE_CREATE, SCHEDULE_LIST } from './chatAutomation';
 
 const SUPPORTED_TOOLS = new Set([
   'create_svg', 'animate_ui_prototype', 'get_ui_prototype', 'create_ui_prototype', 'web_search', 'create_file', 'create_agent', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'generate_image', 'generate_image_variants', 'edit_image', 'generate_video',
@@ -36,7 +50,8 @@ const AUTO_EXECUTE_MEDIA_TOOLS = new Set([
 ]);
 
 const permissionActionForChatTool = (name: string, args: Record<string, unknown>): LegacyAgentAction => {
-  if (name === 'create_svg' || name === 'animate_ui_prototype' || name === 'get_ui_prototype' || name === 'create_ui_prototype' || name === 'web_search' || name === 'create_file' || name === 'create_agent' || name === 'get_canvas_selection' || name === 'get_canvas_selected_shapes' || name === 'search_assets' || name === 'list_workflows') {
+  if (name === 'create_agent') return { tool: name, arguments: args };
+  if (name === 'create_svg' || name === 'animate_ui_prototype' || name === 'get_ui_prototype' || name === 'create_ui_prototype' || name === 'web_search' || name === 'create_file' || name === 'get_canvas_selection' || name === 'get_canvas_selected_shapes' || name === 'search_assets' || name === 'list_workflows') {
     return { tool: name === 'search_assets' ? 'drawer_search_inspirations' : 'app_get_context', arguments: args };
   }
   if (name === 'run_workflow') return { tool: 'canvas_run_workflow', arguments: args };
@@ -66,20 +81,139 @@ export const routeChatToolCall = async (input: {
   context: ChatToolExecutionContext;
   executor: ChatToolExecutor;
   approvalMode?: 'ask' | 'auto';
+  workspacePermission?: WorkspacePermission;
   approved?: boolean;
+  approvePreparedPlugin?: (proposal: PluginRunProposal) => Promise<boolean>;
   onExecuting?: () => void | Promise<void>;
+  openInteraction?: (args: Record<string, unknown>) => Promise<void>;
 }) => {
   const name = normalizeChatToolName(input.name);
-  if (name === 'create_layered_psd') {
-    if (input.context.executionSource !== 'desktop') throw new Error('请在桌面 Chat 使用图层拆分。');
-    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: true, reasons: ['paid-layer-split'] };
-    if (input.approved !== true) {
-      const proposal = await proposeLayeredPsd(input.args, input.context);
-      return { requiresApproval: true, permission, proposal };
+  if (name === SCHEDULE_CREATE || name === SCHEDULE_LIST) {
+    const { context, workspacePermission, approved } = input;
+    if (context.executionSource !== 'desktop' || context.productProfile !== 'chat') throw new ToolInputIssue('请在桌面主聊天中管理自动化。');
+    if (name === SCHEDULE_LIST) {
+      const permission = { riskLevel: 'read' as const, requiresConfirmation: false, reasons: [] };
+      if (input.args.clockOnly === true) return { requiresApproval: false, permission, result: { now: new Date().toISOString(), timeZone: defaultAutomationTimeZone() } };
+      const { tasks } = await listAutomation();
+      return { requiresApproval: false, permission,
+        result: { tasks: tasks.map(({ id, status, nextAt, spec }) => ({ id, status, nextAt, title: spec.title, timing: describeAutomation(spec) })) } };
     }
-    if (!input.context.approvedLayeredPsd) throw new Error('未找到已确认的图层拆分方案。');
+    if (!context.toolCallId || !['workspace', 'full'].includes(workspacePermission ?? '')) throw new ToolInputIssue('当前对话只能查看自动化。');
+    const spec = parseAutomationProposal(input.args, context.conversationId);
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: workspacePermission !== 'full', reasons: ['scheduled-wallet-chat'] };
+    if (permission.requiresConfirmation && !approved) return { requiresApproval: true, permission, proposal: { automation: spec, timing: describeAutomation(spec) } };
+    await input.onExecuting?.();
+    context.signal?.throwIfAborted();
+    return { requiresApproval: false, permission, result: await saveAutomation(spec) };
+  }
+  if (name === APPLY_DRAWER_THEME) {
+    const { context, workspacePermission, approved } = input;
+    if (context.executionSource !== 'desktop' || context.productProfile !== 'chat' || !context.toolCallId
+      || !['workspace', 'full'].includes(workspacePermission ?? '')) throw new ToolInputIssue('请在可修改的桌面主聊天中应用原生主题。');
+    const theme = parseDrawerTheme(input.args);
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: workspacePermission !== 'full', reasons: ['native-drawer-theme'] };
+    if (permission.requiresConfirmation && !approved) return { requiresApproval: true, permission, proposal: { drawerTheme: theme } };
+    await input.onExecuting?.();
+    context.signal?.throwIfAborted();
+    const saved = applyDrawerTheme(theme);
+    return { requiresApproval: false, permission, result: { applied: true, themeId: saved.id, name: saved.name,
+      targets: saved.targets, settings: '设置 → 外观 → 界面风格' } };
+  }
+  if (name === CREATE_DSH_PLUGIN) {
+    const { context, workspacePermission, approved } = input;
+    if (context.executionSource !== 'desktop' || context.productProfile !== 'chat' || !context.toolCallId
+      || !['workspace', 'full'].includes(workspacePermission ?? '')) {
+      throw new ToolInputIssue('请在拥有写入权限的主聊天中创建灵感抽屉插件。');
+    }
+    const draft = validateChatPluginDraft(input.args);
+    if (context.recentMessages.some(message => message.id === context.messageId
+      && message.toolCalls.some(call => call.toolName === name && call.status === 'completed'))) {
+      throw new ToolInputIssue('本轮插件包已保存，请查看已有结果。');
+    }
+    const project = await getChatPluginDraftWorkspace(context.conversationId);
+    if (!project) throw new Error('无法定位插件保存目录。');
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: true, reasons: ['plugin-draft-workspace'] };
+    if (!approved) {
+      await prepareChatPluginDraft(draft, project, context);
+      return { requiresApproval: true, permission, proposal: { pluginDraftRoot: project } };
+    }
+    if (context.approvedPluginDraftRoot !== project) throw new ToolInputIssue('工作区已切换，请在目标工作区重新创建插件。');
+    await input.onExecuting?.();
+    return { requiresApproval: false, permission, result: await input.executor(name, draft, context) };
+  }
+  if (name === READ_CHAT_ATTACHMENT) {
+    if (input.context.executionSource !== 'desktop' || !input.context.conversationId) throw new ToolInputIssue('附件只能在所属的桌面对话中读取。');
+    const permission = { riskLevel: 'read' as const, requiresConfirmation: false, reasons: [] };
+    await input.onExecuting?.();
+    return { requiresApproval: false, permission, result: await readChatAttachmentBatch(
+      input.context.conversationId, input.args, input.context.recentMessages, input.context.signal,
+    ) };
+  }
+  if (isDshDrawerAction(name)) {
+    if (input.context.executionSource !== 'desktop') throw new ToolInputIssue('该操作仅在抽屉或画布聊天中提供。');
+    const permission = drawerActionPermission(name, input.args, input.workspacePermission ?? 'read_only', input.context.userText, input.approvalMode);
+    if (permission.requiresConfirmation && !input.approved) return { requiresApproval: true, permission };
     await input.onExecuting?.();
     return { requiresApproval: false, permission, result: await input.executor(name, input.args, input.context) };
+  }
+  if (name === ASK_USER_QUESTION) {
+    if (!input.openInteraction || input.context.executionSource !== 'desktop' || !input.context.conversationId
+      || !input.context.messageId || !input.context.toolCallId || input.approved || !input.args
+      || Object.keys(input.args).some(key => key !== 'questions') || !Array.isArray(input.args.questions)) {
+      throw new Error('澄清只能在所属会话的独立提问中打开，不能作为批准或工具执行入口。');
+    }
+    await input.openInteraction(input.args);
+    return { requiresApproval: false, permission: { riskLevel: 'read' as const, requiresConfirmation: false, reasons: ['clarification-only'] } };
+  }
+  if (name === CHAT_TASK_PLAN_TOOL) {
+    const result = await updateChatTaskPlan(input.args, input.context, input.onExecuting);
+    return { requiresApproval: false, permission: { riskLevel: 'read' as const, requiresConfirmation: false, reasons: [] }, result };
+  }
+  if (isDshInstalledPluginTool(name)) {
+    const workspaceChat = input.workspacePermission === 'workspace' && input.context.productProfile === 'chat'
+      && !isDshPluginManagementTool(name);
+    if (input.context.executionSource !== 'desktop' || (input.workspacePermission !== 'full' && !workspaceChat)) {
+      throw new ToolInputIssue('当前会话权限不允许调用这个插件工具。');
+    }
+    const direct = input.workspacePermission === 'full';
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: !direct, reasons: ['native-dsh-plugin-tool'] };
+    if (input.approved !== true) {
+      const receipt = await invokeDshInstalledPluginTool(name, input.args, input.context, false) as
+        { prepared?: boolean; bundle?: string; tool?: string } | null;
+      if (!receipt?.prepared) throw new Error('未能准备本次插件调用。');
+      const proposal = receipt.bundle && receipt.tool ? { pluginBundle: receipt.bundle, pluginTool: receipt.tool } : undefined;
+      if (!direct && (isDshPluginManagementTool(name) || !proposal || !(await input.approvePreparedPlugin?.(proposal)))) {
+        return { requiresApproval: true, permission, ...(proposal ? { proposal } : {}) };
+      }
+    }
+    await input.onExecuting?.();
+    return { requiresApproval: false, permission, result: compactChatToolResult(name,
+      await invokeDshInstalledPluginTool(name, input.args, input.context, true)) };
+  }
+  if (isHarnessLocalTool(name)) {
+    if (!canUseHarnessLocalTools(input.context.executionSource)) throw new ToolInputIssue('请在灵感抽屉桌面会话中使用本地工具。');
+    if (name === LOCAL_COMPUTER && (input.workspacePermission !== 'full' || !input.context.conversationId?.startsWith('chat-conversation-'))) {
+      throw new ToolInputIssue('请在拥有完全权限的主聊天中使用本机工具。');
+    }
+    const scope = input.workspacePermission ?? 'read_only';
+    if (!workspaceAllowsTool(name, input.args, scope)) {
+      throw new ToolInputIssue('当前 DSH 执行范围不允许此操作。');
+    }
+    const readOnly = validateHarnessLocalTool(name, input.args);
+    // The native command rechecks the live session and selects the DSH sandbox.
+    const permission = { riskLevel: readOnly ? 'read' as const : 'safe_write' as const, requiresConfirmation: false, reasons: ['local-harness'] };
+    await input.onExecuting?.();
+    return { requiresApproval: false, permission, result: await executeHarnessLocalTool(name, input.args, input.context) };
+  }
+  if (name === 'create_layered_psd') {
+    if (input.context.executionSource !== 'desktop') throw new ToolInputIssue('请在桌面 Chat 使用图层拆分。');
+    const full = input.workspacePermission === 'full';
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: !full, reasons: ['paid-layer-split'] };
+    const plan = input.approved === true ? input.context.approvedLayeredPsd : await proposeLayeredPsd(input.args, input.context);
+    if (!plan) throw new Error('未找到图层拆分方案。');
+    if (!full && input.approved !== true) return { requiresApproval: true, permission, proposal: plan };
+    await input.onExecuting?.();
+    return { requiresApproval: false, permission, result: await input.executor(name, input.args, { ...input.context, approvedLayeredPsd: plan }) };
   }
   if(name==='create_svg')validateSvgToolArguments(input.args);
   if (isImagePromptTextRequest(input.context.userText)
@@ -87,23 +221,25 @@ export const routeChatToolCall = async (input: {
     throw new Error('The user requested image-prompt text, not image generation. Return the prompt as text unless a separate image-render request is present.');
   }
   if (name === 'create_agent') {
+    if (input.workspacePermission === 'read_only') throw new ToolInputIssue('只读或计划模式不能保存智能体。');
     if (!isChatAgentCreationRequest(input.context.userText)
       && !isChatAgentCreationFollowup(input.context.recentMessages, input.context.userText)) {
-      throw new Error('用户本轮没有要求新建智能体；提到已有或已完成的智能体只是背景。不要保存新智能体，请根据用户实际请求选择工具，例如制作封面或生成图片。');
+      throw new ToolInputIssue('用户本轮没有要求新建智能体；提到已有或已完成的智能体只是背景。不要保存新智能体，请根据用户实际请求选择工具，例如制作封面或生成图片。');
     }
     if (input.context.recentMessages.some(message => message.id === input.context.messageId
       && message.toolCalls.some(call => call.toolName === 'create_agent' && call.status === 'completed'))) {
-      throw new Error('本轮智能体创建已完成，不要重复保存；继续处理用户尚未完成的其他需求。');
+      throw new ToolInputIssue('本轮智能体创建已完成，不要重复保存；继续处理用户尚未完成的其他需求。');
     }
   }
   if (isGithubSkillTool(name)) {
-    if (!mayUseGithubSkillTool(name, input.args, input.context)) throw new Error('GitHub Skills 仅支持桌面 Chat；画布建模仅可读取本轮选用的已安装技能资料。');
+    if (!mayUseGithubSkillTool(name, input.args, input.context)) throw new ToolInputIssue('GitHub Skills 仅支持桌面 Chat；画布建模仅可读取本轮选用的已安装技能资料。');
     validateGithubSkillTool(name, input.args);
-    // Never accept approved or auto mode as a grant. Persistence always opens a native Rust-owned confirmation.
     const writes = name === 'install_github_skill';
-    const permission = { riskLevel: writes ? 'safe_write' as const : 'read' as const, requiresConfirmation: writes, reasons: [writes ? 'native-snapshot-bound-confirmation' : 'skills-package-read-only'] };
+    const permission = { riskLevel: writes ? 'safe_write' as const : 'read' as const,
+      requiresConfirmation: writes && input.workspacePermission !== 'full', reasons: [writes ? 'native-snapshot-bound-installation' : 'skills-package-read-only'] };
     await input.onExecuting?.();
-    return { requiresApproval: false, result: compactChatToolResult(name, await input.executor(name, input.args, input.context)), permission };
+    return { requiresApproval: false, result: compactChatToolResult(name, await input.executor(name, input.args,
+      { ...input.context, workspacePermission: input.workspacePermission })), permission };
   }
   const rhinoTool = isRhinoReadTool(name) || isRhinoNativeTool(name, input.context.conversationId);
   if (rhinoTool && input.context.executionSource !== 'rhino') throw new Error('Rhino MCP tools require Rhino plugin mode or a bound canvas modeling turn.');
@@ -130,34 +266,34 @@ export const routeChatToolCall = async (input: {
     return { requiresApproval: false, result: await input.executor(name, input.args, input.context), permission };
   }
   if ((name === 'generate_image' || name === 'edit_image' || name === 'generate_video') && !String(input.args.prompt || '').trim()) {
-    throw new Error('生成提示词不能为空');
+    throw new ToolInputIssue('生成提示词不能为空');
   }
   if (name === 'generate_image' && Number(input.args.count) > 1
     && shouldUseIndependentImageVariants(input.context.userText)) {
-    throw new Error('用户要求的是多个语义不同且独立出图的方案；请改用 generate_image_variants，为每个方案提供独立 prompt，并让每个任务只生成一张图。');
+    throw new ToolInputIssue('用户要求的是多个语义不同且独立出图的方案；请改用 generate_image_variants，为每个方案提供独立 prompt，并让每个任务只生成一张图。');
   }
   if (name === 'generate_image' && shouldComposeImageVariants(input.context.userText)) {
     input.args.count = 1;
   }
   if (name === 'generate_image_variants') {
     if (shouldComposeImageVariants(input.context.userText)) {
-      throw new Error('用户明确要求把多个方案放在同一张图中；请改用 generate_image，使用一个包含同图布局的 prompt，并设置 count=1。');
+      throw new ToolInputIssue('用户明确要求把多个方案放在同一张图中；请改用 generate_image，使用一个包含同图布局的 prompt，并设置 count=1。');
     }
     const variants = normalizeImageVariants(input.args.variants);
-    if (variants.length < 2) throw new Error('独立方案生图至少需要两个包含名称和提示词的 variants');
+    if (variants.length < 2) throw new ToolInputIssue('独立方案生图至少需要两个包含名称和提示词的 variants');
     input.args.variants = variants;
   }
   if (name === 'batch_image_operation') {
-    if (!String(input.args.instruction || '').trim()) throw new Error('批量图片任务 instruction 不能为空');
+    if (!String(input.args.instruction || '').trim()) throw new ToolInputIssue('批量图片任务 instruction 不能为空');
     if (String(input.args.mode || 'one_per_image') !== 'one_per_image') {
-      throw new Error('批量图片任务仅支持 one_per_image 模式');
+      throw new ToolInputIssue('批量图片任务仅支持 one_per_image 模式');
     }
   }
-  if (name === 'search_assets' && !String(input.args.query || '').trim()) throw new Error('素材搜索词不能为空');
-  if (name === 'web_search' && !String(input.args.query || '').trim()) throw new Error('联网搜索词不能为空');
+  if (name === 'search_assets' && !String(input.args.query || '').trim()) throw new ToolInputIssue('素材搜索词不能为空');
+  if (name === 'web_search' && !String(input.args.query || '').trim()) throw new ToolInputIssue('联网搜索词不能为空');
   if (name === 'create_ui_prototype') input.args.prototype = parsePrototype(input.args.prototype);
   if (name === 'create_file' && (!String(input.args.fileName || '').trim() || !String(input.args.format || '').trim())) {
-    throw new Error('生成文件需要文件名和格式');
+    throw new ToolInputIssue('生成文件需要文件名和格式');
   }
   if (name === 'create_agent' && (
     !String(input.args.name || '').trim()
@@ -167,14 +303,23 @@ export const routeChatToolCall = async (input: {
     || input.args.triggers.length === 0
     || !input.args.triggers.every(value => typeof value === 'string' && value.trim())
   )) {
-    throw new Error('创建智能体需要名称、适用场景、触发关键词和技能指令');
+    throw new ToolInputIssue('创建智能体需要名称、适用场景、触发关键词和技能指令');
+  }
+  if (name === 'create_agent') {
+    const files = resolveAgentKnowledgeAttachments(input.args.knowledgeAttachmentIds, input.context);
+    const intent = agentKnowledgeAttachmentIntent(input.context.userText);
+    if (files.length && intent === 'exclude') throw new ToolInputIssue('用户要求不保存知识库，请移除附件参数后再创建。');
+    if (files.length && input.approved !== true && intent !== 'include') {
+      return { requiresApproval: true, proposal: { knowledgeFiles: files.map(file => file.fileName) },
+        permission: { riskLevel: 'safe_write' as const, requiresConfirmation: true, reasons: ['persistent-agent-knowledge'] } };
+    }
   }
   if (name === 'create_workflow' && (
     !String(input.args.label || '').trim()
     || !Array.isArray(input.args.steps)
     || input.args.steps.length === 0
   )) {
-    throw new Error('创建工作流需要名称和步骤');
+    throw new ToolInputIssue('创建工作流需要名称和步骤');
   }
   const permission = evaluateLegacyActionPermission(permissionActionForChatTool(name, input.args), {
     userText: input.context.userText,

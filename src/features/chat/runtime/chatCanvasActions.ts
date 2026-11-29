@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import React from 'react';
 import { CANVAS_TEXT_AGENT_SYSTEM_PROMPT_UTF8_BYTE_LIMIT,CANVAS_TEXT_AGENT_USER_PROMPT_UTF8_BYTE_LIMIT } from '../../../services/canvasTemplateStorage';
 import { BufferItem } from '../../../types';
@@ -6,28 +5,29 @@ import type { CanvasImageSourceCacheEntry } from '../../../types/canvasMedia';
 import { getCanvasInitialImageSource,getCanvasOriginalImageSource,isCanvasAgentTextTarget } from '../../../utils/canvasItemSelectors';
 import { buildCanvasContextRoutingInstruction,type CanvasContextRoutingTarget } from '../../../utils/canvasTextContextRouting';
 import { isBuiltInAgentSystemPrompt } from '../../agentModel';
-import type { AgentApiBalanceResult,AgentApiConnectionResult,AgentCanvasToolExecutor,AgentCanvasVisualReference,AgentCodexApproval,AgentConversation,AgentSendOptions,AgentSettings,CodexInstallProgress,CodexLoginInfo,CodexModelOption,CodexRateLimits,CodexRuntimeStatus,WorkflowResultCardData } from '../../agentModel';
+import type { AgentCanvasVisualReference } from '../../agentModel';
+import type { useCanvasAgentBridge } from '../../appAgent/runtime/useCanvasAgentBridge';
 import { truncatePromptToUtf8ByteLimit } from '../../appAgent/imageQuality/imageRulePromptBuilder';
 import { type CanvasImageItem,type CanvasItemBox } from '../../canvasModel';
 import { buildDesignAgentSystemPrompt,normalizeDesignAgentConfig } from '../../designAgentNode';
 import { scheduleCloudAccountQuotaRefresh } from '../../cloudAccountQuotaRefresh';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { runInternalAgentModelRequest } from './agentModelResolution';
-import { acknowledgeChatCompletion, requestChatCompletion } from './chatStream';
+import { resolveValidAgentModel } from './agentModelResolution';
+import { runDshTurn } from './dshTurnClient';
+import { normalizeVisibleChatText } from './chatVisibleText';
 import { createChatBatchCanvasLayout,getChatBatchCanvasSlotSize } from './chatBatchCanvasLayout';
 import type { ChatBatchCompletedPayload,ChatBatchMediaReadyPayload,ChatBatchStartedPayload } from './useChatRuntime';
 
-type chatAgentActionContext = { canvasItemsRef: React.RefObject<CanvasImageItem[]>; isCanvasModeRef: React.RefObject<boolean>; enterCanvasMode: () => void; scheduleCanvasFocusItemById: (id?: string | null) => void; canvasAgent: { settings: AgentSettings; settingsLoading: boolean; saveSettings: (input: AgentSettings & { apiKey?: string; clearApiKey?: boolean; }) => Promise<AgentSettings>; refreshSettings: () => Promise<AgentSettings>; listOpenAiModels: () => Promise<string[]>; testAgentApiConnection: () => Promise<AgentApiConnectionResult>; queryAgentApiBalance: () => Promise<AgentApiBalanceResult>; codexStatus: CodexRuntimeStatus | null; codexRateLimits: CodexRateLimits | null; codexRateLimitsLoading: boolean; codexRateLimitsError: string; codexModels: CodexModelOption[]; codexModelsLoading: boolean; codexModelsError: string; codexInstallProgress: CodexInstallProgress | null; codexLoginInfo: CodexLoginInfo | null; installCodex: () => Promise<CodexRuntimeStatus>; refreshCodexStatus: () => Promise<CodexRuntimeStatus>; refreshCodexRateLimits: () => Promise<CodexRateLimits>; refreshCodexModels: () => Promise<CodexModelOption[]>; startCodexLogin: (mode: "chatgpt" | "chatgptDeviceCode") => Promise<CodexLoginInfo>; openCodexLoginUrl: (url: string) => Promise<void>; logoutCodex: () => Promise<void>; codexApprovals: AgentCodexApproval[]; resolveCodexApproval: (approval: AgentCodexApproval, approved: boolean) => Promise<void>; conversations: AgentConversation[]; activeConversation: AgentConversation; activeConversationId: string; busy: boolean; sendMessage: (content: string, sendOptions?: AgentSendOptions) => Promise<boolean>; optimizePrompt: (content: string, mediaType: "image" | "video") => Promise<string>; cancelCurrent: () => Promise<void>; retryLast: () => Promise<void>; resolveToolCall: (toolCallId: string, approved: boolean) => Promise<void>; executeExternalTool: AgentCanvasToolExecutor; appendWorkflowResult: (result: WorkflowResultCardData) => void; newConversation: () => string; selectConversation: (id: string) => void; deleteConversation: (id: string) => void; clearConversation: () => void; clearAllHistory: () => void; getToolLabel: (name: string) => string; }; showToast: (message: string) => void; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; x: number; y: number; canvasRectsIntersect: (a: CanvasItemBox, b: CanvasItemBox) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; updateCanvasSelection: (ids: string[]) => void; fitCanvasViewToItems: (ids?: string[]) => boolean; itemsRef: React.RefObject<BufferItem[]>; canvasImageSourceCacheRef: React.RefObject<Map<string, CanvasImageSourceCacheEntry>>; canvasItemsPatchCommitRef: React.RefObject<boolean>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; markCanvasNodesChanged: (ids: string[]) => void; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; agentCustomProvider: string; agentCustomBaseUrl: string; setAgentCustomSaving: React.Dispatch<React.SetStateAction<boolean>>; agentCustomApiKey: string; setAgentCustomApiKey: React.Dispatch<React.SetStateAction<string>>; refreshAgentModels: (force?: boolean) => Promise<string[]>; getCanvasTextInputsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => string[]; getCanvasAgentVisualReferencesForNodeInputs: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => AgentCanvasVisualReference[]; prepareCanvasAgentVisualReferences: (references: AgentCanvasVisualReference[], provider: "openai-compatible" | "codex", maxReferences?: number) => Promise<AgentCanvasVisualReference[]>; getCanvasContextRoutingTargetsForAgent: (agentItem: CanvasImageItem, sourceItems: CanvasImageItem[]) => CanvasContextRoutingTarget[]; agentModelRef: React.RefObject<string>; buildCanvasTextAgentUserContent: (text: string, references: AgentCanvasVisualReference[], seedanceMode?: boolean) => string | ({ type: string; image_url: { url: string | undefined; detail: string; }; text?: undefined; } | { type: string; text: string; })[]; content: string | undefined; canvasTextAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; commitCanvasTextDraft: (canvasId: string, content?: string, sync?: boolean) => void; canvasTextAgentRunningIds: string[]; setCanvasTextAgentRunning: (canvasId: string, running: boolean) => void; runCanvasTextAgentTarget: (target: CanvasImageItem, options: { sourceItems?: () => CanvasImageItem[]; updateTextOutput: (output: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; showResultToast?: boolean; showReferenceToast?: boolean; }) => Promise<string>; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasTextOutputItem: (canvasId: string, output: string) => void; canvasTextOutputDraftValuesRef: React.RefObject<Record<string, string>>; canvasTextOutputDraftTimersRef: React.RefObject<Record<string, number>>; canvasTextOutputAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; getCanvasAiErrorSummary: (error?: string | null) => string; };
+type chatAgentActionContext = { canvasItemsRef: React.RefObject<CanvasImageItem[]>; isCanvasModeRef: React.RefObject<boolean>; enterCanvasMode: () => void; scheduleCanvasFocusItemById: (id?: string | null) => void; canvasAgent: Pick<ReturnType<typeof useCanvasAgentBridge>, 'executeExternalTool'> & { settings: { systemPrompt: string } }; showToast: (message: string) => void; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; x: number; y: number; canvasRectsIntersect: (a: CanvasItemBox, b: CanvasItemBox) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; updateCanvasSelection: (ids: string[]) => void; fitCanvasViewToItems: (ids?: string[]) => boolean; itemsRef: React.RefObject<BufferItem[]>; canvasImageSourceCacheRef: React.RefObject<Map<string, CanvasImageSourceCacheEntry>>; canvasItemsPatchCommitRef: React.RefObject<boolean>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; markCanvasNodesChanged: (ids: string[]) => void; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; getCanvasTextInputsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => string[]; getCanvasAgentVisualReferencesForNodeInputs: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => AgentCanvasVisualReference[]; prepareCanvasAgentVisualReferences: (references: AgentCanvasVisualReference[], provider: "openai-compatible" | "codex", maxReferences?: number) => Promise<AgentCanvasVisualReference[]>; getCanvasContextRoutingTargetsForAgent: (agentItem: CanvasImageItem, sourceItems: CanvasImageItem[]) => CanvasContextRoutingTarget[]; buildCanvasTextAgentUserContent: (text: string, references: AgentCanvasVisualReference[], seedanceMode?: boolean) => string | ({ type: string; image_url: { url: string | undefined; detail: string; }; text?: undefined; } | { type: string; text: string; })[]; content: string | undefined; canvasTextAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; commitCanvasTextDraft: (canvasId: string, content?: string, sync?: boolean) => void; canvasTextAgentRunningIds: string[]; setCanvasTextAgentRunning: (canvasId: string, running: boolean) => void; runCanvasTextAgentTarget: (target: CanvasImageItem, options: { sourceItems?: () => CanvasImageItem[]; updateTextOutput: (output: string) => void | Promise<void>; getLatestTarget?: () => CanvasImageItem | undefined; showResultToast?: boolean; showReferenceToast?: boolean; }) => Promise<string>; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasTextOutputItem: (canvasId: string, output: string) => void | Promise<void>; canvasTextOutputDraftValuesRef: React.RefObject<Record<string, string>>; canvasTextOutputDraftTimersRef: React.RefObject<Record<string, number>>; canvasTextOutputAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; getCanvasAiErrorSummary: (error?: string | null) => string; };
 
-type AgentOpenAiChatResult = {
-  requestId?: string;
-  content?: string;
-  toolCalls?: Array<{ id?: string; name?: string; arguments?: string }>;
-  finishReason?: string;
-};
-
-export const addChatMediaToCanvasImpl = async (ctx: Pick<chatAgentActionContext, 'canvasAgent' | 'canvasItemsRef' | 'enterCanvasMode' | 'isCanvasModeRef' | 'scheduleCanvasFocusItemById' | 'showToast' | 'updateCanvasItemsImmediate'>, media: ChatGeneratedMedia, options: { autoFocus?: boolean } = {}) => {
-  const { canvasAgent, canvasItemsRef, enterCanvasMode, isCanvasModeRef, scheduleCanvasFocusItemById, showToast, updateCanvasItemsImmediate } = ctx;
+export const addChatMediaToCanvasImpl = async (ctx: Pick<chatAgentActionContext, 'canvasAgent' | 'canvasItemsRef' | 'isCanvasModeRef' | 'scheduleCanvasFocusItemById' | 'showToast' | 'updateCanvasItemsImmediate'> & {
+  getActiveCanvasId?: () => string | undefined;
+  createMediaNode?: (assetId: string, canvasId: string) => Promise<string>;
+}, media: ChatGeneratedMedia, options: { autoFocus?: boolean; canvasId?: string } = {}) => {
+  const { canvasAgent, canvasItemsRef, isCanvasModeRef, scheduleCanvasFocusItemById, showToast, updateCanvasItemsImmediate } = ctx;
+    const boundCanvasId = options.canvasId;
+    const automatic = options.autoFocus === true;
+    if (automatic && (!boundCanvasId || ctx.getActiveCanvasId?.() !== boundCanvasId || !ctx.createMediaNode)) return;
     const assetId = media.assetId || media.id;
     if (!assetId) return;
     try {
@@ -35,35 +35,33 @@ export const addChatMediaToCanvasImpl = async (ctx: Pick<chatAgentActionContext,
         item.item.sourceItemId === assetId || item.item.id === assetId
       ));
       if (!target) {
-        await canvasAgent.executeExternalTool('drawer_manage', {
-          action: 'add_items_to_canvas',
-          targetIds: [assetId],
-        }, { userRequest: options.autoFocus ? `Chat 生成${media.type === 'video' ? '视频' : '图片'}自动加入画布` : '用户点击发送到画布' });
-        target = canvasItemsRef.current.find(item => (
-          item.item.sourceItemId === assetId || item.item.id === assetId
-        ));
+        if (automatic && boundCanvasId && ctx.createMediaNode) {
+          const nodeId = await ctx.createMediaNode(assetId, boundCanvasId);
+          if (ctx.getActiveCanvasId?.() !== boundCanvasId) return nodeId || undefined;
+          target = canvasItemsRef.current.find(item => item.id === nodeId);
+        } else {
+          await canvasAgent.executeExternalTool('drawer_manage', {
+            action: 'add_items_to_canvas', targetIds: [assetId],
+          }, { userRequest: '用户点击发送到画布' });
+          target = canvasItemsRef.current.find(item => item.item.sourceItemId === assetId || item.item.id === assetId);
+        }
       }
-
-      if (target) {
-        const targetId = target.id;
-        const generatedAt = Date.now();
-        updateCanvasItemsImmediate(items => items.map(item => item.id === targetId ? {
-          ...item,
-          chatGeneratedMedia: {
-            mediaId: media.id,
-            ...(media.assetId ? { assetId: media.assetId } : {}),
-            mediaType: media.type,
-            ...(media.prompt ? { prompt: media.prompt } : {}),
-            generatedAt,
-          },
-        } : item));
-      }
-
-      if (options.autoFocus) {
-        if (!isCanvasModeRef.current) enterCanvasMode();
-        if (target) scheduleCanvasFocusItemById(target.id);
-      }
-      if (!options.autoFocus) showToast('已发送到画布');
+      if (!target) throw new Error('未收到画布节点回执');
+      const targetId = target.id;
+      const generatedAt = Date.now();
+      updateCanvasItemsImmediate(items => items.map(item => item.id === targetId ? {
+        ...item,
+        chatGeneratedMedia: {
+          mediaId: media.id,
+          ...(media.assetId ? { assetId: media.assetId } : {}),
+          mediaType: media.type,
+          ...(media.prompt ? { prompt: media.prompt } : {}),
+          generatedAt,
+        },
+      } : item));
+      if (automatic && isCanvasModeRef.current) scheduleCanvasFocusItemById(targetId);
+      if (!automatic) showToast('已发送到画布');
+      return targetId;
     } catch (error) {
       const mediaLabel = media.type === 'video' ? '视频' : '图片';
       showToast(`${options.autoFocus ? `生成${mediaLabel}自动加入画布失败` : '发送到画布失败'}：${String(error)}`);
@@ -218,7 +216,7 @@ export const fillChatBatchCanvasSlotImpl = async (ctx: Pick<chatAgentActionConte
     markCanvasNodesChanged([slot.id]);
     scheduleCanvasChangedNodesPatchSave([slot.id]);
     scheduleCanvasStateSave({ syncNodes: false });
-
+    return slot.id;
 };
 
 export const completeChatBatchCanvasGroupImpl = async (ctx: Pick<chatAgentActionContext, 'canvasItemsPatchCommitRef' | 'canvasItemsRef' | 'markCanvasNodesChanged' | 'scheduleCanvasChangedNodesPatchSave' | 'scheduleCanvasStateSave' | 'showToast' | 'updateCanvasItemsImmediate'>, payload: ChatBatchCompletedPayload) => {
@@ -248,63 +246,7 @@ export const completeChatBatchCanvasGroupImpl = async (ctx: Pick<chatAgentAction
       scheduleCanvasStateSave({ syncNodes: false });
     }
     if (payload.cancelled) showToast(`批量任务已停止，已保留 ${payload.completedSlots} 张结果`);
-    else showToast(`批量处理完成，${payload.completedSlots} 张图片已自动编组`);
-
-};
-
-export const switchAgentFundingSourceImpl = async (ctx: Pick<chatAgentActionContext, 'agentCustomBaseUrl' | 'agentCustomProvider' | 'canvasAgent' | 'showToast'>, source: 'wallet' | 'codex' | 'custom') => {
-  const { agentCustomBaseUrl, agentCustomProvider, canvasAgent, showToast } = ctx;
-    try {
-      await canvasAgent.saveSettings({
-        ...canvasAgent.settings,
-        provider: source === 'codex' ? 'codex' : 'openai-compatible',
-        ...(source === 'custom' ? {
-          apiGatewayKind: 'custom' as const,
-          apiProvider: agentCustomProvider.trim() || 'openai-compatible',
-          apiBaseUrl: agentCustomBaseUrl.trim() || 'https://api.openai.com/v1',
-        } : {}),
-        ...(source === 'wallet' ? {
-          apiGatewayKind: 'custom' as const,
-          apiProvider: 'unmind-wallet',
-          apiBaseUrl: 'https://api.unmind.art/v1',
-          apiModel: 'unmind-agent',
-          apiHeaders: {},
-          clearApiKey: true,
-        } : {}),
-      });
-      showToast(source === 'codex' ? 'Agent 已切换到 GPT 登录' : source === 'custom' ? 'Agent 已切换到自定义 API' : 'Agent 已切换到授权钱包额度');
-    } catch (err) {
-      showToast(String(err));
-    }
-
-};
-
-export const saveAgentCustomApiImpl = async (ctx: Pick<chatAgentActionContext, 'agentCustomApiKey' | 'agentCustomBaseUrl' | 'agentCustomProvider' | 'canvasAgent' | 'refreshAgentModels' | 'setAgentCustomApiKey' | 'setAgentCustomSaving' | 'showToast'>) => {
-  const { agentCustomApiKey, agentCustomBaseUrl, agentCustomProvider, canvasAgent, refreshAgentModels, setAgentCustomApiKey, setAgentCustomSaving, showToast } = ctx;
-    const provider = agentCustomProvider.trim() || 'openai-compatible';
-    const baseUrl = agentCustomBaseUrl.trim();
-    if (!baseUrl) {
-      showToast('请填写 Agent API Base URL');
-      return;
-    }
-    try {
-      setAgentCustomSaving(true);
-      await canvasAgent.saveSettings({
-        ...canvasAgent.settings,
-        provider: 'openai-compatible',
-        apiGatewayKind: 'custom',
-        apiProvider: provider,
-        apiBaseUrl: baseUrl,
-        apiKey: agentCustomApiKey.trim() || undefined,
-      });
-      setAgentCustomApiKey('');
-      void refreshAgentModels(true);
-      showToast('Agent 自定义 API 已保存');
-    } catch (error) {
-      showToast(String(error));
-    } finally {
-      setAgentCustomSaving(false);
-    }
+    else if (payload.completedSlots) showToast(`批量处理完成，${payload.completedSlots} 张图片已自动编组`);
 
 };
 
@@ -355,17 +297,24 @@ export const buildCanvasTextAgentUserContentImpl = (ctx: Record<never, never>, t
 
 };
 
-export const runCanvasTextAgentTargetImpl = async (ctx: Pick<chatAgentActionContext, 'agentModelRef' | 'buildCanvasTextAgentUserContent' | 'canvasAgent' | 'canvasItemsRef' | 'getCanvasAgentVisualReferencesForNodeInputs' | 'getCanvasContextRoutingTargetsForAgent' | 'getCanvasTextInputsForNode' | 'prepareCanvasAgentVisualReferences' | 'showToast'>, target: CanvasImageItem, options: {
+export const runCanvasTextAgentTargetImpl = async (ctx: Pick<chatAgentActionContext, 'buildCanvasTextAgentUserContent' | 'canvasAgent' | 'canvasItemsRef' | 'getCanvasAgentVisualReferencesForNodeInputs' | 'getCanvasContextRoutingTargetsForAgent' | 'getCanvasTextInputsForNode' | 'prepareCanvasAgentVisualReferences' | 'showToast'>, target: CanvasImageItem, options: {
       sourceItems?: () => CanvasImageItem[];
-      updateTextOutput: (output: string) => void;
+      updateTextOutput: (output: string) => void | Promise<void>;
       getLatestTarget?: () => CanvasImageItem | undefined;
       showResultToast?: boolean;
       showReferenceToast?: boolean;
     }) => {
-  const { agentModelRef, buildCanvasTextAgentUserContent, canvasAgent, canvasItemsRef, getCanvasAgentVisualReferencesForNodeInputs, getCanvasContextRoutingTargetsForAgent, getCanvasTextInputsForNode, prepareCanvasAgentVisualReferences, showToast } = ctx;
+  const { buildCanvasTextAgentUserContent, canvasAgent, canvasItemsRef, getCanvasAgentVisualReferencesForNodeInputs, getCanvasContextRoutingTargetsForAgent, getCanvasTextInputsForNode, prepareCanvasAgentVisualReferences, showToast } = ctx;
     if (!isCanvasAgentTextTarget(target)) return '';
     const getSourceItems = options.sourceItems || (() => canvasItemsRef.current);
-    const latestTarget = options.getLatestTarget?.() || target;
+    const liveTarget = () => {
+      const node = options.getLatestTarget ? options.getLatestTarget() : getSourceItems().find(item => item.id === target.id);
+      if (!node || node.id !== target.id || node.item.id !== target.item.id || !isCanvasAgentTextTarget(node)) {
+        throw new Error('原文字节点已不在当前画布，结果尚未写回');
+      }
+      return node;
+    };
+    const latestTarget = liveTarget();
     const designAgentConfig = normalizeDesignAgentConfig(latestTarget.designAgentConfig);
     const isSeedanceVideoAnalysis = designAgentConfig.agentRole === 'seedance_video_analyzer';
     const userRequest = (latestTarget.item.content || target.item.content || '').trim();
@@ -421,7 +370,7 @@ export const runCanvasTextAgentTargetImpl = async (ctx: Pick<chatAgentActionCont
       upstreamTexts.length > 0 ? upstreamTexts.join('\n\n') : '',
       contextRoutingInstruction,
     ].filter(Boolean);
-    const requestId = 'canvas_text_agent_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    const requestId = 'canvas_text_agent_' + crypto.randomUUID();
     const userPrompt = truncatePromptToUtf8ByteLimit(
       promptParts.join('\n\n'),
       CANVAS_TEXT_AGENT_USER_PROMPT_UTF8_BYTE_LIMIT,
@@ -430,35 +379,30 @@ export const runCanvasTextAgentTargetImpl = async (ctx: Pick<chatAgentActionCont
       { role: 'system', content: systemPrompt },
       { role: 'user', content: buildCanvasTextAgentUserContent(userPrompt, preparedReferences, isSeedanceVideoAnalysis) },
     ];
-    const usesCloudWallet = canvasAgent.settings.apiProvider.trim().toLowerCase() === 'unmind-wallet'
-      || canvasAgent.settings.apiCredentialSource === 'cloud_wallet';
-    const result = await runInternalAgentModelRequest({
-      // Wallet mode resolves this business use-case through the server-owned
-      // CANVAS_TEXT binding. Direct/BYOK keeps its configured provider model.
-      savedModel: usesCloudWallet ? undefined : agentModelRef.current,
+    const { resolvedModel } = resolveValidAgentModel({
+      savedModel: undefined,
       usageContext: 'canvas_text_agent',
-      requestId,
-      createRequestId: () => 'canvas_text_agent_fallback_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8),
-      request: requestModel => usesCloudWallet
-        ? requestChatCompletion({
-          requestId: requestModel.requestId, model: requestModel.model, usageContext: requestModel.usageContext,
-          messages, tools: [], stream: false, acknowledgeResult: false, preservePreparedMessages: true,
-        })
-        : invoke<AgentOpenAiChatResult>('agent_openai_chat', {
-          request: {
-            requestId: requestModel.requestId,
-            model: requestModel.model,
-            usageContext: requestModel.usageContext,
-            messages,
-          },
-        }),
     });
-    if (usesCloudWallet) scheduleCloudAccountQuotaRefresh();
-    const output = String(result.content || '').trim();
-    if (!output) throw new Error('Agent API 没有返回可写入的文字结果');
-    if (usesCloudWallet && options.getLatestTarget && !options.getLatestTarget()) throw new Error('原文字节点已不在当前画布，结果尚未写回');
-    options.updateTextOutput(output);
-    if (usesCloudWallet) await acknowledgeChatCompletion(requestId);
+    liveTarget(); // References were prepared asynchronously. Don't submit work for a removed node.
+    let output = '';
+    await runDshTurn({
+      conversationId: 'canvas-text:' + target.id,
+      preservePreparedMessages: true,
+      request: { requestId, model: resolvedModel, messages, tools: [], stream: false, usageContext: 'canvas_text_agent' },
+      onTool: async () => { throw new Error('画布文字节点未注册工具'); },
+      onRound: async receipt => {
+        const text = receipt.content.trim();
+        if (receipt.toolCalls.length || !normalizeVisibleChatText(text)) throw new Error('Agent API 没有返回可写入的文字结果');
+        liveTarget();
+        // Only this native receipt may write. The shared bridge ACKs exactly once after this callback succeeds.
+        await options.updateTextOutput(text);
+        // A workflow patch can be a silent no-op when its node vanishes. Verify the same
+        // backing item now carries the accepted answer, rather than ACKing the callback itself.
+        if (liveTarget().item.remark !== text) throw new Error('文字节点结果未能写回');
+        output = text;
+      },
+    });
+    scheduleCloudAccountQuotaRefresh();
     if (options.showResultToast !== false) {
       showToast('文字节点已由 Agent 生成结果');
     }
@@ -486,10 +430,9 @@ export const runCanvasTextAgentNodeImpl = async (ctx: Pick<chatAgentActionContex
     try {
       await runCanvasTextAgentTarget(target, {
         getLatestTarget: () => canvasItemsRef.current.find(item => item.id === targetId),
-        updateTextOutput: (output) => {
-          if (!canvasItemsRef.current.some(item => item.id === targetId)) return;
+        updateTextOutput: async (output) => {
           pushCanvasUndoSnapshot('Agent 运行文字节点');
-          updateCanvasTextOutputItem(targetId, output);
+          await updateCanvasTextOutputItem(targetId, output);
           delete canvasTextOutputDraftValuesRef.current[targetId];
           const timer = canvasTextOutputDraftTimersRef.current[targetId];
           if (timer !== undefined) {

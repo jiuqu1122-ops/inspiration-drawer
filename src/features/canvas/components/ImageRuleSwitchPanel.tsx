@@ -53,7 +53,7 @@ export const ImageRuleSwitchPanel = ({
       <div
         ref={panelRef}
         data-no-drag="true"
-        className="relative z-[110] flex h-full min-h-0 shrink-0 flex-col rounded-[14px] border border-stone-950/[0.055] bg-white/58 p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:border-white/[0.075] dark:bg-white/[0.045]"
+        className="relative z-[110] flex h-full min-h-0 shrink-0 flex-col rounded-[var(--ui-radius-panel)] border border-stone-950/[0.055] bg-white/58 p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:border-white/[0.075] dark:bg-white/[0.045]"
         onPointerDown={(event) => event.stopPropagation()}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
@@ -63,13 +63,13 @@ export const ImageRuleSwitchPanel = ({
           data-no-drag="true"
           type="button"
           title="展开图像规则"
-          className="flex h-full w-full min-w-0 flex-col items-center justify-center gap-2 rounded-[10px] text-stone-400 transition-colors hover:bg-stone-950/[0.035] hover:text-cyan-600 dark:text-white/34 dark:hover:bg-white/[0.055] dark:hover:text-cyan-100"
+          className="flex h-full w-full min-w-0 flex-col items-center justify-center gap-2 rounded-[var(--ui-radius-card)] text-stone-500 transition-colors hover:bg-stone-950/[0.035] hover:text-stone-900 dark:text-stone-400 dark:hover:bg-white/[0.055] dark:hover:text-stone-100"
           onPointerDown={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
           onClick={handleTogglePanel}
         >
           <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-          <span className="text-[10px] font-black leading-3 [writing-mode:vertical-rl]">规则</span>
+          <span className="text-[10px] font-medium leading-3 [writing-mode:vertical-rl]">规则</span>
         </button>
       </div>
     );
@@ -79,7 +79,7 @@ export const ImageRuleSwitchPanel = ({
     <div
       ref={panelRef}
       data-no-drag="true"
-      className="relative z-[110] flex h-full min-h-0 shrink-0 overflow-hidden rounded-[14px] border border-stone-950/[0.055] bg-white/58 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:border-white/[0.075] dark:bg-white/[0.045]"
+      className="relative z-[110] flex h-full min-h-0 shrink-0 overflow-hidden rounded-[var(--ui-radius-panel)] border border-stone-950/[0.055] bg-white/58 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:border-white/[0.075] dark:bg-white/[0.045]"
       onPointerDown={(event) => event.stopPropagation()}
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
@@ -89,8 +89,8 @@ export const ImageRuleSwitchPanel = ({
         className="flex min-w-0 flex-1 flex-col px-3 py-2"
         onClick={handleBlankCollapse}
       >
-        <div className="mb-2 flex h-5 w-full shrink-0 items-center gap-1.5 text-[11px] font-black text-stone-600 dark:text-white/70">
-          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-cyan-500 dark:text-cyan-200" />
+        <div className="mb-2 flex h-5 w-full shrink-0 items-center gap-1.5 text-[11px] font-medium text-stone-600 dark:text-stone-300">
+          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1 truncate">图像规则</span>
         </div>
         <div
@@ -107,7 +107,7 @@ export const ImageRuleSwitchPanel = ({
                 key={key}
                 data-no-drag="true"
                 title={definition.description}
-                className="flex h-8 min-w-0 items-center justify-between gap-2 rounded-[9px] bg-stone-950/[0.035] pl-2.5 pr-2 text-[11px] font-black text-stone-500 transition-colors hover:bg-stone-950/[0.055] dark:bg-black/14 dark:text-white/48 dark:hover:bg-white/[0.06]"
+                className="flex h-8 min-w-0 items-center justify-between gap-2 rounded-[var(--ui-radius-card)] bg-stone-950/[0.025] pl-2.5 pr-2 text-[11px] font-normal text-stone-600 transition-colors hover:bg-stone-950/[0.055] dark:text-stone-400 dark:hover:bg-white/[0.06]"
                 onPointerDown={(event) => event.stopPropagation()}
               >
                 <span className="min-w-0 flex-1 truncate text-left">{definition.label}</span>
@@ -117,8 +117,8 @@ export const ImageRuleSwitchPanel = ({
                   role="switch"
                   aria-checked={enabled}
                   aria-label={definition.label}
-                  className={`relative h-[18px] w-9 shrink-0 appearance-none rounded-full border-0 p-0 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-cyan-300/60 ${
-                    enabled ? 'bg-cyan-500/80 dark:bg-cyan-300/78' : 'bg-stone-300/70 dark:bg-white/16'
+                  className={`relative h-[18px] w-9 shrink-0 appearance-none rounded-full border-0 p-0 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-stone-400 ${
+                    enabled ? 'bg-stone-700 dark:bg-stone-400' : 'bg-stone-300/70 dark:bg-white/16'
                   }`}
                   onPointerDown={(event) => event.stopPropagation()}
                   onMouseDown={(event) => event.stopPropagation()}
@@ -143,13 +143,13 @@ export const ImageRuleSwitchPanel = ({
         data-no-drag="true"
         type="button"
         title="收起图像规则"
-        className="flex h-full w-[30px] shrink-0 flex-col items-center justify-center gap-2 border-l border-stone-950/[0.055] text-stone-400 transition-colors hover:bg-stone-950/[0.035] hover:text-cyan-600 dark:border-white/[0.075] dark:text-white/34 dark:hover:bg-white/[0.055] dark:hover:text-cyan-100"
+        className="flex h-full w-[30px] shrink-0 flex-col items-center justify-center gap-2 border-l border-stone-950/[0.055] text-stone-500 transition-colors hover:bg-stone-950/[0.035] hover:text-stone-900 dark:border-white/[0.075] dark:text-stone-400 dark:hover:bg-white/[0.055] dark:hover:text-stone-100"
         onPointerDown={(event) => event.stopPropagation()}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={handleTogglePanel}
       >
         <ChevronLeft className="h-3.5 w-3.5 shrink-0" />
-        <span className="text-[10px] font-black leading-3 [writing-mode:vertical-rl]">规则</span>
+        <span className="text-[10px] font-medium leading-3 [writing-mode:vertical-rl]">规则</span>
       </button>
     </div>
   );

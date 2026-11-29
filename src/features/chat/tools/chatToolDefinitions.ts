@@ -1,3 +1,5 @@
+import { documentImageSchema } from '../office/illustratedDocument';
+import { explicitFileDelivery } from '../model/chatRequestedFileDelivery';
 import { CREATE_SVG_TOOL } from './chatSvgTool';
 import { GITHUB_SKILL_TOOL_DEFINITIONS, isGithubSkillTool } from '../skills/githubSkillTools';
 import { CREATE_UI_PROTOTYPE_TOOL, PROTOTYPE_AUXILIARY_TOOLS } from '../prototypes/prototypeTools';
@@ -16,27 +18,56 @@ const objectSchema = (properties: Record<string, unknown>, required: string[] = 
   type: 'object', properties, required, additionalProperties: false,
 });
 
+const spreadsheetCellSchema = {
+  anyOf: [
+    { type: ['string', 'number', 'boolean', 'null'] },
+    objectSchema({
+      type: { type: 'string', enum: ['formula'] },
+      formula: {
+        type: 'string', minLength: 1, maxLength: 8192,
+        description: 'Excel A1 公式，可带一个前导 =。支持相对/绝对引用、区域、同工作簿跨表引用（如 \'数据 表\'!$B$2:B8）、四则/比较/百分比、& 拼接。用英文函数名和逗号，可用 SUM、AVERAGE、MIN/MAX、COUNT/COUNTIF、SUMIF、ROUND、IF、AND/OR、LEN、LEFT、DATE 等。禁止外链、网络函数、宏、DDE、动态或命名引用。',
+      },
+    }, ['type', 'formula']),
+  ],
+};
+const spreadsheetSheetsSchema = {
+  type: ['array', 'null'],
+  description: '仅 XLSX 使用。第一行为表头；输入保留原始标量（数字不加引号）。需要重算的派生值使用显式公式对象，例如 {"type":"formula","formula":"=SUM(B2:B8)"}，不要写死计算结果或提供缓存。普通字符串即使以 = 开头也始终是文字。',
+  items: objectSchema({
+    name: { type: 'string' },
+    rows: { type: 'array', items: { type: 'array', items: spreadsheetCellSchema } },
+  }, ['name', 'rows']),
+};
+
 export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
   CREATE_UI_PROTOTYPE_TOOL,
   { type: 'function', function: {
     name: 'create_layered_psd',
-    description: '为当前对话的一张图片提出付费图层拆分方案，用户点击确认后生成可下载的分层 Photoshop PSD。有明确制作意图时调用。源图不明确时先询问用户。',
+    description: '为当前对话的一张图片生成可下载的分层 Photoshop PSD。图层拆分按钱包计费，按会话执行范围处理。有明确制作意图时调用。源图不明确时先询问用户。',
     parameters: objectSchema({
       sourceId: { type: 'string', description: '当前对话中用户指定的图片附件 ID 或生成结果 ID。最近仅有一张图时可省略。' },
       prompt: { type: 'string', maxLength: 4000, description: '根据用户要求写出需要单独拆分的对象和应保留在底图的内容；用户没有指定对象时要求自动分层。' },
       fileName: { type: 'string', description: '交付的 PSD 文件名。' },
     }, ['prompt']),
   } },
-  { type: 'function', function: { name: 'web_search', description: `通用互联网搜索，可查询新闻、网页、资料、行情等公开信息，并返回摘要、正文摘录、发布时间和来源链接。同一条用户消息最多使用 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 个不同关键词。`, parameters: objectSchema({ query: { type: 'string', description: '完整、具体的搜索词；涉及相对日期时必须写成明确日期。' }, limit: { type: ['number', 'null'], minimum: 1, maximum: 8 } }, ['query']) } },
-  { type: 'function', function: { name: 'create_file', description: '创建一个可打开、下载和另存为的真实文件。仅当用户明确要求生成文件、文档、报告、表格、PPT/PowerPoint 演示文稿、HTML 网页/交互文档（非 Figma 结构化原型）或可下载内容时调用。HTML 使用完整的单文件 HTML（内联 CSS/JS），可在 Canvas 预览中交互；不依赖 CDN、联网 API 或本地路径。DOCX/PDF 的 content 使用 Markdown；XLSX 使用 sheets；PPTX 使用 presentation 创建可编辑幻灯片；不要返回 Base64、XML 或伪造下载链接。', parameters: objectSchema({ fileName: { type: 'string', description: '用户可见的文件名，包含对应扩展名。' }, format: { type: 'string', enum: ['txt', 'md', 'html', 'svg', 'csv', 'json', 'docx', 'xlsx', 'pdf', 'pptx'] }, content: { type: ['string', 'null'], description: 'HTML 的完整源代码（不带 Markdown 围栏）；TXT/MD/CSV/JSON 的文件正文；DOCX/PDF 使用 Markdown 正文；XLSX/PPTX 可为 null。' }, sheets: { type: ['array', 'null'], description: '仅 XLSX 使用。第一行应为表头。', items: { type: 'object', properties: { name: { type: 'string' }, rows: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean', 'null'] } } } }, required: ['name', 'rows'], additionalProperties: false } }, presentation: CHAT_PRESENTATION_SCHEMA }, ['fileName', 'format']) } },
-  { type: 'function', function: { name: 'create_agent', description: '仅当用户明确要求新建并保存可复用的 Chat 智能体、技能、skill、skills（也兼容 skllis）时调用。描述“我做了个智能体”“已有一个技能”，或者给已有智能体做封面/介绍/图片，都不是新建授权；不能把这些背景或其他交付物误保存为新智能体。真实新建时保存到智能体列表。根据用户需求生成具体的名称、适用场景、触发关键词和可执行的 Markdown 技能指令。指令应写清角色、步骤、输出格式及成功标准；涉及软件操作时仅使用灵感抽屉 Chat 已提供的画布、素材、图片、视频、工作流和文件工具，不要编造脚本、插件或不存在的能力。默认只创建不启用；用户明确要求立即使用时才传 activate=true。', parameters: objectSchema({ name: { type: 'string', maxLength: 80, description: '简洁的智能体名称，不超过 80 字。' }, description: { type: 'string', maxLength: 240, description: '智能体适用场景和职责，不超过 240 字。' }, triggers: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string' }, description: '3 到 8 个具体任务关键词或短语，用于在 Chat 中推荐启用。' }, instructions: { type: 'string', maxLength: 16000, description: '完整的 Markdown 技能指令：角色、工作步骤、输出要求、边界和画布工具使用方式；仅写当前客户端支持的能力。' }, activate: { type: ['boolean', 'null'], description: '仅当用户明确要求创建后立即使用时为 true，否则为 false 或 null。' } }, ['name', 'description', 'triggers', 'instructions']) } },
+  { type: 'function', function: {
+    name: 'web_search',
+    description: `搜索公开网页并返回摘要、正文摘录、发布时间和来源链接。同一条用户消息最多执行 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组搜索，每组由关键词和可选的来源域名组成。正文只核实了部分时期时，报告该部分，引用发布方与原文链接，注明实际覆盖时段及未核实的年份或数据。`,
+    parameters: objectSchema({
+      query: { type: 'string', description: '具体的搜索词。将相对日期换成明确日期。限定站点时单独填写 sourceDomain，query 只写一个明确主题。需要时间线索时，只加一个有助于找到原文的代表年份。保留用户要求的完整时段用于核对，不在搜索词里罗列每个年份。' },
+      sourceDomain: { type: ['string', 'null'], maxLength: 254, description: '可选。结果仅限这个域名及其子域。只填一个域名，例如 example.org。不能带 site: 前缀、协议、端口或路径。不限定时省略。' },
+      limit: { type: ['number', 'null'], minimum: 1, maximum: 8 },
+    }, ['query']),
+  } },
+  { type: 'function', function: { name: 'create_file', description: '创建一个可打开、下载和另存为的真实文件。仅当用户明确要求生成文件、文档、报告、表格、PPT/PowerPoint 演示文稿、HTML 网页/交互文档（非 Figma 结构化原型）或可下载内容时调用。HTML 使用完整的单文件 HTML（内联 CSS/JS），可在 Canvas 预览中交互；不依赖 CDN、联网 API 或本地路径。DOCX/PDF 的 content 使用 Markdown；XLSX 使用 sheets，派生值用显式公式单元格；PPTX 使用 presentation 创建可编辑幻灯片；不要返回 Base64、XML 或伪造下载链接。', parameters: objectSchema({ fileName: { type: 'string', description: '用户可见的文件名，包含对应扩展名。' }, format: { type: 'string', enum: ['txt', 'md', 'html', 'svg', 'csv', 'json', 'docx', 'xlsx', 'pdf', 'pptx'] }, content: { type: ['string', 'null'], description: 'HTML 的完整源代码（不带 Markdown 围栏）；TXT/MD/CSV/JSON 的文件正文；DOCX/PDF 使用 Markdown 正文；XLSX/PPTX 可为 null。' }, sourceDocumentId: { type:['string','null'], description:'插图修订时用本对话已有文档的文件 ID，完整保留源正文。' }, documentImages: documentImageSchema, sheets: spreadsheetSheetsSchema, presentation: CHAT_PRESENTATION_SCHEMA }, ['fileName', 'format']) } },
+  { type: 'function', function: { name: 'create_agent', description: '仅当用户明确要求新建并保存可复用的 Chat 智能体、技能、skill、skills（也兼容 skllis）时调用。描述“我做了个智能体”“已有一个技能”，或者给已有智能体做封面/介绍/图片，都不是新建授权；不能把这些背景或其他交付物误保存为新智能体。真实新建时保存到智能体列表。根据用户需求生成具体的名称、适用场景、触发关键词和可执行的 Markdown 技能指令。指令应写清角色、步骤、输出格式及成功标准；涉及软件操作时仅使用灵感抽屉 Chat 已提供的画布、素材、图片、视频、工作流和文件工具，不要编造脚本、插件或不存在的能力。默认只创建不启用；用户明确要求立即使用时才传 activate=true。评估附件用途：未来需要反复查询的源手册、模板或规范可用 knowledgeAttachmentIds 附到智能体，临时参考只用于起草。只能使用本对话附件索引中的 ID。', parameters: objectSchema({ name: { type: 'string', maxLength: 80, description: '简洁的智能体名称，不超过 80 字。' }, description: { type: 'string', maxLength: 240, description: '智能体适用场景和职责，不超过 240 字。' }, triggers: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string' }, description: '3 到 8 个具体任务关键词或短语，用于在 Chat 中推荐启用。' }, instructions: { type: 'string', maxLength: 16000, description: '完整的 Markdown 技能指令：角色、工作步骤、输出要求、边界和画布工具使用方式；仅写当前客户端支持的能力。' }, activate: { type: ['boolean', 'null'], description: '仅当用户明确要求创建后立即使用时为 true，否则为 false 或 null。' }, knowledgeAttachmentIds: { type: ['array', 'null'], maxItems: 12, items: { type: 'string', maxLength: 256 }, description: '需要随智能体保存，用于以后检索的本对话文档附件 ID。临时参考不传。' } }, ['name', 'description', 'triggers', 'instructions']) } },
   { type: 'function', function: { name: 'get_canvas_selection', description: '读取当前画布选中项的精简信息。仅在用户提到当前画布、当前节点或选中内容时使用。', parameters: objectSchema({}) } },
   { type: 'function', function: { name: 'search_assets', description: '在本地素材库中搜索少量相关素材。', parameters: objectSchema({ query: { type: 'string' }, limit: { type: ['number', 'null'], minimum: 1, maximum: 8 }, filter: { type: ['object', 'null'], additionalProperties: true } }, ['query']) } },
-  { type: 'function', function: { name: 'generate_image', description: 'Only call when semantic reading of the latest request and relevant conversation context indicates the user wants a new image; do not require fixed output keywords or subject nouns, and do not use this for analysis, advice, requests to wait, or prompt-writing. Writing, drafting, translating, or improving an image-generation prompt is a text task; do not render the described image unless the user separately asks for image output. 使用灵感抽屉现有生图系统执行一个图片任务，结果显示在聊天中并自动加入画布。count>1 只表示同一提示词的随机候选，不得用它承载多个独立任务；如果用户明确要求把多个方向放进同一张对比图、拼版或方案板，也使用本工具并固定 count=1，在 prompt 中描述同图布局。当前附件默认自动作为共同参考；只有用户明确说不要使用附件时才传 useAttachedImages=false。只参考部分当前附件时传 attachmentIds，不要猜测本地路径。模型、比例和清晰度由图片设置控制；只有用户在对话里明确指定不同值时才填写对应参数。自动模式下省略这些参数。', parameters: objectSchema({ prompt: { type: 'string' }, model: { type: ['string', 'null'], description: '仅当用户在对话里明确指定模型时填写，否则为 null。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，例如 16:9；自动模式或手动设置默认值时省略。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写；自动模式或手动设置默认值时省略。' }, referenceImages: { type: 'array', items: { type: 'string' } }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' } }, useAttachedImages: { type: ['boolean', 'null'], description: '仅当用户明确要求忽略、不参考当前或历史附件时传 false；其他情况为 null。' }, count: { type: ['number', 'null'], minimum: 1, maximum: 10 } }, ['prompt']) } },
+  { type: 'function', function: { name: 'generate_image', description: 'Only call when semantic reading of the latest request and relevant conversation context indicates the user wants a new image; do not require fixed output keywords or subject nouns, and do not use this for analysis, advice, requests to wait, or prompt-writing. Writing, drafting, translating, or improving an image-generation prompt is a text task; do not render the described image unless the user separately asks for image output. 使用灵感抽屉现有生图系统执行一个图片任务，结果显示在聊天中。只有返回 canvasInsertion 节点回执才确认自动加入画布。count>1 只表示同一提示词的随机候选，不得用它承载多个独立任务；如果用户明确要求把多个方向放进同一张对比图、拼版或方案板，也使用本工具并固定 count=1，在 prompt 中描述同图布局。当前附件默认自动作为共同参考；只有用户明确说不要使用附件时才传 useAttachedImages=false。只参考部分当前附件时传 attachmentIds，不要猜测本地路径。模型、比例和清晰度由图片设置控制；只有用户在对话里明确指定不同值时才填写对应参数。自动模式下省略这些参数。', parameters: objectSchema({ prompt: { type: 'string' }, model: { type: ['string', 'null'], description: '仅当用户在对话里明确指定模型时填写，否则为 null。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，例如 16:9；自动模式或手动设置默认值时省略。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写；自动模式或手动设置默认值时省略。' }, referenceImages: { type: 'array', items: { type: 'string' } }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' } }, useAttachedImages: { type: ['boolean', 'null'], description: '仅当用户明确要求忽略、不参考当前或历史附件时传 false；其他情况为 null。' }, count: { type: ['number', 'null'], minimum: 1, maximum: 10 } }, ['prompt']) } },
   { type: 'function', function: { name: 'generate_image_variants', description: 'Only call when semantic reading of the request indicates the user wants multiple separate visual results; do not infer image intent from a discussion of options alone. 当用户要求同一个参考对象产生多个语义不同的设计方向、方案、版本、风格或概念，并且每个方向要独立出图时调用。适用于任何视觉领域，不限于产品或 CMF。每个 variants 项会成为一个独立并行任务且固定只生成一张图；禁止把所有方向合进一个 prompt，也禁止用 generate_image 的 count 代替。如果用户明确要求一张图同时展示多个方案、并排比较或做成方案板，不得调用本工具，应使用 generate_image 且 count=1。当前或历史续接图片会自动作为所有任务的共同参考。', parameters: objectSchema({ sharedRequirements: { type: 'string', description: '所有独立方案共同遵守的要求，包括必须保持的主体身份、结构、比例、视角、构图或其他连续性约束。' }, variants: { type: 'array', minItems: 2, maxItems: 10, items: { type: 'object', additionalProperties: false, properties: { name: { type: 'string', description: '用户可识别的方案名称。' }, prompt: { type: 'string', description: '只描述当前这一个方案的完整、可执行生图指令，不得混入其他方案。' } }, required: ['name', 'prompt'] } }, model: { type: ['string', 'null'], description: '仅当用户明确指定模型时填写；自动模式或手动设置默认值时省略。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，否则为 null。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写；自动模式或手动设置默认值时省略。' }, referenceImages: { type: 'array', items: { type: 'string' } }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' } }, useAttachedImages: { type: ['boolean', 'null'], description: '仅当用户明确要求忽略、不参考当前或历史附件时传 false；其他情况为 null。' } }, ['sharedRequirements', 'variants']) } },
   { type: 'function', function: { name: 'edit_image', description: 'Only call when the user actually wants a relevant existing image changed; infer this from the request and context rather than fixed keywords, and do not use it for analysis or advice alone. 继续编辑本轮或此前聊天生成的图片。只有用户明确说不要使用附件时才传 useAttachedImages=false。只编辑部分当前附件时传 attachmentIds，不要猜测本地路径。模型、比例和清晰度由图片设置控制；只有用户在对话里明确指定不同值时才填写对应参数。自动模式下省略这些参数。', parameters: objectSchema({ prompt: { type: 'string' }, sourceImageId: { type: ['string', 'null'] }, referenceImages: { type: 'array', items: { type: 'string' } }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' } }, useAttachedImages: { type: ['boolean', 'null'], description: '仅当用户明确要求忽略、不参考当前或历史附件时传 false；其他情况为 null。' }, model: { type: ['string', 'null'], description: '仅当用户明确指定模型时填写；自动模式或手动设置默认值时省略。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，否则为 null。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写；自动模式或手动设置默认值时省略。' } }, ['prompt']) } },
-  { type: 'function', function: { name: 'batch_image_operation', description: '仅当正常对话中确认用户希望对多张图片分别执行同一种图像任务时调用。任务可以是排版、换背景、增加或移除元素、修复增强、风格转换、改色、扩图或其他编辑，不得预设任务类型。该调用先形成与用户目标匹配的具体方案并等待自然语言确认，不会立即执行。必须逐张查看图片；不要只复述原话或输出泛化摘要。每张图片会成为相互隔离的并发任务，不会合并成一张参考图。', parameters: objectSchema({ taskUnderstanding: { type: 'string', description: '结合对话说明真正的任务目标、任务类型和成功标准；不要默认写成排版任务。' }, sourceAssessment: { type: 'string', description: '按“图片 1、图片 2…”逐张说明看到了什么、当前差异、处理重点和风险；使用 Markdown 列表。' }, executionPlan: { type: 'string', description: '说明后续工具会对每张图执行哪些步骤、先后关系以及如何根据不同原图自适应。' }, specificChanges: { type: 'string', description: '写清所有图片共同需要增加、移除、替换、调整或修复的内容及目标效果。只有任务涉及排版时才写版式、标题、文案、网格与字体；其他任务写对应的背景、颜色、元素、光影、边缘、清晰度等具体处理。' }, perImageInstructions: { type: 'array', minItems: 1, description: '为当前每张附件各写一条可直接执行的专属指令，数量必须与图片数一致，imageIndex 从 1 开始且不得重复。排版任务要在这里写明该页的实际标题、文案和位置；其他任务写明该图特有的处理区域、难点和目标。', items: { type: 'object', additionalProperties: false, properties: { imageIndex: { type: 'number', minimum: 1 }, instruction: { type: 'string' } }, required: ['imageIndex', 'instruction'] } }, preservationRules: { type: 'string', description: '明确必须保留的主体身份、造型、构图、材质或其他信息，以及禁止出现的变化。' }, deliveryPlan: { type: 'string', description: '只说明独立处理数量、结果顺序和自动编组方式。不要规划或推荐模型、宽高比、分辨率、清晰度。' }, analysisSummary: { type: ['string', 'null'], description: '可选补充说明，不要用它替代上述具体方案字段。' }, instruction: { type: 'string', description: '概括用户本次真实任务。运行时会把完整结构化方案自动编译进最终提示词，因此这里不得套用固定模板。' }, mode: { type: 'string', enum: ['one_per_image'] }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' }, description: '只处理指定附件时填写稳定 attachmentId；省略或 null 时使用当前消息的全部图片。' }, outputCountPerImage: { type: ['number', 'null'], minimum: 1, maximum: 4 }, model: { type: ['string', 'null'], description: '仅当用户在对话里明确指定模型时填写，否则为 null。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，否则为 null，运行时将使用图片设置。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写，否则为 null，运行时将使用图片设置。' } }, ['taskUnderstanding', 'sourceAssessment', 'executionPlan', 'specificChanges', 'perImageInstructions', 'preservationRules', 'deliveryPlan', 'instruction', 'mode']) } },
-  { type: 'function', function: { name: 'generate_video', description: '使用灵感抽屉现有视频生成系统生成新视频，结果显示在聊天中。不要把已有视频补帧或增强请求路由到这里。引用能力和数量由所选模型的现有能力校验决定；不要猜测本地文件路径。', parameters: objectSchema({ prompt: { type: 'string' }, model: { type: ['string', 'null'] }, aspectRatio: { type: ['string', 'null'] }, resolution: { type: ['string', 'null'] }, referenceImages: { type: 'array', items: { type: 'string' } }, referenceVideos: { type: 'array', items: { type: 'string' } }, referenceAudios: { type: 'array', items: { type: 'string' } }, inputMode: { type: ['string', 'null'], enum: ['REF', 'FLF', null] }, duration: { type: ['number', 'null'] }, count: { type: ['number', 'null'], minimum: 1, maximum: 4 } }, ['prompt']) } },
+  { type: 'function', function: { name: 'batch_image_operation', description: '仅当正常对话中确认用户希望对多张图片分别执行同一种图像任务时调用。任务可以是排版、换背景、增加或移除元素、修复增强、风格转换、改色、扩图或其他编辑，不得预设任务类型。该调用先形成与用户目标匹配的具体方案并等待自然语言确认，不会立即执行。必须逐张查看图片；不要只复述原话或输出泛化摘要。每张图片会成为相互隔离的并发任务，不会合并成一张参考图。', parameters: objectSchema({ taskUnderstanding: { type: 'string', description: '结合对话说明真正的任务目标、任务类型和成功标准；不要默认写成排版任务。' }, sourceAssessment: { type: 'string', description: '按“图片 1、图片 2…”逐张说明看到了什么、当前差异、处理重点和风险；使用 Markdown 列表。' }, executionPlan: { type: 'string', description: '说明后续工具会对每张图执行哪些步骤、先后关系以及如何根据不同原图自适应。' }, specificChanges: { type: 'string', description: '写清所有图片共同需要增加、移除、替换、调整或修复的内容及目标效果。只有任务涉及排版时才写版式、标题、文案、网格与字体；其他任务写对应的背景、颜色、元素、光影、边缘、清晰度等具体处理。' }, perImageInstructions: { type: 'array', minItems: 1, description: '为当前每张附件各写一条可直接执行的专属指令，数量必须与图片数一致，imageIndex 从 1 开始且不得重复。排版任务要在这里写明该页的实际标题、文案和位置；其他任务写明该图特有的处理区域、难点和目标。', items: { type: 'object', additionalProperties: false, properties: { imageIndex: { type: 'number', minimum: 1 }, instruction: { type: 'string' } }, required: ['imageIndex', 'instruction'] } }, preservationRules: { type: 'string', description: '明确必须保留的主体身份、造型、构图、材质或其他信息，以及禁止出现的变化。' }, deliveryPlan: { type: 'string', description: '说明独立处理数量与聊天结果顺序。只有画布 Chat 才规划在原画布编组。不要规划或推荐模型、宽高比、分辨率、清晰度。' }, analysisSummary: { type: ['string', 'null'], description: '可选补充说明，不要用它替代上述具体方案字段。' }, instruction: { type: 'string', description: '概括用户本次真实任务。运行时会把完整结构化方案自动编译进最终提示词，因此这里不得套用固定模板。' }, mode: { type: 'string', enum: ['one_per_image'] }, attachmentIds: { type: ['array', 'null'], items: { type: 'string' }, description: '只处理指定附件时填写稳定 attachmentId；省略或 null 时使用当前消息的全部图片。' }, outputCountPerImage: { type: ['number', 'null'], minimum: 1, maximum: 4 }, model: { type: ['string', 'null'], description: '仅当用户在对话里明确指定模型时填写，否则为 null。' }, aspectRatio: { type: ['string', 'null'], description: '仅当用户明确指定比例时填写，否则为 null，运行时将使用图片设置。' }, resolution: { type: ['string', 'null'], description: '仅当用户明确指定清晰度或分辨率时填写，否则为 null，运行时将使用图片设置。' } }, ['taskUnderstanding', 'sourceAssessment', 'executionPlan', 'specificChanges', 'perImageInstructions', 'preservationRules', 'deliveryPlan', 'instruction', 'mode']) } },
+  { type: 'function', function: { name: 'generate_video', description: '使用钱包的云视频模型生成新视频，结果显示在聊天中。model 默认为 null，由宿主选用视频模型；不要传入图片模型或图片设置。用代码或本地渲染时使用项目命令和 local_video。不要把已有视频补帧或增强请求路由到这里。引用能力和数量由所选模型的现有能力校验决定；不要猜测本地文件路径。', parameters: objectSchema({ prompt: { type: 'string' }, model: { type: ['string', 'null'] }, aspectRatio: { type: ['string', 'null'] }, resolution: { type: ['string', 'null'] }, referenceImages: { type: 'array', items: { type: 'string' } }, referenceVideos: { type: 'array', items: { type: 'string' } }, referenceAudios: { type: 'array', items: { type: 'string' } }, inputMode: { type: ['string', 'null'], enum: ['REF', 'FLF', null] }, duration: { type: ['number', 'null'] }, count: { type: ['number', 'null'], minimum: 1, maximum: 4 } }, ['prompt']) } },
   { type: 'function', function: { name: 'interpolate_video', description: '对一个已有视频执行补帧。优先使用用户明确指定的视频；否则使用当前画布选中的单个视频或最近明确引用的视频。', parameters: objectSchema({ inputId: { type: ['string', 'null'], description: '画布视频节点 ID；不要填写本地文件路径。' }, mediaId: { type: ['string', 'null'], description: 'Chat 已生成视频的媒体 ID；不要填写本地文件路径。' } }) } },
   { type: 'function', function: { name: 'enhance_image', description: '使用灵感抽屉现有图片增强工具提高图片清晰度。', parameters: objectSchema({ inputId: { type: ['string', 'null'], description: '画布图片节点 ID；不要填写本地文件路径。' }, mediaId: { type: ['string', 'null'], description: 'Chat 已生成图片的媒体 ID；不要填写本地文件路径。' } }) } },
   { type: 'function', function: { name: 'enhance_video', description: '使用灵感抽屉现有视频增强工具提高视频清晰度。', parameters: objectSchema({ inputId: { type: ['string', 'null'], description: '画布视频节点 ID；不要填写本地文件路径。' }, mediaId: { type: ['string', 'null'], description: 'Chat 已生成视频的媒体 ID；不要填写本地文件路径。' } }) } },
@@ -135,10 +166,6 @@ export const shouldExposeChatTools = (text: string, hasRecentGeneratedMedia = fa
   )
 );
 
-const WEB_SEARCH_INTENT = /(联网|上网|网上|网络搜索|网页搜索|搜索网络|搜索网页|查一下最新|查查最新|(最新|实时|今天|当前).{0,18}(新闻|消息|情况|信息|数据|行情|价格|汇率|天气|赛程|政策|法规|版本|发布)|搜索.{0,16}(新闻|资料|论文|网站|网页))/i;
-
-export const shouldExposeWebSearch = (text: string) => WEB_SEARCH_INTENT.test(text);
-
 export const shouldExposeBatchImageOperation = (text: string, imageAttachmentCount: number, currentUserText = text) => (
   !isChatPresentationRequest(text)
   && !isImagePromptTextRequest(currentUserText)
@@ -155,8 +182,7 @@ export const shouldExposeBatchImageOperation = (text: string, imageAttachmentCou
 export const getChatToolDefinitions = (
   text: string,
   hasRecentGeneratedMedia = false,
-  webSearchEnabled = false,
-  webSearchBlocked = false,
+  webSearchAvailable = true,
   imageAttachmentCount = 0,
   skillEnabled = false,
   agentCreationFollowup = false,
@@ -184,7 +210,8 @@ export const getChatToolDefinitions = (
   // keep their separate, explicitly optional illustration policy below.
   // A prompt is a text artifact, not an implicit request to render its contents.
   const exposeImageTools = !presentationRequested && !isImagePromptTextRequest(currentUserText);
-  const exposeFileCreation = FILE_CREATION_INTENT.test(text.replace(NEGATED_FILE_CREATION, ' ')) || presentationRequested
+  const requestedFiles = explicitFileDelivery(currentUserText);
+  const exposeFileCreation = requestedFiles.names.length > 0 || requestedFiles.minimum > 0 || FILE_CREATION_INTENT.test(text.replace(NEGATED_FILE_CREATION, ' ')) || presentationRequested
     || isChatFileDeliveryRequest(text) || skillEnabled || hasChatHtmlContext(text) || hasHtmlArtifact;
   // Expose the capability for semantic routing, including .fig/.sketch and indirect UI requests.
   const exposePrototype = !presentationRequested;
@@ -193,13 +220,12 @@ export const getChatToolDefinitions = (
   );
   void hasPrototypeArtifact;
   const exposeAgentCreation = isChatAgentCreationRequest(text) || agentCreationFollowup;
-  const exposeWebSearch = !webSearchBlocked && (webSearchEnabled || shouldExposeWebSearch(text));
   return CHAT_TOOL_DEFINITIONS.filter(tool => (
     tool.function.name === 'create_layered_psd' ? exposeLayeredPsd :
     tool.function.name === 'create_svg' ? desktopFileToolsEnabled && !presentationRequested : PROTOTYPE_AUXILIARY_TOOLS.some(t=>t.function.name===tool.function.name) ? hasPrototypeArtifact : isGithubSkillTool(tool.function.name) ? githubSkillsEnabled : tool.function.name === 'create_ui_prototype'
       ? exposePrototype
       : tool.function.name === 'web_search'
-      ? exposeWebSearch
+      ? webSearchAvailable
       : tool.function.name === 'create_file'
         ? exposeFileCreation
         : tool.function.name === 'create_agent'

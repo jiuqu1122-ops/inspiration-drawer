@@ -1,9 +1,15 @@
+import { illustratedFileWasWritten, documentNotDelivered, resolveDocumentGoal, type DocumentGoal } from '../office/illustratedDocument';
+import { isPlainFilename } from '../model/chatRequestedFileDelivery';
+import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
+import { resolvePrototypeDelivery } from '../prototypes/prototypeDeliveryPolicy';
 import {
   getGeneratedFilesFromToolCall,
   getGeneratedMediaFromToolCall,
+  parseChatToolResult,
   type ChatMessage,
   type ChatToolCall,
 } from '../model/chatTypes';
+import { assessFileDelivery, deliveryTarget, fileHasReceipt, isLocalFileWriter } from './chatDeliveryLedger';
 import { finalizeChatMessageState } from './chatThinkingRuntime';
 import { presentationInterruptedMessage, shouldContinuePresentationAfterMedia } from '../presentations/presentationTurn';
 
@@ -14,6 +20,84 @@ export type ChatVisibleToolCompletion = {
   incomplete?: boolean;
 };
 
+/** Goals resolved for this turn only. History may establish a requirement, never supply its receipt. */
+export type ChatDeliveryContext = {
+  finalText?: string;
+  presentationText?: string | null;
+  documentGoal?: DocumentGoal;
+  /** Each format needs a current file receipt, e.g. ['pdf', 'docx']. */
+  requiredFileFormats?: readonly string[];
+};
+
+const filename = /^[\p{L}\p{N}_()（） .-]+\.[a-z][a-z0-9]{0,11}$/iu;
+const exampleRequest = /(?:给我|提供|展示).{0,24}(?:的示例|的例子|的教程)[。！？!?\s]*$|^(?:show|give) me an example of\b/i;
+function unquotedText(text: string, keepFilename = false) {
+  return text.replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/^[ \t]*>[^\n]*/gm, ' ')
+    .replace(/`([^`\n]*)`|“([^”]*)”|"([^"\n]*)"|「([^」]*)」/g, (quoted, ...groups) => {
+      const value = groups.slice(0, 4).find((v): v is string => typeof v === 'string');
+      return keepFilename && value && filename.test(value) ? quoted : ' ';
+    });
+}
+// A file mentioned in a tutorial, example or reference transcript is not an output instruction.
+const discussion = /^(?:(?:请问|请|麻烦|please)\s*)?(?:如何|怎么|怎样|为什么|能否解释|能不能教|教我|解释|讲解|假设|如果|例如|比如|举例|示例|只(?:问|想了解|想知道|需说明)|不要|别|先不|先别|不用|无需|不需要|取消|how\b|what\b|why\b|can i\b|explain\b|suppose\b|if\b|for example\b|example\b|do not\b|don['’]t\b)/i;
+function deliveryRequestText(text: string) {
+  const own = text.split(/(?:^|\n)参考会话「[^\n]*」最近的对话，仅作背景资料|\n\n\[Rhino /, 1)[0];
+  return unquotedText(own, true).split(/(?<=[。；;！？!?])|\n/).map(s => s.trim())
+    .filter(s => s && !discussion.test(s) && !exampleRequest.test(s) && !/(?:吗|么)[？?]$/.test(s))
+    .map(s => s.replace(/[。；;！？!?]$/, '')).join('\n');
+}
+
+// A terminal prose answer to a delivery request needs evidence regardless of its phrasing.
+// A clarification, example or refusal can stand alone. If the reply separately claims a
+// successful delivery, that claim still needs a receipt.
+function needsReceiptForReply(text: string) {
+  const prose = unquotedText(text).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  const sentences = prose.split(/(?<=[。！？!?；;\n])|(?<=\.)\s+/).map(s => s.trim()).filter(Boolean);
+  const dialogue = (s: string) => discussion.test(s) || /[?？]$/.test(s)
+    || /(?:未能|尚未|无法|不能|没有|不支持|做不到|未生成|未创建|请(?:先)?(?:确认|选择|补充|说明|提供)|\b(?:cannot|can['’]t|unable to|not|please (?:clarify|confirm|specify))\b)/i.test(s);
+  const assertions = sentences.filter(s => !dialogue(s));
+  if (assertions.length === sentences.length) return assertions.length > 0;
+  return assertions.some(s => /已(?:经)?(?:为[你您]|成功|全部)?(?:生成|制作|完成|创建|保存|导出|交付|附上)|(?:请|可)(?:直接|点击)?下载|\b(?:i(?:['’]ve| have)? (?:created|saved|attached|exported)|(?:file|document|deck) is ready|ready for download|download here)\b/i.test(s));
+}
+
+// Only a direct output operand can bind a lone filename. The ledger handles lists and counts.
+const outputVerb = /^(?:(?:请|帮我|麻烦|然后|please)\s*)*(?:交付|生成|创建|制作|导出|输出|给我|保存为?|做成|写成|deliver\b|generate\b|export\b|create\b|make\b|save(?: as)?\b)\s*(.+)$/i;
+function outputOperands(request: string) {
+  return request.split(/[，,\n]/).flatMap(clause => {
+    const operand = clause.trim().match(outputVerb)?.[1].trim().replace(/[.]$/, '');
+    return operand ? [operand] : [];
+  });
+}
+function singleFilename(operand: string) {
+  operand = operand.replace(/^(?:(?:一个|一份)?名为\s*|(?:a |the )?file (?:named|called)\s+)/i, '').replace(/的文件$/, '').trim();
+  const quoted = operand.match(/^(?:`([^`]+)`|"([^"]+)"|“([^”]+)”|「([^」]+)」)$/);
+  const name = quoted ? quoted.slice(1).find(Boolean) : operand;
+  return isPlainFilename(name) && filename.test(name) && (quoted || !/\s/.test(name)) ? name : undefined;
+}
+
+// Normalize legacy receipts locally for verification; leave stored tool rows untouched.
+// A sibling file with a valid path cannot validate a malformed file in the same response.
+function verifiedFileReceipts(calls: ChatToolCall[]): ChatToolCall[] {
+  return calls.filter(fileHasReceipt).map(call => {
+    const record = JSON.parse(call.resultJson!);
+    const files = record.files.filter((f: { path?: unknown } | null) => typeof f?.path === 'string' && f.path.trim());
+    if (files.length === record.files.length && files.every((f: { name?: unknown; format?: unknown }) =>
+      typeof f.name === 'string' && f.name && typeof f.format === 'string' && f.format)) return call;
+    const normalized = files.map((f: { path: string; id?: unknown; name?: unknown; format?: unknown }) => {
+      const base = f.path.trim().split(/[\\/]/).pop()!;
+      const prefix = typeof f.id === 'string' && [f.id, f.id.replace(/^file-/, '')].find(id => id && base.startsWith(id + '-'));
+      const name = typeof f.name === 'string' && f.name.trim() || (prefix ? base.slice(prefix.length + 1) : base);
+      const format = typeof f.format === 'string' && f.format.trim() || name.match(/\.([^.]+)$/)?.[1];
+      return { ...f, name, format };
+    });
+    return { ...call, resultJson: JSON.stringify({ ...record, files: normalized }) };
+  });
+}
+function explicitFormat(operand: string) {
+  const format = operand.match(/^(?:(?:为|成|一份|一个|可下载的?|a\s+|an\s+|the\s+|downloadable\s+)\s*)*(docx|word|xlsx|excel|pdf|csv|json|html|markdown|md|txt|svg|psd)\s*(?:文件|报告|文档|表格|格式|file|report|document|spreadsheet)?$/i)?.[1].toLowerCase();
+  return format === 'word' ? 'docx' : format === 'excel' ? 'xlsx' : format === 'markdown' ? 'md' : format;
+}
+
 const MEDIA_RESULT_TOOL_NAMES = new Set([
   'generate_image',
   'generate_image_variants',
@@ -21,6 +105,40 @@ const MEDIA_RESULT_TOOL_NAMES = new Set([
   'generate_video',
   'batch_image_operation',
 ]);
+
+export const isChatGeneratedImageTool = (name: string) => name !== 'generate_video' && MEDIA_RESULT_TOOL_NAMES.has(name);
+
+const canvasInsertionClaim = /(?:已(?:经)?[^，。；\n]{0,14}|自动)(?:加入|添加到?|发送到?|放(?:入|到)|插入)[^，。；\n]{0,8}画布|\b(?:automatically )?(?:added|inserted|placed|sent) (?:them |the images? )?(?:to|into|on) (?:the |your )?canvas\b/i;
+const unconfirmedPlacement = /(?:未能|尚未|未自动|没有|不会|无法|可以|可手动)[^。；\n]{0,16}(?:加入|添加|发送|放入|插入)|\b(?:not|never|can|could)\b[^.\n]{0,24}\b(?:added?|insert(?:ed)?)\b/i;
+
+export function groundGeneratedImageCanvasClaim(text: string, calls: ChatToolCall[]) {
+  const imageCalls = calls.filter(call => isChatGeneratedImageTool(call.toolName));
+  if (!imageCalls.length || !canvasInsertionClaim.test(text)) return text;
+  const images = imageCalls.filter(call => call.status === 'completed').flatMap(call => {
+    const receipt = parseChatToolResult(call.resultJson) as { canvasInsertion?: { canvasId?: string; nodes?: unknown[] } } | undefined;
+    const insertion = receipt?.canvasInsertion;
+    const inserted = new Set(insertion?.canvasId && Array.isArray(insertion.nodes) ? insertion.nodes.flatMap(value => {
+      const node = value as { mediaId?: string; nodeId?: string } | null;
+      return typeof node?.mediaId === 'string' && typeof node.nodeId === 'string' && node.nodeId ? [node.mediaId] : [];
+    }) : []);
+    return getGeneratedMediaFromToolCall(call).map(media => inserted.has(media.id));
+  });
+  if (images.length && images.every(Boolean)) return text;
+  const explicitPlacement = calls.some(call => {
+    if (call.toolName !== 'add_to_canvas' || call.status !== 'completed') return false;
+    const receipt = parseChatToolResult(call.resultJson) as { added?: number; existing?: number } | undefined;
+    return (Number(receipt?.added) || 0) + (Number(receipt?.existing) || 0) > 0;
+  });
+  const insertedCount = images.filter(Boolean).length;
+  const verified = images.length
+    ? `已生成 ${images.length} 张图片，结果保留在对话中。${insertedCount ? `其中 ${insertedCount} 张已加入画布。` : ''}`
+    : '本轮暂未收到图片生成结果。';
+  const unsupported = (sentence: string) => canvasInsertionClaim.test(sentence) && !unconfirmedPlacement.test(sentence)
+    && (!explicitPlacement || /自动|automatically/i.test(sentence));
+  const sentences = text.split(/(?<=[。！？.!?；;\n])/u);
+  if (!sentences.some(unsupported)) return text;
+  return [sentences.filter(sentence => !unsupported(sentence)).join('').trim(), verified].filter(Boolean).join('\n\n');
+}
 
 export const completedMediaToolIsMissingVisibleResult = (call: ChatToolCall) => (
   call.status === 'completed'
@@ -42,23 +160,74 @@ const uniqueByIdentity = <T extends { id?: string }>(
 };
 
 /**
- * A generated image/video/file is already a complete, user-visible answer.
- * Do not make that successful result depend on an extra provider round trip
- * whose only purpose is to write a closing sentence.
+ * Summarize actual outputs. At turn end, compare them with the requested deliverables.
+ * No model calls or writes belong in receipt verification.
  */
 export const summarizeCompletedVisibleToolCalls = (
-  calls: ChatToolCall[],
+  calls: ChatToolCall[], userText = '', terminal = false, context: ChatDeliveryContext = {},
 ): ChatVisibleToolCompletion | null => {
   const completedCalls = calls.filter(call => call.status === 'completed');
   const media = uniqueByIdentity(
     completedCalls.flatMap(getGeneratedMediaFromToolCall),
     value => value.path || value.url || '',
   );
+  const receiptedCalls = verifiedFileReceipts(completedCalls);
   const files = uniqueByIdentity(
-    completedCalls.flatMap(getGeneratedFilesFromToolCall),
+    receiptedCalls.flatMap(getGeneratedFilesFromToolCall),
     value => value.path || value.name || '',
   );
-  if (media.length === 0 && files.length === 0) return null;
+  const request = deliveryRequestText(userText);
+  const hasGoal = !!(context.documentGoal || context.presentationText || context.requiredFileFormats?.length);
+  const checkRequest = !terminal || files.length > 0 || media.length > 0 || calls.some(c => isLocalFileWriter(c.toolName))
+    || (context.finalText !== undefined ? needsReceiptForReply(context.finalText) : hasGoal);
+  const delivery = assessFileDelivery(calls, checkRequest ? request : '');
+  const missing = new Set(delivery.missing);
+  const formats = new Set<string>();
+  let missingDocument = false;
+  let missingFile = false;
+  if (terminal && (request || (!userText.trim() && hasGoal)) && checkRequest) {
+    const goal = context.documentGoal ?? resolveDocumentGoal(request, [], '', '');
+    missingDocument = !!goal && !illustratedFileWasWritten(receiptedCalls, goal);
+    const required = new Set(context.requiredFileFormats?.map(f => f.trim().toLowerCase().replace(/^\./, '')).filter(Boolean));
+    if (context.presentationText || isChatPresentationRequest(request)) required.add('pptx');
+    const prototype = resolvePrototypeDelivery(request);
+    if (prototype) required.add(prototype.format);
+    const operands = outputOperands(request);
+    for (const operand of operands) {
+      const format = explicitFormat(operand);
+      if (format) required.add(format);
+      const name = singleFilename(operand);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!files.some(f => f.name.toLowerCase() === key)) missing.add(name);
+    }
+    const deliveredFormats = new Set(files.map(f => f.format));
+    for (const format of required) if (!deliveredFormats.has(format)) formats.add(format);
+    missingFile = !files.length && (isChatFileDeliveryRequest(request)
+      || operands.some(s => /^(?:一[份个]|an?\s+)?(?:可下载的?|downloadable\s+)?(?:文件|file)$/i.test(s)));
+  }
+  const missingDetails = [
+    missing.size ? '未交付：' + [...missing].join('、') : '',
+    delivery.shortfall > missing.size ? `按本轮要求还缺 ${delivery.shortfall} 份文件` : '',
+    formats.size ? '未收到所需格式的文件回执：' + [...formats].join('、') : '',
+    missingDocument ? documentNotDelivered : '',
+  ].filter(Boolean);
+  if (media.length === 0 && files.length === 0) {
+    // A normal tool round can still repair a failed write. Once the provider
+    // stops, disconnects, or the app restarts, prose cannot certify delivery.
+    const attempts = calls.filter(call => isLocalFileWriter(call.toolName));
+    if (!terminal || (!attempts.length && !missingFile && !missingDetails.length)) return null;
+    const failures = new Map<string, string>();
+    for (const call of attempts) {
+      let detail = ''; let target = call.toolName;
+      try { target = deliveryTarget(call.toolName, JSON.parse(call.argumentsJson)) || target; } catch { /* invalid args */ }
+      try { const error = JSON.parse(call.resultJson || '{}').error; if (typeof error === 'string') detail = error; } catch { /* no structured receipt */ }
+      if (detail) failures.set(target, detail.replace(/^Error: /, '').slice(0, 400));
+    }
+    const lines = ['**没有可确认交付的文件**', ...missingDetails,
+      ...Array.from(failures, ([name, detail]) => `${name}：${detail}`)];
+    return { mediaCount: 0, fileCount: 0, incomplete: true, content: lines.filter(Boolean).join('\n\n') };
+  }
 
   const imageCount = media.filter(value => value.type === 'image').length;
   const videoCount = media.filter(value => value.type === 'video').length;
@@ -74,9 +243,16 @@ export const summarizeCompletedVisibleToolCalls = (
         ? [record.succeeded + '/' + record.requestedCount + ' 张（部分任务失败或取消）'] : [];
     } catch { return []; }
   });
+  partial.push(...missingDetails);
+  if (missingFile && !missingDetails.length) partial.push('没有收到本轮要求的文件回执');
+  if (delivery.conflicts) partial.push('同名文件的内容冲突，保留先前版本，后一个版本未写入');
+  if (files.length && !partial.length) return {
+    fileCount: files.length, mediaCount: media.length,
+    content: '**已生成文件**\n\n' + parts.join('、') + '已生成，结果已保留。',
+  };
   return {
     ...(partial.length ? { incomplete: true } : {}),
-    content: partial.length ? '**部分生成完成**\n\n' + partial.join('；') + '。已完成结果保留；没有自动重新发起付费任务。' : '**生成完成**\n\n' + parts.join('、') + '已生成，结果已保留。',
+    content: partial.length ? '**部分生成完成**\n\n' + (files.length ? `已保留 ${files.length} 个可下载文件。` : '') + partial.join('；') + '。已完成结果保留；没有自动重新发起付费任务。' : '**生成完成**\n\n' + parts.join('、') + '已生成，结果已保留。',
     mediaCount: media.length,
     fileCount: files.length,
   };
@@ -126,6 +302,8 @@ export const finalizeOrphanedStreamingChatMessage = (
   message: ChatMessage,
   now = Date.now(),
   presentationText: string | null = null,
+  userText = '',
+  documentGoal?: DocumentGoal,
 ): ChatMessage => {
   if (message.role !== 'assistant' || message.status !== 'streaming') return message;
   const mappedCalls = message.toolCalls.map(call => {
@@ -141,10 +319,31 @@ export const finalizeOrphanedStreamingChatMessage = (
     ? mappedCalls
     : message.toolCalls;
   const recovered = { ...message, toolCalls: interruptedCalls };
+  // DSH is the owner of the final state. An intermediate product receipt is
+  // not evidence that the process reached turn/end. Never replay on hydration.
+  if (message.dshTurnId || message.thinkingSteps?.some(step => step.id.endsWith(':thinking:dsh-session'))
+    || interruptedCalls.some(call => /^dsh-r\d+-t\d+-/.test(call.id))) {
+    const notice = 'DSH 任务中断，未确认最终完成。';
+    const saved = interruptedCalls.filter(call => call.status === 'completed').length;
+    const sourceRead = message.thinkingSteps?.some(step => step.id.endsWith(':thinking:public-page-read') && step.status === 'completed');
+    let detail = saved ? `已保留 ${saved} 条已执行的工具记录。` : '';
+    if (!interruptedCalls.length && message.content.trim()) {
+      // onRound persists the answer before the coordinator confirms turn/end. The
+      // read-only source consumer persists its verified rendering at the same boundary.
+      const delivery = !sourceRead && summarizeCompletedVisibleToolCalls([], userText, true, {
+        finalText: message.content, presentationText, documentGoal,
+      });
+      detail = delivery && delivery.incomplete ? delivery.content : message.content;
+    }
+    return finalizeChatMessageState({ ...recovered, content: [notice, detail].filter(Boolean).join('\n\n') },
+      'error', now, '未收到 DSH 结束回执');
+  }
+
   if (shouldContinuePresentationAfterMedia(presentationText, interruptedCalls)) return finalizeChatMessageState({
-    ...recovered, content: [message.content.trim(), presentationInterruptedMessage(interruptedCalls)].filter(Boolean).join('\n\n'),
+    ...recovered, content: presentationInterruptedMessage(interruptedCalls),
   }, 'error', now, 'PPT \u751f\u6210\u4e2d\u65ad\uff0c\u5df2\u6709\u914d\u56fe\u5df2\u4fdd\u7559');
-  const completion = summarizeCompletedVisibleToolCalls(interruptedCalls);
+  if(documentGoal && !illustratedFileWasWritten(interruptedCalls,documentGoal)) return finalizeChatMessageState({...recovered, content:documentNotDelivered}, 'error', now);
+  const completion = summarizeCompletedVisibleToolCalls(interruptedCalls, userText, true);
   if (!completion) {
     return finalizeChatMessageState({
       ...recovered,
@@ -153,12 +352,12 @@ export const finalizeOrphanedStreamingChatMessage = (
   }
   return finalizeChatMessageState({
     ...recovered,
-    content: message.content.includes(completion.content)
+    content: completion.incomplete ? completion.content : message.content.includes(completion.content)
       ? message.content
       : [message.content.trim(), completion.content].filter(Boolean).join('\n\n'),
     thinkingSteps: message.thinkingSteps?.filter(step => (
       !step.id.endsWith(':thinking:connection')
       && !step.id.endsWith(':thinking:provider-status')
     )),
-  }, 'completed', now);
+  }, completion.incomplete ? 'error' : 'completed', now);
 };

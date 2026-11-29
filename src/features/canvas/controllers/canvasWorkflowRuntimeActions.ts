@@ -17,7 +17,7 @@ import { type WorkflowResultCardData,type WorkflowResultMedia,type WorkflowResul
 import { isCanvasAiAssetOutputReadyForWorkflowDependency,isCanvasAiImageOutputReadyForWorkflowDependency,recoverCanvasAiNodeWithUsableResults } from '../../canvasAiOutputs';
 import { claimCanvasAiRun,createCanvasAiClientRequestId,releaseCanvasAiRun } from '../../canvasAiRunGuard';
 import { getCanvasDrawerMediaPreviewSource,getCanvasDrawerMediaSource,isCanvasDrawerMediaItem } from '../../canvasDrawerMedia';
-import { CANVAS_GROW_CHUNK,type CanvasAiGeneratedOutput,type CanvasImageItem,type CanvasWorkflowRuntime } from '../../canvasModel';
+import { hasHistoricalLocalMediaRoute, CANVAS_GROW_CHUNK,type CanvasAiGeneratedOutput,type CanvasImageItem,type CanvasWorkflowRuntime } from '../../canvasModel';
 import { type CanvasWorkflowNodeTemplate,type CanvasWorkflowTemplate } from '../../canvasTemplates';
 import { applyCanvasWorkflowInternalSlotBindings,collectCanvasWorkflowInternalSlotBindings,getMissingCanvasWorkflowInternalSlots,normalizeCanvasWorkflowRuntime } from '../../canvasWorkflowInternalSlots';
 import { getCanvasAiRetryNodeStatus,mergeCanvasAiRetryOutputSlot } from '../../canvasWorkflowOutputRetry';
@@ -27,7 +27,7 @@ import { requestCanvasWorkflowConversation } from '../../chat/runtime/canvasWork
 import { buildWorkflowResultCardData } from '../../workflowResult';
 import { INDUSTRIAL_DESIGN_FULL_PROCESS_NODE_IDS,INDUSTRIAL_DESIGN_FULL_PROCESS_WORKFLOW_ID,buildIndustrialDesignLocalInspirationContext,buildIndustrialDesignRuntimeContextText,shouldTolerateIndustrialDesignDependencyFailure,type IndustrialDesignLocalInspirationContext } from '../../workflows/industrialDesignFullProcessWorkflow';
 
-type canvasWorkflowRuntimeActionContext = { canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; isCanvasZoomingRef: React.RefObject<boolean>; canvasScaleRef: React.RefObject<number>; canvasSizeRef: React.RefObject<{ width: number; height: number; }>; width: number; height: number; setCanvasSizeImmediate: (nextSize: { width: number; height: number; }) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; activeCanvasIdRef: React.RefObject<string>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; canvasSessionItemsRef: React.RefObject<Map<string, CanvasImageItem[]>>; getCanvasSessionItems: (canvasId: string) => CanvasImageItem[]; updateCanvasAiGeneratorDataForCanvas: (targetCanvasId: string, nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; getCanvasWorkflowExpandedGroupItems: (groupId: string, sourceItems?: CanvasImageItem[]) => CanvasImageItem[]; showToast: (message: string) => void; getCanvasWorkflowGroupItemIdsForSelection: (groupId: string, sourceItems?: CanvasImageItem[]) => string[]; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; updateCanvasSelection: (ids: string[]) => void; markCanvasRunNodeActive: (canvasId: string, nodeId: string) => void; runCanvasTextAgentTarget: (target: CanvasImageItem, options: { sourceItems?: () => CanvasImageItem[]; updateTextOutput: (output: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; showResultToast?: boolean; showReferenceToast?: boolean; }) => Promise<string>; updateCanvasNodeForCanvas: (targetCanvasId: string, nodeId: string, updater: (item: CanvasImageItem) => CanvasImageItem) => CanvasImageItem | undefined; runCanvasAiGeneratorTarget: (target: CanvasImageItem, options: { canvasId?: string; sourceItems?: () => CanvasImageItem[]; updateAi: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; forceUpdateAi?: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; selectTarget?: () => void; showResultToast?: boolean; toastLabel?: string; clientRequestId?: string; requireLocalImageOutputs?: boolean; }) => Promise<CanvasAiGeneratedOutput[]>; waitForCanvasBackgroundPatches: (canvasId: string) => Promise<void>; markCanvasRunNodeSettled: (canvasId: string, nodeId: string) => void; notifyCanvasAiGenerationResult: (options: { status: "success" | "partial" | "error"; label: string; mediaType: "image" | "video"; generatedCount?: number; requestedCount?: number; error?: string; }) => void; createCanvasAiOutputDrafts: (target: CanvasImageItem, prompt: string, clientRequestId?: string) => CanvasAiGeneratedOutput[]; canvasAiRunTokensRef: React.RefObject<Map<string, string>>; applyCanvasAiGeneratorDataPatch: (item: CanvasImageItem, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem; commitCanvasAiPromptDraft: (canvasId: string, content?: string, sync?: boolean) => void; instantiateCanvasWorkflowTemplateItems: (workflow: CanvasWorkflowTemplate, base: { x: number; y: number; }, externalInputIds?: string[]) => { workflow: null; items: CanvasImageItem[]; idMap: Map<string, string>; } | { workflow: CanvasWorkflowTemplate; items: CanvasImageItem[]; idMap: Map<string, string>; }; items: CanvasImageItem[]; idMap: Map<string, string>; hydrateCanvasWorkflowSlotAssetsFromDrawer: (runtimeItems: CanvasImageItem[]) => CanvasImageItem[]; retryCanvasCollapsedWorkflowOutput: (moduleId: string, visibleOutputIndex: number) => Promise<boolean>; retryCanvasExpandedWorkflowOutput: (targetId: string, outputIndex: number) => Promise<boolean>; getCanvasAiRerunNodePosition: (source: CanvasImageItem) => { x: number; y: number; }; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; workflowResultPublisherRef: React.RefObject<(result: WorkflowResultCardData) => void>; itemsRef: React.RefObject<BufferItem[]>; foldersRef: React.RefObject<Folder[]>; getCanvasAiErrorSummary: (error?: string | null) => string; isCanvasModeRef: React.RefObject<boolean>; runCanvasWorkflowModuleNode: (targetId: string) => Promise<WorkflowResultCardData | undefined>; cloneCanvasWorkflowModuleForRerun: (source: CanvasImageItem) => CanvasImageItem | null; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; canvasSelectedIdsRef: React.RefObject<string[]>; generateCanvasWorkflowModuleNode: (targetId: string) => Promise<void>; getCanvasTemplateImportPayload: (rawValue: unknown) => { presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; }; presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; materializeImportedCanvasWorkflows: (workflows: CanvasWorkflowTemplate[]) => Promise<CanvasWorkflowTemplate[]>; setCustomCanvasAiPromptPresets: React.Dispatch<React.SetStateAction<CanvasAiPromptPreset[]>>; updateCanvasNodesForPreset: (preset: CanvasAiPromptPreset) => void; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; getSelectedCanvasAiInputIds: () => string[]; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; x: number; y: number; buildCanvasAiGeneratorNode: (pos: { x: number; y: number; }, preset?: CanvasAiPromptPreset, inputIds?: string[], mediaType?: "image" | "video") => CanvasImageItem; addCanvasTemplateValuesAtDrop: (rawValues: unknown[], client?: { x: number; y: number; }) => Promise<{ recognized: boolean; created: number; presetCount: number; workflowCount: number; }>; recognized: boolean; presetCount: number; workflowCount: number; lastCanvasDroppedPathsKeyRef: React.RefObject<string>; lastCanvasDropAtRef: React.RefObject<number>; createCanvasImageItemFromFile: (file: File, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; createCanvasVideoItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; createCanvasAudioItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; addCanvasImageItems: (nextItems: CanvasImageItem[]) => void; addCanvasDroppedTemplateJsonSources: (sources: Array<{ name: string; read: () => Promise<unknown>; }>, client?: { x: number; y: number; }) => Promise<boolean>; createCanvasImageItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; assetStorageMode: "initializing" | "sqlite" | "json"; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; makeCanvasNodeId: (seed: string, kind?: string) => string; };
+type canvasWorkflowRuntimeActionContext = { canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; isCanvasZoomingRef: React.RefObject<boolean>; canvasScaleRef: React.RefObject<number>; canvasSizeRef: React.RefObject<{ width: number; height: number; }>; width: number; height: number; setCanvasSizeImmediate: (nextSize: { width: number; height: number; }) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; activeCanvasIdRef: React.RefObject<string>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; canvasSessionItemsRef: React.RefObject<Map<string, CanvasImageItem[]>>; getCanvasSessionItems: (canvasId: string) => CanvasImageItem[]; updateCanvasAiGeneratorDataForCanvas: (targetCanvasId: string, nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; getCanvasWorkflowExpandedGroupItems: (groupId: string, sourceItems?: CanvasImageItem[]) => CanvasImageItem[]; showToast: (message: string) => void; getCanvasWorkflowGroupItemIdsForSelection: (groupId: string, sourceItems?: CanvasImageItem[]) => string[]; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; updateCanvasSelection: (ids: string[]) => void; markCanvasRunNodeActive: (canvasId: string, nodeId: string) => void; runCanvasTextAgentTarget: (target: CanvasImageItem, options: { sourceItems?: () => CanvasImageItem[]; updateTextOutput: (output: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; showResultToast?: boolean; showReferenceToast?: boolean; }) => Promise<string>; updateCanvasNodeForCanvas: (targetCanvasId: string, nodeId: string, updater: (item: CanvasImageItem) => CanvasImageItem) => CanvasImageItem | undefined; runCanvasAiGeneratorTarget: (target: CanvasImageItem, options: { canvasId?: string; sourceItems?: () => CanvasImageItem[]; updateAi: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; forceUpdateAi?: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; selectTarget?: () => void; showResultToast?: boolean; toastLabel?: string; clientRequestId?: string; requireLocalImageOutputs?: boolean; }) => Promise<CanvasAiGeneratedOutput[]>; waitForCanvasBackgroundPatches: (canvasId: string) => Promise<void>; markCanvasRunNodeSettled: (canvasId: string, nodeId: string) => void; notifyCanvasAiGenerationResult: (options: { status: "success" | "partial" | "error"; label: string; mediaType: "image" | "video"; canvasId?: string; generatedCount?: number; requestedCount?: number; error?: string; }) => void; createCanvasAiOutputDrafts: (target: CanvasImageItem, prompt: string, clientRequestId?: string) => CanvasAiGeneratedOutput[]; canvasAiRunTokensRef: React.RefObject<Map<string, string>>; applyCanvasAiGeneratorDataPatch: (item: CanvasImageItem, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem; commitCanvasAiPromptDraft: (canvasId: string, content?: string, sync?: boolean) => void; instantiateCanvasWorkflowTemplateItems: (workflow: CanvasWorkflowTemplate, base: { x: number; y: number; }, externalInputIds?: string[]) => { workflow: null; items: CanvasImageItem[]; idMap: Map<string, string>; } | { workflow: CanvasWorkflowTemplate; items: CanvasImageItem[]; idMap: Map<string, string>; }; items: CanvasImageItem[]; idMap: Map<string, string>; hydrateCanvasWorkflowSlotAssetsFromDrawer: (runtimeItems: CanvasImageItem[]) => CanvasImageItem[]; retryCanvasCollapsedWorkflowOutput: (moduleId: string, visibleOutputIndex: number) => Promise<boolean>; retryCanvasExpandedWorkflowOutput: (targetId: string, outputIndex: number) => Promise<boolean>; getCanvasAiRerunNodePosition: (source: CanvasImageItem) => { x: number; y: number; }; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; workflowResultPublisherRef: React.RefObject<(result: WorkflowResultCardData) => void>; itemsRef: React.RefObject<BufferItem[]>; foldersRef: React.RefObject<Folder[]>; getCanvasAiErrorSummary: (error?: string | null) => string; isCanvasModeRef: React.RefObject<boolean>; runCanvasWorkflowModuleNode: (targetId: string) => Promise<WorkflowResultCardData | undefined>; cloneCanvasWorkflowModuleForRerun: (source: CanvasImageItem) => CanvasImageItem | null; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; canvasSelectedIdsRef: React.RefObject<string[]>; generateCanvasWorkflowModuleNode: (targetId: string) => Promise<void>; getCanvasTemplateImportPayload: (rawValue: unknown) => { presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; }; presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; materializeImportedCanvasWorkflows: (workflows: CanvasWorkflowTemplate[]) => Promise<CanvasWorkflowTemplate[]>; setCustomCanvasAiPromptPresets: React.Dispatch<React.SetStateAction<CanvasAiPromptPreset[]>>; updateCanvasNodesForPreset: (preset: CanvasAiPromptPreset) => void; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; getSelectedCanvasAiInputIds: () => string[]; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; x: number; y: number; buildCanvasAiGeneratorNode: (pos: { x: number; y: number; }, preset?: CanvasAiPromptPreset, inputIds?: string[], mediaType?: "image" | "video") => CanvasImageItem; addCanvasTemplateValuesAtDrop: (rawValues: unknown[], client?: { x: number; y: number; }) => Promise<{ recognized: boolean; created: number; presetCount: number; workflowCount: number; }>; recognized: boolean; presetCount: number; workflowCount: number; lastCanvasDroppedPathsKeyRef: React.RefObject<string>; lastCanvasDropAtRef: React.RefObject<number>; createCanvasImageItemFromFile: (file: File, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; createCanvasVideoItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; createCanvasAudioItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; addCanvasImageItems: (nextItems: CanvasImageItem[]) => void; addCanvasDroppedTemplateJsonSources: (sources: Array<{ name: string; read: () => Promise<unknown>; }>, client?: { x: number; y: number; }) => Promise<boolean>; createCanvasImageItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; assetStorageMode: "initializing" | "sqlite" | "json"; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; makeCanvasNodeId: (seed: string, kind?: string) => string; };
 
 export const growCanvasNearViewportEdgeImpl = (ctx: Pick<canvasWorkflowRuntimeActionContext, 'canvasScaleRef' | 'canvasSizeRef' | 'isCanvasZoomingRef' | 'scheduleCanvasStateSave' | 'setCanvasSizeImmediate'>, surface: HTMLDivElement | null) => {
   const { canvasScaleRef, canvasSizeRef, isCanvasZoomingRef, scheduleCanvasStateSave, setCanvasSizeImmediate } = ctx;
@@ -98,6 +98,11 @@ export const runCanvasExpandedWorkflowFromNodeImpl = async (ctx: Pick<canvasWork
     const runIds = getCanvasExpandedWorkflowDownstreamGeneratorIds(targetId, groupItems);
     if (runIds.length === 0) {
       showToast('这个展开工作流里没有可运行的后续生图节点');
+      return true;
+    }
+
+    if (groupItems.some(item => runIds.includes(item.id) && hasHistoricalLocalMediaRoute(item.ai))) {
+      showToast('工作流包含旧 API 模型，请在展开的节点中重新选择钱包模型后再运行');
       return true;
     }
 
@@ -225,6 +230,7 @@ export const runCanvasExpandedWorkflowFromNodeImpl = async (ctx: Pick<canvasWork
       status: failedIds.size > 0 ? 'partial' : 'success',
       label: '展开工作流',
       mediaType: 'image',
+      canvasId: runCanvasId,
       generatedCount: successCount,
       requestedCount: runIds.length,
       error: failedIds.size > 0 ? `失败/跳过 ${failedIds.size} 个节点` : undefined,
@@ -240,6 +246,10 @@ export const retryCanvasExpandedWorkflowOutputImpl = async (ctx: Pick<canvasWork
     const target = getCanvasSessionItems(runCanvasId).find(item => item.id === targetId);
     const group = getCanvasWorkflowGroup(target);
     if (!target || target.ai?.type !== 'image-generator' || !group) return false;
+    if (hasHistoricalLocalMediaRoute(target.ai)) {
+      showToast('此节点保留了旧 API 模型，请重新选择钱包模型后再重试');
+      return true;
+    }
     const currentOutputs = target.ai.outputs?.length
       ? target.ai.outputs
       : createCanvasAiOutputDrafts(target, target.item.content || target.ai.prompt || '');
@@ -349,6 +359,10 @@ export const retryCanvasCollapsedWorkflowOutputImpl = async (ctx: Pick<canvasWor
     const selectedSlot = visibleSlots[visibleOutputIndex];
     if (!selectedSlot || selectedSlot.node.ai?.type !== 'image-generator') {
       showToast('没有找到要重试的工作流节点');
+      return true;
+    }
+    if (hasHistoricalLocalMediaRoute(selectedSlot.node.ai)) {
+      showToast('此输出使用旧 API 模型，请展开工作流并重新选择钱包模型后再运行');
       return true;
     }
 
@@ -598,6 +612,10 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
     const workflow = getCanvasWorkflowTemplateFromNode(moduleNode);
     if (!moduleNode || !workflow) {
       showToast('请先选中一个工作流模块');
+      return;
+    }
+    if (workflow.nodes.some(node => hasHistoricalLocalMediaRoute(node.ai))) {
+      showToast('工作流包含旧 API 模型，请展开并重新选择钱包模型后再运行');
       return;
     }
 
@@ -1319,6 +1337,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
       status: 'success',
       label: `工作流「${workflow.label}」`,
       mediaType: 'image',
+      canvasId: runCanvasId,
       generatedCount: finalSuccessCount,
       requestedCount: outputSlots.length,
     });
@@ -1332,20 +1351,27 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
 
 };
 
-export const generateCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRuntimeActionContext, 'appendCanvasItems' | 'canvasItemsRef' | 'cloneCanvasWorkflowModuleForRerun' | 'commitCanvasAiPromptDraft' | 'runCanvasWorkflowModuleNode' | 'showToast'>, targetId: string) => {
+export const generateCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRuntimeActionContext, 'appendCanvasItems' | 'canvasItemsRef' | 'cloneCanvasWorkflowModuleForRerun' | 'commitCanvasAiPromptDraft' | 'runCanvasWorkflowModuleNode' | 'showToast'>, targetId: string, onResult?: (result: WorkflowResultCardData) => void) => {
   const { appendCanvasItems, canvasItemsRef, cloneCanvasWorkflowModuleForRerun, commitCanvasAiPromptDraft, runCanvasWorkflowModuleNode, showToast } = ctx;
     commitCanvasAiPromptDraft(targetId, undefined, true);
     const target = canvasItemsRef.current.find(item => item.id === targetId);
     if (!target || target.ai?.type !== 'workflow') return;
+    const workflow = getCanvasWorkflowTemplateFromNode(target);
+    if (workflow?.nodes.some(node => hasHistoricalLocalMediaRoute(node.ai))) {
+      showToast('工作流包含旧 API 模型，请展开并重新选择钱包模型后再运行');
+      return;
+    }
     if (!hasCanvasAiGeneratedResults(target)) {
-      await runCanvasWorkflowModuleNode(targetId);
+      const result = await runCanvasWorkflowModuleNode(targetId);
+      if (result) onResult?.(result);
       return;
     }
     const nextNode = cloneCanvasWorkflowModuleForRerun(target);
     if (!nextNode) return;
     if (appendCanvasItems([nextNode], '再次运行工作流') <= 0) return;
     showToast('已复制工作流模块，开始再次运行');
-    await runCanvasWorkflowModuleNode(nextNode.id);
+    const result = await runCanvasWorkflowModuleNode(nextNode.id);
+    if (result) onResult?.(result);
 
 };
 

@@ -1,0 +1,39 @@
+/* Fit the grid tracks inside the padded backdrop, not to an image or filename's intrinsic width. */
+.chat-svg-preview-backdrop,
+.chat-svg-preview__image { grid-template-columns: minmax(0, 1fr); }
+
+.chat-svg-preview-backdrop { color-scheme: light; }
+.dark .chat-svg-preview-backdrop,
+body:has([data-drawer-theme="true"].dark) > .chat-svg-preview-backdrop {
+  color-scheme: dark;
+  --svg-preview-bg: #242424;
+  --svg-preview-text: #eee;
+  --svg-preview-border: #454545;
+  --svg-preview-muted: #aaa;
+}
+
+html:root[data-drawer-portal-chat] .chat-svg-preview-backdrop {
+  --svg-preview-bg: var(--drawer-theme-surface);
+  --svg-preview-text: var(--drawer-theme-text);
+  --svg-preview-border: var(--drawer-theme-border);
+  --svg-preview-muted: var(--drawer-theme-muted);
+}
+
+.chat-svg-preview-backdrop > .chat-svg-preview {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  background-color: var(--svg-preview-bg, #fafafa);
+  color: var(--svg-preview-text, #262626);
+  border-color: var(--svg-preview-border, #d8d8d8);
+}
+.chat-svg-preview-backdrop .chat-svg-preview > header { border-bottom-color: var(--svg-preview-border, #dedede); }
+.chat-svg-preview-backdrop .chat-svg-preview > footer { color: var(--svg-preview-muted, #737373); }
+.chat-svg-preview__filename {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-svg-preview__actions { flex: none; white-space: nowrap; }

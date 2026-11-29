@@ -320,7 +320,7 @@ mod tests {
     fn closing_recharge_never_targets_the_canvas_or_other_windows() {
         assert!(is_recharge_window("credit_recharge"));
         assert!(is_recharge_window("credit_recharge_payment_1"));
-        for label in ["main", "edge", "snip", "note_1"] {
+        for label in ["main", "snip", "note_1"] {
             assert!(!is_recharge_window(label));
         }
     }

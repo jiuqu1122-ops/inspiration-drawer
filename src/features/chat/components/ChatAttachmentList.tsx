@@ -1,10 +1,17 @@
 import { File, Image as ImageIcon, X } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { useEffect, useState } from 'react';
-import type { ChatAttachment, PendingChatAttachment } from '../model/chatTypes';
+import type { ChatAttachment, ChatGeneratedMedia, PendingChatAttachment } from '../model/chatTypes';
 import { getChatAttachmentDisplayName } from '../attachments/chatWorkflowAttachments';
 
 type AttachmentLike = ChatAttachment | PendingChatAttachment;
+
+export const attachmentGalleryImage = (attachment: AttachmentLike): ChatGeneratedMedia => ({
+  id: 'attachment:' + attachment.id,
+  type: 'image',
+  path: attachment.path,
+  thumbnail: attachment.thumbnailPath || undefined,
+  name: getChatAttachmentDisplayName(attachment),
+});
 
 const attachmentPreview = (attachment: AttachmentLike) => {
   const source = attachment.thumbnailPath || attachment.path;
@@ -13,41 +20,35 @@ const attachmentPreview = (attachment: AttachmentLike) => {
   try { return convertFileSrc(source); } catch (_) { return source; }
 };
 
-function ChatAttachmentImage({ attachment, name }: { attachment: AttachmentLike; name: string }) {
-  const file = 'droppedFile' in attachment ? attachment.droppedFile : undefined;
-  const [objectUrl, setObjectUrl] = useState('');
-  useEffect(() => {
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    setObjectUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
-  const source = file ? objectUrl : attachmentPreview(attachment);
-  return source ? <img src={source} alt={name} className="chat-attachment__image" />
-    : <span className="chat-attachment__file"><ImageIcon size={14} /></span>;
-}
-
 export function ChatAttachmentList({
   attachments,
   onRemove,
+  onPreview,
   compact = false,
 }: {
   attachments: AttachmentLike[];
   onRemove?: (id: string) => void;
   compact?: boolean;
+  onPreview?: (media: ChatGeneratedMedia) => void;
 }) {
   if (attachments.length === 0) return null;
   return (
     <div className={`chat-attachments ${compact ? 'chat-attachments--compact' : ''}`}>
       {attachments.map(attachment => {
+        const preview = attachment.type === 'image' ? attachmentPreview(attachment) : '';
         const name = getChatAttachmentDisplayName(attachment);
         return (
           <div key={attachment.id} className="chat-attachment" title={name}>
-            {attachment.type === 'image' ? (
-              <ChatAttachmentImage attachment={attachment} name={name} />
+            {preview && onPreview && attachment.path ? (
+              <button type="button" className="chat-attachment__preview" aria-label={'预览 ' + name}
+                onClick={() => onPreview(attachmentGalleryImage(attachment))}>
+                <img src={preview} alt={name} className="chat-attachment__image" />
+              </button>
+            ) : preview ? (
+              <img src={preview} alt={name} className="chat-attachment__image" />
             ) : (
               <span className="chat-attachment__file">
-                <File size={14} />
+                {attachment.type === 'image' ? <ImageIcon size={14} /> : <File size={14} />}
               </span>
             )}
             {(!compact || attachment.type !== 'image') && <span className="chat-attachment__name">{name}</span>}

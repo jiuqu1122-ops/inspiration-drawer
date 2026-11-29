@@ -118,15 +118,15 @@ export function ThreeSceneNode({
     <section
       data-three-scene-node="true"
       data-three-scene-interactive={active ? 'true' : undefined}
-      className="relative h-full w-full overflow-hidden rounded-[18px] border border-stone-200/80 bg-[#f4f4f3] text-stone-700 shadow-[0_8px_22px_rgba(15,23,42,0.08)] dark:border-white/[0.09] dark:bg-[#252525] dark:text-stone-100 dark:shadow-[0_10px_26px_rgba(0,0,0,0.20)]"
+      className="relative h-full w-full overflow-hidden rounded-[var(--ui-radius-dialog)] border border-stone-200/80 bg-[#f4f4f3] text-stone-700 shadow-[0_8px_22px_rgba(15,23,42,0.08)] dark:border-white/[0.09] dark:bg-[#252525] dark:text-stone-100 dark:shadow-[0_10px_26px_rgba(0,0,0,0.20)]"
     >
       <div className="absolute inset-x-0 top-0 z-20 flex h-11 items-center gap-1.5 border-b border-black/[0.06] bg-white/84 px-3 backdrop-blur-xl dark:border-white/[0.07] dark:bg-[#222]/90">
         <span className="mr-auto flex min-w-0 items-center gap-2 text-[11px] font-black text-stone-700 dark:text-white/82">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] bg-stone-900/[0.06] dark:bg-white/[0.08]">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] bg-stone-900/[0.06] dark:bg-white/[0.08]">
             <Box className="h-3.5 w-3.5" />
           </span>
           <span className="truncate">3D 场景节点</span>
-          <span className="rounded-[6px] bg-stone-900/[0.045] px-1.5 py-0.5 font-mono text-[9px] text-stone-400 dark:bg-white/[0.06] dark:text-white/38">
+          <span className="rounded-[var(--ui-radius-control)] bg-stone-900/[0.045] px-1.5 py-0.5 font-mono text-[9px] text-stone-400 dark:bg-white/[0.06] dark:text-white/38">
             {references.length}/8
           </span>
         </span>
@@ -186,10 +186,10 @@ export function ThreeSceneNode({
                 />
               )}
               {referenceSource && (
-                <div data-no-drag="true" className="absolute bottom-3 left-3 z-20 flex h-8 items-center gap-2 rounded-[10px] border border-white/55 bg-white/88 px-2 text-[9px] font-bold text-stone-600 shadow-[0_8px_22px_rgba(15,23,42,0.12)] backdrop-blur-xl dark:border-white/[0.10] dark:bg-[#222]/88 dark:text-white/62">
+                <div data-no-drag="true" className="absolute bottom-3 left-3 z-20 flex h-8 items-center gap-2 rounded-[var(--ui-radius-card)] border border-white/55 bg-white/88 px-2 text-[9px] font-bold text-stone-600 shadow-[0_8px_22px_rgba(15,23,42,0.12)] backdrop-blur-xl dark:border-white/[0.10] dark:bg-[#222]/88 dark:text-white/62">
                   <button
                     type="button"
-                    className={`flex h-6 items-center gap-1 rounded-[7px] px-1.5 ${overlay.visible ? 'bg-stone-900/[0.08] text-stone-800 dark:bg-white/[0.10] dark:text-white/88' : 'text-stone-400 dark:text-white/38'}`}
+                    className={`flex h-6 items-center gap-1 rounded-[var(--ui-radius-control)] px-1.5 ${overlay.visible ? 'bg-stone-900/[0.08] text-stone-800 dark:bg-white/[0.10] dark:text-white/88' : 'text-stone-400 dark:text-white/38'}`}
                     onPointerDown={stop}
                     onClick={(event) => {
                       stop(event);
@@ -218,7 +218,7 @@ export function ThreeSceneNode({
                   <button
                     type="button"
                     title="构图辅助线"
-                    className={`flex h-6 w-6 items-center justify-center rounded-[7px] ${overlay.guides ? 'bg-stone-900/[0.08] text-stone-800 dark:bg-white/[0.10] dark:text-white/88' : 'text-stone-400 dark:text-white/38'}`}
+                    className={`flex h-6 w-6 items-center justify-center rounded-[var(--ui-radius-control)] ${overlay.guides ? 'bg-stone-900/[0.08] text-stone-800 dark:bg-white/[0.10] dark:text-white/88' : 'text-stone-400 dark:text-white/38'}`}
                     onPointerDown={stop}
                     onClick={(event) => {
                       stop(event);
@@ -244,18 +244,18 @@ export function ThreeSceneNode({
             onPointerDown={stop}
             onClick={(event) => { stop(event); onOpenReferences(); }}
             disabled={status === 'working'}
-            className="group/references flex h-[92px] w-full items-center gap-2 overflow-hidden rounded-[14px] border border-stone-200/75 bg-white/72 px-2.5 text-left transition-colors hover:border-stone-300 hover:bg-white disabled:cursor-wait dark:border-white/[0.07] dark:bg-white/[0.035] dark:hover:border-white/[0.12] dark:hover:bg-white/[0.055]"
+            className="group/references flex h-[92px] w-full items-center gap-2 overflow-hidden rounded-[var(--ui-radius-panel)] border border-stone-200/75 bg-white/72 px-2.5 text-left transition-colors hover:border-stone-300 hover:bg-white disabled:cursor-wait dark:border-white/[0.07] dark:bg-white/[0.035] dark:hover:border-white/[0.12] dark:hover:bg-white/[0.055]"
             title="添加同一主体的不同角度图片"
           >
             {references.slice(0, 5).map((reference, index) => (
-              <span key={reference.id} className="group/reference relative flex h-[68px] w-[68px] shrink-0 items-center justify-center overflow-hidden rounded-[11px] bg-stone-100 text-stone-400 dark:bg-white/[0.05] dark:text-white/40">
+              <span key={reference.id} className="group/reference relative flex h-[68px] w-[68px] shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-card)] bg-stone-100 text-stone-400 dark:bg-white/[0.05] dark:text-white/40">
                 {reference.source ? <img src={reference.source} alt={reference.name || `参考图 ${index + 1}`} className="h-full w-full object-cover" draggable={false} /> : <Images className="h-5 w-5" />}
-                <span className="pointer-events-none absolute left-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-black/62 px-1 font-mono text-[8px] font-black text-white">{index + 1}</span>
+                <span className="pointer-events-none absolute left-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-[var(--ui-radius-small)] bg-black/62 px-1 font-mono text-[8px] font-black text-white">{index + 1}</span>
                 <span
                   role="button"
                   tabIndex={0}
                   aria-label={`移除参考图 ${index + 1}`}
-                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-[6px] bg-black/78 text-white opacity-0 transition-opacity hover:bg-black group-hover/reference:opacity-100"
+                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-[var(--ui-radius-control)] bg-black/78 text-white opacity-0 transition-opacity hover:bg-black group-hover/reference:opacity-100"
                   onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); }}
                   onClick={(event) => { event.preventDefault(); event.stopPropagation(); onRemoveReference(reference.id); }}
                   onKeyDown={(event) => {
@@ -269,7 +269,7 @@ export function ThreeSceneNode({
             ))}
             {references.length > 5 && <span className="flex h-[68px] w-10 shrink-0 items-center justify-center font-mono text-[10px] font-bold text-stone-400">+{references.length - 5}</span>}
             {references.length < 8 && (
-              <span className="flex h-[68px] min-w-[68px] flex-1 flex-col items-center justify-center gap-1 rounded-[11px] border border-dashed border-stone-300/80 text-[9px] font-bold text-stone-400 transition-colors group-hover/references:border-stone-400 group-hover/references:text-stone-600 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/references:border-white/22 dark:group-hover/references:text-white/56">
+              <span className="flex h-[68px] min-w-[68px] flex-1 flex-col items-center justify-center gap-1 rounded-[var(--ui-radius-card)] border border-dashed border-stone-300/80 text-[9px] font-bold text-stone-400 transition-colors group-hover/references:border-stone-400 group-hover/references:text-stone-600 dark:border-white/[0.12] dark:text-white/34 dark:group-hover/references:border-white/22 dark:group-hover/references:text-white/56">
                 <Plus className="h-4 w-4" />
                 添加参考图
               </span>
@@ -284,7 +284,7 @@ export function ThreeSceneNode({
               {status === 'working' ? '正在识别主体体块、比例、朝向、材质与光线关系' : '建议添加同一产品的正面、侧面和背面图；不同产品请分开生成。'}
             </div>
             {status === 'error' && data.error && (
-              <div className="mt-2 rounded-[9px] bg-red-500/[0.07] px-2.5 py-1.5 text-[10px] font-bold leading-4 text-red-600 dark:bg-red-400/[0.08] dark:text-red-200">{data.error}</div>
+              <div className="mt-2 rounded-[var(--ui-radius-card)] bg-red-500/[0.07] px-2.5 py-1.5 text-[10px] font-bold leading-4 text-red-600 dark:bg-red-400/[0.08] dark:text-red-200">{data.error}</div>
             )}
           </div>
 
@@ -297,7 +297,7 @@ export function ThreeSceneNode({
               disabled={status === 'working' || references.length === 0}
               onPointerDown={stop}
               onClick={(event) => { stop(event); void onGenerate(); }}
-              className="flex h-9 items-center gap-1.5 rounded-[10px] bg-stone-900 px-3.5 text-[11px] font-black text-white transition-[background-color,transform] hover:bg-stone-800 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-35 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
+              className="flex h-9 items-center gap-1.5 rounded-[var(--ui-radius-card)] bg-stone-900 px-3.5 text-[11px] font-black text-white transition-[background-color,transform] hover:bg-stone-800 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-35 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
             >
               {status === 'working' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Box className="h-3.5 w-3.5" />}
               {status === 'working' ? '生成中' : status === 'error' ? '重新生成' : '生成场景'}
@@ -307,13 +307,13 @@ export function ThreeSceneNode({
       )}
 
       {hasScene && status === 'error' && data.error && (
-        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 rounded-[9px] bg-red-950/72 px-2.5 py-1.5 text-[10px] font-bold leading-4 text-red-50 backdrop-blur-md">
+        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 rounded-[var(--ui-radius-card)] bg-red-950/72 px-2.5 py-1.5 text-[10px] font-bold leading-4 text-red-50 backdrop-blur-md">
           {data.error}
         </div>
       )}
 
       {inspectorOpen && hasScene && (
-        <aside data-no-drag="true" className="absolute bottom-3 right-3 top-12 z-30 w-[168px] overflow-y-auto rounded-[14px] border border-white/55 bg-white/88 p-3 text-[10px] text-stone-600 shadow-[0_14px_34px_rgba(0,0,0,0.18)] backdrop-blur-2xl dark:border-white/[0.10] dark:bg-[#222]/90 dark:text-white/62" onPointerDown={stop} onWheel={stop}>
+        <aside data-no-drag="true" className="absolute bottom-3 right-3 top-12 z-30 w-[168px] overflow-y-auto rounded-[var(--ui-radius-panel)] border border-white/55 bg-white/88 p-3 text-[10px] text-stone-600 shadow-[0_14px_34px_rgba(0,0,0,0.18)] backdrop-blur-2xl dark:border-white/[0.10] dark:bg-[#222]/90 dark:text-white/62" onPointerDown={stop} onWheel={stop}>
           <div className="mb-3 flex items-center gap-1.5 font-black text-stone-800 dark:text-white/86"><Settings2 size={12} />场景设置</div>
           <label className="three-node-field"><span>相机 FOV</span><output>{Math.round(data.sceneSpec.camera.fov)}°</output></label>
           <input className="three-node-range" type="range" min="15" max="100" value={data.sceneSpec.camera.fov} onFocus={() => onInteractionStart('调整 3D 相机 FOV')} onPointerDown={() => onInteractionStart('调整 3D 相机 FOV')} onPointerUp={onInteractionEnd} onPointerCancel={onInteractionEnd} onBlur={onInteractionEnd} onChange={event => onSceneSpecChange(updateThreeSceneCamera(data.sceneSpec, { fov: Number(event.target.value) }))} />
@@ -331,9 +331,9 @@ export function ThreeSceneNode({
             <details className="mt-3 border-t border-black/[0.07] pt-2 dark:border-white/[0.08]">
               <summary className="cursor-pointer font-black text-stone-500 dark:text-white/52">Scene Debug</summary>
               <div className="mt-2 text-[8px] font-bold text-stone-400">SceneAnalysisV1</div>
-              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-[7px] bg-black/[0.05] p-1.5 text-[7px] leading-3 dark:bg-black/25">{JSON.stringify(data.sceneAnalysis, null, 2)}</pre>
+              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-[var(--ui-radius-control)] bg-black/[0.05] p-1.5 text-[7px] leading-3 dark:bg-black/25">{JSON.stringify(data.sceneAnalysis, null, 2)}</pre>
               <div className="mt-2 text-[8px] font-bold text-stone-400">Mapped SceneSpecV1</div>
-              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-[7px] bg-black/[0.05] p-1.5 text-[7px] leading-3 dark:bg-black/25">{JSON.stringify(data.sceneSpec, null, 2)}</pre>
+              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-[var(--ui-radius-control)] bg-black/[0.05] p-1.5 text-[7px] leading-3 dark:bg-black/25">{JSON.stringify(data.sceneSpec, null, 2)}</pre>
             </details>
           )}
         </aside>

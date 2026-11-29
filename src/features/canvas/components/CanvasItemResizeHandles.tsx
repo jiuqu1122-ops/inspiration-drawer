@@ -18,7 +18,7 @@ export function CanvasItemResizeHandles({ itemId, scale, onResize }: {
       className={`pointer-events-auto absolute z-10 flex h-8 w-8 items-center justify-center ${cornerClasses[corner]}`}
       style={{ transform: `scale(${1 / Math.max(0.25, scale)})` }}
       onPointerDown={event => onResize(event, itemId, corner)}>
-      <span className="h-3 w-3 rounded-[3px] border-2 border-white bg-stone-900 shadow-[0_2px_8px_rgba(24,24,27,0.28)] dark:border-stone-950 dark:bg-stone-100" />
+      <span className="canvas-selection-grip" />
     </button>
   ));
 }

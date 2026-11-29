@@ -199,6 +199,7 @@ export const executeBatchImageOperation = async (input: {
           prompt: itemInstruction,
           referenceImages: [attachment.path],
           count: outputCount,
+          ...(input.args.outputFormat === 'gif' ? { outputFormat: 'gif' } : {}),
           ...(String(input.args.model || '').trim() ? { model: String(input.args.model).trim() } : {}),
           ...(String(input.args.aspectRatio || '').trim() ? { aspectRatio: String(input.args.aspectRatio).trim() } : {}),
           ...(String(input.args.resolution || '').trim() ? { resolution: String(input.args.resolution).trim() } : {}),

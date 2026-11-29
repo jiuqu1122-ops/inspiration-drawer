@@ -43,6 +43,7 @@ const APP_NAVIGATION_ACTIONS = [
 
 const DRAWER_MANAGE_ACTIONS = [
   'create_text',
+  'create_text_note',
   'add_web_image',
   'create_folder',
   'rename_folder',
@@ -80,6 +81,7 @@ const CALENDAR_MANAGE_ACTIONS = [
   'open',
   'jump_today',
   'select_date',
+  'list_schedules',
   'add_schedule',
   'update_schedule',
   'delete_schedule',
@@ -137,7 +139,8 @@ const CALENDAR_MANAGE_PROPERTIES = {
   targetIds: { type: 'array', items: { type: 'string' } },
   text: { type: ['string', 'null'] },
   title: { type: ['string', 'null'] },
-  date: { type: ['string', 'null'] },
+  date: { type: ['string', 'null'], description: '本机日期 YYYY-MM-DD，也可传今天、明天、后天。' },
+  time: { type: ['string', 'null'], description: '本机时间 HH:mm，添加时省略为全天，修改时传 null 改为全天。' },
   priority: { type: ['string', 'null'], enum: ['S', 'A', 'B', 'C', null] },
   done: { type: ['boolean', 'null'] },
   tagId: { type: ['string', 'null'] },
@@ -494,7 +497,7 @@ export const CANVAS_AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'calendar_manage',
-      description: '操作日历、日程和文字便签转日程。',
+      description: '操作软件日程。add_schedule 保存新日程，list_schedules 查询指定日期，update_schedule 和 delete_schedule 使用查询返回的 ID。open 或 select_date 打开日程模块。',
       parameters: objectSchema(CALENDAR_MANAGE_PROPERTIES, ['action']),
     },
   },

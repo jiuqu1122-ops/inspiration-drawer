@@ -58,7 +58,7 @@ function AddNodeForm({ onAdd, onCancel }: { onAdd: (spec: WorkflowOutputSpec) =>
   };
 
   return (
-    <div className="rounded-[12px] border border-blue-200 bg-blue-50/60 p-3 space-y-2.5">
+    <div className="rounded-[var(--ui-radius-card)] border border-blue-200 bg-blue-50/60 p-3 space-y-2.5">
       <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-600">新增输出节点</div>
 
       {/* Preset picker */}
@@ -67,7 +67,7 @@ function AddNodeForm({ onAdd, onCancel }: { onAdd: (spec: WorkflowOutputSpec) =>
           <button
             key={p.id}
             onClick={() => selectPreset(p.id)}
-            className={`px-2 py-1 rounded-[8px] text-[10px] font-medium transition-colors border ${
+            className={`px-2 py-1 rounded-[var(--ui-radius-control)] text-[10px] font-medium transition-colors border ${
               selectedPresetId === p.id
                 ? 'bg-blue-500 text-white border-blue-500'
                 : 'bg-white text-stone-600 border-stone-200 hover:border-blue-300 hover:text-blue-600'
@@ -85,7 +85,7 @@ function AddNodeForm({ onAdd, onCancel }: { onAdd: (spec: WorkflowOutputSpec) =>
           value={title}
           onChange={e => setTitle(e.target.value)}
           placeholder="输入节点名称"
-          className="w-full h-7 rounded-[8px] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+          className="w-full h-7 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
         />
       </div>
 
@@ -97,7 +97,7 @@ function AddNodeForm({ onAdd, onCancel }: { onAdd: (spec: WorkflowOutputSpec) =>
           onChange={e => setPrompt(e.target.value)}
           placeholder="描述这个节点要生成什么内容"
           rows={3}
-          className="w-full rounded-[8px] border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed text-stone-600 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+          className="w-full rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed text-stone-600 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
         />
       </div>
 
@@ -106,13 +106,13 @@ function AddNodeForm({ onAdd, onCancel }: { onAdd: (spec: WorkflowOutputSpec) =>
         <button
           onClick={handleAdd}
           disabled={!title.trim()}
-          className="flex-1 h-8 rounded-[10px] bg-blue-500 hover:bg-blue-600 disabled:bg-stone-200 disabled:text-stone-400 text-white text-xs font-semibold transition-colors"
+          className="flex-1 h-8 rounded-[var(--ui-radius-card)] bg-blue-500 hover:bg-blue-600 disabled:bg-stone-200 disabled:text-stone-400 text-white text-xs font-semibold transition-colors"
         >
           添加
         </button>
         <button
           onClick={onCancel}
-          className="h-8 px-3 rounded-[10px] border border-stone-200 text-stone-500 hover:border-stone-300 text-xs transition-colors"
+          className="h-8 px-3 rounded-[var(--ui-radius-card)] border border-stone-200 text-stone-500 hover:border-stone-300 text-xs transition-colors"
         >
           取消
         </button>
@@ -219,7 +219,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
             <select
               value={draft.languagePolicy.imageTextLanguage}
               onChange={e => setLanguage(e.target.value as WorkflowLanguage)}
-              className="w-full h-8 rounded-[10px] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 appearance-none cursor-pointer hover:border-stone-300 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+              className="w-full h-8 rounded-[var(--ui-radius-card)] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 appearance-none cursor-pointer hover:border-stone-300 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
             >
               {(Object.keys(LANGUAGE_LABELS) as WorkflowLanguage[]).map(lang => (
                 <option key={lang} value={lang}>{LANGUAGE_LABELS[lang]}</option>
@@ -254,7 +254,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
               </div>
               <button
                 onClick={() => setShowAddNode(v => !v)}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded-[7px] text-[10px] font-semibold transition-colors ${
+                className={`flex items-center gap-1 px-2 py-0.5 rounded-[var(--ui-radius-control)] text-[10px] font-semibold transition-colors ${
                   showAddNode
                     ? 'bg-blue-100 text-blue-600'
                     : 'bg-stone-100 text-stone-500 hover:bg-stone-200 hover:text-stone-700'
@@ -285,7 +285,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
                 return (
                   <div
                     key={output.id}
-                    className={`rounded-[12px] border transition-colors ${
+                    className={`rounded-[var(--ui-radius-card)] border transition-colors ${
                       isEnabled
                         ? 'border-stone-200 bg-stone-50 hover:border-stone-300'
                         : 'border-stone-100 bg-stone-50/30 opacity-50'
@@ -294,7 +294,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
                     <div className="flex items-center gap-2.5 px-3 py-2">
                       <button
                         onClick={() => toggleOutput(output.id)}
-                        className={`shrink-0 w-4 h-4 rounded-[4px] border-2 flex items-center justify-center transition-colors ${
+                        className={`shrink-0 w-4 h-4 rounded-[var(--ui-radius-small)] border-2 flex items-center justify-center transition-colors ${
                           isEnabled
                             ? 'bg-blue-500 border-blue-500'
                             : 'border-stone-300 bg-white hover:border-stone-400'
@@ -313,7 +313,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
                         {output.title}
                       </span>
                       {output.aspectRatio && (
-                        <span className="shrink-0 text-[9px] text-stone-400 bg-stone-200/70 rounded-[5px] px-1.5 py-0.5 font-medium">
+                        <span className="shrink-0 text-[9px] text-stone-400 bg-stone-200/70 rounded-[var(--ui-radius-small)] px-1.5 py-0.5 font-medium">
                           {output.aspectRatio}
                         </span>
                       )}
@@ -337,7 +337,7 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
                           <input
                             value={output.title}
                             onChange={e => updateTitle(output.id, e.target.value)}
-                            className="w-full h-7 rounded-[8px] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+                            className="w-full h-7 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2.5 text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
                           />
                         </div>
                         <div>
@@ -346,12 +346,12 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
                             value={output.prompt}
                             onChange={e => updatePrompt(output.id, e.target.value)}
                             rows={3}
-                            className="w-full rounded-[8px] border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed text-stone-600 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+                            className="w-full rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed text-stone-600 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
                           />
                         </div>
                         <button
                           onClick={() => removeOutput(output.id)}
-                          className="w-full h-7 rounded-[8px] border border-red-200 text-red-500 hover:bg-red-50 text-[11px] transition-colors"
+                          className="w-full h-7 rounded-[var(--ui-radius-control)] border border-red-200 text-red-500 hover:bg-red-50 text-[11px] transition-colors"
                         >
                           删除此节点
                         </button>
@@ -369,14 +369,14 @@ export function WorkflowDraftPanel({ draft, onUpdate, onSave, onDiscard }: Workf
           <button
             onClick={() => void handleSave()}
             disabled={isSaving}
-            className="flex-1 h-9 rounded-[12px] bg-blue-500 hover:bg-blue-600 active:bg-blue-700 text-white text-xs font-semibold transition-colors shadow-sm shadow-blue-500/20 disabled:cursor-wait disabled:opacity-60"
+            className="flex-1 h-9 rounded-[var(--ui-radius-card)] bg-blue-500 hover:bg-blue-600 active:bg-blue-700 text-white text-xs font-semibold transition-colors shadow-sm shadow-blue-500/20 disabled:cursor-wait disabled:opacity-60"
           >
             {isSaving ? '保存中…' : '保存为工作流'}
           </button>
           <button
             onClick={onDiscard}
             disabled={isSaving}
-            className="h-9 px-3 rounded-[12px] border border-stone-200 text-stone-500 hover:text-stone-700 hover:border-stone-300 hover:bg-white text-xs transition-colors"
+            className="h-9 px-3 rounded-[var(--ui-radius-card)] border border-stone-200 text-stone-500 hover:text-stone-700 hover:border-stone-300 hover:bg-white text-xs transition-colors"
           >
             关闭
           </button>

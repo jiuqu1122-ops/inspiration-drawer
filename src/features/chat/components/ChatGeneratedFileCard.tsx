@@ -1,100 +1,142 @@
-import { svgPreviewDataUrl } from '../tools/chatSvgTool';
-import { ChatSvgPreview } from './ChatSvgPreview';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
-import { Check, Download, ExternalLink, FileText, FolderOpen, LoaderCircle, PanelsTopLeft } from 'lucide-react';
-import { useState } from 'react';
+import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ChatGeneratedFile } from '../model/chatTypes';
+import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketchCopy';
+import { svgPreviewDataUrl } from '../tools/chatSvgTool';
+import { installChatPluginArchive, isChatPluginArchive } from '../tools/chatPluginDraft';
+import { ChatHistoryPopover, type HistoryMenuItem } from './ChatHistoryOverlays';
+import { ChatSvgPreview } from './ChatSvgPreview';
+import { canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentPreview';
+import './chatFileAttachment.css';
 
-const FORMAT_LABELS: Record<string, string> = {
-  psd: 'Photoshop 分层文件',
-  '3dm': 'Rhino 模型',
-  pptx: 'PowerPoint 演示文稿',
-  sketch: 'Figma 可导入设计',
-  zip: '旧版 ZIP 原型包',
-  html: 'HTML 网页',
-  svg: 'SVG 矢量图',
-  htm: 'HTML 网页',
-  txt: 'TXT',
-  md: 'Markdown',
-  csv: 'CSV',
-  json: 'JSON',
-  docx: 'Word',
-  xlsx: 'Excel',
-  pdf: 'PDF',
+const FORMATS: Record<string, string> = {
+  psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
+  zip: '旧版 ZIP 原型包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
+  csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', tgz: 'Harness 插件包',
 };
-
+const ICONS: Record<string, typeof FileText> = {
+  sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
+  csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box,
+};
 const formatBytes = (value?: number) => {
-  if (!value || value < 1) return '';
+  if (value == null || !Number.isFinite(value) || value < 0) return '';
   if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${Math.round(value / 102.4) / 10} KB`;
-  return `${Math.round(value / 1024 / 102.4) / 10} MB`;
+  if (value < 1024 ** 2) return `${Math.round(value / 102.4) / 10} KB`;
+  return `${Math.round(value / 1024 ** 2 * 10) / 10} MB`;
 };
+const sketchImport = '将 .sketch 文件拖入 Figma 文件列表即可导入，无需安装插件。';
+const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
+const noop = () => {};
+type Action = 'open' | 'save' | 'folder' | 'install';
 
-export function ChatGeneratedFileCard({ file, onPreview }: { file: ChatGeneratedFile; onPreview?: () => void }) {
-  const [busy, setBusy] = useState<'open' | 'save' | 'folder' | ''>('');
+export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument }: {
+  file: ChatGeneratedFile;
+  onPreview?: () => void;
+  onPreviewDocument?: (source: ChatDocumentSource) => void;
+}) {
+  const [busy, setBusy] = useState<Action | null>(null);
+  const locked = useRef(false);
   const [saved, setSaved] = useState(false);
+  const [installation, setInstallation] = useState<string>();
   const [error, setError] = useState('');
-  const [svgOpen,setSvgOpen]=useState(false);
-  const svgUrl=file.format==='svg'?svgPreviewDataUrl(file.svgSource):undefined;
-  const run = async (action: 'open' | 'save' | 'folder') => {
-    if (busy) return;
-    setBusy(action);
-    setError('');
+  const [svgOpen, setSvgOpen] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const more = useRef<HTMLButtonElement>(null);
+  const notesId = useId();
+  const extension = file.name.match(/\.([^./\\]+)$/)?.[1]?.toLowerCase();
+  const format = extension === 'sketch' ? 'sketch' : file.format?.toLowerCase() || extension || 'file';
+  const isSketch = format === 'sketch';
+  const isPluginDraft = format === 'tgz' && file.id.startsWith('plugin-draft-');
+  const canInstall = isPluginDraft && isChatPluginArchive(file);
+  const installed = installation || file.pluginInstallation;
+  const svgUrl = useMemo(() => format === 'svg' ? svgPreviewDataUrl(file.svgSource) : undefined, [format, file.svgSource]);
+  const FileIcon = ICONS[format] ?? FileText;
+  const warnings = [...new Set(file.warnings?.map(s => s.trim()).filter(s => s && (!isSketch || s !== SKETCH_EXPORT_NOTICE)))];
+  const notes = [...new Set([
+    ...(isSketch ? [sketchImport] : []),
+    ...(isSketch && !warnings.includes(SKETCH_EXPORT_LIMITATIONS) ? [sketchInteractionHint] : []),
+    ...warnings,
+  ])];
+  const info = [FORMATS[format] ?? format.toUpperCase(), file.slideCount ? `${file.slideCount} 页` : '', formatBytes(file.size)].filter(Boolean).join(' · ');
+  const closeMenu = useCallback((restoreFocus = true) => { setMenuOpen(false); if (restoreFocus) more.current?.focus({ preventScroll: true }); }, []);
+  const closeSvg = useCallback(() => setSvgOpen(false), []);
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
+
+  const run = async (action: Action) => {
+    if (locked.current) return;
+    locked.current = true; setBusy(action); setSaved(false); setError('');
     try {
-      if (action === 'open') {
-        await invoke(file.format === 'sketch' || /\.sketch$/i.test(file.name) ? 'show_in_folder' : 'open_file', { path: file.path });
-      } else if (action === 'folder') {
-        await invoke('show_in_folder', { path: file.path });
-      } else {
-        const extension = file.format || file.name.split('.').pop() || 'txt';
-        const destination = await save({
-          defaultPath: file.name,
-          filters: [{ name: FORMAT_LABELS[extension] || extension.toUpperCase(), extensions: [extension] }],
-        });
-        if (!destination) return;
-        await invoke('chat_copy_generated_file', {
-          sourcePath: file.path,
-          destinationPath: destination,
-        });
-        setSaved(true);
-        window.setTimeout(() => setSaved(false), 1600);
-      }
-    } catch (reason) {
-      setError(String(reason || '文件操作失败'));
-    } finally {
-      setBusy('');
-    }
+      if (action === 'install') {
+        const outcome = await installChatPluginArchive(file);
+        if (outcome.installed) setInstallation(outcome.message);
+        else setError(outcome.message);
+      } else if (action === 'save') {
+        const destination = await save({ defaultPath: file.name, filters: [{ name: FORMATS[format] ?? format.toUpperCase(), extensions: [format] }] });
+        if (destination) { await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination }); setSaved(true); }
+      } else { await invoke(action === 'folder' ? 'show_in_folder' : 'open_file', { path: file.path }); }
+    } catch (reason) { setError(String(reason || '文件操作失败')); }
+    finally { locked.current = false; setBusy(null); }
   };
-  const format = file.format || file.name.split('.').pop()?.toLowerCase() || 'file';
-  return (
-    <div className="chat-generated-file">
-      <div className={`chat-generated-file__icon is-${format}`}><FileText size={18} /></div>
-      <div className="chat-generated-file__info">
-        <strong title={file.name}>{file.name}</strong>
-        <span>{FORMAT_LABELS[format] || format.toUpperCase()}{file.slideCount ? ` · ${file.slideCount} 页` : ''}{file.size ? ` · ${formatBytes(file.size)}` : ''}</span>
-        {file.warnings?.length ? <small title={file.warnings.join('；')}>{file.warnings.join('；')}</small> : null}
-        {error && <small title={error}>{error}</small>}
-      </div>
-      {format === 'sketch' && <p className="chat-generated-file__import-hint">另存后，将 .sketch 文件拖入 Figma 文件列表即可。无需安装插件；复杂交互请在 Figma 中重新连接。</p>}
-      {svgUrl && <button type="button" className="chat-generated-file__svg-thumbnail" onClick={()=>setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name}/></button>}
-      {format === '3dm' && file.previewPath && <div className="chat-generated-file__svg-thumbnail"><img src={convertFileSrc(file.previewPath)} alt="Rhino 模型预览" loading="lazy" /></div>}
-      {svgOpen&&svgUrl&&file.svgSource&&<ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={()=>setSvgOpen(false)}/>}
-      <div className="chat-generated-file__actions">
-        {svgUrl&&<button type="button" onClick={()=>setSvgOpen(true)} title="预览 SVG 矢量图"><PanelsTopLeft size={13}/><span>预览</span></button>}
-        {onPreview && <button type="button" onClick={onPreview} title={['sketch', 'zip'].includes(format) ? '预览交互原型' : '预览 HTML'}><PanelsTopLeft size={13} /><span>预览</span></button>}
-        <button type="button" onClick={() => void run('open')} disabled={Boolean(busy)} title={format === 'sketch' ? '定位文件后拖入 Figma' : '打开文件'}>
-          {busy === 'open' ? <LoaderCircle size={13} className="chat-spin" /> : <ExternalLink size={13} />}
-          <span>{format === 'sketch' ? '定位文件' : '打开'}</span>
-        </button>
-        <button type="button" onClick={() => void run('save')} disabled={Boolean(busy)} title="另存为">
-          {busy === 'save' ? <LoaderCircle size={13} className="chat-spin" /> : saved ? <Check size={13} /> : <Download size={13} />}
-          <span>{saved ? '已保存' : '另存为'}</span>
-        </button>
-        <button type="button" className="is-icon" onClick={() => void run('folder')} disabled={Boolean(busy)} title="打开所在位置">
-          {busy === 'folder' ? <LoaderCircle size={13} className="chat-spin" /> : <FolderOpen size={13} />}
-        </button>
+  const documentPreview = onPreviewDocument && canPreviewChatDocument(file.name)
+    ? () => onPreviewDocument({ kind: 'generated', path: file.path, name: file.name })
+    : undefined;
+  const preview = svgUrl ? () => setSvgOpen(true) : onPreview ?? documentPreview;
+  const previewTitle = svgUrl ? '预览 SVG 矢量图'
+    : isSketch || format === 'zip' ? '预览交互原型'
+    : onPreview ? '预览 HTML' : '预览文档';
+  const installPrimary = canInstall && !installed;
+  const primaryLabel = installPrimary ? '安装插件' : preview ? '预览' : isSketch ? '另存为' : isPluginDraft ? '定位文件' : '打开';
+  const PrimaryIcon = busy ? LoaderCircle : installPrimary ? PackagePlus : preview ? Eye : isSketch ? Download : isPluginDraft ? FolderOpen : ExternalLink;
+  const menuAction = (action: () => void) => () => { closeMenu(); action(); };
+  const items: HistoryMenuItem[] = [];
+  if (svgUrl && onPreview) items.push({ label: '预览 HTML', icon: <Eye />, action: menuAction(onPreview) });
+  if (preview && !isSketch) items.push({ label: '打开文件', icon: <ExternalLink />, action: menuAction(() => void run('open')) });
+  if (isPluginDraft) {
+    if (installPrimary) items.push({ label: '定位文件', icon: <FolderOpen />, action: menuAction(() => void run('folder')) });
+    if (canInstall && installed) items.push({ label: '安装插件', icon: <PackagePlus />, action: menuAction(() => void run('install')) });
+    items.push({ label: '打开压缩包', icon: <ExternalLink />, action: menuAction(() => void run('open')) });
+  }
+  else {
+    if (!isSketch || preview) items.push({ label: '另存为…', icon: <Download />, action: menuAction(() => void run('save')) });
+    items.push({ label: '定位文件', icon: <FolderOpen />, action: menuAction(() => void run('folder')) });
+  }
+
+  return <div className="chat-file-attachment" role="group" aria-label={`生成文件：${file.name}`}>
+    <FileIcon size={24} strokeWidth={1.55} className="chat-file-attachment__glyph" data-format={format} aria-hidden="true" />
+    <div className="chat-file-attachment__copy">
+      <strong title={file.name} dir="auto">{file.name}</strong>
+      <div className="chat-file-attachment__meta">
+        <span>{info}</span>
+        {(notes.length > 0) && <button type="button" className="chat-file-attachment__notes-toggle" aria-expanded={notesOpen}
+          aria-controls={notesId} onClick={() => setNotesOpen(!notesOpen)}>{isSketch ? '导入说明' : '文件说明'}<ChevronDown size={11} aria-hidden="true" /></button>}
       </div>
     </div>
-  );
+    <div className="chat-file-attachment__actions">
+      <button type="button" className="chat-file-attachment__primary" title={installPrimary ? '安装并启用此插件' : preview ? previewTitle : isSketch || isPluginDraft ? primaryLabel : '打开文件'}
+        disabled={!!busy} onClick={installPrimary ? () => void run('install') : preview ?? (() => void run(isPluginDraft ? 'folder' : isSketch ? 'save' : 'open'))}>
+        <PrimaryIcon size={15} className={busy ? 'chat-spin' : undefined} aria-hidden="true" /><span>{primaryLabel}</span>
+      </button>
+      <button type="button" ref={more} className="chat-file-attachment__more" aria-label="更多文件操作" title="更多文件操作"
+        aria-haspopup="menu" aria-expanded={menuOpen} disabled={!!busy} onClick={() => setMenuOpen(!menuOpen)}
+        onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); setMenuOpen(true); } }}><Ellipsis size={17} aria-hidden="true" /></button>
+    </div>
+    {menuOpen && more.current && <ChatHistoryPopover anchor={more.current} label="文件操作" align="end" items={items} onClose={closeMenu} onBack={noop} />}
+    {(notes.length > 0) && <div id={notesId} className="chat-file-attachment__notes" hidden={!notesOpen}>
+      {notes.map(note => <p key={note}>{note}</p>)}
+    </div>}
+    {error && <p className="chat-file-attachment__error" role="alert">{error}</p>}
+    {saved && <p className="chat-file-attachment__saved" role="status"><Check size={13} />已保存</p>}
+    {busy === 'install' && <p className="chat-file-attachment__saved" role="status">正在安装插件…</p>}
+    {installed && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{installed}</p>}
+    {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}
+    {format === '3dm' && file.previewPath && <div className="chat-file-attachment__thumbnail"><img src={convertFileSrc(file.previewPath)} alt="Rhino 模型预览" loading="lazy" /></div>}
+    {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
+  </div>;
 }

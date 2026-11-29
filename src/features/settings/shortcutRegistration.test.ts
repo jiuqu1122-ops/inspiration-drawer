@@ -4,7 +4,7 @@ vi.mock('@tauri-apps/plugin-global-shortcut', () => native);
 import { runDrawerCoreEffect03 } from '../drawer/controllers/drawerCoreEffects';
 import { queueShortcutTransition } from './shortcutRecording';
 const state = (shortcut: string, shortcutRecording = false) => ({ shortcut, shortcutRecording,
-  snipShortcut: '', textShortcut: '', searchShortcut: '', triggerShortcut: '', noteShortcut: '', canvasShortcut: '', showToast: vi.fn(),
+  snipShortcut: '', textShortcut: '', searchShortcut: '', noteShortcut: '', canvasShortcut: '', showToast: vi.fn(),
 } as unknown as Parameters<typeof runDrawerCoreEffect03>[0]);
 afterEach(async () => { await queueShortcutTransition(async () => {}); vi.clearAllMocks(); });
 describe('actual drawer shortcut effect ownership', () => {

@@ -6,12 +6,6 @@ export const clearLegacyStartupFlags = () => {
   } catch (_) {}
 };
 
-export const isLaunchIntroDoneThisPage = () => (window as any).__drawerLaunchIntroDone === true;
-
-export const markLaunchIntroDoneThisPage = () => {
-  (window as any).__drawerLaunchIntroDone = true;
-};
-
 export const shouldInvokeLicenseGateDrawerOpen = (options: {
   isLicenseGateActive: boolean;
   isStartupOverlayActive: boolean;

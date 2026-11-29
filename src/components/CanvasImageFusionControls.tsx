@@ -31,7 +31,7 @@ function FusionSlot({
     <div
       data-no-drag="true"
       data-canvas-fusion-slot={role.toLowerCase()}
-      className="flex min-w-0 flex-1 flex-col gap-1.5 rounded-[15px] border border-stone-950/[0.055] bg-white/54 p-2 dark:border-white/[0.07] dark:bg-white/[0.035]"
+      className="flex min-w-0 flex-1 flex-col gap-1.5 rounded-[var(--ui-radius-panel)] border border-stone-950/[0.055] bg-white/54 p-2 dark:border-white/[0.07] dark:bg-white/[0.035]"
       onPointerDown={event => event.stopPropagation()}
     >
       <div className="flex items-center gap-2">
@@ -43,7 +43,7 @@ function FusionSlot({
             event.stopPropagation();
             onOpen(role);
           }}
-          className="group/fusion-slot relative flex h-14 w-16 shrink-0 items-center justify-center overflow-hidden rounded-[12px] border border-dashed border-stone-300/70 bg-stone-100/55 text-stone-400 transition-colors hover:border-stone-400 hover:text-stone-600 disabled:cursor-not-allowed disabled:opacity-55 dark:border-white/[0.13] dark:bg-black/15 dark:text-white/38 dark:hover:border-white/25 dark:hover:text-white/65"
+          className="group/fusion-slot relative flex h-14 w-16 shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-card)] border border-dashed border-stone-300/70 bg-stone-100/55 text-stone-400 transition-colors hover:border-stone-400 hover:text-stone-600 disabled:cursor-not-allowed disabled:opacity-55 dark:border-white/[0.13] dark:bg-black/15 dark:text-white/38 dark:hover:border-white/25 dark:hover:text-white/65"
           title={connected ? `更换${label}` : `选择${label}`}
         >
           {previewSource ? (

@@ -20,7 +20,6 @@ const definitions=[
  ['snipShortcut','isRecordingSnip','setSnipShortcut','setIsRecordingSnip','update-snip-shortcut','F1'],
  ['textShortcut','isRecordingText','setTextShortcut','setIsRecordingText','update-text-shortcut','Alt+T'],
  ['searchShortcut','isRecordingSearch','setSearchShortcut','setIsRecordingSearch','update-search-shortcut','Alt+S'],
- ['triggerShortcut','isRecordingTrigger','setTriggerShortcut','setIsRecordingTrigger','update-trigger-shortcut','Alt+Q'],
  ['noteShortcut','isRecordingNote','setNoteShortcut','setIsRecordingNote','update-note-shortcut','Alt+E'],
  ['canvasShortcut','isRecordingCanvas','setCanvasShortcut','setIsRecordingCanvas','update-canvas-shortcut','Alt+`'],
 ];
@@ -48,12 +47,12 @@ function Fixture(){
     enterCanvasMode:()=>setHits(value=>value+1),requestExitCanvasMode:()=>setHits(value=>value+1),markShortcutReveal:noop,
     searchInputRef:{current:null},setIsOpen:noop,setIsPinned:noop,setIsSearchActive:noop,setSearchQuery:noop,
     setShowFolderModal:noop,setShowSettings:noop,setShowTextInput:noop,setShowWebImageCollector:noop,
-    showToast:error,startSnip:()=>setHits(value=>value+1),toggleTriggerMode:()=>setHits(value=>value+1),
+    showToast:error,startSnip:()=>setHits(value=>value+1),
    } as Parameters<typeof runDrawerCoreEffect03>[0]);
  },[ready,values,recording]);
  const scope:Record<string,unknown>={
   showSettings:true,activeSettingCategory:'shortcuts',isCanvasMode:phase!=='drawer',isCanvasWorkbenchActive:true,
-  shouldShowLegacyAiSettings:()=>false,TABS:[],items:[],displayItems:[],folders:[],agentModels:[],drawerScopedItems:[],canvasSearchMediaResults:[],
+  creditRedemptionCode:'',TABS:[],items:[],displayItems:[],folders:[],drawerScopedItems:[],canvasSearchMediaResults:[],
   setCanvasSearchCandidateLimit:()=>{},setActiveSettingCategory:()=>{},appVersion:'ISOLATED TEST',
   setSearchQuery:()=>{},searchQuery:'',canvasSearchCandidateLimit:60,drawerAiAnalysisSummary:{analyzed:0,total:0},
   handleRecordShortcut:(event:React.KeyboardEvent,setter:(value:string)=>void,name:string)=>handleRecordShortcutImpl({onError:error},event,setter,name),
@@ -83,10 +82,10 @@ function cancelFocus(button:HTMLButtonElement){button.blur();if(!document.hasFoc
 function key(button:HTMLButtonElement,values:KeyboardEventInit){button.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,...values}));if(values.key==='Escape'&&!document.hasFocus())button.dispatchEvent(new FocusEvent('focusout',{bubbles:true}));}
 async function finish(result:Record<string,unknown>){await queueShortcutTransition(async()=>{});await invoke('finish_shortcut_probe',{result});}
 autoRun=async()=>{try{
- await wait(()=>current.ready,'initial shortcut config');check(buttons().length===7,'Seven real settings recorders');
+ await wait(()=>current.ready,'initial shortcut config');check(buttons().length===definitions.length,'Only active settings recorders are shown');
  if(phase==='restart'){
   check(JSON.stringify(current.values)===JSON.stringify(expected),'All saved settings survive a process restart');
-  await finish({pass:true,phase,values:current.values,checks:['fresh process reloads all seven saved native settings']});return;
+  await finish({pass:true,phase,values:current.values,checks:['fresh process reloads all saved native settings']});return;
  }
  await start(0);cancelFocus(buttons()[0]);await pause();check(!current.recording[0],'Click outside cancels');
  const esc=await start(0);key(esc,{key:'Escape',code:'Escape'});await pause();check(!current.recording[0],'Esc cancels');
@@ -102,7 +101,7 @@ autoRun=async()=>{try{
   const saved=await invoke('get_shortcut',{name:definitions[index][4]});check(saved===expected[index],'Native file saved '+index);
  }
  await pause();check(buttons().every(button=>button.dataset.shortcutRecording==='false'),'No stuck recording');
- await finish({pass:true,phase,values:current.values,checks:['actual DrawerHeaderAndSettings buttons','pointer-up + click + RAF focus regression','all seven keyboard recorders save through real native command','native duplicate rejects without replacing old value','Esc and blur cancel','real global shortcut effect resumes after recording'],messages});
+ await finish({pass:true,phase,values:current.values,checks:['actual DrawerHeaderAndSettings buttons','pointer-up + click + RAF focus regression','all active keyboard recorders save through real native command','native duplicate rejects without replacing old value','Esc and blur cancel','real global shortcut effect resumes after recording'],messages});
  }catch(error){await finish({pass:false,phase,error:String(error),values:current.values,messages});}};
 window.addEventListener('error',event=>{void finish({pass:false,phase,error:event.message});});
 if(phase!=='manual')void pause(600).then(()=>autoRun());

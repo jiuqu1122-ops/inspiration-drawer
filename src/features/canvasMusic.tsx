@@ -5,7 +5,7 @@ import { RoundedSelect } from '../components/RoundedSelect';
 import { CANVAS_AI_NODE_CHEVRON_CLASS, CANVAS_AI_NODE_SELECT_ACTIVE_CLASS, CANVAS_AI_NODE_SELECT_MENU_CLASS, CANVAS_AI_NODE_SELECT_OPTION_CLASS, CANVAS_AI_NODE_TEXT_SELECT_CLASS } from '../components/canvasAiNodeControlStyles';
 import { createCanvasAiClientRequestId } from './canvasAiRunGuard';
 import type { AiCatalogModel } from '../types/license';
-import type { CanvasAiGeneratedOutput, CanvasAiItemData, CanvasImageItem } from './canvasModel';
+import { hasHistoricalLocalMediaRoute, type CanvasAiGeneratedOutput, type CanvasAiItemData, type CanvasImageItem } from './canvasModel';
 import { estimateCanvasMusicGenerationCredits, type CanvasAiCreditPricing } from './canvasGenerationCredits';
 
 const MUSIC_NOT_SUBMITTED_MESSAGE = '音乐请求尚未提交，请检查网络或登录状态后重试。';
@@ -91,6 +91,7 @@ export function CanvasMusicNode({ item, catalog, pricing, onCopyOutput, update, 
   onPointerLeave?: () => void;
   onContextMenu?: (event: React.MouseEvent) => void;
 }) {
+  const needsWalletSelection = hasHistoricalLocalMediaRoute(item.ai);
   const working = item.ai?.status === 'working';
   const recovering = !working && Boolean(item.ai?.musicClientRequestId);
   const notSubmitted = !working && !recovering && item.ai?.status === 'error' && item.ai.error === MUSIC_NOT_SUBMITTED_MESSAGE;
@@ -101,19 +102,19 @@ export function CanvasMusicNode({ item, catalog, pricing, onCopyOutput, update, 
   const outputs = (item.ai?.outputs || []).filter(output => output.assetType === 'audio' && output.url);
   const scale = Math.max(0.1, Math.min(item.width / 400, item.height / 320));
   const statusLabel = working ? '生成中' : recovering ? '结果待确认' : notSubmitted ? '未提交 · 可重试' : item.ai?.status === 'error' ? '生成失败' : outputs.length ? `${outputs.length} 首已完成${Number.isFinite(chargedCredits) && chargedCredits >= 0 ? ` · 扣费 ${chargedCredits} 积分` : ''}` : '待机';
-  const disabled = working || (!item.ai?.musicClientRequestId && (!catalog.some(model => model.id === item.ai?.model) || (!item.ai?.prompt?.trim() && !item.inputs?.length)));
+  const disabled = working || (!item.ai?.musicClientRequestId && (needsWalletSelection || !catalog.some(model => model.id === item.ai?.model) || (!item.ai?.prompt?.trim() && !item.inputs?.length)));
   return <div data-canvas-item-id={item.id} data-canvas-selected-state={selected ? 'true' : undefined}
     className="group/canvas-item absolute isolate overflow-hidden"
-    style={{ left: item.x, top: item.y, width: item.width, height: item.height, borderRadius: 20 * scale, zIndex: selected ? 2 : 0, touchAction: 'none' }}
+    style={{ left: item.x, top: item.y, width: item.width, height: item.height, borderRadius: `calc(var(--ui-radius-panel) * ${scale})`, zIndex: selected ? 2 : 0, touchAction: 'none' }}
     onPointerDown={onDrag} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave} onContextMenu={onContextMenu}>
-    <section aria-label="音乐生成节点" className="flex flex-col overflow-hidden rounded-[20px] border border-white/80 bg-gradient-to-br from-white/88 via-white/76 to-stone-100/72 text-stone-800 shadow-[0_8px_22px_rgba(15,23,42,0.08)] backdrop-blur-2xl dark:border-white/[0.08] dark:from-[#272727]/96 dark:via-[#222222]/96 dark:to-[#1d1d1d]/96 dark:text-white"
+    <section aria-label="音乐生成节点" className="flex flex-col overflow-hidden rounded-[var(--ui-radius-dialog)] border border-white/80 bg-gradient-to-br from-white/88 via-white/76 to-stone-100/72 text-stone-800 shadow-[0_8px_22px_rgba(15,23,42,0.08)] backdrop-blur-2xl dark:border-white/[0.08] dark:from-[#272727]/96 dark:via-[#222222]/96 dark:to-[#1d1d1d]/96 dark:text-white"
       style={{ width: item.width / scale, height: item.height / scale, transform: `scale(${scale})`, transformOrigin: 'left top' }}>
       <header className="flex items-center justify-between gap-3 px-4 pb-3 pt-4">
         <div className="flex items-center gap-2 text-[12px] font-semibold"><Music className="h-4 w-4 text-stone-500 dark:text-white/60" /><span>音乐生成</span></div>
         <span role="status" className={`text-[10px] font-medium ${recovering || notSubmitted ? 'text-amber-700 dark:text-amber-300' : item.ai?.status === 'error' ? 'text-red-600 dark:text-red-300' : outputs.length ? 'text-emerald-700 dark:text-emerald-300' : 'text-stone-400 dark:text-white/45'}`}>{statusLabel}</span>
       </header>
       <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3">
-        <div className={`flex ${outputs.length ? 'min-h-[64px]' : 'min-h-[96px]'} flex-1 flex-col rounded-[12px] bg-stone-950/[0.035] px-3 py-2.5 dark:bg-white/[0.045]`}>
+        <div className={`flex ${outputs.length ? 'min-h-[64px]' : 'min-h-[96px]'} flex-1 flex-col rounded-[var(--ui-radius-card)] bg-stone-950/[0.035] px-3 py-2.5 dark:bg-white/[0.045]`}>
           <label htmlFor={`music-prompt-${item.id}`} className="mb-1.5 text-[10px] font-semibold text-stone-400 dark:text-white/40">音乐描述</label>
           <textarea id={`music-prompt-${item.id}`} data-no-drag="true" data-canvas-wheel-scroll="true" aria-label="音乐描述" value={item.ai?.prompt || ''} onChange={event => update({ prompt: event.target.value })}
             placeholder="轻快的钢琴与弦乐，温暖、舒缓，适合作为视频配乐…"
@@ -132,12 +133,12 @@ export function CanvasMusicNode({ item, catalog, pricing, onCopyOutput, update, 
         {!working && !outputs.length && !item.ai?.error && <p className="shrink-0 text-[10px] text-stone-400 dark:text-white/40">支持连接文字节点，也可将生成音乐用作视频参考</p>}
       </div>
       <footer data-no-drag="true" className="flex shrink-0 items-center gap-1 border-t border-stone-200/60 px-3 py-2 dark:border-white/[0.06]">
-        <RoundedSelect data-no-drag="true" aria-label="音乐模型" value={catalog.some(model => model.id === item.ai?.model) ? item.ai!.model! : ''}
-          options={[{ value: '', label: catalog.length ? '选择音乐模型' : '暂无音乐模型', disabled: true }, ...catalog.map(model => ({ value: model.id, label: model.displayName }))]}
-          onChange={model => update({ model })} disabled={working || !catalog.length} menuScale={menuScale * scale}
+        <RoundedSelect data-no-drag="true" aria-label="音乐模型" value={!needsWalletSelection && catalog.some(model => model.id === item.ai?.model) ? item.ai!.model! : ''}
+          options={[{ value: '', label: needsWalletSelection ? '请选择钱包模型' : catalog.length ? '选择音乐模型' : '暂无音乐模型', disabled: true }, ...catalog.map(model => ({ value: model.id, label: model.displayName }))]}
+          onChange={model => update({ model, credentialSource: 'wallet', providerCandidates: undefined })} disabled={working || !catalog.length} menuScale={menuScale * scale}
           className={`${CANVAS_AI_NODE_TEXT_SELECT_CLASS} max-w-[140px] min-w-0 flex-1 !justify-start !font-semibold`}
           labelClassName="truncate" chevronClassName={CANVAS_AI_NODE_CHEVRON_CLASS} menuClassName={CANVAS_AI_NODE_SELECT_MENU_CLASS} optionClassName={CANVAS_AI_NODE_SELECT_OPTION_CLASS} selectedOptionClassName={CANVAS_AI_NODE_SELECT_ACTIVE_CLASS} />
-        <button type="button" data-canvas-run-control="true" disabled={disabled} onClick={onRun} title={creditTitle} className="ml-auto flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-[10px] px-2.5 text-[12px] font-semibold text-stone-600 transition-colors hover:bg-stone-950/[0.05] hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/40 disabled:cursor-not-allowed disabled:opacity-40 dark:text-white/70 dark:hover:bg-white/[0.07] dark:hover:text-white">
+        <button type="button" data-canvas-run-control="true" disabled={disabled} onClick={onRun} title={creditTitle} className="ml-auto flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-[var(--ui-radius-card)] px-2.5 text-[12px] font-semibold text-stone-600 transition-colors hover:bg-stone-950/[0.05] hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/40 disabled:cursor-not-allowed disabled:opacity-40 dark:text-white/70 dark:hover:bg-white/[0.07] dark:hover:text-white">
           <Play className={`h-3.5 w-3.5 fill-current ${working ? 'animate-pulse' : ''}`} />{working ? '生成中…' : item.ai?.musicClientRequestId ? '恢复结果' : outputs.length ? '再次生成' : '生成音乐'}
           {!working && !recovering && <span aria-label="预计音乐积分" className="whitespace-nowrap text-[10px] font-bold text-amber-600 dark:text-amber-300">· {creditLabel}</span>}
         </button>

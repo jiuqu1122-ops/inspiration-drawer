@@ -1,0 +1,111 @@
+{
+  "turn_change_selection": { "feature": "change-selection", "scope": "project" },
+  "turn_change_apply": { "feature": "change-selection", "scope": "project" },
+  "turn_change_revert_all": { "feature": "change-selection", "scope": "project" },
+  "design_memory_graph": { "feature": "design-memory-graph", "scope": "design-memory" },
+  "automation_list": { "feature": "automation", "scope": "automation" },
+  "automation_save": { "feature": "automation", "scope": "automation" },
+  "automation_action": { "feature": "automation", "scope": "automation" },
+  "automation_claim": { "feature": "automation", "scope": "automation" },
+  "automation_finish": { "feature": "automation", "scope": "automation" },
+  "planning_todo_read": {
+    "feature": "planning",
+    "scope": "conversation"
+  },
+  "planning_todo_schema": {
+    "feature": "planning",
+    "scope": "conversation"
+  },
+  "planning_todo_write": {
+    "feature": "planning",
+    "scope": "conversation"
+  },
+  "planning_workspace_sync": {
+    "feature": "planning",
+    "scope": "conversation"
+  },
+  "session_history_search": {
+    "feature": "session",
+    "scope": "conversation"
+  },
+  "session_project_transcript": {
+    "feature": "session",
+    "scope": "conversation"
+  },
+  "interaction_schema": {
+    "feature": "interaction",
+    "scope": "conversation"
+  },
+  "interaction_open": {
+    "feature": "interaction",
+    "scope": "conversation"
+  },
+  "interaction_answer": {
+    "feature": "interaction",
+    "scope": "conversation"
+  },
+  "interaction_cancel": {
+    "feature": "interaction",
+    "scope": "conversation"
+  },
+  "work_job_start": {
+    "feature": "jobs",
+    "scope": "conversation"
+  },
+  "work_job_page": {
+    "feature": "jobs",
+    "scope": "conversation"
+  },
+  "work_job_status": {
+    "feature": "jobs",
+    "scope": "conversation"
+  },
+  "work_job_cancel": {
+    "feature": "jobs",
+    "scope": "conversation"
+  },
+  "project_search": {
+    "feature": "project",
+    "scope": "project"
+  },
+  "project_instructions_preview": {
+    "feature": "instructions",
+    "scope": "project"
+  },
+  "approval_review": {
+    "feature": "approval",
+    "scope": "conversation"
+  },
+  "product_office_catalog": {
+    "feature": "office",
+    "scope": "project"
+  },
+  "product_office_execute": {
+    "feature": "office",
+    "scope": "project"
+  },
+  "project_skill_catalog": {
+    "feature": "skill",
+    "scope": "optional-project"
+  },
+  "project_skill_execute": {
+    "feature": "skill",
+    "scope": "optional-project"
+  },
+  "project_skill_select": {
+    "feature": "skill",
+    "scope": "optional-project"
+  },
+  "skill_bridge_select": {
+    "feature": "skill",
+    "scope": "conversation"
+  },
+  "plugin_draft_prepare": {
+    "feature": "plugin-draft",
+    "scope": "project"
+  },
+  "plugin_draft_create": {
+    "feature": "plugin-draft",
+    "scope": "project"
+  }
+}

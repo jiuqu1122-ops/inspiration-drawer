@@ -1,7 +1,6 @@
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { Check,Clock,Tag,X } from 'lucide-react';
 import React,{ startTransition } from 'react';
-import type { AiGatewayKind } from '../../agentModel';
 import { DEFAULT_CANVAS_ID,DEFAULT_LIBRARY_ID,type CanvasRecord } from '../../../services/canvasApi';
 import { replaceFolders } from '../../../services/libraryApi';
 import { createImageThumbnailInWebview,getVideoThumbnail,isLegacyImageThumbnail,readDataImageSize } from '../../../services/mediaThumbnail';
@@ -10,7 +9,6 @@ import type { CanvasAiOutputThumbnailJob,CanvasImageSourceCacheEntry,ImageThumbn
 import type { ConfirmDialogState } from '../../../types/dialogs';
 import type { DrawerTabType } from '../../../types/drawer';
 import type { CloudImageModelsResult } from '../../../types/license';
-import { getCanvasAiEndpointForModels,parseCanvasAiHeaders } from '../../../utils/canvasAiConfig';
 import { AI_GENERATED_FOLDER_NAME,ensureCanvasGeneratedImageFolders } from '../../../utils/canvasGeneratedFolders';
 import { getCanvasAiOutputDisplaySource } from '../../../utils/canvasItemSelectors';
 import { isDataImageSourceValue,stripHeavyDataThumbnail } from '../../../utils/canvasSerialization';
@@ -22,12 +20,99 @@ import { FLOATING_NOTE_LABELS,FLOATING_NOTE_SOURCE_BRIDGE_KEY,FOLDERS_CACHE_STOR
 import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain } from '../../generatedImageCache';
 import { getStableAiImageResultSource,getStableAiVideoResultSource } from '../../aiImageResultRecovery';
 
-type drawerCoreActionContext = { showToast: (message: string) => void; canvasAiUsesCloudImageModels: boolean; setIsTestingCanvasAiConnection: React.Dispatch<React.SetStateAction<boolean>>; effectiveCanvasAiProvider: CanvasAiProvider; setCanvasAiCloudImageModels: React.Dispatch<React.SetStateAction<CloudImageModelsResult | null>>; effectiveCanvasAiEndpoint: string; canvasAiEndpoint: string; isCanvasAiLicenseManaged: boolean; canvasAiApiKey: string; effectiveCanvasAiGatewayKind: AiGatewayKind; effectiveCanvasAiApiProvider: string; effectiveCanvasAiModel: string; canvasAiHeadersText: string; sendSystemNotification: (title: string, body: string, options?: { silent?: boolean; }) => Promise<boolean>; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; syncCalendarScheduleSnapshot: (noteLabel: string, snapshot: FloatingNoteSnapshot) => Promise<FloatingNoteSnapshot>; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>; refreshNoteManager: () => void; calendarTargetNoteLabel: string; CALENDAR_NEW_NOTE_TARGET: "__new_calendar_schedule_note__"; openFloatingNoteEntries: { label: string; snapshot: FloatingNoteSnapshot | null; }[]; label: string; snapshot: FloatingNoteSnapshot | null | undefined; setCalendarTargetNoteLabel: React.Dispatch<React.SetStateAction<string>>; calendarTagFilter: string; calendarDraftText: string; ensureCalendarScheduleNote: (targetLabel?: string) => { label: string; snapshot: FloatingNoteSnapshot; } | null; calendarDraftPriority: SchedulePriority; calendarSelectedDate: number; setCalendarDraftText: React.Dispatch<React.SetStateAction<string>>; patchCalendarScheduleItem: (noteLabel: string, scheduleId: string, patch: Partial<FloatingNoteScheduleItem>) => Promise<void>; focusFloatingNote: (label: string, snapshot?: FloatingNoteSnapshot | null) => Promise<void>; getCalendarTagName: (tagId?: string) => string; deleteCalendarScheduleItem: (event: CalendarScheduleEvent) => Promise<void>; canvasesRef: React.RefObject<CanvasRecord[]>; foldersRef: React.RefObject<Folder[]>; setFolders: React.Dispatch<React.SetStateAction<Folder[]>>; persistFoldersSnapshot: (nextFolders: Folder[]) => void; AI_GENERATED_VIDEO_FOLDER_NAME: "AI视频"; AI_GENERATED_VIDEO_FOLDER_ID: "ai_generated_videos"; AI_GENERATED_VIDEO_FOLDER_COLOR: "#10b981"; insertDrawerFolderAtTop: (currentFolders: Folder[], folder: Folder) => Folder[]; isCanvasInteractingRef: React.RefObject<boolean>; isCanvasZoomingRef: React.RefObject<boolean>; canvasPanRef: React.RefObject<{ pointerId: number; button: number; startClientX: number; startClientY: number; startScrollLeft: number; startScrollTop: number; } | null>; addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void; ensureCanvasAiGeneratedFolder: (canvasId?: string | null) => string; activeCanvasIdRef: React.RefObject<string>; generatedImageCachePendingIdsRef: React.RefObject<Set<string>>; updateDrawerItemsDeferred: (updater: (previous: BufferItem[]) => BufferItem[]) => void; webImageCacheDirRef: React.RefObject<string>; enqueueCanvasAiOutputThumbnailJob: (job: CanvasAiOutputThumbnailJob) => void; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS: number[]; generatedImageCachePromisesRef: React.RefObject<Map<string, Promise<string>>>; setActiveFolderId: React.Dispatch<React.SetStateAction<string>>; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; ensureAiGeneratedVideoFolder: () => string; recentMobilePayloadsRef: React.RefObject<Record<string, number>>; isDataLoaded: boolean; assetStorageMode: "initializing" | "sqlite" | "json"; drawerItemsSaveInFlightRef: React.RefObject<boolean>; drawerItemsSaveQueuedRef: React.RefObject<boolean>; itemsRef: React.RefObject<BufferItem[]>; saveDrawerItemsNow: () => void; drawerItemsSaveTimerRef: React.RefObject<number | null>; DRAWER_ITEMS_SAVE_DEBOUNCE_MS: 360; hasRestoredNonEmptyFoldersRef: React.RefObject<boolean>; FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY: "drawer_folders_cache_updated_at"; emitFloatingNoteSourceUpdated: (label: string, payload: Record<string, unknown>) => Promise<void>; removeDrawerItemsFromDrawer: (targetItems: BufferItem[], label?: string) => number; setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>; deleteDrawerLocalFiles: (paths: string[]) => Promise<{ deleted: number; missing: number; failed: { path: string; error: unknown; }[]; }>; failed: { path: string; error: unknown; }[]; deleted: number; imageThumbnailUpdateTimerRef: React.RefObject<number | null>; imageThumbnailDisposedRef: React.RefObject<boolean>; imageThumbnailPendingUpdatesRef: React.RefObject<Map<string, { thumbnail: string; existingThumbnail?: string; }>>; existingThumbnail: string | undefined; thumbnail: string; canvasPreviewSourceIdsRef: React.RefObject<Set<string>>; canvasImageSourceCacheRef: React.RefObject<Map<string, CanvasImageSourceCacheEntry>>; applyCanvasImageSourceToElement: (id: string, source: string) => void; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; imageThumbnailActiveCountRef: React.RefObject<number>; IMAGE_THUMBNAIL_MAX_CONCURRENCY: 2; imageThumbnailQueueRef: React.RefObject<BufferItem[]>; imageThumbnailInFlightRef: React.RefObject<Set<string>>; scheduleImageThumbnailUpdate: (itemId: string, thumbnail: string, existingThumbnail?: string) => void; runNextImageThumbnailJobs: () => void; IMAGE_THUMBNAIL_QUEUE_LIMIT: 32; videoThumbnailInFlightRef: React.RefObject<Set<string>>; canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; canvasScaleRef: React.RefObject<number>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; };
+export type SystemNotificationOptions = { silent?: boolean; canvasId?: string };
 
-export const sendSystemNotificationImpl = async (ctx: Pick<drawerCoreActionContext, 'showToast'>, title: string, body: string, options: { silent?: boolean } = {}) => {
+type drawerCoreActionContext = {
+  showToast: (message: string) => void;
+  canvasAiUsesCloudImageModels: boolean;
+  setIsTestingCanvasAiConnection: React.Dispatch<React.SetStateAction<boolean>>;
+  effectiveCanvasAiProvider: CanvasAiProvider;
+  setCanvasAiCloudImageModels: React.Dispatch<React.SetStateAction<CloudImageModelsResult | null>>;
+  sendSystemNotification: (title: string, body: string, options?: SystemNotificationOptions) => Promise<boolean>;
+  pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void;
+  syncCalendarScheduleSnapshot: (noteLabel: string, snapshot: FloatingNoteSnapshot) => Promise<FloatingNoteSnapshot>;
+  setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>;
+  emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>;
+  refreshNoteManager: () => void;
+  calendarTargetNoteLabel: string;
+  CALENDAR_NEW_NOTE_TARGET: "__new_calendar_schedule_note__";
+  openFloatingNoteEntries: { label: string; snapshot: FloatingNoteSnapshot | null; }[];
+  setCalendarTargetNoteLabel: React.Dispatch<React.SetStateAction<string>>;
+  calendarTagFilter: string;
+  calendarDraftText: string;
+  ensureCalendarScheduleNote: (targetLabel?: string) => { label: string; snapshot: FloatingNoteSnapshot; } | null;
+  calendarDraftPriority: SchedulePriority;
+  calendarSelectedDate: number;
+  setCalendarDraftText: React.Dispatch<React.SetStateAction<string>>;
+  patchCalendarScheduleItem: (noteLabel: string, scheduleId: string, patch: Partial<FloatingNoteScheduleItem>) => Promise<void>;
+  focusFloatingNote: (label: string, snapshot?: FloatingNoteSnapshot | null) => Promise<void>;
+  getCalendarTagName: (tagId?: string) => string;
+  deleteCalendarScheduleItem: (event: CalendarScheduleEvent) => Promise<void>;
+  canvasesRef: React.RefObject<CanvasRecord[]>;
+  foldersRef: React.RefObject<Folder[]>;
+  setFolders: React.Dispatch<React.SetStateAction<Folder[]>>;
+  persistFoldersSnapshot: (nextFolders: Folder[]) => void;
+  AI_GENERATED_VIDEO_FOLDER_NAME: "AI视频";
+  AI_GENERATED_VIDEO_FOLDER_ID: "ai_generated_videos";
+  AI_GENERATED_VIDEO_FOLDER_COLOR: "#10b981";
+  insertDrawerFolderAtTop: (currentFolders: Folder[], folder: Folder) => Folder[];
+  isCanvasInteractingRef: React.RefObject<boolean>;
+  isCanvasZoomingRef: React.RefObject<boolean>;
+  canvasPanRef: React.RefObject<{ pointerId: number; button: number; startClientX: number; startClientY: number; startScrollLeft: number; startScrollTop: number; } | null>;
+  addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void;
+  ensureCanvasAiGeneratedFolder: (canvasId?: string | null) => string;
+  activeCanvasIdRef: React.RefObject<string>;
+  generatedImageCachePendingIdsRef: React.RefObject<Set<string>>;
+  updateDrawerItemsDeferred: (updater: (previous: BufferItem[]) => BufferItem[]) => void;
+  webImageCacheDirRef: React.RefObject<string>;
+  enqueueCanvasAiOutputThumbnailJob: (job: CanvasAiOutputThumbnailJob) => void;
+  updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[];
+  GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS: number[];
+  generatedImageCachePromisesRef: React.RefObject<Map<string, Promise<string>>>;
+  setActiveFolderId: React.Dispatch<React.SetStateAction<string>>;
+  setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>;
+  ensureAiGeneratedVideoFolder: () => string;
+  recentMobilePayloadsRef: React.RefObject<Record<string, number>>;
+  isDataLoaded: boolean;
+  assetStorageMode: "initializing" | "sqlite" | "json";
+  drawerItemsSaveInFlightRef: React.RefObject<boolean>;
+  drawerItemsSaveQueuedRef: React.RefObject<boolean>;
+  itemsRef: React.RefObject<BufferItem[]>;
+  saveDrawerItemsNow: () => void;
+  drawerItemsSaveTimerRef: React.RefObject<number | null>;
+  DRAWER_ITEMS_SAVE_DEBOUNCE_MS: 360;
+  hasRestoredNonEmptyFoldersRef: React.RefObject<boolean>;
+  FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY: "drawer_folders_cache_updated_at";
+  emitFloatingNoteSourceUpdated: (label: string, payload: Record<string, unknown>) => Promise<void>;
+  removeDrawerItemsFromDrawer: (targetItems: BufferItem[], label?: string) => number;
+  setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>;
+  deleteDrawerLocalFiles: (paths: string[]) => Promise<{ deleted: number; missing: number; failed: { path: string; error: unknown; }[]; }>;
+  failed: { path: string; error: unknown; }[];
+  imageThumbnailUpdateTimerRef: React.RefObject<number | null>;
+  imageThumbnailDisposedRef: React.RefObject<boolean>;
+  imageThumbnailPendingUpdatesRef: React.RefObject<Map<string, { thumbnail: string; existingThumbnail?: string; }>>;
+  canvasPreviewSourceIdsRef: React.RefObject<Set<string>>;
+  canvasImageSourceCacheRef: React.RefObject<Map<string, CanvasImageSourceCacheEntry>>;
+  applyCanvasImageSourceToElement: (id: string, source: string) => void;
+  scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void;
+  scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void;
+  imageThumbnailActiveCountRef: React.RefObject<number>;
+  IMAGE_THUMBNAIL_MAX_CONCURRENCY: 2;
+  imageThumbnailQueueRef: React.RefObject<BufferItem[]>;
+  imageThumbnailInFlightRef: React.RefObject<Set<string>>;
+  scheduleImageThumbnailUpdate: (itemId: string, thumbnail: string, existingThumbnail?: string) => void;
+  runNextImageThumbnailJobs: () => void;
+  IMAGE_THUMBNAIL_QUEUE_LIMIT: 32;
+  videoThumbnailInFlightRef: React.RefObject<Set<string>>;
+  canvasSurfaceRef: React.RefObject<HTMLDivElement | null>;
+  canvasScaleRef: React.RefObject<number>;
+  canvasItemsRef: React.RefObject<CanvasImageItem[]>;
+};
+
+export const sendSystemNotificationImpl = async (ctx: Pick<drawerCoreActionContext, 'showToast'>, title: string, body: string, options: SystemNotificationOptions = {}) => {
   const { showToast } = ctx;
     try {
-      await invoke('show_system_notification', { title, body });
+      await invoke('show_system_notification', { title, body, canvasId: options.canvasId });
       if (!options.silent) showToast('已发送 Windows 通知');
       return true;
     } catch (err) {
@@ -38,58 +123,34 @@ export const sendSystemNotificationImpl = async (ctx: Pick<drawerCoreActionConte
 
 };
 
-export const testCanvasAiConnectionImpl = async (ctx: Pick<drawerCoreActionContext, 'canvasAiApiKey' | 'canvasAiEndpoint' | 'canvasAiHeadersText' | 'canvasAiUsesCloudImageModels' | 'effectiveCanvasAiApiProvider' | 'effectiveCanvasAiEndpoint' | 'effectiveCanvasAiGatewayKind' | 'effectiveCanvasAiModel' | 'effectiveCanvasAiProvider' | 'isCanvasAiLicenseManaged' | 'setCanvasAiCloudImageModels' | 'setIsTestingCanvasAiConnection' | 'showToast'>) => {
-  const { canvasAiApiKey, canvasAiEndpoint, canvasAiHeadersText, canvasAiUsesCloudImageModels, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiGatewayKind, effectiveCanvasAiModel, effectiveCanvasAiProvider, isCanvasAiLicenseManaged, setCanvasAiCloudImageModels, setIsTestingCanvasAiConnection, showToast } = ctx;
-    if (canvasAiUsesCloudImageModels) {
-      setIsTestingCanvasAiConnection(true);
-      try {
-        const result = await invoke<CloudImageModelsResult>('get_cloud_image_models', {
-          provider: effectiveCanvasAiProvider,
-        });
-        const channels = result.channels || [];
-        const successfulChannels = channels.filter(channel => !channel.error);
-        const models = Array.from(new Set((channels.length > 0
-          ? successfulChannels.flatMap(channel => channel.models || [])
-          : result.models || []).map(model => model.trim()).filter(Boolean)));
-        if (channels.length > 0 && successfulChannels.length === 0) {
-          throw new Error(channels.map(channel => `${channel.name}：${channel.error || '读取失败'}`).join('；'));
-        }
-        setCanvasAiCloudImageModels({ ...result, models });
-        showToast(channels.length > 0
-          ? `连接成功，读取到 ${successfulChannels.length}/${channels.length} 条生图渠道、${models.length} 个模型`
-          : `连接成功，读取到 ${models.length} 个模型`);
-      } catch (error) {
-        showToast(`授权钱包渠道测试失败：${String(error)}`);
-      } finally {
-        setIsTestingCanvasAiConnection(false);
-      }
-      return;
+export const testCanvasAiConnectionImpl = async (ctx: Pick<drawerCoreActionContext, 'canvasAiUsesCloudImageModels' | 'effectiveCanvasAiProvider' | 'setCanvasAiCloudImageModels' | 'setIsTestingCanvasAiConnection' | 'showToast'>) => {
+  const { canvasAiUsesCloudImageModels, effectiveCanvasAiProvider, setCanvasAiCloudImageModels, setIsTestingCanvasAiConnection, showToast } = ctx;
+  if (!canvasAiUsesCloudImageModels) {
+    showToast('请先登录钱包账户');
+    return;
+  }
+  setIsTestingCanvasAiConnection(true);
+  try {
+    const result = await invoke<CloudImageModelsResult>('get_cloud_image_models', {
+      provider: effectiveCanvasAiProvider,
+    });
+    const channels = result.channels || [];
+    const successfulChannels = channels.filter(channel => !channel.error);
+    const models = Array.from(new Set((channels.length > 0
+      ? successfulChannels.flatMap(channel => channel.models || [])
+      : result.models || []).map(model => model.trim()).filter(Boolean)));
+    if (channels.length > 0 && successfulChannels.length === 0) {
+      throw new Error(channels.map(channel => `${channel.name}：${channel.error || '读取失败'}`).join('；'));
     }
-    const endpoint = getCanvasAiEndpointForModels(
-      effectiveCanvasAiProvider,
-      effectiveCanvasAiEndpoint || canvasAiEndpoint,
-    ).trim();
-    const apiKey = isCanvasAiLicenseManaged ? '' : canvasAiApiKey.trim();
-    if (!endpoint || (!apiKey && !isCanvasAiLicenseManaged)) {
-      showToast('请先填写 Canvas API Base URL 和 API Key');
-      return;
-    }
-    setIsTestingCanvasAiConnection(true);
-    try {
-      const result = await invoke<{ message: string }>('test_canvas_api_connection', {
-        endpoint,
-        apiKey,
-        gatewayKind: effectiveCanvasAiGatewayKind,
-        provider: effectiveCanvasAiApiProvider,
-        model: effectiveCanvasAiModel,
-        headers: isCanvasAiLicenseManaged ? undefined : parseCanvasAiHeaders(canvasAiHeadersText),
-      });
-      showToast(result.message || 'Canvas API 连接成功');
-    } catch (error) {
-      showToast(`Canvas API 连接失败：${String(error)}`);
-    } finally {
-      setIsTestingCanvasAiConnection(false);
-    }
+    setCanvasAiCloudImageModels({ ...result, models });
+    showToast(channels.length > 0
+      ? `连接成功，读取到 ${successfulChannels.length}/${channels.length} 条生图渠道、${models.length} 个模型`
+      : `连接成功，读取到 ${models.length} 个模型`);
+  } catch (error) {
+    showToast(`授权钱包渠道测试失败：${String(error)}`);
+  } finally {
+    setIsTestingCanvasAiConnection(false);
+  }
 
 };
 
@@ -97,6 +158,7 @@ export const notifyCanvasAiGenerationResultImpl = (ctx: Pick<drawerCoreActionCon
     status: 'success' | 'partial' | 'error';
     label: string;
     mediaType: 'image' | 'video';
+    canvasId?: string;
     generatedCount?: number;
     requestedCount?: number;
     error?: string;
@@ -106,6 +168,14 @@ export const notifyCanvasAiGenerationResultImpl = (ctx: Pick<drawerCoreActionCon
     const unit = options.mediaType === 'video' ? '条视频' : '张图片';
     const generatedCount = Math.max(0, Math.round(Number(options.generatedCount || 0)));
     const requestedCount = Math.max(0, Math.round(Number(options.requestedCount || 0)));
+    if (options.status === 'success' && options.mediaType === 'image') {
+      void sendSystemNotification(
+        '图片生成完成',
+        `已生成 ${generatedCount} 张图片 · ${label || '画布'}`,
+        { silent: true, canvasId: options.canvasId ?? '' },
+      );
+      return;
+    }
     const title = options.status === 'success'
       ? `${label}生成完成`
       : options.status === 'partial'
@@ -301,13 +371,13 @@ export const renderCalendarEventImpl = (ctx: Pick<drawerCoreActionContext, 'dele
       <div
         key={event.id}
         data-calendar-event="true"
-        className="group/calendar-event rounded-[14px] border border-stone-200 bg-white px-3 py-2.5 shadow-none transition-[background-color,border-color] hover:border-stone-300 hover:bg-stone-50/80 dark:border-stone-700 dark:bg-stone-900/72 dark:hover:border-stone-600 dark:hover:bg-stone-800/72"
+        className="group/calendar-event rounded-[var(--ui-radius-panel)] border border-stone-200 bg-white px-3 py-2.5 shadow-none transition-[background-color,border-color] hover:border-stone-300 hover:bg-stone-50/80 dark:border-stone-700 dark:bg-stone-900/72 dark:hover:border-stone-600 dark:hover:bg-stone-800/72"
       >
         <div className="flex items-start gap-2">
           <button
             type="button"
             onClick={() => patchCalendarScheduleItem(event.noteLabel, event.schedule.id, { done: !event.schedule.done })}
-            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
+            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] border transition-colors ${
               event.schedule.done
                 ? 'border-stone-800 bg-stone-800 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-900'
                 : 'border-stone-300 bg-white/75 text-transparent dark:border-stone-600 dark:bg-stone-950'
@@ -325,7 +395,7 @@ export const renderCalendarEventImpl = (ctx: Pick<drawerCoreActionContext, 'dele
             <div className="flex min-w-0 items-center gap-1.5">
               <span
                 data-calendar-priority={priority}
-                className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-[5px] px-1 text-[9px] font-black leading-none"
+                className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-[var(--ui-radius-small)] px-1 text-[9px] font-black leading-none"
               >
                 {priority}
               </span>
@@ -337,6 +407,8 @@ export const renderCalendarEventImpl = (ctx: Pick<drawerCoreActionContext, 'dele
               <span className="inline-flex items-center gap-1 text-stone-500 dark:text-stone-400">
                 <Clock className="h-3 w-3" />
                 {formatScheduleDateLabel(event.schedule.startAt)}
+                {event.schedule.allDay === false && event.schedule.startAt != null
+                  ? ` ${new Date(event.schedule.startAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : ''}
               </span>
               <span className="inline-flex items-center gap-1 text-stone-500 dark:text-stone-400">
                 <Tag className="h-3 w-3" />
@@ -352,7 +424,7 @@ export const renderCalendarEventImpl = (ctx: Pick<drawerCoreActionContext, 'dele
               e.stopPropagation();
               deleteCalendarScheduleItem(event);
             }}
-            className="shrink-0 rounded-[10px] p-1 text-stone-300 opacity-70 transition-all hover:bg-red-50 hover:text-red-500 hover:opacity-100 dark:text-stone-600 dark:hover:bg-red-900/25 dark:hover:text-red-300"
+            className="shrink-0 rounded-[var(--ui-radius-card)] p-1 text-stone-300 opacity-70 transition-all hover:bg-red-50 hover:text-red-500 hover:opacity-100 dark:text-stone-600 dark:hover:bg-red-900/25 dark:hover:text-red-300"
             title="删除待办"
           >
             <X className="h-3.5 w-3.5" />
@@ -908,12 +980,12 @@ export const requestDeleteDrawerItemsImpl = (ctx: Pick<drawerCoreActionContext, 
           {
             label: '只删抽屉卡片',
             onClick: deleteDrawerOnly,
-            className: 'rounded-[16px] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700',
+            tone: 'neutral',
           },
           {
             label: '本地也删除',
             onClick: deleteDrawerAndLocal,
-            className: 'rounded-[16px] bg-red-500 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-red-600',
+            tone: 'danger',
             title: '会删除本地源文件，无法通过抽屉撤销恢复',
           },
         ],

@@ -1,0 +1,13 @@
+{
+  "fileName": "stock-replenishment.xlsx",
+  "format": "xlsx",
+  "sheets": [{
+    "name": "补货",
+    "rows": [
+      ["品目", "库存件数", "目标件数", "需订件数", "单价（元）", "订货金额（元）", "状态"],
+      ["螺母", 8, 20, {"type":"formula","formula":"=MAX(0,C2-B2)"}, 1.25, {"type":"formula","formula":"=ROUND(D2*E2,2)"}, {"type":"formula","formula":"=IF(D2>0,\"需补货\",\"充足\")"}],
+      ["垫圈", 30, 24, {"type":"formula","formula":"=MAX(0,C3-B3)"}, 0.8, {"type":"formula","formula":"=ROUND(D3*E3,2)"}, {"type":"formula","formula":"=IF(D3>0,\"需补货\",\"充足\")"}],
+      ["合计", null, null, {"type":"formula","formula":"=SUM(D2:D3)"}, null, {"type":"formula","formula":"=SUM(F2:F3)"}, null]
+    ]
+  }]
+}

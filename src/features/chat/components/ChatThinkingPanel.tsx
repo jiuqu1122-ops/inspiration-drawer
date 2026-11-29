@@ -1,103 +1,67 @@
-import { Check, ChevronDown, Circle, LoaderCircle, OctagonX, Square } from 'lucide-react';
+import { ChevronDown, CircleAlert, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { memo, useEffect, useId, useState } from 'react';
-import type { ChatMessage, ChatThinkingStep } from '../model/chatTypes';
+import type { ChatMessage } from '../model/chatTypes';
 import { formatChatDuration } from '../runtime/chatThinkingRuntime';
 import { ChatMarkdown } from './ChatMarkdown';
+import { readToolAction, isToolActivityFailure } from './chatToolActivity';
+import { ChatToolCallList, visibleTraceCalls } from './ChatToolCallList';
+import './chatTrace.css';
 
-const stepIcon = (step: ChatThinkingStep) => {
-  if (step.status === 'completed') return <Check size={10} />;
-  if (step.status === 'cancelled') return <Square size={9} />;
-  if (step.status === 'error') return <OctagonX size={10} />;
-  if (step.status === 'running') return <LoaderCircle size={10} className="chat-spin" />;
-  return <Circle size={8} />;
-};
-
-const panelLabel = (message: ChatMessage, thinkingDuration: string, totalDuration: string) => {
-  if (message.status === 'cancelled') return `已停止 · ${totalDuration}`;
-  if (message.status === 'error') return `处理过程中断 · ${totalDuration}`;
-  if (message.status === 'streaming') {
-    if (message.reasoning?.trim() && message.reasoningCompletedAt) {
-      return `思考 ${thinkingDuration} · 正在生成回答`;
-    }
-    const usesTools = message.thinkingSteps?.some(step => (
-      step.type === 'tool' || step.type === 'search'
-    ));
-    return usesTools && !message.reasoning?.trim()
-      ? `正在处理 · ${totalDuration}`
-      : `正在思考 · ${thinkingDuration}`;
-  }
-  return message.reasoning?.trim()
-    ? `思考 ${thinkingDuration} · 共 ${totalDuration}`
-    : `处理了 ${totalDuration}`;
-};
+function latestReasoningLine(message: ChatMessage) {
+  const source = message.reasoning?.trimEnd() || [...(message.thinkingSteps || [])].reverse().find(step =>
+    step.id.startsWith(`${message.id}:thinking:model-summary-`) && step.detail?.trim(),
+  )?.detail?.trimEnd();
+  if (!source) return '';
+  const lineStart = Math.max(source.lastIndexOf('\n'), source.lastIndexOf('\r')) + 1;
+  const start = Math.max(lineStart, source.length - 180);
+  return (start > lineStart ? '…' : '') + source.slice(start).trim();
+}
 
 export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message }: { message: ChatMessage }) {
-  const [expanded, setExpanded] = useState(message.status === 'streaming');
-  const [now, setNow] = useState(Date.now());
+  const [choice, setChoice] = useState<boolean | null>(null);
+  const [now, setNow] = useState(Date.now);
   const panelId = useId();
-  const steps = message.thinkingSteps || [];
-  const visible = message.role === 'assistant' && (
-    message.status === 'streaming'
-    || Boolean(message.reasoning?.trim())
-    || steps.length > 0
-  );
+  const calls = visibleTraceCalls(message.toolCalls);
+  const live = message.status === 'streaming';
+  const active = live ? calls.find(c => c.status === 'awaiting-approval') ?? [...calls].reverse().find(c => c.status === 'running' || c.status === 'pending') : undefined;
+  const reading = live ? message.thinkingSteps?.find(s => s.id.endsWith(':public-page-read') && s.status === 'running') : undefined;
+  const waitingForFirstReply = live && message.dshTurnId && !message.content.trim() && !calls.length
+    && !message.thinkingSteps?.some(step => step.type === 'progress');
+  const providerStatus = message.thinkingSteps?.find(step => step.id.endsWith(':provider-status') && step.status === 'running');
+  const failed = calls.filter(isToolActivityFailure).length;
+  const expanded = choice ?? Boolean(active);
   useEffect(() => {
-    if (message.status !== 'streaming') {
-      setExpanded(false);
-      return;
-    }
+    if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [message.status]);
-  if (!visible) return null;
-  const thinkingDuration = formatChatDuration(
-    message.reasoningStartedAt || message.generationStartedAt || message.createdAt,
-    message.reasoningCompletedAt,
-    now,
-  );
-  const totalDuration = formatChatDuration(
-    message.generationStartedAt || message.createdAt,
-    message.generationCompletedAt,
-    now,
-  );
-  return (
-    <section className={`chat-thinking-panel chat-thinking-panel--${message.status}`}>
-      <button
-        type="button"
-        className="chat-thinking-panel__summary"
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        onClick={() => setExpanded(value => !value)}
-      >
-        <span className="chat-thinking-panel__pulse" aria-hidden="true" />
-        <span className="chat-thinking-panel__label" aria-live="polite">{panelLabel(message, thinkingDuration, totalDuration)}</span>
-        <ChevronDown size={12} className={expanded ? 'is-open' : ''} />
-      </button>
-      {expanded && (
-        <div id={panelId} className="chat-thinking-panel__content">
-          {message.reasoning?.trim() && (
-            <div className="chat-thinking-panel__reasoning">
-              <span>上游公开推理摘要</span>
-              <ChatMarkdown content={message.reasoning} />
-            </div>
-          )}
-          {steps.length > 0 && (
-            <div className="chat-thinking-panel__steps" aria-live="polite" aria-atomic="false">
-              {steps.map(step => (
-                <div className={`chat-thinking-step chat-thinking-step--${step.status}`} key={step.id}>
-                  <span className="chat-thinking-step__icon" aria-hidden="true">{stepIcon(step)}</span>
-                  <span className="chat-thinking-step__copy">
-                    <strong>{step.title}</strong>
-                    {step.detail && <small>{step.detail}</small>}
-                  </span>
-                  <time>{formatChatDuration(step.startedAt, step.completedAt, now)}</time>
-                </div>
-              ))}
-            </div>
-          )}
-          <p className="chat-thinking-panel__notice">仅展示上游公开摘要与真实执行状态，不包含模型私有推理。</p>
-        </div>
-      )}
-    </section>
-  );
+  }, [live]);
+  if (message.role !== 'assistant' || (!live && !calls.length && !message.reasoning?.trim() && !message.thinkingSteps?.length)) return null;
+  const duration = message.generationCompletedAt || live ? formatChatDuration(message.generationStartedAt || message.createdAt, message.generationCompletedAt, now) : '';
+  const action = active && readToolAction(active);
+  const title = active && action ? `${active.status === 'awaiting-approval' ? '等待确认' : '正在运行'} ${action.command?.trim().replace(/\s+/g, ' ') || action.label}`
+    : reading ? `${reading.title}${reading.detail ? ` · ${reading.detail}` : ''}`
+    : message.status === 'cancelled' ? '已停止' : message.status === 'error' ? '处理过程中断'
+    : waitingForFirstReply ? providerStatus?.title || '已收到，正在准备处理'
+    : live ? message.content && message.reasoningStatus !== 'streaming' ? '正在生成回答' : '正在思考'
+    : calls.length ? `执行记录 · ${calls.length} 步` : '已完成';
+  const excerpt = live && !active && !expanded ? latestReasoningLine(message) : '';
+  const Icon = active?.toolName === 'local_project' ? SquareTerminal : live ? LoaderCircle : message.status === 'error' ? CircleAlert : ListChecks;
+  return <section className="chat-trace" aria-label="执行记录">
+    <button type="button" className="chat-trace__toggle" aria-expanded={expanded} aria-controls={panelId} onClick={() => setChoice(!expanded)}>
+      <Icon size={15} className={Icon === LoaderCircle ? 'chat-spin' : undefined} aria-hidden="true" />
+      <span className="chat-trace__title" title={title}>{title}</span>
+      {excerpt && <span className="chat-trace__excerpt">{excerpt}</span>}
+      {failed > 0 && <span className="chat-trace__failures">{failed} 项失败</span>}
+      {duration && <span className="chat-trace__time">{duration}</span>}
+      <ChevronDown size={13} className="chat-trace__chevron" aria-hidden="true" />
+    </button>
+    <div id={panelId} hidden={!expanded}>{expanded && <ChatThinkingDetails message={message} />}</div>
+    {!expanded && <ChatToolCallList message={message} previewsOnly />}
+  </section>;
 });
+
+export function ChatThinkingDetails({ message }: { message: ChatMessage }) {
+  return <><ChatToolCallList message={message} />
+    {message.reasoning?.trim() && <details className="chat-trace__summary-text"><summary>上游公开推理摘要</summary><ChatMarkdown content={message.reasoning} /></details>}
+  </>;
+}

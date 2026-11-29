@@ -14,7 +14,7 @@
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--layer-line);
-  border-radius: 14px;
+  border-radius: var(--ui-radius-panel);
   background: var(--layer-surface);
   color: var(--layer-ink);
   box-shadow: var(--canvas-shadow, 0 8px 24px rgba(24, 24, 27, 0.08));
@@ -68,12 +68,13 @@
 }
 
 .canvas-layer-operation__modes {
+  --layer-modes-inset: 3px;
   display: grid;
   flex: 0 0 auto;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
-  padding: 3px;
-  border-radius: 9px;
+  padding: var(--layer-modes-inset);
+  border-radius: var(--ui-radius-card);
   background: var(--layer-soft);
 }
 
@@ -81,7 +82,7 @@
   min-height: 25px;
   padding: 2px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: calc(var(--ui-radius-card) - var(--layer-modes-inset));
   color: var(--layer-muted);
   font-weight: 600;
 }
@@ -98,15 +99,16 @@
 }
 
 .canvas-layer-operation__source {
+  --layer-source-inset: 5px;
   display: flex;
   width: 100%;
   min-height: 42px;
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  padding: 5px 8px 5px 5px;
+  padding: var(--layer-source-inset) 8px var(--layer-source-inset) var(--layer-source-inset);
   border: 1px solid var(--layer-line);
-  border-radius: 9px;
+  border-radius: var(--ui-radius-card);
   text-align: left;
 }
 
@@ -121,7 +123,7 @@
   flex: 0 0 auto;
   place-items: center;
   overflow: hidden;
-  border-radius: 5px;
+  border-radius: calc(var(--ui-radius-card) - var(--layer-source-inset) - var(--ui-stroke));
   background: var(--layer-soft);
   color: var(--layer-muted);
 }
@@ -180,7 +182,7 @@
   align-items: center;
   gap: 4px;
   padding: 2px 5px;
-  border-radius: 5px;
+  border-radius: var(--ui-radius-small);
   color: var(--layer-muted);
   font-size: 11px;
 }
@@ -204,7 +206,7 @@
   padding: 7px 9px;
   resize: none;
   border: 1px solid var(--layer-line);
-  border-radius: 8px;
+  border-radius: var(--ui-radius-control);
   background: var(--layer-soft);
   color: var(--layer-ink);
   font: inherit;
@@ -258,7 +260,7 @@
   position: absolute;
   /* Reserve the header above the preview up to the available space at the canvas origin. */
   inset: calc(-1 * min(var(--layer-title-height), var(--layer-node-y))) 0 auto;
-  border-radius: 10px;
+  border-radius: var(--ui-radius-card);
   background: var(--layer-surface);
   color: var(--layer-ink);
   box-shadow: var(--canvas-shadow, 0 4px 16px rgb(24 24 27 / 8%));
@@ -282,7 +284,7 @@
   align-items: center;
   gap: 6px;
   padding-inline: 10px;
-  border-radius: 10px 10px 0 0;
+  border-radius: var(--ui-radius-card) var(--ui-radius-card) 0 0;
   border-bottom: 1px solid var(--layer-line);
   background: var(--layer-surface);
   font-size: 12px;
@@ -310,7 +312,7 @@
 .canvas-layer-panel {
   overflow: hidden;
   border-top: 1px solid var(--layer-line);
-  border-radius: 0 0 10px 10px;
+  border-radius: 0 0 var(--ui-radius-card) var(--ui-radius-card);
   font-size: 11px;
   line-height: 1.35;
 }
@@ -322,7 +324,7 @@
   justify-content: center;
   gap: 4px;
   padding: 2px 6px;
-  border-radius: 5px;
+  border-radius: var(--ui-radius-small);
   font-weight: 550;
   white-space: nowrap;
 }
@@ -349,7 +351,7 @@
 .canvas-layer-panel .canvas-layer-panel__export {
   margin-inline-start: auto;
   padding-inline: 9px;
-  border-radius: 999px;
+  border-radius: var(--ui-radius-pill);
   background: var(--layer-soft);
   color: var(--layer-ink);
 }
@@ -371,7 +373,7 @@
   align-items: center;
   gap: 4px;
   padding-inline-end: 2px;
-  border-radius: 5px;
+  border-radius: var(--ui-radius-small);
 }
 
 .canvas-layer-panel__list li[data-selected="true"] {
@@ -393,7 +395,7 @@
 .canvas-layer-panel__pick span { overflow: hidden; text-overflow: ellipsis; }
 .canvas-layer-panel__list li[data-hidden="true"] .canvas-layer-panel__pick { color: var(--layer-muted); }
 .canvas-layer-panel__list li[data-hidden="true"] img { opacity: .5; }
-.canvas-layer-panel__list img { width: 22px; height: 20px; flex: none; object-fit: contain; border-radius: 3px; background: var(--layer-soft); }
+.canvas-layer-panel__list img { width: 22px; height: 20px; flex: none; object-fit: contain; border-radius: var(--ui-radius-small); background: var(--layer-soft); }
 .canvas-layer-panel__list .canvas-layer-panel__base { gap: 7px; padding-inline-start: 7px; color: var(--layer-muted); }
 .canvas-layer-panel__base span { width: 24px; display: grid; margin-inline-start: auto; place-items: center; }
 .canvas-layer-panel__actions > div:last-child { margin-inline-start: auto; }

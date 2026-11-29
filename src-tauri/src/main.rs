@@ -7,20 +7,21 @@ mod github_skill_commands;
 mod agent;
 mod canvas_background;
 mod canvas_view_state;
-mod ai_credentials;
-mod ai_gateway;
 mod image_input;
 mod drawer_bounds;
 mod main_window_shape;
 mod browser_extension;
 mod commands;
+mod cmf;
 mod db;
 mod license;
 mod snip_desktop;
 mod native_drag;
 mod native_drop;
+mod public_page_source;
 mod repositories;
 mod recharge;
+mod workbench_browser;
 mod reference_upload;
 mod renderer_diagnostics;
 mod rhino_beta;
@@ -30,6 +31,7 @@ mod rhino_updates;
 use renderer_diagnostics::{window_action, WindowAction};
 mod services;
 mod shortcut_config;
+mod system_notification;
 mod update_cache;
 mod virtual_drop;
 
@@ -39,7 +41,7 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::fs;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -85,6 +87,8 @@ static STARTUP_CLOSE_LOCK_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_RESIZE_ANIMATION_TOKEN: AtomicU64 = AtomicU64::new(0);
 static ANTI_TOUCH_LOCKED: AtomicU16 = AtomicU16::new(0);
 static MAIN_WORKBENCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAIN_LOGIN_GATE_ACTIVE: AtomicBool = AtomicBool::new(true);
+static MAIN_STARTUP_PLACEMENT_PENDING: AtomicBool = AtomicBool::new(true);
 static POST_INSTALL_LAUNCH_PENDING: AtomicBool = AtomicBool::new(false);
 static SNIP_BACKGROUND_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SNIP_FROZEN_DESKTOP: OnceLock<Mutex<Option<crate::snip_desktop::FrozenSnipDesktop>>> =
@@ -457,23 +461,6 @@ fn is_startup_close_locked() -> bool {
     STARTUP_CLOSE_LOCK_UNTIL_MS.load(Ordering::Relaxed) > now_millis_u64()
 }
 
-fn should_suppress_edge_window(startup_locked: bool, main_visible: bool) -> bool {
-    startup_locked || main_visible
-}
-
-#[cfg(test)]
-mod startup_window_tests {
-    use super::should_suppress_edge_window;
-
-    #[test]
-    fn edge_stays_hidden_during_startup_or_while_main_is_visible() {
-        assert!(should_suppress_edge_window(true, false));
-        assert!(should_suppress_edge_window(false, true));
-        assert!(should_suppress_edge_window(true, true));
-        assert!(!should_suppress_edge_window(false, false));
-    }
-}
-
 #[tauri::command]
 fn set_startup_close_lock(ms: u64) {
     let until = if ms == 0 {
@@ -513,6 +500,30 @@ fn is_main_workbench_active() -> bool {
     MAIN_WORKBENCH_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+fn set_main_taskbar_icon(main: &WebviewWindow) -> Result<(), String> {
+    use winapi::shared::windef::HWND;
+    use winapi::um::libloaderapi::GetModuleHandleW;
+    use winapi::um::winuser::{LoadIconW, SendMessageW, ICON_BIG, MAKEINTRESOURCEW, WM_SETICON};
+
+    let hwnd = main.hwnd().map_err(|error| error.to_string())?;
+    // Tauri's normal window icon sets ICON_SMALL. Its build embeds the same
+    // multi-size brand ICO under resource 32512 for the taskbar's large icon.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let icon = LoadIconW(module, MAKEINTRESOURCEW(32512));
+        if icon.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // LoadIconW returns a shared handle that stays valid for the process.
+        SendMessageW(hwnd.0 as HWND, WM_SETICON, ICON_BIG as usize, icon as isize);
+    }
+    Ok(())
+}
+
 fn apply_main_workbench_mode(main: &WebviewWindow) {
     let active = is_main_workbench_active();
     if !active {
@@ -520,7 +531,7 @@ fn apply_main_workbench_mode(main: &WebviewWindow) {
     }
     let _ = main.set_resizable(active);
     let _ = main.set_skip_taskbar(!active);
-    let _ = main.set_always_on_top(!active);
+    let _ = main.set_always_on_top(!active && !MAIN_LOGIN_GATE_ACTIVE.load(Ordering::Relaxed));
 }
 
 #[tauri::command]
@@ -530,6 +541,15 @@ fn set_main_workbench_active(app_handle: tauri::AppHandle, active: bool) -> Resu
         apply_main_workbench_mode(&main);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_main_login_gate_active(window: WebviewWindow, active: bool) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can update its login state".to_string());
+    }
+    MAIN_LOGIN_GATE_ACTIVE.store(active, Ordering::Relaxed);
+    set_topmost(window, !active)
 }
 
 fn normalize_proxy_endpoint(value: &str) -> Option<String> {
@@ -1139,19 +1159,24 @@ fn parse_reference_upload_ticket(body: &str) -> Result<ReferenceUploadTicket, St
     parse_reference_upload_ticket_for_namespace(body, false)
 }
 
-fn parse_reference_upload_ticket_for_namespace(body: &str, video_media: bool) -> Result<ReferenceUploadTicket, String> {
+fn parse_reference_upload_ticket_for_namespace(
+    body: &str,
+    video_media: bool,
+) -> Result<ReferenceUploadTicket, String> {
     let ticket: ReferenceUploadTicket =
         serde_json::from_str(body).map_err(|_| "上传授权响应无效".to_string())?;
     let valid_key = if video_media {
-        ticket.object_key.strip_prefix("reference-video-inputs/")
-            .is_some_and(|filename| !filename.is_empty() && !matches!(filename, "." | "..")
-                && filename.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        ticket
+            .object_key
+            .strip_prefix("reference-video-inputs/")
+            .is_some_and(|filename| {
+                !filename.is_empty() && !matches!(filename, "." | "..")
+                    && filename.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
     } else {
         is_valid_reference_upload_object_key(&ticket.object_key)
     };
-    if !ticket.method.eq_ignore_ascii_case("PUT")
-        || !valid_key
-    {
+    if !ticket.method.eq_ignore_ascii_case("PUT") || !valid_key {
         return Err("上传授权参数无效".to_string());
     }
     Ok(ticket)
@@ -1337,13 +1362,22 @@ mod reference_upload_contract_tests {
     }
 
     #[test]
-    fn validates_media_tickets_only_for_the_video_reference_namespace() {
+    fn wallet_video_tickets_validate_the_reference_namespace() {
         let video = r#"{"objectKey":"reference-video-inputs/reference.mp4",
             "uploadUrl":"https://storage.example.test/signed-upload","method":"PUT","headers":{}}"#;
         assert!(super::parse_reference_upload_ticket_for_namespace(video, true).is_ok());
         assert!(parse_reference_upload_ticket(video).is_err());
         let traversal = video.replace("reference.mp4", "..");
         assert!(super::parse_reference_upload_ticket_for_namespace(&traversal, true).is_err());
+    }
+
+    #[test]
+    fn wallet_video_prepares_only_supported_reference_media() {
+        let audio = super::prepare_wallet_video_reference("data:audio/mpeg;base64,YQ==").unwrap();
+        assert_eq!(audio.content_type, "audio/mpeg");
+        assert_eq!(audio.bytes, b"a");
+        assert!(super::prepare_wallet_video_reference("data:image/png;base64,YQ==").is_err());
+        assert!(super::prepare_wallet_video_reference("data:video/mp4;base64,").is_err());
     }
 
     #[test]
@@ -7366,501 +7400,6 @@ async fn run_realesrgan_video_enhancement(
     result
 }
 
-fn apply_custom_http_headers(
-    mut request: reqwest::blocking::RequestBuilder,
-    headers: Option<&BTreeMap<String, String>>,
-) -> Result<reqwest::blocking::RequestBuilder, String> {
-    for (key, value) in headers.into_iter().flat_map(|headers| headers.iter()) {
-        let key = key.trim();
-        let value = value.trim();
-        if key.is_empty() || value.is_empty() {
-            continue;
-        }
-        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
-            .map_err(|_| format!("AI Header 名称无效：{}", key))?;
-        let value = reqwest::header::HeaderValue::from_str(value)
-            .map_err(|_| format!("AI Header 值无效：{}", key))?;
-        request = request.header(name, value);
-    }
-    Ok(request)
-}
-
-fn redact_ai_secrets(
-    text: &str,
-    api_key: &str,
-    headers: Option<&BTreeMap<String, String>>,
-) -> String {
-    let mut redacted = ai_gateway::router::redact_secret(text, api_key);
-    for value in headers.into_iter().flat_map(|headers| headers.values()) {
-        redacted = ai_gateway::router::redact_secret(&redacted, value);
-    }
-    redacted
-}
-
-fn http_get_text_with_headers(
-    app_handle: &tauri::AppHandle,
-    url: &str,
-    api_key: &str,
-    explicit_proxy: Option<&str>,
-    headers: Option<&BTreeMap<String, String>>,
-) -> Result<String, String> {
-    let timeout_secs = 1600;
-    let client = build_http_client(Some(app_handle), explicit_proxy, timeout_secs)?;
-    let request = client
-        .get(url)
-        .header(
-            "accept",
-            "text/event-stream, application/json, text/plain, */*",
-        )
-        .bearer_auth(api_key);
-    let response_result = apply_custom_http_headers(request, headers)?.send();
-
-    let response = match response_result {
-        Ok(response) => response,
-        Err(first_err) => {
-            let can_retry_direct = explicit_proxy
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if !can_retry_direct {
-                return Err(format!("AI GET 请求失败：{}", first_err));
-            }
-            let direct_client = build_direct_http_client(timeout_secs)?;
-            let request = direct_client
-                .get(url)
-                .header(
-                    "accept",
-                    "text/event-stream, application/json, text/plain, */*",
-                )
-                .bearer_auth(api_key);
-            apply_custom_http_headers(request, headers)?
-                .send()
-                .map_err(|second_err| {
-                    format!(
-                        "AI GET 请求失败：{}；无代理直连重试也失败：{}",
-                        first_err, second_err
-                    )
-                })?
-        }
-    };
-
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let prefer_stream =
-        url.contains("workerTaskWait") || content_type.contains("text/event-stream");
-    let text = if prefer_stream {
-        read_streaming_text_until_result(response)?
-    } else {
-        response.text().map_err(|e| e.to_string())?
-    };
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(format!(
-            "AI GET 请求失败，HTTP {}：{}",
-            status,
-            redact_ai_secrets(&text, api_key, headers)
-        ))
-    }
-}
-
-fn http_get_image_content_with_headers(
-    app_handle: &tauri::AppHandle,
-    url: &str,
-    api_key: &str,
-    explicit_proxy: Option<&str>,
-    headers: Option<&BTreeMap<String, String>>,
-) -> Result<String, String> {
-    use base64::{engine::general_purpose, Engine as _};
-
-    let timeout_secs = 420;
-    let send = |client: &Client| {
-        let request = client
-            .get(url)
-            .header("accept", "image/*, application/json, */*")
-            .bearer_auth(api_key);
-        apply_custom_http_headers(request, headers)?
-            .send()
-            .map_err(|error| error.to_string())
-    };
-    let client = build_http_client(Some(app_handle), explicit_proxy, timeout_secs)?;
-    let response = match send(&client) {
-        Ok(response) => response,
-        Err(first_err) => {
-            let can_retry_direct = explicit_proxy
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if !can_retry_direct {
-                return Err(format!("AI image content GET failed: {first_err}"));
-            }
-            let direct_client = build_direct_http_client(timeout_secs)?;
-            send(&direct_client).map_err(|second_err| {
-                format!(
-                    "AI image content GET failed: {first_err}; direct retry failed: {second_err}"
-                )
-            })?
-        }
-    };
-
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .split(';')
-        .next()
-        .unwrap_or("application/octet-stream")
-        .trim()
-        .to_ascii_lowercase();
-    let bytes = response.bytes().map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        let text = String::from_utf8_lossy(&bytes);
-        return Err(format!(
-            "AI image content GET failed: HTTP {status}: {}",
-            redact_ai_secrets(&text, api_key, headers)
-        ));
-    }
-    if content_type.contains("json") || content_type.starts_with("text/") {
-        return String::from_utf8(bytes.to_vec())
-            .map_err(|error| format!("AI image content text decode failed: {error}"));
-    }
-    let mime = if content_type.starts_with("image/") {
-        content_type
-    } else {
-        "image/png".to_string()
-    };
-    Ok(format!(
-        "data:{mime};base64,{}",
-        general_purpose::STANDARD.encode(bytes)
-    ))
-}
-
-fn xais_output_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "result"
-            | "results"
-            | "att"
-            | "atts"
-            | "attachment"
-            | "attachments"
-            | "output"
-            | "outputs"
-            | "file"
-            | "files"
-            | "url"
-            | "urls"
-            | "uri"
-            | "uris"
-            | "href"
-            | "download"
-            | "downloads"
-    )
-}
-
-fn xais_value_has_output(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim();
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("null")
-                && !trimmed.eq_ignore_ascii_case("undefined")
-                && !trimmed.eq_ignore_ascii_case("unknown error")
-                && !matches!(
-                    trimmed.to_ascii_lowercase().as_str(),
-                    "pending"
-                        | "queued"
-                        | "queue"
-                        | "running"
-                        | "processing"
-                        | "in_progress"
-                        | "progress"
-                        | "waiting"
-                        | "created"
-                        | "submitted"
-                )
-        }
-        serde_json::Value::Array(items) => items.iter().any(xais_value_has_output),
-        serde_json::Value::Object(object) => object
-            .iter()
-            .any(|(key, nested)| xais_output_key(key) && xais_value_has_output(nested)),
-        _ => false,
-    }
-}
-
-fn xais_status_is_failure(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "fail" | "failed" | "failure" | "error" | "exception" | "cancelled" | "canceled"
-    )
-}
-
-fn xais_payload_is_terminal(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Array(items) => items.iter().any(xais_payload_is_terminal),
-        serde_json::Value::Object(object) => {
-            for key in ["status", "state"] {
-                if let Some(status) = object.get(key).and_then(|value| value.as_str()) {
-                    if xais_status_is_failure(status) {
-                        return true;
-                    }
-                }
-            }
-            object
-                .iter()
-                .any(|(key, nested)| xais_output_key(key) && xais_value_has_output(nested))
-                || object.values().any(xais_payload_is_terminal)
-        }
-        _ => false,
-    }
-}
-
-fn xais_stream_payload_from_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:") {
-        return Some(trimmed[5..].trim());
-    }
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return Some(trimmed);
-    }
-    None
-}
-
-fn read_streaming_text_until_result(
-    response: reqwest::blocking::Response,
-) -> Result<String, String> {
-    let mut reader = BufReader::new(response);
-    let mut text = String::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
-        }
-        text.push_str(&line);
-        if let Some(payload) = xais_stream_payload_from_line(&line) {
-            if payload.eq_ignore_ascii_case("[done]") {
-                break;
-            }
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
-                if xais_payload_is_terminal(&value) {
-                    break;
-                }
-            }
-        }
-        if text.len() > 2 * 1024 * 1024 {
-            break;
-        }
-    }
-    Ok(text)
-}
-
-#[derive(Clone)]
-struct AiImageRequestTrace {
-    model: String,
-    endpoint_protocol: String,
-    client_request_id: String,
-    reference_host: String,
-    reference_ready_duration_ms: u64,
-    is_first_request: bool,
-}
-
-const AI_HTTP_REQUEST_MAX_TIMEOUT_SECS: u64 = 15 * 60;
-
-#[derive(Clone)]
-struct AiHttpRequestOptions {
-    timeout_secs: u64,
-    single_attempt: bool,
-    trace: Option<AiImageRequestTrace>,
-}
-
-impl Default for AiHttpRequestOptions {
-    fn default() -> Self {
-        Self {
-            timeout_secs: AI_HTTP_REQUEST_MAX_TIMEOUT_SECS,
-            single_attempt: false,
-            trace: None,
-        }
-    }
-}
-
-fn sanitize_ai_request_log_field(value: &str, max_chars: usize) -> String {
-    value
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn ai_response_request_id(response: &reqwest::blocking::Response) -> String {
-    ["x-request-id", "request-id", "cf-ray"]
-        .iter()
-        .find_map(|name| {
-            response
-                .headers()
-                .get(*name)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| sanitize_ai_request_log_field(value, 120))
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_default()
-}
-
-fn log_ai_image_request(
-    trace: Option<&AiImageRequestTrace>,
-    status: &str,
-    request_id: &str,
-    elapsed: Duration,
-    response_bytes: usize,
-) {
-    let Some(trace) = trace else {
-        return;
-    };
-    eprintln!(
-        "[newapi_image_request] model={} protocol={} status={} request_id={} client_request_id={} elapsed_ms={} response_bytes={} reference_host={} reference_ready_duration_ms={} first_request={}",
-        sanitize_ai_request_log_field(&trace.model, 160),
-        sanitize_ai_request_log_field(&trace.endpoint_protocol, 48),
-        sanitize_ai_request_log_field(status, 48),
-        sanitize_ai_request_log_field(request_id, 120),
-        sanitize_ai_request_log_field(&trace.client_request_id, 160),
-        elapsed.as_millis(),
-        response_bytes,
-        sanitize_ai_request_log_field(&trace.reference_host, 240),
-        trace.reference_ready_duration_ms,
-        trace.is_first_request,
-    );
-}
-
-fn apply_ai_client_request_id(
-    mut request: reqwest::blocking::RequestBuilder,
-    trace: Option<&AiImageRequestTrace>,
-) -> reqwest::blocking::RequestBuilder {
-    if let Some(value) = trace
-        .map(|trace| trace.client_request_id.trim())
-        .filter(|value| !value.is_empty())
-    {
-        request = request.header("x-client-request-id", value);
-    }
-    request
-}
-
-fn build_ai_http_request_options(
-    model: &str,
-    single_attempt: Option<bool>,
-    timeout_secs: Option<u64>,
-    client_request_id: Option<String>,
-    endpoint_protocol: Option<String>,
-    reference_host: Option<String>,
-    reference_ready_duration_ms: Option<u64>,
-    is_first_request: Option<bool>,
-) -> AiHttpRequestOptions {
-    let client_request_id = client_request_id.unwrap_or_default();
-    let endpoint_protocol = endpoint_protocol.unwrap_or_default();
-    let trace = if client_request_id.trim().is_empty() && endpoint_protocol.trim().is_empty() {
-        None
-    } else {
-        Some(AiImageRequestTrace {
-            model: model.to_string(),
-            endpoint_protocol,
-            client_request_id,
-            reference_host: reference_host.unwrap_or_default(),
-            reference_ready_duration_ms: reference_ready_duration_ms.unwrap_or_default(),
-            is_first_request: is_first_request.unwrap_or(true),
-        })
-    };
-    AiHttpRequestOptions {
-        timeout_secs: timeout_secs
-            .unwrap_or(AI_HTTP_REQUEST_MAX_TIMEOUT_SECS)
-            .clamp(30, AI_HTTP_REQUEST_MAX_TIMEOUT_SECS),
-        single_attempt: single_attempt.unwrap_or(false),
-        trace,
-    }
-}
-
-fn http_post_json_with_headers(
-    app_handle: &tauri::AppHandle,
-    url: &str,
-    api_key: &str,
-    body: &serde_json::Value,
-    explicit_proxy: Option<&str>,
-    headers: Option<&BTreeMap<String, String>>,
-    options: &AiHttpRequestOptions,
-) -> Result<String, String> {
-    let timeout_secs = options
-        .timeout_secs
-        .clamp(30, AI_HTTP_REQUEST_MAX_TIMEOUT_SECS);
-    let client = build_http_client(Some(app_handle), explicit_proxy, timeout_secs)?;
-    let started_at = Instant::now();
-    let request = apply_ai_client_request_id(
-        client.post(url).bearer_auth(api_key).json(body),
-        options.trace.as_ref(),
-    );
-    let response_result = apply_custom_http_headers(request, headers)?.send();
-
-    let response = match response_result {
-        Ok(response) => response,
-        Err(first_err) => {
-            if options.single_attempt {
-                log_ai_image_request(
-                    options.trace.as_ref(),
-                    "transport_error",
-                    "",
-                    started_at.elapsed(),
-                    0,
-                );
-                return Err(format!("AI 请求失败：{}", first_err));
-            }
-            let can_retry_direct = explicit_proxy
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if !can_retry_direct {
-                return Err(format!("AI 请求失败：{}", first_err));
-            }
-            let direct_client = build_direct_http_client(timeout_secs)?;
-            let request = apply_ai_client_request_id(
-                direct_client.post(url).bearer_auth(api_key).json(body),
-                options.trace.as_ref(),
-            );
-            apply_custom_http_headers(request, headers)?
-                .send()
-                .map_err(|second_err| {
-                    format!(
-                        "AI 请求失败：{}；无代理直连重试也失败：{}",
-                        first_err, second_err
-                    )
-                })?
-        }
-    };
-
-    let status = response.status();
-    let request_id = ai_response_request_id(&response);
-    let text = response.text().map_err(|e| e.to_string())?;
-    log_ai_image_request(
-        options.trace.as_ref(),
-        &status.as_u16().to_string(),
-        &request_id,
-        started_at.elapsed(),
-        text.len(),
-    );
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(format!(
-            "AI 请求失败，HTTP {}：{}",
-            status,
-            redact_ai_secrets(&text, api_key, headers)
-        ))
-    }
-}
 fn image_mime_extension(mime: &str) -> &'static str {
     match mime.to_ascii_lowercase().as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -8360,1015 +7899,6 @@ fn decode_data_image(input: &str) -> Result<(Vec<u8>, String), String> {
     Ok((bytes, mime))
 }
 
-fn image_edit_source_to_bytes(client: &Client, input: &str) -> Result<(Vec<u8>, String), String> {
-    let value = input.trim();
-    let loaded = if value.starts_with("data:image/") {
-        decode_data_image(value)
-    } else if let Some(path) = local_path_from_url_like(value) {
-        if path.is_file() {
-            let bytes = fs::read(&path).map_err(|e| format!("读取参考图失败：{}", e))?;
-            Ok((bytes, guess_mime_from_path(&path).to_string()))
-        } else {
-            Err("参考图本地文件不存在".to_string())
-        }
-    } else if value.starts_with("http://") || value.starts_with("https://") {
-        let response = client
-            .get(value)
-            .header("accept", "image/*,*/*")
-            .send()
-            .map_err(|e| format!("下载参考图失败：{}", e))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("下载参考图失败，HTTP {}", status));
-        }
-        let mime = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .filter(|value| value.starts_with("image/"))
-            .map(str::to_string)
-            .or_else(|| {
-                image_ext_from_name_or_url(value).map(|ext| match ext.as_str() {
-                    "jpg" | "jpeg" => "image/jpeg".to_string(),
-                    "webp" => "image/webp".to_string(),
-                    "gif" => "image/gif".to_string(),
-                    "bmp" => "image/bmp".to_string(),
-                    "svg" => "image/svg+xml".to_string(),
-                    _ => "image/png".to_string(),
-                })
-            })
-            .unwrap_or_else(|| "image/png".to_string());
-        let bytes = response
-            .bytes()
-            .map_err(|e| format!("读取参考图失败：{}", e))?
-            .to_vec();
-        Ok((bytes, mime))
-    } else {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            let bytes = fs::read(&path).map_err(|e| format!("读取参考图失败：{}", e))?;
-            Ok((bytes, guess_mime_from_path(&path).to_string()))
-        } else {
-            Err("参考图必须是公网 URL、data URL 或本地图片路径".to_string())
-        }
-    }?;
-
-    normalize_ai_reference_image_bytes(loaded.0, loaded.1)
-}
-
-#[derive(Clone)]
-struct XaisUploadUrlResponse {
-    url: String,
-    name: String,
-}
-
-fn find_xais_upload_url_response(value: &serde_json::Value) -> Option<XaisUploadUrlResponse> {
-    match value {
-        serde_json::Value::Object(object) => {
-            let url = object
-                .get("url")
-                .or_else(|| object.get("uploadUrl"))
-                .or_else(|| object.get("upload_url"))
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            let name = object
-                .get("name")
-                .or_else(|| object.get("att"))
-                .or_else(|| object.get("attachment"))
-                .or_else(|| object.get("key"))
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            if !url.is_empty() && !name.is_empty() {
-                return Some(XaisUploadUrlResponse {
-                    url: url.to_string(),
-                    name: name.to_string(),
-                });
-            }
-            for key in ["data", "result", "upload", "attachment"] {
-                if let Some(nested) = object.get(key) {
-                    if let Some(found) = find_xais_upload_url_response(nested) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                if let Some(found) = find_xais_upload_url_response(item) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn parse_xais_upload_url_response(
-    raw: &str,
-    profile: &ai_credentials::EffectiveApiProfile,
-) -> Result<XaisUploadUrlResponse, String> {
-    let preview = ai_gateway::router::response_preview(
-        &ai_gateway::router::redact_profile_secrets(raw, profile),
-    );
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-        format!(
-            "XAIS reference upload URL JSON parse failed: {}; raw: {}",
-            e, preview
-        )
-    })?;
-    find_xais_upload_url_response(&value).ok_or_else(|| {
-        format!(
-            "XAIS reference upload URL response missing url/name: {}",
-            preview
-        )
-    })
-}
-
-fn xais_registration_contains_url(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(value) => {
-            let value = value.trim();
-            value.starts_with("http://") || value.starts_with("https://")
-        }
-        serde_json::Value::Array(items) => items.iter().any(xais_registration_contains_url),
-        serde_json::Value::Object(object) => object.values().any(xais_registration_contains_url),
-        _ => false,
-    }
-}
-
-fn validate_xais_attachment_registration_response(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(());
-    }
-    let value: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|error| format!("invalid registration response: {error}"))?;
-    if xais_registration_contains_url(&value) {
-        Ok(())
-    } else {
-        Err("registration response did not resolve an image URL".to_string())
-    }
-}
-
-fn xais_upload_reference_image(
-    app_handle: &tauri::AppHandle,
-    profile: &ai_credentials::EffectiveApiProfile,
-    source: &str,
-    explicit_proxy: Option<&str>,
-) -> Result<String, String> {
-    let timeout_secs = 300;
-    let client = build_http_client(Some(app_handle), explicit_proxy, timeout_secs)?;
-    let (bytes, mime) = image_edit_source_to_bytes(&client, source).or_else(|first_err| {
-        let can_retry_direct = explicit_proxy
-            .map(|value| value.trim().is_empty())
-            .unwrap_or(true);
-        if !can_retry_direct {
-            return Err(first_err);
-        }
-        let direct_client = build_direct_http_client(timeout_secs)?;
-        image_edit_source_to_bytes(&direct_client, source).map_err(|second_err| {
-            format!(
-                "XAIS reference image read failed: {}; direct retry also failed: {}",
-                first_err, second_err
-            )
-        })
-    })?;
-    let ext = image_mime_extension(&mime);
-    let upload_endpoint =
-        ai_gateway::xais_adapter::file_attachment_upload_url_endpoint(profile, ext)?;
-    let upload_url_raw = http_get_text_with_headers(
-        app_handle,
-        &upload_endpoint,
-        &profile.api_key,
-        explicit_proxy,
-        Some(&profile.headers),
-    )?;
-    let upload = parse_xais_upload_url_response(&upload_url_raw, profile)?;
-    let upload_result = client
-        .put(&upload.url)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(bytes.clone())
-        .send();
-    let response = match upload_result {
-        Ok(response) => response,
-        Err(first_err) => {
-            let can_retry_direct = explicit_proxy
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if !can_retry_direct {
-                return Err(format!("XAIS reference image upload failed: {}", first_err));
-            }
-            let direct_client = build_direct_http_client(timeout_secs)?;
-            direct_client
-                .put(&upload.url)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(bytes)
-                .send()
-                .map_err(|second_err| {
-                    format!(
-                        "XAIS reference image upload failed: {}; direct retry also failed: {}",
-                        first_err, second_err
-                    )
-                })?
-        }
-    };
-    let status = response.status();
-    let text = response.text().unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!(
-            "XAIS reference image upload failed: HTTP {}; {}",
-            status,
-            ai_gateway::router::response_preview(&ai_gateway::router::redact_profile_secrets(
-                &text, profile
-            ))
-        ));
-    }
-
-    let name = upload.name.trim().to_string();
-    let registration_endpoint =
-        ai_gateway::xais_adapter::attachment_registration_endpoint(profile, &name)?;
-    let mut registration_error = None;
-    for attempt in 0..4 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(600 * attempt));
-        }
-        let registered = http_get_text_with_headers(
-            app_handle,
-            &registration_endpoint,
-            &profile.api_key,
-            explicit_proxy,
-            Some(&profile.headers),
-        )
-        .and_then(|raw| validate_xais_attachment_registration_response(&raw));
-        match registered {
-            Ok(()) => {
-                registration_error = None;
-                break;
-            }
-            Err(error) => registration_error = Some(error),
-        }
-    }
-    if let Some(error) = registration_error {
-        return Err(format!(
-            "XAIS reference attachment registration failed: {}",
-            error
-        ));
-    }
-    Ok(name)
-}
-
-#[cfg(test)]
-mod xais_reference_registration_tests {
-    use super::validate_xais_attachment_registration_response;
-
-    #[test]
-    fn registration_requires_a_resolved_http_url() {
-        assert!(validate_xais_attachment_registration_response(
-            r#"{"data":{"url":"https://xais.example.test/reference.png"}}"#
-        )
-        .is_ok());
-        assert!(validate_xais_attachment_registration_response(
-            r#"["https://xais.example.test/reference.png"]"#
-        )
-        .is_ok());
-        assert!(
-            validate_xais_attachment_registration_response(r#"{"success":true,"data":{}}"#)
-                .is_err()
-        );
-        assert!(validate_xais_attachment_registration_response("not-json").is_err());
-    }
-}
-
-fn build_ai_image_edit_form(
-    client: &Client,
-    model: &str,
-    prompt: &str,
-    n: u32,
-    size: Option<&str>,
-    quality: Option<&str>,
-    response_format: Option<&str>,
-    aspect_ratio: Option<&str>,
-    output_resolution: Option<&str>,
-    image_size: Option<&str>,
-    output_format: Option<&str>,
-    background: Option<&str>,
-    images: &[String],
-    mask_image: Option<&str>,
-    async_task: Option<bool>,
-    stream: Option<bool>,
-    repeat_image_field: bool,
-) -> Result<Form, String> {
-    let mut form = Form::new()
-        .text("model", model.to_string())
-        .text("prompt", prompt.to_string())
-        .text("n", n.to_string());
-    if let Some(value) = size.filter(|value| !value.trim().is_empty()) {
-        form = form.text("size", value.to_string());
-    }
-    if let Some(value) = quality.filter(|value| !value.trim().is_empty()) {
-        form = form.text("quality", value.to_string());
-    }
-    if let Some(value) = response_format.filter(|value| !value.trim().is_empty()) {
-        form = form.text("response_format", value.to_string());
-    }
-    if let Some(value) = aspect_ratio.filter(|value| !value.trim().is_empty()) {
-        form = form.text("aspect_ratio", value.to_string());
-    }
-    if let Some(value) = output_resolution.filter(|value| !value.trim().is_empty()) {
-        form = form.text("output_resolution", value.to_string());
-    }
-    if let Some(value) = image_size.filter(|value| !value.trim().is_empty()) {
-        form = form.text("image_size", value.to_string());
-    }
-    if let Some(value) = output_format.filter(|value| !value.trim().is_empty()) {
-        form = form.text("output_format", value.to_string());
-    }
-    if let Some(value) = background.filter(|value| !value.trim().is_empty()) {
-        form = form.text("background", value.to_string());
-    }
-    if let Some(value) = async_task {
-        form = form.text("async", value.to_string());
-    }
-    if let Some(value) = stream {
-        form = form.text("stream", value.to_string());
-    }
-
-    let max_images = if repeat_image_field { 9 } else { 8 };
-    for (index, image) in images.iter().take(max_images).enumerate() {
-        let (bytes, mime) = image_edit_source_to_bytes(client, image)?;
-        let ext = image_mime_extension(&mime);
-        let part = Part::bytes(bytes)
-            .file_name(format!("input-{}.{}", index + 1, ext))
-            .mime_str(&mime)
-            .map_err(|e| format!("参考图 MIME 设置失败：{}", e))?;
-        let field_name = if repeat_image_field || index == 0 {
-            "image"
-        } else {
-            "image[]"
-        };
-        form = form.part(field_name, part);
-    }
-
-    if let Some(mask_source) = mask_image.filter(|value| !value.trim().is_empty()) {
-        let (bytes, mime) = image_edit_source_to_bytes(client, mask_source)?;
-        if mime != "image/png" {
-            return Err("Mask 文件必须是 PNG".to_string());
-        }
-        let mask = screenshots::image::load_from_memory(&bytes)
-            .map_err(|e| format!("Mask PNG 无法解码：{}", e))?;
-        let (reference_bytes, _) = image_edit_source_to_bytes(client, &images[0])?;
-        let reference = screenshots::image::load_from_memory(&reference_bytes)
-            .map_err(|e| format!("基础图片无法解码：{}", e))?;
-        if (mask.width(), mask.height()) != (reference.width(), reference.height()) {
-            return Err(format!(
-                "Mask 尺寸必须与基础图片相同（Mask {}x{}，基础图 {}x{}）",
-                mask.width(), mask.height(), reference.width(), reference.height()
-            ));
-        }
-        let part = Part::bytes(bytes)
-            .file_name("mask.png")
-            .mime_str("image/png")
-            .map_err(|e| format!("Mask MIME 设置失败：{}", e))?;
-        form = form.part("mask", part);
-    }
-
-    Ok(form)
-}
-
-fn http_post_image_edit_with_headers(
-    app_handle: &tauri::AppHandle,
-    url: &str,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-    n: u32,
-    size: Option<&str>,
-    quality: Option<&str>,
-    response_format: Option<&str>,
-    aspect_ratio: Option<&str>,
-    output_resolution: Option<&str>,
-    image_size: Option<&str>,
-    output_format: Option<&str>,
-    background: Option<&str>,
-    images: &[String],
-    mask_image: Option<&str>,
-    async_task: Option<bool>,
-    stream: Option<bool>,
-    repeat_image_field: bool,
-    explicit_proxy: Option<&str>,
-    headers: Option<&BTreeMap<String, String>>,
-    options: &AiHttpRequestOptions,
-) -> Result<String, String> {
-    if images.is_empty() {
-        return Err("缺少参考图".to_string());
-    }
-
-    let timeout_secs = options
-        .timeout_secs
-        .clamp(30, AI_HTTP_REQUEST_MAX_TIMEOUT_SECS);
-    let client = build_http_client(Some(app_handle), explicit_proxy, timeout_secs)?;
-    let started_at = Instant::now();
-    let request = apply_ai_client_request_id(
-        client
-            .post(url)
-            .bearer_auth(api_key)
-            .multipart(build_ai_image_edit_form(
-                &client,
-                model,
-                prompt,
-                n,
-                size,
-                quality,
-                response_format,
-                aspect_ratio,
-                output_resolution,
-                image_size,
-                output_format,
-                background,
-                images,
-                mask_image,
-                async_task,
-                stream,
-                repeat_image_field,
-            )?),
-        options.trace.as_ref(),
-    );
-    let response_result = apply_custom_http_headers(request, headers)?.send();
-
-    let response = match response_result {
-        Ok(response) => response,
-        Err(first_err) => {
-            if options.single_attempt {
-                log_ai_image_request(
-                    options.trace.as_ref(),
-                    "transport_error",
-                    "",
-                    started_at.elapsed(),
-                    0,
-                );
-                return Err(format!("AI 图片上传失败：{}", first_err));
-            }
-            let can_retry_direct = explicit_proxy
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if !can_retry_direct {
-                return Err(format!("AI 图片上传失败：{}", first_err));
-            }
-            let direct_client = build_direct_http_client(timeout_secs)?;
-            let request = apply_ai_client_request_id(
-                direct_client
-                    .post(url)
-                    .bearer_auth(api_key)
-                    .multipart(build_ai_image_edit_form(
-                        &direct_client,
-                        model,
-                        prompt,
-                        n,
-                        size,
-                        quality,
-                        response_format,
-                        aspect_ratio,
-                        output_resolution,
-                        image_size,
-                        output_format,
-                        background,
-                        images,
-                        mask_image,
-                        async_task,
-                        stream,
-                        repeat_image_field,
-                    )?),
-                options.trace.as_ref(),
-            );
-            apply_custom_http_headers(request, headers)?
-                .send()
-                .map_err(|second_err| {
-                    format!(
-                        "AI 图片上传失败：{}；无代理直连重试也失败：{}",
-                        first_err, second_err
-                    )
-                })?
-        }
-    };
-
-    let status = response.status();
-    let request_id = ai_response_request_id(&response);
-    let text = response.text().map_err(|e| e.to_string())?;
-    log_ai_image_request(
-        options.trace.as_ref(),
-        &status.as_u16().to_string(),
-        &request_id,
-        started_at.elapsed(),
-        text.len(),
-    );
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(format!(
-            "AI 图片上传失败，HTTP {}：{}",
-            status,
-            redact_ai_secrets(&text, api_key, headers)
-        ))
-    }
-}
-
-fn canvas_request_profile(
-    app_handle: &tauri::AppHandle,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<ai_credentials::EffectiveApiProfile, String> {
-    let provider = provider.unwrap_or_else(|| "canvas-ai".to_string());
-    let headers = headers.unwrap_or_default();
-    let gateway_kind = gateway_kind
-        .unwrap_or_else(|| license::types::AiGatewayKind::infer(&provider, base_url, &headers));
-    let profile = ai_credentials::resolve_effective_canvas_api_profile(
-        app_handle,
-        ai_credentials::StoredApiSettings {
-            gateway_kind: Some(gateway_kind),
-            provider: provider.clone(),
-            base_url: base_url.to_string(),
-            api_key: api_key.to_string(),
-            model: model.to_string(),
-            headers: headers.clone(),
-        },
-    )?;
-    if is_license_managed_profile(&profile) {
-        let redacted_base = ai_gateway::endpoint::redact_api_base_url(&profile.base_url);
-        let same_managed_origin = ai_gateway::endpoint::same_origin(base_url, &profile.base_url)
-            || base_url.trim().trim_end_matches('/') == redacted_base;
-        if !api_key.trim().is_empty()
-            || !headers.is_empty()
-            || (!base_url.trim().is_empty() && !same_managed_origin)
-            || (!model.trim().is_empty() && model.trim() != profile.model.trim())
-            || gateway_kind != profile.gateway_kind
-            || (!provider.trim().is_empty() && provider.trim() != profile.provider.trim())
-        {
-            return Err(
-                "高级版授权已托管 Canvas API，不能覆盖 Gateway、Base URL、API Key、模型或 Headers"
-                    .to_string(),
-            );
-        }
-    }
-    Ok(profile)
-}
-
-fn is_license_managed_profile(profile: &ai_credentials::EffectiveApiProfile) -> bool {
-    profile.source == "license_managed"
-}
-
-fn rewrite_canvas_ai_url(
-    original_url: &str,
-    profile: &ai_credentials::EffectiveApiProfile,
-) -> String {
-    ai_gateway::router::route_existing_url(profile, original_url)
-        .unwrap_or_else(|_| original_url.to_string())
-}
-
-fn apply_canvas_managed_model(
-    mut body: serde_json::Value,
-    profile: &ai_credentials::EffectiveApiProfile,
-) -> serde_json::Value {
-    if is_license_managed_profile(profile)
-        && profile.gateway_kind != license::types::AiGatewayKind::Xais
-        && !profile.model.trim().is_empty()
-    {
-        if let Some(object) = body.as_object_mut() {
-            if object.contains_key("model") {
-                object.insert(
-                    "model".to_string(),
-                    serde_json::Value::String(profile.model.clone()),
-                );
-            }
-        }
-    }
-    body
-}
-
-#[tauri::command]
-async fn post_ai_json(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    body: serde_json::Value,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-    client_request_id: Option<String>,
-    endpoint_protocol: Option<String>,
-    reference_host: Option<String>,
-    reference_ready_duration_ms: Option<u64>,
-    is_first_request: Option<bool>,
-    single_attempt: Option<bool>,
-    timeout_secs: Option<u64>,
-) -> Result<serde_json::Value, String> {
-    let fallback_model = model
-        .or_else(|| {
-            body.get("model")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        &fallback_model,
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    let body = apply_canvas_managed_model(body, &profile);
-    let request_options = build_ai_http_request_options(
-        &fallback_model,
-        single_attempt,
-        timeout_secs,
-        client_request_id,
-        endpoint_protocol,
-        reference_host,
-        reference_ready_duration_ms,
-        is_first_request,
-    );
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("请先填写 API Key".to_string());
-        }
-        let raw = http_post_json_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            &body,
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-            &request_options,
-        )?;
-        serde_json::from_str(&raw).map_err(|e| {
-            format!(
-                "AI 响应 JSON 解析失败：{}；原始返回：{}",
-                e,
-                redact_ai_secrets(&raw, &request_key, Some(&request_headers))
-            )
-        })
-    })
-    .await
-    .map_err(|e| format!("AI 请求任务失败：{}", e))?
-}
-
-#[tauri::command]
-async fn post_ai_text(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    body: serde_json::Value,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<String, String> {
-    let fallback_model = model
-        .or_else(|| {
-            body.get("model")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        &fallback_model,
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    let body = apply_canvas_managed_model(body, &profile);
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("请先填写 API Key".to_string());
-        }
-        http_post_json_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            &body,
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-            &AiHttpRequestOptions::default(),
-        )
-    })
-    .await
-    .map_err(|e| format!("AI 请求任务失败：{}", e))?
-}
-
-#[tauri::command]
-async fn post_ai_image_edit(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    model: String,
-    prompt: String,
-    n: u32,
-    size: Option<String>,
-    quality: Option<String>,
-    response_format: Option<String>,
-    aspect_ratio: Option<String>,
-    output_resolution: Option<String>,
-    image_size: Option<String>,
-    output_format: Option<String>,
-    background: Option<String>,
-    images: Vec<String>,
-    mask_image: Option<String>,
-    async_task: Option<bool>,
-    stream: Option<bool>,
-    repeat_image_field: Option<bool>,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    headers: Option<BTreeMap<String, String>>,
-    client_request_id: Option<String>,
-    endpoint_protocol: Option<String>,
-    reference_host: Option<String>,
-    reference_ready_duration_ms: Option<u64>,
-    is_first_request: Option<bool>,
-    single_attempt: Option<bool>,
-    timeout_secs: Option<u64>,
-) -> Result<serde_json::Value, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        &model,
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    let model = if is_license_managed_profile(&profile)
-        && profile.gateway_kind != license::types::AiGatewayKind::Xais
-        && !profile.model.trim().is_empty()
-    {
-        profile.model.clone()
-    } else {
-        model
-    };
-    let request_options = build_ai_http_request_options(
-        &model,
-        single_attempt,
-        timeout_secs,
-        client_request_id,
-        endpoint_protocol,
-        reference_host,
-        reference_ready_duration_ms,
-        is_first_request,
-    );
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("请先填写 API Key".to_string());
-        }
-        let raw = http_post_image_edit_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            &model,
-            &prompt,
-            n,
-            size.as_deref(),
-            quality.as_deref(),
-            response_format.as_deref(),
-            aspect_ratio.as_deref(),
-            output_resolution.as_deref(),
-            image_size.as_deref(),
-            output_format.as_deref(),
-            background.as_deref(),
-            &images,
-            mask_image.as_deref(),
-            async_task,
-            stream,
-            repeat_image_field.unwrap_or(false),
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-            &request_options,
-        )?;
-        serde_json::from_str(&raw).map_err(|e| {
-            format!(
-                "AI 图片响应 JSON 解析失败：{}；原始返回：{}",
-                e,
-                redact_ai_secrets(&raw, &request_key, Some(&request_headers))
-            )
-        })
-    })
-    .await
-    .map_err(|e| format!("AI 图片上传任务失败：{}", e))?
-}
-
-#[tauri::command]
-async fn upload_xais_reference_images(
-    app_handle: tauri::AppHandle,
-    endpoint: String,
-    api_key: String,
-    sources: Vec<String>,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<Vec<String>, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider.or_else(|| Some("xais-chat".to_string())),
-        gateway_kind,
-        &endpoint,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        if profile.api_key.trim().is_empty() {
-            return Err("Please enter XAIS API Key first.".to_string());
-        }
-        let clean_sources: Vec<String> = sources
-            .into_iter()
-            .map(|source| source.trim().to_string())
-            .filter(|source| !source.is_empty())
-            .take(8)
-            .collect();
-        if clean_sources.is_empty() {
-            return Ok(Vec::new());
-        }
-        let explicit_proxy = proxy
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_string);
-        thread::scope(|scope| {
-            let handles = clean_sources
-                .into_iter()
-                .map(|source| {
-                    let app_handle = &app_handle;
-                    let profile = &profile;
-                    let explicit_proxy = explicit_proxy.as_deref();
-                    scope.spawn(move || {
-                        xais_upload_reference_image(app_handle, profile, &source, explicit_proxy)
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| "XAIS reference image upload worker panicked".to_string())?
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-    })
-    .await
-    .map_err(|e| format!("XAIS reference image upload task failed: {}", e))?
-}
-
-#[tauri::command]
-async fn get_ai_json(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<serde_json::Value, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("Please enter API Key first.".to_string());
-        }
-        let raw = http_get_text_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-        )?;
-        serde_json::from_str(&raw).map_err(|e| {
-            format!(
-                "AI response JSON parse failed: {}; raw response: {}",
-                e,
-                redact_ai_secrets(&raw, &request_key, Some(&request_headers))
-            )
-        })
-    })
-    .await
-    .map_err(|e| format!("AI GET request task failed: {}", e))?
-}
-
-#[tauri::command]
-async fn get_ai_text(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<String, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("Please enter API Key first.".to_string());
-        }
-        http_get_text_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-        )
-    })
-    .await
-    .map_err(|e| format!("AI GET request task failed: {}", e))?
-}
-
-#[tauri::command]
-async fn get_ai_image_content(
-    app_handle: tauri::AppHandle,
-    url: String,
-    api_key: String,
-    proxy: Option<String>,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<String, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &url,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    let request_url = rewrite_canvas_ai_url(&url, &profile);
-    let request_key = profile.api_key.clone();
-    let request_headers = profile.headers.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if request_key.trim().is_empty() {
-            return Err("Please enter API Key first.".to_string());
-        }
-        http_get_image_content_with_headers(
-            &app_handle,
-            &request_url,
-            &request_key,
-            proxy.as_deref().filter(|value| !value.trim().is_empty()),
-            Some(&request_headers),
-        )
-    })
-    .await
-    .map_err(|e| format!("AI image content GET task failed: {e}"))?
-}
-
 #[tauri::command]
 fn path_kind(path: String) -> Result<String, String> {
     let normalized = local_path_from_url_like(&path).unwrap_or_else(|| PathBuf::from(path));
@@ -9594,8 +8124,9 @@ where
 async fn read_canvas_template_json(
     app_handle: tauri::AppHandle,
     path: String,
+    workflow_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || read_canvas_template_json_impl(&app_handle, path))
+    tauri::async_runtime::spawn_blocking(move || read_canvas_template_json_impl(&app_handle, path, workflow_only.unwrap_or(false)))
         .await
         .map_err(|error| format!("读取画布模板任务失败：{}", error))?
 }
@@ -9603,6 +8134,7 @@ async fn read_canvas_template_json(
 fn read_canvas_template_json_impl(
     app_handle: &tauri::AppHandle,
     path: String,
+    workflow_only: bool,
 ) -> Result<serde_json::Value, String> {
     let normalized = local_path_from_url_like(&path).unwrap_or_else(|| PathBuf::from(&path));
     if !normalized.is_file() {
@@ -9618,21 +8150,56 @@ fn read_canvas_template_json_impl(
     }
     let metadata = fs::metadata(&normalized).map_err(|error| error.to_string())?;
     if metadata.len() > MAX_CANVAS_TEMPLATE_JSON_BYTES {
+        if workflow_only { return Ok(serde_json::Value::Null); }
         return Err("画布模板 JSON 文件不能超过 128 MB".to_string());
     }
     let file =
         File::open(&normalized).map_err(|error| format!("读取画布模板 JSON 失败：{}", error))?;
-    let mut parsed: serde_json::Value = serde_json::from_reader(BufReader::new(file))
-        .map_err(|error| format!("解析画布模板 JSON 失败：{}", error))?;
+    let mut parsed = match serde_json::from_reader(BufReader::new(file)) {
+        Ok(value) => value,
+        Err(_) if workflow_only => return Ok(serde_json::Value::Null),
+        Err(error) => return Err(format!("解析画布模板 JSON 失败：{}", error)),
+    };
+    if workflow_only && !is_chat_workflow_json(&parsed) {
+        return Ok(serde_json::Value::Null);
+    }
     materialize_canvas_template_embedded_images(&mut parsed, &mut |file_name, data_url| {
         save_dropped_data_url_impl(app_handle, file_name, data_url)
     })?;
     Ok(parsed)
 }
 
+fn is_chat_workflow_json(value: &serde_json::Value) -> bool {
+    fn workflow(value: &serde_json::Value) -> bool {
+        value.get("nodes").and_then(serde_json::Value::as_array).is_some_and(|nodes| {
+            !nodes.is_empty() && nodes.iter().all(|node| {
+                node.get("id").and_then(serde_json::Value::as_str).is_some()
+                    && node.get("item").and_then(|item| item.get("type")).and_then(serde_json::Value::as_str).is_some()
+            })
+        })
+    }
+    value.get("type").and_then(serde_json::Value::as_str) == Some("inspiration-drawer-canvas-templates")
+        || workflow(value)
+        || value.get("workflows").and_then(serde_json::Value::as_array).and_then(|items| items.first()).is_some_and(workflow)
+}
+
 #[cfg(test)]
 mod canvas_template_import_tests {
     use super::*;
+
+    #[test]
+    fn chat_only_imports_recognized_workflow_json() {
+        assert!(is_chat_workflow_json(&serde_json::json!({
+            "type": "inspiration-drawer-canvas-templates", "workflows": []
+        })));
+        assert!(is_chat_workflow_json(&serde_json::json!({
+            "nodes": [{"id": "image", "item": {"type": "image"}}]
+        })));
+        assert!(!is_chat_workflow_json(&serde_json::json!({
+            "nodes": [{"id": "item", "type": "record", "value": 4}]
+        })));
+        assert!(!is_chat_workflow_json(&serde_json::json!({"items": [{"value": 4}]})));
+    }
 
     #[test]
     fn file_hashing_does_not_require_a_megabyte_of_thread_stack() {
@@ -10122,44 +8689,6 @@ mod eagle_import_tests {
         ));
     }
 
-    fn managed_canvas_profile(provider: &str) -> ai_credentials::EffectiveApiProfile {
-        ai_credentials::EffectiveApiProfile {
-            source: "license_managed".to_string(),
-            gateway_kind: license::types::AiGatewayKind::infer(
-                provider,
-                "https://xais.dchai.cn",
-                &BTreeMap::new(),
-            ),
-            provider: provider.to_string(),
-            base_url: "https://xais.dchai.cn".to_string(),
-            api_key: "sk-managed".to_string(),
-            model: "Xais Nano Pro_2K".to_string(),
-            headers: BTreeMap::new(),
-            editable: false,
-            key_last4: Some("aged".to_string()),
-        }
-    }
-
-    #[test]
-    fn managed_xais_keeps_professional_worker_url() {
-        let profile = managed_canvas_profile("xais-chat");
-        let url = "https://xais.dchai.cn/xais/workerTaskStart";
-        assert_eq!(rewrite_canvas_ai_url(url, &profile), url);
-    }
-
-    #[test]
-    fn managed_xais_preserves_worker_request_model() {
-        let profile = managed_canvas_profile("xais-chat");
-        let body = serde_json::json!({
-            "model": "nano_banana_pro_2k_0",
-            "prompt": "test"
-        });
-        let next = apply_canvas_managed_model(body, &profile);
-        assert_eq!(
-            next.get("model").and_then(|value| value.as_str()),
-            Some("nano_banana_pro_2k_0")
-        );
-    }
 }
 
 fn display_local_path(path: &std::path::Path) -> String {
@@ -12711,140 +11240,6 @@ fn warm_up_cloudflared_public_urls(
     ))
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NewApiReferenceReadiness {
-    ready_duration_ms: u64,
-    reference_hosts: Vec<String>,
-}
-
-fn newapi_reference_response_ready(response: &reqwest::blocking::Response) -> bool {
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(status, 200 | 206) && content_type.starts_with("image/")
-}
-
-fn probe_newapi_reference_url(
-    client: &Client,
-    url: &str,
-    timeout: Duration,
-) -> Result<bool, String> {
-    let host = Url::parse(url)
-        .ok()
-        .and_then(|value| value.host_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown-host".to_string());
-    let head = client
-        .head(url)
-        .timeout(timeout)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send()
-        .map_err(|err| format!("{} HEAD 失败：{}", host, err))?;
-    if newapi_reference_response_ready(&head) {
-        return Ok(true);
-    }
-    if !matches!(head.status().as_u16(), 200 | 206 | 405 | 501) {
-        return Ok(false);
-    }
-    let response = client
-        .get(url)
-        .timeout(timeout)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .header(reqwest::header::RANGE, "bytes=0-31")
-        .send()
-        .map_err(|err| format!("{} Range GET 失败：{}", host, err))?;
-    Ok(newapi_reference_response_ready(&response))
-}
-
-fn wait_for_newapi_reference_urls(
-    app_handle: &tauri::AppHandle,
-    urls: &[String],
-    max_wait_ms: u64,
-) -> Result<NewApiReferenceReadiness, String> {
-    let started_at = Instant::now();
-    let max_wait = Duration::from_millis(max_wait_ms.clamp(500, 5000));
-    let client =
-        build_http_client(Some(app_handle), None, 5).or_else(|_| build_direct_http_client(5))?;
-    let reference_hosts = urls
-        .iter()
-        .filter_map(|url| Url::parse(url).ok())
-        .filter_map(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let mut ready_rounds = 0;
-    let mut last_error = "参考图尚未返回 200/206 image/*".to_string();
-
-    while started_at.elapsed() < max_wait {
-        let mut all_ready = true;
-        for url in urls {
-            let remaining = max_wait.saturating_sub(started_at.elapsed());
-            if remaining.is_zero() {
-                all_ready = false;
-                break;
-            }
-            let request_timeout = remaining.min(Duration::from_millis(1200));
-            match probe_newapi_reference_url(&client, url, request_timeout) {
-                Ok(true) => {}
-                Ok(false) => {
-                    all_ready = false;
-                    last_error = "参考图状态或 Content-Type 尚未就绪".to_string();
-                    break;
-                }
-                Err(error) => {
-                    all_ready = false;
-                    last_error = error;
-                    break;
-                }
-            }
-        }
-        if all_ready {
-            ready_rounds += 1;
-            if ready_rounds >= 2 {
-                return Ok(NewApiReferenceReadiness {
-                    ready_duration_ms: started_at.elapsed().as_millis() as u64,
-                    reference_hosts,
-                });
-            }
-        } else {
-            ready_rounds = 0;
-        }
-        let remaining = max_wait.saturating_sub(started_at.elapsed());
-        if remaining.is_zero() {
-            break;
-        }
-        thread::sleep(remaining.min(Duration::from_millis(250)));
-    }
-
-    Err(format!(
-        "5 秒内未连续两次确认 Cloudflare 参考图可用：{}",
-        last_error
-    ))
-}
-
-#[tauri::command]
-async fn check_newapi_reference_urls_ready(
-    app_handle: tauri::AppHandle,
-    urls: Vec<String>,
-    max_wait_ms: Option<u64>,
-) -> Result<NewApiReferenceReadiness, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if urls.is_empty() {
-            return Ok(NewApiReferenceReadiness {
-                ready_duration_ms: 0,
-                reference_hosts: Vec::new(),
-            });
-        }
-        wait_for_newapi_reference_urls(&app_handle, &urls, max_wait_ms.unwrap_or(5000))
-    })
-    .await
-    .map_err(|error| format!("Cloudflare 参考图就绪检查失败：{}", error))?
-}
-
 #[tauri::command]
 async fn create_cloudflared_public_image_urls(
     app_handle: tauri::AppHandle,
@@ -13049,8 +11444,11 @@ async fn upload_wallet_reference_image(
         "mime": object.content_type,
         "sizeBytes": upload_bytes,
     });
-    let ticket_path = if video_media { "/v1/ai/videos/reference-upload-ticket" }
-        else { "/v1/ai/reference-images/upload-ticket" };
+    let ticket_path = if video_media {
+        "/v1/ai/videos/reference-upload-ticket"
+    } else {
+        "/v1/ai/reference-images/upload-ticket"
+    };
     let ticket_response = commands::license::send_cloud_request_detailed(
         app_handle,
         Duration::from_secs(120),
@@ -13174,6 +11572,51 @@ async fn upload_wallet_reference_image(
     unreachable!("bounded upload attempts return a result")
 }
 
+fn prepare_wallet_video_reference(source: &str) -> Result<R2PreparedObject, String> {
+    let source = source.trim();
+    let path = local_path_from_url_like(source).unwrap_or_else(|| PathBuf::from(source));
+    let mime = if let Some(data) = source.strip_prefix("data:") {
+        data.split(';').next().unwrap_or_default()
+    } else {
+        guess_mime_from_path(&path)
+    };
+    let max_bytes: usize = match mime {
+        "video/mp4" | "video/quicktime" | "video/webm" | "video/x-m4v" | "video/x-msvideo" => 128 * 1024 * 1024,
+        "audio/mpeg" | "audio/wav" | "audio/x-wav" | "audio/mp4" | "audio/aac" | "audio/ogg" | "audio/flac" => 32 * 1024 * 1024,
+        _ => return Err("不支持的视频参考素材格式".to_string()),
+    };
+    let bytes = if source.starts_with("data:") {
+        if source.len() > max_bytes.div_ceil(3) * 4 + 256 {
+            return Err("视频参考素材过大".to_string());
+        }
+        decode_data_url(source)?.1
+    } else {
+        let file = File::open(&path).map_err(|_| "无法读取视频参考素材".to_string())?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() <= max_bytes as u64) {
+            return Err("无法读取视频参考素材或文件过大".to_string());
+        }
+        let mut bytes = Vec::new();
+        file.take((max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取视频参考素材".to_string())?;
+        bytes
+    };
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err("视频参考素材为空或过大".to_string());
+    }
+    let ext = media_ext_from_mime(mime).unwrap_or(match mime {
+        "video/x-m4v" => "m4v",
+        "video/x-msvideo" => "avi",
+        "audio/x-wav" => "wav",
+        _ => "bin",
+    });
+    Ok(R2PreparedObject {
+        bytes,
+        content_type: mime.to_string(),
+        ext: ext.to_string(),
+    })
+}
+
 async fn prepare_and_upload_wallet_reference(
     app_handle: tauri::AppHandle,
     original_token: String,
@@ -13186,20 +11629,8 @@ async fn prepare_and_upload_wallet_reference(
     let permit = reference_upload::uploads().acquire().await;
     let object = tauri::async_runtime::spawn_blocking(move || {
         if video_media {
-            // Bound memory before the bulk read of a local media reference.
-            let path = local_path_from_url_like(&source).unwrap_or_else(|| PathBuf::from(&source));
-            let max_bytes = if guess_mime_from_path(&path).starts_with("audio/") {
-                32 * 1024 * 1024
-            } else {
-                128 * 1024 * 1024
-            };
-            if source.starts_with("data:") {
-                if source.len() > max_bytes * 4 / 3 + 256 { return Err("Video reference is too large".to_string()); }
-            } else if fs::metadata(&path).map_err(|_| "Video reference cannot be read".to_string())?.len() > max_bytes as u64 {
-                return Err("Video reference is too large".to_string());
-            }
-        }
-        if preserve_image && !video_media {
+            prepare_wallet_video_reference(&source)
+        } else if preserve_image {
             prepare_wallet_reference_image_without_conversion(&source)
         } else {
             source_to_r2_object(&source)
@@ -13207,11 +11638,7 @@ async fn prepare_and_upload_wallet_reference(
     })
         .await.map_err(|_| ReferenceUploadFailure::new(Some(index), ReferenceUploadOperation::PrepareReference, ReferenceUploadFailureReason::TaskTerminated))?
         .map_err(|_| ReferenceUploadFailure::new(Some(index), ReferenceUploadOperation::PrepareReference, ReferenceUploadFailureReason::LocalPreparation))?;
-    let valid_media = if video_media {
-        (object.content_type.starts_with("video/") && object.bytes.len() <= 128 * 1024 * 1024)
-            || (object.content_type.starts_with("audio/") && object.bytes.len() <= 32 * 1024 * 1024)
-    } else { object.content_type.starts_with("image/") };
-    if !valid_media {
+    if !video_media && !object.content_type.starts_with("image/") {
         return Err(ReferenceUploadFailure::new(Some(index), ReferenceUploadOperation::PrepareReference, ReferenceUploadFailureReason::UnsupportedImage));
     }
     // A queued upload may start after the access token expires. Refresh it,
@@ -14103,32 +12530,6 @@ fn relocate_web_cache_file(
     }
 }
 
-#[tauri::command]
-fn load_ai_analysis_config(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let path = get_user_data_dir(&app_handle).join("ai_analysis_config.json");
-    if path.exists() {
-        let content = fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
-        serde_json::from_str(&content).map_err(|e| e.to_string())
-    } else {
-        Ok(serde_json::json!({
-            "provider": "siliconflow",
-            "endpoint": "https://api.siliconflow.cn/v1",
-            "apiKey": "",
-            "model": "Qwen/Qwen3-VL-32B-Instruct"
-        }))
-    }
-}
-
-#[tauri::command]
-fn save_ai_analysis_config(
-    app_handle: tauri::AppHandle,
-    config: serde_json::Value,
-) -> Result<(), String> {
-    let path = get_user_data_dir(&app_handle).join("ai_analysis_config.json");
-    let content = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(path, content).map_err(|e| e.to_string())
-}
-
 fn value_as_string(config: &serde_json::Value, key: &str) -> String {
     config
         .get(key)
@@ -14256,47 +12657,6 @@ async fn read_local_image_data_url(path: String) -> Result<String, String> {
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-fn build_siliconflow_image_search_query_body(
-    model: &str,
-    image_url: &str,
-    hint: &str,
-) -> Result<serde_json::Value, String> {
-    let user_text = format!(
-        "请根据参考图做图片检索标签识别，只输出严格 JSON 对象，不要 Markdown，不要解释。JSON 字段：subject=图片里最主要的东西，必须是具体物件/空间/人物/建筑/平面视觉等；style=图片风格，无法判断则为空字符串；materials=材质标签数组；colors=色彩标签数组；composition=构图/光线/关键元素标签数组；tags=最终用于搜图的 4-8 个短标签，第一项必须是 subject，第二项优先是 style，不要写“设计”“图片”“参考图”这类泛词；query=把 tags 组合成一行适合网络搜图的简体中文关键词。只有画面明显是文字排版、广告、展览视觉或印刷物时，subject 才能写海报/平面海报。用户补充：{}",
-        if hint.trim().is_empty() { "无" } else { hint.trim() }
-    );
-
-    Ok(serde_json::json!({
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "你是视觉检索标签生成器。你的输出会直接用于网络搜图和用户可编辑标签，只能返回一个严格 JSON 对象。"
-            },
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": image_url,
-                            "detail": "high"
-                        }
-                    },
-                    {
-                        "type": "text",
-                        "text": user_text
-                    }
-                ]
-            }
-        ],
-        "temperature": 0.2,
-        "top_p": 0.7,
-        "max_tokens": 320,
-        "stream": false
-    }))
 }
 
 fn clean_image_search_query(text: &str) -> String {
@@ -14441,6 +12801,7 @@ fn normalize_image_search_description(content: &str) -> serde_json::Value {
 }
 
 const OLLAMA_VISION_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
+const OLLAMA_SHOW_URL: &str = "http://127.0.0.1:11434/api/show";
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 const OLLAMA_PULL_URL: &str = "http://127.0.0.1:11434/api/pull";
 const OLLAMA_DEFAULT_VISION_MODEL: &str = "qwen2.5vl:3b";
@@ -14457,6 +12818,52 @@ fn normalize_ollama_vision_model(model: Option<String>) -> String {
     }
 }
 
+fn ollama_loopback_client(timeout_secs: u64) -> Result<Client, String> {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|error| format!("初始化本地 Ollama 客户端失败：{error}"))
+}
+
+fn require_local_ollama_model(model: &str, info: &serde_json::Value) -> Result<(), String> {
+    let name = model.to_ascii_lowercase();
+    let remote = ["remote_model", "remote_host"].iter().any(|key| {
+        info.get(*key).is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    });
+    let has_local_weights = info.pointer("/model_info/general.architecture")
+        .and_then(|value| value.as_str()).is_some_and(|value| !value.trim().is_empty());
+    if name.ends_with(":cloud") || name.ends_with("-cloud") || remote || !has_local_weights {
+        return Err("本地识图需要已安装的本地模型权重，云端推理请使用软件钱包。".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_vision_wallet_boundary_tests {
+    use super::require_local_ollama_model;
+    use serde_json::json;
+
+    #[test]
+    fn requires_local_weights_even_when_a_hosted_model_has_a_local_alias() {
+        let local = json!({"model_info": {"general.architecture": "qwen2vl"}});
+        assert!(require_local_ollama_model("my-vision:latest", &local).is_ok());
+        for name in ["vision:CLOUD", "vision:large-cloud"] {
+            assert!(require_local_ollama_model(name, &local).is_err());
+        }
+        for field in ["remote_host", "remote_model"] {
+            let mut alias = local.clone();
+            alias[field] = json!("hosted");
+            assert!(require_local_ollama_model("my-vision:latest", &alias).is_err());
+        }
+        for info in [json!({}), json!({"model_info": {}}), json!({"error": "unknown"})] {
+            assert!(require_local_ollama_model("my-vision:latest", &info).is_err());
+        }
+    }
+}
+
 fn ollama_model_names_equal(left: &str, right: &str) -> bool {
     let normalize = |value: &str| {
         let trimmed = value.trim().to_ascii_lowercase();
@@ -14470,7 +12877,7 @@ fn ollama_model_names_equal(left: &str, right: &str) -> bool {
 }
 
 fn read_ollama_model_ready(model: &str) -> Result<bool, String> {
-    let client = build_direct_http_client(8)?;
+    let client = ollama_loopback_client(8)?;
     let response = client
         .get(OLLAMA_TAGS_URL)
         .send()
@@ -14594,7 +13001,7 @@ fn ollama_model_ready(model: &str) -> Result<bool, String> {
 }
 
 fn pull_ollama_vision_model(app_handle: &tauri::AppHandle, model: &str) -> Result<(), String> {
-    let client = build_direct_http_client(3600)?;
+    let client = ollama_loopback_client(3600)?;
     let response = client
         .post(OLLAMA_PULL_URL)
         .json(&serde_json::json!({
@@ -14714,15 +13121,17 @@ async fn describe_image_for_search_local_vlm(
     model: Option<String>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let model = model
-            .unwrap_or_else(|| OLLAMA_DEFAULT_VISION_MODEL.to_string())
-            .trim()
-            .to_string();
-        let model = if model.is_empty() {
-            OLLAMA_DEFAULT_VISION_MODEL.to_string()
-        } else {
-            model
-        };
+        let model = normalize_ollama_vision_model(model);
+        let client = ollama_loopback_client(300)?;
+        // A loopback Ollama daemon can also serve aliases for hosted models.
+        // Resolve metadata before reading or sending any user image or hint.
+        let response = client.post(OLLAMA_SHOW_URL).json(&serde_json::json!({"model": model}))
+            .send().map_err(|error| format!("读取本地模型信息失败：{error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("本地模型不可用，HTTP {}", response.status()));
+        }
+        let info = response.json().map_err(|error| format!("本地模型信息无效：{error}"))?;
+        require_local_ollama_model(&model, &info)?;
         let image = image_source_to_ollama_base64(&image_source)?;
         let body = serde_json::json!({
             "model": model.clone(),
@@ -14741,7 +13150,6 @@ async fn describe_image_for_search_local_vlm(
             }
         });
 
-        let client = build_direct_http_client(300)?;
         let response = client
             .post(OLLAMA_VISION_CHAT_URL)
             .json(&body)
@@ -14785,131 +13193,6 @@ async fn describe_image_for_search_local_vlm(
     .map_err(|e| e.to_string())?
 }
 
-fn is_siliconflow_vision_model_id(id: &str) -> bool {
-    let model = id.to_ascii_lowercase();
-    model.contains("qwen3-vl")
-        || model.contains("qwen2.5-vl")
-        || model.contains("qwen2-vl")
-        || model.contains("qvq")
-        || model.contains("qwen3-omni")
-        || model.contains("glm-4.1v")
-        || model.contains("glm-4.5v")
-        || model.contains("glm-v")
-        || model.contains("deepseek-vl")
-        || model.contains("deepseek-ocr")
-        || model.contains("paddleocr-vl")
-        || model.contains("step3")
-        || model.contains("vision")
-}
-
-#[tauri::command]
-async fn get_siliconflow_vision_models(
-    app_handle: tauri::AppHandle,
-    endpoint: String,
-    api_key: String,
-) -> Result<Vec<String>, String> {
-    let config = serde_json::json!({
-        "provider": "siliconflow",
-        "endpoint": endpoint,
-        "apiKey": api_key,
-        "model": "vision-model"
-    });
-    let profile = resolve_vision_api_profile(&app_handle, &config)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_http_client(Some(&app_handle), None, 45)?;
-        let mut models: Vec<String> = ai_gateway::router::list_models(&client, &profile)?
-            .into_iter()
-            .filter(|id| is_siliconflow_vision_model_id(id))
-            .collect();
-        models.sort();
-        models.dedup();
-        Ok(models)
-    })
-    .await
-    .map_err(|e| format!("刷新模型列表任务失败：{}", e))?
-}
-
-#[tauri::command]
-async fn get_openai_compatible_models(
-    app_handle: tauri::AppHandle,
-    endpoint: String,
-    api_key: String,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<Vec<String>, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &endpoint,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_http_client(Some(&app_handle), None, 45)?;
-        ai_gateway::router::list_models(&client, &profile)
-    })
-    .await
-    .map_err(|e| format!("Refresh model list task failed: {}", e))?
-}
-
-#[tauri::command]
-async fn query_canvas_api_balance(
-    app_handle: tauri::AppHandle,
-    endpoint: String,
-    api_key: String,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<ai_gateway::ApiBalanceResult, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &endpoint,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_http_client(Some(&app_handle), None, 45)?;
-        ai_gateway::router::query_api_balance(&client, &profile)
-    })
-    .await
-    .map_err(|error| format!("查询 Canvas API 余额任务失败：{error}"))?
-}
-
-#[tauri::command]
-async fn test_canvas_api_connection(
-    app_handle: tauri::AppHandle,
-    endpoint: String,
-    api_key: String,
-    provider: Option<String>,
-    gateway_kind: Option<license::types::AiGatewayKind>,
-    model: Option<String>,
-    headers: Option<BTreeMap<String, String>>,
-) -> Result<ai_gateway::GatewayConnectionResult, String> {
-    let profile = canvas_request_profile(
-        &app_handle,
-        provider,
-        gateway_kind,
-        &endpoint,
-        &api_key,
-        model.as_deref().unwrap_or(""),
-        headers,
-    )?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_http_client(Some(&app_handle), None, 45)?;
-        ai_gateway::router::test_connection(&client, &profile)
-    })
-    .await
-    .map_err(|error| format!("测试 Canvas API 连接任务失败：{error}"))?
-}
-
 fn extract_json_object_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
@@ -14935,144 +13218,6 @@ fn extract_json_object_text(text: &str) -> Option<String> {
         None
     }
 }
-
-fn get_chat_message_content(response: &serde_json::Value) -> Result<String, String> {
-    response
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Vision 响应缺少 message.content".to_string())
-}
-
-fn api_headers_from_config(config: &serde_json::Value) -> BTreeMap<String, String> {
-    config
-        .get("headers")
-        .and_then(serde_json::Value::as_object)
-        .map(|headers| {
-            headers
-                .iter()
-                .filter_map(|(key, value)| {
-                    let key = key.trim().to_string();
-                    let value = value.as_str().unwrap_or_default().trim().to_string();
-                    (!key.is_empty() && !value.is_empty()).then_some((key, value))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn resolve_vision_api_profile(
-    app_handle: &tauri::AppHandle,
-    config: &serde_json::Value,
-) -> Result<ai_gateway::EffectiveApiProfile, String> {
-    let current = agent::resolve_current_agent_api_profile(app_handle)?;
-    if current.source == "license_managed"
-        || (!current.api_key.trim().is_empty()
-            && !current.base_url.trim().is_empty()
-            && !current.model.trim().is_empty())
-    {
-        return Ok(current);
-    }
-
-    let provider = value_as_string(config, "provider");
-    let endpoint = value_as_string(config, "endpoint");
-    let api_key = value_as_string(config, "apiKey");
-    let model = value_as_string(config, "model");
-    let headers = api_headers_from_config(config);
-    ai_credentials::resolve_effective_api_profile(
-        app_handle,
-        ai_credentials::StoredApiSettings {
-            gateway_kind: None,
-            provider: if provider.trim().is_empty() {
-                "openai-compatible".to_string()
-            } else {
-                provider
-            },
-            base_url: endpoint,
-            api_key,
-            model,
-            headers,
-        },
-    )
-}
-
-#[tauri::command]
-async fn describe_image_for_search(
-    app_handle: tauri::AppHandle,
-    image_source: String,
-    hint: Option<String>,
-    api_config: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        describe_image_for_search_impl(app_handle, image_source, hint, api_config)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-fn describe_image_for_search_impl(
-    app_handle: tauri::AppHandle,
-    image_source: String,
-    hint: Option<String>,
-    api_config: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let config = api_config.unwrap_or_else(|| serde_json::json!({}));
-    let proxy = value_as_string(&config, "proxy");
-    let profile = resolve_vision_api_profile(&app_handle, &config)?;
-    if profile.api_key.trim().is_empty() {
-        return Err("请先配置可用于 Vision 的 Agent API Key，才能按参考图收图".to_string());
-    }
-    if profile.model.trim().is_empty() {
-        return Err("请先配置可用于 Vision 的模型，才能按参考图收图".to_string());
-    }
-    let url =
-        ai_gateway::router::endpoint_for(&profile, ai_gateway::GatewayOperation::ChatCompletions)?;
-    let image_url = image_source_for_ai(&image_source)?;
-    let body = build_siliconflow_image_search_query_body(
-        &profile.model,
-        &image_url,
-        hint.as_deref().unwrap_or(""),
-    )?;
-    let raw = http_post_json_with_headers(
-        &app_handle,
-        &url,
-        &profile.api_key,
-        &body,
-        if proxy.trim().is_empty() {
-            None
-        } else {
-            Some(proxy.as_str())
-        },
-        Some(&profile.headers),
-        &AiHttpRequestOptions::default(),
-    )?;
-    let response: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "解析 Vision 响应失败：{}；原始返回：{}",
-            e,
-            ai_gateway::router::redact_profile_secrets(&raw, &profile)
-        )
-    })?;
-    let content = get_chat_message_content(&response)?;
-    let description = normalize_image_search_description(&content);
-    let query = description
-        .get("query")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if query.is_empty() {
-        Err("模型没有生成可用的搜图关键词".to_string())
-    } else {
-        Ok(description)
-    }
-}
-
-// src-tauri/src/main.rs
 
 #[tauri::command]
 fn sys_update_bounds(
@@ -15116,6 +13261,8 @@ fn set_topmost(window: WebviewWindow, topmost: bool) -> Result<(), String> {
         apply_main_workbench_mode(&window);
         return Ok(());
     }
+    let topmost = topmost
+        && (window.label() != "main" || !MAIN_LOGIN_GATE_ACTIVE.load(Ordering::Relaxed));
     window.set_always_on_top(topmost).map_err(|e| e.to_string())
 }
 
@@ -16475,11 +14622,6 @@ pub struct SnipState {
 }
 
 #[tauri::command]
-fn refresh_edge_drop_targets(app_handle: tauri::AppHandle) -> Result<(), String> {
-    native_drop::refresh_edge_native_drop(&app_handle)
-}
-
-#[tauri::command]
 fn cancel_virtual_drop(job_id: String) -> Result<(), String> {
     native_drop::cancel_virtual_drop(&job_id)
 }
@@ -17233,6 +15375,13 @@ fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn read_chat_clipboard_file_paths() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(native_drag::read_clipboard_file_paths)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn capture_screen_area(
     window: WebviewWindow,
     x: f64,
@@ -17498,9 +15647,6 @@ async fn complete_snip_selection(
     note_x: f64,
     note_y: f64,
     restore_drawer: bool,
-    drawer_width: f64,
-    drawer_height: f64,
-    mode: Option<String>,
     background_path: Option<String>,
 ) -> Result<(), String> {
     let background_path = take_snip_background_path(background_path);
@@ -17568,9 +15714,6 @@ async fn complete_snip_selection(
             let _ = recover_after_snip(
                 app_handle.clone(),
                 restore_drawer,
-                drawer_width,
-                drawer_height,
-                mode.clone(),
                 None,
             );
             if let Some(main) = app_handle.get_webview_window("main") {
@@ -17593,9 +15736,6 @@ async fn complete_snip_selection(
             let _ = recover_after_snip(
                 app_handle.clone(),
                 restore_drawer,
-                drawer_width,
-                drawer_height,
-                mode.clone(),
                 background_path,
             );
             Err(err)
@@ -17688,14 +15828,9 @@ fn capture_physical_area_to_file(
     Ok(out_path.to_string_lossy().to_string())
 }
 
-const EDGE_WINDOW_WIDTH: f64 = 20.0;
-const EDGE_STRIP_HEIGHT: f64 = 96.0;
-const FLOAT_TRIGGER_SIZE: f64 = 56.0;
-const FLOAT_MARGIN: f64 = 12.0;
 const DRAWER_MIN_WIDTH: f64 = 880.0;
 const DRAWER_MIN_HEIGHT: f64 = 560.0;
 const DRAWER_EDGE_MARGIN: f64 = 12.0;
-static EDGE_STRIP_Y: OnceLock<Mutex<Option<f64>>> = OnceLock::new();
 
 type LogicalWorkArea = (LogicalPosition<f64>, LogicalSize<f64>, f64);
 
@@ -17704,6 +15839,43 @@ fn monitor_work_area(monitor: &Monitor) -> LogicalWorkArea {
     let pos = monitor.work_area().position.to_logical::<f64>(factor);
     let size = monitor.work_area().size.to_logical::<f64>(factor);
     (pos, size, factor)
+}
+
+fn center_main_window_at_startup(main: &WebviewWindow) -> Result<(), String> {
+    let monitor = main
+        .cursor_position()
+        .ok()
+        .and_then(|point| main.monitor_from_point(point.x, point.y).ok().flatten())
+        .or_else(|| main.primary_monitor().ok().flatten())
+        .ok_or("cannot determine startup monitor")?;
+    let config = main
+        .app_handle()
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == main.label())
+        .ok_or("main window configuration missing")?;
+    let area = monitor.work_area();
+    let factor = monitor.scale_factor();
+    let to_physical = |value: f64| (value * factor).round() as i32;
+    let bounds = drawer_bounds::centered_rect(
+        drawer_bounds::AnchoredRect {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width as i32,
+            height: area.size.height as i32,
+        },
+        to_physical(config.width),
+        to_physical(config.height),
+        to_physical(DRAWER_EDGE_MARGIN),
+    );
+    main.set_min_size(Some(LogicalSize::new(
+        DRAWER_MIN_WIDTH.min(f64::from(bounds.width) / factor),
+        DRAWER_MIN_HEIGHT.min(f64::from(bounds.height) / factor),
+    )))
+    .map_err(|error| error.to_string())?;
+    drawer_bounds::apply(main, bounds)
 }
 
 fn window_work_area(window: &WebviewWindow) -> Result<LogicalWorkArea, String> {
@@ -17716,15 +15888,9 @@ fn window_work_area(window: &WebviewWindow) -> Result<LogicalWorkArea, String> {
 
 fn window_work_area_with_fallback(
     primary: &WebviewWindow,
-    fallback: Option<&WebviewWindow>,
 ) -> Result<LogicalWorkArea, String> {
     if let Ok(area) = window_work_area(primary) {
         return Ok(area);
-    }
-    if let Some(fallback) = fallback {
-        if let Ok(area) = window_work_area(fallback) {
-            return Ok(area);
-        }
     }
     let monitor = primary
         .available_monitors()
@@ -17733,57 +15899,6 @@ fn window_work_area_with_fallback(
         .next()
         .ok_or_else(|| "no monitor".to_string())?;
     Ok(monitor_work_area(&monitor))
-}
-
-fn window_work_area_for_point(
-    window: &WebviewWindow,
-    x: f64,
-    y: f64,
-) -> Result<LogicalWorkArea, String> {
-    if !x.is_finite() || !y.is_finite() {
-        return window_work_area(window);
-    }
-
-    let monitors = window.available_monitors().map_err(|e| e.to_string())?;
-    let mut nearest: Option<(LogicalWorkArea, f64)> = None;
-
-    for monitor in monitors {
-        let area = monitor_work_area(&monitor);
-        let (pos, size, _) = area;
-        let left = pos.x;
-        let top = pos.y;
-        let right = pos.x + size.width;
-        let bottom = pos.y + size.height;
-
-        if x >= left && x <= right && y >= top && y <= bottom {
-            return Ok(area);
-        }
-
-        let dx = if x < left {
-            left - x
-        } else if x > right {
-            x - right
-        } else {
-            0.0
-        };
-        let dy = if y < top {
-            top - y
-        } else if y > bottom {
-            y - bottom
-        } else {
-            0.0
-        };
-        let distance = dx * dx + dy * dy;
-
-        match nearest {
-            Some((_, best_distance)) if best_distance <= distance => {}
-            _ => nearest = Some((area, distance)),
-        }
-    }
-
-    nearest
-        .map(|(area, _)| area)
-        .ok_or_else(|| "no monitor".to_string())
 }
 
 fn preferred_note_work_area(
@@ -17951,155 +16066,6 @@ fn resize_window_preserve_left_physical(
     }
 }
 
-fn edge_strip_y_store() -> &'static Mutex<Option<f64>> {
-    EDGE_STRIP_Y.get_or_init(|| Mutex::new(None))
-}
-
-fn get_saved_edge_strip_y() -> Option<f64> {
-    edge_strip_y_store().lock().ok().and_then(|value| *value)
-}
-
-fn set_saved_edge_strip_y(y: f64) {
-    if let Ok(mut value) = edge_strip_y_store().lock() {
-        *value = Some(y);
-    }
-}
-
-fn is_float_mode(mode: Option<&str>) -> bool {
-    matches!(mode, Some("float"))
-}
-
-fn position_side_edge(
-    app_handle: tauri::AppHandle,
-    height: f64,
-    y: Option<f64>,
-) -> Result<(), String> {
-    let edge = app_handle
-        .get_webview_window("edge")
-        .ok_or_else(|| "edge window not found".to_string())?;
-    let main = app_handle.get_webview_window("main");
-
-    let (work_pos, work_size, _) = window_work_area_with_fallback(&edge, main.as_ref())?;
-    let edge_x = work_pos.x + work_size.width - EDGE_WINDOW_WIDTH;
-    let edge_h = EDGE_STRIP_HEIGHT.min(work_size.height.max(1.0));
-    let default_y = work_pos.y + ((work_size.height - edge_h) / 2.0).max(0.0);
-    let max_y = work_pos.y + work_size.height - edge_h;
-    let raw_y = y.or_else(get_saved_edge_strip_y).unwrap_or(default_y);
-    let edge_y = clamp_f64(raw_y, work_pos.y, max_y.max(work_pos.y));
-    set_saved_edge_strip_y(edge_y);
-
-    // 侧边小条模式：系统窗口本身只保留小条的命中区域。
-    // 右键拖动时只改变 y，x 永远锁在屏幕最右侧。
-    edge.set_min_size(Some(LogicalSize::new(1.0, 1.0))).ok();
-    edge.set_size(LogicalSize::new(EDGE_WINDOW_WIDTH, edge_h))
-        .map_err(|e| e.to_string())?;
-    edge.set_position(LogicalPosition::new(edge_x, edge_y))
-        .map_err(|e| e.to_string())?;
-    edge.set_always_on_top(true).ok();
-    window_action(&edge, WindowAction::Show, "position_side_edge").map_err(|e| e.to_string())?;
-    let _ = height;
-    Ok(())
-}
-
-fn position_float_edge(
-    app_handle: tauri::AppHandle,
-    x: Option<f64>,
-    y: Option<f64>,
-) -> Result<(), String> {
-    let edge = app_handle
-        .get_webview_window("edge")
-        .ok_or_else(|| "edge window not found".to_string())?;
-    let main = app_handle.get_webview_window("main");
-
-    let (initial_work_pos, initial_work_size, factor) =
-        window_work_area_with_fallback(&edge, main.as_ref())?;
-    let current_pos = edge
-        .outer_position()
-        .ok()
-        .map(|pos| pos.to_logical::<f64>(factor));
-
-    let default_x = initial_work_pos.x + initial_work_size.width - FLOAT_TRIGGER_SIZE - 24.0;
-    let default_y = initial_work_pos.y + initial_work_size.height - FLOAT_TRIGGER_SIZE - 24.0;
-    let raw_x = x.or_else(|| current_pos.map(|p| p.x)).unwrap_or(default_x);
-    let raw_y = y.or_else(|| current_pos.map(|p| p.y)).unwrap_or(default_y);
-
-    let (work_pos, work_size, _) = if x.is_some() || y.is_some() {
-        window_work_area_for_point(
-            &edge,
-            raw_x + FLOAT_TRIGGER_SIZE / 2.0,
-            raw_y + FLOAT_TRIGGER_SIZE / 2.0,
-        )
-        .or_else(|_| Ok::<LogicalWorkArea, String>((initial_work_pos, initial_work_size, factor)))?
-    } else {
-        (initial_work_pos, initial_work_size, factor)
-    };
-
-    let max_x = work_pos.x + work_size.width - FLOAT_TRIGGER_SIZE;
-    let max_y = work_pos.y + work_size.height - FLOAT_TRIGGER_SIZE;
-    let next_x = clamp_f64(raw_x, work_pos.x, max_x.max(work_pos.x));
-    let next_y = clamp_f64(raw_y, work_pos.y, max_y.max(work_pos.y));
-
-    edge.set_min_size(Some(LogicalSize::new(1.0, 1.0))).ok();
-    edge.set_size(LogicalSize::new(FLOAT_TRIGGER_SIZE, FLOAT_TRIGGER_SIZE))
-        .map_err(|e| e.to_string())?;
-    edge.set_position(LogicalPosition::new(next_x, next_y))
-        .map_err(|e| e.to_string())?;
-    edge.set_always_on_top(true).ok();
-    window_action(&edge, WindowAction::Show, "position_float_edge").map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-fn position_edge(
-    app_handle: tauri::AppHandle,
-    height: f64,
-    mode: Option<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-) -> Result<(), String> {
-    let suppress_for_drawer = should_suppress_edge_window(
-        is_startup_close_locked(),
-        window_is_visible(&app_handle, "main"),
-    );
-    if is_anti_touch_locked() || suppress_for_drawer {
-        if let Some(edge) = app_handle.get_webview_window("edge") {
-            let _ = window_action(&edge, WindowAction::Hide, "position_edge");
-        }
-        return Ok(());
-    }
-
-    let result = if is_float_mode(mode.as_deref()) {
-        position_float_edge(app_handle.clone(), x, y)
-    } else {
-        position_side_edge(app_handle.clone(), height, y)
-    };
-    if result.is_ok() {
-        if let Some(edge) = app_handle.get_webview_window("edge") {
-            let _ = edge.emit("edge-shown", ());
-        }
-    }
-    result
-}
-
-#[tauri::command]
-fn show_edge(
-    app_handle: tauri::AppHandle,
-    height: f64,
-    mode: Option<String>,
-    x: Option<f64>,
-    y: Option<f64>,
-) -> Result<(), String> {
-    position_edge(app_handle, height, mode, x, y)
-}
-
-#[tauri::command]
-fn hide_edge(app_handle: tauri::AppHandle) -> Result<(), String> {
-    let edge = app_handle
-        .get_webview_window("edge")
-        .ok_or_else(|| "edge window not found".to_string())?;
-    window_action(&edge, WindowAction::Hide, "hide_edge").map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 fn show_snip_window(
     app_handle: tauri::AppHandle,
@@ -18111,7 +16077,6 @@ fn show_snip_window(
     let main = app_handle.get_webview_window("main");
     let anchor = app_handle
         .get_webview_window("main")
-        .or_else(|| app_handle.get_webview_window("edge"))
         .ok_or_else(|| "anchor window not found".to_string())?;
     let desktop = crate::snip_desktop::DesktopRect::union_bounds(
         anchor
@@ -18192,15 +16157,11 @@ fn hide_snip_window(app_handle: tauri::AppHandle) -> Result<(), String> {
 fn recover_after_snip(
     app_handle: tauri::AppHandle,
     restore_drawer: bool,
-    width: f64,
-    height: f64,
-    mode: Option<String>,
     background_path: Option<String>,
 ) -> Result<(), String> {
     let background_path = take_snip_background_path(background_path);
     clear_snip_frozen_frame();
     remove_snip_background_file(&app_handle, background_path.as_deref());
-    let _ = width;
     if let Some(snip) = app_handle.get_webview_window("snip") {
         let _ = window_action(&snip, WindowAction::Hide, "recover_after_snip");
         let _ = snip.set_position(LogicalPosition::new(-32000.0, -32000.0));
@@ -18215,8 +16176,6 @@ fn recover_after_snip(
             let _ = window_action(&main, WindowAction::Show, "recover_after_snip");
             let _ = main.emit("drawer-opened", ());
         }
-    } else {
-        show_edge(app_handle.clone(), height, mode, None, None)?;
     }
 
     if let Some(main) = app_handle.get_webview_window("main") {
@@ -18227,18 +16186,10 @@ fn recover_after_snip(
 }
 
 #[tauri::command]
-fn open_drawer(
-    app_handle: tauri::AppHandle,
-    width: f64,
-    height: f64,
-    mode: Option<String>,
-) -> Result<(), String> {
+fn open_drawer(app_handle: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
     if POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
         if let Some(main) = app_handle.get_webview_window("main") {
             let _ = window_action(&main, WindowAction::Hide, "open_drawer");
-        }
-        if let Some(edge) = app_handle.get_webview_window("edge") {
-            let _ = window_action(&edge, WindowAction::Hide, "open_drawer");
         }
         return Ok(());
     }
@@ -18248,40 +16199,37 @@ fn open_drawer(
             let _ = main.emit("drawer-closed", ());
             let _ = window_action(&main, WindowAction::Hide, "open_drawer");
         }
-        if let Some(edge) = app_handle.get_webview_window("edge") {
-            let _ = window_action(&edge, WindowAction::Hide, "open_drawer");
-        }
         return Ok(());
     }
 
     let main = app_handle
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
-    let edge = app_handle.get_webview_window("edge");
 
-    if is_main_workbench_active() {
+    let first_open = MAIN_STARTUP_PLACEMENT_PENDING.swap(false, Ordering::AcqRel);
+    if first_open || is_main_workbench_active() || is_startup_close_locked() {
         apply_main_workbench_mode(&main);
-        window_action(&main, WindowAction::Show, "open_drawer").map_err(|e| e.to_string())?;
-        let _ = main.emit("drawer-opened", ());
-        if let Some(edge_window) = edge {
-            let _ = window_action(&edge_window, WindowAction::Hide, "open_drawer");
+        if first_open {
+            if let Err(error) = center_main_window_at_startup(&main) {
+                eprintln!("main window startup placement failed: {error}");
+                let _ = main.center();
+            }
+            renderer_diagnostics::record_window_state(&main, "main_startup_bounds", "first_open");
         }
+        window_action(&main, WindowAction::Show, "open_drawer").map_err(|e| e.to_string())?;
+        if first_open {
+            set_startup_close_lock(0);
+        }
+        let _ = main.emit("drawer-opened", ());
         return Ok(());
     }
 
-    let (work_pos, work_size, factor) = if let Some(edge_window) = edge.as_ref() {
-        window_work_area_with_fallback(edge_window, Some(&main))?
-    } else {
-        window_work_area_with_fallback(&main, None)?
-    };
-
+    let (work_pos, work_size, factor) = window_work_area_with_fallback(&main)?;
     let w = width
-        .max(DRAWER_MIN_WIDTH)
-        .min((work_size.width - 40.0).max(DRAWER_MIN_WIDTH));
-    let desired_h = height
-        .max(DRAWER_MIN_HEIGHT)
-        .min(work_size.height.max(DRAWER_MIN_HEIGHT));
-    let mut h = desired_h;
+        .clamp(DRAWER_MIN_WIDTH, (work_size.width - 40.0).max(DRAWER_MIN_WIDTH))
+        .min(work_size.width);
+    let available_h = (work_size.height - DRAWER_EDGE_MARGIN * 2.0).max(1.0);
+    let h = height.clamp(DRAWER_MIN_HEIGHT.min(available_h), available_h);
     let max_x = work_pos.x + work_size.width - w;
     let max_y = work_pos.y + work_size.height - h;
 
@@ -18312,95 +16260,15 @@ fn open_drawer(
             clamp_f64(current_pos.x, work_pos.x, max_x.max(work_pos.x)),
             clamp_f64(current_pos.y, work_pos.y, max_y.max(work_pos.y)),
         )
-    } else if is_float_mode(mode.as_deref()) {
-        if let Some(edge_window) = edge.as_ref() {
-            let edge_pos = edge_window
-                .outer_position()
-                .ok()
-                .map(|pos| pos.to_logical::<f64>(factor));
-            let edge_size = edge_window
-                .outer_size()
-                .ok()
-                .map(|size| size.to_logical::<f64>(factor));
-
-            if let (Some(ep), Some(es)) = (edge_pos, edge_size) {
-                let left_x = ep.x - w - FLOAT_MARGIN;
-                let right_x = ep.x + es.width + FLOAT_MARGIN;
-                let chosen_x = if left_x >= work_pos.x {
-                    left_x
-                } else if right_x <= max_x {
-                    right_x
-                } else {
-                    left_x
-                };
-                let chosen_y = ep.y + es.height / 2.0 - h / 2.0;
-                (
-                    clamp_f64(chosen_x, work_pos.x, max_x.max(work_pos.x)),
-                    clamp_f64(chosen_y, work_pos.y, max_y.max(work_pos.y)),
-                )
-            } else {
-                (
-                    work_pos.x + work_size.width - w,
-                    work_pos.y + ((work_size.height - h) / 2.0).max(0.0),
-                )
-            }
-        } else {
-            (
-                work_pos.x + work_size.width - w,
-                work_pos.y + ((work_size.height - h) / 2.0).max(0.0),
-            )
-        }
     } else {
-        // 侧边小条模式：抽屉主体跟随小条的垂直中心展开。
-        // 如果小条靠近屏幕上下边缘，就自动降低抽屉高度，避免主体超出屏幕。
-        let edge_h = EDGE_STRIP_HEIGHT.min(work_size.height.max(1.0));
-        let default_center_y = work_pos.y + work_size.height / 2.0;
-        let strip_center_y = get_saved_edge_strip_y()
-            .map(|value| value + edge_h / 2.0)
-            .or_else(|| {
-                edge.as_ref().and_then(|edge_window| {
-                    let pos = edge_window
-                        .outer_position()
-                        .ok()
-                        .map(|pos| pos.to_logical::<f64>(factor));
-                    let size = edge_window
-                        .outer_size()
-                        .ok()
-                        .map(|size| size.to_logical::<f64>(factor));
-                    match (pos, size) {
-                        (Some(pos), Some(size)) => Some(pos.y + size.height / 2.0),
-                        _ => None,
-                    }
-                })
-            })
-            .unwrap_or(default_center_y);
-
-        let available_h = (work_size.height - DRAWER_EDGE_MARGIN * 2.0).max(1.0);
-        let min_h = DRAWER_MIN_HEIGHT.min(available_h);
-        let top_space = (strip_center_y - work_pos.y - DRAWER_EDGE_MARGIN).max(0.0);
-        let bottom_space =
-            (work_pos.y + work_size.height - DRAWER_EDGE_MARGIN - strip_center_y).max(0.0);
-        let max_centered_h = (top_space.min(bottom_space) * 2.0).max(1.0);
-
-        h = if max_centered_h >= min_h {
-            desired_h.min(max_centered_h).max(min_h).min(available_h)
-        } else {
-            desired_h.min(available_h).max(min_h)
-        };
-
-        let min_y = work_pos.y + DRAWER_EDGE_MARGIN.min((work_size.height - h).max(0.0) / 2.0);
-        let max_y = work_pos.y + work_size.height
-            - h
-            - DRAWER_EDGE_MARGIN.min((work_size.height - h).max(0.0) / 2.0);
-
-        (
-            work_pos.x + work_size.width - w,
-            clamp_f64(strip_center_y - h / 2.0, min_y, max_y.max(min_y)),
-        )
+        (max_x, work_pos.y + (work_size.height - h) / 2.0)
     };
 
-    main.set_min_size(Some(LogicalSize::new(DRAWER_MIN_WIDTH, DRAWER_MIN_HEIGHT)))
-        .ok();
+    main.set_min_size(Some(LogicalSize::new(
+        DRAWER_MIN_WIDTH.min(w),
+        DRAWER_MIN_HEIGHT.min(h),
+    )))
+    .ok();
     main.set_size(LogicalSize::new(w, h))
         .map_err(|e| e.to_string())?;
     main.set_position(LogicalPosition::new(x, y))
@@ -18408,11 +16276,6 @@ fn open_drawer(
     apply_main_workbench_mode(&main);
     window_action(&main, WindowAction::Show, "open_drawer").map_err(|e| e.to_string())?;
     let _ = main.emit("drawer-opened", ());
-
-    // 抽屉打开期间隐藏 edge，避免移动主体时经过触发器又重新展开。
-    if let Some(edge_window) = edge {
-        let _ = window_action(&edge_window, WindowAction::Hide, "open_drawer");
-    }
 
     Ok(())
 }
@@ -18422,32 +16285,23 @@ fn consume_post_install_launch(
     app_handle: tauri::AppHandle,
     width: f64,
     height: f64,
-    mode: Option<String>,
 ) -> Result<bool, String> {
     if !POST_INSTALL_LAUNCH_PENDING.swap(false, Ordering::AcqRel) {
         return Ok(false);
     }
 
     set_startup_close_lock(0);
-    open_drawer(app_handle, width, height, mode)?;
+    open_drawer(app_handle, width, height)?;
     Ok(true)
 }
 
 #[tauri::command]
-fn close_drawer(app_handle: tauri::AppHandle, mode: Option<String>) -> Result<(), String> {
+fn close_drawer(app_handle: tauri::AppHandle) -> Result<(), String> {
     let main = app_handle
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
 
-    let height = if let Ok(size) = main.outer_size() {
-        let factor = main.scale_factor().unwrap_or(1.0);
-        size.to_logical::<f64>(factor).height
-    } else {
-        800.0
-    };
-
-    // 在欢迎页显示期间，前端会设置一个短暂的后端关闭锁。
-    // 任何旧的 edge 预热、mouseleave 或定时器触发 close_drawer，都不能真的 hide 主窗口。
+    // Keep the main window available while the frontend is starting.
     if is_startup_close_locked() {
         apply_main_workbench_mode(&main);
         window_action(&main, WindowAction::Show, "close_drawer").map_err(|e| e.to_string())?;
@@ -18457,7 +16311,6 @@ fn close_drawer(app_handle: tauri::AppHandle, mode: Option<String>) -> Result<()
 
     let _ = main.emit("drawer-closed", ());
     window_action(&main, WindowAction::Hide, "close_drawer").map_err(|e| e.to_string())?;
-    position_edge(app_handle, height, mode, None, None).ok();
     Ok(())
 }
 
@@ -19156,99 +17009,6 @@ fn animate_current_window_resize(
     Ok(())
 }
 
-fn powershell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-#[cfg(target_os = "windows")]
-fn encode_powershell_script(script: &str) -> String {
-    use base64::{engine::general_purpose, Engine as _};
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    general_purpose::STANDARD.encode(bytes)
-}
-
-#[cfg(target_os = "windows")]
-fn show_windows_toast(title: &str, body: &str) -> Result<(), String> {
-    let title = title.trim().chars().take(96).collect::<String>();
-    let body = body.trim().chars().take(420).collect::<String>();
-    let title = if title.is_empty() {
-        "灵感抽屉".to_string()
-    } else {
-        title
-    };
-    let body = if body.is_empty() {
-        "你有新的日程提醒".to_string()
-    } else {
-        body
-    };
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-$title = {title}
-$body = {body}
-$xmlTitle = [System.Security.SecurityElement]::Escape($title)
-$xmlBody = [System.Security.SecurityElement]::Escape($body)
-$toastXml = @"
-<toast>
-  <visual>
-    <binding template="ToastGeneric">
-      <text>$xmlTitle</text>
-      <text>$xmlBody</text>
-    </binding>
-  </visual>
-</toast>
-"@
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-$doc = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new()
-$doc.LoadXml($toastXml)
-$toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($doc)
-$lastError = $null
-foreach ($appId in @('com.inspirationdrawer.app', 'Inspiration Drawer', 'Windows PowerShell')) {{
-  try {{
-    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
-    $notifier.Show($toast)
-    exit 0
-  }} catch {{
-    $lastError = $_
-  }}
-}}
-if ($lastError) {{ throw $lastError }}
-"#,
-        title = powershell_single_quote(&title),
-        body = powershell_single_quote(&body),
-    );
-    let encoded = encode_powershell_script(&script);
-    let mut cmd = SysCommand::new("powershell.exe");
-    hide_console_window(&mut cmd);
-    let output = cmd
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(if stderr.is_empty() { stdout } else { stderr })
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn show_windows_toast(_title: &str, _body: &str) -> Result<(), String> {
-    Err("system notifications are only wired for Windows right now".to_string())
-}
-
 fn inspiration_space_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(APP_USER_AGENT)
@@ -19357,11 +17117,6 @@ async fn inspiration_space_submit(
     parse_inspiration_space_response(response).await
 }
 
-#[tauri::command]
-fn show_system_notification(title: String, body: String) -> Result<(), String> {
-    show_windows_toast(&title, &body)
-}
-
 fn current_or_default_drawer_size(app: &tauri::AppHandle) -> (f64, f64) {
     app.get_webview_window("main")
         .and_then(|main| {
@@ -19382,7 +17137,7 @@ fn request_force_rescue(app: &tauri::AppHandle, reason: &'static str) {
     ANTI_TOUCH_LOCKED.store(0, Ordering::Relaxed);
 
     let (width, height) = current_or_default_drawer_size(app);
-    let opened = open_drawer(app.clone(), width, height, None);
+    let opened = open_drawer(app.clone(), width, height);
     renderer_diagnostics::record(app, "main", "main_reopen_drawer_layout", serde_json::json!({"reason": reason, "ok": opened.is_ok()}));
     if let Some(main) = app.get_webview_window("main") {
         let _ = renderer_diagnostics::restore_main_window(&main, reason);
@@ -19398,45 +17153,34 @@ fn window_is_visible(app: &tauri::AppHandle, label: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn schedule_startup_edge_rescue(app: tauri::AppHandle) {
+fn schedule_startup_drawer_rescue(app: tauri::AppHandle) {
     let _ = thread::spawn(move || {
         thread::sleep(Duration::from_millis(1800));
 
-        // During an overwrite install, the frontend owns the first stable open.
-        // Give WebView startup enough time before falling back to the edge trigger.
+        // Give the frontend time to finish restoring the window after installation.
         if POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(8200));
             POST_INSTALL_LAUNCH_PENDING.store(false, Ordering::Release);
         }
 
-        if is_anti_touch_locked()
-            || window_is_visible(&app, "main")
-            || window_is_visible(&app, "edge")
-        {
+        if is_anti_touch_locked() || window_is_visible(&app, "main") {
             return;
         }
 
-        // Frontend failed to show the startup drawer within the rescue window.
-        // Release the startup guard so the edge fallback can become visible.
-        set_startup_close_lock(0);
-
-        let height = app
-            .get_webview_window("main")
-            .and_then(|main| {
-                let factor = main.scale_factor().ok()?;
-                Some(main.outer_size().ok()?.to_logical::<f64>(factor).height)
-            })
-            .unwrap_or(800.0);
-
-        let _ = show_edge(app.clone(), height, None, None, None);
+        request_force_rescue(&app, "startup_drawer_rescue");
     });
 }
 
 fn main() {
     tauri::Builder::default()
         .manage(renderer_diagnostics::DiagnosticState::default())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            request_force_rescue(app, "second_instance_launch");
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let reason = if system_notification::queue_canvas_activation(app, &args) {
+                "canvas_notification"
+            } else {
+                "second_instance_launch"
+            };
+            request_force_rescue(app, reason);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
@@ -19521,15 +17265,31 @@ fn main() {
             commands::chat::chat_list_messages,
             commands::chat::chat_upsert_message,
             commands::chat::chat_upsert_attachment,
+            commands::chat::chat_read_text_attachment,
+            commands::chat::chat_read_attachment_page,
+            commands::chat::export::chat_export_workspace,
+            commands::chat::attachment_upload::chat_attachment_upload_begin,
+            commands::chat::attachment_upload::chat_attachment_upload_chunk,
+            commands::chat::attachment_upload::chat_attachment_upload_finish,
+            commands::chat::attachment_upload::chat_attachment_upload_cancel,
+            commands::chat_agent_knowledge::chat_agent_knowledge_import,
+            commands::chat_agent_knowledge::chat_agent_knowledge_import_attachment,
+            commands::chat_agent_knowledge::chat_agent_knowledge_remove,
+            commands::chat_agent_knowledge::chat_agent_knowledge_search,
+            commands::chat_agent_knowledge::chat_agent_knowledge_open,
+            commands::chat::chat_file_attachment_metadata,
+            commands::chat::chat_prepare_attachment_pdf,
             commands::chat::chat_upsert_tool_call,
             commands::chat::chat_get_summary,
             commands::chat::chat_upsert_summary,
             commands::chat::chat_migrate_legacy,
             commands::chat::chat_web_search,
+            public_page_source::chat_read_public_page_source,
             commands::chat_prototypes::chat_create_prototype,
             commands::chat_files::chat_create_file,
             commands::chat_files::chat_save_layered_psd,
             commands::chat_files::chat_copy_generated_file,
+            commands::chat_files::preview::chat_preview_document,
             browser_extension::browser_extension_get_status,
             browser_extension::browser_extension_begin_install,
             browser_extension::browser_extension_retry_pairing,
@@ -19543,24 +17303,31 @@ fn main() {
             commands::migration::rollback_to_json_mode,
             agent::agent_load_settings,
             agent::agent_save_settings,
-            agent::get_byok_unlock_status,
-            agent::activate_byok_unlock,
-            agent::deactivate_byok_unlock,
             agent::agent_openai_chat,
+            agent::desktop_harness::desktop_harness_chat,
+            agent::desktop_harness::dsh_turn::desktop_dsh_turn,
+            agent::desktop_harness::dsh_turn::desktop_dsh_steer,
+            agent::desktop_harness::dsh_turn::desktop_dsh_tool_result,
+            agent::desktop_harness::dsh_turn::desktop_dsh_cancel,
+            agent::desktop_harness::desktop_harness_computer_available,
+            agent::desktop_harness::desktop_harness_system_available,
+            agent::desktop_harness::desktop_harness_choose_project,
+            agent::desktop_harness::desktop_harness_store_chat_attachment,
+            agent::desktop_harness::dsh_turn::desktop_turn_changes,
+            agent::desktop_harness::desktop_harness_project,
+            agent::desktop_harness::desktop_harness_project_available,
+            agent::desktop_harness::local_video::desktop_harness_local_video,
+            agent::desktop_harness::desktop_harness_permission,
+            agent::desktop_harness::desktop_harness_local_tool,
+            agent::desktop_harness::desktop_harness_capability,
+            workbench_browser::workbench_browser_tab,
+            workbench_browser::workbench_browser_page_structure,
+            agent::desktop_harness::workbench_plugin_surface,
+            workbench_browser::workbench_pick_preview_file,
             agent::agent_analyze_inspiration,
             agent::agent_cancel_openai,
             agent::agent_ack_wallet_task,
             agent::agent_list_openai_models,
-            agent::agent_test_api_connection,
-            agent::agent_query_api_balance,
-            agent::agent_codex_status,
-            agent::agent_install_codex,
-            agent::agent_codex_start,
-            agent::agent_codex_restart,
-            agent::agent_codex_request,
-            agent::agent_codex_respond,
-            agent::agent_codex_stop,
-            agent::agent_open_auth_url,
             save_items,
             load_folders,
             save_folders,
@@ -19568,8 +17335,6 @@ fn main() {
             save_canvas_state,
             save_canvas_view_state,
             append_ai_debug_log,
-            load_ai_analysis_config,
-            save_ai_analysis_config,
             get_web_image_cache_dir,
             set_web_image_cache_dir,
             ensure_image_thumbnail_file,
@@ -19591,19 +17356,7 @@ fn main() {
             run_ffmpeg_quick_video_enhancement,
             get_network_proxy,
             set_network_proxy,
-            get_siliconflow_vision_models,
-            get_openai_compatible_models,
-            query_canvas_api_balance,
-            test_canvas_api_connection,
-            get_ai_json,
-            post_ai_json,
-            post_ai_text,
-            post_ai_image_edit,
-            upload_xais_reference_images,
             upload_wallet_reference_images,
-            get_ai_text,
-            get_ai_image_content,
-            check_newapi_reference_urls_ready,
             create_cloudflared_public_image_urls,
             stop_cloudflared_share,
             create_tmpfiles_public_image_urls,
@@ -19620,10 +17373,10 @@ fn main() {
             cache_web_image_to_dir,
             relocate_web_cache_file,
             describe_image_for_search_local_vlm,
-            describe_image_for_search,
             sys_update_bounds,
             set_topmost,
             set_main_workbench_active,
+            set_main_login_gate_active,
             sys_drag_window,
             snap_to_right,
             toggle_pin,
@@ -19690,13 +17443,13 @@ fn main() {
             complete_snip_selection,
             shortcut_config::get_shortcut,
             shortcut_config::update_shortcut,
-            refresh_edge_drop_targets,
             cancel_virtual_drop,
             get_auto_start,
             set_auto_start,
             copy_image,
             start_file_drag,
             copy_files_to_clipboard,
+            read_chat_clipboard_file_paths,
             set_startup_close_lock,
             consume_post_install_launch,
             set_anti_touch_lock,
@@ -19706,6 +17459,9 @@ fn main() {
             resize_drawer,
             resize_drawer_at_right,
             resize_drawer_anchored,
+            cmf::cmf_read_model,
+            cmf::cmf_models_installed,
+            cmf::cmf_read_bom,
             commands::design_memory::design_memory_get_settings,
             commands::design_memory::design_memory_set_enabled,
             commands::design_memory::design_memory_acquire_lease,
@@ -19718,9 +17474,6 @@ fn main() {
             commands::design_memory::design_memory_delete_source,
 
             resize_drawer_from_right,
-            position_edge,
-            show_edge,
-            hide_edge,
             show_snip_window,
             hide_snip_window,
             recover_after_snip,
@@ -19734,7 +17487,8 @@ fn main() {
             resize_current_window,
             animate_current_window_resize,
             cancel_current_window_resize_animation,
-            show_system_notification,
+            system_notification::show_system_notification,
+            system_notification::take_canvas_notification_activation,
             inspiration_space_list,
             inspiration_space_download,
             inspiration_space_submit,
@@ -19757,23 +17511,20 @@ fn main() {
 
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.set_shadow(false);
+                #[cfg(windows)]
+                if let Err(error) = set_main_taskbar_icon(&main) {
+                    eprintln!("main taskbar icon setup failed: {error}");
+                }
                 if let Err(error) = main_window_shape::install(&main) {
                     eprintln!("main window corner setup failed: {error}");
                 }
                 apply_main_workbench_mode(&main);
-                let _ = main.set_min_size(Some(tauri::LogicalSize::new(
-                    DRAWER_MIN_WIDTH,
-                    DRAWER_MIN_HEIGHT,
-                )));
             }
 
-            if let Some(edge) = app.get_webview_window("edge") {
-                let _ = edge.set_shadow(false);
-                let _ = edge.set_always_on_top(true);
-                let _ = edge.set_min_size(Some(tauri::LogicalSize::new(1.0, 1.0)));
-                let _ = position_edge(app.handle().clone(), 800.0, None, None, None);
+            if system_notification::queue_canvas_activation(app.handle(), &std::env::args().collect::<Vec<_>>()) {
+                request_force_rescue(app.handle(), "canvas_notification_startup");
             }
-            schedule_startup_edge_rescue(app.handle().clone());
+            schedule_startup_drawer_rescue(app.handle().clone());
 
             if let Some(snip) = app.get_webview_window("snip") {
                 let _ = snip.set_shadow(false);
@@ -19790,26 +17541,21 @@ fn main() {
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 let open_item =
-                    MenuItem::with_id(app, "open_drawer", "打开抽屉", true, None::<&str>)?;
-                let trigger_item =
-                    MenuItem::with_id(app, "toggle_trigger", "切换入口", true, None::<&str>)?;
+                    MenuItem::with_id(app, "open_drawer", "打开灵感harness", true, None::<&str>)?;
                 let theme_item =
                     MenuItem::with_id(app, "toggle_theme", "切换主题", true, None::<&str>)?;
                 let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
                 let tray_menu =
-                    Menu::with_items(app, &[&open_item, &trigger_item, &theme_item, &quit_item])?;
+                    Menu::with_items(app, &[&open_item, &theme_item, &quit_item])?;
 
                 let _ = TrayIconBuilder::new()
                     .icon(icon)
-                    .tooltip(if is_rhino_beta { "Inspiration Drawer · Rhino Beta" } else { "Inspiration drawer" })
+                    .tooltip(if is_rhino_beta { "Inspiration Drawer · Rhino Beta" } else { "灵感harness" })
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "open_drawer" => {
                             request_force_rescue(app, "tray_open_menu");
-                        }
-                        "toggle_trigger" => {
-                            let _ = app.emit("tray-toggle-trigger-mode", ());
                         }
                         "toggle_theme" => {
                             let _ = app.emit("tray-toggle-theme", ());

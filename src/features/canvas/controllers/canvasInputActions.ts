@@ -3,14 +3,13 @@ import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import React from 'react';
 import { type RoundedSelectOption } from '../../../components/RoundedSelect';
-import type { AiGatewayKind } from '../../agentModel';
 import { CANVAS_TEMPLATE_EXPORT_TYPE,CANVAS_TEMPLATE_EXPORT_VERSION,getCanvasAiPresetPrompt,normalizeCanvasAiPromptPreset,normalizeCanvasWorkflowTemplate } from '../../../services/canvasTemplateStorage';
 import { BufferItem } from '../../../types';
 import type { CanvasAiPromptPreset } from '../../../types/canvasWorkflow';
 import type { ConfirmDialogState } from '../../../types/dialogs';
 import type { CloudImageModelsResult } from '../../../types/license';
 import { CANVAS_AI_DEFAULT_ASPECT_RATIO } from '../../../utils/canvasAiAspectRatio';
-import { CANVAS_AI_DEFAULT_COUNT,CANVAS_AI_DEFAULT_IMAGE_RESOLUTION,CANVAS_AI_DEFAULT_OUTPUT_FORMAT,CANVAS_AI_DEFAULT_VIDEO_DURATION,CANVAS_AI_DEFAULT_VIDEO_RESOLUTION,canvasAiGatewayKindForProvider,getCanvasAiDefaultModel,getCanvasAiEndpointForRequest,getStoredCanvasAiApiKey,getStoredCanvasAiApiProvider,getStoredCanvasAiEndpoint,getStoredCanvasAiHeadersText,normalizeCanvasAiProvider,parseCanvasAiHeaders,parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
+import { CANVAS_AI_DEFAULT_COUNT,CANVAS_AI_DEFAULT_IMAGE_RESOLUTION,CANVAS_AI_DEFAULT_OUTPUT_FORMAT,CANVAS_AI_DEFAULT_VIDEO_DURATION,CANVAS_AI_DEFAULT_VIDEO_RESOLUTION,getCanvasAiDefaultModel,normalizeCanvasAiProvider,parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { isRemoteHttpImageSource,isXaisAttachmentImageRef } from '../../../utils/canvasImageData';
 import { assignCanvasImageFusionInputs } from '../../../utils/canvasImageFusion';
 import { canUseCanvasItemAsImageEnhancementInput,canUseCanvasItemAsWorkflowMaterial } from '../../../utils/canvasItemSelectors';
@@ -18,7 +17,7 @@ import { cloneDrawerValue,isDataMediaSourceValue } from '../../../utils/canvasSe
 import { CANVAS_AI_PROMPT_PRESETS,createCanvasImagePolicy,validateCanvasWorkflowTemplate } from '../../../utils/canvasWorkflowDefinitions';
 import { getCanvasWorkflowOutputSlotTemplates } from '../../../utils/canvasWorkflowRuntime';
 import { isCanvasAudioFileName } from '../../../utils/localMediaPaths';
-import { NEW_API_VIDEO_MODEL_DEFAULT,debugXaisImage2,getCanvasAiReferencePublicationMaxUrlLength,getCanvasAiVideoModelCandidates,getCanvasAiVideoProviderForModel,isOpenAiLikeCanvasAiProvider,normalizeNewApiVideoDurationForModel,orderCanvasAiReferenceSources,resolveCanvasAiReferenceProvider,supportsCanvasAiImageResolution } from '../../canvasAiImage';
+import { NEW_API_VIDEO_MODEL_DEFAULT,getCanvasAiReferencePublicationMaxUrlLength,getCanvasAiVideoModelCandidates,getCanvasAiVideoProviderForModel,isOpenAiLikeCanvasAiProvider,normalizeNewApiVideoDurationForModel,orderCanvasAiReferenceSources,resolveCanvasAiReferenceProvider,supportsCanvasAiImageResolution } from '../../canvasAiImage';
 import { getCanvasAiNodeAutoSize } from '../../canvasAiNodeLayout';
 import { type CanvasAiProvider,type CanvasImageItem,type CanvasItemBox,type CanvasWorkflowRuntime } from '../../canvasModel';
 import { getCanvasTemplateImportCandidates } from '../../canvasTemplateImport';
@@ -30,7 +29,7 @@ import { normalizeDesignAgentConfig } from '../../designAgentNode';
 import { formatReferenceUploadError,isReferenceUploadErrorText } from '../../referenceUploadError';
 import { canvasImageReferencesDisabled, isCanvasImageReferenceSource } from '../../canvasImageReferencePolicy';
 
-type canvasInputsActionContext = { kind: "oss" | "cloudflared" | "r2"; id: string; CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY: "drawer_cloudflared_disclaimer_accepted"; showUpdateLogRef: React.RefObject<boolean>; setShowUpdateLog: React.Dispatch<React.SetStateAction<boolean>>; getLatestFileCacheDir: () => Promise<string>; urls: string[]; shareId: string; getCanvasAiErrorSummary: (error?: string | null) => string; isCanvasAiLicenseManaged: boolean; effectiveCanvasAiProvider: CanvasAiProvider; canvasAiProvider: CanvasAiProvider; canvasAiApiKey: string; effectiveCanvasAiEndpoint: string; canvasAiEndpoint: string; effectiveCanvasAiGatewayKind: AiGatewayKind; effectiveCanvasAiApiProvider: string; canvasAiApiProvider: string; effectiveCanvasAiModel: string; canvasAiHeadersText: string; canvasItemsRef: React.RefObject<CanvasImageItem[]>; getCanvasImageInputBufferItemsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => BufferItem[]; prepareCanvasAiInputSource: (item: BufferItem, mode?: "stable" | "remote-first", delivery?: "auto" | "direct" | "remote-only", referenceFormat?: "any" | "jpeg") => Promise<{ source: string; remoteFallback: string | undefined; usedRemoteFirst: boolean; warning?: undefined; } | { source: string; remoteFallback: string | undefined; warning: unknown; usedRemoteFirst: boolean; }>; usedRemoteFirst: boolean; warning: {}; source: string; remoteFallback: string | undefined; publishLocalAiInputs: (sources: string[], preference?: "cloudflared-first" | "hosted-first" | "oss-only", maxUrlLength?: number) => Promise<{ urls: string[]; shareIds: TemporaryReferenceShare[]; }>; stopTemporaryReferenceShares: (shares: TemporaryReferenceShare[]) => Promise<void>; shareIds: TemporaryReferenceShare[]; uploadXaisReferenceInputs: (sources: string[], provider: CanvasAiProvider) => Promise<string[]>; uploadWalletReferenceInputs: (sources: string[], videoMedia?: boolean) => Promise<string[]>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; setIsCanvasWorkflowManagerOpen: React.Dispatch<React.SetStateAction<boolean>>; canvasAiPromptPresets: CanvasAiPromptPreset[]; openCanvasPresetEditor: () => void; setCanvasPresetEditorMode: React.Dispatch<React.SetStateAction<"create" | "manage">>; setCanvasPresetEditingId: React.Dispatch<React.SetStateAction<string>>; applyCanvasPresetDraft: (preset?: CanvasAiPromptPreset | null) => void; setSelectedCanvasPresetDeleteIds: React.Dispatch<React.SetStateAction<string[]>>; setIsCanvasPresetEditorOpen: React.Dispatch<React.SetStateAction<boolean>>; canvasPresetNameDraft: string; canvasPresetPromptDraft: string; showToast: (message: string) => void; canvasPresetEditorMode: "create" | "manage"; canvasPresetEditingId: string; setCustomCanvasAiPromptPresets: React.Dispatch<React.SetStateAction<CanvasAiPromptPreset[]>>; updateCanvasNodesForPreset: (preset: CanvasAiPromptPreset) => void; closeCanvasPresetEditor: () => void; setHiddenBuiltInCanvasAiPromptPresetIds: React.Dispatch<React.SetStateAction<string[]>>; setCanvasPresetNameDraft: React.Dispatch<React.SetStateAction<string>>; setCanvasPresetPromptDraft: React.Dispatch<React.SetStateAction<string>>; chooseCanvasTemplateImportFiles: () => Promise<string[]>; getCanvasTemplateImportPayload: (rawValue: unknown) => { presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; }; presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; materializeImportedCanvasWorkflows: (workflows: CanvasWorkflowTemplate[]) => Promise<CanvasWorkflowTemplate[]>; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; setCanvasWorkflowEditingId: React.Dispatch<React.SetStateAction<string>>; setCanvasWorkflowNameDraft: React.Dispatch<React.SetStateAction<string>>; setCanvasWorkflowHintDraft: React.Dispatch<React.SetStateAction<string>>; isCanvasModeRef: React.RefObject<boolean>; enterCanvasMode: () => void; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; x: number; y: number; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; imageSourceToDataUrl: (source: string, optimizeForAi?: boolean) => Promise<string>; selectedCanvasPresetDeleteIds: string[]; setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>; deleteCanvasAiPromptPresetIds: (presetIds: string[]) => void; closeConfirmDialog: () => void; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; getCanvasAiResolvedModel: (provider: CanvasAiProvider, model?: string | null, mediaType?: "image" | "video") => string; makeCanvasNodeId: (seed: string, kind?: string) => string; buildCanvasAiGeneratorNode: (pos: { x: number; y: number; }, preset?: CanvasAiPromptPreset, inputIds?: string[], mediaType?: "image" | "video") => CanvasImageItem; getSelectedCanvasImageFusionInputIds: () => string[]; getCanvasItemsBounds: (ids: string[]) => CanvasItemBox | null; buildCanvasImageFusionNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; updateCanvasSelection: (ids: string[]) => void; getSelectedCanvasAiInputIds: () => string[]; getSelectedFrameInterpolationInputIds: () => string[]; buildCanvasFrameInterpolationNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; getSelectedEnhancementInputIds: (mediaType: "image" | "video") => string[]; buildCanvasEnhancementNode: (pos: { x: number; y: number; }, mediaType: "image" | "video", inputIds?: string[]) => CanvasImageItem; };
+type canvasInputsActionContext = { kind: "oss" | "cloudflared" | "r2"; id: string; CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY: "drawer_cloudflared_disclaimer_accepted"; showUpdateLogRef: React.RefObject<boolean>; setShowUpdateLog: React.Dispatch<React.SetStateAction<boolean>>; getLatestFileCacheDir: () => Promise<string>; urls: string[]; shareId: string; getCanvasAiErrorSummary: (error?: string | null) => string; canvasAiProvider: CanvasAiProvider; canvasItemsRef: React.RefObject<CanvasImageItem[]>; getCanvasImageInputBufferItemsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => BufferItem[]; prepareCanvasAiInputSource: (item: BufferItem, mode?: "stable" | "remote-first", delivery?: "auto" | "direct" | "remote-only", referenceFormat?: "any" | "jpeg") => Promise<{ source: string; remoteFallback: string | undefined; usedRemoteFirst: boolean; warning?: undefined; } | { source: string; remoteFallback: string | undefined; warning: unknown; usedRemoteFirst: boolean; }>; usedRemoteFirst: boolean; warning: {}; source: string; remoteFallback: string | undefined; publishLocalAiInputs: (sources: string[], preference?: "cloudflared-first" | "hosted-first" | "oss-only", maxUrlLength?: number) => Promise<{ urls: string[]; shareIds: TemporaryReferenceShare[]; }>; stopTemporaryReferenceShares: (shares: TemporaryReferenceShare[]) => Promise<void>; shareIds: TemporaryReferenceShare[]; uploadWalletReferenceInputs: (sources: string[], videoMedia?: boolean) => Promise<string[]>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; setIsCanvasWorkflowManagerOpen: React.Dispatch<React.SetStateAction<boolean>>; canvasAiPromptPresets: CanvasAiPromptPreset[]; openCanvasPresetEditor: () => void; setCanvasPresetEditorMode: React.Dispatch<React.SetStateAction<"create" | "manage">>; setCanvasPresetEditingId: React.Dispatch<React.SetStateAction<string>>; applyCanvasPresetDraft: (preset?: CanvasAiPromptPreset | null) => void; setSelectedCanvasPresetDeleteIds: React.Dispatch<React.SetStateAction<string[]>>; setIsCanvasPresetEditorOpen: React.Dispatch<React.SetStateAction<boolean>>; canvasPresetNameDraft: string; canvasPresetPromptDraft: string; showToast: (message: string) => void; canvasPresetEditorMode: "create" | "manage"; canvasPresetEditingId: string; setCustomCanvasAiPromptPresets: React.Dispatch<React.SetStateAction<CanvasAiPromptPreset[]>>; updateCanvasNodesForPreset: (preset: CanvasAiPromptPreset) => void; closeCanvasPresetEditor: () => void; setHiddenBuiltInCanvasAiPromptPresetIds: React.Dispatch<React.SetStateAction<string[]>>; setCanvasPresetNameDraft: React.Dispatch<React.SetStateAction<string>>; setCanvasPresetPromptDraft: React.Dispatch<React.SetStateAction<string>>; chooseCanvasTemplateImportFiles: () => Promise<string[]>; getCanvasTemplateImportPayload: (rawValue: unknown) => { presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; }; presets: CanvasAiPromptPreset[]; workflows: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }[]; workflowInstances: { workflow: { builtin: boolean; id: string; label: string; hint: string; nodes: CanvasWorkflowNodeTemplate[]; userInput?: CanvasWorkflowUserInputConfig; createdAt?: number; }; runtime: CanvasWorkflowRuntime; }[]; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; materializeImportedCanvasWorkflows: (workflows: CanvasWorkflowTemplate[]) => Promise<CanvasWorkflowTemplate[]>; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; setCanvasWorkflowEditingId: React.Dispatch<React.SetStateAction<string>>; setCanvasWorkflowNameDraft: React.Dispatch<React.SetStateAction<string>>; setCanvasWorkflowHintDraft: React.Dispatch<React.SetStateAction<string>>; isCanvasModeRef: React.RefObject<boolean>; enterCanvasMode: () => void; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; x: number; y: number; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; imageSourceToDataUrl: (source: string, optimizeForAi?: boolean) => Promise<string>; selectedCanvasPresetDeleteIds: string[]; setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>; deleteCanvasAiPromptPresetIds: (presetIds: string[]) => void; closeConfirmDialog: () => void; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; getCanvasAiResolvedModel: (provider: CanvasAiProvider, model?: string | null, mediaType?: "image" | "video") => string; makeCanvasNodeId: (seed: string, kind?: string) => string; buildCanvasAiGeneratorNode: (pos: { x: number; y: number; }, preset?: CanvasAiPromptPreset, inputIds?: string[], mediaType?: "image" | "video") => CanvasImageItem; getSelectedCanvasImageFusionInputIds: () => string[]; getCanvasItemsBounds: (ids: string[]) => CanvasItemBox | null; buildCanvasImageFusionNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; updateCanvasSelection: (ids: string[]) => void; getSelectedCanvasAiInputIds: () => string[]; getSelectedFrameInterpolationInputIds: () => string[]; buildCanvasFrameInterpolationNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; getSelectedEnhancementInputIds: (mediaType: "image" | "video") => string[]; buildCanvasEnhancementNode: (pos: { x: number; y: number; }, mediaType: "image" | "video", inputIds?: string[]) => CanvasImageItem; };
 
 type TemporaryReferenceShare = {
   kind: 'oss' | 'cloudflared' | 'r2';
@@ -166,74 +165,20 @@ export const uploadWalletReferenceInputsImpl = async (ctx: Record<never, never>,
     if (cleanSources.length === 0) return [] as string[];
     let objectKeys: string[];
     try {
-      objectKeys = await invoke<string[]>('upload_wallet_reference_images', { sources: cleanSources, videoMedia });
+      objectKeys = await invoke<string[]>('upload_wallet_reference_images', { sources: cleanSources, ...(videoMedia ? { videoMedia: true } : {}) });
     } catch (error) {
       throw new Error(formatReferenceUploadError(error));
     }
     const output = (objectKeys || []).map(value => value.trim()).filter(value => value.startsWith(videoMedia ? 'reference-video-inputs/' : 'reference-images/'));
     if (output.length !== cleanSources.length) {
-      throw new Error('上传图片文件失败：服务器响应无效');
+      throw new Error(videoMedia ? '上传视频参考素材失败：服务器响应无效' : '上传图片文件失败：服务器响应无效');
     }
     return output;
 
 };
 
-export const uploadXaisReferenceInputsImpl = async (ctx: Pick<canvasInputsActionContext, 'canvasAiApiKey' | 'canvasAiApiProvider' | 'canvasAiEndpoint' | 'canvasAiHeadersText' | 'canvasAiProvider' | 'effectiveCanvasAiApiProvider' | 'effectiveCanvasAiEndpoint' | 'effectiveCanvasAiGatewayKind' | 'effectiveCanvasAiModel' | 'effectiveCanvasAiProvider' | 'isCanvasAiLicenseManaged'>, sources: string[], provider: CanvasAiProvider) => {
-  const { canvasAiApiKey, canvasAiApiProvider, canvasAiEndpoint, canvasAiHeadersText, canvasAiProvider, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiGatewayKind, effectiveCanvasAiModel, effectiveCanvasAiProvider, isCanvasAiLicenseManaged } = ctx;
-    const cleanSources = sources.map(source => source.trim()).filter(Boolean).slice(0, 8);
-    if (cleanSources.length === 0) return [] as string[];
-    const requestProvider = isCanvasAiLicenseManaged ? effectiveCanvasAiProvider : provider;
-    const apiKey = isCanvasAiLicenseManaged
-      ? ''
-      : (provider === canvasAiProvider ? canvasAiApiKey : getStoredCanvasAiApiKey(provider)).trim();
-    if (!apiKey && !isCanvasAiLicenseManaged) throw new Error('Please enter XAIS API Key first.');
-    const endpoint = getCanvasAiEndpointForRequest(
-      requestProvider,
-      isCanvasAiLicenseManaged
-        ? effectiveCanvasAiEndpoint
-        : provider === canvasAiProvider ? canvasAiEndpoint : getStoredCanvasAiEndpoint(provider)
-    );
-    const startedAt = Date.now();
-    try {
-      const refs = await invoke<string[]>('upload_xais_reference_images', {
-        endpoint,
-        apiKey,
-        gatewayKind: isCanvasAiLicenseManaged
-          ? effectiveCanvasAiGatewayKind
-          : canvasAiGatewayKindForProvider(provider),
-        provider: isCanvasAiLicenseManaged
-          ? effectiveCanvasAiApiProvider
-          : (provider === canvasAiProvider
-            ? canvasAiApiProvider
-            : getStoredCanvasAiApiProvider(provider)),
-        model: effectiveCanvasAiModel,
-        headers: isCanvasAiLicenseManaged
-          ? undefined
-          : parseCanvasAiHeaders(provider === canvasAiProvider
-            ? canvasAiHeadersText
-            : getStoredCanvasAiHeadersText(provider)),
-        sources: cleanSources,
-      });
-      const output = (refs || []).map(ref => ref.trim()).filter(Boolean);
-      debugXaisImage2('localAttachmentPreparation', {
-        sourceCount: cleanSources.length,
-        attachmentCount: output.length,
-        durationMs: Date.now() - startedAt,
-      });
-      return output;
-    } catch (error) {
-      debugXaisImage2('localAttachmentPreparationFailed', {
-        sourceCount: cleanSources.length,
-        durationMs: Date.now() - startedAt,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    }
-
-};
-
-export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActionContext, 'canvasAiProvider' | 'getCanvasAiErrorSummary' | 'getCanvasImageInputBufferItemsForNode' | 'prepareCanvasAiInputSource' | 'publishLocalAiInputs' | 'stopTemporaryReferenceShares' | 'uploadWalletReferenceInputs' | 'uploadXaisReferenceInputs'>, canvasItem: CanvasImageItem, mode: 'stable' | 'remote-first', delivery: 'auto' | 'direct' | 'remote-only', sourceItems: CanvasImageItem[], referenceFormat: 'any' | 'jpeg', publicationPreference: 'cloudflared-first' | 'hosted-first', portableWalletReferences: boolean, runtimeProvider?: CanvasAiProvider) => {
-  const { canvasAiProvider, getCanvasAiErrorSummary, getCanvasImageInputBufferItemsForNode, prepareCanvasAiInputSource, publishLocalAiInputs, stopTemporaryReferenceShares, uploadWalletReferenceInputs, uploadXaisReferenceInputs } = ctx;
+export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActionContext, 'canvasAiProvider' | 'getCanvasAiErrorSummary' | 'getCanvasImageInputBufferItemsForNode' | 'prepareCanvasAiInputSource' | 'publishLocalAiInputs' | 'stopTemporaryReferenceShares' | 'uploadWalletReferenceInputs'>, canvasItem: CanvasImageItem, mode: 'stable' | 'remote-first', delivery: 'auto' | 'direct' | 'remote-only', sourceItems: CanvasImageItem[], referenceFormat: 'any' | 'jpeg', publicationPreference: 'cloudflared-first' | 'hosted-first', portableWalletReferences: boolean, runtimeProvider?: CanvasAiProvider) => {
+  const { canvasAiProvider, getCanvasAiErrorSummary, getCanvasImageInputBufferItemsForNode, prepareCanvasAiInputSource, publishLocalAiInputs, stopTemporaryReferenceShares, uploadWalletReferenceInputs } = ctx;
     const provider = resolveCanvasAiReferenceProvider(
       runtimeProvider,
       canvasItem.ai?.provider ? normalizeCanvasAiProvider(canvasItem.ai.provider) : undefined,
@@ -242,10 +187,6 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
     const inputMode = isOpenAiLikeCanvasAiProvider(provider) ? 'stable' : mode;
     const useDirectLocalInputs = isOpenAiLikeCanvasAiProvider(provider) || delivery === 'direct';
     const requireRemoteInputs = delivery === 'remote-only';
-    const uploadXaisAttachmentInputs = !portableWalletReferences
-      && provider === 'xais-chat'
-      && requireRemoteInputs
-      && referenceFormat === 'jpeg';
     const inputImageItems = getCanvasImageInputBufferItemsForNode(canvasItem, sourceItems);
     const resultByInputIndex = new Map<number, string>();
     let usedRemoteFirst = false;
@@ -255,6 +196,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
       remoteFallback?: string;
       label: string;
       type: BufferItem['type'];
+      isAudio: boolean;
     }> = [];
     const temporaryShareIds: TemporaryReferenceShare[] = [];
     const failedItems: string[] = [];
@@ -263,6 +205,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
     const preparationErrors: string[] = [];
     for (const [inputIndex, inputItem] of inputImageItems.entries()) {
       const label = inputItem.name || inputItem.content || (inputItem.type === 'video' ? '参考视频' : '参考图');
+      const isAudio = inputItem.type === 'file' && isCanvasAudioFileName(inputItem.name || inputItem.path);
       try {
         const prepared = await prepareCanvasAiInputSource(inputItem, inputMode, delivery, referenceFormat);
         if (prepared.usedRemoteFirst) usedRemoteFirst = true;
@@ -281,8 +224,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
           continue;
         }
         if (isRemoteHttpImageSource(prepared.source)
-          && !uploadXaisAttachmentInputs
-          && !portableWalletReferences) {
+          && (!portableWalletReferences || inputItem.type === 'video' || isAudio)) {
           resultByInputIndex.set(inputIndex, prepared.source);
           continue;
         }
@@ -299,6 +241,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
           remoteFallback: prepared.remoteFallback,
           label,
           type: inputItem.type,
+          isAudio,
         });
       } catch (err) {
         console.warn('AI 节点参考图读取失败:', err);
@@ -320,27 +263,23 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
         });
       };
 
-      // Wallet videos and audio use durable uploads, independent of the desktop process.
       if (portableWalletReferences) {
-        const mediaItems = localInputsForCloudflared.filter(item => (
-          item.type === 'video'
-          || (item.type === 'file' && isCanvasAudioFileName(item.label))
-        ));
+        const mediaItems = localInputsForCloudflared.filter(item => item.type === 'video' || item.isAudio);
         if (mediaItems.length > 0) {
           try {
             const keys = await uploadWalletReferenceInputs(mediaItems.map(item => item.source), true);
             assignPreparedSourcesFor(mediaItems, keys);
           } catch (error) {
             preparationErrors.push(getCanvasAiErrorSummary(error instanceof Error ? error.message : String(error)));
-            mediaItems.forEach(item => {
-              if (item.remoteFallback) {
+            for (const item of mediaItems) {
+              if (item.remoteFallback && isRemoteHttpImageSource(item.remoteFallback)) {
                 resultByInputIndex.set(item.inputIndex, item.remoteFallback);
               } else {
                 failedItems.push(item.label);
                 if (item.type === 'video') failedVideoItems.push(item.label);
-                if (item.type === 'file' && isCanvasAudioFileName(item.label)) failedAudioItems.push(item.label);
+                if (item.isAudio) failedAudioItems.push(item.label);
               }
-            });
+            }
           }
           const mediaIndexes = new Set(mediaItems.map(item => item.inputIndex));
           for (let index = localInputsForCloudflared.length - 1; index >= 0; index -= 1) {
@@ -355,21 +294,8 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
       const assignPreparedSources = (sources: string[]) => {
         assignPreparedSourcesFor(localInputsForCloudflared, sources);
       };
-      if (provider === 'openai-compatible') {
+      if (!portableWalletReferences && provider === 'openai-compatible') {
         assignPreparedSources(localSources);
-      } else if (uploadXaisAttachmentInputs) {
-        try {
-          const refs = await uploadXaisReferenceInputs(localSources, provider);
-          if (refs.length !== localSources.length) {
-            throw new Error(`XAIS returned ${refs.length} references for ${localSources.length} inputs.`);
-          }
-          assignPreparedSources(refs);
-        } catch (err) {
-          preparationErrors.push(getCanvasAiErrorSummary(err instanceof Error ? err.message : String(err)));
-          failedItems.push(...localInputsForCloudflared.map(item => item.label));
-          failedVideoItems.push(...localInputsForCloudflared.filter(item => item.type === 'video').map(item => item.label));
-          failedAudioItems.push(...localInputsForCloudflared.filter(item => item.type === 'file' && isCanvasAudioFileName(item.label)).map(item => item.label));
-        }
       } else if (requireRemoteInputs) {
         try {
           if (portableWalletReferences) {
@@ -401,7 +327,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
             .filter(item => item.type === 'video' && !item.remoteFallback)
             .map(item => item.label);
           const failedLocalAudios = localInputsForCloudflared
-            .filter(item => item.type === 'file' && isCanvasAudioFileName(item.label) && !item.remoteFallback)
+            .filter(item => item.isAudio && !item.remoteFallback)
             .map(item => item.label);
           if (remoteFallbacks.length > 0) {
             console.warn('公网参考图发布失败，img2 改用原始公网 URL 兜底:', err);
@@ -414,7 +340,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
             console.warn('公网参考图发布失败，img2 不使用 base64 兜底，避免请求体过大:', err);
             failedItems.push(...localInputsForCloudflared.map(item => item.label));
             failedVideoItems.push(...localInputsForCloudflared.filter(item => item.type === 'video').map(item => item.label));
-            failedAudioItems.push(...localInputsForCloudflared.filter(item => item.type === 'file' && isCanvasAudioFileName(item.label)).map(item => item.label));
+            failedAudioItems.push(...localInputsForCloudflared.filter(item => item.isAudio).map(item => item.label));
           }
         }
       } else if (useDirectLocalInputs) {
@@ -427,7 +353,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
           } else {
             failedItems.push(item.label);
             if (item.type === 'video') failedVideoItems.push(item.label);
-            if (item.type === 'file' && isCanvasAudioFileName(item.label)) failedAudioItems.push(item.label);
+            if (item.isAudio) failedAudioItems.push(item.label);
           }
         });
       } else {
@@ -457,7 +383,7 @@ export const getCanvasImageInputsForNodeImpl = async (ctx: Pick<canvasInputsActi
             console.warn('cloudflared 参考图发布失败，且没有可用兜底源:', err);
             failedItems.push(...localInputsForCloudflared.map(item => item.label));
           failedVideoItems.push(...localInputsForCloudflared.filter(item => item.type === 'video').map(item => item.label));
-          failedAudioItems.push(...localInputsForCloudflared.filter(item => item.type === 'file' && isCanvasAudioFileName(item.label)).map(item => item.label));
+          failedAudioItems.push(...localInputsForCloudflared.filter(item => item.isAudio).map(item => item.label));
           }
         }
       }
@@ -831,7 +757,7 @@ export const deleteSelectedCanvasPromptPresetsImpl = (ctx: Pick<canvasInputsActi
             deleteCanvasAiPromptPresetIds(selectedIds);
             closeConfirmDialog();
           },
-          className: 'rounded-[16px] bg-red-500 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-red-600',
+          tone: 'danger',
         },
       ],
     });
@@ -905,7 +831,7 @@ export const buildCanvasAiGeneratorNodeImpl = (ctx: Pick<canvasInputsActionConte
         provider,
         model,
         providerChannelId: isVideo ? defaultVideoCandidates[0]?.providerChannelId : defaultImageChoice?.providerChannelId,
-        credentialSource: isVideo ? canvasAiCredentialSource : defaultImageChoice?.source,
+        credentialSource: defaultImageChoice?.source || canvasAiCredentialSource,
         providerCandidates: isVideo
           ? defaultVideoCandidates.length > 0 ? defaultVideoCandidates : undefined
           : defaultImageChoice?.providerCandidates,

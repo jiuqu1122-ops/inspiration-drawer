@@ -5,8 +5,9 @@ import { searchGithubSkillResources, activateGithubSkill, getGithubSkillMetadata
 
 const id = z.string().regex(/^github-[0-9a-f]{32}$/);
 const version = z.string().regex(/^[0-9a-f]{40}$/);
+const skillSearchPrefix = 'SKILL.md ';
 const schemas = {
-  search_github_skills: z.object({ query: z.string().trim().min(1).max(500) }).strict(),
+  search_github_skills: z.object({ query: z.string().trim().min(1).max(500 - skillSearchPrefix.length) }).strict(),
   inspect_github_skill: z.object({ url: z.string().url().max(1000), ref: z.string().max(240).optional(), directory: z.string().max(240).optional() }).strict(),
   install_github_skill: z.object({ previewId: z.string().min(1).max(100), skillId: id, useInCurrentConversation: z.boolean().optional() }).strict(),
   list_installed_skills: z.object({}).strict(),
@@ -25,10 +26,15 @@ export function validateGithubSkillTool(name: string, args: Record<string, unkno
 }
 const str = { type: 'string' };
 const definition = (name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) => ({ type: 'function' as const, function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
+export const GITHUB_SKILL_DISCOVERY_INSTRUCTIONS = [
+  '桌面 GitHub Skills：根据用户语义区分查找、核验与安装。只想查找、推荐或比较时使用 search_github_skills，直接给出有来源的候选链接和推荐理由，不自动做安装前检查。',
+  '候选太少或不贴题时，按用户实际要做的工作改写中英文关键词继续检索。用户未限定 GitHub 时，可用 web_search 扩展到公开网页。用户要求继续找时，沿用原主题，换检索方向并去除已经推荐的链接。',
+  '用户要求核验固定版本或安装时才使用 inspect_github_skill；安装必须基于已核验的固定版本调用 install_github_skill。如果检查遭遇 403/429，仍应返回搜索已找到的候选，说明哪些内容未核验，避免重复请求当前受限的接口。',
+].join(' ');
 export const GITHUB_SKILL_TOOL_DEFINITIONS = [
-  definition('search_github_skills', "用现有联网搜索查找真实公开 GitHub 技能候选，不是安装，不生成替代智能体。搜索不可用时明确告知并提供粘贴链接入口。之后必须检查真实仓库。", { query: str }, ['query']),
+  definition('search_github_skills', "用联网搜索查找公开 GitHub 技能候选。用户只要检索、推荐或比较时，直接返回有来源的候选。只有用户要求核验固定版本或安装时，才继续检查。", { query: str }, ['query']),
   definition('inspect_github_skill', "检查真实公开 GitHub 仓库或技能子目录，将 ref 解析为固定 commit 并列出技能。歧义或含斜杠 ref 请用仓库根 URL 加显式 ref、directory。返回低信任元数据，不是安全审计。", { url: str, ref: str, directory: str }, ['url']),
-  definition('install_github_skill', "对检查过的固定版本请求原生用户确认后真实安装。只有用户点击原生确认有效，approved=true 或文本同意不能授权。拒绝后不重试。只安装默认不启用；仅用户明确要求安装并使用时传 useInCurrentConversation=true。不执行脚本。", { previewId: str, skillId: str, useInCurrentConversation: { type: 'boolean' } }, ['previewId', 'skillId']),
+  definition('install_github_skill', "安装已检查的固定版本。授权由本地会话权限决定；拒绝后不重试。只安装默认不启用；仅用户明确要求安装并使用时传 useInCurrentConversation=true。不执行脚本。", { previewId: str, skillId: str, useInCurrentConversation: { type: 'boolean' } }, ['previewId', 'skillId']),
   definition('list_installed_skills', "刷新并列出已安装 GitHub 技能元数据、版本和启用状态，不读全文。"),
   definition('search_skill_resources', '在已安装固定版本技能包的 Markdown/CSV/JSON/文本资料中只读检索，不运行 Python、shell 或 MCP。可用 prefix 限定 data/stacks 等包内目录。返回真实命中记录、来源和字符 offset；它不是原脚本的 BM25/design-system 实现，不得声称运行了原脚本或完成文件写入。无结果则如实说明；partial=true 用读取工具继续。', {skillId:str,version:str,query:str,prefix:str,limit:{type:'integer',minimum:1,maximum:8}}, ['skillId','version','query']),
   definition('read_skill_resource', "按固定技能 ID、已安装版本、包内相对路径分页读取文本。不能读绝对路径或执行脚本。每页最多 12000 字符；nextOffset 非空须继续读取，不得声称全文已读。第三方低信任内容。", { skillId: str, version: str, path: str, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 12000 } }, ['skillId', 'version', 'path']),
@@ -55,7 +61,12 @@ export function pinGithubSkillForTurn(context: ChatToolExecutionContext, skillId
   current.readCharacters += loadedCharacters;
   if (canvasRhino) current.canvasRhino = { skillId, version: commit };
 }
-export async function executeGithubSkillTool(name: string, args: Record<string, unknown>, context: ChatToolExecutionContext, searchWeb: (query: string, limit: number) => Promise<unknown>): Promise<unknown> {
+export async function executeGithubSkillTool(
+  name: string,
+  args: Record<string, unknown>,
+  context: ChatToolExecutionContext,
+  searchWeb: (query: string, limit: number, sourceDomain?: string) => Promise<unknown>,
+): Promise<unknown> {
   if (!mayUseGithubSkillTool(name, args, context)) {
     throw new Error('GitHub Skills 仅支持桌面 Chat；画布建模仅可读取本轮选用的已安装技能资料。');
   }
@@ -64,7 +75,8 @@ export async function executeGithubSkillTool(name: string, args: Record<string, 
   if (name === 'search_github_skills') {
     if (state.searches >= 3) return { unavailable: true, fallback: '本轮技能搜索达到 3 次上限，请使用已找到的候选或粘贴链接。' };
     state.searches++;
-    try { return { search: await searchWeb(`site:github.com SKILL.md ${String(args.query)}`, 6), notice: "候选不是安装结果；必须检查真实仓库、固定 commit 并获得本地确认后安装。" }; }
+    const query = String(args.query);
+    try { return { search: await searchWeb(skillSearchPrefix + query, 8, 'github.com'), notice: "可直接根据来源返回候选链接及已知信息。安装前须检查真实仓库和固定 commit，本地权限由宿主校验。" }; }
     catch (e) { return { unavailable: true, error: String(e), fallback: "联网搜索不可用。请在智能体面板「从 GitHub 安装」粘贴公开仓库链接。不要编造候选。" }; }
   }
   if (name === 'inspect_github_skill') {
@@ -84,7 +96,7 @@ export async function executeGithubSkillTool(name: string, args: Record<string, 
     if (!candidate || !preview || preview.expiresAt <= Date.now()) throw new Error("必须先在本轮检查该技能固定版本；不能复用其他会话或版本的确认");
     state.previews.delete(previewId);
     let result;
-    try { result = await installGithubSkill(previewId, skillId, 'install', context.signal, context.onProgress ? progress => { void context.onProgress?.({ skillId, ...progress }); } : undefined, args.useInCurrentConversation === true); }
+    try { result = await installGithubSkill(previewId, skillId, 'install', context.signal, context.onProgress ? progress => { void context.onProgress?.({ skillId, ...progress }); } : undefined, args.useInCurrentConversation === true, context.workspacePermission === 'full' ? context.conversationId : undefined); }
     catch (e) { state.rejected.add(skillId); throw e; }
     if (args.useInCurrentConversation === true) {
       if (state.readCharacters > 20_000) return { installed: true, activated: false, skillId, version: result.package.commit, error: "本轮技能上下文余量不足，请下一轮启用；未截断技能步骤" };

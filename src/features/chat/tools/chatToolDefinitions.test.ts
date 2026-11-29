@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
-import { CHAT_TOOL_DEFINITIONS, getChatToolDefinitions, isChatAgentCreationFollowup, isChatAgentCreationRequest, resolveDirectVisualTool, shouldComposeImageVariants, shouldDirectGenerateImage, shouldExposeBatchImageOperation, shouldExposeChatTools, shouldExposeWebSearch, shouldUseIndependentImageVariants } from './chatToolDefinitions';
+import { CHAT_TOOL_DEFINITIONS, getChatToolDefinitions, isChatAgentCreationFollowup, isChatAgentCreationRequest, resolveDirectVisualTool, shouldComposeImageVariants, shouldDirectGenerateImage, shouldExposeBatchImageOperation, shouldExposeChatTools, shouldUseIndependentImageVariants } from './chatToolDefinitions';
 
 const imageToolNames = ['generate_image', 'generate_image_variants', 'edit_image'];
 
 describe('Chat tool exposure', () => {
   it('exposes canvas tools for an active agent even when the user refers to its instructions briefly', () => {
-    expect(getChatToolDefinitions('按这个智能体继续', false, false, false, 0, true)
+    expect(getChatToolDefinitions('按这个智能体继续', false, true, 0, true)
       .map(tool => tool.function.name)).toContain('create_workflow');
   });
   it.each(['出ppt', '出 PPTX', '输出ppt', '帮我出一份调研PPT'])('offers the real file tool for short delivery wording: %s', text => {
@@ -109,7 +109,7 @@ describe('Chat tool exposure', () => {
       user, assistant,
       { ...user, id: 'user-2', content: '负责产品外观分析', createdAt: 3 },
     ], '负责产品外观分析')).toBe(true);
-    expect(getChatToolDefinitions('负责产品外观分析', false, false, false, 0, false, true)
+    expect(getChatToolDefinitions('负责产品外观分析', false, true, 0, false, true)
       .map(tool => tool.function.name)).toContain('create_agent');
     expect(isChatAgentCreationFollowup([user, assistant], '算了')).toBe(false);
     expect(isChatAgentCreationFollowup([user, assistant], '先别创建了，帮我做个封面')).toBe(false);
@@ -226,8 +226,7 @@ describe('Chat tool exposure', () => {
     const tools = getChatToolDefinitions(
       '分析这张建筑参考图的视觉特点\n我想要红色宫墙的视觉效果，同样保留以上对话的特点，建筑不要纹理太复杂',
       false,
-      false,
-      false,
+      true,
       1,
     ).map(tool => tool.function.name);
     expect(tools).toContain('generate_image');
@@ -257,7 +256,7 @@ describe('Chat tool exposure', () => {
     expect(shouldExposeBatchImageOperation('帮我给这几张产品图排一下版，要有简单的英文说明', 6)).toBe(true);
     expect(shouldExposeBatchImageOperation('把水印去掉', 6)).toBe(true);
     expect(shouldExposeBatchImageOperation('把每张都换成白色背景', 1)).toBe(false);
-    const tools = getChatToolDefinitions('把每张都换成白色背景', false, false, false, 3)
+    const tools = getChatToolDefinitions('把每张都换成白色背景', false, true, 3)
       .map(tool => tool.function.name);
     expect(tools).toContain('batch_image_operation');
     expect(tools).toContain('generate_image');
@@ -289,7 +288,7 @@ describe('Chat tool exposure', () => {
 
   it('keeps combined-reference requests on ordinary image generation tools', () => {
     expect(shouldExposeBatchImageOperation('参考这几张图做一个新的设计', 3)).toBe(false);
-    const tools = getChatToolDefinitions('参考这几张图做一个新的设计', false, false, false, 3)
+    const tools = getChatToolDefinitions('参考这几张图做一个新的设计', false, true, 3)
       .map(tool => tool.function.name);
     expect(tools).toContain('generate_image');
     expect(tools).not.toContain('batch_image_operation');
@@ -302,7 +301,7 @@ describe('Chat tool exposure', () => {
       '开始制作吧',
     ].join('\n');
     expect(shouldExposeBatchImageOperation(text, 3)).toBe(true);
-    const tools = getChatToolDefinitions(text, false, false, false, 3)
+    const tools = getChatToolDefinitions(text, false, true, 3)
       .map(tool => tool.function.name);
     expect(tools).toContain('batch_image_operation');
     expect(tools).toContain('generate_image');
@@ -312,31 +311,28 @@ describe('Chat tool exposure', () => {
     const tools = getChatToolDefinitions(
       '整理成一份产品设计作品集，帮我排版并添加英文说明\n开始做吧',
       false,
-      false,
-      false,
+      true,
       6,
     ).map(tool => tool.function.name);
     expect(tools).toContain('generate_image');
     expect(tools).toContain('batch_image_operation');
   });
 
-  it('exposes web search for explicit current-information requests or when enabled', () => {
-    expect(shouldExposeWebSearch('联网查一下今天的 AI 新闻')).toBe(true);
-    expect(getChatToolDefinitions('hello', false, true).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
-    expect(getChatToolDefinitions('hello', false, false).map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
-    expect(getChatToolDefinitions('current news', false, true, true).map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
+  it('offers web search on ordinary turns and removes it when the turn budget is exhausted', () => {
+    expect(getChatToolDefinitions('hello').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
+    expect(getChatToolDefinitions('current news', false, false).map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
   });
 
   it('always exposes image capabilities for model-side intent classification', () => {
-    expect(getChatToolDefinitions('ordinary text query').map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
+    expect(getChatToolDefinitions('ordinary text query').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
   });
 
   it('exposes file creation on request while leaving visual intent to the model', () => {
     expect(getChatToolDefinitions('帮我生成一份可以下载的 Word 报告').map(tool => tool.function.name))
-      .toEqual(['create_ui_prototype', 'create_file', ...imageToolNames]);
+      .toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
     expect(getChatToolDefinitions('帮我做个 Excel 表格').map(tool => tool.function.name))
-      .toEqual(['create_ui_prototype', 'create_file', ...imageToolNames]);
-    expect(getChatToolDefinitions('write a report').map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
+      .toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions('write a report').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
   });
 });
 
@@ -354,7 +350,7 @@ describe('Chat PPTX file tool', () => {
     maxItems?: number;
     default?: unknown;
   };
-  const presentationTools = ['create_file', 'generate_image', 'generate_image_variants'];
+  const presentationTools = ['web_search', 'create_file', 'generate_image', 'generate_image_variants'];
   const parameters = fileTool.function.parameters as Schema;
   const properties = parameters.properties!;
   const presentation = properties.presentation;
@@ -370,18 +366,21 @@ describe('Chat PPTX file tool', () => {
     expect(fileTool.function.description).toContain('可编辑幻灯片');
   });
 
-  it('keeps the original XLSX sheet contract unchanged', () => {
-    expect(properties.sheets).toEqual({
-      type: ['array', 'null'], description: '仅 XLSX 使用。第一行应为表头。',
-      items: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          rows: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean', 'null'] } } },
-        },
-        required: ['name', 'rows'], additionalProperties: false,
-      },
-    });
+  it('preserves scalar XLSX cells and advertises only an explicitly tagged formula object', () => {
+    const tool = getChatToolDefinitions('生成一份 Excel 表格').find(t => t.function.name === 'create_file');
+    const sheets = JSON.parse(JSON.stringify(tool!.function.parameters)).properties.sheets;
+    expect(sheets).toMatchObject({ type: ['array', 'null'], items: {
+      type: 'object', required: ['name', 'rows'], additionalProperties: false,
+      properties: { name: { type: 'string' }, rows: { type: 'array', items: { type: 'array' } } },
+    } });
+    expect(sheets.items.properties.rows.items.items.anyOf).toEqual([
+      { type: ['string', 'number', 'boolean', 'null'] },
+      { type: 'object', additionalProperties: false, required: ['type', 'formula'], properties: {
+        type: { type: 'string', enum: ['formula'] },
+        formula: { type: 'string', minLength: 1, maxLength: 8192, description: expect.any(String) },
+      } },
+    ]);
+    expect(sheets.description).toContain('普通字符串');
   });
 
   it('requires presentation and slide titles, bounds requests to 40, and rejects undeclared payload fields', () => {
@@ -436,7 +435,7 @@ describe('Chat PPTX file tool', () => {
     'Make a presentation with three different image layouts',
     '参考这些图做三种不同设计方向\n制作PPT',
   ])('offers optional illustration tools without forcing presentation composition into the image fallback: %s', text => {
-    expect(getChatToolDefinitions(text, true, false, false, 3, true).map(tool => tool.function.name)).toEqual(presentationTools);
+    expect(getChatToolDefinitions(text, true, true, 3, true).map(tool => tool.function.name)).toEqual(presentationTools);
     expect(shouldExposeChatTools(text, true)).toBe(false);
     expect(shouldDirectGenerateImage(text)).toBe(false);
     expect(shouldExposeBatchImageOperation(text, 3)).toBe(false);
@@ -448,7 +447,7 @@ describe('Chat PPTX file tool', () => {
   it.each([
     '给我文件', '请给我可下载的文件', 'Give me the file', 'Export a downloadable file',
   ])('does not automatically execute image tools for a formatless file follow-up: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
   });
 
   it.each([
@@ -463,7 +462,7 @@ describe('Chat PPTX file tool', () => {
     'Create a PowerPoint without AI-generated images',
     '生成PPT，不使用AI生图', '生成PPT，不要额外调用AI生图',
   ])('suppresses optional AI illustration tools when the user opts out: %s', text => {
-    expect(getChatToolDefinitions(text, true, false, false, 3, true).map(tool => tool.function.name)).toEqual(['create_file']);
+    expect(getChatToolDefinitions(text, true, true, 3, true).map(tool => tool.function.name)).toEqual(['web_search', 'create_file']);
     expect(resolveDirectVisualTool(text, true, 3)).toBeNull();
     expect(shouldUseIndependentImageVariants(text)).toBe(false);
     expect(shouldComposeImageVariants(text)).toBe(false);
@@ -483,7 +482,7 @@ describe('Chat PPTX file tool', () => {
       '把每张附件分别放进幻灯片，生成纯文字PPT',
       '把每张附件分别放进幻灯片，生成PPT，只用附件',
     ]) {
-      const tools = getChatToolDefinitions(request, true, false, false, imageCount, true)
+      const tools = getChatToolDefinitions(request, true, true, imageCount, true)
         .map(tool => tool.function.name);
       expect(tools).toContain('create_file');
       expect(tools).not.toContain('batch_image_operation');
@@ -495,13 +494,13 @@ describe('Chat PPTX file tool', () => {
   it('keeps explicit batch-only image work available outside presentation requests', () => {
     const request = '把每张图片都换成白色背景';
     expect(shouldExposeBatchImageOperation(request, 3)).toBe(true);
-    expect(getChatToolDefinitions(request, false, false, false, 3)
+    expect(getChatToolDefinitions(request, false, true, 3)
       .map(tool => tool.function.name)).toContain('batch_image_operation');
   });
 
-  it('retains explicit web search settings on a presentation request', () => {
-    expect(getChatToolDefinitions('制作演示文稿', false, true).map(tool => tool.function.name)).toEqual(['web_search', ...presentationTools]);
-    expect(getChatToolDefinitions('制作演示文稿', false, true, true).map(tool => tool.function.name)).toEqual(presentationTools);
+  it('offers web search for presentations while the turn has search budget', () => {
+    expect(getChatToolDefinitions('制作演示文稿').map(tool => tool.function.name)).toEqual(presentationTools);
+    expect(getChatToolDefinitions('制作演示文稿', false, false).map(tool => tool.function.name)).toEqual(presentationTools.slice(1));
   });
 
   it.each([
@@ -509,7 +508,7 @@ describe('Chat PPTX file tool', () => {
     '生成一份PPT，只要大纲', 'Create a PowerPoint outline',
     '生成一份PPT，先只给大纲，不要制作文件', '不要生成PPT',
   ])('does not expose file creation for advice, outline-only work, or cancellation: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
     expect(resolveDirectVisualTool(text)).toBeNull();
   });
 
@@ -523,11 +522,11 @@ describe('Chat PPTX file tool', () => {
     '帮我生成一份可以下载的 Word 报告', '帮我做个 Excel 表格', '帮我生成 PDF 文件',
     '帮我导出 CSV', '生成 JSON 文件', '创建 Markdown 文件', '给我 TXT 文件',
   ])('keeps existing non-PPT format exposure intact: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
   });
 
   it('keeps PPTX optional for other formats and survives provider JSON serialization', () => {
-    const providerTool = JSON.parse(JSON.stringify(getChatToolDefinitions('生成一份PPT')[0]));
+    const providerTool = JSON.parse(JSON.stringify(getChatToolDefinitions('生成一份PPT').find(tool => tool.function.name === 'create_file')));
     expect(providerTool).toEqual(fileTool);
     expect(providerTool.function.parameters.required).not.toContain('presentation');
     expect(providerTool.function.parameters.properties.presentation.properties.slides.items.properties.bullets.default).toEqual([]);
@@ -542,7 +541,7 @@ describe('HTML artifact capability', () => {
     expect(tools.find(tool => tool.function.name === 'create_file')!.function.description).toContain('内联 CSS/JS');
   });
   it('retains file creation for semantic follow-ups on an existing HTML document', () => {
-    expect(getChatToolDefinitions('左边窄一点，加上切换按钮', false, false, false, 0, false, false, '左边窄一点，加上切换按钮', false, true)
+    expect(getChatToolDefinitions('左边窄一点，加上切换按钮', false, true, 0, false, false, '左边窄一点，加上切换按钮', false, true)
       .map(tool => tool.function.name)).toContain('create_file');
   });
 });

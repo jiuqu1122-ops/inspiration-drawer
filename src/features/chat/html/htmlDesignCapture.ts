@@ -55,22 +55,86 @@ export function installHtmlDesignCapture() {
         }
         return undefined;
       };
+      // These helpers are serialized with the sandbox installer; they must stay self-contained.
+      const isControl = (el: Element): el is HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement =>
+        el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement;
+      const isPrivateControl = (el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, style: CSSStyleDeclaration) => {
+        if (el instanceof HTMLInputElement && ['password', 'file', 'email', 'tel'].includes(el.type)) return true;
+        const masking = style.getPropertyValue('-webkit-text-security');
+        if ((masking && masking !== 'none') || el.closest('[data-sensitive]:not([data-sensitive="false"])')) return true;
+        // A specific autofill purpose describes personal/credential data (including OTP and cc-*).
+        const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+        if (autocomplete.some(t => t && t !== 'on' && t !== 'off' && !t.startsWith('section-'))) return true;
+        const label = Array.from(el.labels || [], item => item.innerText).join(' ');
+        const hint = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder'), label].join(' ')
+          .replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+        return /\b(?:password|passwd|passphrase|passcode|pin|otp|token|secret|(?:api|access|private|signing) ?key|one time code|cvv|cvc|ssn|credit card|card ?number)\b/i.test(hint)
+          || /密码|口令|密钥|令牌|验证码|安全码|银行卡号|身份证/.test(hint);
+      };
+      const addChoiceMark = (el: HTMLInputElement, parentId: string, r: DOMRect, style: CSSStyleDeclaration) => {
+        // Native checkmarks are painted by the browser, not exposed as DOM children. Use editable paths/shapes.
+        const radio = el.type === 'radio';
+        const mixed = !radio && el.indeterminate;
+        const active = mixed || el.checked;
+        const side = Math.min(r.width, r.height), x = (r.width - side) / 2, y = (r.height - side) / 2;
+        const candidate = color(style.accentColor || '');
+        const accent = /^#[a-f0-9]{6}$/i.test(candidate) ? candidate : '#2764ad';
+        const [red, green, blue] = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16));
+        const contrast = red * .299 + green * .587 + blue * .114 > 150 ? '#181818' : '#ffffff';
+        const mark = { parentId, width: side, height: side, x, y };
+        add({ ...mark, id: parentId + '-outline', kind: 'rect', name: (radio ? '单选框' : '复选框') + (mixed ? ' · 半选' : el.checked ? ' · 已选' : ' · 未选'),
+          radius: radio ? side / 2 : Math.min(3, side / 5), fill: active ? accent : '#ffffff', stroke: '#767676', strokeWidth: 1 });
+        if (!active) return;
+        if (!radio && !mixed) {
+          add({ ...mark, id: parentId + '-check', name: '勾选标记', kind: 'vector', stroke: contrast,
+            strokeWidth: Math.max(1, Math.min(4, side * .12)), points: [{ x: .18, y: .5 }, { x: .42, y: .74 }, { x: .82, y: .26 }] });
+        } else {
+          const width = Math.max(1, side * (radio ? .46 : .56)), height = radio ? width : Math.max(1, side * .13);
+          add({ parentId, id: parentId + '-mark', name: radio ? '选中圆点' : '半选横线', kind: 'rect',
+            x: x + (side - width) / 2, y: y + (side - height) / 2, width, height, radius: height / 2, fill: contrast });
+        }
+      };
       const visit=async(el:Element,parentId:string,parentRect:{left:number;top:number})=>{
         if(['SCRIPT','STYLE','LINK','META','NOSCRIPT','TEMPLATE','HEAD'].includes(el.tagName))return;
+        if (el instanceof HTMLInputElement && el.type === 'hidden') return;
+        const control = isControl(el) ? el : null;
         const s=getComputedStyle(el),r=el.getBoundingClientRect();if(s.display==='none'||s.visibility==='hidden'||Number(s.opacity)===0)return;
-        if(r.width<1||r.height<1){for(const child of Array.from(el.children))await visit(child,parentId,parentRect);return;}
+        if(r.width<1||r.height<1){if(control)return;for(const child of Array.from(el.children))await visit(child,parentId,parentRect);return;}
         if(r.width>8192||r.height>8192)throw Error('部分容器超出尺寸上限，请缩小或分页面导出');
         if(s.transform!=='none'&&!/^matrix\(1, 0, 0, 1,/.test(s.transform))warnings.add('旋转/缩放按当前包围盒保存，请核对');
         if(s.filter!=='none'||s.backdropFilter!=='none')warnings.add('模糊或滤镜不转换，保留底层可编辑图层');
         for(const pseudo of ['::before','::after']){const c=getComputedStyle(el,pseudo).content;if(c&&c!=='none'&&c!=='normal')warnings.add('伪元素内容可能未导出，请核对图标和装饰');}
-        const id='html-node-'+(++sequence);const name=(el.getAttribute('aria-label')||el.id||el.tagName.toLowerCase()).slice(0,120);
+        const redact = control && isPrivateControl(control, s);
+        const id='html-node-'+(++sequence);const name=redact ? '隐私控件' : (el.getAttribute('aria-label')||el.id||el.tagName.toLowerCase()).slice(0,120);
         const base={id,parentId,name,x:r.left-parentRect.left,y:r.top-parentRect.top,width:r.width,height:r.height,opacity:Number(s.opacity),radius:Math.min(parseFloat(s.borderTopLeftRadius)||0,r.width/2,r.height/2),fill:color(s.backgroundColor),stroke:color(s.borderTopColor),strokeWidth:Math.min(24,parseFloat(s.borderTopWidth)||0),shadows:shadows(s.boxShadow),gradient:gradient(s.backgroundImage,r.width,r.height)};
         const data=await image(el,r);
         if(data){if(data.length>1400000)throw Error('单张图标/图片导出超限');add({...base,kind:'image',imageData:data});return;}
         if(el instanceof SVGSVGElement||el instanceof HTMLCanvasElement||el instanceof HTMLImageElement)return;
         add({...base,kind:'frame',clip:s.overflowX!=='visible'||s.overflowY!=='visible'});
         const textStyle={fontFamily:s.fontFamily.split(',')[0].replace(/["']/g,'').slice(0,80),fontSize:Math.max(8,Math.min(256,parseFloat(s.fontSize)||14)),fontWeight:([400,500,600,700].reduce((a,b)=>Math.abs(b-Number(s.fontWeight))<Math.abs(a-Number(s.fontWeight))?b:a,400)),color:color(s.color),lineHeight:Math.min(512,parseFloat(s.lineHeight)||parseFloat(s.fontSize)*1.4),letterSpacing:Math.max(-20,Math.min(100,parseFloat(s.letterSpacing)||0))};
-        if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement){warnings.add('表单控件导出当前值/占位文本，不保留原生控件行为');const text=el instanceof HTMLInputElement&&el.type==='password'?'••••':el.value||('placeholder' in el?el.placeholder:'');if(text)add({id:id+'-value',kind:'text',parentId:id,x:parseFloat(s.paddingLeft)||0,y:parseFloat(s.paddingTop)||0,width:r.width,height:r.height,text,...textStyle});return;}
+        if (control) {
+          warnings.add('表单控件以可编辑文字或形状保留可见状态，不保留原生控件行为。');
+          let text: string;
+          if (redact) {
+            warnings.add('敏感控件已遮盖，不导出其值。');
+            text = '••••'; // Fixed length; never read the value, options or file list.
+          } else if (control instanceof HTMLSelectElement) {
+            // option.label reflects its display label (or visible text), never its submitted value.
+            const labels = Array.from(control.selectedOptions, option => option.label.trim()).filter(Boolean);
+            text = control.selectedOptions.length ? labels.join('、') : '未选择';
+            if (control.multiple) warnings.add('多选列表以当前选中项的标签汇总。');
+          } else if (control instanceof HTMLInputElement && (control.type === 'checkbox' || control.type === 'radio')) {
+            addChoiceMark(control, id, r, s);
+            return;
+          } else {
+            text = control.value || control.placeholder;
+          }
+          const x = (parseFloat(s.borderLeftWidth) || 0) + (parseFloat(s.paddingLeft) || 0);
+          const y = (parseFloat(s.borderTopWidth) || 0) + (parseFloat(s.paddingTop) || 0);
+          if (text.trim()) add({ id: id+'-value', kind:'text', parentId:id, x, y,
+            width:Math.max(1,r.width-x), height:Math.max(1,r.height-y), text, ...textStyle });
+          return;
+        }
         for(const child of Array.from(el.childNodes)){
           if(child.nodeType===Node.ELEMENT_NODE){await visit(child as Element,id,r);continue;}
           if(child.nodeType!==Node.TEXT_NODE||!child.textContent?.trim())continue;

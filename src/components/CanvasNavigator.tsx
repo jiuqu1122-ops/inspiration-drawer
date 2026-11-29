@@ -62,7 +62,7 @@ const CanvasNavigatorNode = memo(function CanvasNavigatorNode({
   return (
     <button
       type="button"
-      className={`absolute overflow-hidden rounded-[6px] border bg-white shadow-sm transition-transform hover:scale-110 dark:bg-stone-800 ${
+      className={`absolute overflow-hidden rounded-[var(--ui-radius-control)] border bg-white shadow-sm transition-transform hover:scale-110 dark:bg-stone-800 ${
         selected
           ? 'border-stone-900 ring-2 ring-stone-400/35 dark:border-stone-100'
           : 'border-white/85 dark:border-stone-600/80'
@@ -149,11 +149,11 @@ const CanvasNavigatorMap = memo(function CanvasNavigatorMap({
 
   return (
     <div
-      className="relative mt-2 h-[116px] w-full overflow-hidden rounded-[10px] border border-stone-200 bg-stone-100 dark:border-stone-700 dark:bg-stone-950"
+      className="canvas-navigator-map relative mt-2 h-[116px] w-full overflow-hidden"
       title="点击缩略图定位"
     >
       {items.length === 0 ? (
-        <div className="flex h-full items-center justify-center text-[10px] font-bold text-stone-400 dark:text-stone-500">
+        <div className="canvas-navigator-empty flex h-full items-center justify-center">
           暂无节点
         </div>
       ) : bounds && renderItems.map(({ item, box, source, label }) => {
@@ -214,37 +214,30 @@ export function CanvasNavigator({
         data-no-drag="true"
         data-canvas-navigator-toggle="true"
         onClick={onToggle}
-        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border shadow-[0_2px_8px_rgba(24,24,27,0.06)] transition-colors duration-150 ${
-          visible
-            ? 'border-stone-900 bg-stone-900 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-950'
-            : 'border-stone-200 bg-white text-stone-500 hover:border-stone-300 hover:bg-stone-100 hover:text-stone-900 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-400 dark:hover:border-stone-600 dark:hover:bg-stone-800 dark:hover:text-white'
-        }`}
+        className="canvas-side-tool"
+        aria-pressed={visible}
         title={visible ? '隐藏导航' : '显示导航'}
       >
-        <Compass className="h-3.5 w-3.5" />
+        <Compass aria-hidden="true" />
+        <span>导航</span>
       </button>
       {visible && (
         <div
           data-no-drag="true"
           data-canvas-navigator-panel="true"
           ref={panelRef}
-          className="absolute bottom-full right-0 z-[100070] mb-2 w-[220px] rounded-[14px] border border-stone-200 bg-white p-2.5 text-stone-700 shadow-[0_10px_28px_rgba(24,24,27,0.10)] dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200"
+          className="canvas-navigator-panel absolute bottom-full right-0 z-[100070] mb-2 w-[220px]"
           onPointerDown={event => event.stopPropagation()}
           onMouseDown={event => event.stopPropagation()}
         >
-          <div className="flex items-center justify-between gap-2 px-0.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-black">
-              <Compass className="h-3.5 w-3.5 text-stone-500 dark:text-stone-400" />
-              导航
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <h3>导航</h3>
             <div className="flex items-center gap-1">
-              <span className="font-mono text-[10px] font-bold text-stone-400 dark:text-stone-500">
-                {items.length}
-              </span>
+              {items.length > 0 && <span className="canvas-navigator-count">{items.length}</span>}
               <button
                 type="button"
                 onClick={onClose}
-                className="flex h-[18px] w-[18px] items-center justify-center rounded-[7px] text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+                className="canvas-navigator-action h-[22px] w-[22px]"
                 title="隐藏导航"
               >
                 <X className="h-2.5 w-2.5" />
@@ -262,7 +255,7 @@ export function CanvasNavigator({
             <button
               type="button"
               onClick={onZoomOut}
-              className="flex h-7 w-7 items-center justify-center rounded-[8px] border border-stone-200 bg-white text-stone-600 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800"
+              className="canvas-navigator-action h-7 w-7"
               title="缩小"
             >
               <Minimize2 className="h-3.5 w-3.5" />
@@ -270,7 +263,7 @@ export function CanvasNavigator({
             <button
               type="button"
               onClick={onResetZoom}
-              className="h-7 min-w-[58px] rounded-[8px] border border-stone-200 bg-white px-2 font-mono text-[10px] font-semibold text-stone-600 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800"
+              className="canvas-navigator-action h-7 min-w-[58px] px-2"
               title="重置缩放"
             >
               {zoomPercent}%
@@ -278,7 +271,7 @@ export function CanvasNavigator({
             <button
               type="button"
               onClick={onFit}
-              className="flex h-7 w-7 items-center justify-center rounded-[8px] border border-stone-200 bg-white text-stone-600 transition-colors hover:bg-stone-100 hover:text-stone-900 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800 dark:hover:text-white"
+              className="canvas-navigator-action h-7 w-7"
               title="适配全部 / 选中"
             >
               <LayoutGrid className="h-3.5 w-3.5" />
@@ -286,7 +279,7 @@ export function CanvasNavigator({
             <button
               type="button"
               onClick={onZoomIn}
-              className="flex h-7 w-7 items-center justify-center rounded-[8px] border border-stone-200 bg-white text-stone-600 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800"
+              className="canvas-navigator-action h-7 w-7"
               title="放大"
             >
               <Maximize2 className="h-3.5 w-3.5" />
@@ -294,7 +287,7 @@ export function CanvasNavigator({
             <button
               type="button"
               onClick={onLocatePrimary}
-              className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-stone-900 text-white transition-colors hover:bg-stone-700 dark:bg-stone-100 dark:text-stone-950 dark:hover:bg-white"
+              className="canvas-navigator-action h-7 w-7"
               title="定位最近图片"
             >
               <Compass className="h-3.5 w-3.5" />

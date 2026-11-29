@@ -12,6 +12,7 @@ import { listen, emitTo } from '@tauri-apps/api/event';
 
 import { Folder, FloatingNoteSnapshot, FloatingNoteScheduleItem } from '../types';
 import { RoundedSelect } from '../components/RoundedSelect';
+import { drawerThemeCovers, useDrawerVisualStyle } from './drawer/drawerVisualStyle';
 import { clamp } from './common';
 import { getDrawerFolderPathName } from './folderModel';
 import {
@@ -57,10 +58,9 @@ const TEXT_NOTE_DRAWER_SYNC_DEBOUNCE_MS = 900;
 
 type FloatingNoteHostProps = {
   getStoredDrawerSize: () => { width: number; height: number };
-  getStoredTriggerMode: () => string;
 };
 
-export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: FloatingNoteHostProps) {
+export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps) {
   const noteLabel = ((appWindow as any).label || 'note_1') as string;
   const noteStorageKey = floatingNoteStorageKey(noteLabel);
   const initialNote = readFloatingNoteSnapshot(noteLabel);
@@ -114,7 +114,15 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
   const noteTextPersistTimerRef = useRef<number | null>(null);
   const noteTextDrawerSyncTimerRef = useRef<number | null>(null);
   const lastWindowResizeSizeRef = useRef<any>(null);
-  const isDark = localStorage.getItem('theme') === 'dark';
+  const [isDark, setIsDark] = useState(() => localStorage.getItem('theme') === 'dark');
+  const { activeTheme } = useDrawerVisualStyle();
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === 'theme') setIsDark(event.newValue === 'dark');
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
 
   useEffect(() => {
     noteRef.current = note;
@@ -335,7 +343,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
     setContextMenu(null);
     if (localStorage.getItem('drawer_anti_touch_mode') === 'true') return;
     const { width, height } = getStoredDrawerSize();
-    await invoke('open_drawer', { width, height, mode: getStoredTriggerMode() }).catch(() => {});
+    await invoke('open_drawer', { width, height }).catch(() => {});
   };
 
   const openSource = async () => {
@@ -1215,12 +1223,15 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
   const isScheduleMode = note?.type === 'text' && note.noteMode === 'schedule';
   const scheduleItems = Array.isArray(note?.scheduleItems) ? note.scheduleItems : [];
   const textNoteColor = getTextFloatingNoteColor(note?.noteColor);
-  const isCharcoalTextNote = note?.type === 'text' && textNoteColor.id === 'charcoal';
-  const textNoteAccentColor = textNoteColor.icon;
-  const textNoteTextColor = textNoteColor.text;
-  const textNoteMutedTextColor = isCharcoalTextNote
+  const noteTheme = note?.type === 'text' && activeTheme && drawerThemeCovers(activeTheme, 'notes')
+    ? isDark || textNoteColor.id === 'charcoal' ? activeTheme.dark : activeTheme.light
+    : undefined;
+  const isCharcoalTextNote = note?.type === 'text' && (textNoteColor.id === 'charcoal' || Boolean(noteTheme && isDark));
+  const textNoteAccentColor = noteTheme?.accent ?? textNoteColor.icon;
+  const textNoteTextColor = noteTheme?.text ?? textNoteColor.text;
+  const textNoteMutedTextColor = noteTheme?.muted ?? (isCharcoalTextNote
     ? 'rgba(242, 239, 230, 0.64)'
-    : 'rgba(82, 79, 72, 0.56)';
+    : 'rgba(82, 79, 72, 0.56)');
   const schedulePriorityOptions = SCHEDULE_PRIORITY_OPTIONS.map(priority => ({ value: priority, label: priority }));
   const scheduleTagOptions = [
     { value: '', label: '无标签' },
@@ -1286,15 +1297,15 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
     : `color-mix(in srgb, ${textNoteColor.header} 48%, ${textNoteNeutralHeader})`;
   const textNoteBodyStyle = note?.type === 'text'
     ? {
-      backgroundColor: textNoteSoftBodyColor,
+      backgroundColor: noteTheme ? `color-mix(in srgb, ${noteTheme.background} 93%, ${isCharcoalTextNote ? textNoteColor.darkBody : textNoteColor.body})` : textNoteSoftBodyColor,
     }
     : undefined;
   const textNoteHeaderStyle = note?.type === 'text'
     ? {
-      backgroundColor: textNoteSoftHeaderColor,
-      borderColor: isCharcoalTextNote
+      backgroundColor: noteTheme ? `color-mix(in srgb, ${noteTheme.surface} 93%, ${isCharcoalTextNote ? textNoteColor.darkHeader : textNoteColor.header})` : textNoteSoftHeaderColor,
+      borderColor: noteTheme?.border ?? (isCharcoalTextNote
         ? 'rgba(255, 255, 255, 0.11)'
-        : 'rgba(74, 70, 62, 0.08)',
+        : 'rgba(74, 70, 62, 0.08)'),
       color: textNoteTextColor,
     }
     : undefined;
@@ -1333,7 +1344,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
     animateTextNoteSize(previousMode, { persist: false, durationMs: 145 });
   };
 
-  const noteCornerClass = note?.type === 'image' ? 'rounded-[6px]' : 'rounded-[24px]';
+  const noteCornerClass = note?.type === 'image' ? 'rounded-[var(--ui-radius-control)]' : 'rounded-[var(--ui-radius-window)]';
 
   return (
     <div
@@ -1343,13 +1354,14 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
           : 'border border-black/10 dark:border-white/10'
       }`}
       onContextMenu={handleContextMenu}
+      style={noteTheme ? { borderColor: noteTheme.border } : undefined}
       onWheel={handleWheelZoom}
       onMouseDown={startNoteDrag}
       onMouseEnter={handleNoteMouseEnter}
       onMouseLeave={handleNoteMouseLeave}
       title={zoomTitle}
     >
-      <div className={`relative h-full w-full overflow-hidden ${noteCornerClass}`}>
+      <div className="relative h-full w-full overflow-hidden rounded-[inherit]">
         {note && !isTextNoteMedium && (
           <div className="absolute right-3 top-3 z-40 flex gap-1.5">
             {note?.type === 'text' && (
@@ -1383,7 +1395,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                       animate={{ opacity: 1, scale: 1, y: 0 }}
                       exit={{ opacity: 0, scale: 0.96, y: -2 }}
                       transition={{ type: 'tween', duration: 0.12 }}
-                      className="absolute right-0 top-8 z-50 grid w-[142px] grid-cols-4 gap-1.5 rounded-[16px] border border-white/80 bg-white/92 p-2 shadow-2xl backdrop-blur-xl dark:border-stone-700/70 dark:bg-stone-900/92"
+                      className="absolute right-0 top-8 z-50 grid w-[142px] grid-cols-4 gap-1.5 rounded-[var(--ui-radius-panel)] border border-white/80 bg-white/92 p-2 shadow-2xl backdrop-blur-xl dark:border-stone-700/70 dark:bg-stone-900/92"
                       onMouseDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -1540,7 +1552,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                         }}
                         onMouseDown={(e) => e.stopPropagation()}
                         onDoubleClick={(e) => e.stopPropagation()}
-                        className={`h-7 max-w-full rounded-[10px] border px-2 text-xs font-black outline-none ring-2 ${titleInputClass}`}
+                        className={`h-7 max-w-full rounded-[var(--ui-radius-card)] border px-2 text-xs font-black outline-none ring-2 ${titleInputClass}`}
                         style={{ width: `min(${Math.max(4, Math.min(Array.from(noteTitleDraft || textNoteTitle).length + 2, 24))}em, calc(100vw - 96px))` }}
                       />
                     ) : (
@@ -1590,7 +1602,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                         }}
                         onMouseDown={(e) => e.stopPropagation()}
                         placeholder="添加日程..."
-                        className={`min-w-0 flex-1 rounded-[12px] border border-transparent px-3 py-2 text-xs font-semibold outline-none transition-colors ${scheduleInputClass}`}
+                        className={`min-w-0 flex-1 rounded-[var(--ui-radius-card)] border border-transparent px-3 py-2 text-xs font-semibold outline-none transition-colors ${scheduleInputClass}`}
                       />
                       <button
                         type="button"
@@ -1600,7 +1612,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                         }}
                         onClick={addScheduleItem}
                         disabled={!scheduleDraft.trim()}
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] transition-colors ${
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] transition-colors ${
                           isCharcoalTextNote
                             ? 'bg-white/24 text-white hover:bg-white/32 disabled:bg-white/10 disabled:text-stone-300/42'
                             : 'bg-stone-900 text-white hover:bg-stone-800 disabled:bg-stone-200/62 disabled:text-stone-400 dark:bg-stone-100 dark:text-stone-950 dark:hover:bg-white dark:disabled:bg-stone-800/62 dark:disabled:text-stone-600'
@@ -1637,7 +1649,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                               options={schedulePriorityOptions}
                               onChange={(next) => setSchedulePriorityDraft(normalizeSchedulePriority(next))}
                               data-schedule-priority={schedulePriorityDraft}
-                              className={`h-6 rounded-[7px] px-2 text-[10px] font-black ${getSchedulePriorityClass(schedulePriorityDraft)}`}
+                              className={`h-6 rounded-[var(--ui-radius-control)] px-2 text-[10px] font-black ${getSchedulePriorityClass(schedulePriorityDraft)}`}
                               menuMinWidth={68}
                               title="优先级"
                             />
@@ -1671,7 +1683,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                                 e.stopPropagation();
                               }}
                               onClick={() => toggleScheduleItem(item.id)}
-                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
+                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--ui-radius-control)] border transition-colors ${
                                 item.done
                                   ? (isCharcoalTextNote ? 'border-white/84 bg-white/86 text-stone-950' : 'border-stone-800 bg-stone-800 text-white dark:border-stone-100 dark:bg-stone-100 dark:text-stone-900')
                                   : scheduleCheckboxClass
@@ -1700,7 +1712,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                                   options={schedulePriorityOptions}
                                   onChange={(next) => updateScheduleItem(item.id, { priority: normalizeSchedulePriority(next) })}
                                   data-schedule-priority={normalizeSchedulePriority(item.priority)}
-                                  className={`h-5 rounded-[6px] px-2 text-[10px] font-black ${getSchedulePriorityClass(item.priority)}`}
+                                  className={`h-5 rounded-[var(--ui-radius-control)] px-2 text-[10px] font-black ${getSchedulePriorityClass(item.priority)}`}
                                   menuMinWidth={58}
                                   title="优先级"
                                 />
@@ -1721,7 +1733,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                                 e.stopPropagation();
                               }}
                               onClick={() => removeScheduleItem(item.id)}
-                              className={`shrink-0 rounded-[10px] p-1 opacity-0 transition-all group-hover/schedule:opacity-100 ${scheduleDeleteClass}`}
+                              className={`shrink-0 rounded-[var(--ui-radius-card)] p-1 opacity-0 transition-all group-hover/schedule:opacity-100 ${scheduleDeleteClass}`}
                               title="删除日程"
                             >
                               <X className="h-3.5 w-3.5" />
@@ -1799,7 +1811,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.96, y: -4 }}
                 transition={{ type: 'tween', duration: 0.13 }}
-                className="fixed z-50 w-[244px] overflow-hidden rounded-[22px] border border-white/75 bg-white/75 p-3 text-stone-500 shadow-2xl shadow-black/10 backdrop-blur-2xl dark:border-white/10 dark:bg-stone-900/75 dark:text-stone-300"
+                className="fixed z-50 w-[244px] overflow-hidden rounded-[var(--ui-radius-dialog)] border border-white/75 bg-white/75 p-3 text-stone-500 shadow-2xl shadow-black/10 backdrop-blur-2xl dark:border-white/10 dark:bg-stone-900/75 dark:text-stone-300"
                 style={{ left: scheduleDatePicker.x, top: scheduleDatePicker.y }}
                 onMouseDown={(e) => {
                   e.preventDefault();
@@ -1846,7 +1858,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                         key={formatDateInputValue(day)}
                         type="button"
                         onClick={() => chooseScheduleDate(startOfLocalDay(day))}
-                        className={`flex h-7 items-center justify-center rounded-[10px] text-[11px] font-bold transition-colors ${
+                        className={`flex h-7 items-center justify-center rounded-[var(--ui-radius-card)] text-[11px] font-bold transition-colors ${
                           isSelected
                             ? 'bg-stone-800 text-white shadow-sm dark:bg-stone-100 dark:text-stone-900'
                             : isToday
@@ -1888,12 +1900,12 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
           data-no-drag="true"
           onPointerDown={startNoteResize}
           title="拖动缩放便签"
-          className={`absolute bottom-1 right-1 z-40 h-7 w-7 cursor-nwse-resize rounded-br-[20px] transition-opacity duration-150 ${
+          className={`absolute bottom-1 right-1 z-40 h-7 w-7 cursor-nwse-resize rounded-br-[var(--ui-radius-dialog)] transition-opacity duration-150 ${
             isNoteHovered ? 'opacity-65' : 'opacity-15'
           }`}
         >
-          <div className="absolute bottom-1.5 right-1.5 h-3.5 w-3.5 rounded-br-[12px] border-b border-r border-stone-500/40 dark:border-stone-200/40" />
-          <div className="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-br-[8px] border-b border-r border-stone-500/25 dark:border-stone-200/25" />
+          <div className="absolute bottom-1.5 right-1.5 h-3.5 w-3.5 rounded-br-[var(--ui-radius-card)] border-b border-r border-stone-500/40 dark:border-stone-200/40" />
+          <div className="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-br-[var(--ui-radius-control)] border-b border-r border-stone-500/25 dark:border-stone-200/25" />
         </div>
         )}
 
@@ -1905,7 +1917,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: -2 }}
               transition={{ type: 'tween', duration: 0.12 }}
-              className="fixed z-50 w-[148px] overflow-hidden rounded-[16px] border border-stone-200/80 bg-white/95 p-1.5 text-xs font-bold text-stone-700 shadow-2xl backdrop-blur-xl dark:border-stone-700/70 dark:bg-stone-900/95 dark:text-stone-200"
+              className="fixed z-50 w-[148px] overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-white/95 p-[var(--ui-inset-menu)] text-xs font-bold text-stone-700 shadow-2xl backdrop-blur-xl dark:border-stone-700/70 dark:bg-stone-900/95 dark:text-stone-200"
               style={{ left: contextMenu.x, top: contextMenu.y }}
               onPointerDown={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
@@ -1922,7 +1934,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                   e.preventDefault();
                   e.stopPropagation();
                 }}
-                className="flex w-full items-center gap-2 rounded-[12px] px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-stone-800"
+                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-menu-inner)] px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-stone-800"
               >
                 <LayoutGrid className="h-3.5 w-3.5 text-amber-500" />
                 打开抽屉
@@ -1938,7 +1950,7 @@ export function FloatingNoteHost({ getStoredDrawerSize, getStoredTriggerMode }: 
                   e.preventDefault();
                   e.stopPropagation();
                 }}
-                className="flex w-full items-center gap-2 rounded-[12px] px-3 py-2 text-left hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-300"
+                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-menu-inner)] px-3 py-2 text-left hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-300"
               >
                 <X className="h-3.5 w-3.5" />
                 关闭窗口

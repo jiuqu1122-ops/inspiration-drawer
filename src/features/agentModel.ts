@@ -26,22 +26,22 @@ export type CodexModelOption = {
 };
 
 export type AgentSettings = {
-  provider: AgentProvider;
-  apiGatewayKind: AiGatewayKind;
-  apiProvider: string;
-  apiBaseUrl: string;
+  readonly provider: 'openai-compatible';
+  readonly apiGatewayKind: 'custom';
+  readonly apiProvider: 'unmind-wallet';
+  readonly apiBaseUrl: '';
   apiModel: string;
-  apiHeaders: Record<string, string>;
-  hasApiKey: boolean;
-  apiEditable: boolean;
-  apiCredentialSource: 'user_settings' | 'license_managed' | 'license_managed_error' | string;
-  apiKeyLast4?: string | null;
-  apiError?: string | null;
-  codexExecutable: string;
-  codexModel: string;
-  codexReasoningEffort: CodexReasoningEffort;
-  codexSandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
-  codexApprovalPolicy: 'untrusted' | 'on-failure' | 'on-request' | 'never';
+  readonly apiHeaders: Readonly<Record<string, never>>;
+  readonly hasApiKey: false;
+  readonly apiEditable: false;
+  readonly apiCredentialSource: 'cloud_wallet';
+  readonly apiKeyLast4?: null;
+  readonly apiError?: null;
+  readonly codexExecutable: '';
+  readonly codexModel: '';
+  readonly codexReasoningEffort: '';
+  readonly codexSandbox: 'read-only';
+  readonly codexApprovalPolicy: 'on-request';
   systemPrompt: string;
   approvalMode: 'ask' | 'auto';
   retainHistory: boolean;
@@ -100,15 +100,15 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   provider: 'openai-compatible',
   apiGatewayKind: 'custom',
   apiProvider: 'unmind-wallet',
-  apiBaseUrl: 'https://api.unmind.art/v1',
+  apiBaseUrl: '',
   apiModel: 'unmind-agent',
   apiHeaders: {},
   hasApiKey: false,
-  apiEditable: true,
+  apiEditable: false,
   apiCredentialSource: 'cloud_wallet',
   apiKeyLast4: null,
   apiError: null,
-  codexExecutable: 'codex',
+  codexExecutable: '',
   codexModel: '',
   codexReasoningEffort: '',
   codexSandbox: 'read-only',
@@ -382,6 +382,7 @@ export type AgentCanvasContext = {
 export type AgentToolExecutionContext = {
   snapshot?: AgentCanvasContext;
   userRequest?: string;
+  verifyCanvasTarget?: () => void;
 };
 
 export type AgentCanvasToolExecutor = (

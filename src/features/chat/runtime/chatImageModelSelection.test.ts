@@ -22,7 +22,7 @@ describe('Chat and Rhino image model identity', () => {
   });
   it('never treats a local route as the wallet route with the same model name', () => {
     const local = canvasAiModelChoiceValue('local', 'new-api', 'upstream-image', 'a');
-    expect(resolveChatImageModelValue(local, options)).toBe(AUTO);
+    expect(resolveChatImageModelValue(local, options)).toBe(local);
   });
   it('does not choose between ambiguous display labels', () => {
     expect(resolveChatImageModelValue('duplicate', [{ value: 'a', label: 'duplicate' }, { value: 'b', label: 'duplicate' }])).toBe(AUTO);

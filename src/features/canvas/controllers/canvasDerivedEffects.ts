@@ -11,15 +11,14 @@ import { CANVAS_AI_OUTPUT_SOURCE_RECOVERY_CONCURRENCY } from '../../../utils/can
 import { createCanvasAiOutputBufferItem,getCanvasAiOutputDisplaySource } from '../../../utils/canvasItemSelectors';
 import { getCanvasAiOutputForAction,getCanvasAiOutputPreviewSlots } from '../../../utils/canvasWorkflowRuntime';
 import { getAutoRecoverableAiMediaResultSource } from '../../aiImageResultRecovery';
-import { getCloudWalletImageGenerationByRequest,getCloudWalletImageLookupImages,getCloudWalletVideoByRequest,getCloudWalletVideoDeliveredResults,getCloudWalletVideoStatus,isCloudWalletVideoRequestWatched } from '../../canvasAiImage';
+import { getCloudWalletImageGenerationByRequest,getCloudWalletImageLookupImages,getCloudWalletVideoByRequest,getCloudWalletVideoDeliveredResults,getCloudWalletVideoStatus,getHistoricalWalletVideoResult,getNewApiVideoTaskState,getWalletVideoTaskResult,isCloudWalletVideoRequestWatched,selectCloudWalletVideoTaskPayload } from '../../canvasAiImage';
 import { buildCanvasAiOutputRemoteResultPatch } from '../../canvasAiOutputs';
 import { getCanvasAiMediaType } from '../../canvasAiRuntime';
 import { getCanvasAiTimedOutRecoveryCandidates,isCanvasAiImageLookupPending,getCanvasAiLookupRetrySchedule,getCanvasAiLookupRetryDelay,isCanvasAiLookupTerminalError,isCanvasAiLookupGatewayLimitError } from '../../canvasAiTimedOutRecovery';
 import { type CanvasAiGeneratedOutput,type CanvasImageItem,type CanvasItemBox } from '../../canvasModel';
 import { shouldDeferLicenseGateForPostInstall,shouldInvokeLicenseGateDrawerOpen } from '../../startup';
-import { type TriggerMode } from '../../triggerModel';
 
-type derivedUiEffectContext = { isCanvasMode: boolean; canvasAiTimedOutRecoveryInFlightRef: React.RefObject<Set<string>>; canvasItems: CanvasImageItem[]; canvasAiTimedOutRecoverySettledRef: React.RefObject<Set<string>>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void; addGeneratedVideosToDrawer: (generatedItems: BufferItem[]) => void; activeCanvasIdRef: React.RefObject<string>; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; enqueueCanvasAiOutputThumbnailJob: (job: CanvasAiOutputThumbnailJob) => void; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; showToast: (message: string) => void; getCanvasAiErrorSummary: (error?: string | null) => string; setCanvasAiTimedOutRecoveryTick: React.Dispatch<React.SetStateAction<number>>; canvasAiOutputSourceRecoveryInFlightRef: React.RefObject<Set<string>>; itemsRef: React.RefObject<BufferItem[]>; canvasAiOutputSourceRecoveryRetryAtRef: React.RefObject<Map<string, number>>; canvasAiOutputSourceRecoveryAttemptedRef: React.RefObject<Set<string>>; cacheCanvasGeneratedImageSource: (source: string, name: string, options?: { throwOnFailure?: boolean; }) => Promise<{ url: string; path: string; sourceUrl: string; }>; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; CANVAS_AI_OUTPUT_SOURCE_RECOVERY_RETRY_DELAY_MS: 8000; setCanvasAiOutputSourceRecoveryTick: React.Dispatch<React.SetStateAction<number>>; isCanvasInteractingRef: React.RefObject<boolean>; isCanvasZoomingRef: React.RefObject<boolean>; canvasPanRef: React.RefObject<{ pointerId: number; button: number; startClientX: number; startClientY: number; startScrollLeft: number; startScrollTop: number; } | null>; CANVAS_AI_OUTPUT_CACHE_STALE_MS: number; canvasRenderableItems: CanvasImageItem[]; ensureImageThumbnail: (item: BufferItem) => void; canvasAiOutputThumbnailRecoveryAttemptedRef: React.RefObject<Set<string>>; canvasNavItems: { item: CanvasImageItem; box: CanvasItemBox; }[]; canvasNavThumbnailCacheRef: React.RefObject<Map<string, CanvasNavThumbnailCacheEntry>>; isCanvasNavigatorVisible: boolean; getCanvasItemNavPreview: (canvasItem: CanvasImageItem) => CanvasNavPreview | null; getCanvasNavThumbnailSignature: (canvasItem: CanvasImageItem, preview?: CanvasNavPreview | null) => string; setCanvasNavThumbnailRevision: React.Dispatch<React.SetStateAction<number>>; setCanvasToolbarTop: React.Dispatch<React.SetStateAction<string>>; canvasToolbarRef: React.RefObject<HTMLDivElement | null>; canvasNavigatorPanelRef: React.RefObject<HTMLDivElement | null>; CANVAS_NAV_PANEL_TOP_MARGIN: 12; canvasHandleOcclusionInputsRef: React.RefObject<{ renderedItems: CanvasImageItem[]; connections: unknown; renderScale: number; selectedIds: string[]; } | null>; renderedItems: CanvasImageItem[]; connections: unknown; canvasConnections: { source: CanvasImageItem; target: CanvasImageItem; }[]; renderScale: number; canvasRenderScale: number; selectedIds: string[]; canvasSelectedIds: string[]; refreshCanvasConnectionHandleOcclusion: (options?: { renderedItems?: CanvasImageItem[]; affectedItemIds?: ReadonlySet<string>; }) => void; isLicenseGateActive: boolean; isPostInstallLaunchRef: React.RefObject<boolean>; licenseStatus: LicenseStatus | null; isPointerInsideDrawerRef: React.RefObject<boolean>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; clearIdleAutoClose: () => void; closeTimerRef: React.RefObject<any>; startupAutoCloseTimerRef: React.RefObject<any>; isStartupOverlayActive: boolean; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isOpen: boolean; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; triggerModeRef: React.RefObject<TriggerMode>; };
+type derivedUiEffectContext = { isCanvasMode: boolean; canvasAiTimedOutRecoveryInFlightRef: React.RefObject<Set<string>>; canvasItems: CanvasImageItem[]; canvasAiTimedOutRecoverySettledRef: React.RefObject<Set<string>>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void; addGeneratedVideosToDrawer: (generatedItems: BufferItem[]) => void; activeCanvasIdRef: React.RefObject<string>; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; enqueueCanvasAiOutputThumbnailJob: (job: CanvasAiOutputThumbnailJob) => void; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; showToast: (message: string) => void; getCanvasAiErrorSummary: (error?: string | null) => string; setCanvasAiTimedOutRecoveryTick: React.Dispatch<React.SetStateAction<number>>; canvasAiOutputSourceRecoveryInFlightRef: React.RefObject<Set<string>>; itemsRef: React.RefObject<BufferItem[]>; canvasAiOutputSourceRecoveryRetryAtRef: React.RefObject<Map<string, number>>; canvasAiOutputSourceRecoveryAttemptedRef: React.RefObject<Set<string>>; cacheCanvasGeneratedImageSource: (source: string, name: string, options?: { throwOnFailure?: boolean; }) => Promise<{ url: string; path: string; sourceUrl: string; }>; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; CANVAS_AI_OUTPUT_SOURCE_RECOVERY_RETRY_DELAY_MS: 8000; setCanvasAiOutputSourceRecoveryTick: React.Dispatch<React.SetStateAction<number>>; isCanvasInteractingRef: React.RefObject<boolean>; isCanvasZoomingRef: React.RefObject<boolean>; canvasPanRef: React.RefObject<{ pointerId: number; button: number; startClientX: number; startClientY: number; startScrollLeft: number; startScrollTop: number; } | null>; CANVAS_AI_OUTPUT_CACHE_STALE_MS: number; canvasRenderableItems: CanvasImageItem[]; ensureImageThumbnail: (item: BufferItem) => void; canvasAiOutputThumbnailRecoveryAttemptedRef: React.RefObject<Set<string>>; canvasNavItems: { item: CanvasImageItem; box: CanvasItemBox; }[]; canvasNavThumbnailCacheRef: React.RefObject<Map<string, CanvasNavThumbnailCacheEntry>>; isCanvasNavigatorVisible: boolean; getCanvasItemNavPreview: (canvasItem: CanvasImageItem) => CanvasNavPreview | null; getCanvasNavThumbnailSignature: (canvasItem: CanvasImageItem, preview?: CanvasNavPreview | null) => string; setCanvasNavThumbnailRevision: React.Dispatch<React.SetStateAction<number>>; setCanvasToolbarTop: React.Dispatch<React.SetStateAction<string>>; canvasToolbarRef: React.RefObject<HTMLDivElement | null>; canvasNavigatorPanelRef: React.RefObject<HTMLDivElement | null>; CANVAS_NAV_PANEL_TOP_MARGIN: 12; canvasHandleOcclusionInputsRef: React.RefObject<{ renderedItems: CanvasImageItem[]; connections: unknown; renderScale: number; selectedIds: string[]; } | null>; renderedItems: CanvasImageItem[]; connections: unknown; canvasConnections: { source: CanvasImageItem; target: CanvasImageItem; }[]; renderScale: number; canvasRenderScale: number; selectedIds: string[]; canvasSelectedIds: string[]; refreshCanvasConnectionHandleOcclusion: (options?: { renderedItems?: CanvasImageItem[]; affectedItemIds?: ReadonlySet<string>; }) => void; isLicenseGateActive: boolean; isPostInstallLaunchRef: React.RefObject<boolean>; licenseStatus: LicenseStatus | null; isPointerInsideDrawerRef: React.RefObject<boolean>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; clearIdleAutoClose: () => void; closeTimerRef: React.RefObject<any>; startupAutoCloseTimerRef: React.RefObject<any>; isStartupOverlayActive: boolean; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isOpen: boolean; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; };
 
 export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCanvasIdRef' | 'addGeneratedImagesToDrawer' | 'addGeneratedVideosToDrawer' | 'canvasAiTimedOutRecoveryInFlightRef' | 'canvasAiTimedOutRecoverySettledRef' | 'canvasItems' | 'canvasItemsRef' | 'enqueueCanvasAiOutputThumbnailJob' | 'getCanvasAiErrorSummary' | 'isCanvasMode' | 'refreshCloudAccount' | 'scheduleCanvasChangedNodesPatchSave' | 'scheduleCanvasStateSave' | 'setCanvasAiTimedOutRecoveryTick' | 'showToast' | 'updateCanvasItemsImmediate'>) => {
   const { activeCanvasIdRef, addGeneratedImagesToDrawer, addGeneratedVideosToDrawer, canvasAiTimedOutRecoveryInFlightRef, canvasAiTimedOutRecoverySettledRef, canvasItems, canvasItemsRef, enqueueCanvasAiOutputThumbnailJob, getCanvasAiErrorSummary, isCanvasMode, refreshCloudAccount, scheduleCanvasChangedNodesPatchSave, scheduleCanvasStateSave, setCanvasAiTimedOutRecoveryTick, showToast, updateCanvasItemsImmediate } = ctx;
@@ -53,12 +52,21 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
       let retryDelay = 8_000;
 
       const isVideo = candidate.mediaType === 'video';
-      let requestedTaskId = String(output.taskId || clientRequestId).trim();
+      const lookupCanvasId = activeCanvasIdRef.current;
+      const legacyTaskId = output.taskId?.trim();
+      let requestedTaskId = legacyTaskId || '';
+      // A multi-output canvas run sends one request per slot. Each such request
+      // has its own server-side output zero.
+      const requestOutputIndex = clientRequestId.endsWith(':slot:' + (outputIndex + 1)) ? 0 : outputIndex;
       const failVideoSlot = (error: string) => {
+        if (activeCanvasIdRef.current !== lookupCanvasId) return;
+        let changed = false;
         updateCanvasItemsImmediate(previous => previous.map(item => {
           const outputs = item.ai?.outputs;
-          if (item.id !== canvasItem.id || !outputs || outputs[outputIndex]?.clientRequestId !== clientRequestId
-            || outputs[outputIndex]?.id !== output.id || outputs[outputIndex]?.status === 'success') return item;
+          const slot = outputs?.[outputIndex];
+          if (item.id !== canvasItem.id || !outputs || !slot || (slot.clientRequestId || slot.taskId) !== clientRequestId
+            || slot.id !== output.id || slot.status === 'success') return item;
+          changed = true;
           const next = outputs.map((current, index) => index === outputIndex
             ? { ...current, status: 'error' as const, error } : current);
           return { ...item, ai: { ...item.ai!, outputs: next,
@@ -66,17 +74,21 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
             error,
           } };
         }));
-        scheduleCanvasChangedNodesPatchSave([canvasItem.id]);
+        if (changed) scheduleCanvasChangedNodesPatchSave([canvasItem.id]);
         canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
         void refreshCloudAccount(true).catch(() => {});
       };
+      const getLegacyVideo = (taskId: string) => getCloudWalletVideoStatus(taskId, output.clientRequestId)
+        .then(legacy => ({ legacy }));
       const lookupPromise = isVideo
-        ? getCloudWalletVideoByRequest(clientRequestId)
-          .then(request => ({ request }))
-          .catch(async (error: unknown) => {
-            if (!isVideoLookupUnsupported(error)) throw error;
-            return { legacy: await getCloudWalletVideoStatus(requestedTaskId, clientRequestId) };
-          })
+        ? !output.clientRequestId && legacyTaskId
+          ? getLegacyVideo(legacyTaskId)
+          : getCloudWalletVideoByRequest(clientRequestId)
+            .then(request => ({ request }))
+            .catch((error: unknown) => {
+              if (legacyTaskId && (isVideoLookupUnsupported(error) || isVideoLookupMissing(error))) return getLegacyVideo(legacyTaskId);
+              throw error;
+            })
         : getCloudWalletImageGenerationByRequest(clientRequestId);
       void lookupPromise
         .then(async (lookup) => {
@@ -84,16 +96,14 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
           if (isVideo) {
             const { request, legacy } = lookup as { request?: WalletVideoRequest; legacy?: unknown };
             if (request) {
-              const task = getRecoveredVideoTask(request, requestedTaskId, outputIndex);
+              const task = getRecoveredVideoTask(request, requestedTaskId, requestOutputIndex);
               if (task) {
                 requestedTaskId = task.taskId;
-                recoveredSources = getCloudWalletVideoDeliveredResults(task, task.taskId);
+                const source = getWalletVideoTaskResult(task);
+                if (source) recoveredSources = [source];
               } else if (request.status === 'succeeded') {
-                const historical = request.results?.filter((item): item is string => typeof item === 'string') ?? [];
-                const source = historical[historical.length === 1 ? 0 : outputIndex];
-                if (source) recoveredSources = getCloudWalletVideoDeliveredResults({
-                  taskId: requestedTaskId, status: 'succeeded', resultUrl: source,
-                }, requestedTaskId);
+                const source = getHistoricalWalletVideoResult(request, requestOutputIndex);
+                if (source) recoveredSources = [source];
               }
               if (!recoveredSources.length && (task?.status === 'failed' || request.status === 'failed')) {
                 const error = task?.error || request.error || '视频生成失败';
@@ -101,17 +111,19 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
                 return;
               }
               if (!recoveredSources.length) {
-                shouldPollAgain = request.status === 'processing';
+                shouldPollAgain = true;
                 retryDelay = Math.max(2_500, Math.min(30_000, task?.pollAfterMs ?? 8_000));
-                if (!shouldPollAgain) canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
                 return;
               }
             } else {
               recoveredSources = getCloudWalletVideoDeliveredResults(legacy, requestedTaskId);
               if (!recoveredSources.length) {
-                const status = (legacy as { status?: string } | undefined)?.status?.toLowerCase();
-                shouldPollAgain = !status || isCanvasAiImageLookupPending(status) || status === 'pending_confirmation';
-                if (!shouldPollAgain) canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
+                const status = getNewApiVideoTaskState(selectCloudWalletVideoTaskPayload(legacy, requestedTaskId));
+                if (['failed', 'failure', 'error', 'cancelled', 'canceled', 'rejected'].includes(status)) {
+                  failVideoSlot('视频生成失败');
+                } else {
+                  shouldPollAgain = true;
+                }
                 return;
               }
             }
@@ -137,6 +149,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
             canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
             return;
           }
+          if (activeCanvasIdRef.current !== lookupCanvasId) return;
           const latestCanvasItem = canvasItemsRef.current.find(item => item.id === canvasItem.id);
           const latestOutput = latestCanvasItem?.ai?.outputs?.[outputIndex];
           if (
@@ -153,8 +166,8 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
           const remoteResult = buildCanvasAiOutputRemoteResultPatch(source);
           const recoveredOutput: CanvasAiGeneratedOutput = {
             ...latestOutput,
-            taskId: isVideo ? requestedTaskId : clientRequestId,
-            clientRequestId,
+            taskId: isVideo ? requestedTaskId || undefined : clientRequestId,
+            clientRequestId: isVideo ? output.clientRequestId : clientRequestId,
             mediaType: candidate.mediaType,
             ...remoteResult,
             status: 'success',
@@ -208,15 +221,21 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
         .catch((error) => {
           const message = error instanceof Error ? error.message : String(error || '');
           if (isVideo && isVideoLookupMissing(error)) {
-            if (Date.now() - (output.generatedAt ?? 0) < 120_000) {
-              shouldPollAgain = true;
+            const submittedAt = Number(output.generatedAt || canvasItem.ai?.generatedAt);
+            if (submittedAt > 0 && Date.now() - submittedAt >= 120_000) {
+              failVideoSlot('当前钱包未找到这笔视频请求。请确认登录账户后再试。');
             } else {
-              failVideoSlot('服务端未受理这笔视频请求，可以重试。');
+              shouldPollAgain = true;
             }
             return;
           }
-          if (/image_request_not_found|video_task_not_found|video_request_not_found/i.test(message)
-            || (isCanvasAiLookupTerminalError(error) && !isCanvasAiLookupGatewayLimitError(error))) {
+          if (isVideo && (isVideoLookupUnsupported(error) || /video_task_not_found/i.test(message))) {
+            shouldPollAgain = true;
+            retryDelay = 30_000;
+            return;
+          }
+          if (/image_request_not_found/i.test(message)
+            || (!isVideo && isCanvasAiLookupTerminalError(error) && !isCanvasAiLookupGatewayLimitError(error))) {
             canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
             return;
           }
@@ -617,11 +636,8 @@ export const runDerivedUiEffect06 = (ctx: Pick<derivedUiEffectContext, 'canvasCo
 
 };
 
-export const runDerivedUiEffect07 = (ctx: Pick<derivedUiEffectContext, 'clearIdleAutoClose' | 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isLicenseGateActive' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'isStartupOverlayActive' | 'licenseStatus' | 'setDrawerState' | 'setIsOpen' | 'startupAutoCloseSuppressedRef' | 'startupAutoCloseTimerRef' | 'stateRef' | 'triggerModeRef'>) => {
-  const { clearIdleAutoClose, closeTimerRef, drawerHeightRef, drawerWidthRef, isLicenseGateActive, isPointerInsideDrawerRef, isPostInstallLaunchRef, isStartupOverlayActive, licenseStatus, setDrawerState, setIsOpen, startupAutoCloseSuppressedRef, startupAutoCloseTimerRef, stateRef, triggerModeRef } = ctx;
-    // Do not keep the startup registration gate above the browser/email window.
-    // Restore the normal drawer behavior after the gate is dismissed.
-    void invoke('set_topmost', { topmost: !isLicenseGateActive }).catch(() => {});
+export const runDerivedUiEffect07 = (ctx: Pick<derivedUiEffectContext, 'clearIdleAutoClose' | 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'isLicenseGateActive' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'isStartupOverlayActive' | 'licenseStatus' | 'setDrawerState' | 'setIsOpen' | 'startupAutoCloseSuppressedRef' | 'startupAutoCloseTimerRef' | 'stateRef'>) => {
+  const { clearIdleAutoClose, closeTimerRef, drawerHeightRef, drawerWidthRef, isLicenseGateActive, isPointerInsideDrawerRef, isPostInstallLaunchRef, isStartupOverlayActive, licenseStatus, setDrawerState, setIsOpen, startupAutoCloseSuppressedRef, startupAutoCloseTimerRef, stateRef } = ctx;
     if (!isLicenseGateActive) return;
     if (shouldDeferLicenseGateForPostInstall({
       isPostInstallLaunch: isPostInstallLaunchRef.current,
@@ -651,7 +667,6 @@ export const runDerivedUiEffect07 = (ctx: Pick<derivedUiEffectContext, 'clearIdl
       void invoke('open_drawer', {
         width: drawerWidthRef.current,
         height: drawerHeightRef.current,
-        mode: triggerModeRef.current,
       }).catch(() => {});
     }
 

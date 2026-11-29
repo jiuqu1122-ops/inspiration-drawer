@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 // 🌟 引入 Tauri 提供的 App API
 import { getVersion, getTauriVersion } from '@tauri-apps/api/app';
+import { APP_DISPLAY_NAME } from '../app/appBrand';
 
 function Versions(): React.JSX.Element {
   const [appVer, setAppVer] = useState('');
@@ -21,7 +22,7 @@ function Versions(): React.JSX.Element {
       onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
     >
       {/* 🌟 兜底装甲：如果 Tauri 权限没开导致获取失败，默认显示 2.0 */}
-      <li className="app-version">灵感抽屉 v{appVer || '2.0.0'}</li>
+      <li className="app-version">{APP_DISPLAY_NAME} v{appVer || '2.0.0'}</li>
       <li className="tauri-version">Tauri v{tauriVer || '2.0'}</li>
       <li className="webview-version">System WebView</li>
     </ul>

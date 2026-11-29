@@ -97,13 +97,13 @@ export function CanvasStandaloneImageNode({ scope, canvasItem, snapshot }: { sco
       {source && !isPendingGenerated && (
                               <div
                                 data-no-drag="true"
-                                className="absolute left-1.5 top-1.5 z-50 flex items-center gap-0.5 rounded-[10px] border border-white/72 bg-white/88 p-0.5 text-stone-500 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,transform] focus-within:opacity-100 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/68 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)]"
+                                className="absolute left-1.5 top-1.5 z-50 flex items-center gap-0.5 rounded-[var(--ui-radius-card)] border border-white/72 bg-white/88 p-0.5 text-stone-500 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,transform] focus-within:opacity-100 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/68 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)]"
 
                                 onPointerDown={(event) => event.stopPropagation()}
                               >
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -116,7 +116,7 @@ export function CanvasStandaloneImageNode({ scope, canvasItem, snapshot }: { sco
                                 </button>
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -129,7 +129,7 @@ export function CanvasStandaloneImageNode({ scope, canvasItem, snapshot }: { sco
                                 </button>
                                 <button
                                   type="button"
-                                  className="flex h-7 w-7 items-center justify-center rounded-[8px] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
+                                  className="flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-control)] transition-[color,background-color,transform] hover:bg-blue-500/10 hover:text-blue-600 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/65 dark:hover:bg-blue-400/12 dark:hover:text-blue-200"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -145,7 +145,7 @@ export function CanvasStandaloneImageNode({ scope, canvasItem, snapshot }: { sco
                             <button
                               data-no-drag="true"
                               type="button"
-                              className="absolute right-1.5 top-1.5 z-50 flex h-7 w-7 items-center justify-center rounded-[10px] border border-white/72 bg-white/88 text-stone-400 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,color,background-color,transform] hover:bg-red-50 hover:text-red-500 active:scale-95 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/50 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)] dark:hover:bg-red-500/14 dark:hover:text-red-300"
+                              className="absolute right-1.5 top-1.5 z-50 flex h-7 w-7 items-center justify-center rounded-[var(--ui-radius-card)] border border-white/72 bg-white/88 text-stone-400 opacity-0 shadow-[0_5px_16px_rgba(15,23,42,0.14)] backdrop-blur-xl transition-[opacity,color,background-color,transform] hover:bg-red-50 hover:text-red-500 active:scale-95 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/60 group-hover/canvas-item:opacity-100 dark:border-white/10 dark:bg-stone-950/82 dark:text-white/50 dark:shadow-[0_7px_20px_rgba(0,0,0,0.30)] dark:hover:bg-red-500/14 dark:hover:text-red-300"
                               onPointerDown={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();

@@ -1,0 +1,137 @@
+import { ChartNoAxesColumnIncreasing, Wallet, type LucideIcon } from 'lucide-react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+
+import type { CloudAccountSummary } from '../../../types/license';
+import { formatCreditAmount } from '../../cloudCreditUsage';
+import { formatCompactChineseTokens, getDisplayMembershipQuotas } from '../../canvas/components/CanvasAccountStatus';
+
+type AccountAction = {
+  label: string;
+  icon: LucideIcon;
+  run: () => void;
+  separator?: boolean;
+  disabled?: boolean;
+};
+
+export type WorkbenchAccountMenuOptions = {
+  name: string;
+  initial: string;
+  membership?: string;
+  actions: AccountAction[];
+};
+
+function WorkbenchRailPopover({ label, title, trigger, children, onOpen }: {
+  label: string;
+  title: string;
+  trigger: ReactNode;
+  children: (close: () => void) => ReactNode;
+  onOpen: () => void;
+}) {
+  const id = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+
+  const placeMenu = () => {
+    const menu = menuRef.current;
+    const trigger = triggerRef.current;
+    if (!menu || !trigger) return;
+    const anchor = trigger.getBoundingClientRect();
+    const edge = 8;
+    const maxLeft = window.innerWidth - menu.offsetWidth - edge;
+    menu.style.bottom = 'auto';
+    menu.style.left = Math.max(edge, Math.min(anchor.right + 7, maxLeft)) + 'px';
+    menu.style.top = Math.max(edge, anchor.bottom - menu.offsetHeight) + 'px';
+  };
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    const observer = new ResizeObserver(placeMenu);
+    observer.observe(menuRef.current);
+    window.addEventListener('resize', placeMenu);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', placeMenu);
+    };
+  }, [open]);
+
+  const handleKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    if (!buttons.length) return;
+    event.preventDefault();
+    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const step = event.key === 'ArrowUp' ? -1 : 1;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+      : current < 0 ? (step > 0 ? 0 : buttons.length - 1) : (current + step + buttons.length) % buttons.length;
+    buttons[next].focus({ preventScroll: true });
+  };
+
+  return <>
+    <button ref={triggerRef} type="button" className="workbench-rail__button workbench-account-trigger"
+      popoverTarget={id} aria-label={label} title={title} aria-haspopup="dialog" aria-expanded={open}>
+      {trigger}
+    </button>
+    <div ref={menuRef} id={id} popover="auto" className="workbench-account-menu" role="dialog" aria-label={label}
+      onKeyDown={handleKeys} onToggle={event => {
+        const isOpen = event.newState === 'open';
+        setOpen(isOpen);
+        if (isOpen) {
+          onOpen();
+          placeMenu();
+          event.currentTarget.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+        }
+      }}>
+      {children(() => menuRef.current?.hidePopover())}
+    </div>
+  </>;
+}
+
+export function WorkbenchAccountMenu({ name, initial, membership, actions, onOpen }: WorkbenchAccountMenuOptions & {
+  onOpen: () => void;
+}) {
+  return <WorkbenchRailPopover label="账户菜单" title={name} onOpen={onOpen}
+    trigger={<span className="workbench-rail__avatar">{initial}</span>}>
+    {close => <>
+      <header className="workbench-account-menu__identity">
+        <span className="workbench-rail__avatar" aria-hidden="true">{initial}</span>
+        <div>
+          <strong title={name}>{name}</strong>
+          {membership && <small title={membership}>{membership}</small>}
+        </div>
+      </header>
+      {actions.map(({ label, icon: Icon, run, separator, disabled }) => (
+        <div key={label} className="workbench-account-menu__action" data-divider={separator || undefined}>
+          <button type="button" disabled={disabled} onClick={() => { close(); run(); }}>
+            <Icon aria-hidden="true" /><span>{label}</span>
+          </button>
+        </div>
+      ))}
+    </>}
+  </WorkbenchRailPopover>;
+}
+
+export function WorkbenchQuotaMenu({ account, onUsage, onOpen }: {
+  account: CloudAccountSummary | null;
+  onUsage: () => void;
+  onOpen: () => void;
+}) {
+  const balance = account ? formatCreditAmount(account.wallet.availableCredits) : '—';
+  const quotas = getDisplayMembershipQuotas(account);
+  return <WorkbenchRailPopover label="额度" title={'剩余积分 ' + balance} onOpen={onOpen} trigger={<Wallet aria-hidden="true" />}>
+    {close => <>
+      <header className="workbench-quota-menu__source">{account?.membership?.plan?.name || '账户额度'}</header>
+      <dl className="workbench-quota-menu__rows">
+        <div><dt>剩余积分</dt><dd>{balance}</dd></div>
+        {quotas.map(quota => <div key={quota.canonicalModelId + quota.type + quota.period}>
+          <dt title={quota.modelName}>{quota.modelName}<small>{quota.period === 'DAILY' ? '今日' : '本月'}</small></dt>
+          <dd>{quota.type === 'LLM_TOKENS' ? formatCompactChineseTokens(quota.remaining) + ' Token' : Math.max(0, Math.trunc(quota.remaining)) + ' 张'}</dd>
+        </div>)}
+      </dl>
+      <div className="workbench-account-menu__action" data-divider="true">
+        <button type="button" disabled={!account} onClick={() => { close(); onUsage(); }}>
+          <ChartNoAxesColumnIncreasing aria-hidden="true" /><span>管理用量</span>
+        </button>
+      </div>
+    </>}
+  </WorkbenchRailPopover>;
+}

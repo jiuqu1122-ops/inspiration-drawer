@@ -1,0 +1,91 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppFontSizeProvider } from '../../preferences/AppFontSizeContext';
+import { DrawerShell } from './DrawerShell';
+import { pluginUsageExcerpt } from './WorkbenchPluginDiscover';
+import { removableBundleForPanel, WorkbenchPluginList } from './WorkbenchPluginWorkspace';
+
+vi.mock('./DrawerInteractionOverlays', () => ({ DrawerInteractionOverlays: () => null }));
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', { getItem: () => 'true' });
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  vi.stubGlobal('navigator', { userAgent: 'Windows' });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+it('shows the README usage section without rendering remote content or adjacent sections', () => {
+  expect(pluginUsageExcerpt('# Plugin\n## 安装\n安装命令\n## 使用方法\n1. 打开 **右栏**。\n2. 点击 [调试面板](https://example.com)。\n![remote](https://example.com/track.png)\n## 更新记录\n修复布局。'))
+    .toBe('1. 打开 右栏。\n2. 点击 调试面板。');
+  expect(pluginUsageExcerpt('# Plugin\n```markdown\n## Usage\nnot a real heading\n```\n## Install\ninstall instructions')).toBe('');
+});
+
+function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
+  return renderToStaticMarkup(
+    <AppFontSizeProvider>
+      <DrawerShell
+        scope={{ drawerAiAnalysisSummary: { total: 0 }, creditRedemptionCode: '', snipMode: { active: false }, isOpen: true, isMainWorkbenchActive }}
+        canvasItemsRef={{ current: [] }}
+        home={{ active: !pluginsOpen, setActive: vi.fn() }}
+        pluginsOpen={pluginsOpen}
+        onPluginsOpenChange={vi.fn()}
+        appearance={{ theme: 'system', onThemeChange: vi.fn() }}
+        onSnip={vi.fn()}
+        onUpdate={vi.fn()}
+        onDismissQuickTools={vi.fn()}
+        onImportMaterials={vi.fn()}
+        onCollectWebImages={vi.fn()}
+      />
+    </AppFontSizeProvider>,
+  );
+}
+
+describe('plugin workspace navigation', () => {
+  it('puts CMF directly after Drawer and keeps the other sidebar items in order', () => {
+    const html = renderDrawer(false);
+    const navigation = html.match(/<nav[^>]*aria-label="工作台导航"[^>]*>.*?<\/nav>/u)?.[0];
+    expect(Array.from(navigation?.matchAll(/data-module="([^"]+)"/gu) ?? [], match => match[1]))
+      .toEqual(['chat', 'canvas', 'drawer', 'cmf', 'plugins', 'browser', 'notes', 'calendar', 'automation', 'tools']);
+    expect(navigation).not.toContain('<span>插件</span>');
+    expect(html).not.toContain('data-workbench-page="plugins"');
+  });
+
+  it('opens a docked plugin list with management in the main workspace', () => {
+    const html = renderDrawer(true);
+    expect(html).toContain('data-workbench-page="plugins"');
+    expect(html).toMatch(/data-module="plugins" aria-current="page"/u);
+    expect(html).toMatch(/id="workbench-panel"[^>]*data-docked="true" data-panel="plugins"/u);
+    expect(html).toContain('aria-label="插件管理"');
+    expect(html).not.toContain('打开插件窗口');
+    expect(html).toContain('aria-pressed="true">插件商城</button>');
+    expect(html).toContain('aria-pressed="false">已安装</button>');
+  });
+
+  it('keeps compact resize handles separate from Windows workbench resizing', () => {
+    expect(renderDrawer(false, false)).toContain('cursor-nwse-resize');
+    for (const pluginsOpen of [false, true]) {
+      const html = renderDrawer(pluginsOpen);
+      expect(html).not.toContain('cursor-nwse-resize');
+      expect(Array.from(html.matchAll(/class="workbench-window-resize" data-direction="([^"]+)"/gu), match => match[1]))
+        .toEqual(['North', 'East', 'South', 'West', 'NorthWest', 'NorthEast', 'SouthWest', 'SouthEast']);
+    }
+  });
+
+  it('offers removal only for the uniquely owned, removable installed bundle', () => {
+    const entry = { id: 'custom-panel', title: '工作台', module: 'actual-module' };
+    const bundle = { name: 'plugin-package', installed: true, enabled: true, removable: true, official: false,
+      rows: [{ rowId: 'different-loader-id', moduleName: 'actual-module' }] };
+    expect(removableBundleForPanel(entry, [bundle])).toBe(bundle);
+    expect(removableBundleForPanel(entry, [{ ...bundle, removable: false }])).toBeUndefined();
+    expect(removableBundleForPanel(entry, [{ ...bundle, installed: false }])).toBeUndefined();
+    expect(removableBundleForPanel(entry, [bundle, { ...bundle, name: 'other' }])).toBeUndefined();
+  });
+
+  it('renders only the native catalog rows with the current panel selected', () => {
+    const html = renderToStaticMarkup(<WorkbenchPluginList
+      catalog={{ entries: [{ id: 'images', title: '图片' }, { id: 'third-party', title: '第三方插件' }], selected: 'images' }}
+      error="" retry={vi.fn()} selected="images" onSelect={vi.fn()} />);
+    expect(html).toMatch(/title="图片"[^>]*aria-current="page"[^>]*>.*<span>图片<\/span>/u);
+    expect(html).toContain('<span>第三方插件</span>');
+  });
+});

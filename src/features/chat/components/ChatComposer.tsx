@@ -1,16 +1,19 @@
+import { DrawerAssetWindow } from '../../drawer/components/DrawerAssetWindow';
+import type { BufferItem } from '../../../types';
 import { useAutosizeChatInput } from './useAutosizeChatInput';
-import { ArrowUp, Check, ChevronDown, FileJson, Globe2, LoaderCircle, Paperclip, SlidersHorizontal, Square, Workflow, X } from 'lucide-react';
+import { Archive, ArrowUp, Check, ChevronDown, Download, FileJson, ListChecks, LoaderCircle, MessageSquare, Paperclip, Plus, ScanLine, Shield, SlidersHorizontal, Square, Target, Workflow } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { ChatImageModelOption, PendingChatAttachment } from '../model/chatTypes';
-import { CHAT_LOCAL_PATH_DROP_EVENT, createDroppedChatAttachment, createPendingChatAttachments, MAX_CHAT_ATTACHMENTS, SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS } from '../attachments/chatLocalFileAttachments';
+import { createDrawerChatAttachments, createPendingChatAttachments, drawerAttachmentSource } from '../attachments/chatLocalFileAttachments';
+import { getChatClipboardPaste } from '../attachments/chatClipboardAttachments';
 import { isAutomaticChatModel } from '../runtime/chatModelSelection';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatImageSettings, type ChatImagePickerName } from './ChatImageSettings';
 
 const compactModelLabel = (value: string) => (
   isAutomaticChatModel(value)
-    ? '自动选择'
+    ? '选择模型'
     : value
       .replace(/^gpt-/i, 'gpt ')
       .replace(/-codex-spark$/i, ' Spark')
@@ -20,15 +23,43 @@ const compactModelLabel = (value: string) => (
       .replace(/-luna$/i, ' Luna')
 );
 
-const fullModelLabel = (value: string) => (
-  isAutomaticChatModel(value) ? '自动选择（推荐）' : value
-);
+const workspaceCommands = [
+  { id: 'file', label: '添加文件', icon: Paperclip },
+  { id: 'drawer', label: '添加抽屉文件', icon: Archive },
+  { id: 'goal', label: '会话目标', icon: Target },
+  { id: 'plan', label: '计划模式', icon: ListChecks },
+  { id: 'feedback', label: '记录反馈', icon: MessageSquare },
+  { id: 'compact', label: '压缩上下文', icon: ScanLine },
+  { id: 'permission', label: '会话权限', icon: Shield },
+  { id: 'model', label: '选择模型', icon: SlidersHorizontal },
+  { id: 'export', label: '导出会话日志', icon: Download },
+  { id: 'workflow', label: '画布工作流', icon: Workflow },
+] as const;
+
+export type WorkspaceCommand = typeof workspaceCommands[number]['id'];
+
+function commandQuery(value: string) {
+  const trimmed = value.trim();
+  return /^\/[\p{L}-]*$/u.test(trimmed) ? trimmed.slice(1).toLowerCase() : undefined;
+}
 
 export function ChatComposer({
+  workbench = false,
+  canvas = false,
+  workbenchWelcome = false,
+  workspaceContext,
+  permissionControl,
+  nativeMenuActions,
+  onWorkspaceCommand,
+  onReference,
   value,
   onChange,
   attachments,
   onAttachmentsChange,
+  onPasteAttachments,
+  importingAttachments = false,
+  attachmentImportProgress,
+  onCancelAttachmentImport,
   onSend,
   onStop,
   busy,
@@ -55,14 +86,24 @@ export function ChatComposer({
   imageResolution,
   imageResolutionOptions,
   onImageResolutionChange,
-  webSearchEnabled,
-  onWebSearchEnabledChange,
   onChooseWorkflow,
 }: {
+  workbench?: boolean;
+  canvas?: boolean;
+  workbenchWelcome?: boolean;
+  workspaceContext?: ReactNode;
+  permissionControl?: ReactNode;
+  nativeMenuActions?: import('../../drawer/drawerNativeExtensions').NativePluginAction[];
+  onWorkspaceCommand?: (command: WorkspaceCommand) => void;
+  onReference?: (query: string) => void;
   value: string;
   onChange: (value: string) => void;
   attachments: PendingChatAttachment[];
   onAttachmentsChange: (value: PendingChatAttachment[]) => void;
+  onPasteAttachments?: (files: File[]) => void | Promise<void>;
+  importingAttachments?: boolean;
+  attachmentImportProgress?: number;
+  onCancelAttachmentImport?: () => void;
   onSend: () => void;
   onStop: () => void;
   busy: boolean;
@@ -89,22 +130,42 @@ export function ChatComposer({
   imageResolution: string;
   imageResolutionOptions: ChatImageModelOption[];
   onImageResolutionChange: (value: string) => void;
-  webSearchEnabled: boolean;
-  onWebSearchEnabledChange: (value: boolean) => void;
   onChooseWorkflow?: () => void;
 }) {
+  const [drawerPicker, setDrawerPicker] = useState(false);
+  const pickDrawerFiles = (items: BufferItem[]) => {
+    const added = createDrawerChatAttachments(items, attachments);
+    onAttachmentsChange([...attachments, ...added]);
+    const notes = items.filter(item => item.type === 'text').map(item => item.content).filter(Boolean);
+    if (notes.length) onChange([value, ...notes].filter(Boolean).join('\n\n'));
+    setDrawerPicker(false);
+    textareaRef.current?.focus();
+  };
+  const hasDraft = Boolean(value.trim() || attachments.length);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const composerRef = useRef<HTMLDivElement>(null);
+  const pasteFallback = useRef<number | undefined>(undefined);
+  const clearPasteFallback = useCallback(() => {
+    window.clearTimeout(pasteFallback.current);
+    pasteFallback.current = undefined;
+  }, []);
+  useEffect(() => clearPasteFallback, [clearPasteFallback]);
   useAutosizeChatInput(textareaRef, value);
   const modelPickerRef = useRef<HTMLDivElement>(null);
-  const [dragging, setDragging] = useState(false);
-  const [attachmentError, setAttachmentError] = useState('');
   const [openPicker, setOpenPicker] = useState<ChatImagePickerName | 'llm' | null>(null);
   const modelOpen = openPicker === 'llm';
   const setModelOpen = useCallback((next: boolean) => setOpenPicker(next ? 'llm' : null), []);
   const [imageSettingsOpen, setImageSettingsOpen] = useState(false);
+  const imageSettingsId = useId();
+  const imageSettingsRef = useRef<HTMLDivElement>(null);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const attachmentMenuRef = useRef<HTMLDivElement>(null);
+  const [dismissedQuery, setDismissedQuery] = useState('');
+  const [commandIndex, setCommandIndex] = useState(0);
+  const commands = workspaceCommands.filter(item => item.id === 'workflow' ? onChooseWorkflow
+    : item.id === 'file' || item.id === 'drawer' || item.id === 'model' || onWorkspaceCommand);
+  const slash = workbench && dismissedQuery !== value ? commandQuery(value) : undefined;
+  const visibleCommands = commands.filter(item => slash == null || item.id.startsWith(slash) || item.label.includes(slash));
+  const commandMenuOpen = (attachmentMenuOpen || slash != null && visibleCommands.length > 0);
   const setImagePickerOpen = useCallback((value: ChatImagePickerName | null) => {
     setOpenPicker(value);
     if (value) setAttachmentMenuOpen(false);
@@ -126,173 +187,205 @@ export function ChatComposer({
     };
   }, [modelOpen, setModelOpen]);
   useEffect(() => {
-    if (!attachmentMenuOpen) return;
+    if (!commandMenuOpen) return;
     const close = (event: PointerEvent) => {
-      if (!attachmentMenuRef.current?.contains(event.target as Node)) setAttachmentMenuOpen(false);
+      if (!attachmentMenuRef.current?.contains(event.target as Node) && event.target !== textareaRef.current) {
+        setAttachmentMenuOpen(false);
+        setDismissedQuery(value);
+      }
     };
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setAttachmentMenuOpen(false); };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') { setAttachmentMenuOpen(false); setDismissedQuery(value); } };
     window.addEventListener('pointerdown', close);
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', onKeyDown); };
-  }, [attachmentMenuOpen]);
-  const addPaths = useCallback((paths: string[]) => {
-    const added = createPendingChatAttachments(paths, attachments);
-    if (added.length) onAttachmentsChange([...attachments, ...added]);
-    const distinctPaths = new Set([...attachments.map(attachment => attachment.path), ...paths.filter(Boolean)]);
-    setAttachmentError(distinctPaths.size > MAX_CHAT_ATTACHMENTS ? '每条消息最多添加 6 个附件。' : '');
-  }, [attachments, onAttachmentsChange]);
+  }, [commandMenuOpen, value]);
   useEffect(() => {
-    const composer = composerRef.current;
-    const handleNativeDrop = (event: Event) => {
-      event.preventDefault();
-      setDragging(false);
-      addPaths((event as CustomEvent<string[]>).detail);
+    if (!workbench || !imageSettingsOpen) return;
+    const close = (event: PointerEvent) => {
+      if (!imageSettingsRef.current?.contains(event.target as Node)) setImageSettingsOpen(false);
     };
-    composer?.addEventListener(CHAT_LOCAL_PATH_DROP_EVENT, handleNativeDrop);
-    return () => composer?.removeEventListener(CHAT_LOCAL_PATH_DROP_EVENT, handleNativeDrop);
-  }, [addPaths]);
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !openPicker) setImageSettingsOpen(false);
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', escape);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', escape);
+    };
+  }, [workbench, imageSettingsOpen, openPicker]);
+  const addPaths = (paths: string[]) => {
+    const added = createPendingChatAttachments(paths, attachments);
+    onAttachmentsChange([...attachments, ...added]);
+  };
   const chooseFiles = async () => {
-    const selected = await open({
-      multiple: true,
-      filters: [{
-        name: '图片、工作流和文档',
-        extensions: [...SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS],
-      }],
-    });
+    const selected = await open({ multiple: true });
     if (!selected) return;
     addPaths(Array.isArray(selected) ? selected : [selected]);
   };
+  const runCommand = (command: WorkspaceCommand) => {
+    setAttachmentMenuOpen(false);
+    if (commandQuery(textareaRef.current?.value || value) != null) onChange('');
+    if (command === 'file') void chooseFiles();
+    else if (command === 'drawer') setDrawerPicker(true);
+    else if (command === 'workflow') onChooseWorkflow?.();
+    else if (command === 'model') { void onRefreshModelOptions?.(); setModelOpen(true); }
+    else onWorkspaceCommand?.(command);
+  };
+  const submit = () => {
+    if (importingAttachments) return;
+    const draft = textareaRef.current?.value ?? value;
+    if (workbench) {
+      const query = commandQuery(draft);
+      const exact = commands.find(item => item.id === query);
+      const choice = slash != null && commandMenuOpen ? visibleCommands[commandIndex] || visibleCommands[0] : exact;
+      if (choice) { runCommand(choice.id); return; }
+      if (onReference && /^@[^\n]*$/.test(draft)) { onReference(draft.slice(1).trim()); return; }
+    }
+    if (draft.trim() || attachments.length) onSend();
+  };
+  const attachmentPicker = (
+    <div className="chat-attachment-picker" ref={attachmentMenuRef}>
+      <button type="button" onClick={() => { setAttachmentMenuOpen(!commandMenuOpen); setDismissedQuery(value); setOpenPicker(null); }} aria-haspopup="menu" aria-expanded={commandMenuOpen} aria-label={workbench ? '添加与命令' : '添加附件'} title={workbench ? '添加与命令' : '添加附件'}>
+        {workbench ? <Plus size={19} /> : <Paperclip size={15} />}
+      </button>
+      {commandMenuOpen && workbench && <div className="chat-attachment-menu chat-command-menu" role="menu" aria-label="添加与命令">
+        {visibleCommands.map(({ id, label, icon: Icon }, index) => <button type="button" role="menuitem" key={id}
+          className={slash != null && index === commandIndex ? 'is-selected' : ''} onClick={() => runCommand(id)}>
+          <Icon size={14} /><span>{label}</span><small>/{id}</small>
+        </button>)}
+        {slash == null && nativeMenuActions?.map(action => <button type="button" role="menuitem" key={action.id} title={action.plugin}
+          onClick={() => { setAttachmentMenuOpen(false); action.run(); }}><span>{action.label}</span></button>)}
+      </div>}
+      {commandMenuOpen && !workbench && <div className="chat-attachment-menu" role="menu" aria-label="添加附件">
+        <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); void chooseFiles(); }}><FileJson size={14} /><span>本地文件</span></button>
+        <button type="button" role="menuitem" onClick={() => runCommand('drawer')}><Archive size={14}/><span>添加抽屉文件</span></button>
+        {onChooseWorkflow && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); onChooseWorkflow(); }}><Workflow size={14} /><span>画布工作流</span></button>}
+      </div>}
+    </div>
+  );
+  const imageSettingsPanel = (
+    <div className="chat-composer__image-settings" id={imageSettingsId} role={workbench ? 'group' : undefined} aria-label={workbench ? '图像生成设置' : undefined}>
+      {workbench && <h2>图像生成</h2>}
+      <ChatImageSettings
+        compactModelList={workbench || canvas}
+        openPicker={openPicker === 'llm' ? null : openPicker}
+        onOpenPickerChange={setImagePickerOpen}
+        model={imageModel}
+        modelOptions={imageModelOptions}
+        onModelChange={value => {
+          onImageModelChange(value);
+          if (imageModelOptions.find(option => option.value === value)?.supportsMask !== true) onImageMaskModeChange?.('off');
+        }}
+        aspectRatio={imageAspectRatio}
+        aspectRatioOptions={imageAspectRatioOptions}
+        onAspectRatioChange={onImageAspectRatioChange}
+        quality={imageQuality}
+        qualityOptions={imageQualityOptions}
+        onQualityChange={onImageQualityChange}
+        maskMode={imageMaskMode}
+        maskSupported={imageModelOptions.find(option => option.value === imageModel)?.supportsMask === true}
+        onMaskModeChange={onImageMaskModeChange}
+        resolution={imageResolution}
+        resolutionOptions={imageResolutionOptions}
+        onResolutionChange={onImageResolutionChange}
+        busy={false}
+      />
+      {imageMaskMode === 'on' && (
+        <label className="chat-image-mask-attachment">
+          <span>Mask 图</span>
+          <select value={imageMaskAttachmentId} onChange={event => onImageMaskAttachmentChange?.(event.target.value)} disabled={busy}>
+            <option value="">选择本轮附件中的 Mask 图</option>
+            {attachments.filter(item => item.type === 'image' && (item.mimeType === 'image/png' || /\.png(?:$|[?#])/i.test(item.path))).map(item => (
+              <option key={item.id} value={item.id}>{item.path.split(/[\\/]/).pop() || item.id}</option>
+            ))}
+          </select>
+          <small>仅显示 PNG；必须与基础图同尺寸。Mask 黑白/透明区域语义由上游模型线路决定。</small>
+        </label>
+      )}
+    </div>
+  );
   return (
+    <>
+    {drawerPicker && <DrawerAssetWindow onClose={() => setDrawerPicker(false)} onPick={pickDrawerFiles} remaining={Math.max(0,6-attachments.length)}
+      canPick={item => !item.isDirectory && (item.type === 'text' ? !!item.content : !!drawerAttachmentSource(item) && !attachments.some(a => a.path === drawerAttachmentSource(item)))}/>}
+    {workbench && workspaceContext}
     <div
-      ref={composerRef}
-      data-chat-file-drop="true"
-      className={`chat-composer ${dragging ? 'is-dragging' : ''} ${imageSettingsOpen ? 'has-image-settings' : ''}`}
-      onDragEnter={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragging(true); } }}
-      onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
-      onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
-      onDrop={event => {
-        const files = Array.from(event.dataTransfer.files);
-        if (!files.length) return;
-        event.preventDefault();
-        event.stopPropagation();
-        setDragging(false);
-        const next = [...attachments];
-        const errors: string[] = [];
-        for (const file of files) {
-          if (next.some(item => item.droppedFile?.name === file.name && item.droppedFile.size === file.size
-            && item.droppedFile.lastModified === file.lastModified)) continue;
-          if (next.length >= MAX_CHAT_ATTACHMENTS) {
-            errors.push('每条消息最多添加 6 个附件。');
-            break;
-          }
-          try {
-            const path = (file as File & { path?: string }).path;
-            if (path) next.push(...createPendingChatAttachments([path], next));
-            else next.push(createDroppedChatAttachment(file));
-          } catch (error) {
-            errors.push(error instanceof Error ? error.message : '无法添加文件。');
-          }
-        }
-        if (next.length !== attachments.length) onAttachmentsChange(next);
-        setAttachmentError(errors.join(' '));
-      }}
+      className={`chat-composer ${workbench ? 'chat-composer--workbench' : ''} ${imageSettingsOpen ? 'has-image-settings' : ''}`}
     >
-      {dragging && <div className="chat-composer__drop">松开以添加聊天附件</div>}
-      {attachmentError && <div className="chat-agent-import-feedback" role="alert">{attachmentError}<button type="button" onClick={() => setAttachmentError('')} aria-label="关闭附件提示"><X size={12} /></button></div>}
       <ChatAttachmentList attachments={attachments} onRemove={id => onAttachmentsChange(attachments.filter(item => item.id !== id))} />
+      {workbench && attachmentPicker}
       <textarea
         ref={textareaRef}
         data-chat-composer-input="true"
         value={value}
-        onChange={event => onChange(event.target.value)}
+        onChange={event => { setCommandIndex(0); setDismissedQuery(''); onChange(event.target.value); }}
+        onBlur={clearPasteFallback}
+        onPaste={event => {
+          clearPasteFallback();
+          if (!onPasteAttachments) return;
+          const paste = getChatClipboardPaste(event.clipboardData);
+          if (paste.kind === 'text') return;
+          if (paste.kind === 'files') {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          void onPasteAttachments(paste.kind === 'files' ? paste.files : []);
+        }}
         onKeyDown={event => {
           event.stopPropagation();
+          if (onPasteAttachments && !event.repeat && !event.altKey && !event.nativeEvent.isComposing
+            && (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
+            // WebView2 may omit the paste event for Explorer's file-list format.
+            clearPasteFallback();
+            pasteFallback.current = window.setTimeout(() => { void onPasteAttachments([]); }, 80);
+          }
+          if (!event.nativeEvent.isComposing && !event.shiftKey && slash != null && visibleCommands.length) {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault();
+              setCommandIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + visibleCommands.length) % visibleCommands.length);
+              return;
+            }
+            if (event.key === 'Escape') { setDismissedQuery(value); return; }
+          }
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
-            if (!busy || canAppendToActiveTurn && value.trim()) onSend();
+            submit();
           }
         }}
         rows={2}
-        placeholder={canAppendToActiveTurn ? '追加需求，在下一步应用' : '发消息，或让 AI 使用灵感抽屉工具'}
+        placeholder={busy ? (canAppendToActiveTurn ? '追加需求，在下一步应用' : '追加消息，等待当前任务完成') : workbench ? `${workbenchWelcome ? '描述你的想法' : '发送消息或创建任务'}，/ 命令${onReference ? '，@ 引用' : ''}` : '发消息，或让 AI 使用灵感抽屉工具'}
         aria-label="聊天消息"
       />
-      {imageSettingsOpen && (
-        <div className="chat-composer__image-settings" id="chat-image-settings-panel">
-          <ChatImageSettings
-            openPicker={openPicker === 'llm' ? null : openPicker}
-            onOpenPickerChange={setImagePickerOpen}
-            model={imageModel}
-            modelOptions={imageModelOptions}
-            onModelChange={value => {
-              onImageModelChange(value);
-              if (imageModelOptions.find(option => option.value === value)?.supportsMask !== true) onImageMaskModeChange?.('off');
-            }}
-            aspectRatio={imageAspectRatio}
-            aspectRatioOptions={imageAspectRatioOptions}
-            onAspectRatioChange={onImageAspectRatioChange}
-            quality={imageQuality}
-            qualityOptions={imageQualityOptions}
-            onQualityChange={onImageQualityChange}
-            maskMode={imageMaskMode}
-            maskSupported={imageModelOptions.find(option => option.value === imageModel)?.supportsMask === true}
-            onMaskModeChange={onImageMaskModeChange}
-            resolution={imageResolution}
-            resolutionOptions={imageResolutionOptions}
-            onResolutionChange={onImageResolutionChange}
-            busy={busy}
-          />
-          {imageMaskMode === 'on' && (
-            <label className="chat-image-mask-attachment">
-              <span>Mask 图</span>
-              <select value={imageMaskAttachmentId} onChange={event => onImageMaskAttachmentChange?.(event.target.value)} disabled={busy}>
-                <option value="">选择本轮附件中的 Mask 图</option>
-                {attachments.filter(item => item.type === 'image' && (item.mimeType === 'image/png' || /\.png(?:$|[?#])/i.test(item.path))).map(item => (
-                  <option key={item.id} value={item.id}>{item.path.split(/[\\/]/).pop() || item.id}</option>
-                ))}
-              </select>
-              <small>仅显示 PNG；必须与基础图同尺寸。Mask 黑白/透明区域语义由上游模型线路决定。</small>
-            </label>
-          )}
-        </div>
-      )}
-      <div className={`chat-composer__footer ${modelOpen || attachmentMenuOpen ? 'is-menu-open' : ''}`}>
+      {!workbench && imageSettingsOpen && imageSettingsPanel}
+      <div className={`chat-composer__footer ${modelOpen || attachmentMenuOpen || imageSettingsOpen ? 'is-menu-open' : ''}`}>
+        {workbench && permissionControl}
         <div className="chat-composer__tools">
-          <div className="chat-attachment-picker" ref={attachmentMenuRef}>
-            <button type="button" onClick={() => { setAttachmentMenuOpen(value => !value); setOpenPicker(null); }} aria-haspopup="menu" aria-expanded={attachmentMenuOpen} title="添加附件"><Paperclip size={15} /></button>
-            {attachmentMenuOpen && <div className="chat-attachment-menu" role="menu" aria-label="添加附件">
-              <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); void chooseFiles(); }}><FileJson size={14} /><span>本地文件</span></button>
-              <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); onChooseWorkflow?.(); }}><Workflow size={14} /><span>画布工作流</span></button>
-            </div>}
+          {!workbench && attachmentPicker}
+          <div className="chat-image-settings-anchor" ref={imageSettingsRef}>
+            <button
+              type="button"
+              className="chat-image-settings-toggle"
+              onClick={() => {
+                setImageSettingsOpen(!imageSettingsOpen);
+                setOpenPicker(null);
+                setAttachmentMenuOpen(false);
+                setDismissedQuery(value);
+              }}
+              aria-expanded={imageSettingsOpen}
+              aria-controls={imageSettingsId}
+              aria-label="图像生成设置"
+              title="图像生成设置"
+            >
+              <SlidersHorizontal size={14} />
+              <span>图像</span>
+            </button>
+            {workbench && imageSettingsOpen && imageSettingsPanel}
           </div>
-          <button
-            type="button"
-            className={`chat-capability-toggle ${webSearchEnabled ? 'is-active' : ''}`}
-            disabled={busy}
-            onClick={() => onWebSearchEnabledChange(!webSearchEnabled)}
-            aria-pressed={webSearchEnabled}
-            aria-label={webSearchEnabled ? '关闭联网搜索' : '开启联网搜索'}
-            title={webSearchEnabled ? '联网搜索已开启' : '开启联网搜索'}
-          >
-            <Globe2 size={14} />
-          </button>
-          <button
-            type="button"
-            className="chat-image-settings-toggle"
-            disabled={busy}
-            onClick={() => { setImageSettingsOpen(value => !value); setOpenPicker(null); setAttachmentMenuOpen(false); }}
-            aria-expanded={imageSettingsOpen}
-            aria-controls="chat-image-settings-panel"
-            aria-label="图像生成设置"
-            title="图像生成设置"
-          >
-            <SlidersHorizontal size={14} />
-            <span>图片</span>
-          </button>
           <div className="chat-model-picker" ref={modelPickerRef}>
             <button
               type="button"
               className="chat-model-trigger"
-              disabled={busy}
               onClick={() => {
                 if (!modelOpen) void onRefreshModelOptions?.();
                 setAttachmentMenuOpen(false);
@@ -300,9 +393,9 @@ export function ChatComposer({
               }}
               aria-haspopup="menu"
               aria-expanded={modelOpen}
-              title={`模型：${fullModelLabel(model || 'default')}`}
+              title={model && !isAutomaticChatModel(model) ? model : '选择模型'}
             >
-              <span>{compactModelLabel(model || '默认模型')}</span>
+              <span>{model ? compactModelLabel(model) : modelOptionsLoading ? '正在加载模型…' : '选择模型'}</span>
               <ChevronDown size={12} className={modelOpen ? 'is-open' : ''} />
             </button>
             {modelOpen && (
@@ -325,7 +418,7 @@ export function ChatComposer({
                       setModelOpen(false);
                     }}
                   >
-                    <span>{fullModelLabel(option)}</span>
+                    <span>{option}</span>
                     {option === model && <Check size={12} />}
                   </button>
                 ))}
@@ -333,17 +426,23 @@ export function ChatComposer({
             )}
           </div>
         </div>
-        {canAppendToActiveTurn && <button type="button" className="chat-composer__send" onClick={onSend}
-          disabled={!value.trim()} title="追加到当前任务" aria-label="追加到当前任务"><ArrowUp size={16} /></button>}
-        {busy && stoppable ? (
-          <button type="button" className="chat-composer__send is-stop" onClick={onStop} title="停止生成"><Square size={13} fill="currentColor" /></button>
-        ) : busy ? (
-          <button type="button" className="chat-composer__send is-stop" disabled title="正在执行工具"><LoaderCircle size={14} className="chat-spin" /></button>
+        {busy && !hasDraft ? (
+          <button type="button" className="chat-composer__send is-stop" onClick={onStop} disabled={!stoppable}
+            aria-label={stoppable ? '停止生成' : '正在执行工具'} title={stoppable ? '停止生成' : '正在执行工具'}>
+            {stoppable ? <Square size={11} fill="currentColor" aria-hidden="true" /> : <LoaderCircle size={14} className="chat-spin" aria-hidden="true" />}
+          </button>
         ) : (
-          <button type="button" className="chat-composer__send" onClick={onSend} disabled={!value.trim() && attachments.length === 0} title="发送"><ArrowUp size={16} /></button>
+          <button type="button" className="chat-composer__send" onClick={submit} disabled={!hasDraft || importingAttachments}
+            aria-label={busy ? '发送追加消息' : '发送'} title={!busy ? '发送' : canAppendToActiveTurn ? '追加到当前任务' : '加入待发送'}>
+            <ArrowUp size={16} aria-hidden="true" />
+          </button>
         )}
       </div>
-      {attachments.length >= 6 && <div className="chat-composer__limit"><X size={11} />每次最多 6 个附件</div>}
+      {importingAttachments && <div className="chat-composer__limit">
+        <span role="status"><LoaderCircle size={11} className="chat-spin" /> 正在添加附件{attachmentImportProgress === undefined ? '…' : ` ${Math.round(attachmentImportProgress * 100)}%`}</span>
+        {onCancelAttachmentImport && <button type="button" onClick={onCancelAttachmentImport}>取消</button>}
+      </div>}
     </div>
+    </>
   );
 }

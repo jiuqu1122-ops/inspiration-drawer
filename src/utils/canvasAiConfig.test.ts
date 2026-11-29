@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CANVAS_AI_IMAGE_RESOLUTIONS,
-  CANVAS_AI_PROVIDER_STORAGE_KEY,
   canvasAiGatewayKindForProvider,
   canvasAiGroupedModelChoiceValue,
   canvasAiProviderForCloudKind,
@@ -9,14 +8,10 @@ import {
   getCanvasAiDefaultModel,
   getCanvasAiEndpointForModels,
   getCanvasAiEndpointForRequest,
-  getCanvasAiEndpointStorageKey,
   getCanvasAiRemoteStorageKey,
-  getStoredCanvasAiCredentialSource,
-  getStoredCanvasAiEndpoint,
   isCanvasAiEndpointVisible,
   isCanvasAiRemoteModelProvider,
   normalizeCanvasAiProvider,
-  parseCanvasAiHeaders,
   parseCanvasAiModelChoiceValue,
   readStoredCanvasAiNewApiModels,
 } from './canvasAiConfig';
@@ -100,24 +95,16 @@ describe('canvas AI config', () => {
     });
   });
 
-  it('keeps scoped and legacy endpoint storage precedence', () => {
-    localStorage.setItem(CANVAS_AI_PROVIDER_STORAGE_KEY, 'xais-chat');
-    localStorage.setItem('drawer_canvas_ai_endpoint', 'https://legacy.example.com/v1');
-    expect(getStoredCanvasAiEndpoint('xais-chat')).toBe('https://legacy.example.com/v1');
-
-    localStorage.setItem(getCanvasAiEndpointStorageKey('xais-chat'), 'https://scoped.example.com/v1');
-    expect(getStoredCanvasAiEndpoint('xais-chat')).toBe('https://scoped.example.com/v1');
-
-    localStorage.setItem('drawer_canvas_ai_credential_source', 'local');
-    expect(getStoredCanvasAiCredentialSource()).toBe('local');
+  it('excludes legacy personal channels when opening saved model choices', () => {
+    const personal = { source: 'local', provider: 'new-api', model: 'old-model', providerChannelId: 'old-channel' };
+    const wallet = { source: 'wallet', provider: 'new-api', model: 'wallet-model', providerChannelId: 'account-channel' };
+    expect(parseCanvasAiModelChoiceValue(JSON.stringify(['local', personal.provider, personal.model]))).toBeNull();
+    const mixed = JSON.stringify(['wallet', wallet.provider, wallet.model, wallet.providerChannelId, [personal, wallet]]);
+    expect(parseCanvasAiModelChoiceValue(mixed)?.providerCandidates).toMatchObject([wallet]);
   });
 
-  it('filters stored model lists and validates custom headers', () => {
+  it('filters stored model lists', () => {
     localStorage.setItem('drawer_canvas_ai_new_api_models', JSON.stringify(['model-b', '', 42, 'model-a']));
     expect(readStoredCanvasAiNewApiModels()).toEqual(['model-b', 'model-a']);
-    expect(parseCanvasAiHeaders('{" Authorization ": " Bearer token ", "empty": ""}')).toEqual({
-      Authorization: 'Bearer token',
-    });
-    expect(() => parseCanvasAiHeaders('[]')).toThrow('Canvas 自定义 Headers 必须是 JSON 对象');
   });
 });

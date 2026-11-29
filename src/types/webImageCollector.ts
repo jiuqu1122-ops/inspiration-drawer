@@ -30,7 +30,7 @@ export type WebImageCaptureMetadata = {
 
 export type WebImageSearchDescription = {
   query: string;
-  source: 'ollama' | 'siliconflow';
+  source: 'ollama' | 'wallet';
   tags?: string[];
   subject?: string;
   style?: string;

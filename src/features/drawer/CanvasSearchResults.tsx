@@ -69,7 +69,7 @@ export function CanvasSearchResults({
                 key={candidate.id}
                 type="button"
                 onClick={() => onSelect(candidate)}
-                className="group relative h-[58px] w-[58px] shrink-0 overflow-hidden rounded-[12px] border border-stone-200/80 bg-stone-100 shadow-sm transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-0.5 hover:border-blue-300 hover:shadow-[0_6px_16px_rgba(43,85,145,0.16)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/45 dark:border-white/10 dark:bg-stone-800 dark:hover:border-blue-400/55"
+                className="group relative h-[58px] w-[58px] shrink-0 overflow-hidden rounded-[var(--ui-radius-card)] border border-stone-200/80 bg-stone-100 shadow-sm transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-0.5 hover:border-blue-300 hover:shadow-[0_6px_16px_rgba(43,85,145,0.16)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/45 dark:border-white/10 dark:bg-stone-800 dark:hover:border-blue-400/55"
                 title={workflowTargetLabel && candidate.type === 'image'
                   ? `设置到「${workflowTargetLabel}」`
                   : `加入画布：${candidate.name || candidate.content || mediaLabel}`}
@@ -110,7 +110,7 @@ export function CanvasSearchResults({
             <button
               type="button"
               onClick={onLoadMore}
-              className="group flex h-[58px] min-w-[84px] shrink-0 flex-col items-center justify-center rounded-[12px] border border-dashed border-blue-200/90 bg-blue-50/55 px-2 text-center text-blue-600 transition-colors hover:border-blue-300 hover:bg-blue-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/45 dark:border-blue-400/25 dark:bg-blue-400/8 dark:text-blue-300 dark:hover:border-blue-400/45 dark:hover:bg-blue-400/14"
+              className="group flex h-[58px] min-w-[84px] shrink-0 flex-col items-center justify-center rounded-[var(--ui-radius-card)] border border-dashed border-blue-200/90 bg-blue-50/55 px-2 text-center text-blue-600 transition-colors hover:border-blue-300 hover:bg-blue-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/45 dark:border-blue-400/25 dark:bg-blue-400/8 dark:text-blue-300 dark:hover:border-blue-400/45 dark:hover:bg-blue-400/14"
               title="继续显示搜索结果"
             >
               <span className="flex items-center gap-0.5 text-[10px] font-black">

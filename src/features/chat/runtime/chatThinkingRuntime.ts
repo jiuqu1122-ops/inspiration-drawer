@@ -195,5 +195,8 @@ export const formatChatDuration = (startedAt?: number, completedAt?: number, now
   if (!startedAt) return '0 秒';
   const elapsed = Math.max(0, (completedAt || now) - startedAt);
   if (elapsed < 1_000) return '<1 秒';
-  return `${Math.max(1, Math.round(elapsed / 1_000))} 秒`;
+  const seconds = Math.round(elapsed / 1_000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  return seconds % 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${minutes} 分`;
 };

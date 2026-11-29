@@ -18,8 +18,6 @@ import { deleteFloatingNoteSnapshot,floatingNoteStorageKey,forgetOpenFloatingNot
 import { acquireTimedLocalLock,localLockKeyPart } from '../localLock';
 import { LruCache } from '../lruCache';
 import { getPreviewOriginalSource,getPreviewPlaceholderSource } from '../mediaSources';
-import { markLaunchIntroDoneThisPage } from '../startup';
-import { EDGE_WIDTH,type TriggerMode } from '../triggerModel';
 import {
   bindDrawerResizePointerEvents,
   createDrawerResizeSession,
@@ -29,7 +27,7 @@ import {
   type DrawerResizeSession,
 } from './drawerResizeSession';
 
-type windowSnipActionContext = { selectedImageOriginalCacheRef: React.RefObject<LruCache<string, string>>; setSelectedImageGallery: React.Dispatch<React.SetStateAction<{ items: BufferItem[]; index: number; } | null>>; selectedImageReturnToCanvasRef: React.RefObject<boolean>; setSelectedImage: React.Dispatch<React.SetStateAction<string | null>>; selectedImageGallery: { items: BufferItem[]; index: number; } | null; items: BufferItem[]; index: number; openSelectedImagePreview: (sourceOrItem: string | BufferItem, options?: { fromCanvas?: boolean; galleryItems?: BufferItem[]; galleryIndex?: number; }) => void; isCanvasModeRef: React.RefObject<boolean>; closeTimerRef: React.RefObject<any>; idleAutoCloseTimerRef: React.RefObject<any>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; isCanvasWorkbenchActiveRef: React.RefObject<boolean>; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; triggerModeRef: React.RefObject<TriggerMode>; canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; restoreCanvasAfterMediaPreview: () => void; selectedVideoReturnToCanvasRef: React.RefObject<boolean>; setSelectedVideo: React.Dispatch<React.SetStateAction<{ url: string; path: string; fromCanvas?: boolean; } | null>>; imageSourceToDataUrl: (source: string, optimizeForAi?: boolean) => Promise<string>; copyImageDataUrlToSystemClipboard: (dataUrl: string) => Promise<void>; wait: (ms: number) => Promise<unknown>; pendingBoundsRef: React.RefObject<{ width: number; height: number; anchor?: "left" | "right"; } | null>; boundsFrameRef: React.RefObject<number | null>; snipMode: { active: boolean; bg: string; }; active: boolean; isSnipSessionActive: boolean; boundsInvokeInFlightRef: React.RefObject<boolean>; boundsSyncRequestedRef: React.RefObject<boolean>; width: number; anchor: "left" | "right" | undefined; height: number; applyWindowBounds: (width: number, height: number, anchor?: "left" | "right") => void; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isAntiTouchMode: boolean; enforceAntiTouchClosed: (showFeedback?: boolean) => void; snipModeActiveRef: React.RefObject<boolean>; snipCaptureInFlightRef: React.RefObject<boolean>; isGlobalMouseDown: React.RefObject<boolean>; isDraggingTitleRef: React.RefObject<boolean>; setIsDraggingTitle: React.Dispatch<React.SetStateAction<boolean>>; isResizingState: React.RefObject<boolean>; setIsSnipSessionActive: React.Dispatch<React.SetStateAction<boolean>>; isOpen: boolean | undefined; isPinned: boolean | undefined; isCanvasMode: boolean | undefined; drawerState: "closed" | "pre_open" | "open" | "closing"; snipRestoreDrawerRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; isCanvasMode: boolean; } | null>; setSelection: React.Dispatch<React.SetStateAction<{ x: number; y: number; w: number; h: number; } | null>>; setSnipMode: React.Dispatch<React.SetStateAction<{ active: boolean; bg: string; }>>; showToast: (message: string) => void; snipExitInFlightRef: React.RefObject<boolean>; isMouseDown: React.RefObject<boolean>; appWindow: import('@tauri-apps/api/window').Window; markShortcutReveal: () => void; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; scheduleIdleAutoClose: (delay?: number) => void; selection: { x: number; y: number; w: number; h: number; } | null; w: number; h: number; exitSnip: (reopen?: boolean) => Promise<void>; playSnipShutterSound: () => void; screenshotAutoPinNoteRef: React.RefObject<boolean>; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; getSnipPlaceholderUrl: () => string; activeFolderId: string; x: number; y: number; createFloatingNote: (item: BufferItem, options?: { topmost?: boolean; x?: number; y?: number; width?: number; height?: number; silent?: boolean; }) => Promise<{ noteLabel: string; snapshot: FloatingNoteSnapshot; } | null | undefined>; emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>; refreshNoteManager: () => void; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; copyLocalImageToClipboard: (path: string) => Promise<void>; revealDrawerAfterSnipCopy: () => Promise<void>; finishSnipWindowSession: (_restoreTrigger?: boolean) => Promise<void>; handledSnipPathsRef: React.RefObject<Map<string, number>>; resetSnipSessionState: () => void; activeFolderIdRef: React.RefObject<string>; enqueueAutoAiTaggingForItems: (incomingItems: BufferItem[]) => void; createCanvasImageItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; addCanvasImageItems: (nextItems: CanvasImageItem[]) => void; recoverSnipWindowFromMain: (restoreDrawer: boolean) => Promise<void>; handleSnipWindowCaptured: (payload: any) => Promise<void>; drawerResizeAnchorRef: React.RefObject<"left" | "right">; setDrawerWidth: React.Dispatch<React.SetStateAction<number>>; setDrawerHeight: React.Dispatch<React.SetStateAction<number>>; shouldBlockAutoClose: () => boolean; finishResize: (anchor?: "left" | "right") => void; acceptCloudflaredDisclaimer: () => void; CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY: "drawer_cloudflared_disclaimer_accepted"; declineCloudflaredDisclaimer: () => void; startupAutoCloseTimerRef: React.RefObject<any>; showLaunchIntroRef: React.RefObject<boolean>; isSplashVisibleRef: React.RefObject<boolean>; setShowLaunchIntro: React.Dispatch<React.SetStateAction<boolean>>; setIsSplashVisible: React.Dispatch<React.SetStateAction<boolean>>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; generateCanvasWorkflowModuleNode: (targetId: string) => Promise<void>; generateCanvasAiGeneratorNode: (targetId: string) => Promise<void>; canvasRunButtonPointerRef: React.RefObject<{ targetId: string; at: number; } | null>; runCanvasAiNodeFromControl: (targetId: string) => void; targetId: string | undefined; at: number; clearIdleAutoClose: () => void; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; drawerPanelInteractionHoldUntilRef: React.RefObject<number>; lastDrawerPointerDownAtRef: React.RefObject<number>; isDrawerActive: boolean; shouldBlockIdleAutoClose: () => boolean; requestAutoCloseDrawer: () => void; isCursorInsideDrawerWindow: () => Promise<boolean>; selectedImagePanRef: React.RefObject<{ x: number; y: number; }>; setSelectedImagePan: React.Dispatch<React.SetStateAction<{ x: number; y: number; }>>; previewDragActiveRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; folderRailHeight: number; setFolderRailHeight: React.Dispatch<React.SetStateAction<number>>; isFolderSidebarLayout: boolean; drawerFolderSidebarWidth: number; DRAWER_FOLDER_SIDEBAR_MAX_WIDTH: 320; DRAWER_FOLDER_SIDEBAR_MIN_WIDTH: 250; setDrawerFolderSidebarWidth: React.Dispatch<React.SetStateAction<number>>; };
+type windowSnipActionContext = { selectedImageOriginalCacheRef: React.RefObject<LruCache<string, string>>; setSelectedImageGallery: React.Dispatch<React.SetStateAction<{ items: BufferItem[]; index: number; } | null>>; selectedImageReturnToCanvasRef: React.RefObject<boolean>; setSelectedImage: React.Dispatch<React.SetStateAction<string | null>>; selectedImageGallery: { items: BufferItem[]; index: number; } | null; items: BufferItem[]; index: number; openSelectedImagePreview: (sourceOrItem: string | BufferItem, options?: { fromCanvas?: boolean; galleryItems?: BufferItem[]; galleryIndex?: number; }) => void; isCanvasModeRef: React.RefObject<boolean>; closeTimerRef: React.RefObject<any>; idleAutoCloseTimerRef: React.RefObject<any>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; isCanvasWorkbenchActiveRef: React.RefObject<boolean>; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; restoreCanvasAfterMediaPreview: () => void; selectedVideoReturnToCanvasRef: React.RefObject<boolean>; setSelectedVideo: React.Dispatch<React.SetStateAction<{ url: string; path: string; fromCanvas?: boolean; } | null>>; imageSourceToDataUrl: (source: string, optimizeForAi?: boolean) => Promise<string>; copyImageDataUrlToSystemClipboard: (dataUrl: string) => Promise<void>; wait: (ms: number) => Promise<unknown>; pendingBoundsRef: React.RefObject<{ width: number; height: number; anchor?: "left" | "right"; } | null>; boundsFrameRef: React.RefObject<number | null>; snipMode: { active: boolean; bg: string; }; active: boolean; isSnipSessionActive: boolean; boundsInvokeInFlightRef: React.RefObject<boolean>; boundsSyncRequestedRef: React.RefObject<boolean>; width: number; anchor: "left" | "right" | undefined; height: number; applyWindowBounds: (width: number, height: number, anchor?: "left" | "right") => void; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isAntiTouchMode: boolean; enforceAntiTouchClosed: (showFeedback?: boolean) => void; snipModeActiveRef: React.RefObject<boolean>; snipCaptureInFlightRef: React.RefObject<boolean>; isGlobalMouseDown: React.RefObject<boolean>; isDraggingTitleRef: React.RefObject<boolean>; setIsDraggingTitle: React.Dispatch<React.SetStateAction<boolean>>; isResizingState: React.RefObject<boolean>; setIsSnipSessionActive: React.Dispatch<React.SetStateAction<boolean>>; isOpen: boolean | undefined; isPinned: boolean | undefined; isCanvasMode: boolean | undefined; drawerState: "closed" | "pre_open" | "open" | "closing"; snipRestoreDrawerRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; isCanvasMode: boolean; } | null>; setSelection: React.Dispatch<React.SetStateAction<{ x: number; y: number; w: number; h: number; } | null>>; setSnipMode: React.Dispatch<React.SetStateAction<{ active: boolean; bg: string; }>>; showToast: (message: string) => void; snipExitInFlightRef: React.RefObject<boolean>; isMouseDown: React.RefObject<boolean>; appWindow: import('@tauri-apps/api/window').Window; markShortcutReveal: () => void; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; scheduleIdleAutoClose: (delay?: number) => void; selection: { x: number; y: number; w: number; h: number; } | null; w: number; h: number; exitSnip: (reopen?: boolean) => Promise<void>; playSnipShutterSound: () => void; screenshotAutoPinNoteRef: React.RefObject<boolean>; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; getSnipPlaceholderUrl: () => string; activeFolderId: string; x: number; y: number; createFloatingNote: (item: BufferItem, options?: { topmost?: boolean; x?: number; y?: number; width?: number; height?: number; silent?: boolean; }) => Promise<{ noteLabel: string; snapshot: FloatingNoteSnapshot; } | null | undefined>; emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>; refreshNoteManager: () => void; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; copyLocalImageToClipboard: (path: string) => Promise<void>; revealDrawerAfterSnipCopy: () => Promise<void>; finishSnipWindowSession: () => Promise<void>; handledSnipPathsRef: React.RefObject<Map<string, number>>; resetSnipSessionState: () => void; activeFolderIdRef: React.RefObject<string>; enqueueAutoAiTaggingForItems: (incomingItems: BufferItem[]) => void; createCanvasImageItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; addCanvasImageItems: (nextItems: CanvasImageItem[]) => void; recoverSnipWindowFromMain: (restoreDrawer: boolean) => Promise<void>; handleSnipWindowCaptured: (payload: any) => Promise<void>; drawerResizeAnchorRef: React.RefObject<"left" | "right">; setDrawerWidth: React.Dispatch<React.SetStateAction<number>>; setDrawerHeight: React.Dispatch<React.SetStateAction<number>>; shouldBlockAutoClose: () => boolean; finishResize: (anchor?: "left" | "right") => void; acceptCloudflaredDisclaimer: () => void; CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY: "drawer_cloudflared_disclaimer_accepted"; startupAutoCloseTimerRef: React.RefObject<any>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; generateCanvasWorkflowModuleNode: (targetId: string) => Promise<void>; generateCanvasAiGeneratorNode: (targetId: string) => Promise<void>; canvasRunButtonPointerRef: React.RefObject<{ targetId: string; at: number; } | null>; runCanvasAiNodeFromControl: (targetId: string) => void; targetId: string | undefined; at: number; clearIdleAutoClose: () => void; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; drawerPanelInteractionHoldUntilRef: React.RefObject<number>; lastDrawerPointerDownAtRef: React.RefObject<number>; isDrawerActive: boolean; shouldBlockIdleAutoClose: () => boolean; requestAutoCloseDrawer: () => void; isCursorInsideDrawerWindow: () => Promise<boolean>; selectedImagePanRef: React.RefObject<{ x: number; y: number; }>; setSelectedImagePan: React.Dispatch<React.SetStateAction<{ x: number; y: number; }>>; previewDragActiveRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; folderRailHeight: number; setFolderRailHeight: React.Dispatch<React.SetStateAction<number>>; isFolderSidebarLayout: boolean; drawerFolderSidebarWidth: number; DRAWER_FOLDER_SIDEBAR_MAX_WIDTH: 320; DRAWER_FOLDER_SIDEBAR_MIN_WIDTH: 250; setDrawerFolderSidebarWidth: React.Dispatch<React.SetStateAction<number>>; };
 
 export const openSelectedImagePreviewImpl = (ctx: Pick<windowSnipActionContext, 'selectedImageOriginalCacheRef' | 'selectedImageReturnToCanvasRef' | 'setSelectedImage' | 'setSelectedImageGallery'>, sourceOrItem: string | BufferItem, options: { fromCanvas?: boolean; galleryItems?: BufferItem[]; galleryIndex?: number } = {}) => {
   const { selectedImageOriginalCacheRef, selectedImageReturnToCanvasRef, setSelectedImage, setSelectedImageGallery } = ctx;
@@ -84,8 +82,8 @@ export const stepSelectedImageGalleryImpl = (ctx: Pick<windowSnipActionContext, 
 
 };
 
-export const restoreCanvasAfterMediaPreviewImpl = (ctx: Pick<windowSnipActionContext, 'canvasSurfaceRef' | 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'idleAutoCloseTimerRef' | 'isCanvasWorkbenchActiveRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'startupAutoCloseSuppressedRef' | 'triggerModeRef'>) => {
-  const { canvasSurfaceRef, closeTimerRef, drawerHeightRef, drawerWidthRef, idleAutoCloseTimerRef, isCanvasWorkbenchActiveRef, isPinnedRef, isPointerInsideDrawerRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef, triggerModeRef } = ctx;
+export const restoreCanvasAfterMediaPreviewImpl = (ctx: Pick<windowSnipActionContext, 'canvasSurfaceRef' | 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'idleAutoCloseTimerRef' | 'isCanvasWorkbenchActiveRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'startupAutoCloseSuppressedRef'>) => {
+  const { canvasSurfaceRef, closeTimerRef, drawerHeightRef, drawerWidthRef, idleAutoCloseTimerRef, isCanvasWorkbenchActiveRef, isPinnedRef, isPointerInsideDrawerRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef } = ctx;
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -105,7 +103,6 @@ export const restoreCanvasAfterMediaPreviewImpl = (ctx: Pick<windowSnipActionCon
       invoke('open_drawer', {
         width: drawerWidthRef.current,
         height: drawerHeightRef.current,
-        mode: triggerModeRef.current,
       }).catch(() => {});
     }
     window.requestAnimationFrame(() => {
@@ -337,18 +334,16 @@ export const isDrawerResizeActive = () => activeDrawerResize !== null || drawerR
 
 export const applyWindowBoundsImpl = (ctx: Pick<windowSnipActionContext, 'applyWindowBounds' | 'boundsFrameRef' | 'boundsInvokeInFlightRef' | 'boundsSyncRequestedRef' | 'isSnipSessionActive' | 'pendingBoundsRef' | 'snipMode'>, width: number, height: number, anchor: 'left' | 'right' = 'right') => {
   if (ctx.snipMode.active || ctx.isSnipSessionActive || isDrawerResizeActive()) return;
-  // Every caller includes the edge strip. Always subtract it, including at the
-  // exact minimum (the old strict comparison produced a 20px jump there).
-  const mainWidth = clamp(width - EDGE_WIDTH, MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
+  const mainWidth = clamp(width, MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH);
   const mainHeight = clamp(height, MIN_DRAWER_HEIGHT, MAX_DRAWER_HEIGHT);
   if (anchor === 'right' && lastAnchoredSize
-    && Math.abs(width - EDGE_WIDTH - lastAnchoredSize.width) < 0.001
+    && Math.abs(width - lastAnchoredSize.width) < 0.001
     && Math.abs(height - lastAnchoredSize.height) < 0.001) return;
   drawerBoundsQueue.enqueue({ kind: 'ordinary', width: mainWidth, height: mainHeight, anchor });
 };
 
-export const startSnipImpl = async (ctx: Pick<windowSnipActionContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerState' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'idleAutoCloseTimerRef' | 'isCanvasMode' | 'isDraggingTitleRef' | 'isGlobalMouseDown' | 'isOpen' | 'isPinned' | 'isPinnedRef' | 'isResizingState' | 'setIsDraggingTitle' | 'setIsSnipSessionActive' | 'setSelection' | 'setSnipMode' | 'showToast' | 'snipCaptureInFlightRef' | 'snipModeActiveRef' | 'snipRestoreDrawerRef' | 'stateRef' | 'triggerModeRef'>) => {
-  const { closeTimerRef, drawerHeightRef, drawerState, drawerWidthRef, enforceAntiTouchClosed, idleAutoCloseTimerRef, isCanvasMode, isDraggingTitleRef, isGlobalMouseDown, isOpen, isPinned, isPinnedRef, isResizingState, setIsDraggingTitle, setIsSnipSessionActive, setSelection, setSnipMode, showToast, snipCaptureInFlightRef, snipModeActiveRef, snipRestoreDrawerRef, stateRef, triggerModeRef } = ctx;
+export const startSnipImpl = async (ctx: Pick<windowSnipActionContext, 'closeTimerRef' | 'drawerState' | 'enforceAntiTouchClosed' | 'idleAutoCloseTimerRef' | 'isCanvasMode' | 'isDraggingTitleRef' | 'isGlobalMouseDown' | 'isOpen' | 'isPinned' | 'isPinnedRef' | 'isResizingState' | 'setIsDraggingTitle' | 'setIsSnipSessionActive' | 'setSelection' | 'setSnipMode' | 'showToast' | 'snipCaptureInFlightRef' | 'snipModeActiveRef' | 'snipRestoreDrawerRef' | 'stateRef'>) => {
+  const { closeTimerRef, drawerState, enforceAntiTouchClosed, idleAutoCloseTimerRef, isCanvasMode, isDraggingTitleRef, isGlobalMouseDown, isOpen, isPinned, isPinnedRef, isResizingState, setIsDraggingTitle, setIsSnipSessionActive, setSelection, setSnipMode, showToast, snipCaptureInFlightRef, snipModeActiveRef, snipRestoreDrawerRef, stateRef } = ctx;
   let frozenBackgroundPath = '';
   try {
     if (stateRef.current.isAntiTouchMode) {
@@ -410,16 +405,10 @@ export const startSnipImpl = async (ctx: Pick<windowSnipActionContext, 'closeTim
     const restoreDrawer = !!(restore?.isOpen || restore?.isPinned || restore?.isCanvasMode);
     await invoke('recover_after_snip', {
       restoreDrawer,
-      width: drawerWidthRef.current,
-      height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
       backgroundPath: frozenBackgroundPath || null,
     }).catch(async () => {
       await invoke('hide_snip_window').catch(() => {});
       await invoke('set_drawer_pass_through', { ignore: false }).catch(() => {});
-      if (!restoreDrawer && !stateRef.current.isAntiTouchMode) {
-        await invoke('show_edge', { height: drawerHeightRef.current, mode: triggerModeRef.current }).catch(() => {});
-      }
     });
     await invoke('set_topmost', { topmost: true }).catch(() => {});
     snipModeActiveRef.current = false;
@@ -431,15 +420,15 @@ export const startSnipImpl = async (ctx: Pick<windowSnipActionContext, 'closeTim
 
 };
 
-export const exitSnipImpl = async (ctx: Pick<windowSnipActionContext, 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isMouseDown' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'setSelection' | 'setSnipMode' | 'snipCaptureInFlightRef' | 'snipExitInFlightRef' | 'snipModeActiveRef' | 'stateRef' | 'triggerModeRef'>, reopen: boolean = false) => {
-  const { drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isMouseDown, setDrawerState, setIsOpen, setIsPinned, setSelection, setSnipMode, snipCaptureInFlightRef, snipExitInFlightRef, snipModeActiveRef, stateRef, triggerModeRef } = ctx;
+export const exitSnipImpl = async (ctx: Pick<windowSnipActionContext, 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isMouseDown' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'setSelection' | 'setSnipMode' | 'snipCaptureInFlightRef' | 'snipExitInFlightRef' | 'snipModeActiveRef' | 'stateRef'>, reopen: boolean = false) => {
+  const { drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isMouseDown, setDrawerState, setIsOpen, setIsPinned, setSelection, setSnipMode, snipCaptureInFlightRef, snipExitInFlightRef, snipModeActiveRef, stateRef } = ctx;
   snipExitInFlightRef.current = true;
   setSelection(null);
   isMouseDown.current = false;
   snipCaptureInFlightRef.current = false;
 
   // 保持 snipMode.active = true，让全屏截图层继续盖住内容。
-  // 每一步都独立兜底，避免其中一个 IPC 失败后跳过恢复窗口/触发入口。
+  // 每一步都独立兜底，避免其中一个 IPC 失败后跳过恢复窗口。
   await invoke('exit_snip_mode').catch((err) => {
     console.warn('exit_snip_mode failed:', err);
   });
@@ -462,7 +451,6 @@ export const exitSnipImpl = async (ctx: Pick<windowSnipActionContext, 'appWindow
     await invoke('open_drawer', {
       width: drawerWidthRef.current,
       height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
     }).catch((err) => console.warn('open_drawer after snip failed:', err));
 
     flushSync(() => {
@@ -484,12 +472,9 @@ export const exitSnipImpl = async (ctx: Pick<windowSnipActionContext, 'appWindow
     });
     snipModeActiveRef.current = false;
 
-    await invoke('close_drawer', { mode: triggerModeRef.current }).catch(async (err) => {
+    await invoke('close_drawer').catch(async (err) => {
       console.warn('close_drawer after snip failed:', err);
       await invoke('diagnostic_hide_window').catch(() => {});
-      await invoke('show_edge', { height: drawerHeightRef.current, mode: triggerModeRef.current }).catch((edgeErr) => {
-        console.warn('show_edge after snip failed:', edgeErr);
-      });
     });
 
     window.setTimeout(() => {
@@ -501,8 +486,8 @@ export const exitSnipImpl = async (ctx: Pick<windowSnipActionContext, 'appWindow
 
 };
 
-export const revealDrawerAfterSnipCopyImpl = async (ctx: Pick<windowSnipActionContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isPointerInsideDrawerRef' | 'markShortcutReveal' | 'scheduleIdleAutoClose' | 'setActiveTab' | 'setDrawerState' | 'setIsOpen' | 'snipExitInFlightRef' | 'startupAutoCloseSuppressedRef' | 'stateRef' | 'triggerModeRef'>) => {
-  const { closeTimerRef, drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isPointerInsideDrawerRef, markShortcutReveal, scheduleIdleAutoClose, setActiveTab, setDrawerState, setIsOpen, snipExitInFlightRef, startupAutoCloseSuppressedRef, stateRef, triggerModeRef } = ctx;
+export const revealDrawerAfterSnipCopyImpl = async (ctx: Pick<windowSnipActionContext, 'closeTimerRef' | 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isPointerInsideDrawerRef' | 'markShortcutReveal' | 'scheduleIdleAutoClose' | 'setActiveTab' | 'setDrawerState' | 'setIsOpen' | 'snipExitInFlightRef' | 'startupAutoCloseSuppressedRef' | 'stateRef'>) => {
+  const { closeTimerRef, drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isPointerInsideDrawerRef, markShortcutReveal, scheduleIdleAutoClose, setActiveTab, setDrawerState, setIsOpen, snipExitInFlightRef, startupAutoCloseSuppressedRef, stateRef } = ctx;
     if (stateRef.current.isAntiTouchMode) {
       enforceAntiTouchClosed(false);
       return;
@@ -525,7 +510,6 @@ export const revealDrawerAfterSnipCopyImpl = async (ctx: Pick<windowSnipActionCo
     await invoke('open_drawer', {
       width: drawerWidthRef.current,
       height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
     }).catch((err) => console.warn('open_drawer after snip copy failed:', err));
     setDrawerState('open');
     scheduleIdleAutoClose(3000);
@@ -731,8 +715,8 @@ export const confirmSnipImpl = async (ctx: Pick<windowSnipActionContext, 'active
 
 };
 
-export const finishSnipWindowSessionImpl = async (ctx: Pick<windowSnipActionContext, 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isDraggingTitleRef' | 'isGlobalMouseDown' | 'isResizingState' | 'setDrawerState' | 'setIsDraggingTitle' | 'setIsOpen' | 'setIsPinned' | 'setIsSnipSessionActive' | 'setSelection' | 'setSnipMode' | 'snipExitInFlightRef' | 'snipModeActiveRef' | 'snipRestoreDrawerRef' | 'stateRef' | 'triggerModeRef'>, _restoreTrigger: boolean = false) => {
-  const { drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isDraggingTitleRef, isGlobalMouseDown, isResizingState, setDrawerState, setIsDraggingTitle, setIsOpen, setIsPinned, setIsSnipSessionActive, setSelection, setSnipMode, snipExitInFlightRef, snipModeActiveRef, snipRestoreDrawerRef, stateRef, triggerModeRef } = ctx;
+export const finishSnipWindowSessionImpl = async (ctx: Pick<windowSnipActionContext, 'drawerHeightRef' | 'drawerWidthRef' | 'enforceAntiTouchClosed' | 'isDraggingTitleRef' | 'isGlobalMouseDown' | 'isResizingState' | 'setDrawerState' | 'setIsDraggingTitle' | 'setIsOpen' | 'setIsPinned' | 'setIsSnipSessionActive' | 'setSelection' | 'setSnipMode' | 'snipExitInFlightRef' | 'snipModeActiveRef' | 'snipRestoreDrawerRef' | 'stateRef'>) => {
+  const { drawerHeightRef, drawerWidthRef, enforceAntiTouchClosed, isDraggingTitleRef, isGlobalMouseDown, isResizingState, setDrawerState, setIsDraggingTitle, setIsOpen, setIsPinned, setIsSnipSessionActive, setSelection, setSnipMode, snipExitInFlightRef, snipModeActiveRef, snipRestoreDrawerRef, stateRef } = ctx;
     const restore = snipRestoreDrawerRef.current;
     await invoke('hide_snip_window').catch(() => {});
     await invoke('set_drawer_pass_through', { ignore: false }).catch(() => {});
@@ -757,12 +741,10 @@ export const finishSnipWindowSessionImpl = async (ctx: Pick<windowSnipActionCont
       await invoke('open_drawer', {
         width: drawerWidthRef.current,
         height: drawerHeightRef.current,
-        mode: triggerModeRef.current,
       }).then(() => {
         setDrawerState('open');
-      }).catch(async (err) => {
+      }).catch((err) => {
         console.warn('restore drawer after snip window failed:', err);
-        await invoke('show_edge', { height: drawerHeightRef.current, mode: triggerModeRef.current }).catch(() => {});
       });
     } else {
       flushSync(() => {
@@ -772,8 +754,6 @@ export const finishSnipWindowSessionImpl = async (ctx: Pick<windowSnipActionCont
       });
       if (stateRef.current.isAntiTouchMode) {
         enforceAntiTouchClosed(false);
-      } else {
-        await invoke('show_edge', { height: drawerHeightRef.current, mode: triggerModeRef.current }).catch(() => {});
       }
     }
     await invoke('set_topmost', { topmost: true }).catch(() => {});
@@ -802,7 +782,7 @@ export const handleSnipWindowCapturedImpl = async (ctx: Pick<windowSnipActionCon
     const savedPath = typeof payload?.path === 'string' ? payload.path : '';
     if (!savedPath) {
       showToast('截图失败');
-      await finishSnipWindowSession(true);
+      await finishSnipWindowSession();
       return;
     }
     const snipLockKey = `${SNIP_CAPTURE_LOCK_STORAGE_KEY}_${localLockKeyPart(savedPath)}`;
@@ -881,7 +861,7 @@ export const handleSnipWindowCapturedImpl = async (ctx: Pick<windowSnipActionCon
     } catch (err) {
       console.error('snip window capture handling failed:', err);
       showToast('截图失败');
-      await finishSnipWindowSession(true);
+      await finishSnipWindowSession();
     } finally {
       snipCaptureInFlightRef.current = false;
       snipModeActiveRef.current = false;
@@ -896,13 +876,9 @@ export const handleSnipWindowCapturedImpl = async (ctx: Pick<windowSnipActionCon
 
 };
 
-export const recoverSnipWindowFromMainImpl = async (ctx: Pick<windowSnipActionContext, 'drawerHeightRef' | 'drawerWidthRef' | 'triggerModeRef'>, restoreDrawer: boolean) => {
-  const { drawerHeightRef, drawerWidthRef, triggerModeRef } = ctx;
+export const recoverSnipWindowFromMainImpl = async (restoreDrawer: boolean) => {
     await invoke('recover_after_snip', {
       restoreDrawer,
-      width: drawerWidthRef.current,
-      height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
     }).catch(async (err) => {
       console.warn('recover after snip selection failed:', err);
       await invoke('hide_snip_window').catch(() => {});
@@ -1017,7 +993,7 @@ export const finishResizeImpl = (ctx: Pick<windowSnipActionContext, 'applyWindow
     isGlobalMouseDown.current = false;
     setDrawerWidth(nextWidth);
     setDrawerHeight(nextHeight);
-    applyWindowBounds(nextWidth + EDGE_WIDTH, nextHeight, anchor);
+    applyWindowBounds(nextWidth, nextHeight, anchor);
     invoke('set_topmost', { topmost: true }).catch(() => {});
 
     if (!isPointerInsideDrawerRef.current && !shouldBlockAutoClose()) {
@@ -1097,7 +1073,7 @@ export const startResizingHeightImpl = (ctx: Pick<windowSnipActionContext, 'appl
     const onMove = (me: PointerEvent) => {
       const nextHeight = clamp(startHeight + (me.screenY - startY), MIN_DRAWER_HEIGHT, MAX_DRAWER_HEIGHT);
       drawerHeightRef.current = nextHeight;
-      applyWindowBounds(startWidth + EDGE_WIDTH, nextHeight);
+      applyWindowBounds(startWidth, nextHeight);
     };
 
     const cleanup = () => {
@@ -1136,7 +1112,7 @@ export const startResizingRightCornerImpl = (ctx: Pick<windowSnipActionContext, 
       const nextHeight = clamp(startHeight + (me.screenY - startY), MIN_DRAWER_HEIGHT, MAX_DRAWER_HEIGHT);
       drawerWidthRef.current = nextWidth;
       drawerHeightRef.current = nextHeight;
-      applyWindowBounds(nextWidth + EDGE_WIDTH, nextHeight, 'left');
+      applyWindowBounds(nextWidth, nextHeight, 'left');
     };
 
     const cleanup = () => {
@@ -1163,7 +1139,6 @@ export const handleRecordShortcutImpl = (ctx: { onError?: (message: string) => v
   if (!shortcut || target.dataset.shortcutSaving === 'true') return;
   target.dataset.shortcutSaving = 'true';
   void invoke('update_shortcut', { name: submitterName.replace(/-/g, '_'), shortcut }).then(() => {
-    if (submitterName === 'update-trigger-shortcut') localStorage.setItem('drawer_trigger_shortcut', shortcut!);
     setter(shortcut);
   }, error => { ctx.onError?.('快捷键未保存：' + String(error)); }).finally(() => { delete target.dataset.shortcutSaving; });
 };
@@ -1190,49 +1165,6 @@ export const createTextOrUrlItemImpl = (ctx: Pick<windowSnipActionContext, 'acti
     }
 
     return { ...base, name: defaultName };
-
-};
-
-export const finishLaunchIntroImpl = (ctx: Pick<windowSnipActionContext, 'CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY' | 'acceptCloudflaredDisclaimer' | 'declineCloudflaredDisclaimer' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isSplashVisibleRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'setIsSplashVisible' | 'setShowLaunchIntro' | 'showLaunchIntroRef' | 'startupAutoCloseSuppressedRef' | 'startupAutoCloseTimerRef'>, manualOrEvent?: boolean | React.MouseEvent, acceptDisclaimer: boolean = true) => {
-  const { CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY, acceptCloudflaredDisclaimer, declineCloudflaredDisclaimer, isPinnedRef, isPointerInsideDrawerRef, isSplashVisibleRef, setDrawerState, setIsOpen, setIsPinned, setIsSplashVisible, setShowLaunchIntro, showLaunchIntroRef, startupAutoCloseSuppressedRef, startupAutoCloseTimerRef } = ctx;
-    const manual = manualOrEvent === true || (typeof manualOrEvent === 'object' && !!manualOrEvent);
-    if (acceptDisclaimer) acceptCloudflaredDisclaimer();
-    // Closing the recurring welcome screen must not revoke consent granted previously.
-    // Without this guard, users who clicked the X merely to skip the intro lost access to
-    // local reference-image generation on every later launch.
-    else if (localStorage.getItem(CLOUDFLARED_DISCLAIMER_ACCEPTED_STORAGE_KEY) !== 'true') {
-      declineCloudflaredDisclaimer();
-    }
-
-    markLaunchIntroDoneThisPage();
-    startupAutoCloseSuppressedRef.current = true;
-    if (startupAutoCloseTimerRef.current) {
-      clearTimeout(startupAutoCloseTimerRef.current);
-      startupAutoCloseTimerRef.current = null;
-    }
-
-    showLaunchIntroRef.current = false;
-    isSplashVisibleRef.current = false;
-
-    // 启动临时钉住到这里结束，同时解除后端启动锁。
-    invoke('set_startup_close_lock', { ms: 0 }).catch(() => {});
-    setIsPinned(false);
-    isPinnedRef.current = false;
-    invoke('toggle_pin', { pinned: false }).catch(() => {});
-
-    flushSync(() => {
-      setShowLaunchIntro(false);
-      setIsSplashVisible(false);
-      setIsPinned(false);
-      setIsOpen(true);
-      setDrawerState('open');
-    });
-
-    invoke('set_topmost', { topmost: true }).catch(() => {});
-
-    if (manual) {
-      isPointerInsideDrawerRef.current = true;
-    }
 
 };
 
@@ -1579,16 +1511,25 @@ export const startDrawerTitleDragImpl = (ctx: Pick<windowSnipActionContext, 'app
     e.stopPropagation();
 
     if (isMainWorkbenchActiveRef.current) {
-      isDraggingTitleRef.current = true;
-      isGlobalMouseDown.current = true;
-      void appWindow.startDragging()
-        .catch((error) => {
+      const gesture = new AbortController();
+      const { clientX, clientY, pointerId } = e;
+      const finish = () => gesture.abort();
+      window.addEventListener('pointerup', finish, { signal: gesture.signal });
+      window.addEventListener('pointercancel', finish, { signal: gesture.signal });
+      window.addEventListener('blur', finish, { signal: gesture.signal });
+      window.addEventListener('pointermove', event => {
+        if (event.pointerId !== pointerId || Math.hypot(event.clientX - clientX, event.clientY - clientY) < 4) return;
+        finish();
+        if ((event.buttons & 1) === 0) return;
+        isDraggingTitleRef.current = true;
+        isGlobalMouseDown.current = true;
+        void appWindow.startDragging().catch(error => {
           console.warn('原生窗口拖动启动失败:', error);
-        })
-        .finally(() => {
+        }).finally(() => {
           isGlobalMouseDown.current = false;
           isDraggingTitleRef.current = false;
         });
+      }, { signal: gesture.signal });
       return;
     }
 

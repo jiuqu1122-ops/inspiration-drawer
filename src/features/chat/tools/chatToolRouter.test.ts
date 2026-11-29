@@ -222,4 +222,19 @@ describe('agent creation write guard', () => {
     const result = await routeChatToolCall({ name: 'create_agent', args, context: { ...context, userText: '负责产品外观分析', recentMessages: messages }, executor });
     expect(result.requiresApproval).toBe(false);expect(executor).toHaveBeenCalledOnce();
   });
+  it('asks before keeping a proposed knowledge file and rejects cross-chat or explicitly excluded files', async () => {
+    const executor = vi.fn(async () => ({ created: true }));
+    const attachment = { id: 'manual', messageId: 'upload', type: 'file' as const, path: 'C:/fixture/maintenance.pdf', createdAt: 1 };
+    const upload = { id: 'upload', conversationId: context.conversationId, role: 'user' as const, content: '', status: 'completed' as const,
+      createdAt: 1, attachments: [attachment], toolCalls: [] };
+    const request = { name: 'create_agent', args: { ...args, knowledgeAttachmentIds: [attachment.id] }, executor,
+      workspacePermission: 'full' as const, approvalMode: 'auto' as const,
+      context: { ...context, executionSource: 'desktop' as const, recentMessages: [upload], userText: '帮我创建一个维护智能体' } };
+    await expect(routeChatToolCall(request)).resolves.toMatchObject({ requiresApproval: true, proposal: { knowledgeFiles: ['maintenance.pdf'] } });
+    await expect(routeChatToolCall({ ...request, context: { ...request.context, conversationId: 'other-chat' }, approved: true })).rejects.toThrow('当前对话');
+    await expect(routeChatToolCall({ ...request, context: { ...request.context, userText: '帮我创建维护智能体，但不要保存知识库。' }, approved: true })).rejects.toThrow('用户要求不保存');
+    expect(executor).not.toHaveBeenCalled();
+    await expect(routeChatToolCall({ ...request, approved: true })).resolves.toMatchObject({ result: { created: true } });
+    expect(executor).toHaveBeenCalledOnce();
+  });
 });

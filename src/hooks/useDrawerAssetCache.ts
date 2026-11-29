@@ -228,7 +228,8 @@ export const useDrawerAssetCache = ({
 
   useEffect(() => {
     if (mutationRevision === 0) return;
-    const diff = diffDrawerAssets(baselineRef.current, assets);
+    const previous = baselineRef.current;
+    const diff = diffDrawerAssets(previous, assets);
     baselineRef.current = diff.snapshot;
     if (storageMode !== 'sqlite') return;
     const currentIds = new Set(assets.map(asset => asset.id));
@@ -246,7 +247,14 @@ export const useDrawerAssetCache = ({
         for (let offset = 0; offset < diff.changed.length; offset += ASSET_WRITE_BATCH_SIZE) {
           const updates: AssetBatchUpdate[] = diff.changed
             .slice(offset, offset + ASSET_WRITE_BATCH_SIZE)
-            .map(asset => ({ ids: [asset.id], patch: { metadata: asset } }));
+            .map(asset => ({
+              ids: [asset.id],
+              patch: {
+                metadata: asset,
+                // Undefined fields disappear from JSON. Explicitly clear the stored folder on a move to root.
+                ...(previous.get(asset.id)?.asset.folderId && !asset.folderId ? { folder_id: '' } : {}),
+              },
+            }));
           await updateAssetsBatch(updates);
         }
         if (removedIds.length > 0) {

@@ -26,20 +26,13 @@ import {
 } from '../features/canvasAiImage';
 
 export const CANVAS_AI_PROVIDER_STORAGE_KEY = 'drawer_canvas_ai_provider';
-export const CANVAS_AI_CREDENTIAL_SOURCE_STORAGE_KEY = 'drawer_canvas_ai_credential_source';
 export const CANVAS_AI_PROVIDER_DEFAULT_VERSION_STORAGE_KEY = 'drawer_canvas_ai_provider_default_version';
 export const CANVAS_AI_PROVIDER_DEFAULT_VERSION = 'xais-chat-default';
-export const CANVAS_AI_API_KEY_STORAGE_PREFIX = 'drawer_canvas_ai_api_key_';
-export const CANVAS_AI_NEW_API_VIDEO_KEY_STORAGE_KEY = 'drawer_canvas_ai_new_api_video_key';
-export const CANVAS_AI_ENDPOINT_STORAGE_KEY = 'drawer_canvas_ai_endpoint';
-export const CANVAS_AI_ENDPOINT_STORAGE_PREFIX = 'drawer_canvas_ai_endpoint_';
-export const CANVAS_AI_HEADERS_STORAGE_PREFIX = 'drawer_canvas_ai_headers_';
-export const CANVAS_AI_API_PROVIDER_STORAGE_PREFIX = 'drawer_canvas_ai_api_provider_';
 export const CANVAS_AI_OPENAI_MODELS_STORAGE_KEY = 'drawer_canvas_ai_openai_models';
 export const CANVAS_AI_NEW_API_MODELS_STORAGE_KEY = 'drawer_canvas_ai_new_api_models';
 export const CANVAS_AI_XAIS_MODELS_STORAGE_KEY = 'drawer_canvas_ai_xais_models';
 export const CANVAS_AI_MIKOTO_MODELS_STORAGE_KEY = 'drawer_canvas_ai_mikoto_models';
-export const CANVAS_AI_OUTPUT_FORMATS = ['jpg', 'png'];
+export const CANVAS_AI_OUTPUT_FORMATS = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
 export const CANVAS_AI_IMAGE_RESOLUTIONS = ['1k', '2k', '4k'];
 export const CANVAS_AI_VIDEO_RESOLUTIONS = ['480p', '720p', '1080p'];
 export const CANVAS_AI_VIDEO_DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4);
@@ -62,7 +55,7 @@ export const CANVAS_AI_PROVIDER_SELECT_OPTIONS: RoundedSelectOption[] = CANVAS_A
 }));
 export const CANVAS_AI_DEFAULT_PROVIDER: CanvasAiProvider = 'xais-chat';
 export const CANVAS_AI_PROVIDER_VALUES: CanvasAiProvider[] = ['xais-chat', 'new-api', 'mikoto', 'minimax', 'bigmodel', 'openai-compatible', 'custom'];
-export const CANVAS_AI_OUTPUT_FORMAT_OPTIONS: RoundedSelectOption[] = CANVAS_AI_OUTPUT_FORMATS.map(format => ({
+export const CANVAS_AI_OUTPUT_FORMAT_OPTIONS: RoundedSelectOption[] = ['jpg', 'png'].map(format => ({
   value: format,
   label: format.toUpperCase(),
 }));
@@ -289,14 +282,14 @@ export const parseCanvasAiModelChoiceValue = (value: string) => {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed) || (parsed.length !== 3 && parsed.length !== 4 && parsed.length !== 5)) return null;
     const [source, provider, model, providerChannelId, rawCandidates] = parsed;
-    if (source !== 'wallet' && source !== 'local') return null;
+    if (source !== 'wallet') return null;
     if (!CANVAS_AI_PROVIDER_VALUES.includes(provider as CanvasAiProvider)) return null;
     if (typeof model !== 'string' || !model.trim()) return null;
     const providerCandidates = Array.isArray(rawCandidates)
       ? rawCandidates.flatMap(value => {
         if (!value || typeof value !== 'object') return [];
         const candidate = value as Partial<CanvasAiModelCandidate>;
-        if ((candidate.source !== 'wallet' && candidate.source !== 'local')
+        if (candidate.source !== 'wallet'
           || !CANVAS_AI_PROVIDER_VALUES.includes(candidate.provider as CanvasAiProvider)
           || typeof candidate.model !== 'string' || !candidate.model.trim()) return [];
         return [{
@@ -340,53 +333,3 @@ export const parseCanvasAiModelChoiceValue = (value: string) => {
     return null;
   }
 };
-export const getStoredCanvasAiProvider = () => {
-  const storedProvider = localStorage.getItem(CANVAS_AI_PROVIDER_STORAGE_KEY);
-  return normalizeCanvasAiProvider(storedProvider);
-};
-export const getStoredCanvasAiCredentialSource = (): CanvasAiCredentialSource => {
-  return localStorage.getItem(CANVAS_AI_CREDENTIAL_SOURCE_STORAGE_KEY) === 'local' ? 'local' : 'wallet';
-};
-export const getCanvasAiApiKeyStorageKey = (provider: CanvasAiProvider) => `${CANVAS_AI_API_KEY_STORAGE_PREFIX}${provider}`;
-export const getCanvasAiEndpointStorageKey = (provider: CanvasAiProvider) => `${CANVAS_AI_ENDPOINT_STORAGE_PREFIX}${provider}`;
-export const getCanvasAiHeadersStorageKey = (provider: CanvasAiProvider) => `${CANVAS_AI_HEADERS_STORAGE_PREFIX}${provider}`;
-export const getCanvasAiApiProviderStorageKey = (provider: CanvasAiProvider) => `${CANVAS_AI_API_PROVIDER_STORAGE_PREFIX}${provider}`;
-export const getStoredCanvasAiApiKey = (provider: CanvasAiProvider) => {
-  const scopedKey = localStorage.getItem(getCanvasAiApiKeyStorageKey(provider));
-  if (scopedKey !== null) return scopedKey;
-  return '';
-};
-export const getStoredCanvasAiEndpoint = (provider: CanvasAiProvider) => {
-  const scopedEndpoint = (localStorage.getItem(getCanvasAiEndpointStorageKey(provider)) || '').trim();
-  if (scopedEndpoint) return scopedEndpoint;
-  const storedProvider = normalizeCanvasAiProvider(localStorage.getItem(CANVAS_AI_PROVIDER_STORAGE_KEY));
-  const legacyEndpoint = (localStorage.getItem(CANVAS_AI_ENDPOINT_STORAGE_KEY) || '').trim();
-  if (storedProvider === provider && legacyEndpoint) return legacyEndpoint;
-  return getCanvasAiDefaultEndpoint(provider);
-};
-export const getStoredCanvasAiHeadersText = (provider: CanvasAiProvider) => (
-  localStorage.getItem(getCanvasAiHeadersStorageKey(provider)) || '{}'
-);
-export const getStoredCanvasAiApiProvider = (provider: CanvasAiProvider) => (
-  localStorage.getItem(getCanvasAiApiProviderStorageKey(provider)) || defaultCanvasAiApiProvider(provider)
-);
-export const parseCanvasAiHeaders = (value: string) => {
-  const parsed = JSON.parse(value.trim() || '{}');
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Canvas 自定义 Headers 必须是 JSON 对象');
-  }
-  return Object.fromEntries(
-    Object.entries(parsed)
-      .map(([key, headerValue]) => [key.trim(), String(headerValue).trim()])
-      .filter(([key, headerValue]) => key && headerValue),
-  );
-};
-export const getCanvasAiApiKeyPlaceholder = (provider: CanvasAiProvider) => (
-  provider === 'xais-chat'
-    ? 'Xais / DCHAI API Key'
-    : provider === 'new-api'
-      ? 'New API Key'
-      : provider === 'mikoto'
-        ? 'Mikoto API Key'
-      : 'API Key'
-);

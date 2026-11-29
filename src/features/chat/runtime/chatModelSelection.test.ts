@@ -15,21 +15,9 @@ describe('chat model selection', () => {
       'gpt-5.6-luna',
       'provider/new-model-preview',
     ])).toEqual([
-      'provider/new-model-preview',
-      'gpt-5.6-luna',
       'gpt-5.7',
-    ]);
-  });
-
-  it('reverses the provider catalog so the newest model is shown first', () => {
-    expect(resolveAvailableChatModels([
-      'gpt-5.6-sol',
-      'gpt-5.6-terra',
-      'gpt-6-astra',
-    ])).toEqual([
-      'gpt-6-astra',
-      'gpt-5.6-terra',
-      'gpt-5.6-sol',
+      'gpt-5.6-luna',
+      'provider/new-model-preview',
     ]);
   });
 
@@ -39,7 +27,7 @@ describe('chat model selection', () => {
     expect(normalizeSupportedChatModel('   ')).toBe('');
   });
 
-  it('maps internal wallet routing aliases to one user-facing automatic choice', () => {
+  it('keeps wallet routing aliases out of the user-facing choices', () => {
     expect(isAutomaticChatModel('unmind-agent')).toBe(true);
     expect(isAutomaticChatModel(' Recommended ')).toBe(true);
     expect(normalizeSupportedChatModel('unmind-agent')).toBe(CHAT_AUTOMATIC_MODEL);
@@ -49,25 +37,24 @@ describe('chat model selection', () => {
       'default',
       'gpt-5.6-luna',
     ], 'unmind-agent')).toEqual([
-      'gpt-5.6-luna',
       'gpt-5.6',
-      CHAT_AUTOMATIC_MODEL,
+      'gpt-5.6-luna',
     ]);
   });
 
-  it('removes blank and duplicate models before reversing provider order', () => {
+  it('removes blank and duplicate models while preserving server priority', () => {
     expect(resolveAvailableChatModels([
       ' model-b ',
       '',
       'model-a',
       'MODEL-B',
       'model-c',
-    ])).toEqual(['model-c', 'model-a', 'model-b']);
+    ])).toEqual(['model-b', 'model-a', 'model-c']);
   });
 
   it('drops a stale current model when the remote list is authoritative', () => {
     expect(resolveAvailableChatModels(['model-b', 'model-c'], ' model-a '))
-      .toEqual(['model-c', 'model-b']);
+      .toEqual(['model-b', 'model-c']);
   });
 
   it('keeps the current conversation model while the remote list is unavailable', () => {

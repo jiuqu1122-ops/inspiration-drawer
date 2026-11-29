@@ -7,9 +7,9 @@ import {
 } from './appFontScale';
 
 describe('app font size', () => {
-  it('keeps the smallest size as the default/current baseline', () => {
-    expect(DEFAULT_APP_FONT_SIZE).toBe('small');
-    expect(getAppFontScale(undefined)).toBe(1);
+  it('starts at standard while preserving explicit small text', () => {
+    expect(DEFAULT_APP_FONT_SIZE).toBe('medium');
+    expect(getAppFontScale(undefined)).toBe(1.1);
     expect(getAppFontScale('small')).toBe(1);
   });
 
@@ -17,8 +17,8 @@ describe('app font size', () => {
     expect(APP_FONT_SIZE_OPTIONS.map(option => option.value)).toEqual(['small', 'medium', 'large']);
     expect(normalizeAppFontSize('medium')).toBe('medium');
     expect(normalizeAppFontSize('large')).toBe('large');
-    expect(normalizeAppFontSize('200%')).toBe('small');
-    expect(normalizeAppFontSize(null)).toBe('small');
+    expect(normalizeAppFontSize('200%')).toBe('medium');
+    expect(normalizeAppFontSize(null)).toBe('medium');
   });
 
   it('never returns a scale outside the configured range', () => {

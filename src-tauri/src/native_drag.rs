@@ -4,7 +4,7 @@
 mod win {
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::{copy_nonoverlapping, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -22,13 +22,14 @@ mod win {
         STGMEDIUM,
     };
     use winapi::um::oleidl::DROPEFFECT_COPY;
+    use winapi::um::shellapi::HDROP;
     use winapi::um::unknwnbase::{IUnknown, IUnknownVtbl};
     use winapi::um::winbase::{
         GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use winapi::um::winuser::{
-        CloseClipboard, EmptyClipboard, GetCursorPos, OpenClipboard, RegisterClipboardFormatW,
-        SetClipboardData, CF_HDROP, MK_LBUTTON,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetCursorPos, IsClipboardFormatAvailable,
+        OpenClipboard, RegisterClipboardFormatW, SetClipboardData, CF_HDROP, MK_LBUTTON,
     };
 
     use crate::local_path_from_url_like;
@@ -1048,6 +1049,39 @@ mod win {
         }
     }
 
+    pub fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+        let paths = unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == FALSE {
+                return Ok(Vec::new());
+            }
+            if OpenClipboard(null_mut()) == FALSE {
+                return Err("暂时无法读取文件剪贴板，请再粘贴一次。".to_string());
+            }
+            let handle = GetClipboardData(CF_HDROP);
+            let paths = if handle.is_null() {
+                Vec::new()
+            } else {
+                crate::native_drop::paths_from_hdrop(handle as HDROP)
+            };
+            CloseClipboard();
+            paths
+        };
+        Ok(paths.into_iter().filter(|path| Path::new(path).is_file()).collect())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn chat_clipboard_paths_round_trip() {
+        let paths = [PathBuf::from(r"C:\样品\参考报告.pdf"), PathBuf::from(r"E:\产品资料\规格 表.xlsx")];
+        let handle = make_hdrop(&paths).unwrap();
+        let decoded = unsafe {
+            let paths = crate::native_drop::paths_from_hdrop(handle as HDROP);
+            GlobalFree(handle);
+            paths
+        };
+        assert_eq!(decoded, paths.map(|path| path.to_string_lossy().into_owned()));
+    }
+
     pub fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
         let paths = normalize_paths(paths)?;
         let hdrop = make_hdrop(&paths)?;
@@ -1084,7 +1118,7 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{copy_files_to_clipboard, start_file_drag, CancelRect};
+pub use win::{copy_files_to_clipboard, read_clipboard_file_paths, start_file_drag, CancelRect};
 
 #[cfg(not(target_os = "windows"))]
 pub fn start_file_drag(
@@ -1106,4 +1140,9 @@ pub struct CancelRect {
 #[cfg(not(target_os = "windows"))]
 pub fn copy_files_to_clipboard(_paths: Vec<String>) -> Result<(), String> {
     Err("file clipboard is currently supported on Windows only".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
 }

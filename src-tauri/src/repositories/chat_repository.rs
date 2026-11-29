@@ -46,6 +46,8 @@ pub struct ChatToolCallRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessageRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_turn_id: Option<String>,
     pub conversation_id: String,
     pub role: String,
     pub content: String,
@@ -77,6 +79,8 @@ pub struct ChatMessageRecord {
 #[serde(rename_all = "camelCase")]
 struct ChatMessageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsh_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_status: Option<String>,
@@ -97,6 +101,7 @@ struct ChatMessageMetadata {
 impl ChatMessageMetadata {
     fn from_message(message: &ChatMessageRecord) -> Self {
         Self {
+            dsh_turn_id: message.dsh_turn_id.clone(),
             reasoning: message.reasoning.clone(),
             reasoning_status: message.reasoning_status.clone(),
             thinking_steps: message.thinking_steps.clone(),
@@ -109,7 +114,8 @@ impl ChatMessageMetadata {
     }
 
     fn is_empty(&self) -> bool {
-        self.reasoning.is_none()
+        self.dsh_turn_id.is_none()
+            && self.reasoning.is_none()
             && self.reasoning_status.is_none()
             && self.thinking_steps.is_none()
             && self.generation_started_at.is_none()
@@ -250,6 +256,22 @@ impl ChatRepository {
             .map_err(|error| error.to_string())
     }
 
+    pub fn get_conversation(&self, id: &str) -> Result<Option<ChatConversationRecord>, String> {
+        self.conn.query_row(
+            "SELECT id, title, model, created_at, updated_at, archived FROM chat_conversations WHERE id = ?1",
+            [id],
+            |row| Ok(ChatConversationRecord {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                model: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                archived: row.get::<_, i64>(5)? != 0,
+                first_user_message: None,
+            }),
+        ).optional().map_err(|error| error.to_string())
+    }
+
     pub fn upsert_conversation(
         &self,
         conversation: ChatConversationRecord,
@@ -266,7 +288,7 @@ impl ChatRepository {
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 model = excluded.model,
-                updated_at = excluded.updated_at,
+                updated_at = MAX(chat_conversations.updated_at, excluded.updated_at),
                 archived = excluded.archived
             "#,
             params![
@@ -348,6 +370,7 @@ impl ChatRepository {
                         .and_then(|raw| serde_json::from_str::<ChatMessageMetadata>(&raw).ok())
                         .unwrap_or_default();
                     Ok(ChatMessageRecord {
+                        dsh_turn_id: metadata.dsh_turn_id,
                         id: row.get(0)?,
                         conversation_id: row.get(1)?,
                         role: row.get(2)?,
@@ -425,6 +448,29 @@ impl ChatRepository {
         Ok(message)
     }
 
+    pub fn replace_assistant_message(&self, message: ChatMessageRecord) -> Result<ChatMessageRecord, String> {
+        let tx = self.conn.unchecked_transaction().map_err(|error| error.to_string())?;
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1 AND conversation_id = ?2 AND role = 'assistant' AND status != 'streaming')",
+            params![message.id, message.conversation_id],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if !existing || message.role != "assistant" || message.status != "streaming" {
+            return Err("这条回复暂时无法重新生成".into());
+        }
+        tx.execute("DELETE FROM chat_tool_calls WHERE message_id = ?1", [&message.id])
+            .map_err(|error| error.to_string())?;
+        tx.execute("DELETE FROM chat_attachments WHERE message_id = ?1", [&message.id])
+            .map_err(|error| error.to_string())?;
+        let replaced = self.upsert_message(message)?;
+        tx.execute(
+            "UPDATE chat_conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+            params![replaced.conversation_id, replaced.generation_started_at.unwrap_or(replaced.created_at)],
+        ).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(replaced)
+    }
+
     pub fn upsert_attachment(
         &self,
         attachment: ChatAttachmentRecord,
@@ -442,6 +488,28 @@ impl ChatRepository {
             params![attachment.id, attachment.message_id, attachment.attachment_type, attachment.path, attachment.thumbnail_path, attachment.mime_type, attachment.metadata_json, attachment.created_at],
         ).map_err(|error| error.to_string())?;
         Ok(attachment)
+    }
+
+    pub fn find_user_file_attachment(
+        &self,
+        conversation_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, String> {
+        self.conn
+            .query_row(
+                "SELECT a.path, a.metadata_json
+                 FROM chat_attachments a
+                 JOIN chat_messages m ON m.id = a.message_id
+                 WHERE m.conversation_id = ?2 AND m.role = 'user' AND a.type = 'file'
+                   AND (a.id = ?1 OR (?1 GLOB 'sha256:*' AND
+                     json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.dshFile.attachmentId') = ?1))
+                 ORDER BY (a.id = ?1) DESC, m.created_at DESC, a.created_at DESC, a.id DESC
+                 LIMIT 1",
+                params![attachment_id, conversation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
     }
 
     pub fn upsert_tool_call(&self, call: ChatToolCallRecord) -> Result<ChatToolCallRecord, String> {
@@ -647,6 +715,7 @@ mod tests {
 
     fn message(id: &str, created_at: i64) -> ChatMessageRecord {
         ChatMessageRecord {
+            dsh_turn_id: None,
             id: id.to_string(),
             conversation_id: "conversation-1".to_string(),
             role: "assistant".to_string(),
@@ -664,6 +733,88 @@ mod tests {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
         }
+    }
+
+    #[test]
+    fn attachment_page_lookup_is_scoped_to_user_files_in_the_conversation() {
+        let repo = repository();
+        repo.upsert_conversation(conversation()).unwrap();
+        repo.upsert_conversation(ChatConversationRecord {
+            id: "conversation-2".into(),
+            ..conversation()
+        })
+        .unwrap();
+        repo.upsert_message(ChatMessageRecord {
+            role: "user".into(),
+            ..message("user-message", 1)
+        })
+        .unwrap();
+        repo.upsert_message(message("assistant-message", 2)).unwrap();
+
+        for (id, message_id, attachment_type) in [
+            ("upload", "user-message", "file"),
+            ("output", "assistant-message", "file"),
+            ("image", "user-message", "image"),
+        ] {
+            repo.upsert_attachment(ChatAttachmentRecord {
+                id: id.into(),
+                message_id: message_id.into(),
+                attachment_type: attachment_type.into(),
+                path: "fixture.txt".into(),
+                thumbnail_path: None,
+                mime_type: None,
+                metadata_json: None,
+                created_at: 1,
+            })
+            .unwrap();
+        }
+
+        assert_eq!(
+            repo.find_user_file_attachment("conversation-1", "upload").unwrap(),
+            Some(("fixture.txt".into(), None))
+        );
+        for (conversation_id, attachment_id) in [
+            ("conversation-2", "upload"),
+            ("conversation-1", "output"),
+            ("conversation-1", "image"),
+            ("conversation-1", "unknown"),
+        ] {
+            assert!(repo.find_user_file_attachment(conversation_id, attachment_id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn regeneration_replaces_the_assistant_and_its_old_tool_results() {
+        let repository = repository();
+        repository.upsert_conversation(conversation()).unwrap();
+        let mut user = message("question", 1);
+        user.role = "user".into();
+        repository.upsert_message(user).unwrap();
+        repository.upsert_message(message("reply", 2)).unwrap();
+        repository.upsert_tool_call(ChatToolCallRecord {
+            id: "old-tool".into(), message_id: "reply".into(), tool_name: "generate_image".into(),
+            arguments_json: "{}".into(), result_json: Some("{}".into()), status: "completed".into(),
+            created_at: 3, completed_at: Some(4),
+        }).unwrap();
+        let mut replacement = message("reply", 2);
+        replacement.status = "streaming".into();
+        replacement.generation_started_at = Some(20);
+        replacement.content.clear();
+        repository.replace_assistant_message(replacement.clone()).unwrap();
+        assert!(repository.replace_assistant_message(replacement).is_err());
+        let page = repository.list_messages(ChatMessageListOptions {
+            conversation_id: "conversation-1".into(), before_created_at: None, before_id: None, limit: Some(10),
+        }).unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[0].id, "question");
+        assert_eq!(page.messages[1].id, "reply");
+        assert_eq!(page.messages[1].created_at, 2);
+        let updated_at: i64 = repository.conn.query_row(
+            "SELECT updated_at FROM chat_conversations WHERE id = 'conversation-1'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(updated_at, 20);
+        assert!(page.messages[1].content.is_empty());
+        assert!(page.messages[1].tool_calls.is_empty());
     }
 
     #[test]
@@ -904,6 +1055,7 @@ mod tests {
             "startedAt": 30,
             "completedAt": 35
         })]);
+        rich_message.dsh_turn_id = Some("dsh-turn-fixture".into());
         rich_message.generation_started_at = Some(30);
         rich_message.generation_completed_at = Some(40);
         rich_message.reasoning_started_at = Some(30);
@@ -930,6 +1082,7 @@ mod tests {
             .find(|value| value.id == "message-rich")
             .expect("rich message exists");
         assert_eq!(restored.reasoning.as_deref(), Some("公开推理摘要"));
+        assert_eq!(restored.dsh_turn_id.as_deref(), Some("dsh-turn-fixture"));
         assert_eq!(restored.thinking_steps.as_ref().map(Vec::len), Some(1));
         assert_eq!(restored.generation_completed_at, Some(40));
         assert_eq!(

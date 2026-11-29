@@ -1,3 +1,4 @@
+import type { useCanvasAgentRuntime } from '../../features/useCanvasAgentRuntime';
 // MODEL_CATALOG_STABILITY_PATCH_V1
 import { invalidateCatalogRefreshOwner } from '../../features/modelCatalogRefresh';
 import { clearCachedAiCatalog } from '../../features/aiModelCapabilities';
@@ -6,15 +7,13 @@ import { cursorPosition } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import React,{ startTransition } from 'react';
 import { type RoundedSelectOption } from '../../components/RoundedSelect';
-import type { AgentApiBalanceResult,AgentApiConnectionResult,AgentCanvasToolExecutor,AgentCodexApproval,AgentConversation,AgentSendOptions,AgentSettings,CodexInstallProgress,CodexLoginInfo,CodexModelOption,CodexRateLimits,CodexRuntimeStatus,WorkflowResultCardData } from '../../features/agentModel';
 import { getCanvasAiPublicImageModelVariantName } from '../../features/canvasAiImage';
-import { type CanvasAiCredentialSource,type CanvasAiProvider } from '../../features/canvasModel';
+import { type CanvasAiProvider } from '../../features/canvasModel';
 import { clearCachedCloudAccount,createSingleFlight,writeCachedCloudAccount } from '../../features/cloudAccountSync';
 import { formatCreditAmount } from '../../features/cloudCreditUsage';
 import { clamp } from '../../features/common';
 import { FLOATING_NOTE_LABELS,MAX_FLOATING_NOTE_COUNT,TEXT_FLOATING_NOTE_SIZES,deleteFloatingNoteSnapshot,fitImageFloatingNoteSize,floatingNoteStorageKey,makeFloatingNoteSnapshot,readFloatingNoteSnapshot,readFloatingNoteViewState,readImageAspect,readOpenFloatingNoteLabels,rememberOpenFloatingNoteLabel,writeOpenFloatingNoteLabels } from '../../features/floatingNotes';
 import { acquireTimedLocalLock,localLockKeyPart,releaseTimedLocalLock } from '../../features/localLock';
-import { type TriggerMode } from '../../features/triggerModel';
 import { BufferItem,FloatingNoteSnapshot,Folder } from '../../types';
 import type { ConfirmDialogState } from '../../types/dialogs';
 import type { DrawerTabType,DrawerUndoSnapshot,FolderContextMenuState } from '../../types/drawer';
@@ -22,7 +21,7 @@ import type { CloudAccountSummary,CloudImageModelsResult,CreditRedemptionResult,
 import { canvasAiModelChoiceValue,parseCanvasAiModelChoiceValue } from '../../utils/canvasAiConfig';
 import { cloneDrawerValue,compactFloatingNoteSnapshot,stripHeavyDataThumbnail } from '../../utils/canvasSerialization';
 
-type appLifecycleActionContext = { canvasInteractionTimerRef: React.RefObject<number | null>; cancelCanvasImageSourceUpgradeQueue: () => void; isCanvasInteractingRef: React.RefObject<boolean>; canvasSizeCommitDeferredRef: React.RefObject<boolean>; setCanvasSize: React.Dispatch<React.SetStateAction<{ width: number; height: number; }>>; canvasSizeRef: React.RefObject<{ width: number; height: number; }>; canvasViewportDeferredDuringZoomRef: React.RefObject<boolean>; scheduleCanvasViewportUpdate: () => void; scheduleCanvasVisibleImageSourceUpgrades: () => void; runNextCanvasAiOutputThumbnailJob: () => void; flushCanvasChangedNodePatches: () => void; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; canvasPersistSaveSyncNodesRef: React.RefObject<boolean>; clearExternalDragResetTimer: () => void; setIsDraggingOver: React.Dispatch<React.SetStateAction<boolean>>; externalDragResetTimerRef: React.RefObject<number | null>; appWindow: import('@tauri-apps/api/window').Window; isPointerInsideDrawerRef: React.RefObject<boolean>; licenseGateActiveRef: React.RefObject<boolean>; isPinnedRef: React.RefObject<boolean>; isCanvasModeRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; showLaunchIntroRef: React.RefObject<boolean>; isSplashVisibleRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; closeTimerRef: React.RefObject<any>; idleAutoCloseTimerRef: React.RefObject<any>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; setShowTextInput: React.Dispatch<React.SetStateAction<boolean>>; setIsSearchActive: React.Dispatch<React.SetStateAction<boolean>>; setShowSettings: React.Dispatch<React.SetStateAction<boolean>>; setShowFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setShowMoveFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setShowMoveExistingFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setFolderContextMenu: React.Dispatch<React.SetStateAction<FolderContextMenuState | null>>; setSelectedImage: React.Dispatch<React.SetStateAction<string | null>>; setSelectedVideo: React.Dispatch<React.SetStateAction<{ url: string; path: string; fromCanvas?: boolean; } | null>>; triggerModeRef: React.RefObject<TriggerMode>; showToast: (message: string) => void; setCardWidth: React.Dispatch<React.SetStateAction<number>>; setCardMediaHeight: React.Dispatch<React.SetStateAction<number>>; itemsRef: React.RefObject<BufferItem[]>; foldersRef: React.RefObject<Folder[]>; activeFolderIdStateRef: React.RefObject<string>; activeTabRef: React.RefObject<DrawerTabType>; drawerUndoRestoringRef: React.RefObject<boolean>; drawerUndoStackRef: React.RefObject<DrawerUndoSnapshot[]>; takeDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => DrawerUndoSnapshot; DRAWER_UNDO_LIMIT: 8; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; drawerTextEditUndoIdsRef: React.RefObject<Set<string>>; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; floatingTextUndoTimersRef: React.RefObject<Record<string, number>>; emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>; setFolders: React.Dispatch<React.SetStateAction<Folder[]>>; persistFoldersSnapshot: (nextFolders: Folder[]) => void; setActiveFolderId: React.Dispatch<React.SetStateAction<string>>; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; refreshNoteManager: () => void; FLOATING_NOTE_CREATE_LOCK_STORAGE_PREFIX: "drawer_floating_note_create_lock_"; focusFloatingNote: (label: string, snapshot?: FloatingNoteSnapshot | null) => Promise<void>; blankFloatingNoteCreateLockRef: React.RefObject<boolean>; lastBlankFloatingNoteCreatedAtRef: React.RefObject<number>; BLANK_NOTE_CREATE_LOCK_STORAGE_KEY: "drawer_blank_note_create_lock"; setIsCreatingBlankNote: React.Dispatch<React.SetStateAction<boolean>>; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; activeFolderId: string; setQuickRailMode: React.Dispatch<React.SetStateAction<"notes" | "quick">>; createFloatingNote: (item: BufferItem, options?: { topmost?: boolean; x?: number; y?: number; width?: number; height?: number; silent?: boolean; }) => Promise<{ noteLabel: string; snapshot: FloatingNoteSnapshot; } | null | undefined>; setIsLicenseLoading: React.Dispatch<React.SetStateAction<boolean>>; setLicenseStatus: React.Dispatch<React.SetStateAction<LicenseStatus | null>>; formatLicenseCommandError: (err: unknown) => string; webImageCacheDirRef: React.RefObject<string>; setWebImageCacheDir: React.Dispatch<React.SetStateAction<string>>; registrationEmail: string; setEmailRegistrationError: React.Dispatch<React.SetStateAction<string>>; setIsEmailCodeSending: React.Dispatch<React.SetStateAction<boolean>>; setRegistrationEmail: React.Dispatch<React.SetStateAction<string>>; setEmailChallengeId: React.Dispatch<React.SetStateAction<string>>; setEmailVerificationCode: React.Dispatch<React.SetStateAction<string>>; cloudAccountRefreshFlightRef: React.RefObject<(() => Promise<CloudAccountSummary>) | null>; setIsCloudAccountLoading: React.Dispatch<React.SetStateAction<boolean>>; setCloudAccountSyncError: React.Dispatch<React.SetStateAction<string | null>>; setCloudAccount: React.Dispatch<React.SetStateAction<CloudAccountSummary | null>>; refreshLicenseStatus: (silent?: boolean) => Promise<void>; isCloudAccountLoggingOut: boolean; closeConfirmDialog: () => void; setIsCloudAccountLoggingOut: React.Dispatch<React.SetStateAction<boolean>>; setCanvasAiCloudImageModels: React.Dispatch<React.SetStateAction<CloudImageModelsResult | null>>; setRegistrationDisplayName: React.Dispatch<React.SetStateAction<string>>; setCreditRedemptionCode: React.Dispatch<React.SetStateAction<string>>; setCreditRedemptionError: React.Dispatch<React.SetStateAction<string>>; setShowCreditUsage: React.Dispatch<React.SetStateAction<boolean>>; canvasAgent: { settings: AgentSettings; settingsLoading: boolean; saveSettings: (input: AgentSettings & { apiKey?: string; clearApiKey?: boolean; }) => Promise<AgentSettings>; refreshSettings: () => Promise<AgentSettings>; listOpenAiModels: () => Promise<string[]>; testAgentApiConnection: () => Promise<AgentApiConnectionResult>; queryAgentApiBalance: () => Promise<AgentApiBalanceResult>; codexStatus: CodexRuntimeStatus | null; codexRateLimits: CodexRateLimits | null; codexRateLimitsLoading: boolean; codexRateLimitsError: string; codexModels: CodexModelOption[]; codexModelsLoading: boolean; codexModelsError: string; codexInstallProgress: CodexInstallProgress | null; codexLoginInfo: CodexLoginInfo | null; installCodex: () => Promise<CodexRuntimeStatus>; refreshCodexStatus: () => Promise<CodexRuntimeStatus>; refreshCodexRateLimits: () => Promise<CodexRateLimits>; refreshCodexModels: () => Promise<CodexModelOption[]>; startCodexLogin: (mode: "chatgpt" | "chatgptDeviceCode") => Promise<CodexLoginInfo>; openCodexLoginUrl: (url: string) => Promise<void>; logoutCodex: () => Promise<void>; codexApprovals: AgentCodexApproval[]; resolveCodexApproval: (approval: AgentCodexApproval, approved: boolean) => Promise<void>; conversations: AgentConversation[]; activeConversation: AgentConversation; activeConversationId: string; busy: boolean; sendMessage: (content: string, sendOptions?: AgentSendOptions) => Promise<boolean>; optimizePrompt: (content: string, mediaType: "image" | "video") => Promise<string>; cancelCurrent: () => Promise<void>; retryLast: () => Promise<void>; resolveToolCall: (toolCallId: string, approved: boolean) => Promise<void>; executeExternalTool: AgentCanvasToolExecutor; appendWorkflowResult: (result: WorkflowResultCardData) => void; newConversation: () => string; selectConversation: (id: string) => void; deleteConversation: (id: string) => void; clearConversation: () => void; clearAllHistory: () => void; getToolLabel: (name: string) => string; }; creditRedemptionCode: string; setIsRedeemingCredits: React.Dispatch<React.SetStateAction<boolean>>; setIsByokUnlocked: React.Dispatch<React.SetStateAction<boolean>>; setCanvasAiCredentialSource: React.Dispatch<React.SetStateAction<CanvasAiCredentialSource>>; registrationDisplayName: string; emailVerificationCode: string; emailChallengeId: string; setIsEmailVerifying: React.Dispatch<React.SetStateAction<boolean>>; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; canvasAiCloudImageModels: CloudImageModelsResult | null; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; canvasAiCredentialSource: CanvasAiCredentialSource; };
+type appLifecycleActionContext = { canvasInteractionTimerRef: React.RefObject<number | null>; cancelCanvasImageSourceUpgradeQueue: () => void; isCanvasInteractingRef: React.RefObject<boolean>; canvasSizeCommitDeferredRef: React.RefObject<boolean>; setCanvasSize: React.Dispatch<React.SetStateAction<{ width: number; height: number; }>>; canvasSizeRef: React.RefObject<{ width: number; height: number; }>; canvasViewportDeferredDuringZoomRef: React.RefObject<boolean>; scheduleCanvasViewportUpdate: () => void; scheduleCanvasVisibleImageSourceUpgrades: () => void; runNextCanvasAiOutputThumbnailJob: () => void; flushCanvasChangedNodePatches: () => void; scheduleCanvasChangedNodesPatchSave: (ids: string[]) => void; scheduleCanvasStateSave: (options?: { syncNodes?: boolean; }) => void; canvasPersistSaveSyncNodesRef: React.RefObject<boolean>; clearExternalDragResetTimer: () => void; setIsDraggingOver: React.Dispatch<React.SetStateAction<boolean>>; externalDragResetTimerRef: React.RefObject<number | null>; appWindow: import('@tauri-apps/api/window').Window; isPointerInsideDrawerRef: React.RefObject<boolean>; licenseGateActiveRef: React.RefObject<boolean>; isPinnedRef: React.RefObject<boolean>; isCanvasModeRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; closeTimerRef: React.RefObject<any>; idleAutoCloseTimerRef: React.RefObject<any>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; setShowTextInput: React.Dispatch<React.SetStateAction<boolean>>; setIsSearchActive: React.Dispatch<React.SetStateAction<boolean>>; setShowSettings: React.Dispatch<React.SetStateAction<boolean>>; setShowFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setShowMoveFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setShowMoveExistingFolderModal: React.Dispatch<React.SetStateAction<boolean>>; setFolderContextMenu: React.Dispatch<React.SetStateAction<FolderContextMenuState | null>>; setSelectedImage: React.Dispatch<React.SetStateAction<string | null>>; setSelectedVideo: React.Dispatch<React.SetStateAction<{ url: string; path: string; fromCanvas?: boolean; } | null>>; showToast: (message: string) => void; setCardWidth: React.Dispatch<React.SetStateAction<number>>; setCardMediaHeight: React.Dispatch<React.SetStateAction<number>>; itemsRef: React.RefObject<BufferItem[]>; foldersRef: React.RefObject<Folder[]>; activeFolderIdStateRef: React.RefObject<string>; activeTabRef: React.RefObject<DrawerTabType>; drawerUndoRestoringRef: React.RefObject<boolean>; drawerUndoStackRef: React.RefObject<DrawerUndoSnapshot[]>; takeDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => DrawerUndoSnapshot; DRAWER_UNDO_LIMIT: 8; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; drawerTextEditUndoIdsRef: React.RefObject<Set<string>>; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; floatingTextUndoTimersRef: React.RefObject<Record<string, number>>; emitFloatingNoteUpdated: (label: string, snapshot: FloatingNoteSnapshot) => Promise<void>; setFolders: React.Dispatch<React.SetStateAction<Folder[]>>; persistFoldersSnapshot: (nextFolders: Folder[]) => void; setActiveFolderId: React.Dispatch<React.SetStateAction<string>>; setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>; setSelectedIds: React.Dispatch<React.SetStateAction<string[]>>; setIsSelectMode: React.Dispatch<React.SetStateAction<boolean>>; setConfirmDialog: React.Dispatch<React.SetStateAction<ConfirmDialogState>>; lastSelectedDrawerItemIdRef: React.RefObject<string | null>; refreshNoteManager: () => void; FLOATING_NOTE_CREATE_LOCK_STORAGE_PREFIX: "drawer_floating_note_create_lock_"; focusFloatingNote: (label: string, snapshot?: FloatingNoteSnapshot | null) => Promise<void>; blankFloatingNoteCreateLockRef: React.RefObject<boolean>; lastBlankFloatingNoteCreatedAtRef: React.RefObject<number>; BLANK_NOTE_CREATE_LOCK_STORAGE_KEY: "drawer_blank_note_create_lock"; setIsCreatingBlankNote: React.Dispatch<React.SetStateAction<boolean>>; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; activeFolderId: string; setQuickRailMode: React.Dispatch<React.SetStateAction<"notes" | "quick">>; createFloatingNote: (item: BufferItem, options?: { topmost?: boolean; x?: number; y?: number; width?: number; height?: number; silent?: boolean; }) => Promise<{ noteLabel: string; snapshot: FloatingNoteSnapshot; } | null | undefined>; setIsLicenseLoading: React.Dispatch<React.SetStateAction<boolean>>; setLicenseStatus: React.Dispatch<React.SetStateAction<LicenseStatus | null>>; formatLicenseCommandError: (err: unknown) => string; webImageCacheDirRef: React.RefObject<string>; setWebImageCacheDir: React.Dispatch<React.SetStateAction<string>>; registrationEmail: string; setEmailRegistrationError: React.Dispatch<React.SetStateAction<string>>; setIsEmailCodeSending: React.Dispatch<React.SetStateAction<boolean>>; setRegistrationEmail: React.Dispatch<React.SetStateAction<string>>; setEmailChallengeId: React.Dispatch<React.SetStateAction<string>>; setEmailVerificationCode: React.Dispatch<React.SetStateAction<string>>; cloudAccountRefreshFlightRef: React.RefObject<(() => Promise<CloudAccountSummary>) | null>; setIsCloudAccountLoading: React.Dispatch<React.SetStateAction<boolean>>; setCloudAccountSyncError: React.Dispatch<React.SetStateAction<string | null>>; setCloudAccount: React.Dispatch<React.SetStateAction<CloudAccountSummary | null>>; refreshLicenseStatus: (silent?: boolean) => Promise<void>; isCloudAccountLoggingOut: boolean; closeConfirmDialog: () => void; setIsCloudAccountLoggingOut: React.Dispatch<React.SetStateAction<boolean>>; setCanvasAiCloudImageModels: React.Dispatch<React.SetStateAction<CloudImageModelsResult | null>>; setRegistrationDisplayName: React.Dispatch<React.SetStateAction<string>>; setCreditRedemptionCode: React.Dispatch<React.SetStateAction<string>>; setCreditRedemptionError: React.Dispatch<React.SetStateAction<string>>; setShowCreditUsage: React.Dispatch<React.SetStateAction<boolean>>; canvasAgent: Pick<ReturnType<typeof useCanvasAgentRuntime>, 'refreshSettings'>; creditRedemptionCode: string; setIsRedeemingCredits: React.Dispatch<React.SetStateAction<boolean>>; registrationDisplayName: string; emailVerificationCode: string; emailChallengeId: string; setIsEmailVerifying: React.Dispatch<React.SetStateAction<boolean>>; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; canvasAiCloudImageModels: CloudImageModelsResult | null; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; };
 
 export const setCanvasInteractionActiveImpl = (ctx: Pick<appLifecycleActionContext, 'cancelCanvasImageSourceUpgradeQueue' | 'canvasInteractionTimerRef' | 'canvasPersistSaveSyncNodesRef' | 'canvasSizeCommitDeferredRef' | 'canvasSizeRef' | 'canvasViewportDeferredDuringZoomRef' | 'flushCanvasChangedNodePatches' | 'isCanvasInteractingRef' | 'runNextCanvasAiOutputThumbnailJob' | 'scheduleCanvasChangedNodesPatchSave' | 'scheduleCanvasStateSave' | 'scheduleCanvasViewportUpdate' | 'scheduleCanvasVisibleImageSourceUpgrades' | 'setCanvasSize'>, active: boolean, releaseDelay: number = 120, _options: { preserveImageSources?: boolean } = {}) => {
   const { cancelCanvasImageSourceUpgradeQueue, canvasInteractionTimerRef, canvasPersistSaveSyncNodesRef, canvasSizeCommitDeferredRef, canvasSizeRef, canvasViewportDeferredDuringZoomRef, flushCanvasChangedNodePatches, isCanvasInteractingRef, runNextCanvasAiOutputThumbnailJob, scheduleCanvasChangedNodesPatchSave, scheduleCanvasStateSave, scheduleCanvasViewportUpdate, scheduleCanvasVisibleImageSourceUpgrades, setCanvasSize } = ctx;
@@ -58,8 +57,8 @@ export const setCanvasInteractionActiveImpl = (ctx: Pick<appLifecycleActionConte
 
 };
 
-export const setExternalDragActiveImpl = (ctx: Pick<appLifecycleActionContext, 'appWindow' | 'clearExternalDragResetTimer' | 'externalDragResetTimerRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isSplashVisibleRef' | 'licenseGateActiveRef' | 'setIsDraggingOver' | 'setIsOpen' | 'showLaunchIntroRef' | 'showUpdateLogRef'>, active: boolean) => {
-  const { appWindow, clearExternalDragResetTimer, externalDragResetTimerRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, isPointerInsideDrawerRef, isSplashVisibleRef, licenseGateActiveRef, setIsDraggingOver, setIsOpen, showLaunchIntroRef, showUpdateLogRef } = ctx;
+export const setExternalDragActiveImpl = (ctx: Pick<appLifecycleActionContext, 'appWindow' | 'clearExternalDragResetTimer' | 'externalDragResetTimerRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'licenseGateActiveRef' | 'setIsDraggingOver' | 'setIsOpen' | 'showUpdateLogRef'>, active: boolean) => {
+  const { appWindow, clearExternalDragResetTimer, externalDragResetTimerRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, isPointerInsideDrawerRef, licenseGateActiveRef, setIsDraggingOver, setIsOpen, showUpdateLogRef } = ctx;
     clearExternalDragResetTimer();
     setIsDraggingOver(active);
     externalDragResetTimerRef.current = window.setTimeout(() => {
@@ -81,8 +80,6 @@ export const setExternalDragActiveImpl = (ctx: Pick<appLifecycleActionContext, '
           && !isPinnedRef.current
           && !isCanvasModeRef.current
           && !isMainWorkbenchActiveRef.current
-          && !showLaunchIntroRef.current
-          && !isSplashVisibleRef.current
           && !showUpdateLogRef.current
         ) {
           setIsOpen(false);
@@ -92,8 +89,8 @@ export const setExternalDragActiveImpl = (ctx: Pick<appLifecycleActionContext, '
 
 };
 
-export const enforceAntiTouchClosedImpl = (ctx: Pick<appLifecycleActionContext, 'closeTimerRef' | 'idleAutoCloseTimerRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'setDrawerState' | 'setFolderContextMenu' | 'setIsOpen' | 'setIsPinned' | 'setIsSearchActive' | 'setSelectedImage' | 'setSelectedVideo' | 'setShowFolderModal' | 'setShowMoveExistingFolderModal' | 'setShowMoveFolderModal' | 'setShowSettings' | 'setShowTextInput' | 'showToast' | 'startupAutoCloseSuppressedRef' | 'triggerModeRef'>, showFeedback: boolean = false) => {
-  const { closeTimerRef, idleAutoCloseTimerRef, isPinnedRef, isPointerInsideDrawerRef, setDrawerState, setFolderContextMenu, setIsOpen, setIsPinned, setIsSearchActive, setSelectedImage, setSelectedVideo, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowSettings, setShowTextInput, showToast, startupAutoCloseSuppressedRef, triggerModeRef } = ctx;
+export const enforceAntiTouchClosedImpl = (ctx: Pick<appLifecycleActionContext, 'closeTimerRef' | 'idleAutoCloseTimerRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'setDrawerState' | 'setFolderContextMenu' | 'setIsOpen' | 'setIsPinned' | 'setIsSearchActive' | 'setSelectedImage' | 'setSelectedVideo' | 'setShowFolderModal' | 'setShowMoveExistingFolderModal' | 'setShowMoveFolderModal' | 'setShowSettings' | 'setShowTextInput' | 'showToast' | 'startupAutoCloseSuppressedRef'>, showFeedback: boolean = false) => {
+  const { closeTimerRef, idleAutoCloseTimerRef, isPinnedRef, isPointerInsideDrawerRef, setDrawerState, setFolderContextMenu, setIsOpen, setIsPinned, setIsSearchActive, setSelectedImage, setSelectedVideo, setShowFolderModal, setShowMoveExistingFolderModal, setShowMoveFolderModal, setShowSettings, setShowTextInput, showToast, startupAutoCloseSuppressedRef } = ctx;
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -120,9 +117,7 @@ export const enforceAntiTouchClosedImpl = (ctx: Pick<appLifecycleActionContext, 
     setSelectedVideo(null);
     invoke('set_anti_touch_lock', { locked: true }).catch(() => {});
     invoke('toggle_pin', { pinned: false }).catch(() => {});
-    invoke('close_drawer', { mode: triggerModeRef.current }).finally(() => {
-      invoke('hide_edge').catch(() => {});
-    });
+    invoke('close_drawer').catch(() => {});
     if (showFeedback) showToast('防误触已开启，抽屉保持锁定');
 
 };
@@ -534,7 +529,7 @@ export const confirmCloudAccountLogoutImpl = (ctx: Pick<appLifecycleActionContex
       actions: [
         {
           label: '退出登录',
-          className: 'inline-flex items-center gap-1.5 rounded-[16px] bg-red-500 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-red-600',
+          tone: 'danger',
           onClick: async () => {
             closeConfirmDialog();
             setIsCloudAccountLoggingOut(true);
@@ -569,24 +564,16 @@ export const confirmCloudAccountLogoutImpl = (ctx: Pick<appLifecycleActionContex
 
 };
 
-export const redeemCloudCreditsImpl = async (ctx: Pick<appLifecycleActionContext, 'canvasAgent' | 'creditRedemptionCode' | 'formatLicenseCommandError' | 'setCanvasAiCredentialSource' | 'setCloudAccount' | 'setCreditRedemptionCode' | 'setCreditRedemptionError' | 'setIsByokUnlocked' | 'setIsRedeemingCredits' | 'showToast'>) => {
-  const { canvasAgent, creditRedemptionCode, formatLicenseCommandError, setCanvasAiCredentialSource, setCloudAccount, setCreditRedemptionCode, setCreditRedemptionError, setIsByokUnlocked, setIsRedeemingCredits, showToast } = ctx;
+export const redeemCloudCreditsImpl = async (ctx: Pick<appLifecycleActionContext, 'creditRedemptionCode' | 'formatLicenseCommandError' | 'setCloudAccount' | 'setCreditRedemptionCode' | 'setCreditRedemptionError' | 'setIsRedeemingCredits' | 'showToast'>) => {
+  const { creditRedemptionCode, formatLicenseCommandError, setCloudAccount, setCreditRedemptionCode, setCreditRedemptionError, setIsRedeemingCredits, showToast } = ctx;
     const code = creditRedemptionCode.trim();
-    if (code.length < 10 && code.trim().toLowerCase() !== 'undesign') {
+    if (code.length < 10) {
       setCreditRedemptionError('请输入有效的额度兑换码');
       return;
     }
     try {
       setIsRedeemingCredits(true);
       setCreditRedemptionError('');
-      const unlocked = await invoke<boolean>('activate_byok_unlock', { code }).catch(() => false);
-      if (unlocked) {
-        setIsByokUnlocked(true);
-        setCanvasAiCredentialSource('local');
-        setCreditRedemptionCode('');
-        await canvasAgent.refreshSettings().catch(() => {});
-        return;
-      }
       const result = await invoke<CreditRedemptionResult>('redeem_credit_code', { code });
       setCloudAccount(result.account);
       setCreditRedemptionCode('');
@@ -596,19 +583,6 @@ export const redeemCloudCreditsImpl = async (ctx: Pick<appLifecycleActionContext
       setCreditRedemptionError(formatLicenseCommandError(err));
     } finally {
       setIsRedeemingCredits(false);
-    }
-
-};
-
-export const cancelByokCustomizationImpl = async (ctx: Pick<appLifecycleActionContext, 'canvasAgent' | 'setCanvasAiCredentialSource' | 'setIsByokUnlocked' | 'showToast'>) => {
-  const { canvasAgent, setCanvasAiCredentialSource, setIsByokUnlocked, showToast } = ctx;
-    try {
-      await invoke('deactivate_byok_unlock');
-      setIsByokUnlocked(false);
-      setCanvasAiCredentialSource('wallet');
-      await canvasAgent.refreshSettings().catch(() => {});
-    } catch (err) {
-      showToast(String(err));
     }
 
 };
@@ -692,8 +666,8 @@ export const resetWebImageCacheDirImpl = async (ctx: Pick<appLifecycleActionCont
 
 };
 
-export const getCanvasAiUnifiedImageModelValueImpl = (ctx: Pick<appLifecycleActionContext, 'canvasAiCloudImageModels' | 'canvasAiCredentialSource' | 'canvasAiUnifiedImageModelOptions'>, provider: CanvasAiProvider, model: string, providerChannelId?: string) => {
-  const { canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiUnifiedImageModelOptions } = ctx;
+export const getCanvasAiUnifiedImageModelValueImpl = (ctx: Pick<appLifecycleActionContext, 'canvasAiCloudImageModels' | 'canvasAiUnifiedImageModelOptions'>, provider: CanvasAiProvider, model: string, providerChannelId?: string) => {
+  const { canvasAiCloudImageModels, canvasAiUnifiedImageModelOptions } = ctx;
     const parsedOptions = canvasAiUnifiedImageModelOptions.map(option => ({
       option,
       choice: parseCanvasAiModelChoiceValue(option.value),
@@ -727,6 +701,6 @@ export const getCanvasAiUnifiedImageModelValueImpl = (ctx: Pick<appLifecycleActi
     const publicName = rawPublicName === 'GPT Image 2 H' ? 'GPT Image 2' : rawPublicName;
     const matchingOption = canvasAiUnifiedImageModelOptions.find(option => option.label === publicName);
     return matchingOption?.value
-      || canvasAiModelChoiceValue(canvasAiCredentialSource, provider, model, providerChannelId);
+      || canvasAiModelChoiceValue('wallet', provider, model, providerChannelId);
 
 };

@@ -3,11 +3,13 @@ import { resolvePromptOptimizationRouting } from './internalAgentCapabilityRouti
 
 describe('prompt optimization routing', () => {
   it.each([
+    ['codex', 'openai-compatible', 'user_settings'],
+    ['openai-compatible', 'custom', 'user_settings'],
     ['codex', 'unmind-wallet', 'cloud_wallet'],
     ['openai-compatible', 'openai-compatible', 'cloud_wallet'],
     ['codex', 'unmind-wallet', 'user_settings'],
   ] as const)(
-    'uses the server binding for %s with wallet markers',
+    'uses the server binding for %s regardless of persisted provider',
     (provider, apiProvider, apiCredentialSource) => {
       const settings = Object.freeze({
         provider,
@@ -26,30 +28,4 @@ describe('prompt optimization routing', () => {
     },
   );
 
-  it('keeps BYOK on the configured API model', () => {
-    expect(resolvePromptOptimizationRouting({
-      provider: 'openai-compatible',
-      apiProvider: 'openai-compatible',
-      apiCredentialSource: 'user_settings',
-      apiModel: 'gpt-byok',
-    })).toEqual({
-      usesCloudWallet: false,
-      allowed: true,
-      savedModel: 'gpt-byok',
-      usageContext: 'prompt_optimization',
-    });
-  });
-
-  it('continues to reject Codex outside Cloud Wallet', () => {
-    expect(resolvePromptOptimizationRouting({
-      provider: 'codex',
-      apiProvider: 'openai-compatible',
-      apiCredentialSource: 'user_settings',
-      apiModel: 'gpt-byok',
-    })).toMatchObject({
-      usesCloudWallet: false,
-      allowed: false,
-      savedModel: 'gpt-byok',
-    });
-  });
 });

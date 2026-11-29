@@ -136,6 +136,19 @@ describe('visible Chat tool completion', () => {
     expect(repaired.thinkingSteps).toEqual([]);
   });
 
+  it.each([false, true])('restores only receipt-backed results after optimistic prose (partial=%s)', partial => {
+    const failed = { ...call('create_file', 'running', {}), argumentsJson: '{"fileName":"missing.txt","format":"txt"}' };
+    const saved = { ...call('create_file', 'completed', { files: [{ name:'done.txt', path:'C:/fixture/done.txt' }] }),
+      id:'other', argumentsJson:'{"fileName":"done.txt","format":"txt"}' };
+    const message: ChatMessage = { id:'assistant', conversationId:'test', role:'assistant', createdAt:1,
+      content:'所有文件均已完成。', status:'streaming', attachments:[], toolCalls: partial ? [saved, failed] : [failed] };
+    const restored = finalizeOrphanedStreamingChatMessage(message, 100);
+    expect(restored.status).toBe('error');
+    expect(restored.content).toContain('missing.txt');
+    expect(restored.content).not.toContain(message.content);
+    expect(restored.toolCalls.find(c => c.id === failed.id)?.status).toBe('error');
+  });
+
   it('marks pending Rhino tool calls as interrupted when recovering a streaming message', () => {
     const running = { ...call('rhino_native_run_python', 'running', {}), resultJson: null };
     const awaiting = { ...call('rhino_native_run_command', 'awaiting-approval', {}), resultJson: null };

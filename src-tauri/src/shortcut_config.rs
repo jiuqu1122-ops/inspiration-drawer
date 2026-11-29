@@ -13,7 +13,6 @@ fn default_shortcut(name: &str) -> Option<&'static str> {
         "update_text_shortcut" => Some("Alt+T"),
         "update_note_shortcut" => Some("Alt+E"),
         "update_search_shortcut" => Some("Alt+S"),
-        "update_trigger_shortcut" => Some("Alt+Q"),
         "update_canvas_shortcut" => Some("Alt+`"),
         _ => None,
     }
@@ -66,7 +65,7 @@ pub fn update_shortcut(
     let normalized = shortcut.trim().to_string();
     let parsed = normalized.parse::<Shortcut>().map_err(|e| format!("Invalid shortcut: {}", e))?;
     let mut shortcuts = read_shortcut_map(&app_handle);
-    for other in ["update_shortcut", "update_snip_shortcut", "update_text_shortcut", "update_note_shortcut", "update_search_shortcut", "update_trigger_shortcut", "update_canvas_shortcut"] {
+    for other in ["update_shortcut", "update_snip_shortcut", "update_text_shortcut", "update_note_shortcut", "update_search_shortcut", "update_canvas_shortcut"] {
         if other == key { continue; }
         let existing = shortcuts.get(other).and_then(|v| v.as_str()).or_else(|| default_shortcut(other));
         if existing.and_then(|v| v.parse::<Shortcut>().ok()).is_some_and(|v| v == parsed) {

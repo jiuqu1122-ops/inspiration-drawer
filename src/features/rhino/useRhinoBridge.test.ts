@@ -869,7 +869,7 @@ it('routes an explicitly isolated panel draft through the scoped background prep
   const {runtime}=setup({kind:'send',modelingTarget:'draft',content:'帮我建模一个独立外壳',includeViewport:true});
   await settle(); expect(mocks.discoverNative).not.toHaveBeenCalled(); expect(mocks.call).not.toHaveBeenCalled();
   expect(runtime.sendMessage).toHaveBeenCalledTimes(1);
-  const [text,attachments,,,,source,conversationId,prepare]=runtime.sendMessage.mock.calls[0];
+  const [text,attachments,,,,source,conversationId,,prepare]=runtime.sendMessage.mock.calls[0];
   expect(text).toBe('帮我建模一个独立外壳');expect(attachments).toEqual([]);expect(source).toBe('rhino');expect(prepare).toBeTypeOf('function');
   mocks.invoke.mockResolvedValueOnce({rhinoVersion:'9.0',objects:[]}); const target=await prepare(conversationId);
   try { expect(mocks.invoke).toHaveBeenCalledWith('rhino_headless_mcp_call',expect.objectContaining({tool:'context',conversationId})); } finally {target.release()}

@@ -604,7 +604,7 @@ export function useRhinoBridge(options: {
             };
             const previousIds = new Set(runtime.messagesForConversation(conversationId).map(m => m.id));
             rememberPanelDraft(conversationId);
-            const accepted = await runtime.sendMessage(userRequest, images, undefined, undefined, undefined, 'rhino', conversationId, prepare);
+            const accepted = await runtime.sendMessage(userRequest, images, undefined, undefined, undefined, 'rhino', conversationId, undefined, prepare);
             if (!accepted) throw rhinoSendFailure(runtime, conversationId, previousIds);
             return;
           }

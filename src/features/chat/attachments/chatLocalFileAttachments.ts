@@ -1,3 +1,4 @@
+import type { BufferItem } from '../../../types';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
 
@@ -36,21 +37,50 @@ const FILE_MIME_TYPES: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  pdf: 'application/pdf',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  pdf: 'application/pdf',
   odt: 'application/vnd.oasis.opendocument.text',
   ods: 'application/vnd.oasis.opendocument.spreadsheet',
   odp: 'application/vnd.oasis.opendocument.presentation',
   rtf: 'application/rtf',
+  zip: 'application/zip',
+  tar: 'application/x-tar',
+  tgz: 'application/gzip',
+  gz: 'application/gzip',
 };
 
 const getExtension = (path: string) => {
-  const fileName = String(path || '').trim().split(/[?#]/, 1)[0].split(/[\\/]/).pop() || '';
+  const source = String(path || '').trim();
+  const pathname = /^[a-z][a-z\d+.-]*:\/\//i.test(source) ? source.split(/[?#]/, 1)[0] : source.split('?', 1)[0];
+  const fileName = pathname.split(/[\\/]/).pop() || '';
   const match = fileName.match(/\.([^.]+)$/);
   return match?.[1]?.toLowerCase() || '';
 };
 
 export const getChatLocalFileExtension = getExtension;
+export const CHAT_ATTACHMENT_TARGET = '[data-chat-attachment-target]';
+export const CHAT_ATTACHMENT_DROP = 'chat-attachment-drop';
+export const CHAT_ATTACHMENT_HOVER = 'chat-attachment-hover';
+
+export type ChatAttachmentDrop = { paths: string[]; imageUrls?: string[] };
+type ChatDropPoint = { x: number; y: number };
+let activeHoverTarget: Element | null = null;
+
+const chatDropTargetAt = ({ x, y }: ChatDropPoint) => document.elementFromPoint(x, y)?.closest(CHAT_ATTACHMENT_TARGET) ?? null;
+
+export function updateChatAttachmentHover(point?: ChatDropPoint) {
+  const target = point ? chatDropTargetAt(point) : null;
+  if (target === activeHoverTarget) return;
+  activeHoverTarget?.dispatchEvent(new CustomEvent(CHAT_ATTACHMENT_HOVER, { detail: false }));
+  activeHoverTarget = target;
+  target?.dispatchEvent(new CustomEvent(CHAT_ATTACHMENT_HOVER, { detail: true }));
+}
+
+export function routeChatAttachmentDrop(point: ChatDropPoint, detail: ChatAttachmentDrop) {
+  if (!detail.paths.length && !detail.imageUrls?.length) return false;
+  const target = chatDropTargetAt(point);
+  return target?.dispatchEvent(new CustomEvent(CHAT_ATTACHMENT_DROP, { detail, cancelable: true })) === false;
+}
 
 export const getChatAttachmentType = (path: string): ChatLocalAttachmentType => {
   const extension = getExtension(path);
@@ -95,6 +125,24 @@ export function routeChatLocalPathDrop(paths: string[], point?: { x: number; y: 
   const composer = document.elementFromPoint(point.x, point.y)?.closest('[data-chat-file-drop]');
   if (!composer || composer.closest('[aria-hidden="true"]')) return false;
   return !composer.dispatchEvent(new CustomEvent(CHAT_LOCAL_PATH_DROP_EVENT, { detail: paths, cancelable: true }));
+}
+
+export function drawerAttachmentSource(item: BufferItem) {
+  return (item.path || item.url || (item.type === 'image' && /^(?:https?:\/\/|data:image\/)/i.test(item.content) ? item.content : '')).trim();
+}
+
+export function createDrawerChatAttachments(items: BufferItem[], existing: PendingChatAttachment[]) {
+  const bySource = new Map(items.filter(item => !item.isDirectory && ['image', 'video', 'file'].includes(item.type))
+    .map(item => [drawerAttachmentSource(item), item]));
+  return createPendingChatAttachments([...bySource.keys()], existing).map(attachment => {
+    const asset = bySource.get(attachment.path)!;
+    return {
+      ...attachment,
+      type: asset.type === 'image' || asset.type === 'video' ? asset.type : attachment.type,
+      thumbnailPath: asset.thumbnail,
+      metadataJson: JSON.stringify({ drawerItemId: asset.id, name: asset.name }),
+    };
+  });
 }
 
 export const createPendingChatAttachments = (

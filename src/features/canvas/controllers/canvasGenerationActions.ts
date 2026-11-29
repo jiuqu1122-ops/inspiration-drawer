@@ -1,4 +1,4 @@
-import { WalletVideoRecoveryPendingError } from '../../cloudVideoTasks';
+import { WalletVideoRecoveryPendingError, hasPendingWalletVideoOutputs } from '../../cloudVideoTasks';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import React,{ startTransition } from 'react';
@@ -8,7 +8,7 @@ import { BufferItem } from '../../../types';
 import type { CanvasContextMenuState,CanvasReferenceDragState,CanvasReferenceReplaceTarget } from '../../../types/canvasRuntime';
 import type { CloudAccountSummary,CloudImageModelsResult } from '../../../types/license';
 import { CANVAS_AI_DEFAULT_ASPECT_RATIO,parseCanvasAspectRatioValue } from '../../../utils/canvasAiAspectRatio';
-import { CANVAS_AI_DEFAULT_COUNT,CANVAS_AI_DEFAULT_OUTPUT_FORMAT,CANVAS_AI_DEFAULT_VIDEO_DURATION,CANVAS_AI_DEFAULT_VIDEO_RESOLUTION,CANVAS_AI_IMAGE_REFERENCE_SHARE_KEEPALIVE_MS,CANVAS_AI_VIDEO_REFERENCE_SHARE_KEEPALIVE_MS,canvasAiGatewayKindForProvider,getCanvasAiEndpointForRequest,getStoredCanvasAiApiKey,getStoredCanvasAiApiProvider,getStoredCanvasAiEndpoint,getStoredCanvasAiHeadersText,isCanvasAiXaisWorkerModel,normalizeCanvasAiProvider,parseCanvasAiHeaders,parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
+import { CANVAS_AI_DEFAULT_COUNT,CANVAS_AI_DEFAULT_OUTPUT_FORMAT,CANVAS_AI_DEFAULT_VIDEO_DURATION,CANVAS_AI_DEFAULT_VIDEO_RESOLUTION,CANVAS_AI_IMAGE_REFERENCE_SHARE_KEEPALIVE_MS,CANVAS_AI_VIDEO_REFERENCE_SHARE_KEEPALIVE_MS,normalizeCanvasAiProvider,parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { AI_GENERATED_FOLDER_NAME,getCanvasGeneratedImageFolderName } from '../../../utils/canvasGeneratedFolders';
 import { buildCanvasImageFusionPrompt,getCanvasImageFusionInputIds,isCanvasImageFusionAi,normalizeCanvasImageFusionConfig,removeCanvasImageFusionInput } from '../../../utils/canvasImageFusion';
 import { canUseCanvasItemAsAiInput,canUseCanvasItemAsAiTarget,canUseCanvasItemAsFrameInterpolationVideoInput,canUseCanvasItemAsImageEnhancementInput,canUseCanvasItemAsVideoEnhancementInput,createCanvasAiOutputBufferItem,getCanvasAiOutputDisplaySource,getCanvasAiOutputSize,getCanvasAiSuccessfulOutputs,hasCanvasAiGeneratedResults,isCanvasAgentTextTarget } from '../../../utils/canvasItemSelectors';
@@ -17,8 +17,7 @@ import { canvasAiProviderSupportsNegativePrompt,getCanvasImageRuleState } from '
 import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
 import { isCanvasAudioFileName } from '../../../utils/localMediaPaths';
 import { buildFinalImagePrompt,truncatePromptToUtf8ByteLimit } from '../../appAgent/imageQuality/imageRulePromptBuilder';
-import type { AiGatewayKind } from '../../agentModel';
-import { CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES,CANVAS_AI_IMAGE_TASK_TIMEOUT_MS,CANVAS_AI_VIDEO_TASK_TIMEOUT_MINUTES,CANVAS_AI_VIDEO_TASK_TIMEOUT_MS,debugXaisImage2,filterCanvasAiVideoModelCandidates,generateCanvasAiProviderImages,generateCanvasAiProviderVideos,getCanvasAiImageOutputConcurrency,getCanvasAiPublicImageModelName,getCanvasAiSlotClientRequestId,getCanvasAiVideoModelCandidates,getDefaultNewApiImageProtocol,hydrateCanvasAiModelCandidateCapabilities,isCanvasAiImageRateLimitError,isMiniMaxH3VideoModel,isOpenAiLikeCanvasAiProvider,isSeedanceLikeVideoModel,mergeCanvasAiReferenceSourceItems,resolveCanvasAiImageModelCapabilities,resolveCanvasAiVideoModelCapabilities,shouldRetrySameCanvasAiImageCandidate,shouldUseCanvasAiNativeImageBatchRequest,shouldUsePortableWalletImageReferences } from '../../canvasAiImage';
+import { CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES,CANVAS_AI_IMAGE_TASK_TIMEOUT_MS,CANVAS_AI_VIDEO_TASK_TIMEOUT_MINUTES,CANVAS_AI_VIDEO_TASK_TIMEOUT_MS,debugXaisImage2,filterCanvasAiVideoModelCandidates,generateCanvasAiProviderImages,generateCanvasAiProviderVideos,getCanvasAiImageOutputConcurrency,getCanvasAiPublicImageModelName,getCanvasAiSlotClientRequestId,getCanvasAiVideoModelCandidates,getDefaultNewApiImageProtocol,hydrateCanvasAiModelCandidateCapabilities,isCanvasAiImageRateLimitError,isMiniMaxH3VideoModel,isSeedanceLikeVideoModel,mergeCanvasAiReferenceSourceItems,resolveCanvasAiImageModelCapabilities,resolveCanvasAiVideoModelCapabilities,shouldRetrySameCanvasAiImageCandidate,shouldUseCanvasAiNativeImageBatchRequest } from '../../canvasAiImage';
 import { findAiCatalogModel,getAiCatalogModels,getChannelModelCapabilities,hasServerAiCatalog,normalizeVideoAspectRatioSelection,normalizeVideoDurationSelection,resolveEffectiveVideoResolution } from '../../aiModelCapabilities';
 import { buildCanvasAiOutputRemoteResultPatch,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
 import { generateCanvasMusic } from '../../canvasMusic';
@@ -27,14 +26,16 @@ import { recoverCanvasImageOutputs } from '../../canvasImageRecovery';
 import { claimCanvasAiRun,createCanvasAiClientRequestId,releaseCanvasAiRun } from '../../canvasAiRunGuard';
 import { getCanvasAiMediaType,getCanvasAiNodeTitle,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
 import { enhancementEstimateCache,getEnhancementOutputDimensions,prepareEnhancementImageInput,getCanvasRifeRateRequest,isCanvasAiEnhancementType,isRifeFixed2xMode,type QuickVideoEnhancementResult,type RealEsrganEnhancementResult,type RifeFrameInterpolationResult,type VideoCfrNormalizationResult } from '../../canvasLocalMediaTools';
-import { type CanvasAiCredentialSource,type CanvasAiGeneratedOutput,type CanvasAiModelCandidate,type CanvasAiProvider,type CanvasImageItem,type CanvasItemBox } from '../../canvasModel';
+import { hasHistoricalLocalMediaRoute,type CanvasAiCredentialSource,type CanvasAiGeneratedOutput,type CanvasAiModelCandidate,type CanvasAiProvider,type CanvasImageItem,type CanvasItemBox } from '../../canvasModel';
 import { resolveCanvasWalletVideoModelContext } from '../../canvasWalletVideoModelContext';
 import { reorderCanvasInputs } from '../../canvasReferenceInputs';
 import { clamp } from '../../common';
 import { findCanvasImageModelChoice,resolveCanvasImageRequestSettings } from '../canvasImageRequestSettings';
 import { CANVAS_IMAGE_REFERENCE_DISABLED_MESSAGE, canvasImageReferencesDisabled, getCanvasImageReferenceCapabilities, hasCanvasImageReferenceInputs } from '../../canvasImageReferencePolicy';
 
-type canvasGenerationActionContext = { enqueueCanvasBackgroundNodePatch: (canvasId: string, node: CanvasImageItem) => Promise<void>;  canvasItemsRef: React.RefObject<CanvasImageItem[]>; createCanvasAudioItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; showToast: (message: string) => void; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; connectCanvasItemsToGenerator: (sourceIds: string[], targetId: string) => boolean; setCanvasInputMenuForId: React.Dispatch<React.SetStateAction<string | null>>; setCanvasContextMenu: React.Dispatch<React.SetStateAction<CanvasContextMenuState | null>>; setCanvasInputPickTargetId: React.Dispatch<React.SetStateAction<string | null>>; updateCanvasSelection: (ids: string[]) => void; canvasReferenceReplaceTargetRef: React.RefObject<CanvasReferenceReplaceTarget | null>; targetId: string | undefined; canReplaceCanvasImageReferenceForTarget: (target?: CanvasImageItem) => boolean; replaceCanvasGeneratorReference: (replacement: CanvasReferenceReplaceTarget, nextInputId: string, options?: { pushUndo?: boolean; }) => boolean; connectCanvasItems: (sourceId: string, targetId: string) => boolean; setCanvasInteractionActive: (active: boolean, releaseDelay?: number, _options?: { preserveImageSources?: boolean; }) => void; getCanvasItemRenderedBox: (canvasItem: CanvasImageItem) => CanvasItemBox; CANVAS_CONNECTION_HANDLE_OUTSET: 0; canvasSelectedIdsRef: React.RefObject<string[]>; canvasConnectionDragRef: React.RefObject<{ fromId: string; sourceIds: string[]; pointerId: number; fromX: number; fromY: number; } | null>; setCanvasConnectionDraft: React.Dispatch<React.SetStateAction<{ fromId: string; sourceIds: string[]; fromX: number; fromY: number; toX: number; toY: number; } | null>>; autoScrollCanvasNearEdge: (event: { clientX: number; clientY: number; }) => void; getCanvasPointFromClient: (clientX: number, clientY: number) => { x: number; y: number; }; fromId: string; sourceIds: string[]; fromX: number; fromY: number; x: number; y: number; canvasConnectionDraft: { fromId: string; sourceIds: string[]; fromX: number; fromY: number; toX: number; toY: number; } | null; canvasInputActionDragRef: React.RefObject<{ targetId: string; pointerId: number; fromX: number; fromY: number; } | null>; setCanvasInputActionDraft: React.Dispatch<React.SetStateAction<{ targetId: string; fromX: number; fromY: number; toX: number; toY: number; } | null>>; removeCanvasConnection: (targetId: string, sourceId: string, label?: string) => boolean; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; canvasReferenceLongPressRef: React.RefObject<{ targetId: string; inputId: string; overInputId: string; pointerId: number; startClientX: number; startClientY: number; clientX: number; clientY: number; previewSource: string; inputIndex: number; rotation: 0 | 90 | 180 | 270; activated: boolean; timer: number | null; previousBodyCursor: string; cleanup: () => void; } | null>; cleanup: (() => void) | undefined; setCanvasReferenceDragState: React.Dispatch<React.SetStateAction<CanvasReferenceDragState | null>>; canvasReferenceSuppressClickRef: React.RefObject<{ targetId: string; } | null>; setCanvasReferenceReplacement: (next: CanvasReferenceReplaceTarget | null) => void; canvasRectsIntersect: (a: CanvasItemBox, b: CanvasItemBox) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; makeCanvasNodeId: (seed: string, kind?: string) => string; getCanvasAiRerunNodePosition: (source: CanvasImageItem) => { x: number; y: number; }; activeCanvasIdRef: React.RefObject<string>; canvasesRef: React.RefObject<CanvasRecord[]>; canvasAiCredentialSource: CanvasAiCredentialSource; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; canvasAiCloudImageModels: CloudImageModelsResult | null; canvasAiProvider: CanvasAiProvider; isCanvasAiLicenseManaged: boolean; effectiveCanvasAiProvider: CanvasAiProvider; canvasAiApiKey: string; canvasAiNewApiVideoKey: string; getCanvasImageInputBufferItemsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => BufferItem[]; getCanvasTextInputsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => string[]; notifyCanvasAiGenerationResult: (options: { status: "success" | "partial" | "error"; label: string; mediaType: "image" | "video"; generatedCount?: number; requestedCount?: number; error?: string; }) => void; createCanvasAiOutputDrafts: (target: CanvasImageItem, prompt: string, clientRequestId?: string) => CanvasAiGeneratedOutput[]; effectiveCanvasAiModel: string; getCanvasAiResolvedModel: (provider: CanvasAiProvider, model?: string | null, mediaType?: "image" | "video") => string; getCanvasImageInputsForNode: (canvasItem: CanvasImageItem, mode?: "stable" | "remote-first", delivery?: "auto" | "direct" | "remote-only", sourceItems?: CanvasImageItem[], referenceFormat?: "any" | "jpeg", publicationPreference?: "cloudflared-first" | "hosted-first", portableWalletReferences?: boolean, runtimeProvider?: CanvasAiProvider) => Promise<{ images: string[]; videos: string[]; audios: string[]; temporaryShareIds: TemporaryReferenceShare[]; usedRemoteFirst: boolean; }>; images: string[]; usedRemoteFirst: boolean; videos: string[]; audios: string[]; temporaryShareIds: TemporaryReferenceShare[]; canvasAiEndpoint: string; canvasAiHeadersText: string; canvasAiApiProvider: string; effectiveCanvasAiGatewayKind: AiGatewayKind; effectiveCanvasAiApiProvider: string; effectiveCanvasAiEndpoint: string; getCanvasAiErrorSummary: (error?: string | null) => string; cacheCanvasGeneratedImageSource: (source: string, name: string, options?: { throwOnFailure?: boolean; }) => Promise<{ url: string; path: string; sourceUrl: string; }>; path: string; url: string; createCanvasImagePreviewThumbnail: (source: string, path?: string, allowWebviewFallback?: boolean) => Promise<string>; sourceUrl: string; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; addGeneratedVideosToDrawer: (generatedItems: BufferItem[]) => void; addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void; updateDrawerItemsDeferred: (updater: (previous: BufferItem[]) => BufferItem[]) => void; setCanvasAiOutputSourceRecoveryTick: React.Dispatch<React.SetStateAction<number>>; AI_GENERATED_VIDEO_FOLDER_NAME: "AI视频"; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; stopTemporaryReferenceShares: (shares: TemporaryReferenceShare[]) => Promise<void>; getFrameInterpolationVideoInput: (target: CanvasImageItem) => { source: string; item: CanvasImageItem; output?: undefined; } | { source: string; item: CanvasImageItem; output: CanvasAiGeneratedOutput; } | null; updateCanvasAiGeneratorData: (nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; source: string; output: CanvasAiGeneratedOutput | undefined; item: CanvasImageItem; getCanvasEnhancementInput: (target: CanvasImageItem) => { source: string; item: CanvasImageItem; output?: undefined; } | { source: string; item: CanvasImageItem; output: CanvasAiGeneratedOutput; } | null; commitCanvasAiPromptDraft: (canvasId: string, content?: string, sync?: boolean) => void; canvasSessionItemsRef: React.RefObject<Map<string, CanvasImageItem[]>>; getCanvasSessionItems: (canvasId: string) => CanvasImageItem[]; canvasAiRunTokensRef: React.RefObject<Map<string, string>>; markCanvasRunNodeActive: (canvasId: string, nodeId: string) => void; updateCanvasAiGeneratorDataForCanvas: (targetCanvasId: string, nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; runCanvasAiGeneratorTarget: (target: CanvasImageItem, options: { canvasId?: string; sourceItems?: () => CanvasImageItem[]; updateAi: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; forceUpdateAi?: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; selectTarget?: () => void; showResultToast?: boolean; toastLabel?: string; clientRequestId?: string; requireLocalImageOutputs?: boolean; }) => Promise<CanvasAiGeneratedOutput[]>; isCanvasModeRef: React.RefObject<boolean>; markCanvasRunNodeSettled: (canvasId: string, nodeId: string) => void; waitForCanvasBackgroundPatches: (canvasId: string) => Promise<void>; runCanvasTextAgentNode: (targetId: string) => Promise<void>; runCanvasFrameInterpolationNode: (targetId: string) => Promise<void>; runCanvasEnhancementNode: (targetId: string) => Promise<void>; runCanvasExpandedWorkflowFromNode: (targetId: string) => Promise<boolean>; runCanvasAiGeneratorNode: (targetId: string) => Promise<void>; cloneCanvasAiGeneratorForRerun: (source: CanvasImageItem) => CanvasImageItem | null; };
+type canvasGenerationActionContext = {
+  enqueueCanvasBackgroundNodePatch: (canvasId: string, node: CanvasImageItem) => Promise<void>;
+  setCanvasAiTimedOutRecoveryTick: React.Dispatch<React.SetStateAction<number>>; canvasItemsRef: React.RefObject<CanvasImageItem[]>; createCanvasAudioItemFromPath: (originalPath: string, index?: number, client?: { x: number; y: number; }) => Promise<CanvasImageItem | null>; showToast: (message: string) => void; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; connectCanvasItemsToGenerator: (sourceIds: string[], targetId: string) => boolean; setCanvasInputMenuForId: React.Dispatch<React.SetStateAction<string | null>>; setCanvasContextMenu: React.Dispatch<React.SetStateAction<CanvasContextMenuState | null>>; setCanvasInputPickTargetId: React.Dispatch<React.SetStateAction<string | null>>; updateCanvasSelection: (ids: string[]) => void; canvasReferenceReplaceTargetRef: React.RefObject<CanvasReferenceReplaceTarget | null>; targetId: string | undefined; canReplaceCanvasImageReferenceForTarget: (target?: CanvasImageItem) => boolean; replaceCanvasGeneratorReference: (replacement: CanvasReferenceReplaceTarget, nextInputId: string, options?: { pushUndo?: boolean; }) => boolean; connectCanvasItems: (sourceId: string, targetId: string) => boolean; setCanvasInteractionActive: (active: boolean, releaseDelay?: number, _options?: { preserveImageSources?: boolean; }) => void; getCanvasItemRenderedBox: (canvasItem: CanvasImageItem) => CanvasItemBox; CANVAS_CONNECTION_HANDLE_OUTSET: 0; canvasSelectedIdsRef: React.RefObject<string[]>; canvasConnectionDragRef: React.RefObject<{ fromId: string; sourceIds: string[]; pointerId: number; fromX: number; fromY: number; } | null>; setCanvasConnectionDraft: React.Dispatch<React.SetStateAction<{ fromId: string; sourceIds: string[]; fromX: number; fromY: number; toX: number; toY: number; } | null>>; autoScrollCanvasNearEdge: (event: { clientX: number; clientY: number; }) => void; getCanvasPointFromClient: (clientX: number, clientY: number) => { x: number; y: number; }; fromId: string; sourceIds: string[]; fromX: number; fromY: number; x: number; y: number; canvasConnectionDraft: { fromId: string; sourceIds: string[]; fromX: number; fromY: number; toX: number; toY: number; } | null; canvasInputActionDragRef: React.RefObject<{ targetId: string; pointerId: number; fromX: number; fromY: number; } | null>; setCanvasInputActionDraft: React.Dispatch<React.SetStateAction<{ targetId: string; fromX: number; fromY: number; toX: number; toY: number; } | null>>; removeCanvasConnection: (targetId: string, sourceId: string, label?: string) => boolean; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; canvasReferenceLongPressRef: React.RefObject<{ targetId: string; inputId: string; overInputId: string; pointerId: number; startClientX: number; startClientY: number; clientX: number; clientY: number; previewSource: string; inputIndex: number; rotation: 0 | 90 | 180 | 270; activated: boolean; timer: number | null; previousBodyCursor: string; cleanup: () => void; } | null>; cleanup: (() => void) | undefined; setCanvasReferenceDragState: React.Dispatch<React.SetStateAction<CanvasReferenceDragState | null>>; canvasReferenceSuppressClickRef: React.RefObject<{ targetId: string; } | null>; setCanvasReferenceReplacement: (next: CanvasReferenceReplaceTarget | null) => void; canvasRectsIntersect: (a: CanvasItemBox, b: CanvasItemBox) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; makeCanvasNodeId: (seed: string, kind?: string) => string; getCanvasAiRerunNodePosition: (source: CanvasImageItem) => { x: number; y: number; }; activeCanvasIdRef: React.RefObject<string>; canvasesRef: React.RefObject<CanvasRecord[]>; canvasAiCredentialSource: CanvasAiCredentialSource; canvasAiUnifiedImageModelOptions: RoundedSelectOption[]; canvasAiCloudImageModels: CloudImageModelsResult | null; canvasAiProvider: CanvasAiProvider; getCanvasImageInputBufferItemsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => BufferItem[]; getCanvasTextInputsForNode: (canvasItem: CanvasImageItem, sourceItems?: CanvasImageItem[]) => string[]; notifyCanvasAiGenerationResult: (options: { status: "success" | "partial" | "error"; label: string; mediaType: "image" | "video"; canvasId?: string; generatedCount?: number; requestedCount?: number; error?: string; }) => void; createCanvasAiOutputDrafts: (target: CanvasImageItem, prompt: string, clientRequestId?: string) => CanvasAiGeneratedOutput[]; getCanvasAiResolvedModel: (provider: CanvasAiProvider, model?: string | null, mediaType?: "image" | "video") => string; getCanvasImageInputsForNode: (canvasItem: CanvasImageItem, mode?: "stable" | "remote-first", delivery?: "auto" | "direct" | "remote-only", sourceItems?: CanvasImageItem[], referenceFormat?: "any" | "jpeg", publicationPreference?: "cloudflared-first" | "hosted-first", portableWalletReferences?: boolean, runtimeProvider?: CanvasAiProvider) => Promise<{ images: string[]; videos: string[]; audios: string[]; temporaryShareIds: TemporaryReferenceShare[]; usedRemoteFirst: boolean; }>; images: string[]; usedRemoteFirst: boolean; videos: string[]; audios: string[]; temporaryShareIds: TemporaryReferenceShare[]; getCanvasAiErrorSummary: (error?: string | null) => string; cacheCanvasGeneratedImageSource: (source: string, name: string, options?: { throwOnFailure?: boolean; }) => Promise<{ url: string; path: string; sourceUrl: string; }>; path: string; url: string; createCanvasImagePreviewThumbnail: (source: string, path?: string, allowWebviewFallback?: boolean) => Promise<string>; sourceUrl: string; pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void; addGeneratedVideosToDrawer: (generatedItems: BufferItem[]) => void; addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void; updateDrawerItemsDeferred: (updater: (previous: BufferItem[]) => BufferItem[]) => void; setCanvasAiOutputSourceRecoveryTick: React.Dispatch<React.SetStateAction<number>>; AI_GENERATED_VIDEO_FOLDER_NAME: "AI视频"; refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>; stopTemporaryReferenceShares: (shares: TemporaryReferenceShare[]) => Promise<void>; getFrameInterpolationVideoInput: (target: CanvasImageItem) => { source: string; item: CanvasImageItem; output?: undefined; } | { source: string; item: CanvasImageItem; output: CanvasAiGeneratedOutput; } | null; updateCanvasAiGeneratorData: (nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; source: string; output: CanvasAiGeneratedOutput | undefined; item: CanvasImageItem; getCanvasEnhancementInput: (target: CanvasImageItem) => { source: string; item: CanvasImageItem; output?: undefined; } | { source: string; item: CanvasImageItem; output: CanvasAiGeneratedOutput; } | null; commitCanvasAiPromptDraft: (canvasId: string, content?: string, sync?: boolean) => void; canvasSessionItemsRef: React.RefObject<Map<string, CanvasImageItem[]>>; getCanvasSessionItems: (canvasId: string) => CanvasImageItem[]; canvasAiRunTokensRef: React.RefObject<Map<string, string>>; markCanvasRunNodeActive: (canvasId: string, nodeId: string) => void; updateCanvasAiGeneratorDataForCanvas: (targetCanvasId: string, nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; runCanvasAiGeneratorTarget: (target: CanvasImageItem, options: { canvasId?: string; sourceItems?: () => CanvasImageItem[]; updateAi: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; forceUpdateAi?: (patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => void; getLatestTarget?: () => CanvasImageItem | undefined; selectTarget?: () => void; showResultToast?: boolean; toastLabel?: string; clientRequestId?: string; requireLocalImageOutputs?: boolean; }) => Promise<CanvasAiGeneratedOutput[]>; isCanvasModeRef: React.RefObject<boolean>; markCanvasRunNodeSettled: (canvasId: string, nodeId: string) => void; waitForCanvasBackgroundPatches: (canvasId: string) => Promise<void>; runCanvasTextAgentNode: (targetId: string) => Promise<void>; runCanvasFrameInterpolationNode: (targetId: string) => Promise<void>; runCanvasEnhancementNode: (targetId: string) => Promise<void>; runCanvasExpandedWorkflowFromNode: (targetId: string) => Promise<boolean>; runCanvasAiGeneratorNode: (targetId: string) => Promise<void>; cloneCanvasAiGeneratorForRerun: (source: CanvasImageItem) => CanvasImageItem | null; };
 
 type TemporaryReferenceShare = {
   kind: 'oss' | 'cloudflared' | 'r2';
@@ -608,7 +609,7 @@ export const cloneCanvasAiGeneratorForRerunImpl = (ctx: Pick<canvasGenerationAct
 
 };
 
-export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationActionContext, 'AI_GENERATED_VIDEO_FOLDER_NAME' | 'enqueueCanvasBackgroundNodePatch' | 'activeCanvasIdRef' | 'addGeneratedImagesToDrawer' | 'addGeneratedVideosToDrawer' | 'cacheCanvasGeneratedImageSource' | 'canvasAiApiKey' | 'canvasAiApiProvider' | 'canvasAiCloudImageModels' | 'canvasAiCredentialSource' | 'canvasAiEndpoint' | 'canvasAiHeadersText' | 'canvasAiNewApiVideoKey' | 'canvasAiProvider' | 'canvasAiUnifiedImageModelOptions' | 'canvasItemsRef' | 'canvasesRef' | 'createCanvasAiOutputDrafts' | 'createCanvasImagePreviewThumbnail' | 'effectiveCanvasAiApiProvider' | 'effectiveCanvasAiEndpoint' | 'effectiveCanvasAiGatewayKind' | 'effectiveCanvasAiModel' | 'effectiveCanvasAiProvider' | 'getCanvasAiErrorSummary' | 'getCanvasAiResolvedModel' | 'getCanvasImageInputBufferItemsForNode' | 'getCanvasImageInputsForNode' | 'getCanvasTextInputsForNode' | 'isCanvasAiLicenseManaged' | 'notifyCanvasAiGenerationResult' | 'pushDrawerUndoSnapshot' | 'refreshCloudAccount' | 'setCanvasAiOutputSourceRecoveryTick' | 'showToast' | 'stopTemporaryReferenceShares' | 'updateDrawerItemsDeferred'>, target: CanvasImageItem, options: {
+export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationActionContext, 'enqueueCanvasBackgroundNodePatch' | 'setCanvasAiTimedOutRecoveryTick' | 'AI_GENERATED_VIDEO_FOLDER_NAME' | 'activeCanvasIdRef' | 'addGeneratedImagesToDrawer' | 'addGeneratedVideosToDrawer' | 'cacheCanvasGeneratedImageSource' | 'canvasAiCloudImageModels' | 'canvasAiCredentialSource' | 'canvasAiProvider' | 'canvasAiUnifiedImageModelOptions' | 'canvasItemsRef' | 'canvasesRef' | 'createCanvasAiOutputDrafts' | 'createCanvasImagePreviewThumbnail' | 'getCanvasAiErrorSummary' | 'getCanvasAiResolvedModel' | 'getCanvasImageInputBufferItemsForNode' | 'getCanvasImageInputsForNode' | 'getCanvasTextInputsForNode' | 'notifyCanvasAiGenerationResult' | 'pushDrawerUndoSnapshot' | 'refreshCloudAccount' | 'setCanvasAiOutputSourceRecoveryTick' | 'showToast' | 'stopTemporaryReferenceShares' | 'updateDrawerItemsDeferred'>, target: CanvasImageItem, options: {
       canvasId?: string;
       sourceItems?: () => CanvasImageItem[];
       updateAi: (patch: Partial<NonNullable<CanvasImageItem['ai']>>, content?: string) => void;
@@ -619,13 +620,15 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       toastLabel?: string;
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
+      persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
+      signal?: AbortSignal;
     }) => {
-  const { enqueueCanvasBackgroundNodePatch, AI_GENERATED_VIDEO_FOLDER_NAME, activeCanvasIdRef, addGeneratedImagesToDrawer, addGeneratedVideosToDrawer, cacheCanvasGeneratedImageSource, canvasAiApiKey, canvasAiApiProvider, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiEndpoint, canvasAiHeadersText, canvasAiNewApiVideoKey, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasItemsRef, canvasesRef, createCanvasAiOutputDrafts, createCanvasImagePreviewThumbnail, effectiveCanvasAiApiProvider, effectiveCanvasAiEndpoint, effectiveCanvasAiGatewayKind, effectiveCanvasAiModel, effectiveCanvasAiProvider, getCanvasAiErrorSummary, getCanvasAiResolvedModel, getCanvasImageInputBufferItemsForNode, getCanvasImageInputsForNode, getCanvasTextInputsForNode, isCanvasAiLicenseManaged, notifyCanvasAiGenerationResult, pushDrawerUndoSnapshot, refreshCloudAccount, setCanvasAiOutputSourceRecoveryTick, showToast, stopTemporaryReferenceShares, updateDrawerItemsDeferred } = ctx;
+  const { enqueueCanvasBackgroundNodePatch, setCanvasAiTimedOutRecoveryTick, AI_GENERATED_VIDEO_FOLDER_NAME, activeCanvasIdRef, addGeneratedImagesToDrawer, addGeneratedVideosToDrawer, cacheCanvasGeneratedImageSource, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasItemsRef, canvasesRef, createCanvasAiOutputDrafts, createCanvasImagePreviewThumbnail, getCanvasAiErrorSummary, getCanvasAiResolvedModel, getCanvasImageInputBufferItemsForNode, getCanvasImageInputsForNode, getCanvasTextInputsForNode, notifyCanvasAiGenerationResult, pushDrawerUndoSnapshot, refreshCloudAccount, setCanvasAiOutputSourceRecoveryTick, showToast, stopTemporaryReferenceShares, updateDrawerItemsDeferred } = ctx;
     const latestTarget = options.getLatestTarget?.()
       || canvasItemsRef.current.find(item => item.id === target.id);
     if (latestTarget?.id === target.id) target = latestTarget;
     const targetAi = target.ai;
-    if (targetAi?.type === 'music-generator') return generateCanvasMusic(target, options);
+    if (targetAi?.type === 'music-generator' && targetAi.musicClientRequestId) return generateCanvasMusic(target, options);
     if (!isCanvasAiGeneratorType(targetAi?.type)) return [] as CanvasAiGeneratedOutput[];
     if (canvasImageNeedsRecovery(targetAi)) {
       return recoverCanvasImageOutputs(target, {
@@ -636,6 +639,13 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         requireLocalImageOutputs: options.requireLocalImageOutputs,
       });
     }
+    if (canvasAiCredentialSource !== 'wallet' || hasHistoricalLocalMediaRoute(targetAi)) {
+      const error = '此节点保留了旧 API 模型，请重新选择钱包模型后再运行';
+      (options.forceUpdateAi || options.updateAi)({ status: 'error', error });
+      if (options.showResultToast !== false) showToast(error);
+      return [];
+    }
+    if (targetAi.type === 'music-generator') return generateCanvasMusic(target, options);
     const generatedCanvasId = options.canvasId?.trim()
       || activeCanvasIdRef.current
       || DEFAULT_CANVAS_ID;
@@ -649,12 +659,10 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
     const nodeStartedAt = Date.now();
 
     const mediaType = getCanvasAiMediaType(targetAi);
-    if (mediaType === 'video' && targetAi.credentialSource === 'wallet'
-      && targetAi.outputs?.some(output => output.clientRequestId && ['working', 'recovery'].includes(output.status || ''))) {
+    if (hasPendingWalletVideoOutputs(targetAi)) {
       if (options.showResultToast !== false) showToast(new WalletVideoRecoveryPendingError().message);
       return [];
     }
-
     const taskTimeoutMinutes = mediaType === 'image'
       ? CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES
       : CANVAS_AI_VIDEO_TASK_TIMEOUT_MINUTES;
@@ -662,9 +670,9 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       ? CANVAS_AI_IMAGE_TASK_TIMEOUT_MS
       : CANVAS_AI_VIDEO_TASK_TIMEOUT_MS;
     const taskDeadlineAt = Date.now() + taskTimeoutMs;
-    const deadlineError = () => mediaType === 'video' && useCloudWallet
+    const deadlineError = () => mediaType === 'video'
       ? new WalletVideoRecoveryPendingError()
-      : new Error(`${mediaType === 'image' ? '图片' : '视频'}生成任务等待超过 ${taskTimeoutMinutes} 分钟，已自动取消`);
+      : new Error(`图片生成任务等待超过 ${taskTimeoutMinutes} 分钟，已自动取消`);
     const waitForCanvasAiProviderTask = async <T,>(request: Promise<T>): Promise<T> => {
       const remainingMs = taskDeadlineAt - Date.now();
       if (remainingMs <= 0) {
@@ -779,7 +787,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       (mediaType === 'video'
         ? resolvedVideoCandidates
         : matchingSourceChoice?.providerCandidates || targetAi.providerCandidates || [])
-        .filter(candidate => mediaType !== 'image' || candidate.source === imageCredentialSource),
+        .filter(candidate => candidate.source === 'wallet'),
       mediaType === 'video' ? canvasAiCloudImageModels?.videoChannels : canvasAiCloudImageModels?.channels,
     );
     const selectedChannelId = activeVideoCandidate?.providerChannelId
@@ -797,18 +805,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       || activeVideoCandidate?.capabilities
       || activeSourceCandidate?.capabilities
       || selectedChannelCapabilities;
-    const useCloudWallet = (mediaType === 'image' || mediaType === 'video')
-      && !isCanvasAiLicenseManaged
-      && (mediaType !== 'image' ? canvasAiCredentialSource === 'wallet' : imageCredentialSource === 'wallet');
-    const provider = isCanvasAiLicenseManaged ? effectiveCanvasAiProvider : requestedProvider;
-    const providerApiKey = provider === canvasAiProvider
-      ? canvasAiApiKey
-      : getStoredCanvasAiApiKey(provider);
-    const apiKey = isCanvasAiLicenseManaged
-      ? ''
-      : (mediaType === 'video' && provider === 'new-api'
-        ? canvasAiNewApiVideoKey.trim() || providerApiKey.trim()
-        : providerApiKey.trim());
+    const provider = requestedProvider;
     const getRuntimeSourceItems = options.sourceItems || (() => canvasItemsRef.current);
     const getSourceItems = () => {
       const runtimeSourceItems = getRuntimeSourceItems();
@@ -818,7 +815,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
     };
     const manualPrompt = (target.item.content || (targetAi.presetPrompt ? '' : targetAi.prompt || '')).trim();
     const resultLabel = options.toastLabel || 'AI 节点';
-    if (useCloudWallet && canvasImageReferencesDisabled(target, ctx) && hasCanvasImageReferenceInputs(target, getSourceItems())) {
+    if (canvasImageReferencesDisabled(target, ctx) && hasCanvasImageReferenceInputs(target, getSourceItems())) {
       (options.forceUpdateAi || options.updateAi)({ status: 'error', error: CANVAS_IMAGE_REFERENCE_DISABLED_MESSAGE });
       if (options.showResultToast !== false) {
         showToast(`${resultLabel}生成失败：${CANVAS_IMAGE_REFERENCE_DISABLED_MESSAGE}`);
@@ -895,19 +892,18 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       }
       return [] as CanvasAiGeneratedOutput[];
     }
-    if (!apiKey && !isCanvasAiLicenseManaged && !useCloudWallet) {
-      const errorSummary = mediaType === 'image'
-        ? '请先完成邮箱登录并确认授权钱包有可用额度'
-        : '当前视频生成尚未接入授权钱包';
-      (options.forceUpdateAi || options.updateAi)({ status: 'error', error: errorSummary });
-      if (options.showResultToast !== false) {
-        showToast(`${resultLabel}生成失败：${errorSummary}`);
-        notifyCanvasAiGenerationResult({ status: 'error', label: resultLabel, mediaType, error: errorSummary });
-      }
-      return [] as CanvasAiGeneratedOutput[];
-    }
-
-    const outputDrafts = createCanvasAiOutputDrafts(target, prompt, clientRequestId);
+    const outputDrafts = createCanvasAiOutputDrafts(target, prompt, mediaType === 'video' ? undefined : clientRequestId);
+    const getLatestGenerationNode = () => options.getLatestTarget
+      ? options.getLatestTarget()
+      : canvasItemsRef.current.find(item => item.id === target.id);
+    const persistVideoOutputs = async (outputs: CanvasAiGeneratedOutput[]) => {
+      if (options.persistWalletVideoOutputs) return options.persistWalletVideoOutputs(outputs);
+      const latest = getLatestGenerationNode();
+      if (!latest?.ai || latest.id !== target.id) throw new Error('视频任务位置已失效');
+      await enqueueCanvasBackgroundNodePatch(generatedCanvasId, {
+        ...latest, ai: { ...latest.ai, credentialSource: 'wallet', outputs },
+      });
+    };
     let currentOutputs = outputDrafts;
     const setCanvasAiOutputs = (
       outputs: CanvasAiGeneratedOutput[],
@@ -932,6 +928,12 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       ...(mediaType === 'image' ? { imageClientRequestId: clientRequestId } : {}),
     });
     const isCurrentGeneration = () => {
+      if (mediaType === 'video') {
+        const current = getLatestGenerationNode();
+        if (!current?.ai || current.id !== target.id) return false;
+        return !currentOutputs.some(output => output.clientRequestId)
+          || current.ai.outputs?.some((output, index) => output.id === currentOutputs[index]?.id) === true;
+      }
       if (mediaType !== 'image') return true;
       const current = options.getLatestTarget
         ? options.getLatestTarget()
@@ -958,13 +960,9 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         && candidate.provider === provider
         && candidate.model === selectedModel
       ));
-      const requestModel = isCanvasAiLicenseManaged && effectiveCanvasAiModel
-        ? effectiveCanvasAiModel
-        : hasServerCatalogRoute
-          ? selectedModel
-          : getCanvasAiResolvedModel(provider, selectedModel, mediaType);
+      const requestModel = hasServerCatalogRoute ? selectedModel : getCanvasAiResolvedModel(provider, selectedModel, mediaType);
       const selectedCatalogModel = walletVideoModelContext?.catalogModel || findAiCatalogModel(
-        getAiCatalogModels(useCloudWallet ? canvasAiCloudImageModels : null, mediaType),
+        getAiCatalogModels(canvasAiCloudImageModels, mediaType),
         targetCanonicalModelId
           || selectedProviderCandidates.find(candidate => (
             candidate.canonicalModelId === targetAi.model
@@ -973,12 +971,10 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           || targetAi.model
           || selectedModel,
       );
-      if (useCloudWallet && hasServerAiCatalog(canvasAiCloudImageModels) && !selectedCatalogModel) {
+      if (hasServerAiCatalog(canvasAiCloudImageModels) && !selectedCatalogModel) {
         throw new Error('当前云端目录中不存在所选模型，请刷新模型列表后重新选择');
       }
-      const submittedModel = useCloudWallet
-        ? selectedCatalogModel?.id || targetCanonicalModelId || selectedModel
-        : requestModel;
+      const submittedModel = selectedCatalogModel?.id || targetCanonicalModelId || selectedModel;
       const selectedRouteCandidate = selectedProviderCandidates.find(candidate => (
         candidate.provider === provider && candidate.model === requestModel
       )) || selectedProviderCandidates[0];
@@ -1020,24 +1016,6 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           canonical: selectedCatalogModel?.capabilities,
           route: selectedRouteCapabilities,
         });
-      const usePortableWalletReferences = shouldUsePortableWalletImageReferences(
-        useCloudWallet,
-        mediaType,
-        provider,
-      );
-      const isXaisWorkerRequest = provider === 'xais-chat'
-        && (mediaType === 'video' || isCanvasAiXaisWorkerModel(requestModel));
-      const xaisReferenceFormat: 'any' | 'jpeg' = !usePortableWalletReferences
-        && mediaType !== 'video' && provider === 'xais-chat' && isCanvasAiXaisWorkerModel(requestModel)
-        ? 'jpeg'
-        : 'any';
-      const useDirectReferenceImages = isOpenAiLikeCanvasAiProvider(provider)
-        || (provider === 'xais-chat' && !isXaisWorkerRequest);
-      const inputMode = usePortableWalletReferences
-        || isOpenAiLikeCanvasAiProvider(provider)
-        || (provider === 'xais-chat' && !isXaisWorkerRequest)
-        ? 'stable'
-        : 'remote-first';
       const referenceSourceItems = getSourceItems();
       const resolvedReferenceItems = getCanvasImageInputBufferItemsForNode(target, referenceSourceItems);
       const globalTarget = referenceSourceItems.find(item => item.id === target.id);
@@ -1063,18 +1041,16 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       const referencePreparationStartedAt = Date.now();
       const preparedInputs = await getCanvasImageInputsForNode(
         target,
-        inputMode,
-        usePortableWalletReferences || isXaisWorkerRequest
-          ? 'remote-only'
-          : useDirectReferenceImages ? 'direct' : 'auto',
+        'stable',
+        'remote-only',
         referenceSourceItems,
-        xaisReferenceFormat,
+        'any',
         'cloudflared-first',
-        usePortableWalletReferences,
+        true,
         provider,
       );
       temporaryReferenceShares = preparedInputs.temporaryShareIds;
-      if (useCloudWallet && mediaType === 'image' && preparedInputs.images.length > 0 && canvasImageReferencesDisabled(target, ctx)) {
+      if (mediaType === 'image' && preparedInputs.images.length > 0 && canvasImageReferencesDisabled(target, ctx)) {
         throw new Error(CANVAS_IMAGE_REFERENCE_DISABLED_MESSAGE);
       }
       const referencePreparationCompletedAt = Date.now();
@@ -1097,7 +1073,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           resolvedReferenceCount: resolvedReferenceItems.length,
           preparedReferenceCount: preparedInputs.images.length,
           usedRemoteFirst: preparedInputs.usedRemoteFirst,
-          portableWalletReferences: usePortableWalletReferences,
+          portableWalletReferences: true,
           durationMs: Date.now() - referencePreparationStartedAt,
         });
       }
@@ -1189,85 +1165,6 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           error: undefined,
         });
       }
-      const providerRuntime = (runtimeProvider: CanvasAiProvider) => {
-        const runtimeKey = runtimeProvider === canvasAiProvider ? canvasAiApiKey.trim() : getStoredCanvasAiApiKey(runtimeProvider).trim();
-        try {
-          return {
-            apiKey: runtimeKey,
-            endpoint: getCanvasAiEndpointForRequest(runtimeProvider, runtimeProvider === canvasAiProvider ? canvasAiEndpoint : getStoredCanvasAiEndpoint(runtimeProvider)),
-            headers: parseCanvasAiHeaders(runtimeProvider === canvasAiProvider ? canvasAiHeadersText : getStoredCanvasAiHeadersText(runtimeProvider)),
-            apiProvider: runtimeProvider === canvasAiProvider ? canvasAiApiProvider : getStoredCanvasAiApiProvider(runtimeProvider),
-            gatewayKind: canvasAiGatewayKindForProvider(runtimeProvider),
-          };
-        } catch {
-          return { apiKey: runtimeKey };
-        }
-      };
-      const prepareInputImagesForCandidate = async (candidate: CanvasAiModelCandidate) => {
-        const candidateRequestModel = getCanvasAiResolvedModel(candidate.provider, candidate.model, 'image');
-        const candidateUsesWallet = candidate.source === 'wallet';
-        if (
-          candidate.provider === provider
-          && candidateRequestModel === requestModel
-          && candidateUsesWallet === useCloudWallet
-        ) {
-          return inputImages;
-        }
-
-        const candidatePortableReferences = shouldUsePortableWalletImageReferences(
-          candidateUsesWallet,
-          'image',
-          candidate.provider,
-        );
-        const candidateIsXaisWorker = candidate.provider === 'xais-chat'
-          && isCanvasAiXaisWorkerModel(candidateRequestModel);
-        const candidateReferenceFormat: 'any' | 'jpeg' = !candidatePortableReferences
-          && candidateIsXaisWorker
-          ? 'jpeg'
-          : 'any';
-        const candidateUsesDirectReferences = isOpenAiLikeCanvasAiProvider(candidate.provider)
-          || (candidate.provider === 'xais-chat' && !candidateIsXaisWorker);
-        const candidateInputMode = candidatePortableReferences || candidateUsesDirectReferences
-          ? 'stable'
-          : 'remote-first';
-        const candidatePreparedInputs = await getCanvasImageInputsForNode(
-          target,
-          candidateInputMode,
-          candidatePortableReferences || candidateIsXaisWorker
-            ? 'remote-only'
-            : candidateUsesDirectReferences ? 'direct' : 'auto',
-          referenceSourceItems,
-          candidateReferenceFormat,
-          'cloudflared-first',
-          candidatePortableReferences,
-          candidate.provider,
-        );
-        if (isImageFusion && candidatePreparedInputs.images.length < 2) {
-          throw new Error('候选模型未能读取完整的基图与意向图，已停止本次溶图');
-        }
-        temporaryReferenceShares = [
-          ...temporaryReferenceShares,
-          ...candidatePreparedInputs.temporaryShareIds,
-        ];
-        if (candidate.provider === 'xais-chat') {
-          debugXaisImage2('candidateReferencePreparation', {
-            clientRequestId,
-            provider: candidate.provider,
-            model: candidateRequestModel,
-            source: candidate.source,
-            resolvedReferenceCount: resolvedReferenceItems.length,
-            preparedReferenceCount: candidatePreparedInputs.images.length,
-          });
-        }
-        if (
-          candidate.provider === 'xais-chat'
-          && Math.max(resolvedReferenceItems.length, globalReferenceItems.length) > 0
-          && candidatePreparedInputs.images.length === 0
-        ) {
-          throw new Error('XAIS 候选渠道的参考图准备结果为空，已停止本次生成。');
-        }
-        return candidatePreparedInputs.images;
-      };
       // Take all coupled image settings from one imperative snapshot. Reading
       // only the ratio here while keeping an older resolution can turn a visible
       // 1K / 16:9 selection into Image2's 2K square default.
@@ -1312,48 +1209,13 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       });
       let generateOptions = {
         provider,
-        apiKey,
-        cloudWallet: useCloudWallet,
-        providerChannelId: undefined,
-        providerCandidates: !useCloudWallet && (selectedProviderCandidates.length > 1
-          || (mediaType === 'video' && Boolean(selectedCatalogModel))
-          ) ? selectedProviderCandidates
-          : undefined,
-        prepareInputImagesForCandidate: !useCloudWallet && mediaType === 'image' && selectedProviderCandidates.length > 1
-          ? prepareInputImagesForCandidate
-          : undefined,
-        providerRuntime: {
-          'new-api': providerRuntime('new-api'),
-          'xais-chat': providerRuntime('xais-chat'),
-          'openai-compatible': providerRuntime('openai-compatible'),
-          custom: providerRuntime('custom'),
-        },
-        gatewayKind: isCanvasAiLicenseManaged
-          ? effectiveCanvasAiGatewayKind
-          : canvasAiGatewayKindForProvider(provider),
-        apiProvider: isCanvasAiLicenseManaged
-          ? effectiveCanvasAiApiProvider
-          : (provider === canvasAiProvider
-            ? canvasAiApiProvider
-            : getStoredCanvasAiApiProvider(provider)),
-        licenseManaged: isCanvasAiLicenseManaged,
-        endpoint: getCanvasAiEndpointForRequest(
-          provider,
-          isCanvasAiLicenseManaged
-            ? effectiveCanvasAiEndpoint
-            : provider === canvasAiProvider ? canvasAiEndpoint : getStoredCanvasAiEndpoint(provider)
-        ),
+        cloudWallet: true,
         prompt,
         negativePrompt,
         preserveReferenceIdentity,
         model: submittedModel,
         imageProtocol,
         clientRequestId,
-        headers: isCanvasAiLicenseManaged
-          ? undefined
-          : parseCanvasAiHeaders(provider === canvasAiProvider
-            ? canvasAiHeadersText
-            : getStoredCanvasAiHeadersText(provider)),
         inputImages,
         inputVideos,
         inputAudios,
@@ -1378,60 +1240,15 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       const seenGeneratedUrls = new Set<string>();
       let drawerUndoPushed = false;
       let lastPartialError: unknown = null;
-      let didRetryWithStableInputs = false;
       let xaisReferenceRetryCount = 0;
 
-      const retryWithStableInputs = async (cause: unknown) => {
-        if (mediaType === 'video' && useCloudWallet) return false;
-        if (mediaType === 'image' && isCanvasAiImageRateLimitError(cause)) return false;
-        // An accepted/uncertain task needs read-side recovery, never changed references + another POST.
-        const outcome = cause instanceof Error ? cause.message : String(cause || '');
-        if (/AMBIGUOUS_SUBMIT|IMAGE_TASK_RECOVERY_REQUIRED|IMAGE_RESULT_PERSISTENCE_FAILED|duplicate_request|结果待确认/i.test(outcome)) return false;
-        if (isXaisWorkerRequest) return false;
-        if (!preparedInputs.usedRemoteFirst || didRetryWithStableInputs || generatedOutputs.length > 0) return false;
-        didRetryWithStableInputs = true;
-        console.warn('公网参考图生成失败，尝试切换本地缓存参考图:', cause);
-        setCanvasAiOutputs(currentOutputs.map(output => output.status === 'success'
-          ? output
-          : { ...output, error: 'Switching to local reference images' }
-        ), { status: 'working', error: undefined });
-        try {
-          const fallbackInputs = await getCanvasImageInputsForNode(
-            target,
-            'stable',
-            useDirectReferenceImages ? 'direct' : 'auto',
-            getSourceItems(),
-            xaisReferenceFormat,
-            'cloudflared-first',
-            usePortableWalletReferences,
-            provider,
-          );
-          inputImages = fallbackInputs.images;
-          inputVideos = fallbackInputs.videos;
-          inputAudios = fallbackInputs.audios;
-          temporaryReferenceShares = [
-            ...temporaryReferenceShares,
-            ...fallbackInputs.temporaryShareIds,
-          ];
-          generateOptions = {
-            ...generateOptions,
-            inputImages,
-            inputVideos,
-            inputAudios,
-          };
-          return (fallbackInputs.images.length + fallbackInputs.videos.length + fallbackInputs.audios.length) > 0;
-        } catch (fallbackError) {
-          throw new Error(`公网参考图失败：${getCanvasAiErrorSummary(cause instanceof Error ? cause.message : String(cause))}；本地兜底也失败：${getCanvasAiErrorSummary(fallbackError instanceof Error ? fallbackError.message : String(fallbackError))}`);
-        }
-      };
-
       const retryWithFreshRemoteInputs = async (cause: unknown) => {
-        if (mediaType === 'video' && useCloudWallet) return false;
+        if (mediaType === 'video') return false;
         if (mediaType === 'image' && isCanvasAiImageRateLimitError(cause)) return false;
         // An accepted/uncertain task needs read-side recovery, never changed references + another POST.
         const outcome = cause instanceof Error ? cause.message : String(cause || '');
         if (/AMBIGUOUS_SUBMIT|IMAGE_TASK_RECOVERY_REQUIRED|IMAGE_RESULT_PERSISTENCE_FAILED|duplicate_request|结果待确认/i.test(outcome)) return false;
-        if ((!isXaisWorkerRequest && !usePortableWalletReferences) || generatedOutputs.length > 0 || xaisReferenceRetryCount >= 3) return false;
+        if (generatedOutputs.length > 0 || xaisReferenceRetryCount >= 3) return false;
         const message = cause instanceof Error ? cause.message : String(cause || '');
         if (!/(?:Failed to download media|DownloadFailed|Bad Gateway|fetch-object|CreateAsset|InvalidParameter\.Name|Name must be no more|Invalid image file|image file or mode|Bad request to openai|reference (?:image HTTP|URL did not return an image)|trycloudflare|cloudflared|Cloudflare Tunnel)/i.test(message)) {
           return false;
@@ -1445,12 +1262,12 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         try {
           const freshInputs = await getCanvasImageInputsForNode(
             target,
-            inputMode,
+            'stable',
             'remote-only',
             getSourceItems(),
-            xaisReferenceFormat,
+            'any',
             'cloudflared-first',
-            usePortableWalletReferences,
+            true,
             provider,
           );
           if ((freshInputs.images.length + freshInputs.videos.length + freshInputs.audios.length) === 0) return false;
@@ -1732,14 +1549,27 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
               clientRequestId: getCanvasAiSlotClientRequestId(clientRequestId, index, requestedCount),
               count: 1,
             };
+            if (mediaType === 'video') {
+              options.signal?.throwIfAborted();
+              if (Date.now() >= taskDeadlineAt) throw deadlineError();
+            }
             const batch = await waitForCanvasAiProviderTask(
               mediaType === 'video'
-                ? generateCanvasAiProviderVideos(requestOptions)
+                ? generateCanvasAiProviderVideos({
+                  ...requestOptions,
+                  timeoutSecs: (taskDeadlineAt - Date.now()) / 1000,
+                  onLegacyTaskId: async taskId => {
+                    if (!isCurrentGeneration()) return;
+                    const outputs = currentOutputs.map((output, slot) => slot === index ? { ...output, taskId } : output);
+                    setCanvasAiOutputs(outputs);
+                    await persistVideoOutputs(outputs);
+                  },
+                }).finally(() => setCanvasAiTimedOutRecoveryTick(value => value + 1))
                 : generateCanvasAiProviderImages(requestOptions)
             );
             const freshUrl = batch
               .map(url => url.trim())
-              .find(url => url && ((mediaType === 'video' && useCloudWallet) || !seenGeneratedUrls.has(url)));
+              .find(url => url && (mediaType === 'video' || !seenGeneratedUrls.has(url)));
             if (!freshUrl) {
               throw new Error(mediaType === 'video' ? '接口没有返回新的视频数据' : '接口没有返回新的图片数据');
             }
@@ -1749,7 +1579,6 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           } catch (error) {
             if (
               mediaType === 'image'
-              && useCloudWallet
               && transientRetryCount < 2
               && shouldRetrySameCanvasAiImageCandidate(error)
             ) {
@@ -1765,17 +1594,14 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
               await new Promise<void>(resolve => window.setTimeout(resolve, 1_500 * transientRetryCount));
               continue;
             }
-            if (mediaType === 'video' && useCloudWallet && error instanceof WalletVideoRecoveryPendingError) {
-              setCanvasAiOutputs(currentOutputs.map((output, outputIndex) => outputIndex === index
+            if (mediaType === 'video' && error instanceof WalletVideoRecoveryPendingError) {
+              setCanvasAiOutputs(currentOutputs.map((output, slot) => slot === index
                 ? { ...output, status: 'recovery' as const, error: error.message } : output));
               return;
             }
             lastPartialError = error;
             slotErrors[index] = error;
             if (await retryWithFreshRemoteInputs(error)) {
-              continue;
-            }
-            if (await retryWithStableInputs(error)) {
               continue;
             }
             const failedAt = Date.now();
@@ -1790,18 +1616,21 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         }
       };
 
-      if (mediaType === 'video' && useCloudWallet) {
-        // Persist each slot identity before submitting any chargeable POST.
+      if (!isCurrentGeneration()) return [] as CanvasAiGeneratedOutput[];
+      if (mediaType === 'video') {
+        options.signal?.throwIfAborted();
+        if (Date.now() >= taskDeadlineAt) throw new Error('视频任务准备超时，未提交');
+        const submittedAt = Date.now();
         const outputs = currentOutputs.map((output, index) => ({
           ...output,
+          generatedAt: submittedAt,
           clientRequestId: getCanvasAiSlotClientRequestId(clientRequestId, index, requestedCount),
         }));
-        const latest = options.getLatestTarget?.() ?? canvasItemsRef.current.find(item => item.id === target.id) ?? target;
-        const ai = { ...latest.ai!, credentialSource: 'wallet' as const, outputs, status: 'working' as const };
+        // Dispatch only after the canvas or Chat has durably recorded every paid slot.
+        await persistVideoOutputs(outputs);
+        if (!isCurrentGeneration()) return [];
         forceCanvasAiOutputs(outputs, { credentialSource: 'wallet', status: 'working' });
-        await enqueueCanvasBackgroundNodePatch(generatedCanvasId, { ...latest, ai });
       }
-      if (!isCurrentGeneration()) return [] as CanvasAiGeneratedOutput[];
       if (mediaType === 'image' && resolvedImageCapabilities.outputMode === 'multiple_assets') {
         const batch = await waitForCanvasAiProviderTask(generateCanvasAiProviderImages({ ...generateOptions, count: requestedCount }));
         for (const [index, url] of [...new Set(batch)].entries()) {
@@ -1810,7 +1639,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         }
       } else if (mediaType === 'image' && shouldUseCanvasAiNativeImageBatchRequest(
         provider,
-        useCloudWallet,
+        true,
         requestedCount,
       )) {
         await runNewApiImageBatch();
@@ -1833,7 +1662,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       }
 
       if (!isCurrentGeneration()) return [] as CanvasAiGeneratedOutput[];
-      if (mediaType === 'video' && useCloudWallet && currentOutputs.some(output => output.status === 'recovery')) {
+      if (mediaType === 'video' && currentOutputs.some(output => output.status === 'recovery')) {
         const error = new WalletVideoRecoveryPendingError().message;
         forceCanvasAiOutputs(currentOutputs, { status: 'recovery', error });
         if (options.showResultToast !== false) showToast(error);
@@ -1871,17 +1700,18 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           status: generatedOutputs.length >= completedOutputCount ? 'success' : 'partial',
           label: resultLabel,
           mediaType,
+          canvasId: generatedCanvasId,
           generatedCount: generatedOutputs.length,
           requestedCount: completedOutputCount,
           error: lastPartialError ? getCanvasAiErrorSummary(lastPartialError instanceof Error ? lastPartialError.message : String(lastPartialError)) : undefined,
         });
       }
-      if (useCloudWallet) void refreshCloudAccount(true);
+      void refreshCloudAccount(true);
       return generatedOutputs;
     } catch (err) {
       if (!isCurrentGeneration()) return [] as CanvasAiGeneratedOutput[];
       const message = err instanceof Error ? err.message : String(err);
-      if (mediaType === 'image' && useCloudWallet && isCanvasImageRecoveryRequired(err)
+      if (mediaType === 'image' && isCanvasImageRecoveryRequired(err)
         && new Set(currentOutputs.map(output => output.clientRequestId).filter(Boolean)).size <= 1) {
         const recoveryMessage = `原任务结果待确认，积分仍预留。请求 ID：${clientRequestId}`;
         forceCanvasAiOutputs(currentOutputs.map(output => output.status === 'success' ? output : { ...output, status: 'recovery' as const, error: recoveryMessage }), {
@@ -2276,8 +2106,7 @@ export const runCanvasAiGeneratorNodeImpl = async (ctx: Pick<canvasGenerationAct
     canvasSessionItemsRef.current.set(runCanvasId, canvasItemsRef.current);
     const target = getCanvasSessionItems(runCanvasId).find(item => item.id === targetId);
     if (!target || !isCanvasAiGeneratorType(target.ai?.type)) return;
-    if (target.ai?.type === 'video-generator' && target.ai.credentialSource === 'wallet'
-      && target.ai.outputs?.some(output => output.clientRequestId && ['working', 'recovery'].includes(output.status || ''))) {
+    if (hasPendingWalletVideoOutputs(target.ai)) {
       showToast(new WalletVideoRecoveryPendingError().message);
       return;
     }
@@ -2383,7 +2212,11 @@ export const generateCanvasAiGeneratorNodeImpl = async (ctx: Pick<canvasGenerati
         await runCanvasAiGeneratorNode(targetId);
         return;
       }
-      if (!hasCanvasAiGeneratedResults(target)) {
+      if (hasHistoricalLocalMediaRoute(target.ai)) {
+        showToast('此节点保留了旧 API 模型，请重新选择钱包模型后再运行');
+        return;
+      }
+      if (hasPendingWalletVideoOutputs(target.ai) || !hasCanvasAiGeneratedResults(target)) {
         await runCanvasAiGeneratorNode(targetId);
         return;
       }

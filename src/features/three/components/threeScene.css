@@ -5,7 +5,7 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-control);
   color: rgb(87 83 78 / 0.72);
   transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
 }

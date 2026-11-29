@@ -1,20 +1,29 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, ChatToolExecutor } from '../model/chatTypes';
-const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as Array<Record<string, unknown> | Promise<Record<string, unknown>> | Error>, requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>(), deferStateUpdaters: false }));
+import type { DshTestModelResult } from './testSupport/dshTestTransport';
+// @ts-expect-error Node-only worker/stdio fixture outside the application's DOM tsconfig.
+import { createRhinoDshWorkerTransport } from './testSupport/rhinoDshWorker.mjs';
+import type { DshTurnRequest } from './dshTurnClient';
+const localModelFetch = globalThis.fetch;
+type FixtureReply = DshTestModelResult | Promise<DshTestModelResult> | Error
+  | ((request: DshTurnRequest) => Promise<DshTestModelResult>);
+const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as FixtureReply[], requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>(), deferStateUpdaters: false }));
 vi.mock('react', () => ({ useEffect: () => {}, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => { let value = typeof initial === 'function' ? initial() : initial; return [value, (next: unknown) => { if (typeof next === 'function' && h.deferStateUpdaters) return; value = typeof next === 'function' ? next(value) : next; }]; }, useCallback: (callback: unknown) => callback, useMemo: (factory: () => unknown) => factory() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
+vi.mock('@tauri-apps/api/core', async () => ({
+ invoke: h.invoke, Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel,
+}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('../../designMemory/context', async original => ({ ...await original<typeof import('../../designMemory/context')>(), recallDesignMemoryForTurn: vi.fn(async () => null), validateDesignMemoryMessages: vi.fn(async () => {}), designMemoryKindsInMessages: () => [], getDesignMemoryTurnReport: () => null }));
 vi.mock('../../designMemory/sources', () => ({ rememberExplicitChatDesign: vi.fn(async () => {}), designMemoryProjectId: (id: string) => id, beginChatDesignSummaryMemory: vi.fn(async () => null), completeChatDesignSummaryMemory: vi.fn(async () => {}) }));
 import { RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL as quality } from '../../rhino/rhinoVisualFidelity';
 import { useChatRuntime } from './useChatRuntime';
-import * as stepPreviewCache from '../storage/rhinoStepPreviews';
+import { DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoVisualReviewTool } from '../../rhino/dshRhinoAcceptance';
 import { registerRhinoNativeTools, rhinoToolDefinitions, RHINO_REFERENCE_REVIEW_TOOL, type RhinoNativeTool } from '../../rhino/rhinoProtocol';
 import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL } from '../../rhino/rhinoProductModelingKnowledge';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_REPAIR_OUTPUTS_TOOL } from '../../rhino/rhinoGh2Model';
-import { RhinoDocumentGeometryWriteError } from '../../rhino/rhinoDocumentGeometry';
+import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from '../../rhino/rhinoDocumentGeometry';
 import { RHINO_HEADLESS_BUILD_TOOL, RhinoHeadlessGeometryError } from '../../rhino/rhinoHeadless';
-const executed=vi.fn<ChatToolExecutor>(async()=>({source:'rhino',content:'{"hits":[]}'}));
+const executed=vi.fn(async(_name:string): Promise<Record<string,unknown>>=>({source:'rhino',content:'{"hits":[]}'}));
 const search='rhino_native_g1_search_components';
 const tools:RhinoNativeTool[]=[
  ...gh2ModelTools(),
@@ -27,64 +36,115 @@ const tools:RhinoNativeTool[]=[
  {name:'rhino_native_g1_solve_graph',description:'Solve graph',readOnly:false,destructive:false,inputSchema:{type:'object',properties:{}}},
  {name:'rhino_native_get_viewport_image',description:'Host camera-configurable viewport capture',readOnly:false,destructive:false,inputSchema:{type:'object',properties:{}}},
  {name:'rhino_native_run_python',description:'Run Python script',readOnly:false,destructive:true,inputSchema:{type:'object',properties:{script:{type:'string'}}}},
+ {name:'rhino_native_zoom_to_layer',description:'Zoom to a layer in the bound viewport',readOnly:false,destructive:false,inputSchema:{type:'object',required:['layer'],properties:{layer:{type:'string'}}}},
+ {name:'rhino_native_save_doc',description:'Save the bound Rhino document',readOnly:false,destructive:true,inputSchema:{type:'object',properties:{}}},
 ];
 const setup=(resolveAttachmentUrl: NonNullable<Parameters<typeof useChatRuntime>[0]['resolveAttachmentUrl']> = async()=> 'data:image/png;base64,reference-fixture', options: Partial<Parameters<typeof useChatRuntime>[0]> = {})=>useChatRuntime({model:'fixture',approvalMode:'auto',resolveAttachmentUrl,executeTool:executed,additionalTools:(id,source)=>{
  if(source!=='rhino')return [];registerRhinoNativeTools(id,tools);return [...tools.map(t=>({type:'function' as const,function:{name:t.name,description:t.description,parameters:t.inputSchema}})), ...rhinoToolDefinitions];
 },...options});
 const call=(id:string,args:Record<string,unknown>,name=search)=>({content:'',toolCalls:[{id,name,arguments:JSON.stringify(args)}]});
+// Same inventory fields as BackgroundRhinoModel.Build and the document snapshot adapter.
+const nativePart = (name: string, id: string, geometryType = 'SubD') => ({id,name,geometryType,valid:true,closed:true});
+const bodyPart = nativePart('body','a1111111-1111-4111-8111-111111111111');
+const wingPart = nativePart('wing','b1111111-1111-4111-8111-111111111111');
+const beforeWrite: DocumentGeometrySnapshot = {version:1,documentId:12,units:'Millimeters',tolerance:.01,objectCount:0,objects:[],documentChanged:false,readOnly:true};
+const writeReceipt = {source:'rhino', documentId:12, content:'Committed', geometryVerification:compareDocumentGeometrySnapshots(
+ beforeWrite, {...beforeWrite,objectCount:1,objects:[{...bodyPart,isValid:true,isSolid:true,isSubD:true,solidOrientation:'Outward'}]},true)};
 beforeEach(()=>{
  h.deferStateUpdaters=false;
- const storage=new Map();vi.stubGlobal('localStorage',{getItem:(k:string)=>storage.get(k)||null,setItem:(k:string,v:string)=>storage.set(k,v)});vi.stubGlobal('window',{dispatchEvent:vi.fn(),setTimeout:()=>1,clearTimeout:()=>{}});
+ const localFetch = globalThis.fetch;
+ vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (!/^(data|blob):/.test(url)) throw Error('Unexpected network request in offline Rhino fixture');
+  return localFetch(input,init);
+ });
+ const storage=new Map();vi.stubGlobal('localStorage',{getItem:(k:string)=>storage.get(k)||null,setItem:(k:string,v:string)=>storage.set(k,v)});vi.stubGlobal('window',Object.assign(new EventTarget(),{setTimeout,clearTimeout}));
  h.messages.clear();h.replies.length=0;h.requests.length=0;h.invoke.mockReset();executed.mockReset();executed.mockImplementation(async()=>({source:'rhino',content:'{"hits":[]}'}));
- h.invoke.mockImplementation(async(command:string,args:Record<string,any>)=>{
-  if(command==='agent_openai_chat'){h.requests.push(args.request);const next=await h.replies.shift();if(!next)throw Error('Unexpected extra model request');if(next instanceof Error)throw next;return {requestId:args.request.requestId,...next};}
+ const transport = createRhinoDshWorkerTransport({
+  async forward(request: DshTurnRequest) {
+   if (request.requestId.startsWith('chat-intent-')) return {content:'specialized',toolCalls:[]};
+   h.requests.push(request);
+   const next = await h.replies.shift();
+   if (!next) throw Error('Unexpected extra model request');
+   if (next instanceof Error) throw next;
+   return typeof next === 'function' ? next(request) : next;
+  },
+  fallback(command: string, args: Record<string,any>) {
   if(command==='chat_list_messages')return {messages:[...h.messages.values()],hasMore:false};
   if(command==='chat_upsert_message'){h.messages.set(args.message.id,args.message);return args.message;}
   if(command==='chat_upsert_conversation')return args.conversation;
   if(command==='chat_upsert_tool_call')return args.call;
   if(command==='github_skills_request')return [];
   return null;
+  },
  });
+ h.invoke.mockImplementation(transport.invoke);
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 
-it('takes a new requirement during a model request before dispatching the old plan', async () => {
-  let answerOldPlan!: (value: Record<string, unknown>) => void;
-  h.replies.push(new Promise(resolve => { answerOldPlan = resolve; }), { content: '按追加要求继续。', toolCalls: [] });
-  const runtime = setup();
-  const task = runtime.sendMessage('帮我建模', [], undefined, undefined, undefined, 'rhino');
-  await vi.waitFor(() => expect(h.requests).toHaveLength(1));
-  expect(await runtime.appendToActiveTurn('按钮再内缩 1 毫米')).toBe(true);
-  answerOldPlan(call('old', {}, 'rhino_get_context'));
-  expect(await task).toBe(true);
-  expect(executed).not.toHaveBeenCalled();
-  expect(h.requests[1].messages).toContainEqual({ role: 'user', content: '按钮再内缩 1 毫米' });
-  expect([...h.messages.values()].some(message => message.role === 'user' && message.content === '按钮再内缩 1 毫米')).toBe(true);
+describe('DSH Rhino receipt handoff in the Chat runtime', () => {
+ it('retains an uncertain write, permits inspection and refuses a materially changed script in the same task', async () => {
+  const python = 'rhino_native_run_python';
+  executed.mockRejectedValueOnce(Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: lost response after dispatch'));
+  h.replies.push(call('first',{script:'build()'},python), call('inspect',{},'rhino_get_context'),
+    call('again',{script:'build_differently()'},python), {content:'The new model is finished.',toolCalls:[]});
+  await setup().sendMessage('Create the geometry with Python.',[],undefined,undefined,undefined,'rhino');
+  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,'rhino_get_context']);
+  expect(last().toolCalls.map(c=>c.status)).toEqual(['error','completed','error']);
+  expect(last().toolCalls[2].resultJson).toContain('"dispatched":false');
+  expect(h.requests[3].messages).toContainEqual(expect.objectContaining({role:'tool',tool_call_id:'again',content:expect.stringContaining('"dispatched":false')}));
+  expect(last()).toMatchObject({status:'error',content:expect.stringContaining('无法确认')});
+ });
+ it('accepts a verified geometry change and withholds the same completion claim when reference review is outstanding', async () => {
+  for (const withReference of [false,true]) {
+    executed.mockResolvedValueOnce(writeReceipt);
+    h.replies.push(call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'Delivered.',toolCalls:[]});
+    await setup().sendMessage('Create the geometry with Python.',withReference?[{id:'ref',type:'image',path:'fixture.png'}]:[],undefined,undefined,undefined,'rhino');
+    expect(last()).toMatchObject(withReference?{status:'error',content:expect.stringContaining('外观验收')}:{status:'completed',content:'Delivered.'});
+    if (withReference) {
+      const currentId = last().id;
+      const published = h.invoke.mock.calls.filter(([cmd,args]) => cmd === 'chat_upsert_message' && args.message.id === currentId);
+      expect(published.some(([,args]) => args.message.content === 'Delivered.')).toBe(false);
+    }
+  }
+  expect(executed).toHaveBeenCalledTimes(2);
+ });
 });
 
-it('keeps a finished tool receipt and replans before the unexecuted sibling tool', async () => {
-  let finishCurrentCall!: () => void;
-  executed.mockImplementationOnce(async () => {
-    await new Promise<void>(resolve => { finishCurrentCall = resolve; });
-    return { source: 'rhino', content: 'verified current state' };
-  });
-  h.replies.push({ content: '', toolCalls: [
-    { id: 'current', name: 'rhino_get_context', arguments: '{}' },
-    { id: 'stale', name: 'rhino_list_objects', arguments: '{}' },
-  ] }, { content: '按新要求继续。', toolCalls: [] });
+it('rejects mid-provider steering and does not dispatch a late model receipt after manual stop', async () => {
+  let reply!: (value: DshTestModelResult) => void;
+  h.replies.push(new Promise(resolve => { reply = resolve; }));
+  const runtime = setup(), task = runtime.sendMessage('帮我建模', [], undefined, undefined, undefined, 'rhino');
+  await vi.waitFor(() => expect(h.requests).toHaveLength(1));
+  expect(await runtime.appendToActiveTurn('按钮再内缩 1 毫米')).toBe(false);
+  await runtime.stop();
+  reply(call('stale',{script:'old()'},'rhino_native_run_python'));
+  await task;
+  expect(executed).not.toHaveBeenCalled();
+  expect(last().status).toBe('cancelled');
+  expect(h.requests).toHaveLength(1);
+});
+
+it('keeps the settled sibling receipt and stops without dispatching the rest of the batch', async () => {
   const runtime = setup();
-  const task = runtime.sendMessage('帮我建模', [], undefined, undefined, undefined, 'rhino');
-  await vi.waitFor(() => expect(executed).toHaveBeenCalledTimes(1));
-  expect(await runtime.appendToActiveTurn('保留已有外壳')).toBe(true);
-  finishCurrentCall();
-  expect(await task).toBe(true);
-  expect(executed).toHaveBeenCalledTimes(1);
-  expect(h.requests[1].messages).toEqual(expect.arrayContaining([
-    expect.objectContaining({ role: 'tool', content: expect.stringContaining('verified current state') }),
-    expect.objectContaining({ role: 'tool', content: expect.stringContaining('cancelled') }),
-    { role: 'user', content: '保留已有外壳' },
-  ]));
+  h.replies.push({content:'',toolCalls:[
+    ...call('first',{},'rhino_get_context').toolCalls,...call('wait',{},'rhino_list_objects').toolCalls,
+    ...call('stale',{script:'old()'},'rhino_native_run_python').toolCalls,
+  ]});
+  let started!: () => void, release!: () => void;
+  const running = new Promise<void>(resolve => {started=resolve;});
+  executed.mockResolvedValueOnce({source:'rhino',content:'verified current state'}).mockImplementationOnce(async()=>{
+    started(); await new Promise<void>(resolve => {release=resolve;}); return {source:'rhino',content:'objects'};
+  });
+  const task=runtime.sendMessage('帮我建模',[],undefined,undefined,undefined,'rhino');
+  await running;
+  expect(await runtime.appendToActiveTurn('保留已有外壳')).toBe(false);
+  await runtime.stop();
+  release(); await task;
+  expect(executed.mock.calls.map(([n])=>n)).toEqual(['rhino_get_context','rhino_list_objects']);
+  expect(last().toolCalls[0]).toMatchObject({status:'completed',resultJson:expect.stringContaining('verified current state')});
+  expect(last().status).toBe('cancelled');
 });
 
 it('publishes a downloadable 3DM after a committed background modeling step', async () => {
@@ -103,7 +163,7 @@ it('publishes a downloadable 3DM after a committed background modeling step', as
       return [{ type: 'function', function: { name, description: tool.description, parameters: tool.inputSchema } }];
     },
   });
-  executed.mockResolvedValueOnce({ source: 'rhino', content: '{"committed":true}' });
+  executed.mockResolvedValueOnce({source:'rhino',content:'Committed',committed:true,operation:'box',objects:[nativePart('body',bodyPart.id,'Brep')]});
   h.replies.push(call('box', { operation: 'box' }, name), { content: '建模完成。', toolCalls: [] });
   expect(await runtime.sendMessage('帮我建模')).toBe(true);
   expect(exportModel).toHaveBeenCalledTimes(1);
@@ -131,14 +191,15 @@ it('repairs only the failed background part and does not resend the same rejecte
   const body = { operation: 'subd', name: 'body' };
   const bad = { operation: 'subd', name: 'wing', cageVertices: [[0, 0, 0]] };
   const corrected = { ...bad, cageVertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]] };
-  build.mockResolvedValueOnce({ committed: true })
+  build.mockResolvedValueOnce({ committed: true, operation:'subd', objects:[bodyPart] })
     .mockRejectedValueOnce(new RhinoHeadlessGeometryError('Unused cageVertices indices: 0.'))
-    .mockResolvedValueOnce({ committed: true });
+    .mockResolvedValueOnce({ committed: true, operation:'subd', objects:[bodyPart,wingPart] });
   h.replies.push(call('body', body, name), call('bad', bad, name), call('duplicate', bad, name), call('fixed', corrected, name),
     { content: '已补完小翼。', toolCalls: [] });
   expect(await runtime.sendMessage('用 SubD 建模')).toBe(true);
   expect(build.mock.calls.map(entry => entry[1])).toEqual([body, bad, corrected]);
-  expect(last().toolCalls).toContainEqual(expect.objectContaining({ id: 'duplicate', status: 'error', resultJson: expect.stringContaining('"dispatched":false') }));
+  expect(last().toolCalls[2]).toMatchObject({ toolName: name, argumentsJson: JSON.stringify(bad), status: 'error', resultJson: expect.stringContaining('"dispatched":false') });
+  expect(h.requests[3].messages).toContainEqual(expect.objectContaining({role: 'tool', tool_call_id: 'duplicate', content: expect.stringContaining('"dispatched":false')}));
   expect(JSON.stringify(h.requests[2].messages)).toContain('Unused cageVertices indices: 0.');
   expect(exportModel).toHaveBeenCalled();
   expect(last().status).toBe('completed');
@@ -209,26 +270,36 @@ it('does not start Rhino modeling with a partially failed reference set', async 
   expect(last().content).toContain('有建模参考图未能读取或上传');
 });
 
-it('finishes a Rhino turn with more than 24 consecutive tool rounds', async () => {
-  for (let round = 0; round < 32; round++) h.replies.push(call(`graph-${round}`, {}, 'rhino_native_g1_get_canvas_graph'));
-  h.replies.push({ content: 'All requested inspections completed.', toolCalls: [] });
-  await setup().sendMessage('Inspect the GH graph repeatedly to verify the requested workflow.', [], undefined, undefined, undefined, 'rhino');
+it('finishes 32 independent inspections within the DSH round budget', async () => {
+  for (let i=0;i<8;i++) h.replies.push({content:'',toolCalls:Array.from({length:4},(_,j)=>
+    call('graph-'+i+'-'+j,{},'rhino_native_g1_get_canvas_graph').toolCalls[0])});
+  h.replies.push({content:'All requested inspections completed.',toolCalls:[]});
+  await setup().sendMessage('Inspect the GH graph.',[],undefined,undefined,undefined,'rhino');
+  expect(h.requests).toHaveLength(9);
   expect(executed).toHaveBeenCalledTimes(32);
-  expect(h.requests).toHaveLength(33);
-  expect(last().status).toBe('completed');
   expect(last().toolCalls).toHaveLength(32);
+  expect(last().status).toBe('completed');
 });
 
-it('still honors manual stop after the former 24-round boundary', async () => {
-  const runtime = setup();
-  for (let round = 0; round < 32; round++) h.replies.push(call(`graph-${round}`, {}, 'rhino_native_g1_get_canvas_graph'));
-  executed.mockImplementation(async () => {
-    if (executed.mock.calls.length === 27) await runtime.stop();
-    return { source: 'rhino', content: '{"objects":[]}' };
+it('honors manual stop after the 27th inspection within a batched turn', async () => {
+  const runtime=setup();
+  for (let i=0;i<8;i++) h.replies.push({content:'',toolCalls:Array.from({length:4},(_,j)=>
+    call('graph-'+i+'-'+j,{},'rhino_native_g1_get_canvas_graph').toolCalls[0])});
+  executed.mockImplementation(async()=>{
+    if (executed.mock.calls.length===27) await runtime.stop();
+    return {source:'rhino',content:'{"objects":[]}'};
   });
-  await runtime.sendMessage('Inspect the current GH graph.', [], undefined, undefined, undefined, 'rhino');
+  await runtime.sendMessage('Inspect the current GH graph.',[],undefined,undefined,undefined,'rhino');
   expect(executed).toHaveBeenCalledTimes(27);
   expect(last().status).toBe('cancelled');
+});
+
+it('fails closed when a 16th provider round needs further tools without a terminal receipt', async () => {
+  for (let i=0;i<16;i++) h.replies.push(call('graph-'+i,{},'rhino_native_g1_get_canvas_graph'));
+  await setup().sendMessage('Inspect the GH graph.',[],undefined,undefined,undefined,'rhino');
+  expect(executed).toHaveBeenCalledTimes(15);
+  expect(h.requests).toHaveLength(16);
+  await vi.waitFor(()=>expect(last().status).toBe('error'));
 });
 
 it('publishes a newly saved conversation to the bridge before React runs state updater functions', async () => {
@@ -251,9 +322,9 @@ describe('read-only GH discovery repairs in the actual Chat runtime, no native w
   expect(JSON.stringify(h.requests[0].messages)).toContain('opaque script');
  });
  it('stops an unresolved repeated invalid query and exposes the actual missing field',async()=>{
-  h.replies.push(call('bad-one',{}),call('bad-again',{}));
+  h.replies.push(call('bad-one',{}),call('bad-again',{}),{content:'All queries finished.',toolCalls:[]});
   await setup().sendMessage('查询组件的端口资料。',[],undefined,undefined,undefined,'rhino');
-  expect(last().status).toBe('error');expect(executed).not.toHaveBeenCalled();expect(h.requests).toHaveLength(2);
+  expect(last().status).toBe('error');expect(executed).not.toHaveBeenCalled();expect(h.requests).toHaveLength(3);
   expect(last().content).toContain('具体原因');expect(last().content).toContain('query');
  });
 });
@@ -262,9 +333,9 @@ describe('generic GH2 modeling acceptance in the actual Chat runtime',()=>{
  const component='a1111111-1111-4111-8111-111111111111';
  const output='b1111111-1111-4111-8111-111111111111';
  const plan={componentIds:[component],geometryOutputIds:[output]};
- const good={version:1,status:'passed',graphChanged:false,previewAvailable:true,issues:[],outputs:[{id:output,items:1,validGeometryItems:1,invalidGeometryItems:0,rawItemTypes:{'Rhino.Geometry.Brep':1}}]};
- it('continues from premature completion through diagnosis, targeted conversion repair, solve and fresh verification',async()=>{
-  h.replies.push(call('build',{},'rhino_native_g2_apply_graph'),{content:'Done',toolCalls:[]},
+ const good={version:1,documentId:component,componentIds:[component],status:'passed',graphChanged:false,previewAvailable:true,issues:[],outputs:[{id:output,items:1,validGeometryItems:1,invalidGeometryItems:0,rawItemTypes:{'Rhino.Geometry.Brep':1}}]};
+ it('uses DSH tool receipts for diagnosis, targeted conversion repair, solve and fresh verification',async()=>{
+  h.replies.push(call('build',{},'rhino_native_g2_apply_graph'),
    call('diagnose',plan,GH2_VERIFY_MODEL_TOOL),
    call('repair',{...plan,expectedDocumentId:component},GH2_REPAIR_OUTPUTS_TOOL),
    call('solve',{},'rhino_native_g2_solve_canvas'),call('verify',plan,GH2_VERIFY_MODEL_TOOL),
@@ -276,7 +347,8 @@ describe('generic GH2 modeling acceptance in the actual Chat runtime',()=>{
   await setup().sendMessage('Build an editable GH2 model with visible geometry.',[],undefined,undefined,undefined,'rhino');
   expect(last().status).toBe('completed');
   expect(executed.mock.calls.map(([name])=>name)).toEqual(['rhino_native_g2_apply_graph',GH2_VERIFY_MODEL_TOOL,GH2_REPAIR_OUTPUTS_TOOL,'rhino_native_g2_solve_canvas',GH2_VERIFY_MODEL_TOOL]);
-  expect(JSON.stringify(h.requests[2].messages)).toContain('GH2_MODEL_ACCEPTANCE_REQUIRED_V1');
+  expect(h.requests[2].messages).toContainEqual(expect.objectContaining({role:'tool',tool_call_id:'diagnose',content:expect.stringContaining('python_output_not_marshaled')}));
+  expect(h.requests).toHaveLength(6);
   expect(last().content).not.toContain('Done');
  });
  it('does not accept a console success or a setting change without an acceptance receipt',async()=>{
@@ -287,7 +359,7 @@ describe('generic GH2 modeling acceptance in the actual Chat runtime',()=>{
  });
  it('invalidates a passed audit when another write occurs afterwards',async()=>{
   h.replies.push(call('build',{},'rhino_native_g2_apply_graph'),call('first-audit',plan,GH2_VERIFY_MODEL_TOOL),
-   call('later-write',{},'rhino_native_g2_apply_graph'),{content:'Done',toolCalls:[]},{content:'Done anyway',toolCalls:[]});
+   call('later-write',{operations:[{op:'update',id:component}]},'rhino_native_g2_apply_graph'),{content:'Done',toolCalls:[]},{content:'Done anyway',toolCalls:[]});
   executed.mockImplementation(async(name:string)=>name===GH2_VERIFY_MODEL_TOOL?{source:'rhino',content:'receipt',gh2Verification:good}:{source:'rhino',content:'ok'});
   await setup().sendMessage('Build and revise a GH2 model.',[],undefined,undefined,undefined,'rhino');
   expect(last().status).toBe('error');expect(last().content).toContain('尚未通过最终输出验收');
@@ -570,15 +642,136 @@ it('blocks a second write in the same correction batch before dispatch',async()=
 });
 
 
+describe('Rhino view and save acceptance through the installed DSH worker', () => {
+  it('persists the verified write and failed view, then refuses same-round save and premature success', async () => {
+    const script = 'rhino_native_run_python';
+    const zoom = 'rhino_native_zoom_to_layer';
+    const save = 'rhino_native_save_doc';
+    executed.mockImplementation(async name => {
+      if (name === script) return writeReceipt;
+      if (name === zoom) throw new Error('No matching native MCP document');
+      throw new Error('An unverified save must never reach Rhino');
+    });
+    h.replies.push({ content: '', toolCalls: [
+      ...call('build', { script: 'fixture_build()' }, script).toolCalls,
+      ...call('zoom', { layer: 'Housing' }, zoom).toolCalls,
+      ...call('save', {}, save).toolCalls,
+      ...call('finish', { summary: 'The model was saved.' }, 'finish_task').toolCalls,
+    ] });
+
+    await setup().sendMessage('帮我建一个桌面摄像头，缩放到图层并保存文档。', [], undefined, undefined, undefined, 'rhino');
+
+    expect(h.requests).toHaveLength(1);
+    expect(executed.mock.calls.map(([name]) => name)).toEqual([script, zoom]);
+    const final = last();
+    expect(final.status).toBe('error');
+    expect(final.content).toContain('模型几何已写入，并通过结构检查');
+    expect(final.content).not.toContain('The model was saved.');
+    const [written, failedView, rejectedSave, finish] = final.toolCalls;
+    expect(JSON.parse(written.resultJson!)).toMatchObject({
+      geometryVerification: { status: 'passed', documentChanged: true, addedCount: 1 },
+    });
+    expect(failedView.resultJson).toContain('No matching native MCP document');
+    expect(JSON.parse(rejectedSave.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
+    expect(JSON.parse(finish.resultJson!)).toMatchObject({ incomplete: true });
+    for (const receipt of [written, failedView, rejectedSave, finish]) {
+      expect(h.invoke).toHaveBeenCalledWith('chat_upsert_tool_call', { call: expect.objectContaining({
+        id: receipt.id, status: receipt.status, resultJson: receipt.resultJson,
+      }) });
+    }
+  });
+});
+
 describe('reference-modeling visual review in the actual Chat runtime',()=>{
  const python='rhino_native_run_python';const view=RHINO_REFERENCE_REVIEW_TOOL;
  const reference={id:'ref-shape-review',type:'image' as const,path:'C:/fixture/review.png'};
- const writeReceipt={source:'rhino',content:'Committed',geometryVerification:{status:'passed',addedCount:1,changedCount:0}};
- const shot={source:'rhino',content:'Current model',transientRhinoImages:[{mimeType:'image/png',data:'UElYRUxT'}]};
+ const shot={source:'rhino',documentId:12,content:'Current model',transientRhinoImages:[{mimeType:'image/png',data:'UElYRUxT'}]};
  const send=()=>setup().sendMessage('根据参考图帮我建模',[reference],undefined,undefined,undefined,'rhino');
  const pass=()=>call('pass',{status:'complete',issues:[],correctionPlan:'',blockedReason:''},quality);
  const improve=(id='more')=>call(id,{status:'needs_improvement',issues:['握把与外壳过渡太直'],correctionPlan:'重做侧面控制截面及导轨，替换该过渡面',blockedReason:''},quality);
  const text=(content:string)=>({content,toolCalls:[]});
+  const referencePixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABf0lEQVR4nO3Ry1EDQRBEQZnBAQvkH3dsxQxOsgDQZ4fansqKZ0BH5+XborukD2gfgPAAhAcgPADhAQgPQHgAwgMQHoDwAIQHIDwA4T0A8PbxqTsDAKA7AAC6AwCgOwAAugMAoDsAAH7u6/36e/H3bQvw5+u3YTgdwEOv34DhXABPf3+uwVkAXnz9XAYAAA79/jiDPMDh359lAKAbYNH3BxkAKAZY+v0pBgAAAAAAAAAAAAAAAAAAAACA/wJYbRB/LoD8f88OsM4g/lkA+efOAFhhEH/rMIBjDeI/BZB/6zyAQxji3xwP8IpB/JWbADzBEH/ihgB3MsTftzlAQwAAdAcAQHcAAHQHAEB3AAB0BwBAdwAAdAcAQHcAAHQHAEB3AAB0BwBAdwAAdAcAQHcAAHQHAEB3AAB0BwBAdwAAdAcAQHcAAHQHAEB3AAB0BwBAdwAAdAcAQHcAAHS3BMBWDEB4AMIDEB6A8ACEByA8AOEBCA9AeADCAxAegPAAhHcDui9/YiE0S9EAAAAASUVORK5CYII=';
+  const viewportPixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABbklEQVR4nO3Ru1HEUBREwQ0EC5McCYA0MTEhASIA9iNx9XS66gQwNX35+PzSYJfxBfEAAGgHAEA7AADaAQDQDgCAdgAAtLsB4Pn1TVcGAEA7AADaAQDQDgCAdgAAtAMA4Ofen15+b/y+0wL8ef1pGA4HcNP1J2A4FsDd769rcBSAB69flwEAgE3fX85gHmDz99cyANAG2On9hQwAhAF2fX8VAwAAAAAAAAAAAAAAAAAAAADAfwHsbTB+LoD5f48OsJ/B+LMA5s9dA2APg/FbFwPY1mD8UwDzt64HsAnD+JvLAzxiMH7lSQDuYBg/8YQAVzKM33dygEIAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtdgHQHgEA0A4AgHYAALQDAKAdAADtAABoB2C4bw5WO04KHXTAAAAAAElFTkSuQmCC';
+  const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
+  const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
+
+  describe.each([{ localInference: false }, { localInference: true }])('scoped viewport review %j', ({ localInference }) => {
+    it.skipIf(localInference && !ollamaVision)('binds the actual images and completes after the model review', async () => {
+      const imageUrls = (messages: Array<Record<string, any>>) => messages.flatMap(message =>
+        Array.isArray(message.content) ? message.content.filter(part => part.type === 'image_url').map(part => part.image_url.url) : []);
+      executed.mockImplementation(async name => name === python ? writeReceipt : {
+        ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }],
+      });
+      h.replies.push(
+        call('initial', { script: 'build_fixture_housing()' }, python),
+        call('viewport', {}, view),
+        async request => {
+          expect(imageUrls(request.messages)).toEqual([inlinePng(referencePixels), inlinePng(viewportPixels)]);
+          expect(request.tools).toContainEqual(dshRhinoVisualReviewTool);
+          let assessment = { status: 'complete', issues: [] as string[], correctionPlan: '', blockedReason: '' };
+          if (localInference) {
+            const format = { type: 'object', additionalProperties: false, properties: {
+              ...dshRhinoVisualReviewTool.function.parameters.properties,
+              referenceMarker: { type: 'string', enum: ['red circle', 'blue square', 'no marker'] },
+              viewportMarker: { type: 'string', enum: ['red circle', 'blue square', 'no marker'] },
+            }, required: ['status', 'issues', 'correctionPlan', 'blockedReason', 'referenceMarker', 'viewportMarker'] };
+            const sentImages = imageUrls(request.messages).map(url => url.split(',')[1]);
+            const response = await localModelFetch('http://127.0.0.1:11437/api/chat', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(90_000),
+              body: JSON.stringify({ model: 'qwen2.5vl:3b', stream: false, format, options: { temperature: 0 },
+                messages: [{ role: 'user', images: sentImages, content: 'First image is the original reference, second is the Rhino viewport. Identify the colored marker shape in each image. Assess only whether the same colored marker shape is present in each image and on the same square body. Choose complete if both match, needs_improvement if a shape or color is missing or different, and blocked only when pixels are unreadable. Background, lighting and exact pixel positions are out of scope. When complete, issues must be [] and both correctionPlan and blockedReason must be empty strings, spelled "" without the word none.' }],
+              }),
+            });
+            if (!response.ok) throw new Error(`Local vision model returned HTTP ${response.status}: ${await response.text()}`);
+            const { message } = await response.json();
+            const { referenceMarker, viewportMarker, ...visualConclusion } = JSON.parse(message.content);
+            expect({ referenceMarker, viewportMarker }, message.content).toEqual({ referenceMarker: 'red circle', viewportMarker: 'red circle' });
+            expect(visualConclusion.status).toBe('complete');
+            assessment = visualConclusion;
+          }
+          return call('assessment', assessment, DSH_RHINO_VISUAL_REVIEW_TOOL);
+        },
+        text('已完成参考图外观复查。'),
+      );
+      await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模并核对外观。', [reference], undefined, undefined, undefined, 'rhino');
+      expect(h.requests, last()?.content).toHaveLength(4);
+      expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
+      const result = last();
+      expect(result.status).toBe('completed');
+      expect(result.content).toBe('已完成参考图外观复查。');
+      const [written, captured, review] = result.toolCalls;
+      expect(JSON.parse(captured.resultJson!)).toMatchObject({ source: 'rhino', documentId: 12, viewportImageCount: 1 });
+      expect(captured.resultJson).not.toContain(viewportPixels);
+      expect(review.toolName).toBe(quality);
+      expect(JSON.parse(review.resultJson!)).toMatchObject({ status: 'complete', reviewedWriteId: written.id });
+      expect(h.invoke).toHaveBeenCalledWith('chat_upsert_tool_call', { call: expect.objectContaining({
+        id: review.id, toolName: quality, status: 'completed', resultJson: review.resultJson,
+      }) });
+    }, 110_000);
+  });
+  it('rejects a viewport and a matching claim from the same model response', async () => {
+    const wrong = call('same-round-review', { status: 'complete', issues: [], correctionPlan: '', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL);
+    h.replies.push(
+      call('build', { script: 'build_fixture_housing()' }, python),
+      { content: '', toolCalls: [...call('viewport', {}, view).toolCalls, ...wrong.toolCalls] },
+      text('The model matches the reference.'),
+    );
+    executed.mockImplementation(async name => name === python ? writeReceipt : {
+      ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }],
+    });
+    await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模', [reference], undefined, undefined, undefined, 'rhino');
+    expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
+    expect(JSON.stringify(h.requests[1].messages)).not.toContain(viewportPixels);
+    expect(JSON.stringify(h.requests[2].messages)).toContain(viewportPixels);
+    const assistant = last();
+    const rejected = assistant.toolCalls.find(c => c.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL);
+    expect(rejected?.status).toBe('error');
+    expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
+    expect(assistant.toolCalls.some(c => c.toolName === quality)).toBe(false);
+    expect(assistant.status).toBe('error');
+    expect(assistant.content).not.toContain('The model matches the reference.');
+  });
+
  it('checks both integral housing joints and openings for separate inset parts', async () => {
   h.replies.push(
    call('initial-shell', { script: 'build_housing_button_and_rib()' }, python), call('first-view', {}, view),
@@ -600,31 +793,50 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, python, view]);
   expect(last().status).toBe('completed');
  });
- it('intercepts the coarse draft, edits the identified defect and reviews the new revision before completing',async()=>{
-  h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),text('目前只是阶段模型，握把没有自然过渡。'),improve(),call('refine',{script:'correct_transition()'},python),text('Finishing'),call('second-view',{},view),text('Compared actual viewport; blend updated.'),pass(),text('已完善过渡。'));
-  let views=0;
-  executed.mockImplementation(async(name:string)=>name===python?writeReceipt:++views===1?shot:{...shot,transientRhinoImages:[{mimeType:'image/png',data:'TkVXUElYRUxT'}]});
-  await send();
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view,python,view]);
-  expect(JSON.stringify(h.requests[8].messages)).toContain('data:image/png;base64,TkVXUElYRUxT');
-  expect(JSON.stringify(h.requests[8].messages)).not.toContain('data:image/png;base64,UElYRUxT');
-  expect(JSON.stringify(h.requests[8].messages)).toContain('reference-fixture');
-  expect(h.requests[3].toolChoice).toEqual({type:'function',function:{name:quality}});
-  expect(h.requests[3].tools.map((tool:any)=>tool.function.name)).toEqual([quality]);  expect(h.requests[3].tools[0].function.parameters.properties.status.enum).toEqual(['complete','needs_improvement','blocked']);
-  expect(h.requests[3].tools[0].function.parameters.properties.status.description).toContain('current assessment-only tool restriction is temporary');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('RHINO_QUALITY_REVIEW_TOOL_HANDOFF_V1');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('rhino_native_run_python');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('the next request will attach the exact live tool schemas');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('目前只是阶段模型');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('data:image/png;base64,UElYRUxT');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('reference-fixture');
-  expect(h.requests[4].toolChoice).toBe('required');
-  expect(h.requests[4].tools.map((tool:any)=>tool.function.name)).toContain(python);
-  expect(h.requests[4].tools.map((tool:any)=>tool.function.name)).not.toContain('generate_image');
-  expect(h.requests[6].toolChoice).toEqual({type:'function',function:{name:view}});
-  expect(last().toolCalls.filter(t=>t.toolName===quality).map(t=>JSON.parse(t.resultJson!).reviewedWriteId)).toEqual(['initial','refine']);
-  expect(last().content).toBe('已完善过渡。');
-  expect(last().status).toBe('completed');
+ it('binds the coarse review and the fresh post-refinement review to different verified write receipts', async () => {
+  const coarsePixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABBklEQVR4nO3RsQmAMAAAwYzhovaOLAjWWUELCfgHP8DDjfO6tbCx/CAeAADtAABoBwBAOwAA2gEA0A4AgHYvALb90MMAAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgH4I8A+iIAANoBANAOAIB2AAC0AwCgHQAA7QAsbgI6fBXRz6JLwQAAAABJRU5ErkJggg==';
+  const oldView = { ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: coarsePixels }] };
+  const newView = { ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }] };
+  const coarse = { ...beforeWrite, objectCount: 1, objects: [{ ...bodyPart, fingerprint: 'coarse', isValid: true, isSolid: true, isSubD: true, solidOrientation: 'Outward' }] };
+  const refined = { ...coarse, objects: [{ ...coarse.objects[0], fingerprint: 'refined' }] };
+  const refinedReceipt = { ...writeReceipt, geometryVerification: compareDocumentGeometrySnapshots(coarse, refined, true) };
+  let views = 0;
+  executed.mockImplementation(async name => {
+   if (name === python) return views === 0 ? writeReceipt : refinedReceipt;
+   return ++views === 1 ? oldView : newView;
+  });
+  h.replies.push(
+   call('initial', { script: 'build()' }, python),
+   call('first-view', {}, view),
+   call('defects', { status: 'needs_improvement', issues: ['握把与外壳过渡太直'],
+    correctionPlan: '更换控制截面和导轨，重做过渡面。', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL),
+   call('refine', { script: 'correct_transition()' }, python),
+   call('second-view', {}, view),
+   call('pass', { status: 'complete', issues: [], correctionPlan: '', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL),
+   text('已完善过渡。'),
+  );
+
+  await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图帮我建模', [reference], undefined, undefined, undefined, 'rhino');
+
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, python, view]);
+  expect(h.requests).toHaveLength(7);
+  expect(JSON.stringify(h.requests[2].messages)).toContain('Read-only observation from the bound local Rhino viewport');
+  expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain(coarsePixels);
+  expect(JSON.stringify(h.requests[2].messages)).not.toContain(viewportPixels);
+  const latestMessages = h.requests[5].messages;
+  expect(JSON.stringify(latestMessages)).toContain(referencePixels);
+  expect(JSON.stringify(latestMessages.at(-1))).toContain(viewportPixels);
+  const assistant = last();
+  const writes = assistant.toolCalls.filter(c => c.toolName === python && c.status === 'completed');
+  const reviews = assistant.toolCalls.filter(c => c.toolName === quality && c.status === 'completed');
+  expect(writes).toHaveLength(2);
+  expect(JSON.parse(writes[1].resultJson!).geometryVerification).toMatchObject({ status: 'passed', addedCount: 0, changedCount: 1 });
+  expect(reviews.map(c => JSON.parse(c.resultJson!))).toMatchObject([
+   { status: 'needs_improvement', reviewedWriteId: writes[0].id },
+   { status: 'complete', reviewedWriteId: writes[1].id },
+  ]);
+  expect(assistant.content).toBe('已完善过渡。');
+  expect(assistant.status).toBe('completed');
  });
  it('keeps user-visible stage conclusions if a later Rhino review request fails', async () => {
   h.replies.push(
@@ -712,28 +924,51 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(last().status).toBe('error');
   expect(last().content).toContain('没有取得新的有效几何修改');
  });
- it('nudges a text-only early stop into a different concrete edit',async()=>{
-  h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),text('粗模'),improve(),
-   text('还有问题，但我先结束。'),call('actual-edit',{script:'refit_with_guide_rails()'},python),
-   call('new-view',{},view),text('已复查'),pass(),text('过渡已修改。'));
-  executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
-  await send();
-  expect(JSON.stringify(h.requests[5].messages)).toContain('RHINO_REFERENCE_REFINEMENT_NUDGE_V1:');
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view,python,view]);
-  expect(last().status).toBe('completed');
- });
- it('does not write after cancellation while an internal review is being persisted',async()=>{
-  const runtime=setup();
-  const invoke=h.invoke.getMockImplementation()!;
-  h.invoke.mockImplementation(async(command:string,args:Record<string,any>)=>{
-   if(command==='chat_upsert_tool_call' && args.call.toolName===quality) await runtime.stop(args.call.conversationId || last().conversationId);
-   return invoke(command,args);
+ it('ends a premature text response with the outstanding visual issue without another provider round', async () => {
+  const premature = '外观已经通过验收。';
+  h.replies.push(
+   call('build', { script: 'build()' }, python), call('current-view', {}, view),
+   call('needs-fix', { status: 'needs_improvement', issues: ['握把过渡太直'],
+    correctionPlan: '重新拟合握把导轨。', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL),
+   text(premature),
+  );
+  executed.mockImplementation(async name => name === python ? writeReceipt : {
+   ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }],
   });
-  h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),text('粗模'),improve());
-  executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
-  await runtime.sendMessage('根据参考图帮我建模',[reference],undefined,undefined,undefined,'rhino');
+  await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模', [reference], undefined, undefined, undefined, 'rhino');
+  expect(h.requests).toHaveLength(4);
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
+  const result = last();
+  expect(result.status).toBe('error');
+  expect(result.content).not.toContain(premature);
+  expect(result.content).toContain('尚未通过参考图外观验收');
+  expect(result.toolCalls.find(c => c.toolName === quality)?.resultJson).toContain('握把过渡太直');
+ });
+ it('does not write after cancellation while a bound viewport review is being persisted', async () => {
+  const runtime = setup(async () => inlinePng(referencePixels));
+  const invoke = h.invoke.getMockImplementation()!;
+  let savedReview = false;
+  h.invoke.mockImplementation(async (command: string, args: Record<string, any>) => {
+   const result = await invoke(command, args);
+   if (command === 'chat_upsert_tool_call' && args.call.toolName === quality && args.call.status === 'completed') {
+    savedReview = true;
+    await runtime.stop(last().conversationId);
+   }
+   return result;
+  });
+  h.replies.push(
+   call('build', { script: 'build()' }, python), call('fresh-view', {}, view),
+   call('needs-fix', { status: 'needs_improvement', issues: ['握把过渡太直'],
+    correctionPlan: '重新拟合握把导轨。', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL),
+  );
+  executed.mockImplementation(async name => name === python ? writeReceipt : {
+   ...shot, transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }],
+  });
+  await runtime.sendMessage('根据参考图帮我建模', [reference], undefined, undefined, undefined, 'rhino');
+  expect(savedReview).toBe(true);
+  expect(h.requests).toHaveLength(3);
   expect(last().status).toBe('cancelled');
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view]);
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
  });
  it('stops after three edits if the final revision still has material differences',async()=>{
   h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),text('粗模'),improve('review-0'));
@@ -751,12 +986,27 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(h.requests.every(r=>!r.tools.some((tool:any)=>tool.function.name===quality))).toBe(true);
   expect(last().status).toBe('completed');
  });
- it('stops without accepting a viewport receipt that contains no actual image',async()=>{
-  h.replies.push(call('initial',{script:'build()'},python),{content:'Looks complete',toolCalls:[]},call('invalid-view',{},view),{content:'Done',toolCalls:[]});
-  executed.mockImplementation(async(name:string)=>name===python?writeReceipt:{source:'rhino',content:'no pixels',viewportImageCount:1});
-  await send();
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view]);
-  expect(last().status).toBe('error');expect(last().content).toContain('外观还未验收');
+ it('does not accept a review when viewport metadata arrives without image bytes', async () => {
+  h.replies.push(
+   call('initial', { script: 'build()' }, python),
+   call('empty-view', {}, view),
+   call('forged-review', { status: 'complete', issues: [], correctionPlan: '', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL),
+   text('The model matches the reference.'),
+  );
+  executed.mockImplementation(async name => name === python ? writeReceipt : {
+   source: 'rhino', documentId: 12, content: 'no pixels', viewportImageCount: 1,
+  });
+  await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图帮我建模', [reference], undefined, undefined, undefined, 'rhino');
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
+  expect(JSON.stringify(h.requests[2].messages)).toContain(referencePixels);
+  expect(JSON.stringify(h.requests[2].messages)).not.toContain('Read-only observation from the bound local Rhino viewport');
+  const assistant = last();
+  const rejected = assistant.toolCalls.find(c => c.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL);
+  expect(rejected?.status).toBe('error');
+  expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
+  expect(assistant.toolCalls.some(c => c.toolName === quality)).toBe(false);
+  expect(assistant.status).toBe('error');
+  expect(assistant.content).not.toContain('The model matches the reference.');
  });
  it('continues a corrected build after read-only verification without another recovery pass',async()=>{
   h.replies.push(call('failure',{script:'bad()'},python),call('read',{},'rhino_native_g1_get_canvas_graph'),call('corrected',{script:'fixed()'},python),call('verify',{},'rhino_native_g1_get_canvas_graph'),call('finish-stage',{script:'finish_stage()'},python),call('fresh-view',{},view),{content:'Reviewed',toolCalls:[]},pass(),text('已复核。'));
@@ -791,55 +1041,40 @@ describe('bundled Rhino product-modeling Skill resources in the real Chat tool l
  });
 });
 
-it('does not mark a mesh deliverable complete on a NURBS turn or replay a dispatched script',async()=>{
- const runtime=setup();executed.mockResolvedValueOnce({source:'rhino',documentId:12,geometryVerification:{status:'passed',documentChanged:true,addedCount:1,changedCount:0,deletedCount:0,added:[{id:'shell',geometryType:'Mesh',valid:true}],changed:[],deleted:[],truncated:false}});
- h.replies.push(call('typed-shell',{script:'stage=DrawerGeometryStage();print(stage.commit())'},'rhino_native_run_python'),{content:'外壳完成。',toolCalls:[]},{content:'完成。',toolCalls:[]});
- await runtime.sendMessage('请建模，要求 NURBS 曲面，不要网格',[],undefined,undefined,undefined,'rhino');
- expect(last().status).toBe('error');expect(last().content).toContain('产品特征未验收');expect(executed).toHaveBeenCalledTimes(1);
+it('rejects a claimed editable NURBS delivery when the only verified result is a mesh', async () => {
+  executed.mockResolvedValueOnce({
+    source: 'rhino', documentId: 12, geometryVerification: {
+      status: 'passed', documentChanged: true, addedCount: 1, changedCount: 0, deletedCount: 0,
+      added: [{ id: 'shell', geometryType: 'Mesh', valid: true }], changed: [], deleted: [], truncated: false,
+    },
+  });
+  h.replies.push(call('mesh-shell', { script: 'stage=DrawerGeometryStage();print(stage.commit())' }, 'rhino_native_run_python'),
+    { content: '可编辑外壳完成。', toolCalls: [] });
+  await setup().sendMessage('请建模，要求 NURBS 曲面，不要网格', [], undefined, undefined, undefined, 'rhino');
+  expect(last().status).toBe('error');
+  expect(last().content).toContain('产品特征未验收');
+  expect(executed).toHaveBeenCalledTimes(1);
 });
-it.each([true,false])('a panel draft requires a verified readback before offering its 3DM file (verified=%s)',async verified=>{
- const name='rhino_native_headless_build';const release=vi.fn();
- const prepare=vi.fn(async()=>({context:'{}',documentName:'测试草稿',release,exportModel:async()=>({files:[{format:'3dm',path:'C:/fixture/draft.3dm'}],readback:{verified}})}));
- const runtime=setup(undefined,{additionalTools:(id,source)=>{
-  if(source!=='rhino')return [];const tool:RhinoNativeTool={name,description:'Build one draft part',readOnly:false,destructive:false,workflowPhase:'build',inputSchema:{type:'object',properties:{operation:{type:'string'}}}};registerRhinoNativeTools(id,[tool]);return [{type:'function',function:{name,description:tool.description,parameters:tool.inputSchema}}];}});
- executed.mockResolvedValueOnce({committed:true,objects:[{id:'body',geometryType:'Brep',valid:true}]});h.replies.push(call('draft-box',{operation:'box'},name),{content:'草稿完成。',toolCalls:[]});
- await runtime.sendMessage('帮我建模',[],undefined,undefined,undefined,'rhino',undefined,prepare);
- expect(release).toHaveBeenCalledTimes(1);expect(last().status).toBe(verified?'completed':'error');
- expect(last().toolCalls.some(c=>c.toolName==='rhino_headless_export')).toBe(verified);
-});
-// Capture the same observation as the model, without retaining original pixels in SQLite or adding model/tool calls.
-describe('canvas Chat Rhino step previews', () => {
-  const view = RHINO_REFERENCE_REVIEW_TOOL, nativeView = 'rhino_native_get_viewport_image';
-  const canvasRuntime = () => setup(undefined, { prepareCanvasRhinoTurn: async () => ({context:'{}', documentName:'测试文档', release:vi.fn()}) });
-  const shot = (data: string) => ({ source:'rhino', transientRhinoImages: [{mimeType:'image/png',data}], content:'当前视口' });
-  it('binds two observations to their own history records and passes only the original observations to the model', async () => {
-    const save = vi.spyOn(stepPreviewCache,'saveRhinoStepPreviews').mockResolvedValue(1);
-    executed.mockResolvedValueOnce(shot('QUJD')).mockResolvedValueOnce(shot('REVG'));
-    h.replies.push(call('before',{},view),call('after',{},nativeView),{content:'已对照两次视口。',toolCalls:[]});
-    await canvasRuntime().sendMessage('帮我建模');
-    const reply = last(), visits = reply.toolCalls;
-    expect(visits.map(c=>c.toolName)).toEqual([view,nativeView]);
-    expect(executed).toHaveBeenCalledTimes(2);
-    expect(save.mock.calls).toEqual(visits.map((c,i)=>[reply.id,c.id,[{mimeType:'image/png',data:i?'REVG':'QUJD'}],reply.conversationId]));
-    for (const c of visits) {
-      expect(c.status).toBe('completed'); expect(JSON.parse(c.resultJson!)).toMatchObject({ viewportImageCount:1,rhinoStepPreview:{version:1,count:1} });
-      expect(c.resultJson).not.toMatch(/transientRhinoImages|QUJD|REVG|data:image/);
-    }
-    expect(JSON.stringify(h.requests.map(r=>r.messages))).not.toContain('rhinoStepPreview');
-    expect(JSON.stringify(h.requests[1].messages)).toContain('data:image/png;base64,QUJD');
-  });
-  it('ignores empty or spoofed previews, and cache failures do not fail or retry the tool', async () => {
-    const save=vi.spyOn(stepPreviewCache,'saveRhinoStepPreviews').mockRejectedValue(new Error('quota exceeded'));
-    executed.mockResolvedValueOnce({ source:'rhino', viewportImageCount:1,rhinoStepPreview:{version:1,count:1} }).mockResolvedValueOnce(shot('QUJD'));
-    h.replies.push(call('empty',{},view),call('full',{},nativeView),{content:'已查看。',toolCalls:[]});
-    await canvasRuntime().sendMessage('帮我建模');
-    expect(save).toHaveBeenCalledTimes(1);expect(executed).toHaveBeenCalledTimes(2);
-    for (const c of last().toolCalls) { expect(c.status).toBe('completed');expect(c.resultJson).not.toContain('rhinoStepPreview'); }
-  });
-  it('does not record extra thumbnails for the native Rhino panel',async()=>{
-    const save=vi.spyOn(stepPreviewCache,'saveRhinoStepPreviews').mockResolvedValue(1);
-    executed.mockResolvedValueOnce(shot('QUJD'));h.replies.push(call('panel',{},view),{content:'已查看。',toolCalls:[]});
-    await setup().sendMessage('查看当前视口',[],undefined,undefined,undefined,'rhino');
-    expect(executed).toHaveBeenCalledTimes(1); expect(save).not.toHaveBeenCalled();
-  });
+
+it.each([true, false])('only offers a panel draft after verified 3DM readback (%s)', async verified => {
+  const name = RHINO_HEADLESS_BUILD_TOOL;
+  const release = vi.fn();
+  const exportModel = vi.fn(async () => ({ files: [{ format: '3dm', path: 'C:/fixture/draft.3dm' }], readback: { verified } }));
+  const prepare = vi.fn(async () => ({ context: '{}', documentName: '测试草稿', release, exportModel }));
+  const runtime = setup(undefined, { additionalTools: (id, source) => {
+    if (source !== 'rhino') return [];
+    const tool: RhinoNativeTool = {
+      name, description: 'Build one draft part', readOnly: false, destructive: false, workflowPhase: 'build',
+      inputSchema: { type: 'object', properties: { operation: { type: 'string' } } },
+    };
+    registerRhinoNativeTools(id, [tool]);
+    return [{ type: 'function', function: { name, description: tool.description, parameters: tool.inputSchema } }];
+  } });
+  executed.mockResolvedValueOnce({ committed: true, operation: 'box', objects: [nativePart('body', bodyPart.id, 'Brep')] });
+  h.replies.push(call('draft-box', { operation: 'box' }, name), { content: '草稿完成。', toolCalls: [] });
+  await runtime.sendMessage('帮我建模', [], undefined, undefined, undefined, 'rhino', undefined, undefined, prepare);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(exportModel).toHaveBeenCalledTimes(1);
+  expect(last().status).toBe(verified ? 'completed' : 'error');
+  expect(last().toolCalls.some(receipt => receipt.toolName === 'rhino_headless_export')).toBe(verified);
 });

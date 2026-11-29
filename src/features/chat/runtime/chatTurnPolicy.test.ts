@@ -104,6 +104,18 @@ describe('ordinary Chat turn policy', () => {
     expect(canAcceptWebSearchQuery(accepted, searchArguments('  SAME   QUERY  '))).toBe(false);
   });
 
+  it('dedupes the same query within a source domain and admits it on another domain', () => {
+    const scoped = (sourceDomain: string) => JSON.stringify({ query: '  ECONOMIC   Outlook  ', sourceDomain });
+    const key = normalizeWebSearchQuery(scoped('Finance.Example.Org.'));
+    expect(key).toBe('site:finance.example.org economic outlook');
+    const accepted = new Set([key!]);
+    expect(canAcceptWebSearchQuery(accepted, scoped('finance.example.org'))).toBe(false);
+    expect(canAcceptWebSearchQuery(accepted, scoped('finance.example.net'))).toBe(true);
+    expect(canAcceptWebSearchQuery(accepted, searchArguments('economic outlook'))).toBe(true);
+    expect(canAcceptWebSearchQuery(accepted, scoped('https://finance.example.org/latest'))).toBe(false);
+    expect(canAcceptWebSearchQuery(accepted, JSON.stringify({ query: 'economic outlook', source_domain: 'finance.example.org' }))).toBe(false);
+  });
+
   it('stops tool recursion after eight rounds', () => {
     expect(MAX_TOOL_ROUNDS).toBe(8);
     expect(canRunChatToolRound(7)).toBe(true);
@@ -126,7 +138,7 @@ describe('ordinary Chat turn policy', () => {
   });
 
   it('removes web_search at the limit and requires synthesis from gathered sources', () => {
-    const definitions = getChatToolDefinitions('请联网搜索最新资料', false, true, true);
+    const definitions = getChatToolDefinitions('请联网搜索最新资料', false, false);
     expect(definitions.some(tool => tool.function.name === 'web_search')).toBe(false);
     const instruction = buildWebSearchTurnInstruction(
       MAX_WEB_SEARCH_QUERIES_PER_TURN,
@@ -147,8 +159,19 @@ describe('ordinary Chat turn policy', () => {
     expect(afterSearch).toContain('continue modeling');
   });
 
+  it('lets desktop Chat decide when web search is needed', () => {
+    const instruction = buildWebSearchTurnInstruction(0, '2026-11-25');
+    expect(instruction).toContain('按需调用 web_search');
+    expect(instruction).toContain('普通问答可直接回答');
+    expect(instruction).toContain('用户要求离线');
+  });
+
   it('uses the centralized search limit in the provider tool description', () => {
     const webSearch = CHAT_TOOL_DEFINITIONS.find(tool => tool.function.name === 'web_search');
-    expect(webSearch?.function.description).toContain(`最多使用 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 个不同关键词`);
+    expect(webSearch?.function.description).toContain(`最多执行 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组搜索`);
+    expect(webSearch?.function.parameters).toMatchObject({
+      properties: { query: { description: expect.stringContaining('sourceDomain') }, sourceDomain: { type: ['string', 'null'] } },
+      required: ['query'],
+    });
   });
 });

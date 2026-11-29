@@ -173,9 +173,7 @@ fn validate_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::license::types::{
-        AiCredentialMode, AiGatewayKind, LicenseAiAccess, LicenseEdition, ManagedApiProfile,
-    };
+    use crate::license::types::LicenseEdition;
     use ed25519_dalek::{Signer, SigningKey};
 
     fn signed_license(machine_id: &str, expire_at: &str, features: Vec<&str>) -> (String, String) {
@@ -190,7 +188,6 @@ mod tests {
             edition: LicenseEdition::Pro,
             features: features.into_iter().map(str::to_string).collect(),
             expire_at: expire_at.to_string(),
-            ai_access: None,
         };
         let payload_bytes = serde_json::to_vec(&payload).unwrap();
         let signature = signing_key.sign(&payload_bytes);
@@ -305,45 +302,51 @@ mod tests {
         .unwrap();
 
         assert_eq!(verified.edition, LicenseEdition::Enterprise);
-        assert!(verified.ai_access.is_none());
     }
 
     #[test]
-    fn managed_api_fields_are_protected_by_signature() {
+    fn legacy_provider_settings_are_signed_but_ignored_by_the_desktop() {
         let signing_key = SigningKey::from_bytes(&[17u8; 32]);
         let public_key_b64 =
             general_purpose::STANDARD.encode(signing_key.verifying_key().to_bytes());
-        let payload = LicensePayload {
-            license_id: None,
-            product: PRODUCT_NAME.to_string(),
-            customer: "managed".to_string(),
-            machine_id: "machine-managed".to_string(),
-            edition: LicenseEdition::Enterprise,
-            features: vec!["*".to_string()],
-            expire_at: "2099-01-01".to_string(),
-            ai_access: Some(LicenseAiAccess {
-                mode: AiCredentialMode::LicenseManaged,
-                allow_user_api: false,
-                managed_profile: Some(ManagedApiProfile {
-                    gateway_kind: Some(AiGatewayKind::Xais),
-                    provider: "xais-chat".to_string(),
-                    base_url: "https://api.example.com/v1".to_string(),
-                    api_key: "sk-original".to_string(),
-                    model: "gpt-4.1".to_string(),
-                    headers: Default::default(),
-                }),
-                canvas_profile: Some(ManagedApiProfile {
-                    gateway_kind: Some(AiGatewayKind::Xais),
-                    provider: "xais-chat".to_string(),
-                    base_url: "https://canvas.example.com".to_string(),
-                    api_key: "sk-canvas".to_string(),
-                    model: "Xais Nano Pro_2K".to_string(),
-                    headers: Default::default(),
-                }),
-            }),
-        };
+        let payload = serde_json::json!({
+            "product": PRODUCT_NAME,
+            "customer": "legacy",
+            "machine_id": "machine-managed",
+            "edition": "enterprise",
+            "features": ["*"],
+            "expire_at": "2099-01-01",
+            "ai_access": {
+                "mode": "license_managed",
+                "allow_user_api": true,
+                "managed_profile": {
+                    "gateway_kind": "xais",
+                    "base_url": "https://provider.invalid",
+                    "api_key": "fixture-only",
+                    "model": "old-model"
+                },
+                "canvas_profile": {"api_key": "fixture-only"}
+            }
+        });
         let payload_bytes = serde_json::to_vec(&payload).unwrap();
         let signature = signing_key.sign(&payload_bytes);
+        let file = LicenseFile {
+            payload: general_purpose::STANDARD.encode(&payload_bytes),
+            signature: general_purpose::STANDARD.encode(signature.to_bytes()),
+        };
+        let content = serde_json::to_string(&file).unwrap();
+        let verified = verify_license_content_with_key(
+            &content,
+            "machine-managed",
+            &public_key_b64,
+            NaiveDate::from_ymd_opt(2026, 6, 18).unwrap(),
+        )
+        .unwrap();
+        assert!(serde_json::to_value(&verified).unwrap().get("ai_access").is_none());
+        let status = LicenseStatus::from_payload("machine-managed".into(), verified);
+        assert!(status.valid);
+        assert!(serde_json::to_value(status).unwrap().get("ai_access").is_none());
+
         for (pointer, replacement) in [
             (
                 "/ai_access/managed_profile/gateway_kind",

@@ -21,5 +21,9 @@ describe('Design Memory settings panel safe initial UI', () => {
     expect(html).not.toContain('整理已有图片资料');
     expect(html).toContain('不自动扫描历史');
     expect(html).toContain('收藏不等于喜欢');
+    expect(html).toContain('搜索已保存的记忆');
+    expect(html).toContain('记忆范围');
+    expect(html).toContain('关系图');
+    expect(html).not.toContain('打开 DSH Web');
   });
 });

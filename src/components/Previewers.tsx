@@ -9,7 +9,7 @@ export function ImagePreviewer({ url, width, onClose, onDragWindow }: any) {
   return (
     <motion.div 
       initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}
-      className="absolute inset-y-0 right-0 z-[99999] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-4 rounded-l-[24px] pointer-events-auto overflow-hidden" 
+      className="absolute inset-y-0 right-0 z-[99999] bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-4 rounded-l-[var(--ui-radius-window)] pointer-events-auto overflow-hidden"
       style={{ width }} onClick={onClose} onWheel={(e) => setScale(prev => Math.min(Math.max(0.5, prev - e.deltaY * 0.002), 5))} onContextMenu={(e) => e.preventDefault()}
       onMouseDown={(e) => { if (e.button === 2) { e.stopPropagation(); onDragWindow(e); } }}
     >
@@ -31,7 +31,7 @@ export function VideoPreviewer({ videoInfo, width, onClose, onDragWindow, showTo
   return (
     <motion.div 
       initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}
-      className="absolute inset-y-0 right-0 z-[99999] bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-6 rounded-l-[24px] pointer-events-auto overflow-hidden" 
+      className="absolute inset-y-0 right-0 z-[99999] bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-6 rounded-l-[var(--ui-radius-window)] pointer-events-auto overflow-hidden"
       style={{ width }} onClick={onClose}
       onMouseDown={(e) => { if (e.button === 2) { e.stopPropagation(); onDragWindow(e); } }}
     >

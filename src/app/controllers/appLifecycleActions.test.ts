@@ -3,7 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import type { CanvasAiModelCandidate,CanvasImageItem } from '../../features/canvasModel';
 import type { CloudAccountSummary } from '../../types/license';
 import { canvasAiGroupedModelChoiceValue } from '../../utils/canvasAiConfig';
-import { getCanvasAiUnifiedImageModelValueImpl,refreshCloudAccountImpl } from './appLifecycleActions';
+import { getCanvasAiUnifiedImageModelValueImpl,redeemCloudCreditsImpl,refreshCloudAccountImpl } from './appLifecycleActions';
+import { reconcileCanvasAiModelsWithCatalog } from '../../features/canvasWalletVideoModelContext';
 import { runAppLifecycleEffect21 } from './appLifecycleEffects';
 import { getCanvasImageInputBufferItemsForNodeImpl } from '../../features/canvas/controllers/canvasMediaActions';
 
@@ -34,6 +35,40 @@ const catalogOption = (
     }, [route]),
   };
 };
+
+describe('wallet credit redemption', () => {
+  const context = (creditRedemptionCode: string) => ({
+    creditRedemptionCode, formatLicenseCommandError: String, setCreditRedemptionError: vi.fn(),
+    setCloudAccount: vi.fn(), setCreditRedemptionCode: vi.fn(), setIsRedeemingCredits: vi.fn(), showToast: vi.fn(),
+  });
+
+  it('rejects the old short activation code before invoking native commands', async () => {
+    vi.mocked(invoke).mockClear();
+    const ui = context('  UnDesign ');
+    await redeemCloudCreditsImpl(ui);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(ui.setCreditRedemptionError).toHaveBeenCalledWith('请输入有效的额度兑换码');
+  });
+
+  it('redeems through the wallet exactly once and displays its resulting balance', async () => {
+    const account = { wallet: { availableCredits: '32' } };
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce({ account, redeemedCredits: '12' });
+    const ui = context(' CREDIT-123456 ');
+    await redeemCloudCreditsImpl(ui);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('redeem_credit_code', { code: 'CREDIT-123456' });
+    expect(ui.setCloudAccount).toHaveBeenCalledWith(account);
+    expect(ui.setCreditRedemptionCode).toHaveBeenCalledWith('');
+  });
+
+  it('surfaces a rejected wallet voucher without trying a second command', async () => {
+    vi.mocked(invoke).mockClear().mockRejectedValueOnce('invalid voucher');
+    const ui = context('CREDIT-INVALID');
+    await redeemCloudCreditsImpl(ui);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('redeem_credit_code', { code: 'CREDIT-INVALID' });
+    expect(ui.setCreditRedemptionError).toHaveBeenCalledWith('invalid voucher');
+    expect(ui.setCloudAccount).not.toHaveBeenCalled();
+  });
+});
 
 describe('refreshCloudAccountImpl', () => {
   it('publishes the settled image quota returned by the account refresh', async () => {
@@ -88,7 +123,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
 
     expect(getCanvasAiUnifiedImageModelValueImpl({
       canvasAiCloudImageModels: null,
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [first, second],
     }, 'new-api', 'catalog-image-b', 'channel-b')).toBe(second.value);
   });
@@ -99,7 +133,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
 
     expect(getCanvasAiUnifiedImageModelValueImpl({
       canvasAiCloudImageModels: null,
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [first, second],
     }, 'new-api', 'route-image-b', 'channel-b')).toBe(second.value);
   });
@@ -110,7 +143,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
 
     expect(getCanvasAiUnifiedImageModelValueImpl({
       canvasAiCloudImageModels: null,
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [image2, image25],
     }, 'new-api', 'image2', 'channel-image-2-5')).toBe(image25.value);
   });
@@ -119,7 +151,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
     const banana = catalogOption('nano-banana-pro', 'Nano Banana Pro', 'gemini-3-pro-image', 'banana-channel');
     const value = getCanvasAiUnifiedImageModelValueImpl({
       canvasAiCloudImageModels: null,
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [banana],
     }, 'new-api', 'gpt-image-medium');
 
@@ -146,7 +177,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
 
     runAppLifecycleEffect21({
       canvasAiCloudImageModels: null,
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [banana],
       isCanvasMode: true,
       updateCanvasItemsImmediate: updater => {
@@ -156,6 +186,31 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
     });
 
     expect(items[0].ai?.model).toBe('gpt-image-medium');
+  });
+
+  it.each(['image-generator', 'video-generator'] as const)('keeps all historical local routes intact during refresh of %s', type => {
+    const local: CanvasAiModelCandidate = { source: 'local', provider: 'new-api', model: 'upstream' };
+    const wallet = { ...local, source: 'wallet' as const };
+    const items: CanvasImageItem[] = [
+      { credentialSource: 'local' as const },
+      { providerCandidates: [local] },
+      { credentialSource: 'wallet' as const, providerCandidates: [wallet, local] },
+    ].map((route, i) => ({
+      id: String(i), item: { id: String(i), type: 'text', content: '', createdAt: 1 }, x: 0, y: 0, width: 320, height: 240,
+      ai: { type, model: 'upstream', provider: 'new-api', ...route },
+    }));
+    const catalog = {
+      provider: 'NEW_API', models: ['upstream'],
+      catalog: [{ id: 'canonical', displayName: 'Wallet model', modality: type === 'image-generator' ? 'image' as const : 'video' as const, aliases: ['upstream'] }],
+    };
+    expect(reconcileCanvasAiModelsWithCatalog(items, catalog)).toBe(items);
+    const update = vi.fn((apply: (previous: CanvasImageItem[]) => CanvasImageItem[]) => apply(items));
+    runAppLifecycleEffect21({
+      canvasAiCloudImageModels: catalog, isCanvasMode: true,
+      canvasAiUnifiedImageModelOptions: [catalogOption('canonical', 'Wallet model', 'upstream', 'channel')],
+      updateCanvasItemsImmediate: update,
+    });
+    expect(update.mock.results[0]?.value).toBe(items);
   });
 
   it('hydrates a stale video selection with the default Catalog route', () => {
@@ -187,7 +242,6 @@ describe('getCanvasAiUnifiedImageModelValueImpl', () => {
           models: ['route-video-b'],
         }],
       },
-      canvasAiCredentialSource: 'wallet',
       canvasAiUnifiedImageModelOptions: [],
       isCanvasMode: true,
       updateCanvasItemsImmediate: updater => {

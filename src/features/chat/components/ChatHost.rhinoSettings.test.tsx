@@ -1,13 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks=vi.hoisted(()=>({ states:[] as any[],cursor:0,bridge:vi.fn(),runtime:vi.fn() }));
+import { isValidElement, type ReactElement } from 'react';
+const mocks=vi.hoisted(()=>({ states:[] as any[],cursor:0,bridge:vi.fn(),runtime:vi.fn(),canvasVisible:false }));
 vi.mock('react',async original=>({
   ...await original<typeof import('react')>(),
   useState:(initial:any)=>{const index=mocks.cursor++;if(index>=mocks.states.length)mocks.states[index]=typeof initial==='function'?initial():initial;
     return [mocks.states[index],(value:any)=>{mocks.states[index]=typeof value==='function'?value(mocks.states[index]):value;}];},
   useRef:(current:any)=>({current}),useEffect:()=>{},useCallback:(fn:any)=>fn,
+  useSyncExternalStore:(_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
 }));
 vi.mock('../../designMemory/navigation',()=>({useDesignMemoryConversationRequest:()=>null}));
-vi.mock('../runtime/canvasChatVisibility',()=>({useCanvasChatVisibility:()=>false,setCanvasChatVisibility:vi.fn()}));
+vi.mock('../runtime/canvasChatVisibility',()=>({useCanvasChatVisibility:()=>mocks.canvasVisible}));
 vi.mock('../runtime/canvasWorkflowProgress',()=>({useCanvasWorkflowProgress:()=>null,useCanvasWorkflowConversationRequest:()=>null}));
 vi.mock('../runtime/useChatRuntime',()=>({useChatRuntime:mocks.runtime}));
 vi.mock('../../cloudAccountContext',()=>({useCloudAccount:()=>({scheduleQuotaRefresh:vi.fn()})}));
@@ -21,8 +23,16 @@ const props=():ChatHostProps=>({visible:true,variant:'drawer',onClose:vi.fn(),se
   imageResolution:'1K',imageResolutionOptions:[{value:'1K',label:'1K'}],imageAspectRatio:'1:1',imageAspectRatioOptions:[{value:'1:1',label:'Square'}],
   onImageModelChange:vi.fn(),onImageResolutionChange:vi.fn(),onImageAspectRatioChange:vi.fn(),executeTool:vi.fn(),
 });
-const render=(p:ChatHostProps)=>{mocks.cursor=0;return ChatHost(p);};
-beforeEach(()=>{mocks.states.length=0;mocks.cursor=0;vi.clearAllMocks();mocks.runtime.mockImplementation(()=>({loading:false,conversations:[],messages:[]}));});
+function render(p: ChatHostProps) {
+  mocks.cursor = 0;
+  const tree = ChatHost(p);
+  const [rhino, view] = tree.props.children;
+  if (isValidElement(rhino) && typeof rhino.type === 'function') {
+    (rhino.type as (props: unknown) => unknown)(rhino.props);
+  }
+  return isValidElement(view) ? view as ReactElement<{ visible: boolean }> : undefined;
+}
+beforeEach(()=>{mocks.states.length=0;mocks.cursor=0;mocks.canvasVisible=false;vi.clearAllMocks();mocks.runtime.mockImplementation(()=>({loading:false,conversations:[],messages:[]}));});
 describe('ChatHost Rhino image preference integration',()=>{
  it('lets Rhino select a different model and output settings without modifying desktop preferences',()=>{
   const p=props();render(p);
@@ -43,4 +53,32 @@ describe('ChatHost Rhino image preference integration',()=>{
   expect(rhino).toMatchObject({conversationScope:'rhino',imageModel:'rhino-model',imageResolution:'4K',imageAspectRatio:'4096x2304',imageQuality:'max'});
   expect(p.onImageModelChange).not.toHaveBeenCalled();expect(p.onImageResolutionChange).not.toHaveBeenCalled();expect(p.onImageAspectRatioChange).not.toHaveBeenCalled();
  });
+});
+
+describe('ChatHost product surfaces', () => {
+  it('passes live canvas ownership to main chat and keeps Rhino separate', () => {
+    let activeId: string | undefined = 'board-a';
+    const getActiveCanvasId = () => activeId;
+    render({ ...props(), productProfile: 'chat', getActiveCanvasId });
+    const [chat, rhino] = mocks.runtime.mock.calls.map(([options]) => options);
+    expect(chat).toMatchObject({ productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId });
+    expect(chat.getActiveCanvasId()).toBe('board-a');
+    activeId = undefined;
+    expect(chat.getActiveCanvasId()).toBeUndefined();
+    expect(rhino).toMatchObject({ conversationScope: 'rhino', defaultExecutionSource: 'rhino' });
+    expect(rhino.getActiveCanvasId).toBeUndefined();
+  });
+
+  it('shows the independent Canvas Chat only when its toolbar entry and the canvas are active', () => {
+    const getActiveCanvasId = () => 'board-a';
+    const canvasProps: ChatHostProps = { ...props(), variant: 'canvas', productProfile: 'canvas', getActiveCanvasId };
+    expect(render(canvasProps)).toBeUndefined();
+    mocks.canvasVisible = true;
+    expect(render({ ...canvasProps, visible: false })).toBeUndefined();
+    expect(render(canvasProps)?.props.visible).toBe(true);
+    expect(mocks.runtime.mock.lastCall?.[0]).toMatchObject({
+      productProfile: 'canvas', conversationScope: 'canvas', getActiveCanvasId,
+    });
+    expect(mocks.bridge).not.toHaveBeenCalled();
+  });
 });

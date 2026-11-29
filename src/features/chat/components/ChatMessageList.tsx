@@ -1,9 +1,11 @@
-import { ArrowDown, MessageCircleMore } from 'lucide-react';
-import { useLayoutEffect, useRef } from 'react';
+import { ArrowDown, Globe2, MessageCircleMore } from 'lucide-react';
+import { Fragment, useLayoutEffect, useRef } from 'react';
 import type { WorkflowResultCardData } from '../../agentModel';
 import { WorkflowResultCard } from '../../../components/WorkflowResultCard';
 import type { ChatGeneratedMedia, ChatMessage as ChatMessageType } from '../model/chatTypes';
+import { failedPublicPageAddress } from '../runtime/chatPublicPageSource';
 import { ChatMessage } from './ChatMessage';
+import type { ChatDocumentSource } from './ChatDocumentPreview';
 
 export function ChatMessageList({
   messages,
@@ -12,13 +14,15 @@ export function ChatMessageList({
   loadingOlder,
   hasMore,
   onLoadOlder,
-  onResolveTool,
   onRetry,
+  retryDisabled,
   onAddToCanvas,
   onRegenerateMedia,
   onEditMedia,
-  onStop,
+  onPreviewMedia,
   onPreviewHtml,
+  onPreviewDocument,
+  onOpenBrowser,
   workflowResult,
 }: {
   messages: ChatMessageType[];
@@ -27,13 +31,15 @@ export function ChatMessageList({
   loadingOlder: boolean;
   hasMore: boolean;
   onLoadOlder: () => void;
-  onResolveTool: (id: string, approved: boolean) => void;
-  onRetry: () => void;
+  onRetry: (messageId: string) => void;
+  retryDisabled?: boolean;
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
-  onRegenerateMedia?: (media: ChatGeneratedMedia) => void;
+  onRegenerateMedia?: (media: ChatGeneratedMedia, messageId: string) => void;
   onEditMedia?: (media: ChatGeneratedMedia) => void;
-  onStop?: () => void;
+  onPreviewMedia?: (media: ChatGeneratedMedia) => void;
   onPreviewHtml?: (id: string) => void;
+  onPreviewDocument?: (source: ChatDocumentSource, conversationId: string) => void;
+  onOpenBrowser?: (url: string) => void;
   workflowResult?: WorkflowResultCardData;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -109,19 +115,25 @@ export function ChatMessageList({
             <ArrowDown size={12} className="rotate-180" />{loadingOlder ? '正在加载' : '加载更早消息'}
           </button>
         )}
-        {messages.map((message, index) => {
+        {messages.map(message => {
+          const failedPage = onOpenBrowser ? failedPublicPageAddress(message) : undefined;
           return (
+            <Fragment key={message.id}>
             <ChatMessage
-              key={message.id}
               message={message}
-              onResolveTool={onResolveTool}
-              onRetry={message.role === 'assistant' && index === messages.length - 1 ? onRetry : undefined}
+              onRetry={onRetry}
+              retryDisabled={retryDisabled || message.status === 'streaming'}
               onPreviewHtml={onPreviewHtml}
+              onPreviewDocument={onPreviewDocument}
               onAddToCanvas={onAddToCanvas}
               onRegenerateMedia={onRegenerateMedia}
               onEditMedia={onEditMedia}
-              onStop={message.role === 'assistant' && message.status === 'streaming' ? onStop : undefined}
+              onPreviewMedia={onPreviewMedia}
             />
+            {failedPage && <button type="button" className="chat-load-older chat-page-source-fallback" onClick={() => onOpenBrowser?.(failedPage)}>
+              <Globe2 size={13} />在内嵌浏览器打开
+            </button>}
+            </Fragment>
           );
         })}
         {workflowResult && (

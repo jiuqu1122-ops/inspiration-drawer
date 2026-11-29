@@ -4,7 +4,6 @@
   "description": "默认权限配置",
   "windows": [
     "main",
-    "edge",
     "snip",
     "note_1",
     "note_2",

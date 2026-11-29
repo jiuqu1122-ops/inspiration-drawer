@@ -14,7 +14,7 @@ mod win {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
-    use tauri::{AppHandle, Emitter};
+    use tauri::{AppHandle, Emitter, Manager};
     use url::Url;
 
     use winapi::ctypes::c_void;
@@ -25,11 +25,11 @@ mod win {
     use winapi::shared::winerror::{E_NOINTERFACE, E_POINTER, S_OK};
     use winapi::um::objidl::{IDataObject, FORMATETC, STGMEDIUM};
     use winapi::um::ole2::{OleInitialize, RegisterDragDrop, RevokeDragDrop};
-    use winapi::um::oleidl::{IDropTarget, IDropTargetVtbl};
+    use winapi::um::oleidl::IDropTarget;
     use winapi::um::shellapi::{DragQueryFileW, HDROP};
     use winapi::um::unknwnbase::{IUnknown, IUnknownVtbl};
     use winapi::um::winbase::{GlobalLock, GlobalSize, GlobalUnlock};
-    use winapi::um::winuser::{EnumChildWindows, FindWindowW, GetCursorPos, RegisterClipboardFormatW};
+    use winapi::um::winuser::{EnumChildWindows, RegisterClipboardFormatW, ScreenToClient};
 
     const DROPEFFECT_COPY_VALUE: DWORD = 1;
     const CF_UNICODETEXT_VALUE: u16 = 13;
@@ -37,8 +37,6 @@ mod win {
     const DVASPECT_CONTENT_VALUE: DWORD = 1;
     const TYMED_HGLOBAL_VALUE: DWORD = 1;
     const MAX_NATIVE_DROP_TEXT_BYTES: usize = 8 * 1024 * 1024;
-    const EDGE_WINDOW_TITLE: &str = "\u{7075}\u{611f}\u{62bd}\u{5c49}-\u{89e6}\u{53d1}\u{6761}";
-    const MAIN_WINDOW_TITLE: &str = "\u{7075}\u{611f}\u{62bd}\u{5c49}";
 
     #[link(name = "ole32")]
     extern "system" {
@@ -71,18 +69,32 @@ mod win {
     #[derive(Debug, Clone, Serialize)]
     pub struct NativeDropPayload {
         pub source: String,
-        pub drop_position: Option<(i32, i32)>,
         pub paths: Vec<String>,
         pub web_images: Vec<NativeWebImage>,
         pub texts: Vec<String>,
+        pub drop_position: Option<(i32, i32)>,
+    }
+
+    // oleidl.h passes POINTL by value. winapi 0.3 declares these three entries
+    // with a pointer, which would interpret the screen coordinates as an address.
+    #[repr(C)]
+    struct DropTargetVtbl {
+        parent: IUnknownVtbl,
+        drag_enter: unsafe extern "system" fn(*mut IDropTarget, *const IDataObject, DWORD, POINTL, *mut DWORD) -> HRESULT,
+        drag_over: unsafe extern "system" fn(*mut IDropTarget, DWORD, POINTL, *mut DWORD) -> HRESULT,
+        drag_leave: unsafe extern "system" fn(*mut IDropTarget) -> HRESULT,
+        drop: unsafe extern "system" fn(*mut IDropTarget, *const IDataObject, DWORD, POINTL, *mut DWORD) -> HRESULT,
     }
 
     #[repr(C)]
     struct DrawerDropTarget {
-        lp_vtbl: *const IDropTargetVtbl,
+        lp_vtbl: *const DropTargetVtbl,
         ref_count: AtomicU32,
         app: AppHandle,
         label: String,
+        window_hwnd: HWND,
+        report_hover: bool,
+        hover_position: Option<(i32, i32)>,
     }
 
     struct RegisteredTarget {
@@ -102,17 +114,32 @@ mod win {
         static REGISTERED_TARGETS: RefCell<Vec<RegisteredTarget>> = RefCell::new(Vec::new());
     }
 
-    static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    static DROP_TARGET_VTBL: DropTargetVtbl = DropTargetVtbl {
         parent: IUnknownVtbl {
             QueryInterface: drop_target_query_interface,
             AddRef: drop_target_add_ref,
             Release: drop_target_release,
         },
-        DragEnter: drop_target_drag_enter,
-        DragOver: drop_target_drag_over,
-        DragLeave: drop_target_drag_leave,
-        Drop: drop_target_drop,
+        drag_enter: drop_target_drag_enter,
+        drag_over: drop_target_drag_over,
+        drag_leave: drop_target_drag_leave,
+        drop: drop_target_drop,
     };
+
+    fn report_drag_position(target: &mut DrawerDropTarget, position: Option<POINTL>) {
+        if !target.report_hover {
+            return;
+        }
+        let position = position.and_then(|point| {
+            let mut client = POINT { x: point.x, y: point.y };
+            let converted = unsafe { ScreenToClient(target.window_hwnd, &mut client) };
+            (converted != 0).then_some((client.x, client.y))
+        });
+        if position != target.hover_position {
+            target.hover_position = position;
+            let _ = target.app.emit_to("main", "native-drag-position", position);
+        }
+    }
 
     unsafe extern "system" fn drop_target_query_interface(
         this: *mut IUnknown,
@@ -159,9 +186,9 @@ mod win {
 
     unsafe extern "system" fn drop_target_drag_enter(
         this: *mut IDropTarget,
-        _data_object: *const IDataObject,
+        data_object: *const IDataObject,
         _key_state: DWORD,
-        _pt: *const POINTL,
+        pt: POINTL,
         effect: *mut DWORD,
     ) -> HRESULT {
         if !effect.is_null() {
@@ -169,23 +196,32 @@ mod win {
         }
         let target = target_from_idrop(this);
         let _ = target.app.emit("native-drag-enter", target.label.clone());
+        if target.label == "main" {
+            let formats = virtual_drop::inspect_formats(data_object);
+            target.report_hover = formats.hdrop || formats.file_descriptor || formats.text_uri_list
+                || formats.text_html || formats.html_format;
+            report_drag_position(target, Some(pt));
+        }
         S_OK
     }
 
     unsafe extern "system" fn drop_target_drag_over(
-        _this: *mut IDropTarget,
+        this: *mut IDropTarget,
         _key_state: DWORD,
-        _pt: *const POINTL,
+        pt: POINTL,
         effect: *mut DWORD,
     ) -> HRESULT {
         if !effect.is_null() {
             *effect = DROPEFFECT_COPY_VALUE;
         }
+        report_drag_position(target_from_idrop(this), Some(pt));
         S_OK
     }
 
     unsafe extern "system" fn drop_target_drag_leave(this: *mut IDropTarget) -> HRESULT {
         let target = target_from_idrop(this);
+        report_drag_position(target, None);
+        target.report_hover = false;
         let _ = target.app.emit("native-drag-leave", target.label.clone());
         S_OK
     }
@@ -194,7 +230,7 @@ mod win {
         this: *mut IDropTarget,
         data_object: *const IDataObject,
         _key_state: DWORD,
-        _pt: *const POINTL,
+        pt: POINTL,
         effect: *mut DWORD,
     ) -> HRESULT {
         let callback_started = Instant::now();
@@ -203,17 +239,13 @@ mod win {
             *effect = DROPEFFECT_COPY_VALUE;
         }
 
+        let target = target_from_idrop(this);
+        report_drag_position(target, None);
+        target.report_hover = false;
         if !data_object.is_null() {
-            let target = target_from_idrop(this);
-            let mut position = POINT { x: 0, y: 0 };
-            let drop_position = if GetCursorPos(&mut position) != 0 {
-                Some((position.x, position.y))
-            } else {
-                None
-            };
             let mut payload = parse_data_object(data_object);
             payload.source = target.label.clone();
-            payload.drop_position = drop_position;
+            payload.drop_position = Some((pt.x, pt.y));
 
             let formats = virtual_drop::inspect_formats(data_object);
             let has_virtual_file = formats.file_descriptor && formats.file_contents;
@@ -266,36 +298,19 @@ mod win {
             let _ = OleInitialize(null_mut());
         }
         virtual_drop::init(app.handle().clone());
-
-        let handle = app.handle().clone();
-
-        register_window_by_title(handle.clone(), "edge", EDGE_WINDOW_TITLE)?;
-        register_window_by_title(handle, "main", MAIN_WINDOW_TITLE)?;
-
-        Ok(())
-    }
-
-    pub fn refresh_edge_native_drop(app_handle: &AppHandle) -> Result<(), String> {
-        unsafe {
-            let _ = OleInitialize(null_mut());
-        }
-
-        register_window_by_title(app_handle.clone(), "edge", EDGE_WINDOW_TITLE)?;
-        Ok(())
+        register_window(app.handle().clone(), "main")
     }
 
     pub fn cancel_virtual_drop(job_id: &str) -> Result<(), String> {
         virtual_drop::cancel(job_id)
     }
 
-    fn register_window_by_title(app: AppHandle, label: &str, title: &str) -> Result<(), String> {
-        let title_w = to_wide_null(title);
-        let hwnd = unsafe { FindWindowW(null_mut(), title_w.as_ptr()) };
-        if hwnd.is_null() {
-            return Err(format!("native drop: window not found by title: {title}"));
-        }
+    fn register_window(app: AppHandle, label: &str) -> Result<(), String> {
+        let window = app.get_webview_window(label)
+            .ok_or_else(|| format!("native drop: window not found: {label}"))?;
+        let hwnd: HWND = window.hwnd().map_err(|error| error.to_string())?.0 as _;
 
-        register_single_hwnd(app.clone(), label.to_string(), hwnd, label)?;
+        register_single_hwnd(app.clone(), label.to_string(), hwnd, hwnd, label)?;
 
         let mut child_hwnds: Vec<HWND> = Vec::new();
         unsafe {
@@ -308,7 +323,7 @@ mod win {
 
         for (idx, child) in child_hwnds.into_iter().enumerate() {
             let child_label = format!("{label}/child/{idx}");
-            let _ = register_single_hwnd(app.clone(), label.to_string(), child, &child_label);
+            let _ = register_single_hwnd(app.clone(), label.to_string(), child, hwnd, &child_label);
         }
 
         Ok(())
@@ -324,6 +339,7 @@ mod win {
         app: AppHandle,
         label: String,
         hwnd: HWND,
+        window_hwnd: HWND,
         debug_label: &str,
     ) -> Result<(), String> {
         unsafe {
@@ -334,6 +350,9 @@ mod win {
                 ref_count: AtomicU32::new(1),
                 app,
                 label,
+                window_hwnd,
+                report_hover: false,
+                hover_position: None,
             });
 
             let raw_target = Box::into_raw(target) as *mut IDropTarget;
@@ -359,10 +378,10 @@ mod win {
     fn parse_data_object(data: *const IDataObject) -> NativeDropPayload {
         let mut payload = NativeDropPayload {
             source: String::new(),
-            drop_position: None,
             paths: Vec::new(),
             web_images: Vec::new(),
             texts: Vec::new(),
+            drop_position: None,
         };
 
         payload.paths.extend(read_hdrop_paths(data));
@@ -406,37 +425,39 @@ mod win {
         payload
     }
 
-    unsafe fn medium_hglobal(medium: &mut STGMEDIUM) -> HGLOBAL {
-        *(*medium.u).hGlobal()
+    fn medium_hglobal(medium: &STGMEDIUM) -> HGLOBAL {
+        // The SDK puts the handle itself in the inline union slot.
+        medium.u.cast()
     }
 
-    fn read_hdrop_paths(data: *const IDataObject) -> Vec<String> {
+    // The caller must keep the drop handle valid for the duration of this read.
+    pub(crate) unsafe fn paths_from_hdrop(hdrop: HDROP) -> Vec<String> {
         let mut paths = Vec::new();
-        if let Some(mut medium) = get_hglobal_medium(data, CF_HDROP_VALUE, -1) {
-            unsafe {
-                let hglobal = medium_hglobal(&mut medium);
-                let hdrop = hglobal as HDROP;
-                let count = DragQueryFileW(hdrop, 0xFFFFFFFF, null_mut(), 0);
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, null_mut(), 0);
-                    if len == 0 {
-                        continue;
-                    }
-                    let mut buffer = vec![0u16; len as usize + 1];
-                    let copied =
-                        DragQueryFileW(hdrop, i, buffer.as_mut_ptr(), buffer.len() as UINT);
-                    if copied > 0 {
-                        buffer.truncate(copied as usize);
-                        let path = String::from_utf16_lossy(&buffer);
-                        if !path.trim().is_empty() {
-                            paths.push(path);
-                        }
-                    }
-                }
-                ReleaseStgMedium(&mut medium);
+        let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let copied = DragQueryFileW(hdrop, i, buffer.as_mut_ptr(), buffer.len() as UINT);
+            if copied > 0 {
+                buffer.truncate(copied as usize);
+                paths.push(String::from_utf16_lossy(&buffer));
             }
         }
         dedupe(paths)
+    }
+
+    fn read_hdrop_paths(data: *const IDataObject) -> Vec<String> {
+        if let Some(mut medium) = get_hglobal_medium(data, CF_HDROP_VALUE, -1) {
+            unsafe {
+                let paths = paths_from_hdrop(medium_hglobal(&medium) as HDROP);
+                ReleaseStgMedium(&mut medium);
+                return paths;
+            }
+        }
+        Vec::new()
     }
 
     fn read_cf_unicode_text(data: *const IDataObject) -> Option<String> {
@@ -446,14 +467,13 @@ mod win {
     fn read_registered_hglobal_text(data: *const IDataObject, name: &str) -> Option<String> {
         let format = register_clipboard_format(name)?;
 
-        if let Some(text) = read_hglobal_utf16(data, format, -1) {
-            return Some(text);
+        match name {
+            "UniformResourceLocatorW" => read_hglobal_utf16(data, format, -1),
+            "text/html" => read_hglobal_ansi_or_utf8(data, format, -1)
+                .filter(|text| text.len() > 1)
+                .or_else(|| read_hglobal_utf16(data, format, -1)),
+            _ => read_hglobal_ansi_or_utf8(data, format, -1),
         }
-        if let Some(text) = read_hglobal_ansi_or_utf8(data, format, -1) {
-            return Some(text);
-        }
-
-        None
     }
 
     fn get_hglobal_medium(
@@ -502,7 +522,7 @@ mod win {
 
     fn read_hglobal_utf16(data: *const IDataObject, cf_format: u16, lindex: i32) -> Option<String> {
         let mut medium = get_hglobal_medium(data, cf_format, lindex)?;
-        let text = unsafe { hglobal_to_utf16_string(medium_hglobal(&mut medium)) };
+        let text = unsafe { hglobal_to_utf16_string(medium_hglobal(&medium)) };
         unsafe { ReleaseStgMedium(&mut medium) };
         text
     }
@@ -513,7 +533,7 @@ mod win {
         lindex: i32,
     ) -> Option<String> {
         let mut medium = get_hglobal_medium(data, cf_format, lindex)?;
-        let text = unsafe { hglobal_to_bytes(medium_hglobal(&mut medium)) }.and_then(|bytes| {
+        let text = unsafe { hglobal_to_bytes(medium_hglobal(&medium)) }.and_then(|bytes| {
             if bytes.is_empty() {
                 return None;
             }
@@ -1238,6 +1258,12 @@ mod win {
         use super::{extract_urls_from_drag_text, should_use_virtual_file_fallback};
 
         #[test]
+        fn imports_an_image_fragment_instead_of_the_link_describing_the_drag_source() {
+            let html = "Version:1.0\r\nSourceURL:https://www.pinterest.com/pin/123/\r\n<!--StartFragment--><img src=\"https://i.pinimg.com/render?id=example&amp;size=736\"><!--EndFragment-->";
+            assert_eq!(extract_urls_from_drag_text(html), ["https://i.pinimg.com/render?id=example&size=736"]);
+        }
+
+        #[test]
         fn extracts_percent_encoded_baidu_data_objurl_before_placeholder() {
             let html = r#"<a href="https://image.baidu.com/search/index?tn=baiduimage&word=s"><img src="https://image.baidu.com/static/blank.gif" data-objurl="https%3A%2F%2Fimg95.699pic.com%2Fxsj%2F0p%2Fb3%2Fur.jpg%21%2Ffh%2F300"></a>"#;
             let urls = extract_urls_from_drag_text(html);
@@ -1301,15 +1327,12 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{cancel_virtual_drop, init_native_drop, refresh_edge_native_drop};
+pub use win::{cancel_virtual_drop, init_native_drop};
+#[cfg(target_os = "windows")]
+pub(crate) use win::paths_from_hdrop;
 
 #[cfg(not(target_os = "windows"))]
 pub fn init_native_drop(_app: &tauri::App) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn refresh_edge_native_drop(_app_handle: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 

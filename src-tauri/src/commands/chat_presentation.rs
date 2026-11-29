@@ -1061,8 +1061,11 @@ fn reserve_element_band(mut area: Rect, elements: &[PresentationElement]) -> Rec
     area
 }
 
+// Two short summary paragraphs must fit on the same slide as both panels.
+const COMPARISON_SUMMARY_HEIGHT: f64 = 0.94;
+
 fn comparison_item_rect(index: usize, subtitle: bool, summary: bool, takeaway: bool) -> Rect {
-    let y = if subtitle { 3.0 } else { 2.45 } + if summary { 0.72 } else { 0.0 };
+    let y = if subtitle { 3.0 } else { 2.45 } + if summary { COMPARISON_SUMMARY_HEIGHT + 0.12 } else { 0.0 };
     let bottom = if takeaway { 6.24 } else { 6.72 };
     rect(0.9 + index as f64 * 5.85, y, 5.45, bottom - y)
 }
@@ -1125,7 +1128,7 @@ fn body_rect(
         },
         Layout::Metrics => rect(0.9, 3.02, 11.55, 0.82),
         Layout::Process => rect(0.9, 3.02, 11.55, 0.82),
-        Layout::Comparison => rect(0.9, if has_subtitle { 3.0 } else { 2.45 }, 11.15, 0.6),
+        Layout::Comparison => rect(0.9, if has_subtitle { 3.0 } else { 2.45 }, 11.15, COMPARISON_SUMMARY_HEIGHT),
         Layout::Grid => rect(0.9, 3.02, 11.55, 0.82),
         Layout::ImageLeft => rect(6.95, 2.98, 5.7, if has_takeaway { 2.82 } else { 3.58 }),
         Layout::ImageRight => rect(0.82, 2.98, 5.7, if has_takeaway { 2.82 } else { 3.58 }),
@@ -1403,6 +1406,36 @@ fn choose_layout(s: &ChatPresentationSlide, index: usize) -> Layout {
     Layout::Content
 }
 
+/// Resolve the authored sides once, before choosing panels or the image/text fallback.
+/// Items own their values; named columns own their evidence. Bullets are summaries
+/// unless neither source supplied headings, in which case two bullets name the sides.
+fn normalize_comparison(source: &ChatPresentationSlide, label: &str) -> Result<ChatPresentationSlide, String> {
+    let mut slide = source.clone();
+    let mut sides = [
+        (slide.left_title.take(), slide.left_body.take()),
+        (slide.right_title.take(), slide.right_body.take()),
+    ];
+    let named = sides.iter().filter(|(t, _)| t.as_deref().is_some_and(|s| !s.trim().is_empty())).count();
+    let heading = |title| PresentationItem { title, value: None, body: None };
+    let mut panels = match (slide.items.len(), named) {
+        (2, _) => std::mem::take(&mut slide.items),
+        (0, 2) => sides.iter_mut().map(|(t, _)| heading(t.take().unwrap())).collect(),
+        (0, 0) if slide.bullets.len() == 2 => std::mem::take(&mut slide.bullets).into_iter().map(heading).collect(),
+        _ => return Err(format!("{label}: comparison requires exactly two items, both leftTitle and rightTitle, or two heading bullets without column titles; do not mix incomplete sides")),
+    };
+    for (index, (panel, (mut title, body))) in panels.iter_mut().zip(sides).enumerate() {
+        if panel.title.trim().is_empty() {
+            panel.title = title.take().filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| format!("{label}: comparison side {} needs a nonblank heading", index + 1))?;
+        }
+        let details = [panel.body.take(), title.filter(|v| v.trim() != panel.title.trim()), body]
+            .into_iter().flatten().filter(|v| !v.trim().is_empty()).collect::<Vec<_>>();
+        panel.body = (!details.is_empty()).then(|| details.join("\n"));
+    }
+    slide.items = panels;
+    Ok(slide)
+}
+
 fn plan_presentation(
     p: &ChatPresentation,
     images: &HashMap<String, PresentationImage>,
@@ -1471,6 +1504,13 @@ fn plan_presentation(
             None
         };
         let has_image = image_index.is_some();
+        let normalized;
+        let s = if layout == Layout::Comparison {
+            normalized = normalize_comparison(s, &label)?;
+            &normalized
+        } else {
+            s
+        };
         if !has_image && matches!(layout, Layout::ImageLeft | Layout::ImageRight) {
             return Err(format!(
                 "{label}: image-left/image-right requires imageAttachmentId"
@@ -1516,71 +1556,16 @@ fn plan_presentation(
             })
             .unwrap_or("");
         let has_subtitle = !subtitle.is_empty();
-        let bullets_promoted = s.items.is_empty()
-            && matches!(layout, Layout::Grid | Layout::Comparison)
-            && !s.bullets.is_empty();
-        let mut source_items = s.items.clone();
-        if source_items.is_empty()
-            && matches!(layout, Layout::Grid | Layout::Comparison)
-            && !s.bullets.is_empty()
-        {
-            source_items = s
-                .bullets
-                .iter()
-                .map(|bullet| PresentationItem {
-                    title: bullet.clone(),
-                    body: None,
-                    value: None,
-                })
-                .collect();
-        }
-        if layout == Layout::Comparison && source_items.is_empty() && !has_image {
-            if s.left_title.is_none() || s.right_title.is_none() {
-                return Err(format!("{label}: comparison layout requires exactly two items or both leftTitle and rightTitle"));
-            }
-            source_items.push(PresentationItem {
-                title: s.left_title.clone().unwrap(),
-                body: s.left_body.clone(),
-                value: None,
-            });
-            source_items.push(PresentationItem {
-                title: s.right_title.clone().unwrap(),
-                body: s.right_body.clone(),
-                value: None,
-            });
-        }
-        if layout == Layout::Comparison && s.items.len() == 2 {
-            for (index, item) in source_items.iter_mut().take(2).enumerate() {
-                let extra = if index == 0 {
-                    [s.left_title.as_deref(), s.left_body.as_deref()]
-                } else {
-                    [s.right_title.as_deref(), s.right_body.as_deref()]
-                };
-                let extra_text = extra
-                    .into_iter()
-                    .flatten()
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !extra_text.is_empty() {
-                    let merged = match item.body.take() {
-                        Some(existing) if !existing.is_empty() => {
-                            format!("{existing}\n{extra_text}")
-                        }
-                        _ => extra_text,
-                    };
-                    item.body = Some(merged);
-                }
-            }
-        }
-        let structured_layout_requested = matches!(
-            layout,
-            Layout::Metrics | Layout::Process | Layout::Comparison | Layout::Grid
-        );
-        if has_image && structured_layout_requested {
-            plan.warnings.push(format!("{label}: image-right layout selected to preserve both the image and structured items"));
-            layout = Layout::ImageRight;
-        }
+        let bullets_promoted = layout == Layout::Grid && s.items.is_empty() && !s.bullets.is_empty();
+        let grid_items;
+        let source_items = if bullets_promoted {
+            grid_items = s.bullets.iter().map(|title| PresentationItem {
+                title: title.clone(), body: None, value: None,
+            }).collect::<Vec<_>>();
+            &grid_items
+        } else {
+            &s.items
+        };
         let planned_items: Vec<PlannedItem> = if matches!(
             layout,
             Layout::Metrics | Layout::Process | Layout::Comparison | Layout::Grid
@@ -1630,6 +1615,11 @@ fn plan_presentation(
         } else {
             Vec::new()
         };
+        if layout == Layout::Comparison && planned_items.iter().any(|item| {
+            [&item.title, &item.value, &item.body].iter().any(|field| field.overflow.is_some())
+        }) {
+            plan.warnings.push(format!("{label}: comparison text exceeds the panel; full text is preserved in speaker notes"));
+        }
         let mut elements = s.elements.clone();
         if !elements.is_empty() && !matches!(layout, Layout::Cover | Layout::Section) && s.takeaway.is_some() {
             let lower = elements.iter().filter(|e| e.y >= 65.0).collect::<Vec<_>>();
@@ -1658,7 +1648,7 @@ fn plan_presentation(
             Layout::Metrics | Layout::Process | Layout::Comparison | Layout::Grid
         );
         add_blocks(&mut left, s.body.as_deref(), false, false, width, body_pt);
-        for b in if structured_layout && bullets_promoted {
+        for b in if bullets_promoted {
             &[][..]
         } else {
             &s.bullets[..]
@@ -1676,7 +1666,7 @@ fn plan_presentation(
             }
         }
         if !structured_layout {
-            for item in &source_items {
+            for item in source_items {
                 add_blocks(&mut left, Some(&item.title), false, true, width, body_pt);
                 add_blocks(
                     &mut left,
@@ -1696,49 +1686,12 @@ fn plan_presentation(
                 );
             }
         }
-        if layout != Layout::Comparison {
-            add_blocks(
-                &mut left,
-                s.left_title.as_deref(),
-                false,
-                true,
-                width,
-                body_pt,
-            );
-            add_blocks(
-                &mut left,
-                s.left_body.as_deref(),
-                false,
-                false,
-                width,
-                body_pt,
-            );
-        }
-        let target = if layout == Layout::TwoColumn {
-            &mut right
-        } else {
-            &mut left
-        };
-        if layout != Layout::Comparison {
-            add_blocks(
-                target,
-                s.right_title.as_deref(),
-                false,
-                true,
-                width,
-                body_pt,
-            );
-            add_blocks(
-                target,
-                s.right_body.as_deref(),
-                false,
-                false,
-                width,
-                body_pt,
-            );
-        }
+        add_blocks(&mut left, s.left_title.as_deref(), false, true, width, body_pt);
+        add_blocks(&mut left, s.left_body.as_deref(), false, false, width, body_pt);
+        let target = if layout == Layout::TwoColumn { &mut right } else { &mut left };
+        add_blocks(target, s.right_title.as_deref(), false, true, width, body_pt);
+        add_blocks(target, s.right_body.as_deref(), false, false, width, body_pt);
         if layout != Layout::TwoColumn
-            && layout != Layout::Comparison
             && (s.left_title.is_some()
                 || s.left_body.is_some()
                 || s.right_title.is_some()
@@ -1776,6 +1729,9 @@ fn plan_presentation(
         // Do not drop overflowing sentences. Extremely long source text still
         // paginates at readable type; ordinary research beats fit as one page.
         let count = left_pages.len().max(right_pages.len());
+        if layout == Layout::Comparison && count > 1 {
+            return Err(format!("{label}: comparison summary cannot fit above both panels; shorten the summary or move detail to notes"));
+        }
         if plan.pages.len() + count > MAX_OUTPUT_SLIDES {
             return Err(format!("Presentation exceeds {MAX_OUTPUT_SLIDES} output slides; condense source content"));
         }
@@ -3211,6 +3167,10 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashSet};
     use std::io::{Cursor, Read};
+
+    mod comparison {
+        include!("chat_presentation_comparison_tests.rs");
+    }
 
     fn slide(layout: &str) -> ChatPresentationSlide {
         serde_json::from_value(serde_json::json!({"layout":layout,"title":"\u{4e2d}\u{6587}"}))

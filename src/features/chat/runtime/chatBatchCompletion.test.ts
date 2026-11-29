@@ -17,7 +17,7 @@ describe('Chat batch completion summary', () => {
     expect(summarizeCompletedBatchCall(call('completed', {
       phase: 'completed', total: 6, succeeded: 6, failed: 0,
     }))).toEqual({
-      content: '**处理完成**\n\n6 张图片已全部处理完成，结果已经按原顺序加入画布并完成编组。',
+      content: '**处理完成**\n\n6 张图片已全部处理完成，结果已保留。',
       status: 'completed',
     });
   });

@@ -59,6 +59,8 @@ export type DesignMemoryRecall = {
   records: DesignMemoryRecord[];
 };
 export type DesignMemoryPage = { records: DesignMemoryRecord[]; hasMore: boolean };
+export type DesignMemoryListFilter = { query?: string; scope?: DesignMemoryScope };
+export type DesignMemoryGraph = { edges: { a: string; b: string }[] };
 export type DesignMemoryInvalidation = {
   kinds: DesignMemoryKind[];
   reason: 'settings' | 'edit' | 'delete' | 'clear' | 'source-deleted';

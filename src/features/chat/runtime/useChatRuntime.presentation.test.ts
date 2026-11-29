@@ -1,14 +1,14 @@
-import { isGithubSkillTool } from '../skills/githubSkillTools';
+import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
 import { makePrototypeFixture } from '../prototypes/prototypeFixture';
 import { registerRhinoNativeTools } from '../../rhino/rhinoProtocol';
+import { compareDocumentGeometrySnapshots, type DocumentGeometrySnapshot } from '../../rhino/rhinoDocumentGeometry';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatMessage } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, type ChatMessage } from '../model/chatTypes';
 
-// Drive the real sendMessage -> model loop -> executor -> persisted message
-// path. Effects/UI and the IPC backend are mocked; no network, billing or user
-// data is touched, and provider replies are explicitly synthetic fixtures.
+// The product hook and DSH client dispatch tools and persist replies. Each model round
+// is supplied explicitly at the native transport boundary, including the final text.
 const harness = vi.hoisted(() => ({
-  invoke: vi.fn(), execute: vi.fn(), replies: [] as Array<Record<string, unknown>>,
+  invoke: vi.fn(), execute: vi.fn(), replies: [] as DshTestModelResult[],
   requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>(),
 }));
 vi.mock('react', () => ({
@@ -21,7 +21,9 @@ vi.mock('react', () => ({
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: harness.invoke }));
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel, invoke: harness.invoke, isTauri: () => true,
+}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('../../designMemory/context', async importOriginal => ({
   ...await importOriginal<typeof import('../../designMemory/context')>(),
@@ -41,7 +43,15 @@ import { useChatRuntime } from './useChatRuntime';
 const fixtureFile = { files: [{ id: 'synthetic-file', format: 'pptx', name: 'fixture.pptx', path: 'C:/synthetic/fixture.pptx', slideCount: 1 }] };
 const fileReply = () => ({ content: '', toolCalls: [{ id: 'synthetic-create', name: 'create_file', arguments: JSON.stringify({ fileName: 'fixture.pptx', format: 'pptx', presentation: { title: 'Synthetic fixture', slides: [{ title: 'Fixture only', body: 'Synthetic evidence' }] } }) }] });
 const textReply = (content: string) => ({ content, toolCalls: [] });
+const deckFinal = () => textReply('演示文件已创建。');
+const coverFinal = () => textReply('封面图片已生成。');
 const lastAssistant = () => [...harness.messages.values()].filter(message => message.role === 'assistant').slice(-1)[0]!;
+const fileCards = () => lastAssistant().toolCalls.flatMap(getGeneratedFilesFromToolCall);
+const executed = () => harness.execute.mock.calls.map(([name]) => name);
+const toolNames = (round: number) => harness.requests[round].tools.map((t: { function: { name: string } }) => t.function.name);
+const toolOutput = (round: number, id: string) => JSON.parse(harness.requests[round].messages.find(
+  (m: Record<string, unknown>) => m.role === 'tool' && m.tool_call_id === id,
+).content);
 const setupRuntime = () => useChatRuntime({ model: 'default', approvalMode: 'auto', executeTool: harness.execute });
 
 beforeEach(() => {
@@ -51,24 +61,31 @@ beforeEach(() => {
   harness.requests.length = 0; harness.messages.clear();
   const storage = new Map<string, string>();
   vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) || null, setItem: (key: string, value: string) => storage.set(key, value) });
-  vi.stubGlobal('window', { setTimeout: () => 1, clearTimeout: () => {} });
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
   harness.execute.mockResolvedValue(fixtureFile);
-  harness.invoke.mockImplementation(async (command: string, args: Record<string, any>) => {
-    if (command === 'agent_openai_chat') {
-      harness.requests.push(args.request);
+  const transport = createDshTestTransport({
+    forward(request) {
+      harness.requests.push(request);
       const reply = harness.replies.shift();
       if (!reply) throw new Error('Unexpected extra model call');
-      return { requestId: args.request.requestId, ...reply };
-    }
-    if (command === 'chat_list_messages') return { messages: [...harness.messages.values()], hasMore: false };
-    if (command === 'chat_upsert_message') { harness.messages.set(args.message.id, args.message); return args.message; }
-    if (command === 'chat_upsert_conversation') return args.conversation;
-    if (command === 'chat_upsert_tool_call') return args.call;
-    if (command === 'chat_get_summary') return null;
-    return null;
+      return reply;
+    },
+    fallback(command, args) {
+      if (command === 'chat_list_messages') return { messages: [...harness.messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
+      if (command === 'chat_upsert_message') { const row = structuredClone(args.message); harness.messages.set(row.id, row); return row; }
+      if (command === 'chat_upsert_conversation') return args.conversation;
+      if (command === 'chat_upsert_tool_call') return args.call;
+      if (command === 'github_skills_request') return [];
+      return null;
+    },
   });
+  harness.invoke.mockImplementation(transport.invoke);
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => {
+  vi.unstubAllGlobals(); vi.restoreAllMocks();
+  const commands = harness.invoke.mock.calls.map(([cmd]) => cmd);
+  expect(commands).not.toContain('desktop_harness_chat'); expect(commands).not.toContain('agent_openai_chat');
+});
 
 describe('model-selected image intent through the real runtime', () => {
   it.each([
@@ -82,34 +99,67 @@ describe('model-selected image intent through the real runtime', () => {
     const names = request.tools.map((tool: any) => tool.function.name);
     expect(names).toEqual(expect.arrayContaining(['generate_image', 'generate_image_variants', 'edit_image']));
     expect(request.toolChoice).toBeUndefined();
-    expect(JSON.stringify(request.messages)).toContain('Do not require words such as generate');
+    expect(request.messages).toContainEqual({ role: 'user', content: text });
     expect(harness.execute).not.toHaveBeenCalled();
     expect(lastAssistant().status).toBe('completed');
   });
   it.each([
     '\u751f\u6210\u4e00\u6bb5\u7528\u4e8e Midjourney \u7684\u4ea7\u54c1\u751f\u56fe\u63d0\u793a\u8bcd',
     'Write an image-generation prompt for a product render',
-  ])('does not offer image tools for prompt-only requests: %s', async text => {
+  ])('rejects a model-selected image operation for a prompt-only request: %s', async text => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply('Here is the requested prompt as text.'));
+    harness.replies.push({ content: '', toolCalls: [{ id: 'unrequested-render', name: 'generate_image', arguments: '{"prompt":"fixture render"}' }] },
+      textReply('Here is the requested prompt as text.'));
     await runtime.sendMessage(text);
     const request = harness.requests[0];
     const names = request.tools.map((tool: any) => tool.function.name);
-    expect(names).not.toContain('generate_image');
-    expect(names).not.toContain('generate_image_variants');
-    expect(names).not.toContain('edit_image');
+    expect(names).toContain('generate_image');
+    expect(toolOutput(1, 'unrequested-render')).toMatchObject({ isError: true });
+    expect(lastAssistant()).toMatchObject({ status: 'completed', content: 'Here is the requested prompt as text.',
+      toolCalls: [{ toolName: 'generate_image', status: 'error' }] });
     expect(harness.execute).not.toHaveBeenCalled();
   });
 });
 
 describe('PPT delivery through the real runtime (synthetic IPC)', () => {
+  it('stores real task updates from model tool replies and keeps the round-by-round reasoning summaries', async () => {
+    // Stub the Tauri envelope and provider only; both schema and receipts come from the shipping planning handler.
+    const entry = new URL('../../../../src-tauri/harness-host/features/planning.mjs', import.meta.url);
+    const { handlePlanning } = await import(/* @vite-ignore */ entry.href);
+    const otherCommands = harness.invoke.getMockImplementation()!;
+    harness.invoke.mockImplementation(async (command, payload) => {
+      if (command !== 'desktop_harness_capability' || !payload.request.operation.startsWith('planning_')) return otherCommands(command, payload);
+      return handlePlanning({ ...payload.request, conversationId: payload.conversationId }, { directory: '/drawer-planning-test' });
+    });
+    const runtime = setupRuntime();
+    const planReply = (id: string, status: string, reasoning: string) => ({
+      content: '', reasoning,
+      toolCalls: [{ id, name: 'todo_write', arguments: JSON.stringify({ todos: [{ content: '编写 HTML 初稿', status }] }) }],
+    });
+    harness.replies.push(
+      planReply('plan-start', 'in_progress', '先准备页面结构。'),
+      planReply('plan-update', 'completed', '页面草稿已准备。'),
+      textReply('我已整理好页面方案。'),
+    );
+    await runtime.sendMessage('为设计方案制作一个 HTML 文件。');
+    expect(harness.requests).toHaveLength(3);
+    expect(harness.requests[0].tools.some((tool: any) => tool.function.name === 'todo_write')).toBe(true);
+    const assistant = lastAssistant();
+    expect(assistant.status).toBe('completed');
+    expect(assistant.toolCalls.map(call => JSON.parse(call.resultJson!).todos[0].status)).toEqual(['in_progress', 'completed']);
+    const reasoning = [assistant.reasoning, ...(assistant.thinkingSteps ?? []).map(step => step.detail)].join('\n');
+    expect(reasoning).toContain('先准备页面结构。'); expect(reasoning).toContain('页面草稿已准备。');
+    expect(harness.execute).not.toHaveBeenCalled();
+  });
+
   it('passes create_file for the exact screenshot wording 出ppt and produces a successful file receipt', async () => {
     const runtime = setupRuntime();
-    harness.replies.push(fileReply());
+    harness.replies.push(fileReply(), deckFinal());
     expect(await runtime.sendMessage('出ppt')).toBe(true);
-    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests).toHaveLength(2);
     expect(harness.requests[0].tools.some((tool: any) => tool.function.name === 'create_file')).toBe(true);
-    expect(harness.requests[0].toolChoice).toEqual({ type: 'function', function: { name: 'create_file' } });
+    expect(harness.requests[0].toolChoice).toBeUndefined();
+    expect(JSON.stringify(toolOutput(1, 'synthetic-create'))).toContain('fixture.pptx');
     expect(harness.execute).toHaveBeenCalledWith('create_file', expect.objectContaining({ format: 'pptx' }), expect.anything());
     expect(lastAssistant().status).toBe('completed');
     expect(lastAssistant().toolCalls[0].status).toBe('completed');
@@ -118,49 +168,55 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
 
   it.each(['模拟器', '实车', '医疗设备'])('retains %s only in this conversation across clarification and 开始做吧', async answer => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply('请确认具体研究对象？'), textReply('范围明确，可以开始制作。'), fileReply());
+    harness.replies.push(textReply('请确认具体研究对象？'), textReply('范围明确，可以开始制作。'), fileReply(), deckFinal());
     await runtime.sendMessage('做一份产品工业设计调研PPT，不用AI生图');
     expect(harness.execute).not.toHaveBeenCalled();
     expect(harness.requests[0].toolChoice).toBeUndefined();
     await runtime.sendMessage(answer);
-    expect(harness.requests[1].tools.filter((tool: any) => !isGithubSkillTool(tool.function.name) && tool.function.name !== 'create_svg').map((tool: any) => tool.function.name)).toEqual(['create_ui_prototype', 'generate_image', 'generate_image_variants', 'edit_image']);
+    expect(executed()).toEqual([]);
     await runtime.sendMessage('开始做吧');
     const request = harness.requests[2];
     expect(request.tools.some((tool: any) => tool.function.name === 'create_file')).toBe(true);
-    expect(request.tools.some((tool: any) => tool.function.name === 'generate_image')).toBe(false);
+    expect(executed()).toEqual(['create_file']);
     expect(request.messages).toContainEqual({ role: 'user', content: answer });
     expect(lastAssistant().status).toBe('completed');
     expect(lastAssistant().toolCalls[0].toolName).toBe('create_file');
   });
 
-  it('recovers a false missing-file-tool refusal once, without repeating search or image generation', async () => {
+  it('allows an explicit follow-up to recover a refused file without replaying other tools', async () => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply('当前会话没有提供文件创建工具，我无法生成真实的PPTX。'), fileReply());
+    harness.replies.push(textReply('当前会话没有提供文件创建工具，我无法生成真实的PPTX。'));
     await runtime.sendMessage('出ppt');
-    expect(harness.requests).toHaveLength(2);
+    expect(harness.requests).toHaveLength(1); expect(fileCards()).toEqual([]);
+    harness.replies.push(fileReply(), deckFinal());
+    await runtime.sendMessage('请再试一次，生成 PPT 文件。');
+    expect(harness.requests).toHaveLength(3);
     const retry = harness.requests[1];
-    expect(retry.tools.map((tool: any) => tool.function.name)).toEqual(['create_file']);
-    expect(retry.toolChoice).toEqual({ type: 'function', function: { name: 'create_file' } });
-    expect(retry.stream).toBe(false);
+    expect(toolNames(1)).toContain('create_file');
+    expect(retry.toolChoice).toBeUndefined();
     expect(harness.execute).toHaveBeenCalledTimes(1);
     expect(lastAssistant().content).not.toContain('没有提供文件创建工具');
     expect(lastAssistant().status).toBe('completed');
   });
 
-  it('keeps retrieved evidence through a text-only refusal and retries only file creation', async () => {
+  it('carries the search receipt across a refused file and an explicit retry without replaying search', async () => {
     const runtime = setupRuntime();
     harness.execute.mockImplementation(async (name: string) => name === 'web_search'
       ? { query: 'synthetic product specifications', results: [{ title: 'Synthetic official specifications', url: 'https://manufacturer.example/spec', content: 'Fixture only: official source evidence.', snippet: 'Synthetic excerpt.' }] }
       : fixtureFile);
     harness.replies.push({ content: '', toolCalls: [{ id: 'synthetic-search', name: 'web_search', arguments: '{"query":"synthetic product specifications"}' }] },
-      textReply('当前会话没有提供文件创建工具，以下仅为文字稿。'), fileReply());
+      textReply('当前会话没有提供文件创建工具，以下仅为文字稿。'));
     await runtime.sendMessage('联网做一份方向盘工业设计调研PPT，不要AI生图');
-    expect(harness.requests).toHaveLength(3);
-    const retry = harness.requests[2];
-    expect(retry.tools.map((tool: any) => tool.function.name)).toEqual(['create_file']);
-    expect(JSON.stringify(retry.messages)).toContain('https://manufacturer.example/spec');
+    expect(harness.requests).toHaveLength(2);
+    expect(JSON.stringify(toolOutput(1, 'synthetic-search'))).toContain('https://manufacturer.example/spec');
+    expect(fileCards()).toEqual([]);
+    harness.replies.push(fileReply(), deckFinal());
+    await runtime.sendMessage('请用刚才查到的资料再生成一次 PPT。');
+    expect(harness.requests).toHaveLength(4);
+    expect(toolNames(2)).toContain('create_file');
+    expect(JSON.stringify(harness.requests[2].messages)).toContain('https://manufacturer.example/spec');
     expect(harness.execute.mock.calls.map(([name]) => name)).toEqual(['web_search', 'create_file']);
-    expect(lastAssistant().toolCalls.map(call => call.toolName)).toEqual(['web_search', 'create_file']);
+    expect(fileCards().map(card => card.name)).toEqual(['fixture.pptx']);
     expect(lastAssistant().status).toBe('completed');
   });
 
@@ -177,24 +233,25 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
   });
 
   it('keeps a short style revision attached to the real deck, without topic-to-style routing', async () => {
-    const runtime = setupRuntime(); harness.replies.push(fileReply(), fileReply());
+    const runtime = setupRuntime(); harness.replies.push(fileReply(), deckFinal(), fileReply(), deckFinal());
     await runtime.sendMessage('做一份产品设计调研PPT');
     await runtime.sendMessage('换一种风格');
-    expect(harness.requests).toHaveLength(2);
-    expect(harness.requests[1].tools.some((tool: any) => tool.function.name === 'create_file')).toBe(true);
-    expect(harness.requests[1].tools.some((tool: any) => tool.function.name === 'edit_image')).toBe(false);
+    expect(harness.requests).toHaveLength(4);
+    expect(toolNames(2)).toContain('create_file');
+    expect(JSON.stringify(harness.requests[2].messages)).toContain('fixture.pptx');
+    expect(executed()).toEqual(['create_file', 'create_file']);
     expect(lastAssistant().toolCalls.some(call => call.toolName === 'create_file' && call.status === 'completed')).toBe(true);
   });
 
-  it('reports failure rather than success when the provider twice ignores the file request', async () => {
+  it('does not report a downloadable PPT when the final model text claims delivery without a file', async () => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply('以下是10页文字稿'), textReply('仍然无法创建文件'));
+    const claim = 'PPT 已经生成，可以下载。';
+    harness.replies.push(textReply(claim));
     await runtime.sendMessage('出ppt');
-    expect(harness.requests).toHaveLength(2);
+    expect(harness.requests).toHaveLength(1); expect(fileCards()).toEqual([]);
     expect(harness.execute).not.toHaveBeenCalled();
     expect(lastAssistant().status).toBe('error');
-    expect(lastAssistant().content).toContain('PPT 尚未生成可下载文件');
-    expect(lastAssistant().content).not.toContain('仍然无法创建文件');
+    expect(lastAssistant().content).not.toContain(claim);
   });
 });
 
@@ -203,42 +260,58 @@ describe('Rhino geometry success followed by failed view cleanup (synthetic IPC)
   const tools=['rhino_native_run_python','rhino_native_zoom_to_layer','rhino_native_save_doc'].map(name=>({name,description:'synthetic fixture',inputSchema:{type:'object',properties:{}},readOnly:false,destructive:true,workflowPhase:'write'}));
   const runtime=useChatRuntime({model:'default',approvalMode:'auto',executeTool:harness.execute,additionalTools:(conversationId)=>{registerRhinoNativeTools(conversationId,tools);return tools.map(tool=>({type:'function' as const,function:{name:tool.name,description:tool.description,parameters:tool.inputSchema}}));}});
   harness.execute.mockImplementation(async(name:string)=>{
-   if(name==='rhino_native_run_python')return {source:'rhino',documentId:7,content:'synthetic modeling receipt',...(verified?{geometryVerification:{status:'passed',structuralOnly:true,documentChanged:true,addedCount:12,changedCount:0}}:{})};
+   if(name==='rhino_native_run_python'){
+    const before: DocumentGeometrySnapshot = {version:1,documentId:7,units:'Millimeters',tolerance:.01,objectCount:0,objects:[],documentChanged:false,readOnly:true};
+    const objects = Array.from({length:12},(_,i)=>({id:'fixture-'+i,type:'Brep',valid:true,isValid:true,isSolid:true,solidOrientation:'Outward'}));
+    return {source:'rhino',documentId:7,content:'synthetic modeling receipt',...(verified?{geometryVerification:compareDocumentGeometrySnapshots(before,{...before,objectCount:objects.length,objects})}:{})};
+   }
    if(name==='rhino_native_zoom_to_layer')throw new Error('No matching native MCP document');
    throw new Error('Must not dispatch tools after failed view call');
   });
-  harness.replies.push({content:'',toolCalls:[{id:'fixture-build',name:'rhino_native_run_python',arguments:JSON.stringify({script:'print(1)'})},{id:'fixture-zoom',name:'rhino_native_zoom_to_layer',arguments:JSON.stringify({layer:'Synthetic'})},{id:'fixture-save',name:'rhino_native_save_doc',arguments:'{}'}]});
+  harness.replies.push({content:'',toolCalls:[{id:'fixture-build',name:'rhino_native_run_python',arguments:JSON.stringify({script:'print(1)'})},{id:'fixture-zoom',name:'rhino_native_zoom_to_layer',arguments:JSON.stringify({layer:'Synthetic'})},{id:'fixture-save',name:'rhino_native_save_doc',arguments:'{}'}]},
+    textReply('缩放到目标图层未完成。'));
   await runtime.sendMessage('帮我建一个桌面摄像头',[],undefined,undefined,undefined,'rhino');
-  const assistant=lastAssistant();expect(harness.requests).toHaveLength(1);expect(harness.execute.mock.calls.map(([name])=>name)).toEqual(['rhino_native_run_python','rhino_native_zoom_to_layer']);
-  expect(assistant.toolCalls.find(call=>call.id==='fixture-build')?.status).toBe('completed');expect(assistant.toolCalls.find(call=>call.id==='fixture-zoom')?.status).toBe('error');expect(assistant.toolCalls.find(call=>call.id==='fixture-save')?.status).toBe('cancelled');
-  if(verified){expect(assistant.status).toBe('completed');expect(assistant.content).toContain('后续“缩放到目标图层”未完成');expect(assistant.content).not.toContain('Rhino MCP 执行失败');}
+  const assistant=lastAssistant();
+  expect(executed()).toEqual(['rhino_native_run_python','rhino_native_zoom_to_layer']);
+  expect(assistant.toolCalls.map(c => [c.toolName, c.status])).toEqual([
+    ['rhino_native_run_python','completed'], ['rhino_native_zoom_to_layer','error'], ['rhino_native_save_doc','error'],
+  ]);
+  expect(assistant.toolCalls[1].resultJson).toContain('No matching native MCP document');
+  expect(JSON.parse(assistant.toolCalls[2].resultJson!)).toMatchObject({kind:'dsh_rhino_guard',dispatched:false});
+  expect(assistant.status).toBe('error');
+  if(verified){expect(JSON.parse(assistant.toolCalls[0].resultJson!)).toMatchObject({geometryVerification:{status:'passed',addedCount:12}});expect(assistant.content).toContain('模型几何已写入，并通过结构检查');expect(assistant.content).toContain('缩放到目标图层');}
   else{expect(assistant.status).toBe('error');expect(assistant.content).not.toContain('模型几何已写入，并通过结构检查');}
  });
 });
 
 
 describe('editable Figma alternative through the real runtime', () => {
-  it('recovers once from a provider capability refusal and executes the real prototype tool', async () => {
+  it('can deliver an editable alternative after the user follows up on a capability refusal', async () => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply("I cannot create Figma files and do not have create_ui_prototype."),
+    harness.replies.push(textReply("I cannot create Figma files and do not have create_ui_prototype."));
+    await runtime.sendMessage('帮我制作一套 Figma 交互原型，导出可编辑设计文件');
+    expect(harness.requests).toHaveLength(1); expect(fileCards()).toEqual([]);
+    harness.replies.push(
       { content: '', toolCalls: [{ id: 'prototype-fixture', name: 'create_ui_prototype', arguments: JSON.stringify({ prototype: makePrototypeFixture() }) }] },
       textReply('已生成可导入 Figma 的 Sketch 文件。'));
     harness.execute.mockResolvedValue({ files: [{ id: 'prototype-file', format: 'sketch', name: 'fixture.sketch', path: 'C:/synthetic/fixture.sketch' }] });
-    await runtime.sendMessage('帮我制作一套 Figma 交互原型，导出可编辑设计文件');
-    expect(harness.requests[0].messages.some((message: any) => String(message.content).includes('actual callable tool'))).toBe(true);
-    expect(harness.requests[1].toolChoice).toEqual({ type: 'function', function: { name: 'create_ui_prototype' } });
+    await runtime.sendMessage('可以，用可编辑的 Sketch 交付。');
+    expect(toolNames(1)).toContain('create_ui_prototype');
+    expect(harness.requests[1].toolChoice).toBeUndefined();
+    expect(JSON.stringify(toolOutput(2, 'prototype-fixture'))).toContain('fixture.sketch');
     expect(harness.execute).toHaveBeenCalledTimes(1);
     expect(lastAssistant().toolCalls.some(call => call.toolName === 'create_ui_prototype' && call.status === 'completed')).toBe(true);
     expect(lastAssistant().content).not.toContain('I cannot create Figma files');
   });
-  it('stops after one missing-delivery continuation without fabricated files or loops', async () => {
+  it('does not certify a claimed editable design file without a prototype receipt', async () => {
     const runtime = setupRuntime();
-    harness.replies.push(textReply('不能做 fig'), textReply('没有工具'));
+    const claim = '可编辑设计文件已经生成，请下载。';
+    harness.replies.push(textReply(claim));
     await runtime.sendMessage('帮我生成一个 .fig 文件');
-    expect(harness.requests).toHaveLength(2);
+    expect(harness.requests).toHaveLength(1); expect(fileCards()).toEqual([]);
     expect(harness.execute).not.toHaveBeenCalled();
     expect(lastAssistant().status).toBe('error');
-    expect(lastAssistant().content).toContain('尚未生成');
+    expect(lastAssistant().content).not.toContain(claim);
   });
   it('does not force delivery when the user is only asking about the format', async () => {
     const runtime = setupRuntime(); harness.replies.push(textReply('支持 Sketch 导出。'));
@@ -257,15 +330,15 @@ describe('agent semantics and image delivery through the real runtime', () => {
     '我做了个旅行规划智能体，帮我做个头像',
     'Make a cover for my research agent',
   ])('lets the model choose a real image tool without creating an agent or requiring 出图: %s', async text => {
-    const runtime = setupRuntime();harness.execute.mockResolvedValue(imageReceipt);harness.replies.push(imageReply());
+    const runtime = setupRuntime();harness.execute.mockResolvedValue(imageReceipt);harness.replies.push(imageReply(), coverFinal());
     await runtime.sendMessage(text);
     const request = harness.requests[0];const names=request.tools.map((tool: any)=>tool.function.name);
-    expect(request.toolChoice).toBeUndefined();expect(names).toContain('generate_image');expect(names).not.toContain('create_agent');
+    expect(request.toolChoice).toBeUndefined();expect(names).toContain('generate_image');
     expect(harness.execute).toHaveBeenCalledOnce();expect(harness.execute.mock.calls[0][0]).toBe('generate_image');
     expect(lastAssistant().status).toBe('completed');expect(lastAssistant().toolCalls.map(call=>call.toolName)).toEqual(['generate_image']);
   });
   it('blocks a hallucinated new-agent write and continues with the cover tool instead', async () => {
-    const runtime=setupRuntime();harness.execute.mockResolvedValue(imageReceipt);harness.replies.push(agentReply(),imageReply());
+    const runtime=setupRuntime();harness.execute.mockResolvedValue(imageReceipt);harness.replies.push(agentReply(),imageReply(),coverFinal());
     await runtime.sendMessage('我做了个玄学事务所的智能体，帮我做一个封面');
     expect(harness.execute.mock.calls.map(([name])=>name)).toEqual(['generate_image']);
     expect(lastAssistant().toolCalls).toEqual(expect.arrayContaining([
@@ -277,12 +350,12 @@ describe('agent semantics and image delivery through the real runtime', () => {
   });
   it('does not withdraw image capabilities after a genuine agent-creation step in a compound task', async () => {
     const runtime=setupRuntime();harness.execute.mockImplementation(async name=>name==='create_agent'?{created:true,id:'fixture-agent',name:'品牌助手',activated:false}:imageReceipt);
-    harness.replies.push(agentReply(),imageReply());
+    harness.replies.push(agentReply(),imageReply(),coverFinal());
     await runtime.sendMessage('帮我创建一个品牌设计智能体，然后帮它做一张封面');
     expect(harness.requests[0].toolChoice).toBeUndefined();
     const next=harness.requests[1];const names=next.tools.map((tool: any)=>tool.function.name);
-    expect(names).toContain('generate_image');expect(names).not.toContain('create_agent');
-    expect(JSON.stringify(next.messages)).toContain('创建智能体不代表整项任务完成');
+    expect(names).toContain('generate_image');
+    expect(toolOutput(1, 'semantic-agent')).toMatchObject({ created: true });
     expect(harness.execute.mock.calls.map(([name])=>name)).toEqual(['create_agent','generate_image']);expect(lastAssistant().status).toBe('completed');
   });
   it('keeps normal create_agent saving without forcing it or inventing an unrequested image task', async () => {
@@ -294,7 +367,7 @@ describe('agent semantics and image delivery through the real runtime', () => {
   it('a completed create_agent in old conversation history cannot hide image tools in a later turn', async () => {
     const runtime=setupRuntime();harness.execute.mockImplementation(async name=>name==='create_agent'?{created:true,id:'fixture-agent',name:'品牌助手',activated:false}:imageReceipt);
     harness.replies.push(agentReply(),textReply('已保存。'));await runtime.sendMessage('帮我创建一个品牌设计智能体');
-    harness.replies.push(imageReply());await runtime.sendMessage('生成一张封面');
+    harness.replies.push(imageReply(),coverFinal());await runtime.sendMessage('生成一张封面');
     const next=harness.requests[2];expect(next.toolChoice).toBeUndefined();expect(next.tools.some((tool: any)=>tool.function.name==='generate_image')).toBe(true);
     expect(harness.execute.mock.calls.map(([name])=>name)).toEqual(['create_agent','generate_image']);expect(lastAssistant().status).toBe('completed');
   });
@@ -304,7 +377,7 @@ describe('general Chat SVG creation through the real runtime',()=>{
  const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 80L20 10L50 35L80 10L90 80Z" fill="#e5bd96"/></svg>';
  const reply=()=>({content:'',toolCalls:[{id:'svg-vector',name:'create_svg',arguments:JSON.stringify({fileName:'vector-cat.svg',content:svg})}]});
  it('offers and executes true vector artwork without a prototype or a paid image request',async()=>{
-   const runtime=setupRuntime();harness.execute.mockResolvedValue({files:[{id:'svg-file',name:'vector-cat.svg',format:'svg',path:'C:/fixture/vector-cat.svg',mimeType:'image/svg+xml'}],svgSource:svg});harness.replies.push(reply());
+   const runtime=setupRuntime();harness.execute.mockResolvedValue({files:[{id:'svg-file',name:'vector-cat.svg',format:'svg',path:'C:/fixture/vector-cat.svg',mimeType:'image/svg+xml'}],svgSource:svg});harness.replies.push(reply(),textReply('可编辑矢量图已生成。'));
    await runtime.sendMessage('帮我画一只可编辑的矢量小猫');
    expect(harness.requests[0].toolChoice).toBeUndefined();expect(harness.requests[0].tools.some((t:any)=>t.function.name==='create_svg')).toBe(true);
    expect(harness.execute.mock.calls.map(([name])=>name)).toEqual(['create_svg']);expect(lastAssistant().status).toBe('completed');
@@ -313,4 +386,28 @@ describe('general Chat SVG creation through the real runtime',()=>{
  it('allows semantic discussion without automatically creating SVG or images',async()=>{
    const runtime=setupRuntime();harness.replies.push(textReply('SVG 是矢量图格式，这里先只解释。'));await runtime.sendMessage('矢量图是什么？先别制作。');expect(harness.execute).not.toHaveBeenCalled();expect(lastAssistant().status).toBe('completed');
  });
+});
+
+describe('illustrated documents through real chat orchestration (offline provider and native receipts)', () => {
+  const copy = '# 工位维护\n\nREQ-19：更换后进行联锁验证。\n\n## 拆装顺序\n\n先断电再拆盖。';
+  const artifact = (name:string, id:string, figures:string[] = []) => ({files:[{name,id,format:'docx',path:`C:/fixture/${name}`}],embeddedImageIds:figures});
+  const write = (id:string,args:Record<string,unknown>)=>({content:'',toolCalls:[{id,name:'create_file',arguments:JSON.stringify(args)}]});
+  const imageReply={content:'',toolCalls:[{id:'photo',name:'generate_image',arguments:JSON.stringify({prompt:'工位维护拆盖动作的概念示意'})}]};
+  const photo={media:[{id:'fig-a',type:'image',name:'拆装示意',path:'C:/fixture/img.png'}]};
+  it('turns a request to illustrate the preceding Word into a new document with original requirements, not a gallery',async()=>{
+    const runtime=setupRuntime();
+    harness.execute.mockResolvedValueOnce(artifact('v1.docx','base')).mockResolvedValueOnce(photo).mockResolvedValueOnce(artifact('v2.docx','next',['fig-a']));
+    harness.replies.push(write('draft',{fileName:'v1.docx',format:'docx',content:copy}),textReply('原文已保存。'),imageReply,write('publish',{fileName:'v2.docx',format:'docx',sourceDocumentId:'base',content:'模型缩写，不得替换原件',documentImages:[{imageAttachmentId:'fig-a',afterHeading:'拆装顺序',caption:'图1 拆盖'}]}),textReply('带插图的新版文件已保存。'));
+    await runtime.sendMessage('制作一份工位维护需求文档'); await runtime.sendMessage('我想要图文并茂');
+    expect(harness.execute.mock.calls.map(c=>c[0])).toEqual(['create_file','generate_image','create_file']);
+    expect(harness.execute.mock.calls[2][1]).toMatchObject({content:copy,documentImages:[{imageAttachmentId:'fig-a'}]});
+    expect(JSON.stringify(toolOutput(3, 'photo'))).toContain('fig-a');
+    expect(lastAssistant().status).toBe('completed'); expect(lastAssistant().toolCalls[1].resultJson).toContain('v2.docx');
+  });
+  it('keeps media but does not declare the requested document delivered after a prose-only file stage',async()=>{
+    const runtime=setupRuntime();harness.execute.mockResolvedValueOnce(photo);harness.replies.push(imageReply,textReply('所有文档均已完成。'));
+    await runtime.sendMessage('请制作图文并茂的维修报告，需要概念示意图。');
+    expect(harness.requests).toHaveLength(2);expect(lastAssistant().status).toBe('error');expect(lastAssistant().content).not.toContain('均已完成');
+    expect(lastAssistant().toolCalls[0].status).toBe('completed');expect(fileCards()).toEqual([]);
+  });
 });

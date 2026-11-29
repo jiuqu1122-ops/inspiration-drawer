@@ -53,8 +53,9 @@ export async function refreshGithubSkills(signal?: AbortSignal) {
 }
 export const inspectGithubSkills = (url: string, reference?: string, directory?: string, signal?: AbortSignal) =>
   githubSkillRequest<GithubSkillInspection>({ operation: 'inspect', source: { url, reference, directory } }, signal);
-export async function installGithubSkill(previewId: string, skillId: string, action: 'install' | 'update', signal?: AbortSignal, onProgress?: (progress: GithubSkillProgress) => void, useInCurrentConversation = false) {
-  const value = await githubSkillRequest<InstalledGithubSkill>({ operation: 'install', preview_id: previewId, skill_id: skillId, action, use_in_current_conversation: useInCurrentConversation }, signal, onProgress);
+export async function installGithubSkill(previewId: string, skillId: string, action: 'install' | 'update', signal?: AbortSignal, onProgress?: (progress: GithubSkillProgress) => void, useInCurrentConversation = false, conversationId?: string) {
+  const value = await githubSkillRequest<InstalledGithubSkill>({ operation: 'install', preview_id: previewId, skill_id: skillId, action,
+    use_in_current_conversation: useInCurrentConversation, ...(conversationId && { conversation_id: conversationId }) }, signal, onProgress);
   await refreshGithubSkills();
   return value;
 }

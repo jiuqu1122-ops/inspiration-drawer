@@ -20,6 +20,12 @@ export const listChatConversations = (search = '', limit = 100, offset = 0) => (
   })
 );
 
+export const listArchivedChatConversations = (limit = 50, offset = 0) => (
+  invoke<ChatConversation[]>('chat_list_conversations', {
+    options: { archived: true, limit, offset },
+  })
+);
+
 export const countChatConversations = () => invoke<number>('chat_conversation_count');
 
 export const upsertChatConversation = (conversation: ChatConversation) => (
@@ -53,9 +59,26 @@ export const listChatMessages = (
   },
 });
 
-export const upsertChatMessage = (message: ChatMessage) => {
+export async function readChatHistory(conversationId: string, throughMessageId?: string) {
+  let cursor: Parameters<typeof listChatMessages>[1] = { limit: 100 };
+  const pages: ChatMessage[][] = [];
+  for (;;) {
+    const page = await listChatMessages(conversationId, cursor);
+    const boundary = throughMessageId ? page.messages.findIndex(message => message.id === throughMessageId) : -1;
+    if (boundary >= 0) {
+      pages.push(page.messages.slice(boundary));
+      break;
+    }
+    pages.push(page.messages);
+    if (!page.hasMore || page.nextBeforeCreatedAt == null || !page.nextBeforeId || page.nextBeforeId === cursor.beforeId) break;
+    cursor = { ...cursor, beforeCreatedAt: page.nextBeforeCreatedAt, beforeId: page.nextBeforeId };
+  }
+  return pages.reverse().flat();
+}
+
+export const upsertChatMessage = (message: ChatMessage, replaceAssistant = false) => {
   const { htmlDrafts: _ephemeralPreview, ...persisted } = message;
-  return invoke<ChatMessage>('chat_upsert_message', { message: persisted });
+  return invoke<ChatMessage>('chat_upsert_message', { message: persisted, ...(replaceAssistant ? { replaceAssistant: true } : {}) });
 };
 
 export const upsertChatAttachment = (attachment: ChatAttachment) => (
@@ -74,13 +97,15 @@ export const upsertChatSummary = (summary: ChatSummary) => (
   invoke<ChatSummary>('chat_upsert_summary', { summary })
 );
 
-export type ChatConversationScope = 'desktop' | 'rhino';
+export type ChatConversationScope = 'desktop' | 'canvas' | 'rhino';
+const CANVAS_CONVERSATION_ID_PREFIX = 'canvas-chat-conversation-';
 const RHINO_CONVERSATION_ID_PREFIX = 'rhino-chat-conversation-';
 const LEGACY_RHINO_TITLE_PREFIX = 'Rhino \u5bf9\u8bdd';
 export const chatConversationInScope = (conversation: ChatConversation, scope: ChatConversationScope = 'desktop') => {
+  if (conversation.id.startsWith(CANVAS_CONVERSATION_ID_PREFIX)) return scope === 'canvas';
   const isRhino = conversation.id.startsWith(RHINO_CONVERSATION_ID_PREFIX)
     || conversation.title.startsWith(LEGACY_RHINO_TITLE_PREFIX);
-  return scope === 'rhino' ? isRhino : !isRhino;
+  return scope === (isRhino ? 'rhino' : 'desktop');
 };
 const activeConversationKey = (scope: ChatConversationScope = 'desktop') => scope === 'desktop' ? ACTIVE_CHAT_KEY : `${ACTIVE_CHAT_KEY}:${scope}`;
 export const readActiveChatConversationId = (scope: ChatConversationScope = 'desktop') => localStorage.getItem(activeConversationKey(scope)) || '';

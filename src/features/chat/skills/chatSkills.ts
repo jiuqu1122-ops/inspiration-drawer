@@ -1,8 +1,9 @@
-import { createChatId } from '../model/chatTypes';
 import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../../utils/canvasImageData';
 import { decodeChatText } from '../attachments/chatFileContent';
 import { assertChatLocalFileSize } from '../attachments/chatLocalFileAttachments';
+import { createChatId } from '../model/chatTypes';
+import { normalizeChatAgentKnowledgeFiles, type ChatAgentKnowledgeFile } from './chatAgentKnowledge';
 
 export type ChatSkill = {
   id: string;
@@ -18,10 +19,12 @@ export type ChatSkill = {
   sourceShareId?: string;
   conversionNotes: string[];
   updatedAt: number;
+  knowledgeFiles?: ChatAgentKnowledgeFile[];
 };
 
 const SKILLS_KEY = 'drawer_chat_skills_v1';
 const SELECTION_KEY = 'drawer_chat_skill_selection_v1';
+const CANVAS_SELECTION_PREFIX = 'canvas-skill:';
 export const CHAT_SKILLS_CHANGED_EVENT = 'drawer-chat-skills-changed';
 export const MAX_SHARED_SKILL_MARKDOWN_LENGTH = 40_000;
 export const MAX_CHAT_SKILL_INSTRUCTION_LENGTH = 16_000;
@@ -31,7 +34,13 @@ let githubSkills: ChatSkill[] = [];
 export const setGithubChatSkills = (skills: ChatSkill[]) => { githubSkills = skills; notifyChange(); };
 export const clearChatSkillSelections = (id: string) => {
   const selections = loadSelections();
-  for (const [key, value] of Object.entries(selections)) if (value === id) delete selections[key];
+  for (const [key, value] of Object.entries(selections)) {
+    if (Array.isArray(value)) {
+      const remaining = value.filter(selected => selected !== id);
+      if (remaining.length) selections[key] = remaining;
+      else delete selections[key];
+    } else if (value === id) delete selections[key];
+  }
   localStorage.setItem(SELECTION_KEY, JSON.stringify(selections));
 };
 const notifyChange = () => { if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') window.dispatchEvent(new Event(CHAT_SKILLS_CHANGED_EVENT)); };
@@ -51,6 +60,7 @@ export const loadChatSkills = (): ChatSkill[] => {
       triggers: Array.isArray(value.triggers) ? value.triggers.filter(trigger => typeof trigger === 'string') : [],
       conversionNotes: Array.isArray(value.conversionNotes) ? value.conversionNotes.filter(note => typeof note === 'string') : [],
       sourceShareId: typeof value.sourceShareId === 'string' ? value.sourceShareId : undefined,
+      ...(value.knowledgeFiles !== undefined && { knowledgeFiles: normalizeChatAgentKnowledgeFiles(value.knowledgeFiles) }),
     }))];
   } catch { return [...githubSkills]; }
 };
@@ -88,26 +98,29 @@ export const chatSkillToMarkdown = (skill: ChatSkill): string => {
 
 export const removeChatSkill = (id: string) => {
   localStorage.setItem(SKILLS_KEY, JSON.stringify(loadChatSkills().filter(item => item.source !== 'github' && item.id !== id)));
-  const selections = loadSelections();
-  for (const [conversationId, selectedId] of Object.entries(selections)) {
-    if (selectedId === id) delete selections[conversationId];
-  }
-  localStorage.setItem(SELECTION_KEY, JSON.stringify(selections));
+  clearChatSkillSelections(id);
   notifyChange();
 };
 
-const loadSelections = (): Record<string, string> => {
+const loadSelections = (): Record<string, string | string[]> => {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(SELECTION_KEY) || '{}');
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+    return Object.fromEntries(Object.entries(parsed).flatMap(([key, value]): [string, string | string[]][] => {
+      if (typeof value === 'string') return [[key, value]];
+      if (key.startsWith(CANVAS_SELECTION_PREFIX) && Array.isArray(value)) {
+        return [[key, [...new Set(value.filter((id): id is string => typeof id === 'string' && !!id))]]];
+      }
+      return [];
+    }));
   } catch { return {}; }
 };
 
+const enabledSkill = (skill: ChatSkill) => !skill.disabled && skill.github?.enabled !== false;
 export const getSelectedChatSkill = (conversationId: string): ChatSkill | undefined => {
   if (!conversationId) return undefined;
   const id = loadSelections()[conversationId];
-  return loadChatSkills().find(skill => skill.id === id && !skill.disabled);
+  return loadChatSkills().find(skill => skill.id === id && enabledSkill(skill));
 };
 
 export const selectChatSkill = (conversationId: string, skillId: string | null) => {
@@ -117,6 +130,36 @@ export const selectChatSkill = (conversationId: string, skillId: string | null) 
   else delete selections[conversationId];
   localStorage.setItem(SELECTION_KEY, JSON.stringify(selections));
   notifyChange();
+};
+
+const canvasSkillKey = (canvasId: string) => `${CANVAS_SELECTION_PREFIX}${canvasId}`;
+const canvasSkillIds = (value: string | string[] | undefined) => typeof value === 'string' ? [value] : value ?? [];
+export const getCanvasInstalledChatSkills = (canvasId: string): ChatSkill[] => {
+  if (!canvasId) return [];
+  const ids = canvasSkillIds(loadSelections()[canvasSkillKey(canvasId)]);
+  const enabled = new Map(loadChatSkills().filter(enabledSkill).map(skill => [skill.id, skill]));
+  return ids.flatMap(id => {
+    const skill = enabled.get(id);
+    return skill ? [skill] : [];
+  });
+};
+
+export const getCanvasInstalledChatSkill = (canvasId: string) => {
+  const skills = getCanvasInstalledChatSkills(canvasId);
+  return skills[skills.length - 1];
+};
+export const setCanvasInstalledChatSkill = (canvasId: string, skillId: string) => {
+  const skill = loadChatSkills().find(item => item.id === skillId && enabledSkill(item));
+  if (!canvasId || !skill) throw new Error('目标画布或已安装 Skill 已不可用。');
+  const selections = loadSelections();
+  const key = canvasSkillKey(canvasId);
+  const ids = canvasSkillIds(selections[key]);
+  if (!ids.includes(skill.id)) {
+    selections[key] = [...ids, skill.id];
+    localStorage.setItem(SELECTION_KEY, JSON.stringify(selections));
+    notifyChange();
+  }
+  return { canvasId, skillId: skill.id, name: skill.name, version: skill.github?.version };
 };
 
 const parseFrontmatter = (markdown: string) => {
@@ -228,6 +271,7 @@ export const createChatSkill = (name: string, description: string, instructions:
     sourceShareId: existing?.sourceShareId,
     conversionNotes: existing?.conversionNotes || [],
     updatedAt: Date.now(),
+    ...(existing?.knowledgeFiles && { knowledgeFiles: existing.knowledgeFiles }),
   };
 };
 

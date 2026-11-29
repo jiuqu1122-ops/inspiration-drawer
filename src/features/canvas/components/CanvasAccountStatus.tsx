@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react';
+import { ChevronDown } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState, type SyntheticEvent } from 'react';
 import type { CloudAccountSummary, CloudMembershipQuota } from '../../../types/license';
 import { formatCreditAmount } from '../../cloudCreditUsage';
 
@@ -23,13 +24,15 @@ export const formatCompactChineseTokens = (value: number) => {
   return `${tenThousands.toLocaleString('zh-CN', { maximumFractionDigits: 1, useGrouping: false })}万`;
 };
 
-export const formatMembershipQuotaUsage = (quota: CloudMembershipQuota) => {
-  const period = quotaPeriodLabel(quota.period);
-  if (quota.type === 'IMAGE_COUNT') {
-    return `${period}剩余 ${safeQuotaInteger(quota.remaining)} / ${safeQuotaInteger(quota.limit)} 张`;
-  }
-  return `${period}剩余 ${formatCompactChineseTokens(quota.remaining)} / ${formatCompactChineseTokens(quota.limit)} Token`;
-};
+function formatMembershipQuotaAmount(quota: CloudMembershipQuota) {
+  const images = quota.type === 'IMAGE_COUNT';
+  const format = images ? (value: number) => safeQuotaInteger(value).toLocaleString('zh-CN') : formatCompactChineseTokens;
+  return {
+    remaining: format(quota.remaining),
+    limit: format(quota.limit),
+    unit: images ? '张' : 'Token',
+  };
+}
 
 export const getDisplayMembershipQuotas = (account: CloudAccountSummary | null) => {
   const quotas = account?.membership?.quotas;
@@ -46,29 +49,17 @@ export const getDisplayMembershipQuotas = (account: CloudAccountSummary | null) 
   ));
 };
 
-export const membershipQuotaBadgeSummary = (quotas: CloudMembershipQuota[]) => {
-  const imageQuota = quotas.find(quota => quota.type === 'IMAGE_COUNT');
-  const tokenQuota = quotas.find(quota => quota.type === 'LLM_TOKENS');
-  const tokenPercent = tokenQuota && tokenQuota.limit > 0
-    ? Math.max(0, Math.min(100, Math.round((tokenQuota.remaining / tokenQuota.limit) * 100)))
-    : null;
-  return {
-    imageRemaining: imageQuota ? safeQuotaInteger(imageQuota.remaining) : null,
-    tokenPercent,
-  };
-};
-
-function QuotaRow({ quota, compact = false }: { quota: CloudMembershipQuota; compact?: boolean }) {
+function QuotaRow({ quota }: { quota: CloudMembershipQuota }) {
+  const period = quotaPeriodLabel(quota.period);
+  const { remaining, limit, unit } = formatMembershipQuotaAmount(quota);
+  const amount = `${period}剩余 ${remaining} / ${limit} ${unit}`;
   return (
-    <div className={`min-w-0 ${compact ? 'py-1.5' : 'py-2'}`}>
-      <span className="min-w-0">
-        <span className="block truncate text-[10px] font-medium leading-4 tracking-[-0.01em] text-stone-700 dark:text-stone-200">
-          {quota.modelName}
-        </span>
-        <span className="block whitespace-nowrap text-[9px] font-medium leading-3.5 tabular-nums text-stone-500 dark:text-stone-500">
-          {formatMembershipQuotaUsage(quota)}
-        </span>
-      </span>
+    <div className="canvas-account-status__quota-row">
+      <dt className="canvas-account-status__model" title={quota.modelName}>{quota.modelName}</dt>
+      <dd className="canvas-account-status__amount" title={amount}>
+        <span className="sr-only">{amount}</span>
+        <span aria-hidden="true">{remaining} {unit}</span>
+      </dd>
     </div>
   );
 }
@@ -80,25 +71,33 @@ export function CanvasAccountStatus({
 }: CanvasAccountStatusProps) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const detailsId = useId();
   const quotas = useMemo(() => getDisplayMembershipQuotas(cloudAccount), [cloudAccount]);
-  const visibleQuotas = quotas.slice(0, 2);
-  const quotaBadge = useMemo(() => membershipQuotaBadgeSummary(quotas), [quotas]);
+  const hasQuotas = quotas.length > 0;
+  const showDetails = expanded && hasQuotas;
   const credits = cloudAccount ? formatCreditAmount(cloudAccount.wallet.availableCredits) : '—';
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!showDetails) return;
     const closeOnOutsidePointer = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setExpanded(false);
     };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
-  }, [expanded]);
+    document.addEventListener('pointerdown', closeOnOutsidePointer, true);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer, true);
+  }, [showDetails]);
 
   useEffect(() => {
     if (quotas.length === 0) setExpanded(false);
   }, [quotas.length]);
 
   const stopCanvasInteraction = (event: SyntheticEvent) => event.stopPropagation();
+  const balance = (
+    <>
+      <span className="canvas-account-status__label">积分</span>
+      <span className="canvas-account-status__credits">{credits}</span>
+    </>
+  );
 
   return (
     <div
@@ -106,58 +105,44 @@ export function CanvasAccountStatus({
       data-canvas-account-status="true"
       data-no-drag="true"
       data-canvas-floating-layer="true"
-      className="absolute left-[14px] top-[14px] z-[100065] w-fit max-w-[238px] select-none bg-transparent shadow-none"
+      data-expanded={showDetails ? 'true' : undefined}
+      className="canvas-account-status"
       onPointerDown={stopCanvasInteraction}
       onMouseDown={stopCanvasInteraction}
       onWheel={stopCanvasInteraction}
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || !showDetails) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setExpanded(false);
+        triggerRef.current?.focus();
+      }}
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-label={quotas.length > 0 ? '查看账户积分与全部会员权益' : '账户积分'}
-        onClick={() => {
-          if (quotas.length > 0) setExpanded(value => !value);
-        }}
-        className={`${expanded && visibleQuotas.length > 0 ? 'w-[218px] px-3 py-2.5' : 'min-w-[112px] px-3 py-2'} isolate overflow-hidden rounded-[12px] bg-white/95 text-left text-stone-700 shadow-[0_5px_16px_rgba(41,37,36,0.09)] ring-1 ring-stone-900/[0.06] transition-[width,background-color,box-shadow] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400/50 dark:bg-stone-900/95 dark:text-stone-200 dark:shadow-[0_7px_20px_rgba(0,0,0,0.24)] dark:ring-white/[0.08] ${quotas.length > 0 ? 'cursor-pointer hover:bg-stone-50 hover:shadow-[0_7px_20px_rgba(41,37,36,0.12)] active:bg-stone-100 dark:hover:bg-stone-800 dark:active:bg-stone-800/80' : 'cursor-default'}`}
-      >
-        <span className="flex items-baseline gap-2 whitespace-nowrap">
-          <span className="shrink-0 text-[9px] font-medium leading-3 text-stone-500 dark:text-stone-500">积分</span>
-          <span className="text-[12px] font-semibold leading-4 tracking-[-0.01em] tabular-nums text-stone-800 dark:text-stone-100">
-            {credits}
-          </span>
-          {!expanded && quotas.length > 0 && (
-            <span className="ml-0.5 flex items-baseline gap-1.5 border-l border-stone-200/80 pl-2 text-[9px] font-medium text-stone-500 dark:border-stone-700/80 dark:text-stone-400">
-              <span>免费</span>
-              {quotaBadge.imageRemaining !== null && (
-                <span className="tabular-nums text-stone-700 dark:text-stone-200">
-                  {quotaBadge.imageRemaining}<span className="ml-px text-stone-400 dark:text-stone-500">张</span>
-                </span>
-              )}
-              {quotaBadge.tokenPercent !== null && (
-                <span className="tabular-nums text-stone-700 dark:text-stone-200">
-                  {quotaBadge.tokenPercent}<span className="ml-px text-stone-400 dark:text-stone-500">%</span>
-                </span>
-              )}
-            </span>
-          )}
-        </span>
+      {hasQuotas ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          className="canvas-account-status__summary"
+          aria-expanded={showDetails}
+          aria-controls={showDetails ? detailsId : undefined}
+          aria-label={`${showDetails ? '收起' : '查看'}免费额度，账户积分 ${credits}`}
+          onClick={() => setExpanded(value => !value)}
+        >
+          {balance}
+          <ChevronDown aria-hidden="true" />
+        </button>
+      ) : <div className="canvas-account-status__summary">{balance}</div>}
 
-        {expanded && visibleQuotas.length > 0 && (
-          <span className="mt-2 block border-t border-stone-200/70 pt-2 dark:border-stone-700/70">
-            <span className="mb-0.5 block text-[9px] font-medium leading-3 text-stone-400 dark:text-stone-500">
-              免费额度
-            </span>
+      {showDetails && (
+        <div id={detailsId} className="canvas-account-status__details" role="region" aria-label="免费剩余额度" tabIndex={0}>
+          <dl className="canvas-account-status__quota-list">
             {quotas.map(quota => (
-              <QuotaRow
-                key={`${quota.type}:${quota.canonicalModelId}:${quota.period}`}
-                quota={quota}
-                compact
-              />
+              <QuotaRow key={`${quota.type}:${quota.canonicalModelId}:${quota.period}`} quota={quota} />
             ))}
-          </span>
-        )}
-        {loading && !cloudAccount && <span className="sr-only">账户信息加载中</span>}
-      </button>
+          </dl>
+        </div>
+      )}
+      {loading && !cloudAccount && <span className="sr-only" role="status">账户信息加载中</span>}
     </div>
   );
 }

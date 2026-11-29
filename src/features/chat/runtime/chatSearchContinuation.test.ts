@@ -5,6 +5,16 @@ const call = (id = 'search', name = 'web_search') => ({ id, type: 'function', fu
 const result = { query: 'MOZA TSW specifications', provider: 'DuckDuckGo Web + Bing', searchedAt: '2026-10-30', results: [{ title: 'MOZA TSW Truck Wheel', url: 'https://mozaracing.com/pages/tsw-truck-wheel', snippet: '400 mm truck simulator steering wheel', content: 'Official product specifications for TSW.', publishedAt: null }] };
 const messages = () => [{ role: 'system', content: 'app prompt' }, request,
   { role: 'assistant', content: null, tool_calls: [call()] }, { role: 'tool', tool_call_id: 'search', content: JSON.stringify(result) }];
+const withSearchResults = (results: unknown[]): Record<string, unknown>[] => [
+  ...messages().slice(0, -1),
+  { role: 'tool', tool_call_id: 'search', content: JSON.stringify({ ...result, results }) },
+];
+const indexedLead = {
+  ...result.results[0], readStatus: 'discovery_only', readNote: 'document_links_only',
+  documentLinks: [{ title: 'Product manual', url: 'https://mozaracing.com/manual.pdf' }],
+};
+const offTopic = { ...indexedLead, url: 'https://example.test/off-topic', readNote: 'no_query_overlap' };
+
 describe('successful web search followed by empty model output', () => {
   it('keeps real assistant/tool result pairs intact on the first continuation', () => {
     const input = messages(); expect(buildChatSearchContinuation(input)).toBe(input);
@@ -54,6 +64,39 @@ describe('successful web search followed by empty model output', () => {
     expect(String(material.content)).toContain('禁止逐段复制网页内容');
     expect(String(material.content)).toContain('MOZA TSW Truck Wheel');
   });
+  it.each([false, true])('preserves explicit leads and omits off-topic hits in recovery (presentation %s)', presentation => {
+    const input = withSearchResults([indexedLead, offTopic]);
+    const evidence = collectChatSearchEvidence(input);
+    expect(evidence[0].results).toHaveLength(1);
+    expect(evidence[0].results[0]).toMatchObject({
+      readStatus: 'discovery_only', readNote: 'document_links_only', leadOnly: true,
+      title: indexedLead.title, snippet: indexedLead.snippet, documentLinks: indexedLead.documentLinks,
+    });
+    const output = buildChatSearchContinuation(input, true, 5000, presentation);
+    const material = String(output.find(message => String(message.content).startsWith('程序提供的联网检索'))?.content);
+    const records = JSON.parse(material.split('\n')[1]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toEqual(expect.objectContaining({
+      readStatus: 'discovery_only', readNote: indexedLead.readNote, leadOnly: true, documentLinks: indexedLead.documentLinks,
+    }));
+    expect(records[0]).not.toHaveProperty('content');
+    expect(records[0]).not.toHaveProperty('excerpt');
+    expect(material).toContain('标题和搜索摘要仅供继续查找');
+    expect(material).not.toContain(offTopic.url);
+  });
+  it('prefers a read excerpt over an earlier discovery-only duplicate across queries', () => {
+    const input = withSearchResults([indexedLead]);
+    const read = { ...result.results[0], url: indexedLead.url + '?utm_source=duplicate#fragment',
+      readStatus: 'read', readNote: 'selected_excerpt' };
+    input.push({ role: 'assistant', content: null, tool_calls: [call('followup')] },
+      { role: 'tool', tool_call_id: 'followup', content: JSON.stringify({ ...result, results: [read] }) });
+    const recovered = buildChatSearchContinuation(input, true);
+    const material = String(recovered.find(message => String(message.content).startsWith('程序提供的联网检索'))?.content);
+    const records = JSON.parse(material.split('\n')[1]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ readStatus: 'read', readNote: 'selected_excerpt', content: read.content });
+    expect(records[0]).not.toHaveProperty('leadOnly');
+  });
   it('deduplicates sources across queries and preserves their bounded body evidence', () => {
     const input = messages();
     input.push({ role: 'assistant', content: null, tool_calls: [call('search-2')] } as any,
@@ -98,5 +141,16 @@ describe('search-aware overall error banner', () => {
       expect(hasSuccessfulSearchToolReceipt([{ ...call, resultJson: JSON.stringify(value) }])).toBe(false);
     }
     expect(hasSuccessfulSearchToolReceipt([{ ...call, status: 'error' }])).toBe(false);
+  });
+  it('does not report evidence success for new leads and still accepts historical snippet-only receipts', () => {
+    const receipt = (results: unknown[]) => [{ toolName: 'web_search', status: 'completed', resultJson: JSON.stringify({ results }) }];
+    const { content: _body, ...legacy } = result.results[0];
+    expect(hasSuccessfulSearchToolReceipt(receipt([legacy]))).toBe(true);
+    expect(hasSuccessfulSearchToolReceipt(receipt([indexedLead, offTopic]))).toBe(false);
+    expect(hasSuccessfulSearchToolReceipt(receipt([{ ...legacy, readStatus: 'read' }]))).toBe(false);
+    expect(hasSuccessfulSearchToolReceipt(receipt([indexedLead, { ...result.results[0], readStatus: 'read' }]))).toBe(true);
+    expect(collectChatSearchEvidence(withSearchResults([offTopic]))).toEqual([]);
+    expect(chatSearchModelFailureMessage(withSearchResults([indexedLead, offTopic]))).toContain('发现 1 条线索，尚未取得可引用正文');
+    expect(chatSearchModelFailureMessage(withSearchResults([indexedLead]), true)).not.toContain('已取得');
   });
 });

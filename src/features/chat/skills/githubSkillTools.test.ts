@@ -44,10 +44,18 @@ beforeEach(() => {
 });
 afterEach(() => { setGithubChatSkills([]); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 describe('GitHub Skills through the real router and executor (offline native fixture)', () => {
+  it('searches GitHub directly through web search', async () => {
+    const result = { title: 'Manga screenwriting', url: 'https://github.com/fixture/manga-skills' };
+    search.mockResolvedValue({ results: [result] });
+    expect((await tool('search_github_skills', { query: 'manga screenwriting' })).result)
+      .toMatchObject({ search: { results: [result] } });
+    expect(search).toHaveBeenCalledExactlyOnceWith('SKILL.md manga screenwriting', 8, 'github.com');
+    expect(invoke).not.toHaveBeenCalled();
+  });
   it('searches, checks, invokes native confirmation, installs and hydrates the same conversation without restart', async () => {
     search.mockResolvedValue({ results: [{ title: 'Fixture skill', url: 'https://github.com/fixture/skills' }] });
     expect((await tool('search_github_skills', { query: 'product methodology' })).result).toHaveProperty('search');
-    expect(search).toHaveBeenCalledWith('site:github.com SKILL.md product methodology', 6);
+    expect(search).toHaveBeenCalledWith('SKILL.md product methodology', 8, 'github.com');
     const inspected = await tool('inspect_github_skill', { url: 'https://github.com/fixture/skills' });
     expect(inspected.result).toMatchObject({ commit, previewId: 'preview-offline-fixture' });
     const result = await tool('install_github_skill', { previewId: 'preview-offline-fixture', skillId: id, useInCurrentConversation: true });
@@ -151,7 +159,7 @@ describe('GitHub Skills through the real router and executor (offline native fix
     await expect(manageGithubSkill(id, 'disable')).rejects.toThrow('拒绝');expect(getSelectedChatSkill(context.conversationId)?.id).toBe(id);
   });
   it('has definitions, labels, parameter validation and deliberate result compaction for every tool', () => {
-    const names = getChatToolDefinitions('Find an open source method', false, false, false, 0, false, false, '', false, false, false, true).map(t => t.function.name);
+    const names = getChatToolDefinitions('Find an open source method', false, true, 0, false, false, '', false, false, false, true).map(t => t.function.name);
     for (const name of GITHUB_SKILL_TOOL_NAMES) { expect(names).toContain(name); expect(getChatToolLabel(name)).not.toBe('执行工具'); }
     const inspection = makeSkillInspectionFixture();expect(compactChatToolResult('inspect_github_skill', inspection)).toMatchObject({ commit, candidates: [{ id, fileCount: 3, fileListPartial: false }] });
     expect(compactChatToolResult('read_skill_resource', { content: text })).toEqual({ content: text });

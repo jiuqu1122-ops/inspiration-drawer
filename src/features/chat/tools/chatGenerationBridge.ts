@@ -1,5 +1,6 @@
 import type { CanvasAiGeneratedOutput, CanvasImageItem } from '../../canvasModel';
 import { parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
+import { ChatCloudVideoFailed, imageOnlyVideoModel } from './chatLocalVideo';
 import { createChatId } from '../model/chatTypes';
 
 type ChatMediaToolName = 'generate_image' | 'edit_image' | 'generate_video';
@@ -66,6 +67,9 @@ export const runChatMediaGeneration = async (input: {
     referenceItems.map(item => item.id),
     mediaType,
   );
+  if (mediaType === 'video' && imageOnlyVideoModel(input.args.model)) {
+    throw new ChatCloudVideoFailed('所选模型只支持图片，无法生成云视频。');
+  }
   const selectedModel = parseCanvasAiModelChoiceValue(String(input.args.model || '').trim());
   latestTarget = {
     ...latestTarget,
@@ -83,6 +87,7 @@ export const runChatMediaGeneration = async (input: {
       ...(String(input.args.aspectRatio || '').trim() ? { aspectRatio: String(input.args.aspectRatio).trim() } : {}),
       ...(String(input.args.quality || '').trim() ? { quality: String(input.args.quality).trim() } : {}),
       ...(String(input.args.resolution || '').trim() ? { resolution: String(input.args.resolution).trim() } : {}),
+      ...(mediaType === 'image' && input.args.outputFormat === 'gif' ? { outputFormat: 'gif' } : {}),
       ...(mediaType === 'image' && String(input.args.maskImage || '').trim() ? { maskImage: String(input.args.maskImage).trim() } : {}),
       ...(Number(input.args.count) > 0 ? { count: Math.min(4, Math.max(1, Math.round(Number(input.args.count)))) } : {}),
       ...(mediaType === 'video' && Number(input.args.duration) > 0 ? { duration: Number(input.args.duration) } : {}),
@@ -108,6 +113,9 @@ export const runChatMediaGeneration = async (input: {
     requireLocalImageOutputs: mediaType === 'image',
   });
   if (outputs.length === 0) {
+    if (mediaType === 'video' && latestTarget.ai?.status === 'error') {
+      throw new ChatCloudVideoFailed(latestTarget.ai.error || '云视频生成已结束，未生成可用视频。');
+    }
     throw new Error(mediaType === 'video' ? '视频生成没有返回可用结果' : '图片生成没有返回可用结果');
   }
   return {

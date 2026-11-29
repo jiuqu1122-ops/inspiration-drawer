@@ -5,7 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke, convertFileSrc: (path: string) 
 import { generateCanvasAiProviderImages } from './canvasAiImage';
 
 const generate = () => generateCanvasAiProviderImages({
-  cloudWallet: true, provider: 'new-api', apiKey: '', model: 'seedream-5.0-pro', prompt: 'fixture',
+  cloudWallet: true, provider: 'new-api', model: 'seedream-5.0-pro', prompt: 'fixture',
   clientRequestId: 'image-failure-fixture', count: 1,
 });
 const postCount = () => invoke.mock.calls.filter(call => call[0] === 'generate_cloud_images').length;

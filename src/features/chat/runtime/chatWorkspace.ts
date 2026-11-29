@@ -1,0 +1,62 @@
+import { invoke } from '@tauri-apps/api/core';
+import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
+import { isReadOnlyDrawerAction } from '../tools/dshDrawerActions';
+import { READ_CHAT_ATTACHMENT } from '../attachments/chatAttachmentPages';
+import { isDshInstalledPluginTool, isDshPluginManagementTool } from '../tools/dshInstalledPlugins';
+
+export type WorkspacePermission = 'read_only' | 'workspace' | 'full';
+export type WorkspacePreferences = { mode: 'standard' | 'creator'; planning: boolean; goal: string };
+export const defaultWorkspacePreferences: WorkspacePreferences = { mode: 'standard', planning: false, goal: '' };
+
+const key = (id: string) => `drawer_chat_workspace_v1:${id}`;
+
+export function readWorkspacePreferences(id: string): WorkspacePreferences {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key(id)) || 'null');
+    if (saved) return {
+      mode: saved.mode === 'creator' ? 'creator' : 'standard',
+      planning: saved.planning === true,
+      goal: typeof saved.goal === 'string' ? saved.goal.slice(0, 4000) : '',
+    };
+  } catch { /* The initial workspace needs no saved preferences. */ }
+  return defaultWorkspacePreferences;
+}
+
+export function saveWorkspacePreferences(id: string, preferences: WorkspacePreferences) {
+  localStorage.setItem(key(id), JSON.stringify(preferences));
+}
+
+export function getWorkspacePermission(conversationId: string, permission?: WorkspacePermission) {
+  return invoke<WorkspacePermission>('desktop_harness_permission', { conversationId, permission });
+}
+
+export async function resolveWorkspacePermission(id: string, planning: boolean): Promise<WorkspacePermission> {
+  if (planning) return 'read_only';
+  try { return await getWorkspacePermission(id) || 'workspace'; }
+  catch { return 'read_only'; }
+}
+
+const inspectionTools = new Set([
+  CHAT_TASK_PLAN_TOOL, READ_CHAT_ATTACHMENT, 'web_search', 'list_workflows', 'search_github_skills', 'inspect_github_skill',
+  'list_installed_skills', 'search_skill_resources', 'read_skill_resource',
+]);
+
+export function workspaceAllowsTool(name: string, args: Record<string, unknown> | undefined, permission: WorkspacePermission) {
+  if (permission === 'full') return true;
+  if (name === 'local_computer') return false;
+  if (/^mcp__/.test(name)) return false;
+  if (isDshInstalledPluginTool(name)) return permission === 'workspace' && !isDshPluginManagementTool(name);
+  if (name === 'local_project') return !args || ['list', 'read', ...(permission === 'workspace' ? ['mkdir', 'write', 'replace', 'insert', 'run'] : [])].includes(String(args.operation));
+  if (name === 'desktop_control') return !args || ['get_capabilities', 'list_apps', 'list_windows', 'observe', 'list_actions', 'screenshot'].includes(String(args.operation));
+  return permission === 'workspace' || inspectionTools.has(name) || isReadOnlyDrawerAction(name);
+}
+
+export function workspaceInstructions(preferences: WorkspacePreferences, permission: WorkspacePermission) {
+  return [
+    preferences.planning && '计划模式已开启。可以调查并给出可执行计划，等待用户退出计划模式再执行。',
+    permission === 'read_only' && '本轮仅允许查询和检查。不得修改项目、操控应用、生成付费素材或执行工作流。',
+    permission === 'workspace' && '项目 PowerShell 命令使用 DSH 工作区沙盒。收到沙盒拒绝时说明受限路径，继续完成权限内的步骤。',
+    preferences.mode === 'creator' && '创造模式。用户要求构建扩展、界面或自动化时，先检查绑定的项目，再实现并验证。可以编写插件源码、可复用的灵感抽屉智能体和工作流。区分本地交付的源码与已加载运行的插件，遵守会话权限。',
+    preferences.goal && `用户为当前会话设置的长期目标\n${preferences.goal}`,
+  ].filter(Boolean).join('\n');
+}

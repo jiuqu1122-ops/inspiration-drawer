@@ -1,0 +1,72 @@
+import { READ_CHAT_ATTACHMENT } from '../attachments/chatAttachmentPages';
+import { SEARCH_CHAT_AGENT_KNOWLEDGE } from '../skills/chatAgentKnowledge';
+import { parseChatToolResult, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
+import { CREATE_DSH_PLUGIN, isInternalPluginRepair, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
+
+export const readOnlyRetryTools = new Set([READ_CHAT_ATTACHMENT, SEARCH_CHAT_AGENT_KNOWLEDGE, 'web_search', 'search_github_skills', 'inspect_github_skill', 'list_workflows', 'canvas_get_context', 'app_get_context']);
+const retryBookkeeping = new Set(['todo_write', 'finish_task']);
+const terminalRead = (call: ChatToolCall) => (readOnlyRetryTools.has(call.toolName) || retryBookkeeping.has(call.toolName))
+  && ['completed', 'error', 'cancelled'].includes(call.status);
+
+export type AgentCreationRetry = { kind: 'agent-creation'; name: string; draft: Record<string, unknown> };
+export type ChatRetryConfirmation = 'upstream' | 'tool-effects';
+export type ChatRetryScope = 'regenerate' | 'read-only' | 'agent-creation' | 'plugin-draft' | AgentCreationRetry;
+type RetryAction = { kind: 'regenerate'; confirmation?: ChatRetryConfirmation }
+  | { kind: 'read-only' | 'plugin-draft' } | AgentCreationRetry;
+
+function canRetryPluginDraft(call: ChatToolCall) {
+  if (call.toolName !== CREATE_DSH_PLUGIN) return false;
+  if (isInternalPluginRepair(call)) return true;
+  const receipt = parseChatToolResult(call.resultJson ?? '') as { saved?: unknown } | null;
+  return call.status === 'completed' && receipt?.saved === true;
+}
+
+export function getChatRetryAction(message: ChatMessage, desktop: boolean, pluginAuthoring = desktop): RetryAction | undefined {
+  if (message.role !== 'assistant' || message.status === 'streaming') return;
+  if (message.status === 'error' && /\bUPSTREAM_RESULT_UNKNOWN\b/.test(message.content)) {
+    return { kind: 'regenerate', confirmation: 'upstream' };
+  }
+  const calls = message.toolCalls;
+  if (pluginAuthoring && (message.status === 'completed' || message.status === 'error')
+    && calls.some(canRetryPluginDraft) && calls.every(call => terminalRead(call) || canRetryPluginDraft(call))) return { kind: 'plugin-draft' };
+  if (desktop && calls.some(call => readOnlyRetryTools.has(call.toolName)) && calls.every(terminalRead)) return { kind: 'read-only' };
+  if (desktop && message.status === 'error') {
+    const attempts = calls.filter(call => call.toolName === 'create_agent');
+    if (attempts.length && calls.every(call => terminalRead(call) || (call.toolName === 'create_agent' && call.status === 'error'))) {
+      const drafts = attempts.map(call => parseChatToolResult(call.argumentsJson) as Record<string, unknown> | null);
+      const draft = drafts[drafts.length - 1];
+      const name = typeof draft?.name === 'string' ? draft.name.trim() : '';
+      // The library already checks this name before creating anything. Restrict
+      // recovery to exactly that target, even if the previous save outcome is unknown.
+      if (draft && name && name.length <= 80 && typeof draft.description === 'string' && draft.description.trim()
+        && typeof draft.instructions === 'string' && draft.instructions.trim()
+        && Array.isArray(draft.triggers) && draft.triggers.length && draft.triggers.every(trigger => typeof trigger === 'string' && trigger.trim())
+        && drafts.every(prior => typeof prior?.name === 'string'
+        && prior.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase())) return { kind: 'agent-creation', name, draft };
+    }
+  }
+  return calls.every(terminalRead) ? { kind: 'regenerate' } : { kind: 'regenerate', confirmation: 'tool-effects' };
+}
+
+export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessage, desktop: boolean, pluginAuthoring = desktop) {
+  let action = getChatRetryAction(assistant, desktop, pluginAuthoring);
+  if (!action) return;
+  const index = history.indexOf(assistant);
+  if (index < 0) return;
+  const preceding = history.slice(0, index);
+  const original = [...preceding].reverse().find(message => message.role === 'user' && !message.id.startsWith('chat-user-steering-'));
+  if (!original) return;
+  const additions: string[] = [];
+  for (const message of history.slice(index + 1)) {
+    if (!message.id.startsWith('chat-user-steering-')) break;
+    additions.push(message.content);
+  }
+  const isLatest = index + additions.length === history.length - 1;
+  const user = additions.length ? { ...original, content: [original.content, ...additions].join('\n') } : original;
+  const requestedAgent = isLatest && (action.kind === 'agent-creation' || action.kind === 'read-only')
+    && (isChatAgentCreationRequest(user.content) || isChatAgentCreationFollowup(preceding, user.content));
+  if (action.kind === 'agent-creation' && !requestedAgent) action = { kind: 'regenerate', confirmation: 'tool-effects' };
+  const replaceFailedReply = assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT;
+  return { action, user, requestedAgent, replaceFailedReply, isLatest };
+}

@@ -1,4 +1,4 @@
-Var ExistingInstallBeforeCopy
+﻿Var ExistingInstallBeforeCopy
 
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $ExistingInstallBeforeCopy 0
@@ -7,6 +7,8 @@ Var ExistingInstallBeforeCopy
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; The stable uninstall key also identifies the existing installation on updates.
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "灵感harness"
   ${If} $ExistingInstallBeforeCopy = 1
     FileOpen $0 "$INSTDIR\.inspiration-drawer-post-install" w
     FileWrite $0 "1"

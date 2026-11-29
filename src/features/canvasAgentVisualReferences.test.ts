@@ -16,7 +16,6 @@ describe('prepareAgentVisualReferences', () => {
     const toModelDataUrl = vi.fn(async () => 'data:image/jpeg;base64,unused');
 
     const result = await prepareAgentVisualReferences([reference()], {
-      provider: 'openai-compatible',
       toModelDataUrl,
     });
 
@@ -30,7 +29,6 @@ describe('prepareAgentVisualReferences', () => {
     const result = await prepareAgentVisualReferences([
       reference({ outputId: 'generated-output-1' }),
     ], {
-      provider: 'openai-compatible',
       toModelDataUrl,
     });
 
@@ -42,25 +40,23 @@ describe('prepareAgentVisualReferences', () => {
     const result = await prepareAgentVisualReferences([
       reference({ outputId: 'generated-output-1' }),
     ], {
-      provider: 'openai-compatible',
       toModelDataUrl: async () => { throw new Error('download timed out'); },
     });
 
     expect(result).toEqual([]);
   });
 
-  it('keeps local paths for Codex references', async () => {
+  it('omits a local reference when its pixels cannot be prepared for the wallet model', async () => {
     const localReference = reference({
       source: 'asset://localhost/reference.png',
       path: 'E:\\images\\reference.png',
     });
 
     const result = await prepareAgentVisualReferences([localReference], {
-      provider: 'codex',
       toModelDataUrl: async () => '',
     });
 
-    expect(result).toEqual([localReference]);
+    expect(result).toEqual([]);
   });
 
   it('supports up to nine prepared references for Seedance analysis', async () => {
@@ -70,7 +66,6 @@ describe('prepareAgentVisualReferences', () => {
     }));
 
     const result = await prepareAgentVisualReferences(references, {
-      provider: 'openai-compatible',
       maxReferences: 9,
       toModelDataUrl: async () => '',
     });

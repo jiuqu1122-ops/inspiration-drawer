@@ -1,6 +1,8 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { CanvasGeneratorControls } from '../../../components/CanvasGeneratorControls';
+import { canvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { CanvasNode } from './CanvasNode';
 import { buildCanvasNodeViewModel } from '../canvasNodeViewModel';
 import type { CanvasImageItem } from '../../canvasModel';
@@ -42,15 +44,34 @@ function scenario(capabilities: AiModelCapabilities = {}, options: { route?: AiM
   return { target, scope, element, html: () => renderToStaticMarkup(element()) };
 }
 
-function findButton(element: ReactElement, label: string): ReactElement<Record<string, any>> | undefined {
-  if (element.type === 'button' && (element.props as Record<string, unknown>)['aria-label'] === label) return element as ReactElement<Record<string, any>>;
+function findElement(element: ReactElement, matches: (element: ReactElement) => boolean): ReactElement<Record<string, any>> | undefined {
+  if (matches(element)) return element as ReactElement<Record<string, any>>;
   for (const child of Children.toArray((element.props as { children?: ReactNode }).children)) {
     if (!isValidElement(child)) continue;
-    const found = findButton(child, label);
+    const found = findElement(child, matches);
     if (found) return found;
   }
   return undefined;
 }
+
+const findButton = (element: ReactElement, label: string) => findElement(element, child => (
+  child.type === 'button' && (child.props as Record<string, unknown>)['aria-label'] === label
+));
+
+describe('image output format controls', () => {
+  it('offers GIF only for a public model that lists it and preserves an existing GIF selection', () => {
+    const state = scenario({ supportedOutputFormats: ['jpg', 'png', 'gif'] });
+    state.target.ai!.outputFormat = 'gif';
+    const view = buildCanvasNodeViewModel(state.scope, state.target);
+    expect(view.canvasAiOutputFormat).toBe('gif');
+    const controls = findElement(state.element(), child => child.type === CanvasGeneratorControls);
+    expect(controls?.props.outputFormatOptions).toEqual([
+      { value: 'jpg', label: 'JPG' }, { value: 'png', label: 'PNG' }, { value: 'gif', label: 'GIF' },
+    ]);
+    const still = scenario({ supportedOutputFormats: ['jpg', 'png'] });
+    expect(buildCanvasNodeViewModel(still.scope, still.target).canvasAiOutputFormatOptions.map(option => option.value)).toEqual(['jpg', 'png']);
+  });
+});
 
 describe('image reference capability controls', () => {
   it.each([
@@ -84,9 +105,29 @@ describe('image reference capability controls', () => {
     expect(state.scope.openCanvasReferenceAddMenu).toHaveBeenCalledExactlyOnceWith('generator');
   });
 
-  it('keeps the legacy default and local provider controls', () => {
+  it('keeps existing references editable and requires a new wallet selection for historical routes', () => {
     expect(scenario().html()).toContain('aria-label="添加参考图"');
-    expect(scenario({ supportsReferenceImages: false, maxReferenceImages: 0 }, { local: true }).html()).toContain('aria-label="添加参考图"');
+    const history = scenario({ supportsReferenceImages: false, maxReferenceImages: 0 }, { local: true });
+    expect(history.html()).toContain('aria-label="添加参考图"');
+    expect(history.html()).toContain('请选择钱包模型');
+    expect(history.html()).toMatch(/<button[^>]*data-canvas-run-control="true"[^>]* disabled(?:=""| )/u);
+    history.target.ai!.credentialSource = 'wallet';
+    expect(history.html()).toContain('请选择钱包模型');
+    const walletChoice = canvasAiModelChoiceValue('wallet', 'new-api', 'configured-image');
+    const persistChoice = vi.fn((_id: string, patch: Partial<NonNullable<CanvasImageItem['ai']>>) => {
+      Object.assign(history.target.ai!, patch);
+    });
+    Object.assign(history.scope, {
+      canvasAiUnifiedImageModelOptions: [{ value: walletChoice, label: 'Wallet image model' }],
+      updateCanvasAiGeneratorData: persistChoice,
+    });
+    const selector = findElement(history.element(), element => element.type === CanvasGeneratorControls);
+    expect(selector?.props.modelValue).toBe('');
+    selector!.props.onModelChange(walletChoice);
+    expect(persistChoice).toHaveBeenCalledOnce();
+    expect(history.target.ai).toMatchObject({ model: 'configured-image', credentialSource: 'wallet' });
+    expect(history.html()).not.toContain('请选择钱包模型');
+    expect(history.html()).not.toMatch(/<button[^>]*data-canvas-run-control="true"[^>]* disabled(?:=""| )/u);
   });
 
   it('restores the entry on the same node when the refreshed catalog enables five references', () => {

@@ -1,6 +1,6 @@
 import { htmlCodeArtifactId, isHtmlLanguage } from '../html/chatHtmlArtifacts';
 import { Check, Copy, PanelsTopLeft } from 'lucide-react';
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { useChatLinkNavigation } from './chatLinkNavigation';
 import { isValidElement, memo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
@@ -53,13 +53,17 @@ const isSafeExternalUrl = (value?: string) => {
   }
 };
 
-export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml }: { content: string; messageId?: string; onPreviewHtml?: (id: string) => void }) {
+export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument }: {
+  content: string; messageId?: string; onPreviewHtml?: (id: string) => void; localDocument?: boolean;
+}) {
+  const openLink = useChatLinkNavigation();
   return (
     <div className="chat-markdown">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkBreaks]}
         skipHtml
         components={{
+          ...(localDocument ? { img: ({ alt }: { alt?: string }) => alt ? <span>{alt}</span> : null } : {}),
           a: ({ href, children }) => isSafeExternalUrl(href) ? (
             <a
               href={href}
@@ -68,7 +72,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                void openUrl(href!);
+                openLink(href!);
               }}
             >
               {children}
@@ -79,10 +83,11 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
             <code className={['chat-markdown__code', className].filter(Boolean).join(' ')}>{children}</code>
           ),
           table: ({ children }) => (
-            <div className="chat-markdown__table-wrap">
+            <div className="chat-markdown__table-wrap" role="region" aria-label="回复表格" tabIndex={0}>
               <table>{children}</table>
             </div>
           ),
+          th: ({ children, style, align }) => <th scope="col" style={{ ...style, textAlign: align && align !== 'char' ? align : style?.textAlign }}>{children}</th>,
         }}
       >
         {content}

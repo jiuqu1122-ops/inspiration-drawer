@@ -1,5 +1,4 @@
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
-import { emitTo } from '@tauri-apps/api/event';
 import { open,save } from '@tauri-apps/plugin-dialog';
 import React from 'react';
 import { moveAssetsFromFolders } from '../../../services/assetsApi';
@@ -14,7 +13,7 @@ import { normalizeLocalDragPath } from '../../../utils/localMediaPaths';
 import { getDurableAiMediaSource } from '../../aiImageResultRecovery';
 import { isCanvasAiGeneratedType,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
 import { type CanvasImageItem } from '../../canvasModel';
-import { getNameFromUrl,normalizeDraggedUrl } from '../../dragData';
+import { DRAWER_ITEM_DRAG_TYPE, getNameFromUrl,normalizeDraggedUrl } from '../../dragData';
 import { getDrawerExternalDragCacheCandidates,getDrawerExternalDragLocalCandidates } from '../../drawerExternalDrag';
 import { getDrawerFolderDeletionPlan,normalizeDrawerFolders } from '../../folderModel';
 
@@ -232,9 +231,6 @@ export const addWebImageUrlImpl = (ctx: Pick<drawerAssetsActionContext, 'activeF
         invalidateDrawerAssetQueryForImport();
         setItems(prev => prev.map(item => item.id === itemId ? cachedItem : item));
         enqueueAutoAiTaggingForItems([cachedItem]);
-        if (captureMetadata.dragId) {
-          void emitTo('edge', 'browser-extension-image-save-succeeded', { dragId: captureMetadata.dragId });
-        }
         showToast('网页图片已缓存');
       })
       .catch((err) => {
@@ -242,9 +238,6 @@ export const addWebImageUrlImpl = (ctx: Pick<drawerAssetsActionContext, 'activeF
         console.warn('网页图片缓存失败:', err);
         if (captureMetadata.captureSource === 'browser-extension') {
           setItems(prev => prev.filter(item => item.id !== itemId));
-          if (captureMetadata.dragId) {
-            void emitTo('edge', 'browser-extension-image-save-failed', { dragId: captureMetadata.dragId });
-          }
           showToast('网页图片保存失败');
           return;
         }
@@ -310,16 +303,10 @@ export const importBrowserExtensionImageToDrawerImpl = async (ctx: Pick<drawerAs
       setActiveTab('image');
       setIsOpen(true);
       enqueueAutoAiTaggingForItems([item]);
-      if (captureMetadata.dragId) {
-        void emitTo('edge', 'browser-extension-image-save-succeeded', { dragId: captureMetadata.dragId });
-      }
       showToast('网页图片已保存');
     } catch (error) {
       console.warn('browser extension image save failed:', error);
       setItems(items => items.filter(item => item.id !== itemId));
-      if (captureMetadata.dragId) {
-        void emitTo('edge', 'browser-extension-image-save-failed', { dragId: captureMetadata.dragId });
-      }
       showToast('网页图片保存失败');
       throw error;
     }
@@ -386,15 +373,9 @@ export const importBrowserExtensionImageToCanvasImpl = async (ctx: Pick<drawerAs
       if (appendCanvasItems([canvasItem], '添加网页图片到画布', false) === 0) {
         throw new Error('画布没有接收网页图片');
       }
-      if (captureMetadata.dragId) {
-        void emitTo('edge', 'browser-extension-image-save-succeeded', { dragId: captureMetadata.dragId });
-      }
       showToast('网页图片已保存到画布');
     } catch (error) {
       console.warn('browser extension canvas image save failed:', error);
-      if (captureMetadata.dragId) {
-        void emitTo('edge', 'browser-extension-image-save-failed', { dragId: captureMetadata.dragId });
-      }
       showToast('网页图片保存失败');
       throw error;
     }
@@ -550,12 +531,12 @@ export const moveDrawerFoldersToParentImpl = async (ctx: Pick<drawerAssetsAction
 
 };
 
-export const handleFolderContextMenuImpl = (ctx: Pick<drawerAssetsActionContext, 'getFolderActionIds' | 'lastSelectedFolderIdRef' | 'setFolderContextMenu' | 'setSelectedFolderIds'>, event: React.MouseEvent, folderId: string) => {
+export const handleFolderContextMenuImpl = (ctx: Pick<drawerAssetsActionContext, 'getFolderActionIds' | 'lastSelectedFolderIdRef' | 'setFolderContextMenu' | 'setSelectedFolderIds'>, event: React.MouseEvent, folderId: string, anchor?: HTMLElement) => {
   const { getFolderActionIds, lastSelectedFolderIdRef, setFolderContextMenu, setSelectedFolderIds } = ctx;
     event.preventDefault();
     event.stopPropagation();
     const target = event.target as HTMLElement | null;
-    if (target?.closest('[data-folder-control="true"], input, textarea, select')) {
+    if (!anchor && target?.closest('[data-folder-control="true"], input, textarea, select')) {
       return;
     }
     const actionIds = getFolderActionIds(folderId);
@@ -563,7 +544,8 @@ export const handleFolderContextMenuImpl = (ctx: Pick<drawerAssetsActionContext,
       setSelectedFolderIds([folderId]);
       lastSelectedFolderIdRef.current = folderId;
     }
-    setFolderContextMenu({ x: event.clientX, y: event.clientY, folderId });
+    const rect = anchor?.getBoundingClientRect();
+    setFolderContextMenu({ x: rect?.left ?? event.clientX, y: rect ? rect.bottom + 3 : event.clientY, folderId });
 
 };
 
@@ -629,7 +611,7 @@ export const getDraggedDrawerItemIdImpl = (ctx: Pick<drawerAssetsActionContext, 
   const { draggingItemIdRef } = ctx;
     if (!dt) return draggingItemIdRef.current || '';
     return (
-      dt.getData('application/drawer-item-id') ||
+      dt.getData(DRAWER_ITEM_DRAG_TYPE) ||
       dt.getData('application/x-drawer-item-id') ||
       dt.getData('text/plain') ||
       draggingItemIdRef.current ||

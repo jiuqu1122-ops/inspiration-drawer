@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { resolveImageModelCapabilities } from './aiModelCapabilities';
 import {
   CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES,
   CANVAS_AI_IMAGE_TASK_TIMEOUT_MS,
@@ -18,7 +20,8 @@ import {
   collectVideoStrings,
   getCloudWalletVideoDeliveredResults,
   selectCloudWalletVideoTaskPayload,
-  executeNewApiImageProtocol,
+  generateCanvasAiProviderImages,
+  generateCanvasAiProviderVideos,
   formatNewApiImageProtocolError,
   getCanvasAiImageModelFamily,
   getCanvasAiImageOutputConcurrency,
@@ -93,6 +96,105 @@ import {
   supportsCanvasAiTransparentPng,
   supportsCanvasAiImageResolution,
 } from './canvasAiImage';
+
+describe('wallet-only canvas generation entry points', () => {
+  const invoke = vi.fn<(command: string, args: unknown) => unknown>();
+  const fetch = vi.fn();
+  const refs = [
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC',
+    'https://reference.example/scene.png',
+  ];
+  const obsolete = {
+    apiKey: 'fixture-only',
+    endpoint: 'https://custom.invalid',
+    headers: { 'X-Old-Token': 'fixture' },
+    providerRuntime: { custom: { apiKey: 'candidate-key', endpoint: 'https://candidate.invalid' } },
+  };
+  beforeEach(() => {
+    invoke.mockReset().mockImplementation(command => { throw new Error(`Unexpected native command: ${command}`); });
+    fetch.mockReset().mockRejectedValue(new Error('Unexpected network request'));
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout, clearTimeout, crypto: globalThis.crypto });
+    vi.stubGlobal('fetch', fetch);
+    mockIPC(invoke);
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    clearMocks();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each(['custom', 'openai-compatible', 'new-api', 'xais-chat', 'mikoto', 'bigmodel', 'minimax'] as const)(
+    'rejects a stale %s image/video request before issuing any IPC or preparing candidate references', async provider => {
+      const prepare = vi.fn();
+      const stale = { ...obsolete, provider, prompt: 'legacy submission', prepareInputImagesForCandidate: prepare,
+        providerCandidates: [{ provider, source: 'local' as const, model: 'old' }] };
+      for (const cloudWallet of [undefined, false]) {
+        await expect(generateCanvasAiProviderImages({ ...stale, cloudWallet })).rejects.toThrow('云钱包');
+        await expect(generateCanvasAiProviderVideos({ ...stale, cloudWallet })).rejects.toThrow('云钱包');
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+  it('sends image references and a stable request ID to the wallet once, with no personal transport settings', async () => {
+    invoke.mockResolvedValueOnce({ images: ['https://result.example/image.png'] });
+    const result = await generateCanvasAiProviderImages({ ...obsolete, provider: 'new-api', cloudWallet: true, model: 'public-sku',
+      prompt: '  组合参考图  ', clientRequestId: 'stable-image', inputImages: refs, count: 2, aspectRatio: '16:9' });
+    expect(result).toEqual(['https://result.example/image.png']);
+    expect(invoke).toHaveBeenCalledOnce();
+    const [[cmd, data]] = invoke.mock.calls;
+    expect(cmd).toBe('generate_cloud_images');
+    expect(JSON.parse(JSON.stringify(data)).request).toEqual({
+      clientRequestId: 'stable-image', model: 'public-sku', prompt: '组合参考图', inputImages: refs,
+      aspectRatio: '16:9', outputFormat: 'jpg', count: 2,
+    });
+  });
+
+  it('checks the mask capability and base image, then sends the supported edit through the wallet', async () => {
+    const base = { provider: 'new-api' as const, cloudWallet: true, prompt: '编辑', maskImage: refs[0] };
+    await expect(generateCanvasAiProviderImages({ ...base, inputImages: refs })).rejects.toThrow('未声明支持 Mask');
+    const edit = { ...base, imageCapabilities: resolveImageModelCapabilities({ canonical: { supportsMask: true, maxReferenceImages: 1 } }) };
+    await expect(generateCanvasAiProviderImages(edit)).rejects.toThrow('基础参考图');
+    await expect(generateCanvasAiProviderImages({ ...edit, inputImages: refs, imageCapabilities: { ...edit.imageCapabilities, referenceImageLimit: 0 } }))
+      .rejects.toThrow('基础参考图');
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce({ images: ['https://result.example/edit.png'], maskApplied: true });
+    await expect(generateCanvasAiProviderImages({ ...edit, inputImages: [refs[1]] })).resolves.toEqual(['https://result.example/edit.png']);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('generate_cloud_images', { request: expect.objectContaining({ inputImages: [refs[1]], maskImage: refs[0] }) });
+  });
+
+  it('preserves reference images, video and audio, then polls only the original wallet video task', async () => {
+    const video = 'https://reference.example/clip.mp4', audio = 'https://reference.example/sound.wav';
+    const delivered = 'https://api.unmind.art/v1/ai/video-results/current.mp4';
+    invoke.mockResolvedValueOnce({ results: [{ taskId: 'current', status: 'processing' }] })
+      .mockResolvedValueOnce({ task_id: 'current', status: 'succeeded', walletVideoResults: [delivered] });
+    const result = generateCanvasAiProviderVideos({ ...obsolete, cloudWallet: true, provider: 'xais-chat', model: 'seedance2',
+      clientRequestId: 'stable-video', prompt: '镜头运动', inputMode: 'REF', inputImages: refs, inputVideos: [video], inputAudios: [audio], duration: 5 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(result).resolves.toEqual([delivered]);
+    const calls = JSON.parse(JSON.stringify(invoke.mock.calls));
+    expect(calls).toEqual([
+      ['generate_cloud_videos', { request: { clientRequestId: 'stable-video', model: 'seedance2', prompt: '镜头运动', inputImages: refs,
+        inputVideos: [video], inputAudios: [audio], aspectRatio: '16:9', inputMode: 'REF', duration: 5, count: 1 } }],
+      ['get_cloud_video_status', { taskId: 'current', clientRequestId: 'stable-video' }],
+    ]);
+  });
+
+  it('never switches a rejected wallet task to a configured local candidate', async () => {
+    invoke.mockRejectedValue(new Error('insufficient_credits'));
+    const request = { ...obsolete, cloudWallet: true, provider: 'custom' as const, prompt: 'create',
+      providerCandidates: [{ source: 'local' as const, provider: 'custom' as const, model: 'local' }] };
+    await expect(generateCanvasAiProviderImages(request)).rejects.toThrow('insufficient_credits');
+    await expect(generateCanvasAiProviderVideos(request)).rejects.toThrow('insufficient_credits');
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(['generate_cloud_images', 'generate_cloud_videos']);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
 
 describe('wallet provider protocol compatibility', () => {
   it('omits newer channel labels from the legacy image request provider field', () => {
@@ -1016,73 +1118,7 @@ describe('NewAPI image protocol errors', () => {
       .toBe('上游渠道暂时不可用（chat/completions，HTTP 502），请稍后手动重试。');
   });
 
-  it('does not call images/edits after chat/completions returns 502', async () => {
-    let chatCalls = 0;
-    let editCalls = 0;
-    await expect(executeNewApiImageProtocol('chat_completions', [], {
-      ensureReferencesReady: async () => ({ readyDurationMs: 0, referenceHosts: [] }),
-      chatCompletions: async () => {
-        chatCalls += 1;
-        throw new Error('HTTP 502 bad gateway');
-      },
-      imagesEdits: async () => {
-        editCalls += 1;
-        return {};
-      },
-      imagesGenerations: async () => ({}),
-    })).rejects.toThrow('HTTP 502');
-    expect(chatCalls).toBe(1);
-    expect(editCalls).toBe(0);
-  });
 
-  it('does not retry images/edits after a 502', async () => {
-    let editCalls = 0;
-    await expect(executeNewApiImageProtocol('images_edits', [], {
-      ensureReferencesReady: async () => ({ readyDurationMs: 0, referenceHosts: [] }),
-      chatCompletions: async () => ({}),
-      imagesEdits: async () => {
-        editCalls += 1;
-        throw new Error('HTTP 502 bad gateway');
-      },
-      imagesGenerations: async () => ({}),
-    })).rejects.toThrow('HTTP 502');
-    expect(editCalls).toBe(1);
-  });
-
-  it('does not submit a paid request while a Cloudflare reference URL is unready', async () => {
-    let submitCalls = 0;
-    await expect(executeNewApiImageProtocol('chat_completions', ['https://ref.trycloudflare.com/a.png'], {
-      ensureReferencesReady: async () => {
-        throw new Error('reference not ready');
-      },
-      chatCompletions: async () => {
-        submitCalls += 1;
-        return {};
-      },
-      imagesEdits: async () => ({}),
-      imagesGenerations: async () => ({}),
-    })).rejects.toThrow('reference not ready');
-    expect(submitCalls).toBe(0);
-  });
-
-  it('submits exactly once after the reference URL is ready', async () => {
-    let submitCalls = 0;
-    const result = await executeNewApiImageProtocol<{ readyDurationMs: number; referenceHosts: string[] }>(
-      'images_generations',
-      ['https://ref.trycloudflare.com/a.png'],
-      {
-        ensureReferencesReady: async () => ({ readyDurationMs: 420, referenceHosts: ['ref.trycloudflare.com'] }),
-        chatCompletions: async () => ({ readyDurationMs: 0, referenceHosts: [] }),
-        imagesEdits: async () => ({ readyDurationMs: 0, referenceHosts: [] }),
-        imagesGenerations: async (readiness) => {
-          submitCalls += 1;
-          return readiness;
-        },
-      },
-    );
-    expect(submitCalls).toBe(1);
-    expect(result.readyDurationMs).toBe(420);
-  });
 });
 
 describe('NewAPI video routing', () => {

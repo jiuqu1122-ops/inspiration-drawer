@@ -2,7 +2,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { PhysicalPosition } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { cursorPosition } from '@tauri-apps/api/window';
-import { routeChatLocalPathDrop } from '../../chat/attachments/chatLocalFileAttachments';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import { BufferItem } from '../../../types';
@@ -10,11 +9,10 @@ import type { WebImageCaptureMetadata } from '../../../types/webImageCollector';
 import type { VirtualDropPayload,VirtualDropUiJob } from '../../../types/virtualDrop';
 import { isCanvasTemplateJsonFileName } from '../../../utils/localMediaPaths';
 import { type CanvasImageItem } from '../../canvasModel';
+import { CHAT_ATTACHMENT_TARGET, routeChatAttachmentDrop, updateChatAttachmentHover } from '../../chat/attachments/chatLocalFileAttachments';
 import { getImageFileFromDataTransfer,getWebImageFromDataTransfer,normalizeDraggedUrl,readImageFileAsDataUrl } from '../../dragData';
-import { markLaunchIntroDoneThisPage } from '../../startup';
-import { type TriggerMode } from '../../triggerModel';
 
-type drawerAssetsEffectContext = { setVirtualDropJobs: React.Dispatch<React.SetStateAction<VirtualDropUiJob[]>>; showToast: (message: string) => void; appWindow: import('@tauri-apps/api/window').Window; lastCanvasDragClientRef: React.RefObject<{ x: number; y: number; } | null>; setExternalDragActive: (active: boolean) => void; isCanvasModeRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isAntiTouchMode: boolean; isOpen: boolean; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; triggerModeRef: React.RefObject<TriggerMode>; licenseGateActiveRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; showLaunchIntroRef: React.RefObject<boolean>; isSplashVisibleRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; lastAcceptedWebImageRef: React.RefObject<{ id: string; location: "drawer" | "canvas"; inline: boolean; at: number; } | null>; at: number; inline: boolean; supersededWebImageItemIdsRef: React.RefObject<Set<string>>; id: string; location: "canvas" | "drawer"; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; addCanvasWebImageUrl: (url: string, name?: string, client?: { x: number; y: number; }, fallbackUrls?: string[], captureMetadata?: WebImageCaptureMetadata) => Promise<void>; lastCanvasDropAtRef: React.RefObject<number>; addCanvasDroppedPaths: (paths: string[], client?: { x: number; y: number; }) => Promise<void>; addWebImageUrl: (url: string, name?: string, fallbackUrls?: string[], captureMetadata?: WebImageCaptureMetadata) => void; addDroppedPaths: (paths: string[]) => Promise<void>; lastWebImageDropAtRef: React.RefObject<number>; isPostInstallLaunchRef: React.RefObject<boolean>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; setShowLaunchIntro: React.Dispatch<React.SetStateAction<boolean>>; setIsSplashVisible: React.Dispatch<React.SetStateAction<boolean>>; };
+type drawerAssetsEffectContext = { setVirtualDropJobs: React.Dispatch<React.SetStateAction<VirtualDropUiJob[]>>; showToast: (message: string) => void; appWindow: import('@tauri-apps/api/window').Window; lastCanvasDragClientRef: React.RefObject<{ x: number; y: number; } | null>; setExternalDragActive: (active: boolean) => void; isCanvasModeRef: React.RefObject<boolean>; setIsOpen: React.Dispatch<React.SetStateAction<boolean>>; setIsPinned: React.Dispatch<React.SetStateAction<boolean>>; isPinnedRef: React.RefObject<boolean>; setDrawerState: React.Dispatch<React.SetStateAction<"closed" | "pre_open" | "open" | "closing">>; stateRef: React.RefObject<{ isOpen: boolean; isPinned: boolean; showTextInput: boolean; isSearchActive: boolean; isAntiTouchMode: boolean; }>; isAntiTouchMode: boolean; isOpen: boolean; drawerWidthRef: React.RefObject<number>; drawerHeightRef: React.RefObject<number>; licenseGateActiveRef: React.RefObject<boolean>; isMainWorkbenchActiveRef: React.RefObject<boolean>; showUpdateLogRef: React.RefObject<boolean>; lastAcceptedWebImageRef: React.RefObject<{ id: string; location: "drawer" | "canvas"; inline: boolean; at: number; } | null>; at: number; inline: boolean; supersededWebImageItemIdsRef: React.RefObject<Set<string>>; id: string; location: "canvas" | "drawer"; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>; addCanvasWebImageUrl: (url: string, name?: string, client?: { x: number; y: number; }, fallbackUrls?: string[], captureMetadata?: WebImageCaptureMetadata) => Promise<void>; lastCanvasDropAtRef: React.RefObject<number>; addCanvasDroppedPaths: (paths: string[], client?: { x: number; y: number; }) => Promise<void>; addWebImageUrl: (url: string, name?: string, fallbackUrls?: string[], captureMetadata?: WebImageCaptureMetadata) => void; addDroppedPaths: (paths: string[]) => Promise<void>; lastWebImageDropAtRef: React.RefObject<number>; isPostInstallLaunchRef: React.RefObject<boolean>; startupAutoCloseSuppressedRef: React.RefObject<boolean>; isPointerInsideDrawerRef: React.RefObject<boolean>; };
 
 export const runDrawerAssetsEffect01 = (ctx: Pick<drawerAssetsEffectContext, 'setVirtualDropJobs' | 'showToast'>) => {
   const { setVirtualDropJobs, showToast } = ctx;
@@ -93,16 +91,29 @@ export const runDrawerAssetsEffect01 = (ctx: Pick<drawerAssetsEffectContext, 'se
 
 };
 
-export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'addCanvasDroppedPaths' | 'addCanvasWebImageUrl' | 'addDroppedPaths' | 'addWebImageUrl' | 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'isSplashVisibleRef' | 'lastAcceptedWebImageRef' | 'lastCanvasDragClientRef' | 'lastCanvasDropAtRef' | 'licenseGateActiveRef' | 'setDrawerState' | 'setExternalDragActive' | 'setIsOpen' | 'setIsPinned' | 'setItems' | 'showLaunchIntroRef' | 'showUpdateLogRef' | 'stateRef' | 'supersededWebImageItemIdsRef' | 'triggerModeRef' | 'updateCanvasItemsImmediate'>) => {
-  const { addCanvasDroppedPaths, addCanvasWebImageUrl, addDroppedPaths, addWebImageUrl, appWindow, drawerHeightRef, drawerWidthRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, isSplashVisibleRef, lastAcceptedWebImageRef, lastCanvasDragClientRef, lastCanvasDropAtRef, licenseGateActiveRef, setDrawerState, setExternalDragActive, setIsOpen, setIsPinned, setItems, showLaunchIntroRef, showUpdateLogRef, stateRef, supersededWebImageItemIdsRef, triggerModeRef, updateCanvasItemsImmediate } = ctx;
+export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'addCanvasDroppedPaths' | 'addCanvasWebImageUrl' | 'addDroppedPaths' | 'addWebImageUrl' | 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'lastAcceptedWebImageRef' | 'lastCanvasDragClientRef' | 'lastCanvasDropAtRef' | 'licenseGateActiveRef' | 'setDrawerState' | 'setExternalDragActive' | 'setIsOpen' | 'setIsPinned' | 'setItems' | 'showUpdateLogRef' | 'stateRef' | 'supersededWebImageItemIdsRef' | 'updateCanvasItemsImmediate'>) => {
+  const { addCanvasDroppedPaths, addCanvasWebImageUrl, addDroppedPaths, addWebImageUrl, appWindow, drawerHeightRef, drawerWidthRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, lastAcceptedWebImageRef, lastCanvasDragClientRef, lastCanvasDropAtRef, licenseGateActiveRef, setDrawerState, setExternalDragActive, setIsOpen, setIsPinned, setItems, showUpdateLogRef, stateRef, supersededWebImageItemIdsRef, updateCanvasItemsImmediate } = ctx;
     let unlistenNativeDrop: (() => void) | undefined;
     let unlistenNativeDragEnter: (() => void) | undefined;
     let unlistenNativeDragLeave: (() => void) | undefined;
+    let dragHoverFrame = 0;
+    const updateNativeHover = (position: [number, number] | null) => {
+      cancelAnimationFrame(dragHoverFrame);
+      if (!position || stateRef.current.isAntiTouchMode) {
+        updateChatAttachmentHover();
+        return;
+      }
+      dragHoverFrame = requestAnimationFrame(() => {
+        const scale = window.devicePixelRatio || 1;
+        updateChatAttachmentHover({ x: position[0] / scale, y: position[1] / scale });
+      });
+    };
+    const unlistenNativeHover = listen<[number, number] | null>('native-drag-position', event => updateNativeHover(event.payload));
 
-    const readNativeDropClient = async (position?: [number, number] | null) => {
+    const readCurrentCanvasDropClient = async (dropPosition?: [number, number]) => {
       try {
         const [cursor, innerPosition, scaleFactor] = await Promise.all([
-          position ? Promise.resolve({ x: position[0], y: position[1] }) : cursorPosition(),
+          dropPosition ? { x: dropPosition[0], y: dropPosition[1] } : cursorPosition(),
           appWindow.innerPosition(),
           appWindow.scaleFactor(),
         ]);
@@ -114,7 +125,7 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
         lastCanvasDragClientRef.current = client;
         return client;
       } catch (_) {
-        return lastCanvasDragClientRef.current || undefined;
+        return dropPosition ? undefined : lastCanvasDragClientRef.current || undefined;
       }
     };
 
@@ -132,27 +143,37 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
         // 如果抽屉已经打开/钉住，说明用户可能已经把它拖到别的位置了。
         // 不再调用后端 open_drawer，避免外部拖入文件时把窗口重新吸附回屏幕右侧。
         if (!stateRef.current.isOpen && !isPinnedRef.current) {
-          invoke('open_drawer', { width: drawerWidthRef.current, height: drawerHeightRef.current, mode: triggerModeRef.current }).catch(() => {});
+          invoke('open_drawer', { width: drawerWidthRef.current, height: drawerHeightRef.current }).catch(() => {});
         }
       }
     }).then(f => unlistenNativeDragEnter = f);
 
     listen('native-drag-leave', () => {
+      updateNativeHover(null);
       setExternalDragActive(false);
       if (isCanvasModeRef.current) return;
-      if (!licenseGateActiveRef.current && !isPinnedRef.current && !isMainWorkbenchActiveRef.current && !showLaunchIntroRef.current && !isSplashVisibleRef.current && !showUpdateLogRef.current) setIsOpen(false);
+      if (!licenseGateActiveRef.current && !isPinnedRef.current && !isMainWorkbenchActiveRef.current && !showUpdateLogRef.current) setIsOpen(false);
     }).then(f => unlistenNativeDragLeave = f);
 
     listen('native-drop', async (event: any) => {
+      updateNativeHover(null);
       setExternalDragActive(false);
       if (stateRef.current.isAntiTouchMode) return;
       const payload = event.payload as {
         source?: string;
-        drop_position?: [number, number] | null;
         paths?: string[];
         web_images?: { url?: string; name?: string; fallback_urls?: string[] }[];
         texts?: string[];
+        drop_position?: [number, number];
       };
+
+      const webImages = Array.isArray(payload.web_images) ? payload.web_images.filter(image => image?.url) : [];
+      const paths = Array.isArray(payload.paths) ? payload.paths : [];
+      const client = payload.source?.split('/')[0] === 'main' && payload.drop_position
+        ? await readCurrentCanvasDropClient(payload.drop_position) : undefined;
+      if (client && routeChatAttachmentDrop(client, {
+        paths, imageUrls: webImages.map(image => image.url as string),
+      })) return;
 
       const isVirtualWebFallback = payload.source?.endsWith('/web-fallback') === true;
       if (isVirtualWebFallback && Array.isArray(payload.paths) && payload.paths.length > 0) {
@@ -169,28 +190,20 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
         }
       }
 
-      const webImages = Array.isArray(payload.web_images)
-        ? payload.web_images.filter(image => image?.url)
-        : [];
-      const localPaths = Array.isArray(payload.paths) ? payload.paths : [];
-      const client = (isCanvasModeRef.current || (payload.source === 'main' && localPaths.length > 0))
-        ? await readNativeDropClient(payload.drop_position)
-        : undefined;
-      if (payload.source === 'main' && webImages.length === 0 && routeChatLocalPathDrop(localPaths, client)) return;
-
       // 原生 OLE 拖网页图片时可能同时返回 paths + web_images。
       // 有 web_images 时只走网页图片缓存链路，避免把临时文件路径误加入抽屉。
       if (isCanvasModeRef.current) {
+        const canvasClient = client ?? await readCurrentCanvasDropClient();
         if (webImages.length > 0) {
           for (const image of webImages) {
-            void addCanvasWebImageUrl(image.url as string, image.name, client, image.fallback_urls);
+            void addCanvasWebImageUrl(image.url as string, image.name, canvasClient, image.fallback_urls);
           }
         } else if (Array.isArray(payload.paths) && payload.paths.length > 0) {
           if (
             Date.now() - lastCanvasDropAtRef.current < 700
             && !payload.paths.some(isCanvasTemplateJsonFileName)
           ) return;
-          void addCanvasDroppedPaths(payload.paths, client);
+          void addCanvasDroppedPaths(payload.paths, canvasClient);
         }
       } else if (webImages.length > 0) {
         for (const image of webImages) {
@@ -206,6 +219,8 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
     }).then(f => unlistenNativeDrop = f);
 
     return () => {
+      updateNativeHover(null);
+      void unlistenNativeHover.then(unlisten => unlisten()).catch(() => {});
       if (unlistenNativeDrop) unlistenNativeDrop();
       if (unlistenNativeDragEnter) unlistenNativeDragEnter();
       if (unlistenNativeDragLeave) unlistenNativeDragLeave();
@@ -213,8 +228,8 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
 };
 
-export const runDrawerAssetsEffect03 = (ctx: Pick<drawerAssetsEffectContext, 'addCanvasDroppedPaths' | 'addDroppedPaths' | 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'isSplashVisibleRef' | 'lastCanvasDragClientRef' | 'lastCanvasDropAtRef' | 'lastWebImageDropAtRef' | 'licenseGateActiveRef' | 'setDrawerState' | 'setExternalDragActive' | 'setIsOpen' | 'setIsPinned' | 'showLaunchIntroRef' | 'showUpdateLogRef' | 'stateRef' | 'triggerModeRef'>) => {
-  const { addCanvasDroppedPaths, addDroppedPaths, appWindow, drawerHeightRef, drawerWidthRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, isSplashVisibleRef, lastCanvasDragClientRef, lastCanvasDropAtRef, lastWebImageDropAtRef, licenseGateActiveRef, setDrawerState, setExternalDragActive, setIsOpen, setIsPinned, showLaunchIntroRef, showUpdateLogRef, stateRef, triggerModeRef } = ctx;
+export const runDrawerAssetsEffect03 = (ctx: Pick<drawerAssetsEffectContext, 'addCanvasDroppedPaths' | 'addDroppedPaths' | 'appWindow' | 'drawerHeightRef' | 'drawerWidthRef' | 'isCanvasModeRef' | 'isMainWorkbenchActiveRef' | 'isPinnedRef' | 'lastCanvasDragClientRef' | 'lastCanvasDropAtRef' | 'lastWebImageDropAtRef' | 'licenseGateActiveRef' | 'setDrawerState' | 'setExternalDragActive' | 'setIsOpen' | 'setIsPinned' | 'showUpdateLogRef' | 'stateRef'>) => {
+  const { addCanvasDroppedPaths, addDroppedPaths, appWindow, drawerHeightRef, drawerWidthRef, isCanvasModeRef, isMainWorkbenchActiveRef, isPinnedRef, lastCanvasDragClientRef, lastCanvasDropAtRef, lastWebImageDropAtRef, licenseGateActiveRef, setDrawerState, setExternalDragActive, setIsOpen, setIsPinned, showUpdateLogRef, stateRef } = ctx;
     let nativeDragScaleFactor = window.devicePixelRatio || 1;
     void appWindow.scaleFactor()
       .then(scaleFactor => {
@@ -235,8 +250,9 @@ export const runDrawerAssetsEffect03 = (ctx: Pick<drawerAssetsEffectContext, 'ad
     const unlistenPromise = appWindow.onDragDropEvent((event) => {
       const { type } = event.payload;
       if (type === 'enter' || type === 'over') {
-        if (isCanvasModeRef.current) {
-          updateCanvasDragClientFromNativePosition(event.payload.position);
+        const client = updateCanvasDragClientFromNativePosition(event.payload.position);
+        if (!stateRef.current.isAntiTouchMode) {
+          updateChatAttachmentHover(client);
         }
         setExternalDragActive(true);
         if (isCanvasModeRef.current) {
@@ -250,22 +266,24 @@ export const runDrawerAssetsEffect03 = (ctx: Pick<drawerAssetsEffectContext, 'ad
           setIsOpen(true);
           // 兜底：Tauri 原生监听如果仍然触发，也不要在已打开/钉住时重置窗口位置。
           if (!stateRef.current.isOpen && !isPinnedRef.current) {
-            invoke('open_drawer', { width: drawerWidthRef.current, height: drawerHeightRef.current, mode: triggerModeRef.current }).catch(() => {});
+            invoke('open_drawer', { width: drawerWidthRef.current, height: drawerHeightRef.current }).catch(() => {});
           }
         }
       } else if (type === 'leave') {
+        updateChatAttachmentHover();
         setExternalDragActive(false);
         if (isCanvasModeRef.current) return;
-        if (!licenseGateActiveRef.current && !isPinnedRef.current && !isMainWorkbenchActiveRef.current && !showLaunchIntroRef.current && !isSplashVisibleRef.current && !showUpdateLogRef.current) setIsOpen(false);
+        if (!licenseGateActiveRef.current && !isPinnedRef.current && !isMainWorkbenchActiveRef.current && !showUpdateLogRef.current) setIsOpen(false);
       } else if (type === 'drop') {
+        updateChatAttachmentHover();
         setExternalDragActive(false);
         if (stateRef.current.isAntiTouchMode) return;
+        const client = updateCanvasDragClientFromNativePosition(event.payload.position);
+        const paths = event.payload.paths;
+        if (client && routeChatAttachmentDrop(client, { paths })) return;
         // DOM/edge/native 网页图片 drop 之后，Tauri 可能还会紧接着派发一次临时文件 paths。
         // 这时不要再把临时文件当成本地图片加入抽屉，否则会绕过自定义网页缓存目录。
         if (Date.now() - lastWebImageDropAtRef.current < 1500) return;
-        const paths = event.payload.paths;
-        const client = updateCanvasDragClientFromNativePosition(event.payload.position);
-        if (routeChatLocalPathDrop(paths || [], client)) return;
         if (isCanvasModeRef.current) {
           if (
             Date.now() - lastCanvasDropAtRef.current < 700
@@ -280,48 +298,6 @@ export const runDrawerAssetsEffect03 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
     return () => {
       unlistenPromise.then(unlisten => unlisten()).catch(() => {});
-    };
-
-};
-
-export const runDrawerAssetsEffect04 = (ctx: Pick<drawerAssetsEffectContext, 'addCanvasDroppedPaths' | 'addCanvasWebImageUrl' | 'addDroppedPaths' | 'addWebImageUrl' | 'isCanvasModeRef' | 'lastCanvasDragClientRef' | 'lastCanvasDropAtRef' | 'lastWebImageDropAtRef' | 'setExternalDragActive' | 'stateRef'>) => {
-  const { addCanvasDroppedPaths, addCanvasWebImageUrl, addDroppedPaths, addWebImageUrl, isCanvasModeRef, lastCanvasDragClientRef, lastCanvasDropAtRef, lastWebImageDropAtRef, setExternalDragActive, stateRef } = ctx;
-    let unlistenFiles: (() => void) | undefined;
-    let unlistenWebImage: (() => void) | undefined;
-    listen('edge-files-dropped', (event: any) => {
-      setExternalDragActive(false);
-      if (stateRef.current.isAntiTouchMode) return;
-      if (Date.now() - lastWebImageDropAtRef.current < 1500) return;
-      const paths = event.payload as string[];
-      if (Array.isArray(paths) && paths.length > 0) {
-        if (isCanvasModeRef.current) {
-          if (
-            Date.now() - lastCanvasDropAtRef.current < 700
-            && !paths.some(isCanvasTemplateJsonFileName)
-          ) return;
-          void addCanvasDroppedPaths(paths, lastCanvasDragClientRef.current || undefined);
-        }
-        else void addDroppedPaths(paths);
-      }
-    }).then(f => unlistenFiles = f);
-    listen('edge-web-image-dropped', (event: any) => {
-      setExternalDragActive(false);
-      if (stateRef.current.isAntiTouchMode) return;
-      const payload = event.payload as { url?: string; name?: string; fallbackUrls?: string[] };
-      if (payload?.url) {
-        if (isCanvasModeRef.current) {
-          void addCanvasWebImageUrl(
-            payload.url,
-            payload.name,
-            lastCanvasDragClientRef.current || undefined,
-            payload.fallbackUrls,
-          );
-        } else addWebImageUrl(payload.url, payload.name, payload.fallbackUrls);
-      }
-    }).then(f => unlistenWebImage = f);
-    return () => {
-      if (unlistenFiles) unlistenFiles();
-      if (unlistenWebImage) unlistenWebImage();
     };
 
 };
@@ -357,6 +333,7 @@ export const runDrawerAssetsEffect05 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
     const handleDomDragOver = (event: DragEvent) => {
       if (stateRef.current.isAntiTouchMode) return;
+      if (event.target instanceof Element && event.target.closest(CHAT_ATTACHMENT_TARGET)) return;
       if (!hasPotentialWebImageData(event.dataTransfer)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -365,6 +342,7 @@ export const runDrawerAssetsEffect05 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
     const handleDomDrop = (event: DragEvent) => {
       if (stateRef.current.isAntiTouchMode) return;
+      if (event.target instanceof Element && event.target.closest(CHAT_ATTACHMENT_TARGET)) return;
       const image = getExternalWebImage(event.dataTransfer);
       if (!image) return;
 
@@ -421,28 +399,22 @@ export const runDrawerAssetsEffect05 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
 };
 
-export const runDrawerAssetsEffect06 = (ctx: Pick<drawerAssetsEffectContext, 'drawerHeightRef' | 'drawerWidthRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'isSplashVisibleRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'setIsSplashVisible' | 'setShowLaunchIntro' | 'showLaunchIntroRef' | 'startupAutoCloseSuppressedRef' | 'triggerModeRef'>) => {
-  const { drawerHeightRef, drawerWidthRef, isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, isSplashVisibleRef, setDrawerState, setIsOpen, setIsPinned, setIsSplashVisible, setShowLaunchIntro, showLaunchIntroRef, startupAutoCloseSuppressedRef, triggerModeRef } = ctx;
+export const runDrawerAssetsEffect06 = (ctx: Pick<drawerAssetsEffectContext, 'drawerHeightRef' | 'drawerWidthRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'startupAutoCloseSuppressedRef'>) => {
+  const { drawerHeightRef, drawerWidthRef, isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef } = ctx;
     let disposed = false;
 
     void invoke<boolean>('consume_post_install_launch', {
       width: drawerWidthRef.current,
       height: drawerHeightRef.current,
-      mode: triggerModeRef.current,
     }).then((isPostInstallLaunch) => {
       if (disposed || !isPostInstallLaunch) return;
 
       isPostInstallLaunchRef.current = true;
-      markLaunchIntroDoneThisPage();
       startupAutoCloseSuppressedRef.current = true;
       isPointerInsideDrawerRef.current = false;
-      showLaunchIntroRef.current = false;
-      isSplashVisibleRef.current = false;
       isPinnedRef.current = false;
 
       flushSync(() => {
-        setShowLaunchIntro(false);
-        setIsSplashVisible(false);
         setIsPinned(false);
         setIsOpen(true);
         setDrawerState('open');

@@ -117,7 +117,7 @@ export function RhinoPluginSetup({ expanded, onToggle }: { expanded: boolean; on
     setVersions(await invoke<RhinoInstallStatus[]>('rhino_plugin_status'));
   });
   return (
-    <section data-settings-section="true" data-active={expanded ? 'true' : 'false'} className="overflow-hidden rounded-[18px] border border-stone-200/80 bg-white dark:border-stone-700/70 dark:bg-stone-800">
+    <section data-settings-section="true" data-active={expanded ? 'true' : 'false'} className="overflow-hidden rounded-[var(--ui-radius-dialog)] border border-stone-200/80 bg-white dark:border-stone-700/70 dark:bg-stone-800">
       <button data-settings-section-trigger="true" onClick={onToggle} className="flex w-full items-center justify-between p-3 text-left hover:bg-stone-50 dark:hover:bg-stone-700/50">
         <span className="flex items-center gap-2 text-xs font-bold text-stone-700 dark:text-stone-200"><Puzzle className="h-4 w-4 text-stone-500" />Rhino 插件</span>
         <ChevronDown className={`h-4 w-4 text-stone-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />

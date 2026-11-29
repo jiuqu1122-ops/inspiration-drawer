@@ -1,0 +1,26 @@
+{
+  "fileName": "assessment-summary.xlsx",
+  "format": "xlsx",
+  "sheets": [
+    {
+      "name": "汇总",
+      "rows": [
+        ["指标", "结果"],
+        ["平均分", {"type":"formula","formula":"=ROUND(AVERAGE('测验 Data''s'!$B$2:B4),1)"}],
+        ["达标人数", {"type":"formula","formula":"=COUNTIF('测验 Data''s'!C2:C4,\"达标\")"}],
+        ["首条记录", {"type":"formula","formula":"='测验 Data''s'!A2&\"：\"&'测验 Data''s'!C2"}],
+        ["字面文本", "=SUM(1,2)"],
+        ["达标线", 80]
+      ]
+    },
+    {
+      "name": "测验 Data's",
+      "rows": [
+        ["姓名", "得分", "结果", "已归档"],
+        ["林&晓", 70, {"type":"formula","formula":"=IF(B2>=汇总!$B$6,\"达标\",\"待复核\")"}, false],
+        ["赵一", 90, {"type":"formula","formula":"=IF(B3>=汇总!$B$6,\"达标\",\"待复核\")"}, true],
+        ["杜清", 80, {"type":"formula","formula":"=IF(B4>=汇总!$B$6,\"达标\",\"待复核\")"}, false]
+      ]
+    }
+  ]
+}

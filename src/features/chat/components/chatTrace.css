@@ -1,0 +1,26 @@
+/* One shared disclosure under the reply, on both the workbench and canvas. */
+.chat-trace { min-width: 0; margin: 8px 0 3px; color: var(--chat-text-soft); font-size: var(--workbench-meta, 11px); line-height: 1.5; }
+.chat-trace:first-child { margin-top: 0; }
+.chat-trace__toggle { display: flex; width: 100%; min-width: 0; align-items: center; gap: 8px; min-height: 30px; padding: 3px 4px 3px 1px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.chat-trace__toggle:hover, .chat-trace__toggle:focus-visible { color: var(--chat-text); }
+.chat-trace__toggle > svg { flex: none; stroke-width: 1.65; }
+.chat-trace__title, .chat-trace__excerpt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-trace__excerpt, .chat-trace__time { font-size: .92em; color: var(--chat-text-soft); }
+.chat-trace__time, .chat-trace__failures { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-trace__failures { color: var(--chat-error, #ba514a); font-size: .92em; }
+.dark .chat-trace__failures { color: #e1968e; }
+.chat-trace__chevron { margin-inline-start: auto; opacity: .78; transform: rotate(-90deg); transition: transform 120ms ease; }
+.chat-trace__toggle[aria-expanded=true] .chat-trace__chevron { transform: none; }
+.chat-trace__steps { list-style: none; display: grid; gap: 2px; margin: 3px 0 2px 8px; padding: 0 0 0 15px; border-inline-start: 1px solid var(--chat-border); }
+.chat-trace__item { display: block; min-width: 0; margin: 0; padding: 0; }
+.chat-trace__event { display: flex; align-items: baseline; gap: 8px; min-height: 29px; padding: 4px 0; }
+.chat-trace__event > svg { flex: none; align-self: flex-start; margin-top: 3px; stroke-width: 1.6; }
+.chat-trace__event > div { min-width: 0; overflow-wrap: anywhere; }
+.chat-trace__event-note { margin-left: 7px; font-size: .92em; }
+.chat-trace__event small { flex: none; color: var(--chat-text-soft); font-size: .85em; }
+.chat-trace__event--error > svg { color: var(--chat-error, #ba514a); }
+.chat-trace__summary-text { margin: 7px 0 0 24px; font-size: .94em; }
+.chat-trace__summary-text > summary { width: fit-content; cursor: pointer; }
+.chat-trace__summary-text .chat-markdown { margin-top: 6px; }
+@container (max-width: 420px) { .chat-trace__toggle { gap: 5px; } .chat-trace__steps { padding-inline-start: 10px; } }
+@media (prefers-reduced-motion: reduce) { .chat-trace__chevron { transition: none; } }

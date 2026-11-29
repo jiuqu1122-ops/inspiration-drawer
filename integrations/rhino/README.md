@@ -389,7 +389,7 @@ These host/bridge changes require the initial desktop base upgrade. The independ
 GH2 completion now also requires a fresh `g2_verify_model` receipt after the final mutation. The fixed native helper audits exact final output IDs, CLR item types before Python.NET unwrapping, every non-null geometry item without an item-count quota, null/mixed data, connected-empty inputs, unloaded placeholders, unsolved components, faults and preview cache/display data. Concrete native tool timeouts remain applicable. It applies to arbitrary models. `g2_repair_output_conversion` rechecks the diagnosed GH2 document and only enables output marshalling on selected final components that actually emit opaque Python objects; it preserves code, wires, intermediate Python data and all other conversion settings. A setting-change receipt never passes the model gate: solve and audit again. Failed or uncertain later writes invalidate previous acceptance. Premature completion text is withheld while acceptance is pending. Camera framing and full design fidelity remain separate checks.
 
 
-### 产品建模预览（主分支本地测试版）
+### 产品建模预览
 
 - Rhino 面板的「参考图与视口设置」可选择「独立 3DM 草稿」。这是新建工作文档，不是当前文档的副本；本地/画布参考图仍可用，但不会导入活动文档的几何、选区或视口。首次选择后这段对话只续改自己的 `working.3dm`；编辑当前文档请另开对话。配套桌面端缺少草稿能力时不发送，不降级到当前文档。需要原生 Grasshopper 画布的任务仍应使用当前文档模式。
 - 草稿 `loft(profileCurve="smooth")` 构造周期三次插值截面。`difference` 可带 `removedMaterialPoints` 和 `preserveIds`：分别验证指定位置原来有料、完成后已去料，以及指定的既有独立件没有被消耗或改形。各参数需由所选宿主显式声明；不以 Rhino 大版本猜测能力。实体相交或去除总体积不是指定位置凹槽的证明。

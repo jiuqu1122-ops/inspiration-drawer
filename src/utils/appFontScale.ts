@@ -1,8 +1,7 @@
 export const APP_FONT_SIZE_STORAGE_KEY = 'drawer_app_font_size';
 
 /**
- * Keep the UI typography within a deliberately small range. The smallest
- * option is the current UI size and remains the default for existing users.
+ * Presets match the choices in Appearance.
  */
 export const APP_FONT_SIZE_OPTIONS = [
   { value: 'small', label: '小号', scale: 1 },
@@ -12,7 +11,7 @@ export const APP_FONT_SIZE_OPTIONS = [
 
 export type AppFontSize = (typeof APP_FONT_SIZE_OPTIONS)[number]['value'];
 
-export const DEFAULT_APP_FONT_SIZE: AppFontSize = 'small';
+export const DEFAULT_APP_FONT_SIZE: AppFontSize = 'medium';
 
 export function normalizeAppFontSize(value: unknown): AppFontSize {
   return APP_FONT_SIZE_OPTIONS.some(option => option.value === value)

@@ -108,6 +108,16 @@ describe('canvas audio import, price and individual outputs', () => {
     expect(estimateCanvasMusicGenerationCredits('suno', { ...pricing, musicModels: [{ model: 'suno', billingType: 'music_flat', creditsPerRequest: '0' }] })).toMatchObject({ available: true, totalCredits: 0 });
   });
 
+  it('requires an explicit wallet model choice on an imported historical music node', () => {
+    const node = musicNode();
+    node.ai!.providerCandidates = [{ source: 'local', provider: 'new-api', model: 'suno' }];
+    const render = () => renderToStaticMarkup(<CanvasMusicNode item={node} catalog={catalog} pricing={pricing}
+      update={vi.fn()} onRun={vi.fn()} onDrag={vi.fn()} />);
+    expect(render()).toContain('请选择钱包模型');
+    expect(render()).toMatch(/data-canvas-run-control="true" disabled/u);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('passes the selected track and its index through the actual canvas node callback', () => {
     const source = musicNode();
     const copy = vi.fn();

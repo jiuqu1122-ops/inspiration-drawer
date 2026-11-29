@@ -1,5 +1,5 @@
 import { parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
-import { CHAT_AUTO_IMAGE_SETTING } from './chatImageGenerationSettings';
+import { CHAT_AUTO_IMAGE_SETTING, isHistoricalLocalImageChoice } from './chatImageGenerationSettings';
 
 type ImageChoice = { value: string; label?: string; disabled?: boolean };
 
@@ -16,7 +16,8 @@ export const chatImageModelIdentity = (value: string) => {
 
 export const resolveChatImageModelValue = (stored: string, options: readonly ImageChoice[]) => {
   if (!stored || stored === CHAT_AUTO_IMAGE_SETTING) return CHAT_AUTO_IMAGE_SETTING;
-  const available = options.filter(option => !option.disabled);
+  if (isHistoricalLocalImageChoice(stored)) return stored;
+  const available = options.filter(option => !option.disabled && !isHistoricalLocalImageChoice(option.value));
   const exact = available.find(option => option.value === stored);
   if (exact) return exact.value;
   // Migrate the old label-based preference without ever writing a UI label into

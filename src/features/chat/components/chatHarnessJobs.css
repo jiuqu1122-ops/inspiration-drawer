@@ -1,0 +1,15 @@
+.chat-harness-jobs {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+  padding-block: 10px;
+  border-block-start: 1px solid var(--chat-border);
+}
+.chat-harness-jobs__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-harness-jobs__actions button { background: var(--chat-soft); }
+.chat-harness-jobs [role="status"]:empty { display: none; }
+.chat-harness-jobs__result dl { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 2px 0 5px; }
+.chat-harness-jobs__result dl > div { display: flex; align-items: baseline; gap: 5px; }
+.chat-harness-jobs__result dt { color: var(--chat-text-soft); font-size: var(--workbench-meta); }
+.chat-harness-jobs__result dd { margin: 0; font-variant-numeric: tabular-nums; }

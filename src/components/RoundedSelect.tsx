@@ -30,6 +30,7 @@ type RoundedSelectProps = Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'v
   menuMinWidth?: number;
   menuScale?: number;
   menuPlacement?: 'auto' | 'left';
+  inlineMenu?: boolean;
   revealLabelOnHover?: boolean;
   collapsedLabel?: string;
   expandedLabel?: string;
@@ -96,6 +97,7 @@ function RoundedSelect({
   menuMinWidth,
   menuScale = 1,
   menuPlacement = 'auto',
+  inlineMenu = false,
   revealLabelOnHover = false,
   collapsedLabel,
   expandedLabel,
@@ -111,6 +113,7 @@ function RoundedSelect({
   const selected = options.find(option => option.value === value) || options[0];
 
   const updateMenuPosition = () => {
+    if (inlineMenu) return;
     const button = buttonRef.current;
     if (!button) return;
     const rect = button.getBoundingClientRect();
@@ -191,6 +194,10 @@ function RoundedSelect({
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (inlineMenu && buttonRef.current?.closest('dialog')?.contains(document.activeElement)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       if (menuRef.current?.contains(document.activeElement)) buttonRef.current?.focus({ preventScroll: true });
       setOpen(false);
     };
@@ -207,10 +214,11 @@ function RoundedSelect({
       window.removeEventListener('resize', handleLayoutChange);
       window.removeEventListener('scroll', handleLayoutChange, true);
     };
-  }, [open, menuScale, menuPlacement]);
+  }, [open, menuScale, menuPlacement, inlineMenu]);
 
   const hasSwappedLabel = !hideLabel && (collapsedLabel || expandedLabel);
   const menuUsesDarkTheme = !!buttonRef.current?.closest('.dark');
+  const menuBelongsToDrawerSettings = !!buttonRef.current?.closest('[data-drawer-settings-panel="true"]');
   const labelClasses = hideLabel
     ? 'sr-only'
     : hasSwappedLabel
@@ -235,9 +243,9 @@ function RoundedSelect({
         {showSection && (
           <div className="px-3 pb-1.5 pt-2.5 first:pt-1.5">
             <div className="flex items-baseline justify-between gap-3 border-b border-stone-100 pb-1.5 dark:border-white/8">
-              <span className="text-[9px] font-black uppercase tracking-[0.12em] text-stone-400 dark:text-stone-500">{option.section}</span>
+              <span className="rounded-select-section-label text-[9px] font-black uppercase tracking-[0.12em] text-stone-400 dark:text-stone-500">{option.section}</span>
               {option.sectionHint && (
-                <span className="min-w-0 truncate text-[9px] font-semibold text-stone-400/80 dark:text-stone-500/80">
+                <span className="rounded-select-section-hint min-w-0 truncate text-[9px] font-semibold text-stone-400/80 dark:text-stone-500/80">
                   {option.sectionHint}
                 </span>
               )}
@@ -248,6 +256,7 @@ function RoundedSelect({
           type="button"
           disabled={isDisabled}
           aria-disabled={isDisabled}
+          data-rounded-select-active={active || undefined}
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -259,7 +268,7 @@ function RoundedSelect({
               onChange(option.value);
             }
           }}
-          className={`group/rounded-select-option flex w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-[10px] px-2.5 py-2 text-left transition-colors ${
+          className={`group/rounded-select-option flex w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-[var(--ui-radius-menu-inner)] px-2.5 py-2 text-left transition-colors ${
             isDisabled
               ? 'cursor-not-allowed text-stone-400 opacity-45 dark:text-stone-500'
               : active
@@ -273,10 +282,10 @@ function RoundedSelect({
             usesAspectRatioVisual
               ? `rounded-none border border-transparent bg-transparent ${active ? 'text-current' : 'text-stone-500 dark:text-stone-300'}`
               : active
-              ? 'rounded-[8px] border border-white/20 bg-white/14 text-current dark:border-stone-900/10 dark:bg-stone-900/10'
+              ? 'rounded-[var(--ui-radius-control)] border border-white/20 bg-white/14 text-current dark:border-stone-900/10 dark:bg-stone-900/10'
               : isAction
-                ? 'rounded-[8px] border border-stone-200 bg-white text-stone-500 group-hover/rounded-select-option:border-stone-300 dark:border-white/10 dark:bg-white/6 dark:text-stone-300'
-                : 'rounded-[8px] border border-stone-200/80 bg-stone-50 text-stone-400 group-hover/rounded-select-option:border-stone-300 dark:border-white/10 dark:bg-white/6 dark:text-stone-400'
+                ? 'rounded-[var(--ui-radius-control)] border border-stone-200 bg-white text-stone-500 group-hover/rounded-select-option:border-stone-300 dark:border-white/10 dark:bg-white/6 dark:text-stone-300'
+                : 'rounded-[var(--ui-radius-control)] border border-stone-200/80 bg-stone-50 text-stone-400 group-hover/rounded-select-option:border-stone-300 dark:border-white/10 dark:bg-white/6 dark:text-stone-400'
           }`}>
             {usesAspectRatioVisual ? (
               <AspectRatioOptionVisual value={option.value} active={active} />
@@ -291,7 +300,7 @@ function RoundedSelect({
           <span className="min-w-0 flex-1 overflow-hidden">
             <span className="block truncate text-[12px] font-black leading-4">{option.label}</span>
             {option.hint && (
-              <span className={`mt-0.5 block truncate text-[10px] font-medium leading-4 ${
+              <span className={`rounded-select-option-hint mt-0.5 block truncate text-[10px] font-medium leading-4 ${
                 active
                   ? 'text-current opacity-70'
                   : 'text-stone-400 dark:text-stone-500'
@@ -301,7 +310,7 @@ function RoundedSelect({
             )}
           </span>
           {option.meta && (
-            <span className={`shrink-0 rounded-[7px] px-1.5 py-0.5 text-[9px] font-black ${
+            <span className={`rounded-select-option-meta shrink-0 rounded-[var(--ui-radius-control)] px-1.5 py-0.5 text-[9px] font-black ${
               active
                 ? 'bg-white/18 text-current dark:bg-stone-900/15'
                 : 'bg-stone-100 text-stone-500 dark:bg-white/8 dark:text-stone-400'
@@ -313,6 +322,27 @@ function RoundedSelect({
       </React.Fragment>
     );
   };
+
+  const menu = open && (
+    <div className={inlineMenu ? undefined : menuUsesDarkTheme ? 'drawer-theme dark' : 'drawer-theme'}>
+      <div ref={menuRef} data-canvas-floating-layer="true" data-rounded-select-menu="true"
+        data-drawer-settings-portal={menuBelongsToDrawerSettings ? 'true' : undefined}
+        style={inlineMenu ? undefined : menuStyle}
+        className={`overflow-y-auto overflow-x-hidden text-[11px] ${inlineMenu ? 'absolute' : 'fixed z-[1000000]'} ${menuClassName}`}
+        onMouseDown={e => { e.preventDefault(); e.stopPropagation(); }}>
+        <div className="grid gap-0.5">
+          {regularOptions.map((option, index) => renderOption(option, index, regularOptions))}
+        </div>
+        {actionOptions.length > 0 && (
+          <div className="mt-1.5 border-t border-stone-100 pt-1.5 dark:border-white/8">
+            <div className="grid gap-0.5">
+              {actionOptions.map((option, index) => renderOption(option, index, actionOptions))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <>
@@ -345,32 +375,7 @@ function RoundedSelect({
         </span>
         <ChevronDown className={chevronClasses} />
       </button>
-      {open && createPortal(
-        <div className={menuUsesDarkTheme ? 'dark' : undefined}>
-          <div
-            ref={menuRef}
-            data-canvas-floating-layer="true"
-            style={menuStyle}
-            className={`fixed z-[1000000] overflow-y-auto overflow-x-hidden rounded-[14px] border border-stone-200/80 bg-white/97 p-1.5 text-[11px] font-bold text-stone-600 shadow-[0_18px_48px_rgba(15,23,42,0.18)] backdrop-blur-xl dark:border-stone-700/70 dark:bg-stone-950/97 dark:text-stone-200 ${menuClassName}`}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-          >
-            <div className="grid gap-0.5">
-              {regularOptions.map((option, index) => renderOption(option, index, regularOptions))}
-            </div>
-            {actionOptions.length > 0 && (
-              <div className="mt-1.5 border-t border-stone-100 pt-1.5 dark:border-white/8">
-                <div className="grid gap-0.5">
-                  {actionOptions.map((option, index) => renderOption(option, index, actionOptions))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>,
-        document.body,
-      )}
+      {inlineMenu ? menu : open && createPortal(menu, document.body)}
     </>
   );
 }

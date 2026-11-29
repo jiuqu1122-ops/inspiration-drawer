@@ -64,7 +64,7 @@ describe('analyzeImageToThreeScene', () => {
     expect(serialized).toContain('reference-images/source-123.jpg');
     expect(serialized).not.toContain('data:image');
     expect(serialized).not.toContain('asset://local-large-image.jpg');
-    expect(request.model).toBe('gpt-5.6-sol');
+    expect(request.model).toBe('default');
     expect(request.toolChoice).toEqual({
       type: 'function',
       function: { name: 'submit_three_scene_analysis' },
@@ -103,6 +103,17 @@ describe('analyzeImageToThreeScene', () => {
     expect(serialized).toContain('reference-images/three-source-side-1.jpg');
     expect(serialized).toContain('reference-images/three-source-back-2.jpg');
   });
+
+  it.each(['401 unauthorized', 'insufficient wallet credits', 'connection lost after submission'])(
+    'propagates %s without a second paid request', async message => {
+      const requestCompletion = vi.fn().mockRejectedValue(new Error(message));
+      await expect(analyzeImageToThreeScene({
+        imageId: 'canvas-image', imageSource: 'asset://source.jpg',
+        resolveImage: async () => ({ url: 'reference-images/source.jpg' }), requestCompletion,
+      })).rejects.toThrow();
+      expect(requestCompletion).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('falls back to JSON-only semantic analysis when tool calls are unsupported', async () => {
     const analysis = createAnalysis();

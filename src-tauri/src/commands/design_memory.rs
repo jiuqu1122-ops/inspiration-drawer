@@ -83,6 +83,12 @@ pub struct MemoryPage {
     pub records: Vec<MemoryRecord>,
     pub has_more: bool,
 }
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryListFilter {
+    query: Option<String>,
+    scope: Option<String>,
+}
 #[derive(Debug, Serialize)]
 pub struct MemoryWriteResult {
     pub accepted: bool,
@@ -497,20 +503,46 @@ fn recall(conn: &mut Connection, query: MemoryQuery) -> Result<MemoryRecall, Str
         records,
     })
 }
+#[cfg(test)]
 fn list(
     conn: &Connection,
     kind: Option<String>,
     offset: usize,
     limit: usize,
 ) -> Result<MemoryPage, String> {
+    list_filtered(conn, kind, offset, limit, MemoryListFilter::default())
+}
+
+fn list_filtered(
+    conn: &Connection,
+    kind: Option<String>,
+    offset: usize,
+    limit: usize,
+    filter: MemoryListFilter,
+) -> Result<MemoryPage, String> {
     if let Some(value) = &kind {
         valid_kind(value)?;
     }
+    if filter.scope.as_deref().is_some_and(|scope| !matches!(scope, "project" | "long-term")) {
+        return Err("未知的记忆范围".into());
+    }
+    let query = filter.query.as_deref().unwrap_or_default().trim();
+    if query.chars().count() > 200 {
+        return Err("记忆搜索词最多 200 个字符".into());
+    }
     let limit = limit.clamp(1, 50);
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM design_memory_records WHERE (?1 IS NULL OR kind=?1) ORDER BY updated_at DESC, id LIMIT ?2 OFFSET ?3")).map_err(err)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM design_memory_records
+         WHERE (?1 IS NULL OR kind=?1) AND (?4 IS NULL OR scope=?4)
+           AND (?5='' OR instr(lower(title), ?5)>0 OR instr(lower(content), ?5)>0
+                     OR instr(lower(tags_json), ?5)>0
+                     OR instr(lower(coalesce(project_id, '')), ?5)>0
+                     OR instr(lower(json_extract(attribution_json, '$.label')), ?5)>0)
+         ORDER BY updated_at DESC, id LIMIT ?2 OFFSET ?3"
+    )).map_err(err)?;
     let mut records = stmt
         .query_map(
-            params![kind, (limit + 1) as i64, offset.min(1_000_000) as i64],
+            params![kind, (limit + 1) as i64, offset.min(1_000_000) as i64, filter.scope, query.to_ascii_lowercase()],
             read_record,
         )
         .map_err(err)?
@@ -705,12 +737,14 @@ pub fn design_memory_list(
     kind: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
+    filter: Option<MemoryListFilter>,
 ) -> Result<MemoryPage, String> {
-    list(
+    list_filtered(
         &open(&app_handle)?,
         kind,
         offset.unwrap_or(0),
         limit.unwrap_or(30),
+        filter.unwrap_or_default(),
     )
 }
 #[tauri::command]
@@ -1095,6 +1129,27 @@ mod tests {
         summary.evidence = "conversation-summary".into();
         assert!(put(&mut conn, lease, vec![summary]).is_err());
         assert!(list(&conn, None, 0, 30).unwrap().records.is_empty());
+    }
+    #[test]
+    fn management_search_uses_existing_rows_while_recall_is_off() {
+        let mut conn = database();
+        set_enabled(&mut conn, KINDS[1], true).unwrap();
+        save(&mut conn, draft("first", KINDS[1], "chat-a", Some("A"), "磨砂铝 Finish 100%"));
+        save(&mut conn, draft("second", KINDS[1], "chat-b", Some("B"), "磨砂铝 finish 100"));
+        save(&mut conn, draft("global", KINDS[1], "chat-c", None, "磨砂铝 FINISH 100%"));
+        set_enabled(&mut conn, KINDS[1], false).unwrap();
+        let page = list_filtered(&conn, Some(KINDS[1].into()), 0, 1, MemoryListFilter {
+            query: Some(" FINISH 100% ".into()), scope: Some("project".into()),
+        }).unwrap();
+        assert_eq!(page.records[0].draft.id, "first");
+        assert!(!page.has_more);
+        assert!(query(&mut conn, "磨砂铝", Some("A")).is_empty());
+        let changed = edit(&mut conn, "first", page.records[0].revision, "阳极氧化").unwrap();
+        let results = list_filtered(&conn, Some(KINDS[1].into()), 0, 30, MemoryListFilter {
+            query: Some("阳极氧化".into()), scope: Some("project".into()),
+        }).unwrap();
+        assert_eq!(results.records[0].revision, changed.revision);
+        assert_eq!(results.records[0].draft.source_id, "chat-a");
     }
     #[test]
     fn metadata_pagination_and_relevance_limits_are_bounded() {

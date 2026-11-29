@@ -39,12 +39,12 @@ export const summarizeCompletedBatchCall = (
   }
   if (failed > 0) {
     return {
-      content: `**处理完成**\n\n已完成 ${succeeded}/${total || succeeded} 张，另有 ${failed} 张失败；成功结果已经加入画布并完成编组。`,
+      content: `**处理完成**\n\n已完成 ${succeeded}/${total || succeeded} 张，另有 ${failed} 张失败。`,
       status: 'completed',
     };
   }
   return {
-    content: `**处理完成**\n\n${total || succeeded} 张图片已全部处理完成，结果已经按原顺序加入画布并完成编组。`,
+    content: `**处理完成**\n\n${total || succeeded} 张图片已全部处理完成，结果已保留。`,
     status: 'completed',
   };
 };

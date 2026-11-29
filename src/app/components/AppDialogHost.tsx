@@ -1,9 +1,13 @@
+import deepSeekLicense from '../../../src-tauri/resources/chat-harness/LICENSE.DeepSeek?raw';
+import imagesLicense from '../../../src-tauri/resources/chat-harness/LICENSE.dsh-images?raw';
+import uiDesignLicense from '../../../src-tauri/resources/chat-harness/LICENSE.dsh-ui-design?raw';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { AnimatePresence,motion } from 'framer-motion';
-import { BookOpen,Brush,Check,ChevronLeft,ChevronRight,Circle,Crop,Eraser,Film,FolderOpen,History,Image as ImageIcon,Info,LayoutGrid,MessageCircle,Play,Plus,RefreshCw,RotateCcw,Smartphone,Sparkles,Square,X } from 'lucide-react';
+import { BookOpen,Brush,Check,ChevronLeft,ChevronRight,Circle,Crop,Eraser,Film,FolderOpen,FileText,History,Image as ImageIcon,MessageCircle,Play,Plus,RefreshCw,RotateCcw,Smartphone,Sparkles,Square,X } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import { DoodleBrushCursor } from '../../components/DoodleBrushCursor';
 import { DesktopReleaseNotes } from './DesktopReleaseNotes';
+import { APP_DISPLAY_NAME } from '../appBrand';
 import { WorkflowDraftPanel } from '../../features/appAgent/components/WorkflowDraftPanel';
 import { getCanvasDrawerMediaPreviewSource } from '../../features/canvasDrawerMedia';
 import type { CanvasWorkflowImageNodeModeDraft } from '../../features/canvasTemplates';
@@ -11,12 +15,36 @@ import { getCanvasChatOffsetRight } from '../../features/chat/runtime/canvasChat
 import { formatCreditAmount,formatCreditUsageAmount,formatCreditUsageDate,formatCreditUsageDescription } from '../../features/cloudCreditUsage';
 import { clamp } from '../../features/common';
 import { CanvasLayerSelection, type LayerPreviewSelection } from '../../features/canvas/layers/CanvasLayerSelection';
+import type { KeyboardEvent } from 'react';
+import type { ConfirmDialogAction } from '../../types/dialogs';
 
 export type AppDialogHostScope = Record<string, any>;
 
+function handleWorkbenchDialogKeys(event: KeyboardEvent<HTMLElement>, dismiss: () => void) {
+  if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss();
+  } else if (event.key === 'Tab') {
+    const controls = event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, input');
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (document.activeElement === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+}
+
+const confirmActionClass = {
+  primary: 'workbench-control--primary',
+  neutral: 'workbench-control--outlined',
+  danger: 'workbench-control--danger',
+} as const;
+
 export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
   const layerPreview = scope.layerPreview as LayerPreviewSelection | undefined;
-  const { acceptUpdateLogAndClose, activateCanvasBrushTool, activateDoodleShortcutScope, activeDraftForDisplay, activeWorkflowDraftRef, addFolderMediaPickerItemToCanvas, applyCanvasBrushCrop, appVersion, CANVAS_BRUSH_COLORS, CANVAS_FOLDER_PICKER_SCROLL_EDGE, CANVAS_FOLDER_PICKER_VISIBLE_STEP, canvasAgent, canvasBrushBaseCanvasRef, canvasBrushCanvasRef, canvasBrushColor, canvasBrushCropRect, canvasBrushCursor, canvasBrushEditor, canvasBrushHistory, canvasBrushMode, canvasBrushOpacity, canvasBrushSize, canvasFolderImportPrompt, canvasFolderPickerError, canvasFolderPickerHasMore, canvasFolderPickerItems, canvasFolderPickerTotal, canvasFolderPickerVisibleCount, canvasShortcut, canvasToolbarTop, canvasWorkflowSaveDraft, checkAndInstallAppUpdate, chooseWebImageCacheDir, clearCanvasBrushCrop, clearCanvasBrushMarks, closeCanvasFolderMediaPicker, closeCanvasWorkflowSaveDialog, closeConfirmDialog, closeSelectedImagePreview, closeSelectedVideoPreview, closeTextInputDialog, closeUpdateLog, creditUsageAvailable, confirmAddFolderMediaToCanvas, confirmDialog, confirmSaveCanvasWorkflow, copySelectedImagePreviewToClipboard, creditUsageError, creditUsageItems, doodleRootRef, finishCanvasBrushStroke, finishLaunchIntro, flashSelectedImageZoom, handleCanvasBrushPointerDown, handleCanvasBrushPointerMove, handleDoodleKeyDown, handleFloatingLayerPointerLeave, hideCanvasBrushCursor, isCanvasBrushShapeMode, isCanvasFolderPickerLoading, isCheckingAppUpdate, isCloudflaredDisclaimerAccepted, isCreditUsageLoading, keepDrawerOpenByPointer, loadCanvasFolderMediaPage, loadCloudCreditUsage, localIP, mobilePairUrl, resetWebImageCacheDir, saveCanvasBrushEditedImage, selectedImage, selectedImageGallery, selectedImagePan, selectedImagePanRef, selectedImageZoom, selectedVideo, setActiveDraftForDisplay, setActiveShortcutScope, setCanvasBrushColor, setCanvasBrushEditor, setCanvasBrushOpacity, setCanvasBrushSize, setCanvasFolderPickerVisibleCount, setCanvasWorkflowSaveDraft, setSelectedImagePan, setSelectedImageZoom, setShowAboutSoftware, setShowContact, setShowCreditUsage, setShowHelp, setShowQR, setShowStoragePath, setShowUpdateLog, setShowWorkflowDraftPanel, setTextInputDialog, showAboutSoftware, showContact, showCreditUsage, showHelp, showLaunchIntro, showQR, showSelectedImageZoom, showStoragePath, showToast, showUpdateLog, showWorkflowDraftPanel, startPreviewWindowDrag, startResizingCorner, startResizingHeight, startResizingRightCorner, startResizingWidth, startSelectedImagePanDrag, STARTUP_CONSENT_DELAY_MS, stepSelectedImageGallery, textInputDialog, textInputDialogCanConfirm, TextInputDialogIcon, textInputDialogInputRef, triggerShortcut, undoCanvasBrushStroke, updateCanvasBrushCursorFromEvent, visibleCanvasFolderPickerItems, webImageCacheDir } = scope;
+  const { acceptUpdateLogAndClose, activateCanvasBrushTool, activateDoodleShortcutScope, activeDraftForDisplay, activeWorkflowDraftRef, addFolderMediaPickerItemToCanvas, applyCanvasBrushCrop, appVersion, CANVAS_BRUSH_COLORS, CANVAS_FOLDER_PICKER_SCROLL_EDGE, CANVAS_FOLDER_PICKER_VISIBLE_STEP, canvasAgent, canvasBrushBaseCanvasRef, canvasBrushCanvasRef, canvasBrushColor, canvasBrushCropRect, canvasBrushCursor, canvasBrushEditor, canvasBrushHistory, canvasBrushMode, canvasBrushOpacity, canvasBrushSize, canvasFolderImportPrompt, canvasFolderPickerError, canvasFolderPickerHasMore, canvasFolderPickerItems, canvasFolderPickerTotal, canvasFolderPickerVisibleCount, canvasShortcut, canvasToolbarTop, canvasWorkflowSaveDraft, checkAndInstallAppUpdate, chooseWebImageCacheDir, clearCanvasBrushCrop, clearCanvasBrushMarks, closeCanvasFolderMediaPicker, closeCanvasWorkflowSaveDialog, closeConfirmDialog, closeSelectedImagePreview, closeSelectedVideoPreview, closeTextInputDialog, closeUpdateLog, creditUsageAvailable, confirmAddFolderMediaToCanvas, confirmDialog, confirmSaveCanvasWorkflow, copySelectedImagePreviewToClipboard, creditUsageError, creditUsageItems, doodleRootRef, finishCanvasBrushStroke, flashSelectedImageZoom, handleCanvasBrushPointerDown, handleCanvasBrushPointerMove, handleDoodleKeyDown, handleFloatingLayerPointerLeave, hideCanvasBrushCursor, isCanvasBrushShapeMode, isCanvasFolderPickerLoading, isCheckingAppUpdate, isCloudflaredDisclaimerAccepted, isCreditUsageLoading, keepDrawerOpenByPointer, loadCanvasFolderMediaPage, loadCloudCreditUsage, localIP, mobilePairUrl, resetWebImageCacheDir, saveCanvasBrushEditedImage, selectedImage, selectedImageGallery, selectedImagePan, selectedImagePanRef, selectedImageZoom, selectedVideo, setActiveDraftForDisplay, setActiveShortcutScope, setCanvasBrushColor, setCanvasBrushEditor, setCanvasBrushOpacity, setCanvasBrushSize, setCanvasFolderPickerVisibleCount, setCanvasWorkflowSaveDraft, setSelectedImagePan, setSelectedImageZoom, setShowAboutSoftware, setShowContact, setShowCreditUsage, setShowHelp, setShowQR, setShowStoragePath, setShowUpdateLog, setShowWorkflowDraftPanel, setTextInputDialog, showAboutSoftware, showContact, showCreditUsage, showHelp, showQR, showSelectedImageZoom, showStoragePath, showToast, showUpdateLog, showWorkflowDraftPanel, startPreviewWindowDrag, startResizingCorner, startResizingHeight, startResizingRightCorner, startResizingWidth, startSelectedImagePanDrag, stepSelectedImageGallery, textInputDialog, textInputDialogCanConfirm, TextInputDialogIcon, textInputDialogInputRef, undoCanvasBrushStroke, updateCanvasBrushCursorFromEvent, visibleCanvasFolderPickerItems, webImageCacheDir } = scope;
   return (
 <>
 <AnimatePresence>
@@ -26,7 +54,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[100130] flex items-center justify-center overflow-hidden rounded-[30px] bg-black/30 p-5 backdrop-blur-sm pointer-events-auto"
+            className="fixed inset-0 z-[100130] flex items-center justify-center overflow-hidden rounded-[var(--ui-radius-window)] bg-black/30 p-5 backdrop-blur-sm pointer-events-auto"
             onPointerEnter={keepDrawerOpenByPointer}
             onPointerMove={keepDrawerOpenByPointer}
             onPointerLeave={handleFloatingLayerPointerLeave}
@@ -40,12 +68,12 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.95, y: 12 }}
               transition={{ type: 'tween', duration: 0.18, ease: 'easeOut' }}
-              className="flex max-h-[76vh] w-full max-w-[390px] flex-col overflow-hidden rounded-[28px] border border-stone-200 bg-white shadow-2xl dark:border-stone-700 dark:bg-stone-900"
+              className="flex max-h-[76vh] w-full max-w-[390px] flex-col overflow-hidden rounded-[var(--ui-radius-dialog)] border border-stone-200 bg-white shadow-2xl dark:border-stone-700 dark:bg-stone-900"
               onMouseDown={(event) => event.stopPropagation()}
             >
               <div data-drawer-dialog-header="true" className="flex shrink-0 items-center justify-between gap-3 border-b border-stone-100 px-5 py-4 dark:border-stone-800">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[14px] bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300">
                     <History className="h-4 w-4" />
                   </div>
                   <div className="min-w-0">
@@ -76,7 +104,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               </div>
 
               <div className="shrink-0 px-4 pt-4">
-                <div className="flex items-center justify-between gap-4 rounded-[18px] border border-stone-200 bg-stone-50/75 px-3.5 py-3 dark:border-stone-800 dark:bg-stone-950/30">
+                <div className="flex items-center justify-between gap-4 rounded-[var(--ui-radius-dialog)] border border-stone-200 bg-stone-50/75 px-3.5 py-3 dark:border-stone-800 dark:bg-stone-950/30">
                   <div>
                     <div className="text-[10px] font-bold text-stone-400 dark:text-stone-500">当前可用积分</div>
                     <div className="mt-0.5 text-xl font-black tabular-nums text-stone-800 dark:text-stone-100">{creditUsageAvailable != null ? formatCreditAmount(creditUsageAvailable) : '—'}</div>
@@ -95,12 +123,12 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                     <span className="text-[11px] font-bold">正在读取积分明细…</span>
                   </div>
                 ) : creditUsageError ? (
-                  <div className="flex min-h-40 flex-col items-center justify-center gap-3 rounded-[18px] border border-stone-200 bg-stone-50/60 px-5 text-center dark:border-stone-800 dark:bg-stone-950/25">
+                  <div className="flex min-h-40 flex-col items-center justify-center gap-3 rounded-[var(--ui-radius-dialog)] border border-stone-200 bg-stone-50/60 px-5 text-center dark:border-stone-800 dark:bg-stone-950/25">
                     <div className="text-[11px] leading-5 text-stone-600 dark:text-stone-300">{creditUsageError}</div>
                     <button
                       type="button"
                       onClick={() => void loadCloudCreditUsage()}
-                      className="rounded-[12px] bg-stone-900 px-3 py-1.5 text-[10px] font-black text-white transition-colors hover:bg-stone-700 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
+                      className="rounded-[var(--ui-radius-control)] bg-stone-900 px-3 py-1.5 text-[10px] font-black text-white transition-colors hover:bg-stone-700 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
                     >
                       重新加载
                     </button>
@@ -118,7 +146,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                       return (
                         <div
                           key={entry.id}
-                          className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 rounded-[16px] border border-stone-100 bg-stone-50/65 px-3 py-2.5 transition-colors hover:border-stone-200 hover:bg-stone-50 dark:border-stone-800 dark:bg-stone-950/25 dark:hover:border-stone-700 dark:hover:bg-stone-950/40"
+                          className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 rounded-[var(--ui-radius-panel)] border border-stone-100 bg-stone-50/65 px-3 py-2.5 transition-colors hover:border-stone-200 hover:bg-stone-50 dark:border-stone-800 dark:bg-stone-950/25 dark:hover:border-stone-700 dark:hover:bg-stone-950/40"
                         >
                           <div className="min-w-0">
                             <div className="text-[11px] font-black leading-4 text-stone-700 dark:text-stone-200">
@@ -175,7 +203,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               data-no-drag="true"
               data-doodle-surface="true"
               tabIndex={-1}
-              className="relative flex max-h-[92vh] w-full max-w-[1180px] overflow-hidden rounded-[28px] border border-stone-200/80 bg-white/96 text-stone-900 shadow-[0_24px_80px_rgba(15,23,42,0.20)] outline-none dark:border-white/12 dark:bg-stone-950/94 dark:text-white dark:shadow-[0_24px_80px_rgba(0,0,0,0.42)]"
+              className="relative flex max-h-[92vh] w-full max-w-[1180px] overflow-hidden rounded-[var(--ui-radius-dialog)] border border-stone-200/80 bg-white/96 text-stone-900 shadow-[0_24px_80px_rgba(15,23,42,0.20)] outline-none dark:border-white/12 dark:bg-stone-950/94 dark:text-white dark:shadow-[0_24px_80px_rgba(0,0,0,0.42)]"
               onPointerDown={(event) => {
                 keepDrawerOpenByPointer();
                 activateDoodleShortcutScope();
@@ -225,7 +253,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 </div>
                 <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-stone-100 p-5 dark:bg-stone-950">
                   <div
-                    className="relative overflow-hidden rounded-[18px] bg-white shadow-2xl shadow-stone-900/12 dark:shadow-black/35"
+                    className="relative overflow-hidden rounded-[var(--ui-radius-dialog)] bg-white shadow-2xl shadow-stone-900/12 dark:shadow-black/35"
                     style={{
                       width: `min(${canvasBrushEditor.width}px, 100%, calc((92vh - 104px) * ${canvasBrushEditor.width / Math.max(1, canvasBrushEditor.height)}))`,
                       aspectRatio: `${canvasBrushEditor.width} / ${canvasBrushEditor.height}`,
@@ -270,7 +298,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 </div>
               </div>
               <div className="flex w-[250px] shrink-0 flex-col gap-4 border-l border-stone-200/70 bg-stone-50/80 p-4 dark:border-white/10 dark:bg-white/[0.035]">
-                <div className="grid grid-cols-3 gap-1.5 rounded-[16px] bg-stone-100 p-1 dark:bg-white/6">
+                <div className="grid grid-cols-3 gap-1.5 rounded-[var(--ui-radius-panel)] bg-stone-100 p-1 dark:bg-white/6">
                   {([
                     { mode: 'brush' as const, icon: Brush, label: '画笔' },
                     { mode: 'crop' as const, icon: Crop, label: '裁剪' },
@@ -294,7 +322,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                           event.preventDefault();
                           event.stopPropagation();
                         }}
-                        className={`flex h-16 flex-col items-center justify-center gap-1 rounded-[13px] text-[10px] font-black transition-colors ${
+                        className={`flex h-16 flex-col items-center justify-center gap-1 rounded-[var(--ui-radius-control)] text-[10px] font-black transition-colors ${
                           active ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/20 dark:bg-blue-500' : 'text-stone-500 hover:bg-white hover:text-stone-900 dark:text-white/56 dark:hover:bg-white/10 dark:hover:text-white'
                         }`}
                         title={option.label}
@@ -307,7 +335,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 </div>
 
                 {canvasBrushMode === 'crop' ? (
-                  <div className="grid gap-3 rounded-[18px] border border-blue-100 bg-blue-50/70 p-3 text-[11px] font-bold text-blue-800 dark:border-blue-400/18 dark:bg-blue-400/10 dark:text-blue-100">
+                  <div className="grid gap-3 rounded-[var(--ui-radius-dialog)] border border-blue-100 bg-blue-50/70 p-3 text-[11px] font-bold text-blue-800 dark:border-blue-400/18 dark:bg-blue-400/10 dark:text-blue-100">
                     <div className="flex items-center gap-2">
                       <Crop className="h-4 w-4 shrink-0" />
                       <span>拖动画面选择裁剪范围</span>
@@ -322,7 +350,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                         type="button"
                         onClick={clearCanvasBrushCrop}
                         disabled={!canvasBrushCropRect}
-                        className="flex h-9 items-center justify-center gap-1.5 rounded-[13px] bg-white/70 text-[11px] font-black text-blue-700 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45 dark:bg-white/10 dark:text-blue-100 dark:hover:bg-white/14"
+                        className="flex h-9 items-center justify-center gap-1.5 rounded-[var(--ui-radius-control)] bg-white/70 text-[11px] font-black text-blue-700 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45 dark:bg-white/10 dark:text-blue-100 dark:hover:bg-white/14"
                       >
                         重选
                       </button>
@@ -330,7 +358,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                         type="button"
                         onClick={applyCanvasBrushCrop}
                         disabled={!canvasBrushCropRect}
-                        className="flex h-9 items-center justify-center gap-1.5 rounded-[13px] bg-blue-600 text-[11px] font-black text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-blue-500 dark:hover:bg-blue-400"
+                        className="flex h-9 items-center justify-center gap-1.5 rounded-[var(--ui-radius-control)] bg-blue-600 text-[11px] font-black text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-blue-500 dark:hover:bg-blue-400"
                       >
                         应用裁剪
                       </button>
@@ -339,7 +367,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 ) : (
                   <>
                     {isCanvasBrushShapeMode(canvasBrushMode) && (
-                      <div className="rounded-[18px] border border-emerald-100 bg-emerald-50/70 p-3 text-[11px] font-bold leading-5 text-emerald-800 dark:border-emerald-400/18 dark:bg-emerald-400/10 dark:text-emerald-100">
+                      <div className="rounded-[var(--ui-radius-dialog)] border border-emerald-100 bg-emerald-50/70 p-3 text-[11px] font-bold leading-5 text-emerald-800 dark:border-emerald-400/18 dark:bg-emerald-400/10 dark:text-emerald-100">
                         拖动画面绘制填色形状，松手确认；颜色和不透明度会直接应用到形状填充。
                       </div>
                     )}
@@ -353,7 +381,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                           <button
                             key={color}
                             type="button"
-                            className={`h-8 rounded-[11px] border transition-transform hover:scale-105 ${
+                            className={`h-8 rounded-[var(--ui-radius-control)] border transition-transform hover:scale-105 ${
                               canvasBrushColor === color ? 'border-blue-500 ring-2 ring-blue-300/70 dark:border-white' : 'border-stone-200 dark:border-white/18'
                             }`}
                             style={{ backgroundColor: color }}
@@ -402,7 +430,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                       type="button"
                       onClick={undoCanvasBrushStroke}
                       disabled={canvasBrushHistory.length <= 1}
-                      className="flex h-9 items-center justify-center gap-1.5 rounded-[14px] bg-stone-100 text-[11px] font-black text-stone-600 transition-colors hover:bg-stone-200 hover:text-stone-900 disabled:cursor-not-allowed disabled:opacity-35 dark:bg-white/8 dark:text-white/72 dark:hover:bg-white/12 dark:hover:text-white"
+                      className="flex h-9 items-center justify-center gap-1.5 rounded-[var(--ui-radius-control)] bg-stone-100 text-[11px] font-black text-stone-600 transition-colors hover:bg-stone-200 hover:text-stone-900 disabled:cursor-not-allowed disabled:opacity-35 dark:bg-white/8 dark:text-white/72 dark:hover:bg-white/12 dark:hover:text-white"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       撤销
@@ -410,7 +438,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                     <button
                       type="button"
                       onClick={clearCanvasBrushMarks}
-                      className="flex h-9 items-center justify-center gap-1.5 rounded-[14px] bg-stone-100 text-[11px] font-black text-stone-600 transition-colors hover:bg-stone-200 hover:text-stone-900 dark:bg-white/8 dark:text-white/72 dark:hover:bg-white/12 dark:hover:text-white"
+                      className="flex h-9 items-center justify-center gap-1.5 rounded-[var(--ui-radius-control)] bg-stone-100 text-[11px] font-black text-stone-600 transition-colors hover:bg-stone-200 hover:text-stone-900 dark:bg-white/8 dark:text-white/72 dark:hover:bg-white/12 dark:hover:text-white"
                     >
                       <Eraser className="h-3.5 w-3.5" />
                       清空
@@ -419,7 +447,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   <button
                     type="button"
                     onClick={() => void saveCanvasBrushEditedImage()}
-                    className="flex h-10 items-center justify-center gap-2 rounded-[15px] bg-blue-600 text-xs font-black text-white shadow-lg shadow-blue-500/20 transition-colors hover:bg-blue-500 dark:bg-blue-500 dark:hover:bg-blue-400"
+                    className="flex h-10 items-center justify-center gap-2 rounded-[var(--ui-radius-control)] bg-blue-600 text-xs font-black text-white shadow-lg shadow-blue-500/20 transition-colors hover:bg-blue-500 dark:bg-blue-500 dark:hover:bg-blue-400"
                   >
                     <Check className="h-4 w-4" />
                     保存为标记图
@@ -443,7 +471,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
         {selectedImage && (
           <motion.div
             initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="absolute inset-0 z-[9998] rounded-[30px] overflow-hidden bg-black/45 backdrop-blur-sm flex items-center justify-center p-5 pointer-events-auto"
+            className="absolute inset-0 z-[9998] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/45 backdrop-blur-sm flex items-center justify-center p-5 pointer-events-auto"
             onPointerDown={(e) => {
               if (e.button === 0 && e.target === e.currentTarget) {
                 closeSelectedImagePreview();
@@ -462,8 +490,8 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
           >
             <div className="absolute left-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-emerald-400/50 z-[10000] transition-colors" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingWidth} />
             <div className="absolute bottom-0 left-0 right-0 h-2 cursor-row-resize hover:bg-emerald-400/50 z-[10000] transition-colors" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingHeight} />
-            <div className="absolute bottom-0 left-0 w-6 h-6 cursor-sw-resize hover:bg-emerald-400/50 z-[10001] transition-colors rounded-bl-[30px]" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingCorner} />
-            <div className="absolute bottom-0 right-0 w-8 h-8 cursor-nwse-resize hover:bg-emerald-400/50 z-[10001] transition-colors rounded-br-[30px]" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingRightCorner} />
+            <div className="absolute bottom-0 left-0 w-6 h-6 cursor-sw-resize hover:bg-emerald-400/50 z-[10001] transition-colors rounded-bl-[var(--ui-radius-dialog)]" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingCorner} />
+            <div className="absolute bottom-0 right-0 w-8 h-8 cursor-nwse-resize hover:bg-emerald-400/50 z-[10001] transition-colors rounded-br-[var(--ui-radius-dialog)]" onMouseDown={e => e.stopPropagation()} onPointerDown={startResizingRightCorner} />
 
             <button
               onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
@@ -507,7 +535,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
             <motion.div
               initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              className="relative w-full h-full pointer-events-auto flex items-center justify-center overflow-hidden rounded-[26px]"
+              className="relative w-full h-full pointer-events-auto flex items-center justify-center overflow-hidden rounded-[var(--ui-radius-dialog)]"
               onPointerDown={(e) => {
                 if (e.button === 0 && e.target === e.currentTarget) {
                   closeSelectedImagePreview();
@@ -559,7 +587,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 src={selectedImage}
                 alt="图片预览"
                 decoding="async"
-                className="max-w-full max-h-full w-auto h-auto rounded-[28px] shadow-2xl object-contain bg-white/10 cursor-grab active:cursor-grabbing select-none"
+                className="max-w-full max-h-full w-auto h-auto rounded-[var(--ui-radius-dialog)] shadow-2xl object-contain bg-white/10 cursor-grab active:cursor-grabbing select-none"
                 style={{
                   transform: selectedImageZoom === 1 && selectedImagePan.x === 0 && selectedImagePan.y === 0
                     ? 'none'
@@ -608,7 +636,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
         {selectedVideo && (
           <motion.div
             initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="fixed inset-0 rounded-[30px] overflow-hidden z-[9998] bg-black/45 backdrop-blur-sm flex items-center justify-center p-5 pointer-events-auto"
+            className="fixed inset-0 rounded-[var(--ui-radius-window)] overflow-hidden z-[9998] bg-black/45 backdrop-blur-sm flex items-center justify-center p-5 pointer-events-auto"
             onPointerDown={(event) => {
               if (event.button === 0 && event.target === event.currentTarget) {
                 event.preventDefault();
@@ -642,7 +670,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 src={selectedVideo.url || convertFileSrc(selectedVideo.path)}
                 controls
                 autoPlay
-                className="w-full max-h-[calc(100vh-72px)] rounded-[28px] shadow-2xl bg-black"
+                className="w-full max-h-[calc(100vh-72px)] rounded-[var(--ui-radius-dialog)] shadow-2xl bg-black"
                 onPointerDown={(event) => event.stopPropagation()}
                 onMouseDown={(event) => event.stopPropagation()}
               />
@@ -660,7 +688,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             animate={{ opacity: 1, scale: 1, x: 0 }}
             exit={{ opacity: 0, scale: 0.96, x: -6 }}
             transition={{ duration: 0.16, ease: 'easeOut' }}
-            className="fixed z-[100120] w-[286px] overflow-hidden rounded-[18px] border border-blue-200/70 bg-white/96 p-2.5 text-stone-700 shadow-2xl shadow-black/15 backdrop-blur-xl pointer-events-auto dark:border-blue-400/20 dark:bg-stone-950/96 dark:text-stone-100"
+            className="fixed z-[100120] w-[286px] overflow-hidden rounded-[var(--ui-radius-dialog)] border border-blue-200/70 bg-white/96 p-2.5 text-stone-700 shadow-2xl shadow-black/15 backdrop-blur-xl pointer-events-auto dark:border-blue-400/20 dark:bg-stone-950/96 dark:text-stone-100"
             style={{
               left: Math.min(canvasFolderImportPrompt.x, Math.max(78, window.innerWidth - 306)),
               top: Math.min(canvasFolderImportPrompt.y, Math.max(12, window.innerHeight - 430)),
@@ -673,7 +701,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
           >
             <div data-canvas-folder-picker-header="true" className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
-                <span data-canvas-folder-picker-icon="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] bg-blue-100 text-blue-700 dark:bg-blue-400/15 dark:text-blue-200">
+                <span data-canvas-folder-picker-icon="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-card)] bg-blue-100 text-blue-700 dark:bg-blue-400/15 dark:text-blue-200">
                   <FolderOpen className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">
@@ -701,7 +729,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               data-canvas-folder-picker-primary="true"
               onClick={confirmAddFolderMediaToCanvas}
               disabled={canvasFolderPickerItems.length === 0}
-              className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[13px] bg-blue-500 text-[11px] font-black text-white shadow-sm shadow-blue-500/20 transition-colors hover:bg-blue-400 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 disabled:shadow-none dark:disabled:bg-stone-800 dark:disabled:text-stone-500"
+              className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[var(--ui-radius-control)] bg-blue-500 text-[11px] font-black text-white shadow-sm shadow-blue-500/20 transition-colors hover:bg-blue-400 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 disabled:shadow-none dark:disabled:bg-stone-800 dark:disabled:text-stone-500"
             >
               <Plus className="h-3.5 w-3.5" />
               已加载素材加入画布（{canvasFolderPickerItems.length}）
@@ -733,7 +761,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                       type="button"
                       data-canvas-folder-picker-item="true"
                       onClick={() => addFolderMediaPickerItemToCanvas(item.id)}
-                      className="group relative aspect-square overflow-hidden rounded-[12px] border border-stone-200/70 bg-stone-100 shadow-sm transition hover:border-blue-300 hover:ring-2 hover:ring-blue-200/70 dark:border-white/10 dark:bg-stone-900 dark:hover:border-blue-300/50 dark:hover:ring-blue-300/20"
+                      className="group relative aspect-square overflow-hidden rounded-[var(--ui-radius-control)] border border-stone-200/70 bg-stone-100 shadow-sm transition hover:border-blue-300 hover:ring-2 hover:ring-blue-200/70 dark:border-white/10 dark:bg-stone-900 dark:hover:border-blue-300/50 dark:hover:ring-blue-300/20"
                       title={item.name || item.content || '加入画布'}
                     >
                       {preview ? (
@@ -774,7 +802,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                     canvasFolderImportPrompt.folderId,
                     canvasFolderPickerItems.length === 0,
                   )}
-                  className="my-2 w-full rounded-[10px] bg-stone-100 px-2 py-2 text-center text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+                  className="my-2 w-full rounded-[var(--ui-radius-control)] bg-stone-100 px-2 py-2 text-center text-[10px] font-black text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
                 >
                   {canvasFolderPickerError}
                 </button>
@@ -833,7 +861,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[9999] rounded-[30px] overflow-hidden bg-black/15 backdrop-blur-[2px] pointer-events-auto"
+            className="fixed inset-0 z-[9999] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/15 backdrop-blur-[2px] pointer-events-auto"
             onPointerEnter={keepDrawerOpenByPointer}
             onPointerMove={keepDrawerOpenByPointer}
             onPointerLeave={handleFloatingLayerPointerLeave}
@@ -850,7 +878,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 right: getCanvasChatOffsetRight(100),
               }}
               data-canvas-chat-offset-base="100"
-              className="max-h-[calc(100vh-80px)] w-[520px] overflow-y-auto rounded-[16px] border border-stone-200 bg-white p-4 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:border-stone-700 dark:bg-stone-900"
+              className="max-h-[calc(100vh-80px)] w-[520px] overflow-y-auto rounded-[var(--ui-radius-panel)] border border-stone-200 bg-white p-4 shadow-[0_18px_48px_rgba(15,23,42,0.16)] dark:border-stone-700 dark:bg-stone-900"
               onMouseDown={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault();
@@ -883,7 +911,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   maxLength={32}
                   onChange={(event) => setCanvasWorkflowSaveDraft((prev: any) => prev ? { ...prev, label: event.target.value } : prev)}
                   placeholder={canvasWorkflowSaveDraft.defaultLabel}
-                  className="h-10 w-full rounded-[16px] border border-stone-200/80 bg-stone-50/80 px-3 text-sm font-bold text-stone-700 outline-none transition focus:border-emerald-300 focus:bg-white focus:ring-2 focus:ring-emerald-200/55 dark:border-stone-700 dark:bg-stone-950/44 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-emerald-500/60 dark:focus:bg-stone-950 dark:focus:ring-emerald-900/35"
+                  className="h-10 w-full rounded-[var(--ui-radius-control)] border border-stone-200/80 bg-stone-50/80 px-3 text-sm font-bold text-stone-700 outline-none transition focus:border-emerald-300 focus:bg-white focus:ring-2 focus:ring-emerald-200/55 dark:border-stone-700 dark:bg-stone-950/44 dark:text-stone-100 dark:placeholder:text-stone-500 dark:focus:border-emerald-500/60 dark:focus:bg-stone-950 dark:focus:ring-emerald-900/35"
                 />
               </label>
               <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-black text-stone-500 dark:text-stone-400">
@@ -914,7 +942,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                     return (
                       <div
                         key={nodeId}
-                        className="rounded-[14px] border border-stone-200/80 bg-stone-50/72 p-3 dark:border-white/[0.08] dark:bg-white/[0.035]"
+                        className="rounded-[var(--ui-radius-panel)] border border-stone-200/80 bg-stone-50/72 p-3 dark:border-white/[0.08] dark:bg-white/[0.035]"
                       >
                         <div className="flex items-center gap-2">
                           <span className="min-w-0 flex-1 truncate text-[11px] font-black text-stone-700 dark:text-white/72">
@@ -926,7 +954,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                             onChange={(event) => updateConfig({
                               mode: event.target.value as CanvasWorkflowImageNodeModeDraft['mode'],
                             })}
-                            className="h-8 rounded-[10px] border border-stone-200 bg-white px-2 text-[10px] font-bold text-stone-600 outline-none dark:border-white/10 dark:bg-stone-950 dark:text-white/70"
+                            className="h-8 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 text-[10px] font-bold text-stone-600 outline-none dark:border-white/10 dark:bg-stone-950 dark:text-white/70"
                           >
                             <option value="normal">普通内部节点</option>
                             <option value="fixed">不可替换固定图</option>
@@ -941,7 +969,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                               value={config.label || ''}
                               onChange={(event) => updateConfig({ label: event.target.value })}
                               placeholder="槽位名称"
-                              className="h-8 rounded-[10px] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
+                              className="h-8 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
                             />
                             <input
                               data-no-drag="true"
@@ -950,21 +978,21 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                                 slotId: event.target.value.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80),
                               })}
                               placeholder="槽位 ID"
-                              className="h-8 rounded-[10px] border border-stone-200 bg-white px-2 font-mono text-[10px] outline-none dark:border-white/10 dark:bg-stone-950"
+                              className="h-8 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 font-mono text-[10px] outline-none dark:border-white/10 dark:bg-stone-950"
                             />
                             <input
                               data-no-drag="true"
                               value={config.role || ''}
                               onChange={(event) => updateConfig({ role: event.target.value })}
                               placeholder="参考职责 role（任意文本）"
-                              className="h-8 rounded-[10px] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
+                              className="h-8 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
                             />
                             <input
                               data-no-drag="true"
                               value={config.emptyHint || ''}
                               onChange={(event) => updateConfig({ emptyHint: event.target.value })}
                               placeholder="空状态提示"
-                              className="h-8 rounded-[10px] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
+                              className="h-8 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 text-[10px] font-semibold outline-none dark:border-white/10 dark:bg-stone-950"
                             />
                             <label className="flex items-center gap-1.5 text-[10px] font-bold text-stone-500 dark:text-white/52">
                               <input
@@ -996,7 +1024,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                                   onChange={(event) => updateConfig({
                                     maxItems: clamp(Number(event.target.value) || 1, 1, 12),
                                   })}
-                                  className="h-7 w-16 rounded-[8px] border border-stone-200 bg-white px-2 text-[10px] outline-none dark:border-white/10 dark:bg-stone-950"
+                                  className="h-7 w-16 rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-2 text-[10px] outline-none dark:border-white/10 dark:bg-stone-950"
                                 />
                                 张
                               </label>
@@ -1020,14 +1048,14 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 <button
                   type="button"
                   onClick={closeCanvasWorkflowSaveDialog}
-                  className="rounded-[16px] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
+                  className="rounded-[var(--ui-radius-control)] bg-stone-100 px-3 py-1.5 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={!canvasWorkflowSaveDraft.label.trim()}
-                  className="rounded-[16px] bg-emerald-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-emerald-500/20 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 dark:bg-emerald-400 dark:text-stone-950 dark:hover:bg-emerald-300 dark:disabled:bg-white/10 dark:disabled:text-white/35"
+                  className="rounded-[var(--ui-radius-control)] bg-emerald-500 px-3 py-1.5 text-xs font-black text-white shadow-sm shadow-emerald-500/20 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 dark:bg-emerald-400 dark:text-stone-950 dark:hover:bg-emerald-300 dark:disabled:bg-white/10 dark:disabled:text-white/35"
                 >
                   保存并封装
                 </button>
@@ -1040,12 +1068,11 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
       <AnimatePresence>
         {textInputDialog.isOpen && (
           <motion.div
-            data-drawer-dialog-backdrop="true"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             data-canvas-floating-layer="true"
-            className="fixed inset-0 z-[100230] flex items-center justify-center overflow-hidden rounded-[30px] bg-black/28 p-5 backdrop-blur-sm pointer-events-auto"
+            className="workbench-dialog-backdrop"
             onPointerEnter={keepDrawerOpenByPointer}
             onPointerMove={keepDrawerOpenByPointer}
             onPointerLeave={handleFloatingLayerPointerLeave}
@@ -1054,12 +1081,15 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             }}
           >
             <motion.form
-              data-drawer-dialog="true"
-              initial={{ scale: 0.96, y: 12 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.96, y: 12 }}
-              transition={{ type: 'tween', duration: 0.18, ease: 'easeOut' }}
-              className="w-full max-w-[380px] overflow-hidden rounded-[26px] border border-stone-200/80 bg-white/95 p-4 text-stone-900 shadow-[0_24px_80px_rgba(15,23,42,0.24)] backdrop-blur-2xl dark:border-white/10 dark:bg-stone-950/94 dark:text-stone-50"
+              className="workbench-dialog workbench-name-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="workbench-dialog-title"
+              aria-describedby={textInputDialog.description ? 'workbench-dialog-description' : undefined}
+              initial={{ y: 4 }}
+              animate={{ y: 0 }}
+              exit={{ y: 4 }}
+              transition={{ duration: 0.13, ease: 'easeOut' }}
               onMouseDown={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault();
@@ -1067,62 +1097,48 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 if (!value) return;
                 closeTextInputDialog(value);
               }}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  closeTextInputDialog(null);
-                }
-              }}
+              onKeyDown={event => handleWorkbenchDialogKeys(event, () => closeTextInputDialog(null))}
             >
-              <div data-drawer-dialog-header="true" className="flex items-start gap-3">
-                <div data-drawer-dialog-icon="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[15px] bg-stone-900 text-white shadow-sm shadow-stone-900/15 dark:bg-white dark:text-stone-950">
-                  <TextInputDialogIcon className="h-4 w-4" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <h3 data-drawer-dialog-title="true" className="truncate text-sm font-black text-stone-900 dark:text-stone-50">{textInputDialog.title}</h3>
-                  {textInputDialog.description && (
-                    <p className="mt-1 text-[11px] font-medium leading-5 text-stone-500 dark:text-stone-400">
-                      {textInputDialog.description}
-                    </p>
-                  )}
-                </div>
+              <div className="workbench-dialog__header">
+                <TextInputDialogIcon aria-hidden="true" />
+                <h3 id="workbench-dialog-title">{textInputDialog.title}</h3>
                 <button
-                  data-drawer-dialog-close="true"
                   type="button"
                   onClick={() => closeTextInputDialog(null)}
-                  className="-mr-1 -mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white"
+                  className="workbench-icon-button"
+                  aria-label="关闭"
                   title="关闭"
                 >
-                  <X className="h-4 w-4" />
+                  <X aria-hidden="true" />
                 </button>
               </div>
-
-              <input
-                data-drawer-dialog-field="true"
-                ref={textInputDialogInputRef}
-                value={textInputDialog.value}
-                onChange={(event) => setTextInputDialog((prev: any) => ({ ...prev, value: event.target.value }))}
-                placeholder={textInputDialog.placeholder}
-                spellCheck={false}
-                className="mt-4 h-11 w-full rounded-[18px] border border-stone-200/80 bg-stone-50/80 px-3 text-sm font-bold text-stone-900 outline-none transition-all placeholder:text-stone-400 focus:border-blue-400 focus:bg-white focus:ring-4 focus:ring-blue-500/12 dark:border-white/10 dark:bg-white/[0.06] dark:text-stone-50 dark:placeholder:text-white/30 dark:focus:border-blue-300/60 dark:focus:bg-white/[0.08]"
-              />
-
-              <div className="mt-4 flex justify-end gap-2">
+              {textInputDialog.description && (
+                <p id="workbench-dialog-description" className="workbench-dialog__description">{textInputDialog.description}</p>
+              )}
+              <label htmlFor="workbench-dialog-name" className="workbench-name-dialog__name">名称</label>
+              <div className="workbench-field">
+                <input
+                  id="workbench-dialog-name"
+                  ref={textInputDialogInputRef}
+                  value={textInputDialog.value}
+                  onChange={(event) => setTextInputDialog((prev: any) => ({ ...prev, value: event.target.value }))}
+                  placeholder={textInputDialog.placeholder}
+                  spellCheck={false}
+                />
+              </div>
+              <div className="workbench-dialog__actions">
                 <button
-                  data-drawer-dialog-secondary="true"
                   type="button"
                   onClick={() => closeTextInputDialog(null)}
-                  className="rounded-[16px] bg-stone-100 px-3.5 py-2 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-200 dark:bg-white/8 dark:text-stone-300 dark:hover:bg-white/12"
+                  className="workbench-control workbench-control--outlined"
                 >
                   取消
                 </button>
                 <button
-                  data-drawer-dialog-primary="true"
                   type="submit"
                   disabled={!textInputDialogCanConfirm}
-                  className="inline-flex items-center gap-1.5 rounded-[16px] bg-blue-600 px-4 py-2 text-xs font-black text-white shadow-sm shadow-blue-500/20 transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 disabled:shadow-none dark:bg-blue-500 dark:hover:bg-blue-400 dark:disabled:bg-white/10 dark:disabled:text-white/35"
+                  className="workbench-control workbench-control--primary"
                 >
-                  <Check className="h-3.5 w-3.5" />
                   {textInputDialog.confirmLabel}
                 </button>
               </div>
@@ -1133,21 +1149,29 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
       <AnimatePresence>
         {confirmDialog.isOpen && (
-          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} data-canvas-floating-layer="true" className="fixed inset-0 z-[100220] rounded-[30px] overflow-hidden bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={(event) => { if (event.button === 0) closeConfirmDialog(); }}>
-            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[320px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-4" onMouseDown={(event) => event.stopPropagation()}>
-              <h3 data-drawer-dialog-title="true" className="text-sm font-bold text-stone-800 dark:text-stone-100">{confirmDialog.title || '确认操作'}</h3>
-              <p className="mt-2 text-xs leading-5 text-stone-500 dark:text-stone-400">{confirmDialog.message || '确定继续吗？'}</p>
-              <div className="mt-4 flex justify-end gap-2">
-                <button data-drawer-dialog-secondary="true" onClick={closeConfirmDialog} className="px-3 py-1.5 rounded-[16px] text-xs bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300">取消</button>
-                {(confirmDialog.actions && confirmDialog.actions.length > 0
+          <motion.div className="workbench-dialog-backdrop" data-canvas-floating-layer="true"
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.13 }}
+            onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer}
+            onPointerLeave={handleFloatingLayerPointerLeave}
+            onMouseDown={event => { if (event.button === 0 && event.target === event.currentTarget) closeConfirmDialog(); }}>
+            <div className="workbench-dialog workbench-confirm-dialog" role="alertdialog" aria-modal="true"
+              aria-labelledby="workbench-confirm-title" aria-describedby="workbench-confirm-message"
+              onKeyDown={event => handleWorkbenchDialogKeys(event, closeConfirmDialog)}>
+              <div className="workbench-dialog__header">
+                <h3 id="workbench-confirm-title">{confirmDialog.title || '确认操作'}</h3>
+              </div>
+              <p id="workbench-confirm-message" className="workbench-dialog__description">{confirmDialog.message || '确定继续吗？'}</p>
+              <div className="workbench-dialog__actions">
+                <button type="button" autoFocus onClick={closeConfirmDialog} className="workbench-control workbench-control--outlined">取消</button>
+                {(confirmDialog.actions?.length
                   ? confirmDialog.actions
                   : [{
                     label: '确定',
                     onClick: confirmDialog.onConfirm,
-                    className: 'rounded-[16px] bg-red-500 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-red-600',
                   }]
-                ).map((action: any, index: number) => (
+                ).map((action: ConfirmDialogAction, index: number) => (
                   <button
+                    type="button"
                     key={`${action.label}-${index}`}
                     onClick={() => {
                       void Promise.resolve(action.onClick()).catch((err) => {
@@ -1156,93 +1180,29 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                       });
                     }}
                     title={action.title}
-                    className={action.className || 'rounded-[16px] bg-red-500 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-red-600'}
+                    className={`workbench-control ${confirmActionClass[action.tone ?? 'danger']}`}
                   >
                     {action.label}
                   </button>
                 ))}
               </div>
-            </motion.div>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
 
       <AnimatePresence>
         {showQR && (
-          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[9997] rounded-[30px] overflow-hidden bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={() => { setShowQR(false); }}>
-            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[300px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5 text-center" onMouseDown={e => e.stopPropagation()}>
+          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[9997] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={() => { setShowQR(false); }}>
+            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[300px] rounded-[var(--ui-radius-dialog)] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5 text-center" onMouseDown={e => e.stopPropagation()}>
               <div data-drawer-dialog-header="true" className="flex items-center justify-between mb-3">
                 <span data-drawer-dialog-title="true" className="text-sm font-bold text-stone-800 dark:text-stone-100 flex items-center gap-1.5"><Smartphone className="w-4 h-4 text-emerald-500" /> 手机配对</span>
                 <button data-drawer-dialog-close="true" onClick={() => { setShowQR(false); }} className="text-stone-400 hover:text-red-500"><X className="w-4 h-4" /></button>
               </div>
-              <div className="mx-auto w-fit p-3 rounded-[20px] bg-white">
+              <div className="mx-auto w-fit p-3 rounded-[var(--ui-radius-dialog)] bg-white">
                 <QRCode value={mobilePairUrl || (localIP ? `http://${localIP}:1420/pair` : 'inspiration-drawer')} size={160} />
               </div>
               <p className="mt-3 text-xs text-stone-500 dark:text-stone-400 break-all">{mobilePairUrl ? `手机与电脑同一网络下扫码访问：${mobilePairUrl}` : (localIP ? `正在启动手机连接服务：${localIP}` : '正在获取本机 IP...')}</p>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {showLaunchIntro && (
-          <motion.div
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            transition={{ duration: 0.22, delay: 0.18, ease: 'easeOut' }}
-            className="fixed inset-0 z-[9998] rounded-[30px] overflow-hidden bg-stone-950/35 backdrop-blur-xl flex items-center justify-center p-6 pointer-events-auto"
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.94, y: 18 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 12 }}
-              transition={{ duration: 0.32, delay: 0.25, ease: [0.16, 1, 0.3, 1] }}
-              data-drawer-launch-intro="true"
-              className="relative w-full max-w-[380px] max-h-full overflow-y-auto rounded-[32px] bg-white/92 dark:bg-stone-900/94 border border-white/70 dark:border-stone-700/70 shadow-2xl p-5"
-              onMouseDown={e => e.stopPropagation()}
-            >
-              <div className="absolute inset-x-0 top-0 h-1 bg-stone-200/80 dark:bg-stone-700/80 overflow-hidden">
-                <motion.div
-                  className="h-full bg-gradient-to-r from-amber-300 via-emerald-300 to-blue-300"
-                  initial={{ width: '100%' }}
-                  animate={{ width: '0%' }}
-                  transition={{ duration: STARTUP_CONSENT_DELAY_MS / 1000, ease: 'linear' }}
-                />
-              </div>
-
-              <div className="flex items-start gap-3 pt-1">
-                <div className="w-12 h-12 rounded-[20px] bg-amber-100/95 dark:bg-amber-200/90 border border-amber-200/80 flex items-center justify-center shadow-lg shadow-amber-200/30 shrink-0">
-                  <LayoutGrid className="w-5 h-5 text-amber-700" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-amber-600 dark:text-amber-300">Welcome Back</p>
-                      <h2 className="mt-1 text-lg font-black text-stone-900 dark:text-stone-50">灵感抽屉 v{appVersion}</h2>
-                    </div>
-                    <button onClick={(event) => finishLaunchIntro(event, false)} className="p-2 rounded-full text-stone-400 hover:text-red-500 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors" title="暂不同意免责声明">
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                  <p className="mt-1 text-xs text-stone-500 dark:text-stone-400">启动时从侧边滑出，15 秒后自动进入抽屉；未关闭即视为同意本软件免责声明。</p>
-                </div>
-              </div>
-
-              <div className="mt-5 space-y-2.5 text-xs leading-5 text-stone-600 dark:text-stone-300">
-                <div className="rounded-[20px] bg-stone-50/90 dark:bg-stone-800/70 border border-stone-100 dark:border-stone-700/70 p-3">
-                  <p className="font-bold text-stone-800 dark:text-stone-100 mb-1">本次更新</p>
-                  <DesktopReleaseNotes />
-                </div>
-                <div className="rounded-[20px] bg-stone-50/90 dark:bg-stone-800/70 border border-stone-100 dark:border-stone-700/70 p-3">
-                  <p className="font-bold text-stone-800 dark:text-stone-100 mb-1">免责说明</p>
-                  <p>本软件不提供生图服务，只是 API 接口工具。</p>
-                  <p className="mt-1">用户使用自己的 API 时，请遵守相关网站的用户协议。</p>
-                  <p className="mt-1">关闭本弹窗表示暂不同意，15 秒未关闭或点击下方按钮视为同意。</p>
-                </div>
-              </div>
-
-              <button onClick={(event) => finishLaunchIntro(event, true)} className="mt-5 w-full py-2.5 rounded-[22px] bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 text-xs font-black shadow-lg hover:scale-[1.01] active:scale-[0.98] transition-transform">
-                同意并进入抽屉
-              </button>
             </motion.div>
           </motion.div>
         )}
@@ -1254,7 +1214,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[9997] rounded-[30px] overflow-hidden bg-black/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto"
+            className="fixed inset-0 z-[9997] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto"
             onPointerEnter={keepDrawerOpenByPointer}
             onPointerMove={keepDrawerOpenByPointer}
             onPointerLeave={handleFloatingLayerPointerLeave}
@@ -1264,7 +1224,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               initial={{ scale: 0.95, y: 10 }}
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.95, y: 10 }}
-              className="w-full max-w-[360px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5"
+              className="w-full max-w-[360px] rounded-[var(--ui-radius-dialog)] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5"
               onMouseDown={e => e.stopPropagation()}
             >
               <div className="flex items-center justify-between mb-3">
@@ -1272,7 +1232,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 <button onClick={() => setShowStoragePath(false)} className="text-stone-400 hover:text-red-500"><X className="w-4 h-4" /></button>
               </div>
               <div className="space-y-3 text-xs leading-5 text-stone-600 dark:text-stone-300">
-                <div className="rounded-[18px] border border-stone-200/80 bg-stone-50/80 p-3 dark:border-stone-700 dark:bg-stone-800/70">
+                <div className="rounded-[var(--ui-radius-dialog)] border border-stone-200/80 bg-stone-50/80 p-3 dark:border-stone-700 dark:bg-stone-800/70">
                   <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.12em] text-stone-400 dark:text-stone-500">当前路径</p>
                   <p className="break-all font-mono text-[11px] text-stone-700 dark:text-stone-200">{webImageCacheDir || '使用默认缓存目录'}</p>
                 </div>
@@ -1284,14 +1244,14 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 <button
                   type="button"
                   onClick={() => void chooseWebImageCacheDir()}
-                  className="rounded-[18px] bg-stone-900 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-stone-800 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
+                  className="rounded-[var(--ui-radius-control)] bg-stone-900 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-stone-800 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-white"
                 >
                   修改路径
                 </button>
                 <button
                   type="button"
                   onClick={() => void resetWebImageCacheDir()}
-                  className="rounded-[18px] border border-stone-200 bg-white px-3 py-2 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700"
+                  className="rounded-[var(--ui-radius-control)] border border-stone-200 bg-white px-3 py-2 text-xs font-bold text-stone-600 transition-colors hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700"
                 >
                   恢复默认
                 </button>
@@ -1303,83 +1263,55 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
       <AnimatePresence>
         {showAboutSoftware && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[9997] rounded-[30px] overflow-hidden bg-black/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto"
-            onPointerEnter={keepDrawerOpenByPointer}
-            onPointerMove={keepDrawerOpenByPointer}
-            onPointerLeave={handleFloatingLayerPointerLeave}
-            onMouseDown={() => setShowAboutSoftware(false)}
-          >
-            <motion.div
-              initial={{ scale: 0.95, y: 10 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.95, y: 10 }}
-              className="w-full max-w-[360px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5"
-              onMouseDown={e => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-sm font-bold text-stone-800 dark:text-stone-100 flex items-center gap-1.5"><Info className="w-4 h-4 text-violet-500" /> 关于软件</span>
-                <button onClick={() => setShowAboutSoftware(false)} className="text-stone-400 hover:text-red-500"><X className="w-4 h-4" /></button>
-              </div>
-              <div className="divide-y divide-stone-200/70 overflow-hidden rounded-[20px] border border-stone-200/70 bg-stone-50/75 dark:divide-stone-700/70 dark:border-stone-700 dark:bg-stone-800/55">
-                <div className="flex items-center justify-between gap-3 px-3 py-3">
-                  <span className="flex items-center gap-2 text-xs font-medium text-stone-600 dark:text-stone-300">
-                    <BookOpen className="h-4 w-4 text-blue-500" /> 使用说明
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => { setShowAboutSoftware(false); setShowHelp(true); }}
-                    className="rounded-full border border-stone-200 bg-white px-3 py-1 text-[11px] font-medium text-stone-600 transition-colors hover:bg-stone-100 dark:border-stone-600 dark:bg-stone-700 dark:text-stone-200 dark:hover:bg-stone-600"
-                  >
-                    查看
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-3 px-3 py-3">
-                  <span className="flex items-center gap-2 text-xs font-medium text-stone-600 dark:text-stone-300">
-                    <Sparkles className="h-4 w-4 text-amber-500" /> 更新日志
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => { setShowAboutSoftware(false); setShowUpdateLog(true); }}
-                    className="rounded-full border border-stone-200 bg-white px-3 py-1 text-[11px] font-medium text-stone-600 transition-colors hover:bg-stone-100 dark:border-stone-600 dark:bg-stone-700 dark:text-stone-200 dark:hover:bg-stone-600"
-                  >
-                    查看
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-3 px-3 py-3">
-                  <span className="flex items-center gap-2 text-xs font-medium text-stone-600 dark:text-stone-300">
-                    <MessageCircle className="h-4 w-4 text-sky-500" /> 微信联系
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => { setShowAboutSoftware(false); setShowContact(true); }}
-                    className="rounded-full border border-sky-200 bg-sky-50 px-3 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-400/25 dark:bg-sky-400/10 dark:text-sky-200 dark:hover:bg-sky-400/15"
-                  >
-                    查看二维码
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-3 px-3 py-3">
-                  <span className="flex items-center gap-2 text-xs font-medium text-stone-600 dark:text-stone-300">
-                    <RefreshCw className="h-4 w-4 text-emerald-500" /> 版本号
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-[11px] font-bold text-stone-500 dark:text-stone-400">v{appVersion}</span>
-                    <button
-                      type="button"
-                      onClick={() => void checkAndInstallAppUpdate({ silent: false })}
-                      disabled={isCheckingAppUpdate}
-                      className="flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-60 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-200 dark:hover:bg-emerald-400/15"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${isCheckingAppUpdate ? 'animate-spin' : ''}`} />
-                      {isCheckingAppUpdate ? '检查中' : '检查更新'}
-                    </button>
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            data-canvas-floating-layer="true" className="workbench-dialog-backdrop"
+            onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer}
+            onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={() => setShowAboutSoftware(false)}>
+            <motion.section className="workbench-dialog workbench-help-dialog" role="dialog" aria-modal="true" aria-label="关于软件"
+              initial={{ y: 5 }} animate={{ y: 0 }} exit={{ y: 5 }}
+              onMouseDown={event => event.stopPropagation()} onKeyDown={event => handleWorkbenchDialogKeys(event, () => setShowAboutSoftware(false))}>
+              <header className="workbench-help-dialog__header">
+                <h2>关于{APP_DISPLAY_NAME}</h2>
+                <button autoFocus type="button" className="workbench-icon-button" aria-label="关闭" onClick={() => setShowAboutSoftware(false)}><X /></button>
+              </header>
+              <div className="workbench-help-dialog__list">
+                <button type="button" className="workbench-help-dialog__row"
+                  onClick={() => { setShowAboutSoftware(false); setShowHelp(true); }}>
+                  <BookOpen /><span>使用说明</span><ChevronRight />
+                </button>
+                <button type="button" className="workbench-help-dialog__row"
+                  onClick={() => { setShowAboutSoftware(false); setShowUpdateLog(true); }}>
+                  <History /><span>更新日志</span><ChevronRight />
+                </button>
+                <button type="button" className="workbench-help-dialog__row"
+                  onClick={() => { setShowAboutSoftware(false); setShowContact(true); }}>
+                  <MessageCircle /><span>微信联系</span><ChevronRight />
+                </button>
+                <details className="workbench-help-dialog__licenses">
+                  <summary className="workbench-help-dialog__row">
+                    <FileText /><span>开源许可与声明</span><ChevronRight />
+                  </summary>
+                  <div className="workbench-help-dialog__license-list" tabIndex={0} aria-label="开源许可证原文">
+                    <p>灵感harness 集成了 DeepSeek Harness，并随安装包提供下列插件。以下组件按 MIT 许可证分发。</p>
+                    <h3>DeepSeek Harness v0.2.3-alpha.2</h3>
+                    <pre>{deepSeekLicense}</pre>
+                    <h3>图片 · dsh-images v0.9.1</h3>
+                    <pre>{imagesLicense}</pre>
+                    <h3>UI 设计 · dsh-ui-design v0.3.8</h3>
+                    <pre>{uiDesignLicense}</pre>
+                    <p>DeepSeek Harness 的第三方声明随安装包提供。</p>
                   </div>
-                </div>
+                </details>
               </div>
-            </motion.div>
+              <footer className="workbench-help-dialog__version">
+                <span>版本 v{appVersion}</span>
+                <button type="button" className="workbench-control workbench-control--outlined"
+                  onClick={() => void checkAndInstallAppUpdate({ silent: false })} disabled={isCheckingAppUpdate}>
+                  <RefreshCw className={isCheckingAppUpdate ? 'animate-spin' : undefined} />
+                  {isCheckingAppUpdate ? '检查中…' : '检查更新'}
+                </button>
+              </footer>
+            </motion.section>
           </motion.div>
         )}
       </AnimatePresence>
@@ -1390,7 +1322,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[9997] rounded-[30px] overflow-hidden bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto"
+            className="fixed inset-0 z-[9997] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto"
             onPointerEnter={keepDrawerOpenByPointer}
             onPointerMove={keepDrawerOpenByPointer}
             onPointerLeave={handleFloatingLayerPointerLeave}
@@ -1400,7 +1332,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
               initial={{ scale: 0.95, y: 10 }}
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.95, y: 10 }}
-              className="w-full max-w-[330px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5 text-center"
+              className="w-full max-w-[330px] rounded-[var(--ui-radius-dialog)] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5 text-center"
               onMouseDown={event => event.stopPropagation()}
             >
               <div className="flex items-center justify-between mb-3">
@@ -1411,7 +1343,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="mx-auto w-fit rounded-[22px] border border-sky-100 bg-white p-3 shadow-sm">
+              <div className="mx-auto w-fit rounded-[var(--ui-radius-dialog)] border border-sky-100 bg-white p-3 shadow-sm">
                 <img
                   src="/contact-wechat-qr.png"
                   alt="微信联系方式二维码"
@@ -1430,8 +1362,8 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
       <AnimatePresence>
         {showHelp && (
-          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 rounded-[30px] overflow-hidden z-[9997] bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={() => setShowHelp(false)}>
-            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[360px] rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5" onMouseDown={e => e.stopPropagation()}>
+          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 rounded-[var(--ui-radius-window)] overflow-hidden z-[9997] bg-black/30 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={() => setShowHelp(false)}>
+            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[360px] rounded-[var(--ui-radius-dialog)] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5" onMouseDown={e => e.stopPropagation()}>
               <div data-drawer-dialog-header="true" className="flex items-center justify-between mb-3">
                 <span data-drawer-dialog-title="true" className="text-sm font-bold text-stone-800 dark:text-stone-100 flex items-center gap-1.5"><BookOpen className="w-4 h-4 text-blue-500" /> 使用说明</span>
                 <button data-drawer-dialog-close="true" onClick={() => setShowHelp(false)} className="text-stone-400 hover:text-red-500"><X className="w-4 h-4" /></button>
@@ -1446,11 +1378,9 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                 </section>
 
                 <section className="space-y-1.5">
-                  <h3 className="text-[12px] font-bold text-stone-800 dark:text-stone-100">抽屉与触发入口</h3>
-                  <p>抽屉支持“侧边小条”和“悬浮方块”两种入口，可在设置里切换，也可用 <span className="font-semibold">{triggerShortcut}</span> 快速切换。</p>
-                  <p>侧边小条默认在右侧中间：悬停展开；按住左键经过不会误触发；<span className="font-semibold">Ctrl + 鼠标左键拖动</span> 可上下移动小条。</p>
-                  <p>悬浮方块默认在右下角：悬停 0.8 秒展开；按住左键可拖动位置；拖入文件/网页图会自动展开抽屉。</p>
-                  <p>拖动抽屉标题栏可以移动抽屉位置，移动后会自动进入钉住状态；点击右上角收回按钮后，抽屉会回到触发边并恢复自动缩回。</p>
+                  <h3 className="text-[12px] font-bold text-stone-800 dark:text-stone-100">打开与收回抽屉</h3>
+                  <p>点击系统托盘中的{APP_DISPLAY_NAME}图标即可打开抽屉。</p>
+                  <p>拖动抽屉标题栏可以移动抽屉位置，移动后会自动进入钉住状态；点击右上角收回按钮可以隐藏抽屉。</p>
                   <p>左边缘、底边和左下角可以拖动调整抽屉宽高；鼠标离开抽屉后，如果没有钉住或预览内容，抽屉会自动缩回。</p>
                 </section>
 
@@ -1478,13 +1408,12 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
                 <section className="space-y-1.5">
                   <h3 className="text-[12px] font-bold text-stone-800 dark:text-stone-100">快捷键</h3>
-                  <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + G</span>：切换防误触模式。开启后抽屉会锁定，避免鼠标靠边误触。</p>
+                  <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + G</span>：切换防误触模式。开启后抽屉会隐藏并锁定。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">F1</span>：快速截图。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + T</span>：打开快速文字记录。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + E</span>：新增桌面便签。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">{canvasShortcut}</span>：切换无限画布 / 普通抽屉。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + S</span>：打开搜索栏。</p>
-                  <p><span className="font-semibold text-stone-800 dark:text-stone-100">Alt + Q</span>：切换侧边小条 / 悬浮方块。</p>
                   <p><span className="font-semibold text-stone-800 dark:text-stone-100">Ctrl + C</span>：鼠标悬停卡片时复制该卡片内容。</p>
                   <p>以上全局快捷键都可以在设置里重新录制和修改。</p>
                 </section>
@@ -1496,21 +1425,21 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
 
       <AnimatePresence>
         {showUpdateLog && (
-          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[9996] rounded-[30px] overflow-hidden bg-black/20 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={closeUpdateLog}>
-            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[360px] max-h-full flex flex-col rounded-[28px] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5" onMouseDown={e => e.stopPropagation()}>
+          <motion.div data-drawer-dialog-backdrop="true" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[9996] rounded-[var(--ui-radius-window)] overflow-hidden bg-black/20 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-auto" onPointerEnter={keepDrawerOpenByPointer} onPointerMove={keepDrawerOpenByPointer} onPointerLeave={handleFloatingLayerPointerLeave} onMouseDown={closeUpdateLog}>
+            <motion.div data-drawer-dialog="true" initial={{ scale: 0.95, y: 10 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 10 }} className="w-full max-w-[360px] max-h-full flex flex-col rounded-[var(--ui-radius-dialog)] bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 shadow-2xl p-5" onMouseDown={e => e.stopPropagation()}>
               <div data-drawer-dialog-header="true" className="flex shrink-0 items-center justify-between mb-3">
                 <span data-drawer-dialog-title="true" className="text-sm font-bold text-stone-800 dark:text-stone-100 flex items-center gap-1.5"><Sparkles className="w-4 h-4 text-amber-500" /> 更新日志</span>
                 <button data-drawer-dialog-close="true" onClick={closeUpdateLog} className="text-stone-400 hover:text-red-500"><X className="w-4 h-4" /></button>
               </div>
               <div className="min-h-0 overflow-y-auto space-y-2 text-xs leading-5 text-stone-600 dark:text-stone-300">
                 <DesktopReleaseNotes showHistory />
-                <div className="rounded-[18px] border border-amber-200/80 bg-amber-50/80 p-3 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
+                <div className="rounded-[var(--ui-radius-dialog)] border border-amber-200/80 bg-amber-50/80 p-3 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
                   <p className="font-bold">免责说明</p>
-                  <p className="mt-1">本软件不提供生图服务，只是 API 接口工具。用户使用自己的 API 时，请遵守相关网站的用户协议。</p>
+                  <p className="mt-1">图像生成使用当前账户的钱包额度。使用生成服务时，请遵守相关服务的用户协议。</p>
                   <p className="mt-1">{isCloudflaredDisclaimerAccepted ? '当前已同意本软件免责声明。' : '点击下方按钮后，将视为同意本软件免责声明。'}</p>
                 </div>
               </div>
-              <button data-drawer-dialog-primary="true" onClick={acceptUpdateLogAndClose} className="mt-4 w-full py-2 rounded-[20px] bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 text-xs font-bold">
+              <button data-drawer-dialog-primary="true" onClick={acceptUpdateLogAndClose} className="mt-4 w-full py-2 rounded-[var(--ui-radius-control)] bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 text-xs font-bold">
                 {isCloudflaredDisclaimerAccepted ? '知道了' : '同意并知道了'}
               </button>
             </motion.div>

@@ -1,14 +1,19 @@
+// @ts-expect-error The browser tsconfig excludes Node types; this assertion runs only in Vitest.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { getCanvasWebviewBackgroundColor } from './canvasWebviewBackground';
 
 import nativeShape from '../../../src-tauri/src/main_window_shape.rs?raw';
 import nativeMain from '../../../src-tauri/src/main.rs?raw';
-import shell from '../drawer/components/DrawerShell.tsx?raw';
+
+const theme = readFileSync(new URL('../../index.css', import.meta.url), 'utf8');
+const workbench = readFileSync(new URL('../drawer/components/workbench.css', import.meta.url), 'utf8');
 
 describe('opaque canvas backplate and rounded native window contract', () => {
   it('matches the original shell corner radius instead of redesigning the layout', () => {
-    expect(shell).toContain('borderRadius: 16');
-    expect(shell).toContain("clipPath: 'inset(0 round 16px)'");
+    expect(theme).toContain('--ui-radius-window: 16px;');
+    expect(workbench).toContain('border-radius: var(--ui-radius-window);');
+    expect(workbench).toContain('clip-path: inset(0 round var(--ui-radius-window));');
     expect(nativeShape).toContain('MAIN_WINDOW_CORNER_RADIUS_LOGICAL: f64 = 16.0');
   });
 
