@@ -68,12 +68,14 @@ let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
 let workspaceSandboxUnavailable: boolean;
+let nativePermission: 'workspace' | 'full';
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
 const searchResponses: Array<Error | { results: Record<string, string>[] }> = [];
 const summaries = new Map<string, ChatSummary>();
 let storageGate: { matches: (message: ChatMessage) => boolean; entered: boolean; wait: ReturnType<typeof deferred<void>> } | undefined;
 const fileNames = (): Promise<string[]> => readdir(directory);
+const registryQuery = "Get-ItemProperty 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion'";
 const scraper = 'dsh_plugin__0123456789abcdef_scrape_webpage';
 const otherPluginTool = 'dsh_plugin__1111111111111111_read_page';
 const fixturePlugins = [
@@ -102,6 +104,7 @@ beforeEach(async () => {
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
+  nativePermission = 'workspace';
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
   searchResponses.length = 0;
@@ -150,13 +153,15 @@ beforeEach(async () => {
       case 'desktop_harness_project': return workspacePath;
       case 'desktop_harness_project_available': return Boolean(workspacePath);
       case 'desktop_harness_computer_available': return false;
-      case 'desktop_harness_permission': return args.permission ?? 'workspace';
+      case 'desktop_harness_system_available': return true;
+      case 'desktop_harness_permission': return args.permission ?? nativePermission;
       case 'desktop_harness_local_video': {
         expect(args).toMatchObject({ operation: 'publish', path: 'launch.mp4', startedAt: expect.any(Number) });
         return { source: 'local-render', media: [{ path: 'C:/fixture/launch.mp4', type: 'video', name: 'launch.mp4' }] };
       }
       case 'desktop_harness_local_tool': {
         const input = args.args as { operation: string; command?: string; path?: string; content?: string; version?: string };
+        if (args.tool === 'local_computer' && input.operation === 'run_command' && input.command === registryQuery) return { exitCode: 0, stdout: 'fixture' };
         if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
           throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
         }
@@ -332,6 +337,20 @@ async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, 
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it('continues a local computer turn after invalid arguments and forwards a corrected command exactly once', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('查看本机的软件注册信息。');
+    const args = { operation: 'run_command', command: registryQuery, timeoutMs: 20000 };
+    const bad = await toolReply(turn.t, 1, call('bad-timeout', 'local_computer', { ...args, timeoutMs: -1 }), true);
+    expect(bad).toMatchObject({ error: expect.stringContaining('timeoutMs') });
+    expect([...toolRows.values()]).toContainEqual(expect.objectContaining({ status: 'error', resultJson: JSON.stringify(bad) }));
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(0);
+    await toolReply(turn.t, 2, call('read-registry', 'local_computer', args));
+    expect(argsFor('desktop_harness_local_tool')).toEqual([expect.objectContaining({ tool: 'local_computer', args })]);
+    await complete(turn, 3, '已查询本机软件信息。');
+  });
+
   it.each([true, false])('asks once after a Windows sandbox startup failure and honors approval %s', async approved => {
     workspacePath = directory;
     workspaceSandboxUnavailable = true;

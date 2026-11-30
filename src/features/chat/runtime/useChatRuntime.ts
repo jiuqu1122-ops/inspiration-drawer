@@ -97,7 +97,7 @@ import { READ_UI_DESIGN_GUIDANCE, readUiDesignGuidance, UI_DESIGN_ROUTING_INSTRU
 import { githubFilesTool, READ_GITHUB_FILES, readGitHubFiles } from '../tools/chatGitHubFiles';
 import { resolveUiReferenceUrl, type UiReferenceReader } from '../browser/chatEmbeddedBrowserIntent';
 import { CHAT_ATTACHMENT_READ_INSTRUCTIONS, chatAttachmentReadTool, collectChatDocumentAttachments } from '../attachments/chatAttachmentPages';
-import { getHarnessLocalTools,isHarnessLocalTool } from '../tools/chatHarnessTools';
+import { getHarnessLocalTools,isHarnessLocalTool,LOCAL_COMPUTER } from '../tools/chatHarnessTools';
 import { withChatActivity,type ChatActivityMap } from '../model/chatActivity';
 import { chatTaskPlanDefinition } from '../tools/chatTaskPlan';
 import { getWorkspacePermission, isWindowsWorkspaceSandboxUnavailable, readWorkspacePreferences, resolveWorkspacePermission, workspaceAllowsTool, workspaceInstructions, workspacePermissionChanged, type WorkspacePermission } from './chatWorkspace';
@@ -2215,7 +2215,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         onTool:async (frame)=>{
           check();const call=activeCalls.get(`${frame.round}:${frame.callId}`);
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending')throw new Error('DSH 工具未注册或回执已消费');
-          assertDshToolCallOffered(tools, frame.name, JSON.parse(frame.arguments));
+          try {
+            assertDshToolCallOffered(tools, frame.name, JSON.parse(frame.arguments));
+          } catch (error) {
+            if (frame.name !== LOCAL_COMPUTER) throw error;
+            const output = { error: error instanceof Error ? error.message : String(error), nextStep: '命令未执行。请修正参数后继续。' };
+            call.status = 'error';
+            call.completedAt = Date.now();
+            call.resultJson = JSON.stringify(output);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
+            await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
+            return { isError: true, output };
+          }
           const isProjectCommand = frame.name === 'local_project' && parseArguments(frame.arguments).operation === 'run';
           if (frame.name === permissionTool) {
             const { reason } = parseArguments(frame.arguments);
