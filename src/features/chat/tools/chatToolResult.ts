@@ -63,12 +63,25 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
   // Skill text is budgeted/paginated before execution. Never silently clip instructions or resources.
   if (name === 'web_search') {
     const results = Array.isArray(record.results) ? record.results : [];
+    const compact = (rows: unknown[]) => rows.map(readChatSearchResultItem).filter(item => item !== undefined).slice(0, 5);
+    if (Array.isArray(record.groups)) {
+      const excerpts: ReturnType<typeof compact> = [];
+      const groups = record.groups.map(group => {
+        if (group.error) return group;
+        const offset = group.resultOffset;
+        const rows = compact(results.slice(offset, offset + group.resultCount));
+        const resultOffset = excerpts.length;
+        excerpts.push(...rows);
+        return { ...group, resultOffset, resultCount: rows.length };
+      });
+      return { groups, results: excerpts };
+    }
     return {
       query: record.query,
       provider: record.provider,
       searchedAt: record.searchedAt,
       ...(record.error ? { error: record.error } : {}),
-      results: results.map(readChatSearchResultItem).filter(item => item !== undefined).slice(0, 5),
+      results: compact(results),
     };
   }
   if (name === 'search_assets') {

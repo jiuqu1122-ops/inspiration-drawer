@@ -15,6 +15,8 @@ import { Config as McpClientConfig } from '@deepseek-ai/dsh-mcp-client';
 import { resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local';
 import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
 import { createPluginPanels, pluginPanelEntryIds, pluginWebServer } from './plugin-panels.mjs';
+import { createDesktopChatBridge } from './features/desktop-chat-bridge.mjs';
+import { createWorkbenchModuleApi, moduleServices } from './features/workbench-module-api.mjs';
 import { createProjectServices } from './features/project-services.mjs';
 import { createProjectGit } from './features/project-git.mjs';
 import { normalizePluginInstallSpec } from './features/plugin-install-spec.mjs';
@@ -80,6 +82,29 @@ class ProfileTools extends Tools {
     return unregister;
   }
 }
+let desktopChatHost;
+async function resolveExtensionOwner(caller) {
+  if (!desktopChatHost || !caller?.fiber) return null;
+  let fiber = caller.fiber;
+  while (!fiber.entry && fiber.parent.fiber !== fiber) fiber = fiber.parent.fiber;
+  const entry = fiber.entry;
+  if (!entry || protectedEntries.has(entry.options?.id)) return null;
+  const [extensions, bundles] = await Promise.all([
+    drawerExtensions.installed(desktopChatHost), desktopChatHost.pluginManager.listBundles(),
+  ]);
+  const activeOwners = bundles.filter(bundle => bundle.installed && bundle.enabled
+    && bundle.rows?.some(row => row.entryId === entry.id));
+  if (activeOwners.length !== 1) return null;
+  const owners = extensions.filter(row => row.name === activeOwners[0].name
+    && row.activeEntries.some(candidate => candidate.id === entry.id && candidate.module === entry.options?.name));
+  return owners.length === 1 && walletCompatible(owners[0].name) ? owners[0] : null;
+}
+const desktopChat = createDesktopChatBridge(async caller => {
+  const owner = await resolveExtensionOwner(caller);
+  if (!owner?.desktopChatEnabled) return null;
+  return { name: owner.name, version: owner.version, shareContext: owner.desktopChatContextEnabled };
+});
+const workbenchApi = createWorkbenchModuleApi(resolveExtensionOwner);
 const privateFile = { mode: 0o600, dirMode: 0o700 };
 const terminals = new Map();
 const calls = new Map();
@@ -165,6 +190,10 @@ async function start() {
   const resolution = await createRuntimeResolution({ installAnchor: anchor, profile });
   const ctx = await boot('灵感抽屉', configFile, readProfilePatches('灵感抽屉', profileContext, profile), async host => {
     pluginPanels.register(host);
+    desktopChatHost = host;
+    host.provide('drawerDesktopChat', { send: desktopChat.send, getContext: desktopChat.getContext });
+    for (const [scope, service] of Object.entries(moduleServices)) host.provide(service, workbenchApi.service(scope));
+    host.provide('drawerSchedule', workbenchApi.service('calendar'));
     host.provide('web', { fetch: fetchPluginPage });
     host.provide('profileContext', profileContext);
     host.provide('appReady', { onReady(listener) {
@@ -753,8 +782,32 @@ async function operate(request) {
   const plugins = ctx.pluginManager;
   const mcp = ctx.mcpManager;
   switch (operation) {
-    case 'plugin_native_extensions': return (await drawerExtensions.installed(ctx)).map(({ name, version, callbackEnabled, observeTool, reviewTool, entries }) =>
-      ({ name, version, callbackEnabled, hasCallbacks: Boolean(observeTool || reviewTool), entries }));
+    case 'plugin_native_extensions': return (await drawerExtensions.installed(ctx)).map(({ name, version, callbackEnabled, observeTool, reviewTool, entries, chatStatus, desktopPet, workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants }) =>
+      ({ name, version, callbackEnabled, hasCallbacks: Boolean(observeTool || reviewTool), entries, chatStatus,
+        workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants, ...(desktopPet && { desktopPet: { label: desktopPet.label } }) }));
+    case 'plugin_workbench_grant': return drawerExtensions.setModuleGrant(ctx, request);
+    case 'plugin_workbench_claim': {
+      if (!workbenchApi.hasPending()) return null;
+      const extensions = await drawerExtensions.installed(ctx);
+      return workbenchApi.claim((owner, scope) => extensions.some(row => row.name === owner.name && row.version === owner.version && row.moduleGrants.includes(scope)));
+    }
+    case 'plugin_workbench_result': return workbenchApi.complete(request.callId, request.error, request.result,
+      async (owner, scope) => (await drawerExtensions.installed(ctx)).some(row => row.name === owner.name && row.version === owner.version && row.moduleGrants.includes(scope)));
+    case 'plugin_desktop_chat_context': desktopChat.updateContext(request.context); return true;
+    case 'plugin_desktop_chat_enable': {
+      const result = await drawerExtensions.setDesktopChatGrant(ctx, request);
+      if (!result.enabled) desktopChat.revoke(request.name);
+      return result;
+    }
+    case 'plugin_desktop_chat_claim': {
+      if (!desktopChat.hasPending()) return null;
+      const enabled = (await drawerExtensions.installed(ctx)).filter(row => row.desktopChatEnabled);
+      return desktopChat.claim(owner => enabled.some(row => row.name === owner.name && row.version === owner.version));
+    }
+    case 'plugin_desktop_chat_result': return desktopChat.complete(request.turnId, request.status, request.text,
+      async owner => (await drawerExtensions.installed(ctx)).some(row =>
+        row.name === owner.name && row.version === owner.version && row.desktopChatEnabled));
+    case 'plugin_desktop_pet': return drawerExtensions.readDesktopPet(ctx, request.name);
     case 'plugin_native_callback_enable': return drawerExtensions.setGrant(ctx, request);
     case 'plugin_project_event': return runDrawerCallbacks(await drawerExtensions.installed(ctx), await installedTools(ctx), request,
       (tool, argumentsJson, signal) => executePlugin(ctx, tool, randomUUID(), argumentsJson, signal));
@@ -847,15 +900,27 @@ async function operate(request) {
     case 'plugin_reload': return ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
     case 'mcp_list': return mcp.list();
     case 'mcp_config': return JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers || {};
-    case 'mcp_save': {
-      const servers = request.servers;
-      if (!servers || typeof servers !== 'object' || Array.isArray(servers) || Object.keys(servers).length > 32) throw new Error('请输入有效的 MCP 服务器配置');
-      for (const [serverName, server] of Object.entries(servers)) {
-        if (!/^[\w-]{1,32}$/.test(serverName) || !server || !['stdio', 'streamable-http'].includes(server.transport)) throw new Error(`${serverName} 的服务器配置无效`);
-        McpClientConfig({ ...server, serverName });
-      }
+    case 'mcp_save': case 'mcp_entry': {
       return ctx.hmr.runExclusive(async () => {
         const previous = await readFile(mcpOverlay, 'utf8');
+        const current = JSON.parse(previous)[0]?.config?.servers || {};
+        let servers = request.servers;
+        if (request.operation === 'mcp_entry') {
+          const { name, expected, entry } = request;
+          if (typeof name !== 'string' || !/^[\w-]{1,32}$/.test(name) || (!isRecord(entry) && entry !== null)) throw new Error('无效的 MCP 服务器。');
+          const existing = Object.hasOwn(current, name) ? current[name] : null;
+          if (JSON.stringify(existing) !== JSON.stringify(expected)) throw new Error('这台服务器的配置已修改，请刷新后重试。');
+          servers = { ...current };
+          if (entry === null) delete servers[name];
+          else Object.defineProperty(servers, name, { value: entry, configurable: true, enumerable: true });
+        } else if (request.expectedServers !== undefined && JSON.stringify(request.expectedServers) !== JSON.stringify(current)) {
+          throw new Error('服务器配置已修改，请刷新后重试。');
+        }
+        if (!isRecord(servers) || Object.keys(servers).length > 32) throw new Error('请输入有效的 MCP 服务器配置');
+        for (const [serverName, server] of Object.entries(servers)) {
+          if (!/^[\w-]{1,32}$/.test(serverName) || !isRecord(server) || !['stdio', 'streamable-http'].includes(server.transport)) throw new Error(`${serverName} 的服务器配置无效`);
+          McpClientConfig({ ...server, serverName });
+        }
         try {
           await writeFileAtomic(mcpOverlay, JSON.stringify([{ id: 'mcp-manager', config: { servers } }], null, 2), privateFile);
           return await ctx.hmr.reconcileProfile(['mcp-manager']);
@@ -868,6 +933,34 @@ async function operate(request) {
     }
     case 'mcp_probe': return mcp.probe(request.name);
     case 'mcp_restart': return mcp.restart(request.name);
+    case 'mcp_reference': {
+      const { source, action, value, library } = request;
+      const isColor = source === 'colorkit';
+      if (!isColor && source !== 'cmf-kb') throw new Error('参考资料来源无效。');
+      const config = (JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers ?? {})[source];
+      const endpoint = `https://color.samw39.space/mcp/${isColor ? 'color' : 'cmf'}/`;
+      if (config?.transport !== 'streamable-http' || config.url !== endpoint || config.enabled === false) throw new Error('请先到「设置 → MCP 服务器」添加并启用此服务。');
+      const tools = isColor ? { libraries: 'list_libraries', nearest: 'nearest_colors' }
+        : { types: 'cmf_list_types', search: 'cmf_search', entry: 'cmf_get_entry' };
+      if (!Object.hasOwn(tools, action)) throw new Error('参考资料操作无效。');
+      let args = {};
+      if (action === 'nearest') {
+        if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error('请输入 6 位 HEX 颜色。');
+        if (library !== undefined && (typeof library !== 'string' || !/^[\w-]{1,48}$/u.test(library))) throw new Error('色库无效。');
+        args = { color: value, k: 5, ...(library && { libraries: [library] }) };
+      }
+      if (action === 'search') {
+        if (typeof value !== 'string' || !value.trim() || value.length > 240) throw new Error('请输入材质或工艺关键词。');
+        args = { query: value.trim(), top: 6 };
+      }
+      if (action === 'entry') {
+        if (typeof value !== 'string' || !/^[\w-]{1,80}$/.test(value)) throw new Error('词条编号无效。');
+        args = { id: value };
+      }
+      const tool = configuredMcpTool(ctx, `mcp__${source}__${tools[action]}`);
+      if (!tool) throw new Error('服务尚未连接，请在设置里测试连接。');
+      return await tool.execute(args, { signal: AbortSignal.timeout(25_000) });
+    }
     case 'mcp_tools': return ctx.tools.schemas().filter(tool => configuredMcpTool(ctx, tool.name));
     case 'mcp_call': {
       if (!/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name)) throw new Error('无效的 MCP 工具名称');
@@ -912,7 +1005,7 @@ input.on('line', line => {
     try { reply(request.id, { result: await operate(request) ?? null }); }
     catch (error) { reply(request.id, { error: String(error?.message || error) }); }
   };
-  if (['mcp_call', 'mcp_tools', 'plugin_call', 'plugin_decide', 'plugin_tools', 'plugin_prepare', 'plugin_project_event'].includes(request.operation)) void respond();
+  if (['mcp_call', 'mcp_tools', 'mcp_reference', 'plugin_call', 'plugin_decide', 'plugin_tools', 'plugin_prepare', 'plugin_project_event', 'plugin_desktop_chat_claim', 'plugin_desktop_chat_result', 'plugin_desktop_chat_context', 'plugin_workbench_claim', 'plugin_workbench_result'].includes(request.operation)) void respond();
   else if (typeof request.operation === 'string' && /^(model_terminal|terminal|service)_/.test(request.operation)) terminalInput = terminalInput.then(respond);
   else management = management.then(respond);
 });

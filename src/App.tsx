@@ -1351,12 +1351,15 @@ function MainApp() {
   useEffect(() => { isDraggingTitleRef.current = isDraggingTitle; }, [isDraggingTitle]);
 
   const [theme, setTheme] = useState<WorkbenchTheme>(() => {
+    const mode = localStorage.getItem('drawer_workbench_theme_mode');
+    if (mode === 'system' || mode === 'light' || mode === 'dark') return mode;
     if (localStorage.getItem('drawer_follow_system_theme') === 'true') return 'system';
     return localStorage.getItem('theme') === 'dark' ? 'dark' : 'light';
   });
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const { activeTheme: drawerTheme } = useDrawerVisualStyle();
-  const isDark = theme === 'dark' || (theme === 'system' && systemDark);
+  const isDark = drawerTheme?.colorScheme ? drawerTheme.colorScheme === 'dark'
+    : theme === 'dark' || (theme === 'system' && systemDark);
   useDrawerPortalTheme(drawerTheme, isDark);
   const setIsDark = useCallback((action: React.SetStateAction<boolean>) => {
     setTheme(current => {
@@ -1371,7 +1374,10 @@ function MainApp() {
     update();
     return () => query.removeEventListener('change', update);
   }, []);
-  useEffect(() => { localStorage.setItem('drawer_follow_system_theme', String(theme === 'system')); }, [theme]);
+  useEffect(() => {
+    localStorage.setItem('drawer_workbench_theme_mode', theme);
+    localStorage.setItem('drawer_follow_system_theme', String(theme === 'system'));
+  }, [theme]);
   useEffect(() => {
     if (!isTauri() || !/Windows/i.test(navigator.userAgent)) return;
     void syncCanvasWebviewBackground(getCurrentWebview(), isCanvasMode, isDark)
@@ -6600,6 +6606,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
 
 {isLicenseGateActive && (licenseStatus !== null || hasCheckedLicense) && (
   <AccountLoginDialog
+    machineId={licenseStatus?.machine_id}
     authorization={loginAuthorization}
     checking={isLicenseLoading}
     email={registrationEmail}
@@ -6624,6 +6631,12 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
 
 <DrawerShell
   getActiveCanvasId={getActiveCanvasId}
+  assetStorageMode={assetStorageMode}
+  openCanvasById={async id => {
+    if (!canvases.some(canvas => canvas.id === id)) return false;
+    await switchToCanvas(id);
+    return activeCanvasIdRef.current === id;
+  }}
   appearance={{ theme, onThemeChange: setTheme }}
   canvasItemsRef={canvasItemsRef}
   home={{ active: isChatHome && !isCanvasMode && !isSearchActive, setActive: setIsChatHome }}

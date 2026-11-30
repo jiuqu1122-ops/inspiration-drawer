@@ -164,6 +164,11 @@
   border-radius: calc(var(--ui-radius-window) - 1px);
 }
 
+[data-drawer-shell="true"][data-theme-sidebar="true"] {
+  --workbench-panel-width: var(--drawer-theme-sidebar-width, clamp(218px, 20vw, 264px));
+  --workbench-docked-width: var(--drawer-theme-sidebar-width, 168px);
+}
+
 [data-drawer-shell="true"],
 .workbench-dialog {
   background: var(--background);
@@ -279,6 +284,7 @@
 
 .workbench-rail__modules,
 .workbench-rail__footer { display: grid; justify-items: center; gap: 5px; }
+.workbench-rail__modules { min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .workbench-rail__footer { margin-top: auto; }
 .workbench-rail__button {
   display: grid;
@@ -927,6 +933,7 @@
 .workbench-settings__content > [data-settings-key] { display: none; }
 .workbench-settings__content[data-settings-current="appearance"] > [data-settings-key="appearance"],
 .workbench-settings__content[data-settings-current="shortcuts"] > [data-settings-key="shortcuts"],
+.workbench-settings__content[data-settings-current="network"] > [data-settings-key="network"],
 .workbench-settings__content[data-settings-current="system"] > [data-settings-key="system"],
 .workbench-settings__content[data-settings-current="license"] > [data-settings-key="license"],
 .workbench-settings__content[data-settings-current="design-memory"] > [data-settings-key="design-memory"],
@@ -1576,6 +1583,13 @@
 .workbench-picker-group { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .workbench-picker.workbench-control { flex: 0 1 auto; gap: 6px; justify-content: space-between; }
 .workbench-picker--theme { width: clamp(128px, 22vw, 225px); }
+.workbench-mcp, .workbench-mcp__editor { display: grid; gap: 12px; }
+.workbench-mcp__editor { padding: 12px; border: 1px solid var(--drawer-border); border-radius: var(--ui-radius-control, 8px); }
+.workbench-mcp__editor label { display: grid; gap: 5px; }
+.workbench-mcp__editor :is(input, textarea, select) { width: 100%; min-width: 0; padding: 8px; color: var(--foreground); background: var(--surface); border: 1px solid var(--drawer-border); border-radius: var(--ui-radius-control, 8px); }
+.workbench-mcp__servers .workbench-settings__row { flex-wrap: wrap; }
+.workbench-mcp .workbench-harness-settings__form { flex-wrap: wrap; }
+.workbench-mcp [role="alert"] { color: var(--drawer-danger); }
 .workbench-picker > svg { flex: none; color: var(--drawer-muted); }
 body > .drawer-theme [data-rounded-select-menu].workbench-picker-menu { background: var(--surface) !important; }
 body > .drawer-theme [data-rounded-select-menu].workbench-picker-menu button {

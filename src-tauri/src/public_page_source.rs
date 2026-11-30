@@ -563,6 +563,59 @@ pub(crate) async fn fetch_public_plugin_page(url: &str) -> PageResult<serde_json
     }).await
 }
 
+pub(crate) async fn read_public_github_files(request: &serde_json::Value) -> PageResult<serde_json::Value> {
+    use futures_util::{stream, StreamExt};
+    use serde_json::json;
+    let names = request["files"].as_array().filter(|rows| (1..=8).contains(&rows.len()))
+        .ok_or("每次可读取 1 到 8 个公开仓库文件。")?;
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in names {
+        let repository = row["repository"].as_str().ok_or("请提供 GitHub 的 owner/repository。")?;
+        let (owner, repo) = repository.split_once('/').ok_or("请提供 GitHub 的 owner/repository。")?;
+        let identifier = |value: &str| !value.is_empty() && value.len() <= 100 && value != "." && value != ".."
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        let reference = row["ref"].as_str().unwrap_or("HEAD");
+        if !identifier(owner) || !identifier(repo) || !identifier(reference) {
+            return Err("仓库名和版本必须是有效的 GitHub 标识。复杂分支名可使用提交 SHA。".into());
+        }
+        let path = row["path"].as_str().filter(|path| path.len() <= 512).ok_or("请提供仓库内的相对文件路径。")?;
+        if path.split('/').any(|segment| segment.is_empty() || segment == "." || segment == ".."
+            || segment.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '%' | ':' | '?' | '#'))) {
+            return Err("仓库文件路径无效。".into());
+        }
+        let mut url = Url::parse("https://raw.githubusercontent.com/").map_err(|_| "无效的 GitHub 地址")?;
+        url.path_segments_mut().map_err(|_| "无效的 GitHub 地址")?.pop_if_empty().extend([owner, repo, reference]).extend(path.split('/'));
+        if seen.insert(url.clone()) { files.push((repository.to_owned(), reference.to_owned(), path.to_owned(), url)); }
+    }
+    let result: Vec<_> = stream::iter(files).map(|(repository, reference, path, url)| async move {
+        let fetch = within_deadline(TOTAL_TIMEOUT, async {
+            let (source, mut response) = public_scoped_response(url.as_str(), PLUGIN_TEXT_TYPES,
+                |candidate| candidate.scheme() == "https" && candidate.host_str() == Some("raw.githubusercontent.com") && candidate.port().is_none()).await?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                let message = if status == 404 { "文件或版本未公开，或路径不存在。" } else { "GitHub 暂未返回此文件。" };
+                return Ok(json!({ "url": source.as_str(), "status": status, "message": message }));
+            }
+            if plugin_page_kind(identity_content_type(response.headers())?) != Some("text") {
+                return Ok(json!({ "url": source.as_str(), "status": status, "message": "该文件需要原件下载。" }));
+            }
+            let (bytes, mut truncated) = read_prefix(&mut response, 24_000).await?;
+            let content = std::str::from_utf8(&bytes).or_else(|error| {
+                if error.error_len().is_none() && truncated { std::str::from_utf8(&bytes[..error.valid_up_to()]) } else { Err(error) }
+            }).map_err(|_| "该文件不是 UTF-8 文本。")?;
+            truncated |= bytes.len() != content.len();
+            Ok(json!({ "url": source.as_str(), "status": status, "content": content.trim_start_matches('\u{feff}'), "truncated": truncated }))
+        }).await;
+        let mut file = fetch.unwrap_or_else(|error| json!({ "url": url.as_str(), "message": error }));
+        file["repository"] = json!(repository);
+        file["ref"] = json!(reference);
+        file["path"] = json!(path);
+        file
+    }).buffered(4).collect().await;
+    Ok(json!({ "files": result }))
+}
+
 async fn within_deadline<T>(
     budget: Duration,
     work: impl Future<Output = PageResult<T>>,
@@ -615,6 +668,27 @@ pub(crate) async fn chat_read_public_page_source(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_github_reader_rejects_path_traversal_before_network() {
+        let request = serde_json::json!({ "files": [{ "repository": "owner/repo", "path": "src/../README.md" }] });
+        assert_eq!(tauri::async_runtime::block_on(super::read_public_github_files(&request)).unwrap_err(), "仓库文件路径无效。");
+    }
+
+    #[test]
+    #[ignore = "requires live access to GitHub raw files"]
+    fn public_github_reader_fetches_requested_project_manifests() {
+        let files: Vec<_> = ["inspiration-drawer", "inspiration-wallet-server", "unmind-website"].into_iter()
+            .map(|repo| serde_json::json!({ "repository": format!("jiuqu1122-ops/{repo}"), "path": "package.json" }))
+            .collect();
+        let result = tauri::async_runtime::block_on(super::read_public_github_files(&serde_json::json!({ "files": files }))).unwrap();
+        let received = result["files"].as_array().unwrap();
+        assert_eq!(received.len(), 3);
+        for file in received {
+            assert_eq!(file["status"], 200, "{}", file["repository"]);
+            assert!(!file["truncated"].as_bool().unwrap_or(true));
+            assert!(serde_json::from_str::<serde_json::Value>(file["content"].as_str().unwrap()).unwrap().is_object());
+        }
+    }
     #[test]
     fn scoped_reader_rejects_unapproved_hosts_before_requesting_them() {
         let result = tauri::async_runtime::block_on(super::public_scoped_response(

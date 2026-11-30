@@ -276,7 +276,7 @@ it('does not start Rhino modeling with a partially failed reference set', async 
   expect(last().content).toContain('有建模参考图未能读取或上传');
 });
 
-it('finishes 32 independent inspections within the DSH round budget', async () => {
+it('finishes 32 independent inspections across several DSH rounds', async () => {
   for (let i=0;i<8;i++) h.replies.push({content:'',toolCalls:Array.from({length:4},(_,j)=>
     call('graph-'+i+'-'+j,{},'rhino_native_g1_get_canvas_graph').toolCalls[0])});
   h.replies.push({content:'All requested inspections completed.',toolCalls:[]});
@@ -300,12 +300,14 @@ it('honors manual stop after the 27th inspection within a batched turn', async (
   expect(last().status).toBe('cancelled');
 });
 
-it('fails closed when a 16th provider round needs further tools without a terminal receipt', async () => {
-  for (let i=0;i<16;i++) h.replies.push(call('graph-'+i,{},'rhino_native_g1_get_canvas_graph'));
+it('continues Rhino inspections past 16 rounds and 64 calls, then uses the verified final reply', async () => {
+  for (let i=0;i<24;i++) h.replies.push({content:'',toolCalls:Array.from({length:3},(_,j)=>
+    call('continued-graph-'+i+'-'+j,{},'rhino_native_g1_get_canvas_graph').toolCalls[0])});
+  h.replies.push({content:'Verified Rhino graph.',toolCalls:[]});
   await setup().sendMessage('Inspect the GH graph.',[],undefined,undefined,undefined,'rhino');
-  expect(executed).toHaveBeenCalledTimes(15);
-  expect(h.requests).toHaveLength(16);
-  await vi.waitFor(()=>expect(last().status).toBe('error'));
+  expect(executed).toHaveBeenCalledTimes(72);
+  expect(h.requests).toHaveLength(25);
+  await vi.waitFor(()=>expect(last()).toMatchObject({status:'completed',content:'Verified Rhino graph.'}));
 });
 
 it('publishes a newly saved conversation to the bridge before React runs state updater functions', async () => {

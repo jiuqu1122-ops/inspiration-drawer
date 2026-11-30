@@ -4,11 +4,12 @@ import { createContext, useContext, useEffect, useState } from 'react';
 import { pluginMarket, WorkbenchPluginDiscover, type InstallRequest, type PluginMarketStatus } from './WorkbenchPluginDiscover';
 import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../../chat/tools/chatDrawerAdaptation';
 import { drawerBundlesChanged as bundlesChanged, useDrawerNativeExtensions } from '../drawerNativeExtensions';
+import { workbenchModuleApiLabels } from '../workbenchModuleApi';
+import { WorkbenchMcpSettings } from './WorkbenchMcpSettings';
 
 type Plugin = { entryId: string; moduleName: string; patchId?: string; enabled?: boolean; fiberPhase?: string; protected?: boolean };
 export type Bundle = { rows?: { rowId: string; moduleName: string }[]; name: string; installed: boolean; enabled: boolean; removable: boolean; version?: string; official: boolean; walletCompatible?: boolean; installTarget?: { spec: string }; error?: { message?: string }; update?: 'registry' | 'git' };
 type Inventory = { plugins: Plugin[]; bundles: Bundle[] };
-type ModelServer = { name: string; status: { state?: string; kind?: string } | string };
 type Mutation = { application?: string; error?: { message?: string; diagnostic?: string; code?: string }; warnings?: string[]; restartReason?: string };
 type Inspection = { kind?: string; name?: string; version?: string; description?: string; problem?: string; reason?: string };
 type InstallCheck = { status: 'compatible' | 'adapt' | 'unverified'; name?: string; version?: string; reasons: string[];
@@ -37,13 +38,15 @@ export async function requestWorkbenchBundleRemoval(name: string, title = name) 
 }
 
 export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) {
+  return mode === 'mcp' ? <WorkbenchMcpSettings /> : <WorkbenchPluginSettings />;
+}
+
+function WorkbenchPluginSettings() {
   const openAdaptation = useContext(WorkbenchPluginAdaptation);
-  const nativeExtensions = useDrawerNativeExtensions(mode === 'plugins');
+  const nativeExtensions = useDrawerNativeExtensions(true);
   const [pluginView, setPluginView] = useState<'market' | 'installed'>('market');
   const [inventory, setInventory] = useState<Inventory>();
   const [market, setMarket] = useState<PluginMarketStatus>();
-  const [servers, setServers] = useState<ModelServer[]>([]);
-  const [configuration, setConfiguration] = useState('{}');
   const [spec, setSpec] = useState('');
   const [inspected, setInspected] = useState<Inspection>();
   const [releases, setReleases] = useState<{ name: string; versions: { version: string }[] }>();
@@ -51,8 +54,7 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const refresh = async () => {
-    if (mode === 'plugins') setInventory(await capability<Inventory>('plugin_list'));
-    else setServers(await capability<ModelServer[]>('mcp_list'));
+    setInventory(await capability<Inventory>('plugin_list'));
   };
   const run = async (action: () => Promise<void>) => {
     if (busy) return;
@@ -66,16 +68,14 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
   useEffect(() => {
     void run(async () => {
       await refresh();
-      if (mode === 'mcp') setConfiguration(JSON.stringify(await capability('mcp_config'), null, 2));
-      else setMarket(await pluginMarket<PluginMarketStatus>('status'));
+      setMarket(await pluginMarket<PluginMarketStatus>('status'));
     });
-  }, [mode]);
+  }, []);
   useEffect(() => {
-    if (mode !== 'plugins') return;
     const update = () => { void refresh().catch(reason => setError(String(reason))); };
     window.addEventListener(bundlesChanged, update);
     return () => window.removeEventListener(bundlesChanged, update);
-  }, [mode]);
+  }, []);
   const showChange = (result: Mutation | null) => {
     if (result?.application === 'failed') throw new Error(result.error?.diagnostic || result.error?.message || result.error?.code || '操作失败');
     if (result?.application === 'cancelled') { setStatus('操作已取消'); return; }
@@ -88,7 +88,7 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
     const result = await capability<Mutation | null>(operation, args);
     await refresh();
     showChange(result);
-    if (mode === 'plugins') window.dispatchEvent(new Event(bundlesChanged));
+    window.dispatchEvent(new Event(bundlesChanged));
   };
   const change = (operation: string, args: object = {}) => run(() => applyChange(operation, args));
   const adapt = async (target: string, value: string, reasons: string[], pluginName?: string) => {
@@ -123,11 +123,18 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
     return true;
   };
   return <section className="workbench-harness-settings" aria-busy={busy}>
-    {mode === 'plugins' ? <>
+    <>
       <nav className="workbench-plugin-tabs" aria-label="插件视图">
         <button type="button" aria-pressed={pluginView === 'market'} onClick={() => setPluginView('market')}>插件商城</button>
         <button type="button" aria-pressed={pluginView === 'installed'} onClick={() => setPluginView('installed')}>已安装</button>
       </nav>
+      <div className="workbench-settings__row">
+        <div><h4>DSH 兼容工作台</h4><p>在浏览器中使用 DSH 原生插件、会话和工作区。使用当前钱包账号，插件和会话保存在独立工作台。</p></div>
+        <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
+          await capability('web_workbench_open');
+          setStatus('已打开 DSH 兼容工作台。');
+        })}>打开 DSH 工作台</button>
+      </div>
       <div hidden={pluginView !== 'market'}>
         {market && <WorkbenchPluginDiscover market={market} busy={busy} run={run}
           onMarketChange={setMarket} onInstall={request => install(request.spec, request)} />}
@@ -157,6 +164,36 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
         <div><h4>{bundle.name}</h4><p>{bundle.error?.message || bundle.version}</p></div>
         <div className="workbench-harness-settings__form">
           <button type="button" className="workbench-control" disabled={busy || (!bundle.enabled && bundle.walletCompatible === false)} onClick={() => void change('bundle_enable', { name: bundle.name, enabled: !bundle.enabled })}>{bundle.enabled ? '停用' : '启用'}</button>
+          {native?.moduleApi?.map(scope => {
+            const label = workbenchModuleApiLabels[scope];
+            const granted = native.moduleGrants?.includes(scope) === true;
+            return <button key={scope} type="button" aria-pressed={granted} className="workbench-control" disabled={busy} onClick={() => void run(async () => {
+              if (!granted && !await confirm(`允许 ${native.name} ${native.version} 查询 ${label} 的摘要和列表，并打开该模块？`, {
+                title: `允许访问${label}`, okLabel: '允许', cancelLabel: '取消',
+              })) return;
+              await capability('plugin_workbench_grant', { name: native.name, version: native.version, scope, enabled: !granted });
+              window.dispatchEvent(new Event(bundlesChanged));
+              setStatus(granted ? `已撤销 ${label} 权限。` : `已允许访问 ${label}。`);
+            })}>{granted ? '撤销' : '授权'}{label}</button>;
+          })}
+          {native?.desktopChat && <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
+            const enabled = !native.desktopChatEnabled;
+            if (enabled && !await confirm('允许 ' + native.name + ' ' + native.version + ' 将桌宠输入发到主聊天的当前会话，并接收该次回复？请求沿用当前会话的模型与权限。', {
+              title: '启用桌宠聊天', okLabel: '启用', cancelLabel: '取消',
+            })) return;
+            await capability('plugin_desktop_chat_enable', { name: native.name, version: native.version, enabled });
+            window.dispatchEvent(new Event(bundlesChanged));
+            setStatus(enabled ? '桌宠聊天已启用。' : '桌宠聊天已停用。');
+          })}>{native.desktopChatEnabled ? '停用桌宠聊天' : '启用桌宠聊天'}</button>}
+          {native?.desktopChatEnabled && <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
+            const shareContext = !native.desktopChatContextEnabled;
+            if (shareContext && !await confirm(`允许 ${native.name} ${native.version} 读取当前会话标识、模型、工作区路径、权限模式及运行状态？`, {
+              title: '共享当前会话信息', okLabel: '允许读取', cancelLabel: '取消',
+            })) return;
+            await capability('plugin_desktop_chat_enable', { name: native.name, version: native.version, enabled: true, shareContext });
+            window.dispatchEvent(new Event(bundlesChanged));
+            setStatus(shareContext ? '已允许读取当前会话信息。' : '已停止共享当前会话信息。');
+          })}>{native.desktopChatContextEnabled ? '停止共享会话信息' : '允许读取会话信息'}</button>}
           {native?.hasCallbacks && <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
             const enabled = !native.callbackEnabled;
             if (enabled && !await confirm(`允许 ${native.name} ${native.version} 读取主聊天的项目路径、命令及日志，并提出任务结束前的复查意见？`, {
@@ -203,33 +240,7 @@ export function WorkbenchHarnessSettings({ mode }: { mode: 'plugins' | 'mcp' }) 
         </div>)}
       </details>}
       </>}
-    </> : <>
-      <form onSubmit={event => { event.preventDefault(); void run(async () => {
-        const parsed: unknown = JSON.parse(configuration);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('MCP 配置应是以服务器名为键的 JSON 对象');
-        const accepted = await confirm('应用这份 MCP 配置？stdio 服务会在本机启动进程。', { title: '保存 MCP 设置' });
-        if (!accepted) return;
-        await capability('mcp_save', { servers: parsed });
-        await refresh();
-        setStatus('已保存并更新连接');
-      }); }}>
-        <label>服务器配置<textarea aria-label="MCP 服务器配置" spellCheck={false} rows={8} value={configuration} onChange={event => setConfiguration(event.target.value)} /></label>
-        <div className="workbench-harness-settings__form">
-          <button className="workbench-control workbench-control--primary" disabled={busy}>保存配置</button>
-          <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(refresh)}>刷新状态</button>
-        </div>
-      </form>
-      {servers.map(server => <div className="workbench-settings__row" key={server.name}>
-        <div><h4>{server.name}</h4><p>{typeof server.status === 'string' ? server.status : server.status?.state || server.status?.kind || '未连接'}</p></div>
-        <div className="workbench-harness-settings__form">
-          <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
-            const probe = await capability<Record<string, unknown>>('mcp_probe', { name: server.name });
-            setStatus(JSON.stringify(probe, null, 2));
-          })}>测试连接</button>
-          <button type="button" className="workbench-control" disabled={busy} onClick={() => void change('mcp_restart', { name: server.name })}>重新连接</button>
-        </div>
-      </div>)}
-    </>}
+    </>
     {busy && <p role="status">正在处理…</p>}
     {error && <p role="alert">{error}</p>}
     {status && <p role="status">{status}</p>}

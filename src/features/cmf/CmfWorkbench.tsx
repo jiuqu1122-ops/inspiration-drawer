@@ -4,16 +4,17 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent
 import { RoundedSelect } from '../../components/RoundedSelect';
 import { buildCmfCsv, buildCmfSheet, saveCmfFile } from './cmfExport';
 import { applyCmfBom, cmfBomLabels, cmfColor, inferCmfBomMapping, newCmfProject, parseCmfCsv, readCmfProject,
-  type CmfBomField, type CmfBomMapping, type CmfMark, type CmfMaterial, type CmfPart, type CmfPoint, type CmfView } from './cmfProject';
+  type CmfBomField, type CmfBomMapping, type CmfMark, type CmfMaterial, type CmfPart, type CmfPoint, type CmfProject, type CmfView } from './cmfProject';
 import { maskFromIdImage, readCmfImage } from './cmfRaster';
 import { CmfSheetPreview } from './CmfSheetPreview';
 import { CmfMaterialLibrary } from './CmfMaterialLibrary';
+import { CmfReferencePanel } from './CmfReferencePanel';
 import { exportDocumentPage, frontMatterView, summaryRows } from './cmfFrontMatter';
 import { CmfSheetControls } from './CmfSheetControls';
 import { useCmfSegmentation } from './useCmfSegmentation';
 import './cmf.css';
 
-type Props = { selectedImage?: string };
+type Props = { selectedImage?: string; onProjectChange?: (project: CmfProject | null) => void };
 const fields = Object.keys(cmfBomLabels) as CmfBomField[];
 const maxProjectBytes = 192 * 1024 ** 2;
 const modeOptions = [
@@ -23,7 +24,7 @@ const modeOptions = [
 ] as const;
 type Mode = typeof modeOptions[number]['value'];
 
-export function CmfWorkbench({ selectedImage }: Props) {
+export function CmfWorkbench({ selectedImage, onProjectChange }: Props) {
   const workbench = useRef<HTMLElement>(null);
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
@@ -36,11 +37,14 @@ export function CmfWorkbench({ selectedImage }: Props) {
     return () => owner?.removeEventListener('pointerdown', dismiss, true);
   }, []);
   const [project, setProject] = useState(newCmfProject);
+  useEffect(() => { onProjectChange?.(project); }, [onProjectChange, project]);
+  useEffect(() => () => onProjectChange?.(null), [onProjectChange]);
   const [partId, setPartId] = useState('');
   const [viewId, setViewId] = useState('');
   const [mode, setMode] = useState<Mode>('pin');
   const [documentPage, setDocumentPage] = useState<'cover' | number>();
   const [library, setLibrary] = useState(false);
+  const [showReference, setShowReference] = useState(false);
   const [renaming, setRenaming] = useState('');
   const [include, setInclude] = useState(true);
   const [segmentationDraft, setSegmentationDraft] = useState<{ part: CmfPart; mark: CmfMark }>();
@@ -226,6 +230,7 @@ export function CmfWorkbench({ selectedImage }: Props) {
       <div className="cmf-document"><h2>CMF</h2><input aria-label="工程名称" maxLength={120} value={project.name} disabled={saving}
         onChange={event => setProject({ ...project, name: event.target.value })} /></div>
       <div className="cmf-actions">
+        <button type="button" aria-expanded={showReference} onClick={() => setShowReference(value => !value)}><SwatchBook />色卡与知识库</button>
         <button type="button" disabled={saving} onClick={() => opening.current?.click()}><FolderOpen />打开工程</button>
         <button type="button" disabled={saving} onClick={() => images.current?.click()}><ImagePlus />添加产品图</button>
         {view && selectedImage && <button type="button" disabled={saving} onClick={() => void run('读取所选图片…', addSelectedImage)}>使用当前选图</button>}
@@ -254,6 +259,10 @@ export function CmfWorkbench({ selectedImage }: Props) {
         </details>
       </div>
     </header>
+    {showReference && <CmfReferencePanel onClose={() => setShowReference(false)} applyColor={part && !draft && !saving ? (hex, color) => {
+      applySample({ id: '', name: material?.name || part.name, color, hex, material: material?.material || '', finish: material?.finish || '' });
+      setNotice(`已应用 ${color}。`);
+    } : undefined} />}
     <input hidden ref={opening} type="file" accept=".drawercmf" onChange={event => pickFile(event, '读取工程…', async file => {
       if (file.size > maxProjectBytes) throw new Error('工程文件大于 192 MB。');
       const restored = readCmfProject(await file.text());

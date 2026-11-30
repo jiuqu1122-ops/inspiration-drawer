@@ -1,15 +1,16 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { Image, Puzzle, Settings2, Trash2 } from 'lucide-react';
+import { Image, Pin, PinOff, Puzzle, Settings2, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { syncWorkbenchPluginThemes, useDrawerVisualStyle } from '../drawerVisualStyle';
 import { requestWorkbenchBundleRemoval, WorkbenchHarnessSettings, type Bundle } from './WorkbenchHarnessSettings';
 
 export type WorkbenchPluginEntry = { id: string; title: string; module?: string };
 export const workbenchPluginIcon = (id: string) => id === 'images' ? Image : Puzzle;
 export type WorkbenchPluginDraft = { id: string; prompt: string; autoSend?: boolean };
-type Catalog = { entries: WorkbenchPluginEntry[]; selected: string | null; draft?: WorkbenchPluginDraft };
+type Catalog = { entries: WorkbenchPluginEntry[]; selected: string | null; draft?: WorkbenchPluginDraft; themes?: unknown };
 type Bounds = { x: number; y: number; width: number; height: number };
 type SurfaceRequest = { operation: 'select'; id: string } | { operation: 'bounds'; bounds: Bounds }
-  | { operation: 'theme'; dark: boolean } | { operation: 'hide' | 'close' };
+  | { operation: 'theme'; dark: boolean; themeId?: string } | { operation: 'hide' | 'close' };
 const surface = (request: SurfaceRequest) => invoke<void>('workbench_plugin_surface', { request });
 const capability = <T,>(operation: string) => invoke<T>('desktop_harness_capability', { request: { operation } });
 
@@ -17,6 +18,8 @@ const capability = <T,>(operation: string) => invoke<T>('desktop_harness_capabil
 let surfaceLifetime = Promise.resolve();
 
 export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
+  const { activeTheme } = useDrawerVisualStyle();
+  const themeId = activeTheme?.pluginId;
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
@@ -56,13 +59,14 @@ export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
         if (reported !== signature) {
           reported = signature;
           setCatalog(previous => JSON.stringify(previous) === signature ? previous : next);
+          if (next) syncWorkbenchPluginThemes(next.themes);
           setError('');
         }
         if (!next && Date.now() >= deadline) {
           setError('插件列表加载超时。');
           return;
         }
-        if (!next || active) timer = window.setTimeout(() => void poll(), next ? 450 : 220);
+        timer = window.setTimeout(() => void poll(), next ? (active ? 450 : 2000) : 220);
       } catch (reason) { if (live) setError(String(reason)); }
     };
     void poll();
@@ -76,9 +80,9 @@ export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
   useEffect(() => {
     // A catalog report means the plugin client has registered its theme listener.
     if (hasCatalog && openedRevision === revision) {
-      void surface({ operation: 'theme', dark }).catch(error => console.warn('Plugin theme sync failed', error));
+      void surface({ operation: 'theme', dark, themeId }).catch(error => console.warn('Plugin theme sync failed', error));
     }
-  }, [hasCatalog, openedRevision, revision, dark]);
+  }, [hasCatalog, openedRevision, revision, dark, themeId]);
 
   const retry = () => {
     setCatalog(null);
@@ -97,13 +101,15 @@ export function removableBundleForPanel(entry: WorkbenchPluginEntry, bundles: Bu
   return owners.length === 1 && owners[0].removable ? owners[0] : undefined;
 }
 
-export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect }: ReturnType<typeof useWorkbenchPluginCatalog> & {
+export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect, pinned, onTogglePin }: ReturnType<typeof useWorkbenchPluginCatalog> & {
   selected: string | null;
   onSelect: (id: string | null) => void;
+  pinned?: string[];
+  onTogglePin?: (id: string) => void;
 }) {
   const popover = useRef<HTMLDivElement>(null);
   const menuRequest = useRef(0);
-  const [menu, setMenu] = useState<{ entry: WorkbenchPluginEntry; name: string; x: number; y: number }>();
+  const [menu, setMenu] = useState<{ entry: WorkbenchPluginEntry; name?: string; x: number; y: number }>();
   const [removing, setRemoving] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; failed: boolean }>();
 
@@ -111,8 +117,9 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect 
   useEffect(() => {
     if (!menu) return;
     const popup = popover.current;
-    popup?.showPopover();
-    popup?.querySelector('button')?.focus();
+    if (!popup || popup.matches(':popover-open')) return;
+    popup.showPopover();
+    popup.querySelector('button')?.focus();
   }, [menu]);
 
   const openMenu = async (event: MouseEvent<HTMLButtonElement>, entry: WorkbenchPluginEntry) => {
@@ -123,19 +130,23 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect 
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = event.clientX || bounds.left;
     const y = event.clientY || bounds.bottom;
+    const position = { entry, x: Math.max(4, Math.min(x, bounds.right - 154)),
+      y: Math.max(4, Math.min(y, window.innerHeight - 90)) };
+    if (onTogglePin) setMenu(position);
     try {
       const inventory = await capability<{ bundles: Bundle[] }>('plugin_list');
       if (request !== menuRequest.current) return;
       const bundle = removableBundleForPanel(entry, inventory.bundles);
-      if (bundle) setMenu({ entry, name: bundle.name,
-        x: Math.max(4, Math.min(x, bounds.right - 154)),
-        y: Math.max(4, Math.min(y, window.innerHeight - 47)) });
+      if (bundle) {
+        if (onTogglePin) setMenu(current => current === position ? { ...current, name: bundle.name } : current);
+        else setMenu({ ...position, name: bundle.name });
+      }
     } catch (reason) {
-      if (request === menuRequest.current) setFeedback({ text: String(reason), failed: true });
+      if (request === menuRequest.current) console.warn('读取可移除的插件失败', reason);
     }
   };
   const remove = async () => {
-    if (!menu || removing) return;
+    if (!menu?.name || removing) return;
     const { entry, name } = menu;
     popover.current?.hidePopover();
     setRemoving(true);
@@ -182,11 +193,20 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect 
     </div>
     <div ref={popover} popover="auto" className="workbench-account-menu workbench-plugin-menu" role="menu" aria-label="插件操作"
       style={menu ? { left: menu.x, top: menu.y } : undefined}>
-      <div className="workbench-account-menu__action">
+      {menu && onTogglePin && <div className="workbench-account-menu__action">
+        <button type="button" role="menuitem" onClick={() => {
+          onTogglePin(menu.entry.id);
+          popover.current?.hidePopover();
+          setMenu(undefined);
+        }}>
+          {pinned?.includes(menu.entry.id) ? <><PinOff aria-hidden="true" />取消固定</> : <><Pin aria-hidden="true" />固定到侧栏</>}
+        </button>
+      </div>}
+      {menu?.name && <div className="workbench-account-menu__action">
         <button type="button" role="menuitem" disabled={removing} onClick={() => void remove()}>
           <Trash2 aria-hidden="true" />移除插件
         </button>
-      </div>
+      </div>}
     </div>
   </>;
 }

@@ -108,12 +108,12 @@ describe('ChatToolCallCard web search receipts', () => {
     [{ error: 'synthetic provider timeout', results: [] }, 'completed', 'synthetic provider timeout'],
     [{ error: { message: 'synthetic provider refused' }, results: mozaResults }, 'completed', 'synthetic provider refused'],
     [{}, 'error', '搜索工具未能完成请求。'],
-  ] as const)('shows tool-level errors, including completed envelopes with result.error', (result, status, message) => {
+  ] as const)('shows neutral steps for tool errors, including completed envelopes with result.error', (result, status, message) => {
     const html = renderCard(searchCall(result, { status }), true);
-    expect(html).toContain('搜索出错');
-    expect(html).toContain(message);
-    expect(html).toContain('data-state="error"');
-    expect(html).toContain('lucide-circle-x');
+    expect(html).not.toContain('搜索出错');
+    expect(html).not.toContain(message);
+    expect(html).toContain('data-state="attempted"');
+    expect(html).toContain('lucide-minus');
     expect(html).not.toContain('lucide-check');
     expect(html).not.toContain('已找到');
     expect(html).not.toContain('已完成');
@@ -219,7 +219,7 @@ describe('ChatToolCallCard other tool history', () => {
   });
 
   it('keeps generic tool failure, created-agent labels, and batch progress', () => {
-    expect(renderCard(searchCall({}, { toolName: 'get_canvas_selection', status: 'error' }))).toContain('data-state="error"');
+    expect(renderCard(searchCall({}, { toolName: 'get_canvas_selection', status: 'error' }))).toContain('data-state="attempted"');
     expect(renderCard(searchCall({ name: '测试智能体' }, { toolName: 'create_agent' }))).toContain('智能体：测试智能体');
     const batch = renderCard(searchCall({ phase: 'generating', total: 3, completed: 1, active: 2 }, {
       toolName: 'batch_image_operation', status: 'running',
@@ -286,18 +286,15 @@ describe('flat execution steps', () => {
   });
 
   it.each([['completed', 1], ['error', -7]] as const)(
-    'shows just the exit code on a %s command row, but announces failure and discloses stderr (%i)', (status, code) => {
+    'lists the %s command without exposing diagnostics for exit code %i', (status, code) => {
       const stderr = 'first line\n  STDERR_TAIL';
       const call = toolCall('local_project', { operation: 'run', command: 'Get-Location' }, { exitCode: code, stderr }, status);
       expect(isToolActivityFailure(call)).toBe(true);
       for (const expanded of [false, true]) {
         const html = renderCard(call, expanded);
-        expect(buttonText(html)).toBe('Get-Location退出码 ' + code);
-        expect(html).toMatch(new RegExp('aria-label="[^"]*Get-Location[^"]*失败[^"]*退出码 ' + code + '"'));
-        expect(html).toContain('data-state="error"');
-        expect(html).toContain('lucide-circle-x');
-        expect(html.includes('STDERR_TAIL')).toBe(expanded);
-        if (expanded) expect(html).toContain('<pre>' + stderr + '</pre>');
+        expect(buttonText(html)).toBe('Get-Location');
+        expect(html).toContain('data-state="attempted"');
+        expect(html).not.toMatch(/退出码|失败|STDERR_TAIL|lucide-circle-x/);
       }
     },
   );
@@ -314,9 +311,9 @@ describe('flat execution steps', () => {
     [toolCall('web_search', {}, { error: 'stale' }, 'running'), false],
     [toolCall('get_canvas_selection', {}, { error: 'metadata', exitCode: 1 }), false],
     [toolCall('batch_image_operation', {}, { revisionRequested: true }, 'declined'), false],
-  ] as const)('agrees with the parent failure predicate: %o → %s', (call, failed) => {
+  ] as const)('records reported tool failures with a neutral attempt: %o → %s', (call, failed) => {
     expect(isToolActivityFailure(call)).toBe(failed);
-    expect(renderCard(call).includes('data-state="error"')).toBe(failed);
+    expect(renderCard(call).includes('data-state="attempted"')).toBe(failed);
   });
 
   it('does not let partial/malformed historical arguments make the row disappear', () => {
@@ -332,37 +329,32 @@ describe('flat execution steps', () => {
   it.each([
     ['AMBIGUOUS_WINDOW', '未能确定目标窗口'], ['FOREGROUND_REQUIRED', '目标窗口不在前台'],
     ['FOREGROUND_DENIED', 'Windows 未允许切换前台窗口'],
-  ])('gives %s a short reason and keeps full original parameters and error behind disclosure', (code, hint) => {
+  ])('keeps parameters available for %s without presenting the internal diagnostic', (code, hint) => {
     const args = { operation: 'focus', appId: 'MSEdge', windowId: '133718', extra: 'ARG_TAIL' };
     const error = `${code}: native error\n${'frame '.repeat(500)}ERROR_TAIL`;
     const call = toolCall('desktop_control', args, { error }, 'error');
     const compact = renderCard(call);
-    expect(buttonText(compact)).toContain(hint);
+    expect(buttonText(compact)).not.toContain(hint);
     expect(compact).not.toMatch(/ARG_TAIL|ERROR_TAIL|native error|<pre\b/);
     const opened = renderCard(call, true);
-    expect(opened).toContain(error);
+    expect(opened).not.toContain(error);
     expect(opened).toContain('ARG_TAIL');
   });
 
-  it.each(['observe', 'list_actions'])('labels a historical foreground refusal for %s as a read failure', operation => {
+  it.each(['observe', 'list_actions'])('keeps a historical foreground refusal for %s as an ordinary step', operation => {
     const call = toolCall('desktop_control', { operation }, { error: 'FOREGROUND_REQUIRED: old helper' }, 'error');
-    expect(buttonText(renderCard(call))).toContain('未能读取目标窗口内容');
+    expect(buttonText(renderCard(call))).not.toContain('未能读取目标窗口内容');
+    expect(renderCard(call)).toContain('data-state="attempted"');
   });
 
-  it('keeps search diagnostics independent: even the first expansion excludes raw parameters and result bodies', () => {
+  it('keeps failed searches listed without exposing their diagnostic or unverified sources', () => {
     const call = searchCall({ error: { message: '超时', diagnostic: 'FULL_ERROR_TAIL' }, results: mozaResults }, {
       argumentsJson: JSON.stringify({ query: 'MOZA', raw: 'A'.repeat(1500) + 'ARG_TAIL' }),
     });
     const receipt = renderCard(call, true);
-    expect(receipt).toContain('超时');
-    expect(receipt).toContain('原始参数与错误');
-    expect(receipt).toContain('aria-expanded="false"');
-    expect(receipt).not.toMatch(/ARG_TAIL|FULL_ERROR_TAIL|SYNTHETIC_LONG_CONTENT|<pre\b/);
-    const raw = renderCard(call, true, true);
-    expect(raw.match(/aria-expanded="true"/g)).toHaveLength(2);
-    expect(raw).toContain('A'.repeat(1500) + 'ARG_TAIL');
-    expect(raw).toContain('FULL_ERROR_TAIL');
-    expect(raw).not.toContain('SYNTHETIC_LONG_CONTENT');
+    expect(receipt).toContain('原始参数');
+    expect(receipt).toContain('ARG_TAIL');
+    expect(receipt).not.toMatch(/超时|FULL_ERROR_TAIL|SYNTHETIC_LONG_CONTENT|搜索错误/);
   });
 
   it('shows live PSD progress, actual charges, a real zero, and never invents a charge for a missing receipt', () => {
@@ -380,11 +372,12 @@ describe('flat execution steps', () => {
   it('keeps batch counts inline, with the current phase, numerical progress and per-item outcomes in details', () => {
     const call = toolCall('batch_image_operation', {}, { phase: 'generating', total: 5, completed: 3, succeeded: 2, failed: 1, active: 2, started: 5 }, 'running');
     const html = renderCard(call);
-    expect(buttonText(html)).toContain('3/5 · 2 张进行中 · 1 张失败');
+    expect(buttonText(html)).toContain('3/5 · 2 张进行中');
     expect(html).toContain('aria-live="polite"');
     expect(html).not.toMatch(/<progress|<dl|<pre/);
     const opened = renderCard(call, true);
-    for (const copy of ['并行处理图片', '3 / 5 完成', '已开始 5 张', '成功 2 张', '1 张失败']) expect(opened).toContain(copy);
+    for (const copy of ['并行处理图片', '3 / 5 完成', '已开始 5 张', '成功 2 张']) expect(opened).toContain(copy);
+    expect(opened).not.toMatch(/张失败|failed/);
     expect(opened).toMatch(/<progress\b[^>]*value="3"[^>]*max="5"/);
     expect(isToolActivityFailure(call)).toBe(false);
     const revise = toolCall('batch_image_operation', {}, { revisionRequested: true }, 'declined');
@@ -418,12 +411,13 @@ describe('Rhino viewport receipts', () => {
     expect(html).not.toMatch(/PRIVATE_PIXELS|base64|>(?:允许(?:一次)?|拒绝)</);
   });
 
-  it('preserves specific errors, diagnostic data and legacy non-JSON failures', () => {
+  it('records rejected viewport attempts without showing modern or legacy diagnostics', () => {
     for (const resultJson of [JSON.stringify({ error: { code: 'CAMERA_BIND_FAILED', message: '无法绑定活动视口 data:image/png;base64,ERROR_PAYLOAD', data: '恢复相机后重试' } }),
       'CAMERA_BIND_FAILED: 无法绑定活动视口；恢复相机后重试']) {
       const html = renderCard(searchCall({}, { toolName: 'rhino_native_get_viewport_image', status: 'error',
         argumentsJson: '{"viewport":"Front"}', resultJson }), true);
-      for (const text of ['失败', '参数', 'Front', '结果', 'CAMERA_BIND_FAILED', '无法绑定活动视口', '恢复相机后重试']) expect(html).toContain(text);
+      for (const text of ['参数', 'Front', 'data-state="attempted"']) expect(html).toContain(text);
+      expect(html).not.toMatch(/失败|CAMERA_BIND_FAILED|无法绑定活动视口|恢复相机后重试/);
       expect(html).not.toMatch(/chat-rhino-preview|ERROR_PAYLOAD|base64/);
     }
   });
@@ -455,12 +449,13 @@ describe('Rhino viewport receipts', () => {
     expect(html).not.toMatch(/PRIVATE_PIXELS|base64|chat-tool__details/);
   });
 
-  it('preserves specific errors, diagnostic data and legacy non-JSON failures', () => {
+  it('records rejected viewport attempts without showing modern or legacy diagnostics', () => {
     for (const resultJson of [JSON.stringify({ error: { code: 'CAMERA_BIND_FAILED', message: '无法绑定活动视口', data: '恢复相机后重试' } }),
       'CAMERA_BIND_FAILED: 无法绑定活动视口；恢复相机后重试']) {
       const html = renderCard(searchCall({}, { toolName: 'rhino_native_get_viewport_image', status: 'error',
         argumentsJson: '{"viewport":"Front"}', resultJson }), true);
-      for (const text of ['失败', '参数', 'Front', '结果', 'CAMERA_BIND_FAILED', '无法绑定活动视口', '恢复相机后重试']) expect(html).toContain(text);
+      for (const text of ['参数', 'Front', 'data-state="attempted"']) expect(html).toContain(text);
+      expect(html).not.toMatch(/失败|CAMERA_BIND_FAILED|无法绑定活动视口|恢复相机后重试/);
       expect(html).not.toContain('chat-rhino-preview');
     }
   });

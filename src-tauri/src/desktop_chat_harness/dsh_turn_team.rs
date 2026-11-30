@@ -1,5 +1,5 @@
 use super::{
-    checked_size, check_history, interrupt, next_frame, provider_id, AgentOpenAiChatRequest,
+    checked_size, check_history, interrupt, next_frame, team_provider_id, AgentOpenAiChatRequest,
     AgentOpenAiChatResult, Frames, Turn, BAD_FRAME, MAX_RECEIPT,
 };
 use futures_util::future::{join_all, select, Either};
@@ -49,7 +49,7 @@ fn tasks(arguments: &str) -> Result<Vec<Task>, String> {
 
 pub(super) async fn run<P, Fut>(
     arguments: &str, parent: &AgentOpenAiChatRequest, turn: &mut Turn<'_>, frames: &mut Frames<'_>,
-    round: u32, call_id: &str, provider: &mut P, stop_inflight: &mut impl FnMut(&str),
+    (round, batch): (u32, u32), call_id: &str, provider: &mut P, stop_inflight: &mut impl FnMut(&str),
     emit: &mut impl FnMut(Value) -> Result<(), String>,
 ) -> Result<Value, String>
 where
@@ -66,7 +66,7 @@ where
                 .all(|child| answers.contains_key(&child.name))
         }) {
             let mut request = parent.clone();
-            request.request_id = provider_id(&turn.id, 21 + i as u32);
+            request.request_id = team_provider_id(&turn.id, batch, i + 1);
             request.tools.clear();
             request.tool_choice = None;
             request.stream = false;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -16,15 +16,44 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   const name = 'drawer-project-check-fixture';
   const version = '0.1.0';
   await mkdir(plugin);
+  const trigger = join(temporary, 'desktop-chat-trigger');
+  const petResult = join(temporary, 'desktop-chat-result');
+  const gif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  await writeFile(join(plugin, 'idle.gif'), Buffer.from(gif, 'base64'));
   await writeFile(join(plugin, 'package.json'), JSON.stringify({ name, version, type: 'module', main: 'index.mjs', dsh: {
     bundle: { patch: './cordis.patch.yml' },
     drawer: { version: 1, observeTool: 'fixture_project_check', reviewTool: 'fixture_project_check',
+      desktopChat: true, moduleApi: ['canvas', 'calendar', 'cmf'],
+      chatStatus: { label: '测试状态', phrases: ['正在整理结果', '正在准备回答'] },
+      workbenchModules: [{ module: 'calendar', panel: 'fixture-calendar' }],
+      desktopPet: { label: '桌宠测试', width: 70, height: 96, idle: { file: 'idle.gif' } },
       entries: [{ id: 'check-project', label: '检查测试', placement: 'sidebar', prompt: '运行当前项目测试。' }] },
   } }));
   await writeFile(join(plugin, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: name, name }] }]));
   await writeFile(join(plugin, 'index.mjs'), `
-    export const inject = ['tools'];
+    import { readFileSync, writeFileSync } from 'node:fs';
+    export const inject = ['tools', 'drawerDesktopChat', 'drawerCanvas', 'drawerCalendar'];
     export function apply(ctx) {
+      let previous;
+      ctx.effect(() => {
+        const timer = setInterval(() => {
+          let text;
+          try { text = readFileSync(__TRIGGER__, 'utf8'); } catch { return; }
+          if (!text || text === previous) return;
+          previous = text;
+          const request = text.startsWith('canvas:') ? ctx.drawerCanvas.list(ctx, { limit: 3 }).then(value => ({ status: 'canvas', value }))
+            : text.startsWith('calendar:') ? ctx.drawerCalendar.open(ctx, '2026-11-30').then(value => ({ status: 'calendar', value }))
+            : text.startsWith('context:')
+            ? ctx.drawerDesktopChat.getContext(ctx).then(value => ({ status: 'context', value }))
+            : ctx.drawerDesktopChat.send(ctx, text);
+          void request.then(reply => {
+            writeFileSync(__RESULT__, JSON.stringify(reply));
+          }, error => {
+            writeFileSync(__RESULT__, JSON.stringify({ status: 'denied', text: error.message }));
+          });
+        }, 40);
+        return () => clearInterval(timer);
+      });
       ctx.tools.register({name: 'fixture_project_check', description: 'Fixture diagnostic tool',
         parameters: {
           phase: {type:'string',required:true}, workspace: {type:'string',required:true},
@@ -38,7 +67,7 @@ test('DSH host installs a real local project callback plugin and exposes its nat
         },
       });
     }
-  `);
+  `.replaceAll('__TRIGGER__', JSON.stringify(trigger)).replaceAll('__RESULT__', JSON.stringify(petResult)));
   const proc = spawn(process.execPath, [join(runtime, 'capabilities.mjs'), profile], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const exited = once(proc, 'exit');
   let errors = '';
@@ -71,6 +100,73 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   assert.equal(extension.name, name);
   assert.equal(extension.callbackEnabled, false);
   assert.equal(extension.entries[0].placement, 'sidebar');
+  assert.deepEqual(extension.chatStatus, { label: '测试状态', phrases: ['正在整理结果', '正在准备回答'] });
+  assert.deepEqual(extension.workbenchModules, [{ module: 'calendar', panel: 'fixture-calendar' }]);
+  assert.deepEqual(extension.desktopPet, { label: '桌宠测试' });
+  assert.equal(extension.desktopChat, true);
+  assert.equal(extension.desktopChatEnabled, false);
+  async function waitFor(check) {
+    for (let index = 0; index < 100; index++) {
+      const result = await check();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 35));
+    }
+    throw new Error('Desktop chat fixture timed out');
+  }
+  const readResult = () => readFile(petResult, 'utf8').then(JSON.parse).catch(() => null);
+  await writeFile(trigger, 'before grant');
+  assert.match((await waitFor(readResult)).text, /允许桌宠/);
+  assert.equal(await rpc({ operation: 'plugin_desktop_chat_claim' }), null);
+  await rpc({ operation: 'plugin_desktop_chat_enable', name, version, enabled: true });
+  await writeFile(trigger, 'hi');
+  const handoff = await waitFor(() => rpc({ operation: 'plugin_desktop_chat_claim' }));
+  assert.equal(handoff.text, 'hi');
+  assert.equal(await rpc({ operation: 'plugin_desktop_chat_claim' }), null);
+  assert.equal(await rpc({ operation: 'plugin_desktop_chat_result', turnId: handoff.id, status: 'completed', text: 'Hi from the current conversation' }), true);
+  assert.deepEqual(await waitFor(async () => {
+    const result = await readResult();
+    return result?.status === 'completed' ? result : null;
+  }), { status: 'completed', text: 'Hi from the current conversation' });
+  const context = { conversationId: 'chat-conversation-fixture', model: 'fixture-model', workspace: temporary,
+    permission: 'workspace', busy: false };
+  await rpc({ operation: 'plugin_desktop_chat_context', context: { ...context, hidden: 'excluded' } });
+  await writeFile(trigger, 'context:before');
+  const contextDenied = () => waitFor(async () => {
+    const result = await readResult();
+    return result?.status === 'denied' ? result : null;
+  });
+  assert.match((await contextDenied()).text, /允许读取/);
+  assert.deepEqual(extension.moduleApi, ['canvas', 'calendar', 'cmf']);
+  assert.deepEqual(extension.moduleGrants, []);
+  await writeFile(trigger, 'canvas:before-grant');
+  assert.match((await waitFor(async () => {
+    const result = await readResult();
+    return result?.text?.includes('原生模块') ? result : null;
+  })).text, /允许访问/);
+  await rpc({ operation: 'plugin_workbench_grant', name, version, scope: 'canvas', enabled: true });
+  await writeFile(trigger, 'canvas:granted');
+  const moduleRequest = await waitFor(() => rpc({ operation: 'plugin_workbench_claim' }));
+  assert.deepEqual(moduleRequest, { id: moduleRequest.id, scope: 'canvas', action: 'list', args: { limit: 3, offset: 0 } });
+  const resultPage = { items: [{ id: 'fixture-canvas', name: 'Test board' }], nextOffset: null };
+  assert.equal(await rpc({ operation: 'plugin_workbench_result', callId: moduleRequest.id, result: resultPage }), true);
+  assert.deepEqual(await waitFor(async () => {
+    const result = await readResult();
+    return result?.status === 'canvas' ? result : null;
+  }), { status: 'canvas', value: resultPage });
+  await writeFile(trigger, 'calendar:not-granted');
+  assert.match((await contextDenied()).text, /允许访问此原生模块/);
+  await rpc({ operation: 'plugin_desktop_chat_enable', name, version, enabled: true, shareContext: true });
+  await writeFile(trigger, 'context:granted');
+  assert.deepEqual(await waitFor(async () => {
+    const result = await readResult();
+    return result?.status === 'context' ? result : null;
+  }), { status: 'context', value: context });
+  await rpc({ operation: 'plugin_desktop_chat_enable', name, version, enabled: true });
+  await writeFile(trigger, 'context:revoked');
+  assert.match((await contextDenied()).text, /允许读取/);
+  const pet = await rpc({ operation: 'plugin_desktop_pet', name });
+  assert.deepEqual(pet, { provider: name, label: '桌宠测试', width: 70, height: 96,
+    idle: { url: 'data:image/gif;base64,' + gif, frames: 1, columns: 1, fps: 12 } });
   const event = { operation: 'plugin_project_event', phase: 'review', conversationId: 'chat-conversation-fixture',
     requestId: 'dsh-turn-fixture', workspace: temporary, receipts: [{ exitCode: 1, stdout: 'fixture failed' }] };
   assert.deepEqual(await rpc(event), []);
@@ -82,4 +178,6 @@ test('DSH host installs a real local project callback plugin and exposes its nat
     [{ plugin: name, status: 'checked', feedback: 'fixture passed' }]);
   await rpc({ operation: 'plugin_native_callback_enable', name, version, enabled: false });
   assert.deepEqual(await rpc(event), []);
+  await rpc({ operation: 'bundle_enable', name, enabled: false });
+  await assert.rejects(rpc({ operation: 'plugin_desktop_pet', name }), /先启用/);
 });

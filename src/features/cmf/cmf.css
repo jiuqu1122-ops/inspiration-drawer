@@ -21,6 +21,10 @@
 .cmf-workbench h2, .cmf-workbench h3, .cmf-workbench p { margin: 0; }
 .cmf-workbench h2 { font-size: 18px; letter-spacing: -.035em; font-weight: 650; }
 .cmf-workbench h3 { font-size: .94em; font-weight: 620; }
+.cmf-reference { display: grid; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--cmf-line); }
+.cmf-reference__color { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.cmf-reference__color i { width: 22px; height: 22px; border: 1px solid var(--cmf-line); border-radius: 4px; }
+.cmf-reference__result { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; font: inherit; }
 .cmf-header {
   flex: none;
   display: flex;

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { themePaletteSchema, themeTargets } from '../../drawer/drawerVisualStyle';
+import { themeLayoutSchema, themePaletteSchema, themeTargets, themeTextureSchema } from '../../drawer/drawerVisualStyle';
 import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { CREATE_DSH_PLUGIN } from './chatPluginDraft';
 
@@ -7,6 +7,10 @@ export const INSPECT_DRAWER_PLUGIN_HOST = 'inspect_drawer_plugin_host';
 export const APPLY_DRAWER_THEME = 'apply_drawer_theme';
 export const DRAWER_PLUGIN_ADAPTATION_REQUEST = '请把下方插件的实际功能适配到灵感抽屉。';
 export const PLUGIN_ADAPTATION_PREFLIGHT = 'plugin_adaptation_preflight';
+
+export function isDesktopPetAdaptation(request: string) {
+  return /桌宠|桌面宠物|desktop[ -]pet|dsh-(?:pet[-\w]*|whale-chat)\b/i.test(request);
+}
 
 export function isPluginAdaptationPreflight(call: ChatToolCall) {
   return call.status === 'error' && [APPLY_DRAWER_THEME, CREATE_DSH_PLUGIN].includes(call.toolName)
@@ -30,14 +34,14 @@ export const drawerThemeTool = {
   type: 'function' as const,
   function: {
     name: APPLY_DRAWER_THEME,
-    description: 'Propose a native appearance theme. Select workspace for the whole workbench, including canvas, library, schedule, tools, settings and shared controls. Use chat, sidebar or notes for targeted changes. Provide readable light and dark palettes. Application follows the session permission. Do not use to add a panel, inject CSS, change layout, or execute upstream code.',
+    description: 'Propose a native appearance theme with readable light and dark palettes. Select workspace for all surfaces or target chat, sidebar, or notes. Optional layout supports chat and sidebar widths. Chat texture supports plain, paper, and grid. Source-DOM widgets, other layouts, CSS, and plugin scripts require separate integration.',
     parameters: {
       type: 'object', additionalProperties: false, required: ['name', 'targets', 'light', 'dark'],
       properties: {
         name: { type: 'string', minLength: 1, maxLength: 44 },
         targets: { type: 'array', minItems: 1, maxItems: Object.keys(themeTargets).length, uniqueItems: true,
           items: { type: 'string', enum: Object.keys(themeTargets) } },
-        light: themePaletteSchema, dark: themePaletteSchema,
+        light: themePaletteSchema, dark: themePaletteSchema, layout: themeLayoutSchema, texture: themeTextureSchema,
       },
     },
   },
@@ -67,16 +71,25 @@ export function describeDrawerPluginHost(offered: ReadonlySet<string>, nativeToo
   return {
     integration,
     nativeTheme: offered.has(APPLY_DRAWER_THEME) ? { tool: APPLY_DRAWER_THEME, surfaces: themeTargets,
-      changes: ['浅色和深色配色'], scope: '宿主现有界面，用户确认后即生效' } : null,
+      changes: ['浅色和深色配色', '聊天及会话侧栏宽度', '聊天的内置纹理'], compatiblePlugins: '通过 ctx.theme.register 注册语义色值的主题可以在设置 → 外观中选择。',
+      unsupportedChanges: ['自定义背景文件', '启动或待机动画', '向原生界面挂载任意组件'],
+      scope: '宿主现有界面以实际工具回执为准。' } : null,
     nativeOperations: nativeTools.filter(name => offered.has(name)),
+    upstreamWorkspace: { location: '设置 → 插件 → 打开 DSH 工作台',
+      scope: '独立 DSH Web 工作台，沿用当前钱包账号。依赖 DSH Web 页面结构、会话 API、工作区或 Cordis 的插件应在该工作台内安装和验收。主界面使用本回执的原生入口。' },
     nativePluginIntegration: offered.has(CREATE_DSH_PLUGIN) ? { tool: CREATE_DSH_PLUGIN, field: 'drawer', version: 1,
       callbacks: ['项目命令结果观察', '项目结束前检查'], placements: ['工作区右栏', '输入区', '添加与命令菜单'],
+      chatStatus: 'drawer.chatStatus 使用 label 和 phrases 声明等待文案，用户可在外观中选择。',
+      workbenchModules: 'drawer.workbenchModules 声明 module（canvas/drawer/notes/calendar）和本插件注册的 panel。用户在设置 → 工作区模块里排序、启停或选择模块页面。该接口不覆盖聊天和侧栏组件的内部布局。',
+      moduleApi: 'drawer.moduleApi 可声明 canvas、drawer、notes、calendar、cmf。用户逐项授权。Cordis 服务 drawerCanvas、drawerLibrary、drawerNotes、drawerCalendar（亦称 drawerSchedule）、drawerCmf 有 list(ctx, options) 和 open(ctx, target?)。画布与 CMF 还可用 current(ctx) 读取当前摘要。',
+      desktopChat: '插件在安装包 dsh.drawer.desktopChat 声明 true。服务端模块注入 drawerDesktopChat，用户授权后调用 await ctx.drawerDesktopChat.send(ctx, text)，返回 status 和本次回复 text。经用户另行授权，await ctx.drawerDesktopChat.getContext(ctx) 返回当前会话标识、模型、工作区、权限和运行状态。',
+      desktopPet: '安装包 dsh.drawer.desktopPet 可声明 label、width、height、idle 和 active。动画使用包内相对路径 file，支持 GIF、WebP 和 PNG。PNG 精灵图可另填 frames、columns、fps。用户在设置 → 桌宠打开独立透明置顶浮窗。',
       scope: '原生入口可填入对话草稿。回调需要启用对应已安装版本的授权。' } : null,
     extensionPackage: integration !== 'native' && offered.has(CREATE_DSH_PLUGIN) ? { tool: CREATE_DSH_PLUGIN,
       entries: ['可在聊天中调用的 Harness 工具', '可从插件侧栏打开的独立页面'],
       scope: '自有工具和页面。页面可打开未发送的聊天草稿，由原生聊天处理宿主操作。' } : null,
     limitations: ['第三方 DSH Web 的 DOM、界面插槽和服务不等同于灵感抽屉的原生组件。',
       '项目命令沿用工作区绑定和审批。用户可在工作区右栏管理项目服务。插件回调只能观察命令结果和提出复查，无通用拦截、任意组件注入或宿主重启接口。',
-      '是否能接入原生功能，请依据本轮返回的能力和工具回执。布局替换、任意 CSS/脚本注入及缺失的上游服务需要宿主提供对应接口。'],
+      '是否能接入原生功能，请依据本轮返回的能力和工具回执。已声明的工作区模块页面可由用户替换。宿主组件内部扩展需使用宿主提供的对应接口。'],
   };
 }

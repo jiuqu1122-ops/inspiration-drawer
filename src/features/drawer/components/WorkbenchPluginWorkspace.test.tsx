@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppFontSizeProvider } from '../../preferences/AppFontSizeContext';
+import { collectModuleProviders, moduleStorageKey, resolveModuleSelection, readModuleLayout } from '../workbenchModulePreferences';
 import { DrawerShell } from './DrawerShell';
 import { pluginUsageExcerpt } from './WorkbenchPluginDiscover';
 import { removableBundleForPanel, WorkbenchPluginList } from './WorkbenchPluginWorkspace';
@@ -24,6 +25,8 @@ function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
   return renderToStaticMarkup(
     <AppFontSizeProvider>
       <DrawerShell
+        assetStorageMode="json"
+        openCanvasById={async () => false}
         scope={{ drawerAiAnalysisSummary: { total: 0 }, creditRedemptionCode: '', snipMode: { active: false }, isOpen: true, isMainWorkbenchActive }}
         canvasItemsRef={{ current: [] }}
         home={{ active: !pluginsOpen, setActive: vi.fn() }}
@@ -48,6 +51,33 @@ describe('plugin workspace navigation', () => {
       .toEqual(['chat', 'canvas', 'drawer', 'cmf', 'plugins', 'browser', 'notes', 'calendar', 'automation', 'tools']);
     expect(navigation).not.toContain('<span>插件</span>');
     expect(html).not.toContain('data-workbench-page="plugins"');
+  });
+
+  it('orders enabled native modules per workspace and leaves another workspace at its defaults', () => {
+    const preferences = { order: ['notes', 'canvas', 'calendar', 'drawer'], selections: { calendar: 'off' } };
+    const layouts = new Map([
+      [moduleStorageKey(''), JSON.stringify(preferences)],
+      [moduleStorageKey('E:/Project-A'), JSON.stringify(preferences)],
+    ]);
+    vi.stubGlobal('localStorage', { getItem: (key: string) => layouts.get(key) ?? null });
+    const navigation = renderDrawer(false).match(/<nav[^>]*aria-label="工作台导航"[^>]*>.*?<\/nav>/u)?.[0];
+    const modules = Array.from(navigation?.matchAll(/data-module="([^"]+)"/gu) ?? [], match => match[1]);
+    expect(modules).not.toContain('calendar');
+    expect(modules.indexOf('notes')).toBeLessThan(modules.indexOf('canvas'));
+    expect(readModuleLayout('e:\\PROJECT-A\\').selections.calendar).toBe('off');
+    expect(readModuleLayout('E:/Project-B').selections.calendar).toBeUndefined();
+  });
+
+  it('uses an active replacement owned by its declaring bundle and falls back after removal', () => {
+    const extension = { name: 'team-calendar', version: '1.0.0', entries: [], callbackEnabled: false, hasCallbacks: false,
+      workbenchModules: [{ module: 'calendar' as const, panel: 'team-calendar-panel' }] };
+    const selection = { bundle: extension.name, panel: 'team-calendar-panel' };
+    const entry = { id: 'team-calendar-panel', module: extension.name, title: '团队日程' };
+    const good = collectModuleProviders([extension], [entry]);
+    expect(resolveModuleSelection(selection, good.calendar)).toEqual({ bundle: extension.name, entry });
+    const mismatched = collectModuleProviders([extension], [{ ...entry, module: 'another-plugin' }]);
+    expect(resolveModuleSelection(selection, mismatched.calendar)).toBe('builtin');
+    expect(resolveModuleSelection(selection, collectModuleProviders([], [entry]).calendar)).toBe('builtin');
   });
 
   it('opens a docked plugin list with management in the main workspace', () => {

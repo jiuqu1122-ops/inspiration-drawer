@@ -21,11 +21,15 @@ function validateDraft(draft) {
     || Object.keys(draft).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
     || typeof draft.name !== 'string' || !packageName.test(draft.name)
     || !hasText(draft.description, 900) || (draft.source !== undefined && !hasText(draft.source, 64_000))
-    || (draft.source === undefined && ((draft.panel === undefined && !drawer?.entries.length) || drawer?.observeTool || drawer?.reviewTool))
+    || (draft.source === undefined && ((draft.panel === undefined && !drawer?.entries.length && !drawer?.chatStatus) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat))
     || (draft.readme !== undefined && !hasText(draft.readme, 8_000))) {
     throw new Error('插件草稿参数无效。请提供包名、用途和完整的工具或界面源码。');
   }
   const { panel } = draft;
+  if (drawer?.desktopPet) throw new Error('桌宠需要从包含动画资源的插件包安装。');
+  if (drawer?.workbenchModules?.some(row => !panel || row.panel !== 'drawer-authored-' + draft.name)) {
+    throw new Error('工作区模块声明必须指向本插件的页面。');
+  }
   if (panel !== undefined && (!panel || typeof panel !== 'object' || Array.isArray(panel)
     || Object.keys(panel).some(key => key !== 'title' && key !== 'source')
     || !hasText(panel.title, 180) || panel.title.length > 60

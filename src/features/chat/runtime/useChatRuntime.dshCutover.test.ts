@@ -14,17 +14,19 @@ import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
 import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
+import { listChatMessages } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { searchChatWeb } from '../tools/chatWebSearch';
 import { enableDshCanvasPlugin } from '../tools/dshCanvasPlugins';
 import type { ChatProviderResult, ChatProviderToolCall } from './chatStream';
 import type { DshTurnRequest } from './dshTurnClient';
+import { sendDesktopPluginMessage } from './desktopPluginChat';
 import { useChatRuntime } from './useChatRuntime';
 import { reviewChatApproval } from './chatHarnessApproval';
 import { defaultWorkspacePreferences, saveWorkspacePreferences } from './chatWorkspace';
 import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../tools/chatDrawerAdaptation';
-import { drawerThemeCovers, drawerThemeVariables, parseDrawerTheme, setDrawerVisualStyle } from '../../drawer/drawerVisualStyle';
+import { drawerThemeCovers, drawerThemeVariables, parseDrawerTheme, setDrawerVisualStyle, syncWorkbenchPluginThemes } from '../../drawer/drawerVisualStyle';
 
 // No mocks of React, the hook, the DSH client, the registry, approval, router or product executor.
 // The native boundary owns the fake model, ledger, SQLite, search responses and TXT writer. No network or real wallet.
@@ -65,6 +67,8 @@ let directory: string, root: Root | undefined, hook: ReturnType<typeof useChatRu
 let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
+let workspaceSandboxUnavailable: boolean;
+const confirmFullPermission = vi.fn<() => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
 const searchResponses: Array<Error | { results: Record<string, string>[] }> = [];
 const summaries = new Map<string, ChatSummary>();
@@ -98,6 +102,7 @@ beforeEach(async () => {
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
+  workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
   searchResponses.length = 0;
   execute.mockClear(); forbiddenEffect.mockClear(); generateImage.mockClear(); insertImage.mockClear();
@@ -145,13 +150,16 @@ beforeEach(async () => {
       case 'desktop_harness_project': return workspacePath;
       case 'desktop_harness_project_available': return Boolean(workspacePath);
       case 'desktop_harness_computer_available': return false;
-      case 'desktop_harness_permission': return 'workspace';
+      case 'desktop_harness_permission': return args.permission ?? 'workspace';
       case 'desktop_harness_local_video': {
         expect(args).toMatchObject({ operation: 'publish', path: 'launch.mp4', startedAt: expect.any(Number) });
         return { source: 'local-render', media: [{ path: 'C:/fixture/launch.mp4', type: 'video', name: 'launch.mp4' }] };
       }
       case 'desktop_harness_local_tool': {
         const input = args.args as { operation: string; command?: string; path?: string; content?: string; version?: string };
+        if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
+          throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
+        }
         if (args.tool === 'local_project' && input.command === 'node render.mjs') return { exitCode: 0, stdout: 'launch.mp4' };
         if (!projectHooksEnabled || args.tool !== 'local_project') throw new Error('Unexpected fixture project command');
         if (input.operation === 'read' && input.path === 'value.txt') return { path: 'value.txt', content: await readFile(join(directory, 'value.txt'), 'utf8'), version: 'v1' };
@@ -168,6 +176,8 @@ beforeEach(async () => {
         const { operation: op, planning, goal } = args.request as { operation: string; planning?: boolean; goal?: string };
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
+        if (op === 'github_public_files') return { files: [{ path: 'README.md', status: 200,
+          url: 'https://raw.githubusercontent.com/example/project/HEAD/README.md', content: 'Verified source' }] };
         if (op === 'automation_save') return { id: 'saved-fixture', status: 'enabled', nextAt: '2026-12-01T01:00:00.000Z' };
         if (op === 'plugin_list') return { plugins: [{ entryId: 'holo-host', enabled: true, fiberPhase: 'active' }], bundles: [
           { name: 'dsh-theme-holo', version: '1.0.10', installed: true, enabled: true, rows: [{ entryId: 'holo-host' }], path: 'C:/private/theme' },
@@ -283,7 +293,7 @@ beforeEach(async () => {
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
   function Probe({ profile }: { profile: 'chat' | 'canvas' }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
-      productProfile: profile, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage });
+      productProfile: profile, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage, confirmFullPermission });
     return null;
   }
   root = createRoot(container as unknown as HTMLElement);
@@ -321,6 +331,65 @@ async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, 
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it.each([true, false])('asks once after a Windows sandbox startup failure and honors approval %s', async approved => {
+    workspacePath = directory;
+    workspaceSandboxUnavailable = true;
+    const decision = deferred<boolean>();
+    confirmFullPermission.mockReturnValue(decision.promise);
+    await renderRuntime('chat');
+    const turn = await start('读取已安装插件包的清单。');
+    const command = { operation: 'run', command: 'Get-Content package.json' };
+    const upgrades = () => argsFor('desktop_harness_permission').filter(args => args.permission === 'full');
+    await act(async () => {
+      toolRound(turn.t, 1, call('sandbox-startup', 'local_project', command));
+      await vi.waitFor(() => expect(confirmFullPermission).toHaveBeenCalledTimes(1));
+      expect(upgrades()).toEqual([]);
+      decision.resolve(approved);
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toContainEqual(expect.objectContaining({
+        callId: 'sandbox-startup', isError: true, output: { error: expect.stringContaining(approved ? '用户已确认' : '保持当前权限') },
+      })));
+    });
+    expect(upgrades()).toEqual(approved ? [{ conversationId: turn.t.conversationId, permission: 'full' }] : []);
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+    await toolReply(turn.t, 2, call('same-round-project', 'local_project', approved ? { operation: 'read', path: 'package.json' } : command), true);
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+    expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+    await complete(turn, 3, '本轮结束。');
+  });
+
+  it('sends desktop companion text in the active conversation and returns the reply from that turn', async () => {
+    await renderRuntime('chat');
+    const first = await start('这是一条旧消息。');
+    await complete(first, 1, '这是上一轮回复。');
+    let reply!: ReturnType<typeof sendDesktopPluginMessage>;
+    await act(async () => {
+      reply = sendDesktopPluginMessage('桌宠发来的消息。', hook);
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+      expect(turns[1].conversationId).toBe(first.t.conversationId);
+      expect(JSON.stringify(turns[1].request)).toContain('桌宠发来的消息。');
+      finish(turns[1], 1, '这一句回到桌宠。');
+      await expect(reply).resolves.toEqual({ status: 'completed', text: '这一句回到桌宠。' });
+    });
+  });
+
+  it('shows and persists a generic busy message for an upstream model failure', async () => {
+    await renderRuntime('chat');
+    const turn = await start('请继续回答');
+    await act(async () => {
+      turn.t.native.reject(new Error('UPSTREAM_UNAVAILABLE: Agent 渠道请求失败：private-channel-42: HTTP 400'));
+      await turn.done;
+    });
+    const [message] = persisted(turn.t.conversationId);
+    expect(message).toMatchObject({ status: 'error', content: '模型繁忙' });
+    expect(JSON.stringify(persisted(turn.t.conversationId))).not.toContain('private-channel-42');
+    messages.set(message.id, {
+      ...message,
+      content: '请求未完成：UPSTREAM_UNAVAILABLE: Agent 渠道请求失败：private-channel-42: HTTP 400',
+    });
+    const history = await listChatMessages(turn.t.conversationId);
+    expect(history.messages.find(row => row.id === message.id)?.content).toBe('模型繁忙');
+  });
+
   it('relays real failed and passing command receipts, permits repair, and completes after the project review', async () => {
     projectHooksEnabled = true;
     workspacePath = directory;
@@ -409,6 +478,33 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(drawerThemeCovers(saved.themes[1], 'workspace')).toBe(false);
     expect(drawerThemeVariables(theme, true)).toMatchObject({ '--drawer-theme-background': dark.background });
     expect(drawerThemeVariables(theme, false)).toMatchObject({ '--drawer-theme-background': light.background });
+    const customLayout = parseDrawerTheme({ ...theme, layout: { chatWidth: 880, sidebarWidth: 280 }, texture: 'paper' });
+    expect(drawerThemeVariables(customLayout, false)).toMatchObject({
+      '--drawer-theme-chat-width': '880px', '--drawer-theme-sidebar-width': 'min(65vw, 280px)',
+      '--drawer-theme-chat-texture': expect.stringContaining('repeating-linear-gradient'),
+    });
+    expect(() => parseDrawerTheme({ ...customLayout, targets: ['notes'] })).toThrow(/宽度/);
+    expect(() => parseDrawerTheme({ ...customLayout, texture: 'url(https://example.test/asset.png)' })).toThrow(/内置|背景/);
+  });
+
+  it('selects a plugin palette and restores the preceding native theme when disabled', () => {
+    const light = { background: '#ffffff', surface: '#ffffff', text: '#101010', muted: '#565656', border: '#acacac', accent: '#304070', onAccent: '#ffffff' };
+    const dark = { background: '#161616', surface: '#202020', text: '#fafafa', muted: '#c4c4c4', border: '#555555', accent: '#badaff', onAccent: '#161616' };
+    const nativeId = crypto.randomUUID();
+    const key = 'drawer_native_themes_v1';
+    localStorage.setItem(key, JSON.stringify({ version: 2, activeId: nativeId,
+      themes: [{ id: nativeId, name: 'Local', targets: ['workspace'], light, dark }] }));
+    const nord = { id: 'nord', colorScheme: 'dark', colors: { background: '#2e3440', surface: '#3b4252',
+      text: '#eceff4', muted: '#d8dee9', accent: '#88c0d0', border: '#3d434e', onAccent: '#2e3440' } };
+    syncWorkbenchPluginThemes([nord, { id: 'unsafe', colorScheme: 'dark', colors: { background: 'url(https://example.test/)' } }]);
+    setDrawerVisualStyle('dsh:nord');
+    let saved = JSON.parse(localStorage.getItem(key)!);
+    expect(saved.activeId).toBe('dsh:nord');
+    expect(saved.pluginThemes).toHaveLength(1);
+    expect(saved.pluginThemes[0].dark).toEqual(nord.colors);
+    syncWorkbenchPluginThemes([]);
+    saved = JSON.parse(localStorage.getItem(key)!);
+    expect(saved).toMatchObject({ activeId: nativeId, themes: [{ id: nativeId }], pluginThemes: [] });
   });
 
   it('requires a host capability check and saves a reviewed theme against the requested native surfaces', async () => {
@@ -828,9 +924,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const query = 'economic outlook';
     const firstDomain = 'research.example.org';
     const secondDomain = 'research.example.net';
-    searchResponses.push({ results: [] }, { results: [] }, { results: [] }, { results: [] });
+    searchResponses.push(...Array.from({ length: 4 }, () => ({ results: [] })));
     const schema = turn.t.request.tools.find(tool => (tool.function as { name: string }).name === 'web_search');
-    expect(schema).toMatchObject({ function: { parameters: { properties: { sourceDomain: { type: ['string', 'null'] } }, required: ['query'] } } });
+    expect(schema).toMatchObject({ function: { parameters: { properties: { queries: { maxItems: 4 } }, required: ['queries'] } } });
 
     const run = (round: number, args: Record<string, unknown>, isError = false) =>
       toolReply(turn.t, round, call(`search-${round}`, 'web_search', { query, ...args }), isError);
@@ -842,9 +938,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       .resolves.toMatchObject({ error: expect.stringContaining('sourceDomain') });
     await run(5, {});
     await run(6, { sourceDomain: firstDomain, query: 'annual projections' });
-    await expect(run(7, { sourceDomain: secondDomain, query: 'annual projections' }, true))
-      .resolves.toMatchObject({ error: expect.stringContaining('次数上限') });
-    await complete(turn, 8, 'No fixture pages were returned.');
+    await complete(turn, 7, 'No fixture pages were returned.');
 
     expect(argsFor('chat_web_search')).toEqual([
       { query, limit: 4, sourceDomain: firstDomain },
@@ -852,6 +946,51 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       { query, limit: 6 },
       { query: 'annual projections', limit: 6, sourceDomain: firstDomain },
     ]);
+  });
+
+  it('rejects five queries per batch and reaches exactly 256 before asking for synthesis', async () => {
+    const turn = await start('Find primary sources for all 256 fixture topics.');
+    const batch = (offset: number, count: number) =>
+      ({ queries: Array.from({ length: count }, (_, index) => ({ query: `fixture topic ${offset + index}`, limit: 1 })) });
+    const search = (round: number, args: Record<string, unknown>, isError = false) =>
+      toolReply(turn.t, round, call(`batch-${round}`, 'web_search', args), isError);
+    searchResponses.push(...Array.from({ length: 256 }, () => ({ results: [] })));
+    await expect(search(1, batch(0, 5), true)).resolves.toMatchObject({ error: expect.stringContaining('1 至 4') });
+    for (let index = 0; index < 64; index += 1) {
+      const offset = index * 4;
+      await expect(search(index + 2, batch(offset, 4))).resolves.toMatchObject({
+        groups: Array.from({ length: 4 }, (_, part) => expect.objectContaining({ query: `fixture topic ${offset + part}` })),
+        searchBudget: { used: offset + 4, remaining: 256 - offset - 4 },
+      });
+    }
+    await expect(search(66, batch(256, 1), true)).resolves.toMatchObject({ error: expect.stringContaining('次数上限') });
+    await complete(turn, 67, 'Search complete.');
+    expect(argsFor('chat_web_search')).toHaveLength(256);
+  }, 20_000);
+
+  it('keeps a usable result from a partially failed batch and can finalize immediately', async () => {
+    const turn = await start('Find the official publication date.');
+    const result = { title: 'Official publication date', url: 'https://example.org/source', readStatus: 'read', content: '25 November' };
+    searchResponses.push(new Error('HTTP 202'), { results: [result] });
+    const args = { queries: [{ query: 'publication date' }, { query: 'published', sourceDomain: 'example.org' }] };
+    const receipt = await toolReply(turn.t, 1, call('search-batch', 'web_search', args));
+    expect(receipt).toMatchObject({
+      results: [result], groups: [{ error: expect.stringContaining('HTTP 202') }, { resultOffset: 0, resultCount: 1 }],
+      searchBudget: { used: 2, remaining: 254 }, nextStep: expect.stringContaining('直接回答'),
+    });
+    await complete(turn, 2, 'The official publication date is 25 November.');
+    expect(argsFor('chat_web_search')).toHaveLength(2);
+  });
+
+  it('reads an explicitly supplied GitHub repository through the source reader without web search', async () => {
+    await renderRuntime('chat');
+    const turn = await start('请读取 https://github.com/example/project 的源码');
+    const files = [{ repository: 'example/project', path: 'README.md' }];
+    const output = await toolReply(turn.t, 1, call('read-repo', 'read_github_files', { files }));
+    expect(output).toMatchObject({ files: [{ content: 'Verified source' }] });
+    expect(argsFor('desktop_harness_capability')).toContainEqual({ request: { operation: 'github_public_files', files } });
+    expect(argsFor('chat_web_search')).toHaveLength(0);
+    await complete(turn, 2, '已读取源码。');
   });
 
   it.each(['text only', 'image attachment'] as const)('retries a finished failed search as a new read-only turn (%s)', async variant => {
@@ -1120,6 +1259,27 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(t.conversationId)).toMatchObject([{ status: 'completed' }]);
     expect(ackIds()).toEqual([t.request.requestId]);
     expect(acknowledgmentsBeforeWrite, 'native wallet recovery must remain available until the assistant receipt is durable').toEqual([]);
+  });
+
+  it('loads the stored exchange before an attached follow-up after changing models', async () => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    const previous = [
+      { id: 'prior-user', role: 'user' as const, content: '适配桌宠插件，并保留现有界面。' },
+      { id: 'prior-assistant', role: 'assistant' as const, content: '完整适配需要透明原生窗口。' },
+    ];
+    previous.forEach((message, index) => messages.set(message.id, {
+      ...message, conversationId, createdAt: index + 1, status: 'completed', attachments: [], toolCalls: [],
+    }));
+    await act(async () => { expect(await hook.setConversationModel('fixture-second')).toBe(true); });
+    const turn = await start('按这张图继续，怎么改？', [{ id: 'followup-image', type: 'image', path: 'followup.png', mimeType: 'image/png' }]);
+    expect(turn.t.conversationId).toBe(conversationId);
+    expect(turn.t.request.messages).toEqual(expect.arrayContaining(previous.map(({ role, content }) => expect.objectContaining({ role, content }))));
+    expect(JSON.stringify(turn.t.request.messages)).toContain('image_url');
+    await act(async () => { finish(turn.t, 1, '继续处理该插件。'); expect(await turn.done).toBe(true); });
+    expect(persisted(conversationId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ content: '继续处理该插件。', status: 'completed' }),
+    ]));
   });
 
   it('compacts long desktop history before the next model request and keeps original messages', async () => {

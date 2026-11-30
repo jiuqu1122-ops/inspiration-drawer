@@ -9,6 +9,7 @@ import type {
 } from '../model/chatTypes';
 
 import { deleteRhinoConversationPreviews } from './rhinoStepPreviews';
+import { CHAT_MODEL_BUSY, isChatModelBusyError } from '../runtime/chatStream';
 
 const LEGACY_CONVERSATIONS_KEY = 'drawer_agent_conversations_v1';
 const LEGACY_MIGRATION_MARKER = 'drawer_chat_sqlite_migration_v1';
@@ -57,7 +58,17 @@ export const listChatMessages = (
     beforeId: options.beforeId,
     limit: options.limit || 50,
   },
-});
+}).then(page => ({
+  ...page,
+  messages: page.messages.map(message => {
+    if (message.role !== 'assistant' || message.status !== 'error') return message;
+    const content = /^请求未完成[：:]/.test(message.content) && isChatModelBusyError(message.content)
+      ? CHAT_MODEL_BUSY : message.content;
+    const thinkingSteps = message.thinkingSteps?.map(step => step.status === 'error' && isChatModelBusyError(step.detail)
+      ? { ...step, detail: CHAT_MODEL_BUSY } : step);
+    return { ...message, content, thinkingSteps };
+  }),
+}));
 
 export async function readChatHistory(conversationId: string, throughMessageId?: string) {
   let cursor: Parameters<typeof listChatMessages>[1] = { limit: 100 };

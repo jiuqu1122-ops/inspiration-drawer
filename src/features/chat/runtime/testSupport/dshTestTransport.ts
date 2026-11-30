@@ -15,8 +15,6 @@ type Turn = Scope & {
   stop(): void;
   pending?: { frame: Scope & DshToolCall; resolve(reply: DshToolResult): void };
 };
-const maxRounds = 16;
-const maxToolCalls = 64;
 const error = (detail: string) => new Error(`DSH test transport: ${detail}`);
 const isObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
@@ -56,7 +54,7 @@ export function createDshTestTransport(options: {
       const messages = structuredClone(request.messages);
       const offered = new Set(request.tools.map(t => (t.function as { name: string }).name));
       const ids = new Set<string>();
-      for (let round = 1; round <= maxRounds; round++) {
+      for (let round = 1; ; round++) {
         const id = round === 1 ? requestId : `${requestId}.dsh-r${round}`;
         const snapshot = structuredClone({ ...request, requestId: id, messages });
         const response = await Promise.race([stopped, options.forward(snapshot, round)]);
@@ -72,7 +70,7 @@ export function createDshTestTransport(options: {
           return result;
         }
         const lastCall = calls[calls.length - 1];
-        if ((round === maxRounds && lastCall.name !== 'finish_task') || ids.size + calls.length > maxToolCalls ||
+        if (calls.length > 64 ||
             (result.finishReason != null && !['completed', 'stop', 'tool_calls'].includes(result.finishReason))) {
           throw error('incomplete tool round');
         }
@@ -112,7 +110,6 @@ export function createDshTestTransport(options: {
           }
         }
       }
-      throw error('no terminal model round');
     } finally {
       active.delete(requestId);
     }

@@ -16,7 +16,7 @@ const trace = (calls: ChatToolCall[], status: ChatMessage['status'] = 'completed
 describe('共享的对话执行记录', () => {
   it('终态只显示一行摘要，不渲染工具卡或原始参数', () => {
     const html = trace([call(0), call(1, 'error'), call(2, 'error'), call(3, 'error')]);
-    expect(html).toContain('4 步'); expect(html).toContain('3 项失败'); expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('4 步'); expect(html).not.toContain('项失败'); expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('chat-trace__steps'); expect(html).not.toContain('Get-Item');
   });
   it('执行中以当前命令为标题并显示步骤，等待确认时不重复授予权限', () => {
@@ -26,17 +26,18 @@ describe('共享的对话执行记录', () => {
     const awaiting = trace([call(0, 'awaiting-approval')], 'streaming');
     expect(awaiting).toContain('等待确认'); expect(awaiting).not.toMatch(/>(?:允许(?:一次)?|拒绝)</);
   });
-  it('把可调整的检查结果保留为普通提示，仍统计网络错误', () => {
+  it('执行记录统一计步，展开后把检查和搜索的失败都显示为普通步骤', () => {
     const theme = { ...call(1, 'error'), toolName: 'apply_drawer_theme',
       resultJson: JSON.stringify({ error: 'Error: 浅色配色的文字或强调色对比度不足，请提高前景和底色之间的对比度。' }) };
     const validation = { ...call(2, 'error'), toolName: 'schedule_create',
       resultJson: JSON.stringify({ outcome: 'needs_adjustment', error: '请填写运行日期。' }) };
     const network = { ...call(3, 'error'), toolName: 'web_search', resultJson: '{"error":"网络连接超时"}' };
-    expect(trace([theme, validation])).not.toContain('项失败');
-    expect(trace([theme, validation, network])).toContain('1 项失败');
+    const summary = trace([theme, validation, network]);
+    expect(summary).toContain('3 步');
+    expect(summary).not.toContain('项失败');
     const steps = renderToStaticMarkup(<ChatToolCallList message={{ ...base, toolCalls: [theme, validation, network] }} />);
-    expect(steps.match(/data-state="notice"/g)).toHaveLength(2);
-    expect(steps.match(/data-state="error"/g)).toHaveLength(1);
+    expect(steps.match(/data-state="attempted"/g)).toHaveLength(3);
+    expect(steps).not.toMatch(/失败|需调整|网络连接超时/);
   });
   it('同一回执只显示一次；按实际发生顺序排列，而非重复运行时的工具状态', () => {
     const message = { ...base, toolCalls: [call(2), call(1)], thinkingSteps: [

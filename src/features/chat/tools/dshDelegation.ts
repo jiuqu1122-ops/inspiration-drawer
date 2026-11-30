@@ -17,7 +17,7 @@ export const dshDelegationTools = [
     delegateProperties, ['prompt', 'description']),
   definition('send_message', 'Continue an existing child from list_agents. Supply the exact child name and the new task. Requires approval and uses the wallet.',
     { agent: childName, message: childPrompt }, ['agent', 'message']),
-  definition('delegate_team', 'Run 2 to 6 analysis tasks in a team. Tasks with no dependencies run concurrently. Optionally assign a named parent to synthesize a task’s results. Parent chains may span multiple levels and must be acyclic. Each agent has no product tools. One team batch per turn.',
+  definition('delegate_team', 'Run 2 to 6 analysis tasks in a team. Tasks with no dependencies run concurrently. Optionally assign a named parent to synthesize a task’s results. Parent chains may span multiple levels and must be acyclic. Each agent has no product tools.',
     { tasks: { type: 'array', minItems: 2, maxItems: 6, items: { type: 'object', additionalProperties: false, required: ['name','prompt'],
       properties: { name: childName, prompt: { ...childPrompt, maxLength: 8000 }, parent: childName } } } }, ['tasks']),
   definition('list_agents', 'List the DSH child agents in this turn, including their names and status.'),

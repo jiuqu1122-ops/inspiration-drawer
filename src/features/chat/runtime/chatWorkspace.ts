@@ -26,6 +26,15 @@ export function saveWorkspacePreferences(id: string, preferences: WorkspacePrefe
   localStorage.setItem(key(id), JSON.stringify(preferences));
 }
 
+export const workspacePermissionChanged = 'drawer-workspace-permission-changed';
+
+export function isWindowsWorkspaceSandboxUnavailable(result: unknown) {
+  const reason = typeof result === 'string' ? result
+    : result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' ? result.error : '';
+  return reason.includes('DSH 没能启用 Windows 沙盒，命令未执行。')
+    || (reason.includes('no sandbox backend is usable on this host') && reason.includes('ACL restricted-token runner'));
+}
+
 export function getWorkspacePermission(conversationId: string, permission?: WorkspacePermission) {
   return invoke<WorkspacePermission>('desktop_harness_permission', { conversationId, permission });
 }

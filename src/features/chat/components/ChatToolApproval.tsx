@@ -8,7 +8,7 @@ import { ChatApprovalVerificationError } from '../runtime/chatHarnessApproval';
 import { isDshInstalledPluginTool, pluginApprovalBundle } from '../tools/dshInstalledPlugins';
 import { CREATE_DSH_PLUGIN } from '../tools/chatPluginDraft';
 import { APPLY_DRAWER_THEME } from '../tools/chatDrawerAdaptation';
-import { parseDrawerTheme, themeTargets } from '../../drawer/drawerVisualStyle';
+import { parseDrawerTheme, themeTargets, themeTextureLabels } from '../../drawer/drawerVisualStyle';
 import { SCHEDULE_CREATE } from '../tools/chatAutomation';
 
 function record(value: unknown): Record<string, unknown> {
@@ -143,6 +143,9 @@ export function ChatToolApproval({ call, onResolve }: { call: ChatToolCall; onRe
       <h2 id={heading} aria-live="polite">{theme ? `应用「${theme.name}」主题？` : copy.title}</h2>
       {theme ? <>
         <p>{theme.targets.map(target => themeTargets[target]).join('、')} · 可在「设置 → 外观」切换</p>
+        {theme.layout?.chatWidth && <p>聊天内容最大宽度 {theme.layout.chatWidth} 像素</p>}
+        {theme.layout?.sidebarWidth && <p>会话侧栏宽度 {theme.layout.sidebarWidth} 像素</p>}
+        {theme.texture && <p>聊天背景 · {themeTextureLabels[theme.texture]}</p>}
         <div className="chat-approval__palettes" aria-label="主题配色预览">
           {([['浅色', theme.light], ['深色', theme.dark]] as const).map(([label, palette]) =>
             <span key={label} style={{ color: palette.text, background: palette.background, borderColor: palette.border }}>

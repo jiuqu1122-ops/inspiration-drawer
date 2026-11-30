@@ -1,4 +1,4 @@
-import { Check, CircleAlert, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
+import { Check, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
 import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
 import { isInternalPluginRepair } from '../tools/chatPluginDraft';
@@ -16,15 +16,16 @@ function internalTraceCall(call: ChatToolCall) {
 export function visibleTraceCalls(calls: ChatToolCall[]) {
   return calls.filter(call => call.toolName !== CHAT_TASK_PLAN_TOOL && !internalTraceCall(call) && !(call.toolName === 'batch_image_operation' && (call.status === 'awaiting-approval' || call.status === 'declined')));
 }
-const statusLabel = { completed: '已完成', cancelled: '已停止', error: '失败', pending: '准备中', running: '进行中', 'awaiting-approval': '等待确认' };
+const statusLabel = { completed: '已完成', cancelled: '已停止', pending: '准备中', running: '进行中', 'awaiting-approval': '等待确认' };
 
 function Step({ step }: { step: ChatThinkingStep }) {
-  const Icon = step.status === 'error' ? CircleAlert : step.type === 'attachment' ? FileText : step.type === 'context' ? ListChecks
+  const status = step.status === 'error' ? 'attempted' : step.status;
+  const Icon = step.type === 'attachment' ? FileText : step.type === 'context' ? ListChecks
     : step.status === 'running' ? LoaderCircle : step.status === 'completed' ? Check : SquareTerminal;
-  return <div className={`chat-trace__event chat-trace__event--${step.status}`}>
+  return <div className={`chat-trace__event chat-trace__event--${status}`}>
     <Icon size={14} aria-hidden="true" />
-    <div><span>{step.title}</span>{step.detail && <span className="chat-trace__event-note">{step.detail}</span>}</div>
-    {step.status !== 'completed' && <small>{statusLabel[step.status]}</small>}
+    <div><span>{step.title}</span>{status !== 'attempted' && step.detail && <span className="chat-trace__event-note">{step.detail}</span>}</div>
+    {status !== 'completed' && status !== 'attempted' && <small>{statusLabel[status]}</small>}
   </div>;
 }
 

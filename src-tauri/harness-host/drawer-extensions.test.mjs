@@ -21,6 +21,12 @@ test('installed extension exposes only declared draft slots and grants callbacks
   assert.deepEqual(summarizeDrawerExtension(parseDrawerExtension(drawer), true).nativeEntries.map(row => row.location), ['工作区右栏', '聊天输入区', '添加与命令菜单']);
   assert.throws(() => parseDrawerExtension({ ...drawer, entries: [{ ...drawer.entries[0], code: 'script' }] }), /只接受/);
   assert.throws(() => parseDrawerExtension({ ...drawer, entries: [drawer.entries[0], drawer.entries[0]] }), /只接受/);
+  for (const file of ['../outside.gif', 'assets/../../outside.gif', 'C:/outside.gif', 'https://outside.test/idle.gif', '/idle.gif', 'asset.svg']) {
+    assert.throws(() => parseDrawerExtension({ version: 1, desktopPet: { label: '桌宠', idle: { file } } }), /桌宠/);
+  }
+  assert.throws(() => parseDrawerExtension({ version: 1, workbenchModules: [
+    { module: 'canvas', panel: 'panel-a' }, { module: 'canvas', panel: 'panel-b' },
+  ] }), /工作区模块/);
   await assert.rejects(registry.setGrant(ctx, { name, version: '0.2.0', enabled: true }), /已更新/);
   await registry.setGrant(ctx, { name, version, enabled: true });
   const callbacks = await registry.installed(ctx);

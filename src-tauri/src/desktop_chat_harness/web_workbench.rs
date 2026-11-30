@@ -10,17 +10,18 @@ use tokio::{io::{AsyncBufReadExt, BufReader}, process::Child, time::timeout};
 pub(in crate::agent) struct WebWorkbench {
     process: Child,
     launch_url: String,
+    services: Vec<String>,
     account: String,
 }
 
 pub(super) async fn open(app: &AppHandle) -> Result<Value, String> {
-    let token = cloud_access_token(app).await?;
-    let account = cloud_account_subject(&token).ok_or("无法识别钱包账户，请重新登录。")?;
     let state = app.state::<AgentRuntimeState>();
     let mut slot = state.harness_web_workbench.lock().await;
+    let token = cloud_access_token(app).await?;
+    let account = cloud_account_subject(&token).ok_or("无法识别钱包账户，请重新登录。")?;
     if let Some(workbench) = slot.as_mut() {
         if workbench.account == account && workbench.process.try_wait().map_err(|error| error.to_string())?.is_none() {
-            return open_window(app, &workbench.launch_url);
+            return open_window(app, workbench);
         }
     }
     *slot = None;
@@ -28,7 +29,7 @@ pub(super) async fn open(app: &AppHandle) -> Result<Value, String> {
     let models = crate::agent::agent_list_openai_models(app.clone()).await?;
     if models.is_empty() { return Err("钱包暂无可用聊天模型。".into()); }
     let workbench = start(app, &runtime, account, models).await?;
-    let opened = open_window(app, &workbench.launch_url)?;
+    let opened = open_window(app, &workbench)?;
     *slot = Some(workbench);
     Ok(opened)
 }
@@ -47,9 +48,9 @@ fn validated_entry(raw: &str) -> Option<String> {
     Some(url.into())
 }
 
-fn open_window(app: &AppHandle, url: &str) -> Result<Value, String> {
-    app.opener().open_url(url, None::<&str>).map_err(|_| "无法打开 DSH Web 工作台。")?;
-    Ok(json!({ "opened": true }))
+fn open_window(app: &AppHandle, workbench: &WebWorkbench) -> Result<Value, String> {
+    app.opener().open_url(&workbench.launch_url, None::<&str>).map_err(|_| "无法打开 DSH Web 工作台。")?;
+    Ok(json!({ "opened": true, "services": workbench.services }))
 }
 
 async fn start(app: &AppHandle, runtime: &Path, account: String, models: Vec<String>) -> Result<WebWorkbench, String> {
@@ -68,11 +69,16 @@ async fn start(app: &AppHandle, runtime: &Path, account: String, models: Vec<Str
     let mut input = process.stdin.take().ok_or("无法连接 DSH Web 工作台。")?;
     let mut output = BufReader::new(process.stdout.take().ok_or("无法读取 DSH Web 工作台。")?).lines();
     send(&mut input, json!({ "models": &models })).await?;
-    let launch_url = timeout(Duration::from_secs(60), async {
+    let (launch_url, services) = timeout(Duration::from_secs(60), async {
         while let Some(line) = output.next_line().await.map_err(|error| error.to_string())? {
             let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
             match frame["type"].as_str() {
-                Some("ready") => return frame["url"].as_str().and_then(validated_entry).ok_or("DSH Web 登录入口无效。".into()),
+                Some("ready") => {
+                    let url = frame["url"].as_str().and_then(validated_entry).ok_or("DSH Web 登录入口无效。")?;
+                    let services = frame["services"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).map(str::to_owned).collect();
+                    return Ok((url, services));
+                }
                 Some("failed") => return Err(frame["error"].as_str().unwrap_or("DSH Web 工作台启动失败。").to_owned()),
                 _ => {}
             }
@@ -118,7 +124,7 @@ async fn start(app: &AppHandle, runtime: &Path, account: String, models: Vec<Str
         let outstanding = active.lock().map(|pending| pending.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
         for id in outstanding { cancel(&app, &active, &id); }
     });
-    Ok(WebWorkbench { process, launch_url, account })
+    Ok(WebWorkbench { process, launch_url, services, account })
 }
 
 fn cancel(app: &AppHandle, active: &Mutex<HashMap<String, bool>>, id: &str) {
@@ -140,7 +146,8 @@ async fn execute(app: &AppHandle, account: &str, models: &[String], id: &str, op
                 "requestId": id, "model": model, "messages": payload["messages"], "tools": payload["tools"],
                 "usageContext": "chat", "stream": true,
             })).map_err(|_| "无效的钱包聊天请求。")?;
-            let result = crate::agent::run_model_provider_request_scoped(app.clone(), app.state(), request, Some(account)).await?;
+            let result = crate::agent::run_model_provider_request_scoped(app.clone(), app.state(), request, Some(account))
+                .await.map_err(|_| "模型繁忙".to_string())?;
             serde_json::to_value(result).map_err(|error| error.to_string())
         }
         "search" => {

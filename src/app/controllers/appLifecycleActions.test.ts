@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { CanvasAiModelCandidate,CanvasImageItem } from '../../features/canvasModel';
 import type { CloudAccountSummary } from '../../types/license';
 import { canvasAiGroupedModelChoiceValue } from '../../utils/canvasAiConfig';
-import { getCanvasAiUnifiedImageModelValueImpl,redeemCloudCreditsImpl,refreshCloudAccountImpl } from './appLifecycleActions';
+import { getCanvasAiUnifiedImageModelValueImpl,redeemCloudCreditsImpl,refreshCloudAccountImpl,verifyEmailAccountImpl } from './appLifecycleActions';
 import { reconcileCanvasAiModelsWithCatalog } from '../../features/canvasWalletVideoModelContext';
 import { runAppLifecycleEffect21 } from './appLifecycleEffects';
 import { getCanvasImageInputBufferItemsForNodeImpl } from '../../features/canvas/controllers/canvasMediaActions';
@@ -68,6 +68,35 @@ describe('wallet credit redemption', () => {
     expect(ui.setCreditRedemptionError).toHaveBeenCalledWith('invalid voucher');
     expect(ui.setCloudAccount).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the email challenge after a device conflict and clears it after a successful retry', async () => {
+  const error = 'account_binding_conflict: Account or device binding conflict';
+  const status = { is_valid: true };
+  vi.mocked(invoke).mockClear().mockRejectedValueOnce(error).mockResolvedValueOnce(status);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ui = {
+    registrationEmail: 'user@example.test', registrationDisplayName: '', registrationInviteCode: '',
+    emailChallengeId: 'sent-challenge', emailVerificationCode: '123456',
+    formatLicenseCommandError: String, refreshCloudAccount: vi.fn(),
+    setEmailChallengeId: vi.fn(), setEmailRegistrationError: vi.fn(), setEmailVerificationCode: vi.fn(),
+    setIsEmailVerifying: vi.fn(), setLicenseStatus: vi.fn(), showToast: vi.fn(),
+  };
+
+  try {
+    await verifyEmailAccountImpl(ui);
+    expect(ui.setEmailChallengeId).not.toHaveBeenCalled();
+    expect(ui.setEmailVerificationCode).not.toHaveBeenCalled();
+    expect(ui.setEmailRegistrationError).toHaveBeenLastCalledWith(error);
+
+    await verifyEmailAccountImpl(ui);
+    expect(vi.mocked(invoke).mock.calls[1]).toEqual(vi.mocked(invoke).mock.calls[0]);
+    expect(ui.setLicenseStatus).toHaveBeenCalledWith(status);
+    expect(ui.setEmailChallengeId).toHaveBeenCalledWith('');
+    expect(ui.setEmailVerificationCode).toHaveBeenCalledWith('');
+  } finally {
+    log.mockRestore();
+  }
 });
 
 describe('refreshCloudAccountImpl', () => {

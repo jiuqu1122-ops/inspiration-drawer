@@ -57,6 +57,58 @@ window.__ModuleLoader__.load({
         }, 'drawer plugin chat drafts');
       });
 
+      const paletteTokens = {
+        background: '--dsw-alias-bg-base',
+        surface: '--dsw-alias-bg-layer-1',
+        text: '--dsw-alias-label-primary',
+        muted: '--dsw-alias-label-secondary',
+        border: '--dsw-alias-border-l1',
+        accent: '--dsw-alias-brand-primary',
+        onAccent: '--dsw-alias-label-primary-inverted',
+      };
+      const colorCanvas = document.createElement('canvas');
+      colorCanvas.width = colorCanvas.height = 1;
+      const pixel = colorCanvas.getContext('2d', { willReadFrequently: true });
+      const toHex = (value, background) => {
+        if (!pixel || typeof value !== 'string' || value.length > 200 || !CSS.supports('color', value)) return undefined;
+        pixel.clearRect(0, 0, 1, 1);
+        if (background) {
+          pixel.fillStyle = background;
+          pixel.fillRect(0, 0, 1, 1);
+        }
+        const color = value.trim();
+        pixel.fillStyle = '#000000';
+        pixel.fillStyle = color;
+        const fromBlack = pixel.fillStyle;
+        pixel.fillStyle = '#ffffff';
+        pixel.fillStyle = color;
+        if (fromBlack !== pixel.fillStyle) return undefined;
+        pixel.fillRect(0, 0, 1, 1);
+        const [r, g, b, alpha] = pixel.getImageData(0, 0, 1, 1).data;
+        if (alpha === 255) return '#' + [r, g, b].map(channel => channel.toString(16).padStart(2, '0')).join('');
+      };
+      const pluginThemes = () => ctx.theme.getTheme().themes
+        .filter(({ id }) => /^[a-z0-9][a-z0-9_.:-]{0,95}$/i.test(id)
+          && !['light', 'dark', 'system'].includes(id) && !id.startsWith('drawer-workbench-'))
+        .slice(0, 48).flatMap(({ id, colorScheme, tokens }) => {
+          const resolve = (token, depth = 0) => {
+            const value = tokens?.[token];
+            if (typeof value !== 'string' || depth > 6) return undefined;
+            const alias = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(value);
+            return alias ? resolve(alias[1], depth + 1) : value;
+          };
+          const background = toHex(resolve(paletteTokens.background), colorScheme === 'dark' ? '#161616' : '#f6f6f6');
+          if (!background) return [];
+          const colors = { background };
+          for (const [key, token] of Object.entries(paletteTokens)) {
+            if (key === 'background') continue;
+            const color = toHex(resolve(token), key === 'onAccent' ? colors.accent : background);
+            if (color) colors[key] = color;
+          }
+          return [{ id, colorScheme, colors }];
+        });
+      let themes = pluginThemes();
+
       let entries = [];
       let active = true;
       let pending = false;
@@ -78,7 +130,7 @@ window.__ModuleLoader__.load({
                 module, order: Number.isFinite(options.order) ? options.order : 0 }];
             }).sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))
               .slice(0, 64).map(({ id, title, module }) => ({ id, title, module }));
-            const report = JSON.stringify({ entries, selected: ctx.layout.panelInfo.getSnapshot().activePanelId });
+            const report = JSON.stringify({ entries, themes, selected: ctx.layout.panelInfo.getSnapshot().activePanelId });
             if (report !== lastReport) {
               const response = await fetch('/drawer-plugin-catalog', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: report,
@@ -102,15 +154,17 @@ window.__ModuleLoader__.load({
           themeIds.set(theme.id, id);
           return ctx.theme.register({ ...theme, id });
         });
-      let preferredTheme;
+      let appearance;
       const applyTheme = () => {
-        if (active && preferredTheme && ctx.theme.getTheme().preference !== preferredTheme) {
-          ctx.theme.setTheme(preferredTheme);
-        }
+        if (!active || !appearance) return;
+        const snapshot = ctx.theme.getTheme();
+        const preferredTheme = themes.some(theme => theme.id === appearance.themeId)
+          ? appearance.themeId : themeIds.get(appearance.mode);
+        if (preferredTheme && snapshot.preference !== preferredTheme) ctx.theme.setTheme(preferredTheme);
       };
       const syncTheme = event => {
-        if (!themeIds.has(event.detail)) return;
-        preferredTheme = themeIds.get(event.detail);
+        if (!themeIds.has(event.detail?.mode)) return;
+        appearance = event.detail;
         applyTheme();
       };
       window.addEventListener('drawer-plugin-select', select);
@@ -121,10 +175,16 @@ window.__ModuleLoader__.load({
           ctx.slots.subscribe('sidebar.panellist', publish),
           ctx.locale.subscribe(publish),
           ctx.layout.panelInfo.subscribe(publish),
-          ctx.on('theme/change', () => queueMicrotask(applyTheme)),
+          ctx.on('theme/change', () => queueMicrotask(() => {
+            if (!active) return;
+            themes = pluginThemes();
+            publish();
+            applyTheme();
+          })),
         ];
         // Also retry a report if an earlier request overlapped a slot update.
         const timer = setInterval(publish, 750);
+      themes = pluginThemes();
         publish();
         return () => {
           active = false;

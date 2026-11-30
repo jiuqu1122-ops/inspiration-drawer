@@ -22,60 +22,7 @@ type UseAppUpdateOptions = {
   showToast: (message: string) => void;
 };
 
-export const formatAppUpdateErrorMessage = (err: unknown) => {
-  const raw = err instanceof Error ? err.message : String(err || '未知错误');
-  const lower = raw.toLowerCase();
-
-  if (raw.includes('manifest 请求失败')) {
-    return `检查更新失败：manifest 请求失败。原始错误：${raw}`;
-  }
-
-  if (raw.includes('manifest 不是合法 JSON')) {
-    return `检查更新失败：manifest 不是合法 JSON。原始错误：${raw}`;
-  }
-
-  if (raw.includes('manifest 格式不符合预期') || lower.includes('url field was not set')) {
-    return `检查更新失败：manifest 格式不符合预期。原始错误：${raw}`;
-  }
-
-  if (raw.includes('版本号比较失败')) {
-    return `检查更新失败：版本号比较失败。原始错误：${raw}`;
-  }
-
-  if (lower.includes('signature field was not set')) {
-    return `检查更新失败：signature 缺失。当前安装阶段仍借用 Tauri updater，signature 必须是 .sig 文件内容。原始错误：${raw}`;
-  }
-
-  if (lower.includes('signature')) {
-    return `检查更新失败：signature 缺失或不匹配。原始错误：${raw}`;
-  }
-
-  if (lower.includes('sha256')) {
-    return `检查更新失败：sha256 缺失或不匹配。原始错误：${raw}`;
-  }
-
-  if (raw.includes('文件大小不匹配') || lower.includes('size')) {
-    return `检查更新失败：安装包大小不匹配。原始错误：${raw}`;
-  }
-
-  if (raw.includes('下载更新源') || raw.includes('下载失败') || lower.includes('download')) {
-    return `检查更新失败：安装包下载失败。原始错误：${raw}`;
-  }
-
-  if (raw.includes('安装包路径不存在') || raw.includes('路径不存在')) {
-    return `检查更新失败：安装包路径不存在。原始错误：${raw}`;
-  }
-
-  if (raw.includes('安装更新失败')) {
-    return `检查更新失败：安装阶段失败。原始错误：${raw}`;
-  }
-
-  if (lower.includes('sending request') || lower.includes('timed out') || lower.includes('timeout') || lower.includes('dns') || lower.includes('network') || lower.includes('connection')) {
-    return `检查更新失败：请求失败。原始错误：${raw}`;
-  }
-
-  return `检查更新失败：${raw}`;
-};
+export const formatAppUpdateErrorMessage = (_error: unknown) => '网络错误';
 
 export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOptions) => {
   const updatesEnabled = isAppUpdateEnabled();
@@ -119,7 +66,7 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
     try {
       if (!options.silent) showToast('正在检查更新...');
       let lastToastAt = 0;
-      let lastDownloadingSource = '';
+      let lastSource = '';
       unlistenAppUpdateProgress = await listen<AppUpdateProgress>('app-update-progress', (event) => {
         const progress = event.payload;
         if (progress?.progressId !== progressId) return;
@@ -140,7 +87,7 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
           total: progress.total,
           progress: progress.progress,
         });
-        const sourceName = progress.sourceName || '更新源';
+        const source = progress.sourceName || '';
         const version = progress.version || '';
 
         if (progress.stage === 'found') {
@@ -149,8 +96,8 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
         }
 
         if (progress.stage === 'source-started') {
-          lastDownloadingSource = sourceName;
-          showToast(`正在尝试 ${sourceName}`);
+          lastSource = source;
+          showToast('正在准备下载更新');
           return;
         }
 
@@ -158,23 +105,23 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
           const total = Number(progress.total || 0);
           const loaded = Number(progress.loaded || 0);
           const now = Date.now();
-          if (sourceName !== lastDownloadingSource || now - lastToastAt > 1200 || (total > 0 && loaded >= total)) {
+          if (source !== lastSource || now - lastToastAt > 1200 || (total > 0 && loaded >= total)) {
             lastToastAt = now;
-            lastDownloadingSource = sourceName;
+            lastSource = source;
             showToast(total > 0
-              ? `正在从 ${sourceName} 下载 ${Math.min(99, Math.round((loaded / total) * 100))}%`
-              : `正在从 ${sourceName} 下载更新包`);
+              ? `正在下载 ${Math.min(99, Math.round((loaded / total) * 100))}%`
+              : `正在下载更新包`);
           }
           return;
         }
 
         if (progress.stage === 'download-finished') {
-          showToast(`${sourceName} 下载完成，正在校验`);
+          showToast('下载完成，正在校验');
           return;
         }
 
         if (progress.stage === 'sha256-verified') {
-          showToast(`${sourceName} SHA256 校验通过`);
+          showToast('更新包校验通过');
           return;
         }
 
@@ -190,21 +137,6 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
             message: progress.message,
             errorMessage: progress.errorMessage,
           });
-          if (!options.silent) {
-            const detail = `${progress.message || ''}\n${progress.errorMessage || ''}`.toLowerCase();
-            const reason = detail.includes('signature')
-              ? 'signature 校验/格式失败'
-              : detail.includes('sha256')
-                ? 'SHA256 校验失败'
-                : detail.includes('文件大小') || detail.includes('size')
-                  ? '文件大小不匹配'
-                  : detail.includes('url field')
-                    ? 'manifest 下载 URL 缺失'
-                    : detail.includes('download') || detail.includes('下载')
-                      ? '下载失败'
-                      : '处理失败';
-            showToast(`${sourceName} ${reason}，正在切换备用源`);
-          }
         }
       });
 

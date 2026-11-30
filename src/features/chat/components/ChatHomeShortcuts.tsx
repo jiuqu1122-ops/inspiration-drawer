@@ -137,9 +137,10 @@ function ShortcutPickerOption({ label, icon: Icon, added, onToggle }: {
   </button>;
 }
 
-export function ChatHomeShortcuts({ onOpenModule, plugins }: {
+export function ChatHomeShortcuts({ onOpenModule, plugins, moduleOrder }: {
   onOpenModule: (module: ChatHomeModule) => void;
   plugins?: ChatHomePlugins;
+  moduleOrder?: readonly ChatHomeModule[];
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -148,6 +149,11 @@ export function ChatHomeShortcuts({ onOpenModule, plugins }: {
   const plugin = useShortcuts(pluginStorageKey, defaultPlugins);
   const [open, setOpen] = useState(false);
   const byModule = new Map<string, typeof modules[number]>(modules.map(module => [module.id, module]));
+  const shownModules = moduleOrder ? moduleOrder.flatMap(id => {
+    const item = byModule.get(id);
+    return item ? [item] : [];
+  }) : modules;
+  const allowed = new Set(shownModules.map(item => item.id as string));
   const byPlugin = new Map(plugins?.entries?.map(entry => [entry.id, entry]));
   const onPickerChange = plugins?.onPickerChange;
 
@@ -183,7 +189,7 @@ export function ChatHomeShortcuts({ onOpenModule, plugins }: {
 
   return <>
     {sidebar.shortcuts.length > 0 && <nav className="chat-home-modules" aria-label="工作台快捷入口">
-      {sidebar.shortcuts.map(moduleId => {
+      {sidebar.shortcuts.filter(id => allowed.has(id)).map(moduleId => {
         const module = byModule.get(moduleId);
         return module && <ShortcutTile key={module.id} label={module.label} icon={module.icon}
           onOpen={() => onOpenModule(module.id)} onRemove={() => sidebar.toggle(module.id)} />;
@@ -211,7 +217,7 @@ export function ChatHomeShortcuts({ onOpenModule, plugins }: {
         }
       }}>
       <header>侧边栏组件</header>
-      {modules.map(module => <ShortcutPickerOption key={module.id} label={module.label} icon={module.icon}
+      {shownModules.map(module => <ShortcutPickerOption key={module.id} label={module.label} icon={module.icon}
         added={sidebar.shortcuts.includes(module.id)} onToggle={() => sidebar.toggle(module.id)} />)}
       {plugins && <>
         <header>插件</header>

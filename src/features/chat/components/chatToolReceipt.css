@@ -1,12 +1,10 @@
 /* The enclosing timeline owns the guide and the indent. No receipt surface. */
 .chat-tool-receipt {
   --receipt-gap: 7px;
-  --receipt-error: var(--chat-error, #ae3831);
   min-width: 0;
   max-width: 100%;
   color: var(--chat-text-soft);
 }
-.dark .chat-tool-receipt { --receipt-error: var(--chat-error, #ffa59d); }
 
 .chat-tool-receipt > .chat-tool-receipt__row {
   display: flex;
@@ -43,7 +41,6 @@
   font-size: var(--workbench-meta, 11px);
   font-variant-numeric: tabular-nums;
 }
-.chat-tool-receipt__row[data-state="error"] :is(.chat-tool-receipt__icon, .chat-tool-receipt__note) { color: var(--receipt-error); }
 .chat-tool-receipt__row[data-state="running"] > .chat-tool-receipt__icon { animation: chat-tool-receipt-spin 1s linear infinite; }
 @keyframes chat-tool-receipt-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {

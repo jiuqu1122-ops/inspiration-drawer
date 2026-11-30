@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
+import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
 import { drawerBundlesChanged, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
 
 export const CREATE_DSH_PLUGIN = 'create_dsh_plugin';
@@ -51,7 +52,22 @@ export const chatPluginDraftTool = {
           type: 'object', additionalProperties: false, required: ['version'],
           description: 'Optional native integration. Draft entries are available in Drawer UI. Optional observer/reviewer tool names must be registered by this same source module. After a user enables project callbacks, each receives phase, workspace, conversationId, requestId, receipts. Return an object with optional feedback and (review only) needsReview. This is a diagnostic callback, with no user approvals or commands delegated inside it.',
           properties: {
-            version: { type: 'integer', enum: [1] }, observeTool: callbackToolField, reviewTool: callbackToolField,
+            version: { type: 'integer', enum: [1] },
+            desktopChat: { type: 'boolean', enum: [true], description: 'For a server adapter for an existing desktop chat window. Requires a source module that calls ctx.drawerDesktopChat.send(ctx, text) only after a real user send.' },
+            moduleApi: { type: 'array', uniqueItems: true, maxItems: 5,
+              items: { type: 'string', enum: ['canvas', 'drawer', 'notes', 'calendar', 'cmf'] },
+              description: 'Declare native modules used by this source module. Inject drawerCanvas, drawerLibrary, drawerNotes, drawerCalendar, drawerSchedule, or drawerCmf. Each resource requires its own user grant.' },
+            chatStatus: { type: 'object', additionalProperties: false, required: ['label', 'phrases'],
+              description: 'Opt-in native chat waiting-status preset. Rotates plain phrases without changing progress, approvals or conversation contents.',
+              properties: { label: { type: 'string', maxLength: 50 },
+                phrases: { type: 'array', minItems: 1, maxItems: 24, items: { type: 'string', maxLength: 80 } } } },
+            workbenchModules: { type: 'array', maxItems: 4,
+              description: 'Offer this authored panel as a replacement for selected native module pages. Users select it in workspace settings.',
+              items: { type: 'object', additionalProperties: false, required: ['module', 'panel'], properties: {
+                module: { type: 'string', enum: ['canvas', 'drawer', 'notes', 'calendar'] },
+                panel: { type: 'string', description: 'Use drawer-authored- followed by this draft package name.' },
+              } } },
+            observeTool: callbackToolField, reviewTool: callbackToolField,
             entries: { type: 'array', maxItems: 8, items: { type: 'object', additionalProperties: false,
               required: ['id', 'label', 'placement', 'prompt'], properties: { id: callbackToolField,
                 label: { type: 'string', maxLength: 50 }, placement: { type: 'string', enum: ['sidebar', 'composer', 'menu'] },
@@ -66,11 +82,11 @@ export const chatPluginDraftTool = {
 const validText = (value: unknown, length: number, bytes: number): value is string => typeof value === 'string'
   && !!value.trim() && !value.includes('\0') && value.length <= length && new TextEncoder().encode(value).length <= bytes;
 
-function validateDrawerDeclaration(value: unknown) {
+function validateDrawerDeclaration(value: unknown, panelId: string | undefined) {
   if (value === undefined) return undefined;
   const invalid = () => new ChatPluginDraftRepairError({ section: 'draft', message: '请使用有效的原生插件入口和回调声明。' });
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
-  const { version, observeTool, reviewTool, entries = [], ...extra } = value as Record<string, unknown>;
+  const { version, observeTool, reviewTool, entries = [], chatStatus, workbenchModules, desktopChat, moduleApi = [], ...extra } = value as Record<string, unknown>;
   if (version !== 1 || Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
     || [observeTool, reviewTool].some(tool => tool !== undefined && (typeof tool !== 'string' || !callbackName.test(tool)))) throw invalid();
   const seen = new Set<string>();
@@ -82,16 +98,44 @@ function validateDrawerDeclaration(value: unknown) {
     seen.add(id);
     return { id, label: label.trim(), placement, prompt: prompt.trim() };
   });
-  return { version: 1, ...(typeof observeTool === 'string' && { observeTool }), ...(typeof reviewTool === 'string' && { reviewTool }), entries: checked };
+  let status: { label: string; phrases: string[] } | undefined;
+  if (chatStatus !== undefined) {
+    if (!chatStatus || typeof chatStatus !== 'object' || Array.isArray(chatStatus)) throw invalid();
+    const { label, phrases, ...extra } = chatStatus as Record<string, unknown>;
+    if (Object.keys(extra).length || !validText(label, 50, 200)
+      || !Array.isArray(phrases) || !phrases.length || phrases.length > 24
+      || phrases.some(phrase => !validText(phrase, 80, 320) || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(phrase))) throw invalid();
+    status = { label: label.trim(), phrases: phrases.map(phrase => phrase.trim()) };
+  }
+  let replacements: { module: string; panel: string }[] | undefined;
+  if (workbenchModules !== undefined) {
+    if (!panelId || !Array.isArray(workbenchModules) || workbenchModules.length > 4) throw invalid();
+    const slots = new Set();
+    replacements = workbenchModules.map(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+      const { module, panel, ...extra } = value as Record<string, unknown>;
+      if (Object.keys(extra).length || typeof module !== 'string' || !isModuleSlot(module)
+        || panel !== panelId || slots.has(module)) throw invalid();
+      slots.add(module);
+      return { module, panel };
+    });
+  }
+  if (desktopChat !== undefined && desktopChat !== true) throw invalid();
+  if (!Array.isArray(moduleApi) || moduleApi.some(scope => scope !== 'cmf' && (typeof scope !== 'string' || !isModuleSlot(scope)))
+    || new Set(moduleApi).size !== moduleApi.length) throw invalid();
+  return { version: 1, ...(desktopChat === true && { desktopChat }), ...(moduleApi.length && { moduleApi }),
+    ...(replacements?.length && { workbenchModules: replacements }), ...(status && { chatStatus: status }),
+    ...(typeof observeTool === 'string' && { observeTool }), ...(typeof reviewTool === 'string' && { reviewTool }), entries: checked };
 }
 
 export function validateChatPluginDraft(args: Record<string, unknown>) {
   const { name, description, source, readme, panel } = args;
-  const drawer = validateDrawerDeclaration(args.drawer);
+  const authoredPanel = typeof name === 'string' && panel !== undefined ? 'drawer-authored-' + name : undefined;
+  const drawer = validateDrawerDeclaration(args.drawer, authoredPanel);
   if (Object.keys(args).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
     || typeof name !== 'string' || !packageName.test(name)
     || !validText(description, 300, 900) || (source !== undefined && !validText(source, 32000, 64000))
-    || (source === undefined && ((panel === undefined && !drawer?.entries.length) || drawer?.observeTool || drawer?.reviewTool))
+    || (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length))
     || (readme !== undefined && !validText(readme, 2400, 8000))) throw new ChatPluginDraftRepairError({ section: 'draft', message: '请提供合法的包名、用途和完整的工具或界面源码。只使用工具声明中的字段并遵守长度限制。' });
   let checkedPanel: { title: string; source: string } | undefined;
   if (panel !== undefined) {
@@ -181,7 +225,7 @@ export function isChatPluginArchive(file: ChatGeneratedFile) {
     && /^[A-Za-z]:[\\/]/u.test(file.path) && file.path.replace(/\\/g, '/').endsWith(`/dsh-plugins/${archiveId}/${file.name}`));
 }
 
-export async function installChatPluginArchive(file: ChatGeneratedFile): Promise<NonNullable<ChatPluginDraftReceipt['installation']>> {
+export async function installChatPluginArchive(file: ChatGeneratedFile, locations: readonly string[] = []): Promise<NonNullable<ChatPluginDraftReceipt['installation']>> {
   if (!isChatPluginArchive(file)) throw new Error('无法识别这个聊天插件包。');
   const result = await invoke<{ application: string; enabled?: boolean; error?: { message?: string; diagnostic?: string } }>(
     'desktop_harness_capability', { request: { operation: 'plugin_install_authored', archiveId: file.id.slice('plugin-draft-'.length), path: file.path } },
@@ -189,9 +233,10 @@ export async function installChatPluginArchive(file: ChatGeneratedFile): Promise
   if (typeof window !== 'undefined' && ['applied', 'already-installed', 'overridden'].includes(result?.application)) {
     window.dispatchEvent(new Event(drawerBundlesChanged));
   }
+  const where = locations.length ? '。入口：' + locations.join('、') : '。可在「已安装」中查看';
   switch (result?.application) {
-    case 'applied': return { installed: true, message: '已安装并启用，可在侧边栏「插件」使用。' };
-    case 'already-installed': return { installed: true, message: result.enabled ? '插件已安装，可在侧边栏「插件」使用。' : '插件已安装，目前已停用。' };
+    case 'applied': return { installed: true, message: '已安装并启用' + where + '。' };
+    case 'already-installed': return { installed: true, message: result.enabled ? '插件已安装' + where + '。' : '插件已安装，目前已停用。' };
     case 'restart-required': return { installed: true, message: '插件已安装，重启后生效。' };
     case 'overridden': return { installed: true, message: '插件配置已保存，请在插件管理中查看启用状态。' };
     case 'cancelled': return { installed: false, message: '安装已取消。' };
@@ -213,7 +258,14 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
   if (!context.installPluginDraft) return receipt;
   try {
     context.signal?.throwIfAborted();
-    return { ...receipt, installation: await installChatPluginArchive(file) };
+    const placementLabels = { composer: '聊天输入区', menu: '添加与命令菜单', sidebar: '工作区右栏' };
+    const locations = new Set<string>(draft.drawer?.entries.map(entry => placementLabels[entry.placement]) ?? []);
+    if (draft.panel) locations.add('侧栏「插件」');
+    if (draft.drawer?.chatStatus) locations.add('设置「外观」');
+    if (draft.drawer?.workbenchModules?.length) locations.add('设置「工作区模块」');
+    if (draft.drawer?.desktopChat) locations.add('插件设置「启用桌宠聊天」');
+    else if (draft.source) locations.add('聊天工具与插件回调');
+    return { ...receipt, installation: await installChatPluginArchive(file, [...locations]) };
   } catch (reason) {
     return { ...receipt, installation: { installed: false, message: `安装未完成。${reason instanceof Error ? reason.message : String(reason)}` } };
   }

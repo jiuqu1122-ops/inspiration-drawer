@@ -14,8 +14,8 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 
 const MiB = 1024 ** 2;
 const LIMITS = Object.freeze({
-  rounds: 16, calls: 64, argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
-  childRounds: 4, childBytes: 32 * 1024,
+  callsPerRound: 64, argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
+  childBytes: 32 * 1024,
   frameBytes: 16 * MiB, totalBytes: 64 * MiB,
   timeoutMs: 30 * 60_000, flushMs: 4000,
 });
@@ -355,7 +355,6 @@ class WalletAdapter extends LlmAdapter {
     check(this.round === 0 || steered || (this.calls.length > 0 && this.committed === this.calls.length && !this.active), 'Missing native tool receipts');
     const lastSummary = this.finishSummary;
     this.finishSummary = undefined;
-    check(this.round < limits.rounds || (this.round === limits.rounds && lastSummary !== undefined), 'Provider round budget exceeded');
     const frame = await port.exchange({ type: 'provider', round: ++this.round, contextSlots }, signal);
     if (frame.type === 'local_final') {
       check(Object.keys(frame).length === 4 && lastSummary !== undefined && frame.summary === lastSummary, 'Invalid local final receipt');
@@ -366,7 +365,6 @@ class WalletAdapter extends LlmAdapter {
       yield { type:'finish', reason:{ kind:'stop' } };
       return; // No provider result, usage, ACK or synthetic tool result.
     }
-    check(this.round <= limits.rounds, 'Paid result outside provider round budget');
     check(lastSummary === undefined, 'Unexpected paid result after successful terminal tool');
     const { result } = frame;
     check(record(result) && !Object.hasOwn(result, 'error') && typeof result.content === 'string'
@@ -378,8 +376,7 @@ class WalletAdapter extends LlmAdapter {
     }
     check(calls.length || visible(result.content), 'No visible final provider response');
     this.terminalBatch = calls.at(-1)?.name === 'finish_task' && calls.filter(c => c?.name === 'finish_task').length === 1;
-    check(!calls.length || this.round < limits.rounds || this.terminalBatch, 'No provider round left after tool calls');
-    check(this.seenCallIds.size + calls.length <= limits.calls, 'Tool call budget exceeded');
+    check(calls.length <= limits.callsPerRound, 'Too many calls in one provider receipt');
     for (const call of calls) {
       check(record(call) && validCallId(call.id) && !this.seenCallIds.has(call.id) && this.defs.has(call.name), 'Invalid, duplicate or undeclared tool call');
       check(typeof call.arguments === 'string' && Buffer.byteLength(call.arguments) <= limits.argumentBytes, 'Invalid or oversized tool arguments');
@@ -393,7 +390,7 @@ class WalletAdapter extends LlmAdapter {
     // Validate the entire batch before DSH can commit an assistant message or dispatch a tool.
     this.calls = calls; this.committed = 0;
     if (frame.continueWithSteering === true) {
-      check(!calls.length && this.round < limits.rounds, 'Invalid steering continuation');
+      check(!calls.length, 'Invalid steering continuation');
       this.resumeSteering = true;
     }
     yield* modelChunks(result, usage);
@@ -536,7 +533,7 @@ async function drive(start, port, limits, stateRoot) {
       stateDirectory = await createDelegationStateDirectory(stateRoot);
       cleanupState = removeDelegationStateDirectory;
       adapter.delegation = await installTurnDelegation(ctx, config, stateDirectory, {
-        port, check, maxChildRounds: limits.childRounds, maxChildBytes: limits.childBytes,
+        port, check, maxChildBytes: limits.childBytes,
       });
     }
     if (adapter.defs.has('run_workflow') || adapter.defs.has('canvas_run_workflow')) {

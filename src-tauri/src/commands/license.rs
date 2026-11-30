@@ -945,8 +945,8 @@ fn cloud_error(code: &str, fallback: &str) -> String {
         "email_code_reused" => "验证码已经使用，请重新获取",
         "automatic_license_unavailable" => "云端授权签发尚未开通，请联系管理员",
         "display_name_required" => "首次注册需要填写 2 到 32 个字符的用户名",
-        "account_binding_conflict" => "邮箱、旧授权或本机已绑定到其他账户",
-        "device_already_bound" => "本机已绑定到其他邮箱账户",
+        "account_binding_conflict" => "邮箱与本机已有授权的账户不一致。请使用原绑定邮箱登录，或联系管理员核对绑定记录。",
+        "device_already_bound" => "本机已绑定其他账号。请使用原绑定邮箱登录，或联系管理员处理换绑。",
         "license_expired" | "expired" => "账户授权已经到期，请联系管理员续期",
         "license_revoked" => "账户授权已被停用，请联系管理员",
         "account_disabled" => "当前账户已被停用，请联系管理员",
@@ -3231,19 +3231,22 @@ pub fn import_license(
 }
 
 #[tauri::command]
-pub fn remove_license(app_handle: tauri::AppHandle) -> Result<LicenseStatus, String> {
-    let _guard = CLOUD_AUTH_WRITE_LOCK
-        .lock()
-        .map_err(|_| "cloud_account_busy: 授权状态暂时无法更新".to_string())?;
-    let path = license_path(&app_handle)?;
-    if path.exists() {
-        fs::remove_file(&path).map_err(|err| format!("io_error: 无法移除授权文件：{err}"))?;
-    }
-    if let Some(cache) = CLOUD_TOKEN_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = None;
+pub async fn remove_license(app_handle: tauri::AppHandle) -> Result<LicenseStatus, String> {
+    {
+        let _guard = CLOUD_AUTH_WRITE_LOCK
+            .lock()
+            .map_err(|_| "cloud_account_busy: 授权状态暂时无法更新".to_string())?;
+        let path = license_path(&app_handle)?;
+        if path.exists() {
+            fs::remove_file(&path).map_err(|err| format!("io_error: 无法移除授权文件：{err}"))?;
+        }
+        if let Some(cache) = CLOUD_TOKEN_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = None;
+            }
         }
     }
+    crate::agent::close_dsh_web_workbench(&app_handle).await;
     let machine_id = current_machine_id().map_err(|err| format!("io_error: {err}"))?;
     Ok(LicenseStatus::unlicensed(machine_id))
 }

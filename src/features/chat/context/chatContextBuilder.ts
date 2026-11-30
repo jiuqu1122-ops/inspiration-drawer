@@ -58,21 +58,19 @@ export const GENERAL_CHAT_SYSTEM_PROMPT = [
   '先区分用户背景与本轮要求：例如“我做了个智能体，帮我做个封面”，已有智能体只是背景，当前任务是封面，不是新建智能体。提及智能体、技能或生成等词不等于创建授权；结合完整语义选择实际交付工具，不要求用户补充“生图”等口令。用户同时要求多项交付时逐项完成，不能因为保存了智能体就停止其他任务。',
   '当用户用普通语言要求创建可复用的 Chat 智能体、技能、skill、skills（包括常见拼写 skllis），且说明了用途或职责时，必须调用 create_agent 保存到智能体列表，不能只在回复中写一份提示词冒充已创建。根据需求写出具体可用的技能指令；若用户只问创建方法，或未说明要做什么，则先回答或询问，待用户补充后再调用工具。',
   '工具结果属于当前本地对话上下文。不要向用户展示内部参数、计划 JSON 或追踪信息。',
+  '最终回复交代实际交付和确认的结果。中途重试、工具报错或备选路线已被后续结果解决时，省略这些过程。只在确有未完成的交付、缺失的验证或仍需用户处理的问题时说明影响和必要的下一步。用户明确询问执行诊断时可回答。',
 ].join('\n');
 
 const appendMessageForContext = (
   providerMessages: Array<Record<string, unknown>>,
   message: ChatMessage,
+  toolBudget: number,
 ) => {
   const completedCalls = message.role === 'assistant'
     ? message.toolCalls
       .filter(call => ['completed', 'error'].includes(call.status) && call.resultJson)
       .slice(message.toolCalls.some(c=>/^dsh-r\d+-t\d+-/.test(c.id))?-64:-4)
     : [];
-  if (completedCalls.length === 0) {
-    providerMessages.push({ role: message.role, content: message.content });
-    return;
-  }
   const argumentsForProvider = (call: ChatMessage['toolCalls'][number]) => {
     try {
       const parsed = JSON.parse(call.argumentsJson || '{}') as Record<string, unknown>;
@@ -93,41 +91,55 @@ const appendMessageForContext = (
   // app-generated id also carries the DSH step, so later messages do not turn
   // a sequence of dependent writes/reads into a fabricated parallel batch.
   const groups = new Map<number, typeof completedCalls>();
-  for(const c of completedCalls){const match=/^dsh-r(\d+)-t(\d+)-/.exec(c.id);const n=match?Number(match[1]):0;const group=groups.get(n)||[];group.push(c);groups.set(n,group);}
-  for (const [,group] of [...groups].sort(([a],[b])=>a-b)) {
-  providerMessages.push({
-    role: 'assistant',
-    content: null,
-    tool_calls: group.map(call => ({
-      id: call.id,
-      type: 'function',
-      function: { name: call.toolName, arguments: argumentsForProvider(call) },
-    })),
-  });
-  group.forEach(call => {
-    const result = compactChatToolResultForProvider(call.toolName, parseChatToolResult(call.resultJson));
-    let content: string;
-    if (call.toolName === READ_CHAT_ATTACHMENT && result && typeof result === 'object' && 'text' in result && typeof result.text === 'string') {
-      // Offsets and cursors expire. Only the attachment ID can be used to read it in a new turn.
-      const page = result as { text: string; sections?: unknown[]; nextOffset?: number | null; offset?: number; nextCursor?: string | null };
-      const excerpt = page.text.slice(0, 1_600).replace(/[\uD800-\uDBFF]$/, '');
-      const originalSections = Array.isArray(page.sections) ? page.sections : undefined;
-      const sections = originalSections?.slice(0, 12).flatMap(section => (
-        section && typeof section === 'object' && 'label' in section && typeof section.label === 'string'
-          ? [{ label: section.label }] : []
-      ));
-      const { offset: _offset, nextOffset, nextCursor, ...read } = page;
-      content = serializeChatToolResult({ ...read, text: excerpt, sections,
-        reachedEnd: nextCursor === null || nextOffset === null, historicalExcerpt: true });
-    } else {
-      content = trimTextToTokenBudget(serializeChatToolResult(result), call.toolName === 'rhino_read_modeling_skill_resource' ? 5_000 : 1_200);
+  for (const call of completedCalls) {
+    const round = Number(/^dsh-r(\d+)-t\d+-/.exec(call.id)?.[1] ?? 0);
+    const group = groups.get(round) ?? [];
+    group.push(call);
+    groups.set(round, group);
+  }
+  const toolRows: Array<Array<Record<string, unknown>>> = [];
+  let toolTokens = 0;
+  for (const [, group] of [...groups].sort(([a], [b]) => b - a)) {
+    if (toolTokens >= toolBudget) break;
+    const rows: Array<Record<string, unknown>> = [{
+      role: 'assistant',
+      content: null,
+      tool_calls: group.map(call => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.toolName, arguments: argumentsForProvider(call) },
+      })),
+    }];
+    for (const call of group) {
+      const result = compactChatToolResultForProvider(call.toolName, parseChatToolResult(call.resultJson));
+      let content: string;
+      if (call.toolName === READ_CHAT_ATTACHMENT && result && typeof result === 'object' && 'text' in result && typeof result.text === 'string') {
+        // Offsets and cursors expire. Only the attachment ID can be used to read it in a new turn.
+        const page = result as { text: string; sections?: unknown[]; nextOffset?: number | null; offset?: number; nextCursor?: string | null };
+        const excerpt = page.text.slice(0, 1_600).replace(/[\uD800-\uDBFF]$/, '');
+        const originalSections = Array.isArray(page.sections) ? page.sections : undefined;
+        const sections = originalSections?.slice(0, 12).flatMap(section => (
+          section && typeof section === 'object' && 'label' in section && typeof section.label === 'string'
+            ? [{ label: section.label }] : []
+        ));
+        const { offset: _offset, nextOffset, nextCursor, ...read } = page;
+        content = serializeChatToolResult({ ...read, text: excerpt, sections,
+          reachedEnd: nextCursor === null || nextOffset === null, historicalExcerpt: true });
+      } else {
+        content = trimTextToTokenBudget(serializeChatToolResult(result), call.toolName === 'rhino_read_modeling_skill_resource' ? 5_000 : 1_200);
+      }
+      rows.push({ role: 'tool', tool_call_id: call.id, content });
     }
-    providerMessages.push({ role: 'tool', tool_call_id: call.id, content });
-  });
+    const tokens = estimateChatTokens(JSON.stringify(rows));
+    if (toolTokens + tokens > toolBudget) break;
+    toolRows.push(rows);
+    toolTokens += tokens;
   }
+  providerMessages.push(...toolRows.reverse().flat());
   if (message.content.trim()) {
-    providerMessages.push({ role: 'assistant', content: message.content });
+    providerMessages.push({ role: message.role, content: message.content });
   }
+  return toolTokens;
 };
 
 const buildAttachmentContent = async (
@@ -340,15 +352,19 @@ export const buildChatContext = async (input: {
     : input.messages;
   const history = historySource.filter(message => (
     message.id !== input.latestUserMessage.id
+    && message.conversationId === input.latestUserMessage.conversationId
     && (message.role === 'user' || message.role === 'assistant')
     && message.status !== 'error'
+    && (message.content.trim() || message.attachments.length > 0
+      || (message.status === 'completed' && message.toolCalls.length > 0))
   ));
   const skills = input.skills ?? (input.skill ? [input.skill] : []);
   const skillTokens = skills.reduce((total, skill) => total + estimateChatTokens(skill.instructions), 0);
-  const recent = selectRecentMessagesForBudget(
-    history,
-    Math.max(4_000, budget.recentMessagesBudget - skillTokens - memoryTokens),
-  );
+  // Reserve room for the visible conversation before replaying historical tool calls.
+  const historyBudget = Math.max(4_000, budget.recentMessagesBudget - skillTokens - memoryTokens);
+  const textCost = (message: ChatMessage) => estimateChatTokens(message.content) + 12;
+  const recent = selectRecentMessagesForBudget(history, historyBudget, textCost);
+  let toolBudget = Math.max(0, historyBudget - recent.reduce((total, message) => total + textCost(message), 0));
   const providerMessages: Array<Record<string, unknown>> = [
     { role: 'system', content: GENERAL_CHAT_SYSTEM_PROMPT },
   ];
@@ -402,12 +418,16 @@ export const buildChatContext = async (input: {
   if (priorTextFiles.length) {
     providerMessages.push({ role: 'user', content: `本对话中先前上传的文档附件索引（仅用于按 ID 定位资料）：\n${JSON.stringify(priorTextFiles)}` });
   }
-  recent.forEach(message => {
+  const projectedHistory = recent.map((): Array<Record<string, unknown>> => []);
+  for (let index = recent.length - 1; index >= 0; index -= 1) {
+    const message = recent[index];
     const ids = message.role === 'user' && input.visionAttachments?.filter(image => image.messageId === message.id).map(image => image.id);
-    appendMessageForContext(providerMessages, ids && ids.length
+    const withImageReferences = ids && ids.length
       ? { ...message, content: `${message.content}\n[当时上传的图片：${ids.join('、')}]` }
-      : message);
-  });
+      : message;
+    toolBudget -= appendMessageForContext(projectedHistory[index], withImageReferences, toolBudget);
+  }
+  providerMessages.push(...projectedHistory.flat());
   // Keep the last delivery identifiable even when a summary covers its reply.
   const latestIndex = input.messages.findIndex(message => message.id === input.latestUserMessage.id);
   const previousReply = input.messages.slice(0, latestIndex < 0 ? input.messages.length : latestIndex).reverse()

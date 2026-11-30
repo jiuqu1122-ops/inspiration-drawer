@@ -2,7 +2,10 @@ import { DrawerLibraryToolbar } from './DrawerLibraryToolbar';
 import { WorkbenchSearchDisclosure } from './WorkbenchSearchField';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import type { WorkbenchPage } from './WorkbenchRail';
-import { resolveWorkbenchSettingsSection, WorkbenchSettings, WorkbenchThemePicker, type WorkbenchAppearance } from './WorkbenchSettings';
+import { resolveWorkbenchSettingsSection, WorkbenchSettings, WorkbenchThemePicker, WorkbenchChatStatusPicker, type WorkbenchAppearance } from './WorkbenchSettings';
+import { WorkbenchDesktopPetSettings } from './WorkbenchDesktopPetSettings';
+import { WorkbenchModuleSettings } from './WorkbenchModuleSettings';
+import { WorkbenchNetworkSettings } from './WorkbenchNetworkSettings';
 import { RhinoPluginSetup } from '../../rhino/RhinoPluginSetup';
 import { CloudConnectionCheck } from './CloudConnectionCheck';
 import { DesignMemorySettingsPanel } from '../../designMemory';
@@ -230,6 +233,7 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                               <motion.div initial={{ height: 0 }} animate={{ height: 'auto' }} exit={{ height: 0 }} transition={{ duration: 0.15, ease: "easeOut" }} className="overflow-hidden will-change-transform">
                                 <div data-settings-section-content="true" className="px-3 pb-3 pt-1 flex flex-col gap-3 border-t border-stone-100 dark:border-stone-700/50">
                                   <WorkbenchThemePicker {...appearance} />
+                                  <WorkbenchChatStatusPicker />
                                   <div data-app-font-size-setting="true" className="workbench-settings__row">
                                     <div><h4>界面字号</h4><p>调整文字大小，图片和画布保持原有比例。</p></div>
                                     <div role="group" aria-label="界面字号" className="workbench-settings__choices">
@@ -306,6 +310,9 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                           </AnimatePresence>
                         </div>
 
+                        {settingsSection.id === 'workbench-modules' && <WorkbenchModuleSettings />}
+                        {settingsSection.id === 'desktop-pet' && <WorkbenchDesktopPetSettings />}
+                        <div data-settings-key="network"><WorkbenchNetworkSettings /></div>
                         <div data-settings-key="rhino-plugin">
                         <RhinoPluginSetup
                           expanded={activeSettingCategory === 'rhino-plugin'}

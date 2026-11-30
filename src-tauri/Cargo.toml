@@ -1,6 +1,6 @@
 [package]
 name = "inspiration-drawer"
-version = "10.0.1"
+version = "10.0.2"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -13,6 +13,7 @@ tauri-build = { version = "2.0.0", features = [] }
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "socks", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+updater_http = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 tauri = { version = "2.0.0", features = ["protocol-asset", "tray-icon"] }
 tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

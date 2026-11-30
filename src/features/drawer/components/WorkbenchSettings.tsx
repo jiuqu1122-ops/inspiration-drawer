@@ -1,5 +1,7 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { setDrawerChatStatusPlugin, useDrawerChatStatusPlugin, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { APP_DISPLAY_NAME } from '../../../app/appBrand';
-import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, Plug2, Puzzle, Sun, Wallet } from 'lucide-react';
+import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, Sun, Wallet, Wifi } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import { WorkbenchHarnessSettings } from './WorkbenchHarnessSettings';
@@ -15,6 +17,9 @@ const groups = [
   { title: '应用', items: [
     { id: 'appearance', title: '外观', icon: Sun, description: '调整工作台的颜色、字号和抽屉布局。' },
     { id: 'shortcuts', title: '快捷键', icon: Keyboard, description: `从桌面快速打开 ${APP_DISPLAY_NAME}、画布、便签和截图工具。` },
+    { id: 'workbench-modules', title: '工作区模块', icon: LayoutList, description: '为当前工作区启停、替换和排列模块入口。' },
+    { id: 'desktop-pet', title: '桌宠', icon: PawPrint, description: '显示可拖动的桌宠浮窗。' },
+    { id: 'network', title: '网络代理', icon: Wifi, description: '跟随系统代理或设置应用专用代理。' },
     { id: 'system', title: '存储与系统', icon: Database, description: '管理本地数据、应用启动和桌面行为。' },
   ] },
   { title: 'AI', items: [
@@ -42,7 +47,10 @@ export function WorkbenchThemePicker({ theme, onThemeChange }: WorkbenchAppearan
       <div><h4>主题模式</h4><p>选择浅色、深色，或跟随 Windows 设置。</p></div>
       <div className="workbench-theme-options" role="group" aria-label="主题模式">
         {themeModes.map(({ id, label }) => (
-          <button key={id} type="button" aria-pressed={theme === id} onClick={() => onThemeChange(id)}>
+          <button key={id} type="button" aria-pressed={!activeTheme?.pluginId && theme === id} onClick={() => {
+            if (activeTheme?.pluginId) setDrawerVisualStyle('');
+            onThemeChange(id);
+          }}>
             <span className="workbench-theme-sample" data-theme={id} aria-hidden="true"><i /><i /><i /></span>
             <span>{label}</span>
           </button>
@@ -50,16 +58,29 @@ export function WorkbenchThemePicker({ theme, onThemeChange }: WorkbenchAppearan
       </div>
     </div>
     {themes.length > 0 && <div className="workbench-settings__row">
-      <div><h4>界面风格</h4><p>切换在对话中生成的原生主题。</p></div>
+      <div><h4>界面风格</h4><p>选择原生主题或已启用的插件主题。</p></div>
       <div className="workbench-picker-group">
         <RoundedSelect aria-label="界面风格" value={activeId} onChange={setDrawerVisualStyle}
           className="workbench-control workbench-control--outlined workbench-picker workbench-picker--theme" menuClassName="workbench-picker-menu" menuMinWidth={180}
-          options={[{ value: '', label: '默认' }, ...themes.map(theme => ({ value: theme.id, label: theme.name }))]} />
-        {activeTheme && <button className="workbench-control" type="button" aria-label={`移除主题 ${activeTheme.name}`} onClick={() => removeDrawerTheme(activeTheme.id)}>移除</button>}
+          options={[{ value: '', label: '默认' }, ...themes.map(theme => ({ value: theme.id, label: theme.pluginId ? theme.name + '（插件）' : theme.name }))]} />
+        {activeTheme && !activeTheme.pluginId && <button className="workbench-control" type="button" aria-label={`移除主题 ${activeTheme.name}`} onClick={() => removeDrawerTheme(activeTheme.id)}>移除</button>}
       </div>
     </div>}
     </>
   );
+}
+
+export function WorkbenchChatStatusPicker() {
+  const extensions = useDrawerNativeExtensions(isTauri());
+  const selected = useDrawerChatStatusPlugin();
+  const options = extensions.flatMap(plugin => plugin.chatStatus ? [{ value: plugin.name, label: plugin.chatStatus.label }] : []);
+  if (!options.length) return null;
+  return <div className="workbench-settings__row">
+    <div><h4>聊天等待文案</h4><p>选择聊天等待时显示的文案。</p></div>
+    <RoundedSelect aria-label="聊天等待文案" value={options.some(option => option.value === selected) ? selected : ''}
+      onChange={setDrawerChatStatusPlugin} className="workbench-control workbench-control--outlined workbench-picker"
+      menuClassName="workbench-picker-menu" options={[{ value: '', label: '默认' }, ...options]} />
+  </div>;
 }
 
 const sections = groups.flatMap(group => group.items);

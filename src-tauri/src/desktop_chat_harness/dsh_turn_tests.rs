@@ -402,14 +402,13 @@ fn finish_requires_registration_valid_arguments_and_last_position_before_any_too
         &r,
         &offered_tools(&initial()).unwrap(),
         &mut HashSet::new(),
-        1
     )
     .is_err());
-    assert!(check_receipt(&r, &offered, &mut HashSet::new(), MAX_ROUNDS).is_ok());
+    assert!(check_receipt(&r, &offered, &mut HashSet::new()).is_ok());
     r.tool_calls.swap(0, 1);
-    assert!(check_receipt(&r, &offered, &mut HashSet::new(), 1).is_err());
+    assert!(check_receipt(&r, &offered, &mut HashSet::new()).is_err());
     r.tool_calls[1].name = FINISH_TASK.into();
-    assert!(check_receipt(&r, &offered, &mut HashSet::new(), 1).is_err());
+    assert!(check_receipt(&r, &offered, &mut HashSet::new()).is_err());
     r.tool_calls.remove(1);
     for args in [
         json!({}),
@@ -419,7 +418,7 @@ fn finish_requires_registration_valid_arguments_and_last_position_before_any_too
         json!({"summary":"x".repeat(MAX_SUMMARY+1)}),
     ] {
         r.tool_calls[0].arguments = args.to_string();
-        assert!(check_receipt(&r, &offered, &mut HashSet::new(), 1).is_err());
+        assert!(check_receipt(&r, &offered, &mut HashSet::new()).is_err());
     }
 }
 
@@ -833,36 +832,36 @@ fn pre_dispatch_cancel_keeps_pending_and_late_ipc_closed() {
 #[test]
 fn bounds_and_receipt_validation_apply_before_product_tool_dispatch() {
     let offered = offered_tools(&initial()).unwrap();
-    let check = |r: &_, n| check_receipt(r, &offered, &mut HashSet::new(), n);
+    let check = |r: &_| check_receipt(r, &offered, &mut HashSet::new());
     for ids in [
         vec!["a", "a"],
         vec![""],
         vec!["a\n"],
         vec!["a"; MAX_CALLS + 1],
     ] {
-        assert!(check(&receipt(ROOT, &ids), 1).is_err());
+        assert!(check(&receipt(ROOT, &ids)).is_err());
     }
     let mut r = receipt(ROOT, &["a"]);
-    assert!(check(&r, MAX_ROUNDS).is_err());
+    assert!(check(&r).is_ok());
     r.tool_calls[0].name = "unoffered".into();
-    assert!(check(&r, 1).is_err());
+    assert!(check(&r).is_err());
     r.tool_calls[0].name = "inspect".into();
     for bad in ["", "[]", "null", "{\"truncated\":"] {
         r.tool_calls[0].arguments = bad.into();
-        assert!(check(&r, 1).is_err());
+        assert!(check(&r).is_err());
     }
     for finish in ["length", "content_filter", "error", "unknown", "tool_calls"] {
         let mut no_tools = receipt(ROOT, &[]);
         no_tools.finish_reason = Some(finish.into());
-        assert!(check(&no_tools, 1).is_err());
+        assert!(check(&no_tools).is_err());
     }
     let mut no_final = receipt(ROOT, &[]);
     no_final.content = "\u{200b}".into();
-    assert!(check(&no_final, 1).is_err());
+    assert!(check(&no_final).is_err());
     let mut ids = HashSet::new();
     let r = receipt(ROOT, &["a"]);
-    check_receipt(&r, &offered, &mut ids, 1).unwrap();
-    assert!(check_receipt(&r, &offered, &mut ids, 2).is_err());
+    check_receipt(&r, &offered, &mut ids).unwrap();
+    assert!(check_receipt(&r, &offered, &mut ids).is_err());
     let book = Turns::default();
     let _turn = book.begin(SESSION, ROOT).unwrap();
     assert!(book.begin("other", ROOT).is_err());
@@ -894,7 +893,7 @@ fn wallet_ids_are_bounded_unique_stable_and_cannot_be_claimed_as_roots() {
         assert!(valid_root(root));
         assert_eq!(&provider_id(root, 1), root);
         let mut ids = HashSet::new();
-        for round in 2..=MAX_ROUNDS {
+        for round in 2..=300 {
             let id = provider_id(root, round);
             assert!(id.len() <= 128);
             assert!(id.starts_with("chat-summary-"));
@@ -905,6 +904,11 @@ fn wallet_ids_are_bounded_unique_stable_and_cannot_be_claimed_as_roots() {
     assert_ne!(provider_id(&first, 2), provider_id(&second, 2));
     assert_eq!(provider_id(ROOT, 2), format!("{ROOT}.dsh-r2"));
     assert!(!valid_root(&provider_id(ROOT, 2)));
+    assert_ne!(provider_id(ROOT, 17), child_provider_id(ROOT, 1));
+    assert!(!valid_root(&child_provider_id(ROOT, 1)));
+    assert_ne!(provider_id(ROOT, 21), team_provider_id(ROOT, 1, 1));
+    assert_ne!(team_provider_id(ROOT, 1, 1), team_provider_id(ROOT, 2, 1));
+    assert!(!valid_root(&team_provider_id(ROOT, 1, 1)));
     for id in ["short", "chat\nrequest", " chat-request", "çhat-request"] {
         assert!(!valid_root(id));
     }
@@ -1030,30 +1034,37 @@ fn cancel_can_win_before_independently_scheduled_start_but_not_in_another_scope(
 }
 
 #[test]
-fn last_budgeted_settlement_is_reported_without_dispatching_its_tools_or_round_seventeen() {
+fn ordinary_tools_continue_past_the_old_limits_and_preserve_older_receipts() {
     tauri::async_runtime::block_on(async {
         let book = Turns::default();
         let mut billed = 0u32;
         let mut published = 0u32;
         let mut granted = 0u32;
-        let (finished, last_receipt) = oneshot::channel();
-        let mut finished = Some(finished);
+        const TOOL_STEPS: u32 = 120;
         let result = scenario(
             &book,
             initial(),
             |req| {
                 billed += 1;
                 assert_eq!(req.request_id, provider_id(ROOT, billed));
-                ready(Ok(receipt(&req.request_id, &[&format!("c{billed}")])))
+                assert!(req.messages.len() <= MAX_HISTORY_MESSAGES);
+                if billed > TOOL_STEPS {
+                    let archive = req.messages.iter().filter_map(|m| m["content"].as_str())
+                        .find(|content| content.contains("earlierToolResults")).expect("older tool receipts");
+                    let archive: Value = serde_json::from_str(archive).unwrap();
+                    assert_eq!(archive["earlierToolResults"][0]["id"], "c1");
+                    assert_eq!(archive["earlierToolResults"][0]["output"], true);
+                    assert_eq!(req.messages.last().unwrap()["tool_call_id"], "c120");
+                    ready(Ok(receipt(&req.request_id, &[])))
+                } else {
+                    ready(Ok(receipt(&req.request_id, &[&format!("c{billed}")])))
+                }
             },
             |_| panic!(),
             |event| {
                 let round = event["round"].as_u64().unwrap() as u32;
                 if event["type"] == "round" {
                     published += 1;
-                    if round == MAX_ROUNDS {
-                        finished.take().unwrap().send(()).unwrap();
-                    }
                 } else {
                     granted += 1;
                     book.deliver(
@@ -1069,20 +1080,20 @@ fn last_budgeted_settlement_is_reported_without_dispatching_its_tools_or_round_s
             },
             |mut peer| async move {
                 peer.recv("start").await;
-                for n in 1..MAX_ROUNDS {
+                for n in 1..=TOOL_STEPS {
                     peer.model(n).await;
                     let mut action = tool(&format!("c{n}"));
                     action["round"] = json!(n);
                     peer.send(action).await;
                     peer.recv("tool_result").await;
                 }
-                peer.send(packet("provider", MAX_ROUNDS)).await;
-                last_receipt.await.unwrap();
+                peer.model(TOOL_STEPS + 1).await;
+                peer.send(packet("done", TOOL_STEPS + 1)).await;
             },
         )
         .await;
-        assert!(result.is_err());
-        assert_eq!(billed, MAX_ROUNDS);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(billed, TOOL_STEPS + 1);
         assert_eq!(published, billed);
         assert_eq!(granted, billed - 1);
     });
@@ -1378,7 +1389,7 @@ fn hard_exit_with_packaged_dsh_cannot_repeat_the_provider_or_an_executed_tool() 
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires the offline chat-harness Node/DSH bundle"]
-fn packaged_dsh_closes_locally_after_sixteen_real_rounds_and_sixty_four_tools() {
+fn packaged_dsh_closes_locally_after_twenty_four_real_rounds_and_ninety_six_tools() {
     tauri::async_runtime::block_on(async {
         let profile = TestProfile::create();
         let book = Turns::default();
@@ -1393,7 +1404,9 @@ fn packaged_dsh_closes_locally_after_sixteen_real_rounds_and_sixty_four_tools() 
         let mut receipts = 0;
         let mut tools = 0;
         let mut done = Vec::new();
-        let summary = "Verified 62 assets. One conversion failed.";
+        const TOOL_ROUNDS: u32 = 24;
+        const TOOL_CALLS: usize = TOOL_ROUNDS as usize * 4;
+        let summary = "Verified assets. One conversion failed.";
         let outcome = timeout(
             Duration::from_secs(25),
             drive(
@@ -1403,11 +1416,11 @@ fn packaged_dsh_closes_locally_after_sixteen_real_rounds_and_sixty_four_tools() 
                 &mut input,
                 |r| {
                     calls += 1;
-                    assert!(calls <= MAX_ROUNDS);
+                    assert!(calls <= TOOL_ROUNDS);
                     assert_eq!(r.request_id, provider_id(ROOT, calls));
                     let names: Vec<_> = (1..=4).map(|i| format!("r{calls}-{i}")).collect();
                     let ids: Vec<_> = names.iter().map(String::as_str).collect();
-                    ready(Ok(if calls == MAX_ROUNDS {
+                    ready(Ok(if calls == TOOL_ROUNDS {
                         finishing_receipt(&r.request_id, &ids)
                     } else {
                         receipt(&r.request_id, &ids)
@@ -1426,7 +1439,7 @@ fn packaged_dsh_closes_locally_after_sixteen_real_rounds_and_sixty_four_tools() 
                             let id = frame["callId"].as_str().unwrap();
                             let failed = id == "r16-3";
                             let output = if frame["name"] == FINISH_TASK {
-                                assert_eq!(tools, MAX_TURN_CALLS);
+                                assert_eq!(tools, TOOL_CALLS);
                                 json!({"summary":summary})
                             } else if failed {
                                 json!("conversion failed")
@@ -1454,15 +1467,15 @@ fn packaged_dsh_closes_locally_after_sixteen_real_rounds_and_sixty_four_tools() 
         .unwrap();
         assert_eq!(
             (calls, receipts, tools),
-            (MAX_ROUNDS, MAX_ROUNDS, MAX_TURN_CALLS)
+            (TOOL_ROUNDS, TOOL_ROUNDS, TOOL_CALLS)
         );
         assert_eq!(
             done,
-            [json!({"type":"local_done","requestId":ROOT,"round":MAX_ROUNDS,"summary":summary})]
+            [json!({"type":"local_done","requestId":ROOT,"round":TOOL_ROUNDS,"summary":summary})]
         );
         assert_eq!(
             outcome,
-            json!({"completionSource":"product","requestId":provider_id(ROOT,MAX_ROUNDS),"content":summary,"toolCalls":[]})
+            json!({"completionSource":"product","requestId":provider_id(ROOT,TOOL_ROUNDS),"content":summary,"toolCalls":[]})
         );
         drop(input);
         assert!(timeout(Duration::from_secs(5), child.wait())
@@ -1703,7 +1716,7 @@ fn only_an_approved_delegation_can_issue_one_correlated_wallet_child_request() {
                     if r.request_id == ROOT {
                         response.tool_calls[0].name = "subagent".into();
                         response.tool_calls[0].arguments = args.clone();
-                    } else if r.request_id == provider_id(ROOT, 17) {
+                    } else if r.request_id == child_provider_id(ROOT, 1) {
                         assert!(approved);
                         assert!(r.tools.is_empty());
                         assert_eq!(r.usage_context.as_deref(), Some("chat"));
@@ -1736,7 +1749,7 @@ fn only_an_approved_delegation_can_issue_one_correlated_wallet_child_request() {
                     }
                     let result = peer.recv("child_result").await;
                     assert_eq!(result["childId"], CHILD);
-                    assert_eq!(result["result"]["requestId"], provider_id(ROOT, 17));
+                    assert_eq!(result["result"]["requestId"], child_provider_id(ROOT, 1));
                     peer.send(json!({"type":"local_tool_result","requestId":ROOT,"round":1,"callId":CALL,"output":"native child: real final","isError":false})).await;
                     assert_eq!(peer.recv("tool_result").await["output"], "native child: real final");
                     peer.model(2).await;
@@ -1748,7 +1761,7 @@ fn only_an_approved_delegation_can_issue_one_correlated_wallet_child_request() {
                 assert_eq!(outcome.unwrap()["content"], "real final");
                 assert_eq!(
                     provider_ids,
-                    [ROOT, &provider_id(ROOT, 17), &provider_id(ROOT, 2)]
+                    [ROOT, &child_provider_id(ROOT, 1), &provider_id(ROOT, 2)]
                 );
                 assert_eq!(
                     seen,
@@ -1780,12 +1793,12 @@ fn hierarchical_team_runs_siblings_concurrently_then_passes_reports_to_lead() {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let outcome = scenario(&book, request, |r| {
             let is_initial = r.request_id == ROOT;
-            let is_leaf = [provider_id(ROOT, 22), provider_id(ROOT, 23)].contains(&r.request_id);
+            let is_leaf = [team_provider_id(ROOT, 1, 2), team_provider_id(ROOT, 1, 3)].contains(&r.request_id);
             let mut result = receipt(&r.request_id, if is_initial { &[CALL] } else { &[] });
             if is_initial {
                 result.tool_calls[0].name = "delegate_team".into();
                 result.tool_calls[0].arguments = args.clone();
-            } else if r.request_id == provider_id(ROOT, 21) {
+            } else if r.request_id == team_provider_id(ROOT, 1, 1) {
                 assert!(r.tools.is_empty());
                 assert!(r.messages[1]["content"].as_str().unwrap().contains("\"name\":\"first\""));
                 assert!(r.messages[1]["content"].as_str().unwrap().contains("\"name\":\"second\""));
@@ -1896,7 +1909,7 @@ fn packaged_worker_delegates_through_the_native_wallet_boundary_and_team_board()
             [
                 ROOT.to_owned(),
                 provider_id(ROOT, 2),
-                provider_id(ROOT, 17),
+                child_provider_id(ROOT, 1),
                 provider_id(ROOT, 3),
                 provider_id(ROOT, 4)
             ]
