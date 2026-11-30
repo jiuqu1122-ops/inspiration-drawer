@@ -44,6 +44,9 @@ pub struct DesktopPet {
     height: u16,
     idle: Option<PetMotion>,
     active: Option<PetMotion>,
+    tap: Option<PetMotion>,
+    drag: Option<PetMotion>,
+    typing: Option<PetMotion>,
 }
 
 #[derive(Default)]
@@ -108,7 +111,7 @@ pub async fn desktop_pet_show(
         || pet.label.chars().count() > 50
         || pet.provider.as_ref().is_some_and(|provider| provider.is_empty() || provider.len() > 214)
         || pet.provider.is_some() != pet.idle.is_some()
-        || pet.idle.iter().chain(&pet.active).any(|motion| !motion.valid())
+        || pet.idle.iter().chain(&pet.active).chain(&pet.tap).chain(&pet.drag).chain(&pet.typing).any(|motion| !motion.valid())
     {
         return Err("桌宠配置无效".into());
     }

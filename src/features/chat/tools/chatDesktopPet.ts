@@ -1,15 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
 import { saveAndShowPersonalPet } from '../../drawer/personalDesktopPets';
+import { splitPetPoseSheet } from './desktopPetArtwork';
 import type { ChatAttachment } from '../model/chatTypes';
 
 export const desktopPetTool = {
   type: 'function' as const,
   function: {
     name: 'create_desktop_pet',
-    description: 'Create, save and show a native interactive desktop pet when the user asks. Use the original image/GIF attachment ID when supplied. Without an image, draw a custom pixel character using pixels and palette. The host provides click, drag and typing reactions.',
+    description: 'Create, save and show a native interactive desktop pet when the user asks. Use the original image/GIF attachment ID when supplied. For original art, first use generate_image (or edit_image with a reference) to match the requested style and character. Pass latest_generated to use the result of this turn. Use pixels and palette for an intentionally pixel-art character or when image generation is unavailable. The host provides click, drag and typing reactions.',
     parameters: { type: 'object', additionalProperties: false, required: ['label'], properties: {
       label: { type: 'string', minLength: 1, maxLength: 50 },
       attachmentId: { type: 'string', description: 'One of the image IDs from this chat; the original GIF keeps its animation.' },
+      layout: { type: 'string', enum: ['single', 'poses_2x2'], description: 'Use poses_2x2 only for an original 2 by 2 pose sheet, ordered idle, tap, drag, typing.' },
       palette: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' } },
       pixels: { type: 'array', minItems: 4, maxItems: 48, items: { type: 'string', pattern: '^[.0-9a-fA-F]{4,48}$' },
         description: 'Equal-width pixel rows. A dot is transparent; hexadecimal digits index the palette starting at zero. Draw a recognizable character matching the description.' },
@@ -44,9 +46,15 @@ function pixelPet(rows: unknown, colors: unknown) {
   return ctx.canvas.toDataURL('image/png');
 }
 
-async function originalPetImage(source: string) {
+async function readPetSource(source: string) {
+  if (/^https?:\/\//i.test(source)) source = await invoke<string>('cache_web_image', { url: source, name: 'desktop-pet-art' });
   const url = source.startsWith('data:image/') ? source : await invoke<string>('read_local_image_data_url', { path: source });
   if (!/^data:image\/(gif|png|webp|jpeg);base64,/i.test(url)) throw new Error('请使用 PNG、JPEG、WebP 或 GIF 图片附件');
+  return url;
+}
+
+async function originalPetImage(source: string) {
+  const url = await readPetSource(source);
   const gif = url.startsWith('data:image/gif;');
   const fits = url.length <= 5_592_440;
   if (gif && !fits) throw new Error('请使用 4 MiB 以内的 GIF，以保留原动画');
@@ -65,9 +73,18 @@ export async function createChatDesktopPet(args: Record<string, unknown>, images
   const label = typeof args.label === 'string' ? args.label.trim() : '';
   if (!label || Array.from(label).length > 50) throw new Error('桌宠名称需要 1 至 50 个字符');
   let url: string;
+  if (args.layout === 'poses_2x2' && !args.attachmentId) throw new Error('请先生成桌宠动作图，再按图片 ID 装配');
   if (args.attachmentId !== undefined) {
     const image = images.find(item => item.id === args.attachmentId);
     if (!image) throw new Error('请从本对话选择一个有效的图片附件');
+    if (args.layout === 'poses_2x2') {
+      const sheet = new Image();
+      sheet.src = await readPetSource(image.path);
+      await sheet.decode();
+      const { idle, ...reactions } = splitPetPoseSheet(sheet);
+      signal.throwIfAborted();
+      return saveAndShowPersonalPet(label, idle.url, id, reactions);
+    }
     url = await originalPetImage(image.path);
   } else {
     url = pixelPet(args.pixels, args.palette);

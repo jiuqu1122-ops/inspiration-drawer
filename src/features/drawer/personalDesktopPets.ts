@@ -37,9 +37,9 @@ export async function readPersonalPet(provider: string): Promise<SavedPet> {
   return pet;
 }
 
-export async function saveAndShowPersonalPet(label: string, url: string, id: string) {
+export async function saveAndShowPersonalPet(label: string, url: string, id: string, reactions: Pick<DesktopPet, 'tap' | 'drag' | 'typing'> = {}) {
   const provider = personalPetPrefix + id;
-  const pet: SavedPet = { provider, label, width: 144, height: 144, idle: { url, frames: 1, columns: 1, fps: 1 } };
+  const pet: SavedPet = { provider, label, width: 144, height: 144, ...reactions, idle: { url, frames: 1, columns: 1, fps: 1 } };
   await withPets('readwrite', tx => {
     tx.objectStore('options').put({ value: provider, label });
     return tx.objectStore('pets').put(pet);

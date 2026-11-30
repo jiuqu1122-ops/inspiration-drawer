@@ -45,12 +45,17 @@ function DesktopPetWindow() {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<{ user: string; answer?: string }[]>([]);
   const [sending, setSending] = useState(false);
+  const [pose, setPose] = useState<PetReaction | null>(null);
+  const poseTimer = useRef<number | undefined>(undefined);
   const figure = useRef<HTMLButtonElement>(null);
   const reaction = useRef<Animation | null>(null);
   const side = useRef(1);
   function reactTo(kind: PetReaction) {
     const sprite = figure.current?.firstElementChild;
     if (!sprite) return;
+    window.clearTimeout(poseTimer.current);
+    setPose(kind);
+    poseTimer.current = window.setTimeout(() => setPose(null), kind === 'typing' ? 170 : 400);
     reaction.current?.cancel();
     side.current *= -1;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -71,6 +76,8 @@ function DesktopPetWindow() {
       const current = ++revision;
       void invoke<DesktopPet | null>('desktop_pet_get').then(value => {
         if (!live || current !== revision) return;
+        window.clearTimeout(poseTimer.current);
+        setPose(null);
         setPet(value);
         setExpanded(false);
         if (!value) { setMessages([]); setInput(''); }
@@ -90,6 +97,7 @@ function DesktopPetWindow() {
       live = false;
       void typing.then(dispose => dispose()).catch(() => {});
       reaction.current?.cancel();
+      window.clearTimeout(poseTimer.current);
       void subscription.then(dispose => dispose()).catch(() => {});
       void follow.then(dispose => dispose()).catch(() => {});
     };
@@ -122,7 +130,7 @@ function DesktopPetWindow() {
   }
   if (!pet) return null;
   const activeMotion = Boolean((playing || activity.busy) && pet.active);
-  const motion = activeMotion ? pet.active : pet.idle;
+  const motion = (pose && pet[pose]) || (activeMotion ? pet.active : pet.idle);
   const status = activity.waiting ? '等待你确认' : activity.busy ? '正在处理会话' : activity.title ? '当前会话已就绪' : '发送消息开始聊天';
   return <main aria-label={pet.label} className="desktop-pet" data-expanded={expanded} data-busy={activity.busy}>
     <button ref={figure} className="desktop-pet__figure" type="button" aria-label={pet.label}
