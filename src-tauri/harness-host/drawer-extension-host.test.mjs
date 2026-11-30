@@ -19,14 +19,17 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   const trigger = join(temporary, 'desktop-chat-trigger');
   const petResult = join(temporary, 'desktop-chat-result');
   const gif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const webmHeader = Buffer.from('1a45dfa3874282847765626d', 'hex');
+  await writeFile(join(plugin, 'active.webm'), webmHeader);
   await writeFile(join(plugin, 'idle.gif'), Buffer.from(gif, 'base64'));
   await writeFile(join(plugin, 'package.json'), JSON.stringify({ name, version, type: 'module', main: 'index.mjs', dsh: {
     bundle: { patch: './cordis.patch.yml' },
     drawer: { version: 1, observeTool: 'fixture_project_check', reviewTool: 'fixture_project_check',
+      themeViews: { sidebar: '<img src="{{asset:idle.gif}}">' },
       desktopChat: true, moduleApi: ['canvas', 'calendar', 'cmf', 'sessions', 'workspaceFiles'],
       chatStatus: { label: '测试状态', phrases: ['正在整理结果', '正在准备回答'] },
       workbenchModules: [{ module: 'calendar', panel: 'fixture-calendar' }],
-      desktopPet: { label: '桌宠测试', width: 70, height: 96, idle: { file: 'idle.gif' } },
+      desktopPet: { label: '桌宠测试', width: 70, height: 96, idle: { file: 'idle.gif' }, active: { file: 'active.webm' } },
       entries: [{ id: 'check-project', label: '检查测试', placement: 'sidebar', prompt: '运行当前项目测试。' }] },
   } }));
   await writeFile(join(plugin, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: name, name }] }]));
@@ -105,6 +108,10 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   assert.deepEqual(extension.chatStatus, { label: '测试状态', phrases: ['正在整理结果', '正在准备回答'] });
   assert.deepEqual(extension.workbenchModules, [{ module: 'calendar', panel: 'fixture-calendar' }]);
   assert.deepEqual(extension.desktopPet, { label: '桌宠测试' });
+  assert.deepEqual(extension.themeSlots, ['sidebar']);
+  const view = { operation: 'plugin_theme_document', name, version, slot: 'sidebar' };
+  assert.equal(await rpc(view), '<img src="data:image/gif;base64,' + gif + '">');
+  await assert.rejects(rpc({ ...view, version: '0.2.0' }), /未启用/);
   assert.equal(extension.desktopChat, true);
   assert.equal(extension.desktopChatEnabled, false);
   async function waitFor(check) {
@@ -192,7 +199,8 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   assert.match((await contextDenied()).text, /允许读取/);
   const pet = await rpc({ operation: 'plugin_desktop_pet', name });
   assert.deepEqual(pet, { provider: name, label: '桌宠测试', width: 70, height: 96,
-    idle: { url: 'data:image/gif;base64,' + gif, frames: 1, columns: 1, fps: 12 } });
+    idle: { url: 'data:image/gif;base64,' + gif, frames: 1, columns: 1, fps: 12 },
+    active: { url: 'data:video/webm;base64,' + webmHeader.toString('base64'), frames: 1, columns: 1, fps: 12 } });
   const event = { operation: 'plugin_project_event', phase: 'review', conversationId: 'chat-conversation-fixture',
     requestId: 'dsh-turn-fixture', workspace: temporary, receipts: [{ exitCode: 1, stdout: 'fixture failed' }] };
   assert.deepEqual(await rpc(event), []);
@@ -205,5 +213,6 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   await rpc({ operation: 'plugin_native_callback_enable', name, version, enabled: false });
   assert.deepEqual(await rpc(event), []);
   await rpc({ operation: 'bundle_enable', name, enabled: false });
+  await assert.rejects(rpc(view), /未启用/);
   await assert.rejects(rpc({ operation: 'plugin_desktop_pet', name }), /先启用/);
 });

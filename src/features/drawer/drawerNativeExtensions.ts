@@ -1,3 +1,5 @@
+export const themeSlots = ['intro', 'sidebar', 'composer', 'logo', 'profile', 'avatar', 'idle'] as const;
+export type ThemeSlot = typeof themeSlots[number];
 import type { ModuleSlot } from './workbenchModulePreferences';
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState, useSyncExternalStore } from 'react';
@@ -13,7 +15,7 @@ export type NativePluginEntry = { id: string; label: string } & (
   | { placement: 'rail'; panel: string; prompt?: never }
 );
 export type NativePluginExtension = { name: string; version: string; hasCallbacks: boolean; callbackEnabled: boolean; entries: NativePluginEntry[]; chatStatus?: { label: string; phrases: string[] };
-  desktopPet?: { label: string }; desktopChat?: boolean; desktopChatEnabled?: boolean; desktopChatContextEnabled?: boolean;
+  themeSlots?: ThemeSlot[]; desktopPet?: { label: string }; desktopChat?: boolean; desktopChatEnabled?: boolean; desktopChatContextEnabled?: boolean;
   workbenchModules?: { module: ModuleSlot; panel: string }[]; modules?: string[]; moduleApi?: ModuleApiScope[]; moduleGrants?: ModuleApiScope[] };
 export type NativePluginAction = { id: string; label: string; plugin: string; run: () => void };
 const chatStatusKey = 'drawer_chat_status_plugin';

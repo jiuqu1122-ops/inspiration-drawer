@@ -20,7 +20,7 @@ import { createWorkbenchModuleApi, moduleServices } from './features/workbench-m
 import { createProjectServices } from './features/project-services.mjs';
 import { createProjectGit } from './features/project-git.mjs';
 import { normalizePluginInstallSpec } from './features/plugin-install-spec.mjs';
-import { createDrawerExtensions, parseDrawerExtension, runDrawerCallbacks, summarizeDrawerExtension } from './features/drawer-extensions.mjs';
+import { createDrawerExtensions, manifestDrawerExtension, runDrawerCallbacks, summarizeDrawerExtension } from './features/drawer-extensions.mjs';
 
 const runtime = dirname(fileURLToPath(import.meta.url));
 const directory = resolve(process.argv[2]);
@@ -335,7 +335,7 @@ async function checkPluginInstall(ctx, { spec, registry, name, version }, listed
 
   const client = manifest.dsh?.client;
   let drawer;
-  try { drawer = parseDrawerExtension(manifest.dsh?.drawer); }
+  try { drawer = manifestDrawerExtension(manifest); }
   catch (error) { reasons.push(error.message); }
   if (client?.platform && client.platform !== 'web') reasons.push('此插件声明的界面平台与当前 Web 插件窗口不兼容。');
   if (Array.isArray(client?.inject)) {
@@ -798,8 +798,9 @@ async function operate(request) {
   const plugins = ctx.pluginManager;
   const mcp = ctx.mcpManager;
   switch (operation) {
-    case 'plugin_native_extensions': return (await drawerExtensions.installed(ctx)).map(({ name, version, callbackEnabled, observeTool, reviewTool, entries, chatStatus, desktopPet, workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants }) =>
-      ({ name, version, callbackEnabled, hasCallbacks: Boolean(observeTool || reviewTool), entries, chatStatus,
+    case 'plugin_theme_document': return drawerExtensions.themeDocument(ctx, request);
+    case 'plugin_native_extensions': return (await drawerExtensions.installed(ctx)).map(({ name, version, callbackEnabled, observeTool, reviewTool, entries, themeViews, chatStatus, desktopPet, workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants }) =>
+      ({ name, version, callbackEnabled, hasCallbacks: Boolean(observeTool || reviewTool), entries, chatStatus, ...(themeViews && { themeSlots: Object.keys(themeViews) }),
         workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants, ...(desktopPet && { desktopPet: { label: desktopPet.label } }) }));
     case 'plugin_workbench_grant': return drawerExtensions.setModuleGrant(ctx, request);
     case 'plugin_workbench_claim': {

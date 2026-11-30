@@ -1,3 +1,4 @@
+import { ThemeView } from '../../drawer/components/WorkbenchThemeViews';
 import { DrawerAssetWindow } from '../../drawer/components/DrawerAssetWindow';
 import type { BufferItem } from '../../../types';
 import { useAutosizeChatInput } from './useAutosizeChatInput';
@@ -313,6 +314,7 @@ export function ChatComposer({
     <div
       className={`chat-composer ${workbench ? 'chat-composer--workbench' : ''} ${imageSettingsOpen ? 'has-image-settings' : ''}`}
     >
+      {workbench && <ThemeView slot="composer" busy={busy} />}
       <ChatAttachmentList attachments={attachments} onRemove={id => onAttachmentsChange(attachments.filter(item => item.id !== id))} />
       {workbench && attachmentPicker}
       <textarea

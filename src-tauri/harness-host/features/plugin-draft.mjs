@@ -21,7 +21,7 @@ function validateDraft(draft) {
     || Object.keys(draft).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
     || typeof draft.name !== 'string' || !packageName.test(draft.name)
     || !hasText(draft.description, 900) || (draft.source !== undefined && !hasText(draft.source, 64_000))
-    || (draft.source === undefined && ((draft.panel === undefined && !drawer?.entries.length && !drawer?.chatStatus) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat))
+    || (draft.source === undefined && ((draft.panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat))
     || (draft.readme !== undefined && !hasText(draft.readme, 8_000))) {
     throw new Error('插件草稿参数无效。请提供包名、用途和完整的工具或界面源码。');
   }

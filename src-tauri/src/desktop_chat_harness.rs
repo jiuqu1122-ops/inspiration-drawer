@@ -1122,7 +1122,7 @@ pub async fn desktop_harness_capability(
         }
         "plugin_list" | "plugin_inspect" | "plugin_install_check" | "plugin_install" | "plugin_install_authored" | "plugin_versions" | "plugin_update" | "plugin_enable" | "bundle_enable" | "bundle_remove" | "plugin_reload" | "plugin_ui_open" | "plugin_ui_catalog" | "plugin_ui_draft_ack"
         | "plugin_market_status" | "plugin_market_enable" | "plugin_market_sources" | "plugin_market_search" | "plugin_market_detail" | "plugin_market_install_check" | "plugin_market_install"
-        | "mcp_list" | "mcp_catalog_tools" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet"
+        | "mcp_list" | "mcp_catalog_tools" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet" | "plugin_theme_document"
         | "plugin_desktop_chat_enable" | "plugin_desktop_chat_claim" | "plugin_desktop_chat_result" | "plugin_desktop_chat_context" => {}
         "plugin_workbench_grant" | "plugin_workbench_claim" | "plugin_workbench_result" => {}
         _ => return Err("不支持的 Harness 操作".into()),

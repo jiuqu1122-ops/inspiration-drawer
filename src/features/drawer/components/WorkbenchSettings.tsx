@@ -1,5 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { setDrawerChatStatusPlugin, useDrawerChatStatusPlugin, useDrawerNativeExtensions } from '../drawerNativeExtensions';
+import { ThemeViewPicker } from './WorkbenchThemeViews';
 import { APP_DISPLAY_NAME } from '../../../app/appBrand';
 import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, Sun, Wallet, Wifi } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -74,13 +75,12 @@ export function WorkbenchChatStatusPicker() {
   const extensions = useDrawerNativeExtensions(isTauri());
   const selected = useDrawerChatStatusPlugin();
   const options = extensions.flatMap(plugin => plugin.chatStatus ? [{ value: plugin.name, label: plugin.chatStatus.label }] : []);
-  if (!options.length) return null;
-  return <div className="workbench-settings__row">
+  return <><ThemeViewPicker extensions={extensions} />{options.length > 0 && <div className="workbench-settings__row">
     <div><h4>聊天等待文案</h4><p>选择聊天等待时显示的文案。</p></div>
     <RoundedSelect aria-label="聊天等待文案" value={options.some(option => option.value === selected) ? selected : ''}
       onChange={setDrawerChatStatusPlugin} className="workbench-control workbench-control--outlined workbench-picker"
       menuClassName="workbench-picker-menu" options={[{ value: '', label: '默认' }, ...options]} />
-  </div>;
+  </div>}</>;
 }
 
 const sections = groups.flatMap(group => group.items);

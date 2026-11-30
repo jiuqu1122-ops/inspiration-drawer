@@ -7,6 +7,8 @@ import './workbench.css';
 
 import { workbenchPluginIcon, type WorkbenchPluginEntry } from './WorkbenchPluginWorkspace';
 
+import { ThemeView } from './WorkbenchThemeViews';
+
 export const workbenchModules = [
   { id: 'chat', label: '新建会话', icon: MessageSquare },
   { id: 'canvas', label: '画布', icon: LayoutGrid },
@@ -218,6 +220,7 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
         data-docked={docked || closing} data-closing={closing || undefined} data-panel={shown} inert={closing} aria-hidden={closing || undefined}
         aria-label={shown === 'browser' ? '常用网页' : workbenchModules.find(item => item.id === shown)?.label}>
         {renderPanel(shown)}
+        <ThemeView slot="sidebar" />
       </aside>}
       {docked && panel && <div className="workbench-sidebar__resize" role="separator" aria-orientation="vertical" tabIndex={0}
         aria-label="调整侧栏宽度" aria-valuemin={168} aria-valuemax={limitWidth(420)} aria-valuenow={width}
