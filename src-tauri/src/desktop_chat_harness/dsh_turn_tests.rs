@@ -1660,6 +1660,55 @@ fn scoped_viewport_images_only_enter_native_wallet_history_after_the_complete_to
 }
 
 #[test]
+fn search_catalog_only_bills_discovered_tools_and_accepts_large_local_catalogs() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let mut request = initial();
+        for name in (0..140).map(|i| format!("extra_{i}")).chain([SEARCH_TOOLS.to_string()]) {
+            request.tools.push(json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}));
+        }
+        let mut round = 0;
+        scenario(&book, request, |request| {
+            round += 1;
+            let names: Vec<_> = request.tools.iter().filter_map(tool_name).collect();
+            let mut result = receipt(&request.request_id, if round <= 2 { &["find"] } else { &[] });
+            match round {
+                1 => assert_eq!(names, [SEARCH_TOOLS]),
+                2 => assert_eq!(names, ["inspect", SEARCH_TOOLS]),
+                3 => assert_eq!(names, ["extra_139", SEARCH_TOOLS]),
+                _ => unreachable!(),
+            }
+            if let Some(call) = result.tool_calls.first_mut() {
+                call.id = format!("find{round}");
+                call.name = SEARCH_TOOLS.into();
+            }
+            ready(Ok(result))
+        }, |_| panic!(), |frame| {
+            if frame["type"] == "tool" {
+                let round = frame["round"].as_u64().unwrap() as u32;
+                let name = if round == 1 { "inspect" } else { "extra_139" };
+                let mut found = reply(frame["callId"].as_str().unwrap(), json!({"tools":[{"name":name},{"name":"not_in_catalog"}]}), false);
+                found.round = round;
+                book.deliver(SESSION, ROOT, found)?;
+            }
+            Ok(())
+        }, |mut peer| async move {
+            assert_eq!(peer.recv("start").await["tools"].as_array().unwrap().len(), 142);
+            for round in 1..=2 {
+                peer.model(round).await;
+                let mut search = tool(&format!("find{round}"));
+                search["name"] = json!(SEARCH_TOOLS);
+                search["round"] = json!(round);
+                peer.send(search).await;
+                peer.recv("tool_result").await;
+            }
+            peer.model(3).await;
+            peer.send(packet("done", 3)).await;
+        }).await.unwrap();
+    });
+}
+
+#[test]
 fn wallet_tool_limit_and_followup_message_limit_apply_before_any_excess_dispatch() {
     let mut r = initial();
     r.tools = vec![r.tools[0].clone(); 100];
