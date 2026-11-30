@@ -1,3 +1,4 @@
+import { chatLocalAssetUrl } from './chatLocalAssetUrl';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
 
@@ -99,7 +100,11 @@ export const parseWorkflowAttachmentSnapshot = (attachment: PendingChatAttachmen
 };
 
 const attachmentPathName = (path: string) => {
-  const normalized = String(path || '').trim();
+  let normalized = String(path || '').trim();
+  const asset = chatLocalAssetUrl(normalized);
+  if (asset) {
+    try { normalized = decodeURIComponent(asset.pathname); } catch { normalized = asset.pathname; }
+  }
   if (!normalized) return '';
   const name = normalized.split(/[\\/]/).pop() || '';
   return name.trim();

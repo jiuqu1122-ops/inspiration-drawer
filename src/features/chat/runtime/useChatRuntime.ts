@@ -2032,6 +2032,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let hostIntegration: string | undefined;
       const instructions=[CHAT_REQUEST_INTENT_INSTRUCTION,registry.instructions,
         '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
+        executionSource === 'desktop' && productProfile === 'chat' && !prefs.planning && !readingRetry
+          ? '用户明确要求通过 MCP 操作本机应用时，先用只读工具验证场景或文档连接。若工具可见但连接失败，检索并使用本轮获准的本机工具检查应用和插件状态；应用未运行时，使用系统的正常启动入口打开已安装的应用，保留现有场景。启动命令返回后，限时等待并重试只读探测；工具列表、进程和监听端口都不能代替实际读取。插件需要连接时通过可用的应用接口或已授权的桌面控件完成。读到真实场景或文档后，在同一轮继续用户任务。若需完全权限，先用 request_full_permission 询问；用户拒绝时停止相应操作。只有遇到确实需要用户在场的步骤或恢复仍失败时才交给用户。' : '',
         productProfile === 'chat' ? '需要使用工具或多步处理时，在第一次工具调用前先用普通可见的助手正文简短告诉用户你理解的任务和马上会做的第一步。可以在同一轮先输出一两句正文，再调用所需工具，不用等待用户继续发消息。执行过程中有会改变下一步的发现时，可在下次工具调用前简短说明。普通问答直接回答。进度说明基于已知信息，结果和完成状态等工具回执确认后再说。' : '',
         productProfile === 'chat' ? '用一两句先交代结论。对比多个对象的同一组已核实指标时，优先用 Markdown 表格，表头简短，将单位放在表头，单一数值列右对齐。数据较多时可按主题分成几张短表，再用短段落写有影响的差异。按工具回执和用户要求决定实际内容，不补造缺失数字。普通问答用自然段落。' : '',
         offered.has('generate_image') && isAnimatedGifRequest(userText)

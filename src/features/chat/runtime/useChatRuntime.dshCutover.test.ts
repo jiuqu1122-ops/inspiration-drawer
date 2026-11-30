@@ -351,6 +351,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     mcpNames.push(name);
     await renderRuntime('chat');
     const turn = await start('请用 Blender MCP 查看场景。');
+    expect(JSON.stringify(turn.t.request.messages)).toContain('启动命令返回后，限时等待并重试只读探测');
     expect(turn.t.request.tools.length).toBeGreaterThan(100); // Local IPC catalog, narrowed by Rust before billing.
     const search = (id: string, round: number, query: string, offset = 0) =>
       toolReply(turn.t, round, call(id, 'search_tools', { query, offset }));
