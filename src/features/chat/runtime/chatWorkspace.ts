@@ -49,11 +49,17 @@ const inspectionTools = new Set([
   CHAT_TASK_PLAN_TOOL, READ_CHAT_ATTACHMENT, 'web_search', 'list_workflows', 'search_github_skills', 'inspect_github_skill',
   'list_installed_skills', 'search_skill_resources', 'read_skill_resource',
 ]);
+const referenceMcpTools = new Set([
+  'mcp__colorkit__list_libraries', 'mcp__colorkit__nearest_colors', 'mcp__colorkit__nearest_colors_batch',
+  'mcp__colorkit__get_color', 'mcp__colorkit__search_colors', 'mcp__colorkit__convert_color',
+  'mcp__colorkit__compare_colors', 'mcp__colorkit__color_harmonies',
+  'mcp__cmf-kb__cmf_list_types', 'mcp__cmf-kb__cmf_search', 'mcp__cmf-kb__cmf_get_entry',
+]);
 
 export function workspaceAllowsTool(name: string, args: Record<string, unknown> | undefined, permission: WorkspacePermission) {
   if (permission === 'full') return true;
   if (name === 'local_computer') return false;
-  if (/^mcp__/.test(name)) return false;
+  if (/^mcp__/.test(name)) return referenceMcpTools.has(name);
   if (isDshInstalledPluginTool(name)) return permission === 'workspace' && !isDshPluginManagementTool(name);
   if (name === 'local_project') return !args || ['list', 'read', ...(permission === 'workspace' ? ['mkdir', 'write', 'replace', 'insert', 'run'] : [])].includes(String(args.operation));
   if (name === 'desktop_control') return !args || ['get_capabilities', 'list_apps', 'list_windows', 'observe', 'list_actions', 'screenshot'].includes(String(args.operation));

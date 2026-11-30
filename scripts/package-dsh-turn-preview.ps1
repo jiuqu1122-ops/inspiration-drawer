@@ -49,7 +49,7 @@ IDENT = 'com.inspirationdrawer.harness-workspace'  # The shipped company QA bina
 DSH = '0.2.3-alpha.2'
 RT = 'chat-harness/runtime/'
 MANIFEST = 'MANIFEST.sha256'
-ENTRIES = ['worker.mjs', 'turn-worker.mjs', 'local-tools.mjs', 'capabilities.mjs', 'features-host.mjs', 'web-workbench.mjs']
+ENTRIES = ['worker.mjs', 'turn-worker.mjs', 'local-tools.mjs', 'capabilities.mjs', 'features-host.mjs']
 # Both prior company and canonical outputs agree after removing ONLY esbuild's random install-directory prefix.
 GENERATED = {'session-commands.mjs':'002a11be44b2e91b1a68b64d71e3b6e74e351d351865a984311f626046b82ba9',
              'windows-native-runtime.mjs':'5b3c2309ccb3450270f0eebaaffdac7e9d76d57a0a7924efe668d968bc56ee71'}

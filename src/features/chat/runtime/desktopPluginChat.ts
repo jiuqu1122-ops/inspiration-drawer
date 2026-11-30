@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useEffect, useRef } from 'react';
 import type { useChatRuntime } from './useChatRuntime';
 import { readWorkspacePreferences, resolveWorkspacePermission } from './chatWorkspace';
@@ -57,6 +58,40 @@ export async function sendDesktopPluginMessage(text: string, runtime: ChatBridge
   if (reply.status === 'error') return { status: 'error', text: '这次请求未完成，详情请查看主聊天。' };
   return answer ? { status: 'completed', text: answer }
     : { status: 'completed', text: '本轮已结束，请在主聊天查看执行结果。' };
+}
+
+type PetRuntime = ChatBridgeRuntime & Pick<ReturnType<typeof useChatRuntime>, 'activeConversation' | 'busy' | 'loading'
+  | 'pendingQuestion' | 'pendingToolApproval'>;
+
+export function useNativeDesktopPetChat(enabled: boolean, runtime: PetRuntime, model?: string) {
+  const latest = useRef({ runtime, model });
+  latest.current = { runtime, model };
+  const title = runtime.activeConversation?.title ?? '';
+  const waiting = Boolean(runtime.pendingQuestion || runtime.pendingToolApproval);
+  useEffect(() => {
+    if (!enabled) return;
+    void invoke('desktop_pet_activity', { activity: { title, busy: runtime.busy, waiting } }).catch(() => {});
+  }, [enabled, title, runtime.busy, waiting]);
+  useEffect(() => {
+    if (!enabled || runtime.loading) return;
+    let live = true;
+    const receive = async () => {
+      if (!live) return;
+      const request = await invoke<{ id: string; text: string } | null>('desktop_pet_take_prompt');
+      if (!request) return;
+      let reply = '主会话暂时无法回复，请到主窗口查看。';
+      try {
+        const { runtime, model } = latest.current;
+        if (live) reply = (await sendDesktopPluginMessage(request.text, runtime, runtime.activeConversation?.model || model)).text;
+      } finally {
+        await invoke('desktop_pet_answer', { id: request.id, text: reply });
+      }
+    };
+    const onRequest = () => { void receive().catch(() => {}); };
+    const subscription = listen('desktop-pet-chat-request', onRequest);
+    void subscription.then(onRequest).catch(() => {});
+    return () => { live = false; void subscription.then(dispose => dispose()).catch(() => {}); };
+  }, [enabled, runtime.loading]);
 }
 
 export function useDesktopPluginChat(enabled: boolean, loading: boolean, runtime: ChatBridgeRuntime, model?: string) {

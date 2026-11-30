@@ -1457,9 +1457,12 @@ fn turn_runtime(app: &AppHandle) -> Option<std::path::PathBuf> {
 
 // The DSH adapter needs no API key, proxy, user shell, or Node injection flags.
 // The executable and module paths are absolute package resources, never IPC input.
-fn turn_command(runtime: &std::path::Path) -> tokio::process::Command {
+fn turn_command(runtime: &std::path::Path, state_directory: &Path) -> tokio::process::Command {
     let mut command = worker_command(runtime);
     command.env_clear();
+    command.env("TMPDIR", state_directory);
+    #[cfg(windows)]
+    command.env("TEMP", state_directory).env("TMP", state_directory);
     #[cfg(windows)]
     if let Some(git_bin) = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Git/cmd")).filter(|p| p.join("git.exe").is_file()) {
         command.env("PATH", git_bin);
@@ -1478,14 +1481,21 @@ impl Turn<'_> {
         runtime: &Path,
     ) -> Result<tokio::process::Child, String> {
         let root = self.id.clone();
-        tokio::task::spawn_blocking(move || claim_root(&directory, &root))
+        let state_directory = tokio::task::spawn_blocking(move || {
+            let state_directory = directory.join("dsh-turn-state");
+            std::fs::create_dir_all(&state_directory).map_err(|_| "无法创建聊天运行目录，请检查应用数据目录是否可写。")?;
+            claim_root(&directory, &root)?;
+            Ok::<_, String>(state_directory)
+        })
             .await
             .map_err(|_| ADMISSION_FAILED)??;
         if *self.cancel.borrow() {
             return Err(STOPPED.into());
         }
-        turn_command(runtime)
+        turn_command(runtime, &state_directory)
             .arg(runtime.join("turn-worker.mjs"))
+            .arg("--delegation-state")
+            .arg(state_directory)
             .spawn()
             .map_err(|e| format!("无法启动 DSH 会话：{e}"))
     }

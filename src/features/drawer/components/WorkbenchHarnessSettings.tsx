@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useState } from 'react';
 import { pluginMarket, WorkbenchPluginDiscover, type InstallRequest, type PluginMarketStatus } from './WorkbenchPluginDiscover';
 import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../../chat/tools/chatDrawerAdaptation';
 import { drawerBundlesChanged as bundlesChanged, useDrawerNativeExtensions } from '../drawerNativeExtensions';
-import { workbenchModuleApiLabels } from '../workbenchModuleApi';
+import { workbenchModuleApiLabels, workbenchModuleGrantDetails } from '../workbenchModuleApi';
 import { WorkbenchMcpSettings } from './WorkbenchMcpSettings';
 
 type Plugin = { entryId: string; moduleName: string; patchId?: string; enabled?: boolean; fiberPhase?: string; protected?: boolean };
@@ -128,13 +128,6 @@ function WorkbenchPluginSettings() {
         <button type="button" aria-pressed={pluginView === 'market'} onClick={() => setPluginView('market')}>插件商城</button>
         <button type="button" aria-pressed={pluginView === 'installed'} onClick={() => setPluginView('installed')}>已安装</button>
       </nav>
-      <div className="workbench-settings__row">
-        <div><h4>DSH 兼容工作台</h4><p>在浏览器中使用 DSH 原生插件、会话和工作区。使用当前钱包账号，插件和会话保存在独立工作台。</p></div>
-        <button type="button" className="workbench-control" disabled={busy} onClick={() => void run(async () => {
-          await capability('web_workbench_open');
-          setStatus('已打开 DSH 兼容工作台。');
-        })}>打开 DSH 工作台</button>
-      </div>
       <div hidden={pluginView !== 'market'}>
         {market && <WorkbenchPluginDiscover market={market} busy={busy} run={run}
           onMarketChange={setMarket} onInstall={request => install(request.spec, request)} />}
@@ -168,7 +161,8 @@ function WorkbenchPluginSettings() {
             const label = workbenchModuleApiLabels[scope];
             const granted = native.moduleGrants?.includes(scope) === true;
             return <button key={scope} type="button" aria-pressed={granted} className="workbench-control" disabled={busy} onClick={() => void run(async () => {
-              if (!granted && !await confirm(`允许 ${native.name} ${native.version} 查询 ${label} 的摘要和列表，并打开该模块？`, {
+              const details = workbenchModuleGrantDetails[scope] ?? `查询${label}的摘要和列表，并打开该模块。`;
+              if (!granted && !await confirm(`允许 ${native.name} ${native.version} ${details}`, {
                 title: `允许访问${label}`, okLabel: '允许', cancelLabel: '取消',
               })) return;
               await capability('plugin_workbench_grant', { name: native.name, version: native.version, scope, enabled: !granted });

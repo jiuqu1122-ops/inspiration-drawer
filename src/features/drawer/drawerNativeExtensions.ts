@@ -2,8 +2,16 @@ import type { ModuleSlot } from './workbenchModulePreferences';
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 
-export type ModuleApiScope = ModuleSlot | 'cmf';
-export type NativePluginEntry = { id: string; label: string; placement: 'sidebar' | 'composer' | 'menu'; prompt: string };
+export const builtinModuleApiScopes = ['canvas', 'drawer', 'notes', 'calendar', 'cmf'] as const;
+export const chatModuleApiScopes = ['sessions', 'workspaces', 'workspaceFiles', 'terminal', 'models'] as const;
+export const shellModuleApiScopes = ['ui', 'settings', 'jobs', 'tools'] as const;
+export const moduleApiScopes = [...builtinModuleApiScopes, ...chatModuleApiScopes, ...shellModuleApiScopes] as const;
+export type BuiltinModuleApiScope = typeof builtinModuleApiScopes[number];
+export type ModuleApiScope = typeof moduleApiScopes[number];
+export type NativePluginEntry = { id: string; label: string } & (
+  { placement: 'sidebar' | 'composer' | 'menu' | 'rail'; prompt: string; panel?: never }
+  | { placement: 'rail'; panel: string; prompt?: never }
+);
 export type NativePluginExtension = { name: string; version: string; hasCallbacks: boolean; callbackEnabled: boolean; entries: NativePluginEntry[]; chatStatus?: { label: string; phrases: string[] };
   desktopPet?: { label: string }; desktopChat?: boolean; desktopChatEnabled?: boolean; desktopChatContextEnabled?: boolean;
   workbenchModules?: { module: ModuleSlot; panel: string }[]; modules?: string[]; moduleApi?: ModuleApiScope[]; moduleGrants?: ModuleApiScope[] };

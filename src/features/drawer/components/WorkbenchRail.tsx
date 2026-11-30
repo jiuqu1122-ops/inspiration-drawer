@@ -75,7 +75,7 @@ export function WorkbenchWindowControls({ action, maximized }: { action: (action
   );
 }
 
-export function WorkbenchRail({ modules = workbenchModules, activeModule, page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, account, quotaAccount, onQuotaUsage, pinnedPlugins = [], activePlugin, onOpenPlugin }: {
+export function WorkbenchRail({ modules = workbenchModules, activeModule, page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, account, quotaAccount, onQuotaUsage, pinnedPlugins = [], registeredEntries = [], activePlugin, onOpenPlugin }: {
   modules?: readonly (typeof workbenchModules[number])[];
   activeModule?: WorkbenchPanel;
   page: WorkbenchPage;
@@ -93,6 +93,7 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
   quotaAccount: CloudAccountSummary | null;
   onQuotaUsage: () => void;
   pinnedPlugins?: WorkbenchPluginEntry[];
+  registeredEntries?: { id: string; label: string; selected: boolean; run: () => void }[];
   activePlugin?: string | null;
   onOpenPlugin?: (id: string) => void;
 }) {
@@ -202,6 +203,9 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
             onPointerEnter={() => { if (!docked) onPanelChange(null); }}
             onClick={() => onOpenPlugin?.(id)}><Icon aria-hidden="true" /></button>;
         })}
+        {registeredEntries.map(entry => <button key={entry.id} type="button" className="workbench-rail__button"
+          aria-label={entry.label} title={entry.label} aria-current={!settingsOpen && entry.selected ? 'page' : undefined}
+          onPointerEnter={() => { if (!docked) onPanelChange(null); }} onClick={entry.run}><Puzzle aria-hidden="true" /></button>)}
       </nav>
       <div className="workbench-rail__footer">
         <button type="button" className="workbench-rail__button" data-drawer-settings-toggle="true" aria-current={settingsOpen ? 'page' : undefined} onPointerEnter={() => onPanelChange(null)} onClick={onSettings} aria-label="设置" title="设置"><Settings /></button>

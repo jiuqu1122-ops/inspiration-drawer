@@ -68,7 +68,7 @@ let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
 let workspaceSandboxUnavailable: boolean;
-const confirmFullPermission = vi.fn<() => Promise<boolean>>();
+const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
 const searchResponses: Array<Error | { results: Record<string, string>[] }> = [];
 const summaries = new Map<string, ChatSummary>();
@@ -176,6 +176,7 @@ beforeEach(async () => {
         const { operation: op, planning, goal } = args.request as { operation: string; planning?: boolean; goal?: string };
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
+        if (op === 'mcp_tools' || op === 'mcp_catalog_tools') return [];
         if (op === 'github_public_files') return { files: [{ path: 'README.md', status: 200,
           url: 'https://raw.githubusercontent.com/example/project/HEAD/README.md', content: 'Verified source' }] };
         if (op === 'automation_save') return { id: 'saved-fixture', status: 'enabled', nextAt: '2026-12-01T01:00:00.000Z' };
@@ -354,6 +355,20 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(turn.t, 2, call('same-round-project', 'local_project', approved ? { operation: 'read', path: 'package.json' } : command), true);
     expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+    await complete(turn, 3, '本轮结束。');
+  });
+
+  it.each([true, false])('asks before enabling Full access for a blocked task (%s)', async approved => {
+    confirmFullPermission.mockResolvedValue(approved);
+    await renderRuntime('chat');
+    const turn = await start('调用需要完全权限的已配置 MCP 工具。');
+    const reason = '当前会话需要完全权限才能使用你指定的 MCP 工具。';
+    const reply = await toolReply(turn.t, 1, call('permission', 'request_full_permission', { reason }));
+    expect(reply).toMatchObject({ approved });
+    expect(confirmFullPermission).toHaveBeenCalledWith(reason);
+    await toolReply(turn.t, 2, call('duplicate-confirmation', 'request_full_permission', { reason }));
+    expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+    expect(argsFor('desktop_harness_permission').filter(args => args.permission === 'full')).toHaveLength(approved ? 1 : 0);
     await complete(turn, 3, '本轮结束。');
   });
 

@@ -182,7 +182,7 @@ function checkContextShape(messages) {
       check(!pending.size && legacy === undefined, 'Incomplete historical tool exchange');
       if (m.role !== 'assistant') continue;
       if (m.tool_calls != null) {
-        check(Array.isArray(m.tool_calls) && m.tool_calls.length <= LIMITS.calls, 'Invalid historical tool calls');
+        check(Array.isArray(m.tool_calls), 'Invalid historical tool calls');
         for (const call of m.tool_calls) {
           check(call?.type === 'function' && validCallId(call.id) && !pending.has(call.id)
             && id(call.function?.name) && typeof call.function.arguments === 'string', 'Invalid historical tool call');

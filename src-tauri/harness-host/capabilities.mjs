@@ -530,6 +530,22 @@ function configuredMcpTool(ctx, name) {
   if (server && Object.hasOwn(ctx.mcpManager.config.servers.get(), server.name)) return definition;
 }
 
+const referenceMcp = {
+  colorkit: { path: 'color', tools: ['list_libraries', 'nearest_colors', 'nearest_colors_batch', 'get_color',
+    'search_colors', 'convert_color', 'compare_colors', 'color_harmonies'] },
+  'cmf-kb': { path: 'cmf', tools: ['cmf_list_types', 'cmf_search', 'cmf_get_entry'] },
+};
+const referenceEndpoint = source => `https://color.samw39.space/mcp/${referenceMcp[source].path}/`;
+const referenceServerConfigured = (config, source) => config?.transport === 'streamable-http'
+  && config.url === referenceEndpoint(source) && config.enabled !== false;
+
+function referenceMcpAllowed(ctx, name) {
+  const servers = ctx.mcpManager.config.servers.get();
+  return Object.entries(referenceMcp).some(([source, { tools }]) =>
+    Object.hasOwn(servers, source) && referenceServerConfigured(servers[source], source)
+    && tools.some(tool => name === `mcp__${source}__${tool}`));
+}
+
 async function executePlugin(ctx, tool, callId, args, cancellation, requestId) {
   const manager = tool.name === 'plugin_manager';
   const signal = manager ? cancellation : AbortSignal.any([cancellation, AbortSignal.timeout(45_000)]);
@@ -787,9 +803,13 @@ async function operate(request) {
         workbenchModules, modules, desktopChat, desktopChatEnabled, desktopChatContextEnabled, moduleApi, moduleGrants, ...(desktopPet && { desktopPet: { label: desktopPet.label } }) }));
     case 'plugin_workbench_grant': return drawerExtensions.setModuleGrant(ctx, request);
     case 'plugin_workbench_claim': {
-      if (!workbenchApi.hasPending()) return null;
+      const { scopes } = request;
+      if (scopes !== undefined && (!Array.isArray(scopes) || scopes.some(scope => !Object.hasOwn(moduleServices, scope)))) {
+        throw new Error('原生模块范围无效。');
+      }
+      if (!workbenchApi.hasPending(scopes)) return null;
       const extensions = await drawerExtensions.installed(ctx);
-      return workbenchApi.claim((owner, scope) => extensions.some(row => row.name === owner.name && row.version === owner.version && row.moduleGrants.includes(scope)));
+      return workbenchApi.claim((owner, scope) => extensions.some(row => row.name === owner.name && row.version === owner.version && row.moduleGrants.includes(scope)), scopes);
     }
     case 'plugin_workbench_result': return workbenchApi.complete(request.callId, request.error, request.result,
       async (owner, scope) => (await drawerExtensions.installed(ctx)).some(row => row.name === owner.name && row.version === owner.version && row.moduleGrants.includes(scope)));
@@ -934,12 +954,11 @@ async function operate(request) {
     case 'mcp_probe': return mcp.probe(request.name);
     case 'mcp_restart': return mcp.restart(request.name);
     case 'mcp_reference': {
-      const { source, action, value, library } = request;
+      const { source, action, value, library, section, category } = request;
       const isColor = source === 'colorkit';
       if (!isColor && source !== 'cmf-kb') throw new Error('参考资料来源无效。');
       const config = (JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers ?? {})[source];
-      const endpoint = `https://color.samw39.space/mcp/${isColor ? 'color' : 'cmf'}/`;
-      if (config?.transport !== 'streamable-http' || config.url !== endpoint || config.enabled === false) throw new Error('请先到「设置 → MCP 服务器」添加并启用此服务。');
+      if (!referenceServerConfigured(config, source)) throw new Error('请先到「设置 → MCP 服务器」添加并启用此服务。');
       const tools = isColor ? { libraries: 'list_libraries', nearest: 'nearest_colors' }
         : { types: 'cmf_list_types', search: 'cmf_search', entry: 'cmf_get_entry' };
       if (!Object.hasOwn(tools, action)) throw new Error('参考资料操作无效。');
@@ -947,11 +966,17 @@ async function operate(request) {
       if (action === 'nearest') {
         if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error('请输入 6 位 HEX 颜色。');
         if (library !== undefined && (typeof library !== 'string' || !/^[\w-]{1,48}$/u.test(library))) throw new Error('色库无效。');
-        args = { color: value, k: 5, ...(library && { libraries: [library] }) };
+        if (section !== undefined && (!library || typeof section !== 'string' || !section.trim() || section.length > 160 || section.includes('\0'))) {
+          throw new Error('色库分区无效。');
+        }
+        args = { color: value, k: 8, ...(library && { libraries: [library] }), ...(section && { sections: [section] }) };
       }
       if (action === 'search') {
-        if (typeof value !== 'string' || !value.trim() || value.length > 240) throw new Error('请输入材质或工艺关键词。');
-        args = { query: value.trim(), top: 6 };
+        if (category !== undefined && !['material', 'process', 'finishing', 'color', 'method', 'case', 'industry'].includes(category)) {
+          throw new Error('知识库分类无效。');
+        }
+        if (typeof value !== 'string' || (!value.trim() && !category) || value.length > 240) throw new Error('请输入材质或工艺关键词。');
+        args = { query: value.trim(), top: 50, ...(category && { type: category }) };
       }
       if (action === 'entry') {
         if (typeof value !== 'string' || !/^[\w-]{1,80}$/.test(value)) throw new Error('词条编号无效。');
@@ -961,9 +986,12 @@ async function operate(request) {
       if (!tool) throw new Error('服务尚未连接，请在设置里测试连接。');
       return await tool.execute(args, { signal: AbortSignal.timeout(25_000) });
     }
-    case 'mcp_tools': return ctx.tools.schemas().filter(tool => configuredMcpTool(ctx, tool.name));
+    case 'mcp_catalog_tools':
+    case 'mcp_tools': return ctx.tools.schemas().filter(tool => configuredMcpTool(ctx, tool.name)
+      && (request.referenceOnly !== true || referenceMcpAllowed(ctx, tool.name)));
     case 'mcp_call': {
       if (!/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name)) throw new Error('无效的 MCP 工具名称');
+      if (request.referenceOnly === true && !referenceMcpAllowed(ctx, request.name)) throw new Error('此工具需要会话的完全权限。');
       const tool = configuredMcpTool(ctx, request.name);
       if (!tool) throw new Error('MCP 工具已断开');
       const key = `${request.conversationId}/${request.callId}`;

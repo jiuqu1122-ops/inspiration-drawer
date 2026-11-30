@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { AnimatePresence,motion } from 'framer-motion';
 import { Archive, Cable, CalendarDays, Camera, ChevronRight, FilePlus2, FolderPlus, Gift, Globe2, ImagePlus, Info, Layers3, Link2, List, LocateFixed, LogOut, PanelLeft, Plus, QrCode, ScanLine, Settings, SquarePen, StickyNote, Sun, Trash2, Wallet, Workflow } from 'lucide-react';
@@ -12,7 +13,7 @@ import { useWorkbenchWindowMaximized, WorkbenchRail, WorkbenchWindowControls, Wo
 import { useWorkbenchPluginCatalog, WorkbenchPluginList, WorkbenchPluginWorkspace, type WorkbenchPluginDraft } from './WorkbenchPluginWorkspace';
 import { WorkbenchModuleConfiguration } from './WorkbenchModuleSettings';
 import { useDesktopPetPluginLifecycle } from './WorkbenchDesktopPetSettings';
-import { useDrawerNativeExtensions } from '../drawerNativeExtensions';
+import { builtinModuleApiScopes, shellModuleApiScopes, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { collectModuleProviders, defaultModuleLayout, isModuleSlot, moduleStorageKey,
   readModuleLayout, resolveModuleSelection, type ModuleLayout, type ModuleSlot } from '../workbenchModulePreferences';
 import { WorkbenchPluginAdaptation } from './WorkbenchHarnessSettings';
@@ -26,6 +27,7 @@ import type { BufferItem } from '../../../types';
 import { requestAutomationConversation, type AutomationEditorPreset } from '../drawerAutomation';
 import { getLocalDateKey, startOfLocalDay } from '../../calendarModel';
 import { useWorkbenchModuleApi } from '../workbenchModuleApi';
+import { useNativeWorkbenchPluginApi } from '../nativeWorkbenchPluginApi';
 import { chatBrowserBookmarkLabel, useChatBrowserBookmarks } from '../../chat/storage/chatBrowserBookmarks';
 import type { WorkbenchAccountMenuOptions } from './WorkbenchAccountMenu';
 import type { WorkbenchAppearance } from './WorkbenchSettings';
@@ -207,7 +209,10 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     } else navigate(next);
     return true;
   };
-  useWorkbenchModuleApi(!scope.isLicenseGateActive && nativeExtensions.some(extension => extension.moduleGrants?.length), () => ({
+  useNativeWorkbenchPluginApi(!isLicenseGateActive && nativeExtensions.some(extension =>
+    shellModuleApiScopes.some(module => extension.moduleGrants?.includes(module))), { page, open: openModule, layout, updateLayout });
+  useWorkbenchModuleApi(!isLicenseGateActive && nativeExtensions.some(extension =>
+    builtinModuleApiScopes.some(module => extension.moduleGrants?.includes(module))), () => ({
     storage: assetStorageMode, assets: scope.items, calendar: scope.calendarEvents,
     canvasId: getActiveCanvasId?.(), canvas: canvasItemsRef.current, cmf: cmfProject.current,
     open: (module, target) => {
@@ -264,6 +269,27 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     navigate('chat');
     setPanel(null);
   };
+  const petChatNavigation = useRef(openChatFromHistory);
+  petChatNavigation.current = openChatFromHistory;
+  useEffect(() => {
+    if (!isTauri() || isLicenseGateActive) return;
+    const subscription = listen('desktop-pet-open-chat', () => petChatNavigation.current());
+    return () => { void subscription.then(dispose => dispose()).catch(() => {}); };
+  }, [isLicenseGateActive]);
+  const registeredRailEntries = nativeExtensions.flatMap(plugin => plugin.entries.flatMap(entry => {
+    if (entry.placement !== 'rail') return [];
+    const id = `${plugin.name}:${entry.id}`;
+    if (entry.panel) {
+      const panel = pluginCatalog.catalog?.entries.find(item => item.id === entry.panel && (
+        item.module === plugin.name || plugin.modules?.includes(item.module ?? item.id) || item.id === `drawer-authored-${plugin.name}`
+      ));
+      return panel ? [{ id, label: entry.label, selected: page === 'plugins' && selectedPlugin === panel.id,
+        run: () => { setSelectedPlugin(panel.id); navigate('plugins'); } }] : [];
+    }
+    const prompt = entry.prompt;
+    return prompt ? [{ id, label: entry.label, selected: false,
+      run: () => { setPluginDraft({ id: crypto.randomUUID(), prompt }); openChatFromHistory(); } }] : [];
+  }));
   const openLibraryFolder = (id: string) => {
     if (page !== 'drawer' && !openModule('drawer')) return;
     scope.setActiveFolderId(id);
@@ -529,6 +555,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
                 return entry ? [entry] : [];
               })}
               activePlugin={selectedPlugin}
+              registeredEntries={registeredRailEntries}
               onOpenPlugin={id => { setSelectedPlugin(id); navigate('plugins'); }}
               checkingUpdate={isCheckingAppUpdate}
               account={account}
@@ -543,7 +570,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   appearance={appearance}
   canvasItemsRef={canvasItemsRef}
   page={page}
-  cmfPage={cmfVisited && <CmfWorkbench selectedImage={cmfSelectedImage} onProjectChange={storeCmfProject} />}
+  cmfPage={cmfVisited && <CmfWorkbench selectedImage={cmfSelectedImage} onProjectChange={storeCmfProject} onOpenMcpSettings={() => openSettingsAt('harness-mcp')} />}
   onOpenPlugins={() => navigate('plugins')}
   onBrowserTarget={setBrowserTarget}
   onImportMaterials={onImportMaterials}
