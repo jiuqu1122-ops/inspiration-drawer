@@ -76,6 +76,20 @@ function peer(t, { id = 'turn-1', limits, cli = false } = {}) {
   };
 }
 
+test('registers a large local catalog and dispatches a searched tool by its native name', opts, async t => {
+  const p = peer(t);
+  const tools = Array.from({ length: 140 }, (_, index) => definition('product_' + index));
+  const target = tools[139].function.name;
+  await p.start({ tools: [definition('search_tools'), ...tools] });
+  const search = call('search', 'search_tools', JSON.stringify({ query: target }));
+  p.send(result(1, batch(search))); await p.expect(tool(1, search));
+  p.send(receipt(1, search.id, { tools: [{ name: target }] })); await p.expect(provider(2));
+  const run = call('run', target);
+  p.send(result(2, batch(run))); await p.expect(tool(2, run));
+  p.send(receipt(2, run.id, 'ok')); await p.expect(provider(3));
+  p.send(result(3, answer())); await p.success(3);
+});
+
 test('continues the same DSH worker when a supplement arrives before the provider finishes', opts, async t => {
   const p = peer(t);
   await p.start();

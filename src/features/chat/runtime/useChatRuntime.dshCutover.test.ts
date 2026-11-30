@@ -67,6 +67,7 @@ let directory: string, root: Root | undefined, hook: ReturnType<typeof useChatRu
 let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
+let mcpNames: string[];
 let workspaceSandboxUnavailable: boolean;
 let nativePermission: 'workspace' | 'full';
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
@@ -104,7 +105,7 @@ beforeEach(async () => {
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
-  nativePermission = 'workspace';
+  nativePermission = 'workspace'; mcpNames = [];
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
   searchResponses.length = 0;
@@ -181,7 +182,13 @@ beforeEach(async () => {
         const { operation: op, planning, goal } = args.request as { operation: string; planning?: boolean; goal?: string };
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
-        if (op === 'mcp_tools' || op === 'mcp_catalog_tools') return [];
+        if (op === 'mcp_tools' || op === 'mcp_catalog_tools') {
+          return mcpNames.map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
+        }
+        if (op === 'mcp_call') {
+          expect(args.request).toMatchObject({ name: 'mcp__blender__get_scene_info', args: {} });
+          return { objectCount: 3 };
+        }
         if (op === 'github_public_files') return { files: [{ path: 'README.md', status: 200,
           url: 'https://raw.githubusercontent.com/example/project/HEAD/README.md', content: 'Verified source' }] };
         if (op === 'automation_save') return { id: 'saved-fixture', status: 'enabled', nextAt: '2026-12-01T01:00:00.000Z' };
@@ -337,6 +344,40 @@ async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, 
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
+    nativePermission = 'full';
+    mcpNames = Array.from({ length: 120 }, (_, i) => 'mcp__fixture__tool_' + i);
+    const name = 'mcp__blender__get_scene_info';
+    mcpNames.push(name);
+    await renderRuntime('chat');
+    const turn = await start('请用 Blender MCP 查看场景。');
+    expect(turn.t.request.tools.length).toBeGreaterThan(100); // Local IPC catalog, narrowed by Rust before billing.
+    const search = (id: string, round: number, query: string, offset = 0) =>
+      toolReply(turn.t, round, call(id, 'search_tools', { query, offset }));
+    expect(await search('next-page', 1, 'fixture', 115)).toMatchObject({
+      tools: expect.arrayContaining([expect.objectContaining({ name: 'mcp__fixture__tool_119' })]),
+    });
+    expect(await search('discover', 2, 'BLENDER')).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name })]) });
+    expect(await toolReply(turn.t, 3, call('scene', name, {}))).toMatchObject({ objectCount: 3 });
+    nativePermission = 'workspace';
+    await toolReply(turn.t, 4, call('after-downgrade', name, {}), true);
+    expect(argsFor('desktop_harness_capability').filter(row => (row.request as { operation: string }).operation === 'mcp_call')).toHaveLength(1);
+    await complete(turn, 5, '已查询场景。');
+  });
+
+  it('searches the scoped catalog for built-in and installed plugin tools in a small chat', async () => {
+    pluginTestEnabled = true;
+    await renderRuntime('chat');
+    const turn = await start('查找网页工具。');
+    for (const [i, [query, name]] of [['联网搜索', 'web_search'], [scraper, scraper]].entries()) {
+      expect(await toolReply(turn.t, i + 1, call('lookup-' + i, 'search_tools', { query }))).toMatchObject({
+        tools: expect.arrayContaining([expect.objectContaining({ name })]),
+      });
+    }
+    expect(await toolReply(turn.t, 3, call('hidden', 'search_tools', { query: 'secretxyz' }))).toMatchObject({ tools: [] });
+    await complete(turn, 4, '查询完成。');
+  });
+
   it('continues a local computer turn after invalid arguments and forwards a corrected command exactly once', async () => {
     nativePermission = 'full';
     await renderRuntime('chat');
@@ -783,7 +824,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const turn = await start('用「线条汉字海报」玩法画一张图（recipe: builtin:striped-hanzi-poster）。万事如意');
     expect(argsFor('desktop_harness_capability')).toContainEqual({ conversationId: turn.t.conversationId,
       request: { operation: 'plugin_image_recipe_read', ref: 'builtin:striped-hanzi-poster' } });
-    expect(turn.t.request.tools.map(tool => tool.function)).toMatchObject([{ name: 'generate_image' }]);
+    expect(turn.t.request.tools.map(tool => tool.function)).toMatchObject([{ name: 'generate_image' }, { name: 'search_tools' }]);
     await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: 'Red and gold', count: 5 }));
     expect(generateImage).toHaveBeenCalledExactlyOnceWith('generate_image', expect.objectContaining({
       count: 1, aspectRatio: '2:3', prompt: 'Off-white with cool blue stripes. Text: 万事如意. Date: 2027.01.01 星期五.',
