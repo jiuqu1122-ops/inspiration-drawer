@@ -1,4 +1,6 @@
 //! Public GitHub skill packages. No shell, executable loader, or external credential access.
+#[path = "github_skill_archive.rs"]
+mod archive;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -204,6 +206,31 @@ fn valid_commit(id: &str) -> Result<(), String> {
 pub trait Remote: Send + Sync {
     fn progress(&self, _completed: u64, _total: u64) {}
     fn json(&self, path: &str, cancel: &AtomicBool) -> Result<Value, String>;
+    fn repository(&self, repo: &str, cancel: &AtomicBool) -> Result<Value, String> {
+        self.json(&format!("/repos/{repo}"), cancel)
+    }
+    fn resolve(&self, repo: &str, reference: &str, cancel: &AtomicBool) -> Result<Value, String> {
+        self.json(
+            &format!("/repos/{repo}/commits/{}", encoded(reference)),
+            cancel,
+        )
+    }
+    fn tree(
+        &self,
+        repo: &str,
+        resolved: &Value,
+        _directory: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
+        let tree = resolved["commit"]["tree"]["sha"]
+            .as_str()
+            .ok_or("GitHub 缺少 tree")?;
+        valid_commit(tree)?;
+        self.json(
+            &format!("/repos/{repo}/git/trees/{tree}?recursive=1"),
+            cancel,
+        )
+    }
     fn file(
         &self,
         repo: &str,
@@ -216,12 +243,35 @@ pub trait Remote: Send + Sync {
         blob(self, repo, entry, cancel)
     }
 }
+const PRIMARY_LIMIT: &str = "GitHub 匿名 API 额度已用完";
 pub struct Github {
     client: reqwest::blocking::Client,
     started: Instant,
     on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
 }
 impl Github {
+    pub fn inspect(
+        &self,
+        store: &Store,
+        source: Source,
+        cancel: &AtomicBool,
+    ) -> Result<Inspection, String> {
+        match store.inspect(self, source.clone(), cancel) {
+            Err(limit) if limit.starts_with(PRIMARY_LIMIT) => {
+                let (repo, _) = parse_source(&source)?;
+                let result = archive::Archive::discover(self, &repo, cancel)
+                    .and_then(|archive| store.inspect(&archive, source, cancel));
+                result.map_err(|e| {
+                    if cancel.load(Ordering::SeqCst) {
+                        e
+                    } else {
+                        format!("{limit}。读取公开源码包也未成功：{e}")
+                    }
+                })
+            }
+            result => result,
+        }
+    }
     pub fn with_progress(mut self, callback: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
         self.on_progress = Some(Box::new(callback));
         self
@@ -318,6 +368,9 @@ impl Remote for Github {
         if result.len() as u64 != entry.size {
             return Err("下载文件大小与固定快照不符（不自动下载 LFS 外链）".into());
         }
+        if archive::blob_id(&result) != entry.blob {
+            return Err("下载文件内容与固定提交的文件清单不符".into());
+        }
         Ok(result)
     }
     fn json(&self, path: &str, cancel: &AtomicBool) -> Result<Value, String> {
@@ -347,6 +400,27 @@ impl Remote for Github {
                 .get("x-ratelimit-reset")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("未知");
+            if matches!(status, 403 | 429)
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")
+            {
+                let time = reset
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S %:z")
+                            .to_string()
+                    });
+                return Err(format!(
+                    "{PRIMARY_LIMIT}（HTTP {status}）{}",
+                    time.map(|t| format!("，额度将在 {t} 恢复"))
+                        .unwrap_or_default()
+                ));
+            }
             return Err(match status {
                 403 | 429 => format!(
                     "GitHub 限流或拒绝访问（HTTP {status}），重置时间戳 {reset}；请稍后再试"
@@ -596,7 +670,7 @@ impl Store {
     ) -> Result<Inspection, String> {
         let _busy = self.enter()?;
         let (repo, tail) = parse_source(&source)?;
-        let info = remote.json(&format!("/repos/{repo}"), cancel)?;
+        let info = remote.repository(&repo, cancel)?;
         if info["private"].as_bool() != Some(false) {
             return Err("只支持公开 GitHub 仓库".into());
         }
@@ -610,10 +684,7 @@ impl Store {
             if reference.len() > 240 || reference.chars().any(char::is_control) {
                 return Err("ref 无效或过长".into());
             }
-            let v = remote.json(
-                &format!("/repos/{repo}/commits/{}", encoded(reference)),
-                cancel,
-            )?;
+            let v = remote.resolve(&repo, reference, cancel)?;
             let dir = if let Some(dir) = &source.directory {
                 dir.clone()
             } else if tail.is_empty() {
@@ -635,10 +706,7 @@ impl Store {
             };
             resolutions.push((reference.to_string(), dir, v));
         } else if tail.is_empty() {
-            let v = remote.json(
-                &format!("/repos/{repo}/commits/{}", encoded(default)),
-                cancel,
-            )?;
+            let v = remote.resolve(&repo, default, cancel)?;
             resolutions.push((
                 default.into(),
                 source.directory.clone().unwrap_or_default(),
@@ -650,10 +718,7 @@ impl Store {
             }
             for n in 1..=tail.len() {
                 let reference = tail[..n].join("/");
-                match remote.json(
-                    &format!("/repos/{repo}/commits/{}", encoded(&reference)),
-                    cancel,
-                ) {
+                match remote.resolve(&repo, &reference, cancel) {
                     Ok(v) => {
                         let mut dir = tail[n..].join("/");
                         if dir == "SKILL.md" {
@@ -680,14 +745,7 @@ impl Store {
             .ok_or("GitHub 缺少 commit")?
             .to_string();
         valid_commit(&commit)?;
-        let tree = commit_value["commit"]["tree"]["sha"]
-            .as_str()
-            .ok_or("GitHub 缺少 tree")?;
-        valid_commit(tree)?;
-        let value = remote.json(
-            &format!("/repos/{repo}/git/trees/{tree}?recursive=1"),
-            cancel,
-        )?;
+        let value = remote.tree(&repo, &commit_value, &directory, cancel)?;
         if value["truncated"].as_bool() != Some(false) {
             return Err("GitHub 文件树被截断，无法安全检查完整包；请使用较小仓库".into());
         }
@@ -786,7 +844,7 @@ impl Store {
             if skill.size > 160_000 {
                 return Err("SKILL.md 超过预览上限（160KB）；请选择较小技能包".into());
             }
-            let text = String::from_utf8(blob(remote, &repo, skill, cancel)?)
+            let text = String::from_utf8(remote.file(&repo, &commit, &dir, skill, cancel)?)
                 .map_err(|_| "SKILL.md 必须为 UTF-8")?;
             let id = id_for(&repo, &dir);
             let (name, description) = metadata(

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod github_skills;
+mod model_file_actions;
 mod github_skill_commands;
 
 mod agent;
@@ -17323,6 +17324,9 @@ fn main() {
             read_canvas_template_json,
             get_local_media_metadata,
             delete_local_file,
+            model_file_actions::chat_open_model_with,
+            model_file_actions::chat_save_model_copy,
+            model_file_actions::chat_read_model_text,
             show_in_folder,
             copy_local_file,
             cache_local_file_to_dir,

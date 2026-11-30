@@ -93,6 +93,7 @@ export type ChatWorkbenchProps = {
 
 export type ChatViewProps = {
   runtime: ChatRuntime;
+  permissionCard?: { conversationId: string; reason: string; resolve: (approved: boolean) => void };
   variant: 'canvas' | 'drawer';
   workbench?: ChatWorkbenchProps;
   visible?: boolean;
@@ -131,6 +132,7 @@ const CANVAS_CHAT_EDGE_GAP = 8;
 
 export const ChatView = memo(function ChatView({
   runtime,
+  permissionCard,
   variant,
   workbench,
   visible = true,
@@ -363,8 +365,8 @@ export const ChatView = memo(function ChatView({
   useEffect(() => { setSelectedConversationIds(current => current.filter(id => runtime.conversations.some(item => item.id === id))); }, [runtime.conversations]);
   const [skills, setSkills] = useState<ChatSkill[]>(loadChatSkills);
   useEffect(() => {
-    if (inCanvas && visible) void refreshGithubSkills().catch(() => {});
-  }, [inCanvas, visible]);
+    if ((inWorkbench || inCanvas) && visible) void refreshGithubSkills().catch(() => {});
+  }, [inCanvas, inWorkbench, visible]);
   const [skillRevision, setSkillRevision] = useState(0);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
   const creatingAgentSession = useRef(false);
@@ -388,11 +390,8 @@ export const ChatView = memo(function ChatView({
     return () => { window.removeEventListener(CHAT_SKILLS_CHANGED_EVENT, refresh); window.removeEventListener('storage', refresh); };
   }, []);
   const selectedSkill = useMemo(
-    () => {
-      const skill = getSelectedChatSkill(runtime.activeConversationId);
-      return inCanvas || skill?.source !== 'github' ? skill : undefined;
-    },
-    [inCanvas, runtime.activeConversationId, skillRevision],
+    () => getSelectedChatSkill(runtime.activeConversationId),
+    [runtime.activeConversationId, skillRevision],
   );
   const nativeSkill = getSelectedDshSkill(runtime.activeConversationId);
   const activeSkillName = selectedSkill?.name ?? nativeSkill?.name;
@@ -996,6 +995,10 @@ export const ChatView = memo(function ChatView({
     void runtime.stop(sessionId);
   };
   const choosePermission = async (value: WorkspacePermission) => {
+    if (permissionCard?.conversationId === sessionId && value === 'full') {
+      permissionCard.resolve(true);
+      return;
+    }
     try {
       const id = await ensureWorkbenchSession();
       const saved = await getWorkspacePermission(id, value);
@@ -1387,6 +1390,17 @@ export const ChatView = memo(function ChatView({
           {composerPluginActions.length > 0 && <div className="chat-native-plugin-actions" aria-label="输入区插件操作">
             {composerPluginActions.map(action => <button type="button" key={action.id} title={action.plugin} onClick={action.run}>{action.label}</button>)}
           </div>}
+          {permissionCard?.conversationId === sessionId && <section className="chat-approval" aria-label="会话权限确认">
+            <div className="chat-approval__copy">
+              <h2>这项操作需要完全权限</h2>
+              <p>{permissionCard.reason}</p>
+              <p>允许此会话访问本机文件、运行命令和调用已配置的 MCP 工具。</p>
+            </div>
+            <div className="chat-approval__actions">
+              <button type="button" onClick={() => permissionCard.resolve(false)}>保持当前权限</button>
+              <button type="button" className="chat-approval__allow" onClick={() => permissionCard.resolve(true)}>切换并继续</button>
+            </div>
+          </section>}
           <ChatComposer
             workbench={useWorkbenchStyle}
             canvas={inCanvas}

@@ -329,21 +329,26 @@ export function ChatAgentPanel({
               </button>
             </div>;
           })}
-          {skills.filter(skill => skill.source !== 'github' && (canvas || skill.sourceFile !== 'project:SKILL.md')).map(skill => {
+          {skills.filter(skill => canvas || skill.sourceFile !== 'project:SKILL.md').map(skill => {
             const selected = selectedSkill?.id === skill.id;
+            const installedPackage = skill.source === 'github';
+            const disabled = skill.disabled || skill.github?.enabled === false;
             const description = skill.description || (skill.source === 'imported' ? `来自 ${skill.sourceFile || 'Markdown'}` : '');
             return <div className={`chat-agent-panel__item${selected ? ' is-selected' : ''}`} key={skill.id}>
-              <button type="button" className="chat-agent-panel__select" aria-pressed={selected} onClick={() => activate(skill.id)}>
-                <Bot size={14} aria-hidden="true" /><span><strong>{skill.name}</strong>{description && <small>{description}</small>}</span>
+              <button type="button" className="chat-agent-panel__select" aria-pressed={selected} disabled={disabled || nativeSelecting} onClick={() => activate(skill.id)}>
+                {installedPackage ? <Github size={14} aria-hidden="true" /> : <Bot size={14} aria-hidden="true" />}
+                <span><strong>{skill.name}</strong>{disabled ? <small>已禁用</small> : description && <small>{description}</small>}</span>
                 {selected && <Check size={13} aria-hidden="true" />}
               </button>
-              <button type="button" className="chat-agent-panel__icon" onClick={() => edit(skill)} disabled={!!operation} title="编辑智能体" aria-label={`编辑${skill.name}`}><Pencil size={12} /></button>
-              <button type="button" className="chat-agent-panel__icon" onClick={() => setPendingDelete(skill.id)} disabled={!!operation} title="删除智能体" aria-label={`删除${skill.name}`}><Trash2 size={12} /></button>
+              {!installedPackage && <>
+                <button type="button" className="chat-agent-panel__icon" onClick={() => edit(skill)} disabled={!!operation} title="编辑智能体" aria-label={`编辑${skill.name}`}><Pencil size={12} /></button>
+                <button type="button" className="chat-agent-panel__icon" onClick={() => setPendingDelete(skill.id)} disabled={!!operation} title="删除智能体" aria-label={`删除${skill.name}`}><Trash2 size={12} /></button>
+              </>}
               {pendingDelete === skill.id && <div className="chat-agent-panel__delete"><span>删除“{skill.name}”？</span><button type="button" disabled={!!operation} onClick={() => setPendingDelete('')}>取消</button><button type="button" disabled={!!operation} onClick={() => deleteSkill(skill)}>删除</button></div>}
             </div>;
           })}
         </div>
-        {canvas && <GithubSkillManager conversationId={conversationId} selectedId={selectedSkill?.id} onChange={onChange} open={githubInstallOpen} onOpenChange={setGithubInstallOpen} />}
+        <GithubSkillManager conversationId={conversationId} selectedId={selectedSkill?.id} onChange={onChange} open={githubInstallOpen} onOpenChange={setGithubInstallOpen} />
       </>}
     </div>
     {editor && operation === 'save' && <p className="chat-agent-panel__notice" role="status">正在保存智能体和知识库文件…</p>}
@@ -355,9 +360,9 @@ export function ChatAgentPanel({
     </footer> : <footer className="chat-agent-panel__actions" aria-label="添加智能体">
       <button type="button" disabled={!!operation} onClick={() => { setEditor(blankEditor()); setError(''); }}><Plus size={13} />新建智能体</button>
       {canvas && <button type="button" disabled={!!operation} onClick={() => fileRef.current?.click()}><FileUp size={13} />导入 .md</button>}
-      {canvas && <button type="button" aria-expanded={githubInstallOpen} onClick={() => setGithubInstallOpen(open => !open)}>
-        <Github size={13} />GitHub 安装
-      </button>}
+      <button type="button" aria-expanded={githubInstallOpen} onClick={() => setGithubInstallOpen(open => !open)}>
+        <Github size={13} />管理 GitHub 技能
+      </button>
     </footer>}
   </div>;
 }

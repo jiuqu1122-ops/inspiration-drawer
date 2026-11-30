@@ -1,7 +1,6 @@
 import { readRhinoImageSettings, resolveRhinoImageSettings, RHINO_IMAGE_SETTINGS_KEY, type RhinoImageSettings } from '../../rhino/rhinoImageSettings';
 import { useDesignMemoryConversationRequest } from '../../designMemory/navigation';
 import { invoke } from '@tauri-apps/api/core';
-import { confirm } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { prepareChatImageAttachment } from '../attachments/prepareChatImageAttachment';
 import type { AgentCanvasSelectionItem } from '../../agentModel';
@@ -117,6 +116,24 @@ export function ChatHost({
   const [imageMaskMode, setImageMaskMode] = useState<'off' | 'on'>('off');
   const [imageMaskAttachmentId, setImageMaskAttachmentId] = useState('');
   const effectiveImageQuality = imageQualities.includes(imageQuality) ? imageQuality : imageQualities[0] || '';
+  const [permissionCards, setPermissionCards] = useState<Record<string, NonNullable<ChatViewProps['permissionCard']>>>({});
+  const confirmPermission: NonNullable<UseChatRuntimeOptions['confirmFullPermission']> = (reason, conversationId, signal) =>
+    new Promise(resolve => {
+      if (signal.aborted) return resolve(false);
+      const finish = (approved: boolean) => {
+        signal.removeEventListener('abort', cancel);
+        setPermissionCards(cards => {
+          if (cards[conversationId]?.resolve !== finish) return cards;
+          const next = { ...cards };
+          delete next[conversationId];
+          return next;
+        });
+        resolve(approved);
+      };
+      const cancel = () => finish(false);
+      signal.addEventListener('abort', cancel, { once: true });
+      setPermissionCards(cards => ({ ...cards, [conversationId]: { conversationId, reason, resolve: finish } }));
+    });
   const runtimeOptions: UseChatRuntimeOptions = {
     model,
     modelOptions: viewProps.modelOptions,
@@ -141,10 +158,7 @@ export function ChatHost({
     drawerActionsEnabled: true,
     additionalTools: getRhinoTools,
     onNotice,
-    confirmFullPermission: Boolean(viewProps.workbench && !inCanvas) ? (reason) => confirm(
-      reason + '\n\n完全权限允许当前会话访问本机账户可访问的文件、运行命令和使用已配置的 MCP。是否切换当前会话？',
-      { title: '需要切换权限才能继续', kind: 'warning', okLabel: '切换到完全权限', cancelLabel: '保持当前权限' },
-    ) : undefined,
+    confirmFullPermission: viewProps.workbench && !inCanvas ? confirmPermission : undefined,
     onGeneratedMediaReady: inCanvas && onGeneratedMediaReady ? (media, origin) => {
       try { assertRhinoResultTarget(origin.conversationId, canvasId); }
       catch {
@@ -286,6 +300,7 @@ export function ChatHost({
       {showView && <ChatView
         {...viewProps}
         runtime={runtime}
+        permissionCard={permissionCards[runtime.activeConversationId || '']}
         visible={resolvedVisible}
         selectedItems={selectedItems}
         onWidthChange={viewProps.onWidthChange ? changeWidth : undefined}

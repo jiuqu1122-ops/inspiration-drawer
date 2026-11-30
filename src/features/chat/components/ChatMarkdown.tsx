@@ -1,3 +1,5 @@
+import { ModelFileLink } from './ModelFileLink';
+import { modelPathFromLink, remarkModelFileLinks } from './chatModelFileLinks';
 import { htmlCodeArtifactId, isHtmlLanguage } from '../html/chatHtmlArtifacts';
 import { Check, Copy, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
@@ -60,11 +62,14 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
   return (
     <div className="chat-markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        remarkPlugins={messageId ? [remarkGfm, remarkBreaks, remarkModelFileLinks] : [remarkGfm, remarkBreaks]}
         skipHtml
         components={{
           ...(localDocument ? { img: ({ alt }: { alt?: string }) => alt ? <span>{alt}</span> : null } : {}),
-          a: ({ href, children }) => isSafeExternalUrl(href) ? (
+          a: ({ href, children }) => {
+            const path = messageId && modelPathFromLink(href);
+            if (path) return <ModelFileLink href={href!} path={path}>{children}</ModelFileLink>;
+            return isSafeExternalUrl(href) ? (
             <a
               href={href}
               rel="noreferrer noopener"
@@ -77,7 +82,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
             >
               {children}
             </a>
-          ) : <span className="chat-markdown__unsafe-link">{children}</span>,
+          ) : <span className="chat-markdown__unsafe-link">{children}</span>;
+          },
           pre: ({ children, node }) => <MarkdownCodeBlock onPreview={onPreviewHtml ? () => onPreviewHtml(htmlCodeArtifactId(messageId, node?.position?.start.offset || 0)) : undefined}>{children}</MarkdownCodeBlock>,
           code: ({ className, children }) => (
             <code className={['chat-markdown__code', className].filter(Boolean).join(' ')}>{children}</code>

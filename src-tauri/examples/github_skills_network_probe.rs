@@ -11,7 +11,7 @@ fn main() -> Result<(), String> {
     if root.exists() { return Err("probe storage already exists; refusing to overwrite".into()); }
     let result = (|| {
         let store = Store::new(root.clone()); let cancel = AtomicBool::new(false);
-        let inspection = store.inspect(&Github::new()?, Source { url, reference: None, directory: Some(directory) }, &cancel)?;
+        let inspection = Github::new()?.inspect(&store, Source { url, reference: None, directory: Some(directory) }, &cancel)?;
         if inspection.candidates.len()!=1 { return Err("probe requires one exact skill directory".into()); }
         let pack=&inspection.candidates[0];
         println!("Resolved {} / {} at {} ({} files)", pack.repository, pack.directory, pack.commit, pack.files.len());

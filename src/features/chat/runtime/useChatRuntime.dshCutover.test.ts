@@ -155,7 +155,9 @@ beforeEach(async () => {
       case 'desktop_harness_project_available': return Boolean(workspacePath);
       case 'desktop_harness_computer_available': return false;
       case 'desktop_harness_system_available': return true;
-      case 'desktop_harness_permission': return args.permission ?? nativePermission;
+      case 'desktop_harness_permission':
+        if (args.permission === 'full') nativePermission = 'full';
+        return args.permission ?? nativePermission;
       case 'desktop_harness_local_video': {
         expect(args).toMatchObject({ operation: 'publish', path: 'launch.mp4', startedAt: expect.any(Number) });
         return { source: 'local-render', media: [{ path: 'C:/fixture/launch.mp4', type: 'video', name: 'launch.mp4' }] };
@@ -166,6 +168,7 @@ beforeEach(async () => {
         if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
           throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
         }
+        if (args.tool === 'local_project' && input.command === 'Get-Content package.json' && nativePermission === 'full') return { exitCode: 0, stdout: '{}' };
         if (args.tool === 'local_project' && input.command === 'node render.mjs') return { exitCode: 0, stdout: 'launch.mp4' };
         if (!projectHooksEnabled || args.tool !== 'local_project') throw new Error('Unexpected fixture project command');
         if (input.operation === 'read' && input.path === 'value.txt') return { path: 'value.txt', content: await readFile(join(directory, 'value.txt'), 'utf8'), version: 'v1' };
@@ -343,6 +346,15 @@ async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, 
   return assistant;
 }
 
+async function waitForPermissionHandoff(original: Turn) {
+  await act(async () => {
+    await vi.waitFor(() => expect(argsFor('desktop_dsh_cancel')).toContainEqual(scope(original)));
+    expect(turns).toHaveLength(1);
+    original.native.reject(new Error('cancelled'));
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+  });
+}
+
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
   it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
     nativePermission = 'full';
@@ -401,36 +413,53 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await renderRuntime('chat');
     const turn = await start('读取已安装插件包的清单。');
     const command = { operation: 'run', command: 'Get-Content package.json' };
-    const upgrades = () => argsFor('desktop_harness_permission').filter(args => args.permission === 'full');
     await act(async () => {
       toolRound(turn.t, 1, call('sandbox-startup', 'local_project', command));
       await vi.waitFor(() => expect(confirmFullPermission).toHaveBeenCalledTimes(1));
-      expect(upgrades()).toEqual([]);
+      expect(nativePermission).toBe('workspace');
       decision.resolve(approved);
-      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toContainEqual(expect.objectContaining({
-        callId: 'sandbox-startup', isError: true, output: { error: expect.stringContaining(approved ? '用户已确认' : '保持当前权限') },
-      })));
     });
-    expect(upgrades()).toEqual(approved ? [{ conversationId: turn.t.conversationId, permission: 'full' }] : []);
-    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
-    await toolReply(turn.t, 2, call('same-round-project', 'local_project', approved ? { operation: 'read', path: 'package.json' } : command), true);
-    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+    if (approved) {
+      await waitForPermissionHandoff(turn.t);
+      workspaceSandboxUnavailable = false;
+      await toolReply(turns[1], 1, call('retry-command', 'local_project', command));
+      expect(argsFor('desktop_harness_local_tool')).toHaveLength(2);
+      await complete({ ...turn, t: turns[1] }, 2, '已完成。');
+    } else {
+      await toolReply(turn.t, 2, call('retry-denied', 'local_project', command), true);
+      expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+      await complete(turn, 3, '保持当前权限。');
+    }
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
-    await complete(turn, 3, '本轮结束。');
   });
 
-  it.each([true, false])('asks before enabling Full access for a blocked task (%s)', async approved => {
+  it.each([true, false])('continues the original message after approval and respects refusal (%s)', async approved => {
     confirmFullPermission.mockResolvedValue(approved);
+    const name = 'mcp__blender__get_scene_info';
+    mcpNames = [name];
     await renderRuntime('chat');
-    const turn = await start('调用需要完全权限的已配置 MCP 工具。');
-    const reason = '当前会话需要完全权限才能使用你指定的 MCP 工具。';
-    const reply = await toolReply(turn.t, 1, call('permission', 'request_full_permission', { reason }));
-    expect(reply).toMatchObject({ approved });
-    expect(confirmFullPermission).toHaveBeenCalledWith(reason);
-    await toolReply(turn.t, 2, call('duplicate-confirmation', 'request_full_permission', { reason }));
+    const text = '读取当前 Blender 场景。';
+    const turn = await start(text);
+    const request = call('permission', 'request_full_permission', { reason: '需要连接本机 Blender。' });
+    if (approved) {
+      await act(async () => { toolRound(turn.t, 1, request); });
+      await waitForPermissionHandoff(turn.t);
+      expect(JSON.stringify(turns[1].request.messages)).toContain(text);
+      expect(turns[1].conversationId).toBe(turn.t.conversationId);
+      const found = await toolReply(turns[1], 1, call('lookup', 'search_tools', { query: 'blender' }));
+      expect(found).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name })]) });
+      await toolReply(turns[1], 2, call('scene', name, {}));
+      await complete({ ...turn, t: turns[1] }, 3, '已读取场景。');
+      expect(persisted(turn.t.conversationId)).toHaveLength(1);
+      expect([...messages.values()].filter(m => m.role === 'user')).toHaveLength(1);
+    } else {
+      expect(await toolReply(turn.t, 1, request)).toMatchObject({ approved: false });
+      await toolReply(turn.t, 2, call('denied-again', 'request_full_permission', { reason: '同一个操作。' }));
+      await complete(turn, 3, '保持当前权限。');
+      expect(turns).toHaveLength(1);
+    }
+    expect(nativePermission).toBe(approved ? 'full' : 'workspace');
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
-    expect(argsFor('desktop_harness_permission').filter(args => args.permission === 'full')).toHaveLength(approved ? 1 : 0);
-    await complete(turn, 3, '本轮结束。');
   });
 
   it('sends desktop companion text in the active conversation and returns the reply from that turn', async () => {

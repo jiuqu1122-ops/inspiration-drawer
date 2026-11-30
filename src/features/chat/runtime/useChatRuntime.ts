@@ -1,6 +1,6 @@
 import type { ChatFileContent } from '../attachments/chatFileContent';
 import { invoke } from '@tauri-apps/api/core';
-import { runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
+import { DshPermissionChanged, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
 import { goalProgressTool, goalPrompt } from '../tools/dshGoalProgress';
 import { navigateInChat, openChatBrowserTool } from '../browser/chatOpenLink';
 import { openAppModuleTool, readChatWorkbenchModule, type ChatWorkbenchModule } from '../tools/chatWorkbenchActions';
@@ -218,7 +218,7 @@ export type UseChatRuntimeOptions = {
   createVisionAttachmentResolver?: () => ChatVisionAttachmentResolver;
   prepareAttachment?: (attachment: PendingChatAttachment) => Promise<PendingChatAttachment>;
   onNotice?: (message: string) => void;
-  confirmFullPermission?: (reason: string) => Promise<boolean>;
+  confirmFullPermission?: (reason: string, conversationId: string, signal: AbortSignal) => Promise<boolean>;
   onGeneratedMediaReady?: (media: ChatGeneratedMedia, origin: { conversationId: string; canvasId: string }) => string | undefined | Promise<string | undefined>;
   onBatchStarted?: (payload: ChatBatchStartedPayload) => void | Promise<void>;
   onBatchMediaReady?: (payload: ChatBatchMediaReadyPayload) => string | undefined | Promise<string | undefined>;
@@ -440,7 +440,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const pendingRegenerations = useRef(new Set<string>());
   const activeBatchRunsRef = useRef(new Map<string, ActiveBatchRun>());
   const dshTurns = useRef(new Map<string,AbortController>());
-  const dshSteering = useRef(new Map<string, { requestId: string; resolveAttachmentUrl?: ChatVisionAttachmentResolver["resolve"]; pending: Map<string, { text: string; attachments: ChatAttachment[]; applied: () => void }> }>());
+  const dshSteering = useRef(new Map<string, { requestId: string; resolveAttachmentUrl?: ChatVisionAttachmentResolver["resolve"]; pending: Map<string, { text: string; attachments: ChatAttachment[]; parts?: unknown[]; applied: () => void }> }>());
   useEffect(()=>{const owned=dshTurns.current; return ()=>{for(const controller of owned.values())controller.abort();};},[]);
   const pendingApprovalsRef = useRef(new Map<string, PendingApprovalRun>());
   const activeToolMessagesRef = useRef(new Map<string, string>());
@@ -1756,10 +1756,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const agentDraft = typeof retryScope === 'object' ? retryScope : undefined;
     const retryAgentCreation = retryScope === 'agent-creation' || !!agentDraft;
     const retryPluginDraft = retryScope === 'plugin-draft';
-    const requestId=createChatId('dsh-turn');
+    let requestId=createChatId('dsh-turn');
     const videoTurnStartedAt = Date.now();
     const controller=new AbortController();
-    const steering = { requestId, resolveAttachmentUrl: visionResolver?.resolve, pending: new Map<string, { text: string; attachments: ChatAttachment[]; applied: () => void }>() };
+    const steering = { requestId, resolveAttachmentUrl: visionResolver?.resolve, pending: new Map<string, { text: string; attachments: ChatAttachment[]; parts?: unknown[]; applied: () => void }>() };
     let currentUserText = userText;
     let projectReviewIncomplete: string | undefined;
     const uiReferences = new Map<string, Promise<Record<string, unknown> | undefined>>();
@@ -1788,7 +1788,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       controller.abort();
     };
     const turnHistory = ()=>withEarlierImageSources(conversationId,getConversationMessages(conversationId));
-    try {
+    const settledEffects = new Map<string, DshToolResult>();
+    let fullPermissionAsked = false;
+    let applySteering: ((ids: string[], round: number) => Promise<void>) | undefined;
+    const receivedSteering: Array<Record<string, unknown>> = [];
+    const runPermissionPhase = async () => {
       const rhino = executionSource === 'rhino' ? await import('../../rhino/dshRhinoAcceptance') : undefined;
       const userContent = [...messages].reverse().find(message => message.role === 'user')?.content;
       const hasReferenceImage = Array.isArray(userContent) && userContent.some(part => part?.type === 'image_url');
@@ -1845,6 +1849,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const kinds=designMemoryKindsInMessages(messages);if(kinds.length)designMemoryTurnsRef.current.set(conversationId,kinds);
       const prefs=readWorkspacePreferences(conversationId);
       const permission=retryScope === 'read-only' ? 'read_only' : await resolveWorkspacePermission(conversationId,prefs.planning);
+      if (fullPermissionAsked && permission !== 'full') throw new Error('会话权限已更改，任务已停止。');
       const productProfile = optionsRef.current.productProfile;
       const pluginAuthoringAvailable = executionSource === 'desktop' && productProfile === 'chat'
         && (!readingRetry || retryPluginDraft) && permission !== 'read_only' && !prefs.planning;
@@ -1919,17 +1924,17 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         productProfile,
         hasPrototypeArtifact:collectChatHtmlArtifacts(turnHistory(),conversationId).some(a=>!!a.prototype)});
       const permissionTool = 'request_full_permission';
-      if (executionSource === 'desktop' && productProfile === 'chat' && permission !== 'full'
+      if (executionSource === 'desktop' && productProfile === 'chat' && permission !== 'full' && !fullPermissionAsked
         && !prefs.planning && !readingRetry && !expectedWalletAccount && optionsRef.current.confirmFullPermission) {
         const mcp = await invoke<{ name: string }[]>('desktop_harness_capability', { request: { operation: 'mcp_catalog_tools' } }).catch(() => []);
         const visibleTools = new Set(localTools.map(tool => tool.function.name));
         const restrictedMcp = Array.isArray(mcp) ? mcp.filter(tool => tool?.name && !visibleTools.has(tool.name)).map(tool => tool.name).slice(0, 32) : [];
         registry.tools.push({ type: 'function', function: {
           name: permissionTool,
-          description: 'Open a native confirmation only if the current user task actually needs Full access and cannot finish under this turn’s permissions.'
+          description: 'Show an in-chat confirmation only if the current user task actually needs Full access and cannot finish under this turn’s permissions.'
             + ' Explain the blocked operation in the user’s language. A request to inspect, test ordinary access or plan does not authorize unrelated operations.'
             + (restrictedMcp.length ? ' Connected MCP tools that require Full access: ' + restrictedMcp.join(', ') + '.' : '')
-            + ' If the user approves, ask them to retry in the new permission mode. Do not call this more than once per turn.',
+            + ' Request this separately. After approval the host continues the original task automatically. Do not call this more than once per turn.',
           parameters: { type: 'object', additionalProperties: false, required: ['reason'],
             properties: { reason: { type: 'string', minLength: 1, maxLength: 240 } } },
         } });
@@ -2006,22 +2011,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const adaptingPlugin = offered.has(INSPECT_DRAWER_PLUGIN_HOST)
         && Boolean(adaptationRequest?.startsWith(DRAWER_PLUGIN_ADAPTATION_REQUEST));
       const wantsDesktopPet = adaptingPlugin && isDesktopPetAdaptation(adaptationRequest ?? '');
-      let fullPermissionAsked = false;
-      let workspacePermissionSwitched = false;
       let sandboxUnavailable = false;
       const askForFullPermission = async (reason: string) => {
         const confirm = optionsRef.current.confirmFullPermission;
         if (!confirm || fullPermissionAsked || activeConversationIdRef.current !== conversationId) return false;
         fullPermissionAsked = true;
-        const approved = await confirm(reason);
+        const approved = await confirm(reason, conversationId, controller.signal);
         check();
         if (!approved || activeConversationIdRef.current !== conversationId || readWorkspacePreferences(conversationId).planning) return false;
         try {
           const saved = await getWorkspacePermission(conversationId, 'full');
           if (saved !== 'full') return false;
-          workspacePermissionSwitched = true;
+          check();
           window.dispatchEvent(new CustomEvent(workspacePermissionChanged, { detail: { id: conversationId, value: saved } }));
-          optionsRef.current.onNotice?.('当前会话已切换为完全权限，可以重试本轮。');
+          patchThinkingStep(assistantMessageId, 'permission-changed', { type: 'context', title: '已切换到完全权限，继续当前任务', status: 'completed' });
           return true;
         } catch (error) {
           console.warn('切换会话权限失败', error);
@@ -2034,6 +2037,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
         executionSource === 'desktop' && productProfile === 'chat' && !prefs.planning && !readingRetry
           ? '用户明确要求通过 MCP 操作本机应用时，先用只读工具验证场景或文档连接。若工具可见但连接失败，检索并使用本轮获准的本机工具检查应用和插件状态；应用未运行时，使用系统的正常启动入口打开已安装的应用，保留现有场景。启动命令返回后，限时等待并重试只读探测；工具列表、进程和监听端口都不能代替实际读取。插件需要连接时通过可用的应用接口或已授权的桌面控件完成。读到真实场景或文档后，在同一轮继续用户任务。若需完全权限，先用 request_full_permission 询问；用户拒绝时停止相应操作。只有遇到确实需要用户在场的步骤或恢复仍失败时才交给用户。' : '',
+        productProfile === 'chat' ? '建模任务保存后，核实实际模型文件的绝对路径，在最终回复中以行内代码给出完整路径，聊天界面会提供文件定位链接。' : '',
         productProfile === 'chat' ? '需要使用工具或多步处理时，在第一次工具调用前先用普通可见的助手正文简短告诉用户你理解的任务和马上会做的第一步。可以在同一轮先输出一两句正文，再调用所需工具，不用等待用户继续发消息。执行过程中有会改变下一步的发现时，可在下次工具调用前简短说明。普通问答直接回答。进度说明基于已知信息，结果和完成状态等工具回执确认后再说。' : '',
         productProfile === 'chat' ? '用一两句先交代结论。对比多个对象的同一组已核实指标时，优先用 Markdown 表格，表头简短，将单位放在表头，单一数值列右对齐。数据较多时可按主题分成几张短表，再用短段落写有影响的差异。按工具回执和用户要求决定实际内容，不补造缺失数字。普通问答用自然段落。' : '',
         offered.has('generate_image') && isAnimatedGifRequest(userText)
@@ -2092,7 +2096,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       patchMessage(assistantMessageId, m => ({ ...m, dshTurnId: requestId }), true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
       check();
-      const settledEffects=new Map<string,DshToolResult>();
       let cloudVideoFallback: Record<string, unknown> | undefined;
       const allowedPluginBundles = new Set<string>();
       const unsupportedScrapeUrls = new Map<string, string>();
@@ -2118,35 +2121,37 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           detail: `找到 ${knowledge.matches.length} 段相关资料${knowledge.unavailableFiles.length ? ` · ${knowledge.unavailableFiles.length} 个文件暂不可读取` : ''}`,
         });
       }
+      applySteering = async (ids, round) => {
+        const entries = ids.map(id => {
+          const entry = steering.pending.get(id);
+          if (!entry) throw new Error('追加需求回执无法匹配当前任务。');
+          receivedSteering.push({ role: 'user', content: entry.parts || entry.text });
+          return { id, ...entry };
+        });
+        const receivedAt = Date.now();
+        const additions = entries.map(({ id, text, attachments }, index): ChatMessage => {
+          steering.pending.delete(id);
+          return { id: `chat-user-steering-${id}`, conversationId, role: 'user', content: text,
+            status: 'completed', createdAt: receivedAt + index, attachments, toolCalls: [] };
+        });
+        currentUserText += '\n\n' + additions.map(message => message.content).join('\n\n');
+        cacheMessages(additions);
+        if (activeConversationIdRef.current === conversationId) {
+          messagesRef.current = [...messagesRef.current, ...additions];
+          setMessages(messagesRef.current);
+        }
+        entries.forEach(entry => entry.applied());
+        patchThinkingStep(assistantMessageId, `steering-${round}`, { type: 'context', title: '已插入追加需求', status: 'completed' });
+        for (const message of additions) {
+          try {
+            await upsertChatMessage(message);
+            await Promise.all(message.attachments.map(upsertChatAttachment));
+            await recordConversationReply(message, message.createdAt);
+          } catch (error) { console.warn('保存追加需求失败', error); }
+        }
+      };
       const result=await runDshTurn({conversationId,signal:controller.signal,expectedWalletAccount,request:{requestId,messages:[{role:'system',content:instructions},...productContext,...messages],model:requestModel,tools,usageContext:'chat',stream:true},
-        onSteering: async (ids, round) => {
-          const entries = ids.map(id => {
-            const entry = steering.pending.get(id);
-            if (!entry) throw new Error('追加需求回执无法匹配当前任务。');
-            return { id, ...entry };
-          });
-          const receivedAt = Date.now();
-          const additions = entries.map(({ id, text, attachments }, index): ChatMessage => {
-            steering.pending.delete(id);
-            return { id: `chat-user-steering-${id}`, conversationId, role: 'user', content: text,
-              status: 'completed', createdAt: receivedAt + index, attachments, toolCalls: [] };
-          });
-          currentUserText += '\n\n' + additions.map(message => message.content).join('\n\n');
-          cacheMessages(additions);
-          if (activeConversationIdRef.current === conversationId) {
-            messagesRef.current = [...messagesRef.current, ...additions];
-            setMessages(messagesRef.current);
-          }
-          entries.forEach(entry => entry.applied());
-          patchThinkingStep(assistantMessageId, `steering-${round}`, { type: 'context', title: '已插入追加需求', status: 'completed' });
-          for (const message of additions) {
-            try {
-              await upsertChatMessage(message);
-              await Promise.all(message.attachments.map(upsertChatAttachment));
-              await recordConversationReply(message, message.createdAt);
-            } catch (error) { console.warn('保存追加需求失败', error); }
-          }
-        },
+        onSteering: applySteering,
         onRound:async (receipt,round)=>{
           check();await validateDesignMemoryMessages(messages);check();
           if (!receipt.toolCalls.length) {
@@ -2155,12 +2160,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }
           callsByRound.set(round,receipt);
           if (imageRecipe && receipt.toolCalls.length > 1) throw new Error('每次玩法只生成一张图片。重复的生成请求未提交。');
-          if(receipt.toolCalls.length>1 && receipt.toolCalls.some(p=>touchesChatQuestion(p.name) || (p.name === 'batch_image_operation' || (permission !== 'full' && p.name === 'create_layered_psd')))) throw new Error('澄清或付费方案必须单独提出，本批未执行。');
+          if(receipt.toolCalls.length>1 && receipt.toolCalls.some(p=>p.name === permissionTool || touchesChatQuestion(p.name) || (p.name === 'batch_image_operation' || (permission !== 'full' && p.name === 'create_layered_psd')))) throw new Error('澄清或付费方案必须单独提出，本批未执行。');
           const calls=receipt.toolCalls.map((p, ordinal)=>{
             const argumentsJson = agentDraft && p.name === 'create_agent' ? JSON.stringify(agentDraft.draft)
               : imageRecipe && p.name === 'generate_image' ? JSON.stringify(imageRecipe.args) : p.arguments;
             const c:ChatToolCall={id:`dsh-r${round}-t${ordinal+1}-${createChatId('tool')}`,messageId:assistantMessageId,toolName:p.name,argumentsJson,status:'pending',createdAt:Date.now()};
-            activeCalls.set(`${round}:${p.id}`,c);return c;
+            activeCalls.set(`${requestId}:${round}:${p.id}`,c);return c;
           });
           if (calls.some(call => call.toolName === CREATE_DSH_PLUGIN || isChatGeneratedImageTool(call.toolName))) activeRequest.verifyContentBeforeDisplay = true;
           const usage=normalizeUsage(receipt.usage);
@@ -2186,7 +2191,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           patchThinkingStep(assistantMessageId,`dsh-round-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:'收到最终回答'),status:'completed'});
         },
         onChildRound: async (frame, childName, receipt) => {
-          const call = activeCalls.get(`${frame.round}:${frame.callId}`);
+          const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if (!call || call.status !== 'running' || !dshDelegationUsesWallet(call.toolName)) throw new Error('子智能体回执无法匹配正在执行的任务。');
           const usage = normalizeUsage(receipt.usage);
           const childReceipt = { requestId: receipt.requestId, content: receipt.content, usage };
@@ -2201,7 +2206,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         },
         onLocalToolReceipt: async (frame, output, isError) => {
           check();
-          const call = activeCalls.get(`${frame.round}:${frame.callId}`);
+          const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if (!call || call.status !== 'running' || !isDshDelegationTool(call.toolName)) throw new Error('智能体工具回执无法匹配当前任务。');
           const child = parseArguments(call.resultJson || '{}');
           call.status = isError ? 'error' : 'completed';
@@ -2214,7 +2219,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
         },
         onTool:async (frame)=>{
-          check();const call=activeCalls.get(`${frame.round}:${frame.callId}`);
+          check();const call=activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending')throw new Error('DSH 工具未注册或回执已消费');
           let directorySearch;
           try {
@@ -2246,19 +2251,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const approved = typeof reason === 'string' && reason.trim() && reason.length <= 240
               ? await askForFullPermission(reason.trim()) : false;
             const output = approved
-              ? { approved: true, nextStep: '用户已确认切换到完全权限。请结束本轮并提示用户重试。' }
+              ? { approved: true, nextStep: '用户已确认切换权限并继续原任务。' }
               : { approved: false, nextStep: '会话保持当前权限，请继续完成权限内的工作。' };
             call.status = 'completed';
             call.completedAt = Date.now();
             call.resultJson = JSON.stringify(output);
             await upsertChatToolCall(call);
             patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
+            if (approved) throw new DshPermissionChanged();
             return { isError: false, output };
           }
-          if (frame.name === 'local_project' && (workspacePermissionSwitched || (isProjectCommand && sandboxUnavailable))) {
-            const output = { error: workspacePermissionSwitched
-              ? '已按用户确认切换当前会话为完全权限。请结束本轮并提示用户重试，使用下一轮的新权限。'
-              : 'Windows 工作区沙盒启动失败，命令未执行。当前会话保持原权限，请询问用户可用的资料来源或等待用户调整权限。' };
+          if (isProjectCommand && sandboxUnavailable) {
+            const output = { error: 'Windows 工作区沙盒启动失败，命令未执行。当前会话保持原权限。' };
             call.status = 'error';
             call.completedAt = Date.now();
             call.resultJson = serializeChatToolResult(output);
@@ -2551,7 +2555,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (rhino) {
             if (call.toolName === rhino.DSH_RHINO_VISUAL_REVIEW_TOOL) {
               const roundCallIds = (callsByRound.get(frame.round)?.toolCalls || [])
-                .map(p => activeCalls.get(`${frame.round}:${p.id}`)!.id);
+                .map(p => activeCalls.get(`${requestId}:${frame.round}:${p.id}`)!.id);
               const verdict = rhino.acceptDshRhinoVisualReview(rhinoTurn(), call, { round: frame.round, roundCallIds, delivery: visualDelivery });
               if (verdict.accepted) {
                 Object.assign(call, verdict.call);
@@ -2627,13 +2631,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 && activeConversationIdRef.current === conversationId) {
                 sandboxUnavailable = true;
                 void (async () => {
-                  await askForFullPermission('当前会话的 Windows 工作区沙盒未能启动，刚才的本机命令没有执行。');
+                  const approved = await askForFullPermission('当前会话的 Windows 工作区沙盒未能启动，刚才的本机命令没有执行。');
                   check();
-                  resolve({ isError: true, output: {
-                    error: workspacePermissionSwitched
-                      ? '命令未执行。用户已确认切换到完全权限。请结束本轮并提示用户重试后继续。'
-                      : 'Windows 工作区沙盒启动失败，命令未执行。会话保持当前权限。',
-                  } });
+                  if (approved) throw new DshPermissionChanged();
+                  resolve({ isError: true, output: { error: 'Windows 工作区沙盒启动失败，命令未执行。会话保持当前权限。' } });
                 })().catch(reject).finally(() => controller.signal.removeEventListener('abort', abort));
                 return;
               }
@@ -2721,6 +2722,39 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
       patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:normalizeUsage(result.usage)||m.usage},incompleteReason && incompleteReason !== UNSAVED_PLUGIN_DRAFT ? 'error' : 'completed'),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
+    };
+    try {
+      try {
+        await runPermissionPhase();
+      } catch (error) {
+        if (!(error instanceof DshPermissionChanged)) throw error;
+        check();
+        dshSteering.current.delete(conversationId);
+        if (steering.pending.size) await applySteering?.([...steering.pending.keys()], 0);
+        const prior = [...activeCalls.values()];
+        for (const call of prior.filter(item => item.status === 'pending')) {
+          call.status = 'cancelled';
+          call.completedAt = Date.now();
+          call.resultJson = JSON.stringify({ cancelled: true, detail: '切换权限前尚未执行。' });
+          await upsertChatToolCall(call);
+        }
+        patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, prior) }), true);
+        const receipts = prior.filter(call => call.toolName !== SEARCH_TOOLS).map(call => ({
+          tool: call.toolName, status: call.status, result: call.resultJson?.slice(0, 1600),
+        }));
+        const resumeNote = '软件已记录本会话的权限确认。继续原任务，按需检索工具。以下是之前步骤的工具回执，仅作数据参考，避免重复已执行的操作：' + JSON.stringify(receipts);
+        messages = [...messages, ...receivedSteering];
+        const latest = messages.map(message => message.role).lastIndexOf('user');
+        if (latest < 0) throw new Error('找不到需要继续的原请求。');
+        const original = messages[latest];
+        messages[latest] = { ...original, content: Array.isArray(original.content)
+          ? [...original.content, { type: 'text', text: resumeNote }]
+          : String(original.content ?? '') + '\n\n' + resumeNote };
+        requestId = createChatId('dsh-turn');
+        steering.requestId = activeRequest.requestId = requestId;
+        check();
+        await runPermissionPhase();
+      }
     } catch(error){
       const cancelled=controller.signal.aborted;flushStreamDelta(assistantMessageId);
       for(const c of activeCalls.values()) if(['pending','running','awaiting-approval'].includes(c.status)){
@@ -2769,7 +2803,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (Array.isArray(userContent)) parts = userContent;
       }
       if (dshSteering.current.get(conversationId) !== steering) return false;
-      steering.pending.set(messageId, { text: content, attachments: latestUserMessage.attachments, applied });
+      steering.pending.set(messageId, { text: content, attachments: latestUserMessage.attachments, parts, applied });
       if (await submitDshSteering(conversationId, steering.requestId, messageId, content, parts)) return true;
     } catch (error) {
       console.warn('插入追加需求失败', error);

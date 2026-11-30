@@ -118,7 +118,7 @@ pub async fn github_skills_request(
         match request {
             Request::List => serde_json::to_value(service.store.list()?).map_err(|e| e.to_string()),
             Request::Inspect { source } => {
-                serde_json::to_value(service.store.inspect(&remote()?, source, &cancel)?)
+                serde_json::to_value(remote()?.inspect(&service.store, source, &cancel)?)
                     .map_err(|e| e.to_string())
             }
             Request::Install {

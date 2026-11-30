@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Github, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { inspectGithubSkills, installGithubSkill, manageGithubSkill, refreshGithubSkills, type GithubSkillInspection, type GithubSkillPackage, type InstalledGithubSkill } from '../skills/githubSkillClient';
 import { selectChatSkill } from '../skills/chatSkills';
+import { selectDshSkill } from '../skills/dshSelectedSkill';
 
 export const compatibilityLabel = (level: string) => ({ chat_compatible: '可用于 Chat（工具仍需逐项校验）', methodology_only: '方法论可用，部分步骤不支持', dependencies_missing: '部分步骤需检查（旧版分析）', scripts_not_executed: '资料可用；脚本步骤未执行', mcp_review: '提及 MCP，需核对具体工具' })[level] || '兼容性未知';
 export function GithubSkillDetails({ value }: { value: GithubSkillPackage }) {
@@ -58,7 +59,7 @@ export function GithubSkillManager({ conversationId, selectedId, onChange, open,
     if (result.commit === p.package.commit) { setInspection(null); setNotice('当前已是该 ref 的最新版本。固定 commit ref 不会跟随分支更新。'); return; }
     setAction('update'); setInspection(result); onOpenChange(true);
   });
-  if (!open && !list.length && !inspection && !busy && !error && !notice) return null;
+  if (!open && !inspection && !busy && !error && !notice) return null;
   return <section className="github-skills" aria-label="GitHub 技能管理">
     {open && <form className="github-skills__source" onSubmit={event => {
       event.preventDefault();
@@ -83,7 +84,7 @@ export function GithubSkillManager({ conversationId, selectedId, onChange, open,
           {action === 'update' && previous && <p>旧版本 {previous.commit.slice(0, 12)} → {p.commit.slice(0, 12)}；新增/改动 {changed} 个，删除 {previous.files.filter(f => !p.files.some(n => n.path === f.path)).length} 个文件。旧版保留可回退。</p>}
           <button type="button" className="is-primary" disabled={!!busy} onClick={() => void install(p)}>{action === 'update' ? '确认更新…' : '确认安装…'}</button></article>;
       })}</div>}
-    {list.length > 0 && <div className="github-skills__installed">
+    {open && list.length > 0 && <div className="github-skills__installed">
       <h3>GitHub 技能</h3>
       {list.map(p => {
         const expanded = detail === p.package.id;
@@ -95,7 +96,7 @@ export function GithubSkillManager({ conversationId, selectedId, onChange, open,
               <span><strong>{p.package.name}</strong><small>{p.enabled ? '已启用' : '已禁用'} · {p.package.commit.slice(0, 12)}</small></span>
               <ChevronDown size={12} aria-hidden="true" />
             </button>
-            <button type="button" aria-pressed={selected} disabled={!!busy || !p.enabled} onClick={() => { selectChatSkill(conversationId, p.package.id); onChange(); }}>{selected ? '本会话选用' : '本会话使用'}</button>
+            <button type="button" aria-pressed={selected} disabled={!!busy || !p.enabled} onClick={() => { selectDshSkill(conversationId); selectChatSkill(conversationId, p.package.id); onChange(); }}>{selected ? '本会话选用' : '本会话使用'}</button>
           </div>
           {expanded && <>
             <GithubSkillDetails value={p.package} />

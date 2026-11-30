@@ -506,10 +506,10 @@
 .workbench-history-menu__surface,
 .workbench-history-dialog {
   box-sizing: border-box;
-  color: var(--foreground);
-  background: var(--surface);
-  border: var(--ui-stroke) solid var(--drawer-border);
-  font: var(--workbench-regular) var(--workbench-body)/1.45 var(--workbench-font);
+  color: var(--foreground, var(--chat-text, CanvasText));
+  background-color: var(--surface, var(--chat-raised, Canvas));
+  border: var(--ui-stroke, 1px) solid var(--drawer-border, var(--chat-border, #d7d7db));
+  font: var(--workbench-regular, 400) var(--workbench-body, 13px)/1.45 var(--workbench-font, system-ui, sans-serif);
 }
 .workbench-history-menu {
   position: fixed;
@@ -529,7 +529,7 @@
   max-width: calc(100vw - 16px);
   max-height: calc(100dvh - 16px);
   margin: 0;
-  padding: var(--ui-inset-menu);
+  padding: var(--ui-inset-menu, 4px);
   overflow-y: auto;
   scrollbar-width: thin;
   border-radius: var(--ui-radius-card);
@@ -544,6 +544,8 @@
   background: var(--drawer-border-soft);
 }
 .workbench-history-menu__item {
+  font: inherit;
+  color: inherit;
   display: flex;
   gap: 8px;
   align-items: center;
