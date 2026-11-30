@@ -8,6 +8,7 @@ import { chatPluginInstallAttachments, chatPluginInstallTool, installChatPlugin,
 import { callProjectTerminal, projectTerminalTool } from '../tools/dshProjectTerminal';
 import { ChatCloudVideoFailed, LOCAL_VIDEO, LOCAL_VIDEO_FALLBACK, localVideoInstructions, localVideoTool, videoExecutionPreference } from '../tools/chatLocalVideo';
 import { prepareImageRecipe, readImageRecipeDraft } from './dshImageRecipe';
+import { prepareMcpDirectory, resolveMcpDirectory, MAX_TURN_TOOLS, MCP_DIRECTORY } from '../tools/chatMcpDirectory';
 import { assertDshToolCallOffered, buildDshProductRegistry } from '../tools/dshProductRegistry';
 import { discoverDshOfficeTools, discoverDshProjectSkill, executeDshOfficeTool, isDshOfficeTool, loadDshProjectSkill } from '../tools/dshWorkspaceTools';
 import { isDshCanvasPluginEnabled } from '../tools/dshCanvasPlugins';
@@ -1996,8 +1997,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       if (videoExecutionPreference(userText) === 'local') tools = tools.filter(tool => tool.function.name !== 'generate_video');
       if (imageRecipe) tools = tools.filter(tool => tool.function.name === 'generate_image');
-      if (tools.length > 100) {
-        let pluginSlots = 100 - tools.filter(tool => !isDshInstalledPluginTool(tool.function.name)).length;
+      const mcpDirectory = prepareMcpDirectory(tools);
+      tools = mcpDirectory.tools;
+      if (tools.length > MAX_TURN_TOOLS) {
+        let pluginSlots = MAX_TURN_TOOLS - tools.filter(tool => !isDshInstalledPluginTool(tool.function.name)).length;
         tools = tools.filter(tool => !isDshInstalledPluginTool(tool.function.name) || pluginSlots-- > 0);
       }
       const offered=new Set(tools.map(t=>t.function.name));
@@ -2215,11 +2218,23 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         onTool:async (frame)=>{
           check();const call=activeCalls.get(`${frame.round}:${frame.callId}`);
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending')throw new Error('DSH 工具未注册或回执已消费');
+          let directorySearch;
           try {
-            assertDshToolCallOffered(tools, frame.name, JSON.parse(frame.arguments));
+            const args = JSON.parse(frame.arguments);
+            assertDshToolCallOffered(tools, frame.name, args);
+            if (frame.name === MCP_DIRECTORY) {
+              const entry = resolveMcpDirectory(mcpDirectory.catalog, args);
+              if (entry.name) {
+                // Keep the actual MCP name on the persisted call and use normal dispatch and live permissions.
+                call.toolName = entry.name;
+                call.argumentsJson = JSON.stringify(entry.args);
+              } else {
+                directorySearch = entry.output;
+              }
+            }
           } catch (error) {
-            if (frame.name !== LOCAL_COMPUTER) throw error;
-            const output = { error: error instanceof Error ? error.message : String(error), nextStep: '命令未执行。请修正参数后继续。' };
+            if (frame.name !== LOCAL_COMPUTER && frame.name !== MCP_DIRECTORY) throw error;
+            const output = { error: error instanceof Error ? error.message : String(error), nextStep: '请修正工具参数后继续。' };
             call.status = 'error';
             call.completedAt = Date.now();
             call.resultJson = JSON.stringify(output);
@@ -2227,6 +2242,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
             return { isError: true, output };
+          }
+          if (directorySearch) {
+            call.status = 'completed';
+            call.completedAt = Date.now();
+            call.resultJson = serializeChatToolResult(directorySearch);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
+            return { isError: false, output: directorySearch };
           }
           const isProjectCommand = frame.name === 'local_project' && parseArguments(frame.arguments).operation === 'run';
           if (frame.name === permissionTool) {

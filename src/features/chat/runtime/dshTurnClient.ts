@@ -271,8 +271,12 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
   const { requestId, model, tools, usageContext, toolChoice, reasoningEffort } = request;
   const toolFree = usageContext === 'canvas_text_agent' || usageContext === 'prompt_optimization';
   if (!id(conversationId) || !id(requestId) || (!toolFree && usageContext !== 'chat' && usageContext !== 'system_internal')) throw protocolError('invalid turn scope');
-  if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 200
-    || !Array.isArray(tools) || tools.length > 100 || (toolFree && tools.length !== 0)) throw protocolError('invalid request message/tool count');
+  if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 200) {
+    throw protocolError('invalid message count：请求需要 1 至 200 条消息。');
+  }
+  if (!Array.isArray(tools) || tools.length > 100 || (toolFree && tools.length !== 0)) {
+    throw protocolError('invalid tool count：' + (toolFree ? '此请求需要使用无工具模式。' : '单次请求最多可提交 100 项工具定义。'));
+  }
   if (activeRequests.has(requestId)) throw protocolError('request is already active');
   const messages = usageContext === 'canvas_text_agent' && preservePreparedMessages === true
     ? request.messages : protectChatProviderRequest(request).messages;

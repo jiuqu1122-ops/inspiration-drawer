@@ -67,6 +67,7 @@ let directory: string, root: Root | undefined, hook: ReturnType<typeof useChatRu
 let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
+let mcpNames: string[];
 let workspaceSandboxUnavailable: boolean;
 let nativePermission: 'workspace' | 'full';
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
@@ -104,7 +105,7 @@ beforeEach(async () => {
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
-  nativePermission = 'workspace';
+  nativePermission = 'workspace'; mcpNames = [];
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
   searchResponses.length = 0;
@@ -181,7 +182,13 @@ beforeEach(async () => {
         const { operation: op, planning, goal } = args.request as { operation: string; planning?: boolean; goal?: string };
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
-        if (op === 'mcp_tools' || op === 'mcp_catalog_tools') return [];
+        if (op === 'mcp_tools' || op === 'mcp_catalog_tools') {
+          return mcpNames.map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
+        }
+        if (op === 'mcp_call') {
+          expect(args.request).toMatchObject({ name: 'mcp__blender__get_scene_info', args: {} });
+          return { objectCount: 3 };
+        }
         if (op === 'github_public_files') return { files: [{ path: 'README.md', status: 200,
           url: 'https://raw.githubusercontent.com/example/project/HEAD/README.md', content: 'Verified source' }] };
         if (op === 'automation_save') return { id: 'saved-fixture', status: 'enabled', nextAt: '2026-12-01T01:00:00.000Z' };
@@ -337,6 +344,42 @@ async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, 
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
+    nativePermission = 'full';
+    mcpNames = Array.from({ length: 120 }, (_, i) => 'mcp__fixture__tool_' + i);
+    const name = 'mcp__blender__get_scene_info';
+    mcpNames.push(name);
+    await renderRuntime('chat');
+    const turn = await start('请用 Blender MCP 查看场景。');
+    expect(turn.t.request.tools.length).toBeLessThanOrEqual(100);
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'finish_task' }) }));
+    const request = (id: string, round: number, args: Record<string, unknown>, failed = false) =>
+      toolReply(turn.t, round, call(id, 'connected_mcp', args), failed);
+    expect(await request('discover', 1, { operation: 'search', query: 'BLENDER' })).toMatchObject({
+      total: 1, tools: [{ name, parameters: { type: 'object' } }],
+    });
+    expect(await request('next-page', 2, { operation: 'search', query: 'fixture', offset: 115 })).toMatchObject({
+      total: 120, nextOffset: null, tools: expect.arrayContaining([expect.objectContaining({ name: 'mcp__fixture__tool_119' })]),
+    });
+    expect(await request('unknown', 3, { operation: 'call', name: 'mcp__unknown__tool', args: {} }, true)).toHaveProperty('error');
+    expect(await request('scene', 4, { operation: 'call', name, args: {} })).toMatchObject({ objectCount: 3 });
+    nativePermission = 'workspace';
+    await request('after-downgrade', 5, { operation: 'call', name, args: {} }, true);
+    expect(argsFor('desktop_harness_capability').filter(row => (row.request as { operation: string }).operation === 'mcp_call')).toHaveLength(1);
+    await complete(turn, 6, '已查询场景。');
+  });
+
+  it('offers a small connected catalog directly in a full-access chat', async () => {
+    nativePermission = 'full';
+    const name = 'mcp__blender__get_scene_info';
+    mcpNames = [name];
+    await renderRuntime('chat');
+    const turn = await start('查看 Blender 场景。');
+    expect(turn.t.request.tools).not.toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'connected_mcp' }) }));
+    await toolReply(turn.t, 1, call('scene', name, {}));
+    await complete(turn, 2, '已查询场景。');
+  });
+
   it('continues a local computer turn after invalid arguments and forwards a corrected command exactly once', async () => {
     nativePermission = 'full';
     await renderRuntime('chat');

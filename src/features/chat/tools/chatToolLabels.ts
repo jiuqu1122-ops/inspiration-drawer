@@ -12,6 +12,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   todo_write: '更新任务清单',
   local_project: '本地项目',
   local_computer: '本机操作',
+  connected_mcp: '查找已连接的 MCP 工具',
   desktop_control: '电脑操作',
   rhino_get_context: '读取 Rhino 上下文',
   rhino_reference_fidelity_assessment: '验收模型并规划完善',
