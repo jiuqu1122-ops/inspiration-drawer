@@ -3,6 +3,8 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
 import { moduleServices } from './workbench-module-api.mjs';
 
+import { holoViews, parseThemeViews, renderThemeDocument } from './theme-components.mjs';
+
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/i;
 const identifier = /^[a-z][\w-]{0,63}$/i;
 const plain = (value, limit) => typeof value === 'string' && Boolean(value.trim()) && value.length <= limit && !value.includes('\0');
@@ -20,10 +22,10 @@ function parsePetMotion(motion) {
   const { file, frames = 1, columns = frames, fps = 12 } = motion;
   const parts = typeof file === 'string' ? file.split('/') : [];
   if (!parts.length || file.length > 200 || parts.some(part => !part || part === '.' || part === '..' || /[\\:\x00-\x1f]/u.test(part))
-    || !/\.(png|gif|webp)$/i.test(file)
+    || !/\.(png|gif|webp|webm)$/i.test(file)
     || !Number.isInteger(frames) || frames < 1 || frames > 1024
     || !Number.isInteger(columns) || columns < 1 || columns > frames || !Number.isInteger(fps) || fps < 1 || fps > 60
-    || (frames > 1 && !/\.png$/i.test(file))) throw new Error('桌宠只接受包内 PNG、GIF、WebP 和有效的 PNG 帧参数。');
+    || (frames > 1 && !/\.png$/i.test(file))) throw new Error('桌宠只接受包内 PNG、GIF、WebP、WebM 和有效的 PNG 帧参数。');
   return { file, frames, columns, fps };
 }
 
@@ -60,18 +62,20 @@ async function readPetMotion(root, motion) {
     }
     if (offset !== size) throw new Error('桌宠动画文件正在更新，请重试。');
     const bytes = buffer.subarray(0, offset);
-    const mime = bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ? 'png'
+    const webm = bytes.subarray(0, 4).equals(Buffer.from('1a45dfa3', 'hex'))
+      && bytes.subarray(4, 256).includes(Buffer.from('4282847765626d', 'hex'));
+    const mime = webm ? 'webm' : bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ? 'png'
       : ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6)) ? 'gif'
         : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'webp' : '';
     if (!mime || mime !== motion.file.split('.').at(-1).toLowerCase()) throw new Error('桌宠动画文件的实际格式与扩展名不符。');
-    return { url: 'data:image/' + mime + ';base64,' + bytes.toString('base64'),
+    return { url: ('data:' + (webm ? 'video/' : 'image/')) + mime + ';base64,' + bytes.toString('base64'),
       frames: motion.frames, columns: motion.columns, fps: motion.fps };
   } finally { await file.close(); }
 }
 
 export function parseDrawerExtension(value) {
   if (value === undefined) return null;
-  if (!object(value) || value.version !== 1 || Object.keys(value).some(key => !['version', 'observeTool', 'reviewTool', 'entries', 'chatStatus', 'workbenchModules', 'desktopPet', 'desktopChat', 'moduleApi'].includes(key))) {
+  if (!object(value) || value.version !== 1 || Object.keys(value).some(key => !['version', 'observeTool', 'reviewTool', 'entries', 'chatStatus', 'workbenchModules', 'desktopPet', 'desktopChat', 'moduleApi', 'themeViews'].includes(key))) {
     throw new Error('插件的 dsh.drawer 扩展声明版本或字段无效。');
   }
   for (const tool of [value.observeTool, value.reviewTool]) {
@@ -103,8 +107,9 @@ export function parseDrawerExtension(value) {
   const moduleApi = value.moduleApi ?? [];
   if (!Array.isArray(moduleApi) || moduleApi.some(scope => !moduleApiScopes.includes(scope))
     || new Set(moduleApi).size !== moduleApi.length) throw new Error('原生接口申请包含未知或重复模块。');
+  const themeViews = parseThemeViews(value.themeViews);
   const desktopPet = parseDesktopPet(value.desktopPet);
-  return { version: 1, observeTool: value.observeTool, reviewTool: value.reviewTool,
+  return { version: 1, ...(themeViews && { themeViews }), observeTool: value.observeTool, reviewTool: value.reviewTool,
     entries: rows.map(row => ({ id: row.id, label: row.label.trim(), placement: row.placement,
       ...(row.panel ? { panel: row.panel } : { prompt: row.prompt.trim() }) })),
     ...(modules.length > 0 && { workbenchModules: modules.map(({ module, panel }) => ({ module, panel })) }),
@@ -114,6 +119,12 @@ export function parseDrawerExtension(value) {
     ...(chatStatus && { chatStatus: { label: chatStatus.label.trim(), phrases: chatStatus.phrases.map(phrase => phrase.trim()) } }) };
 }
 
+export function manifestDrawerExtension(manifest) {
+  const fallback = manifest.name === 'dsh-theme-holo' && manifest.version === '1.0.10'
+    ? { version: 1, themeViews: holoViews } : undefined;
+  return parseDrawerExtension(manifest.dsh?.drawer ?? fallback);
+}
+
 export function summarizeDrawerExtension(extension, client) {
   const labels = { sidebar: '工作区右栏', composer: '聊天输入区', menu: '添加与命令菜单', rail: '主侧栏' };
   const nativeEntries = extension?.entries.map(row => ({ label: row.label, location: labels[row.placement] })) ?? [];
@@ -121,7 +132,7 @@ export function summarizeDrawerExtension(extension, client) {
   return { nativeEntries, callbacks, ...(extension?.desktopPet && { desktopPet: extension.desktopPet.label }),
     ...(extension?.workbenchModules && { workbenchModules: extension.workbenchModules }),
     ...(extension?.moduleApi && { moduleApi: extension.moduleApi }),
-    ...(extension?.desktopChat && { desktopChat: true }), ...(extension?.chatStatus && { chatStatus: extension.chatStatus.label }), ...(client && { clientLocation: 'DSH 插件窗口。原生聊天的入口以此处声明为准。' }) };
+    ...(extension?.desktopChat && { desktopChat: true }), ...(extension?.chatStatus && { chatStatus: extension.chatStatus.label }), ...(extension?.themeViews ? { clientLocation: '主窗口主题组件，可在设置 → 外观中选择。' } : client && { clientLocation: 'DSH 插件窗口。原生聊天的入口以此处声明为准。' }) };
 }
 
 async function readJson(path, bytes) {
@@ -153,7 +164,7 @@ export function createDrawerExtensions(profileDir) {
       try {
         const manifest = await readJson(join(profileDir, 'node_modules', name, 'package.json'), 256_000);
         if (manifest.name !== name || manifest.version !== version) return null;
-        const extension = parseDrawerExtension(manifest.dsh?.drawer);
+        const extension = manifestDrawerExtension(manifest);
         if (!extension) return null;
         const callbackEnabled = grants.some(row => row?.name === name && row.version === version);
         return { ...extension, name, version, callbackEnabled,
@@ -219,7 +230,14 @@ export function createDrawerExtensions(profileDir) {
     return { enabled };
   }
 
-  return { installed, setGrant, readDesktopPet, setDesktopChatGrant, setModuleGrant };
+  async function themeDocument(ctx, { name, version, slot }) {
+    const row = (await installed(ctx)).find(item => item.name === name && item.version === version);
+    if (!row?.themeViews || !Object.hasOwn(row.themeViews, slot)) throw new Error('该主题组件未启用。');
+    const root = await realpath(join(profileDir, 'node_modules', row.name));
+    return renderThemeDocument(root, row.themeViews[slot], name === 'dsh-theme-holo' && version === '1.0.10');
+  }
+
+  return { installed, themeDocument, setGrant, readDesktopPet, setDesktopChatGrant, setModuleGrant };
 }
 
 export async function runDrawerCallbacks(extensions, tools, request, execute) {

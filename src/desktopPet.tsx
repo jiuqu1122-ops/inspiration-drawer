@@ -7,7 +7,7 @@ import { APP_ICON_URL } from './app/appBrand';
 import type { DesktopPet, PetMotion } from './features/drawer/desktopPetTypes';
 import './desktopPet.css';
 
-function Sprite({ motion, once }: { motion: PetMotion; once: boolean }) {
+function Sprite({ motion, once, onEnd }: { motion: PetMotion; once: boolean; onEnd: () => void }) {
   const [frame, setFrame] = useState(0);
   useEffect(() => {
     if (motion.frames === 1 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -21,6 +21,9 @@ function Sprite({ motion, once }: { motion: PetMotion; once: boolean }) {
     request = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(request);
   }, [motion, once]);
+  if (motion.url.startsWith('data:video/webm;')) {
+    return <video src={motion.url} autoPlay muted playsInline loop={!once} onEnded={onEnd} onError={onEnd} />;
+  }
   if (motion.frames === 1) return <img src={motion.url} alt="" draggable={false} />;
   const rows = Math.ceil(motion.frames / motion.columns);
   return <span className="desktop-pet__sprite" style={{
@@ -73,10 +76,12 @@ function DesktopPetWindow() {
   useEffect(() => {
     if (!playing) return;
     const motion = pet?.active;
+    if (motion?.url.startsWith('data:video/webm;')) return;
     const duration = motion && motion.frames > 1 ? motion.frames / motion.fps * 1000 : motion ? 2000 : 420;
     const timer = window.setTimeout(() => setPlaying(false), duration);
     return () => window.clearTimeout(timer);
   }, [playing, pet]);
+  useEffect(() => { if (activity.busy) setPlaying(false); }, [activity.busy]);
   useEffect(() => { if (expanded) focusInput.current?.focus(); }, [expanded]);
   useEffect(() => { if (log.current) log.current.scrollTop = log.current.scrollHeight; }, [messages, sending, expanded]);
   async function toggle(expanded: boolean) {
@@ -119,7 +124,7 @@ function DesktopPetWindow() {
         if (event.detail === 0) void toggle(!expanded);
         press.current = undefined;
       }}>
-      {motion ? <Sprite key={revision + ':' + activeMotion} motion={motion} once={activeMotion && !activity.busy} />
+      {motion ? <Sprite key={revision + ':' + activeMotion} motion={motion} once={activeMotion && !activity.busy} onEnd={() => setPlaying(false)} />
         : <img className={'desktop-pet__lamp' + (playing ? ' desktop-pet__lamp--active' : '')} src={APP_ICON_URL} alt="" draggable={false} />}
     </button>
     {expanded ? <section className="desktop-pet__chat" aria-label="桌宠聊天">

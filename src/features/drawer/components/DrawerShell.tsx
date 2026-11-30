@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clamp } from '../../common';
 import { APP_DISPLAY_NAME, APP_ICON_URL } from '../../../app/appBrand';
 import { DrawerAssetWindow } from './DrawerAssetWindow';
+import { ThemeView, ThemeViewProvider } from './WorkbenchThemeViews';
 import { DrawerMain } from './DrawerMain';
 import { DrawerSidebar, type DrawerSidebarScope } from './DrawerSidebar';
 import { useWorkbenchWindowMaximized, WorkbenchRail, WorkbenchWindowControls, WorkbenchWindowResizeHandles, workbenchModules, type WorkbenchPage, type WorkbenchPanel } from './WorkbenchRail';
@@ -539,6 +540,9 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
             </header>}
 {floatingDrawer && modulePolicy('drawer') === 'builtin' && <DrawerAssetWindow initialFolder={activeFolderId} onClose={() => setFloatingDrawer(false)}
               onExpand={id => { if (openModule('drawer')) scope.setActiveFolderId(id); }}/>}
+<ThemeViewProvider extensions={isLicenseGateActive || snipMode.active ? [] : nativeExtensions}>
+<ThemeView slot="intro" />
+{page === 'chat' && !showSettings && <ThemeView slot="logo" />}
 <WorkbenchRail
               modules={sidebarModules} activeModule={activeModule}
               page={page} panel={panel} docked={sidebarExpanded} onPanelChange={setPanel} onNavigate={next => {
@@ -627,6 +631,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
 />
 </WorkbenchModuleConfiguration.Provider>
 </WorkbenchPluginAdaptation.Provider>
+</ThemeViewProvider>
         </div>
 </>
   );

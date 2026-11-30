@@ -5,6 +5,8 @@ import type { CloudAccountSummary } from '../../../types/license';
 import { formatCreditAmount } from '../../cloudCreditUsage';
 import { formatCompactChineseTokens, getDisplayMembershipQuotas } from '../../canvas/components/CanvasAccountStatus';
 
+import { ThemeView } from './WorkbenchThemeViews';
+
 type AccountAction = {
   label: string;
   icon: LucideIcon;
@@ -20,10 +22,11 @@ export type WorkbenchAccountMenuOptions = {
   actions: AccountAction[];
 };
 
-function WorkbenchRailPopover({ label, title, trigger, children, onOpen }: {
+function WorkbenchRailPopover({ label, title, trigger, children, onOpen, profile }: {
   label: string;
   title: string;
   trigger: ReactNode;
+  profile?: boolean;
   children: (close: () => void) => ReactNode;
   onOpen: () => void;
 }) {
@@ -81,6 +84,7 @@ function WorkbenchRailPopover({ label, title, trigger, children, onOpen }: {
           event.currentTarget.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
         }
       }}>
+      {open && profile && <ThemeView slot="profile" />}
       {children(() => menuRef.current?.hidePopover())}
     </div>
   </>;
@@ -89,8 +93,8 @@ function WorkbenchRailPopover({ label, title, trigger, children, onOpen }: {
 export function WorkbenchAccountMenu({ name, initial, membership, actions, onOpen }: WorkbenchAccountMenuOptions & {
   onOpen: () => void;
 }) {
-  return <WorkbenchRailPopover label="账户菜单" title={name} onOpen={onOpen}
-    trigger={<span className="workbench-rail__avatar">{initial}</span>}>
+  return <WorkbenchRailPopover profile label="账户菜单" title={name} onOpen={onOpen}
+    trigger={<span className="workbench-rail__avatar">{initial}<ThemeView slot="avatar" /></span>}>
     {close => <>
       <header className="workbench-account-menu__identity">
         <span className="workbench-rail__avatar" aria-hidden="true">{initial}</span>

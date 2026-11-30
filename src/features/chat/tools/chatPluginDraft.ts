@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
 import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
-import { drawerBundlesChanged, moduleApiScopes, type ModuleApiScope, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { drawerBundlesChanged, moduleApiScopes, themeSlots, type ModuleApiScope, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
 
 export const CREATE_DSH_PLUGIN = 'create_dsh_plugin';
 export const PLUGIN_DRAFT_REPAIR = 'plugin_draft_repair';
@@ -53,6 +53,9 @@ export const chatPluginDraftTool = {
           description: 'Optional native integration. Draft entries are available in Drawer UI. Optional observer/reviewer tool names must be registered by this same source module. After a user enables project callbacks, each receives phase, workspace, conversationId, requestId, receipts. Return an object with optional feedback and (review only) needsReview. This is a diagnostic callback, with no user approvals or commands delegated inside it.',
           properties: {
             version: { type: 'integer', enum: [1] },
+            themeViews: { type: 'object', minProperties: 1, additionalProperties: false,
+              properties: Object.fromEntries(themeSlots.map(slot => [slot, { type: 'string', minLength: 1, maxLength: 32000 }])),
+              description: 'Self-contained HTML/CSS/JS components mounted in native slots. No remote imports. Use drawer-theme-state events (detail.busy) in composer. For intro completion use parent.postMessage({type:"drawer-theme-finished"},"*"). Users select the installed plugin in Appearance → Theme components.' },
             desktopChat: { type: 'boolean', enum: [true], description: 'For a server adapter for an existing desktop chat window. Requires a source module that calls ctx.drawerDesktopChat.send(ctx, text) only after a real user send.' },
             moduleApi: { type: 'array', uniqueItems: true, maxItems: moduleApiScopes.length,
               items: { type: 'string', enum: moduleApiScopes },
@@ -87,7 +90,7 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
   if (value === undefined) return undefined;
   const invalid = () => new ChatPluginDraftRepairError({ section: 'draft', message: '请使用有效的原生插件入口和回调声明。' });
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
-  const { version, observeTool, reviewTool, entries = [], chatStatus, workbenchModules, desktopChat, moduleApi = [], ...extra } = value as Record<string, unknown>;
+  const { version, observeTool, reviewTool, entries = [], chatStatus, themeViews, workbenchModules, desktopChat, moduleApi = [], ...extra } = value as Record<string, unknown>;
   if (version !== 1 || Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
     || [observeTool, reviewTool].some(tool => tool !== undefined && (typeof tool !== 'string' || !callbackName.test(tool)))) throw invalid();
   const seen = new Set<string>();
@@ -126,10 +129,13 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
       return { module, panel };
     });
   }
+  if (themeViews !== undefined && (!themeViews || typeof themeViews !== 'object' || Array.isArray(themeViews)
+    || !Object.keys(themeViews).length || Object.entries(themeViews).some(([slot, html]) =>
+      !themeSlots.some(key => slot === key) || !validText(html, 32000, 32000)))) throw invalid();
   if (desktopChat !== undefined && desktopChat !== true) throw invalid();
   if (!Array.isArray(moduleApi) || moduleApi.some(scope => !moduleApiScopes.includes(scope as ModuleApiScope))
     || new Set(moduleApi).size !== moduleApi.length) throw invalid();
-  return { version: 1, ...(desktopChat === true && { desktopChat }), ...(moduleApi.length && { moduleApi }),
+  return { version: 1, ...(themeViews && { themeViews }), ...(desktopChat === true && { desktopChat }), ...(moduleApi.length && { moduleApi }),
     ...(replacements?.length && { workbenchModules: replacements }), ...(status && { chatStatus: status }),
     ...(typeof observeTool === 'string' && { observeTool }), ...(typeof reviewTool === 'string' && { reviewTool }), entries: checked };
 }
@@ -141,7 +147,7 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
   if (Object.keys(args).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
     || typeof name !== 'string' || !packageName.test(name)
     || !validText(description, 300, 900) || (source !== undefined && !validText(source, 32000, 64000))
-    || (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length))
+    || (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length))
     || (readme !== undefined && !validText(readme, 2400, 8000))) throw new ChatPluginDraftRepairError({ section: 'draft', message: '请提供合法的包名、用途和完整的工具或界面源码。只使用工具声明中的字段并遵守长度限制。' });
   let checkedPanel: { title: string; source: string } | undefined;
   if (panel !== undefined) {
@@ -267,6 +273,7 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
     const placementLabels = { composer: '聊天输入区', menu: '添加与命令菜单', sidebar: '工作区右栏', rail: '主侧栏' };
     const locations = new Set<string>(draft.drawer?.entries.map(entry => placementLabels[entry.placement]) ?? []);
     if (draft.panel) locations.add('侧栏「插件」');
+    if (draft.drawer?.themeViews) locations.add('设置 → 外观 → 主题组件');
     if (draft.drawer?.chatStatus) locations.add('设置「外观」');
     if (draft.drawer?.workbenchModules?.length) locations.add('设置「工作区模块」');
     if (draft.drawer?.desktopChat) locations.add('插件设置「启用桌宠聊天」');

@@ -1,0 +1,14 @@
+.workbench-theme-view { display: block; pointer-events: none; overflow: hidden; }
+.workbench-theme-view iframe { display: block; width: 100%; height: 100%; border: 0; pointer-events: none; }
+.theme-view-intro { position: absolute; inset: 36px 0 0; z-index: 5; }
+.theme-view-intro button { position: absolute; bottom: 20px; right: 20px; pointer-events: auto; background: #222; color: white; border-radius: 6px; padding: 6px 12px; }
+.theme-view-sidebar { position: absolute; inset: auto 0 0; height: 28%; opacity: .45; }
+.workbench-panel[data-docked="true"]:has(> .theme-view-sidebar) { position: relative; inset: auto; }
+.theme-view-avatar { position: absolute; inset: 0; border-radius: inherit; }
+.workbench-rail__avatar:has(.theme-view-avatar), .chat-composer:has(.theme-view-composer) { position: relative; }
+.theme-view-profile { position: relative; width: 100%; height: 216px; }
+.theme-view-composer { position: absolute; bottom: 100%; right: 12%; width: 76px; height: 70px; z-index: 1; }
+.theme-view-composer iframe { pointer-events: auto; }
+.theme-view-logo { position: absolute; right: 18px; top: 65px; width: 82px; height: 50px; }
+.theme-view-idle { position: absolute; right: 1%; bottom: 16%; width: min(16vw, 180px); height: min(25vh, 210px); }
+@media (max-width: 760px) { .theme-view-idle, .theme-view-logo { display: none; } }

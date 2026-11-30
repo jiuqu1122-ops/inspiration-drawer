@@ -19,12 +19,13 @@ struct PetMotion {
 impl PetMotion {
     fn valid(&self) -> bool {
         self.url.len() <= MAX_ANIMATION_URL
-            && ["data:image/png;base64,", "data:image/gif;base64,", "data:image/webp;base64,"]
+            && ["data:image/png;base64,", "data:image/gif;base64,", "data:image/webp;base64,", "data:video/webm;base64,"]
                 .iter()
                 .filter_map(|prefix| self.url.strip_prefix(prefix))
                 .any(|data| !data.is_empty() && data.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || b"+/=".contains(&byte)
                 }))
+            && (self.frames == 1 || self.url.starts_with("data:image/png;base64,"))
             && (1..=1024).contains(&self.frames)
             && (1..=self.frames).contains(&self.columns)
             && (1..=60).contains(&self.fps)

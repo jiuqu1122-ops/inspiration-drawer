@@ -4,7 +4,7 @@ html, body, #root { width: 100%; height: 100%; margin: 0; background: transparen
 .desktop-pet button { font: inherit; border: 0; padding: 0; }
 .desktop-pet__figure { display: grid; place-items: center; width: 100%; height: 100%; background: transparent; cursor: grab; touch-action: none; }
 .desktop-pet__figure:active { cursor: grabbing; }
-.desktop-pet__figure img { width: 100%; height: 100%; display: block; object-fit: contain; pointer-events: none; }
+.desktop-pet__figure :is(img, video) { width: 100%; height: 100%; display: block; object-fit: contain; pointer-events: none; }
 .desktop-pet__sprite { width: 100%; height: 100%; background-repeat: no-repeat; pointer-events: none; }
 .desktop-pet__figure .desktop-pet__lamp { width: 72%; height: 72%; border-radius: 24%; animation: pet-idle 3s ease-in-out infinite; }
 .desktop-pet__figure .desktop-pet__lamp--active { animation: pet-active .4s ease-out; }

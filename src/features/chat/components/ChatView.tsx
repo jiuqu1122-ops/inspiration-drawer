@@ -1,3 +1,4 @@
+import { ThemeView } from '../../drawer/components/WorkbenchThemeViews';
 import { refreshGithubSkills } from '../skills/githubSkillClient';
 import { collectChatHtmlArtifacts, type ChatHtmlArtifact } from '../html/chatHtmlArtifacts';
 import { ChatHtmlPreview } from './ChatHtmlPreview';
@@ -1448,6 +1449,7 @@ export const ChatView = memo(function ChatView({
               setWorkflowPickerOpen(true);
             } : undefined}
           />
+          {welcome && inWorkbench && !runtime.busy && <ThemeView slot="idle" />}
           {welcome && inWorkbench && workbench.onOpenModule && (
             <ChatHomeShortcuts onOpenModule={workbench.onOpenModule} plugins={workbench.homePlugins} moduleOrder={workbench.homeModuleOrder} />
           )}
