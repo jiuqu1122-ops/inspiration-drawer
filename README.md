@@ -4,17 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.0.4**
+当前已发布版本：**10.0.5**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.4/Inspiration.Drawer_10.0.4_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.4)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.5/Inspiration.Drawer_10.0.5_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.5)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
 
-## 10.0.4 更新
+## 10.0.5 更新
 
-主窗口支持插件主题组件，桌宠支持直接播放 WebM 待机和互动动画。[查看更新说明](docs/releases/10.0.4.md)
+在聊天里描述角色就能创建桌宠，也可以使用自己的图片或 GIF。桌宠支持点击、拖动和打字反馈。[查看更新说明](docs/releases/10.0.5.md)
 
 ## 10.0.2 更新
 
