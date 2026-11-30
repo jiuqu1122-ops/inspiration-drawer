@@ -116,7 +116,8 @@ export async function getHarnessLocalTools(conversationId: string, permission: W
           path: { type: 'string', description: 'Absolute local Windows path. For list, inspect, read_text, create_directory, create_text, and copy_file.' },
           destination: { type: 'string', description: 'New absolute file path for copy_file. The source is retained.' },
           content: { type: 'string', description: 'Complete UTF-8 content for a new file (create_text).' },
-          command: { type: 'string', description: 'Exact PowerShell command (run_command only).' },
+          command: { type: 'string', maxLength: 4000, description: 'Exact PowerShell command (run_command only).' },
+          timeoutMs: { type: 'integer', minimum: 1, maximum: 600000, description: 'Optional timeout in milliseconds for run_command.' },
         },
       },
     },
@@ -159,9 +160,17 @@ export function validateHarnessLocalTool(name: string, args: Record<string, unkn
   if (name === LOCAL_COMPUTER) {
     if (!localComputerOperations.includes(op)) throw new Error('不支持的本机操作');
     const fields: readonly string[] = computerFields[op as keyof typeof computerFields];
-    if (Object.keys(args).length !== fields.length + 1
-      || fields.some(key => typeof args[key] !== 'string' || (key !== 'content' && !(args[key] as string).trim()))
-      || (typeof args.command === 'string' && args.command.length > 4000)) throw new Error('本机操作的参数无效');
+    const allowed = ['operation', ...fields];
+    if (op === 'run_command') allowed.push('timeoutMs');
+    if (Object.keys(args).some(key => !allowed.includes(key))) throw new Error(op + ' 仅接受以下参数：' + allowed.join(', '));
+    for (const key of fields) {
+      const value = args[key];
+      if (typeof value !== 'string' || (key !== 'content' && !value.trim())) throw new Error(op + ' 需要有效的 ' + key + ' 字符串。');
+    }
+    if (typeof args.command === 'string' && args.command.length > 4000) throw new Error('command 最多支持 4000 个字符。');
+    if ('timeoutMs' in args && (!Number.isSafeInteger(args.timeoutMs) || Number(args.timeoutMs) < 1 || Number(args.timeoutMs) > 600000)) {
+      throw new Error('timeoutMs 必须是 1 至 600000 之间的整数（毫秒）。');
+    }
     return ['volumes', 'list', 'inspect', 'read_text'].includes(op);
   }
   if (name === LOCAL_PROJECT) {

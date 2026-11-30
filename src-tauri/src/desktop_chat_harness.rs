@@ -245,6 +245,22 @@ pub async fn desktop_harness_choose_project(
     Ok(path)
 }
 
+fn system_command_args(args: &Value) -> Result<Value, String> {
+    let fields = args.as_object().ok_or("本机命令需要参数对象")?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "operation" | "command" | "timeoutMs")) {
+        return Err("run_command 仅接受 operation、command 和 timeoutMs".into());
+    }
+    let command = args["command"].as_str().filter(|text| !text.trim().is_empty() && text.encode_utf16().count() <= 4000)
+        .ok_or("command 需要 1 至 4000 个字符的有效命令")?;
+    let mut shell = json!({"operation": "run", "command": command});
+    if let Some(value) = args.get("timeoutMs") {
+        let timeout = value.as_u64().filter(|ms| (1..=600_000).contains(ms))
+            .ok_or("timeoutMs 必须是 1 至 600000 之间的整数（毫秒）")?;
+        shell["timeoutMs"] = json!(timeout);
+    }
+    Ok(shell)
+}
+
 #[tauri::command]
 pub async fn desktop_harness_local_tool(
     window: WebviewWindow,
@@ -265,18 +281,13 @@ pub async fn desktop_harness_local_tool(
     if system && (!cfg!(windows) || !conversation_id.starts_with("chat-conversation-")) {
         return Err("请在 Windows 主聊天中使用本机工具".into());
     }
-    let system_command = system && operation == "run_command";
-    let runtime = if system && !system_command { None } else {
+    let shell_args = if system && operation == "run_command" { Some(system_command_args(&args)?) } else { None };
+    let runtime = if system && shell_args.is_none() { None } else {
         Some(runtime_path(&app).ok_or("DeepSeek Harness 运行组件不可用")?)
     };
     let root = match tool.as_str() {
         "local_project" => Some(execution_directory(window, app.clone(), state.clone(), conversation_id.clone(), permission)?),
-        "local_computer" if system_command => {
-            if args.as_object().is_none_or(|values| values.len() != 2 || !values.contains_key("command")) {
-                return Err("需要完整的命令".into());
-            }
-            Some(app.path().home_dir().map_err(|error| error.to_string())?)
-        }
+        "local_computer" if shell_args.is_some() => Some(app.path().home_dir().map_err(|error| error.to_string())?),
         "local_computer" => None,
         "desktop_control" if runtime.as_ref().is_some_and(|runtime| runtime.join("cua/dsh-cua-windows.exe").is_file()) => None,
         _ => return Err("本地工具不可用".into()),
@@ -298,8 +309,8 @@ pub async fn desktop_harness_local_tool(
             HarnessPermission::Workspace => "workspace-write",
             HarnessPermission::Full => "danger-full-access",
         };
-        let frame = if system_command {
-            json!({"type":"start", "tool":"local_project", "root":root, "sandboxMode":sandbox_mode, "args":{"operation":"run","command":args["command"]}})
+        let frame = if let Some(shell_args) = shell_args {
+            json!({"type":"start", "tool":"local_project", "root":root, "sandboxMode":sandbox_mode, "args":shell_args})
         } else {
             json!({"type":"start", "tool":tool, "root":root, "sandboxMode":sandbox_mode, "args":args})
         };
@@ -1254,6 +1265,25 @@ fn settled_provider_result(result: AgentOpenAiChatResult, acknowledgement: Resul
 #[cfg(test)]
 mod local_integration_tests {
     use super::*;
+
+    #[test]
+    fn system_command_forwards_only_valid_shell_arguments() {
+        let mut args = json!({"operation":"run_command", "command":"Get-Location"});
+        let mut expected = json!({"operation":"run", "command":"Get-Location"});
+        assert_eq!(system_command_args(&args).unwrap(), expected);
+        for timeout in [1, 20000, 600000] {
+            args["timeoutMs"] = json!(timeout);
+            expected["timeoutMs"] = json!(timeout);
+            assert_eq!(system_command_args(&args).unwrap(), expected);
+        }
+        for invalid in [Value::Null, json!("20000"), json!(1.5), json!(-1), json!(0), json!(600001)] {
+            args["timeoutMs"] = invalid;
+            assert!(system_command_args(&args).is_err());
+        }
+        args["timeoutMs"] = json!(20000);
+        args["sandboxMode"] = json!("full");
+        assert!(system_command_args(&args).is_err());
+    }
 
     #[cfg(windows)]
     #[test]

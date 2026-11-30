@@ -37,7 +37,13 @@ describe('DSH product tool catalog', () => {
     const localTools = await getHarnessLocalTools(conversationId, 'full');
     const options = { conversationId, permission: 'full' as const, localTools };
     const tools = registry(options).tools;
-    expect(names(tools)).toContain('local_computer');
+    expect(tools.find(tool => tool.function.name === 'local_computer')?.function.parameters).toMatchObject({
+      properties: { timeoutMs: { type: 'integer', minimum: 1, maximum: 600000 } }, required: ['operation'],
+    });
+    for (const timeoutMs of [0, 600001, null, 3.5, '20000']) {
+      expect(() => assertDshToolCallOffered(tools, 'local_computer', { operation: 'run_command', command: 'Get-Location', timeoutMs })).toThrow('timeoutMs');
+    }
+    expect(() => assertDshToolCallOffered(tools, 'local_computer', { operation: 'volumes', timeoutMs: 1 })).toThrow();
     expect(names(tools)).not.toContain('local_project');
     expect(operations(tools, 'local_computer')).toContain('copy_file');
     expect(names(registry({ ...options, planning: true }).tools)).not.toContain('local_computer');
