@@ -12,7 +12,7 @@ import { executeBatchImageOperation } from './batchImageOperation';
 import { executeImageVariantOperation } from './imageVariantOperation';
 import { normalizeChatToolName } from './chatToolNames';
 import { CREATE_DSH_PLUGIN, executeChatPluginDraft } from './chatPluginDraft';
-import { readWebSearchSourceDomain, type searchChatWeb } from './chatWebSearch';
+import { executeWebSearchBatch, type searchChatWeb } from './chatWebSearch';
 import { isDshDrawerAction } from './dshDrawerActions';
 import { listAvailableDshCanvasPlugins, setAvailableDshCanvasPlugin } from './dshCanvasPlugins';
 import { preparePresentationFileRequest } from '../presentations/preparePresentationRequest';
@@ -206,10 +206,7 @@ export const createInspirationChatToolExecutor = (input: {
     return input.executeExistingTool(name, args, execution);
   }
   if (name === 'web_search') {
-    const query = String(args.query || '').trim();
-    const limit = Math.min(8, Math.max(1, Number(args.limit) || 6));
-    const sourceDomain = readWebSearchSourceDomain(args);
-    return sourceDomain === undefined ? input.searchWeb(query, limit) : input.searchWeb(query, limit, sourceDomain);
+    return executeWebSearchBatch(args, input.searchWeb);
   }
   if (name === 'get_ui_prototype' || name === 'animate_ui_prototype') {
     const allowed=name==='get_ui_prototype'?['artifactId','offset','limit']:['artifactId','motions','replace'];

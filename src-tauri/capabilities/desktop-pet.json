@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-pet",
+  "description": "Event subscriptions for the native desktop pet window.",
+  "local": true,
+  "windows": ["desktop-pet"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

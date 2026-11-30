@@ -69,14 +69,17 @@ export function readToolAction(call: ChatToolCall): { label: string; command?: s
     if (typeof verb === 'string') return { label: [verb, oneLine(text(args.path))].filter(Boolean).join(' ') };
   }
   if (call.toolName === 'web_search') {
-    const query = shortText(text(readFields(call.argumentsJson).query), 120);
+    const args = readFields(call.argumentsJson);
+    const queries = Array.isArray(args.queries) ? args.queries : [];
+    if (queries.length > 1) return { label: `联网搜索 · ${queries.length} 组` };
+    const query = shortText(text(queries[0]?.query ?? args.query), 120);
     return { label: query ? `联网搜索：${query}` : '联网搜索' };
   }
   if (call.toolName === 'local_video') {
     return { label: readFields(call.argumentsJson).operation === 'publish' ? '交付本地视频' : '检查本地渲染环境' };
   }
   if (call.toolName === 'generate_video' && readFields(call.resultJson).kind === 'local_video_fallback') {
-    return { label: '云视频未产出，转用本地渲染' };
+    return { label: '转用本地渲染' };
   }
   if (call.toolName === 'read_chat_attachment' && call.status === 'completed') {
     const name = shortText(text(readFields(call.resultJson).fileName));
@@ -109,8 +112,7 @@ export function receiptNeedsAdjustment(call: ChatToolCall, result = readFields(c
     && /^读取公开网页失败：不支持的网页内容类型（HTTP 2\d\d）$/.test(message);
 }
 
-// Both the parent counter and the step use this rule. A declined/cancelled call
-// did not fail, and a stale intermediate result must not override a live status.
+// A stale result must not override a live, declined, or cancelled status.
 export function receiptFailed(call: ChatToolCall, parsed?: ReceiptFields): boolean {
   if (call.status !== 'completed') return call.status === 'error' && !receiptNeedsAdjustment(call, parsed);
   if (call.toolName === 'web_search') return Boolean((parsed ?? readFields(call.resultJson)).error);
@@ -128,26 +130,4 @@ export function isToolActivityFailure(call: ChatToolCall): boolean {
   return receiptFailed(call);
 }
 
-export const errorMessage = (result: ReceiptFields) => text(result.error) || text(asFields(result.error).message) || text(result.message);
-export function failureSummary(call: ChatToolCall, result: ReceiptFields, command: boolean) {
-  const message = errorMessage(result);
-  if (command) {
-    const code = exitCode(result);
-    const reason = [result.timedOut === true && '超时', code != null && `退出码 ${code}`].filter(Boolean).join(' · ');
-    if (reason) return `运行命令失败 · ${reason}`;
-  }
-  if (call.toolName === 'desktop_control') {
-    const operation = readFields(call.argumentsJson).operation;
-    const reading = operation === 'observe' || operation === 'list_actions';
-    const hints: Record<string, string> = {
-      AMBIGUOUS_WINDOW: '未能确定目标窗口', FOREGROUND_DENIED: 'Windows 未允许切换前台窗口',
-      FOREGROUND_REQUIRED: reading ? '未能读取目标窗口内容' : '目标窗口不在前台，操作未执行', FOCUS_UNCONFIRMED: '未能确认窗口已切到前台',
-      WINDOW_CHANGED: '目标窗口已改变', NATIVE_TIMEOUT: '等待窗口响应超时',
-    };
-    const hint = Object.entries(hints).find(([code]) => message.includes(code));
-    if (hint) return `失败 · ${hint[1]}`;
-  }
-  const prefix = call.toolName === 'web_search' ? '搜索出错' : '失败';
-  const reason = shortText(message || (command ? text(result.stderr) : ''));
-  return reason ? `${prefix} · ${reason}` : prefix;
-}
+const errorMessage = (result: ReceiptFields) => text(result.error) || text(asFields(result.error).message) || text(result.message);

@@ -5,6 +5,8 @@ import { WorkbenchAccountMenu, WorkbenchQuotaMenu, type WorkbenchAccountMenuOpti
 import type { CloudAccountSummary } from '../../../types/license';
 import './workbench.css';
 
+import { workbenchPluginIcon, type WorkbenchPluginEntry } from './WorkbenchPluginWorkspace';
+
 export const workbenchModules = [
   { id: 'chat', label: '新建会话', icon: MessageSquare },
   { id: 'canvas', label: '画布', icon: LayoutGrid },
@@ -73,7 +75,9 @@ export function WorkbenchWindowControls({ action, maximized }: { action: (action
   );
 }
 
-export function WorkbenchRail({ page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, account, quotaAccount, onQuotaUsage }: {
+export function WorkbenchRail({ modules = workbenchModules, activeModule, page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, account, quotaAccount, onQuotaUsage, pinnedPlugins = [], activePlugin, onOpenPlugin }: {
+  modules?: readonly (typeof workbenchModules[number])[];
+  activeModule?: WorkbenchPanel;
   page: WorkbenchPage;
   panel: WorkbenchPanel | null;
   docked: boolean;
@@ -88,6 +92,9 @@ export function WorkbenchRail({ page, panel, docked, onPanelChange, onNavigate, 
   account: WorkbenchAccountMenuOptions;
   quotaAccount: CloudAccountSummary | null;
   onQuotaUsage: () => void;
+  pinnedPlugins?: WorkbenchPluginEntry[];
+  activePlugin?: string | null;
+  onOpenPlugin?: (id: string) => void;
 }) {
   const railRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -181,13 +188,20 @@ export function WorkbenchRail({ page, panel, docked, onPanelChange, onNavigate, 
     <div ref={railRef} className="workbench-sidebar" data-docked={docked} style={{ '--workbench-docked-width': width + 'px' } as CSSProperties}>
       <div className="workbench-rail" data-page={page}>
       <nav id="workbench-modules" className="workbench-rail__modules" aria-label="工作台导航">
-        {workbenchModules.map(({ id, label, icon: Icon }) => (
+        {modules.map(({ id, label, icon: Icon }) => (
           <button key={id} type="button" className="workbench-rail__button" aria-label={label} title={label}
-            data-module={id} aria-current={!settingsOpen && page === id ? 'page' : undefined}
+            data-module={id} aria-current={!settingsOpen && (activeModule ?? page) === id ? 'page' : undefined}
             data-workbench-browser-trigger={id === 'browser' || undefined}
-            {...(id === 'plugins' && page !== 'plugins' ? { onPointerEnter: () => { if (!docked) onPanelChange(null); } } : panelTrigger(id))}
+            {...(activeModule === id || (id === 'plugins' && page !== 'plugins') ? { onPointerEnter: () => { if (!docked) onPanelChange(null); } } : panelTrigger(id))}
             onClick={id === 'browser' ? onBrowser : () => onNavigate(id)}><Icon aria-hidden="true" /></button>
         ))}
+        {pinnedPlugins.map(({ id, title }) => {
+          const Icon = workbenchPluginIcon(id);
+          return <button key={id} type="button" className="workbench-rail__button"
+            aria-label={title} title={title} aria-current={!settingsOpen && page === 'plugins' && activePlugin === id ? 'page' : undefined}
+            onPointerEnter={() => { if (!docked) onPanelChange(null); }}
+            onClick={() => onOpenPlugin?.(id)}><Icon aria-hidden="true" /></button>;
+        })}
       </nav>
       <div className="workbench-rail__footer">
         <button type="button" className="workbench-rail__button" data-drawer-settings-toggle="true" aria-current={settingsOpen ? 'page' : undefined} onPointerEnter={() => onPanelChange(null)} onClick={onSettings} aria-label="设置" title="设置"><Settings /></button>

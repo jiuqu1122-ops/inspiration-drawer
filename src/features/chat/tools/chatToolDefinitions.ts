@@ -6,7 +6,7 @@ import { CREATE_UI_PROTOTYPE_TOOL, PROTOTYPE_AUXILIARY_TOOLS } from '../prototyp
 import { hasChatHtmlContext } from '../html/chatHtmlArtifacts';
 import { defersVisualGeneration, isImagePromptTextRequest, isShortVisualFollowup, isVisualCreationIntent, isVisualEditFollowup, isVisualRevisionFollowup } from '../context/chatVisualIntent';
 import type { ChatMessage } from '../model/chatTypes';
-import { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../runtime/chatTurnPolicy';
+import { MAX_WEB_SEARCH_QUERIES_PER_BATCH, MAX_WEB_SEARCH_QUERIES_PER_TURN } from './chatWebSearch';
 import { canGenerateChatPresentationImages, CHAT_PRESENTATION_SCHEMA, isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
 
 type ChatToolDefinition = {
@@ -52,12 +52,17 @@ export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
   } },
   { type: 'function', function: {
     name: 'web_search',
-    description: `搜索公开网页并返回摘要、正文摘录、发布时间和来源链接。同一条用户消息最多执行 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组搜索，每组由关键词和可选的来源域名组成。正文只核实了部分时期时，报告该部分，引用发布方与原文链接，注明实际覆盖时段及未核实的年份或数据。`,
+    description: `搜索公开网页并返回摘要、正文摘录、发布时间和来源链接。同一条用户消息最多执行 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组搜索，每次最多提交 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组。每批返回后先判断现有证据是否够用，取得目标结果就停止搜索。正文只核实了部分时期时，引用发布方与原文链接，注明实际覆盖时段及未核实的年份或数据。`,
     parameters: objectSchema({
-      query: { type: 'string', description: '具体的搜索词。将相对日期换成明确日期。限定站点时单独填写 sourceDomain，query 只写一个明确主题。需要时间线索时，只加一个有助于找到原文的代表年份。保留用户要求的完整时段用于核对，不在搜索词里罗列每个年份。' },
-      sourceDomain: { type: ['string', 'null'], maxLength: 254, description: '可选。结果仅限这个域名及其子域。只填一个域名，例如 example.org。不能带 site: 前缀、协议、端口或路径。不限定时省略。' },
-      limit: { type: ['number', 'null'], minimum: 1, maximum: 8 },
-    }, ['query']),
+      queries: {
+        type: 'array', minItems: 1, maxItems: MAX_WEB_SEARCH_QUERIES_PER_BATCH,
+        items: objectSchema({
+          query: { type: 'string', description: '一个明确的检索主题。将相对日期换成明确日期。限定站点时单独填写 sourceDomain。需要时间线索时，可用一个代表年份帮助定位原文。保留完整时期用于核对覆盖范围。' },
+          sourceDomain: { type: ['string', 'null'], maxLength: 254, description: '可选。只填一个域名，例如 example.org，范围含其子域。' },
+          limit: { type: ['number', 'null'], minimum: 1, maximum: 8 },
+        }, ['query']),
+      },
+    }, ['queries']),
   } },
   { type: 'function', function: { name: 'create_file', description: '创建一个可打开、下载和另存为的真实文件。仅当用户明确要求生成文件、文档、报告、表格、PPT/PowerPoint 演示文稿、HTML 网页/交互文档（非 Figma 结构化原型）或可下载内容时调用。HTML 使用完整的单文件 HTML（内联 CSS/JS），可在 Canvas 预览中交互；不依赖 CDN、联网 API 或本地路径。DOCX/PDF 的 content 使用 Markdown；XLSX 使用 sheets，派生值用显式公式单元格；PPTX 使用 presentation 创建可编辑幻灯片；不要返回 Base64、XML 或伪造下载链接。', parameters: objectSchema({ fileName: { type: 'string', description: '用户可见的文件名，包含对应扩展名。' }, format: { type: 'string', enum: ['txt', 'md', 'html', 'svg', 'csv', 'json', 'docx', 'xlsx', 'pdf', 'pptx'] }, content: { type: ['string', 'null'], description: 'HTML 的完整源代码（不带 Markdown 围栏）；TXT/MD/CSV/JSON 的文件正文；DOCX/PDF 使用 Markdown 正文；XLSX/PPTX 可为 null。' }, sourceDocumentId: { type:['string','null'], description:'插图修订时用本对话已有文档的文件 ID，完整保留源正文。' }, documentImages: documentImageSchema, sheets: spreadsheetSheetsSchema, presentation: CHAT_PRESENTATION_SCHEMA }, ['fileName', 'format']) } },
   { type: 'function', function: { name: 'create_agent', description: '仅当用户明确要求新建并保存可复用的 Chat 智能体、技能、skill、skills（也兼容 skllis）时调用。描述“我做了个智能体”“已有一个技能”，或者给已有智能体做封面/介绍/图片，都不是新建授权；不能把这些背景或其他交付物误保存为新智能体。真实新建时保存到智能体列表。根据用户需求生成具体的名称、适用场景、触发关键词和可执行的 Markdown 技能指令。指令应写清角色、步骤、输出格式及成功标准；涉及软件操作时仅使用灵感抽屉 Chat 已提供的画布、素材、图片、视频、工作流和文件工具，不要编造脚本、插件或不存在的能力。默认只创建不启用；用户明确要求立即使用时才传 activate=true。评估附件用途：未来需要反复查询的源手册、模板或规范可用 knowledgeAttachmentIds 附到智能体，临时参考只用于起草。只能使用本对话附件索引中的 ID。', parameters: objectSchema({ name: { type: 'string', maxLength: 80, description: '简洁的智能体名称，不超过 80 字。' }, description: { type: 'string', maxLength: 240, description: '智能体适用场景和职责，不超过 240 字。' }, triggers: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string' }, description: '3 到 8 个具体任务关键词或短语，用于在 Chat 中推荐启用。' }, instructions: { type: 'string', maxLength: 16000, description: '完整的 Markdown 技能指令：角色、工作步骤、输出要求、边界和画布工具使用方式；仅写当前客户端支持的能力。' }, activate: { type: ['boolean', 'null'], description: '仅当用户明确要求创建后立即使用时为 true，否则为 false 或 null。' }, knowledgeAttachmentIds: { type: ['array', 'null'], maxItems: 12, items: { type: 'string', maxLength: 256 }, description: '需要随智能体保存，用于以后检索的本对话文档附件 ID。临时参考不传。' } }, ['name', 'description', 'triggers', 'instructions']) } },

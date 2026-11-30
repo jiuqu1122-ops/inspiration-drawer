@@ -8,6 +8,11 @@ import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environ
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 
 const provider = 'drawer-wallet';
+const controllerServices = {
+  session: 'sessionController', workspace: 'workspaceController', workspaceFiles: 'workspaceFiles',
+  settings: 'settingsController', job: 'jobController', terminal: 'terminalController',
+  gateway: 'typertGateway', plugins: 'pluginManager',
+};
 const requests = new Map();
 let models = [];
 let writeFrame;
@@ -151,7 +156,8 @@ async function main() {
   ctx.emit(ctx.webServer, 'webserver/entry-url', ctx.webServer.getOrigin(), entries);
   const entry = entries.find(item => item.open && item.label === 'dsh web');
   if (!entry) throw new Error('DSH Web 未生成安全的登录入口。');
-  writeFrame({ type: 'ready', url: entry.url });
+  const services = Object.entries(controllerServices).filter(([, key]) => ctx.get(key)).map(([name]) => name);
+  writeFrame({ type: 'ready', url: entry.url, services });
 }
 
 if (import.meta.main) {

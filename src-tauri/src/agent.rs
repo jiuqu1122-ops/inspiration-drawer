@@ -99,6 +99,13 @@ pub struct AgentRuntimeState {
     harness_application_grants: tokio::sync::Mutex<HashMap<(String, String), bool>>,
 }
 
+pub(crate) async fn close_dsh_web_workbench(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(runtime) = app.try_state::<AgentRuntimeState>() {
+        runtime.harness_web_workbench.lock().await.take();
+    }
+}
+
 fn settings_path(app_handle: &tauri::AppHandle) -> std::path::PathBuf {
     crate::get_user_data_dir(app_handle).join(AGENT_SETTINGS_FILE)
 }

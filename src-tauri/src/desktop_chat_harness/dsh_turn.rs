@@ -42,10 +42,8 @@ use delegation::{ChildIdentity, Delegation};
 #[path = "dsh_turn_team.rs"]
 mod team;
 
-const MAX_ROUNDS: u32 = 16;
 const MAX_TRACKED_TURNS: usize = 65_536;
 const MAX_CALLS: usize = 64; // per receipt
-const MAX_TURN_CALLS: usize = 64;
 const MIB: usize = 1 << 20;
 const MAX_ARGUMENT: usize = MIB / 2;
 const FINISH_TASK: &str = "finish_task";
@@ -60,6 +58,7 @@ const MAX_WORKER_FRAME: usize = 2 * MIB;
 const MAX_TOOL_OUTPUT: usize = MIB;
 const MAX_TURN_OUTPUT: usize = 8 * MIB;
 const MAX_RECEIPT: usize = 4 * MIB - 512; // leave room for the channel envelope
+const MAX_HISTORY_MESSAGES: usize = 200; // Wallet API message limit.
 const MAX_HISTORY: usize = 25 * MIB - 1024; // wallet POST limit, reserving the envelope and route fields
 const MAX_REQUEST_ID: usize = 128; // wallet client request ID limit
 const ROUND_MARKER: &str = ".dsh-r";
@@ -144,7 +143,18 @@ fn provider_id(root: &str, round: u32) -> String {
     if round == 1 {
         return root.to_owned();
     }
-    let suffix = format!("{ROUND_MARKER}{round}");
+    provider_request_id(root, &format!("{ROUND_MARKER}{round}"))
+}
+
+fn child_provider_id(root: &str, request: u32) -> String {
+    provider_request_id(root, &format!("{ROUND_MARKER}-child-{request}"))
+}
+
+fn team_provider_id(root: &str, batch: u32, member: usize) -> String {
+    provider_request_id(root, &format!("{ROUND_MARKER}-team-{batch}-{member}"))
+}
+
+fn provider_request_id(root: &str, suffix: &str) -> String {
     if root.len() + suffix.len() <= MAX_REQUEST_ID {
         return format!("{root}{suffix}");
     }
@@ -176,7 +186,7 @@ struct Active {
     steering_closed: bool,
     steering_bytes: usize,
     steering_ids: HashSet<String>,
-    team_dispatched: bool,
+    team_batches: u32,
 }
 
 impl Active {
@@ -302,7 +312,7 @@ impl Turns {
                 steering_closed: false,
                 steering_bytes: 0,
                 steering_ids: HashSet::new(),
-                team_dispatched: false,
+                team_batches: 0,
             },
         );
         Ok(Turn {
@@ -725,7 +735,7 @@ async fn write_frame(
 
 fn check_history(request: &AgentOpenAiChatRequest) -> Result<(), String> {
     if request.messages.is_empty()
-        || request.messages.len() > 200
+        || request.messages.len() > MAX_HISTORY_MESSAGES
         || request.tools.len() > MAX_WALLET_TOOLS
     {
         return Err(TOO_LARGE.into());
@@ -792,7 +802,6 @@ fn check_receipt(
     result: &AgentOpenAiChatResult,
     offered: &HashSet<String>,
     call_ids: &mut HashSet<String>,
-    round: u32,
 ) -> Result<(), String> {
     let finish = result.finish_reason.as_deref();
     if result.tool_calls.is_empty() {
@@ -804,11 +813,8 @@ fn check_receipt(
         return Ok(());
     }
     let last = result.tool_calls.last().expect("nonempty tool batch");
-    if (round >= MAX_ROUNDS && last.name != FINISH_TASK)
-        || result.tool_calls.len() > MAX_CALLS
-        || call_ids.len() + result.tool_calls.len() > MAX_TURN_CALLS
-    {
-        return Err("DSH 轮次或工具次数已达上限".into());
+    if result.tool_calls.len() > MAX_CALLS {
+        return Err("单批工具回执过大".into());
     }
     if !matches!(finish, None | Some("completed" | "tool_calls" | "stop")) {
         return Err("模型工具调用未正常完成".into());
@@ -835,6 +841,7 @@ fn check_receipt(
     }
     Ok(())
 }
+
 fn assistant_message(result: &AgentOpenAiChatResult) -> Value {
     let calls: Vec<_> = result.tool_calls.iter().map(|c| json!({"id":c.id, "type":"function", "function":{"name":c.name,"arguments":c.arguments}})).collect();
     let mut message = json!({"role":"assistant", "content":if result.content.is_empty() {None} else {Some(&result.content)}, "tool_calls":calls});
@@ -842,6 +849,61 @@ fn assistant_message(result: &AgentOpenAiChatResult) -> Value {
         message["reasoning_content"] = json!(result.reasoning);
     }
     message
+}
+
+// Combine older tool exchanges for the wallet's message limit while retaining
+// their arguments and receipts as data. Leave the newest batch and any fresh
+// screenshot/viewport observations in their original format.
+fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize) {
+    if messages.len() <= MAX_HISTORY_MESSAGES {
+        return;
+    }
+    let mut ranges = Vec::new();
+    let mut covered = 0;
+    for (index, message) in messages.iter().enumerate().skip(continuation_start) {
+        let Some(calls) = message["tool_calls"].as_array().filter(|calls| !calls.is_empty()) else {
+            continue;
+        };
+        let end = index + 1 + calls.len();
+        let Some(results) = messages.get(index + 1..end) else {
+            continue;
+        };
+        let next = messages.get(end);
+        let has_observation = next.is_some_and(|next| next["role"] == "user" && next["content"].is_array());
+        if next.is_some() && !has_observation && message["role"] == "assistant"
+            && calls.iter().zip(results).all(|(call, result)| result["role"] == "tool" && result["tool_call_id"] == call["id"])
+        {
+            ranges.push(index..end);
+            covered += end - index;
+            if messages.len() - covered + 2 <= MAX_HISTORY_MESSAGES {
+                break;
+            }
+        }
+    }
+    if covered <= 2 {
+        return;
+    }
+    let mut archive = Vec::new();
+    for range in &ranges {
+        let first = range.start;
+        let calls = messages[first]["tool_calls"].as_array().expect("validated tool calls");
+        for (call, result) in calls.iter().zip(&messages[first + 1..range.end]) {
+            let content = &result["content"];
+            let output = content.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or_else(|| content.clone());
+            archive.push(json!({"id":call["id"], "name":call["function"]["name"], "arguments":call["function"]["arguments"], "output":output}));
+        }
+    }
+    let first = ranges[0].start;
+    let call = messages[first]["tool_calls"][0].clone();
+    let id = call["id"].clone();
+    let mut assistant = messages[first].clone();
+    assistant["tool_calls"] = json!([call]);
+    let archive = json!({"role":"tool", "tool_call_id":id, "content":json!({"earlierToolResults":archive}).to_string()});
+    for range in ranges.into_iter().rev() {
+        messages.drain(range);
+    }
+    messages.splice(first..first, [assistant, archive]);
 }
 fn tool_content(reply: &ToolReply) -> String {
     if reply.is_error {
@@ -955,17 +1017,12 @@ where
                     if reply.output != json!({"dshLocalGrant":true}) || !reply.observation_images.is_empty() {
                         return Err(BAD_FRAME.into());
                     }
-                    let grant = turn.book.scoped(&turn.session, &turn.id, |live| {
-                        if live.team_dispatched { return Ok(false); }
-                        live.team_dispatched = true;
-                        Ok(true)
+                    let batch = turn.book.scoped(&turn.session, &turn.id, |live| {
+                        live.team_batches = live.team_batches.checked_add(1).ok_or(BAD_FRAME)?;
+                        Ok(live.team_batches)
                     })?;
-                    let result = if grant {
-                        team::run(&call.arguments, parent_request, turn, frames, round, &reply.call_id,
-                            provider, stop_inflight, emit).await
-                    } else {
-                        Err("本轮已运行过团队任务。".into())
-                    };
+                    let result = team::run(&call.arguments, parent_request, turn, frames, (round, batch),
+                        &reply.call_id, provider, stop_inflight, emit).await;
                     if *turn.cancel.borrow() { return Err(STOPPED.into()); }
                     reply.is_error = result.is_err();
                     reply.output = Value::String(match result {
@@ -991,7 +1048,7 @@ where
                     return Err(BAD_FRAME.into());
                 }
                 let finishing = !reply.is_error && finish.is_some_and(|c| c.id == reply.call_id);
-                if finishing && continue_for_steering(turn, round < MAX_ROUNDS)? {
+                if finishing && continue_for_steering(turn)? {
                     reply.is_error = true;
                     reply.output = json!({"kind":"pending_steering","instruction":"Read the newly added user message and continue the current task."});
                 }
@@ -1216,9 +1273,9 @@ where
     Ok(ProviderSettlement { result, aborted })
 }
 
-fn continue_for_steering(turn: &Turn<'_>, has_next_round: bool) -> Result<bool, String> {
+fn continue_for_steering(turn: &Turn<'_>) -> Result<bool, String> {
     turn.book.scoped(&turn.session, &turn.id, |live| {
-        let should_continue = has_next_round && !live.steering.is_empty();
+        let should_continue = !live.steering.is_empty();
         if !should_continue { live.steering_closed = true; }
         Ok(should_continue)
     })
@@ -1249,11 +1306,12 @@ where
         start["delegation"] = options;
     }
     write_frame(input, &mut turn.cancel, start).await?;
-    let round_limit = if offered.is_empty() { 1 } else { MAX_ROUNDS };
     // Resolve DSH's slots against the immutable native input. The continuation
     // contains only native assistant messages and consumed product receipts.
     let original = std::mem::take(&mut request.messages);
-    for round in 1..=round_limit {
+    let mut round = 0u32;
+    loop {
+        round = round.checked_add(1).ok_or(BAD_FRAME)?;
         let slots = provider_slots(turn, &mut frames, round, original.len()).await?;
         request.request_id = provider_id(&turn.id, round);
         // No worker frame is legal while a provider handoff is outstanding.
@@ -1264,7 +1322,9 @@ where
             .into_iter()
             .map(|slot| original[slot].clone())
             .collect();
+        let continuation_start = messages.len();
         messages.append(&mut next_request.messages);
+        consolidate_tool_history(&mut messages, continuation_start);
         next_request.messages = messages;
         check_history(&next_request)?;
         let mut steering_ids = Vec::new();
@@ -1311,8 +1371,8 @@ where
         if let Some(reason) = aborted {
             return Err(reason);
         }
-        check_receipt(&result, &offered, &mut call_ids, round)?;
-        let continue_with_steering = result.tool_calls.is_empty() && continue_for_steering(turn, round < round_limit)?;
+        check_receipt(&result, &offered, &mut call_ids)?;
+        let continue_with_steering = result.tool_calls.is_empty() && continue_for_steering(turn)?;
         let mut frame = json!({"type":"result", "requestId":turn.id, "round":round, "result":&result});
         if continue_with_steering { frame["continueWithSteering"] = json!(true); }
         write_frame(
@@ -1346,7 +1406,7 @@ where
         {
             ToolBatch::Continue(messages) => request.messages.extend(messages),
             ToolBatch::Finish(summary) => {
-                let step = round + 1;
+                let step = round.checked_add(1).ok_or(BAD_FRAME)?;
                 provider_slots(turn, &mut frames, step, original.len()).await?;
                 write_frame(
                     input,
@@ -1367,7 +1427,6 @@ where
             }
         }
     }
-    Err("DSH 已达到轮次上限".into())
 }
 
 fn turn_runtime(app: &AppHandle) -> Option<std::path::PathBuf> {

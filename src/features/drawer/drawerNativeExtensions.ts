@@ -1,9 +1,35 @@
+import type { ModuleSlot } from './workbenchModulePreferences';
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 
+export type ModuleApiScope = ModuleSlot | 'cmf';
 export type NativePluginEntry = { id: string; label: string; placement: 'sidebar' | 'composer' | 'menu'; prompt: string };
-export type NativePluginExtension = { name: string; version: string; hasCallbacks: boolean; callbackEnabled: boolean; entries: NativePluginEntry[] };
+export type NativePluginExtension = { name: string; version: string; hasCallbacks: boolean; callbackEnabled: boolean; entries: NativePluginEntry[]; chatStatus?: { label: string; phrases: string[] };
+  desktopPet?: { label: string }; desktopChat?: boolean; desktopChatEnabled?: boolean; desktopChatContextEnabled?: boolean;
+  workbenchModules?: { module: ModuleSlot; panel: string }[]; modules?: string[]; moduleApi?: ModuleApiScope[]; moduleGrants?: ModuleApiScope[] };
 export type NativePluginAction = { id: string; label: string; plugin: string; run: () => void };
+const chatStatusKey = 'drawer_chat_status_plugin';
+const chatStatusChanged = 'drawer-chat-status-plugin-changed';
+
+function subscribeChatStatus(listener: () => void) {
+  const storage = (event: StorageEvent) => { if (event.key === chatStatusKey || event.key === null) listener(); };
+  window.addEventListener(chatStatusChanged, listener);
+  window.addEventListener('storage', storage);
+  return () => {
+    window.removeEventListener(chatStatusChanged, listener);
+    window.removeEventListener('storage', storage);
+  };
+}
+
+export function useDrawerChatStatusPlugin() {
+  return useSyncExternalStore(subscribeChatStatus, () => localStorage.getItem(chatStatusKey) ?? '', () => '');
+}
+
+export function setDrawerChatStatusPlugin(name: string) {
+  localStorage.setItem(chatStatusKey, name);
+  window.dispatchEvent(new Event(chatStatusChanged));
+}
+
 export const drawerBundlesChanged = 'drawer-workbench-bundles-changed';
 
 export const readDrawerNativeExtensions = () => invoke<NativePluginExtension[]>('desktop_harness_capability', {

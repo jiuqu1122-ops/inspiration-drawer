@@ -33,12 +33,13 @@ test('real Windows: worker observes an exact background window and describes its
   assert.equal(process.platform, 'win32'); assert.equal(process.arch, 'x64');
   const temp = await realpath(tmpdir()), stage = await mkdtemp(join(temp, 'drawer-c08-read-'));
   const appId = join(stage, 'C08ReadFixture.exe'), worker = join(stage, 'local-tools.mjs');
-  const modules = join(stage, 'node_modules'), cuaDir = join(stage, 'cua');
+  const modules = join(stage, 'node_modules'), features = join(stage, 'features'), cuaDir = join(stage, 'cua');
   const nativeBundle = join(stage, 'windows-native-runtime.mjs'), exe = join(cuaDir, 'dsh-cua-windows.exe');
   let fixture, exit;
   try {
     await mkdir(cuaDir);
     await symlink(join(runtime, 'node_modules'), modules, 'junction');
+    await symlink(join(runtime, 'features'), features, 'junction');
     await Promise.all([copyFile(source, worker), copyFile(join(runtime, 'windows-native-runtime.mjs'), nativeBundle),
       copyFile(join(runtime, 'cua/dsh-cua-windows.exe'), exe)]);
     const csc = join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
@@ -87,7 +88,7 @@ test('real Windows: worker observes an exact background window and describes its
     if (exit) await exit;
     assert.equal(dirname(await realpath(stage)), temp);
     // Unlink the junction itself; never recurse into packaged resources or delete any unowned path.
-    for (const file of [modules, appId, worker, nativeBundle, exe, join(cuaDir, 'dsh-cua-windows.log')]) await removeOwnedFile(file);
+    for (const file of [modules, features, appId, worker, nativeBundle, exe, join(cuaDir, 'dsh-cua-windows.log')]) await removeOwnedFile(file);
     await rmdir(cuaDir); await rmdir(stage);
   }
 });

@@ -48,6 +48,7 @@ export default defineConfig(async () => ({
       input: {
         main: resolve(__dirname, "index.html"),
         note: resolve(__dirname, "note.html"),
+        desktopPet: resolve(__dirname, "desktop-pet.html"),
       },
     },
   },

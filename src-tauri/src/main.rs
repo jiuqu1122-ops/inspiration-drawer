@@ -13,6 +13,7 @@ mod main_window_shape;
 mod browser_extension;
 mod commands;
 mod cmf;
+mod desktop_pet;
 mod db;
 mod license;
 mod snip_desktop;
@@ -845,15 +846,28 @@ fn get_network_proxy(app_handle: tauri::AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn set_network_proxy(app_handle: tauri::AppHandle, proxy: String) -> Result<String, String> {
-    let normalized = normalize_proxy_endpoint(&proxy).unwrap_or_default();
+    let normalized = normalize_proxy_endpoint(&proxy);
+    if normalized.is_none() && !proxy.trim().is_empty()
+        && !["auto", "system"].iter().any(|mode| proxy.trim().eq_ignore_ascii_case(mode)) {
+        return Err("代理地址无效".into());
+    }
+    let normalized = normalized.unwrap_or_default();
     let path = network_proxy_config_path(&app_handle);
 
     if normalized.is_empty() {
-        let _ = fs::remove_file(path);
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
         return Ok(String::new());
     }
 
-    fs::write(path, normalized.as_bytes()).map_err(|e| e.to_string())?;
+    reqwest::Proxy::all(&normalized).map_err(|_| "代理地址无效")?;
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("代理设置目录无效")?)
+        .map_err(|error| error.to_string())?;
+    staged.write_all(normalized.as_bytes()).map_err(|error| error.to_string())?;
+    staged.persist(path).map_err(|error| error.to_string())?;
     Ok(normalized)
 }
 
@@ -3124,53 +3138,53 @@ fn emit_app_update_progress_detail(
     let _ = app_handle.emit("app-update-progress", payload);
 }
 
+fn app_update_proxy_routes(app_handle: &tauri::AppHandle) -> Vec<Option<EffectiveProxy>> {
+    let mut routes = Vec::new();
+    if let Some(route) = effective_proxy_route(Some(app_handle), None) {
+        let system_fallback = (route.source == ProxySource::AppConfigured)
+            .then(windows_system_proxy)
+            .flatten()
+            .filter(|endpoint| endpoint != &route.endpoint);
+        routes.push(Some(route));
+        if let Some(endpoint) = system_fallback {
+            routes.push(Some(EffectiveProxy { endpoint, source: ProxySource::WindowsSystem }));
+        }
+    }
+    routes.push(None);
+    routes
+}
+
 fn send_app_update_manifest_request(
-    client: &Client,
-    route: Option<&EffectiveProxy>,
+    routes: &[Option<EffectiveProxy>],
     timeout_secs: u64,
     endpoint: &Url,
 ) -> Result<reqwest::blocking::Response, String> {
-    match client.get(endpoint.clone()).send() {
-        Ok(response) => Ok(response),
-        Err(primary_error) => {
-            let primary_detail = describe_reqwest_error(&primary_error);
-            if !should_retry_without_proxy(
-                route.map(|value| value.source),
-                primary_error.is_connect(),
-            ) {
-                return Err(format!(
-                    "线路={}；{}",
-                    proxy_route_label(route),
-                    primary_detail
-                ));
+    let mut failures = Vec::new();
+    for route in routes {
+        let client = match route {
+            Some(proxy) => Client::builder()
+                .user_agent(APP_USER_AGENT)
+                .redirect(Policy::limited(10))
+                .timeout(Duration::from_secs(timeout_secs))
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(&proxy.endpoint)
+                    .map_err(|_| "更新代理地址无效".to_string())?
+                    .no_proxy(reqwest::NoProxy::from_env()))
+                .build().map_err(|error| error.to_string())?,
+            None => build_direct_http_client(timeout_secs)?,
+        };
+        match client.get(endpoint.clone()).send() {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let retry = should_retry_without_proxy(route.as_ref().map(|proxy| proxy.source), error.is_connect() || error.is_timeout());
+                failures.push(format!("线路={}；{}", proxy_route_label(route.as_ref()), describe_reqwest_error(&error)));
+                if !retry {
+                    break;
+                }
             }
-
-            eprintln!(
-                "[app-update] manifest connection failed via {}; retrying direct: {}",
-                proxy_route_label(route),
-                primary_detail
-            );
-            let direct_client = build_direct_http_client(timeout_secs).map_err(|error| {
-                format!(
-                    "线路={}；{}；直连客户端初始化失败：{}",
-                    proxy_route_label(route),
-                    primary_detail,
-                    error
-                )
-            })?;
-            direct_client
-                .get(endpoint.clone())
-                .send()
-                .map_err(|direct_error| {
-                    format!(
-                        "线路={}；{}；直连重试失败：{}",
-                        proxy_route_label(route),
-                        primary_detail,
-                        describe_reqwest_error(&direct_error)
-                    )
-                })
         }
     }
+    Err(failures.join("；"))
 }
 
 #[allow(dead_code)]
@@ -3181,8 +3195,7 @@ fn fetch_app_update_manifest_probe(
 ) -> Result<AppUpdateManifestProbe, String> {
     let endpoints = app_update_manifest_endpoints_from_config()?;
     let timeout_secs = timeout.as_secs().max(1);
-    let route = effective_proxy_route(Some(app_handle), None);
-    let client = build_http_client(Some(app_handle), None, timeout_secs)?;
+    let routes = app_update_proxy_routes(app_handle);
     let mut failures = Vec::new();
 
     for endpoint in endpoints {
@@ -3206,12 +3219,7 @@ fn fetch_app_update_manifest_probe(
         );
         eprintln!("[app-update] updater=自定义多源 updater manifest endpoint={endpoint_text}");
 
-        let response = match send_app_update_manifest_request(
-            &client,
-            route.as_ref(),
-            timeout_secs,
-            &endpoint,
-        ) {
+        let response = match send_app_update_manifest_request(&routes, timeout_secs, &endpoint) {
             Ok(response) => response,
             Err(network_error) => {
                 let message = format!("manifest 请求失败：{endpoint_text}；{network_error}");
@@ -3385,8 +3393,7 @@ fn fetch_app_update_manifest_probe_for_current_version(
 ) -> Result<AppUpdateManifestProbe, String> {
     let endpoints = app_update_manifest_endpoints_from_config()?;
     let timeout_secs = timeout.as_secs().max(1);
-    let route = effective_proxy_route(Some(app_handle), None);
-    let client = build_http_client(Some(app_handle), None, timeout_secs)?;
+    let routes = app_update_proxy_routes(app_handle);
     let mut failures = Vec::new();
     let mut best_probe: Option<(AppUpdateManifestProbe, String)> = None;
 
@@ -3411,12 +3418,7 @@ fn fetch_app_update_manifest_probe_for_current_version(
         );
         eprintln!("[app-update] updater=自定义多源 updater manifest endpoint={endpoint_text}");
 
-        let response = match send_app_update_manifest_request(
-            &client,
-            route.as_ref(),
-            timeout_secs,
-            &endpoint,
-        ) {
+        let response = match send_app_update_manifest_request(&routes, timeout_secs, &endpoint) {
             Ok(response) => response,
             Err(network_error) => {
                 let message = format!("manifest 请求失败：{endpoint_text}；{network_error}");
@@ -3536,15 +3538,25 @@ fn fetch_app_update_manifest_probe_for_current_version(
     ))
 }
 
-async fn download_app_update_from_source(
+fn app_update_download_proxy(route: &EffectiveProxy) -> Result<updater_http::Proxy, String> {
+    let bypass = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    // The interim manifest is served on loopback even when the installer needs a proxy.
+    let bypass = format!("127.0.0.1,localhost,::1,{bypass}");
+    updater_http::Proxy::all(&route.endpoint)
+        .map(|proxy| proxy.no_proxy(updater_http::NoProxy::from_string(&bypass)))
+        .map_err(|_| format!("{}地址无效", route.source.label()))
+}
+
+async fn resolve_app_update_for_source(
     app_handle: &tauri::AppHandle,
-    progress_id: &str,
     raw_json: &serde_json::Value,
     source: &AppUpdateDownloadSource,
-    version: &str,
     check_timeout: Duration,
-    download_timeout: Duration,
-) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+    route: Option<&EffectiveProxy>,
+) -> Result<tauri_plugin_updater::Update, String> {
+    let proxy = route.map(app_update_download_proxy).transpose()?;
     let manifest = app_update_manifest_for_source(raw_json, &source.url);
     let (local_endpoint, server_handle) = serve_one_app_update_manifest(manifest)?;
     eprintln!(
@@ -3556,6 +3568,16 @@ async fn download_app_update_from_source(
         .updater_builder()
         .endpoints(vec![local_endpoint])
         .map_err(|e| format!("配置更新源 {} 失败: {e}", source.name))?
+        .no_proxy()
+        .configure_client(move |builder| {
+            let builder = builder
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30));
+            match &proxy {
+                Some(proxy) => builder.proxy(proxy.clone()),
+                None => builder,
+            }
+        })
         .timeout(check_timeout)
         .build()
         .map_err(|e| format!("初始化更新源 {} 失败: {e}", source.name))?
@@ -3563,17 +3585,24 @@ async fn download_app_update_from_source(
         .await;
     let _ = server_handle.join();
 
-    let mut update = update_result
+    update_result
         .map_err(|e| format!("检查更新源 {} 失败: {e}", source.name))?
-        .ok_or_else(|| format!("更新源 {} 未返回可安装版本", source.name))?;
-    update.timeout = Some(download_timeout);
+        .ok_or_else(|| format!("更新源 {} 未返回可安装版本", source.name))
+}
 
+async fn download_verified_app_update(
+    update: &tauri_plugin_updater::Update,
+    app_handle: &tauri::AppHandle,
+    progress_id: &str,
+    source: &AppUpdateDownloadSource,
+    version: &str,
+) -> tauri_plugin_updater::Result<Vec<u8>> {
     let loaded_bytes = Arc::new(AtomicU64::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
     let finished_loaded_bytes = Arc::clone(&loaded_bytes);
     let finished_total_bytes = Arc::clone(&total_bytes);
     let mut last_emit_at = Instant::now() - Duration::from_secs(1);
-    let bytes = update
+    update
         .download(
             |chunk_length, content_length| {
                 let loaded = loaded_bytes
@@ -3615,9 +3644,48 @@ async fn download_app_update_from_source(
             },
         )
         .await
-        .map_err(|e| format!("下载更新源 {} 失败: {e}", source.name))?;
+}
 
-    Ok((update, bytes))
+async fn download_app_update_from_source(
+    app_handle: &tauri::AppHandle,
+    progress_id: &str,
+    raw_json: &serde_json::Value,
+    source: &AppUpdateDownloadSource,
+    version: &str,
+    check_timeout: Duration,
+    download_timeout: Duration,
+) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+    let routes = app_update_proxy_routes(app_handle);
+    let routes_len = routes.len();
+    let mut failures = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        let route = route.as_ref();
+        let mut update =
+            resolve_app_update_for_source(app_handle, raw_json, source, check_timeout, route)
+                .await?;
+        update.timeout = Some(download_timeout);
+        let error = match download_verified_app_update(&update, app_handle, progress_id, source, version).await {
+            Ok(bytes) => return Ok((update, bytes)),
+            Err(error) => error,
+        };
+        let retry = matches!(&error, tauri_plugin_updater::Error::Reqwest(error)
+            if error.is_connect() || error.is_timeout() || error.is_body());
+        failures.push(format!("下载更新源 {} 失败（{}）: {error}", source.name, proxy_route_label(route)));
+        if !retry || index + 1 >= routes_len {
+            break;
+        }
+        emit_app_update_progress(
+            app_handle,
+            progress_id,
+            "source-started",
+            format!("{}连接中断，正在切换线路重试 {}", proxy_route_label(route), source.name),
+            Some(version),
+            Some(source),
+            0,
+            0,
+        );
+    }
+    Err(failures.join("；"))
 }
 
 #[tauri::command]
@@ -17040,6 +17108,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(agent::AgentRuntimeState::default())
         .manage(browser_extension::BrowserExtensionManagerState::default())
+        .manage(desktop_pet::DesktopPetState::default())
         .manage(SnipState {
             pre_snip_bounds: std::sync::Mutex::new(None),
         })
@@ -17049,6 +17118,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
+            desktop_pet::desktop_pet_show,
+            desktop_pet::desktop_pet_status,
+            desktop_pet::desktop_pet_get,
+            desktop_pet::desktop_pet_hide,
+            desktop_pet::desktop_pet_drag,
             github_skill_commands::github_skills_request,
             github_skill_commands::github_skills_cancel,
             rhino_installer::rhino_plugin_status,

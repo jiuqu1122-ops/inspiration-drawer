@@ -112,6 +112,23 @@ it('opens a new conversation when a rail request reaches the chat page', async (
   }
 });
 
+it('keeps recorded Token usage in its own conversation and updates it while a reply runs', () => {
+  const previous: ChatMessage = { ...user('previous reply'), role: 'assistant', usage: { inputTokens: 123, outputTokens: 45 } };
+  const pending: ChatMessage = { ...user('next reply'), role: 'assistant', status: 'streaming' };
+  const queued = render(true, [previous, pending]);
+  expect(queued).toContain('上次记录');
+  expect(queued).toContain('123 输入 Token');
+  expect(queued).toContain('45 输出 Token');
+  const running = render(true, [previous, { ...pending, usage: { inputTokens: 321, outputTokens: 0 } }]);
+  expect(running).toContain('321 输入 Token');
+  expect(running).toContain('0 输出 Token');
+  expect(running).not.toContain('上次记录');
+  expect(render(true, [previous], 'B')).toContain('等待 Token 用量');
+  const unmetered = render(false, [{ ...pending, status: 'completed' }]);
+  expect(unmetered).toContain('暂无 Token 用量');
+  expect(unmetered).not.toContain('0 输出 Token');
+});
+
 it('keeps the existing empty draft when the rail is clicked again', async () => {
   vi.stubGlobal('requestAnimationFrame', vi.fn());
   try {

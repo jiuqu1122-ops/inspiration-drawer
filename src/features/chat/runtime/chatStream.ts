@@ -103,9 +103,17 @@ export const friendlyChatRequestError = (error: unknown) => {
   return error instanceof Error ? error : new Error(text || 'Chat 请求失败');
 };
 
+export const CHAT_MODEL_BUSY = '模型繁忙';
+
 export const isUpstreamUnavailableChatError = (error: unknown) => {
   const text = String(error instanceof Error ? error.message : error || '');
   return /UPSTREAM_UNAVAILABLE|Agent 渠道请求失败|上游.{0,24}(?:超时|不可用|失败)|upstream.{0,24}(?:timed?\s*out|timeout|unavailable|failed)/i.test(text);
+};
+
+export const isChatModelBusyError = (error: unknown) => {
+  const text = String(error instanceof Error ? error.message : error || '');
+  return !/\bUPSTREAM_RESULT_UNKNOWN\b/i.test(text) && (isUpstreamUnavailableChatError(text)
+    || /模型繁忙|UPSTREAM_INVALID_RESPONSE|MODEL_ROUTE_NOT_AVAILABLE|provider_(?:request_failed|unavailable|stream_interrupted|invalid_response)/i.test(text));
 };
 
 export const isRecoverableChatRequestError = (error: unknown) => {

@@ -1,11 +1,9 @@
 import { normalizeVisibleChatText } from './chatVisibleText';
-import { readWebSearchSourceDomain } from '../tools/chatWebSearch';
+import { MAX_WEB_SEARCH_QUERIES_PER_BATCH, MAX_WEB_SEARCH_QUERIES_PER_TURN, readWebSearchBatch, webSearchQueryKey } from '../tools/chatWebSearch';
 
-export const MAX_WEB_SEARCH_QUERIES_PER_TURN = 4;
-export const MAX_TOOL_ROUNDS = 8;
+export { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 // Native modeling can legitimately require many discovery/build/solve stages.
 // Cancellation and concrete failures bound execution; Rhino has no round quota.
-export const MAX_RHINO_TOOL_ROUNDS = null;
 export const MAX_EMPTY_RESPONSE_RECOVERIES = 1;
 
 export const preserveRhinoVisibleProgressForContinuation = (content: unknown) => {
@@ -45,14 +43,6 @@ export const classifyChatProviderOutcome = (input: {
     : 'error-empty';
 };
 
-export const chatToolRoundLimit = (executionSource: 'desktop' | 'rhino' = 'desktop') => (
-  executionSource === 'rhino' ? MAX_RHINO_TOOL_ROUNDS : MAX_TOOL_ROUNDS
-);
-export const canRunChatToolRound = (depth: number, executionSource: 'desktop' | 'rhino' = 'desktop') => {
-  const limit = chatToolRoundLimit(executionSource);
-  return limit === null || depth < limit;
-};
-
 export const buildRhinoTurnInstruction = () => [
   'Rhino/Grasshopper is a multi-step tool workflow. A successful native tool call is a completed STEP, not necessarily the completed user task.',
   'g1_start/g2_start only open Grasshopper. Searches and component descriptions are preparation. For a modeling request, continue with the available native tools to build the requested geometry/graph, wire inputs, solve, and verify the actual result before reporting completion.',
@@ -65,18 +55,30 @@ export const buildRhinoTurnInstruction = () => [
 
 export const normalizeWebSearchQuery = (argumentsJson: string): string | null => {
   try {
-    const args = JSON.parse(argumentsJson || '{}') as Record<string, unknown>;
-    const query = String(args.query || '')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .toLocaleLowerCase();
-    if (!query) return null;
-    const sourceDomain = readWebSearchSourceDomain(args);
-    return sourceDomain ? `site:${sourceDomain} ${query}` : query;
+    const [query] = readWebSearchBatch(JSON.parse(argumentsJson || '{}'));
+    return webSearchQueryKey(query);
   } catch (_) {
     return null;
   }
 };
+
+export function reserveWebSearchBatch(args: Record<string, unknown>, accepted: Set<string>, submittedThisRound: number) {
+  const keys = readWebSearchBatch(args).map(webSearchQueryKey);
+  const remaining = MAX_WEB_SEARCH_QUERIES_PER_TURN - accepted.size;
+  if (keys.length > remaining) {
+    throw new Error(remaining === 0
+      ? `本轮已达到搜索次数上限（${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组），请基于已取得的资料回答。`
+      : `本轮还可搜索 ${remaining} 组，请缩小这批查询。`);
+  }
+  if (submittedThisRound + keys.length > MAX_WEB_SEARCH_QUERIES_PER_BATCH) {
+    throw new Error(`每次最多提交 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组搜索，请先查看这次的结果。`);
+  }
+  if (new Set(keys).size !== keys.length || keys.some(key => accepted.has(key))) {
+    throw new Error('发现相同关键词和来源域名，请使用已有回执，仅提交新的搜索组。');
+  }
+  keys.forEach(key => accepted.add(key));
+  return keys.length;
+}
 
 export const canAcceptWebSearchQuery = (
   acceptedQueries: ReadonlySet<string>,
@@ -107,7 +109,7 @@ export const buildWebSearchTurnInstruction = (
         ? `RHINO_WEB_SEARCH_DECISION_V1: ${normalizedCount} distinct web search(es) completed; ${remainingSearches} remain. Judge whether the sources already suffice for the actual Rhino task. If they do, stop searching and continue modeling; if not, issue only a genuinely new query.`
         : 'Search limit reached. Continue the Rhino task using available evidence; state uncertainty instead of inventing external facts.'
     : normalizedCount === 0
-      ? `需要实时信息、核实来源或用户明确要求搜索时，按需调用 web_search。普通问答可直接回答；用户要求离线或限定只用现有资料时，遵从该要求。本轮最多使用 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 个不同的搜索词。`
+      ? `需要实时信息、核实来源或用户明确要求搜索时，按需调用 web_search。普通问答可直接回答，尊重用户要求离线的指令。每次用 queries 提交最多 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组，每条用户消息最多 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组。每批返回后先判断是否已取得用户要的结果，够用就直接回答。证据不足时只搜索仍缺的内容，换关键词或来源，优先读取原文。`
       : remainingSearches > 0
         ? `\u672c\u8f6e\u5df2\u5b8c\u6210 ${normalizedCount} \u6b21\u4e0d\u540c\u5173\u952e\u8bcd\u7684\u8054\u7f51\u641c\u7d22\uff0c\u6700\u591a\u8fd8\u53ef\u4f7f\u7528 ${remainingSearches} \u6b21\u3002\u7ed3\u679c\u8db3\u591f\u65f6\u76f4\u63a5\u56de\u7b54\uff1b\u4ec5\u5728\u8d44\u6599\u660e\u663e\u4e0d\u8db3\u65f6\u6362\u7528\u4e0d\u540c\u5173\u952e\u8bcd\uff0c\u7981\u6b62\u91cd\u590d\u539f\u5173\u952e\u8bcd\u3002`
         : '\u672c\u8f6e\u8054\u7f51\u641c\u7d22\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u57fa\u4e8e\u5df2\u53d6\u5f97\u8d44\u6599\u76f4\u63a5\u5b8c\u6210\u56de\u7b54\uff0c\u4e0d\u8981\u58f0\u79f0\u65e0\u6cd5\u56de\u7b54\u3002';

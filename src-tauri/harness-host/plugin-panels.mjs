@@ -38,7 +38,7 @@ async function readPanelBody(request) {
 }
 
 async function readCatalog(request) {
-  const { entries, selected } = await readPanelBody(request);
+  const { entries, selected, themes } = await readPanelBody(request);
   if (!Array.isArray(entries) || entries.length > 64) throw new Error('Invalid catalog');
   const clean = entries.map(({ id, title, module }) => {
     if (typeof id !== 'string' || !/^[\w@./:-]{1,128}$/u.test(id)
@@ -47,7 +47,18 @@ async function readCatalog(request) {
     const owner = typeof module === 'string' && /^[\w@./:-]{1,200}$/u.test(module) ? module : undefined;
     return owner ? { id, title, module: owner } : { id, title };
   });
-  return { entries: clean, selected: clean.some(entry => entry.id === selected) ? selected : null };
+  const themeIds = new Set();
+  const cleanThemes = Array.isArray(themes) ? themes.slice(0, 48).flatMap(theme => {
+    const { id, colorScheme, colors } = theme ?? {};
+    if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9_.:-]{0,95}$/i.test(id) || themeIds.has(id)
+        || !['light', 'dark'].includes(colorScheme) || !colors || !/^#[0-9a-f]{6}$/i.test(colors.background)) return [];
+    themeIds.add(id);
+    const palette = Object.fromEntries(['background', 'surface', 'text', 'muted', 'border', 'accent', 'onAccent']
+      .filter(key => typeof colors[key] === 'string' && /^#[0-9a-f]{6}$/i.test(colors[key]))
+      .map(key => [key, colors[key]]));
+    return [{ id, colorScheme, colors: palette }];
+  }) : [];
+  return { entries: clean, themes: cleanThemes, selected: clean.some(entry => entry.id === selected) ? selected : null };
 }
 
 function cookieValue(header, name) {

@@ -52,20 +52,20 @@ describe('ChatThinkingPanel', () => {
     expect(html).toContain('正在搜索素材库');
   });
 
-  it('labels native command failures using the recorded exit code', () => {
+  it('lists command attempts without marking nonzero exit codes', () => {
     const html = renderToStaticMarkup(<ChatThinkingDetails message={{ ...message(), toolCalls: [{
       id: 'command-1', messageId: 'assistant-1', toolName: 'local_project', status: 'completed', createdAt: 2_000,
       argumentsJson: JSON.stringify({ operation: 'run', command: 'Get-Location' }),
       resultJson: JSON.stringify({ exitCode: 1 }),
     }] }} />);
     expect(html).toContain('运行命令');
-    expect(html).toContain('退出码 1');
+    expect(html).not.toContain('退出码 1');
     expect(html).toContain('chat-trace__item');
   });
 
   it.each([
     ['cancelled', '已停止'],
-    ['error', '处理过程中断'],
+    ['error', '执行记录'],
   ] as const)('shows the %s terminal state', (status, label) => {
     const html = renderToStaticMarkup(
       <ChatThinkingPanel message={finalizeChatMessageState(message(), status, 4_000)} />,
@@ -74,13 +74,13 @@ describe('ChatThinkingPanel', () => {
     expect(html).toContain('aria-expanded="false"');
   });
 
-  it('does not report success when the answer ended with failed tool calls', () => {
+  it('counts tool attempts without reporting an error or success in the trace', () => {
     const reply = finalizeChatMessageState(message(), 'completed', 4_000);
     const html = renderToStaticMarkup(<ChatThinkingPanel message={{ ...reply, content: '未能读取网页。', toolCalls: [{
       id: 'failed', messageId: reply.id, toolName: 'desktop_control', argumentsJson: '{}', status: 'error', createdAt: 1_500,
     }] }} />);
     expect(html).toContain('执行记录 · 1 步');
-    expect(html).toContain('1 项失败');
+    expect(html).not.toContain('项失败');
     expect(html).not.toContain('已完成');
   });
 

@@ -25,6 +25,31 @@ const message = (
 });
 
 describe('Chat context builder', () => {
+  it('keeps the preceding request and visible answer after a tool-heavy turn', async () => {
+    const original = message('message-1', 'user', '把桌宠插件适配到灵感harness。');
+    const reply = message('message-2', 'assistant', '当前支持主题，完整适配还需要透明置顶窗口。', {
+      toolCalls: Array.from({ length: 9 }, (_, index) => ({
+        id: `dsh-r${index + 1}-t1-fixture`, messageId: 'message-2', toolName: 'inspect_drawer_plugin_host',
+        status: 'completed', createdAt: 2, argumentsJson: '{}',
+        resultJson: JSON.stringify({ excerpt: '插件日志'.repeat(15_000) }),
+      })),
+    });
+    const followup = message('message-3', 'user', '如果我要完美适配的话，我需要怎么改我的软件？');
+    const placeholder = message('message-4', 'assistant', '', { status: 'streaming' });
+    const context = await buildChatContext({
+      messages: [original, reply, followup, placeholder], latestUserMessage: followup,
+      budget: { recentMessagesBudget: 4_000 },
+    });
+    const visible = context.filter(row => typeof row.content === 'string' && row.role !== 'system' && row.role !== 'tool');
+    expect(visible).toEqual([
+      { role: 'user', content: original.content },
+      { role: 'assistant', content: reply.content },
+      { role: 'user', content: followup.content },
+    ]);
+    const replayedCalls = context.filter(row => row.role === 'tool').map(row => row.tool_call_id);
+    expect(replayedCalls).toEqual(['dsh-r7-t1-fixture', 'dsh-r8-t1-fixture', 'dsh-r9-t1-fixture']);
+  });
+
   it('keeps the previous plugin identifiable for follow-ups after compaction', async () => {
     const latest = message('message-3', 'user', '这个咋用？需要时会自动用吗？');
     const previous = message('message-2', 'assistant', '已保存插件包。', { toolCalls: [{

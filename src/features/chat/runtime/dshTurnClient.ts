@@ -54,11 +54,8 @@ const MAX_TURN_OBSERVATION_BYTES = 8_000_000;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
 const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
 const MAX_RECEIVED_BYTES = 64 * MiB;
-const MAX_FRAMES = 2048;
 const MAX_QUEUED = 64;
-export const MAX_DSH_TURN_ROUNDS = 16;
 const MAX_CALLS_PER_ROUND = 64;
-const MAX_TURN_CALLS = 64;
 const TURN_TIMEOUT_MS = 60 * 60_000;
 const FINAL_RECEIPT_GRACE_MS = 10_000;
 const ERROR_RECEIPT_GRACE_MS = 1_000;
@@ -206,13 +203,12 @@ class RoundReceipts {
     return result;
   }
 
-  authorizeCalls(result: ChatProviderResult, round: number) {
+  authorizeCalls(result: ChatProviderResult) {
     // Rust emits the actual settlement *before* checking whether the worker can continue.
     // A rejected tool does not invalidate that model receipt, but it must never run.
     if (!result.toolCalls.length) return;
     const last = result.toolCalls[result.toolCalls.length - 1];
-    if ((round >= MAX_DSH_TURN_ROUNDS && last.name !== 'finish_task') || this.callIds.size + result.toolCalls.length > MAX_TURN_CALLS
-      || (result.finishReason !== undefined && !['stop', 'tool_calls'].includes(result.finishReason))) {
+    if (result.finishReason !== undefined && !['stop', 'tool_calls'].includes(result.finishReason)) {
       throw protocolError('invalid tool round');
     }
     for (const call of result.toolCalls) {
@@ -301,7 +297,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
   try {
     return await new Promise<DshTurnResult>((resolve, reject) => {
       let closed = false, submitted = false, draining = false;
-      let frameCount = 0, receivedBytes = 0, outputBytes = 0;
+      let receivedBytes = 0, outputBytes = 0;
       let imageCount = 0, imageBytes = 0;
       let accepting = false;
       let returned: DshTurnResult | undefined;
@@ -351,7 +347,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       }
       async function receive(frame: unknown) {
         if (!record(frame) || 'observationImages' in frame || frame.requestId !== requestId || ('conversationId' in frame && frame.conversationId !== conversationId)
-          || typeof frame.round !== 'number' || !Number.isInteger(frame.round) || frame.round < 1 || frame.round > MAX_DSH_TURN_ROUNDS) {
+          || typeof frame.round !== 'number' || !Number.isSafeInteger(frame.round) || frame.round < 1) {
           throw protocolError('invalid event scope or round');
         }
         const round = frame.round;
@@ -373,7 +369,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           if (closed) return;
           if (nativeFailure) return fail(nativeFailure, false);
           if (returned && !sameJson(result, returned)) throw protocolError('final result does not match its round receipt');
-          receipts.authorizeCalls(result, round);
+          receipts.authorizeCalls(result);
         } else if (frame.type === 'steering') {
           const ids = frame.ids;
           if (!onSteering || round !== receipts.nextRound || receipts.terminal || !Array.isArray(ids)
@@ -387,10 +383,10 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           if (!call || call.round !== round) throw protocolError('ungranted local tool receipt');
           if (frame.type === 'child_round') {
             const team = call.name === 'delegate_team';
-            if (!onChildRound || !dshDelegationUsesWallet(call.name) || (!team && childCallIds.has(call.callId)) || childProviderIds.size >= 10
+            if (!onChildRound || !dshDelegationUsesWallet(call.name) || (!team && childCallIds.has(call.callId))
               || typeof frame.childName !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(frame.childName)) throw protocolError('invalid child round');
             const result = providerResult(frame.result);
-            const suffix = team ? /\.dsh-r2[1-6]$/ : /\.dsh-r(?:17|18|19|20)$/;
+            const suffix = team ? /\.dsh-r-team-[1-9][0-9]*-[1-6]$/ : /\.dsh-r-child-[1-9][0-9]*$/;
             if (childProviderIds.has(result.requestId) || result.requestId === requestId || !suffix.test(result.requestId)) {
               throw protocolError('unexpected or reused child provider receipt ID');
             }
@@ -461,7 +457,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       events.onmessage = value => {
         if (closed) return;
         try {
-          if (++frameCount > MAX_FRAMES || queue.length >= MAX_QUEUED) throw protocolError('too many channel events');
+          if (queue.length >= MAX_QUEUED) throw protocolError('too many channel events');
           const frame = wireJson(value, MAX_FRAME_BYTES, 'event');
           receivedBytes += frame.bytes;
           if (receivedBytes > MAX_RECEIVED_BYTES) throw protocolError('turn exceeds channel byte budget');

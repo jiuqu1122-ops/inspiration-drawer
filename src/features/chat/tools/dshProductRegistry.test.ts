@@ -90,8 +90,8 @@ describe('DSH product tool catalog', () => {
 
     const search = result.tools.find(tool => tool.function.name === 'web_search')?.function;
     expect(search?.parameters).toMatchObject({
-      required: ['query'],
-      properties: { query: { description: expect.stringContaining('代表年份') } },
+      required: ['queries'],
+      properties: { queries: { items: { required: ['query'], properties: { query: { description: expect.stringContaining('代表年份') } } } } },
     });
     expect(search?.description).toContain('引用发布方与原文链接');
     expect(search?.description).toContain('未核实的年份或数据');

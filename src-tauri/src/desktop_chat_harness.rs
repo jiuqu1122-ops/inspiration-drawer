@@ -669,7 +669,7 @@ async fn open_plugin_surface(_: &AppHandle, _: &str) -> Result<(), String> {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum PluginSurfaceOperation {
     Select { id: String },
-    Theme { dark: bool },
+    Theme { dark: bool, #[serde(rename = "themeId")] theme_id: Option<String> },
     Bounds { bounds: crate::workbench_browser::BrowserBounds },
     Hide,
     Close,
@@ -694,9 +694,12 @@ pub async fn workbench_plugin_surface(window: WebviewWindow, request: PluginSurf
             guest.hide().map_err(|error| error.to_string())
         }
         PluginSurfaceOperation::Close => guest.destroy().map_err(|error| error.to_string()),
-        PluginSurfaceOperation::Theme { dark } => {
-            let theme = if dark { "dark" } else { "light" };
-            guest.eval(format!("window.dispatchEvent(new CustomEvent('drawer-plugin-theme', {{detail:'{theme}'}}))"))
+        PluginSurfaceOperation::Theme { dark, theme_id } => {
+            let detail = serde_json::json!({
+                "mode": if dark { "dark" } else { "light" },
+                "themeId": theme_id,
+            });
+            guest.eval(format!("window.dispatchEvent(new CustomEvent('drawer-plugin-theme', {{detail:{detail}}}))"))
                 .map_err(|error| error.to_string())
         }
         PluginSurfaceOperation::Select { id } => {
@@ -880,6 +883,7 @@ pub async fn desktop_harness_capability(
     let _plugin_snapshot;
     match operation.as_str() {
         "web_workbench_open" => return web_workbench::open(&app).await,
+        "github_public_files" => return crate::public_page_source::read_public_github_files(&request).await,
         "design_memory_graph" => {
             if request.get("root").is_some() || conversation_id.is_some() {
                 return Err("设计记忆关系图不接收会话或目录绑定".into());
@@ -1117,7 +1121,9 @@ pub async fn desktop_harness_capability(
         }
         "plugin_list" | "plugin_inspect" | "plugin_install_check" | "plugin_install" | "plugin_install_authored" | "plugin_versions" | "plugin_update" | "plugin_enable" | "bundle_enable" | "bundle_remove" | "plugin_reload" | "plugin_ui_open" | "plugin_ui_catalog" | "plugin_ui_draft_ack"
         | "plugin_market_status" | "plugin_market_enable" | "plugin_market_sources" | "plugin_market_search" | "plugin_market_detail" | "plugin_market_install_check" | "plugin_market_install"
-        | "mcp_list" | "mcp_config" | "mcp_save" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" => {}
+        | "mcp_list" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet"
+        | "plugin_desktop_chat_enable" | "plugin_desktop_chat_claim" | "plugin_desktop_chat_result" | "plugin_desktop_chat_context" => {}
+        "plugin_workbench_grant" | "plugin_workbench_claim" | "plugin_workbench_result" => {}
         _ => return Err("不支持的 Harness 操作".into()),
     }
     let runtime = runtime_path(&app).ok_or("DeepSeek Harness 运行组件不可用")?;

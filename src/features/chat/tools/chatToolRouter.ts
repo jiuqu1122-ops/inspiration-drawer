@@ -117,7 +117,8 @@ export const routeChatToolCall = async (input: {
     context.signal?.throwIfAborted();
     const saved = applyDrawerTheme(theme);
     return { requiresApproval: false, permission, result: { applied: true, themeId: saved.id, name: saved.name,
-      targets: saved.targets, settings: '设置 → 外观 → 界面风格' } };
+      targets: saved.targets, ...(saved.layout && { layout: saved.layout }), ...(saved.texture && { texture: saved.texture }),
+      settings: '设置 → 外观 → 界面风格' } };
   }
   if (name === CREATE_DSH_PLUGIN) {
     const { context, workspacePermission, approved } = input;
@@ -290,7 +291,6 @@ export const routeChatToolCall = async (input: {
     }
   }
   if (name === 'search_assets' && !String(input.args.query || '').trim()) throw new ToolInputIssue('素材搜索词不能为空');
-  if (name === 'web_search' && !String(input.args.query || '').trim()) throw new ToolInputIssue('联网搜索词不能为空');
   if (name === 'create_ui_prototype') input.args.prototype = parsePrototype(input.args.prototype);
   if (name === 'create_file' && (!String(input.args.fileName || '').trim() || !String(input.args.format || '').trim())) {
     throw new ToolInputIssue('生成文件需要文件名和格式');

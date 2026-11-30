@@ -747,7 +747,7 @@ describe('DSH cancellation and transport failures', () => {
 describe('native DSH child settlement', () => {
   const child = { id: 'delegated', name: 'subagent', arguments: '{"prompt":"Review the evidence","description":"Evidence review"}' };
   const delegatedRequest = { ...request, tools: [{ type: 'function', function: { name: child.name, parameters: { type: 'object' } } }] };
-  const answer = receipt(requestId + '.dsh-r17');
+  const answer = receipt(requestId + '.dsh-r-child-1');
   const childFrame = { type: 'child_round', requestId, round: 1, callId: child.id, childName: 'reviewer', result: answer };
 
   it('acknowledges the exact child wallet receipt only after persistence and before parent completion', async () => {

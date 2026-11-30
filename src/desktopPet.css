@@ -1,0 +1,15 @@
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; margin: 0; background: transparent; overflow: hidden; user-select: none; }
+.desktop-pet { width: 100%; height: 100%; position: relative; }
+.desktop-pet button { font: inherit; border: 0; padding: 0; }
+.desktop-pet__figure { display: grid; place-items: center; width: 100%; height: 100%; background: transparent; cursor: grab; touch-action: none; }
+.desktop-pet__figure:active { cursor: grabbing; }
+.desktop-pet__figure img { width: 100%; height: 100%; display: block; object-fit: contain; pointer-events: none; }
+.desktop-pet__sprite { width: 100%; height: 100%; background-repeat: no-repeat; pointer-events: none; }
+.desktop-pet__figure .desktop-pet__lamp { width: 72%; height: 72%; border-radius: 24%; animation: pet-idle 3s ease-in-out infinite; }
+.desktop-pet__figure .desktop-pet__lamp--active { animation: pet-active .4s ease-out; }
+.desktop-pet__close { display: grid; place-items: center; position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; border-radius: 50%; color: white; background: #202023e6; opacity: 0; cursor: pointer; }
+.desktop-pet:hover .desktop-pet__close, .desktop-pet:focus-within .desktop-pet__close { opacity: 1; }
+@keyframes pet-idle { 50% { transform: translateY(-5%); } }
+@keyframes pet-active { 45% { transform: translateY(-20%) rotate(-8deg); } }
+@media (prefers-reduced-motion: reduce) { .desktop-pet__figure .desktop-pet__lamp { animation: none; } }

@@ -84,6 +84,12 @@
 .chat-shell--styled .chat-main--welcome { grid-template-rows: var(--chat-header-height) minmax(12px, 1fr) auto auto minmax(16px, 1fr); overflow: auto; }
 .chat-shell--styled .chat-header { padding-inline: 12px; border-bottom: 0; }
 .chat-shell--workbench .chat-header { padding-inline: 17px; }
+.drawer-theme[data-theme-chat="true"] .chat-shell--workbench {
+  --chat-thread-max: var(--drawer-theme-chat-width, 680px);
+}
+.drawer-theme[data-theme-chat="true"] .chat-shell--workbench .chat-main {
+  background-image: var(--drawer-theme-chat-texture, none);
+}
 .chat-shell--styled .chat-header__conversation > strong { font-size: var(--workbench-title); font-weight: var(--workbench-medium); }
 .chat-shell--styled .chat-header__title { min-width: 0; flex: 1; }
 .chat-shell--styled .chat-header__conversation { flex: 0 1 auto; }

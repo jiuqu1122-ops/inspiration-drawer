@@ -20,7 +20,7 @@ const textBlock = text => ({ type: 'text', text });
 const toolError = message => ({ isError: true, error: { message }, content: [textBlock(message)] });
 
 export async function installTurnDelegation(ctx, config, stateDirectory, options) {
-  const { port, check, maxChildRounds, maxChildBytes } = options;
+  const { port, check, maxChildBytes } = options;
   await ctx.plugin(FsLocal, { cwd: stateDirectory });
   await ctx.plugin(WorkingDirectory, { defaultDirectory: stateDirectory });
   await ctx.plugin(JsonlPersistence, { root: join(stateDirectory, 'sessions'), compression: 'none' });
@@ -38,7 +38,6 @@ export async function installTurnDelegation(ctx, config, stateDirectory, options
 
   let root;
   let grant;
-  let childRounds = 0;
   const children = new Map();
   const settled = new Set();
   ctx.on('subagent/end', info => {
@@ -59,7 +58,6 @@ export async function installTurnDelegation(ctx, config, stateDirectory, options
       check(!grant, 'Overlapping delegation grants');
       const startsChild = childTools.has(call.name);
       const args = JSON.parse(call.arguments);
-      if (startsChild && childRounds >= maxChildRounds) return toolError('The delegated model request limit has been reached.');
       if (call.name === 'send_message' && !children.has(args.agent)) return toolError('Choose an existing child from list_agents.');
       if (startsChild) {
         const prompt = call.name === 'send_message' ? args.message : args.prompt;
@@ -90,7 +88,7 @@ export async function installTurnDelegation(ctx, config, stateDirectory, options
       const child = ctx.agents.get(request.sessionId);
       check(current?.startsChild && !current.childId && child?.session.header.parentSession === root?.id
         && request.provider === 'drawer' && request.model === root.options.model && !request.purpose
-        && !request.tools?.length && childRounds < maxChildRounds, 'Unauthorized child model request');
+        && !request.tools?.length, 'Unauthorized child model request');
       const { self: childName } = ctx.subagents.namesOf(child);
       const args = JSON.parse(current.arguments);
       const known = children.get(childName);
@@ -100,7 +98,6 @@ export async function installTurnDelegation(ctx, config, stateDirectory, options
       current.childId = child.id;
       current.childName = childName;
       children.set(childName, child.id);
-      childRounds++;
       const signal = AbortSignal.any([request.signal, current.signal]);
       const frame = await port.exchange({
         type: 'child_provider', round: current.round, callId: current.id, childId: child.id, childName,

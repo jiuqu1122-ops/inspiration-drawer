@@ -24,7 +24,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
 import type { WorkbenchPluginDraft } from '../../drawer/components/WorkbenchPluginWorkspace';
-import { useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { DrawerChatStatusPhrases } from './ChatThinkingPanel';
+import { useDrawerChatStatusPlugin, useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
 import { createPortal } from 'react-dom';
 import type { AgentCanvasSelectionItem, WorkflowResultCardData } from '../../agentModel';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatImageModelOption, type ChatMessage, type PendingChatAttachment } from '../model/chatTypes';
@@ -56,7 +57,8 @@ import { ChatQuestionPanel } from '../interaction/ChatQuestionPanel';
 import { ChatToolApproval } from './ChatToolApproval';
 import { reviewChatApproval } from '../runtime/chatHarnessApproval';
 import { getSelectedDshSkill } from '../skills/dshSelectedSkill';
-import { getWorkspacePermission, readWorkspacePreferences, saveWorkspacePreferences, type WorkspacePermission, type WorkspacePreferences } from '../runtime/chatWorkspace';
+import { useDesktopPluginChat, usePublishDesktopPluginContext } from '../runtime/desktopPluginChat';
+import { getWorkspacePermission, readWorkspacePreferences, saveWorkspacePreferences, workspacePermissionChanged, type WorkspacePermission, type WorkspacePreferences } from '../runtime/chatWorkspace';
 import { exportChatWorkspace } from '../storage/chatWorkspaceExport';
 import { listChatMessages, readChatHistory } from '../storage/chatStorage';
 import { ChatAgentPanel } from './ChatAgentPanel';
@@ -80,6 +82,8 @@ export type ChatWorkbenchProps = {
   pluginDraft?: WorkbenchPluginDraft;
   onPluginDraftApplied?: (id: string) => void;
   onOpenModule?: (module: ChatHomeModule) => void;
+  homeModuleOrder?: readonly ChatHomeModule[];
+  onWorkspaceScope?: (path: string) => void;
   onNavigateModule?: (module: ChatWorkbenchModule) => void;
   homePlugins?: ChatHomePlugins;
   floatingBrowser?: { request: BrowserOpenRequest; target: HTMLElement; onClose: () => void };
@@ -189,7 +193,7 @@ export const ChatView = memo(function ChatView({
     const id = runtime.activeConversationId;
     setWorkspaceError('');
     void invoke<string | null>('desktop_harness_project', { conversationId: id }).then(path => {
-      if (current) setWorkspace(path ? { id, path } : undefined);
+      if (current) setWorkspace({ id, path: path ?? '' });
     }).catch(error => { if (current) setWorkspaceError(String(error)); });
     return () => { current = false; };
   }, [visible, runtime.activeConversationId]);
@@ -199,9 +203,21 @@ export const ChatView = memo(function ChatView({
     void getWorkspacePermission(sessionId).then(value => {
       if (current) setPermissionSelection({ id: sessionId, value });
     }).catch(error => { if (current) setWorkspaceError(String(error)); });
-    return () => { current = false; };
+    const syncPermission = (event: Event) => {
+      const detail = (event as CustomEvent<{ id: string; value: WorkspacePermission }>).detail;
+      if (detail?.id === sessionId) setPermissionSelection(detail);
+    };
+    window.addEventListener(workspacePermissionChanged, syncPermission);
+    return () => {
+      current = false;
+      window.removeEventListener(workspacePermissionChanged, syncPermission);
+    };
   }, [visible, sessionId, inWorkbench]);
   const projectPath = workspace?.id === runtime.activeConversationId ? workspace.path : '';
+  const onWorkspaceScope = workbench?.onWorkspaceScope;
+  useEffect(() => {
+    if (visible && workspace && workspace.id === sessionId) onWorkspaceScope?.(workspace.path);
+  }, [visible, workspace, sessionId, onWorkspaceScope]);
   const projectName = projects.projects.find(project => project === projects.assignment[sessionId]) || '';
   const chooseWorkspace = async (id = runtime.activeConversationId) => {
     setWorkspaceError('');
@@ -826,15 +842,17 @@ export const ChatView = memo(function ChatView({
   const planMessage = runtime.busy
     ? [...runtime.messages].reverse().find(message => message.role === 'assistant' && message.status === 'streaming')
     : undefined;
-  const lastAssistant = [...runtime.messages].reverse().find(message => message.role === 'assistant' && message.status === 'completed' && message.usage);
-  const lastUsage = lastAssistant?.usage;
-  const elapsed = (lastAssistant?.generationCompletedAt || 0) - (lastAssistant?.generationStartedAt || 0);
-  const tokensPerSecond = lastUsage?.outputTokens && elapsed >= 100 && !lastAssistant?.toolCalls.length
+  const assistants = runtime.messages.filter(message => message.conversationId === sessionId && message.role === 'assistant');
+  const latestAssistant = assistants[assistants.length - 1];
+  const usageMessage = assistants.reverse().find(message => message.usage?.inputTokens != null || message.usage?.outputTokens != null);
+  const lastUsage = usageMessage?.usage;
+  const elapsed = (usageMessage?.generationCompletedAt || 0) - (usageMessage?.generationStartedAt || 0);
+  const tokensPerSecond = lastUsage?.outputTokens && elapsed >= 100 && !usageMessage?.toolCalls.length
     ? Math.round(1000 * lastUsage.outputTokens / elapsed) : undefined;
   const ensureWorkbenchSession = async () => runtime.getConversationState().activeConversationId || (await runtime.newConversation()).id;
   const bindProjectFolder = async (id: string, directory?: string) => {
     const path = await invoke<string | null>('desktop_harness_choose_project', { conversationId: id, directory, clear: !directory });
-    if (runtime.getConversationState().activeConversationId === id) setWorkspace(path ? { id, path } : undefined);
+    if (runtime.getConversationState().activeConversationId === id) setWorkspace({ id, path: path ?? '' });
   };
   const moveToProject = async (id: string, name: string) => {
     const { projectFolders } = readChatHistoryPreferences();
@@ -1056,7 +1074,14 @@ export const ChatView = memo(function ChatView({
     onSelect={id => setHtmlPreview(current => current && { ...current, selectedId: id, followLatest: false })}
     onFollowLatest={followLatest => setHtmlPreview(current => current && { ...current, followLatest })}
   />;
-  const nativeExtensions = useDrawerNativeExtensions(Boolean(visible && inWorkbench && !inCanvas && isTauri()));
+  const desktopChatHost = variant === 'drawer' && Boolean(workbench) && isTauri();
+  const nativeExtensions = useDrawerNativeExtensions(desktopChatHost);
+  useDesktopPluginChat(desktopChatHost && nativeExtensions.some(plugin => plugin.desktopChatEnabled),
+    runtime.loading, runtime, effectiveModel);
+  usePublishDesktopPluginContext(desktopChatHost && !runtime.loading && nativeExtensions.some(plugin => plugin.desktopChatContextEnabled),
+    runtime, effectiveModel);
+  const chatStatusPlugin = useDrawerChatStatusPlugin();
+  const chatStatus = nativeExtensions.find(plugin => plugin.name === chatStatusPlugin)?.chatStatus;
   const nativeActions = (placement: NativePluginEntry['placement']) => nativeExtensions.flatMap(plugin =>
     plugin.entries.filter(entry => entry.placement === placement).map(entry => ({
       id: `${plugin.name}:${entry.id}`, label: entry.label, plugin: plugin.name,
@@ -1171,6 +1196,7 @@ export const ChatView = memo(function ChatView({
   }, [openChatLink, sessionId, visible]);
   return (
     <ChatLinkNavigation.Provider value={openChatLink}>
+    <DrawerChatStatusPhrases.Provider value={chatStatus?.phrases ?? []}>
     <section
       ref={shellRef}
       className={`chat-shell chat-shell--${inWorkbench ? 'workbench' : variant}${useWorkbenchStyle ? ' chat-shell--styled' : ''} ${historyOpen ? 'is-history-open' : 'is-history-closed'}${showPreview ? ' has-preview' : ''}`}
@@ -1415,13 +1441,16 @@ export const ChatView = memo(function ChatView({
             } : undefined}
           />
           {welcome && inWorkbench && workbench.onOpenModule && (
-            <ChatHomeShortcuts onOpenModule={workbench.onOpenModule} plugins={workbench.homePlugins} />
+            <ChatHomeShortcuts onOpenModule={workbench.onOpenModule} plugins={workbench.homePlugins} moduleOrder={workbench.homeModuleOrder} />
           )}
-          {useWorkbenchStyle && !welcome && !runtime.busy && lastUsage && <div className="chat-workspace-usage" aria-label="最近一轮用量">
-            {Boolean(tokensPerSecond) && <span title="最近一轮平均输出速度"><Gauge size={13} />{tokensPerSecond} tok/s</span>}
-            {lastUsage.cachedTokens != null && Boolean(lastUsage.inputTokens) && <span title="上游返回的缓存命中率"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens!)}%</span>}
-            {Boolean(lastUsage.inputTokens) && <span title="最近一轮输入 Token"><Activity size={13} />{lastUsage.inputTokens?.toLocaleString()} 输入 Token</span>}
-            {lastUsage.outputTokens != null && <span title="最近一轮输出 Token">{lastUsage.outputTokens.toLocaleString()} 输出 Token</span>}
+          {useWorkbenchStyle && !welcome && (latestAssistant || runtime.busy) && <div className="chat-workspace-usage" aria-label="Token 用量">
+            {lastUsage ? <>
+              {usageMessage !== latestAssistant && <span>上次记录</span>}
+              {Boolean(tokensPerSecond) && <span title="已记录的平均输出速度"><Gauge size={13} />{tokensPerSecond} tok/s</span>}
+              {lastUsage.cachedTokens != null && !!lastUsage.inputTokens && <span title="上游返回的缓存命中率"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens)}%</span>}
+              {lastUsage.inputTokens != null && <span><Activity size={13} />{lastUsage.inputTokens.toLocaleString()} 输入 Token</span>}
+              {lastUsage.outputTokens != null && <span>{lastUsage.outputTokens.toLocaleString()} 输出 Token</span>}
+            </> : <span>{runtime.busy ? '等待 Token 用量' : '暂无 Token 用量'}</span>}
           </div>}
         </div>
       </div>
@@ -1458,6 +1487,7 @@ export const ChatView = memo(function ChatView({
       )}
       {gallery}
     </section>
+    </DrawerChatStatusPhrases.Provider>
     </ChatLinkNavigation.Provider>
   );
 }, (previous, next) => previous.visible === false && next.visible === false

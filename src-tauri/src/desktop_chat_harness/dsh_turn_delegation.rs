@@ -1,11 +1,9 @@
 use super::{
-    check_history, provider_id, AgentOpenAiChatRequest, AgentOpenAiChatResult, BAD_FRAME,
-    MAX_ROUNDS,
+    check_history, child_provider_id, AgentOpenAiChatRequest, AgentOpenAiChatResult, BAD_FRAME,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-const MAX_CHILD_ROUNDS: u32 = 4;
 const MAX_CHILD_BYTES: usize = 32 * 1024;
 const MAX_FORK_CONTEXT_BYTES: usize = 32 * 1024;
 const CONTROL_TOOLS: &[&str] = &[
@@ -71,7 +69,6 @@ impl Delegation {
         identity: &ChildIdentity,
     ) -> Result<AgentOpenAiChatRequest, String> {
         if !self.is_local(tool)
-            || self.provider_requests >= MAX_CHILD_ROUNDS
             || !valid_identity(identity)
         {
             return Err(BAD_FRAME.into());
@@ -123,9 +120,9 @@ impl Delegation {
             .filter(|child| child.id == identity.id)
             .ok_or(BAD_FRAME)?;
         child.messages.push(json!({"role":"user","content":prompt}));
-        self.provider_requests += 1;
+        self.provider_requests = self.provider_requests.checked_add(1).ok_or(BAD_FRAME)?;
         let mut request = parent.clone();
-        request.request_id = provider_id(root, MAX_ROUNDS + self.provider_requests);
+        request.request_id = child_provider_id(root, self.provider_requests);
         request.messages = child.messages.clone();
         request.tools.clear();
         request.tool_choice = None;

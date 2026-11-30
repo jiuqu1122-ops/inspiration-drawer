@@ -1,5 +1,6 @@
 ﻿import { ArrowLeft, ArrowRight, ChevronDown, KeyRound, LoaderCircle, Mail, UserRound } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { APP_DISPLAY_NAME } from '../appBrand';
 
 type AccountLoginDialogProps = {
@@ -13,6 +14,7 @@ type AccountLoginDialogProps = {
   sending: boolean;
   verifying: boolean;
   error: string;
+  machineId?: string;
   onEmail: (email: string) => void;
   onDisplayName: (name: string) => void;
   onInviteCode: (code: string) => void;
@@ -25,13 +27,15 @@ type AccountLoginDialogProps = {
 };
 
 export function AccountLoginDialog({
-  authorization, checking, email, displayName, inviteCode, code, codeSent, sending, verifying, error,
+  authorization, checking, email, displayName, inviteCode, code, codeSent, sending, verifying, error, machineId,
   onEmail, onDisplayName, onInviteCode, onCode, onChangeEmail, onClearError, onSend, onVerify, onRetry,
 }: AccountLoginDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
   const codeRef = useRef<HTMLInputElement>(null);
   const [registering, setRegistering] = useState(false);
+  const [copyNotice, setCopyNotice] = useState('');
+  const bindingConflict = /已有授权的账户不一致|本机已绑定其他账号/.test(error);
   const titleId = useId();
   const descriptionId = useId();
   const busy = sending || verifying || checking;
@@ -49,6 +53,7 @@ export function AccountLoginDialog({
     if (!canUseEmail) return;
     (codeSent ? codeRef : emailRef).current?.focus({ preventScroll: true });
   }, [canUseEmail, codeSent]);
+  useEffect(() => { setCopyNotice(''); }, [error]);
 
   const switchMode = () => {
     if (registering) {
@@ -118,6 +123,11 @@ export function AccountLoginDialog({
           </span>
         </label>}
         {error && <p className="workbench-login-dialog__error" role="alert">{error}</p>}
+        {bindingConflict && machineId && <div>
+          <button className="workbench-control" type="button" onClick={() => void writeText(machineId)
+            .then(() => setCopyNotice('已复制本机设备编号。'), () => setCopyNotice('复制失败，请重试。'))}>复制本机设备编号</button>
+          {copyNotice && <p role="status">{copyNotice}</p>}
+        </div>}
         <button className="workbench-control workbench-control--primary workbench-login-dialog__continue" type="submit"
           disabled={busy || (codeSent ? code.length !== 6 : !email.trim()) || (registering && displayName.trim().length < 2)}>
           {sending || verifying ? <LoaderCircle className="chat-spin" aria-hidden="true" /> : <ArrowRight aria-hidden="true" />}

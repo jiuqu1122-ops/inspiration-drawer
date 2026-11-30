@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,8 +37,10 @@ try {
   run('git', ['-C', source, '-c', 'core.autocrlf=false', 'archive', '--format=tar', '-o', join(work, 'native.tar'),
     `${BASELINE}:packages/experimental/cua-windows/native`]);
   run('tar', ['-xf', 'native.tar']);
-  run('git', ['-c', 'core.autocrlf=false', 'apply', '--whitespace=error', join(scripts, 'harness-cua-window-focus.patch')],
-    { env: { ...process.env, GIT_CEILING_DIRECTORIES: temp } });
+  const focusPatch = readFileSync(join(scripts, 'harness-cua-window-focus.patch'), 'utf8').replace(/\r\n/g, '\n');
+  run('git', ['-c', 'core.autocrlf=false', 'apply', '--whitespace=error', '-'], {
+    input: focusPatch, stdio: ['pipe', 'inherit', 'inherit'], env: { ...process.env, GIT_CEILING_DIRECTORIES: temp },
+  });
 
   const dotnet = process.env.INSPIRATION_HARNESS_DOTNET || 'dotnet';
   const sdks = execFileSync(dotnet, ['--list-sdks'], { cwd: work, encoding: 'utf8' });

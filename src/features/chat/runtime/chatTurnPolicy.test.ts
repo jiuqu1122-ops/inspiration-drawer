@@ -3,13 +3,9 @@ import { CHAT_TOOL_DEFINITIONS, getChatToolDefinitions } from '../tools/chatTool
 import {
   buildWebSearchTurnInstruction,
   buildRhinoTurnInstruction,
-  chatToolRoundLimit,
-  MAX_RHINO_TOOL_ROUNDS,
   canAcceptWebSearchQuery,
-  canRunChatToolRound,
   classifyChatProviderOutcome,
   EMPTY_CHAT_RESULT_ERROR,
-  MAX_TOOL_ROUNDS,
   MAX_WEB_SEARCH_QUERIES_PER_TURN,
   normalizeWebSearchQuery,
   preserveRhinoVisibleProgressForContinuation,
@@ -84,7 +80,7 @@ describe('ordinary Chat turn policy', () => {
     })).toBe('recover-empty');
   });
 
-  it.each([1, 2, 3, 4])('allows distinct web search query %s', index => {
+  it.each([1, 4, 12, 64, 255, 256])('allows distinct web search query %s', index => {
     const accepted = new Set<string>();
     for (let current = 1; current < index; current += 1) {
       accepted.add(`query ${current}`);
@@ -92,10 +88,10 @@ describe('ordinary Chat turn policy', () => {
     expect(canAcceptWebSearchQuery(accepted, searchArguments(`Query   ${index}`))).toBe(true);
   });
 
-  it('blocks the fifth distinct web search query', () => {
-    const accepted = new Set(['query 1', 'query 2', 'query 3', 'query 4']);
+  it('blocks the 257th distinct web search query', () => {
+    const accepted = new Set(Array.from({ length: 256 }, (_, index) => `query ${index + 1}`));
     expect(accepted.size).toBe(MAX_WEB_SEARCH_QUERIES_PER_TURN);
-    expect(canAcceptWebSearchQuery(accepted, searchArguments('query 5'))).toBe(false);
+    expect(canAcceptWebSearchQuery(accepted, searchArguments('query 257'))).toBe(false);
   });
 
   it('blocks a duplicate normalized web search query', () => {
@@ -116,19 +112,7 @@ describe('ordinary Chat turn policy', () => {
     expect(canAcceptWebSearchQuery(accepted, JSON.stringify({ query: 'economic outlook', source_domain: 'finance.example.org' }))).toBe(false);
   });
 
-  it('stops tool recursion after eight rounds', () => {
-    expect(MAX_TOOL_ROUNDS).toBe(8);
-    expect(canRunChatToolRound(7)).toBe(true);
-    expect(canRunChatToolRound(8)).toBe(false);
-  });
-
-  it('does not impose a fixed round quota on Rhino modeling workflows', () => {
-    expect(chatToolRoundLimit()).toBe(8);
-    expect(chatToolRoundLimit('rhino')).toBeNull();
-    expect(MAX_RHINO_TOOL_ROUNDS).toBeNull();
-    expect(canRunChatToolRound(8, 'rhino')).toBe(true);
-    expect(canRunChatToolRound(24, 'rhino')).toBe(true);
-    expect(canRunChatToolRound(1000, 'rhino')).toBe(true);
+  it('guides Rhino modeling workflows to verify the result before finishing', () => {
     const instruction = buildRhinoTurnInstruction();
     expect(instruction).toContain('only open Grasshopper');
     expect(instruction).toContain('solve, and verify');
@@ -170,8 +154,8 @@ describe('ordinary Chat turn policy', () => {
     const webSearch = CHAT_TOOL_DEFINITIONS.find(tool => tool.function.name === 'web_search');
     expect(webSearch?.function.description).toContain(`最多执行 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组搜索`);
     expect(webSearch?.function.parameters).toMatchObject({
-      properties: { query: { description: expect.stringContaining('sourceDomain') }, sourceDomain: { type: ['string', 'null'] } },
-      required: ['query'],
+      properties: { queries: { maxItems: 4, items: { properties: { sourceDomain: { type: ['string', 'null'] } } } } },
+      required: ['queries'],
     });
   });
 });

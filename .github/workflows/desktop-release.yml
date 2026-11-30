@@ -37,6 +37,11 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.98.0
 
+      - name: Set up .NET for the Windows desktop helper
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+
       - name: Verify release version
         shell: pwsh
         run: |
@@ -51,10 +56,25 @@ jobs:
         run: npm ci
 
       - name: Build and check the bundled Harness runtime
+        shell: pwsh
         run: |
+          $dshSource = Join-Path $env:RUNNER_TEMP 'dsh-native-source'
+          git init --quiet $dshSource
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $dshSource fetch --depth=1 https://github.com/deepseek-ai/deepseek-harness.git 4b399c39a6d1479cd84ca591b4d7c88e24d38a96
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $dshSource checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:chat-harness:computer -- $dshSource
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build:chat-harness
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path 'src-tauri/resources/chat-harness/runtime/cua/dsh-cua-windows.exe' -PathType Leaf)) {
+            throw 'Windows desktop helper is missing from the packaged Harness runtime.'
+          }
           node --test --test-name-pattern='release profile' scripts/tests/desktop-chat-harness.check.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test scripts/tests/dsh-web-compatibility.check.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Run tests

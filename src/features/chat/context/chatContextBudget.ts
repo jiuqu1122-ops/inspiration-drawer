@@ -40,12 +40,13 @@ const messageCost = (message: ChatMessage) => (
 export const selectRecentMessagesForBudget = (
   messages: ChatMessage[],
   budget: number,
+  costOfMessage = messageCost,
 ) => {
   const selected: ChatMessage[] = [];
   let used = 0;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    const cost = messageCost(message);
+    const cost = costOfMessage(message);
     if (selected.length > 0 && used + cost > budget) break;
     selected.unshift(message);
     used += cost;

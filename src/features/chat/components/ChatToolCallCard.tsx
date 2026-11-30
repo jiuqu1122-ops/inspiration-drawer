@@ -1,8 +1,8 @@
 import { CREATE_DSH_PLUGIN } from '../tools/chatPluginDraft';
-import { Ban, Check, ChevronDown, CircleAlert, CircleX, Clock3, LoaderCircle, Pause, Square, SquareTerminal } from 'lucide-react';
+import { Ban, Check, ChevronDown, Clock3, LoaderCircle, Minus, Pause, Square, SquareTerminal } from 'lucide-react';
 import { useId, useState } from 'react';
 import type { ChatToolCall } from '../model/chatTypes';
-import { amount, asFields, errorMessage, exitCode, failureSummary, readFields, readToolAction, receiptFailed, receiptNeedsAdjustment, shortText, text, type ReceiptFields } from './chatToolActivity';
+import { amount, asFields, exitCode, readFields, readToolAction, receiptFailed, shortText, text, type ReceiptFields } from './chatToolActivity';
 import { ChatRhinoStepPreview, isRhinoViewportTool } from './ChatRhinoStepPreview';
 import './chatToolReceipt.css';
 
@@ -10,7 +10,7 @@ export { getToolActivityLabel, isToolActivityFailure } from './chatToolActivity'
 
 const STATUS = {
   pending: '准备中', 'awaiting-approval': '等待确认', running: '执行中', completed: '已完成',
-  cancelled: '已停止', declined: '已拒绝', error: '失败',
+  cancelled: '已停止', declined: '已拒绝', error: '已记录',
 } satisfies Record<ChatToolCall['status'], string>;
 
 // Keep viewport parameters and diagnostics inspectable, including on failed/legacy calls.
@@ -31,7 +31,7 @@ const viewportJsonForDisplay = (json: string) => {
   } catch { return omitInlineImages(json); } // Some older failures contain just a diagnostic string.
 };
 
-function searchReceipt(call: ChatToolCall, result: ReceiptFields, failed: boolean) {
+function searchReceipt(call: ChatToolCall, result: ReceiptFields) {
   if (call.toolName !== 'web_search') return null;
   const rows = Array.isArray(result.results) ? result.results.map(asFields)
     .filter(row => row.readNote !== 'no_query_overlap') : undefined;
@@ -40,12 +40,12 @@ function searchReceipt(call: ChatToolCall, result: ReceiptFields, failed: boolea
   const readCount = distinguishesEvidence
     ? rows?.filter(row => row.readStatus === 'read' && !!text(row.content).trim()).length
     : undefined;
-  const outcome = failed ? 'error' : call.status !== 'completed' ? 'pending'
+  const outcome = call.status !== 'completed' ? 'pending'
     : count == null ? 'unavailable' : count === 0 ? 'empty' : readCount === 0 ? 'leads' : 'success';
   const label = outcome === 'success' ? readCount == null ? `已找到 ${count} 条结果` : `已读 ${readCount} 条正文`
     : outcome === 'leads' ? `找到 ${count} 条线索，尚未读到正文`
       : outcome === 'empty' ? '未找到结果' : outcome === 'unavailable' ? '搜索结果不可用'
-        : outcome === 'error' ? '搜索出错' : STATUS[call.status];
+        : STATUS[call.status];
   return { outcome, label, count, readCount, rows };
 }
 
@@ -64,7 +64,6 @@ function SearchDetails({ call, result, receipt }: { call: ChatToolCall; result: 
       return [{ url: parsed.href, host: parsed.hostname, title: text(title).slice(0, 160) || parsed.hostname, detail }];
     } catch { return []; }
   });
-  const rawError = typeof result.error === 'string' ? result.error : JSON.stringify(result.error, null, 2);
   return <>
     <dl>
       {query && <><dt>搜索词</dt><dd>{query}</dd></>}
@@ -72,7 +71,6 @@ function SearchDetails({ call, result, receipt }: { call: ChatToolCall; result: 
       <dt>搜索结果</dt><dd>{receipt.count == null || receipt.outcome === 'pending' ? receipt.label
         : receipt.readCount != null ? `${receipt.readCount} 条正文 · ${receipt.count - receipt.readCount} 条待核实线索`
           : `${receipt.count} 条结果 · ${new Set(sources.map(source => source.host)).size} 个来源网站`}</dd>
-      {receipt.outcome === 'error' && <><dt>搜索错误</dt><dd>{errorMessage(result) || '搜索工具未能完成请求。'}</dd></>}
     </dl>
     {receipt.outcome === 'success' && receipt.readCount == null && <p>以上为搜索工具结果，模型回答状态单独显示。</p>}
     {sources.length > 0 && <ul aria-label="搜索来源">{sources.slice(0, 8).map((source, index) => (
@@ -81,11 +79,10 @@ function SearchDetails({ call, result, receipt }: { call: ChatToolCall; result: 
     {sources.length > 8 && <p>仅展示前 8 条 HTTP(S) 来源链接。</p>}
     {receipt.outcome !== 'pending' && Boolean(receipt.count) && !sources.length && <p>未提供有效的 HTTP(S) 来源链接。</p>}
     <button type="button" className="chat-tool-receipt__raw-toggle" aria-expanded={rawOpen} aria-controls={rawId} onClick={() => setRawOpen(!rawOpen)}>
-      {rawError && receipt.outcome === 'error' ? '原始参数与错误' : '原始参数'}
+      原始参数
     </button>
     <div id={rawId} hidden={!rawOpen}>{rawOpen && <>
       <pre>{call.argumentsJson}</pre>
-      {receipt.outcome === 'error' && <pre>{rawError ?? call.resultJson}</pre>}
     </>}</div>
   </>;
 }
@@ -93,7 +90,7 @@ function SearchDetails({ call, result, receipt }: { call: ChatToolCall; result: 
 function batchReceipt(call: ChatToolCall, result: ReceiptFields) {
   if (call.toolName !== 'batch_image_operation') return null;
   const total = amount(result.total) ?? 0, completed = Math.min(total, amount(result.completed) ?? 0);
-  const active = amount(result.active) ?? 0, failed = amount(result.failed) ?? 0;
+  const active = amount(result.active) ?? 0;
   const count = total > 0 ? `${completed}/${total}` : '';
   const phase = call.status === 'declined' && result.revisionRequested === true ? '等待修改'
     : call.status === 'cancelled' || result.cancelled === true ? '已停止'
@@ -102,8 +99,8 @@ function batchReceipt(call: ChatToolCall, result: ReceiptFields) {
   const stage = phase === '已完成' ? '整理并输出结果' : phase === '等待修改' ? '修改方案后重新发送'
     : phase === '等待确认' ? '确认执行方案' : phase;
   const summary = [phase !== '已完成' && phase !== '并行处理图片' && phase, count,
-    active > 0 && `${active} 张进行中`, failed > 0 && `${failed} 张失败`].filter(Boolean).join(' · ');
-  return { total, completed, active, failed, started: amount(result.started), succeeded: amount(result.succeeded), stage, summary: summary || stage };
+    active > 0 && `${active} 张进行中`].filter(Boolean).join(' · ');
+  return { total, completed, active, started: amount(result.started), succeeded: amount(result.succeeded), stage, summary: summary || stage };
 }
 function BatchDetails({ batch }: { batch: NonNullable<ReturnType<typeof batchReceipt>> }) {
   return <dl>
@@ -112,7 +109,7 @@ function BatchDetails({ batch }: { batch: NonNullable<ReturnType<typeof batchRec
       {batch.completed} / {batch.total} 完成
       <progress aria-label="批量处理进度" value={batch.completed} max={batch.total} />
       {[batch.started != null && `已开始 ${batch.started} 张`, batch.active > 0 && `${batch.active} 张生成中`,
-        batch.succeeded != null && `成功 ${batch.succeeded} 张`, batch.failed > 0 && `${batch.failed} 张失败`].filter(Boolean).join(' · ')}
+        batch.succeeded != null && `成功 ${batch.succeeded} 张`].filter(Boolean).join(' · ')}
     </dd></>}
   </dl>;
 }
@@ -151,32 +148,30 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   const action = readToolAction(call);
   const command = action.command !== undefined;
   const viewport = isRhinoViewportTool(call.toolName);
-  const displayedResult = viewport && call.resultJson && (expanded || call.status === 'error')
-    ? viewportJsonForDisplay(call.resultJson) : call.resultJson;
+  const displayedResult = viewport && call.resultJson && expanded ? viewportJsonForDisplay(call.resultJson) : call.resultJson;
   // Ordinary successful calls may contain entire files or media. Only decode a
   // result when there is a known receipt to interpret; raw details stay lazy.
   const knowledgeSearch = call.toolName === 'search_agent_knowledge';
   const result = command || call.status === 'error' || knowledgeSearch || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment'].includes(call.toolName)
     ? readFields(displayedResult) : {};
-  const failed = receiptFailed(call, result);
-  const needsAdjustment = !failed && call.status === 'error' && receiptNeedsAdjustment(call, result);
-  const search = needsAdjustment ? null : searchReceipt(call, result, failed);
-  const batch = batchReceipt(call, result);
+  const attempted = call.status === 'error' || receiptFailed(call, result);
+  const search = attempted ? null : searchReceipt(call, result);
+  const batch = attempted ? null : batchReceipt(call, result);
   const psd = psdSummary(call, result);
   const sources = knowledgeSearch && Array.isArray(result.matches) ? result.matches.map(asFields) : [];
   const unavailable = knowledgeSearch && Array.isArray(result.unavailableFiles) ? result.unavailableFiles.map(text).filter(Boolean) : [];
   const knowledgeSummary = knowledgeSearch && call.status === 'completed'
     ? [sources.length ? `找到 ${sources.length} 段资料` : '未找到相关段落', unavailable.length ? `${unavailable.length} 个文件不可读取` : ''].filter(Boolean).join(' · ')
     : '';
-  const state = failed ? 'error' : needsAdjustment || ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
-  const summary = failed ? failureSummary(call, result, command) : needsAdjustment ? '需调整'
+  const state = attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
+  const summary = attempted ? ''
     : search?.label || batch?.summary || psd || knowledgeSummary || attachmentSummary(call, result) || (state === 'completed' ? '' : STATUS[call.status]);
-  const code = command ? exitCode(result) : undefined;
-  const ssh = asFields(result.ssh);
+  const code = command && !attempted ? exitCode(result) : undefined;
+  const ssh = attempted ? {} : asFields(result.ssh);
   const sshRoute = ssh.route === 'alternate' ? '已尝试备用线路' : '';
-  const note = failed && code != null && code !== 0 ? `退出码 ${code}` : summary || (code === 0 && sshRoute ? '备用线路成功' : '');
-  const description = `${action.label}，${summary || STATUS[call.status]}`;
-  const Icon = state === 'error' ? CircleX : state === 'notice' ? CircleAlert : state === 'pending' ? Clock3
+  const note = summary || (code === 0 && sshRoute ? '备用线路成功' : '');
+  const description = attempted ? action.label : `${action.label}，${summary || STATUS[call.status]}`;
+  const Icon = state === 'attempted' || state === 'notice' ? Minus : state === 'pending' ? Clock3
     : state === 'running' ? LoaderCircle : state === 'awaiting-approval' ? Pause : state === 'cancelled' ? Square
     : state === 'declined' ? Ban : command ? SquareTerminal : Check;
 
@@ -198,7 +193,7 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
     )}
     <div id={detailsId} className="chat-tool-receipt__details" hidden={!expanded}>{expanded && (search
       ? <SearchDetails call={call} result={result} receipt={search} />
-      : knowledgeSearch && !failed ? <>
+      : knowledgeSearch && !attempted ? <>
         {sources.length > 0 && <ul aria-label="知识库来源">{sources.map((source, index) => (
           <li key={index}>{text(source.fileName)} <small>提取文本第 {String(source.lineStart)}–{String(source.lineEnd)} 行</small></li>
         ))}</ul>}
@@ -212,14 +207,9 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
           {sshRoute && <><dt>SSH 线路</dt><dd>{sshRoute} · 共连接 {amount(ssh.attempts) ?? 2} 次</dd></>}
           {ssh.failurePhase === 'before_authentication' && <><dt>连接阶段</dt><dd>在身份认证前断开</dd></>}
           {psd && <><dt>PSD 回执</dt><dd>{psd}</dd></>}
-          {failed && errorMessage(result) && <><dt>错误</dt><dd>{errorMessage(result)}</dd></>}
-          {needsAdjustment && errorMessage(result) && <><dt>原因</dt><dd>{errorMessage(result)}</dd></>}
-          {failed && command && typeof result.stderr === 'string' && result.stderr.trim() && (
-            <><dt>标准错误</dt><dd><pre>{result.stderr}</pre></dd></>
-          )}
           <dt>工具</dt><dd>{call.toolName}</dd>
           {call.toolName !== CREATE_DSH_PLUGIN && <><dt>原始参数</dt><dd><pre>{viewport ? viewportJsonForDisplay(call.argumentsJson) : call.argumentsJson}</pre></dd></>}
-          {displayedResult && <><dt>原始结果</dt><dd><pre>{displayedResult}</pre></dd></>}
+          {!attempted && !batch && displayedResult && <><dt>原始结果</dt><dd><pre>{displayedResult}</pre></dd></>}
         </dl>
       </>)}
     </div>
