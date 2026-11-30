@@ -11,7 +11,7 @@ import workflow from '../../.github/workflows/desktop-release.yml?raw';
 import readme from '../../README.md?raw';
 import releaseNotes from '../../docs/releases/10.0.0.md?raw';
 
-describe('10.0.0 desktop release', () => {
+describe('desktop release', () => {
   it('renders release notes and open-source licenses in Help and About', () => {
     const appVersion = JSON.parse(packageSource).version;
     const html = renderToStaticMarkup(createElement(AppDialogHost, { scope: {
@@ -28,7 +28,7 @@ describe('10.0.0 desktop release', () => {
   });
   it('uses one version across the app, native crate and lockfiles without changing identity', () => {
     const pkg = JSON.parse(packageSource); const lock = JSON.parse(npmLock); const tauri = JSON.parse(tauriSource);
-    expect(pkg.version).toBe('10.0.0'); expect(lock.version).toBe(pkg.version); expect(lock.packages[''].version).toBe(pkg.version);
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/); expect(lock.version).toBe(pkg.version); expect(lock.packages[''].version).toBe(pkg.version);
     expect(tauri.version).toBe(pkg.version); expect(cargoSource.match(/^version = "([^"]+)"/m)?.[1]).toBe(pkg.version);
     expect(cargoLock.replace(/\r\n/g, '\n')).toContain(`name = "inspiration-drawer"\nversion = "${pkg.version}"`);
     expect(tauri.identifier).toBe('com.inspirationdrawer.app'); expect(tauri.productName).toBe('Inspiration Drawer');
@@ -40,6 +40,7 @@ describe('10.0.0 desktop release', () => {
     expect(published).toBe(version);
     expect(readme).toContain(`releases/download/v${published}/Inspiration.Drawer_${published}_x64-setup.exe)`);
     expect(readme).toContain(`releases/tag/v${published})`);
+    expect(readme).toContain('downloads/windows/Inspiration-Harness-x64-setup.exe');
     expect(readme.split(/\r?\n/)).toContain(`## ${version} 更新`);
     for (const feature of ['8.0.28 更新', '8.0.29 更新', '8.0.30 更新', '8.0.34 更新', 'Canvas 预览', '.sketch', 'Rhino 8/9', 'GitHub Skills']) expect(readme).toContain(feature);
   });
@@ -48,7 +49,9 @@ describe('10.0.0 desktop release', () => {
     expect(workflow).toContain('dtolnay/rust-toolchain@1.98.0');
     expect(workflow).toContain('--latest'); expect(workflow).toContain('TAURI_SIGNING_PRIVATE_KEY');
     for (const feature of ['内置图片和 UI 设计插件', '首页快捷入口', '开源许可与声明']) expect(releaseNotes).toContain(feature);
-    expect(tauriSource).toContain('https://gitee.com/zibinyou/inspiration-drawer/releases/download/latest/latest.json');
-    expect(tauriSource).toContain('https://github.com/jiuqu1122-ops/inspiration-drawer/releases/latest/download/latest.json');
+    expect(JSON.parse(tauriSource).plugins.updater.endpoints).toEqual([
+      'https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/latest.json',
+      'https://github.com/jiuqu1122-ops/inspiration-drawer/releases/latest/download/latest.json',
+    ]);
   });
 });

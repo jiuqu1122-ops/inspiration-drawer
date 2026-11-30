@@ -4,12 +4,18 @@
 
 ## 下载
 
-当前已发布版本：**10.0.0**
+当前已发布版本：**10.0.1**
 
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.0/Inspiration.Drawer_10.0.0_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.0)
+- [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.1/Inspiration.Drawer_10.0.1_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.1)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.0.1 更新
+
+- Windows 官网下载和客户端更新优先使用腾讯云 COS，GitHub 保留为更新备用源。
+- 新装和升级时，桌面与开始菜单快捷方式显示为「灵感harness」，并使用新图标。
 
 ## 10.0.0 更新
 
