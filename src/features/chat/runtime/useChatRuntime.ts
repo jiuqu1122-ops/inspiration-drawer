@@ -8,7 +8,7 @@ import { chatPluginInstallAttachments, chatPluginInstallTool, installChatPlugin,
 import { callProjectTerminal, projectTerminalTool } from '../tools/dshProjectTerminal';
 import { ChatCloudVideoFailed, LOCAL_VIDEO, LOCAL_VIDEO_FALLBACK, localVideoInstructions, localVideoTool, videoExecutionPreference } from '../tools/chatLocalVideo';
 import { prepareImageRecipe, readImageRecipeDraft } from './dshImageRecipe';
-import { prepareMcpDirectory, resolveMcpDirectory, MAX_TURN_TOOLS, MCP_DIRECTORY } from '../tools/chatMcpDirectory';
+import { searchChatTools, searchToolsDefinition, SEARCH_TOOLS } from '../tools/chatToolSearch';
 import { assertDshToolCallOffered, buildDshProductRegistry } from '../tools/dshProductRegistry';
 import { discoverDshOfficeTools, discoverDshProjectSkill, executeDshOfficeTool, isDshOfficeTool, loadDshProjectSkill } from '../tools/dshWorkspaceTools';
 import { isDshCanvasPluginEnabled } from '../tools/dshCanvasPlugins';
@@ -1911,7 +1911,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return { ...review, blocked };
       };
       check();
-      const registry=buildDshProductRegistry({conversationId,messageId:assistantMessageId,executionSource,permission,planning:prefs.planning,localTools:[...localTools, ...pluginTools.slice(0, 100)],
+      const registry=buildDshProductRegistry({conversationId,messageId:assistantMessageId,executionSource,permission,planning:prefs.planning,localTools:[...localTools, ...pluginTools],
         additionalTools:optionsRef.current.additionalTools?.(conversationId,executionSource)||[],questionTool:question,planTool:plan?.tool,
         githubSkillsEnabled:executionSource==='desktop',desktopFileToolsEnabled:executionSource==='desktop',
         drawerActionsEnabled: optionsRef.current.drawerActionsEnabled,
@@ -1997,12 +1997,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       if (videoExecutionPreference(userText) === 'local') tools = tools.filter(tool => tool.function.name !== 'generate_video');
       if (imageRecipe) tools = tools.filter(tool => tool.function.name === 'generate_image');
-      const mcpDirectory = prepareMcpDirectory(tools);
-      tools = mcpDirectory.tools;
-      if (tools.length > MAX_TURN_TOOLS) {
-        let pluginSlots = MAX_TURN_TOOLS - tools.filter(tool => !isDshInstalledPluginTool(tool.function.name)).length;
-        tools = tools.filter(tool => !isDshInstalledPluginTool(tool.function.name) || pluginSlots-- > 0);
-      }
+      if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
       const recentAdaptation = /^(?:重试|继续适配|继续|再试一次)[。！!\s]*$/u.test(userText.trim())
         ? [...history].reverse().find(message => message.role === 'user' && message.content.trim() !== userText.trim())?.content
@@ -2036,6 +2031,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       let hostIntegration: string | undefined;
       const instructions=[CHAT_REQUEST_INTENT_INSTRUCTION,registry.instructions,
+        '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
         productProfile === 'chat' ? '需要使用工具或多步处理时，在第一次工具调用前先用普通可见的助手正文简短告诉用户你理解的任务和马上会做的第一步。可以在同一轮先输出一两句正文，再调用所需工具，不用等待用户继续发消息。执行过程中有会改变下一步的发现时，可在下次工具调用前简短说明。普通问答直接回答。进度说明基于已知信息，结果和完成状态等工具回执确认后再说。' : '',
         productProfile === 'chat' ? '用一两句先交代结论。对比多个对象的同一组已核实指标时，优先用 Markdown 表格，表头简短，将单位放在表头，单一数值列右对齐。数据较多时可按主题分成几张短表，再用短段落写有影响的差异。按工具回执和用户要求决定实际内容，不补造缺失数字。普通问答用自然段落。' : '',
         offered.has('generate_image') && isAnimatedGifRequest(userText)
@@ -2222,18 +2218,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           try {
             const args = JSON.parse(frame.arguments);
             assertDshToolCallOffered(tools, frame.name, args);
-            if (frame.name === MCP_DIRECTORY) {
-              const entry = resolveMcpDirectory(mcpDirectory.catalog, args);
-              if (entry.name) {
-                // Keep the actual MCP name on the persisted call and use normal dispatch and live permissions.
-                call.toolName = entry.name;
-                call.argumentsJson = JSON.stringify(entry.args);
-              } else {
-                directorySearch = entry.output;
-              }
-            }
+            if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(tools, args);
           } catch (error) {
-            if (frame.name !== LOCAL_COMPUTER && frame.name !== MCP_DIRECTORY) throw error;
+            if (frame.name !== LOCAL_COMPUTER && frame.name !== SEARCH_TOOLS) throw error;
             const output = { error: error instanceof Error ? error.message : String(error), nextStep: '请修正工具参数后继续。' };
             call.status = 'error';
             call.completedAt = Date.now();

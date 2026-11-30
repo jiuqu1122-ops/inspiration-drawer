@@ -274,7 +274,9 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
   if (!Array.isArray(request.messages) || !request.messages.length || request.messages.length > 200) {
     throw protocolError('invalid message count：请求需要 1 至 200 条消息。');
   }
-  if (!Array.isArray(tools) || tools.length > 100 || (toolFree && tools.length !== 0)) {
+  const localCatalog = usageContext === 'chat' && Array.isArray(tools)
+    && tools.some(tool => record(tool) && record(tool.function) && tool.function.name === 'search_tools');
+  if (!Array.isArray(tools) || (!localCatalog && tools.length > 100) || (toolFree && tools.length !== 0)) {
     throw protocolError('invalid tool count：' + (toolFree ? '此请求需要使用无工具模式。' : '单次请求最多可提交 100 项工具定义。'));
   }
   if (activeRequests.has(requestId)) throw protocolError('request is already active');

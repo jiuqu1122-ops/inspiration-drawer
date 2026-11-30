@@ -129,7 +129,7 @@ function readFrames(input, port, limits) {
 function declarations(start) {
   check(id(start.sessionId) && (start.model == null || id(start.model)), 'Invalid turn session or model');
   check(Array.isArray(start.messages) && start.messages.length && start.messages.length <= 200 && start.messages.every(m => record(m) && ROLES.has(m.role)), 'Invalid turn messages');
-  check(Array.isArray(start.tools) && start.tools.length <= 128, 'Invalid turn tool declarations');
+  check(Array.isArray(start.tools) && (start.tools.length <= 128 || start.tools.some(tool => tool?.function?.name === 'search_tools')), 'Invalid turn tool declarations');
   const defs = new Map();
   for (const item of start.tools) {
     const fn = item?.function;

@@ -733,10 +733,47 @@ async fn write_frame(
     .await
 }
 
+const SEARCH_TOOLS: &str = "search_tools";
+
+fn tool_name(definition: &Value) -> Option<&str> {
+    definition.pointer("/function/name")?.as_str()
+}
+
+fn has_search_catalog(request: &AgentOpenAiChatRequest) -> bool {
+    request.usage_context.as_deref() == Some("chat")
+        && request.tools.iter().any(|tool| tool_name(tool) == Some(SEARCH_TOOLS))
+}
+
+// Only successful receipts for search_tools can select definitions from the trusted local catalog.
+fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, messages: &[Value], active: &mut Vec<Value>) {
+    let mut selected = Vec::new();
+    let mut searched = false;
+    for call in result.tool_calls.iter().filter(|call| call.name == SEARCH_TOOLS) {
+        let output = messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(call.id.as_str()))
+            .and_then(|m| m["content"].as_str()).and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let Some(rows) = output.as_ref().and_then(|value| value["tools"].as_array()) else { continue };
+        searched = true;
+        for name in rows.iter().filter_map(|row| row["name"].as_str()) {
+            if name != SEARCH_TOOLS && selected.len() < MAX_WALLET_TOOLS - 1 && !selected.iter().any(|s| s == name)
+                && catalog.iter().any(|tool| tool_name(tool) == Some(name)) {
+                selected.push(name.to_owned());
+            }
+        }
+    }
+    if searched {
+        *active = catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name|
+            name == SEARCH_TOOLS || selected.iter().any(|selected| selected == name))).cloned().collect();
+    }
+}
+
 fn check_history(request: &AgentOpenAiChatRequest) -> Result<(), String> {
+    check_request_bounds(request, true)
+}
+
+fn check_request_bounds(request: &AgentOpenAiChatRequest, wallet: bool) -> Result<(), String> {
     if request.messages.is_empty()
         || request.messages.len() > MAX_HISTORY_MESSAGES
-        || request.tools.len() > MAX_WALLET_TOOLS
+        || (wallet && request.tools.len() > MAX_WALLET_TOOLS)
     {
         return Err(TOO_LARGE.into());
     }
@@ -1295,7 +1332,7 @@ where
     P: FnMut(AgentOpenAiChatRequest) -> Fut,
     Fut: Future<Output = Result<AgentOpenAiChatResult, String>>,
 {
-    check_history(&request)?;
+    check_request_bounds(&request, !has_search_catalog(&request))?;
     let offered = offered_tools(&request)?;
     let mut call_ids = HashSet::new();
     let mut delegation = Delegation::new(&offered, request.usage_context.as_deref());
@@ -1308,6 +1345,12 @@ where
     write_frame(input, &mut turn.cancel, start).await?;
     // Resolve DSH's slots against the immutable native input. The continuation
     // contains only native assistant messages and consumed product receipts.
+    // The worker registers the local catalog for native dispatch. Only the active subset goes to the wallet.
+    let catalog = if has_search_catalog(&request) {
+        let catalog = std::mem::take(&mut request.tools);
+        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool) == Some(SEARCH_TOOLS)).cloned());
+        catalog
+    } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);
     let mut round = 0u32;
     loop {
@@ -1371,7 +1414,7 @@ where
         if let Some(reason) = aborted {
             return Err(reason);
         }
-        check_receipt(&result, &offered, &mut call_ids)?;
+        check_receipt(&result, &offered_tools(&request)?, &mut call_ids)?;
         let continue_with_steering = result.tool_calls.is_empty() && continue_for_steering(turn)?;
         let mut frame = json!({"type":"result", "requestId":turn.id, "round":round, "result":&result});
         if continue_with_steering { frame["continueWithSteering"] = json!(true); }
@@ -1404,7 +1447,12 @@ where
         )
         .await?
         {
-            ToolBatch::Continue(messages) => request.messages.extend(messages),
+            ToolBatch::Continue(messages) => {
+                if !catalog.is_empty() {
+                    select_search_results(&catalog, &result, &messages, &mut request.tools);
+                }
+                request.messages.extend(messages);
+            }
             ToolBatch::Finish(summary) => {
                 let step = round.checked_add(1).ok_or(BAD_FRAME)?;
                 provider_slots(turn, &mut frames, step, original.len()).await?;
@@ -1518,7 +1566,7 @@ pub async fn desktop_dsh_turn(
         }
     }
     validate_usage(&request)?;
-    check_history(&request)?;
+    check_request_bounds(&request, !has_search_catalog(&request))?;
     validate_chat_request_size(&request)?;
     let runtime = turn_runtime(&app).ok_or("DSH 会话运行组件不可用")?;
     let registry = turns(&app);
