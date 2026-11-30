@@ -1,9 +1,8 @@
 import { readRhinoImageSettings, resolveRhinoImageSettings, RHINO_IMAGE_SETTINGS_KEY, type RhinoImageSettings } from '../../rhino/rhinoImageSettings';
 import { useDesignMemoryConversationRequest } from '../../designMemory/navigation';
 import { invoke } from '@tauri-apps/api/core';
-import { confirm } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { blobToDataUrl } from '../../../utils/canvasImageData';
+import { prepareChatImageAttachment } from '../attachments/prepareChatImageAttachment';
 import type { AgentCanvasSelectionItem } from '../../agentModel';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { isInlineChatAttachmentText, readableChatAttachmentName } from '../attachments/chatAttachmentPages';
@@ -79,34 +78,7 @@ const prepareChatAttachment = async (attachment: PendingChatAttachment) => {
     const structureHash = workflowSnapshotHash(snapshot);
     return { ...attachment, path: `workflow://${structureHash}`, metadataJson: JSON.stringify({ snapshot, structureHash, raw: payload }) };
   }
-  if (attachment.type !== 'image') return attachment;
-  const source = attachment.path.trim();
-  if (!source || !/^(?:https?:|data:|blob:|asset:)/i.test(source)) return attachment;
-  let localPath = '';
-  if (/^https?:\/\//i.test(source)) {
-    localPath = await invoke<string>('cache_web_image', {
-      url: source,
-      name: `chat-attachment-${Date.now()}`,
-    });
-  } else {
-    let dataUrl = source;
-    if (!source.startsWith('data:')) {
-      if (/^asset:/i.test(source)) {
-        dataUrl = await invoke<string>('read_local_image_data_url', { path: source });
-      } else {
-        const response = await fetch(source);
-        if (!response.ok) throw new Error('读取图片附件失败');
-        dataUrl = await blobToDataUrl(await response.blob());
-      }
-    }
-    const encodedType = dataUrl.match(/^data:image\/([a-zA-Z0-9.+-]+)[;,]/)?.[1]?.toLowerCase();
-    const extension = encodedType === 'jpeg' ? 'jpg' : encodedType === 'svg+xml' ? 'svg' : encodedType || 'png';
-    localPath = await invoke<string>('save_dropped_file', {
-      fileName: `chat-attachment-${Date.now()}.${extension}`,
-      dataUrl,
-    });
-  }
-  return { ...attachment, path: localPath, thumbnailPath: localPath };
+  return prepareChatImageAttachment(attachment);
 };
 
 export function ChatHost({
@@ -144,6 +116,24 @@ export function ChatHost({
   const [imageMaskMode, setImageMaskMode] = useState<'off' | 'on'>('off');
   const [imageMaskAttachmentId, setImageMaskAttachmentId] = useState('');
   const effectiveImageQuality = imageQualities.includes(imageQuality) ? imageQuality : imageQualities[0] || '';
+  const [permissionCards, setPermissionCards] = useState<Record<string, NonNullable<ChatViewProps['permissionCard']>>>({});
+  const confirmPermission: NonNullable<UseChatRuntimeOptions['confirmFullPermission']> = (reason, conversationId, signal) =>
+    new Promise(resolve => {
+      if (signal.aborted) return resolve(false);
+      const finish = (approved: boolean) => {
+        signal.removeEventListener('abort', cancel);
+        setPermissionCards(cards => {
+          if (cards[conversationId]?.resolve !== finish) return cards;
+          const next = { ...cards };
+          delete next[conversationId];
+          return next;
+        });
+        resolve(approved);
+      };
+      const cancel = () => finish(false);
+      signal.addEventListener('abort', cancel, { once: true });
+      setPermissionCards(cards => ({ ...cards, [conversationId]: { conversationId, reason, resolve: finish } }));
+    });
   const runtimeOptions: UseChatRuntimeOptions = {
     model,
     modelOptions: viewProps.modelOptions,
@@ -168,10 +158,7 @@ export function ChatHost({
     drawerActionsEnabled: true,
     additionalTools: getRhinoTools,
     onNotice,
-    confirmFullPermission: Boolean(viewProps.workbench && !inCanvas) ? (reason) => confirm(
-      reason + '\n\n完全权限允许当前会话访问本机账户可访问的文件、运行命令和使用已配置的 MCP。是否切换当前会话？',
-      { title: '需要切换权限才能继续', kind: 'warning', okLabel: '切换到完全权限', cancelLabel: '保持当前权限' },
-    ) : undefined,
+    confirmFullPermission: viewProps.workbench && !inCanvas ? confirmPermission : undefined,
     onGeneratedMediaReady: inCanvas && onGeneratedMediaReady ? (media, origin) => {
       try { assertRhinoResultTarget(origin.conversationId, canvasId); }
       catch {
@@ -313,6 +300,7 @@ export function ChatHost({
       {showView && <ChatView
         {...viewProps}
         runtime={runtime}
+        permissionCard={permissionCards[runtime.activeConversationId || '']}
         visible={resolvedVisible}
         selectedItems={selectedItems}
         onWidthChange={viewProps.onWidthChange ? changeWidth : undefined}

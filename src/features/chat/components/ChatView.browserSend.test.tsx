@@ -68,7 +68,7 @@ const page = 'https://example.org/guide', other = 'https://example.net/changed';
 const user = (content: string, conversationId = 'A'): ChatMessage => ({ id: content, conversationId, content, role: 'user',
   createdAt: 1, status: 'completed', attachments: [], toolCalls: [] });
 function render(busy: boolean, messages: ChatMessage[] = [], id = 'A', variant: ChatViewProps['variant'] = 'drawer',
-  rail?: { active: boolean; loading?: boolean; title: string }) {
+  rail?: { active: boolean; loading?: boolean; title: string }, permissionCard?: ChatViewProps['permissionCard']) {
   h.activeConversationId = id;
   h.dock = undefined;
   h.messages = undefined;
@@ -77,7 +77,7 @@ function render(busy: boolean, messages: ChatMessage[] = [], id = 'A', variant: 
     canInsertIntoActiveTurn: busy && h.nativeInsertion, insertIntoActiveTurn: h.insert,
     getConversationState: () => ({ activeConversationId: h.activeConversationId }), messages, sendMessage: h.send, appendToActiveTurn: h.steer, reviewRequestRoute: h.reviewRoute,
     activeConversation: rail ? { id, title: rail.title } : undefined, loading: rail?.loading, newConversation: h.newConversation } as unknown as ChatViewProps['runtime'];
-  return renderToStaticMarkup(<ChatView runtime={runtime} variant={variant} workbench={{ active: rail?.active ?? variant === 'drawer', historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
+  return renderToStaticMarkup(<ChatView runtime={runtime} permissionCard={permissionCard} variant={variant} workbench={{ active: rail?.active ?? variant === 'drawer', historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
     ...(rail ? { newConversationRequested: true, onNewConversationHandled: h.onNewConversationHandled } : {}),
     homePlugins: { entries: [{ id: 'ui-design', title: 'UI 设计' }], error: '', onOpen: () => {}, onRetry: () => {}, onPickerChange: () => {} } }}
     selectedItems={[]} onClose={() => {}} imageModel="" onImageModelChange={() => {}} imageAspectRatio="" onImageAspectRatioChange={() => {}}
@@ -90,6 +90,17 @@ function type(text: string, history: ChatMessage[]) {
 }
 beforeEach(() => { h.state.clear(); h.drain = undefined; h.startRailConversation = undefined; h.nativeInsertion = false; vi.clearAllMocks();
   h.send.mockResolvedValue(true); h.steer.mockResolvedValue(true); h.insert.mockResolvedValue(true); h.reviewRoute.mockResolvedValue(true); });
+
+it('places the permission decision above the active conversation composer', () => {
+  const card = { conversationId: 'A', reason: '需要连接 Blender。', resolve: vi.fn() };
+  const renderCard = (id: string) => render(true, [user('读取场景。', id)], id, 'drawer', undefined, card);
+  const html = renderCard('A');
+  expect(html).toContain(card.reason);
+  expect(html).toContain('保持当前权限');
+  expect(html.indexOf('切换并继续')).toBeGreaterThan(0);
+  expect(html.indexOf('切换并继续')).toBeLessThan(html.indexOf('aria-label="聊天消息"'));
+  expect(renderCard('B')).not.toContain('切换并继续');
+});
 
 it('opens a new conversation when a rail request reaches the chat page', async () => {
   const focusOnNextFrame = vi.fn();

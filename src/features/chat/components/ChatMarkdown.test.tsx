@@ -16,6 +16,18 @@ describe('ChatMarkdown', () => {
     expect(html).not.toContain('**AI 应用**');
   });
 
+  it('links saved model paths in replies, including historical inline paths and named links', () => {
+    const path = 'E:/模型/Hand Demo.blend';
+    const content = ['已保存 `' + path.split('/').join('\\') + '`',
+      '[定位模型](<' + path + '>)', '另存为 E:/模型/Hand.step。', '~~~\n' + path + '\n~~~'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown messageId="m" content={content} />);
+    expect(html.match(/href="#reveal-model=/g)).toHaveLength(3);
+    expect(html).toContain('定位模型</a>');
+    expect(html).toContain('Hand Demo.blend</a>');
+    expect(html).toContain('Hand.step</a>');
+    expect(renderToStaticMarkup(<ChatMarkdown content={content} localDocument />)).not.toContain('href="#reveal-model=');
+  });
+
   it('keeps comparison tables keyboard scrollable with semantic headers and numeric alignment', () => {
     const content = ['| 分支 | 领先 |', '| --- | ---: |', '| main | 12 |'].join('\n');
     const html = renderToStaticMarkup(<ChatMarkdown content={content} />);

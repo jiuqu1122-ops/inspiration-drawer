@@ -12,8 +12,9 @@ export type HistoryMenuItem = {
   disabled?: boolean;
 };
 
-export function ChatHistoryPopover({ anchor, items, heading, submenu, onBack, onClose, label = '会话侧边栏操作', align = 'start' }: {
+export function ChatHistoryPopover({ anchor, items, heading, submenu, onBack, onClose, label = '会话侧边栏操作', align = 'start', point }: {
   anchor: HTMLElement;
+  point?: { x: number; y: number };
   label?: string;
   align?: 'start' | 'end';
   items: HistoryMenuItem[];
@@ -43,10 +44,10 @@ export function ChatHistoryPopover({ anchor, items, heading, submenu, onBack, on
       const rect = anchor.getBoundingClientRect();
       const clampX = (value: number, width: number) => Math.max(edge, Math.min(value, window.innerWidth - width - edge));
       const clampY = (value: number, height: number) => Math.max(edge, Math.min(value, window.innerHeight - height - edge));
-      menu.style.left = clampX(align === 'end' ? rect.right - menu.offsetWidth : rect.left, menu.offsetWidth) + 'px';
+      menu.style.left = clampX(point?.x ?? (align === 'end' ? rect.right - menu.offsetWidth : rect.left), menu.offsetWidth) + 'px';
       const top = rect.bottom + gap + menu.offsetHeight > window.innerHeight - edge && rect.top - gap - menu.offsetHeight >= edge
         ? rect.top - gap - menu.offsetHeight : rect.bottom + gap;
-      menu.style.top = clampY(top, menu.offsetHeight) + 'px';
+      menu.style.top = clampY(point?.y ?? top, menu.offsetHeight) + 'px';
       const child = submenuRef.current;
       const trigger = submenuAnchor.current;
       if (child && trigger) {
@@ -80,7 +81,7 @@ export function ChatHistoryPopover({ anchor, items, heading, submenu, onBack, on
       document.removeEventListener('pointerdown', outside, true);
       if (popup.matches(':popover-open')) popup.hidePopover();
     };
-  }, [anchor, align, onClose]);
+  }, [anchor, align, point, onClose]);
 
   useLayoutEffect(() => {
     positionRef.current();

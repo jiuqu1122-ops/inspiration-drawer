@@ -15,6 +15,9 @@ export type DshTurnRequest = {
   reasoningEffort?: string;
 };
 
+// Raised only by the trusted permission callback after saving the user decision.
+export class DshPermissionChanged extends Error {}
+
 export type DshToolCall = { callId: string; name: string; arguments: string; round: number };
 export type DshToolResult = {
   output: unknown;
@@ -299,6 +302,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
   const childCallIds = new Set<string>();
   const childProviderIds = new Set<string>();
   const events = new Channel<unknown>();
+  let nativeTurn: Promise<unknown> | undefined;
   activeRequests.add(requestId);
   try {
     return await new Promise<DshTurnResult>((resolve, reject) => {
@@ -478,7 +482,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       if (typeof window !== 'undefined') window.addEventListener('pagehide', abort, { once: true });
       if (signal?.aborted) return abort();
       submitted = true;
-      void invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }) }).then(value => {
+      nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }) });
+      void nativeTurn.then(value => {
         if (closed) return;
         returned = receipts.readReturn(JSON.parse(wireJson(value, MAX_RECEIPT_BYTES, 'final result').text));
         if (returned.completionSource !== 'product') stopTools();
@@ -496,6 +501,12 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         finish();
       }).catch(error => fail(error));
     });
+  } catch (error) {
+    // The native host admits only one request per conversation. Wait for cancellation
+    // to release its lease before the new permission-scoped request starts.
+    if (error instanceof DshPermissionChanged && nativeTurn &&
+        await waitForLocalIpc(nativeTurn.catch(noop)) === timedOut) throw protocolError('切换权限后等待旧请求结束超时');
+    throw error;
   } finally {
     activeRequests.delete(requestId);
   }

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ChatAgentPanel } from './ChatAgentPanel';
 import { CHAT_AGENT_KNOWLEDGE_EXTENSIONS, type ChatAgentKnowledgeFile } from '../skills/chatAgentKnowledge';
-import { loadChatSkills, saveChatSkill, type ChatSkill } from '../skills/chatSkills';
+import { getSelectedChatSkill, loadChatSkills, saveChatSkill, setGithubChatSkills, type ChatSkill } from '../skills/chatSkills';
 
 type Effect = () => void | (() => void);
 type EditorFrame = { cursor: number; hooks: unknown[]; effects: Effect[] };
@@ -67,7 +67,7 @@ beforeEach(() => {
   setItem.mockClear();
   vi.mocked(open).mockReset();
   vi.mocked(invoke).mockReset();
-  vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, setItem });
+  vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, removeItem: (key: string) => storage.delete(key), setItem });
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -133,6 +133,23 @@ it('shows a saved and selected local agent in main Chat while keeping project im
   expect(html).toMatch(/aria-pressed="true"[^>]*>.*?<strong>材料核验助手<\/strong>/);
   expect(html).toContain('新建智能体');
   expect(html).not.toContain(project.name);
+});
+
+it.each([false, true])('offers installed GitHub skills directly in the picker (canvas %s)', canvas => {
+  const skill: ChatSkill = { ...agent, id: 'github-example', name: 'blender-expert', description: '', source: 'github' };
+  setGithubChatSkills([skill, { ...skill, id: 'off', name: 'disabled-skill', disabled: true }]);
+  try {
+    const panel = editorUI(canvas);
+    panel.click(skill.name);
+    expect(getSelectedChatSkill(canvas ? 'canvas-chat' : 'main-chat')?.id).toBe(skill.id);
+    expect(getSelectedChatSkill('another-chat')).toBeUndefined();
+    expect(panel.button('disabled-skill已禁用').disabled).toBe(true);
+    expect(panel.text()).toContain('管理 GitHub 技能');
+    expect(() => panel.button('编辑blender-expert')).toThrow('Missing button');
+    panel.dispose();
+  } finally {
+    setGithubChatSkills([]);
+  }
 });
 
 it.each([false, true])('only imports and stores the edited knowledge list on Save (canvas %s)', async canvas => {

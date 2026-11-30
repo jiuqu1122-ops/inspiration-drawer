@@ -94,6 +94,18 @@
   color: var(--foreground);
   box-shadow: var(--workbench-panel-shadow);
 }
+.canvas-context-menu--reference {
+  position: absolute;
+  z-index: 120;
+  width: max-content;
+  min-width: 144px;
+  pointer-events: auto;
+}
+.canvas-context-menu--reference .canvas-context-menu__heading {
+  margin-bottom: 3px;
+  padding-bottom: 5px;
+  border-bottom: var(--ui-stroke) solid var(--drawer-border-soft);
+}
 .canvas-context-menu__heading { padding: 4px 7px 2px; color: var(--drawer-muted); font-size: var(--workbench-meta); }
 .canvas-context-menu__item {
   display: flex;

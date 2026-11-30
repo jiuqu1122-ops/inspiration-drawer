@@ -461,7 +461,10 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                             <div
                               key={`canvas-input-menu-${canvasItem.id}`}
                               data-canvas-floating-layer="true"
-                              className="pointer-events-auto absolute z-[120] w-36 rounded-[var(--ui-radius-dialog)] border border-white/70 bg-white/94 p-1.5 text-[11px] font-bold text-stone-700 shadow-2xl shadow-black/18 backdrop-blur-xl dark:border-white/10 dark:bg-stone-950/94 dark:text-white"
+                              data-canvas-context-menu="true"
+                              role="group"
+                              aria-label="选择参考素材来源"
+                              className="canvas-context-menu canvas-context-menu--reference"
                               style={{
                                 left: referenceLeft + referenceSize + 10 * menuScale,
                                 top: referenceTop,
@@ -473,47 +476,47 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               }}
                             >
                               {pendingFusionRole && (
-                                <div className="px-2.5 pb-1 pt-1 text-[9px] font-black uppercase tracking-[0.14em] text-fuchsia-500 dark:text-fuchsia-300">
+                                <div className="canvas-context-menu__heading">
                                   {pendingFusionRole === 'BASE' ? '设置基图' : '设置意向图'}
                                 </div>
                               )}
                               {referenceReplacement && (
-                                <div className="px-2.5 pb-1 pt-1 text-[9px] font-black tracking-[0.08em] text-blue-600 dark:text-blue-300">
+                                <div className="canvas-context-menu__heading">
                                   替换参考图 {referenceReplacement.inputIndex + 1}
                                 </div>
                               )}
                               {!isVideoOnlyInput && canUploadWorkflowImages && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="canvas-context-menu__item"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
                                     chooseLocalImagesForCanvasGenerator(canvasItem.id);
                                   }}
                                 >
-                                  <Upload className="h-3.5 w-3.5 text-cyan-500 dark:text-cyan-300" />
+                                  <Upload aria-hidden="true" />
                                   本地图片
                                 </button>
                               )}
                               {canUploadWorkflowFiles && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="canvas-context-menu__item"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
                                     chooseLocalFilesForCanvasWorkflow(canvasItem.id);
                                   }}
                                 >
-                                  <FileIcon className="h-3.5 w-3.5 text-violet-500 dark:text-violet-300" />
+                                  <FileIcon aria-hidden="true" />
                                   本地文件
                                 </button>
                               )}
                               {canUploadReferenceVideo && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="canvas-context-menu__item"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -521,14 +524,14 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                     setCanvasInputMenuForId(null);
                                   }}
                                 >
-                                  <Film className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-300" />
+                                  <Film aria-hidden="true" />
                                   本地视频
                                 </button>
                               )}
                               {canUploadReferenceAudio && (
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                  className="canvas-context-menu__item"
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
@@ -536,14 +539,14 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                     setCanvasInputMenuForId(null);
                                   }}
                                 >
-                                  <Music className="h-3.5 w-3.5 text-fuchsia-500 dark:text-fuchsia-300" />
+                                  <Music aria-hidden="true" />
                                   本地音频
                                 </button>
                               )}
                               {canUploadWorkflowImages && (
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-600 hover:bg-stone-100 hover:text-stone-950 dark:text-white/88 dark:hover:bg-white/10 dark:hover:text-white"
+                                className="canvas-context-menu__item"
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -551,14 +554,14 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                 }}
                               >
                                 {isVideoOnlyInput
-                                  ? <Film className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300" />
-                                  : <ImageIcon className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300" />}
+                                  ? <Film aria-hidden="true" />
+                                  : <ImageIcon aria-hidden="true" />}
                                 {isVideoOnlyInput ? '画布视频' : '画布图片'}
                               </button>
                               )}
                               <button
                                 type="button"
-                                className="flex w-full items-center gap-2 rounded-[var(--ui-radius-card)] px-2.5 py-2 text-left text-stone-500 hover:bg-stone-100 hover:text-stone-950 dark:text-white/65 dark:hover:bg-white/10 dark:hover:text-white"
+                                className="canvas-context-menu__item"
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -566,7 +569,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                   setCanvasInputMenuForId(null);
                                 }}
                               >
-                                <Link className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-300" />
+                                <Link aria-hidden="true" />
                                 已选节点
                               </button>
                             </div>
