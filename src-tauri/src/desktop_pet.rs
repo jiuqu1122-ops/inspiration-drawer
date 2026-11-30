@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "desktop_pet_keyboard.rs"]
+mod keyboard;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,7 +48,10 @@ pub struct DesktopPet {
 
 #[derive(Default)]
 pub struct DesktopPetState {
+    visibility: tokio::sync::Mutex<()>,
     pet: Mutex<Option<DesktopPet>>,
+    #[cfg(windows)]
+    keyboard: Mutex<Option<keyboard::KeyboardActivity>>,
     activity: Mutex<DesktopPetActivity>,
     turn: Mutex<Option<DesktopPetTurn>>,
 }
@@ -105,6 +112,7 @@ pub async fn desktop_pet_show(
     {
         return Err("桌宠配置无效".into());
     }
+    let _visibility = state.visibility.lock().await;
     let width = f64::from(pet.width);
     let height = f64::from(pet.height);
     let window = match app.get_webview_window(LABEL) {
@@ -135,7 +143,19 @@ pub async fn desktop_pet_show(
     window.set_size(LogicalSize::new(width, height)).map_err(window_error)?;
     *state.pet.lock().map_err(|_| "读取桌宠状态失败")? = Some(pet);
     window.emit("desktop-pet-changed", ()).map_err(window_error)?;
-    window.show().map_err(window_error)
+    window.show().map_err(window_error)?;
+    #[cfg(windows)]
+    {
+        let mut keyboard = state.keyboard.lock().map_err(|_| "读取桌宠互动状态失败")?;
+        if keyboard.is_none() {
+            let target = window.clone();
+            match keyboard::KeyboardActivity::start(move || { let _ = target.emit("desktop-pet-typing", ()); }) {
+                Ok(listener) => *keyboard = Some(listener),
+                Err(error) => eprintln!("Desktop pet keyboard activity: {error}"),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -160,13 +180,14 @@ pub fn desktop_pet_get(
 }
 
 #[tauri::command]
-pub fn desktop_pet_hide(
+pub async fn desktop_pet_hide(
     origin: WebviewWindow,
     app: AppHandle,
     state: State<'_, DesktopPetState>,
     expected_provider: Option<String>,
 ) -> Result<(), String> {
     check_window(&origin, &["main", LABEL])?;
+    let _visibility = state.visibility.lock().await;
     {
         let mut current = state.pet.lock().map_err(|_| "读取桌宠状态失败")?;
         if let Some(expected) = expected_provider.as_ref() {
@@ -174,6 +195,8 @@ pub fn desktop_pet_hide(
                 return Ok(());
             }
         }
+        #[cfg(windows)]
+        state.keyboard.lock().map_err(|_| "读取桌宠互动状态失败")?.take();
         *current = None;
     }
     state.turn.lock().map_err(|_| "读取桌宠状态失败")?.take();

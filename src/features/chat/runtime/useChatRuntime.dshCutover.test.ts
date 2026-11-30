@@ -502,6 +502,20 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(() => parseDrawerTheme({ ...customLayout, texture: 'url(https://example.test/asset.png)' })).toThrow(/内置|背景/);
   });
 
+  it('offers personal pets in desktop chat and rejects image IDs outside this conversation', async () => {
+    await renderRuntime('chat');
+    const turn = await start('帮我做一个小猫桌宠');
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({
+      function: expect.objectContaining({ name: 'create_desktop_pet' }),
+    }));
+    const denied = await toolReply(turn.t, 1, call('pet', 'create_desktop_pet', {
+      label: '团子', attachmentId: 'another-chat-image',
+    }), true);
+    expect(denied).toMatchObject({ error: expect.stringContaining('图片附件') });
+    expect(argsFor('desktop_pet_show')).toHaveLength(0);
+    await act(async () => { finish(turn.t, 2, '请重新选择图片。'); await turn.done; });
+  });
+
   it('selects a plugin palette and restores the preceding native theme when disabled', () => {
     const light = { background: '#ffffff', surface: '#ffffff', text: '#101010', muted: '#565656', border: '#acacac', accent: '#304070', onAccent: '#ffffff' };
     const dark = { background: '#161616', surface: '#202020', text: '#fafafa', muted: '#c4c4c4', border: '#555555', accent: '#badaff', onAccent: '#161616' };

@@ -23,6 +23,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   web_search: '联网搜索',
   read_github_files: '读取 GitHub 源码',
   open_chat_browser: '打开右栏网页',
+  create_desktop_pet: '创建桌宠',
   read_chat_attachment: '读取附件',
   search_agent_knowledge: '检索智能体知识库',
   skill: '加载 Skill',
