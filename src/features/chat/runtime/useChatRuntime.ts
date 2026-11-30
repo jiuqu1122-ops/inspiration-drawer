@@ -16,6 +16,7 @@ import { createProjectPluginEvents, isProjectPluginReview, PROJECT_PLUGIN_REVIEW
 import { reviewChatApproval } from './chatHarnessApproval';
 import { APPLY_DRAWER_THEME, describeDrawerPluginHost, DRAWER_PLUGIN_ADAPTATION_REQUEST, drawerPluginHostTool, drawerThemeTool,
   INSPECT_DRAWER_PLUGIN_HOST, isPluginAdaptationPreflight, PLUGIN_ADAPTATION_PREFLIGHT, readDrawerPluginInventory, isDesktopPetAdaptation } from '../tools/chatDrawerAdaptation';
+import { createChatDesktopPet, desktopPetTool } from '../tools/chatDesktopPet';
 import { dshDrawerActions } from '../tools/dshDrawerActions';
 import { dshDelegationTools, dshDelegationUsesWallet, dshLocalToolGrant, isDshDelegationTool, validateDshDelegationArguments } from '../tools/dshDelegation';
 import { resolveDocumentGoal,documentNotDelivered,illustratedFileWasWritten,prepareIllustratedDocument } from '../office/illustratedDocument';
@@ -1944,7 +1945,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           .some(text => /https:\/\/(?:www\.)?github\.com\/[\w.-]+\/[\w.-]+/iu.test(text))) tools.push(githubFilesTool);
         if (!readingRetry && !expectedWalletAccount) {
           tools.push(scheduleListTool);
-          if (permission !== 'read_only' && !prefs.planning) tools.push(scheduleCreateTool);
+          if (permission !== 'read_only' && !prefs.planning) {
+            tools.push(scheduleCreateTool, desktopPetTool);
+          }
         }
         if (pluginAuthoringAvailable) tools.push(drawerThemeTool);
       }
@@ -2036,6 +2039,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           ? '用户要的是 GIF 动图，使用 generate_image 或 edit_image 交付 GIF。通过 prompt 描述要动的主体、动作和循环方式，由宿主选择支持 GIF 的图片模型。只有工具返回动图后再确认完成。' : '',
         offered.has(chatPluginInstallTool.function.name)
           ? '当前会话有可安装的 DSH 本地插件附件。用户确实要求安装且目标明确时调用 install_chat_plugin。多个文件无法从请求判定时请先问用户。只有工具返回已安装才确认。附件列表：' + JSON.stringify([...pluginAttachments.entries()]) : '',
+        offered.has(desktopPetTool.function.name) ? '用户明确要求制作桌宠时，使用 create_desktop_pet 保存并显示。已有用户指定的静态图片或 GIF 时直接使用附件原图。只有文字描述时，按名称、角色外观、画风和指定动作主动创作素材；优先用 generate_image，使用参考图改绘时用 edit_image，保留生图工具现有计费和授权流程。用户只要静态角色就生成单张图。需要定制互动时生成同一角色的方形 2×2 姿势图，左上待机、右上点击、左下拖动、右下打字。提示词应具体描述四个不同动作、同尺度同基线、每格四周留白、透明背景或纯绿幕 #00ff00、无文字或分隔线。收到图片回执后必须继续调用 create_desktop_pet，attachmentId 填 latest_generated，动作图使用 layout=poses_2x2。按用户要求可用像素绘图。只有宿主回执 saved 和 shown 后才能宣称已保存和显示。点击、拖动、敲键盘反馈由桌宠宿主提供。仅询问能否制作时正常回答。'
+          + ' 本对话可用图片 ID（最近在前）：' + turnHistory().flatMap(imageAttachments).slice(-12).reverse().map(image => image.id).join(', ') : '',
         offered.has(openAppModuleTool.function.name) ? '用户要求打开软件模块时用 open_app_module，打开某天日程用 calendar_manage select_date。' : '',
         offered.has('calendar_manage') && offered.has('drawer_manage') ? '用户要求创建、查看或修改软件日程时使用 calendar_manage，创建用 add_schedule，查询用 list_schedules，带时间填本机 HH:mm。明确要创建桌面便签时用 drawer_manage create_text_note，提供标题和正文。缺少必要的日程日期或内容时先询问。仅在用户要求查看模块时导航，等待实际回执再确认操作。' : '',
         offered.has(openChatBrowserTool.function.name) ? '用户要求打开网页或已启动的本地看板时，优先调用 open_chat_browser 打开右栏。可同时提供可点击链接。只有实际校验过网页响应才能确认页面可访问。' : '',
@@ -2276,13 +2281,24 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
             return { output, isError: true };
           }
-          if (isDshOfficeTool(frame.name) || frame.name === 'skill' || frame.name === SEARCH_CHAT_AGENT_KNOWLEDGE || frame.name === READ_UI_DESIGN_GUIDANCE || frame.name === INSPECT_DRAWER_PLUGIN_HOST || frame.name === READ_GITHUB_FILES) {
+          if (isDshOfficeTool(frame.name) || frame.name === 'skill' || frame.name === SEARCH_CHAT_AGENT_KNOWLEDGE || frame.name === READ_UI_DESIGN_GUIDANCE || frame.name === INSPECT_DRAWER_PLUGIN_HOST || frame.name === READ_GITHUB_FILES || frame.name === desktopPetTool.function.name) {
             const args = parseArguments(frame.arguments);
             call.status = 'running';
             await upsertChatToolCall(call);
             let result: Record<string, unknown>;
             try {
-              if (frame.name === INSPECT_DRAWER_PLUGIN_HOST) {
+              if (frame.name === desktopPetTool.function.name) {
+                const images = turnHistory().flatMap(imageAttachments);
+                const generated = [...activeCalls.values()].filter(item => item.status === 'completed')
+                  .flatMap(getGeneratedMediaFromToolCall).filter(item => item.type === 'image');
+                const latest = generated[generated.length - 1];
+                if (latest) {
+                  const attachment = { id: latest.id, type: 'image', messageId: assistantMessageId,
+                    path: latest.path || latest.url!, createdAt: Date.now() };
+                  images.push(attachment, { ...attachment, id: 'latest_generated' });
+                }
+                result = await createChatDesktopPet(args, images, call.id, controller.signal);
+              } else if (frame.name === INSPECT_DRAWER_PLUGIN_HOST) {
                 const { integration, pluginName } = args;
                 if (Object.keys(args).some(key => !['integration', 'pluginName'].includes(key)) || ((adaptingPlugin || integration !== undefined)
                   && (typeof integration !== 'string' || !['native', 'standalone', 'both'].includes(integration)))) {

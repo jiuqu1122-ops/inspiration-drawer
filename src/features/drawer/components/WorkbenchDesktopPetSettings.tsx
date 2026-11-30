@@ -5,7 +5,7 @@ import { RoundedSelect } from '../../../components/RoundedSelect';
 import { drawerBundlesChanged, readDrawerNativeExtensions, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { builtinDesktopPet, type DesktopPet, type DesktopPetStatus } from '../desktopPetTypes';
 
-const selectionKey = 'drawer_desktop_pet_selection';
+import { personalPetOptions, personalPetsChanged, personalPetPrefix, petSelectionKey, readPersonalPet } from '../personalDesktopPets';
 const status = () => invoke<DesktopPetStatus | null>('desktop_pet_status');
 
 export function useDesktopPetPluginLifecycle() {
@@ -14,7 +14,7 @@ export function useDesktopPetPluginLifecycle() {
     let alive = true;
     const sweep = async () => {
       const running = await status();
-      if (!alive || !running?.provider) return;
+      if (!alive || !running?.provider || running.provider.startsWith(personalPetPrefix)) return;
       const extensions = await readDrawerNativeExtensions();
       if (alive && Array.isArray(extensions) && !extensions.some(row => row.name === running.provider && row.desktopPet)) {
         await invoke('desktop_pet_hide', { expectedProvider: running.provider });
@@ -32,29 +32,42 @@ export function useDesktopPetPluginLifecycle() {
 export function WorkbenchDesktopPetSettings() {
   const desktop = isTauri();
   const extensions = useDrawerNativeExtensions(desktop);
-  const [selection, setSelection] = useState(() => localStorage.getItem(selectionKey) ?? '');
+  const [selection, setSelection] = useState(() => localStorage.getItem(petSelectionKey) ?? '');
   const [running, setRunning] = useState<DesktopPetStatus | null>(null);
+  const [personal, setPersonal] = useState<{ value: string; label: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     if (!desktop) return;
     let live = true;
     const refresh = () => void status().then(value => { if (live) setRunning(value); }).catch(() => {});
+    const refreshPersonal = () => {
+      void personalPetOptions().then(rows => {
+        if (!live) return;
+        setPersonal(rows);
+        setSelection(localStorage.getItem(petSelectionKey) ?? '');
+      }).catch(() => { if (live) setError('读取已创建的桌宠失败'); });
+      refresh();
+    };
+    refreshPersonal();
+    window.addEventListener(personalPetsChanged, refreshPersonal);
     const subscription = listen('desktop-pet-hidden', refresh);
     void subscription.then(refresh).catch(refresh);
     return () => {
       live = false;
+      window.removeEventListener(personalPetsChanged, refreshPersonal);
       void subscription.then(dispose => dispose()).catch(() => {});
     };
   }, [desktop]);
-  const options = [{ value: '', label: builtinDesktopPet.label }, ...extensions.flatMap(extension =>
+  const options = [{ value: '', label: builtinDesktopPet.label }, ...personal, ...extensions.flatMap(extension =>
     extension.desktopPet ? [{ value: extension.name, label: extension.desktopPet.label }] : [])];
   const availableSelection = options.some(option => option.value === selection) ? selection : '';
   const show = async () => {
     setBusy(true);
     setError('');
     try {
-      const pet = availableSelection ? await invoke<DesktopPet>('desktop_harness_capability', {
+      const pet = availableSelection.startsWith(personalPetPrefix) ? await readPersonalPet(availableSelection)
+        : availableSelection ? await invoke<DesktopPet>('desktop_harness_capability', {
         request: { operation: 'plugin_desktop_pet', name: availableSelection },
       }) : builtinDesktopPet;
       await invoke('desktop_pet_show', { pet });
@@ -81,7 +94,7 @@ export function WorkbenchDesktopPetSettings() {
       <div><h4>桌宠</h4><p>{running ? '桌面正在显示 ' + running.label : '选择桌宠后打开浮窗'}</p></div>
       <div className="workbench-picker-group">
         <RoundedSelect aria-label="选择桌宠" value={availableSelection} options={options}
-          onChange={value => { setSelection(value); localStorage.setItem(selectionKey, value); }}
+          onChange={value => { setSelection(value); localStorage.setItem(petSelectionKey, value); }}
           className="workbench-control workbench-control--outlined workbench-picker"
           menuClassName="workbench-picker-menu" />
         <button type="button" className="workbench-control workbench-control--outlined" disabled={!desktop || busy}

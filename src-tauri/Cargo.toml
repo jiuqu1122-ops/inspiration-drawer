@@ -1,6 +1,6 @@
 [package]
 name = "inspiration-drawer"
-version = "10.0.4"
+version = "10.0.5"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"

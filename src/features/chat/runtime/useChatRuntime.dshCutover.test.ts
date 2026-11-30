@@ -502,6 +502,39 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(() => parseDrawerTheme({ ...customLayout, texture: 'url(https://example.test/asset.png)' })).toThrow(/内置|背景/);
   });
 
+  it('offers personal pets in desktop chat and rejects image IDs outside this conversation', async () => {
+    await renderRuntime('chat');
+    const turn = await start('帮我做一个小猫桌宠');
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({
+      function: expect.objectContaining({ name: 'create_desktop_pet' }),
+    }));
+    const denied = await toolReply(turn.t, 1, call('pet', 'create_desktop_pet', {
+      label: '团子', attachmentId: 'another-chat-image',
+    }), true);
+    expect(denied).toMatchObject({ error: expect.stringContaining('图片附件') });
+    expect(argsFor('desktop_pet_show')).toHaveLength(0);
+    await act(async () => { finish(turn.t, 2, '请重新选择图片。'); await turn.done; });
+  });
+
+  it('uses the image generated in this turn as the personal pet without asking for an upload', async () => {
+    await renderRuntime('chat');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'ferret-art', url: png, type: 'image' }] });
+    vi.stubGlobal('Image', class { src = ''; async decode() {} });
+    const library = await import('../../drawer/personalDesktopPets');
+    const save = vi.spyOn(library, 'saveAndShowPersonalPet').mockResolvedValue({ label: '雪团', saved: true, shown: true });
+    try {
+      const turn = await start('画一只水彩风的雪貂，把这张静态图做成桌宠');
+      await toolReply(turn.t, 1, call('art', 'generate_image', { prompt: '水彩雪貂，透明背景' }));
+      const reply = await toolReply(turn.t, 2, call('pet', 'create_desktop_pet', {
+        label: '雪团', attachmentId: 'latest_generated', layout: 'single',
+      }));
+      expect(save).toHaveBeenCalledWith('雪团', png, expect.any(String));
+      expect(reply).toMatchObject({ saved: true, shown: true });
+      expect(generateImage).toHaveBeenCalledTimes(1);
+      await complete(turn, 3, '雪团已显示。');
+    } finally { save.mockRestore(); }
+  });
+
   it('selects a plugin palette and restores the preceding native theme when disabled', () => {
     const light = { background: '#ffffff', surface: '#ffffff', text: '#101010', muted: '#565656', border: '#acacac', accent: '#304070', onAccent: '#ffffff' };
     const dark = { background: '#161616', surface: '#202020', text: '#fafafa', muted: '#c4c4c4', border: '#555555', accent: '#badaff', onAccent: '#161616' };

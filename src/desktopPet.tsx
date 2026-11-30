@@ -34,6 +34,8 @@ function Sprite({ motion, once, onEnd }: { motion: PetMotion; once: boolean; onE
   }} />;
 }
 
+type PetReaction = 'tap' | 'drag' | 'typing';
+
 function DesktopPetWindow() {
   const [pet, setPet] = useState<DesktopPet | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -43,6 +45,27 @@ function DesktopPetWindow() {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<{ user: string; answer?: string }[]>([]);
   const [sending, setSending] = useState(false);
+  const [pose, setPose] = useState<PetReaction | null>(null);
+  const poseTimer = useRef<number | undefined>(undefined);
+  const figure = useRef<HTMLButtonElement>(null);
+  const reaction = useRef<Animation | null>(null);
+  const side = useRef(1);
+  function reactTo(kind: PetReaction) {
+    const sprite = figure.current?.firstElementChild;
+    if (!sprite) return;
+    window.clearTimeout(poseTimer.current);
+    setPose(kind);
+    poseTimer.current = window.setTimeout(() => setPose(null), kind === 'typing' ? 170 : 400);
+    reaction.current?.cancel();
+    side.current *= -1;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const pose = kind === 'typing' ? `translateY(3%) rotate(${side.current * 5}deg) scale(.98, .95)`
+      : kind === 'drag' ? `rotate(${side.current * 11}deg) scale(.92, 1.06)`
+      : 'translateY(-8%) scale(1.05, .96)';
+    const frames = reduced ? [{ opacity: 1 }, { opacity: .78 }, { opacity: 1 }]
+      : [{ transform: 'none' }, { transform: pose, offset: .35 }, { transform: 'none' }];
+    reaction.current = sprite.animate(frames, { duration: kind === 'typing' ? 165 : 340, easing: 'ease-out' });
+  }
   const log = useRef<HTMLDivElement>(null);
   const focusInput = useRef<HTMLTextAreaElement>(null);
   const press = useRef<{ x: number; y: number; dragging: boolean } | undefined>(undefined);
@@ -53,6 +76,8 @@ function DesktopPetWindow() {
       const current = ++revision;
       void invoke<DesktopPet | null>('desktop_pet_get').then(value => {
         if (!live || current !== revision) return;
+        window.clearTimeout(poseTimer.current);
+        setPose(null);
         setPet(value);
         setExpanded(false);
         if (!value) { setMessages([]); setInput(''); }
@@ -60,6 +85,7 @@ function DesktopPetWindow() {
         setRevision(value => value + 1);
       }).catch(error => console.warn('读取桌宠失败', error));
     };
+    const typing = listen('desktop-pet-typing', () => { if (live) reactTo('typing'); });
     const subscription = listen('desktop-pet-changed', refresh);
     void subscription.then(refresh).catch(refresh);
     const follow = listen<typeof activity>('desktop-pet-activity', event => setActivity(event.payload));
@@ -69,6 +95,9 @@ function DesktopPetWindow() {
     }).catch(() => {});
     return () => {
       live = false;
+      void typing.then(dispose => dispose()).catch(() => {});
+      reaction.current?.cancel();
+      window.clearTimeout(poseTimer.current);
       void subscription.then(dispose => dispose()).catch(() => {});
       void follow.then(dispose => dispose()).catch(() => {});
     };
@@ -101,10 +130,10 @@ function DesktopPetWindow() {
   }
   if (!pet) return null;
   const activeMotion = Boolean((playing || activity.busy) && pet.active);
-  const motion = activeMotion ? pet.active : pet.idle;
+  const motion = (pose && pet[pose]) || (activeMotion ? pet.active : pet.idle);
   const status = activity.waiting ? '等待你确认' : activity.busy ? '正在处理会话' : activity.title ? '当前会话已就绪' : '发送消息开始聊天';
   return <main aria-label={pet.label} className="desktop-pet" data-expanded={expanded} data-busy={activity.busy}>
-    <button className="desktop-pet__figure" type="button" aria-label={pet.label}
+    <button ref={figure} className="desktop-pet__figure" type="button" aria-label={pet.label}
       title={status} onDoubleClick={() => void toggle(!expanded)}
       onPointerDown={event => {
         if (event.button !== 0 || !event.isPrimary) return;
@@ -115,12 +144,13 @@ function DesktopPetWindow() {
         const start = press.current;
         if (!start || start.dragging || event.buttons !== 1 || Math.hypot(event.clientX - start.x, event.clientY - start.y) < 5) return;
         start.dragging = true;
+        reactTo('drag');
         if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
         void invoke('desktop_pet_drag').catch(() => {});
       }}
       onPointerCancel={() => { if (press.current) press.current.dragging = true; }}
       onClick={event => {
-        if (event.detail === 0 || !press.current?.dragging) setPlaying(true);
+        if (event.detail === 0 || !press.current?.dragging) { reactTo('tap'); setPlaying(true); }
         if (event.detail === 0) void toggle(!expanded);
         press.current = undefined;
       }}>
