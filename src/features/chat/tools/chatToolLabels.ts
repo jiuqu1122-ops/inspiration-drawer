@@ -4,6 +4,7 @@ import { isDshInstalledPluginTool } from './dshInstalledPlugins';
 
 const CHAT_TOOL_LABELS: Record<string, string> = {
   finish_task: '核对交付结果',
+  request_full_permission: '确认会话权限',
   schedule_create: '创建自动化任务',
   schedule_list: '查看自动化任务',
   canvas_list_installable_skills: '读取可安装的画布技能',

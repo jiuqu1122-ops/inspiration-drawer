@@ -1,16 +1,17 @@
 import { open, readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
+import { moduleServices } from './workbench-module-api.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/i;
 const identifier = /^[a-z][\w-]{0,63}$/i;
 const plain = (value, limit) => typeof value === 'string' && Boolean(value.trim()) && value.length <= limit && !value.includes('\0');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const moduleSlots = ['canvas', 'drawer', 'calendar', 'notes'];
-const moduleApiScopes = [...moduleSlots, 'cmf'];
+const moduleApiScopes = Object.keys(moduleServices);
 const maxPetBytes = 4 * 1024 * 1024;
 const panelId = /^[\w@./:-]{1,128}$/u;
-const places = ['sidebar', 'composer', 'menu'];
+const places = ['sidebar', 'composer', 'menu', 'rail'];
 
 function parsePetMotion(motion) {
   if (!object(motion) || Object.keys(motion).some(key => !['file', 'frames', 'columns', 'fps'].includes(key))) {
@@ -79,12 +80,14 @@ export function parseDrawerExtension(value) {
   const rows = value.entries ?? [];
   const ids = new Set();
   if (!Array.isArray(rows) || rows.length > 8 || rows.some(row => {
-    if (!object(row) || Object.keys(row).some(key => !['id', 'label', 'placement', 'prompt'].includes(key))
+    if (!object(row) || Object.keys(row).some(key => !['id', 'label', 'placement', 'prompt', 'panel'].includes(key))
       || typeof row.id !== 'string' || !identifier.test(row.id) || ids.has(row.id) || !plain(row.label, 50)
-      || !places.includes(row.placement) || !plain(row.prompt, 1200)) return true;
+      || !places.includes(row.placement)) return true;
+    if (row.panel === undefined ? !plain(row.prompt, 1200)
+      : row.placement !== 'rail' || typeof row.panel !== 'string' || !panelId.test(row.panel) || row.prompt !== undefined) return true;
     ids.add(row.id);
     return false;
-  })) throw new Error('原生界面入口只接受位置、名称和对话草稿。');
+  })) throw new Error('原生界面入口需指定位置和名称，以及聊天草稿或本插件页面。');
   const { chatStatus } = value;
   if (chatStatus !== undefined && (!object(chatStatus) || Object.keys(chatStatus).some(key => !['label', 'phrases'].includes(key))
     || !plain(chatStatus.label, 50) || !Array.isArray(chatStatus.phrases) || !chatStatus.phrases.length || chatStatus.phrases.length > 24
@@ -99,10 +102,11 @@ export function parseDrawerExtension(value) {
   if (value.desktopChat !== undefined && value.desktopChat !== true) throw new Error('桌宠聊天声明必须为 true。');
   const moduleApi = value.moduleApi ?? [];
   if (!Array.isArray(moduleApi) || moduleApi.some(scope => !moduleApiScopes.includes(scope))
-    || new Set(moduleApi).size !== moduleApi.length) throw new Error('可申请的原生模块为画布、抽屉、便签、日历和 CMF。');
+    || new Set(moduleApi).size !== moduleApi.length) throw new Error('原生接口申请包含未知或重复模块。');
   const desktopPet = parseDesktopPet(value.desktopPet);
   return { version: 1, observeTool: value.observeTool, reviewTool: value.reviewTool,
-    entries: rows.map(row => ({ id: row.id, label: row.label.trim(), placement: row.placement, prompt: row.prompt.trim() })),
+    entries: rows.map(row => ({ id: row.id, label: row.label.trim(), placement: row.placement,
+      ...(row.panel ? { panel: row.panel } : { prompt: row.prompt.trim() }) })),
     ...(modules.length > 0 && { workbenchModules: modules.map(({ module, panel }) => ({ module, panel })) }),
     ...(desktopPet && { desktopPet }),
     ...(value.desktopChat && { desktopChat: true }),
@@ -111,7 +115,7 @@ export function parseDrawerExtension(value) {
 }
 
 export function summarizeDrawerExtension(extension, client) {
-  const labels = { sidebar: '工作区右栏', composer: '聊天输入区', menu: '添加与命令菜单' };
+  const labels = { sidebar: '工作区右栏', composer: '聊天输入区', menu: '添加与命令菜单', rail: '主侧栏' };
   const nativeEntries = extension?.entries.map(row => ({ label: row.label, location: labels[row.placement] })) ?? [];
   const callbacks = [extension?.observeTool && '读取项目命令结果', extension?.reviewTool && '结束前检查'].filter(Boolean);
   return { nativeEntries, callbacks, ...(extension?.desktopPet && { desktopPet: extension.desktopPet.label }),

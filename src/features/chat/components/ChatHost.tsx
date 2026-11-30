@@ -16,6 +16,8 @@ import {
 } from '../runtime/canvasWorkflowProgress';
 import { useChatRuntime, type UseChatRuntimeOptions } from '../runtime/useChatRuntime';
 import { ChatView, type ChatViewProps } from './ChatView';
+import { chatModuleApiScopes, useDrawerNativeExtensions } from '../../drawer/drawerNativeExtensions';
+import { useNativeDesktopPetChat } from '../runtime/desktopPluginChat';
 import { useCloudAccount } from '../../cloudAccountContext';
 import { useAutomationConversation, useDrawerAutomationRunner } from '../../drawer/drawerAutomation';
 import { getWorkflowChatBinding, saveWorkflowChatBinding } from '../storage/workflowChatStorage';
@@ -166,8 +168,8 @@ export function ChatHost({
     drawerActionsEnabled: true,
     additionalTools: getRhinoTools,
     onNotice,
-    confirmFullPermission: Boolean(viewProps.workbench && !inCanvas) ? () => confirm(
-      '当前会话的 Windows 工作区沙盒未能启动，刚才的本机命令没有执行。完全权限允许本会话访问本机账户可访问的文件和命令。是否切换当前会话？确认后可以重试本轮。',
+    confirmFullPermission: Boolean(viewProps.workbench && !inCanvas) ? (reason) => confirm(
+      reason + '\n\n完全权限允许当前会话访问本机账户可访问的文件、运行命令和使用已配置的 MCP。是否切换当前会话？',
       { title: '需要切换权限才能继续', kind: 'warning', okLabel: '切换到完全权限', cancelLabel: '保持当前权限' },
     ) : undefined,
     onGeneratedMediaReady: inCanvas && onGeneratedMediaReady ? (media, origin) => {
@@ -296,7 +298,12 @@ export function ChatHost({
       imageModelOptions={viewProps.imageModelOptions}
     />
   );
-  const showView = viewMounted || resolvedVisible || Boolean(viewProps.workbench?.floatingBrowser);
+  const mainChat = viewProps.variant === 'drawer' && Boolean(viewProps.workbench) && Boolean(account);
+  useNativeDesktopPetChat(mainChat, runtime, model);
+  const nativePlugins = useDrawerNativeExtensions(mainChat);
+  const servesNativePlugins = nativePlugins.some(plugin =>
+    chatModuleApiScopes.some(scope => plugin.moduleGrants?.includes(scope)));
+  const showView = viewMounted || resolvedVisible || servesNativePlugins || Boolean(viewProps.workbench?.floatingBrowser);
   const selectedItems = resolvedVisible && resolveSelectedItems
     ? resolveSelectedItems()
     : viewProps.selectedItems;

@@ -39,15 +39,13 @@ window.__ModuleLoader__.load({
             ? Promise.resolve({ workspaceId: virtualImagesWorkspace })
             : create.call(this, input);
         };
-        const startChat = function (workspaceId, options) {
-          const prompt = options?.prompt;
-          if (typeof prompt !== 'string' || !prompt.trim()) return start.call(this, workspaceId, options);
+        const startChat = async function (_workspaceId, options) {
+          const prompt = typeof options?.prompt === 'string' ? options.prompt : '';
           // A plugin may only hand off a draft. Sending is owned by the Drawer composer.
-          void fetch('/drawer-plugin-chat-draft', {
+          const response = await fetch('/drawer-plugin-chat-draft', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
-          }).then(response => {
-            if (!response.ok) throw new Error('The chat draft could not be delivered.');
-          }).catch(() => navigator.clipboard?.writeText(prompt).catch(() => {}));
+          });
+          if (!response.ok) throw new Error('无法打开灵感 Harness 的原生会话。');
         };
         workspace.create = createWorkspace;
         ui.startSession = startChat;

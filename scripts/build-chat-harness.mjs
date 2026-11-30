@@ -56,7 +56,6 @@ async function buildHost() {
   await copyFile(join(host, 'turn-worker.mjs'), join(runtime, 'turn-worker.mjs'));
   await copyFile(join(host, 'local-tools.mjs'), join(runtime, 'local-tools.mjs'));
   await copyFile(join(host, 'capabilities.mjs'), join(runtime, 'capabilities.mjs'));
-  await copyFile(join(host, 'web-workbench.mjs'), join(runtime, 'web-workbench.mjs'));
   await copyFile(join(host, 'plugin-panels.mjs'), join(runtime, 'plugin-panels.mjs'));
   await cp(join(host, 'plugin-panel-client'), join(runtime, 'plugin-panel-client'), { recursive: true });
   await copyFile(join(host, 'features-host.mjs'), join(runtime, 'features-host.mjs'));

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
 import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
-import { drawerBundlesChanged, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { drawerBundlesChanged, moduleApiScopes, type ModuleApiScope, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
 
 export const CREATE_DSH_PLUGIN = 'create_dsh_plugin';
 export const PLUGIN_DRAFT_REPAIR = 'plugin_draft_repair';
@@ -54,8 +54,8 @@ export const chatPluginDraftTool = {
           properties: {
             version: { type: 'integer', enum: [1] },
             desktopChat: { type: 'boolean', enum: [true], description: 'For a server adapter for an existing desktop chat window. Requires a source module that calls ctx.drawerDesktopChat.send(ctx, text) only after a real user send.' },
-            moduleApi: { type: 'array', uniqueItems: true, maxItems: 5,
-              items: { type: 'string', enum: ['canvas', 'drawer', 'notes', 'calendar', 'cmf'] },
+            moduleApi: { type: 'array', uniqueItems: true, maxItems: moduleApiScopes.length,
+              items: { type: 'string', enum: moduleApiScopes },
               description: 'Declare native modules used by this source module. Inject drawerCanvas, drawerLibrary, drawerNotes, drawerCalendar, drawerSchedule, or drawerCmf. Each resource requires its own user grant.' },
             chatStatus: { type: 'object', additionalProperties: false, required: ['label', 'phrases'],
               description: 'Opt-in native chat waiting-status preset. Rotates plain phrases without changing progress, approvals or conversation contents.',
@@ -69,8 +69,9 @@ export const chatPluginDraftTool = {
               } } },
             observeTool: callbackToolField, reviewTool: callbackToolField,
             entries: { type: 'array', maxItems: 8, items: { type: 'object', additionalProperties: false,
-              required: ['id', 'label', 'placement', 'prompt'], properties: { id: callbackToolField,
-                label: { type: 'string', maxLength: 50 }, placement: { type: 'string', enum: ['sidebar', 'composer', 'menu'] },
+              required: ['id', 'label', 'placement'], properties: { id: callbackToolField,
+                label: { type: 'string', maxLength: 50 }, placement: { type: 'string', enum: ['sidebar', 'composer', 'menu', 'rail'] },
+                panel: { type: 'string', description: 'For rail entries, use the authored panel ID instead of a prompt.' },
                 prompt: { type: 'string', maxLength: 1200, description: 'Draft text inserted only when the user clicks this entry.' } } } },
           },
         },
@@ -92,10 +93,15 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
   const seen = new Set<string>();
   const checked = entries.map((entry): NativePluginEntry => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw invalid();
-    const { id, label, placement, prompt, ...extra } = entry;
+    const { id, label, placement, prompt, panel, ...extra } = entry;
     if (Object.keys(extra).length || typeof id !== 'string' || !callbackName.test(id) || seen.has(id)
-      || !validText(label, 50, 200) || !validText(prompt, 1200, 4800) || !['sidebar', 'composer', 'menu'].includes(placement)) throw invalid();
+      || !validText(label, 50, 200) || !['sidebar', 'composer', 'menu', 'rail'].includes(placement)) throw invalid();
     seen.add(id);
+    if (panel !== undefined) {
+      if (placement !== 'rail' || !panelId || panel !== panelId || prompt !== undefined) throw invalid();
+      return { id, label: label.trim(), placement, panel: panelId };
+    }
+    if (!validText(prompt, 1200, 4800)) throw invalid();
     return { id, label: label.trim(), placement, prompt: prompt.trim() };
   });
   let status: { label: string; phrases: string[] } | undefined;
@@ -121,7 +127,7 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
     });
   }
   if (desktopChat !== undefined && desktopChat !== true) throw invalid();
-  if (!Array.isArray(moduleApi) || moduleApi.some(scope => scope !== 'cmf' && (typeof scope !== 'string' || !isModuleSlot(scope)))
+  if (!Array.isArray(moduleApi) || moduleApi.some(scope => !moduleApiScopes.includes(scope as ModuleApiScope))
     || new Set(moduleApi).size !== moduleApi.length) throw invalid();
   return { version: 1, ...(desktopChat === true && { desktopChat }), ...(moduleApi.length && { moduleApi }),
     ...(replacements?.length && { workbenchModules: replacements }), ...(status && { chatStatus: status }),
@@ -205,7 +211,7 @@ export function describeSavedChatPlugin(call: ChatToolCall) {
   } | null;
   const entries = draft?.name === receipt.name && Array.isArray(draft.drawer?.entries)
     ? (draft.drawer.entries as Partial<NativePluginEntry>[]).slice(0, 8).flatMap(entry =>
-      typeof entry?.label === 'string' && ['sidebar', 'composer', 'menu'].includes(entry.placement ?? '')
+      typeof entry?.label === 'string' && ['sidebar', 'composer', 'menu', 'rail'].includes(entry.placement ?? '')
         ? [{ label: entry.label.slice(0, 50), placement: entry.placement }]
         : [])
     : [];
@@ -258,7 +264,7 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
   if (!context.installPluginDraft) return receipt;
   try {
     context.signal?.throwIfAborted();
-    const placementLabels = { composer: '聊天输入区', menu: '添加与命令菜单', sidebar: '工作区右栏' };
+    const placementLabels = { composer: '聊天输入区', menu: '添加与命令菜单', sidebar: '工作区右栏', rail: '主侧栏' };
     const locations = new Set<string>(draft.drawer?.entries.map(entry => placementLabels[entry.placement]) ?? []);
     if (draft.panel) locations.add('侧栏「插件」');
     if (draft.drawer?.chatStatus) locations.add('设置「外观」');

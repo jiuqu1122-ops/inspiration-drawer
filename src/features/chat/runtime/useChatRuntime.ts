@@ -216,7 +216,7 @@ export type UseChatRuntimeOptions = {
   createVisionAttachmentResolver?: () => ChatVisionAttachmentResolver;
   prepareAttachment?: (attachment: PendingChatAttachment) => Promise<PendingChatAttachment>;
   onNotice?: (message: string) => void;
-  confirmFullPermission?: () => Promise<boolean>;
+  confirmFullPermission?: (reason: string) => Promise<boolean>;
   onGeneratedMediaReady?: (media: ChatGeneratedMedia, origin: { conversationId: string; canvasId: string }) => string | undefined | Promise<string | undefined>;
   onBatchStarted?: (payload: ChatBatchStartedPayload) => void | Promise<void>;
   onBatchMediaReady?: (payload: ChatBatchMediaReadyPayload) => string | undefined | Promise<string | undefined>;
@@ -1916,6 +1916,23 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         canvasTargetAvailable: !!canvasId,
         productProfile,
         hasPrototypeArtifact:collectChatHtmlArtifacts(turnHistory(),conversationId).some(a=>!!a.prototype)});
+      const permissionTool = 'request_full_permission';
+      if (executionSource === 'desktop' && productProfile === 'chat' && permission !== 'full'
+        && !prefs.planning && !readingRetry && !expectedWalletAccount && optionsRef.current.confirmFullPermission) {
+        const mcp = await invoke<{ name: string }[]>('desktop_harness_capability', { request: { operation: 'mcp_catalog_tools' } }).catch(() => []);
+        const visibleTools = new Set(localTools.map(tool => tool.function.name));
+        const restrictedMcp = Array.isArray(mcp) ? mcp.filter(tool => tool?.name && !visibleTools.has(tool.name)).map(tool => tool.name).slice(0, 32) : [];
+        registry.tools.push({ type: 'function', function: {
+          name: permissionTool,
+          description: 'Open a native confirmation only if the current user task actually needs Full access and cannot finish under this turn’s permissions.'
+            + ' Explain the blocked operation in the user’s language. A request to inspect, test ordinary access or plan does not authorize unrelated operations.'
+            + (restrictedMcp.length ? ' Connected MCP tools that require Full access: ' + restrictedMcp.join(', ') + '.' : '')
+            + ' If the user approves, ask them to retry in the new permission mode. Do not call this more than once per turn.',
+          parameters: { type: 'object', additionalProperties: false, required: ['reason'],
+            properties: { reason: { type: 'string', minLength: 1, maxLength: 240 } } },
+        } });
+        check();
+      }
       const guidance = rhino?.buildDshRhinoProductGuidance(rhinoTurn(), registry.tools);
       let tools = (guidance?.tools ?? registry.tools)
         .filter(tool => !readingRetry || readOnlyRetryTools.has(tool.function.name) || retryAgentCreation && tool.function.name === 'create_agent')
@@ -1988,8 +2005,29 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const adaptingPlugin = offered.has(INSPECT_DRAWER_PLUGIN_HOST)
         && Boolean(adaptationRequest?.startsWith(DRAWER_PLUGIN_ADAPTATION_REQUEST));
       const wantsDesktopPet = adaptingPlugin && isDesktopPetAdaptation(adaptationRequest ?? '');
-      let sandboxPermissionAsked = false;
+      let fullPermissionAsked = false;
       let workspacePermissionSwitched = false;
+      let sandboxUnavailable = false;
+      const askForFullPermission = async (reason: string) => {
+        const confirm = optionsRef.current.confirmFullPermission;
+        if (!confirm || fullPermissionAsked || activeConversationIdRef.current !== conversationId) return false;
+        fullPermissionAsked = true;
+        const approved = await confirm(reason);
+        check();
+        if (!approved || activeConversationIdRef.current !== conversationId || readWorkspacePreferences(conversationId).planning) return false;
+        try {
+          const saved = await getWorkspacePermission(conversationId, 'full');
+          if (saved !== 'full') return false;
+          workspacePermissionSwitched = true;
+          window.dispatchEvent(new CustomEvent(workspacePermissionChanged, { detail: { id: conversationId, value: saved } }));
+          optionsRef.current.onNotice?.('当前会话已切换为完全权限，可以重试本轮。');
+          return true;
+        } catch (error) {
+          console.warn('切换会话权限失败', error);
+          optionsRef.current.onNotice?.('切换会话权限失败，请重试。');
+          return false;
+        }
+      };
       let hostIntegration: string | undefined;
       const instructions=[CHAT_REQUEST_INTENT_INSTRUCTION,registry.instructions,
         productProfile === 'chat' ? '需要使用工具或多步处理时，在第一次工具调用前先用普通可见的助手正文简短告诉用户你理解的任务和马上会做的第一步。可以在同一轮先输出一两句正文，再调用所需工具，不用等待用户继续发消息。执行过程中有会改变下一步的发现时，可在下次工具调用前简短说明。普通问答直接回答。进度说明基于已知信息，结果和完成状态等工具回执确认后再说。' : '',
@@ -2174,7 +2212,21 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending')throw new Error('DSH 工具未注册或回执已消费');
           assertDshToolCallOffered(tools, frame.name, JSON.parse(frame.arguments));
           const isProjectCommand = frame.name === 'local_project' && parseArguments(frame.arguments).operation === 'run';
-          if (frame.name === 'local_project' && (workspacePermissionSwitched || (isProjectCommand && sandboxPermissionAsked))) {
+          if (frame.name === permissionTool) {
+            const { reason } = parseArguments(frame.arguments);
+            const approved = typeof reason === 'string' && reason.trim() && reason.length <= 240
+              ? await askForFullPermission(reason.trim()) : false;
+            const output = approved
+              ? { approved: true, nextStep: '用户已确认切换到完全权限。请结束本轮并提示用户重试。' }
+              : { approved: false, nextStep: '会话保持当前权限，请继续完成权限内的工作。' };
+            call.status = 'completed';
+            call.completedAt = Date.now();
+            call.resultJson = JSON.stringify(output);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
+            return { isError: false, output };
+          }
+          if (frame.name === 'local_project' && (workspacePermissionSwitched || (isProjectCommand && sandboxUnavailable))) {
             const output = { error: workspacePermissionSwitched
               ? '已按用户确认切换当前会话为完全权限。请结束本轮并提示用户重试，使用下一轮的新权限。'
               : 'Windows 工作区沙盒启动失败，命令未执行。当前会话保持原权限，请询问用户可用的资料来源或等待用户调整权限。' };
@@ -2201,13 +2253,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             ? webpageScraperUrl(conversationId, frame.name, parseArguments(frame.arguments)) : undefined;
           const previousScrape = scrapeUrl && unsupportedScrapeUrls.get(scrapeUrl);
           const pluginDraft = frame.name === CREATE_DSH_PLUGIN ? parseArguments(frame.arguments) : undefined;
-          const draftExtension = pluginDraft?.drawer as { desktopChat?: unknown; entries?: unknown[] } | undefined;
-          const nativeOnlyDraft = Boolean(draftExtension && !pluginDraft?.panel);
-          const desktopChatDraft = nativeOnlyDraft && draftExtension?.desktopChat === true && !draftExtension.entries?.length;
+          const draftExtension = pluginDraft?.drawer as {
+            desktopChat?: unknown; entries?: { placement?: unknown; panel?: unknown }[]; workbenchModules?: unknown[];
+          } | undefined;
+          const nativeDraft = Boolean(draftExtension && (!pluginDraft?.panel || draftExtension.workbenchModules?.length
+            || draftExtension.entries?.some(entry => entry?.placement === 'rail' && typeof entry?.panel === 'string')));
+          const desktopChatDraft = nativeDraft && draftExtension?.desktopChat === true && !draftExtension.entries?.length && !pluginDraft?.panel;
           const adaptationError = adaptingPlugin && [APPLY_DRAWER_THEME, CREATE_DSH_PLUGIN].includes(frame.name)
             ? !hostIntegration ? '请先检查宿主适配入口，并从用户需求确定 integration。'
               : wantsDesktopPet && !desktopChatDraft ? '当前目标是桌宠浮窗。已有浮窗可生成桌宠聊天适配模块。需要新增浮窗时检查桌宠声明和可用素材。请勿把配色、输入区按钮或菜单草稿交付为桌宠。'
-              : hostIntegration === 'native' && frame.name === CREATE_DSH_PLUGIN && !nativeOnlyDraft ? '当前需求作用于原生界面或功能。请使用对应的宿主入口，或说明当前缺少的能力。' : ''
+              : hostIntegration === 'native' && frame.name === CREATE_DSH_PLUGIN && !nativeDraft ? '请用 dsh.drawer 声明原生界面入口。带插件页面的适配器可以通过主侧栏入口或工作区模块提供者接入。' : ''
             : '';
           if (previousScrape || adaptationError) {
             const output = previousScrape
@@ -2527,26 +2582,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const abort=()=>reject(new Error('DSH 工具调用已停止'));controller.signal.addEventListener('abort',abort,{once:true});
             const settle=(receipt:DshToolResult)=>{
               const confirmFullPermission = optionsRef.current.confirmFullPermission;
-              if (isProjectCommand && permission === 'workspace' && !sandboxPermissionAsked
+              if (isProjectCommand && permission === 'workspace' && !sandboxUnavailable
                 && receipt.isError && confirmFullPermission && isWindowsWorkspaceSandboxUnavailable(receipt.output)
                 && activeConversationIdRef.current === conversationId) {
-                sandboxPermissionAsked = true;
+                sandboxUnavailable = true;
                 void (async () => {
-                  const approved = await confirmFullPermission();
-                  check();
-                  if (approved && activeConversationIdRef.current === conversationId) {
-                    try {
-                      const saved = await getWorkspacePermission(conversationId, 'full');
-                      if (saved === 'full') {
-                        workspacePermissionSwitched = true;
-                        window.dispatchEvent(new CustomEvent(workspacePermissionChanged, { detail: { id: conversationId, value: saved } }));
-                        optionsRef.current.onNotice?.('当前会话已切换为完全权限，可以重试本轮。');
-                      }
-                    } catch (error) {
-                      console.warn('切换会话权限失败', error);
-                      optionsRef.current.onNotice?.('切换会话权限失败，请重试。');
-                    }
-                  }
+                  await askForFullPermission('当前会话的 Windows 工作区沙盒未能启动，刚才的本机命令没有执行。');
                   check();
                   resolve({ isError: true, output: {
                     error: workspacePermissionSwitched

@@ -35,9 +35,9 @@ export async function getHarnessLocalTools(conversationId: string, permission: W
   const [projectPath, computerAvailable, mcp, systemAvailable, projectRuntime] = await Promise.all([
     invoke<string | null>('desktop_harness_project', { conversationId }).catch(() => null),
     invoke<boolean>('desktop_harness_computer_available').catch(() => false),
-    permission === 'full' ? invoke<Array<{ name: string; description?: string; parameters: Record<string, unknown> }>>('desktop_harness_capability', {
-      conversationId, request: { operation: 'mcp_tools' },
-    }).catch(() => []) : [],
+    invoke<Array<{ name: string; description?: string; parameters: Record<string, unknown> }>>('desktop_harness_capability', {
+      conversationId, request: { operation: 'mcp_tools', referenceOnly: permission !== 'full' },
+    }).catch(() => []),
     permission === 'full' && conversationId.startsWith('chat-conversation-')
       ? invoke<boolean>('desktop_harness_system_available').catch(() => false) : false,
     invoke<boolean>('desktop_harness_project_available').catch(() => false),
@@ -122,7 +122,8 @@ export async function getHarnessLocalTools(conversationId: string, permission: W
     },
   };
   if (systemAvailable === true) discoveredComputerTools.set(system, conversationId);
-  const mcpTools = Array.isArray(mcp) ? mcp.filter(tool => isHarnessMcpTool(tool.name)).map(tool => ({
+  const mcpTools = Array.isArray(mcp) ? mcp.filter(tool => isHarnessMcpTool(tool.name)
+    && workspaceAllowsTool(tool.name, undefined, permission)).map(tool => ({
     type: 'function' as const, function: { name: tool.name, description: tool.description || tool.name, parameters: tool.parameters },
   })) : [];
   return [...(projectAvailable ? [project] : []), ...(computerAvailable ? [computer] : []), ...mcpTools, ...(systemAvailable === true ? [system] : [])];

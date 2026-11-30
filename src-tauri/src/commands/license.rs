@@ -3246,7 +3246,6 @@ pub async fn remove_license(app_handle: tauri::AppHandle) -> Result<LicenseStatu
             }
         }
     }
-    crate::agent::close_dsh_web_workbench(&app_handle).await;
     let machine_id = current_machine_id().map_err(|err| format!("io_error: {err}"))?;
     Ok(LicenseStatus::unlicensed(machine_id))
 }

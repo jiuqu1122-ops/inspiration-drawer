@@ -2,8 +2,6 @@
 pub mod dsh_turn;
 #[path = "desktop_chat_harness/local_video.rs"]
 pub mod local_video;
-#[path = "desktop_chat_harness/web_workbench.rs"]
-pub(super) mod web_workbench;
 #[cfg(windows)]
 #[path = "desktop_chat_harness/local_computer.rs"]
 mod local_computer;
@@ -882,7 +880,6 @@ pub async fn desktop_harness_capability(
     // Keep the validated attachment snapshot alive while DSH inspects and installs it.
     let _plugin_snapshot;
     match operation.as_str() {
-        "web_workbench_open" => return web_workbench::open(&app).await,
         "github_public_files" => return crate::public_page_source::read_public_github_files(&request).await,
         "design_memory_graph" => {
             if request.get("root").is_some() || conversation_id.is_some() {
@@ -959,8 +956,12 @@ pub async fn desktop_harness_capability(
         "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize" | "terminal_close" | "mcp_tools" | "mcp_call" | "mcp_cancel" => {
             let id = conversation_id.ok_or("请先打开 Chat 会话")?;
             validate_session(&window, &id)?;
-            if !matches!(operation.as_str(), "terminal_close" | "mcp_cancel") && desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)? != HarnessPermission::Full {
+            let full = desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)? == HarnessPermission::Full;
+            if !full && matches!(operation.as_str(), "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize") {
                 return Err("此操作需要会话的完全权限".into());
+            }
+            if matches!(operation.as_str(), "mcp_tools" | "mcp_call") {
+                request["referenceOnly"] = json!(!full || request["referenceOnly"].as_bool() == Some(true));
             }
             if operation == "terminal_open" {
                 request["root"] = json!(desktop_harness_project(window, app.clone(), state.clone(), id.clone())?
@@ -1121,7 +1122,7 @@ pub async fn desktop_harness_capability(
         }
         "plugin_list" | "plugin_inspect" | "plugin_install_check" | "plugin_install" | "plugin_install_authored" | "plugin_versions" | "plugin_update" | "plugin_enable" | "bundle_enable" | "bundle_remove" | "plugin_reload" | "plugin_ui_open" | "plugin_ui_catalog" | "plugin_ui_draft_ack"
         | "plugin_market_status" | "plugin_market_enable" | "plugin_market_sources" | "plugin_market_search" | "plugin_market_detail" | "plugin_market_install_check" | "plugin_market_install"
-        | "mcp_list" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet"
+        | "mcp_list" | "mcp_catalog_tools" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet"
         | "plugin_desktop_chat_enable" | "plugin_desktop_chat_claim" | "plugin_desktop_chat_result" | "plugin_desktop_chat_context" => {}
         "plugin_workbench_grant" | "plugin_workbench_claim" | "plugin_workbench_result" => {}
         _ => return Err("不支持的 Harness 操作".into()),

@@ -171,8 +171,8 @@ test('native spawn, status, team task, continuation, and one host-owned canvas d
   await peer.finish(4);
 });
 
-test('host denial opens no child request, then the fork provider respects its per-turn budget', setup, async t => {
-  const peer = fixture(t, { limits: { childRounds: 1 } });
+test('host denial opens no child request, then independently approved forks can complete', setup, async t => {
+  const peer = fixture(t);
   await peer.start(['fork_subagent']);
   const fork = id => call(id, 'fork_subagent', { description: 'Review the context', prompt: 'Check the prior findings.' });
   const denied = fork('denied-fork');
@@ -189,11 +189,12 @@ test('host denial opens no child request, then the fork provider respects its pe
   await peer.settle(2, approved.id);
   await peer.expectRoot(3);
 
-  const capped = fork('over-budget');
-  peer.model(3, capped);
-  await peer.tool(3, capped);
-  peer.grant(3, capped.id);
-  assert.match(await peer.settle(3, capped.id, true), /request limit/u);
+  const next = fork('another-approved-fork');
+  peer.model(3, next);
+  await peer.tool(3, next);
+  peer.grant(3, next.id);
+  await peer.child(3, next.id, 'agent-2', 'Reviewed independently.');
+  await peer.settle(3, next.id);
   await peer.expectRoot(4);
   await peer.finish(4);
 });

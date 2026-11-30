@@ -123,7 +123,7 @@ export function createPluginPanels(overlay) {
         try {
           const body = await readPanelBody(request);
           if (url.pathname === draftPath) {
-            if (typeof body?.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 12_000) {
+            if (typeof body?.prompt !== 'string' || body.prompt.length > 12_000) {
               response.writeHead(400).end();
               return;
             }

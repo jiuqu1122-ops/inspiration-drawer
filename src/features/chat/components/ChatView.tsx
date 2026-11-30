@@ -25,7 +25,8 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
 import type { WorkbenchPluginDraft } from '../../drawer/components/WorkbenchPluginWorkspace';
 import { DrawerChatStatusPhrases } from './ChatThinkingPanel';
-import { useDrawerChatStatusPlugin, useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { chatModuleApiScopes, useDrawerChatStatusPlugin, useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
+import { useNativeChatPluginApi } from '../runtime/nativePluginApi';
 import { createPortal } from 'react-dom';
 import type { AgentCanvasSelectionItem, WorkflowResultCardData } from '../../agentModel';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatImageModelOption, type ChatMessage, type PendingChatAttachment } from '../model/chatTypes';
@@ -1076,6 +1077,11 @@ export const ChatView = memo(function ChatView({
   />;
   const desktopChatHost = variant === 'drawer' && Boolean(workbench) && isTauri();
   const nativeExtensions = useDrawerNativeExtensions(desktopChatHost);
+  useNativeChatPluginApi(desktopChatHost && !runtime.loading && nativeExtensions.some(plugin =>
+    chatModuleApiScopes.some(scope => plugin.moduleGrants?.includes(scope))), {
+    runtime, model: effectiveModel, models: chatModelOptions, bindProject: moveToProject,
+    showSession: () => workbench?.onHistorySelect(),
+  });
   useDesktopPluginChat(desktopChatHost && nativeExtensions.some(plugin => plugin.desktopChatEnabled),
     runtime.loading, runtime, effectiveModel);
   usePublishDesktopPluginContext(desktopChatHost && !runtime.loading && nativeExtensions.some(plugin => plugin.desktopChatContextEnabled),
@@ -1083,14 +1089,16 @@ export const ChatView = memo(function ChatView({
   const chatStatusPlugin = useDrawerChatStatusPlugin();
   const chatStatus = nativeExtensions.find(plugin => plugin.name === chatStatusPlugin)?.chatStatus;
   const nativeActions = (placement: NativePluginEntry['placement']) => nativeExtensions.flatMap(plugin =>
-    plugin.entries.filter(entry => entry.placement === placement).map(entry => ({
+    plugin.entries.flatMap(entry => typeof entry.prompt === 'string' && entry.placement === placement ? [{
       id: `${plugin.name}:${entry.id}`, label: entry.label, plugin: plugin.name,
       run: () => {
         if ((activeConversationIdRef.current || '') !== sessionId) return;
-        setInput(previous => previous.trim() ? `${previous.trimEnd()}\n\n${entry.prompt}` : entry.prompt);
+        const prompt = entry.prompt;
+        if (!prompt) return;
+        setInput(previous => previous.trim() ? `${previous.trimEnd()}\n\n${prompt}` : prompt);
         setSuggestedSkill(null);
       },
-    })));
+    }] : []));
   const composerPluginActions = nativeActions('composer');
   const workspaceHome: WorkspaceRenderer = (onOpenUrl, onOpenCode, bookmarks) => <ChatWorkspaceHome key={sessionId}
     conversationId={sessionId} projectPath={projectPath} permission={permission} planning={preferences.planning}

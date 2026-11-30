@@ -23,7 +23,7 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   await writeFile(join(plugin, 'package.json'), JSON.stringify({ name, version, type: 'module', main: 'index.mjs', dsh: {
     bundle: { patch: './cordis.patch.yml' },
     drawer: { version: 1, observeTool: 'fixture_project_check', reviewTool: 'fixture_project_check',
-      desktopChat: true, moduleApi: ['canvas', 'calendar', 'cmf'],
+      desktopChat: true, moduleApi: ['canvas', 'calendar', 'cmf', 'sessions', 'workspaceFiles'],
       chatStatus: { label: '测试状态', phrases: ['正在整理结果', '正在准备回答'] },
       workbenchModules: [{ module: 'calendar', panel: 'fixture-calendar' }],
       desktopPet: { label: '桌宠测试', width: 70, height: 96, idle: { file: 'idle.gif' } },
@@ -32,7 +32,7 @@ test('DSH host installs a real local project callback plugin and exposes its nat
   await writeFile(join(plugin, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: name, name }] }]));
   await writeFile(join(plugin, 'index.mjs'), `
     import { readFileSync, writeFileSync } from 'node:fs';
-    export const inject = ['tools', 'drawerDesktopChat', 'drawerCanvas', 'drawerCalendar'];
+    export const inject = ['tools', 'drawerDesktopChat', 'drawerCanvas', 'drawerCalendar', 'drawerSessions', 'drawerWorkspaceFiles'];
     export function apply(ctx) {
       let previous;
       ctx.effect(() => {
@@ -43,6 +43,8 @@ test('DSH host installs a real local project callback plugin and exposes its nat
           previous = text;
           const request = text.startsWith('canvas:') ? ctx.drawerCanvas.list(ctx, { limit: 3 }).then(value => ({ status: 'canvas', value }))
             : text.startsWith('calendar:') ? ctx.drawerCalendar.open(ctx, '2026-11-30').then(value => ({ status: 'calendar', value }))
+            : text.startsWith('sessions:') ? ctx.drawerSessions.history(ctx, { id: 'chat-conversation-fixture' }).then(value => ({ status: 'sessions', value }))
+            : text.startsWith('files:') ? ctx.drawerWorkspaceFiles.read(ctx, { path: 'README.md' }).then(value => ({ status: 'files', value }))
             : text.startsWith('context:')
             ? ctx.drawerDesktopChat.getContext(ctx).then(value => ({ status: 'context', value }))
             : ctx.drawerDesktopChat.send(ctx, text);
@@ -136,7 +138,7 @@ test('DSH host installs a real local project callback plugin and exposes its nat
     return result?.status === 'denied' ? result : null;
   });
   assert.match((await contextDenied()).text, /允许读取/);
-  assert.deepEqual(extension.moduleApi, ['canvas', 'calendar', 'cmf']);
+  assert.deepEqual(extension.moduleApi, ['canvas', 'calendar', 'cmf', 'sessions', 'workspaceFiles']);
   assert.deepEqual(extension.moduleGrants, []);
   await writeFile(trigger, 'canvas:before-grant');
   assert.match((await waitFor(async () => {
@@ -153,8 +155,32 @@ test('DSH host installs a real local project callback plugin and exposes its nat
     const result = await readResult();
     return result?.status === 'canvas' ? result : null;
   }), { status: 'canvas', value: resultPage });
-  await writeFile(trigger, 'calendar:not-granted');
+  await writeFile(trigger, 'sessions:before-grant');
   assert.match((await contextDenied()).text, /允许访问此原生模块/);
+  await rpc({ operation: 'plugin_workbench_grant', name, version, scope: 'sessions', enabled: true });
+  await writeFile(trigger, 'sessions:granted');
+  const claim = scopes => rpc({ operation: 'plugin_workbench_claim', scopes });
+  assert.equal(await claim(['canvas', 'calendar']), null);
+  const sessionRequest = await waitFor(() => claim(['sessions']));
+  assert.deepEqual(sessionRequest, { id: sessionRequest.id, scope: 'sessions', action: 'history', args: { id: 'chat-conversation-fixture' } });
+  const history = { messages: [{ content: 'Existing native session message' }], hasMore: false };
+  assert.equal(await rpc({ operation: 'plugin_workbench_result', callId: sessionRequest.id, result: history }), true);
+  assert.deepEqual(await waitFor(async () => {
+    const result = await readResult();
+    return result?.status === 'sessions' ? result : null;
+  }), { status: 'sessions', value: history });
+  await rpc({ operation: 'plugin_workbench_grant', name, version, scope: 'workspaceFiles', enabled: true });
+  await writeFile(trigger, 'files:granted');
+  const fileRequest = await waitFor(() => claim(['workspaceFiles']));
+  assert.deepEqual(fileRequest.args, { path: 'README.md' });
+  await rpc({ operation: 'plugin_workbench_grant', name, version, scope: 'workspaceFiles', enabled: false });
+  assert.equal(await rpc({ operation: 'plugin_workbench_result', callId: fileRequest.id, result: { content: 'private' } }), true);
+  assert.match((await contextDenied()).text, /授权已失效/);
+  await writeFile(trigger, 'calendar:not-granted');
+  assert.match((await waitFor(async () => {
+    const result = await readResult();
+    return result?.text?.includes('允许访问此原生模块') ? result : null;
+  })).text, /允许访问此原生模块/);
   await rpc({ operation: 'plugin_desktop_chat_enable', name, version, enabled: true, shareContext: true });
   await writeFile(trigger, 'context:granted');
   assert.deepEqual(await waitFor(async () => {

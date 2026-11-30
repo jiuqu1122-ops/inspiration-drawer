@@ -74,8 +74,6 @@ jobs:
           }
           node --test --test-name-pattern='release profile' scripts/tests/desktop-chat-harness.check.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test scripts/tests/dsh-web-compatibility.check.mjs
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Run tests
         run: npm test
