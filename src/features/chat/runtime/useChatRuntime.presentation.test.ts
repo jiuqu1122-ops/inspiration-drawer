@@ -192,6 +192,36 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(executed()).toEqual(['create_file']);
   });
 
+  it('can put a collected reference image on a slide in the same turn', async () => {
+    const runtime = desktopRuntime();
+    harness.execute.mockResolvedValueOnce({ saved: 1, images: [{ id: 'saved-photo', path: 'C:/fixture/photo.jpg',
+      name: 'Lamp', pageUrl: 'https://example.org/lamp', sourceUrl: 'https://example.org/lamp.jpg' }] }).mockResolvedValueOnce(fixtureFile);
+    const write = fileReply();
+    const args = JSON.parse(write.toolCalls[0].arguments);
+    args.presentation.slides[0].imageAttachmentId = 'saved-photo';
+    write.toolCalls[0].arguments = JSON.stringify(args);
+    harness.replies.push({ content: '', toolCalls: [{ id: 'collect', name: 'collect_web_images', arguments: '{"query":"台灯","count":1}' }] },
+      write, deckFinal());
+    await runtime.sendMessage('收集一张台灯的真实参考图，放进一份 PPT');
+    expect(executed()).toEqual(['collect_web_images', 'create_file']);
+    expect(lastAssistant().attachments[0].id).toBe('saved-photo');
+    expect(fileCards()[0].format).toBe('pptx');
+  });
+
+  it('uses existing research when the model overlooks the file tool after web search', async () => {
+    const runtime = desktopRuntime();
+    harness.execute.mockImplementation(async name => name === 'web_search'
+      ? { results: [{ title: 'Fixture product', url: 'https://example.org/product', content: 'Verified fixture source' }] }
+      : fixtureFile);
+    const search = { id: 'research', name: 'web_search', arguments: JSON.stringify({ query: 'fixture product' }) };
+    harness.replies.push({ content: '', toolCalls: [search] }, textReply('当前会话中没有 create_file。'),
+      fileReply(), deckFinal());
+    await runtime.sendMessage('搜索资料后做一份产品调研 PPT');
+    expect(executed()).toEqual(['web_search', 'create_file']);
+    expect(harness.requests[2].messages.some((row: any) => row.role === 'user' && String(row.content).includes('https://example.org/product'))).toBe(true);
+    expect(fileCards()).toHaveLength(1);
+  });
+
   it('stops after a single recovery when the model still gives only prose', async () => {
     const runtime = desktopRuntime();
     harness.replies.push(textReply('这是设计方向。'), deckFinal());

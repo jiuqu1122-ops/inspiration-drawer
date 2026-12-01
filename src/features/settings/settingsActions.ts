@@ -1,18 +1,16 @@
 // MODEL_CATALOG_STABILITY_PATCH_V1
 import { beginCatalogRefresh, isCurrentCatalogRefresh, cancelCatalogRefresh } from '../modelCatalogRefresh';
-import { convertFileSrc,invoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import React from 'react';
-import { BufferItem,Folder } from '../../types';
-import type { DrawerTabType,FolderContextMenuState } from '../../types/drawer';
+import { Folder } from '../../types';
+import type { FolderContextMenuState } from '../../types/drawer';
 import type { CloudImageModelsResult } from '../../types/license';
-import type { CollectedWebImage,LocalVisionModelDownloadState,LocalVisionModelStatusPayload,WebImageCollectorReference,WebImageSearchDescription } from '../../types/webImageCollector';
+import type { LocalVisionModelDownloadState,LocalVisionModelStatusPayload } from '../../types/webImageCollector';
 import { getCanvasAiDefaultModel } from '../../utils/canvasAiConfig';
 import { NEW_API_SEEDANCE_2_FAST_MODEL,NEW_API_SEEDANCE_2_MODEL,NEW_API_VIDEO_MODEL_DEFAULT,NEW_API_VIDEO_MODEL_OPTIONS,XAIS_CHAT_VIDEO_MODEL_DEFAULT,getCanvasAiVideoModelOptionValue,normalizeXaisImage2Model } from '../canvasAiImage';
 import { type CanvasAiProvider,type CanvasImageItem } from '../canvasModel';
 import { getCachedAiCatalog } from '../aiModelCapabilities';
 import { refreshWalletMediaCatalog } from '../walletMediaCatalog';
-import { buildInspirationAnalysisRequest, normalizeInspirationProfile } from '../appAgent/inspirationMemory/inspirationAnalysis';
 import { clamp } from '../common';
 
 type settingsActionContext = {
@@ -24,19 +22,13 @@ type settingsActionContext = {
   setCanvasAiOpenAiModelError: React.Dispatch<React.SetStateAction<string>>;
   setCanvasAiCloudImageModels: React.Dispatch<React.SetStateAction<CloudImageModelsResult | null>>;
   updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[];
-  splitWebImageTagsFromQuery: (query: string) => string[];
-  normalizeWebImageCollectorTag: (value: string) => string;
-  normalizeWebImageCollectorTags: (values: string[]) => string[];
   localVisionModelDownloadStartedRef: React.RefObject<boolean>;
   localVisionModelReadyNotifiedRef: React.RefObject<boolean>;
   setLocalVisionModelLastError: React.Dispatch<React.SetStateAction<string>>;
-  setWebImageCollectorStatus: React.Dispatch<React.SetStateAction<string>>;
   setIsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   drawerWidthRef: React.RefObject<number>;
   drawerHeightRef: React.RefObject<number>;
-  isCollectingWebImagesRef: React.RefObject<boolean>;
   localVisionModelPreparingRef: React.RefObject<boolean>;
-  showWebImageCollector: boolean;
   setLocalVisionModelDownload: React.Dispatch<React.SetStateAction<LocalVisionModelDownloadState>>;
   localVisionModelReadyRef: React.RefObject<boolean>;
   announceLocalVisionModelReady: (options?: { force?: boolean; }) => void;
@@ -47,42 +39,11 @@ type settingsActionContext = {
   isInstallingOllama: boolean;
   setIsInstallingOllama: React.Dispatch<React.SetStateAction<boolean>>;
   ensureLocalVisionModel: (options?: { silent?: boolean; toast?: boolean; notifyReady?: boolean; }) => Promise<void>;
-  webImageCollectorQuery: string;
-  isCollectingWebImages: boolean;
   foldersRef: React.RefObject<Folder[]>;
-  createAssetId: () => `${string}-${string}-${string}-${string}-${string}`;
-  getLatestFileCacheDir: () => Promise<string>;
-  setIsCollectingWebImages: React.Dispatch<React.SetStateAction<boolean>>;
-  pushDrawerUndoSnapshot: (label: string, options?: { shareImmutableItems?: boolean; }) => void;
-  setFolders: React.Dispatch<React.SetStateAction<Folder[]>>;
-  insertDrawerFolderAtTop: (currentFolders: Folder[], folder: Folder) => Folder[];
-  persistFoldersSnapshot: (nextFolders: Folder[]) => void;
-  setItems: React.Dispatch<React.SetStateAction<BufferItem[]>>;
-  enqueueAutoAiTaggingForItems: (incomingItems: BufferItem[]) => void;
-  setActiveFolderId: React.Dispatch<React.SetStateAction<string>>;
-  setActiveTab: React.Dispatch<React.SetStateAction<DrawerTabType>>;
-  setShowWebImageCollector: React.Dispatch<React.SetStateAction<boolean>>;
-  setWebImageCollectorQuery: React.Dispatch<React.SetStateAction<string>>;
-  setWebImageCollectorReference: React.Dispatch<React.SetStateAction<WebImageCollectorReference | null>>;
-  clearWebImageCollectorTags: () => void;
-  imageSourceToModelDataUrl: (source: string) => Promise<string>;
-  hasRemoteImageSearch: () => boolean;
-  remoteImageSearchLabel: () => string;
-  normalizeRemoteImageSearchDescription: (value: unknown) => WebImageSearchDescription;
-  normalizeLocalVlmImageSearchDescription: (value: unknown) => WebImageSearchDescription;
-  isGeneratingWebImageQuery: boolean;
-  localVisionModelLastError: string;
   setShowTextInput: React.Dispatch<React.SetStateAction<boolean>>;
   setIsSearchActive: React.Dispatch<React.SetStateAction<boolean>>;
   setShowSettings: React.Dispatch<React.SetStateAction<boolean>>;
-  setActiveSettingCategory: React.Dispatch<React.SetStateAction<string>>;
   setShowFolderModal: React.Dispatch<React.SetStateAction<boolean>>;
-  setShowMoveFolderModal: React.Dispatch<React.SetStateAction<boolean>>;
-  setIsGeneratingWebImageQuery: React.Dispatch<React.SetStateAction<boolean>>;
-  describeReferenceImageForSearch: (reference: WebImageCollectorReference, hint: string) => Promise<WebImageSearchDescription>;
-  applyWebImageCollectorTags: (values: string[], fallbackQuery?: string) => { tags: string[]; query: string; };
-  setWebImageCollectorTagDraft: React.Dispatch<React.SetStateAction<string>>;
-  webImageSearchSourceLabel: (source: WebImageSearchDescription["source"]) => string;
   setNewFolderParentId: React.Dispatch<React.SetStateAction<string | null>>;
   setNewFolderName: React.Dispatch<React.SetStateAction<string>>;
   setFolderContextMenu: React.Dispatch<React.SetStateAction<FolderContextMenuState | null>>;
@@ -168,50 +129,16 @@ export const refreshCanvasAiOpenAiModelsImpl = async (ctx: Pick<settingsActionCo
   }
 };
 
-export const normalizeRemoteImageSearchDescriptionImpl = (ctx: Pick<settingsActionContext, 'normalizeWebImageCollectorTag' | 'normalizeWebImageCollectorTags' | 'splitWebImageTagsFromQuery'>, value: unknown): WebImageSearchDescription => {
-  const { normalizeWebImageCollectorTag, normalizeWebImageCollectorTags, splitWebImageTagsFromQuery } = ctx;
-    if (typeof value === 'string') {
-      const query = value.trim().replace(/\s+/g, ' ');
-      return {
-        query,
-        tags: splitWebImageTagsFromQuery(query),
-        source: 'wallet',
-      };
-    }
-
-    const data = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-    const query = String(data.query || '').trim().replace(/\s+/g, ' ');
-    const subject = normalizeWebImageCollectorTag(String(data.subject || ''));
-    const style = normalizeWebImageCollectorTag(String(data.style || ''));
-    const modelTags = Array.isArray(data.tags) ? data.tags.map(tag => String(tag || '')) : [];
-    const tags = normalizeWebImageCollectorTags([
-      subject,
-      style,
-      ...modelTags,
-      ...(query ? splitWebImageTagsFromQuery(query) : []),
-    ]);
-
-    return {
-      query: query || tags.join(' '),
-      tags,
-      subject,
-      style,
-      source: 'wallet',
-    };
-
-};
-
-export const announceLocalVisionModelReadyImpl = (ctx: Pick<settingsActionContext, 'drawerHeightRef' | 'drawerWidthRef' | 'localVisionModelDownloadStartedRef' | 'localVisionModelReadyNotifiedRef' | 'setIsOpen' | 'setLocalVisionModelLastError' | 'setWebImageCollectorStatus' | 'showToast'>, options: { force?: boolean } = {}) => {
-  const { drawerHeightRef, drawerWidthRef, localVisionModelDownloadStartedRef, localVisionModelReadyNotifiedRef, setIsOpen, setLocalVisionModelLastError, setWebImageCollectorStatus, showToast } = ctx;
+export const announceLocalVisionModelReadyImpl = (ctx: Pick<settingsActionContext, 'drawerHeightRef' | 'drawerWidthRef' | 'localVisionModelDownloadStartedRef' | 'localVisionModelReadyNotifiedRef' | 'setIsOpen' | 'setLocalVisionModelLastError' | 'showToast'>, options: { force?: boolean } = {}) => {
+  const { drawerHeightRef, drawerWidthRef, localVisionModelDownloadStartedRef, localVisionModelReadyNotifiedRef, setIsOpen, setLocalVisionModelLastError, showToast } = ctx;
     if ((!options.force && !localVisionModelDownloadStartedRef.current) || localVisionModelReadyNotifiedRef.current) return;
     localVisionModelReadyNotifiedRef.current = true;
-    const message = '本地大模型已准备好，可以用参考图搜图了';
+    const message = '本地视觉模型已就绪';
     setLocalVisionModelLastError('');
-    setWebImageCollectorStatus(prev => prev ? message : prev);
     showToast(message);
     void invoke('show_system_notification', {
       title: '本地大模型已下载完成',
-      body: '参考图搜图现在可以使用了。',
+      body: '本地视觉模型已就绪。',
     }).catch((err) => console.warn('本地大模型完成通知发送失败:', err));
     setIsOpen(true);
     void invoke('open_drawer', {
@@ -221,10 +148,9 @@ export const announceLocalVisionModelReadyImpl = (ctx: Pick<settingsActionContex
 
 };
 
-export const handleLocalVisionModelProgressImpl = (ctx: Pick<settingsActionContext, 'announceLocalVisionModelReady' | 'isCollectingWebImagesRef' | 'localVisionModelDownloadStartedRef' | 'localVisionModelPreparingRef' | 'localVisionModelReadyRef' | 'setLocalVisionModelDownload' | 'setLocalVisionModelLastError' | 'setWebImageCollectorStatus' | 'showWebImageCollector'>, progress: { stage?: string; message: string; progress?: number }) => {
-  const { announceLocalVisionModelReady, isCollectingWebImagesRef, localVisionModelDownloadStartedRef, localVisionModelPreparingRef, localVisionModelReadyRef, setLocalVisionModelDownload, setLocalVisionModelLastError, setWebImageCollectorStatus, showWebImageCollector } = ctx;
+export const handleLocalVisionModelProgressImpl = (ctx: Pick<settingsActionContext, 'announceLocalVisionModelReady' | 'localVisionModelDownloadStartedRef' | 'localVisionModelPreparingRef' | 'localVisionModelReadyRef' | 'setLocalVisionModelDownload' | 'setLocalVisionModelLastError'>, progress: { stage?: string; message: string; progress?: number }) => {
+  const { announceLocalVisionModelReady, localVisionModelDownloadStartedRef, localVisionModelPreparingRef, localVisionModelReadyRef, setLocalVisionModelDownload, setLocalVisionModelLastError } = ctx;
     const message = progress.message || '正在准备本地大模型';
-    const shouldHideDuringWebCollect = isCollectingWebImagesRef.current;
     if (progress.stage === 'downloading' || /下载|拉取/.test(message)) {
       localVisionModelPreparingRef.current = true;
       localVisionModelDownloadStartedRef.current = true;
@@ -235,7 +161,6 @@ export const handleLocalVisionModelProgressImpl = (ctx: Pick<settingsActionConte
       setLocalVisionModelLastError('');
     }
     if (/正在识别/.test(message)) {
-      if (showWebImageCollector && !shouldHideDuringWebCollect) setWebImageCollectorStatus(message);
       return;
     }
     const hasProgress = Number.isFinite(progress.progress);
@@ -246,7 +171,7 @@ export const handleLocalVisionModelProgressImpl = (ctx: Pick<settingsActionConte
         ? clamp(Number(progress.progress), 0, 100)
         : (prev.visible ? prev.progress : 3);
       return {
-        visible: isDownloading && !isReady && !shouldHideDuringWebCollect,
+        visible: isDownloading && !isReady,
         message,
         progress: isReady ? 100 : value,
         phase: isReady ? 'ready' : isDownloading ? 'downloading' : progress.stage === 'installing' ? 'loading' : 'loading',
@@ -263,12 +188,11 @@ export const handleLocalVisionModelProgressImpl = (ctx: Pick<settingsActionConte
         setLocalVisionModelDownload(prev => prev.phase === 'ready' ? { ...prev, visible: false, startedAt: undefined, updatedAt: Date.now() } : prev);
       }, 900);
     }
-    if (showWebImageCollector && !shouldHideDuringWebCollect) setWebImageCollectorStatus(message);
 
 };
 
-export const showLocalVisionModelErrorImpl = (ctx: Pick<settingsActionContext, 'localVisionModelPreparingRef' | 'localVisionModelReadyRef' | 'setLocalVisionModelDownload' | 'setLocalVisionModelLastError' | 'setWebImageCollectorStatus' | 'showWebImageCollector'>, err: unknown, options: { silent?: boolean } = {}) => {
-  const { localVisionModelPreparingRef, localVisionModelReadyRef, setLocalVisionModelDownload, setLocalVisionModelLastError, setWebImageCollectorStatus, showWebImageCollector } = ctx;
+export const showLocalVisionModelErrorImpl = (ctx: Pick<settingsActionContext, 'localVisionModelPreparingRef' | 'localVisionModelReadyRef' | 'setLocalVisionModelDownload' | 'setLocalVisionModelLastError'>, err: unknown, options: { silent?: boolean } = {}) => {
+  const { localVisionModelPreparingRef, localVisionModelReadyRef, setLocalVisionModelDownload, setLocalVisionModelLastError } = ctx;
     const message = `本地大模型不可用：${err instanceof Error ? err.message : String(err || '请检查 Ollama 后重试')}`;
     localVisionModelReadyRef.current = false;
     localVisionModelPreparingRef.current = false;
@@ -289,7 +213,6 @@ export const showLocalVisionModelErrorImpl = (ctx: Pick<settingsActionContext, '
     window.setTimeout(() => {
       setLocalVisionModelDownload(prev => prev.phase === 'error' ? { ...prev, visible: false, startedAt: undefined, updatedAt: Date.now() } : prev);
     }, 5200);
-    if (showWebImageCollector) setWebImageCollectorStatus(message);
 
 };
 
@@ -402,229 +325,15 @@ export const installOllamaSilentlyImpl = async (ctx: Pick<settingsActionContext,
 
 };
 
-export const collectWebImagesToDrawerImpl = async (ctx: Pick<settingsActionContext, 'clearWebImageCollectorTags' | 'createAssetId' | 'enqueueAutoAiTaggingForItems' | 'foldersRef' | 'getLatestFileCacheDir' | 'insertDrawerFolderAtTop' | 'isCollectingWebImages' | 'persistFoldersSnapshot' | 'pushDrawerUndoSnapshot' | 'setActiveFolderId' | 'setActiveTab' | 'setFolders' | 'setIsCollectingWebImages' | 'setIsOpen' | 'setItems' | 'setLocalVisionModelDownload' | 'setShowWebImageCollector' | 'setWebImageCollectorQuery' | 'setWebImageCollectorReference' | 'showToast' | 'webImageCollectorQuery'>, queryOverride?: string) => {
-  const { clearWebImageCollectorTags, createAssetId, enqueueAutoAiTaggingForItems, foldersRef, getLatestFileCacheDir, insertDrawerFolderAtTop, isCollectingWebImages, persistFoldersSnapshot, pushDrawerUndoSnapshot, setActiveFolderId, setActiveTab, setFolders, setIsCollectingWebImages, setIsOpen, setItems, setLocalVisionModelDownload, setShowWebImageCollector, setWebImageCollectorQuery, setWebImageCollectorReference, showToast, webImageCollectorQuery } = ctx;
-    const query = (queryOverride ?? webImageCollectorQuery).trim().replace(/\s+/g, ' ');
-    if (!query || isCollectingWebImages) return;
-    const folderName = query.slice(0, 32);
-    const existingFolder = foldersRef.current.find(folder => folder.name === folderName);
-    const folder: Folder = existingFolder || {
-      id: createAssetId(),
-      name: folderName,
-      color: '#0ea5e9',
-    };
-    const latestCacheDir = await getLatestFileCacheDir();
-
-    setIsCollectingWebImages(true);
-    setLocalVisionModelDownload(prev => ({ ...prev, visible: false, updatedAt: Date.now() }));
-    showToast(`开始收集「${query}」图片`);
-    try {
-      const collected = await invoke<CollectedWebImage[]>('collect_web_images', {
-        query,
-        count: 10,
-        dir: latestCacheDir || undefined,
-      });
-      if (!Array.isArray(collected) || collected.length === 0) {
-        showToast('没有收集到可用图片');
-        return;
-      }
-
-      const now = Date.now();
-      const newItems = collected.map((image, index) => {
-        const fileName = image.path.split(/[\\/]/).pop() || `${folderName}_${index + 1}.jpg`;
-        return {
-          id: `web_collect_${createAssetId()}`,
-          type: 'image',
-          content: image.title || fileName,
-          name: image.title || fileName,
-          path: image.path,
-          url: convertFileSrc(image.path),
-          sourceUrl: image.imageUrl,
-          originalUrl: image.imageUrl,
-          pageUrl: image.pageUrl || undefined,
-          createdAt: now + index,
-          isQuickAccess: false,
-          folderId: folder.id,
-        } as BufferItem;
-      });
-
-      pushDrawerUndoSnapshot('网络收集图片');
-      if (!existingFolder) {
-        setFolders(prev => {
-          if (prev.some(item => item.id === folder.id || item.name === folder.name)) return prev;
-          const nextFolders = insertDrawerFolderAtTop(prev, folder);
-          persistFoldersSnapshot(nextFolders);
-          return nextFolders;
-        });
-      }
-      setItems(prev => [...newItems, ...prev]);
-      enqueueAutoAiTaggingForItems(newItems);
-      setActiveFolderId(folder.id);
-      setActiveTab('image');
-      setShowWebImageCollector(false);
-      setWebImageCollectorQuery('');
-      setWebImageCollectorReference(null);
-      clearWebImageCollectorTags();
-      setIsOpen(true);
-      showToast(`已收集 ${newItems.length} 张图片到「${folder.name}」`);
-    } catch (err) {
-      console.warn('网络图片收集失败:', err);
-      showToast(`收集失败：${err instanceof Error ? err.message : String(err || '请稍后重试')}`);
-    } finally {
-      setIsCollectingWebImages(false);
-    }
-
-};
-
-export const describeReferenceImageForSearchImpl = async (ctx: Pick<settingsActionContext, 'getStoredLocalVisionModel' | 'hasRemoteImageSearch' | 'imageSourceToModelDataUrl' | 'localVisionModelReadyRef' | 'normalizeLocalVlmImageSearchDescription' | 'normalizeRemoteImageSearchDescription' | 'remoteImageSearchLabel' | 'setWebImageCollectorStatus' | 'showLocalVisionModelError'>, reference: WebImageCollectorReference, hint: string): Promise<WebImageSearchDescription> => {
-  const { getStoredLocalVisionModel, hasRemoteImageSearch, imageSourceToModelDataUrl, localVisionModelReadyRef, normalizeLocalVlmImageSearchDescription, normalizeRemoteImageSearchDescription, remoteImageSearchLabel, setWebImageCollectorStatus, showLocalVisionModelError } = ctx;
-    const browserReadableSource = reference.preview || reference.source;
-    let aiReadableSource = reference.source;
-    let localSource = '';
-    try {
-      localSource = await imageSourceToModelDataUrl(browserReadableSource);
-      if (localSource) aiReadableSource = localSource;
-    } catch (imageErr) {
-      console.warn('参考图读取失败，将尝试使用原始路径:', imageErr);
-    }
-
-    if (hasRemoteImageSearch()) {
-      setWebImageCollectorStatus(`正在使用 ${remoteImageSearchLabel()} 识别参考图`);
-      try {
-        if (!/^(?:data:image\/|https?:\/\/)/i.test(aiReadableSource)) throw new Error('无法读取参考图');
-        const itemId = reference.itemId || crypto.randomUUID();
-        const result = await invoke<unknown>('agent_analyze_inspiration', {
-          request: buildInspirationAnalysisRequest({
-            itemId, imageSource: aiReadableSource, userTags: [], userNotes: hint.trim() ? [hint.trim().slice(0, 2000)] : [],
-          }),
-        });
-        const profile = normalizeInspirationProfile(result, { itemId });
-        const description = normalizeRemoteImageSearchDescription({
-          subject: profile.category, style: profile.style[0],
-          tags: [...profile.objects, ...profile.style, ...(profile.aiTags || []).map(tag => tag.name)],
-        });
-        if (description.query.trim()) return description;
-      } catch (remoteErr) {
-        console.warn('云端视觉模型参考图识别失败:', remoteErr);
-        if (!localVisionModelReadyRef.current) {
-          const remoteMessage = remoteErr instanceof Error ? remoteErr.message : String(remoteErr || '请检查视觉模型配置');
-          throw new Error(`云端视觉模型识别失败：${remoteMessage}`);
-        }
-      }
-    }
-
-    if (localVisionModelReadyRef.current) {
-      setWebImageCollectorStatus('正在使用本地大模型识别参考图');
-      try {
-        const localVlmResult = await invoke<unknown>('describe_image_for_search_local_vlm', {
-          imageSource: aiReadableSource,
-          hint: hint.trim() || undefined,
-          model: getStoredLocalVisionModel(),
-        });
-        const description = normalizeLocalVlmImageSearchDescription(localVlmResult);
-        if (description.query.trim()) return description;
-      } catch (vlmErr) {
-        console.warn('本地 Ollama 视觉大模型识别失败:', vlmErr);
-        showLocalVisionModelError(vlmErr);
-        const vlmMessage = vlmErr instanceof Error ? vlmErr.message : String(vlmErr || '请检查 Ollama 本地视觉模型');
-        throw new Error(`本地大模型识别失败：${vlmMessage}`);
-      }
-    }
-
-    throw new Error('请登录钱包账户，或下载本地视觉模型后再按参考图搜图。');
-
-};
-
-export const generateQueryAndCollectFromReferenceImpl = async (ctx: Pick<settingsActionContext, 'applyWebImageCollectorTags' | 'describeReferenceImageForSearch' | 'hasRemoteImageSearch' | 'isCollectingWebImages' | 'isGeneratingWebImageQuery' | 'localVisionModelLastError' | 'localVisionModelPreparingRef' | 'localVisionModelReadyRef' | 'setActiveSettingCategory' | 'setIsGeneratingWebImageQuery' | 'setIsOpen' | 'setIsSearchActive' | 'setShowFolderModal' | 'setShowMoveFolderModal' | 'setShowSettings' | 'setShowTextInput' | 'setShowWebImageCollector' | 'setWebImageCollectorStatus' | 'setWebImageCollectorTagDraft' | 'showToast' | 'splitWebImageTagsFromQuery' | 'webImageCollectorQuery' | 'webImageSearchSourceLabel'>, reference: WebImageCollectorReference | null, hintOverride?: string) => {
-  const { applyWebImageCollectorTags, describeReferenceImageForSearch, hasRemoteImageSearch, isCollectingWebImages, isGeneratingWebImageQuery, localVisionModelLastError, localVisionModelPreparingRef, localVisionModelReadyRef, setActiveSettingCategory, setIsGeneratingWebImageQuery, setIsOpen, setIsSearchActive, setShowFolderModal, setShowMoveFolderModal, setShowSettings, setShowTextInput, setShowWebImageCollector, setWebImageCollectorStatus, setWebImageCollectorTagDraft, showToast, splitWebImageTagsFromQuery, webImageCollectorQuery, webImageSearchSourceLabel } = ctx;
-    if (!reference?.source || isGeneratingWebImageQuery || isCollectingWebImages) return;
-
-    if (!hasRemoteImageSearch() && !localVisionModelReadyRef.current) {
-      const message = localVisionModelPreparingRef.current
-        ? '本地大模型增量包正在下载，下载完成后会通知你。'
-        : localVisionModelLastError
-        ? localVisionModelLastError
-        : '请登录钱包账户，或下载本地视觉模型后再按参考图搜图。';
-      setWebImageCollectorStatus(message);
-      setShowWebImageCollector(true);
-      setShowTextInput(false);
-      setIsSearchActive(false);
-      setShowSettings(true);
-      setActiveSettingCategory('license');
-      setShowFolderModal(false);
-      setShowMoveFolderModal(false);
-      setIsOpen(true);
-      showToast(message);
-      return;
-    }
-
-    setIsGeneratingWebImageQuery(true);
-    setWebImageCollectorStatus(hasRemoteImageSearch() ? '正在使用云端视觉模型识别参考图' : '正在使用本地大模型识别参考图');
-    setShowWebImageCollector(true);
-    setShowTextInput(false);
-    setIsSearchActive(false);
-    setShowSettings(false);
-    setShowFolderModal(false);
-    setShowMoveFolderModal(false);
-    setIsOpen(true);
-    showToast(hasRemoteImageSearch() ? '正在用云端视觉模型识别参考图' : '正在用本地大模型识别参考图');
-    try {
-      const described = await describeReferenceImageForSearch(reference, hintOverride ?? webImageCollectorQuery);
-      const query = described.query;
-      const cleanQuery = String(query || '').trim().replace(/\s+/g, ' ');
-      if (!cleanQuery) {
-        showToast('没有生成可用的搜图关键词');
-        return;
-      }
-      const recognizedTags = described.tags?.length ? described.tags : splitWebImageTagsFromQuery(cleanQuery);
-      const applied = applyWebImageCollectorTags(recognizedTags, cleanQuery);
-      setWebImageCollectorTagDraft('');
-      setWebImageCollectorStatus(applied.tags.length > 0 ? '已识别标签，可修改后点击开始收集' : '已生成关键词，可修改后点击开始收集');
-      showToast(`${webImageSearchSourceLabel(described.source)}已识别标签，可修改后收集`);
-    } catch (err) {
-      console.warn('按参考图收图失败:', err);
-      setWebImageCollectorStatus('');
-      showToast(`按图收图失败：${err instanceof Error ? err.message : String(err || '请稍后重试')}`);
-    } finally {
-      setIsGeneratingWebImageQuery(false);
-    }
-
-};
-
-export const chooseReferenceImageForCollectorImpl = async (ctx: Pick<settingsActionContext, 'clearWebImageCollectorTags' | 'isCollectingWebImages' | 'isGeneratingWebImageQuery' | 'setWebImageCollectorQuery' | 'setWebImageCollectorReference' | 'setWebImageCollectorStatus' | 'showToast'>) => {
-  const { clearWebImageCollectorTags, isCollectingWebImages, isGeneratingWebImageQuery, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, showToast } = ctx;
-    if (isGeneratingWebImageQuery || isCollectingWebImages) return;
-    try {
-      const selected = await open({
-        multiple: false,
-        filters: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'] }],
-      });
-      if (typeof selected !== 'string') return;
-      const name = selected.split(/[\\/]/).pop() || '参考图';
-      setWebImageCollectorQuery('');
-      clearWebImageCollectorTags();
-      setWebImageCollectorStatus('');
-      setWebImageCollectorReference({
-        source: selected,
-        name,
-        preview: convertFileSrc(selected),
-      });
-    } catch (err) {
-      console.warn('选择参考图失败:', err);
-      showToast('选择参考图失败');
-    }
-
-};
-
-export const handleOpenFolderModalImpl = (ctx: Pick<settingsActionContext, 'foldersRef' | 'setFolderContextMenu' | 'setIsSearchActive' | 'setNewFolderName' | 'setNewFolderParentId' | 'setShowFolderModal' | 'setShowMoveExistingFolderModal' | 'setShowSettings' | 'setShowTextInput' | 'setShowWebImageCollector'>, parentId?: string) => {
-  const { foldersRef, setFolderContextMenu, setIsSearchActive, setNewFolderName, setNewFolderParentId, setShowFolderModal, setShowMoveExistingFolderModal, setShowSettings, setShowTextInput, setShowWebImageCollector } = ctx;
+export const handleOpenFolderModalImpl = (ctx: Pick<settingsActionContext, 'foldersRef' | 'setFolderContextMenu' | 'setIsSearchActive' | 'setNewFolderName' | 'setNewFolderParentId' | 'setShowFolderModal' | 'setShowMoveExistingFolderModal' | 'setShowSettings' | 'setShowTextInput'>, parentId?: string) => {
+  const { foldersRef, setFolderContextMenu, setIsSearchActive, setNewFolderName, setNewFolderParentId, setShowFolderModal, setShowMoveExistingFolderModal, setShowSettings, setShowTextInput } = ctx;
     const parent = parentId ? foldersRef.current.find(folder => folder.id === parentId) : null;
     setNewFolderParentId(parent?.id || null);
     setNewFolderName('');
     setShowFolderModal(true);
     setFolderContextMenu(null);
     setShowMoveExistingFolderModal(false);
-    setShowWebImageCollector(false);
+
     setIsSearchActive(false);
     setShowSettings(false);
     setShowTextInput(false);

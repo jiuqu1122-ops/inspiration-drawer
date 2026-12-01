@@ -13,7 +13,7 @@ const permissions = [
   { value: 'full', label: '完全权限', description: '允许读写本机文件、运行命令和操作窗口。本机工具按此会话授权直接执行。', icon: KeyRound },
 ] as const;
 
-export function ChatWorkspaceControls({ busy, projectPath, projectName, projects, preferences, onMode, onProject, onAddFolder, onNewProject, onGoal, onPlan, git }: {
+export function ChatWorkspaceControls({ busy, projectPath, projectName, projects, preferences, onMode, onProject, onAddFolder, onNewProject, onGoal, onPlan, agent, git }: {
   busy: boolean;
   projectPath: string;
   projectName: string;
@@ -25,6 +25,7 @@ export function ChatWorkspaceControls({ busy, projectPath, projectName, projects
   onNewProject: (anchor: HTMLElement) => void;
   onGoal: () => void;
   onPlan: () => void;
+  agent?: ReactNode;
   git?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -73,6 +74,7 @@ export function ChatWorkspaceControls({ busy, projectPath, projectName, projects
         </button>)}
       </div>}
     </div>
+    {agent}
     {git}
     {preferences.planning && <button type="button" className="is-active" disabled={busy} onClick={onPlan} title="退出计划模式"><ListChecks size={14} />计划中<X size={11} /></button>}
     {preferences.goal && <button type="button" disabled={busy} onClick={onGoal} title={preferences.goal}><Target size={14} /><span>目标</span></button>}

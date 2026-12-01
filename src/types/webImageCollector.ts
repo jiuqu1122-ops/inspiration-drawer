@@ -5,15 +5,6 @@ export type CollectedWebImage = {
   path: string;
 };
 
-export type WebImageCollectorReference = {
-  source: string;
-  name: string;
-  preview?: string;
-  itemId?: string;
-  pageUrl?: string;
-  pageTitle?: string;
-};
-
 export type WebImageCaptureMetadata = {
   dragId?: string;
   sourceUrl?: string;
@@ -26,14 +17,6 @@ export type WebImageCaptureMetadata = {
   captureSource?: 'browser-extension';
   folderId?: string;
   localPath?: string;
-};
-
-export type WebImageSearchDescription = {
-  query: string;
-  source: 'ollama' | 'wallet';
-  tags?: string[];
-  subject?: string;
-  style?: string;
 };
 
 export type LocalVisionModelProgressPayload = {

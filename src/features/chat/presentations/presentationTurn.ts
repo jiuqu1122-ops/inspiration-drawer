@@ -24,7 +24,7 @@ export const needsPresentationDeliveryRecovery = (input: {
   if (!input.requested || !input.createFileAvailable) return false;
   if (input.explicitExport) return true;
   // Missing-capability claims must not be accepted when the tool was supplied.
-  if (/(?:没有|未提供|未开放|不具备|缺少|无法使用|不能调用).{0,30}(?:文件创建|创建文件|文件生成|文件导出|导出工具)|(?:no|not available|cannot access).{0,40}(?:file.creation|file.export|create_file)/i.test(input.content)) return true;
+  if (/(?:没有|未提供|未开放|不具备|缺少|缺乏|无法使用|不能调用).{0,40}(?:create_file|文件工具|文件创建|创建文件|文件生成|文件导出|导出工具)|(?:no|not available|cannot access).{0,40}(?:file.creation|file.export|create_file)/i.test(input.content)) return true;
   // Ordinary scope/format questions remain a normal conversation, not a forced
   // file operation. There are deliberately no brands or subject categories here.
   return !/(?:[?？]|(?:请|需要|先|能否).{0,12}(?:确认|选择|补充|说明)|(?:确认|明确).{0,12}(?:范围|对象|场景|受众))/i.test(input.content);

@@ -37,7 +37,6 @@ function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
         onUpdate={vi.fn()}
         onDismissQuickTools={vi.fn()}
         onImportMaterials={vi.fn()}
-        onCollectWebImages={vi.fn()}
       />
     </AppFontSizeProvider>,
   );

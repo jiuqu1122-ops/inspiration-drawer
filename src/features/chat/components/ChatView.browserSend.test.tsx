@@ -316,3 +316,15 @@ describe('document preview routing', () => {
     expect(render(false, [user('other canvas', 'B')], 'B', 'canvas')).not.toContain('Note.markdown');
   });
 });
+
+it('shows the selected agent beside mode before sending and only in its own chat', () => {
+  const records: Record<string,string> = {
+    drawer_chat_skills_v1: JSON.stringify([{ id: 'design', name: '工业设计调研助手', instructions: '协助调研' }]),
+    drawer_chat_skill_selection_v1: JSON.stringify({ A: 'design' }),
+  };
+  vi.stubGlobal('localStorage', { getItem: (key: string) => records[key] ?? null });
+  try {
+    expect(render(false, [], 'A')).toContain('当前智能体：工业设计调研助手，点击切换');
+    expect(render(false, [], 'B')).not.toContain('当前智能体：工业设计调研助手，点击切换');
+  } finally { vi.unstubAllGlobals(); }
+});
