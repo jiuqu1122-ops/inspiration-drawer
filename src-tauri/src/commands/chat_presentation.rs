@@ -524,7 +524,9 @@ fn validate_model(p: &ChatPresentation) -> Result<Palette, String> {
         }
         if layout == Layout::Canvas {
             if s.image_attachment_id.is_some() && s.image_frame.is_none() { return Err(format!("{prefix}: canvas image requires imageFrame")); }
-            if !s.elements.iter().any(|element| element.kind == "text" && element.text.as_deref().is_some_and(|text| text.contains(s.title.trim()))) {
+            let title: String = s.title.split_whitespace().collect();
+            if !s.elements.iter().filter(|element| element.kind == "text").filter_map(|element| element.text.as_deref())
+                .any(|text| text.split_whitespace().collect::<String>().contains(&title)) {
                 return Err(format!("{prefix}: canvas requires a text element containing the slide title; no automatic title is added"));
             }
             if !s.items.is_empty() || !s.bullets.is_empty() || [
@@ -3858,6 +3860,8 @@ mod tests {
         assert!(xml.contains("Lower left title") && xml.contains("13211C"));
         for unwanted in ["name=\"Title\"", "Page number", "Cover circle", "Editorial content rail"] { assert!(!xml.contains(unwanted)); }
         assert!(part(&parts, "ppt/notesSlides/notesSlide1.xml").contains("Full evidence"));
+        p.slides[0].elements[1].text = Some("Lower left\ntitle".into());
+        assert!(plan_presentation(&p, &HashMap::new()).is_ok());
         p.slides[0].body = Some("Must not silently disappear".into());
         assert!(plan_presentation(&p, &HashMap::new()).unwrap_err().contains("canvas"));
     }

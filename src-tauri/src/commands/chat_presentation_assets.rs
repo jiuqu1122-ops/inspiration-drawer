@@ -173,14 +173,13 @@ fn load_local_image(path: &Path) -> Result<PresentationImage, String> {
     };
     let mut output = Cursor::new(Vec::new());
     let alpha = resized.color().has_alpha();
-    let format = if alpha {
-        ImageOutputFormat::Png
+    if alpha {
+        resized.write_to(&mut output, ImageOutputFormat::Png)
     } else {
-        ImageOutputFormat::Jpeg(88)
-    };
-    resized
-        .write_to(&mut output, format)
-        .map_err(|_| "PPT 图片标准化失败".to_string())?;
+        // JPEG expects 8-bit samples. Source product photography can be 16-bit PNG.
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 88)
+            .encode_image(&resized.to_rgb8())
+    }.map_err(|error| format!("PPT 图片标准化失败：{error}"))?;
     Ok(PresentationImage {
         bytes: output.into_inner(),
         extension: if alpha { "png" } else { "jpg" }.to_string(),
@@ -306,6 +305,15 @@ mod tests {
         let picture = load_local_image(Path::new(&resolved)).unwrap();
         assert_eq!((picture.width, picture.height), (1920, 960));
         assert_eq!(picture.extension, "png");
+    }
+    #[test]
+    fn embeds_high_bit_depth_product_photography() {
+        let file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        let sample = image::ImageBuffer::from_pixel(16, 8, image::Rgb([50000u16, 21000, 1500]));
+        sample.save(file.path()).unwrap();
+        let picture = load_local_image(file.path()).unwrap();
+        assert_eq!((picture.extension.as_str(), picture.width, picture.height), ("jpg", 16, 8));
+        assert!(image::load_from_memory(&picture.bytes).is_ok());
     }
     #[test]
     fn fails_invalid_or_missing_bytes_instead_of_creating_blank_pictures() {

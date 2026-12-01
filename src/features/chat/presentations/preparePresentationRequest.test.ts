@@ -76,7 +76,7 @@ describe('presentation style normalization', () => {
     expect(result).toMatchObject({ presentation: { designStyle: 'custom', theme: 'dark', slides: [{ layout: 'canvas', title: 'Custom title', elements }] } });
   });
   it('keeps a drawn canvas subtitle once when the model also repeats it in metadata', () => {
-    const elements = ['Start here', 'Study detail'].map((text, i) => ({
+    const elements = ['Start\nhere', 'Study detail'].map((text, i) => ({
       kind: 'text', x: 5, y: 5 + i * 20, width: 65, height: 15, text, color: '#111111',
     }));
     const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck',

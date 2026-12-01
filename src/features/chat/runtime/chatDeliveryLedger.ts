@@ -94,7 +94,15 @@ export function admitLocalFile(name: string, args: Args, previous: DeliveryCall[
     throw new FileOutputConflict(`同名目标已有成功回执，未覆盖或重复写入：${deliveryTarget(name, args) || name}`);
   }
   if (!keys.has(candidate) && keys.size >= MAX_LOCAL_FILE_OUTPUTS) throw new Error(`本轮最多写入 ${MAX_LOCAL_FILE_OUTPUTS} 个不同的本地文件；此项未执行。`);
-  if (matches.length >= MAX_FILE_ATTEMPTS_PER_TARGET) throw new Error('此文件已达到尝试上限，未自动重复执行。');
+  if (matches.length >= MAX_FILE_ATTEMPTS_PER_TARGET) {
+    // Slide validation rejects a request before writing. Allow corrected content
+    // to fix another page, while retaining the normal bound on uncertain writes.
+    const correctingSlides = name === 'create_file' && /^(?:pptx|powerpoint)$/i.test(String(args.format))
+      && matches.length < 4 && matches.every(call => call.status === 'error'
+        && /^(?:Error:\s*)?(?:PPT 第\s*\d+\s*页|Slide \d+\b)/i.test(String(parse(call.resultJson).error))
+        && payload(parse(call.argumentsJson)) !== payload(args));
+    if (!correctingSlides) throw new Error('此文件已达到尝试上限，未自动重复执行。');
+  }
 }
 
 export function assessFileDelivery(calls: DeliveryCall[], text = '') {

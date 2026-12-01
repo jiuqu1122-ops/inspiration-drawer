@@ -148,8 +148,10 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     if (slide.layout === 'canvas') {
       const elements = cleaned.elements as Array<Record<string, unknown>>;
       if (elements.some(element => element.kind === 'text' && !/^#[0-9a-f]{6}$/i.test(String(element.color || '')))) throw new Error(`PPT 第 ${index + 1} 页 canvas 的每个文字图元需要显式 color，保证与背景对比。`);
-      const text = elements.filter(element => element.kind === 'text').map(element => String(element.text || '')).join('\n');
-      if (!text.includes(String(slide.title || '').trim())) throw new Error(`PPT 第 ${index + 1} 页 canvas 需要用 text 图元显示本页标题，自行安排位置；不自动叠加模板标题。`);
+      // Typeset titles can wrap at different word or character boundaries.
+      const compact = (value: unknown) => String(value ?? '').replace(/\s+/gu, '');
+      const drawnText = elements.filter(element => element.kind === 'text').map(element => compact(element.text));
+      if (!drawnText.some(text => text.includes(compact(slide.title)))) throw new Error(`PPT 第 ${index + 1} 页 canvas 需要用 text 图元显示本页标题，自行安排位置；不自动叠加模板标题。`);
       const frame = slide.imageFrame as Record<string, number> | undefined;
       if (Boolean(id) !== Boolean(frame) || (frame && (!['x','y','width','height'].every(key => Number.isFinite(frame[key]))
         || frame.x < 0 || frame.y < 0 || frame.width <= 0 || frame.height <= 0 || frame.x + frame.width > 100 || frame.y + frame.height > 100))) {
@@ -157,9 +159,8 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
       }
       // A model may repeat canvas text in the corresponding template metadata.
       // Remove only exact duplicates that are already drawn.
-      const drawnText = new Set(elements.filter(element => element.kind === 'text').map(element => String(element.text || '').trim()));
       for (const key of ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway']) {
-        if (typeof cleaned[key] === 'string' && drawnText.has(String(cleaned[key]).trim())) delete cleaned[key];
+        if (typeof cleaned[key] === 'string' && drawnText.includes(compact(cleaned[key]))) delete cleaned[key];
       }
       if ((Array.isArray(cleaned.items) && cleaned.items.length) || (Array.isArray(cleaned.bullets) && cleaned.bullets.length)
         || ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway'].some(key => typeof cleaned[key] === 'string' && String(cleaned[key]).trim())) {
