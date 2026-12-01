@@ -259,6 +259,21 @@ fn approximate_data_url_bytes(value: &str) -> usize {
     (payload.len().saturating_mul(3) / 4usize).saturating_sub(padding)
 }
 
+fn prepare_inline_vision_part(part: &mut Value) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if part.get("type").and_then(Value::as_str) != Some("image_url") {
+        return Ok(());
+    }
+    let Some(field) = part.pointer_mut("/image_url/url") else { return Ok(()) };
+    let Some(url) = field.as_str() else { return Ok(()) };
+    if url.starts_with("data:image/") && approximate_data_url_bytes(url) > MAX_INLINE_VISION_BYTES {
+        let (mime, bytes) = crate::decode_data_url(url)?;
+        let (prepared, mime, _, _) = crate::prepare_chat_vision_image_bytes(bytes, mime)?;
+        *field = Value::String(format!("data:{mime};base64,{}", STANDARD.encode(prepared)));
+    }
+    Ok(())
+}
+
 fn inspect_chat_vision_value(
     value: &Value,
     stats: &mut ChatRequestSizeStats,
@@ -1629,7 +1644,18 @@ async fn run_model_provider_request_scoped(
     request: AgentOpenAiChatRequest,
     expected_account: Option<&str>,
 ) -> Result<AgentOpenAiChatResult, String> {
-    validate_chat_request_size(&request)?;
+    let request = tauri::async_runtime::spawn_blocking(move || {
+        let mut request = request;
+        for message in &mut request.messages {
+            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    prepare_inline_vision_part(part)?;
+                }
+            }
+        }
+        validate_chat_request_size(&request)?;
+        Ok::<_, String>(request)
+    }).await.map_err(|error| error.to_string())??;
     let preferences = read_settings(&app_handle);
     let (mut request, usage_context) = normalize_wallet_agent_request(request);
     let request_id = request.request_id.clone();
@@ -2437,6 +2463,25 @@ mod tests {
         assert_eq!(stats.vision_image_count, 6);
         assert_eq!(stats.inline_image_bytes, 0);
         assert!(stats.request_bytes < 16 * 1024);
+    }
+
+    #[test]
+    fn workflow_analysis_prepares_large_inline_image_and_preserves_detail() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let image = screenshots::image::DynamicImage::new_rgb8(1100, 1000);
+        let mut file = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut file, screenshots::image::ImageOutputFormat::Bmp).unwrap();
+        let bytes = file.into_inner();
+        assert!(bytes.len() > MAX_INLINE_VISION_BYTES);
+        let url = format!("data:image/bmp;base64,{}", STANDARD.encode(bytes));
+        let mut part = json!({"type":"image_url","image_url":{"url":url,"detail":"high"}});
+        prepare_inline_vision_part(&mut part).unwrap();
+        assert_eq!(part["image_url"]["detail"], "high");
+        let (mime, data) = crate::decode_data_url(part["image_url"]["url"].as_str().unwrap()).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert!(data.len() <= MAX_INLINE_VISION_BYTES);
+        assert_eq!(screenshots::image::load_from_memory(&data).unwrap().width(), 1100);
+        validate_chat_request_size(&chat_request_with_content(json!([part]))).unwrap();
     }
 
     #[test]

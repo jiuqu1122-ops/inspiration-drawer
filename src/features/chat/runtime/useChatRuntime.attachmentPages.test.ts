@@ -410,6 +410,7 @@ describe('desktop chat text attachment paging', () => {
   });
 
   it('reads 43 multilingual native pages exactly once, then sends the summary to the bound canvas', async () => {
+    permission = 'full';
     await mount('summary-canvas');
     const conversationId = chat.activeConversationId;
     const userText = 'Read all the attached field notes and place a summary on my canvas.';
