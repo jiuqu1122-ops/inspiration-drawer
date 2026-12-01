@@ -44,7 +44,7 @@ import { PRODUCT_RULES, productCompletionIssue, productRequest } from '../../rhi
 import { saveRhinoStepPreviews } from '../storage/rhinoStepPreviews';
 import { hasRhinoFailureDiagnosis,hasRhinoFailureInspection,hasRhinoFailureCorrection,hasRhinoFailureVerification,isRhinoFailureInspectionTool,isRhinoFailureReadOnlyTool,isUnchangedRhinoFailureReplay } from '../../rhino/rhinoFailureRecovery';
 import { GEOMETRY_PREFLIGHT_REJECTION,RhinoGeometryPreflightError,SAFE_PROFILE_TOOL } from '../../rhino/rhinoSafeModeling';
-import { isCanvasRhinoModelingRequest,isRhinoGeometryOnlyRequest,isRhinoModelingContinuation,requestsRhinoModelingReference,rhinoUserRequest } from '../../rhino/rhinoRequestIntent';
+import { isCanvasRhinoModelingRequest,isRhinoGeometryOnlyRequest,isRhinoModelingContinuation,namesRhinoTarget,requestsRhinoModelingReference,rhinoUserRequest } from '../../rhino/rhinoRequestIntent';
 import { connectDesignMemoryEvents,designMemory } from '../../designMemory/storage';
 import { beginChatDesignSummaryMemory,completeChatDesignSummaryMemory,designMemoryProjectId,rememberExplicitChatDesign } from '../../designMemory/sources';
 import { describeDesignMemoryTurn,designMemoryKindsInMessages,getDesignMemoryTurnReport,recallDesignMemoryForTurn,validateDesignMemoryMessages } from '../../designMemory/context';
@@ -3010,17 +3010,21 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const contextHistory = previousAttemptStart >= 0 ? existingMessages.slice(0, previousAttemptStart) : existingMessages;
     let prepareCanvasRhino = executionSource === 'rhino' ? preparePanelDraft : undefined;
     let rhinoRoutingText = userMessage.content;
-    if (!freshRetry && executionSource === 'desktop' && optionsRef.current.prepareCanvasRhinoTurn) {
+    const desktopChat = optionsRef.current.conversationScope === 'desktop';
+    if ((!freshRetry || freshRetry.scope === 'regenerate') && executionSource === 'desktop' && optionsRef.current.prepareCanvasRhinoTurn) {
       const previousTurn: ChatMessage[] = [];
-      for (let index = existingMessages.length - 1; index >= 0; index--) {
-        const message = existingMessages[index];
+      for (let index = contextHistory.length - 1; index >= 0; index--) {
+        const message = contextHistory[index];
         previousTurn.push(message);
         if (message.role === 'user' && !message.id.startsWith('chat-user-steering-')
           && !isRhinoModelingContinuation(message.content)) break;
       }
       const followsModeling = previousTurn.some(message => (message.role === 'user' && isCanvasRhinoModelingRequest(message.content))
         || message.toolCalls.some(call => call.toolName.startsWith('rhino_')));
-      if (isCanvasRhinoModelingRequest(text, followsModeling) && await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning) !== 'read_only') {
+      const hasRhinoTarget = !desktopChat || namesRhinoTarget(userMessage.content) ||
+        (followsModeling && previousTurn.some(message => message.toolCalls.some(call => call.toolName.startsWith('rhino_'))
+          || (message.role === 'user' && namesRhinoTarget(message.content))) && isRhinoModelingContinuation(userMessage.content));
+      if (hasRhinoTarget && isCanvasRhinoModelingRequest(userMessage.content, followsModeling) && await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning) !== 'read_only') {
         prepareCanvasRhino = optionsRef.current.prepareCanvasRhinoTurn;
         const previousRequest = previousTurn[previousTurn.length - 1];
         if (isRhinoModelingContinuation(text) && previousRequest?.role === 'user'
@@ -3090,7 +3094,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (dshTurns.current.get(conversationId) === controller) dshTurns.current.delete(conversationId);
         }
       };
-      if (prepareCanvasRhino && executionSource === 'desktop' && !await reviewSpecialRoute('rhino')) {
+      if (prepareCanvasRhino && executionSource === 'desktop' && !desktopChat && !await reviewSpecialRoute('rhino')) {
         prepareCanvasRhino = undefined;
       }
       let rhinoSceneContext: string | undefined;
@@ -3120,7 +3124,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       // A source-only desktop turn has no model-selected URL, tool loop, or search/desktop fallback.
       const sourceEligible = !automation && (!freshRetry || freshRetry.scope === 'read-only' || freshRetry.scope === 'regenerate')
         && executionSource === 'desktop' && optionsRef.current.conversationScope !== 'rhino'
-        && !optionsRef.current.prepareCanvasRhinoTurn && !attachments.length;
+        && (desktopChat || !optionsRef.current.prepareCanvasRhinoTurn) && !attachments.length;
       const explicitPage = sourceEligible ? resolveChatPublicPageSourceTurn(userMessage, contextHistory) : null;
       const anchor = sourceEligible && explicitPage?.kind !== 'read' && publicPageFollowupAnchor(userMessage.content, conversationId, contextHistory);
       const pageTurn = anchor ? { kind: 'reuse' as const, requestText: userMessage.content, snapshot: publicPageCache.get(conversationId, anchor) } : explicitPage;

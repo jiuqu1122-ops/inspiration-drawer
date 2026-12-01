@@ -211,14 +211,16 @@ it('repairs only the failed background part and does not resend the same rejecte
   expect(last().status).toBe('completed');
 });
 
-it('routes a canvas Chat request through Rhino, passing actual image pixels and the verified scene context', async () => {
+it.each([
+  ['canvas', '按参考图建模'],
+  ['desktop', '帮我调用rhino9建模这个'],
+] as const)('routes a %s Chat request through Rhino, passing actual image pixels and the verified scene context', async (conversationScope, content) => {
   const release = vi.fn();
   const prepareCanvasRhinoTurn = vi.fn(async () => ({
     context: '{"documentId":28,"units":"Millimeters"}', documentName: 'Fixture Rhino', release,
   }));
-  const runtime = setup(undefined, { prepareCanvasRhinoTurn });
+  const runtime = setup(undefined, { prepareCanvasRhinoTurn, conversationScope });
   h.replies.push(call('ctx', {}, 'rhino_get_context'), { content: '已读取当前文档。', toolCalls: [] });
-  const content = '按参考图建模';
   expect(await runtime.sendMessage(content, [{ id: 'source', type: 'image', path: 'fixture.png' }])).toBe(true);
   expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(1);
   expect(executed).toHaveBeenCalledWith('rhino_get_context', {}, expect.objectContaining({ executionSource: 'rhino' }));
