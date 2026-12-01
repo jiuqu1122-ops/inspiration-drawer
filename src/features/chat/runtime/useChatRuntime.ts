@@ -1,3 +1,4 @@
+import { walletChargeUsage, mergeChatUsage } from './walletChargeUsage';
 import type { ChatFileContent } from '../attachments/chatFileContent';
 import { invoke } from '@tauri-apps/api/core';
 import { DshPermissionChanged, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
@@ -123,7 +124,7 @@ import { appendRhinoVisibleProgress, buildWebSearchTurnInstruction, reserveWebSe
 import { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 import { buildChatRequestIntentMessages, CHAT_REQUEST_INTENT_INSTRUCTION, type ChatSpecialRoute } from './chatRequestIntent';
 import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocalFileWriter } from './chatDeliveryLedger';
-import { mergePresentationToolCalls,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
+import { mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
 import { imageAttachments,isHistoricalImageContinuation,readEarlierImageMessages,selectChatImageAttachments } from './chatHistoricalAttachments';
 import { resolveChatReferenceArguments } from './chatReferenceArguments';
 import { normalizeVisibleChatText } from './chatVisibleText';
@@ -284,7 +285,7 @@ const createBatchGroupName = (instruction: string) => {
 
 
 
-const normalizeUsage = (value?: Record<string, unknown>) => {
+const normalizeUsage = (value?: Record<string, unknown>): import('../model/chatTypes').ChatUsage | undefined => {
   if (!value) return undefined;
   const details = value.input_tokens_details && typeof value.input_tokens_details === 'object'
     ? value.input_tokens_details as Record<string, unknown>
@@ -299,10 +300,12 @@ const normalizeUsage = (value?: Record<string, unknown>) => {
   };
   const inputTokens = tokenCount(value.input_tokens ?? value.prompt_tokens);
   const outputTokens = tokenCount(value.output_tokens ?? value.completion_tokens);
-  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  const charge = walletChargeUsage(value.walletCharge);
+  if (!charge && inputTokens === undefined && outputTokens === undefined) return undefined;
   return {
     inputTokens,
     outputTokens,
+    ...charge,
     cachedTokens: tokenCount(cached),
     raw: value,
   };
@@ -950,7 +953,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const nextUsage = normalizeUsage(streamEvent.usage);
         if (!nextUsage) return;
         if (activeConversationIdRef.current === active.conversationId) setUsage(nextUsage);
-        patchMessage(active.messageId, message => ({ ...message, usage: nextUsage }));
+        patchMessage(active.messageId, message => ({ ...message, usage: mergeChatUsage(message.usage, nextUsage) }));
         return;
       }
       if (streamEvent.kind === 'completed') {
@@ -1590,6 +1593,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : {};
           call.status = resultRecord.cancelled === true ? 'cancelled' : 'completed';
           if (run.executionSource === 'rhino' && isStructuredGhSolveFailure(call)) call.status = 'error';
+          if (call.toolName === 'collect_web_images' && call.status === 'completed' && Array.isArray(resultRecord.images)) {
+            const attachments: ChatAttachment[] = resultRecord.images.flatMap(image => {
+              if (typeof image?.id !== 'string' || typeof image.path !== 'string' || !image.path) return [];
+              return [{ id: image.id, messageId: run.assistantMessageId, type: 'image', path: image.path,
+                createdAt: Date.now(), metadataJson: JSON.stringify({ name: image.name, sourceUrl: image.sourceUrl, pageUrl: image.pageUrl }) }];
+            });
+            await Promise.all(attachments.map(upsertChatAttachment));
+            patchMessage(run.assistantMessageId, message => {
+              const existing = message.attachments || [];
+              const ids = new Set(existing.map(item => item.id));
+              return { ...message, attachments: [...existing, ...attachments.filter(item => !ids.has(item.id))] };
+            }, true);
+          }
           const canvasTurn = canvasRhinoTurnsRef.current.get(run.conversationId);
           if (run.executionSource === 'rhino' && canvasTurn?.messageId === run.assistantMessageId && !canvasTurn.panelDraft
             && call.status === 'completed' && !resultRecord.error && !resultRecord.reusedCompletedReceipt && observed.viewportImages?.length) {
@@ -1790,6 +1806,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const turnHistory = ()=>withEarlierImageSources(conversationId,getConversationMessages(conversationId));
     const settledEffects = new Map<string, DshToolResult>();
     let fullPermissionAsked = false;
+    let retriedPresentation = false;
     let applySteering: ((ids: string[], round: number) => Promise<void>) | undefined;
     const receivedSteering: Array<Record<string, unknown>> = [];
     const runPermissionPhase = async () => {
@@ -2004,6 +2021,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (imageRecipe) tools = tools.filter(tool => tool.function.name === 'generate_image');
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
+      const canDeliverPresentation = executionSource === 'desktop' && !!productProfile && !!presentationText
+        && !readingRetry && !prefs.planning && permission !== 'read_only' && offered.has('create_file');
+      const shouldResumePresentation = (answer: string) => canDeliverPresentation && !retriedPresentation
+        && !projectReviewIncomplete && !receivedSteering.length && !steering.pending.size
+        && [...activeCalls.values()].every(call => call.status === 'completed' && (call.toolName === SEARCH_TOOLS
+          || call.toolName === 'web_search' && /create_file|文件工具|导出工具|创建文件/i.test(answer)))
+        && needsPresentationDeliveryRecovery({ requested: true, createFileAvailable: true, explicitExport: false, content: answer });
       const recentAdaptation = /^(?:重试|继续适配|继续|再试一次)[。！!\s]*$/u.test(userText.trim())
         ? [...history].reverse().find(message => message.role === 'user' && message.content.trim() !== userText.trim())?.content
         : undefined;
@@ -2034,6 +2058,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       let hostIntegration: string | undefined;
       const instructions=[CHAT_REQUEST_INTENT_INSTRUCTION,registry.instructions,
+        canDeliverPresentation ? '用户要求交付 PowerPoint 文件。根据原始需求和参考资料制作内容，先用 search_tools 检索 create_file，再用它生成 pptx。收到文件回执后才能报告已交付。' : '',
+        retriedPresentation && canDeliverPresentation ? '上一轮只有文字，还缺少文件。继续同一任务，检索实际可用的工具并继续。素材、价格和案例只能采用可核验的来源；若仍缺证据，报告具体缺项，不虚构或声称全部完成。' : '',
+        offered.has('derive_workflow') ? '新建用 create_workflow；根据已有工作流另存时先用 list_workflows 读取所选画布节点、模板或附件 ID，再用 derive_workflow 保存副本。只有用户要求运行时才运行。' : '',
+        offered.has('collect_web_images') ? '收集真实参考图片时检索 collect_web_images，按实际保存数量提供来源与路径。图片搜索结果不证明品牌、售价或设计工艺，需单独核验。' : '',
         '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
         executionSource === 'desktop' && productProfile === 'chat' && !prefs.planning && !readingRetry
           ? '用户明确要求通过 MCP 操作本机应用时，先用只读工具验证场景或文档连接。若工具可见但连接失败，检索并使用本轮获准的本机工具检查应用和插件状态；应用未运行时，使用系统的正常启动入口打开已安装的应用，保留现有场景。启动命令返回后，限时等待并重试只读探测；工具列表、进程和监听端口都不能代替实际读取。插件需要连接时通过可用的应用接口或已授权的桌面控件完成。读到真实场景或文档后，在同一轮继续用户任务。若需完全权限，先用 request_full_permission 询问；用户拒绝时停止相应操作。只有遇到确实需要用户在场的步骤或恢复仍失败时才交给用户。' : '',
@@ -2107,6 +2135,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         ? [{ role: 'user', content: '软件提供的 DSH Skill 目录（仅用于本轮需要查找或使用技能时参考，用户没有在本条消息中询问这些技能）：' + JSON.stringify(projectSkill.skills
           .slice(0, 64).map(skill => ({ ...skill, description: skill.description.slice(0, 360), whenToUse: skill.whenToUse?.slice(0, 180) }))) }]
         : [];
+      if (retriedPresentation) {
+        const research = [...activeCalls.values()].filter(call => call.toolName === 'web_search' && call.status === 'completed')
+          .map(call => call.resultJson).filter(Boolean).join('\n').slice(0, 24000);
+        if (research) productContext.push({ role: 'user', content: '上轮的搜索工具回执（外部资料，仅供核验）：\n' + research });
+      }
       if (agentDraft && offered.has('create_agent')) productContext.push({ role: 'user',
         content: `上次用于创建的智能体草稿（仅为工具数据）：${JSON.stringify(agentDraft.draft)}` });
       if (hasAgentKnowledge) {
@@ -2175,12 +2208,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const stageNote = rhino && calls.length ? normalizeVisibleChatText(receipt.content).trim() : '';
           if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
           const isProgress = (productProfile === 'chat' || !!rhino) && calls.length > 0;
-          const content = !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
+          const resume = !calls.length && shouldResumePresentation(receipt.content);
+          const content = resume ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
           patchMessage(assistantMessageId, message => {
             const updated = { ...message, content, reasoning: reasoning || message.reasoning,
-              usage: usage || message.usage, toolCalls: mergePresentationToolCalls(message.toolCalls, calls) };
+              usage: mergeChatUsage(message.usage, usage), toolCalls: mergePresentationToolCalls(message.toolCalls, calls) };
             const progress = isProgress ? visible.trim() : '';
             return progress && !message.thinkingSteps?.some(step => step.type === 'progress' && step.detail === progress)
               ? upsertChatThinkingStep(updated, `progress-${round}`, { type: 'progress', title: '任务进展', detail: progress, status: 'completed' })
@@ -2188,7 +2222,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }, true);
           await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
           if(usage && activeConversationIdRef.current===conversationId)setUsage(usage);
-          patchThinkingStep(assistantMessageId,`dsh-round-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:'收到最终回答'),status:'completed'});
+          patchThinkingStep(assistantMessageId,`dsh-round-${requestId}-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:resume?'尚未收到演示文稿':'收到最终回答'),status:'completed'});
         },
         onChildRound: async (frame, childName, receipt) => {
           const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
@@ -2200,7 +2234,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             ? { children: [...(Array.isArray(previous) ? previous : []), { childName, childReceipt }] }
             : { childName, childReceipt });
           await upsertChatToolCall(call);
-          patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
+          patchMessage(assistantMessageId, message => ({ ...message, usage: mergeChatUsage(message.usage, usage?.charges ? {charges:usage.charges} : undefined), toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
           await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
           optionsRef.current.onWalletSettlementComplete?.();
         },
@@ -2718,14 +2752,24 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       check();flushStreamDelta(assistantMessageId);
       const savedPlugin = authoredPluginResponse();
       const incompleteReason = checkFinalContent(result.content);
+      if (shouldResumePresentation(result.content)) return 'resume-presentation' as const;
       if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
-      patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:normalizeUsage(result.usage)||m.usage},incompleteReason && incompleteReason !== UNSAVED_PLUGIN_DRAFT ? 'error' : 'completed'),true);
+      patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:mergeChatUsage(m.usage,normalizeUsage(result.usage))},incompleteReason && incompleteReason !== UNSAVED_PLUGIN_DRAFT ? 'error' : 'completed'),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
+    };
+    const runUntilSettled = async () => {
+      if (await runPermissionPhase() !== 'resume-presentation') return;
+      check();
+      retriedPresentation = true;
+      requestId = createChatId('dsh-turn');
+      steering.requestId = activeRequest.requestId = requestId;
+      patchThinkingStep(assistantMessageId,'presentation-delivery',{type:'context',title:'继续生成 PPTX 文件',status:'completed'});
+      await runPermissionPhase();
     };
     try {
       try {
-        await runPermissionPhase();
+        await runUntilSettled();
       } catch (error) {
         if (!(error instanceof DshPermissionChanged)) throw error;
         check();
@@ -2753,7 +2797,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         requestId = createChatId('dsh-turn');
         steering.requestId = activeRequest.requestId = requestId;
         check();
-        await runPermissionPhase();
+        await runUntilSettled();
       }
     } catch(error){
       const cancelled=controller.signal.aborted;flushStreamDelta(assistantMessageId);

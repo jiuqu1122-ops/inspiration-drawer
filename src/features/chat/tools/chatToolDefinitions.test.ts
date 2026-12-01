@@ -36,6 +36,8 @@ describe('Chat tool exposure', () => {
       'add_to_canvas',
       'create_canvas_generator',
       'create_workflow',
+      'collect_web_images',
+      'derive_workflow',
       'list_workflows',
       'run_workflow',
       'search_github_skills', 'inspect_github_skill', 'install_github_skill',

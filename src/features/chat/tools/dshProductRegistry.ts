@@ -14,7 +14,7 @@ export type DshProductToolDefinition = (typeof CHAT_TOOL_DEFINITIONS)[number];
 /** Public names implemented by the fully wired Inspiration executor. Groups are conveniences,
  * not grants: a partial executor can supply individual names instead of enabling a group. */
 export const DSH_PRODUCT_TOOL_GROUPS = {
-  web: ['web_search'],
+  web: ['web_search', 'collect_web_images'],
   files: ['create_file', 'create_svg'],
   prototypes: ['create_ui_prototype', 'get_ui_prototype', 'animate_ui_prototype'],
   layeredPsd: ['create_layered_psd'],
@@ -22,7 +22,7 @@ export const DSH_PRODUCT_TOOL_GROUPS = {
   canvas: ['get_canvas_selection', 'add_to_canvas', 'create_canvas_generator'],
   media: ['generate_image', 'generate_image_variants', 'edit_image', 'batch_image_operation', 'generate_video',
     'interpolate_video', 'enhance_image', 'enhance_video', 'fuse_images'],
-  workflows: ['list_workflows', 'create_workflow', 'run_workflow'],
+  workflows: ['derive_workflow', 'list_workflows', 'create_workflow', 'run_workflow'],
   agents: ['create_agent'],
   githubSkills: GITHUB_SKILL_TOOL_NAMES,
 } as const;
@@ -139,7 +139,7 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
     const name = tool.function.name;
     if (!publicProductNames.has(name) || !capabilities.has(name) || !workspaceAllowsTool(name, undefined, permission)) continue;
     if (executionSource === 'rhino') {
-      if (name === 'create_layered_psd') continue;
+      if (['create_layered_psd', 'derive_workflow', 'collect_web_images'].includes(name)) continue;
       if (isGithubSkillTool(name) && !(isGithubSkillResourceTool(name) && conversationId && messageId
         && hasCanvasRhinoSkillForTurn(conversationId, messageId))) continue;
     }

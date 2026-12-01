@@ -61,22 +61,24 @@ async function prepareFileAttachment(attachment: PendingChatAttachment): Promise
 }
 
 const prepareChatAttachment = async (attachment: PendingChatAttachment) => {
-  if (attachment.type === 'file') return prepareFileAttachment(attachment);
-  if (attachment.type === 'workflow') {
+  const jsonFile = attachment.type === 'file' && getChatLocalFileExtension(attachment.path) === 'json';
+  if (attachment.type === 'file' && !jsonFile) return prepareFileAttachment(attachment);
+  if (attachment.type === 'workflow' || jsonFile) {
     const source = attachment.path.trim();
     if (!source || /^workflow:\/\//i.test(source)) return attachment;
     const isJson = getChatLocalFileExtension(source) === 'json';
-    const payload = await invoke<unknown>('read_canvas_template_json', isJson ? { path: source, workflowOnly: true } : { path: source });
+    const payload = await invoke<unknown>('read_canvas_template_json', isJson ? { path: source, workflowOnly: true } : { path: source })
+      .catch(error => { if (jsonFile) return null; throw error; });
     if (isJson && payload === null) {
       return prepareFileAttachment({ ...attachment, type: 'file' });
     }
     const record = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
-    const workflow = Array.isArray(record.workflows) ? record.workflows[0] : record;
+    const workflow = Array.isArray(record.workflows) ? record.workflows[0] : record.workflow ?? record;
     const workflowRecord = workflow && typeof workflow === 'object' ? workflow as Record<string, unknown> : {};
     const nodes = Array.isArray(workflowRecord.nodes) ? workflowRecord.nodes : [];
     const snapshot = createCanvasWorkflowSnapshot(nodes, String(workflowRecord.label || source.split(/[\\/]/).pop() || '导入工作流'), 'file');
-    const structureHash = workflowSnapshotHash(snapshot);
-    return { ...attachment, path: `workflow://${structureHash}`, metadataJson: JSON.stringify({ snapshot, structureHash, raw: payload }) };
+    const structureHash = workflowSnapshotHash({ ...snapshot, metadata: { workflows: record.workflows || workflow } });
+    return { ...attachment, type: 'workflow' as const, path: `workflow://${structureHash}`, metadataJson: JSON.stringify({ snapshot, structureHash, raw: payload }) };
   }
   return prepareChatImageAttachment(attachment);
 };

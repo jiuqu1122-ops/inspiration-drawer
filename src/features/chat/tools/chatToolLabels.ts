@@ -76,6 +76,8 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   add_to_canvas: '发送到画布',
   create_canvas_generator: '创建生成节点',
   create_workflow: '创建工作流',
+  derive_workflow: '另存工作流',
+  collect_web_images: '收集网络图片',
   list_workflows: '读取工作流',
   run_workflow: '运行工作流',
 };

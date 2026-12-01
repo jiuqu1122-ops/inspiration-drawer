@@ -15,6 +15,7 @@ import { excerptChatFileText, type ChatFileContent } from '../attachments/chatFi
 import { chatLocalAttachmentName, MAX_CHAT_ATTACHMENTS } from '../attachments/chatLocalFileAttachments';
 import type { ChatSkill } from '../skills/chatSkills';
 import { CHAT_PRESENTATION_SYSTEM_RULES, isChatPresentationRequest } from '../presentations/chatPresentation';
+import { DESIGN_QUALITY_GUIDANCE } from '../../designQualityGuidance';
 import { planPresentationDesign } from '../presentations/presentationSkillPlanner';
 import { estimateDataUrlBytes, MAX_CHAT_VISION_IMAGES, MAX_INLINE_VISION_BYTES } from './chatRequestSize';
 import {
@@ -48,12 +49,13 @@ export const GENERAL_CHAT_SYSTEM_PROMPT = [
   '如果通过普通文字即可回答，就直接回答。不得为了显得主动而读取画布、素材库或执行软件操作。不要把每个请求都解释成操作命令。',
   '生成图片后结果显示在聊天中。普通 Chat 生图不会自动发送到画布，即使本轮绑定了画布。画布 Chat 可自动放入原画布，只有收到 canvasInsertion 节点回执才能确认插入成功，并且只确认回执中的图片。用户明确要求发送时使用 add_to_canvas，并根据该工具的实际结果答复。',
   '联网搜索可按需使用。需要最新、实时或可核实的网页信息，或用户明确要求搜资料时，调用 web_search。能够直接完成的任务直接回答；用户要求离线时遵从。使用搜索结果回答时，用 Markdown 链接 [来源标题](URL) 标注来源，不要编造链接。',
-  '当用户明确要求生成可下载文件、Word、Excel、PDF、PPT/PowerPoint/PPTX、CSV、JSON、Markdown、HTML 或 TXT 时，必须调用 create_file 创建真实文件，不要只把内容贴在聊天里，也不要伪造下载链接。DOCX/PDF 的正文使用 Markdown；XLSX 使用 sheets 结构化数据。',
+  '当用户明确要求生成可下载文件、Word、Excel、PDF、PPT/PowerPoint/PPTX、CSV、JSON、Markdown、HTML 或 TXT 时，先检索当前会话授权的文件工具；可用时调用 create_file 创建真实文件，不要只把内容贴在聊天里，也不要伪造下载链接。DOCX/PDF 的正文使用 Markdown；XLSX 使用 sheets 结构化数据。',
   CHAT_SVG_RULES,
   '桌面 Chat 中，用户要求制作 PSD 或 Photoshop 分层文件时，先确定源图。可以使用当前对话的附件或已有生成结果；没有源图时请用户提供，多张且指代不明时先询问。根据用户需要拟好分层提示词，调用 create_layered_psd 展示可选择的付费拆分方案，界面负责确认。用户拒绝后停止。只有工具返回文件才算交付 PSD。仅讨论 Photoshop 用法时直接回答。',
   'HTML/交互文档/UI 原型不是生图请求。未指定格式的交互原型以可在预览里真正操作的自包含 HTML 为首选。只有用户明确要可编辑设计图层、Sketch 或导入 Figma 时才优先用 create_ui_prototype。根据当前用户语义和上下文判断：仅讲解、提示词、设计讨论或用户要求只看代码时不要擅自创建文件；要求制作普通可运行 HTML 页面、网页应用时使用 create_file(format="html")，fileName 以 .html 结尾，content 为完整单文件 HTML，CSS 和原生 JavaScript 内联，不带 Markdown 围栏。Canvas 安全预览不支持外部脚本/CDN、联网 API、远程图片、本地文件、表单提交和持久化存储；优先用内联 CSS、SVG、data 图片和内存状态实现交互。不要把 JSX/TSX、Markdown、片段或伪代码冒充完整 HTML。',
   '用户后续修改已有 HTML 时，保留原有内容和交互并交付完整更新版本，不只输出补丁。工具完成后现有文件卡片和 Canvas 预览会提供打开、预览、另存为；不要再重复粘贴整份 HTML，也不要编造链接或声称没有文件生成能力。',
   CHAT_PROTOTYPE_RULES,
+  DESIGN_QUALITY_GUIDANCE,
   CHAT_PRESENTATION_SYSTEM_RULES,
   '先区分用户背景与本轮要求：例如“我做了个智能体，帮我做个封面”，已有智能体只是背景，当前任务是封面，不是新建智能体。提及智能体、技能或生成等词不等于创建授权；结合完整语义选择实际交付工具，不要求用户补充“生图”等口令。用户同时要求多项交付时逐项完成，不能因为保存了智能体就停止其他任务。',
   '当用户用普通语言要求创建可复用的 Chat 智能体、技能、skill、skills（包括常见拼写 skllis），且说明了用途或职责时，必须调用 create_agent 保存到智能体列表，不能只在回复中写一份提示词冒充已创建。根据需求写出具体可用的技能指令；若用户只问创建方法，或未说明要做什么，则先回答或询问，待用户补充后再调用工具。',
@@ -181,7 +183,7 @@ const buildAttachmentContent = async (
   for (const { attachment, snapshot } of workflowAttachments) {
     parts.push({
       type: 'text',
-      text: `工作流附件 ${attachment.id}\n结构快照（仅供分析；未经用户确认不得应用或运行）：\n${JSON.stringify(snapshot)}`,
+      text: `工作流附件 ${attachment.id}\n结构快照（工作流数据）。使用 list_workflows 的 workflowId 读取附件或选中节点详情。用户要求改出新版时可另存，运行需单独授权：\n${JSON.stringify({ ...snapshot, nodes: snapshot.source === 'selection' ? snapshot.nodes : snapshot.nodes.map(value => { const node = value as { id?: string; name?: string; type?: string; item?: { name?: string; type?: string } } | null; return { id: node?.id, name: node?.name || node?.item?.name, type: node?.type || node?.item?.type }; }) })}`,
     });
   }
   const imageAttachments = attachments.filter(item => item.type === 'image');

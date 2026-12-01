@@ -20,7 +20,11 @@ import { createChatSkill, importChatSkillMarkdown, loadChatSkills, saveChatSkill
 import { getSelectedDshSkill, selectDshSkill } from '../skills/dshSelectedSkill';
 import { importChatAgentKnowledgeAttachment, removeChatAgentKnowledgeFiles, resolveAgentKnowledgeAttachments, type ChatAgentKnowledgeFile } from '../skills/chatAgentKnowledge';
 
-type WorkflowDescriptor = { id: string; label: string; hint?: string };
+import type { CanvasWorkflowTemplate } from '../../canvasTemplates';
+import { getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
+import { readAttachedWorkflows, workflowDetails, deriveWorkflow } from './chatWorkflowEditing';
+
+type WorkflowDescriptor = Pick<CanvasWorkflowTemplate, 'id' | 'label'> & Partial<CanvasWorkflowTemplate>;
 
 type ChatCanvasMediaToolType = 'frame-interpolation' | 'image-enhancement' | 'video-enhancement' | 'image-fusion';
 
@@ -100,6 +104,8 @@ export const createInspirationChatToolExecutor = (input: {
     args: Record<string, unknown>,
   ) => Promise<unknown>;
   listWorkflowDescriptors: () => WorkflowDescriptor[];
+  saveDerivedWorkflow?: (workflow: CanvasWorkflowTemplate) => string;
+  collectWebImages?: (query: string, count: number, signal?: AbortSignal, sourceUrls?: string[]) => Promise<unknown>;
   searchWeb: typeof searchChatWeb;
   createPrototype?: typeof createPrototypePackage;
   createFile: (request: Record<string, unknown>) => Promise<unknown>;
@@ -388,11 +394,44 @@ export const createInspirationChatToolExecutor = (input: {
       autoRun: false,
     }, execution);
   }
-  if (name === 'list_workflows') {
+  if (name === 'collect_web_images') {
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    const count = Number(args.count);
+    if (!input.collectWebImages || !query || query.length > 500 || !Number.isInteger(count) || count < 1 || count > 30) throw new Error('收集图片需要关键词和 1–30 张的数量。');
+    if (args.sourceUrls !== undefined) {
+      if (!Array.isArray(args.sourceUrls) || args.sourceUrls.length > 12 || args.sourceUrls.some(url => typeof url !== 'string')) throw new Error('每次最多提供 12 个公开来源页。');
+      return input.collectWebImages(query, count, context.signal, args.sourceUrls);
+    }
+    return input.collectWebImages(query, count, context.signal);
+  }
+  if (name === 'list_workflows' || name === 'derive_workflow') {
+    const files = readAttachedWorkflows(context);
+    const id = String(args.workflowId || args.sourceId || '');
+    if (id) {
+      const module = context.canvasId && context.canvasId === input.getActiveCanvasId?.()
+        ? input.getCanvasItems?.().find(item => item.id === id) : undefined;
+      const source = getCanvasWorkflowTemplateFromNode(module) || files.find(file => file.id === id)?.template
+        || input.listWorkflowDescriptors().find(item => item.id === id);
+      if (!source?.nodes?.length) throw new Error('未找到完整工作流，请检查所选节点 ID 或列出工作流。');
+      const template = { ...source, hint: source.hint || '', nodes: source.nodes };
+      if (name === 'list_workflows') return workflowDetails(template, args);
+      if (!input.saveDerivedWorkflow) throw new Error('当前宿主无法保存工作流。');
+      if (context.canvasId) assertCanvas();
+      context.signal?.throwIfAborted();
+      const variant = deriveWorkflow(template, args);
+      const nodeId = input.saveDerivedWorkflow(variant);
+      return { workflowId: variant.id, nodeId, label: variant.label, steps: variant.nodes.length, executed: false };
+    }
+    if (name === 'derive_workflow') throw new Error('请指定来源工作流 ID。');
+    const modules = context.canvasId && context.canvasId === input.getActiveCanvasId?.()
+      ? (input.getCanvasItems?.() ?? []).filter(item => item.ai?.type === 'workflow').map(item => ({
+        id: item.id, label: item.ai?.presetLabel || item.item.name || '画布工作流',
+        hint: '当前画布节点',
+      })) : [];
     const query = String(args.query || '').trim().toLowerCase();
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 12));
     return {
-      workflows: input.listWorkflowDescriptors()
+      workflows: [...files.map(({ id, template }) => ({ ...template, id })), ...modules, ...input.listWorkflowDescriptors()]
         .filter(workflow => !query || `${workflow.label} ${workflow.hint || ''}`.toLowerCase().includes(query))
         .slice(0, limit)
         .map(workflow => ({ id: workflow.id, name: workflow.label, description: workflow.hint })),

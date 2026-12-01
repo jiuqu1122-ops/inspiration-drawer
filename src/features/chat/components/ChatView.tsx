@@ -845,7 +845,7 @@ export const ChatView = memo(function ChatView({
     : undefined;
   const assistants = runtime.messages.filter(message => message.conversationId === sessionId && message.role === 'assistant');
   const latestAssistant = assistants[assistants.length - 1];
-  const usageMessage = assistants.reverse().find(message => message.usage?.inputTokens != null || message.usage?.outputTokens != null);
+  const usageMessage = assistants.reverse().find(message => message.usage?.inputTokens != null || message.usage?.outputTokens != null || message.usage?.settledCredits != null);
   const lastUsage = usageMessage?.usage;
   const elapsed = (usageMessage?.generationCompletedAt || 0) - (usageMessage?.generationStartedAt || 0);
   const tokensPerSecond = lastUsage?.outputTokens && elapsed >= 100 && !usageMessage?.toolCalls.length
@@ -1066,7 +1066,11 @@ export const ChatView = memo(function ChatView({
     if (liveApproval.current !== call || activeConversationIdRef.current !== sessionId) return;
     await runtime.resolveToolApproval(id, approved, installPluginDraft, allowPluginForTurn);
   };
-  const workspaceControls = inWorkbench && <ChatWorkspaceControls busy={runtime.loading} projectPath={projectPath} projectName={projectName} projects={projects.projects} preferences={preferences}
+  const activeAgentControl = activeSkillName && <button type="button" className="chat-workspace-context__project chat-current-agent"
+    title={`当前智能体 · ${activeSkillName}`} aria-label={`当前智能体：${activeSkillName}，点击切换`}
+    aria-expanded={agentPanelOpen} disabled={runtime.loading} onClick={() => void toggleAgentPanel()}>
+    <Sparkles size={14} /><span>{activeSkillName}</span></button>;
+  const workspaceControls = inWorkbench && <ChatWorkspaceControls agent={activeAgentControl} busy={runtime.loading} projectPath={projectPath} projectName={projectName} projects={projects.projects} preferences={preferences}
     onMode={mode => void updatePreferences({ mode })} onProject={name => void selectProject(name)} onAddFolder={() => void openWorkbenchProject()} onNewProject={setProjectDialogAnchor}
     onPlan={() => void runWorkspaceCommand('plan')} onGoal={() => void runWorkspaceCommand('goal')}
     git={inWorkbench && !inCanvas && sessionId && projectPath ? <ChatProjectGit key={`${sessionId}:${projectPath}`}
@@ -1291,7 +1295,7 @@ export const ChatView = memo(function ChatView({
             <span className="chat-brand"><Bot size={15} /></span>
             <div className="chat-header__conversation">
               <strong>{welcome ? 'Chat' : runtime.activeConversation ? conversationDisplayTitle(runtime.activeConversation) : 'Chat'}</strong>
-              {selectedSkill && !inWorkbench && <small>{selectedSkill.name}</small>}
+              {!inWorkbench && activeAgentControl}
             </div>
             {!welcome && !runtime.loading && workspaceControls}
           </div>
@@ -1470,6 +1474,7 @@ export const ChatView = memo(function ChatView({
           {useWorkbenchStyle && !welcome && (latestAssistant || runtime.busy) && <div className="chat-workspace-usage" aria-label="Token 用量">
             {lastUsage ? <>
               {usageMessage !== latestAssistant && <span>上次记录</span>}
+              {lastUsage.settledCredits != null && <span title="这条回复的模型调用已结算积分，按服务端实际价格逐轮更新">已结算 {lastUsage.settledCredits} 积分</span>}
               {Boolean(tokensPerSecond) && <span title="已记录的平均输出速度"><Gauge size={13} />{tokensPerSecond} tok/s</span>}
               {lastUsage.cachedTokens != null && !!lastUsage.inputTokens && <span title="上游返回的缓存命中率"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens)}%</span>}
               {lastUsage.inputTokens != null && <span><Activity size={13} />{lastUsage.inputTokens.toLocaleString()} 输入 Token</span>}

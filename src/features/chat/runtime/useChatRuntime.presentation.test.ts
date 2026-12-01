@@ -152,6 +152,86 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  const designBrief = '我想根据这几张参考图确定产品设计方向，最后输出的结果也是做成ppt来展示给我。';
+  const referencePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kfxkAAAAASUVORK5CYII=';
+  const desktopRuntime = () => useChatRuntime({ productProfile: 'chat', model: 'default', approvalMode: 'auto',
+    executeTool: harness.execute, resolveAttachmentUrl: async () => referencePng });
+
+  it.each([
+    ['工作流颜色太多了，只点评界面，先不用改。', '工作流状态用图标或文字'],
+    ['看看这张中文海报的排版哪里太挤了，只给建议。', '检查行首标点'],
+  ])('supplies built-in design guidance for a review without requiring file delivery: %s', async (brief, guidance) => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('可以调整层级和间距。'));
+    await runtime.sendMessage(brief);
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests[0].messages).toContainEqual({ role: 'system', content: expect.stringContaining(guidance) });
+    expect(executed()).toEqual([]);
+    expect(lastAssistant().status).toBe('completed');
+  });
+
+  it('resumes the original design brief after a text-only final and delivers the file in the same reply', async () => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('我已整理好设计方向。'), {
+      content: '', toolCalls: [{ id: 'find-writer', name: 'search_tools', arguments: '{"query":"create_file"}' }],
+    }, fileReply(), deckFinal());
+    const references = [1, 2, 3].map(index => ({ id: 'ref-' + index, path: 'ref-' + index + '.png', type: 'image', mimeType: 'image/png' }));
+    await runtime.sendMessage(designBrief, references);
+    expect(harness.requests).toHaveLength(4);
+    for (const request of harness.requests.slice(0, 2)) {
+      const system = request.messages.filter((row: any) => row.role === 'system').map((row: any) => row.content).join('\n');
+      expect(system).toContain('自主确定整套视觉方向');
+      expect(system).toContain('每页 layout');
+    }
+    expect(harness.requests[1].messages.findLast((row: any) => row.role === 'user').content.filter((part: any) => part.type === 'image_url')).toHaveLength(3);
+    expect(harness.requests[1].messages.filter((row: any) => row.role === 'user'))
+      .toEqual(harness.requests[0].messages.filter((row: any) => row.role === 'user'));
+    expect(lastAssistant().toolCalls.map(call => call.toolName)).toEqual(['search_tools', 'create_file']);
+    expect(lastAssistant().status).toBe('completed');
+    expect(fileCards().map(card => card.name)).toEqual(['fixture.pptx']);
+    expect(executed()).toEqual(['create_file']);
+  });
+
+  it('can put a collected reference image on a slide in the same turn', async () => {
+    const runtime = desktopRuntime();
+    harness.execute.mockResolvedValueOnce({ saved: 1, images: [{ id: 'saved-photo', path: 'C:/fixture/photo.jpg',
+      name: 'Lamp', pageUrl: 'https://example.org/lamp', sourceUrl: 'https://example.org/lamp.jpg' }] }).mockResolvedValueOnce(fixtureFile);
+    const write = fileReply();
+    const args = JSON.parse(write.toolCalls[0].arguments);
+    args.presentation.slides[0].imageAttachmentId = 'saved-photo';
+    write.toolCalls[0].arguments = JSON.stringify(args);
+    harness.replies.push({ content: '', toolCalls: [{ id: 'collect', name: 'collect_web_images', arguments: '{"query":"台灯","count":1}' }] },
+      write, deckFinal());
+    await runtime.sendMessage('收集一张台灯的真实参考图，放进一份 PPT');
+    expect(executed()).toEqual(['collect_web_images', 'create_file']);
+    expect(lastAssistant().attachments[0].id).toBe('saved-photo');
+    expect(fileCards()[0].format).toBe('pptx');
+  });
+
+  it('uses existing research when the model overlooks the file tool after web search', async () => {
+    const runtime = desktopRuntime();
+    harness.execute.mockImplementation(async name => name === 'web_search'
+      ? { results: [{ title: 'Fixture product', url: 'https://example.org/product', content: 'Verified fixture source' }] }
+      : fixtureFile);
+    const search = { id: 'research', name: 'web_search', arguments: JSON.stringify({ query: 'fixture product' }) };
+    harness.replies.push({ content: '', toolCalls: [search] }, textReply('当前会话中没有 create_file。'),
+      fileReply(), deckFinal());
+    await runtime.sendMessage('搜索资料后做一份产品调研 PPT');
+    expect(executed()).toEqual(['web_search', 'create_file']);
+    expect(harness.requests[2].messages.some((row: any) => row.role === 'user' && String(row.content).includes('https://example.org/product'))).toBe(true);
+    expect(fileCards()).toHaveLength(1);
+  });
+
+  it('stops after a single recovery when the model still gives only prose', async () => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('这是设计方向。'), deckFinal());
+    await runtime.sendMessage(designBrief);
+    expect(harness.requests).toHaveLength(2);
+    expect(lastAssistant().status).toBe('error');
+    expect(lastAssistant().content).toContain('pptx');
+    expect(fileCards()).toEqual([]);
+  });
+
   it('passes create_file for the exact screenshot wording 出ppt and produces a successful file receipt', async () => {
     const runtime = setupRuntime();
     harness.replies.push(fileReply(), deckFinal());

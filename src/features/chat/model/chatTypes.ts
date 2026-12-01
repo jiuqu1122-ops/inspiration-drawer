@@ -135,6 +135,8 @@ export type ChatMessagePage = {
 };
 
 export type ChatUsage = {
+  settledCredits?: string;
+  charges?: Record<string, string>;
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;

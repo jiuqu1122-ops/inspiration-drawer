@@ -24,7 +24,7 @@ test('retired provider, credential and Codex commands stay unregistered', () => 
     'post_ai_image_edit', 'upload_xais_reference_images', 'check_newapi_reference_urls_ready',
     'query_canvas_api_balance', 'test_canvas_api_connection', 'get_openai_compatible_models',
     'get_siliconflow_vision_models', 'load_ai_analysis_config', 'save_ai_analysis_config',
-    'describe_image_for_search',
+    'describe_image_for_search', 'describe_image_for_search_local_vlm', 'collect_web_images',
   ];
   for (const command of retired) {
     assert.equal(commands.has(command), false, command);
@@ -63,12 +63,10 @@ test('wallet uploads, DSH and local tools remain reachable without the vendor ga
     'upload_wallet_reference_images', 'get_cloud_image_models', 'get_cloud_video_status',
     'get_cloud_music_generation_by_request', 'desktop_dsh_turn', 'desktop_dsh_tool_result',
     'agent_ack_wallet_task', 'desktop_harness_local_tool', 'rhino_headless_mcp_call',
-    'eagle_api_get', 'describe_image_for_search_local_vlm',
+    'eagle_api_get', 'collect_chat_reference_images',
   ]) assert.ok(commands.has(command), command);
   const upload = functionBody(main, 'upload_wallet_reference_image');
   assert.match(upload, /reference-images\/upload-ticket/);
   assert.match(upload, /\.bearer_auth\(access_token\)/);
-  const local = functionBody(main, 'describe_image_for_search_local_vlm');
-  assert.match(local, /require_local_ollama_model\([^;]+\)\?;[\s\S]+image_source_to_ollama_base64/);
   assert.match(functionBody(main, 'ollama_loopback_client'), /\.redirect\(Policy::none\(\)\)/);
 });

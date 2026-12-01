@@ -34,7 +34,7 @@ import { parseAutomationProposal, SCHEDULE_CREATE, SCHEDULE_LIST } from './chatA
 const SUPPORTED_TOOLS = new Set([
   'create_svg', 'animate_ui_prototype', 'get_ui_prototype', 'create_ui_prototype', 'web_search', 'create_file', 'create_agent', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'generate_image', 'generate_image_variants', 'edit_image', 'generate_video',
   'interpolate_video', 'enhance_image', 'enhance_video', 'fuse_images',
-  'batch_image_operation', 'add_to_canvas', 'create_canvas_generator', 'create_workflow', 'list_workflows', 'run_workflow',
+  'batch_image_operation', 'add_to_canvas', 'create_canvas_generator', 'create_workflow', 'derive_workflow', 'collect_web_images', 'list_workflows', 'run_workflow',
 ]);
 
 const AUTO_EXECUTE_MEDIA_TOOLS = new Set([
@@ -55,7 +55,8 @@ const permissionActionForChatTool = (name: string, args: Record<string, unknown>
     return { tool: name === 'search_assets' ? 'drawer_search_inspirations' : 'app_get_context', arguments: args };
   }
   if (name === 'run_workflow') return { tool: 'canvas_run_workflow', arguments: args };
-  if (name === 'create_workflow') return { tool: 'canvas_create_workflow', arguments: { ...args, autoRun: false } };
+  if (name === 'collect_web_images') return { tool: 'drawer_manage', arguments: { action: 'add_web_image' } };
+  if (name === 'derive_workflow' || name === 'create_workflow') return { tool: 'canvas_create_workflow', arguments: { ...args, autoRun: false } };
   const mediaToolType = name === 'interpolate_video'
     ? 'frame-interpolation'
     : name === 'enhance_image'

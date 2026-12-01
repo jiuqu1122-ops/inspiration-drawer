@@ -3118,6 +3118,8 @@
 .chat-workspace-terminal button { justify-self: start; }
 .chat-workspace-home p, .chat-workspace-home small { margin: 0; color: var(--chat-text-soft); font-size: var(--workbench-meta); overflow-wrap: anywhere; }
 .chat-workspace-home pre { margin: 0; padding: 8px; border-radius: var(--ui-radius-control); background: var(--chat-soft); white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--workbench-meta); user-select: text; }
+.chat-current-agent { max-width: min(17em, 38vw); min-width: 0; }
+.chat-current-agent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-workspace-usage { display: flex; justify-content: center; flex-wrap: wrap; gap: 5px 14px; margin-top: 6px; color: var(--chat-text-soft); font-size: var(--workbench-meta); font-variant-numeric: tabular-nums; }
 .chat-workspace-usage span { display: inline-flex; align-items: center; gap: 4px; }
 .chat-task-plan {
@@ -3151,7 +3153,7 @@
 
 @container (max-width: 475px) {
   .chat-shell--workbench .chat-header .chat-workspace-context__project { max-width: none; }
-  .chat-shell--workbench .chat-header .chat-workspace-context__project :is(span, svg:last-child) { display: none; }
+  .chat-shell--workbench .chat-header .chat-workspace-context__project:not(.chat-current-agent) :is(span, svg:last-child) { display: none; }
 }
 
 @container (max-width: 345px) {

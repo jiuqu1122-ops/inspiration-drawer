@@ -37,9 +37,6 @@ type settingsEffectContext = {
   refreshLicenseStatus: (silent?: boolean) => Promise<void>;
   cloudStartupSyncStartedRef: React.RefObject<boolean>;
   refreshCloudAccount: (silent?: boolean) => Promise<CloudAccountSummary>;
-  showWebImageCollector: boolean;
-  webImageCollectorPanelRef: React.RefObject<HTMLDivElement | null>;
-  closeWebImageCollector: () => void;
   handleLocalVisionModelProgress: (progress: { stage?: string; message: string; progress?: number; }) => void;
   checkLocalVisionModelStatus: (options?: { silent?: boolean; }) => Promise<boolean>;
   showSettings: boolean;
@@ -186,19 +183,6 @@ export const runSettingsEffect05 = (ctx: Pick<settingsEffectContext, 'cloudStart
           void refreshLicenseStatus(true);
         });
     }
-
-};
-
-export const runSettingsEffect06 = (ctx: Pick<settingsEffectContext, 'closeWebImageCollector' | 'showWebImageCollector' | 'webImageCollectorPanelRef'>) => {
-  const { closeWebImageCollector, showWebImageCollector, webImageCollectorPanelRef } = ctx;
-    if (!showWebImageCollector) return;
-    const handleOutsidePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node) || webImageCollectorPanelRef.current?.contains(target)) return;
-      closeWebImageCollector();
-    };
-    document.addEventListener('pointerdown', handleOutsidePointerDown, true);
-    return () => document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
 
 };
 

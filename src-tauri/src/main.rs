@@ -21,6 +21,7 @@ mod snip_desktop;
 mod native_drag;
 mod native_drop;
 mod public_page_source;
+mod chat_reference_images;
 mod repositories;
 mod recharge;
 mod workbench_browser;
@@ -8101,6 +8102,9 @@ fn is_chat_workflow_json(value: &serde_json::Value) -> bool {
         })
     }
     value.get("type").and_then(serde_json::Value::as_str) == Some("inspiration-drawer-canvas-templates")
+        || (value.get("type").and_then(serde_json::Value::as_str) == Some("inspiration-drawer-workflow-instance")
+            && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+            && value.get("workflow").is_some_and(workflow))
         || workflow(value)
         || value.get("workflows").and_then(serde_json::Value::as_array).and_then(|items| items.first()).is_some_and(workflow)
 }
@@ -8116,6 +8120,10 @@ mod canvas_template_import_tests {
         })));
         assert!(is_chat_workflow_json(&serde_json::json!({
             "nodes": [{"id": "image", "item": {"type": "image"}}]
+        })));
+        assert!(is_chat_workflow_json(&serde_json::json!({
+            "type": "inspiration-drawer-workflow-instance", "version": 1,
+            "workflow": {"nodes": [{"id": "image", "item": {"type":"image"}}]}
         })));
         assert!(!is_chat_workflow_json(&serde_json::json!({
             "nodes": [{"id": "item", "type": "record", "value": 4}]
@@ -11951,204 +11959,7 @@ async fn cache_web_image_to_dir(
     .map_err(|e| e.to_string())?
 }
 
-fn url_encode_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        let c = *byte as char;
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
-            encoded.push(c);
-        } else if c == ' ' {
-            encoded.push('+');
-        } else {
-            encoded.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    encoded
-}
 
-fn extract_between<'a>(text: &'a str, start: &str, end: char) -> Option<&'a str> {
-    let start_index = text.find(start)? + start.len();
-    let rest = &text[start_index..];
-    let end_index = rest.find(end)?;
-    Some(&rest[..end_index])
-}
-
-fn extract_duckduckgo_vqd(page: &str) -> Option<String> {
-    for pattern in ["vqd=\"", "vqd='", "vqd="] {
-        if let Some(value) = extract_between(
-            page,
-            pattern,
-            if pattern.ends_with('"') {
-                '"'
-            } else if pattern.ends_with('\'') {
-                '\''
-            } else {
-                '&'
-            },
-        ) {
-            let clean = value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim_matches(';')
-                .trim_matches(',')
-                .to_string();
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    None
-}
-
-fn collect_duckduckgo_image_candidates(
-    app_handle: &tauri::AppHandle,
-    query: &str,
-    limit: usize,
-    explicit_proxy: Option<&str>,
-) -> Result<Vec<(String, String, String)>, String> {
-    let encoded_query = url_encode_component(query);
-    let client = build_http_client(Some(app_handle), explicit_proxy, 45)?;
-    let page_url = format!(
-        "https://duckduckgo.com/?q={}&iax=images&ia=images",
-        encoded_query
-    );
-    let page = client
-        .get(&page_url)
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .send()
-        .map_err(|e| format!("打开搜图页失败：{}", e))?
-        .text()
-        .map_err(|e| format!("读取搜图页失败：{}", e))?;
-    let vqd =
-        extract_duckduckgo_vqd(&page).ok_or_else(|| "没有拿到搜图令牌，请稍后重试".to_string())?;
-    let api_url = format!(
-        "https://duckduckgo.com/i.js?l=wt-wt&o=json&q={}&vqd={}&f=,,,&p=1",
-        encoded_query,
-        url_encode_component(&vqd)
-    );
-    let value: serde_json::Value = client
-        .get(&api_url)
-        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
-        .header(reqwest::header::REFERER, page_url)
-        .send()
-        .map_err(|e| format!("请求搜图结果失败：{}", e))?
-        .json()
-        .map_err(|e| format!("解析搜图结果失败：{}", e))?;
-
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    if let Some(results) = value.get("results").and_then(|value| value.as_array()) {
-        for item in results {
-            let Some(object) = item.as_object() else {
-                continue;
-            };
-            let image_url = get_json_string(object, &["image", "url", "thumbnail"]);
-            let Some(image_url) = image_url else {
-                continue;
-            };
-            let image_url = image_url.trim().to_string();
-            if !image_url.starts_with("http://") && !image_url.starts_with("https://") {
-                continue;
-            }
-            if !seen.insert(image_url.clone()) {
-                continue;
-            }
-            let title = get_json_string(object, &["title"])
-                .unwrap_or_else(|| query.to_string())
-                .trim()
-                .chars()
-                .take(80)
-                .collect::<String>();
-            let page_url = get_json_string(object, &["url", "source", "host"]).unwrap_or_default();
-            out.push((title, image_url, page_url));
-            if out.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    if out.is_empty() {
-        Err("没有找到可用图片结果".to_string())
-    } else {
-        Ok(out)
-    }
-}
-
-#[tauri::command]
-async fn collect_web_images(
-    app_handle: tauri::AppHandle,
-    query: String,
-    count: Option<u32>,
-    dir: Option<String>,
-    proxy: Option<String>,
-) -> Result<Vec<CollectedWebImage>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let clean_query = query.trim();
-        if clean_query.is_empty() {
-            return Err("请输入要收集的图片关键词".to_string());
-        }
-        let target_count = count.unwrap_or(10).clamp(1, 30) as usize;
-        let candidates = collect_duckduckgo_image_candidates(
-            &app_handle,
-            clean_query,
-            (target_count * 4).max(20),
-            proxy.as_deref(),
-        )?;
-
-        let mut collected = Vec::new();
-        let mut last_error = String::new();
-        for (index, (title, image_url, page_url)) in candidates.into_iter().enumerate() {
-            if collected.len() >= target_count {
-                break;
-            }
-            let ext = image_ext_from_name_or_url(&image_url).unwrap_or_else(|| "jpg".to_string());
-            let name = format!(
-                "{}_{:02}.{}",
-                sanitize_file_name(clean_query),
-                index + 1,
-                ext
-            );
-            match cache_web_image_impl(
-                app_handle.clone(),
-                image_url.clone(),
-                Some(name),
-                dir.clone(),
-                proxy.clone(),
-                GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS,
-            ) {
-                Ok(path) => collected.push(CollectedWebImage {
-                    title: if title.trim().is_empty() {
-                        clean_query.to_string()
-                    } else {
-                        title
-                    },
-                    image_url,
-                    page_url,
-                    path,
-                }),
-                Err(err) => {
-                    last_error = err;
-                }
-            }
-        }
-
-        if collected.is_empty() {
-            Err(if last_error.is_empty() {
-                "没有成功缓存图片，请换个关键词再试".to_string()
-            } else {
-                format!("没有成功缓存图片：{}", last_error)
-            })
-        } else {
-            Ok(collected)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 fn huaban_pin_id_from_url(input: &str) -> Option<String> {
     let parsed = Url::parse(input.trim()).ok()?;
@@ -12581,149 +12392,6 @@ async fn read_local_image_data_url(path: String) -> Result<String, String> {
     .map_err(|error| error.to_string())?
 }
 
-fn clean_image_search_query(text: &str) -> String {
-    let mut clean = text
-        .trim()
-        .trim_matches('`')
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim_matches('“')
-        .trim_matches('”')
-        .replace(['\r', '\n', '\t'], " ");
-
-    for prefix in [
-        "关键词：",
-        "搜索词：",
-        "检索词：",
-        "关键词:",
-        "搜索词:",
-        "检索词:",
-    ] {
-        if let Some(rest) = clean.trim_start().strip_prefix(prefix) {
-            clean = rest.trim().to_string();
-        }
-    }
-
-    clean
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(96)
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn clean_image_search_tag(text: &str) -> String {
-    let clean = text
-        .trim()
-        .trim_matches('`')
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim_matches('“')
-        .trim_matches('”')
-        .trim_matches('「')
-        .trim_matches('」')
-        .trim_matches('《')
-        .trim_matches('》')
-        .replace(['\r', '\n', '\t', ',', '，', '、'], " ");
-
-    clean
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(24)
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn push_image_search_tag(tags: &mut Vec<String>, value: &str) {
-    let tag = clean_image_search_tag(value);
-    if tag.is_empty() || tags.len() >= 8 || tags.iter().any(|existing| existing == &tag) {
-        return;
-    }
-    tags.push(tag);
-}
-
-fn collect_image_search_tags(tags: &mut Vec<String>, value: Option<&serde_json::Value>) {
-    match value {
-        Some(serde_json::Value::String(text)) => push_image_search_tag(tags, text),
-        Some(serde_json::Value::Array(items)) => {
-            for item in items {
-                collect_image_search_tags(tags, Some(item));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn split_image_search_tags_from_query(query: &str) -> Vec<String> {
-    let mut tags = Vec::new();
-    for part in query.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、')) {
-        push_image_search_tag(&mut tags, part);
-    }
-    tags
-}
-
-fn normalize_image_search_description(content: &str) -> serde_json::Value {
-    let parsed = extract_json_object_text(content)
-        .and_then(|json_text| serde_json::from_str::<serde_json::Value>(&json_text).ok())
-        .filter(|value| value.is_object());
-
-    let subject = parsed
-        .as_ref()
-        .map(|value| clean_image_search_tag(&value_as_string(value, "subject")))
-        .unwrap_or_default();
-    let style = parsed
-        .as_ref()
-        .map(|value| clean_image_search_tag(&value_as_string(value, "style")))
-        .unwrap_or_default();
-
-    let mut tags = Vec::new();
-    push_image_search_tag(&mut tags, &subject);
-    push_image_search_tag(&mut tags, &style);
-
-    if let Some(value) = parsed.as_ref() {
-        collect_image_search_tags(&mut tags, value.get("tags"));
-        collect_image_search_tags(&mut tags, value.get("keywords"));
-        collect_image_search_tags(&mut tags, value.get("materials"));
-        collect_image_search_tags(&mut tags, value.get("material"));
-        collect_image_search_tags(&mut tags, value.get("colors"));
-        collect_image_search_tags(&mut tags, value.get("color"));
-        collect_image_search_tags(&mut tags, value.get("composition"));
-        collect_image_search_tags(&mut tags, value.get("elements"));
-    }
-
-    let model_query = parsed
-        .as_ref()
-        .map(|value| value_as_string(value, "query"))
-        .unwrap_or_default();
-    let mut query = clean_image_search_query(if model_query.trim().is_empty() {
-        content
-    } else {
-        &model_query
-    });
-
-    if tags.is_empty() {
-        tags = split_image_search_tags_from_query(&query);
-    }
-    if query.is_empty() && !tags.is_empty() {
-        query = tags.join(" ");
-    }
-
-    serde_json::json!({
-        "subject": subject,
-        "style": style,
-        "tags": tags,
-        "query": query,
-    })
-}
-
-const OLLAMA_VISION_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
-const OLLAMA_SHOW_URL: &str = "http://127.0.0.1:11434/api/show";
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 const OLLAMA_PULL_URL: &str = "http://127.0.0.1:11434/api/pull";
 const OLLAMA_DEFAULT_VISION_MODEL: &str = "qwen2.5vl:3b";
@@ -13003,116 +12671,6 @@ fn pull_ollama_vision_model(app_handle: &tauri::AppHandle, model: &str) -> Resul
     } else {
         Err(format!("Ollama 下载结束，但没有在模型列表中找到 {}", model))
     }
-}
-
-fn image_source_to_ollama_base64(source: &str) -> Result<String, String> {
-    let normalized = image_source_for_ai(source)?;
-    if normalized.starts_with("data:image/") {
-        let Some((_, payload)) = normalized.split_once(',') else {
-            return Err("本地图像 data URL 格式不正确".to_string());
-        };
-        return Ok(payload.trim().to_string());
-    }
-
-    if normalized.starts_with("http://") || normalized.starts_with("https://") {
-        let client = build_direct_http_client(120)?;
-        let bytes = client
-            .get(&normalized)
-            .send()
-            .map_err(|e| format!("读取远程参考图失败：{}", e))?
-            .bytes()
-            .map_err(|e| format!("读取远程参考图内容失败：{}", e))?;
-        use base64::{engine::general_purpose, Engine as _};
-        return Ok(general_purpose::STANDARD.encode(bytes));
-    }
-
-    Err("参考图无法转换为本地大模型需要的 Base64 图片".to_string())
-}
-
-fn ollama_image_search_prompt(hint: &str) -> String {
-    format!(
-        "请识别参考图并返回严格 JSON，不要 Markdown，不要解释。字段：subject=图片里最主要的具体东西；style=图片风格；materials=材质数组；colors=色彩数组；composition=构图/光线/关键元素数组；tags=4-8 个中文短标签，第一项必须是 subject，第二项优先是 style；query=把 tags 组合成适合网络搜图的一行中文关键词。不要把所有图都说成海报，只有画面明显是文字排版/广告/印刷物才写海报。用户补充：{}",
-        if hint.trim().is_empty() { "无" } else { hint.trim() }
-    )
-}
-
-#[tauri::command]
-async fn describe_image_for_search_local_vlm(
-    image_source: String,
-    hint: Option<String>,
-    model: Option<String>,
-) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let model = normalize_ollama_vision_model(model);
-        let client = ollama_loopback_client(300)?;
-        // A loopback Ollama daemon can also serve aliases for hosted models.
-        // Resolve metadata before reading or sending any user image or hint.
-        let response = client.post(OLLAMA_SHOW_URL).json(&serde_json::json!({"model": model}))
-            .send().map_err(|error| format!("读取本地模型信息失败：{error}"))?;
-        if !response.status().is_success() {
-            return Err(format!("本地模型不可用，HTTP {}", response.status()));
-        }
-        let info = response.json().map_err(|error| format!("本地模型信息无效：{error}"))?;
-        require_local_ollama_model(&model, &info)?;
-        let image = image_source_to_ollama_base64(&image_source)?;
-        let body = serde_json::json!({
-            "model": model.clone(),
-            "messages": [
-                {
-                    "role": "user",
-                    "content": ollama_image_search_prompt(hint.as_deref().unwrap_or("")),
-                    "images": [image]
-                }
-            ],
-            "stream": false,
-            "format": "json",
-            "options": {
-                "temperature": 0.1,
-                "top_p": 0.8
-            }
-        });
-
-        let response = client
-            .post(OLLAMA_VISION_CHAT_URL)
-            .json(&body)
-            .send()
-            .map_err(|e| {
-                format!(
-                    "本地 Ollama 视觉模型不可用：{}。请确认 Ollama 已启动，并已执行 ollama pull {}",
-                    e, model
-                )
-            })?;
-
-        let status = response.status();
-        let raw = response
-            .text()
-            .map_err(|e| format!("读取 Ollama 响应失败：{}", e))?;
-        if !status.is_success() {
-            return Err(format!("Ollama 视觉模型请求失败 HTTP {}：{}", status, raw));
-        }
-
-        let parsed: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("解析 Ollama 响应失败：{}；原始返回：{}", e, raw))?;
-        let content = parsed
-            .get("message")
-            .and_then(|message| message.get("content"))
-            .and_then(|value| value.as_str())
-            .or_else(|| parsed.get("response").and_then(|value| value.as_str()))
-            .ok_or_else(|| format!("Ollama 响应缺少 message.content：{}", parsed))?;
-        let description = normalize_image_search_description(content);
-        let query = description
-            .get("query")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            Err("本地 Ollama 视觉模型没有生成可用标签".to_string())
-        } else {
-            Ok(description)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn extract_json_object_text(text: &str) -> Option<String> {
@@ -17302,11 +16860,10 @@ fn main() {
             prepare_chat_vision_image,
             resolve_ai_image_result_url,
             read_local_image_data_url,
-            collect_web_images,
+            chat_reference_images::collect_chat_reference_images,
             cache_web_image,
             cache_web_image_to_dir,
             relocate_web_cache_file,
-            describe_image_for_search_local_vlm,
             sys_update_bounds,
             set_topmost,
             set_main_workbench_active,

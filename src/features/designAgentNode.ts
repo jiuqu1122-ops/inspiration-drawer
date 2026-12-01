@@ -1,3 +1,4 @@
+import { DESIGN_QUALITY_GUIDANCE } from './designQualityGuidance';
 import type { DesignAgentConfig } from './canvasModel';
 import { SEEDANCE_PROMPT_OPTIMIZER_SYSTEM_PROMPT } from './seedancePromptOptimizer';
 
@@ -158,6 +159,7 @@ export const buildDesignAgentSystemPrompt = (value?: DesignAgentConfig) => {
     `当前节点角色：${DESIGN_AGENT_ROLE_LABELS[config.agentRole]} (${config.agentRole})。`,
     `目标产物：${DESIGN_AGENT_ARTIFACT_LABELS[config.outputArtifactType]} (${config.outputArtifactType})。`,
     `思考模式：${DESIGN_AGENT_THINKING_MODE_LABELS[config.thinkingMode]} (${config.thinkingMode})。`,
+    DESIGN_QUALITY_GUIDANCE,
     ...ROLE_INSTRUCTIONS[config.agentRole],
     MODE_INSTRUCTIONS[config.thinkingMode],
     ARTIFACT_INSTRUCTIONS[config.outputArtifactType],

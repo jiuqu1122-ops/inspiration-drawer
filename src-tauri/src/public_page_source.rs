@@ -371,6 +371,7 @@ async fn anonymous_get_accept(url: Url, accept: &'static str) -> PageResult<Resp
     // app client, proxy, cookies, Referer, Authorization or caller-supplied headers.
     client
         .get(url)
+        .header(header::USER_AGENT, concat!("InspirationDrawer/", env!("CARGO_PKG_VERSION"), " (+https://unmind.art)"))
         .header(header::ACCEPT, accept)
         .header(header::ACCEPT_ENCODING, "identity")
         .send()

@@ -1,5 +1,5 @@
 import { AnimatePresence,motion } from 'framer-motion';
-import { Check,Edit3,FolderPlus,Image as ImageIcon,Move,Plus,Search,Tag,Upload,X } from 'lucide-react';
+import { Check,Edit3,FolderPlus,Move,X } from 'lucide-react';
 import { ChatHost, type ChatHostProps } from '../../chat/components/ChatHost';
 import type { ChatWorkbenchProps } from '../../chat/components/ChatView';
 import { CHAT_AUTO_IMAGE_SETTING } from '../../chat/runtime/chatImageGenerationSettings';
@@ -8,7 +8,6 @@ import { getDrawerFolderPathName } from '../../folderModel';
 import type { DrawerFolderTreeEntry } from '../../folderModel';
 
 export type DrawerInteractionOverlaysScope = Record<string, any> & {
-  webImageCollectorTags: string[];
   orderedFolderEntries: DrawerFolderTreeEntry[];
   folderMoveTargetEntries: DrawerFolderTreeEntry[];
 };
@@ -18,7 +17,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
   workbenchChat: ChatWorkbenchProps;
   getActiveCanvasId?: ChatHostProps['getActiveCanvasId'];
 }) {
-  const { activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addChatMediaToCanvas, addWebImageCollectorTag, agentModels, agentModelsLoading, buildCanvasAgentSelectedItems, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, chooseReferenceImageForCollector, clearWebImageCollectorTags, closeFolderModal, closeWebImageCollector, collectWebImagesToDrawer, commitQuickText, completeChatBatchCanvasGroup, createChatBatchCanvasGroup, createFolderAndMoveSelected, drawerAgentSelectedItems, executeChatTool, fillChatBatchCanvasSlot, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, generateQueryAndCollectFromReference, handleAddFolder, handleCloseTextInput, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, hasRemoteImageSearch, installOllamaSilently, isCanvasChromeHidden, isCanvasMode, isCollectingWebImages, isDrawerAgentOpen, isGeneratingWebImageQuery, isInstallingOllama, isInvalidFolderMoveTarget, isMovingFolders, isShortcutReveal, lastSelectedDrawerItemIdRef, localVisionModelLastError, localVisionModelReadyRef, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, orderedFolderEntries, quickText, refreshAgentModels, removeWebImageCollectorTag, retryLocalVisionModelDownload, selectedIds, setCanvasAgentSidebarWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setFolderMoveTargetId, setIsDrawerAgentOpen, setMoveFolderName, setNewFolderName, setQuickText, setSelectedIds, setShowMoveExistingFolderModal, setShowMoveFolderModal, setWebImageCollectorQuery, setWebImageCollectorReference, setWebImageCollectorStatus, setWebImageCollectorTagDraft, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showToast, showWebImageCollector, updateCanvasSelection, updateWebImageCollectorTag, webImageCollectorPanelRef, webImageCollectorQuery, webImageCollectorReference, webImageCollectorStatus, webImageCollectorTagDraft, webImageCollectorTags } = scope;
+  const { activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addChatMediaToCanvas, agentModels, agentModelsLoading, buildCanvasAgentSelectedItems, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, closeFolderModal, commitQuickText, completeChatBatchCanvasGroup, createChatBatchCanvasGroup, createFolderAndMoveSelected, drawerAgentSelectedItems, executeChatTool, fillChatBatchCanvasSlot, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, handleAddFolder, handleCloseTextInput, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, isCanvasChromeHidden, isCanvasMode, isDrawerAgentOpen, isInvalidFolderMoveTarget, isMovingFolders, isShortcutReveal, lastSelectedDrawerItemIdRef, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, orderedFolderEntries, quickText, refreshAgentModels, selectedIds, setCanvasAgentSidebarWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setFolderMoveTargetId, setIsDrawerAgentOpen, setMoveFolderName, setNewFolderName, setQuickText, setSelectedIds, setShowMoveExistingFolderModal, setShowMoveFolderModal, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showToast, updateCanvasSelection } = scope;
   const sharedChatProps = {
     canvasId: scope.activeCanvasId,
     getActiveCanvasId,
@@ -55,7 +54,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
         variant="drawer"
         workbench={workbenchChat}
         resolveRhinoSelectedItems={buildCanvasAgentSelectedItems}
-        visible={!isCanvasMode && !showTextInput && !showWebImageCollector && (workbenchChat.active || isDrawerAgentOpen)}
+        visible={!isCanvasMode && !showTextInput && (workbenchChat.active || isDrawerAgentOpen)}
         onClose={() => setIsDrawerAgentOpen(false)}
         selectedItems={drawerAgentSelectedItems}
         onClearSelectedItems={() => {
@@ -90,7 +89,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
             label: workflow.label,
             nodes: workflow.nodes || [],
             edges: [],
-            metadata: { templateId: workflow.id, hint: workflow.hint },
+            metadata: { templateId: workflow.id, hint: workflow.hint, userInput: workflow.userInput },
           },
         }))}
       />
@@ -136,224 +135,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
                   )}
                 </AnimatePresence>
 
-                <AnimatePresence>
-                  {showWebImageCollector && (
-                    <motion.div
-                      data-drawer-dialog="true"
-                      ref={webImageCollectorPanelRef}
-                      initial={{ opacity: 0, y: 40, scale: 0.95 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: 40, scale: 0.95 }}
-                      transition={{ type: 'tween', duration: 0.2, ease: "easeOut" }}
-                      className="absolute bottom-6 left-6 right-6 z-50 bg-white/90 dark:bg-stone-800/90 backdrop-blur-2xl rounded-[var(--ui-radius-dialog)] shadow-[0_24px_60px_rgba(0,0,0,0.16)] border border-stone-200/60 dark:border-stone-700/60 p-4 flex flex-col gap-3 will-change-transform"
-                      onPointerDown={handleDrawerPanelPointerDown}
-                      onMouseDown={handleDrawerPanelMouseDown}
-                      onKeyDown={handleDrawerPanelKeyDown}
-                    >
-                      <div data-drawer-dialog-header="true" className="flex justify-between items-center px-1">
-                        <span data-drawer-dialog-title="true" className="text-xs font-bold text-stone-700 dark:text-stone-200 flex items-center gap-1.5"><ImageIcon className="w-4 h-4 text-sky-500" /> 网络收图</span>
-                        <button
-                          data-drawer-dialog-close="true"
-                          onClick={closeWebImageCollector}
-                          disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                          className="text-stone-400 hover:text-stone-600 disabled:cursor-wait disabled:opacity-45 dark:hover:text-stone-300 transition-colors"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                      {webImageCollectorReference && (
-                        <div className="flex items-center gap-3 rounded-[var(--ui-radius-dialog)] border border-sky-100/80 bg-sky-50/55 p-2.5 dark:border-sky-400/20 dark:bg-sky-400/10">
-                          <div className="h-12 w-12 shrink-0 overflow-hidden rounded-[var(--ui-radius-panel)] bg-white/80 dark:bg-stone-900/55">
-                            {(webImageCollectorReference.preview || webImageCollectorReference.source) ? (
-                              <img
-                                src={webImageCollectorReference.preview || webImageCollectorReference.source}
-                                alt={webImageCollectorReference.name}
-                                className="h-full w-full object-cover"
-                                draggable={false}
-                              />
-                            ) : (
-                              <ImageIcon className="m-3 h-6 w-6 text-sky-400" />
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-bold text-stone-700 dark:text-stone-100">{webImageCollectorReference.name}</div>
-                            <div className="mt-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-200">参考图</div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWebImageCollectorReference(null);
-                              setWebImageCollectorQuery('');
-                              clearWebImageCollectorTags();
-                              setWebImageCollectorStatus('');
-                            }}
-                            disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                            className="rounded-[var(--ui-radius-card)] p-1.5 text-stone-400 transition-colors hover:bg-white/70 hover:text-stone-600 disabled:cursor-wait disabled:opacity-45 dark:hover:bg-stone-700/70 dark:hover:text-stone-200"
-                            title="移除参考图"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
-                      <input
-                        data-drawer-dialog-field="true"
-                        autoFocus
-                        value={webImageCollectorQuery}
-                        onChange={e => setWebImageCollectorQuery(e.target.value)}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void collectWebImagesToDrawer();
-                          }
-                          if (e.key === 'Escape') closeWebImageCollector();
-                        }}
-                        disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                        placeholder={webImageCollectorReference ? "识别后可修改主体、风格、材质等标签" : "输入图片需求，比如：新中式的家装效果图"}
-                        className="w-full bg-stone-50/50 dark:bg-stone-900/50 rounded-[var(--ui-radius-dialog)] p-3 border border-stone-200/50 dark:border-stone-700/50 outline-none text-sm text-stone-800 dark:text-stone-100 placeholder:text-stone-400 dark:placeholder:text-stone-500 focus:ring-2 focus:ring-sky-500/20 transition-all disabled:cursor-wait disabled:opacity-70"
-                      />
-                      {webImageCollectorReference && (
-                        <div className="rounded-[var(--ui-radius-dialog)] border border-stone-200/60 bg-stone-50/60 px-3 py-2.5 dark:border-stone-700/60 dark:bg-stone-900/35">
-                          <div className="mb-2 flex items-center gap-1.5 text-[10px] font-black text-stone-500 dark:text-stone-400">
-                            <Tag className="h-3.5 w-3.5 text-sky-500" />
-                            识别标签，可编辑
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {webImageCollectorTags.map((tag, index) => (
-                              <span
-                                key={`web_image_tag_${index}`}
-                                className="flex max-w-full items-center gap-1 rounded-[var(--ui-radius-panel)] border border-sky-100 bg-white/85 px-2 py-1 text-[11px] font-bold text-sky-700 shadow-sm dark:border-sky-400/20 dark:bg-stone-800/80 dark:text-sky-100"
-                              >
-                                <input
-                                  value={tag}
-                                  onChange={event => updateWebImageCollectorTag(index, event.target.value)}
-                                  onKeyDown={event => {
-                                    if (event.key === 'Enter') {
-                                      event.preventDefault();
-                                      (event.currentTarget as HTMLInputElement).blur();
-                                    }
-                                    if (event.key === 'Backspace' && !event.currentTarget.value) {
-                                      event.preventDefault();
-                                      removeWebImageCollectorTag(index);
-                                    }
-                                  }}
-                                  disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                                  style={{ width: `${Math.max(4, Math.min(12, tag.length + 1))}em` }}
-                                  className="min-w-0 bg-transparent outline-none disabled:cursor-wait"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => removeWebImageCollectorTag(index)}
-                                  disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                                  className="rounded-full p-0.5 text-sky-300 transition-colors hover:bg-sky-50 hover:text-sky-600 disabled:cursor-wait disabled:opacity-45 dark:hover:bg-sky-400/10 dark:hover:text-sky-100"
-                                  title="删除标签"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              </span>
-                            ))}
-                            <div className="flex items-center gap-1 rounded-[var(--ui-radius-panel)] border border-dashed border-stone-300/80 bg-white/55 px-2 py-1 dark:border-stone-600 dark:bg-stone-800/45">
-                              <input
-                                value={webImageCollectorTagDraft}
-                                onChange={event => setWebImageCollectorTagDraft(event.target.value)}
-                                onKeyDown={event => {
-                                  if (event.key === 'Enter') {
-                                    event.preventDefault();
-                                    addWebImageCollectorTag();
-                                  }
-                                }}
-                                disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                                placeholder="添加标签"
-                                className="w-16 bg-transparent text-[11px] font-bold text-stone-600 outline-none placeholder:text-stone-400 disabled:cursor-wait dark:text-stone-200 dark:placeholder:text-stone-500"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => addWebImageCollectorTag()}
-                                disabled={!webImageCollectorTagDraft.trim() || isCollectingWebImages || isGeneratingWebImageQuery}
-                                className="rounded-full p-0.5 text-stone-400 transition-colors hover:bg-sky-50 hover:text-sky-600 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-sky-400/10 dark:hover:text-sky-100"
-                                title="添加标签"
-                              >
-                                <Plus className="h-3 w-3" />
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                      <div className="flex flex-wrap items-center gap-2 px-1">
-                        <button
-                          type="button"
-                          onClick={() => void chooseReferenceImageForCollector()}
-                          disabled={isCollectingWebImages || isGeneratingWebImageQuery}
-                          className="flex items-center gap-1.5 rounded-[var(--ui-radius-panel)] border border-stone-200/70 bg-white/65 px-3 py-1.5 text-[11px] font-bold text-stone-500 shadow-sm transition-colors hover:bg-stone-100 hover:text-sky-600 disabled:cursor-wait disabled:opacity-55 dark:border-stone-700/70 dark:bg-stone-900/40 dark:text-stone-300 dark:hover:bg-stone-700"
-                        >
-                          <Upload className="h-3.5 w-3.5" />
-                          选择参考图
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void generateQueryAndCollectFromReference()}
-                          disabled={!webImageCollectorReference || isCollectingWebImages || isGeneratingWebImageQuery}
-                          className="flex items-center gap-1.5 rounded-[var(--ui-radius-panel)] border border-sky-100 bg-sky-50 px-3 py-1.5 text-[11px] font-bold text-sky-600 shadow-sm transition-colors hover:bg-sky-100 disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 disabled:cursor-wait dark:border-sky-400/20 dark:bg-sky-400/10 dark:text-sky-200 dark:hover:bg-sky-400/18 dark:disabled:border-stone-700 dark:disabled:bg-stone-800 dark:disabled:text-stone-500"
-                        >
-                          {isGeneratingWebImageQuery ? (
-                            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                          ) : (
-                            <Search className="h-3.5 w-3.5" />
-                          )}
-                          {isGeneratingWebImageQuery ? '识别中' : '识别标签'}
-                        </button>
-                      </div>
-                      {webImageCollectorStatus && (
-                        <div className="rounded-[var(--ui-radius-panel)] border border-sky-100/75 bg-sky-50/45 px-3 py-2 text-[11px] font-bold text-sky-700 dark:border-sky-400/18 dark:bg-sky-400/10 dark:text-sky-100">
-                          {webImageCollectorStatus}
-                        </div>
-                      )}
-                      {webImageCollectorReference && !hasRemoteImageSearch() && localVisionModelLastError && !localVisionModelReadyRef.current && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--ui-radius-panel)] border border-amber-200/75 bg-amber-50/70 px-3 py-2 text-[11px] font-bold text-amber-800 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
-                          <span className="min-w-[160px] flex-1">云端视觉模型未配置，本地增量包也不可用。可先安装 Ollama 后下载增量包。</span>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void installOllamaSilently()}
-                              disabled={isInstallingOllama}
-                              className="rounded-full bg-white/75 px-2.5 py-1 text-[10px] text-amber-700 shadow-sm transition-colors hover:bg-white dark:bg-stone-900/45 dark:text-amber-100 dark:hover:bg-stone-800"
-                            >
-                              {isInstallingOllama ? '安装中' : '静默安装 Ollama'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void retryLocalVisionModelDownload()}
-                              className="rounded-full bg-amber-500 px-2.5 py-1 text-[10px] text-white shadow-sm transition-colors hover:bg-amber-600"
-                            >
-                              下载增量包
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between px-1 gap-3">
-                        <span className="min-w-0 truncate text-[10px] text-stone-400 font-medium">
-                          {webImageCollectorReference
-                            ? hasRemoteImageSearch()
-                              ? '优先使用已配置的云端视觉模型识别主体和风格；也可在设置里下载本地增量包。'
-                              : '未配置云端视觉模型时，需要下载本地大模型增量包才能按参考图识别。'
-                            : '自动收集 10 张网络图片，并新建同名文件夹保存。'}
-                        </span>
-                        <button
-                          data-drawer-dialog-primary="true"
-                          onClick={() => void collectWebImagesToDrawer()}
-                          disabled={!webImageCollectorQuery.trim() || isCollectingWebImages || isGeneratingWebImageQuery}
-                          className="shrink-0 flex items-center gap-1.5 px-4 py-1.5 bg-sky-500 hover:bg-sky-600 disabled:bg-stone-200 dark:disabled:bg-stone-700 disabled:text-stone-400 text-white text-xs font-medium rounded-[var(--ui-radius-panel)] transition-colors shadow-sm disabled:shadow-none disabled:cursor-wait"
-                        >
-                          {isCollectingWebImages ? (
-                            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                          ) : (
-                            <ImageIcon className="w-3.5 h-3.5" />
-                          )}
-                          {isCollectingWebImages ? '收集中' : '开始收集'}
-                        </button>
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+
 
                 <AnimatePresence>
                   {showMoveFolderModal && (
