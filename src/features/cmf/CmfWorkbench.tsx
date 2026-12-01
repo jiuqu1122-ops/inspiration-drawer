@@ -1,3 +1,4 @@
+import { confirm } from '../../app/components/AppConfirmation';
 import { invoke } from '@tauri-apps/api/core';
 import { Check, ChevronDown, Copy, Download, Files, FolderOpen, ImagePlus, Layers, Minus, MousePointer2, Plus, Save, ScanLine, SwatchBook, Trash2, Undo2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
@@ -342,7 +343,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
                 <button onClick={()=>images.current?.click()}>添加产品图</button>
                 {documentPage===undefined && <><button onClick={()=>replacement.current?.click()}>替换当前图片</button>
                 {[-1,1].map(d=><button key={d} disabled={!project.views[project.views.indexOf(view)+d]} onClick={()=>setProject(p=>{const v=[...p.views];const i=v.findIndex(x=>x.id===view.id);if(!v[i+d])return p;[v[i],v[i+d]]=[v[i+d],v[i]];return {...p,views:v};})}>{d<0?'前移一页':'后移一页'}</button>)}
-                <button onClick={()=>{if(!window.confirm('移除当前产品视图及其标注？'))return;const rest=project.views.filter(v=>v.id!==view.id);setProject(p=>({...p,views:rest}));setViewId(rest[0]?.id??'');resetSegmentation();}}>移除当前视图</button></>}
+                <button onClick={async ()=>{if(!await confirm('移除当前产品视图及其标注？'))return;const rest=project.views.filter(v=>v.id!==view.id);setProject(p=>({...p,views:rest}));setViewId(rest[0]?.id??'');resetSegmentation();}}>移除当前视图</button></>}
               </div></details>
               {documentPage === undefined && <CmfSheetControls project={project} view={view} partId={shownPartId} setProject={setProject}/>}
               </div>

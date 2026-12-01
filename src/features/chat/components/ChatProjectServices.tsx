@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
 import { useCallback, useEffect, useState } from 'react';
 
 type ServiceStatus = 'starting' | 'running' | 'ready' | 'stopping' | 'stopped' | 'exited' | 'failed';

@@ -1,4 +1,4 @@
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useState, type FormEvent } from 'react';
 import { chatConversationInScope, listChatConversations } from '../../chat/storage/chatStorage';
 import type { ChatConversation } from '../../chat/model/chatTypes';

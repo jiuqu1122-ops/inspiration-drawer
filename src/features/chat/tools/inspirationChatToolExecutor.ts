@@ -1,3 +1,4 @@
+import { processChatMediaAttachment } from './processChatMediaAttachment';
 import { withChatImageSlot, executeChatImageOutputs } from './chatImageOutputOperation';
 import { validateSvgToolArguments, svgCreationFailure } from './chatSvgTool';
 import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
@@ -75,7 +76,10 @@ export const resolveChatMediaCanvasInputIds = (input: {
   const requested = uniqueIds(input.requestedInputIds || [])
     .map(resolveRequestedId)
     .filter((id): id is string => !!id);
-  if (requested.length > 0) return uniqueIds(requested).slice(0, maxInputs);
+  if (input.requestedInputIds?.length) {
+    if (requested.length !== uniqueIds(input.requestedInputIds).length) throw new Error('指定的画布素材不存在或类型不匹配。');
+    return uniqueIds(requested).slice(0, maxInputs);
+  }
   if (input.mediaId) {
     const byProvenance = input.canvasItems.find(item => (
       item.chatGeneratedMedia?.mediaId === input.mediaId && isValid(item)
@@ -86,6 +90,7 @@ export const resolveChatMediaCanvasInputIds = (input: {
     if (bySourceAsset) return [bySourceAsset.id];
     const byItemAsset = input.canvasItems.find(item => item.item.id === assetId && isValid(item));
     if (byItemAsset) return [byItemAsset.id];
+    throw new Error('画布上找不到指定的生成素材。');
   }
   return uniqueIds(input.selectedIds)
     .filter(id => isValid(input.canvasItems.find(item => item.id === id)))
@@ -340,6 +345,11 @@ export const createInspirationChatToolExecutor = (input: {
           : [args.baseImageId, args.styleImageId].map(value => String(value || '')).filter(Boolean))
       : [args.inputId].map(value => String(value || '')).filter(Boolean);
     const mediaId = String(args.mediaId || '').trim();
+    if (args.attachmentId && (requestedInputIds.length || mediaId)) throw new Error('请仅指定一种输入来源。');
+    if (mediaToolType !== 'image-fusion' && !requestedInputIds.length && !mediaId) {
+      const attachmentResult = await processChatMediaAttachment(mediaToolType, args, context);
+      if (attachmentResult) return attachmentResult;
+    }
     const inputIds = resolveChatMediaCanvasInputIds({
       canvasItems: input.getCanvasItems?.() || [],
       selectedIds: input.getSelectedCanvasIds?.() || [],
@@ -351,6 +361,7 @@ export const createInspirationChatToolExecutor = (input: {
     return input.executeExistingTool('canvas_create_media_tool', {
       toolType: mediaToolType,
       inputIds,
+      ...(args.scale === 2 || args.scale === 4 ? { scale: args.scale } : {}),
       autoRun: true,
     }, execution);
   }

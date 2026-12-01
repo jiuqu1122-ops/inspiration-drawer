@@ -142,7 +142,7 @@ export function groundGeneratedImageCanvasClaim(text: string, calls: ChatToolCal
 
 export const completedMediaToolIsMissingVisibleResult = (call: ChatToolCall) => (
   call.status === 'completed'
-  && MEDIA_RESULT_TOOL_NAMES.has(call.toolName)
+  && (MEDIA_RESULT_TOOL_NAMES.has(call.toolName) || ['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'].includes(call.toolName))
   && getGeneratedMediaFromToolCall(call).length === 0
 );
 

@@ -54,6 +54,7 @@ export const DSH_PRODUCT_TOOL_INSTRUCTIONS = [
   'Use writes only for the requested changes. Start a paid action only when the user explicitly requests that action; asking for advice, a plan or a prompt is not a request to run it. Ask if the scope is unclear.',
   'Tool availability is not authorization. Respect planning mode, workspace limits, sandbox, billing and required host approvals. A clarification or a task plan is not approval.',
   'Do not substitute another tool to bypass a restriction. Bound Rhino operations must pass the existing document, argument and geometry checks.',
+  'For an uploaded image that needs 高清化, upscaling or sharpening, search for enhance_image and pass its attachmentId when available. Video enhancement and interpolation also accept chat attachments.',
   'Use actual results to verify the requested deliverables. Do not repeat a successful write or paid action merely to get a receipt; report what is missing if it cannot be verified.',
   'For web research, use verified page excerpts for claims. Search results without an excerpt are leads.',
   'When you need a known official source, pass its bare domain in web_search.sourceDomain. Search each official domain separately. Keep each scoped query to one focused topic and, when time matters, one representative year likely to find a relevant publication. Keep the full requested period for evaluating coverage and do not list all its years in the query.',

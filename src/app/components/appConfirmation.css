@@ -1,0 +1,20 @@
+.app-confirmation {
+  --chat-bg: var(--background, Canvas);
+  --chat-soft: var(--surface-hover, ButtonFace);
+  --chat-raised: var(--surface, Canvas);
+  --chat-text: var(--foreground, CanvasText);
+  --chat-text-soft: var(--drawer-muted, GrayText);
+  --chat-border-strong: var(--drawer-border, ButtonBorder);
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(500px, calc(100% - 32px));
+  height: fit-content;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-dialog, 12px);
+  background: transparent;
+}
+.app-confirmation::backdrop { background: rgb(0 0 0 / .18); }
+.app-confirmation .chat-approval { margin: 0; }
+.app-confirmation .chat-approval p { white-space: pre-wrap; max-height: 20vh; }

@@ -9,6 +9,7 @@ const names = new Set([
   'app_get_context', 'app_get_ui_snapshot', 'app_navigate', 'drawer_manage',
   'drawer_get_analysis_coverage', 'drawer_plan_organization', 'drawer_apply_organization',
   'calendar_manage', 'canvas_get_context', 'canvas_manage', 'canvas_add_text',
+  'canvas_apply_workflow', 'canvas_run_text_agent', 'canvas_create_design_pipeline',
   'canvas_connect_nodes', 'canvas_organize', 'canvas_create_preset', 'canvas_update_prompt',
   'canvas_create_text_agent', 'canvas_create_workflow_draft', 'canvas_update_workflow_draft', 'canvas_run_workflow',
   'get_inspiration_analysis_job',
@@ -32,7 +33,7 @@ const canvasLinks = [
     parameters: { type: 'object', required: ['pluginId'], additionalProperties: false, properties: { pluginId: { type: 'string' }, enabled: { type: 'boolean' } } },
   } },
 ];
-export const isDshCanvasLinkAction = (name: string) => ['canvas_run_workflow', 'canvas_create_text_agent'].includes(name) || canvasLinks.some(t => t.function.name === name);
+export const isDshCanvasLinkAction = (name: string) => ['canvas_run_workflow', 'canvas_create_text_agent', 'canvas_apply_workflow', 'canvas_run_text_agent', 'canvas_create_design_pipeline'].includes(name) || canvasLinks.some(t => t.function.name === name);
 export const isDshDrawerAction = (name: string) => names.has(name) || isDshCanvasLinkAction(name);
 export const isReadOnlyDrawerAction = (name: string) => ['canvas_list_installable_skills', 'canvas_list_plugins'].includes(name)
   || names.has(name) && isCanvasAgentToolReadOnly(name);
@@ -98,5 +99,6 @@ export function drawerActionPermission(name: string, args: Record<string, unknow
   const validation = validateLegacyAgentAction(action, undefined, userText);
   if (!validation.valid) throw new Error(validation.errors.join('；'));
   const decision = evaluateLegacyActionPermission(action, { userText, approvalMode });
-  return name === 'canvas_run_workflow' ? { ...decision, requiresConfirmation: true } : decision;
+  return name.startsWith('canvas_') && !isReadOnlyDrawerAction(name)
+    ? { ...decision, requiresConfirmation: permission !== 'full' } : decision;
 }
