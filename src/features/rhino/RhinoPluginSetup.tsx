@@ -124,6 +124,7 @@ export function RhinoPluginSetup({ expanded, onToggle }: { expanded: boolean; on
       </button>
       {expanded && <div className="space-y-3 border-t border-stone-100 p-3 dark:border-stone-700/60">
         <p className="text-[11px] leading-relaxed text-stone-500 dark:text-stone-400">为当前 Windows 账户安装并启用 Rhino 8 / 9 的灵感抽屉插件，下次启动 Rhino 时生效。</p>
+        <p className="text-[12px] leading-relaxed">在 Rhino 命令行输入 <code className="select-all font-mono font-medium">InspirationDrawer</code> 并按回车，即可打开插件面板。</p>
         {versions?.map(version => {
           return <div key={version.majorVersion} className="space-y-1 rounded-lg bg-stone-50 px-3 py-2 text-xs dark:bg-stone-900/50">
             <div className="flex items-center justify-between gap-2">

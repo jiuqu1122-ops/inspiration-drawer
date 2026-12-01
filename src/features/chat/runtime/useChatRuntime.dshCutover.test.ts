@@ -335,7 +335,17 @@ async function start(text: string, attachments: PendingChatAttachment[] = []) {
 }
 async function toolReply(t: Turn, round: number, tool: ChatProviderToolCall, isError = false) {
   const matching = () => argsFor('desktop_dsh_tool_result').filter(r => r.requestId === t.request.requestId && r.callId === tool.id);
-  await act(async () => { toolRound(t, round, tool); await vi.waitFor(() => expect(matching()).toHaveLength(1)); });
+  await act(async () => {
+    toolRound(t, round, tool);
+    await vi.waitFor(() => expect(matching().length || [...toolRows.values()].some(row =>
+      row.toolName === tool.name && row.status === 'awaiting-approval')).toBeTruthy());
+  });
+  const pending = hook.pendingToolApproval;
+  if (pending && ['generate_image', 'generate_video'].includes(tool.name)) {
+    expect(pending.toolName).toBe(tool.name);
+    await act(async () => { await hook.resolveToolApproval(pending.id, await reviewChatApproval(t.conversationId, pending, true)); });
+  }
+  await vi.waitFor(() => expect(matching()).toHaveLength(1));
   const [reply] = matching(); expect(reply).toMatchObject({ ...scope(t), round, callId: tool.id, isError });
   return reply.output;
 }

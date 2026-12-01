@@ -26,7 +26,7 @@ beforeEach(()=>{
       return h.replies.shift();
     },
     async fallback(command, args) {
-      if (command === 'desktop_harness_permission') return 'workspace';
+      if (command === 'desktop_harness_permission') return 'full';
       if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
       if (command === 'chat_upsert_message') {
         h.messages.set(args.message.id, structuredClone(args.message));

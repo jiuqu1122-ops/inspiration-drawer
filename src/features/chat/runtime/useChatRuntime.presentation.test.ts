@@ -71,6 +71,7 @@ beforeEach(() => {
       return reply;
     },
     fallback(command, args) {
+      if (command === 'desktop_harness_permission') return 'full';
       if (command === 'chat_list_messages') return { messages: [...harness.messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
       if (command === 'chat_upsert_message') { const row = structuredClone(args.message); harness.messages.set(row.id, row); return row; }
       if (command === 'chat_upsert_conversation') return args.conversation;
