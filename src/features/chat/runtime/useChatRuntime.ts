@@ -123,7 +123,7 @@ import { appendRhinoVisibleProgress, buildWebSearchTurnInstruction, reserveWebSe
 import { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 import { buildChatRequestIntentMessages, CHAT_REQUEST_INTENT_INSTRUCTION, type ChatSpecialRoute } from './chatRequestIntent';
 import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocalFileWriter } from './chatDeliveryLedger';
-import { mergePresentationToolCalls,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
+import { mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
 import { imageAttachments,isHistoricalImageContinuation,readEarlierImageMessages,selectChatImageAttachments } from './chatHistoricalAttachments';
 import { resolveChatReferenceArguments } from './chatReferenceArguments';
 import { normalizeVisibleChatText } from './chatVisibleText';
@@ -1790,6 +1790,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const turnHistory = ()=>withEarlierImageSources(conversationId,getConversationMessages(conversationId));
     const settledEffects = new Map<string, DshToolResult>();
     let fullPermissionAsked = false;
+    let retriedPresentation = false;
     let applySteering: ((ids: string[], round: number) => Promise<void>) | undefined;
     const receivedSteering: Array<Record<string, unknown>> = [];
     const runPermissionPhase = async () => {
@@ -2004,6 +2005,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (imageRecipe) tools = tools.filter(tool => tool.function.name === 'generate_image');
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
+      const canDeliverPresentation = executionSource === 'desktop' && !!productProfile && !!presentationText
+        && !readingRetry && !prefs.planning && permission !== 'read_only' && offered.has('create_file');
+      const shouldResumePresentation = (answer: string) => canDeliverPresentation && !retriedPresentation
+        && !projectReviewIncomplete && !receivedSteering.length && !steering.pending.size
+        && [...activeCalls.values()].every(call => call.toolName === SEARCH_TOOLS && call.status === 'completed')
+        && needsPresentationDeliveryRecovery({ requested: true, createFileAvailable: true, explicitExport: false, content: answer });
       const recentAdaptation = /^(?:重试|继续适配|继续|再试一次)[。！!\s]*$/u.test(userText.trim())
         ? [...history].reverse().find(message => message.role === 'user' && message.content.trim() !== userText.trim())?.content
         : undefined;
@@ -2034,6 +2041,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       let hostIntegration: string | undefined;
       const instructions=[CHAT_REQUEST_INTENT_INSTRUCTION,registry.instructions,
+        canDeliverPresentation ? '用户要求交付 PowerPoint 文件。根据原始需求和参考资料制作内容，先用 search_tools 检索 create_file，再用它生成 pptx。收到文件回执后才能报告已交付。' : '',
+        retriedPresentation && canDeliverPresentation ? '上一轮只有文字，还缺少文件。继续同一任务，直接完成上述文件交付步骤。' : '',
         '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
         executionSource === 'desktop' && productProfile === 'chat' && !prefs.planning && !readingRetry
           ? '用户明确要求通过 MCP 操作本机应用时，先用只读工具验证场景或文档连接。若工具可见但连接失败，检索并使用本轮获准的本机工具检查应用和插件状态；应用未运行时，使用系统的正常启动入口打开已安装的应用，保留现有场景。启动命令返回后，限时等待并重试只读探测；工具列表、进程和监听端口都不能代替实际读取。插件需要连接时通过可用的应用接口或已授权的桌面控件完成。读到真实场景或文档后，在同一轮继续用户任务。若需完全权限，先用 request_full_permission 询问；用户拒绝时停止相应操作。只有遇到确实需要用户在场的步骤或恢复仍失败时才交给用户。' : '',
@@ -2175,7 +2184,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const stageNote = rhino && calls.length ? normalizeVisibleChatText(receipt.content).trim() : '';
           if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
           const isProgress = (productProfile === 'chat' || !!rhino) && calls.length > 0;
-          const content = !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
+          const resume = !calls.length && shouldResumePresentation(receipt.content) && !!checkFinalContent(receipt.content);
+          const content = resume ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
           patchMessage(assistantMessageId, message => {
@@ -2188,7 +2198,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }, true);
           await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
           if(usage && activeConversationIdRef.current===conversationId)setUsage(usage);
-          patchThinkingStep(assistantMessageId,`dsh-round-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:'收到最终回答'),status:'completed'});
+          patchThinkingStep(assistantMessageId,`dsh-round-${requestId}-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:resume?'尚未收到演示文稿':'收到最终回答'),status:'completed'});
         },
         onChildRound: async (frame, childName, receipt) => {
           const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
@@ -2718,14 +2728,24 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       check();flushStreamDelta(assistantMessageId);
       const savedPlugin = authoredPluginResponse();
       const incompleteReason = checkFinalContent(result.content);
+      if (incompleteReason && shouldResumePresentation(result.content)) return 'resume-presentation' as const;
       if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
       patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:normalizeUsage(result.usage)||m.usage},incompleteReason && incompleteReason !== UNSAVED_PLUGIN_DRAFT ? 'error' : 'completed'),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
     };
+    const runUntilSettled = async () => {
+      if (await runPermissionPhase() !== 'resume-presentation') return;
+      check();
+      retriedPresentation = true;
+      requestId = createChatId('dsh-turn');
+      steering.requestId = activeRequest.requestId = requestId;
+      patchThinkingStep(assistantMessageId,'presentation-delivery',{type:'context',title:'继续生成 PPTX 文件',status:'completed'});
+      await runPermissionPhase();
+    };
     try {
       try {
-        await runPermissionPhase();
+        await runUntilSettled();
       } catch (error) {
         if (!(error instanceof DshPermissionChanged)) throw error;
         check();
@@ -2753,7 +2773,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         requestId = createChatId('dsh-turn');
         steering.requestId = activeRequest.requestId = requestId;
         check();
-        await runPermissionPhase();
+        await runUntilSettled();
       }
     } catch(error){
       const cancelled=controller.signal.aborted;flushStreamDelta(assistantMessageId);

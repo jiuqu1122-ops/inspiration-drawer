@@ -152,6 +152,38 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(harness.execute).not.toHaveBeenCalled();
   });
 
+  const designBrief = '我想根据这几张参考图确定产品设计方向，最后输出的结果也是做成ppt来展示给我。';
+  const referencePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kfxkAAAAASUVORK5CYII=';
+  const desktopRuntime = () => useChatRuntime({ productProfile: 'chat', model: 'default', approvalMode: 'auto',
+    executeTool: harness.execute, resolveAttachmentUrl: async () => referencePng });
+
+  it('resumes the original design brief after a text-only final and delivers the file in the same reply', async () => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('我已整理好设计方向。'), {
+      content: '', toolCalls: [{ id: 'find-writer', name: 'search_tools', arguments: '{"query":"create_file"}' }],
+    }, fileReply(), deckFinal());
+    const references = [1, 2, 3].map(index => ({ id: 'ref-' + index, path: 'ref-' + index + '.png', type: 'image', mimeType: 'image/png' }));
+    await runtime.sendMessage(designBrief, references);
+    expect(harness.requests).toHaveLength(4);
+    expect(harness.requests[1].messages.findLast((row: any) => row.role === 'user').content.filter((part: any) => part.type === 'image_url')).toHaveLength(3);
+    expect(harness.requests[1].messages.filter((row: any) => row.role === 'user'))
+      .toEqual(harness.requests[0].messages.filter((row: any) => row.role === 'user'));
+    expect(lastAssistant().toolCalls.map(call => call.toolName)).toEqual(['search_tools', 'create_file']);
+    expect(lastAssistant().status).toBe('completed');
+    expect(fileCards().map(card => card.name)).toEqual(['fixture.pptx']);
+    expect(executed()).toEqual(['create_file']);
+  });
+
+  it('stops after a single recovery when the model still gives only prose', async () => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('这是设计方向。'), deckFinal());
+    await runtime.sendMessage(designBrief);
+    expect(harness.requests).toHaveLength(2);
+    expect(lastAssistant().status).toBe('error');
+    expect(lastAssistant().content).toContain('pptx');
+    expect(fileCards()).toEqual([]);
+  });
+
   it('passes create_file for the exact screenshot wording 出ppt and produces a successful file receipt', async () => {
     const runtime = setupRuntime();
     harness.replies.push(fileReply(), deckFinal());
