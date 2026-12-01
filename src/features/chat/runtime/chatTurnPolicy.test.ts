@@ -128,8 +128,8 @@ describe('ordinary Chat turn policy', () => {
       MAX_WEB_SEARCH_QUERIES_PER_TURN,
       '2026-09-08',
     );
-    expect(instruction).toContain('请基于已取得资料直接完成回答');
-    expect(instruction).toContain('不要声称无法回答');
+    expect(instruction).toContain('基于已有来源处理');
+    expect(instruction).toContain('完成交付');
   });
 
   it('offers Rhino semantic search without forcing a search on every turn', () => {

@@ -63,7 +63,16 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
   // Skill text is budgeted/paginated before execution. Never silently clip instructions or resources.
   if (name === 'web_search') {
     const results = Array.isArray(record.results) ? record.results : [];
-    const compact = (rows: unknown[]) => rows.map(readChatSearchResultItem).filter(item => item !== undefined).slice(0, 5);
+    const compact = (rows: unknown[]) => {
+      const candidates = rows.map(readChatSearchResultItem).filter(item => item !== undefined);
+      const seen = new Set<string>();
+      // Spend the excerpt budget on pages we actually read, then on remaining discovery leads.
+      return [...candidates.filter(item => item.content), ...candidates.filter(item => !item.content)].filter(item => {
+        if (seen.has(item.url)) return false;
+        seen.add(item.url);
+        return true;
+      }).slice(0, 5);
+    };
     if (Array.isArray(record.groups)) {
       const excerpts: ReturnType<typeof compact> = [];
       const groups = record.groups.map(group => {

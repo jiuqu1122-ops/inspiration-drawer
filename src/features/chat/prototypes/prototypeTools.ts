@@ -11,7 +11,7 @@ export const CREATE_UI_PROTOTYPE_TOOL = {
     },
   },
 };
-export const CHAT_PROTOTYPE_RULES = [
+export const CHAT_PROTOTYPE_CREATION_RULES = [
   INTERACTIVE_HTML_DELIVERY_RULE,
   '先按用户任务走一遍主流程：首屏从哪里开始，哪一步能改变数据或视图，结果在哪里能看到。只实现有用途的控件；动效、章节导航或功能介绍不能代替所要求的操作。静态设计稿无需编造交互。以下结构化原型规则仅适用于可编辑设计文件。',
   '用户要求 Figma 文件或 .fig 时，不要因为无法原生输出 .fig 就拒绝整个需求；可交付真正的 .sketch 供 Figma 导入，简明告知格式替代后按需求制作。若用户明确只接受 .fig、不接受替代格式，则如实说明限制，不擅自创建。',
@@ -22,9 +22,14 @@ export const CHAT_PROTOTYPE_RULES = [
   '导出文件是 .sketch，用户另存后直接拖入 Figma 文件列表或使用 Figma Import，无需安装插件、Sketch 软件或 MCP；不生成伪造 .fig。固定尺寸的预览布局会计算成静态坐标，不宣称原生 Figma Auto Layout。组件的各个状态另列静态画板；弹窗和 Tab 不转换为 Figma 原生交互/变体。基础跳转写入 Sketch flow 仍需在 Figma 核对；完整交互保留在 Canvas/HTML。必须简明说明导出限制。不能要求用户创建插件、编辑 manifest、运行脚本、提供 Token，也不能声称已在 Figma 中创建文件。',
   '精细视觉：fill/color/stroke 可用 #RRGGBB/#RRGGBBAA。shadows 数组含 x/y/blur/spread/color/inset；gradient 用 fromX/fromY/toX/toY（0～1）和有序 stops[{offset,color}]；letterSpacing 控制字距。vector 节点 points 为归一化 0～1 的 x/y，可带 inX/inY、outX/outY 贝塞尔控制点，closed=true 闭合；用真实矢量图标而不是表情或把进度条简化为整块文字按钮。clip=false 允许容器外阴影/装饰。',
   '动效：motions 为 targetId/trigger(enter|press|hover)/effect/duration/delay/distance/easing，支持 fade、slide-up/down/left/right、scale、grow-x/y、count-up。数字滚动仅用于含数字文字的 enter；时长为毫秒。动画只在 Canvas/保存的 HTML 运行，Sketch 保留相同静态终态，不宣称 Figma 原生动画。用户要求动效时必须实际提交 motions，不能把时长描述写成一个说明页面冒充动画。遵守系统减少动态效果。',
-  '仅给已有原型添加/调整动效时，先 get_ui_prototype 核对 artifactId 和节点 ID，再 animate_ui_prototype；此工具只改 motions，静态设计完全保留，不得改用 create_file 重绘并丢掉可编辑稿。用户明确要求重新设计静态界面时，才提交完整 create_ui_prototype；保留未修改页面、图标、进度条与 ID。',
   '修改已有原型时复用原型/节点 ID，提交完整新文档，保留未修改的页面和交互。不要只输出局部 JSON 补丁，也不要退回图片或普通 HTML。',
 ].join('\n');
+
+export const CHAT_PROTOTYPE_MOTION_RULES = [
+  '仅给已有原型添加/调整动效时，先 get_ui_prototype 核对 artifactId 和节点 ID，再 animate_ui_prototype；此工具只改 motions，静态设计完全保留，不得改用 create_file 重绘并丢掉可编辑稿。用户明确要求重新设计静态界面时，才提交完整 create_ui_prototype；保留未修改页面、图标、进度条与 ID。',
+].join('\n');
+
+export const CHAT_PROTOTYPE_RULES = [CHAT_PROTOTYPE_CREATION_RULES, CHAT_PROTOTYPE_MOTION_RULES].join('\n');
 
 export const PROTOTYPE_AUXILIARY_TOOLS = [
   {type:'function' as const,function:{name:'get_ui_prototype',description:'按 artifactId 读取当前对话已有可编辑原型的分页节点与实际动效。只读，不读任意文件；用真实节点 ID 添加动效，不能重绘静态设计。',parameters:{type:'object',additionalProperties:false,properties:{artifactId:{type:'string'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:80}},required:['artifactId']}}},

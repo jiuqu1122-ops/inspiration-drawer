@@ -12,7 +12,7 @@ export type ChatDocumentSource = { kind: 'generated' | 'project'; path: string; 
 type Preview = { kind: 'changes'; hunks: ChangeHunk[] } | { kind: 'pdf'; path: string } | { kind: 'markdown' | 'text'; content: string };
 type LoadState = { preview: Preview } | { error: string };
 
-const documentExtensions = new Set(['pdf', 'docx', 'md', 'markdown', 'txt']);
+const documentExtensions = new Set(['pdf', 'docx', 'pptx', 'ppt', 'md', 'markdown', 'txt']);
 export const canPreviewChatDocument = (name: string) => documentExtensions.has(name.match(/\.([^.\\/]+)$/)?.[1].toLowerCase() || '');
 const fileError = (reason: unknown, fallback: string) =>
   (typeof reason === 'string' ? reason : reason instanceof Error ? reason.message : '').trim() || fallback;

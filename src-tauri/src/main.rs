@@ -7415,6 +7415,10 @@ fn normalize_ai_reference_image_bytes(
     bytes: Vec<u8>,
     mime: String,
 ) -> Result<(Vec<u8>, String), String> {
+    if mime.eq_ignore_ascii_case("image/svg+xml") {
+        let png = rasterize_chat_svg(&bytes, 4096)?;
+        return normalize_ai_reference_image_bytes(png, "image/png".into());
+    }
     if !should_normalize_ai_reference_image(&mime, bytes.len()) {
         return Ok((bytes, mime));
     }
@@ -7467,6 +7471,29 @@ const CHAT_VISION_DIRECT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const CHAT_VISION_TARGET_BYTES: usize = 1536 * 1024;
 const CHAT_VISION_HARD_MAX_BYTES: usize = 3 * 1024 * 1024;
 
+fn rasterize_chat_svg(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>, String> {
+    use resvg::{tiny_skia, usvg};
+    use std::sync::{Arc, OnceLock};
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    let mut options = usvg::Options::default();
+    options.fontdb = FONTS.get_or_init(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    }).clone();
+    // The attachment is self-contained. Never read a path named inside the SVG.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = usvg::Tree::from_data(bytes, &options)
+        .map_err(|error| format!("无法读取 SVG 原图：{error}"))?;
+    let size = tree.size();
+    let scale = max_edge as f32 / size.width().max(size.height());
+    let w = (size.width() * scale).round().clamp(1.0, max_edge as f32) as u32;
+    let h = (size.height() * scale).round().clamp(1.0, max_edge as f32) as u32;
+    let mut image = tiny_skia::Pixmap::new(w, h).ok_or("无法创建 SVG 预览图")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut image.as_mut());
+    image.encode_png().map_err(|error| format!("无法导出 SVG 预览图：{error}"))
+}
+
 fn chat_vision_has_meaningful_alpha(image: &screenshots::image::DynamicImage) -> bool {
     image.to_rgba8().pixels().any(|pixel| pixel[3] < 250)
 }
@@ -7494,6 +7521,9 @@ fn prepare_chat_vision_image_bytes(
     bytes: Vec<u8>,
     mime: String,
 ) -> Result<(Vec<u8>, String, u32, u32), String> {
+    if mime.eq_ignore_ascii_case("image/svg+xml") {
+        return prepare_chat_vision_image_bytes(rasterize_chat_svg(&bytes, CHAT_VISION_MAX_EDGE)?, "image/png".into());
+    }
     let image = screenshots::image::load_from_memory(&bytes)
         .map_err(|error| format!("Chat Vision 图片读取失败：{error}"))?;
     let width = image.width();
@@ -7612,6 +7642,7 @@ fn clean_old_chat_vision_cache_files(cache_dir: &Path) {
 async fn prepare_chat_vision_image(
     app_handle: tauri::AppHandle,
     source: String,
+    svg: Option<bool>,
 ) -> Result<ChatVisionPreparedImage, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source = source.trim();
@@ -7630,6 +7661,7 @@ async fn prepare_chat_vision_image(
                 guess_mime_from_path(&path).to_string(),
             )
         };
+        let mime = if svg == Some(true) { "image/svg+xml".into() } else { mime };
         let (prepared, mime_type, width, height) = prepare_chat_vision_image_bytes(bytes, mime)?;
         let cache_dir = get_user_data_dir(&app_handle).join("chat-vision-cache");
         fs::create_dir_all(&cache_dir)
@@ -7662,6 +7694,18 @@ mod ai_reference_image_preparation_tests {
         CHAT_VISION_HARD_MAX_BYTES, CHAT_VISION_MAX_EDGE,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    #[test]
+    fn chat_vision_reads_svg_pixels_and_alpha() {
+        let (mime, svg) = super::decode_data_url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%204%202'%3E%3Crect%20width='2'%20height='2'%20fill='red'/%3E%3C/svg%3E").unwrap();
+        let (bytes, result, w, h) = prepare_chat_vision_image_bytes(svg.clone(), mime.clone()).unwrap();
+        assert_eq!((result.as_str(), w, h), ("image/png", CHAT_VISION_MAX_EDGE, CHAT_VISION_MAX_EDGE / 2));
+        let pixels = screenshots::image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(pixels.get_pixel(w / 4, h / 2).0, [255,0,0,255]);
+        assert_eq!(pixels.get_pixel(w - 2, h / 2).0[3], 0);
+        let (_, content_type) = normalize_ai_reference_image_bytes(svg, mime).unwrap();
+        assert_eq!(content_type, "image/png");
+    }
 
     #[test]
     fn normalizes_bmp_reference_images_to_jpeg() {
@@ -7803,6 +7847,9 @@ mod ai_reference_image_preparation_tests {
 
 fn decode_data_image(input: &str) -> Result<(Vec<u8>, String), String> {
     let value = input.trim();
+    if value.starts_with("data:image/svg+xml") {
+        return decode_data_url(value).map(|(mime, bytes)| (bytes, mime));
+    }
     let Some((header, payload)) = value.split_once(',') else {
         return Err("参考图不是 data URL".to_string());
     };
@@ -8782,15 +8829,7 @@ pub(crate) fn save_dropped_data_url_impl(
     file_name: &str,
     data_url: &str,
 ) -> Result<String, String> {
-    let comma_index = data_url
-        .find(',')
-        .ok_or_else(|| "invalid data url".to_string())?;
-    let encoded = &data_url[(comma_index + 1)..];
-
-    use base64::{engine::general_purpose, Engine as _};
-    let bytes = general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|e| e.to_string())?;
+    let (_, bytes) = decode_data_url(data_url)?;
 
     let uploads_dir = get_user_data_dir(&app_handle).join("uploads");
     fs::create_dir_all(&uploads_dir).map_err(|e| e.to_string())?;
@@ -11589,7 +11628,11 @@ async fn prepare_and_upload_wallet_reference(
 }
 
 fn prepare_wallet_reference_image_without_conversion(source: &str) -> Result<R2PreparedObject, String> {
-    let (content_type, bytes) = decode_data_url(source)?;
+    let (mut content_type, mut bytes) = decode_data_url(source)?;
+    if content_type == "image/svg+xml" {
+        bytes = rasterize_chat_svg(&bytes, 4096)?;
+        content_type = "image/png".into();
+    }
     let ext = match content_type.as_str() {
         "image/jpeg" => "jpg",
         "image/png" => "png",
@@ -13500,6 +13543,11 @@ fn save_mobile_bytes(
 }
 
 fn decode_data_url(data_url: &str) -> Result<(String, Vec<u8>), String> {
+    if data_url.starts_with("data:image/svg+xml") {
+        let parsed = data_url::DataUrl::process(data_url).map_err(|e| e.to_string())?;
+        let (bytes, _) = parsed.decode_to_vec().map_err(|e| e.to_string())?;
+        return Ok(("image/svg+xml".into(), bytes));
+    }
     let comma = data_url
         .find(',')
         .ok_or_else(|| "invalid data url".to_string())?;

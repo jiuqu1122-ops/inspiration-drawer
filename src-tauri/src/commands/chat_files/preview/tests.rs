@@ -158,7 +158,7 @@ fn packaged_docx_preview_converts_a_generated_file_without_changing_it() {
     )
     .unwrap();
     let input = PathBuf::from(&output.files[0].path);
-    let original = paths::snapshot(&input, MAX_DOCX_BYTES).unwrap();
+    let original = paths::snapshot(&input, MAX_OFFICE_BYTES).unwrap();
     let runner = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

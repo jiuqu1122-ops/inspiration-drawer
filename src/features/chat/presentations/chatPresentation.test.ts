@@ -3,6 +3,7 @@ import { canGenerateChatPresentationImages, CHAT_PRESENTATION_SCHEMA, CHAT_PRESE
 
 describe('Chat presentation intent', () => {
   it.each([
+    '赛车模拟器调研ppt', '流行色调研ppt', '作品集展示ppt（等下我给你几个作品）', '编织产品趋势调研ppt',
     '生成一份PPT',
     '生成PPT',
     '出ppt',

@@ -169,6 +169,7 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(harness.requests[0].messages).toContainEqual({ role: 'system', content: expect.stringContaining(guidance) });
     expect(executed()).toEqual([]);
     expect(lastAssistant().status).toBe('completed');
+    expect(JSON.stringify(harness.requests[0].messages)).not.toContain('先做逐页分镜');
   });
 
   it('resumes the original design brief after a text-only final and delivers the file in the same reply', async () => {
@@ -209,13 +210,13 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(fileCards()[0].format).toBe('pptx');
   });
 
-  it('uses existing research when the model overlooks the file tool after web search', async () => {
+  it.each(['当前会话中没有 create_file。', '已整理好资料，以下是产品调研要点。'])('uses existing research after a text-only ending: %s', async answer => {
     const runtime = desktopRuntime();
     harness.execute.mockImplementation(async name => name === 'web_search'
       ? { results: [{ title: 'Fixture product', url: 'https://example.org/product', content: 'Verified fixture source' }] }
       : fixtureFile);
     const search = { id: 'research', name: 'web_search', arguments: JSON.stringify({ query: 'fixture product' }) };
-    harness.replies.push({ content: '', toolCalls: [search] }, textReply('当前会话中没有 create_file。'),
+    harness.replies.push({ content: '', toolCalls: [search] }, textReply(answer),
       fileReply(), deckFinal());
     await runtime.sendMessage('搜索资料后做一份产品调研 PPT');
     expect(executed()).toEqual(['web_search', 'create_file']);
@@ -245,6 +246,14 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(lastAssistant().status).toBe('completed');
     expect(lastAssistant().toolCalls[0].status).toBe('completed');
     expect(lastAssistant().toolCalls[0].resultJson).toContain('fixture.pptx');
+  });
+
+  it('finishes a named research brief even if the first response only asks for an optional audience', async () => {
+    const runtime = useChatRuntime({ model: 'default', approvalMode: 'auto', productProfile: 'chat', executeTool: harness.execute });
+    harness.replies.push(textReply('这份材料适合哪类读者？'), fileReply(), deckFinal());
+    await runtime.sendMessage('空气净化器调研ppt');
+    expect(executed()).toEqual(['create_file']);
+    expect(fileCards()).toHaveLength(1);
   });
 
   it.each(['模拟器', '实车', '医疗设备'])('retains %s only in this conversation across clarification and 开始做吧', async answer => {

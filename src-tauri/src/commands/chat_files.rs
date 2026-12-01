@@ -655,12 +655,7 @@ fn create_file_in(
         if presentation.slides.is_empty() || presentation.slides.len() > 40 {
             return Err("PPT 需要 1～40 个页面，请减少页数或拆分文件".to_string());
         }
-        if presentation.slides.iter().any(|slide| {
-            slide
-                .image_attachment_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
-        }) {
+        if presentation.slides.iter().any(|slide| slide.image_ids().next().is_some()) {
             let conn = open_connection()?;
             resolve_presentation_images(&conn, &request.conversation_id, presentation)?
         } else {

@@ -1,3 +1,4 @@
+import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { getGeneratedMediaFromToolCall, type ChatToolExecutionContext } from '../model/chatTypes';
 import { resolvePresentationArtDirection } from './presentationArtDirection';
 
@@ -91,9 +92,9 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
   );
   if (!Array.isArray(presentation.slides) || !presentation.slides.length || presentation.slides.length > 40) throw new Error('PPT 需要 1～40 页，请拆分过长内容');
   const imageIds = new Set([
-    ...(context.currentUserAttachments || []).filter(item => item.type === 'image').map(item => item.id),
+    ...(context.currentUserAttachments || []).filter(item => item.type === 'image' || (item.type === 'file' && isChatSvg(item))).map(item => item.id),
     ...context.recentMessages.filter(message => message.conversationId === context.conversationId).flatMap(message => [
-      ...message.attachments.filter(item => item.type === 'image').map(item => item.id),
+      ...message.attachments.filter(item => item.type === 'image' || (item.type === 'file' && isChatSvg(item))).map(item => item.id),
       ...message.toolCalls.flatMap(getGeneratedMediaFromToolCall).filter(item => item.type === 'image').flatMap(item => [item.id, item.assetId || '']),
     ]),
   ].filter(Boolean));
@@ -102,6 +103,10 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     const slide = value as Record<string, unknown>;
     const id = String(slide.imageAttachmentId || '').trim();
     if (id && !imageIds.has(id)) throw new Error(`PPT 第 ${index + 1} 页图片 ID 不在当前会话已提供的附件或生成结果中，请重新附图；不能猜测路径或下载网址`);
+    if (slide.canvasImages != null && (!Array.isArray(slide.canvasImages) || slide.canvasImages.length > 6 || (slide.canvasImages.length && slide.layout !== 'canvas')
+      || slide.canvasImages.some(item => !item || !imageIds.has(item.imageAttachmentId)))) {
+      throw new Error('canvasImages 只能使用当前会话的图片 ID，在 canvas 中放入最多六张。');
+    }
     const textFields = [slide.body, slide.leftBody, slide.rightBody, slide.takeaway];
     if (textFields.some(containsUncondensedResearchDump)) {
       throw new Error(`PPT 第 ${index + 1} 页包含未提炼的检索原文。请先提炼 1 个结论、2～4 条证据和必要的来源，再把细节放入 notes；不要整段复制网页内容。`);
@@ -121,14 +126,44 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     for (const key of ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'takeaway', 'eyebrow', 'notes']) {
       if (key in cleaned) cleaned[key] = cleanSlideText(cleaned[key]);
     }
+    // Keep the source with its claim without letting a long address wrap onto another slide.
+    const citations = new Set<string>();
+    const compactCitation = (line: string) => line.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s，。；、）】<>]+)/gu,
+      (_match, label: string | undefined, linked: string | undefined, plain: string | undefined) => {
+        const url = (linked || plain || '').replace(/[).,;]+$/u, '');
+        try {
+          const host = new URL(url).hostname;
+          citations.add(url);
+          return label || host;
+        } catch { return _match; }
+      });
+    for (const key of ['body', 'leftBody', 'rightBody']) {
+      if (typeof cleaned[key] === 'string') cleaned[key] = compactCitation(cleaned[key] as string);
+    }
+    cleaned.bullets = (cleaned.bullets as string[]).map(compactCitation);
+    if (citations.size) {
+      const notes = typeof cleaned.notes === 'string' ? cleaned.notes : '';
+      cleaned.notes = [notes, ...[...citations].filter(url => !notes.includes(url))].filter(Boolean).join('\n');
+    }
     if (slide.layout === 'canvas') {
       const elements = cleaned.elements as Array<Record<string, unknown>>;
       if (elements.some(element => element.kind === 'text' && !/^#[0-9a-f]{6}$/i.test(String(element.color || '')))) throw new Error(`PPT 第 ${index + 1} 页 canvas 的每个文字图元需要显式 color，保证与背景对比。`);
       const text = elements.filter(element => element.kind === 'text').map(element => String(element.text || '')).join('\n');
       if (!text.includes(String(slide.title || '').trim())) throw new Error(`PPT 第 ${index + 1} 页 canvas 需要用 text 图元显示本页标题，自行安排位置；不自动叠加模板标题。`);
-      if (id || (Array.isArray(cleaned.items) && cleaned.items.length) || (Array.isArray(cleaned.bullets) && cleaned.bullets.length)
+      const frame = slide.imageFrame as Record<string, number> | undefined;
+      if (Boolean(id) !== Boolean(frame) || (frame && (!['x','y','width','height'].every(key => Number.isFinite(frame[key]))
+        || frame.x < 0 || frame.y < 0 || frame.width <= 0 || frame.height <= 0 || frame.x + frame.width > 100 || frame.y + frame.height > 100))) {
+        throw new Error('canvas 图片需要真实 imageAttachmentId 和页内百分比 imageFrame。');
+      }
+      // A model may repeat canvas text in the corresponding template metadata.
+      // Remove only exact duplicates that are already drawn.
+      const drawnText = new Set(elements.filter(element => element.kind === 'text').map(element => String(element.text || '').trim()));
+      for (const key of ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway']) {
+        if (typeof cleaned[key] === 'string' && drawnText.has(String(cleaned[key]).trim())) delete cleaned[key];
+      }
+      if ((Array.isArray(cleaned.items) && cleaned.items.length) || (Array.isArray(cleaned.bullets) && cleaned.bullets.length)
         || ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway'].some(key => typeof cleaned[key] === 'string' && String(cleaned[key]).trim())) {
-        throw new Error(`PPT 第 ${index + 1} 页 canvas 请把所有可见文字写入 text 图元；不要同时提供模板正文、items 或图片。图片页可选 image-left/image-right。`);
+        throw new Error(`PPT 第 ${index + 1} 页 canvas 请把所有可见文字写入 text 图元；模板正文与 items 仅用于标准版式。`);
       }
     }
     return cleaned;

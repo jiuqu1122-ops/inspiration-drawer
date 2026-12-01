@@ -14,6 +14,12 @@ describe('presentation request binding', () => {
     expect(JSON.stringify(result)).not.toContain('C:/private');
     expect(result).toMatchObject({ format: 'pptx', presentation: { slides: [{ imageAttachmentId: 'image-1', bullets: [] }] } });
   });
+  it('keeps page-level sources in speaker notes with a readable attribution on the slide', () => {
+    const result = preparePresentationFileRequest({ ...args(), presentation: {title:'课题', slides:[{
+      title:'证据', layout:'content',body:'第一手资料 [产品手册](https://example.org/long/manual) 可查。', notes:'原有说明',
+    }]} }, context);
+    expect(result).toMatchObject({presentation:{slides:[{body:'第一手资料 产品手册 可查。',notes:'原有说明\nhttps://example.org/long/manual'}]}});
+  });
   it('does not invent visuals when no images are supplied', () => {
     expect(preparePresentationFileRequest(args(), { ...context, currentUserAttachments: [] })).toMatchObject({ presentation: { slides: [{ imageAttachmentId: null }] } });
   });
@@ -68,6 +74,16 @@ describe('presentation style normalization', () => {
     const elements = [{ kind: 'text', x: 12, y: 72, width: 60, height: 15, text: 'Custom title', fontSize: 32, color: '#FFFFFF' }, { kind: 'rect', x: 0, y: 0, width: 100, height: 12, fill: '#C85335' }];
     const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', designStyle: 'custom', theme: 'dark', slides: [{ layout: 'canvas', title: 'Custom title', elements }] } }, context);
     expect(result).toMatchObject({ presentation: { designStyle: 'custom', theme: 'dark', slides: [{ layout: 'canvas', title: 'Custom title', elements }] } });
+  });
+  it('keeps a drawn canvas subtitle once when the model also repeats it in metadata', () => {
+    const elements = ['Start here', 'Study detail'].map((text, i) => ({
+      kind: 'text', x: 5, y: 5 + i * 20, width: 65, height: 15, text, color: '#111111',
+    }));
+    const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck',
+      slides: [{ layout: 'canvas', title: 'Start here', subtitle: 'Study detail', elements }] } }, context);
+    const slide = (result.presentation as { slides: Record<string, unknown>[] }).slides[0];
+    expect(slide).not.toHaveProperty('subtitle');
+    expect(slide.elements).toEqual(expect.arrayContaining([expect.objectContaining({ text: 'Study detail' })]));
   });
   it('rejects an invisible title or silently discarded body in a freeform page', () => {
     const slide = { layout: 'canvas', title: 'Visible', elements: [{ kind: 'text', text: 'Other', color: '#111111', x: 5, y: 5, width: 60, height: 20 }] };

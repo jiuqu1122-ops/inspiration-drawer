@@ -68,6 +68,7 @@ const STOPPED: &str = "DSH 会话已停止；不会重试";
 const TOO_LARGE: &str = "DSH 数据超过大小限制；不会重试";
 const NOT_PENDING: &str = "没有匹配的待处理 DSH 工具调用";
 const USED: &str = "DSH 请求标识已使用；不会重复执行";
+const STATE_DIRECTORY_FAILED: &str = "无法创建聊天运行目录，请检查应用数据目录是否可写。";
 const ADMISSION_DB: &str = "dsh-turn-admissions.sqlite3";
 const ADMISSION_FAILED: &str = "无法确认本地 DSH 防重记录；本次未启动";
 
@@ -634,10 +635,8 @@ enum WorkerFrame {
     },
     // Never surface a child's arbitrary error text or interpret it as a result.
     Error {
-        #[serde(rename = "requestId")]
-        _request_id: String,
-        #[serde(rename = "error")]
-        _error: String,
+        request_id: String,
+        error: String,
     },
 }
 type Frames<'a> = Pin<Box<dyn Stream<Item = Result<WorkerFrame, String>> + Send + 'a>>;
@@ -680,7 +679,17 @@ async fn next_frame(frames: &mut Frames<'_>, id: &str, round: u32) -> Result<Wor
             request_id, round, ..
         }
         | WorkerFrame::Done { request_id, round } => (request_id, *round),
-        WorkerFrame::Error { .. } => return Err("DSH 进程报告失败；不会重试".into()),
+        WorkerFrame::Error { request_id, error } => {
+            if request_id != id {
+                return Err(BAD_FRAME.into());
+            }
+            return Err(match error.as_str() {
+                "Turn time budget exceeded" => "本轮已达到 60 分钟运行上限。",
+                "Missing desktop runtime module" => "桌面对话组件缺少依赖文件，请修复安装或更新客户端。",
+                "Invalid tool arguments JSON" => "模型返回的工具参数格式有误，工具调用已停止。",
+                _ => "DSH 进程报告失败；不会重试",
+            }.into());
+        }
     };
     if frame_id != id || n != round {
         return Err(BAD_FRAME.into());
@@ -1375,14 +1384,11 @@ where
             let pending = turn.book.scoped(&turn.session, &turn.id, |live| Ok(std::mem::take(&mut live.steering)))?;
             if !pending.is_empty() {
                 let steering: Vec<_> = pending.iter().map(|(_, text)| json!({"role":"user", "content": text})).collect();
-                let original_length = next_request.messages.len();
                 next_request.messages.extend(steering.iter().cloned());
-                if check_history(&next_request).is_ok() {
-                    request.messages.extend(steering);
-                    steering_ids.extend(pending.into_iter().map(|(id, _)| id));
-                } else {
-                    next_request.messages.truncate(original_length);
-                }
+                consolidate_tool_history(&mut next_request.messages, continuation_start);
+                check_history(&next_request).map_err(|_| "追加需求超过本轮上下文容量，本轮已停止。请缩短内容或减少附件后重新发送。".to_owned())?;
+                request.messages.extend(steering);
+                steering_ids.extend(pending.into_iter().map(|(id, _)| id));
             }
         }
         let root = turn.id.clone();
@@ -1410,12 +1416,19 @@ where
         // Deliver every transportable settlement, even when an abort crossed a late
         // success, a tool is invalid, or the worker dies before acknowledging.
         // Journal ACK belongs to the UI *after* persisting this exact receipt.
-        emit(json!({"type":"round", "requestId":turn.id, "round":round, "result":&result}))?;
+        let continuation = if aborted.is_none() && result.tool_calls.is_empty() {
+            continue_for_steering(turn)
+        } else {
+            Ok(false)
+        };
+        let mut event = json!({"type":"round", "requestId":turn.id, "round":round, "result":&result});
+        if matches!(continuation, Ok(true)) { event["continueWithSteering"] = json!(true); }
+        emit(event)?;
         if let Some(reason) = aborted {
             return Err(reason);
         }
         check_receipt(&result, &offered_tools(&request)?, &mut call_ids)?;
-        let continue_with_steering = result.tool_calls.is_empty() && continue_for_steering(turn)?;
+        let continue_with_steering = continuation?;
         let mut frame = json!({"type":"result", "requestId":turn.id, "round":round, "result":&result});
         if continue_with_steering { frame["continueWithSteering"] = json!(true); }
         write_frame(
@@ -1496,7 +1509,7 @@ fn turn_runtime(app: &AppHandle) -> Option<std::path::PathBuf> {
         Some(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("resources")
-                .join(super::RUNTIME),
+                .join(super::DEVELOPMENT_RUNTIME),
         )
         .filter(bundled)
     });
@@ -1528,10 +1541,13 @@ impl Turn<'_> {
         directory: PathBuf,
         runtime: &Path,
     ) -> Result<tokio::process::Child, String> {
+        if !directory.is_absolute() {
+            return Err(ADMISSION_FAILED.into());
+        }
         let root = self.id.clone();
         let state_directory = tokio::task::spawn_blocking(move || {
             let state_directory = directory.join("dsh-turn-state");
-            std::fs::create_dir_all(&state_directory).map_err(|_| "无法创建聊天运行目录，请检查应用数据目录是否可写。")?;
+            std::fs::create_dir_all(&state_directory).map_err(|_| STATE_DIRECTORY_FAILED)?;
             claim_root(&directory, &root)?;
             Ok::<_, String>(state_directory)
         })

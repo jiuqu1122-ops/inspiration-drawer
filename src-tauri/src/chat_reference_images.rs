@@ -27,11 +27,23 @@ fn page_images(html: &str, base: &Url, limit: usize) -> Vec<Candidate> {
             "meta[property='og:image'],meta[name='twitter:image']",
             "content",
         ),
-        ("main img[src],article img[src]", "src"),
+        ("main picture source[srcset],article picture source[srcset],main img[srcset],article img[srcset]", "srcset"),
+        ("img[data-srcset],source[data-srcset]", "data-srcset"),
+        ("img[data-src]", "data-src"),
+        ("main img[src],article img[src],picture img[src],img[itemprop='image']", "src"),
     ] {
         for node in doc.select(selector).unwrap() {
             let attrs = node.attributes.borrow();
-            let Some(url) = attrs.get(key).and_then(|v| page_url(v, Some(base)).ok()) else {
+            let Some(raw) = attrs.get(key) else { continue; };
+            let candidate = if key.ends_with("srcset") {
+                raw.split(',').filter_map(|item| {
+                    let mut fields = item.split_whitespace();
+                    let link = fields.next()?;
+                    let size = fields.next().unwrap_or("1").trim_end_matches(['w', 'x']).parse::<f32>().unwrap_or(1.);
+                    Some((link, size))
+                }).max_by(|a, b| a.1.total_cmp(&b.1)).map(|entry| entry.0).unwrap_or("")
+            } else { raw };
+            let Some(url) = page_url(candidate, Some(base)).ok() else {
                 continue;
             };
             if !seen.insert(url.to_string()) {
@@ -224,11 +236,18 @@ pub(crate) async fn collect_chat_reference_images(
     if source_urls.is_empty() {
         hits = commons(query.trim(), count).await?;
     } else {
+        let mut groups = Vec::new();
         for page in source_urls {
-            match source_page(&page, count).await {
-                Ok(found) => hits.extend(found),
+            match source_page(&page, (count + 3).min(12)).await {
+                Ok(found) => groups.push(found.into_iter()),
                 Err(error) => reason = error,
             }
+        }
+        // Take the lead image from each source before collecting alternate views.
+        loop {
+            let n = hits.len();
+            hits.extend(groups.iter_mut().filter_map(Iterator::next));
+            if hits.len() == n { break; }
         }
     }
     let mut saved = Vec::new();

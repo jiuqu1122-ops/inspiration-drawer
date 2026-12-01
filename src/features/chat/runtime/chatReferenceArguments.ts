@@ -6,11 +6,19 @@ export const resolveChatReferenceArguments = (input: {
   currentImageAttachments: ChatAttachment[];
   availableImageAttachments?: ChatAttachment[];
   latestGenerated?: ChatGeneratedMedia;
+  referencedTarget?: 'selected' | 'ambiguous';
 }) => {
   if (!['generate_image', 'generate_image_variants', 'edit_image'].includes(input.toolName)) {
     return { ...input.args };
   }
   const args = { ...input.args };
+  if (input.referencedTarget === 'ambiguous') throw new Error('尚未选定唯一的历史图片，请先确认要修改哪张。');
+  if (input.referencedTarget === 'selected') {
+    const paths = input.currentImageAttachments.map(item => item.path);
+    if (args.useAttachedImages === false || (Array.isArray(args.referenceImages) && args.referenceImages.some(path => !paths.includes(String(path))))) {
+      throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
+    }
+  }
   if (args.useAttachedImages === false) return args;
   const explicitReferenceImages = Array.isArray(args.referenceImages)
     ? args.referenceImages.map(String).map(value => value.trim()).filter(Boolean)

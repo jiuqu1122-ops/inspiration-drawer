@@ -67,6 +67,10 @@ pub struct ChatPresentationSlide {
     #[serde(default)]
     pub image_attachment_id: Option<String>,
     #[serde(default)]
+    pub image_frame: Option<PresentationImageFrame>,
+    #[serde(default)]
+    pub canvas_images: Option<Vec<CanvasImage>>,
+    #[serde(default)]
     pub image_caption: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
@@ -80,6 +84,36 @@ pub struct ChatPresentationSlide {
     pub background_color: Option<String>,
     #[serde(default, deserialize_with = "null_elements")]
     pub elements: Vec<PresentationElement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresentationImageFrame { x: f64, y: f64, width: f64, height: f64 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasImage {
+    pub image_attachment_id: String,
+    pub frame: PresentationImageFrame,
+    pub alt: Option<String>,
+}
+
+impl ChatPresentationSlide {
+    pub fn image_ids(&self) -> impl Iterator<Item = &str> {
+        self.image_attachment_id.as_deref().into_iter().chain(self.canvas_images.iter().flatten().map(|image| image.image_attachment_id.as_str()))
+    }
+}
+
+impl PresentationImageFrame {
+    fn inside_page(&self) -> bool {
+        [self.x, self.y, self.width, self.height].into_iter().all(f64::is_finite)
+            && self.x >= 0. && self.y >= 0. && self.width > 0. && self.height > 0.
+            && self.x + self.width <= 100. && self.y + self.height <= 100.
+    }
+
+    fn area(&self) -> Rect {
+        Rect { x: (self.x * SLIDE_W as f64 / 100.).round() as i64, y: (self.y * SLIDE_H as f64 / 100.).round() as i64,
+            w: (self.width * SLIDE_W as f64 / 100.).round() as i64, h: (self.height * SLIDE_H as f64 / 100.).round() as i64 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,13 +512,24 @@ fn validate_model(p: &ChatPresentation) -> Result<Palette, String> {
     for (i, s) in p.slides.iter().enumerate() {
         let prefix = format!("Slide {}", i + 1);
         let layout = Layout::parse(s.layout.as_deref()).map_err(|e| format!("{prefix}: {e}"))?;
+        if let Some(images) = &s.canvas_images {
+            if !images.is_empty() && (layout != Layout::Canvas || images.len() > 6 || images.iter().any(|item| item.image_attachment_id.trim().is_empty() || !item.frame.inside_page())) {
+                return Err(format!("{prefix}: canvasImages require trusted image IDs and at most six frames within slide bounds"));
+            }
+        }
+        if let Some(frame) = &s.image_frame {
+            if s.image_attachment_id.is_none() || !frame.inside_page() {
+                return Err(format!("{prefix}: imageFrame requires an image within slide bounds"));
+            }
+        }
         if layout == Layout::Canvas {
+            if s.image_attachment_id.is_some() && s.image_frame.is_none() { return Err(format!("{prefix}: canvas image requires imageFrame")); }
             if !s.elements.iter().any(|element| element.kind == "text" && element.text.as_deref().is_some_and(|text| text.contains(s.title.trim()))) {
                 return Err(format!("{prefix}: canvas requires a text element containing the slide title; no automatic title is added"));
             }
             if !s.items.is_empty() || !s.bullets.is_empty() || [
                 &s.subtitle, &s.body, &s.left_title, &s.left_body, &s.right_title, &s.right_body,
-                &s.eyebrow, &s.takeaway, &s.image_attachment_id,
+                &s.eyebrow, &s.takeaway,
             ].into_iter().flatten().any(|value| !value.trim().is_empty()) {
                 return Err(format!("{prefix}: canvas visible content must use elements; do not mix automatic body, items or image fields"));
             }
@@ -1466,6 +1511,16 @@ fn plan_presentation(
         } else {
             choose_layout(s, source)
         };
+        for id in s.image_ids() {
+            if media_indices.contains_key(id) { continue; }
+            let image = images.get(id).ok_or_else(|| format!("{label}: requested imageAttachmentId is not present in trusted image map"))?;
+            let extension = validate_image(image).map_err(|e| format!("{label}: {e}"))?;
+            image_bytes += image.bytes.len();
+            if image_bytes > MAX_TOTAL_IMAGE_BYTES { return Err("Presentation exceeds 100 MiB of unique embedded images".into()); }
+            media_indices.insert(id, plan.media.len());
+            plan.media.push(Media { id: id.to_owned(), extension });
+        }
+        let image_index = s.image_attachment_id.as_deref().map(|id| media_indices[id]);
         if layout == Layout::Canvas {
             if plan.pages.len() >= MAX_OUTPUT_SLIDES { return Err(format!("Presentation exceeds {MAX_OUTPUT_SLIDES} output slides")); }
             plan.pages.push(Page {
@@ -1474,35 +1529,12 @@ fn plan_presentation(
                 body_pt: 22, body_line_pt: 28, body_gap_pt: 0,
                 left_rect: rect(0.0, 0.0, 0.0, 0.0), right_rect: rect(0.0, 0.0, 0.0, 0.0),
                 elements: s.elements.clone(), left: Vec::new(), right: Vec::new(),
-                image_index: None, caption: Vec::new(), notes: s.notes.clone(),
+                image_index, caption: Vec::new(), notes: s.notes.clone(),
                 eyebrow: Vec::new(), takeaway: Vec::new(), items: Vec::new(),
                 background_color: s.background_color.as_deref().map(normalize_color).transpose()?,
             });
             continue;
         }
-        let image_index = if let Some(id) = s.image_attachment_id.as_deref() {
-            let image = images.get(id).ok_or_else(|| {
-                format!("{label}: requested imageAttachmentId is not present in trusted image map")
-            })?;
-            if let Some(&idx) = media_indices.get(id) {
-                Some(idx)
-            } else {
-                let extension = validate_image(image).map_err(|e| format!("{label}: {e}"))?;
-                image_bytes += image.bytes.len();
-                if image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                    return Err("Presentation exceeds 100 MiB of unique embedded images".into());
-                }
-                let idx = plan.media.len();
-                plan.media.push(Media {
-                    id: id.to_owned(),
-                    extension,
-                });
-                media_indices.insert(id, idx);
-                Some(idx)
-            }
-        } else {
-            None
-        };
         let has_image = image_index.is_some();
         let normalized;
         let s = if layout == Layout::Comparison {
@@ -1972,8 +2004,8 @@ fn contained(box_rect: Rect, width: u32, height: u32) -> Rect {
     }
 }
 
-fn picture(id: u32, r: Rect, description: &str) -> String {
-    format!("<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"Embedded image\" descr=\"{}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", escape(description), xfrm(r))
+fn picture(id: u32, relationship: usize, r: Rect, description: &str) -> String {
+    format!("<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"Embedded image\" descr=\"{}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId{relationship}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", escape(description), xfrm(r))
 }
 
 fn native_shape(
@@ -2409,6 +2441,15 @@ fn slide_xml(
         let mut output = xml_root("sld");
         let background = page.background_color.as_deref().unwrap_or(palette.background);
         write!(output, "<p:cSld name=\"{}\"><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{background}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>{}", escape(&presentation.slides[page.source].title), group_tree()).unwrap();
+        let source = &presentation.slides[page.source];
+        if let (Some(idx), Some(frame)) = (page.image_index, &source.image_frame) {
+            let image = &images[&plan.media[idx].id];
+            output.push_str(&picture(2, 2, contained(frame.area(), image.width, image.height), source.image_caption.as_deref().unwrap_or(&source.title)));
+        }
+        for (i, item) in source.canvas_images.iter().flatten().enumerate() {
+            let image = &images[&item.image_attachment_id];
+            output.push_str(&picture(4 + i as u32, 4 + i, contained(item.frame.area(), image.width, image.height), item.alt.as_deref().unwrap_or("")));
+        }
         output.push_str(&render_elements(&page.elements, 1000));
         output.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
         return output;
@@ -2441,8 +2482,7 @@ fn slide_xml(
     ));
     let mut id = 20;
     if !matches!(page.layout, Layout::Cover | Layout::Section)
-        || presentation.slides[page.source].elements.is_empty()
-        || has_image
+        || (presentation.slides[page.source].elements.is_empty() && !has_image)
     {
         draw_page_motif(&mut s, page, plan, palette, &mut id);
     }
@@ -2651,13 +2691,10 @@ fn slide_xml(
     }
     if let Some(idx) = page.image_index {
         let image = &images[&plan.media[idx].id];
-        let area = picture_rect(
-            page.layout,
-            !page.caption.is_empty(),
-            !page.takeaway.is_empty(),
-        );
+        let area = presentation.slides[page.source].image_frame.as_ref().map(PresentationImageFrame::area)
+            .unwrap_or_else(|| picture_rect(page.layout, !page.caption.is_empty(), !page.takeaway.is_empty()));
         s.push_str(&picture(
-            id,
+            id, 2,
             contained(area, image.width, image.height),
             &page.caption.join(" "),
         ));
@@ -3117,6 +3154,10 @@ fn package<W: Write + std::io::Seek>(
                 "image",
                 &format!("../media/image{}.{}", idx + 1, plan.media[idx].extension),
             ));
+        }
+        for (i, item) in p.slides[page.source].canvas_images.iter().flatten().enumerate() {
+            let idx = plan.media.iter().position(|media| media.id == item.image_attachment_id).expect("validated canvas image");
+            rels.push(relationship(&format!("rId{}", 4 + i), "image", &format!("../media/image{}.{}", idx + 1, plan.media[idx].extension)));
         }
         if let Some(text) = &page.notes {
             rels.push(relationship(
@@ -3821,6 +3862,39 @@ mod tests {
         assert!(plan_presentation(&p, &HashMap::new()).unwrap_err().contains("canvas"));
     }
 
+    #[test]
+    fn canvas_embeds_an_editable_original_inside_the_authored_frame() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"canvas", "title":"Gallery", "imageAttachmentId":"photo",
+            "imageFrame":{"x":40,"y":0,"width":60,"height":100},
+            "canvasImages":[{"imageAttachmentId":"photo","frame":{"x":0,"y":40,"width":35,"height":55},"alt":"Detail"}],
+            "elements":[{"kind":"text","x":3,"y":10,"width":32,"height":20,"text":"Gallery","fontSize":26,"color":"#111111"}]
+        })).unwrap()];
+        let images = HashMap::from([("photo".into(), png())]);
+        let (plan, parts) = archive(&p, &images);
+        verify_package(&parts);
+        assert_eq!(plan.media.len(), 1);
+        let xml = part(&parts, "ppt/slides/slide1.xml");
+        assert_eq!(xml.matches("<p:pic>").count(), 2);
+        assert!(part(&parts, "ppt/slides/_rels/slide1.xml.rels").contains("rId4"));
+        assert!(xml.find("<p:pic>").unwrap() < xml.find("Gallery</a:t>").unwrap());
+        p.slides[0].image_frame.as_mut().unwrap().width = 70.;
+        assert!(plan_presentation(&p, &images).unwrap_err().contains("bounds"));
+    }
+
+    #[test]
+    fn a_cover_can_use_an_explicit_image_frame_alongside_its_text() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"cover", "title":"Simulator", "subtitle":"Fit and feedback",
+            "imageAttachmentId":"photo", "imageFrame":{"x":55,"y":18,"width":40,"height":62}
+        })).unwrap()];
+        let (_, parts) = archive(&p, &HashMap::from([("photo".into(), png())]));
+        verify_package(&parts);
+        let xml = part(&parts, "ppt/slides/slide1.xml");
+        assert!(xml.contains("<p:pic>") && xml.contains("Fit and feedback"));
+    }
     #[test]
     fn canvas_rejects_invisible_or_clipped_titles_instead_of_silently_losing_content() {
         let mut p = deck(); p.slides = vec![serde_json::from_value(serde_json::json!({

@@ -115,6 +115,42 @@ describe('DSH Channel turn', () => {
     expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['desktop_dsh_turn', 'agent_ack_wallet_task', 'desktop_dsh_tool_result', 'desktop_dsh_tool_result', 'agent_ack_wallet_task']);
   });
 
+  it('settles a text round once and waits for its accepted supplement even when the final invoke arrives first', async () => {
+    const ipc = simulatedIpc();
+    const onSteering = vi.fn();
+    const turn = ipc.start({ onSteering });
+    const first = { ...roundFrame(1, receipt(requestId)), continueWithSteering: true };
+    const final = receipt('supplement-reply');
+    ipc.native.resolve(final);
+    await flush();
+    ipc.send(first);
+    ipc.send(first);
+    ipc.send({ type: 'steering', ...scope, round: 2, ids: ['addendum'] });
+    ipc.send(roundFrame(2, final));
+    expect(await turn).toEqual(final);
+    expect(onSteering).toHaveBeenCalledExactlyOnceWith(['addendum'], 2);
+    expect(ipc.onRound.mock.calls.map(([r, n]) => [r.requestId, n])).toEqual([[requestId, 1], [final.requestId, 2]]);
+    expect(ipc.ack).toHaveBeenCalledTimes(2);
+    expect(ipc.onTool).not.toHaveBeenCalled();
+  });
+
+  it('identifies the stage and field without exposing malformed provider data', async () => {
+    const ipc = simulatedIpc();
+    const turn = ipc.start();
+    ipc.send({ ...roundFrame(1, receipt(requestId)), result: { ...receipt(requestId), usage: 'private diagnostic' } });
+    await expect(turn).rejects.toThrow(/^DSH turn: 第 1 轮模型回执：模型回执的用量字段格式异常$/);
+    expect(ipc.ack).not.toHaveBeenCalled();
+  });
+
+  it('rejects a continuation without a native steering receipt', async () => {
+    const ipc = simulatedIpc();
+    const turn = ipc.start({ onSteering: vi.fn() });
+    ipc.send({ ...roundFrame(1, receipt(requestId)), continueWithSteering: true });
+    ipc.send(roundFrame(2, receipt('unexpected', image)));
+    await expect(turn).rejects.toThrow('missing steering receipt');
+    expect(ipc.onTool).not.toHaveBeenCalled();
+  });
+
   it('passes a serializable Tauri Channel and respects its packet order, not native arrival order', async () => {
     const ipc = simulatedIpc(); const turn = ipc.start();
     const envelope = invocations('desktop_dsh_turn')[0];
@@ -738,7 +774,7 @@ describe('DSH cancellation and transport failures', () => {
 
   it('settles on a hung native transport even without an AbortSignal', async () => {
     vi.useFakeTimers(); const ipc = simulatedIpc(); const turn = ipc.start();
-    const failed = expect(turn).rejects.toThrow(/timed out/);
+    const failed = expect(turn).rejects.toThrow(/60 分钟运行上限/);
     await vi.runAllTimersAsync(); await failed;
     expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope); expect(invocations('desktop_dsh_turn')).toHaveLength(1);
   });

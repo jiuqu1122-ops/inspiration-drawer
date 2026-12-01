@@ -191,17 +191,19 @@ if(process.env.DRAWER_QA_PROJECTION_PROBE) {
       assert(!terminal.error.includes(summary));
     });
   });
-  test('16 paid rounds, 64 real tool receipts, then step 17 accepts local text only',opts,async t=>{
-    for(const paid of [false,true]) await t.test(paid?'reject a result at step 17':'free step 17',async t=>{
+  test('a long turn accepts only the committed local summary after its terminal tool',opts,async t=>{
+    for(const paid of [false,true]) await t.test(paid?'reject another paid result':'complete locally',async t=>{
       const act=name(),p=await launch(t,[user(text())],{tools:[act,'finish_task']}),summary=text();
-      for(let round=1;round<=16;round++){
+      const finalToolRound=20;
+      for(let round=1;round<=finalToolRound;round++){
         await p.provider(round);
-        const calls=Array.from({length:4},(_,i)=>call(round===16 && i===3?'finish_task':act));
+        const calls=Array.from({length:4},(_,i)=>call(round===finalToolRound && i===3?'finish_task':act));
         p.result(round,answer(calls));for(const c of calls){await p.tool(round,c);p.receipt(round,c,c.name==='finish_task'?{summary}:0);}
       }
-      await p.provider(17);
-      if(paid){p.result(17,answer([],text()));await p.end(false,17,/budget/);}
-      else {p.send(local(17,summary));await p.end(true,17);}
+      const finalRound=finalToolRound+1;
+      await p.provider(finalRound);
+      if(paid){p.result(finalRound,answer([],text()));await p.end(false,finalRound,/paid result after successful terminal tool/);}
+      else {p.send(local(finalRound,summary));await p.end(true,finalRound);}
     });
   });
 }

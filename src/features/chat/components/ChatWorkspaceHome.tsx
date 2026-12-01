@@ -126,7 +126,7 @@ function WorkspaceHomeBody({ conversationId, projectPath, permission, planning, 
     const token = ++generation.current;
     setError('');
     const name = path.split(/[\\/]/u).pop() || path;
-    if (canPreviewChatDocument(name) && (onPreviewDocument || /\.(?:pdf|docx)$/iu.test(name))) {
+    if (canPreviewChatDocument(name) && (onPreviewDocument || /\.(?:pdf|docx|pptx?)$/iu.test(name))) {
       setBusy(false);
       setInspected(undefined);
       if (onPreviewDocument) onPreviewDocument({ kind: 'project', path, name });
