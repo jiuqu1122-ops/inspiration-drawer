@@ -16,6 +16,17 @@ function written(id: string, args: Args, actualName: string, toolName = writer):
     resultJson: JSON.stringify({ files: [{ id, name: actualName, path: `/fixture/${id}/${actualName}` }] }),
   };
 }
+it('allows a corrected presentation after distinct pre-write slide validation errors', () => {
+  const args = { fileName: 'study.pptx', format: 'pptx', presentation: { title: 'fixed' } };
+  const failures = ['Slide 3 takeaway exceeds its space', 'Error: PPT 第 1 页 canvas 标题缺失'].map((error, i) => ({
+    ...written(String(i), { ...args, presentation: { title: String(i) } }, 'study.pptx'),
+    status: 'error' as const, resultJson: JSON.stringify({ error }),
+  }));
+  expect(admitLocalFile(writer, args, failures)).toBeUndefined();
+  expect(() => admitLocalFile(writer, { ...args, presentation: { title: '0' } }, failures)).toThrow('上限');
+  expect(() => admitLocalFile(writer, args, [...failures, ...failures])).toThrow('上限');
+  expect(() => admitLocalFile(writer, args, [failures[0], { ...failures[1], resultJson: '{"error":"write interrupted"}' }])).toThrow('上限');
+});
 const definition = (name: string) => ({ function: { name, description: 'fixture', parameters: {
   type: 'object', properties: { fileName: { type: 'string' } }, required: ['fileName'],
 } } });
