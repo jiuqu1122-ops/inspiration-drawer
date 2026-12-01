@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ChatAttachment } from '../model/chatTypes';
 import { estimateDataUrlBytes, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 import { formatReferenceUploadError } from '../../referenceUploadError';
+import { isChatSvg } from './chatLocalFileAttachments';
 
 export const CHAT_VISION_UPLOAD_CONCURRENCY = 2;
 
@@ -69,7 +70,9 @@ export const createChatVisionAttachmentResolver = (options: {
   const completed = new Map<string, ChatVisionAttachmentResolution>();
 
   const resolveSource = async (attachment: ChatAttachment, source: string): Promise<ChatVisionAttachmentResolution> => {
-    if (/^https:\/\//i.test(source) && !/^https:\/\/asset\.localhost(?=[:/]|$)/i.test(source)) {
+    const svg = isChatSvg({ ...attachment, path: source });
+    const remote = /^https:\/\//i.test(source) && !/^https:\/\/asset\.localhost(?=[:/]|$)/i.test(source);
+    if (remote && !svg) {
       return {
         attachmentId: attachment.id,
         url: source,
@@ -77,7 +80,7 @@ export const createChatVisionAttachmentResolver = (options: {
         inline: false,
       };
     }
-    if (/^data:image\//i.test(source) && estimateDataUrlBytes(source) <= MAX_INLINE_VISION_BYTES) {
+    if (!svg && /^data:image\//i.test(source) && estimateDataUrlBytes(source) <= MAX_INLINE_VISION_BYTES) {
       return {
         attachmentId: attachment.id,
         url: source,
@@ -87,7 +90,10 @@ export const createChatVisionAttachmentResolver = (options: {
     }
     let failureStage: 'prepare' | 'upload' = 'prepare';
     try {
-      const prepared = await invokeCommand('prepare_chat_vision_image', { source }) as PreparedVisionImage;
+      const localSource = remote && svg
+        ? await invokeCommand('cache_web_image', { url: source, name: 'chat-reference.svg' })
+        : source;
+      const prepared = await invokeCommand('prepare_chat_vision_image', { source: localSource, ...(svg ? { svg: true } : {}) }) as PreparedVisionImage;
       failureStage = 'upload';
       try {
         const uploaded = await invokeCommand('upload_wallet_reference_images', {

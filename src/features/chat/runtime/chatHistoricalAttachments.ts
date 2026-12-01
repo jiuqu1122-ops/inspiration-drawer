@@ -1,4 +1,5 @@
-import { getGeneratedMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
+import { isChatSvg } from '../attachments/chatLocalFileAttachments';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import {
   explicitlyResetsVisualContext,
@@ -25,13 +26,18 @@ const CURRENT_IMAGE_REFERENCE_ONLY = /^(?=.{1,100}$)(?:(?:这|这些)是|这里�
 const HISTORICAL_VISUAL_REFERENCE = /(?:(?:按|照|根据|基于|依照).{0,8}(?:你|你们|助手)?(?:刚才|之前|前面|上面|先前)?(?:的)?(?:想法|建议|分析|判断|方案|方向|思路|结论)|(?:这个|这款|这些|这组|上述|前述|原来(?:的)?|当前(?:的)?|刚才(?:的)?|之前(?:的)?|前面(?:的)?)(?:产品|物体|对象|主体|设计|外观|造型|结构|图片|图像|图|方案|方向|版本|角色|人物|场景|页面|海报|包装|作品)|(?:它|它们|该产品|该设计|该对象|该主体).{0,18}(?:生成|制作|处理|修改|优化|调整|改进|换|改|做|出图|渲染|设计|分析|评价)|(?:保持|保留|沿用|延续|不要改变|别改变).{0,18}(?:原|之前|刚才|产品|对象|主体|造型|结构|比例|视角|构图|风格))/i;
 
 export function imageAttachments(message: ChatMessage): ChatVisionAttachment[] {
-  if (message.role === 'user') return message.attachments.filter(item => item.type === 'image' && item.path.trim());
+  if (message.role === 'user') return message.attachments.filter(item => item.path.trim() && (item.type === 'image' || (item.type === 'file' && isChatSvg(item)))).map(item => ({ ...item, type: 'image' }));
   if (message.role !== 'assistant') return [];
-  return message.toolCalls.filter(call => call.status === 'completed').flatMap(call =>
-    getGeneratedMediaFromToolCall(call).filter(media => media.type === 'image').map(media => ({
-      id: media.id, messageId: message.id, type: 'image', path: media.path || media.url!,
+  return message.toolCalls.filter(call => call.status === 'completed').flatMap(call => [
+    ...getGeneratedMediaFromToolCall(call).filter(media => media.type === 'image').map(media => ({
+      id: media.id, messageId: message.id, type: 'image' as const, path: media.path || media.url!,
       thumbnailPath: media.thumbnail, createdAt: message.createdAt, generated: true,
-    })));
+    })),
+    ...getGeneratedFilesFromToolCall(call).filter(file => file.format === 'svg' || isChatSvg(file)).map(file => ({
+      id: file.id, messageId: message.id, type: 'image' as const, path: file.path, mimeType: 'image/svg+xml',
+      createdAt: message.createdAt, generated: true,
+    })),
+  ]);
 }
 
 // Retain the newest groups within the vision budget, in the order the user saw them.
@@ -115,7 +121,34 @@ export type ChatImageAttachmentSelection = {
   sourceMessage?: ChatMessage;
   reusedFromHistory: boolean;
   toolIntentText: string;
+  referencedTarget?: 'selected' | 'ambiguous';
 };
+
+const confirmsProposal = /^(?:好的?[，, ]*)?(?:确认(?:修改|执行|生成)?|确定(?:修改)?|是的?|对(?:的)?|可以|好(?:的)?|没问题|就这样(?:改|做)?|就按(?:这个|你说的|刚才说的)(?:改|做|来)?|按你说的(?:改|做)|go ahead|yes|confirmed|ok(?:ay)?)[。.!！\s]*$/i;
+const generatedNumbers = (text: string) => [...new Set(Array.from(
+  text.matchAll(/历史生成图(?:片)?\s*[#＃]?\s*([1-9]\d*|[一二三四五六七八九])|第\s*([1-9]\d*|[一二三四五六七八九])\s*张(?:历史)?生成图/gu),
+  match => Number(match[1] || match[2]) || '一二三四五六七八九'.indexOf(match[1] || match[2]) + 1,
+).filter(Boolean))];
+
+function resolveGeneratedTarget(turn: ChatMessage[], current: ChatMessage, images: ChatVisionAttachment[]): ChatImageAttachmentSelection | undefined {
+  const previous = turn[turn.length - 2];
+  if (!previous || previous.role !== 'assistant' || explicitlyResetsVisualContext(current.content)) return;
+  const confirming = confirmsProposal.test(current.content.trim());
+  const proposal = confirming ? previous.content.split(/(?:请确认|是否(?:要)?|要不要|would you like to)/i).pop()!.trim() : current.content;
+  const ordinals = generatedNumbers(proposal);
+  if (!ordinals.length) return;
+  const available = previous.visionGeneratedIds ?? collectTurnImages(turn.slice(0, -2)).images.filter(image => image.generated).map(image => image.id);
+  const selected = ordinals.map(n => {
+    const source = images.find(image => image.id === available[n - 1]);
+    return source && { ...source, generatedOrdinal: n };
+  }).filter((item): item is NonNullable<typeof item> => !!item);
+  // A confirmation of alternatives or a reference outside the loaded history has no default edit target.
+  if (selected.length !== ordinals.length || (confirming && selected.length !== 1)) return {
+    referencedTarget: 'ambiguous', attachments: [], visionAttachments: selected, reusedFromHistory: true, toolIntentText: current.content,
+  };
+  return { referencedTarget: 'selected', attachments: selected, visionAttachments: selected, sourceMessage: turn.find(m => m.id === selected[0].messageId),
+    reusedFromHistory: true, toolIntentText: confirming ? [proposal, current.content].join('\n') : current.content };
+}
 
 export const selectChatImageAttachments = (
   messages: ChatMessage[],
@@ -147,6 +180,8 @@ export const selectChatImageAttachments = (
       toolIntentText: [...recentUserContext, currentUserText.trim()].filter(Boolean).join('\n'),
     };
   }
+  const target = resolveGeneratedTarget(turn, currentUser, visionAttachments);
+  if (target) return target;
   if (!sourceMessage || (!isHistoricalImageContinuation(currentUserText) && !followsBatchPlanRevision(turn, currentUser))) {
     return { attachments: [], visionAttachments, reusedFromHistory: visionAttachments.length > 0, toolIntentText: currentUserText };
   }

@@ -109,15 +109,15 @@ export const buildWebSearchTurnInstruction = (
         ? `RHINO_WEB_SEARCH_DECISION_V1: ${normalizedCount} distinct web search(es) completed; ${remainingSearches} remain. Judge whether the sources already suffice for the actual Rhino task. If they do, stop searching and continue modeling; if not, issue only a genuinely new query.`
         : 'Search limit reached. Continue the Rhino task using available evidence; state uncertainty instead of inventing external facts.'
     : normalizedCount === 0
-      ? `需要实时信息、核实来源或用户明确要求搜索时，按需调用 web_search。普通问答可直接回答，尊重用户要求离线的指令。每次用 queries 提交最多 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组，每条用户消息最多 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组。每批返回后先判断是否已取得用户要的结果，够用就直接回答。证据不足时只搜索仍缺的内容，换关键词或来源，优先读取原文。`
+      ? `需要实时信息、核实来源或用户明确要求搜索时，按需调用 web_search。普通问答可直接回答，尊重用户要求离线的指令。每次用 queries 提交最多 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组，每条用户消息最多 ${MAX_WEB_SEARCH_QUERIES_PER_TURN} 组。每批返回后先判断是否已取得用户要的结果，已有足够证据就结束搜索。证据不足时只搜索仍缺的内容，换关键词或来源，优先读取原文。`
       : remainingSearches > 0
-        ? `\u672c\u8f6e\u5df2\u5b8c\u6210 ${normalizedCount} \u6b21\u4e0d\u540c\u5173\u952e\u8bcd\u7684\u8054\u7f51\u641c\u7d22\uff0c\u6700\u591a\u8fd8\u53ef\u4f7f\u7528 ${remainingSearches} \u6b21\u3002\u7ed3\u679c\u8db3\u591f\u65f6\u76f4\u63a5\u56de\u7b54\uff1b\u4ec5\u5728\u8d44\u6599\u660e\u663e\u4e0d\u8db3\u65f6\u6362\u7528\u4e0d\u540c\u5173\u952e\u8bcd\uff0c\u7981\u6b62\u91cd\u590d\u539f\u5173\u952e\u8bcd\u3002`
-        : '\u672c\u8f6e\u8054\u7f51\u641c\u7d22\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u57fa\u4e8e\u5df2\u53d6\u5f97\u8d44\u6599\u76f4\u63a5\u5b8c\u6210\u56de\u7b54\uff0c\u4e0d\u8981\u58f0\u79f0\u65e0\u6cd5\u56de\u7b54\u3002';
+        ? `本轮已完成 ${normalizedCount} 组不同的联网搜索，还可使用 ${remainingSearches} 组。只针对证据缺口补查。`
+        : '本轮联网搜索额度已用完。基于已有来源处理，标明仍缺的证据。';
   return [
     `\u5f53\u524d\u672c\u5730\u65e5\u671f\u662f ${currentDate}\u3002\u89e3\u6790\u201c\u4eca\u5929\u3001\u6628\u5929\u3001\u6700\u8fd1\u201d\u7b49\u76f8\u5bf9\u65e5\u671f\u65f6\u5fc5\u987b\u4ee5\u6b64\u4e3a\u51c6\uff0c\u5e76\u628a\u5177\u4f53\u65e5\u671f\u5199\u5165\u641c\u7d22\u8bcd\u3002`,
     searchInstruction,
     options.semanticDecision
       ? 'If web search was used, synthesize relevant findings into the Rhino task and cite the sources. If not, do not imply that external research was performed.'
-      : '使用了搜索结果时，综合来源内容并用 Markdown 链接标注。未搜索时直接回答。',
+      : '使用了搜索结果时，综合来源内容并用 Markdown 链接标注。用户只需答复时直接回答；若还要求文件或其他成果，沿用已有资料完成交付，按实际回执说明结果。',
   ].join('\n');
 };

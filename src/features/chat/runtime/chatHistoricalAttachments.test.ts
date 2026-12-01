@@ -25,6 +25,32 @@ const message = (
 });
 
 describe('historical Chat image attachments', () => {
+  it.each([true, false])('resolves the proposed packaging revision with or without saved visual numbering (%s)', saved => {
+    const media: ChatMessage = { ...message('gallery', '', [], 2), role: 'assistant', toolCalls: [{
+      id: 'render', messageId: 'gallery', createdAt: 2, status: 'completed', toolName: 'generate_image',
+      argumentsJson: '{}', resultJson: JSON.stringify({ media: ['keyboard','other','package'].map(id => ({id,path:id+'.png'})) }),
+    }] };
+    const previous: ChatMessage = { ...message('proposal','历史生成图1是键盘。请确认：是否改最后那张蓝白包装展开图（历史生成图3）？',[],4),
+      role: 'assistant', visionGeneratedIds: saved ? ['other','keyboard','package'] : undefined };
+    const yes = message('yes','确认修改',[],5);
+    const turn = [media, message('request','请修改包装',[],3), previous, yes];
+    const selection = selectChatImageAttachments(turn,yes.content);
+    expect(selection.visionAttachments.map(i=>[i.id,i.generatedOrdinal])).toEqual([['package',3]]);
+    expect(selection.attachments.map(i=>i.path)).toEqual(['package.png']);
+    previous.content = '请确认历史生成图1还是历史生成图3？';
+    expect(selectChatImageAttachments(turn,yes.content).attachments).toEqual([]);
+    expect(selectChatImageAttachments([...turn.slice(0,-1), {...yes,content:'改历史生成图1'}],'改历史生成图1').attachments[0].id).toBe(saved?'other':'keyboard');
+  });
+  it('reads archived file-type SVGs and generated SVG originals as images', () => {
+    const input = message('file','附件',['mascot.svg'],1);
+    input.attachments[0].type = 'file';
+    const generated: ChatMessage = {...message('result','',[],2),role:'assistant', toolCalls:[{
+      id:'svgcall',messageId:'result',createdAt:2,status:'completed',toolName:'create_svg',argumentsJson:'{}',
+      resultJson:JSON.stringify({files:[{format:'svg',path:'concept.svg'}]}),
+    }]};
+    const next = message('more','看这两张图',[],3);
+    expect(selectChatImageAttachments([input,generated,next],next.content).visionAttachments.map(i=>[i.type,i.path])).toEqual([['image','mascot.svg'],['image','concept.svg']]);
+  });
   it('keeps uploads and successful generated originals available for an ordinary question across text turns', () => {
     const original = message('source', '录音室', ['ref.png'], 1);
     const generated: ChatMessage = { ...message('result', '', [], 2), role: 'assistant', toolCalls: [{

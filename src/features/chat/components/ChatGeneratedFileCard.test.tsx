@@ -48,7 +48,7 @@ describe('生成文件交付行', () => {
     const svg = render('svg',{svgSource:'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="4"/></svg>'});
     expect(svg).toContain('放大预览 SVG'); expect(svg).toContain('预览 SVG 矢量图');
   });
-  it.each(['pdf', 'DOCX', 'md', 'markdown', 'txt'])('为 %s 提供文档预览，缺少回调时仍可打开原文件', format => {
+  it.each(['pdf', 'DOCX', 'PPTX', 'ppt', 'md', 'markdown', 'txt'])('为 %s 提供文档预览，缺少回调时仍可打开原文件', format => {
     expect(render(format, {}, undefined, vi.fn())).toContain('title="预览文档"');
     expect(render(format)).toContain('title="打开文件"');
   });

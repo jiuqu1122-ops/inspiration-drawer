@@ -30,6 +30,14 @@ export const needsPresentationDeliveryRecovery = (input: {
   return !/(?:[?？]|(?:请|需要|先|能否).{0,12}(?:确认|选择|补充|说明)|(?:确认|明确).{0,12}(?:范围|对象|场景|受众))/i.test(input.content);
 };
 
+/** A title with an identifiable research subject is enough to begin desk research. */
+export const isNamedResearchDeck = (text: string) => {
+  const title = text.trim().match(/^([^，。！？?！\n（）()]{1,72}?)(?:调研|研究|趋势分析|竞品分析)\s*(?:pptx?|powerpoint|演示文稿|幻灯片)[。.!！\s]*$/i)?.[1];
+  if (!title) return false;
+  const subject = title.replace(/^(?:(?:请|帮我|给我|直接|制作|生成|做|一份|一个|关于)\s*)+/, '').trim();
+  return subject.length > 0 && !/^(?:产品|工业|设计|行业|市场|专题|趋势|用户|竞品|的|\s)+$/.test(subject);
+};
+
 const CONTINUE_PRESENTATION = /^(?:好的?[，,]?\s*)?(?:可以|继续|开始|开始做吧?|做吧|按这个(?:来|做)|就这样|导出吧?|生成吧?|给我文件|ok(?:ay)?|go ahead|continue)[。.!！\s]*$/i;
 const CLARIFICATION_QUESTION = /[?？]|(?:请|需要|先|能否).{0,12}(?:确认|选择|补充|说明)/i;
 const NEW_TASK_OR_CANCELLATION = /(?:换个话题|另外|帮我|麻烦|取消|先别|先不|别做|不要做|不用做|写一封|生成一张|做一个|写个|don['’]t|do not|cancel|instead|\b(?:write|generate|create|make)\b)/i;
@@ -45,6 +53,17 @@ export const resolvePresentationTurnText = (text: string, messages: ChatMessage[
     && (isShortVisualFollowup(text) || isVisualRevisionFollowup(text))
     && !/(?:生成|制作|画|render|generate).{0,16}(?:图片|海报|视频|一张图|image|poster|video)/i.test(text));
   if (direct && !exportFollowup) return text;
+  const startsAfterAssets = /(?:现在|可以|你)?开始(?:做|制作|整理)(?:吧|了)?/.test(text)
+    && history.slice(-6).some(m => m.role === 'user' && m.attachments?.length);
+  if (startsAfterAssets) {
+    const assetTurns: string[] = [];
+    for (const message of [...history].reverse()) {
+      if (message.role !== 'user') continue;
+      if (isChatPresentationRequest(message.content)) return [message.content, ...assetTurns.reverse(), text].join('\n');
+      if (!message.attachments?.length) break;
+      assetTurns.push(message.content);
+    }
+  }
   if (!exportFollowup && !revision && !CONTINUE_PRESENTATION.test(text.trim())) return direct ? text : null;
   const replies: string[] = [];
   for (let index = history.length - 1; index >= 0; index--) {

@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 const MAX_TEXT_BYTES: u64 = 512 * 1024;
-const MAX_DOCX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OFFICE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 64;
@@ -46,7 +46,7 @@ pub enum DocumentPreview {
 #[derive(Clone, Copy)]
 enum Format {
     Pdf,
-    Docx,
+    Office(&'static str),
     Markdown,
     Text,
 }
@@ -59,17 +59,19 @@ impl Format {
             .unwrap_or_default();
         match ext.to_ascii_lowercase().as_str() {
             "pdf" => Ok(Self::Pdf),
-            "docx" => Ok(Self::Docx),
+            "docx" => Ok(Self::Office("docx")),
+            "pptx" => Ok(Self::Office("pptx")),
+            "ppt" => Ok(Self::Office("ppt")),
             "md" | "markdown" => Ok(Self::Markdown),
             "txt" => Ok(Self::Text),
-            _ => Err("文档预览支持 PDF、DOCX、Markdown 和 TXT".into()),
+            _ => Err("文档预览支持 PDF、DOCX、PPTX、PPT、Markdown 和 TXT".into()),
         }
     }
 
     fn limit(self) -> u64 {
         match self {
             Self::Pdf => MAX_PDF_BYTES,
-            Self::Docx => MAX_DOCX_BYTES,
+            Self::Office(_) => MAX_OFFICE_BYTES,
             Self::Markdown | Self::Text => MAX_TEXT_BYTES,
         }
     }
@@ -272,11 +274,11 @@ fn publish_pdf(
 
 async fn convert_office(runtime: &Path, extension: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let valid = match extension {
-        "docx" => bytes.starts_with(b"PK\x03\x04"),
+        "docx" | "pptx" => bytes.starts_with(b"PK\x03\x04"),
         "doc" | "ppt" => bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
         _ => false,
     };
-    if bytes.len() as u64 > MAX_DOCX_BYTES || !valid {
+    if bytes.len() as u64 > MAX_OFFICE_BYTES || !valid {
         return Err("不是有效的 Office 文件，或文件超过本地转换上限。".into());
     }
     const UNAVAILABLE: &str = "本机暂未提供 Office 预览组件";
@@ -346,7 +348,7 @@ async fn convert_office(runtime: &Path, extension: &str, bytes: Vec<u8>) -> Resu
     };
     let pdf = tokio::time::timeout(Duration::from_secs(50), exchange)
         .await
-        .map_err(|_| "DOCX 预览转换超时")??;
+        .map_err(|_| "Office 文档预览转换超时")??;
     verify_pdf(&pdf)?;
     Ok(pdf)
 }
@@ -434,10 +436,10 @@ pub async fn chat_preview_document(
     let pdf = match kind {
         Format::Text | Format::Markdown => return text_result(kind, bytes),
         Format::Pdf => bytes,
-        Format::Docx => {
+        Format::Office(extension) => {
             let runtime =
-                desktop_harness::runtime_path(&app).ok_or("本机暂未提供 DOCX 预览组件")?;
-            convert_office(&runtime, "docx", bytes).await?
+                desktop_harness::runtime_path(&app).ok_or("本机暂未提供 Office 预览组件")?;
+            convert_office(&runtime, extension, bytes).await?
         }
     };
     publish_preview_pdf(&app, &conversation_id, pdf).await

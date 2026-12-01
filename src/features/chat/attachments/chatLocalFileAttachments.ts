@@ -17,6 +17,7 @@ export const CHAT_LOCAL_PATH_DROP_EVENT = 'inspiration-chat-local-path-drop';
 export type ChatLocalAttachmentType = 'image' | 'workflow' | 'file';
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
+  svg: 'image/svg+xml',
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -94,6 +95,12 @@ export const getChatAttachmentMimeType = (path: string) => {
   return IMAGE_MIME_TYPES[extension]
     || (extension === 'workflow' || extension === 'canvas' ? 'application/json' : FILE_MIME_TYPES[extension] || 'application/octet-stream');
 };
+
+export const isChatSvg = (attachment: Pick<PendingChatAttachment, 'path' | 'mimeType' | 'metadataJson'>) =>
+  attachment.mimeType?.split(';')[0].toLowerCase() === 'image/svg+xml'
+  || /^data:image\/svg\+xml[;,]/i.test(attachment.path)
+  || getExtension(attachment.path) === 'svg'
+  || getExtension(chatLocalAttachmentName(attachment)) === 'svg';
 
 export const chatLocalAttachmentName = (attachment: Pick<PendingChatAttachment, 'path' | 'metadataJson'>) => {
   try {

@@ -69,7 +69,7 @@ fn resolve_image_path(conn: &Connection, conversation: &str, id: &str) -> Result
         );
     }
     let attachment: Option<String> = conn.query_row(
-        "SELECT a.path FROM chat_attachments a JOIN chat_messages m ON m.id = a.message_id WHERE a.id = ?1 AND m.conversation_id = ?2 AND a.type = 'image' LIMIT 1",
+        "SELECT a.path FROM chat_attachments a JOIN chat_messages m ON m.id = a.message_id WHERE a.id = ?1 AND m.conversation_id = ?2 AND (a.type = 'image' OR (a.type = 'file' AND lower(a.path) LIKE '%.svg')) LIMIT 1",
         params![id, conversation], |row| row.get(0),
     ).optional().map_err(|error| format!("读取 PPT 图片附件失败：{error}"))?;
     if let Some(path) = attachment {
@@ -112,6 +112,17 @@ fn load_local_image(path: &Path) -> Result<PresentationImage, String> {
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
         return Err("PPT 单张原图不能超过 20MB".to_string());
+    }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        let mut source = Vec::new();
+        file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut source).map_err(|e| e.to_string())?;
+        if source.len() as u64 > MAX_SOURCE_BYTES {
+            return Err("PPT 单张原图不能超过 20MB".into());
+        }
+        let bytes = crate::rasterize_chat_svg(&source, MAX_IMAGE_EDGE)?;
+        let (width, height) = Reader::with_format(Cursor::new(&bytes), image::ImageFormat::Png)
+            .into_dimensions().map_err(|e| e.to_string())?;
+        return Ok(PresentationImage { bytes, extension: "png".into(), width, height });
     }
     let reader = Reader::new(BufReader::new(&file))
         .with_guessed_format()
@@ -186,15 +197,7 @@ pub fn resolve_presentation_images(
     let mut seen = HashSet::new();
     let mut images = HashMap::new();
     let mut total = 0;
-    for slide in &presentation.slides {
-        let Some(id) = slide
-            .image_attachment_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
+    for id in presentation.slides.iter().flat_map(|slide| slide.image_ids()) {
         if !seen.insert(id.to_string()) {
             continue;
         }
@@ -291,6 +294,18 @@ mod tests {
         assert!(result.height > 0);
         assert!(result.bytes.starts_with(b"\x89PNG"));
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn embeds_svg_from_an_archived_attachment_in_its_own_conversation() {
+        let conn = database();
+        let path = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        std::fs::write(path.path(), br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><circle r="5"/></svg>"#).unwrap();
+        conn.execute("INSERT INTO chat_attachments VALUES ('vector','m1','file',?1)", [path.path().to_str().unwrap()]).unwrap();
+        let resolved = resolve_image_path(&conn, "current", "vector").unwrap();
+        assert!(resolve_image_path(&conn, "private-other", "vector").is_err());
+        let picture = load_local_image(Path::new(&resolved)).unwrap();
+        assert_eq!((picture.width, picture.height), (1920, 960));
+        assert_eq!(picture.extension, "png");
     }
     #[test]
     fn fails_invalid_or_missing_bytes_instead_of_creating_blank_pictures() {

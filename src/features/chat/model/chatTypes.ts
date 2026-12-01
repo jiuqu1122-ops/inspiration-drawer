@@ -40,7 +40,7 @@ export type ChatAttachment = {
   createdAt: number;
 };
 
-export type ChatVisionAttachment = ChatAttachment & { generated?: boolean };
+export type ChatVisionAttachment = ChatAttachment & { generated?: boolean; generatedOrdinal?: number };
 
 export type ChatToolCall = {
   id: string;
@@ -102,6 +102,7 @@ export type ChatMessage = {
   reasoning?: string;
   reasoningStatus?: ChatReasoningStatus;
   thinkingSteps?: ChatThinkingStep[];
+  visionGeneratedIds?: string[];
   generationStartedAt?: number;
   generationCompletedAt?: number;
   reasoningStartedAt?: number;
@@ -125,6 +126,8 @@ export type ChatSummary = {
   summary: string;
   throughMessageId?: string | null;
   updatedAt: number;
+  /** Derived from the conversation's saved tool receipts up to the summary boundary. */
+  interruptedSearchSources?: Array<{ title: string; url: string; content: string }>;
 };
 
 export type ChatMessagePage = {
@@ -228,13 +231,13 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
   const files = Array.isArray((parsed as Record<string, unknown>).files)
     ? (parsed as Record<string, unknown>).files as unknown[]
     : [];
-  return files.flatMap(value => {
+  return files.flatMap((value, index) => {
     if (!value || typeof value !== 'object') return [];
     const file = value as Record<string, unknown>;
     const path = String(file.path || '').trim();
     if (!path) return [];
     return [{
-      id: String(file.id || createChatId('generated-file')),
+      id: String(file.id || (call.id + ':file:' + index)),
       name: String(file.name || 'AI 生成文件'),
       path,
       previewPath: call.toolName === 'rhino_headless_export' && typeof file.previewPath === 'string' ? file.previewPath : undefined,

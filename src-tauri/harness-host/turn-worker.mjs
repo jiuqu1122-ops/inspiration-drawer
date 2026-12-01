@@ -1,6 +1,6 @@
 // One NDJSON connection, one in-memory DSH turn. Only Rust builds or executes wallet requests.
 import { createHash } from 'node:crypto';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod'; // already locked in the host runtime
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -17,7 +17,7 @@ const LIMITS = Object.freeze({
   callsPerRound: 64, argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
   childBytes: 32 * 1024,
   frameBytes: 16 * MiB, totalBytes: 64 * MiB,
-  timeoutMs: 30 * 60_000, flushMs: 4000,
+  timeoutMs: 60 * 60_000, flushMs: 4000,
 });
 const ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 class TurnError extends Error {}
@@ -608,7 +608,8 @@ export async function runTurnWorker(input, output, overrides, stateRoot) {
     check(!reader.hasPartial(), 'Unfinished frame at end of turn');
     terminal = { type: 'done', requestId: port.requestId, round };
   } catch (error) {
-    port.fail(error);
+    const missingModule = error?.code === 'ERR_MODULE_NOT_FOUND' || error?.code === 'MODULE_NOT_FOUND';
+    port.fail(missingModule ? new TurnError('Missing desktop runtime module') : error);
     terminal = { type: 'error', requestId: port.requestId ?? '', error: port.signal.reason.message };
   } finally {
     reader.stop();
@@ -630,7 +631,7 @@ export async function runTurnWorker(input, output, overrides, stateRoot) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main) {
   const args = process.argv.slice(2);
   const validArgs = args.length === 0 || (args.length === 2 && args[0] === '--delegation-state' && args[1]);
   try { process.exitCode = validArgs && await runTurnWorker(process.stdin, process.stdout, undefined, args[1]) ? 0 : 1; }

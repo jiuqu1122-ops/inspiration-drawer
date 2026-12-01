@@ -1374,14 +1374,11 @@ fn merge_openai_responses_output(
 }
 
 fn openai_usage_value(parsed: &Value) -> Option<&Value> {
-    parsed
-        .get("usage")
-        .or_else(|| {
-            parsed
-                .get("response")
-                .and_then(|response| response.get("usage"))
-        })
-        .filter(|value| !value.is_null())
+    // Token counters are optional metadata. An upstream scalar must not replace
+    // valid streamed counters or invalidate a settled answer.
+    parsed.get("usage").filter(|usage| usage.is_object()).or_else(|| {
+        parsed.get("response")?.get("usage").filter(|usage| usage.is_object())
+    })
 }
 
 fn json_value_kind(value: &Value) -> &'static str {
@@ -2420,6 +2417,11 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(4)
         );
+        for invalid in [json!(null), json!("unknown"), json!(5), json!([])] {
+            assert!(openai_usage_value(&json!({ "usage": invalid })).is_none());
+            let nested = json!({ "usage": invalid, "response": { "usage": { "output_tokens": 8 } } });
+            assert_eq!(openai_usage_value(&nested), nested.pointer("/response/usage"));
+        }
         let responses = json!({ "response": { "usage": { "output_tokens": 8 } } });
         assert_eq!(
             openai_usage_value(&responses),

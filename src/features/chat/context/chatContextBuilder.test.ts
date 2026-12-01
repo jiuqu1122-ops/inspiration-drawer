@@ -3,7 +3,8 @@ import { designMemory, type DesignMemorySnapshot } from '../../designMemory/stor
 import { DESIGN_MEMORY_CONTEXT_RULE } from '../../designMemory/context';
 import type { ChatMessage } from '../model/chatTypes';
 import { CHAT_PRESENTATION_SYSTEM_RULES } from '../presentations/chatPresentation';
-import { buildChatContext, GENERAL_CHAT_SYSTEM_PROMPT } from './chatContextBuilder';
+import { buildChatContext, buildSummaryRequestMessages, chatToolGuidance, GENERAL_CHAT_SYSTEM_PROMPT } from './chatContextBuilder';
+import { isChatSummaryTurn } from './chatSearchArchive';
 import { selectRecentMessagesForBudget } from './chatContextBudget';
 import { readRhinoModelingSkillResource } from '../../rhino/rhinoProductModelingKnowledge';
 
@@ -25,6 +26,71 @@ const message = (
 });
 
 describe('Chat context builder', () => {
+  it('projects guidance from the final tools and deck delivery scope', () => {
+    expect(chatToolGuidance(new Set())).toBe('');
+    const restricted = chatToolGuidance(new Set(['enhance_video', 'web_search']));
+    expect(restricted).toContain('enhance_video');
+    expect(restricted).not.toMatch(/enhance_image|fuse_images|create_file|create_agent/);
+    expect(chatToolGuidance(new Set(['create_file']), false)).not.toContain('先做逐页分镜');
+    expect(chatToolGuidance(new Set(['create_file']), true)).toContain('先做逐页分镜');
+  });
+
+  it.each(['error', 'cancelled'] as const)('resumes a %s search with only its completed reads, including after compaction', async status => {
+    const request = message('message-1', 'user', '收集资料');
+    const search = {
+      id: 'dsh-r1-t1-read', messageId: 'message-2', toolName: 'web_search', status: 'completed' as const,
+      createdAt: 2, argumentsJson: '{"query":"产品"}',
+      resultJson: JSON.stringify({ results: Array.from({ length: 5 }, (_, i) => ({ title: '产品资料', url: 'https://example.com/source' + i, content: '已读取正文'.repeat(400) })) }),
+    };
+    const interrupted = message('message-2', 'assistant', status === 'cancelled' ? '' : '报错占位', {
+      status, toolCalls: [search, { ...search, id: 'failed', status: 'error' },
+        { ...search, id: 'write', toolName: 'create_file' }],
+    });
+    for (const text of ['继续', '那三篇放到一张表里', '剩下的按原计划来', 'finish it from those sources', '先停一下', '换个话题']) {
+      const latest = message('message-3', 'user', text);
+      for (const boundary of [undefined, interrupted.id]) {
+        const context = await buildChatContext({ messages: [request, interrupted, latest], latestUserMessage: latest,
+          summary: boundary ? { conversationId: latest.conversationId, throughMessageId: boundary, summary: '收集资料', updatedAt: 2 } : undefined });
+        expect(context.filter(row => row.role === 'tool').map(row => row.tool_call_id)).toEqual(boundary ? [] : [search.id]);
+        expect(context[context.length - 1]).toEqual({ role: 'user', content: text });
+        const evidence = context.find(row => JSON.stringify(row.content).includes('https://example.com/source0'));
+        expect(evidence?.role).toBe(boundary ? 'assistant' : 'tool');
+        expect(evidence?.content).toContain('已读取正文');
+        expect(context.some(row => row.content === '报错占位')).toBe(false);
+      }
+    }
+  });
+
+  it.each(['error', 'cancelled'] as const)('keeps original search excerpts ten messages after a %s turn, across compaction and reload', async status => {
+    const sources = ['csv', 'tomllib'].map(topic => ({ title: topic, url: 'https://docs.example/' + topic, content: '原始摘录-' + topic }));
+    const call = { id: 'read', messageId: 'interrupted', toolName: 'web_search', status: 'completed' as const, createdAt: 2, argumentsJson: '{}',
+      resultJson: JSON.stringify({ results: [...sources, { title: '仅有索引', url: 'https://index.example/', readStatus: 'discovery_only', content: '未读页面' }] }) };
+    const interrupted = message('interrupted', 'assistant', '错误占位', { status, toolCalls: [
+      call, { ...call, id: 'write', toolName: 'create_file', resultJson: '"无关写入"' },
+      { ...call, id: 'failed', status: 'error', resultJson: '"工具错误"' },
+    ] });
+    const later = Array.from({length: 10}, (_, i) => message('later' + i, i % 2 ? 'assistant' : 'user', '稍后确定排版。'));
+    const history = [message('q', 'user', '查资料'), interrupted, ...later];
+    const archived = history.filter(isChatSummaryTurn).slice(0, -4);
+    const summaryInput = buildSummaryRequestMessages(null, archived)[1].content;
+    expect(summaryInput).toContain('原始摘录-csv');
+    expect(summaryInput).toContain(sources[1].url);
+    expect(summaryInput).not.toMatch(/未读页面|错误占位|无关写入|工具错误/);
+    const summary = { conversationId: interrupted.conversationId, summary: '讨论了排版。', throughMessageId: archived[archived.length - 1].id, updatedAt: 10 };
+    const latest = message('latest', 'user', '把那些资料整理成表格。');
+    for (const pagedOut of [false, true]) {
+      const context = await buildChatContext({ messages: [...(pagedOut ? later.slice(-4) : history), latest], latestUserMessage: latest,
+        summary: pagedOut ? {...summary, interruptedSearchSources: sources} : summary });
+      expect(context[context.length - 1]).toEqual({ role: 'user', content: latest.content });
+      const payload = JSON.stringify(context);
+      for (const source of sources) {
+        expect(payload.split(source.url)).toHaveLength(2);
+        expect(payload).toContain(source.content);
+      }
+      expect(payload).not.toMatch(/未读页面|错误占位|无关写入|工具错误/);
+    }
+  });
+
   it('keeps the preceding request and visible answer after a tool-heavy turn', async () => {
     const original = message('message-1', 'user', '把桌宠插件适配到灵感harness。');
     const reply = message('message-2', 'assistant', '当前支持主题，完整适配还需要透明置顶窗口。', {
@@ -102,8 +168,8 @@ describe('Chat context builder', () => {
     });
     expect(context[0]).toEqual({ role: 'system', content: GENERAL_CHAT_SYSTEM_PROMPT });
     expect(context[1]).toMatchObject({ role: 'system' });
-    expect(String(context[1].content)).toContain('产品设计师');
-    expect(String(context[1].content)).toContain('先分析需求，再给出方案');
+    expect(context[2]).toMatchObject({ role: 'user', content: expect.stringContaining('产品设计师') });
+    expect(String(context[2].content)).toContain('先分析需求，再给出方案');
     expect(context[context.length - 1]).toEqual({ role: 'user', content: '请做一个产品方案' });
   });
 
@@ -125,7 +191,7 @@ describe('Chat context builder', () => {
 
     expect(context).toEqual([
       { role: 'system', content: GENERAL_CHAT_SYSTEM_PROMPT },
-      { role: 'system', content: '此前对话摘要：\n可靠摘要' },
+      { role: 'assistant', content: '此前对话摘要：\n可靠摘要' },
       { role: 'assistant', content: '近期完整回复' },
       { role: 'user', content: '本轮真实输入' },
     ]);

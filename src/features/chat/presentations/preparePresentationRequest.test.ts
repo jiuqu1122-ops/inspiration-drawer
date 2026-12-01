@@ -14,6 +14,12 @@ describe('presentation request binding', () => {
     expect(JSON.stringify(result)).not.toContain('C:/private');
     expect(result).toMatchObject({ format: 'pptx', presentation: { slides: [{ imageAttachmentId: 'image-1', bullets: [] }] } });
   });
+  it('keeps page-level sources in speaker notes with a readable attribution on the slide', () => {
+    const result = preparePresentationFileRequest({ ...args(), presentation: {title:'课题', slides:[{
+      title:'证据', layout:'content',body:'第一手资料 [产品手册](https://example.org/long/manual) 可查。', notes:'原有说明',
+    }]} }, context);
+    expect(result).toMatchObject({presentation:{slides:[{body:'第一手资料 产品手册 可查。',notes:'原有说明\nhttps://example.org/long/manual'}]}});
+  });
   it('does not invent visuals when no images are supplied', () => {
     expect(preparePresentationFileRequest(args(), { ...context, currentUserAttachments: [] })).toMatchObject({ presentation: { slides: [{ imageAttachmentId: null }] } });
   });

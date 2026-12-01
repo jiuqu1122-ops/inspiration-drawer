@@ -419,11 +419,11 @@ async function previewOfficeFromStdin(extension) {
   for await (const chunk of process.stdin) {
     signal.throwIfAborted();
     size += chunk.length;
-    if (size > maxInput) throw new Error('DOCX preview input exceeds its byte limit.');
+    if (size > maxInput) throw new Error('Office preview input exceeds its byte limit.');
     chunks.push(chunk);
   }
   const bytes = Buffer.concat(chunks, size);
-  const signature = extension === 'docx' ? '504b0304' : 'd0cf11e0a1b11ae1';
+  const signature = extension === 'docx' || extension === 'pptx' ? '504b0304' : 'd0cf11e0a1b11ae1';
   if (!bytes.subarray(0, signature.length / 2).equals(Buffer.from(signature, 'hex'))) throw new Error('Invalid Office preview input.');
   const { kit, Context } = await officeRuntime();
   const scratch = await mkdtemp(path.join(tmpdir(), 'dsh-chat-preview-'));
@@ -443,7 +443,7 @@ async function previewOfficeFromStdin(extension) {
         } },
     }, signal);
     signal.throwIfAborted();
-    if (pdf.byteLength > maxOutput) throw new Error('DOCX preview output exceeds its byte limit.');
+    if (pdf.byteLength > maxOutput) throw new Error('Office preview output exceeds its byte limit.');
     return pdf;
   } finally {
     try { await ctx.fiber.dispose(); } finally { await rm(scratch, { recursive: true, force: true }); }
@@ -454,7 +454,7 @@ if (import.meta.main) {
   // stdout is binary PDF. Keep any dependency diagnostics on stderr.
   console.log = (...args) => console.error(...args);
   try {
-    const extension = /^--chat-preview-(docx|doc|ppt)$/u.exec(process.argv[2])?.[1];
+    const extension = /^--chat-preview-(docx?|pptx?)$/u.exec(process.argv[2])?.[1];
     if (!isWin64() || process.argv.length !== 3 || !extension) {
       throw new Error('Unknown Office preview invocation.');
     }

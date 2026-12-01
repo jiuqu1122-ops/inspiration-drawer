@@ -1,5 +1,10 @@
 import { PRESENTATION_DESIGN_STYLES, PRESENTATION_THEMES } from './presentationArtDirection';
 
+const frameSchema = {
+  type: 'object', properties: Object.fromEntries(['x','y','width','height'].map(key => [key, { type: 'number', minimum: 0, maximum: 100 }])),
+  required: ['x','y','width','height'], additionalProperties: false,
+};
+
 // The native writer accepts up to 40 requested slides and may paginate to 60.
 export const CHAT_PRESENTATION_SCHEMA = {
   type: ['object', 'null'],
@@ -32,6 +37,13 @@ export const CHAT_PRESENTATION_SCHEMA = {
           rightTitle: { type: ['string', 'null'] },
           rightBody: { type: ['string', 'null'] },
           imageAttachmentId: { type: ['string', 'null'], description: '仅使用已提供的图片 attachmentId 或当前会话工具结果中明确提供的图片 ID；无图时省略或传 null。禁止本地路径、URL、Base64 或编造的 ID。' },
+          imageFrame: {
+            type: ['object', 'null'], description: 'canvas 图片位置，以页面百分比指定 x、y、width、height，照片在框内等比完整显示。与 imageAttachmentId 配套；整页图可铺满，用 text 图元排独立标题。',
+            properties: frameSchema.properties, required: frameSchema.required, additionalProperties: false,
+          },
+          canvasImages: { type: ['array','null'], maxItems: 6, description: '在 canvas 画布中按原始比例放置独立可编辑的照片。用共同尺度对比产品，或将全景和细节放在一页，各用原始图片 ID 和页内百分比矩形，文字标注用 elements。',
+            items: { type:'object', properties:{imageAttachmentId:{type:'string'}, frame:frameSchema, alt:{type:['string','null']}},
+              required:['imageAttachmentId','frame'],additionalProperties:false } },
           imageCaption: { type: ['string', 'null'] },
           notes: { type: ['string', 'null'] },
           eyebrow: { type: ['string', 'null'] },
@@ -95,7 +107,7 @@ export const CHAT_PRESENTATION_SYSTEM_RULES = [
   '封面 cover 需要强标题层级、充足留白和与主题相关的视觉锚点；研究具体产品或界面时优先用获准图片或相关原生矢量轮廓/示意，而不是无关几何装饰；可用获准的图片或原生矢量构图，不靠密集正文撑满。用 statement 表达关键主张，用 insight 配合 takeaway 表达有依据的结论；metrics 只展示来自用户资料或已核实来源的数据，在 imageCaption 或 notes 中注明来源，不编造 KPI。metrics 使用 2–4 项且每项 value 有真实来源；comparison 的 items 恰好 2 项，原生契约为双侧比较，不要传 3 项冒充三栏；process 使用 3–5 项，grid 使用 3–6 项，所有 items 最多 6 项且每项含 title，可选 body/value，无内容项时省略或传 [] 而非 null。',
   '按叙事节奏交替使用结论、证据、图像、流程与比较，避免连续 3 页 content，也不要全篇 two-column。每页按内容安排重心、比例和留白，保持图文均衡，不要只是白底蓝色短横线加文字列表。eyebrow 仅在确实帮助定位章节时使用，不要每页堆叠 kicker；takeaway 应是可验证的洞见或行动建议，少用夸张宣传语和空泛口号。',
   '每份演示都必须重新做视觉决策，并显式填写 designStyle 与 theme：editorial（叙事/研究）、technical（系统）、minimal（克制）、cinematic（视觉叙事）、brutalist（高对比几何）、soft（柔和生活方式）、custom（按用户给出的方向自定义）；theme 选 light/dark/warm/mono/vivid/pastel。先遵循用户本轮明确指定的风格、品牌色、色彩与版式；没有指定时根据受众、主题和素材自主挑选，不要总选 editorial/light/蓝色，也不要把历史作品风格当成默认。custom 应用逐页背景、强调色和有意义的可编辑 elements 实现。backgroundColor 可逐页选择，并保证正文对比度。',
-  'canvas 是原生可编辑的自由排版页：用 elements 自行放置标题、短正文、图形与来源；title 仅为页名，必须另有一个 text 图元显示同一标题。不自动加标题、页码或装饰。canvas 不混用 body/items/bullets/imageAttachmentId；需要图片时用现有图片版式。非对称封面、海报式章节和不同标题位置可用 canvas 实现。',
+  'canvas 是原生可编辑的自由排版页：用 elements 自行放置标题、短正文、图形与来源；title 仅为页名，必须另有一个 text 图元显示同一标题。不自动加标题、页码或装饰。canvas 文字放在 elements。使用可信 imageAttachmentId 和 imageFrame 可在任意画面位置排入原图，文字放在留白处。非对称封面、海报式章节和不同标题位置可用 canvas 实现。',
   '每页构图独立服务内容：不要固定左文右图封面、固定标题位置、固定右侧装饰区或整套重复同一网格；没有用户约束时可探索非对称、通栏、上图下文、分割色块等安全构图。需要更自由的逐页构图时，可选用 elements 添加原生可编辑的示意图、流程连线、几何色块和文字标签，而不局限于固定模板；矢量用于解释内容或支撑视觉层级，不是每页必加的装饰，也不能代替真实研究证据。每页最多 40 个图元，kind 仅 rect/ellipse/line/text；x/y/width/height 为 0–100 的页面百分比，并满足 x+width≤100、y+height≤100；strokeWidth 为 0–8 磅，opacity 为 0–1，fontSize 为 12–72 磅，canvas 每个 text 图元必须显式设置 color 并与背景保持对比，正文应简短且足够大；长证据放 notes。fill/stroke/color/backgroundColor/accentColor 仅用 #RRGGBB，省略不需要的属性；禁止传入任意 SVG 字符串、原始 HTML、脚本或外部 URL。为标题、正文和图片保留安全区域，图元和标签不得遮挡内容或相互意外重叠；无需图元时省略 elements 或传 []，不要为了装饰强行填满。',
   '产品、工业或设计研究类演示，在用户允许且有可用来源时，应有真实产品/案例参考图或明确标注的 AI 概念视觉，不要默认做成全篇纯文字。真实参考须来自用户资料或已核实且可用的工具结果；AI 生成插图只能标作概念/示意，不是竞品证据，也不是真实产品照片；在用户需要时也可生成方案板、拼版或排版方向作为视觉素材，但它仍不能替代 PPT 中可编辑的文本、图形、表格和事实数据，不得虚构产品、照片或数据。用户禁用图片、附件已足够或没有获准的视觉来源时，不强制寻找或生成新图片；用户只要纯文字或确实没有可用且获准的视觉来源时，制作纯文字演示文稿即可，仍用原生排版保持层级。',
   '检索型 PPT 每页只保留一个主结论、2～4 条短证据和必要来源；来源写入 notes 或简短括号，不把 URL、JSON、网页原文或搜索卡片整段放入正文。PPTX 配图仅能在 imageAttachmentId 中引用实际提供的图片 attachmentId（包括本轮重新提供的历史图片附件）或当前会话工具结果中明确提供的图片 ID；绝不填写本地路径、URL、Base64 或编造的 ID。不得声称已看过加载失败的图片。制作 PPT 不必每份都生图。优先复用用户附件及当前会话已完成的参考图片；根据用户要求和内容需要，自行决定是否调用 generate_image 或 generate_image_variants 制作有帮助的 AI 插图。不设置整份演示文稿的生图总量或调用次数上限；每次调用仍须遵守工具的数量限制，不要重复生成已有合适配图；用户明确不用 AI 生图、只要纯文字或只用附件时不得生图。生图完成后继续调用 create_file 制作 PPTX，imageAttachmentId 使用已完成工具结果明确提供的图片 ID，不要仅交付图片。',
@@ -121,6 +133,9 @@ export const isChatPresentationRequest = (text: string) => {
     const subject = clause.search(new RegExp(PRESENTATION_SUBJECT, 'i'));
     if (subject < 0 || NEGATED_PRESENTATION.test(clause.slice(0, subject))) return false;
     if (/(?:图片?|图像|插画|插图|海报|封面|images?|pictures?|illustrations?|posters?)\s*(?:用于|用作|作为|for(?:\s+the)?)\s*$/i.test(clause.slice(0, subject))) return false;
+    const namedDeck = new RegExp(String.raw`^[^？?。！!]{1,100}${PRESENTATION_ARTIFACT}(?:\s*[（(][^）)]{0,60}[）)])?$`, 'i');
+    if (namedDeck.test(clause) && !/(?:之前|那份|昨天|看过|打开|找一下|复盘|评价|关于|为什么|查看|你觉得|不喜欢|我的|感觉|这个|那个)/.test(clause)
+      && /(?:调研|研究|趋势|分析|汇报|评审|作品集|展示|介绍|方案|报告|总结|计划|提案|培训|路演|报告|portfolio|research|review|pitch)\s*(?:展示)?\s*(?:pptx?|powerpoint|演示文稿|幻灯片)/i.test(clause)) return true;
     return PRESENTATION_CREATION.test(clause)
       || PRESENTATION_DELIVERY.test(clause)
       || PRESENTATION_FORMAT_REPLY.test(clause);

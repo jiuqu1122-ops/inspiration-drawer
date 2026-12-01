@@ -36,7 +36,7 @@ export type DshTurnOptions = {
   signal?: AbortSignal;
   /** Resolve only after accepting/persisting this receipt; reject if unmounted before doing so.
    * Only the bridge acks it, including a successful write that crossed cancellation. */
-  onRound: (result: ChatProviderResult, round: number) => Promise<void> | void;
+  onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
   onChildRound?: (call: DshToolCall, childName: string, result: ChatProviderResult) => Promise<void>;
@@ -146,21 +146,26 @@ function sameJson(a: unknown, b: unknown): boolean {
   return keys.length === Object.keys(b).length && keys.every(k => Object.prototype.hasOwnProperty.call(b, k) && sameJson(a[k], b[k]));
 }
 
-function providerResult(value: unknown): ChatProviderResult {
-  if (!record(value) || value.completionSource != null || 'observationImages' in value || !id(value.requestId) || typeof value.content !== 'string'
-    || !Array.isArray(value.toolCalls) || value.toolCalls.length > MAX_CALLS_PER_ROUND
-    || (value.reasoning != null && typeof value.reasoning !== 'string')
-    || (value.finishReason != null && typeof value.finishReason !== 'string')
-    || (value.usage != null && !record(value.usage))) throw protocolError('invalid provider receipt');
+function providerResult(value: unknown, stage: string): ChatProviderResult {
+  const invalid = (detail: string) => protocolError(`${stage}：${detail}`);
+  if (!record(value)) throw invalid('模型回执格式异常（缺少回执对象）');
+  if (value.completionSource != null || 'observationImages' in value) throw invalid('模型回执包含保留字段');
+  if (!id(value.requestId)) throw invalid('模型回执的请求标识无效');
+  if (typeof value.content !== 'string') throw invalid('模型回执的正文字段格式异常');
+  if (!Array.isArray(value.toolCalls)) throw invalid('模型回执的工具调用列表格式异常');
+  if (value.toolCalls.length > MAX_CALLS_PER_ROUND) throw invalid('单轮工具调用超过 64 个');
+  if (value.reasoning != null && typeof value.reasoning !== 'string') throw invalid('模型回执的推理摘要格式异常');
+  if (value.finishReason != null && typeof value.finishReason !== 'string') throw invalid('模型回执的结束原因格式异常');
+  if (value.usage != null && !record(value.usage)) throw invalid('模型回执的用量字段格式异常');
   return {
     requestId: value.requestId, content: value.content,
     // serde serializes absent Option fields as null. Keep the existing ChatProviderResult API.
     ...(value.reasoning != null && { reasoning: value.reasoning }),
     ...(value.finishReason != null && { finishReason: value.finishReason }),
     ...(value.usage != null && { usage: value.usage }),
-    toolCalls: value.toolCalls.map(call => {
+    toolCalls: value.toolCalls.map((call, index) => {
       if (!record(call) || typeof call.id !== 'string' || typeof call.name !== 'string' || typeof call.arguments !== 'string') {
-        throw protocolError('invalid tool call in provider receipt');
+        throw invalid(`工具调用列表的第 ${index + 1} 项格式异常`);
       }
       return { id: call.id, name: call.name, arguments: call.arguments };
     }),
@@ -176,22 +181,29 @@ class RoundReceipts {
   private readonly sent = new Set<string>();
   private finishReply?: DshTurnResult;
   private localDone = false;
+  private readonly continuedRounds = new Set<number>();
+  private appliedSteeringRound = 0;
+
+  noteSteering(round: number) {
+    if (round === this.appliedSteeringRound) throw protocolError('duplicate steering receipt');
+    this.appliedSteeringRound = round;
+  }
 
   constructor(private readonly requestId: string, private readonly offered: Set<string>) {}
 
   get terminal(): DshTurnResult | undefined {
     if (this.localDone) return this.finishReply;
     const last = this.rounds[this.rounds.length - 1];
-    return last?.toolCalls.length === 0 ? last : undefined;
+    return last?.toolCalls.length === 0 && !this.continuedRounds.has(this.rounds.length) ? last : undefined;
   }
 
   get nextRound() { return this.rounds.length + 1; }
 
-  accept(round: number, value: unknown) {
-    const result = providerResult(value);
+  accept(round: number, value: unknown, continuing: boolean) {
+    const result = providerResult(value, `第 ${round} 轮模型回执`);
     const existing = this.rounds[round - 1];
     if (existing) {
-      if (!sameJson(existing, result)) throw protocolError('conflicting duplicate round receipt');
+      if (continuing !== this.continuedRounds.has(round) || !sameJson(existing, result)) throw protocolError('conflicting duplicate round receipt');
       return; // Exact retransmission: do not persist or ack twice.
     }
     const prev = this.rounds[this.rounds.length - 1];
@@ -200,6 +212,11 @@ class RoundReceipts {
     }
     if ((round === 1 && result.requestId !== this.requestId) || this.providerIds.has(result.requestId)) {
       throw protocolError('unexpected or reused provider receipt ID');
+    }
+    if (this.continuedRounds.has(round - 1) && this.appliedSteeringRound !== round) throw protocolError('missing steering receipt');
+    if (continuing) {
+      if (result.toolCalls.length) throw protocolError('invalid steering continuation');
+      this.continuedRounds.add(round);
     }
     this.rounds.push(result);
     this.providerIds.add(result.requestId);
@@ -261,7 +278,7 @@ class RoundReceipts {
   }
 
   readReturn(value: unknown): DshTurnResult {
-    if (!record(value) || value.completionSource !== 'product') return providerResult(value);
+    if (!record(value) || value.completionSource !== 'product') return providerResult(value, '本轮结束回执');
     const expected = this.finishReply;
     if (!expected || !sameJson(value, expected)) throw protocolError('invalid product completion');
     return expected;
@@ -317,7 +334,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       let grace: ReturnType<typeof setTimeout> | undefined;
       const queue: unknown[] = [];
       const abort = () => fail(abortError());
-      const deadline = setTimeout(() => fail(protocolError('turn timed out')), TURN_TIMEOUT_MS);
+      const deadline = setTimeout(() => fail(new Error('本轮已达到 60 分钟运行上限。')), TURN_TIMEOUT_MS);
       function close() {
         closed = true;
         stopTools();
@@ -363,14 +380,17 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         const round = frame.round;
         if (frame.type === 'round') {
           if (grantedLocalCalls.size) throw protocolError('round arrived before local tool settlement');
-          const result = receipts.accept(round, frame.result);
+          const continuing = frame.continueWithSteering === true;
+          if ('continueWithSteering' in frame && (!continuing || !onSteering)) throw protocolError('invalid steering continuation');
+          const result = receipts.accept(round, frame.result, continuing);
           if (!result) return;
           if (receipts.terminal && !nativeFailure) clearTimeout(grace);
           accepting = true;
           try {
             // This is the sole DSH wallet ACK site. Only a successful consumer write counts,
             // even if cancellation crossed that write. Never ack from a tool, guess or final return.
-            await onRound(structuredClone(result), round);
+            if (continuing) await onRound(structuredClone(result), round, true);
+            else await onRound(structuredClone(result), round);
             if (await waitForLocalIpc(acknowledgeChatCompletion(result.requestId)) === timedOut) {
               // This is journal cleanup, not a second billable request. Do not hide an accepted answer.
               console.warn('DSH wallet acknowledgment timed out; outcome unknown, not retried.');
@@ -378,7 +398,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           } finally { accepting = false; }
           if (closed) return;
           if (nativeFailure) return fail(nativeFailure, false);
-          if (returned && !sameJson(result, returned)) throw protocolError('final result does not match its round receipt');
+          if (returned && !continuing && !sameJson(result, returned)) throw protocolError('final result does not match its round receipt');
           receipts.authorizeCalls(result);
         } else if (frame.type === 'steering') {
           const ids = frame.ids;
@@ -386,6 +406,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
             || !ids.length || ids.length > 12 || !ids.every(id) || new Set(ids).size !== ids.length) {
             throw protocolError('invalid steering receipt');
           }
+          receipts.noteSteering(round);
           await onSteering(ids, round);
         } else if (frame.type === 'child_round' || frame.type === 'local_tool') {
           if (typeof frame.callId !== 'string') throw protocolError('invalid local tool receipt ID');
@@ -395,7 +416,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
             const team = call.name === 'delegate_team';
             if (!onChildRound || !dshDelegationUsesWallet(call.name) || (!team && childCallIds.has(call.callId))
               || typeof frame.childName !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(frame.childName)) throw protocolError('invalid child round');
-            const result = providerResult(frame.result);
+            const result = providerResult(frame.result, `第 ${round} 轮子任务回执`);
             const suffix = team ? /\.dsh-r-team-[1-9][0-9]*-[1-6]$/ : /\.dsh-r-child-[1-9][0-9]*$/;
             if (childProviderIds.has(result.requestId) || result.requestId === requestId || !suffix.test(result.requestId)) {
               throw protocolError('unexpected or reused child provider receipt ID');

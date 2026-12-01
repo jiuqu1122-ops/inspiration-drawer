@@ -59,6 +59,8 @@ pub struct ChatMessageRecord {
     pub reasoning_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_steps: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vision_generated_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +88,8 @@ struct ChatMessageMetadata {
     reasoning_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking_steps: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vision_generated_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation_started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,7 @@ impl ChatMessageMetadata {
             reasoning: message.reasoning.clone(),
             reasoning_status: message.reasoning_status.clone(),
             thinking_steps: message.thinking_steps.clone(),
+            vision_generated_ids: message.vision_generated_ids.clone(),
             generation_started_at: message.generation_started_at,
             generation_completed_at: message.generation_completed_at,
             reasoning_started_at: message.reasoning_started_at,
@@ -118,6 +123,7 @@ impl ChatMessageMetadata {
             && self.reasoning.is_none()
             && self.reasoning_status.is_none()
             && self.thinking_steps.is_none()
+            && self.vision_generated_ids.is_empty()
             && self.generation_started_at.is_none()
             && self.generation_completed_at.is_none()
             && self.reasoning_started_at.is_none()
@@ -133,6 +139,15 @@ pub struct ChatSummaryRecord {
     pub summary: String,
     pub through_message_id: Option<String>,
     pub updated_at: i64,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_search_sources: Vec<ArchivedSearchSource>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ArchivedSearchSource {
+    title: String,
+    url: String,
+    content: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -380,6 +395,7 @@ impl ChatRepository {
                         reasoning: metadata.reasoning,
                         reasoning_status: metadata.reasoning_status,
                         thinking_steps: metadata.thinking_steps,
+                        vision_generated_ids: metadata.vision_generated_ids,
                         generation_started_at: metadata.generation_started_at,
                         generation_completed_at: metadata.generation_completed_at,
                         reasoning_started_at: metadata.reasoning_started_at,
@@ -529,7 +545,7 @@ impl ChatRepository {
     }
 
     pub fn get_summary(&self, conversation_id: &str) -> Result<Option<ChatSummaryRecord>, String> {
-        self.conn.query_row(
+        let summary = self.conn.query_row(
             "SELECT conversation_id, summary, through_message_id, updated_at FROM chat_summaries WHERE conversation_id = ?1",
             params![conversation_id],
             |row| Ok(ChatSummaryRecord {
@@ -537,8 +553,46 @@ impl ChatRepository {
                 summary: row.get(1)?,
                 through_message_id: row.get(2)?,
                 updated_at: row.get(3)?,
+                interrupted_search_sources: Vec::new(),
             }),
-        ).optional().map_err(|error| error.to_string())
+        ).optional().map_err(|error| error.to_string())?;
+        summary.map(|row| self.with_interrupted_search_sources(row)).transpose()
+    }
+
+    // Derive this read-only projection on load and save. Existing summaries and paged-out
+    // messages work without rewriting chat history or depending on an LLM's paraphrase.
+    fn with_interrupted_search_sources(&self, mut summary: ChatSummaryRecord) -> Result<ChatSummaryRecord, String> {
+        let Some(boundary) = summary.through_message_id.as_deref() else { return Ok(summary) };
+        let mut stmt = self.conn.prepare(
+            "SELECT t.result_json FROM chat_messages b
+             JOIN chat_messages m ON m.conversation_id=b.conversation_id AND (m.created_at,m.id)<=(b.created_at,b.id)
+             JOIN chat_tool_calls t ON t.message_id=m.id
+             WHERE b.conversation_id=?1 AND b.id=?2 AND m.role='assistant' AND m.status IN ('cancelled','error')
+               AND t.tool_name='web_search' AND t.status='completed' AND t.result_json IS NOT NULL
+             ORDER BY m.created_at DESC,m.id DESC,t.created_at DESC,t.id DESC"
+        ).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map(params![summary.conversation_id, boundary], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        let mut sources = Vec::new();
+        'calls: for row in rows {
+            let json = row.map_err(|error| error.to_string())?;
+            let Ok(result) = serde_json::from_str::<Value>(&json) else { continue };
+            let Some(results) = result["results"].as_array() else { continue };
+            if !result["error"].is_null() { continue }
+            for item in results {
+                if item["readStatus"] == "discovery_only" || item["readNote"] == "no_query_overlap" { continue }
+                let (Some(url), Some(title), Some(content)) = (item["url"].as_str(), item["title"].as_str(), item["content"].as_str()) else { continue };
+                let (url, title, content) = (url.trim(), title.trim(), content.trim());
+                if url.len() > 1800 || title.is_empty() || content.is_empty() { continue }
+                let Ok(link) = reqwest::Url::parse(url) else { continue };
+                if !matches!(link.scheme(), "http" | "https") || link.host_str().is_none() || !link.username().is_empty() || link.password().is_some() { continue }
+                let source = ArchivedSearchSource { url: url.to_owned(), title: title.chars().take(240).collect(), content: content.chars().take(480).collect() };
+                if !sources.contains(&source) { sources.push(source); }
+                if sources.len() == 32 { break 'calls }
+            }
+        }
+        summary.interrupted_search_sources = sources;
+        Ok(summary)
     }
 
     pub fn upsert_summary(&self, summary: ChatSummaryRecord) -> Result<ChatSummaryRecord, String> {
@@ -560,7 +614,7 @@ impl ChatRepository {
                 ],
             )
             .map_err(|error| error.to_string())?;
-        Ok(summary)
+        self.with_interrupted_search_sources(summary)
     }
 
     pub fn migrate_legacy(&mut self, payload: LegacyChatMigrationPayload) -> Result<usize, String> {
@@ -695,6 +749,43 @@ impl ChatRepository {
 mod tests {
     use super::*;
 
+    #[test]
+    fn interrupted_reads_are_recovered_from_existing_receipts_at_the_saved_boundary() {
+        let repo = repository();
+        repo.upsert_conversation(conversation()).unwrap();
+        repo.upsert_conversation(ChatConversationRecord { id: "other".into(), ..conversation() }).unwrap();
+        for (id, conversation, state, tool, outcome) in [
+            ("a", "conversation-1", "cancelled", "web_search", "completed"),
+            ("b", "conversation-1", "error", "web_search", "completed"),
+            ("c", "conversation-1", "error", "web_search", "error"),
+            ("d", "conversation-1", "error", "create_file", "completed"),
+            ("e", "other", "error", "web_search", "completed"),
+            ("f", "conversation-1", "completed", "web_search", "completed"),
+            ("z", "conversation-1", "error", "web_search", "completed"),
+        ] {
+            let mut m = message(id, 1);
+            m.conversation_id = conversation.into();
+            m.status = state.into();
+            repo.upsert_message(m).unwrap();
+            let results = serde_json::json!({"results":[
+                {"title":"doc","url":"https://docs.example","content":id},
+                {"title":"index","url":"https://index.example","readStatus":"discovery_only","content":"ignored"},
+                {"title":"bad","url":"https://user:pw@example.org/","content":"ignored"}
+            ]});
+            repo.upsert_tool_call(ChatToolCallRecord { id: format!("read-{id}"), message_id: id.into(),
+                tool_name: tool.into(), arguments_json: "{}".into(), result_json: Some(results.to_string()),
+                status: outcome.into(), created_at: 1, completed_at: Some(2) }).unwrap();
+        }
+        let old: ChatSummaryRecord = serde_json::from_value(serde_json::json!({
+            "conversationId":"conversation-1","summary":"Previously saved","throughMessageId":"f","updatedAt":3
+        })).unwrap();
+        let saved = repo.upsert_summary(old).unwrap();
+        let loaded = repo.get_summary("conversation-1").unwrap().unwrap();
+        assert_eq!(saved.interrupted_search_sources, loaded.interrupted_search_sources);
+        let excerpts: Vec<_> = loaded.interrupted_search_sources.iter().map(|s| s.content.as_str()).collect();
+        assert_eq!(excerpts, ["b", "a"]);
+    }
+
     fn repository() -> ChatRepository {
         let conn = Connection::open_in_memory().expect("open in-memory database");
         crate::db::schema::ensure_schema(&conn).expect("create schema");
@@ -725,6 +816,7 @@ mod tests {
             reasoning: None,
             reasoning_status: None,
             thinking_steps: None,
+            vision_generated_ids: Vec::new(),
             generation_started_at: None,
             generation_completed_at: None,
             reasoning_started_at: None,
@@ -1056,6 +1148,7 @@ mod tests {
             "completedAt": 35
         })]);
         rich_message.dsh_turn_id = Some("dsh-turn-fixture".into());
+        rich_message.vision_generated_ids = vec!["keyboard".into(), "package".into()];
         rich_message.generation_started_at = Some(30);
         rich_message.generation_completed_at = Some(40);
         rich_message.reasoning_started_at = Some(30);
@@ -1118,6 +1211,7 @@ mod tests {
             .upsert_summary(ChatSummaryRecord {
                 conversation_id: "conversation-1".to_string(),
                 summary: "用户偏好简洁回答".to_string(),
+                interrupted_search_sources: Vec::new(),
                 through_message_id: Some("message-8".to_string()),
                 updated_at: 30,
             })

@@ -26,7 +26,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 
-const RUNTIME: &str = "chat-harness/runtime";
+const RUNTIME: &str = "h";
+#[cfg(debug_assertions)]
+const DEVELOPMENT_RUNTIME: &str = "chat-harness/runtime";
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -42,7 +44,7 @@ pub(crate) fn runtime_path(app: &AppHandle) -> Option<PathBuf> {
             Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("resources")
-                    .join(RUNTIME),
+                    .join(DEVELOPMENT_RUNTIME),
             )
         });
     installed.filter(|path| path.join("worker.mjs").is_file() && path.join("node.exe").is_file())

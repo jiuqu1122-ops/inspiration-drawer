@@ -64,14 +64,18 @@ fn inaccessible_or_corrupt_admission_storage_blocks_worker_start() {
     let db = profile.0.join(ADMISSION_DB);
     std::fs::write(&db, b"broken database").unwrap();
     tauri::async_runtime::block_on(async {
-        for invalid in [profile.0.clone(), db.clone(), PathBuf::from(".")] {
+        for (invalid, expected) in [
+            (profile.0.clone(), ADMISSION_FAILED),
+            (db.clone(), STATE_DIRECTORY_FAILED),
+            (PathBuf::from("."), ADMISSION_FAILED),
+        ] {
             let book = Turns::default();
             let mut turn = book.begin(SESSION, ROOT).unwrap();
             assert_eq!(
                 turn.start_worker(invalid, Path::new("missing-runtime"))
                     .await
                     .unwrap_err(),
-                ADMISSION_FAILED
+                expected
             );
         }
     });
@@ -256,6 +260,52 @@ fn steering_reaches_the_next_native_round_as_a_user_message_once() {
         assert_eq!(requests[1].messages[4], json!({"role":"user", "content":"use blue instead"}));
         assert_eq!(acknowledgments, [json!({"type":"steering","requestId":ROOT,"round":2,"ids":["added"]})]);
         assert!(book.steer(SESSION, ROOT, "late".into(), "too late".into(), None).is_err());
+    });
+}
+
+#[test]
+fn pending_steering_after_a_text_round_is_explicit_and_never_silently_dropped() {
+    tauri::async_runtime::block_on(async {
+        for oversized in [false, true] {
+            let book = Turns::default();
+            let mut input = initial();
+            if oversized {
+                input.messages.resize(MAX_HISTORY_MESSAGES - 1, json!({"role":"user","content":"history"}));
+            }
+            let slots: Vec<_> = (0..input.messages.len()).collect();
+            let mut billed = 0;
+            let mut events = Vec::new();
+            let outcome = scenario(&book, input, |r| {
+                billed += 1;
+                if billed == 1 {
+                    book.steer(SESSION, ROOT, "supplement".into(), "updated request".into(), None).unwrap();
+                } else {
+                    assert_eq!(r.messages.last().unwrap()["content"], "updated request");
+                }
+                ready(Ok(receipt(&r.request_id, &[])))
+            }, |_| panic!("unexpected cancellation"), |e| { events.push(e); Ok(()) }, |mut peer| async move {
+                peer.recv("start").await;
+                for round in 1..=2 {
+                    let mut frame = packet("provider", round);
+                    frame["contextSlots"] = json!(slots);
+                    peer.send(frame).await;
+                    if round == 2 && oversized { return; }
+                    let result = peer.recv("result").await;
+                    assert_eq!(result["continueWithSteering"].as_bool().unwrap_or(false), round == 1);
+                }
+                peer.send(packet("done", 2)).await;
+            }).await;
+            assert_eq!(events[0]["continueWithSteering"], true);
+            if oversized {
+                assert!(outcome.unwrap_err().contains("追加需求超过"));
+                assert_eq!(billed, 1);
+            } else {
+                outcome.unwrap();
+                assert_eq!(billed, 2);
+                assert_eq!(events[1]["type"], "steering");
+                assert_eq!(events[2]["type"], "round");
+            }
+        }
     });
 }
 
@@ -912,6 +962,23 @@ fn wallet_ids_are_bounded_unique_stable_and_cannot_be_claimed_as_roots() {
     for id in ["short", "chat\nrequest", " chat-request", "çhat-request"] {
         assert!(!valid_root(id));
     }
+}
+
+#[test]
+fn worker_deadline_errors_are_scoped_and_other_details_stay_private() {
+    tauri::async_runtime::block_on(async {
+        for (id, error, expected) in [
+            (ROOT, "Turn time budget exceeded", "本轮已达到 60 分钟运行上限。"),
+            (ROOT, "Missing desktop runtime module", "桌面对话组件缺少依赖文件，请修复安装或更新客户端。"),
+            (ROOT, "Invalid tool arguments JSON", "模型返回的工具参数格式有误，工具调用已停止。"),
+            (ROOT, "private diagnostic", "DSH 进程报告失败；不会重试"),
+            ("another-turn", "Turn time budget exceeded", BAD_FRAME),
+        ] {
+            let frame = json!({ "type":"error", "requestId":id, "error":error });
+            let line = format!("{frame}\n");
+            assert_eq!(next_frame(&mut worker_frames(line.as_bytes()), ROOT, 1).await.unwrap_err(), expected);
+        }
+    });
 }
 
 #[test]
@@ -1953,6 +2020,12 @@ fn packaged_worker_delegates_through_the_native_wallet_boundary_and_team_board()
         assert_eq!(result.unwrap()["content"], "real final");
         assert_eq!(child_settlements, 1);
         assert_eq!(local_receipts, names);
+        drop(input);
+        assert!(timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
         assert_eq!(
             provider_ids,
             [
