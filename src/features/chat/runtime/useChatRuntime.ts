@@ -1872,6 +1872,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (fullPermissionAsked && permission !== 'full') throw new Error('会话权限已更改，任务已停止。');
       const productProfile = optionsRef.current.productProfile;
       const pluginAuthoringAvailable = executionSource === 'desktop' && productProfile === 'chat'
+        && (!presentationText || /(?:插件|plugin)/i.test(presentationText))
         && (!readingRetry || retryPluginDraft) && permission !== 'read_only' && !prefs.planning;
       const recipeDraft = executionSource === 'desktop' && productProfile === 'chat' ? readImageRecipeDraft(userText) : undefined;
       let imageRecipe: Awaited<ReturnType<typeof prepareImageRecipe>> | undefined;

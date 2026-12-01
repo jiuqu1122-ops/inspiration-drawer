@@ -75,6 +75,16 @@ describe('presentation style normalization', () => {
     const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', designStyle: 'custom', theme: 'dark', slides: [{ layout: 'canvas', title: 'Custom title', elements }] } }, context);
     expect(result).toMatchObject({ presentation: { designStyle: 'custom', theme: 'dark', slides: [{ layout: 'canvas', title: 'Custom title', elements }] } });
   });
+  it('keeps a drawn canvas subtitle once when the model also repeats it in metadata', () => {
+    const elements = ['Start here', 'Study detail'].map((text, i) => ({
+      kind: 'text', x: 5, y: 5 + i * 20, width: 65, height: 15, text, color: '#111111',
+    }));
+    const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck',
+      slides: [{ layout: 'canvas', title: 'Start here', subtitle: 'Study detail', elements }] } }, context);
+    const slide = (result.presentation as { slides: Record<string, unknown>[] }).slides[0];
+    expect(slide).not.toHaveProperty('subtitle');
+    expect(slide.elements).toEqual(expect.arrayContaining([expect.objectContaining({ text: 'Study detail' })]));
+  });
   it('rejects an invisible title or silently discarded body in a freeform page', () => {
     const slide = { layout: 'canvas', title: 'Visible', elements: [{ kind: 'text', text: 'Other', color: '#111111', x: 5, y: 5, width: 60, height: 20 }] };
     expect(() => preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', slides: [slide] } }, context)).toThrow('canvas');

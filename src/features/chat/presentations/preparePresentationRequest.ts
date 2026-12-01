@@ -1,3 +1,4 @@
+import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { getGeneratedMediaFromToolCall, type ChatToolExecutionContext } from '../model/chatTypes';
 import { resolvePresentationArtDirection } from './presentationArtDirection';
 
@@ -91,9 +92,9 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
   );
   if (!Array.isArray(presentation.slides) || !presentation.slides.length || presentation.slides.length > 40) throw new Error('PPT 需要 1～40 页，请拆分过长内容');
   const imageIds = new Set([
-    ...(context.currentUserAttachments || []).filter(item => item.type === 'image').map(item => item.id),
+    ...(context.currentUserAttachments || []).filter(item => item.type === 'image' || (item.type === 'file' && isChatSvg(item))).map(item => item.id),
     ...context.recentMessages.filter(message => message.conversationId === context.conversationId).flatMap(message => [
-      ...message.attachments.filter(item => item.type === 'image').map(item => item.id),
+      ...message.attachments.filter(item => item.type === 'image' || (item.type === 'file' && isChatSvg(item))).map(item => item.id),
       ...message.toolCalls.flatMap(getGeneratedMediaFromToolCall).filter(item => item.type === 'image').flatMap(item => [item.id, item.assetId || '']),
     ]),
   ].filter(Boolean));
@@ -153,6 +154,12 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
       if (Boolean(id) !== Boolean(frame) || (frame && (!['x','y','width','height'].every(key => Number.isFinite(frame[key]))
         || frame.x < 0 || frame.y < 0 || frame.width <= 0 || frame.height <= 0 || frame.x + frame.width > 100 || frame.y + frame.height > 100))) {
         throw new Error('canvas 图片需要真实 imageAttachmentId 和页内百分比 imageFrame。');
+      }
+      // A model may repeat canvas text in the corresponding template metadata.
+      // Remove only exact duplicates that are already drawn.
+      const drawnText = new Set(elements.filter(element => element.kind === 'text').map(element => String(element.text || '').trim()));
+      for (const key of ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway']) {
+        if (typeof cleaned[key] === 'string' && drawnText.has(String(cleaned[key]).trim())) delete cleaned[key];
       }
       if ((Array.isArray(cleaned.items) && cleaned.items.length) || (Array.isArray(cleaned.bullets) && cleaned.bullets.length)
         || ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'eyebrow', 'takeaway'].some(key => typeof cleaned[key] === 'string' && String(cleaned[key]).trim())) {

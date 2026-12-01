@@ -518,8 +518,8 @@ fn validate_model(p: &ChatPresentation) -> Result<Palette, String> {
             }
         }
         if let Some(frame) = &s.image_frame {
-            if layout != Layout::Canvas || s.image_attachment_id.is_none() || !frame.inside_page() {
-                return Err(format!("{prefix}: imageFrame requires a canvas image within slide bounds"));
+            if s.image_attachment_id.is_none() || !frame.inside_page() {
+                return Err(format!("{prefix}: imageFrame requires an image within slide bounds"));
             }
         }
         if layout == Layout::Canvas {
@@ -2691,11 +2691,8 @@ fn slide_xml(
     }
     if let Some(idx) = page.image_index {
         let image = &images[&plan.media[idx].id];
-        let area = picture_rect(
-            page.layout,
-            !page.caption.is_empty(),
-            !page.takeaway.is_empty(),
-        );
+        let area = presentation.slides[page.source].image_frame.as_ref().map(PresentationImageFrame::area)
+            .unwrap_or_else(|| picture_rect(page.layout, !page.caption.is_empty(), !page.takeaway.is_empty()));
         s.push_str(&picture(
             id, 2,
             contained(area, image.width, image.height),
@@ -3886,6 +3883,18 @@ mod tests {
         assert!(plan_presentation(&p, &images).unwrap_err().contains("bounds"));
     }
 
+    #[test]
+    fn a_cover_can_use_an_explicit_image_frame_alongside_its_text() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"cover", "title":"Simulator", "subtitle":"Fit and feedback",
+            "imageAttachmentId":"photo", "imageFrame":{"x":55,"y":18,"width":40,"height":62}
+        })).unwrap()];
+        let (_, parts) = archive(&p, &HashMap::from([("photo".into(), png())]));
+        verify_package(&parts);
+        let xml = part(&parts, "ppt/slides/slide1.xml");
+        assert!(xml.contains("<p:pic>") && xml.contains("Fit and feedback"));
+    }
     #[test]
     fn canvas_rejects_invisible_or_clipped_titles_instead_of_silently_losing_content() {
         let mut p = deck(); p.slides = vec![serde_json::from_value(serde_json::json!({
