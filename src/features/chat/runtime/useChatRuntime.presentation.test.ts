@@ -157,6 +157,19 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
   const desktopRuntime = () => useChatRuntime({ productProfile: 'chat', model: 'default', approvalMode: 'auto',
     executeTool: harness.execute, resolveAttachmentUrl: async () => referencePng });
 
+  it.each([
+    ['工作流颜色太多了，只点评界面，先不用改。', '工作流状态用图标或文字'],
+    ['看看这张中文海报的排版哪里太挤了，只给建议。', '检查行首标点'],
+  ])('supplies built-in design guidance for a review without requiring file delivery: %s', async (brief, guidance) => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('可以调整层级和间距。'));
+    await runtime.sendMessage(brief);
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests[0].messages).toContainEqual({ role: 'system', content: expect.stringContaining(guidance) });
+    expect(executed()).toEqual([]);
+    expect(lastAssistant().status).toBe('completed');
+  });
+
   it('resumes the original design brief after a text-only final and delivers the file in the same reply', async () => {
     const runtime = desktopRuntime();
     harness.replies.push(textReply('我已整理好设计方向。'), {
@@ -165,6 +178,11 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     const references = [1, 2, 3].map(index => ({ id: 'ref-' + index, path: 'ref-' + index + '.png', type: 'image', mimeType: 'image/png' }));
     await runtime.sendMessage(designBrief, references);
     expect(harness.requests).toHaveLength(4);
+    for (const request of harness.requests.slice(0, 2)) {
+      const system = request.messages.filter((row: any) => row.role === 'system').map((row: any) => row.content).join('\n');
+      expect(system).toContain('自主确定整套视觉方向');
+      expect(system).toContain('每页 layout');
+    }
     expect(harness.requests[1].messages.findLast((row: any) => row.role === 'user').content.filter((part: any) => part.type === 'image_url')).toHaveLength(3);
     expect(harness.requests[1].messages.filter((row: any) => row.role === 'user'))
       .toEqual(harness.requests[0].messages.filter((row: any) => row.role === 'user'));

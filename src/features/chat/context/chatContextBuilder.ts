@@ -15,6 +15,7 @@ import { excerptChatFileText, type ChatFileContent } from '../attachments/chatFi
 import { chatLocalAttachmentName, MAX_CHAT_ATTACHMENTS } from '../attachments/chatLocalFileAttachments';
 import type { ChatSkill } from '../skills/chatSkills';
 import { CHAT_PRESENTATION_SYSTEM_RULES, isChatPresentationRequest } from '../presentations/chatPresentation';
+import { DESIGN_QUALITY_GUIDANCE } from '../../designQualityGuidance';
 import { planPresentationDesign } from '../presentations/presentationSkillPlanner';
 import { estimateDataUrlBytes, MAX_CHAT_VISION_IMAGES, MAX_INLINE_VISION_BYTES } from './chatRequestSize';
 import {
@@ -54,6 +55,7 @@ export const GENERAL_CHAT_SYSTEM_PROMPT = [
   'HTML/交互文档/UI 原型不是生图请求。未指定格式的交互原型以可在预览里真正操作的自包含 HTML 为首选。只有用户明确要可编辑设计图层、Sketch 或导入 Figma 时才优先用 create_ui_prototype。根据当前用户语义和上下文判断：仅讲解、提示词、设计讨论或用户要求只看代码时不要擅自创建文件；要求制作普通可运行 HTML 页面、网页应用时使用 create_file(format="html")，fileName 以 .html 结尾，content 为完整单文件 HTML，CSS 和原生 JavaScript 内联，不带 Markdown 围栏。Canvas 安全预览不支持外部脚本/CDN、联网 API、远程图片、本地文件、表单提交和持久化存储；优先用内联 CSS、SVG、data 图片和内存状态实现交互。不要把 JSX/TSX、Markdown、片段或伪代码冒充完整 HTML。',
   '用户后续修改已有 HTML 时，保留原有内容和交互并交付完整更新版本，不只输出补丁。工具完成后现有文件卡片和 Canvas 预览会提供打开、预览、另存为；不要再重复粘贴整份 HTML，也不要编造链接或声称没有文件生成能力。',
   CHAT_PROTOTYPE_RULES,
+  DESIGN_QUALITY_GUIDANCE,
   CHAT_PRESENTATION_SYSTEM_RULES,
   '先区分用户背景与本轮要求：例如“我做了个智能体，帮我做个封面”，已有智能体只是背景，当前任务是封面，不是新建智能体。提及智能体、技能或生成等词不等于创建授权；结合完整语义选择实际交付工具，不要求用户补充“生图”等口令。用户同时要求多项交付时逐项完成，不能因为保存了智能体就停止其他任务。',
   '当用户用普通语言要求创建可复用的 Chat 智能体、技能、skill、skills（包括常见拼写 skllis），且说明了用途或职责时，必须调用 create_agent 保存到智能体列表，不能只在回复中写一份提示词冒充已创建。根据需求写出具体可用的技能指令；若用户只问创建方法，或未说明要做什么，则先回答或询问，待用户补充后再调用工具。',
