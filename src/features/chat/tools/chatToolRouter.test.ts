@@ -16,6 +16,21 @@ describe('Chat tool router', () => {
     expect(executor).not.toHaveBeenCalled();
   });
 
+  it.each(['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'])('asks before running %s in workspace mode and resumes on approval', async name => {
+    const executor = vi.fn();
+    const onExecuting = vi.fn();
+    const context = { executionSource: 'desktop' as const, conversationId: 'chat-1', messageId: 'turn-1', userText: '处理这个素材', recentMessages: [] };
+    const call = { name, args: {}, context, executor, onExecuting };
+    expect((await routeChatToolCall({ ...call, workspacePermission: 'workspace' })).requiresApproval).toBe(true);
+    expect(executor).not.toHaveBeenCalled();
+    expect(onExecuting).not.toHaveBeenCalled();
+    await routeChatToolCall({ ...call, workspacePermission: 'workspace', approved: true });
+    await routeChatToolCall({ ...call, workspacePermission: 'full' });
+    expect(executor).toHaveBeenCalledTimes(2);
+    await expect(routeChatToolCall({ ...call, workspacePermission: 'read_only', approved: true })).rejects.toThrow();
+    expect(executor).toHaveBeenCalledTimes(2);
+  });
+
   it('allows image generation when prompt writing is followed by an explicit render request', async () => {
     const executor = vi.fn(async () => ({ ok: true }));
     const result = await routeChatToolCall({

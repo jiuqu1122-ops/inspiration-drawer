@@ -160,6 +160,9 @@ it('shows the four navigation shortcuts below the composer only on the Chat welc
   expect(welcome).toContain('aria-label="插件快捷入口及添加"');
   expect(welcome).toContain('aria-label="添加或管理快捷入口"');
   expect(welcome).toContain('UI 设计');
+  const rhinoTile = welcome.indexOf('aria-label="rhino纹样插件"');
+  expect(rhinoTile).toBeGreaterThan(welcome.indexOf('aria-label="UI 设计"'));
+  expect(rhinoTile).toBeLessThan(welcome.indexOf('aria-label="添加或管理快捷入口"'));
   expect(welcome).toContain('侧边栏组件');
   expect(welcome).toContain('日程');
   expect(render(false, [user('已有消息')])).not.toContain('chat-home-modules');

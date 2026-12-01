@@ -739,6 +739,7 @@ if (name === 'canvas_manage') {
           : isFrameInterpolation
             ? buildCanvasFrameInterpolationNode(pos, inputIds)
             : buildCanvasEnhancementNode(pos, mediaType, inputIds);
+        if (node.ai && !isFrameInterpolation && !isImageFusion && (args.scale === 2 || args.scale === 4)) node.ai.enhancementScale = args.scale;
         const label = isImageFusion
           ? '溶图'
           : isFrameInterpolation
@@ -752,7 +753,11 @@ if (name === 'canvas_manage') {
           await generateCanvasAiGeneratorNode(node.id);
         }
         const latest = canvasItemsRef.current.find(item => item.id === node.id);
+        const media = (latest?.ai?.outputs || []).filter(output => output.status === 'success' && (output.path || output.url))
+          .map(output => ({ id: output.id, type: mediaType, path: output.path, url: output.url, name: output.name, thumbnail: output.thumbnail }));
+        if (args.autoRun === true && !media.length) throw new Error(latest?.ai?.error || label + '未返回结果');
         return {
+          media,
           nodeId: node.id,
           toolType,
           inputIds,

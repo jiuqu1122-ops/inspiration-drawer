@@ -1,7 +1,12 @@
-import { Check, Plus, X, type LucideIcon } from 'lucide-react';
+import { Check, Grid2X2, Plus, X, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type PointerEvent } from 'react';
 import { workbenchModules, type WorkbenchPanel } from '../../drawer/components/WorkbenchRail';
 import { workbenchPluginIcon, type WorkbenchPluginEntry } from '../../drawer/components/WorkbenchPluginWorkspace';
+
+import { useChatLinkNavigation } from './chatLinkNavigation';
+
+const rhinoPatterns = { id: 'rhino-patterns', label: 'rhino纹样插件', url: 'https://rhino.samw39.space/' };
+const defaultWebsites = [rhinoPatterns.id];
 
 const modules = workbenchModules.filter(module => module.id !== 'chat');
 export type ChatHomeModule = Exclude<WorkbenchPanel, 'chat'>;
@@ -147,6 +152,9 @@ export function ChatHomeShortcuts({ onOpenModule, plugins, moduleOrder }: {
   const picker = useRef<HTMLDivElement>(null);
   const sidebar = useShortcuts(moduleStorageKey, defaultModules);
   const plugin = useShortcuts(pluginStorageKey, defaultPlugins);
+  const websites = useShortcuts('drawer_chat_home_websites', defaultWebsites);
+  const openLink = useChatLinkNavigation();
+  const showRhinoPatterns = websites.shortcuts.includes(rhinoPatterns.id);
   const [open, setOpen] = useState(false);
   const byModule = new Map<string, typeof modules[number]>(modules.map(module => [module.id, module]));
   const shownModules = moduleOrder ? moduleOrder.flatMap(id => {
@@ -201,6 +209,8 @@ export function ChatHomeShortcuts({ onOpenModule, plugins, moduleOrder }: {
         return entry && <ShortcutTile key={entryId} label={entry.title} icon={workbenchPluginIcon(entryId)}
           onOpen={() => plugins?.onOpen(entryId)} onRemove={() => plugin.toggle(entryId)} />;
       })}
+      {showRhinoPatterns && <ShortcutTile label={rhinoPatterns.label} icon={Grid2X2}
+        onOpen={() => openLink(rhinoPatterns.url)} onRemove={() => websites.toggle(rhinoPatterns.id)} />}
       <button ref={trigger} type="button" className="chat-home-shortcut-add" popoverTarget={id} aria-haspopup="dialog"
         aria-expanded={open} aria-label="添加或管理快捷入口" title="添加或管理快捷入口">
         <Plus size={19} aria-hidden="true" />
@@ -227,6 +237,9 @@ export function ChatHomeShortcuts({ onOpenModule, plugins, moduleOrder }: {
           : plugins.entries.map(entry => <ShortcutPickerOption key={entry.id} label={entry.title} icon={workbenchPluginIcon(entry.id)}
             added={plugin.shortcuts.includes(entry.id)} onToggle={() => plugin.toggle(entry.id)} />)}
       </>}
+      <header>网站</header>
+      <ShortcutPickerOption label={rhinoPatterns.label} icon={Grid2X2} added={showRhinoPatterns}
+        onToggle={() => websites.toggle(rhinoPatterns.id)} />
     </div>
   </>;
 }

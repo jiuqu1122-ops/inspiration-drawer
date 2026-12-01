@@ -66,6 +66,11 @@ function approvalCopy(call: ChatToolCall) {
     info: [text(args.description), text(args.agent), '这次执行使用钱包计费'].filter(Boolean).join(' · '),
     command: text(args.prompt) || text(args.message),
   };
+  if (['enhance_image', 'enhance_video', 'interpolate_video'].includes(call.toolName)) {
+    const subject = call.toolName === 'enhance_image' ? '图片' : '视频';
+    const action = call.toolName === 'interpolate_video' ? '补帧' : `${args.scale || 2} 倍增强`;
+    return { title: `对这份${subject}执行${action}？`, info: '使用本机处理工具，完成后在对话中查看结果。' };
+  }
   if (call.toolName === 'canvas_run_workflow') return {
     title: '运行当前画布上的工作流？',
     info: [text(parse(call.resultJson).canvasId), ...(Array.isArray(args.nodeIds) ? args.nodeIds.map(text) : []), '运行可能消耗钱包额度'].filter(Boolean).join(' · '),

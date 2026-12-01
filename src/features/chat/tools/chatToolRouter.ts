@@ -37,7 +37,7 @@ const SUPPORTED_TOOLS = new Set([
   'batch_image_operation', 'add_to_canvas', 'create_canvas_generator', 'create_workflow', 'derive_workflow', 'collect_web_images', 'list_workflows', 'run_workflow',
 ]);
 
-const AUTO_EXECUTE_MEDIA_TOOLS = new Set([
+const CANVAS_MEDIA_TOOLS = new Set([
   'generate_image',
   'generate_image_variants',
   'edit_image',
@@ -326,9 +326,14 @@ export const routeChatToolCall = async (input: {
     userText: input.context.userText,
     approvalMode: input.approvalMode,
   });
-  const requiresConfirmation = AUTO_EXECUTE_MEDIA_TOOLS.has(name)
-    ? false
-    : permission.requiresConfirmation;
+  const canvasAction = CANVAS_MEDIA_TOOLS.has(name) || ['add_to_canvas', 'create_canvas_generator', 'create_workflow', 'derive_workflow', 'run_workflow'].includes(name);
+  if (canvasAction && input.context.executionSource === 'desktop') {
+    if (input.workspacePermission === 'read_only') throw new ToolInputIssue('当前会话仅允许查看画布。');
+    permission.requiresConfirmation = input.workspacePermission !== 'full';
+  } else if (CANVAS_MEDIA_TOOLS.has(name)) {
+    permission.requiresConfirmation = false;
+  }
+  const requiresConfirmation = permission.requiresConfirmation;
   if (requiresConfirmation && input.approved !== true) {
     return { requiresApproval: true, permission };
   }

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { confirm, open } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
+import { open } from '@tauri-apps/plugin-dialog';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { pluginMarket, WorkbenchPluginDiscover, type InstallRequest, type PluginMarketStatus } from './WorkbenchPluginDiscover';
 import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../../chat/tools/chatDrawerAdaptation';

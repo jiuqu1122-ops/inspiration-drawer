@@ -111,7 +111,7 @@ describe('DSH desktop product actions', () => {
       executor: execute, workspacePermission: 'full' as const, approvalMode: 'auto' as const };
     expect(registry()).not.toContain(base.name);
     expect(registry({ canvasTargetAvailable: true })).toContain(base.name);
-    expect(await routeChatToolCall(base)).toMatchObject({ requiresApproval: true });
+    expect(await routeChatToolCall({ ...base, workspacePermission: 'workspace' })).toMatchObject({ requiresApproval: true });
     canvas = 'other-canvas';
     await expect(routeChatToolCall({ ...base, approved: true })).rejects.toThrow('画布已切换');
     expect(executeExistingTool).not.toHaveBeenCalled();

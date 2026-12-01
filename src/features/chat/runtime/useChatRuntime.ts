@@ -1412,49 +1412,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           call.argumentsJson = JSON.stringify(args);
           // Keep the plan on the persisted receipt for recovery, not in the native writer payload.
           if (isLocalFileWriter(call.toolName) || call.toolName === 'create_layered_psd') delete args.deliveryPlan;
-          if (call.toolName === 'batch_image_operation') {
-            batchAttachments = selectBatchImageAttachments(
-              currentImageAttachments,
-              Array.isArray(args.attachmentIds) ? args.attachmentIds.map(String) : undefined,
-            );
-            batchOutputCount = Math.min(4, Math.max(1, Math.round(Number(args.outputCountPerImage) || 1)));
-            batchTotal = batchAttachments.length * batchOutputCount;
-            batchStarted = true;
-            try {
-              if (targetCanvasId()) await optionsRef.current.onBatchStarted?.({
-                batchId: call.id,
-                name: createBatchGroupName(String(args.instruction || run.userText)),
-                instruction: String(args.instruction || run.userText).trim(),
-                attachmentIds: batchAttachments.map(attachment => attachment.id),
-                total: batchTotal,
-                outputCountPerImage: batchOutputCount,
-                aspectRatio: String(args.aspectRatio || '').trim() || undefined,
-              });
-            } catch (error) {
-              console.warn('Chat 批量画布占位编组创建失败:', error);
-            }
-          }
-          if (call.toolName === 'generate_image_variants') {
-            const variants = normalizeImageVariants(args.variants);
-            if (variants.length >= 2) {
-              batchOutputCount = 1;
-              batchTotal = variants.length;
-              batchStarted = true;
-              try {
-                if (targetCanvasId()) await optionsRef.current.onBatchStarted?.({
-                  batchId: call.id,
-                  name: createBatchGroupName(variants.map(variant => variant.name).join('、')),
-                  instruction: String(args.sharedRequirements || run.userText).trim(),
-                  attachmentIds: variants.map((_, variantIndex) => `variant-${variantIndex}`),
-                  total: batchTotal,
-                  outputCountPerImage: 1,
-                  aspectRatio: String(args.aspectRatio || '').trim() || undefined,
-                });
-              } catch (error) {
-                console.warn('Chat 独立方案画布占位编组创建失败:', error);
-              }
-            }
-          }
           run.dsh.signal.throwIfAborted();
           const approved = approvedCallId === call.id;
           const delegated = isDshDelegationTool(call.toolName);
@@ -1519,6 +1476,49 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               return allowed;
             },
             onExecuting: async () => {
+              if (call.toolName === 'batch_image_operation') {
+                batchAttachments = selectBatchImageAttachments(
+                  currentImageAttachments,
+                  Array.isArray(args.attachmentIds) ? args.attachmentIds.map(String) : undefined,
+                );
+                batchOutputCount = Math.min(4, Math.max(1, Math.round(Number(args.outputCountPerImage) || 1)));
+                batchTotal = batchAttachments.length * batchOutputCount;
+                batchStarted = true;
+                try {
+                  if (targetCanvasId()) await optionsRef.current.onBatchStarted?.({
+                    batchId: call.id,
+                    name: createBatchGroupName(String(args.instruction || run.userText)),
+                    instruction: String(args.instruction || run.userText).trim(),
+                    attachmentIds: batchAttachments.map(attachment => attachment.id),
+                    total: batchTotal,
+                    outputCountPerImage: batchOutputCount,
+                    aspectRatio: String(args.aspectRatio || '').trim() || undefined,
+                  });
+                } catch (error) {
+                  console.warn('Chat 批量画布占位编组创建失败:', error);
+                }
+              }
+              if (call.toolName === 'generate_image_variants') {
+                const variants = normalizeImageVariants(args.variants);
+                if (variants.length >= 2) {
+                  batchOutputCount = 1;
+                  batchTotal = variants.length;
+                  batchStarted = true;
+                  try {
+                    if (targetCanvasId()) await optionsRef.current.onBatchStarted?.({
+                      batchId: call.id,
+                      name: createBatchGroupName(variants.map(variant => variant.name).join('、')),
+                      instruction: String(args.sharedRequirements || run.userText).trim(),
+                      attachmentIds: variants.map((_, variantIndex) => `variant-${variantIndex}`),
+                      total: batchTotal,
+                      outputCountPerImage: 1,
+                      aspectRatio: String(args.aspectRatio || '').trim() || undefined,
+                    });
+                  } catch (error) {
+                    console.warn('Chat 独立方案画布占位编组创建失败:', error);
+                  }
+                }
+              }
               run.dsh.dispatched = true;
               call.status = 'running';
               patchThinkingStep(run.assistantMessageId, `tool-${call.id}`, {
@@ -2193,7 +2193,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }
           callsByRound.set(round,receipt);
           if (imageRecipe && receipt.toolCalls.length > 1) throw new Error('每次玩法只生成一张图片。重复的生成请求未提交。');
-          if(receipt.toolCalls.length>1 && receipt.toolCalls.some(p=>p.name === permissionTool || touchesChatQuestion(p.name) || (p.name === 'batch_image_operation' || (permission !== 'full' && p.name === 'create_layered_psd')))) throw new Error('澄清或付费方案必须单独提出，本批未执行。');
+          if(receipt.toolCalls.length>1 && receipt.toolCalls.some(p=>p.name === permissionTool || touchesChatQuestion(p.name) || (permission !== 'full' && ['batch_image_operation', 'create_layered_psd'].includes(p.name)))) throw new Error('澄清或付费方案必须单独提出，本批未执行。');
           const calls=receipt.toolCalls.map((p, ordinal)=>{
             const argumentsJson = agentDraft && p.name === 'create_agent' ? JSON.stringify(agentDraft.draft)
               : imageRecipe && p.name === 'generate_image' ? JSON.stringify(imageRecipe.args) : p.arguments;
@@ -2739,8 +2739,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             };
             const run:PendingApprovalRun={conversationId,assistantMessageId,userText:currentUserText,executionSource,canvasId,requestModel,providerMessages:messages,
               calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,signal:controller.signal,dispatched:false,allowedPluginBundles, retryGraphSolve: rhino?.dshRhinoIsGraphRecoverySolve(rhinoTurn(), call)}};
-            if(call.toolName==='batch_image_operation'){
-              // Paid batch confirmation belongs to the product; never execute it just because the model asked.
+            if(call.toolName==='batch_image_operation' && permission !== 'full'){
               call.status='awaiting-approval';pendingApprovalsRef.current.set(conversationId,run);
               void upsertChatToolCall(call).then(()=>{patchMessage(assistantMessageId,m=>({...m,toolCalls:mergePresentationToolCalls(m.toolCalls,[call])}),true);updateConversationBusy(conversationId,false);},reject);
               return;

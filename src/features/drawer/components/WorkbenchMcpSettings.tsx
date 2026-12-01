@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useRef, useState } from 'react';
 
 type Transport = 'streamable-http' | 'stdio';

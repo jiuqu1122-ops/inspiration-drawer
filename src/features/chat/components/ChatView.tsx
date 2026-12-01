@@ -66,7 +66,8 @@ import { listChatMessages, readChatHistory } from '../storage/chatStorage';
 import { ChatAgentPanel } from './ChatAgentPanel';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { ChatMessageList } from './ChatMessageList';
-import { confirm, open } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
+import { open } from '@tauri-apps/plugin-dialog';
 import { selectConversationRange } from '../model/conversationSelection';
 import './chat.css';
 

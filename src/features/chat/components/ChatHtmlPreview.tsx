@@ -1,4 +1,4 @@
-import { confirm } from '@tauri-apps/plugin-dialog';
+import { confirm } from '../../../app/components/AppConfirmation';
 import { captureHtmlDesign } from '../html/htmlDesignCapture';
 import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketch';
 import { savePrototypePackage } from '../prototypes/prototypePackage';
