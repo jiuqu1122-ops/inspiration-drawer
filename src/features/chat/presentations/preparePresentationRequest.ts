@@ -60,6 +60,46 @@ const cleanSlideText = (value: unknown) => {
   return lines.join('\n').trim();
 };
 
+// Standard comparison and grid pages reserve a common image scale and caption row.
+// Freeform canvases retain the author's exact rectangles.
+function arrangePhotoComparison(slide: Record<string, unknown>, dark: boolean, page: number) {
+  const photos = slide.canvasImages as { imageAttachmentId: string; alt?: string }[];
+  const items = slide.items as Record<string, unknown>[];
+  const unsupported = ['body', 'eyebrow', 'imageAttachmentId', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody'].some(key => slide[key]);
+  if (unsupported || (slide.bullets as unknown[]).length || (slide.elements as unknown[]).length ||
+      (items.length && items.length !== photos.length)) {
+    throw new Error(`PPT 第 ${page} 页多图对照需要每张图对应一个 item，可用 subtitle 和 takeaway。自定义正文与图元请用 canvas。`);
+  }
+  const background = String(slide.backgroundColor || (dark ? '#202326' : '#F9F9F7'));
+  const hex = background.replace('#', '');
+  const [r, g, b] = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const color = 0.299 * r + 0.587 * g + 0.114 * b < 150 ? '#FFFFFF' : '#202326';
+  const textBox = (text: unknown, x: number, y: number, width: number, height: number, fontSize: number) =>
+    ({ kind: 'text', text: String(text || ''), x, y, width, height, fontSize, color });
+  const elements = [textBox(slide.title, 5, 3, 90, 10, 32)];
+  if (slide.subtitle) elements.push(textBox(slide.subtitle, 5, 14, 90, 7, 16));
+  if (slide.takeaway) elements.push(textBox(slide.takeaway, 5, 89, 90, 9, 16));
+  const rows = photos.length > 3 ? 2 : 1;
+  const columns = Math.ceil(photos.length / rows);
+  const top = slide.subtitle ? 24 : 16;
+  const rowHeight = ((slide.takeaway ? 87 : 98) - top) / rows;
+  const width = (90 - (columns - 1) * 3) / columns;
+  const notes = [slide.notes];
+  const canvasImages = photos.map((photo, i) => {
+    const item = items[i] || {};
+    const x = 5 + (i % columns) * (width + 3);
+    const y = top + Math.floor(i / columns) * rowHeight;
+    const caption = [item.title || photo.alt, item.value, rows === 1 && item.body].filter(Boolean).join('\n');
+    const captionHeight = caption ? (rows === 1 ? 16 : 9) : 0;
+    const height = rowHeight - captionHeight - 2;
+    if (caption) elements.push(textBox(caption, x, y + height, width, captionHeight, rows === 1 ? 16 : 13));
+    if (rows > 1 && item.body) notes.push([item.title || photo.alt, item.body].filter(Boolean).join(' — '));
+    return { ...photo, frame: { x, y, width, height } };
+  });
+  return { ...slide, layout: 'canvas', backgroundColor: background, elements, canvasImages,
+    items: [], subtitle: undefined, takeaway: undefined, notes: notes.filter(Boolean).join('\n') };
+}
+
 const hasSlideContent = (slide: Record<string, unknown>) => {
   const fields = ['body', 'subtitle', 'takeaway', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'imageAttachmentId'];
   if (fields.some(key => typeof slide[key] === 'string' && String(slide[key]).trim())) return true;
@@ -103,9 +143,9 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     const slide = value as Record<string, unknown>;
     const id = String(slide.imageAttachmentId || '').trim();
     if (id && !imageIds.has(id)) throw new Error(`PPT 第 ${index + 1} 页图片 ID 不在当前会话已提供的附件或生成结果中，请重新附图；不能猜测路径或下载网址`);
-    if (slide.canvasImages != null && (!Array.isArray(slide.canvasImages) || slide.canvasImages.length > 6 || (slide.canvasImages.length && slide.layout !== 'canvas')
+    if (slide.canvasImages != null && (!Array.isArray(slide.canvasImages) || slide.canvasImages.length > 6 || (slide.canvasImages.length && !['canvas', 'comparison', 'grid'].includes(String(slide.layout)))
       || slide.canvasImages.some(item => !item || !imageIds.has(item.imageAttachmentId)))) {
-      throw new Error('canvasImages 只能使用当前会话的图片 ID，在 canvas 中放入最多六张。');
+      throw new Error(`PPT 第 ${index + 1} 页 canvasImages 需要当前会话的原图 ID，可放在 canvas、comparison 或 grid 页中，最多六张。`);
     }
     const textFields = [slide.body, slide.leftBody, slide.rightBody, slide.takeaway];
     if (textFields.some(containsUncondensedResearchDump)) {
@@ -144,6 +184,9 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     if (citations.size) {
       const notes = typeof cleaned.notes === 'string' ? cleaned.notes : '';
       cleaned.notes = [notes, ...[...citations].filter(url => !notes.includes(url))].filter(Boolean).join('\n');
+    }
+    if (Array.isArray(slide.canvasImages) && slide.canvasImages.length && (slide.layout === 'comparison' || slide.layout === 'grid')) {
+      return arrangePhotoComparison(cleaned, artDirection.theme === 'dark', index + 1);
     }
     if (slide.layout === 'canvas') {
       const elements = cleaned.elements as Array<Record<string, unknown>>;

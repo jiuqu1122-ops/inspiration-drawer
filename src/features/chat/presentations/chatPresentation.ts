@@ -41,7 +41,7 @@ export const CHAT_PRESENTATION_SCHEMA = {
             type: ['object', 'null'], description: 'canvas 图片位置，以页面百分比指定 x、y、width、height，照片在框内等比完整显示。与 imageAttachmentId 配套；整页图可铺满，用 text 图元排独立标题。',
             properties: frameSchema.properties, required: frameSchema.required, additionalProperties: false,
           },
-          canvasImages: { type: ['array','null'], maxItems: 6, description: '在 canvas 画布中按原始比例放置独立可编辑的照片。用共同尺度对比产品，或将全景和细节放在一页，各用原始图片 ID 和页内百分比矩形，文字标注用 elements。',
+          canvasImages: { type: ['array','null'], maxItems: 6, description: '在 canvas 中按指定位置放置独立照片；comparison 和 grid 可放多张原图，由模板按同一尺度排图，items 按同一顺序填写图注。用共同尺度对比产品，或将全景和细节放在一页，各用原始图片 ID 和页内百分比矩形，文字标注用 elements。',
             items: { type:'object', properties:{imageAttachmentId:{type:'string'}, frame:frameSchema, alt:{type:['string','null']}},
               required:['imageAttachmentId','frame'],additionalProperties:false } },
           imageCaption: { type: ['string', 'null'] },

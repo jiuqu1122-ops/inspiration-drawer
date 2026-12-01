@@ -85,6 +85,18 @@ describe('presentation style normalization', () => {
     expect(slide).not.toHaveProperty('subtitle');
     expect(slide.elements).toEqual(expect.arrayContaining([expect.objectContaining({ text: 'Study detail' })]));
   });
+  it('renders a standard comparison with real editable photos, all captions, an editable heading and its takeaway', () => {
+    const slide = { layout: 'comparison', title: 'Light and dark', subtitle: 'Same scale', takeaway: 'Compare the sides',
+      items: [{ title: 'Warm white', body: 'Front view' }, { title: 'Charcoal', body: 'Rear view' }],
+      canvasImages: [{ imageAttachmentId: 'image-1' }, { imageAttachmentId: 'image-2' }] };
+    const ctx = { ...context, currentUserAttachments: [attachment, { ...attachment, id: 'image-2' }] };
+    const result = preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', slides: [slide] } }, ctx);
+    const page = (result.presentation as { slides: { layout: string; canvasImages: {frame: {width: number}}[]; elements: {text: string}[] }[] }).slides[0];
+    expect(page.layout).toBe('canvas');
+    expect(page.canvasImages[0].frame.width).toBe(page.canvasImages[1].frame.width);
+    expect(page.elements.map(e => e.text)).toEqual(['Light and dark', 'Same scale', 'Compare the sides', 'Warm white\nFront view', 'Charcoal\nRear view']);
+    expect(() => preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', slides: [slide] } }, context)).toThrow('原图 ID');
+  });
   it('rejects an invisible title or silently discarded body in a freeform page', () => {
     const slide = { layout: 'canvas', title: 'Visible', elements: [{ kind: 'text', text: 'Other', color: '#111111', x: 5, y: 5, width: 60, height: 20 }] };
     expect(() => preparePresentationFileRequest({ ...args(), presentation: { title: 'deck', slides: [slide] } }, context)).toThrow('canvas');
