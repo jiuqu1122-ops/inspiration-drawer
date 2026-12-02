@@ -159,6 +159,21 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     executeTool: harness.execute, resolveAttachmentUrl: async () => referencePng });
 
   it.each([
+    '帮我设计三页 PPT，用于产品评审。',
+    '把这组图排个版。',
+    '把产品图和参数放在一页给客户看。',
+  ])('sends the shared layout brief on the first design turn: %s', async brief => {
+    const runtime = desktopRuntime();
+    harness.replies.push(textReply('有指定的品牌模板吗？'));
+    await runtime.sendMessage(brief);
+    const system = harness.requests[0].messages.filter((row: any) => row.role === 'system')
+      .map((row: any) => row.content).join('\n');
+    expect(system).toContain('直接在成品中落实对齐、留白、层级和阅读顺序');
+    expect(system).toContain('组间留白大于组内间距');
+    expect(system).toContain('后期加字时只留干净空间');
+  });
+
+  it.each([
     ['工作流颜色太多了，只点评界面，先不用改。', '工作流状态用图标或文字'],
     ['看看这张中文海报的排版哪里太挤了，只给建议。', '检查行首标点'],
   ])('supplies built-in design guidance for a review without requiring file delivery: %s', async (brief, guidance) => {
