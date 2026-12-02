@@ -839,7 +839,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await renderRuntime('chat');
     const t = await start('请为灵感抽屉制作一个长界面插件。');
     const name = 'staged-preview';
-    const first = 'function Panel({React}) {';
+    const first = 'function Panel({React}) {\n/*' + 'x'.repeat(7597) + '*/';
     const second = "return React.createElement('b', null, 'ready'); }";
     await toolReply(t.t, 1, call('outoforder', 'stage_plugin_panel', { name, part: 2, source: second }), true);
     await toolReply(t.t, 2, call('first', 'stage_plugin_panel', { name, part: 1, source: first }));

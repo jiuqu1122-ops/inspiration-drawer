@@ -8,7 +8,7 @@ export const stagePluginPanelTool = {
     parameters: { type: 'object', additionalProperties: false, required: ['name', 'part', 'source'], properties: {
       name: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,47}$' },
       part: { type: 'integer', minimum: 1, maximum: 48 },
-      source: { type: 'string', minLength: 1, maxLength: 6000 },
+      source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Aim for 1500–3500 characters per model round. The entire panel may be up to 96000 characters and 128000 UTF-8 bytes.' },
     } },
   },
 };
@@ -21,8 +21,8 @@ export class PluginPanelParts {
     const { name, part, source } = args;
     if (Object.keys(args).length !== 3 || typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]{1,47}$/.test(name)
       || typeof part !== 'number' || !Number.isInteger(part) || part < 1 || part > 48
-      || typeof source !== 'string' || !source.trim() || source.length > 6000 || source.includes('\0')) {
-      throw new Error('每段须包含包名 name、从 1 开始的段号 part 和最多 6000 字符的非空源码 source。');
+      || typeof source !== 'string' || !source.trim() || source.length > 96000 || source.includes('\0')) {
+      throw new Error('每段须包含包名 name、从 1 开始的段号 part 和非空源码 source。');
     }
     if (this.name && name !== this.name) throw new Error('请沿用当前插件草稿的包名。');
     if (part > this.parts.length + 1) throw new Error('下一段应为第 ' + (this.parts.length + 1) + ' 段。');
