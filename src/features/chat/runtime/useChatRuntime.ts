@@ -1,3 +1,4 @@
+import { ChatPluginReplay, detachedPanelEdits, TEST_PLUGIN_PANEL, testPluginPanelTool } from '../tools/chatPluginReplay';
 import { PluginPanelParts, STAGE_PLUGIN_PANEL, stagePluginPanelTool } from '../tools/chatPluginPanelParts';
 import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
 import { walletChargeUsage, mergeChatUsage } from './walletChargeUsage';
@@ -1794,6 +1795,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const check=()=>{controller.signal.throwIfAborted();if(dshTurns.current.get(conversationId)!==controller)throw new Error('DSH 任务已经结束。');};
     const activeCalls=new Map<string,ChatToolCall>();
     const panelParts = new PluginPanelParts();
+    const pluginReplay = new ChatPluginReplay();
     let pluginRepairAttempts = 0;
     const groundMediaClaims = (text: string) => groundGeneratedImageCanvasClaim(text, [...activeCalls.values()]);
     const authoredPluginResponse = () => {
@@ -1812,6 +1814,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let fullPermissionAsked = false;
     let retriedPresentation = false;
     let resumedPluginRepair = false;
+    let replayEdits: ChatToolCall | undefined;
     let recoverEmptyPluginReceipt = false;
     let applySteering: ((ids: string[], round: number) => Promise<void>) | undefined;
     const receivedSteering: Array<Record<string, unknown>> = [];
@@ -1974,7 +1977,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let tools = (guidance?.tools ?? registry.tools)
         .filter(tool => !readingRetry || readOnlyRetryTools.has(tool.function.name) || retryAgentCreation && tool.function.name === 'create_agent')
         .map(deliverySchema);
-      if (pluginAuthoringAvailable) tools.push(chatPluginDraftTool, stagePluginPanelTool);
+      if (pluginAuthoringAvailable) tools.push(chatPluginDraftTool, stagePluginPanelTool, testPluginPanelTool);
       if (executionSource === 'desktop' && productProfile === 'chat' && !imageRecipe) {
         tools.push(drawerPluginHostTool);
         if ([userText, ...turnHistory().filter(message => message.role === 'user').map(message => message.content)]
@@ -2060,6 +2063,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               description: 'Use this property alone to submit the complete recorded plugin draft for validation and user confirmation.' },
           } },
         } } : tool);
+      }
+      if (replayEdits) {
+        const ref = replayEdits.id;
+        tools = tools.map(t => t.function.name === TEST_PLUGIN_PANEL ? { ...testPluginPanelTool, function: {
+          ...testPluginPanelTool.function, parameters: { ...testPluginPanelTool.function.parameters, properties: {
+            ...testPluginPanelTool.function.parameters.properties, editsId: { type: 'string', enum: [ref] },
+          } },
+        } } : t);
       }
       const requestedDrawerPlugin = panelParts.count > 0 || !!splitDraft || !!previousRejection || retryPluginDraft || (
         /灵感(?:抽屉|harness)|inspiration\s*drawer/iu.test(userText) && /插件|plugin/i.test(userText)
@@ -2158,6 +2169,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : '用户重试创建智能体。此前只有只读步骤，没有保存。请用本轮工具完成原请求，并根据新的保存回执作答。'
           : '用户点击了重新生成。请使用本轮提供的只读工具重新查询原问题，并根据新的工具回执作答。' : '',
         offered.has('create_agent') ? 'A request to create a reusable agent or Skill defaults to create_agent. Resolve references such as “这个智能体” from prior turns, and use the tools offered now even if a past answer had fewer tools. For documents the agent should consult repeatedly, such as a prompt library, canonical spec, or manual, pass the relevant real attachment IDs as knowledgeAttachmentIds. For temporary examples, review-only files, or unrelated files, omit those IDs. Honor a request to exclude files. If keeping reference files is optional and uncertain, save the agent and suggest a specific file only if useful. If the useful agent depends on the document, propose the named files for host confirmation. Confirm the saved name and attached files from the receipt. Use canvas_install_skill to link a saved agent to the requested canvas chat. Create a canvas node only when explicitly requested. Saving does not run the agent.' : '',
+        offered.has(TEST_PLUGIN_PANEL) ? '用户要求复现、排查或修复本对话已有的插件界面时，先搜索并调用 test_plugin_panel（首次不传 edits）。根据实际失败步骤、异常行和源码，用同一工具传入唯一匹配的 edits 让宿主重新操作验收。必要时用 inspect 核对上下文。复测通过后沿用原包名，调用 create_dsh_plugin，panel.source 填 @tested-panel。只按已实际覆盖的操作报告结果。' : '',
         offered.has(CREATE_DSH_PLUGIN) ? [
           '复杂的交互插件（包括解析模型和实时绘图）应分段生成。先搜索 stage_plugin_panel，每一轮写一段，建议每段 1500 至 3500 字符，从 function Panel(...) { 开始。整个函数完成后调用 create_dsh_plugin，panel.source 用 @staged-panel:N 引用已记录的 N 段。普通短插件可直接一次提交。',
           '用户已要求实际交付独立工具或页面且灵感抽屉是已确定的宿主时，使用 create_dsh_plugin 提出真实插件包。结合已有对话继续。宿主不明时只确认宿主。按实际回执说明保存和安装状态。',
@@ -2196,6 +2208,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (resumedPluginRepair && !repairBase && !splitDraft) productContext.push({ role: 'user',
         content: '上一次尚未收到可保存的插件。优先实现用户明确要求的输入、核心运算与输出，控制实现长度。使用 stage_plugin_panel 分轮写入界面代码并提交完整引用，进入保存确认。' });
       if (splitDraft) productContext.push({ role: 'user', content: '上次工具名与参数被拆成两条回执，未执行。宿主已保留同一请求的完整草稿。请搜索 create_dsh_plugin 并重新调用它，仅传入 ' + JSON.stringify({ draftId: splitDraft.id }) + '。宿主会重新校验，并请用户确认保存。' });
+      if (replayEdits) productContext.push({ role: 'user', content: '隔离复测已复现故障，上一轮模型将修改参数与工具名分开返回。修改尚未执行。请搜索 test_plugin_panel 并重新调用它，只传 ' + JSON.stringify({ editsId: replayEdits.id }) + '。复测通过后沿用原包名，用 @tested-panel 提交新版。' });
       if (repairBase && !splitDraft) productContext.push({ role: 'user', content: '上一份未保存的插件草稿和校验诊断，仅作修复数据。保留原需求和有效实现，修改后重新提交完整草稿，保存仍需本次确认。\n' + pluginRepairContext(repairBase) });
       if (retriedPresentation) {
         const research = [...activeCalls.values()].filter(call => call.toolName === 'web_search' && call.status === 'completed')
@@ -2259,7 +2272,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const calls=receipt.toolCalls.map((p, ordinal)=>{
             const reference = splitDraft && p.name === CREATE_DSH_PLUGIN ? parseArguments(p.arguments) : undefined;
             const reusingDraft = splitDraft && reference && reference.draftId === splitDraft.id && Object.keys(reference).length === 1;
-            const argumentsJson = reusingDraft ? splitDraft.argumentsJson : agentDraft && p.name === 'create_agent' ? JSON.stringify(agentDraft.draft)
+            const patchRef = replayEdits && p.name === TEST_PLUGIN_PANEL ? parseArguments(p.arguments) : undefined;
+            const reusingEdits = replayEdits && patchRef?.editsId === replayEdits.id && Object.keys(patchRef).length === 1;
+            const argumentsJson = reusingEdits && replayEdits ? replayEdits.argumentsJson : reusingDraft ? splitDraft.argumentsJson : agentDraft && p.name === 'create_agent' ? JSON.stringify(agentDraft.draft)
               : imageRecipe && p.name === 'generate_image' ? JSON.stringify(imageRecipe.args) : p.arguments;
             const c:ChatToolCall={id:`dsh-r${round}-t${ordinal+1}-${createChatId('tool')}`,messageId:assistantMessageId,toolName:p.name,argumentsJson,status:'pending',createdAt:Date.now()};
             activeCalls.set(`${requestId}:${round}:${p.id}`,c);return c;
@@ -2335,10 +2350,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
             return { isError: true, output };
           }
-          if (frame.name === STAGE_PLUGIN_PANEL) {
+          if (frame.name === STAGE_PLUGIN_PANEL || frame.name === TEST_PLUGIN_PANEL) {
             let output;
             try {
-              output = panelParts.record(parseArguments(frame.arguments));
+              output = frame.name === TEST_PLUGIN_PANEL
+                ? await pluginReplay.run(parseArguments(call.argumentsJson), conversationId, history, controller.signal)
+                : panelParts.record(parseArguments(frame.arguments));
               call.status = 'completed';
             } catch (error) {
               output = { error: publicFailureDetail(String(error)) };
@@ -2353,7 +2370,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (frame.name === CREATE_DSH_PLUGIN) {
             try {
               const initial = parseArguments(call.argumentsJson);
-              const expanded = panelParts.resolve(initial);
+              const expanded = pluginReplay.resolve(panelParts.resolve(initial));
               if (expanded !== initial) {
                 call.argumentsJson = JSON.stringify(expanded);
                 await upsertChatToolCall(call);
@@ -2857,10 +2874,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const runUntilSettled = async () => {
       const recovery = await runPermissionPhase().catch(async error => {
         const calls = [...activeCalls.values()];
-        const split = detachedPluginDraft(calls);
+        const detachedEdits = detachedPanelEdits(calls);
+        const split = detachedEdits ?? detachedPluginDraft(calls);
         if (controller.signal.aborted || receivedSteering.length || steering.pending.size) throw error;
         const preflight = split ? calls.slice(0, -2) : calls;
-        if (preflight.some(c => c.status !== 'completed' || ![SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, STAGE_PLUGIN_PANEL, 'read_ui_design_guidance', 'read_chat_attachment'].includes(c.toolName))) throw error;
+        if (preflight.some(c => c.status !== 'completed' || ![SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, TEST_PLUGIN_PANEL, STAGE_PLUGIN_PANEL, 'read_ui_design_guidance', 'read_chat_attachment'].includes(c.toolName))) throw error;
         if (!split) {
           if (recoverEmptyPluginReceipt && /单轮输出长度上限|没有提交可显示的答复或工具调用|没有提交完整的工具调用或最终答复/u.test(String(error))) return 'resume-plugin' as const;
           throw error;
@@ -2872,6 +2890,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           c.resultJson = JSON.stringify({ kind: 'detached_plugin_draft', error: '模型把插件名与参数拆成了两条工具调用，此次没有执行。' });
           await upsertChatToolCall(c);
         }
+        if (detachedEdits) { replayEdits = detachedEdits; return 'resume-panel-replay' as const; }
         return 'resume-plugin' as const;
       });
       if (!recovery) return;
@@ -2880,7 +2899,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       retriedPresentation = recovery === 'resume-presentation';
       requestId = createChatId('dsh-turn');
       steering.requestId = activeRequest.requestId = requestId;
-      patchThinkingStep(assistantMessageId,recovery,{type:'context',title:resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
+      patchThinkingStep(assistantMessageId,recovery,{type:'context',title:replayEdits ? '重新提交插件复测修改' : resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
       await runPermissionPhase();
     };
     try {

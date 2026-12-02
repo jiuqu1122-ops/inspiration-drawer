@@ -77,7 +77,7 @@ export const chatPluginDraftTool = {
           description: 'Optional embedded plugin page. The host automatically registers the sidebar entry and page. For an ordinary embedded panel use only name, description and panel. Omit drawer and the root version field. Read real input content when implementing file import.',
           properties: {
             title: { type: 'string', minLength: 1, maxLength: 60, description: 'The short visible name for the plugin sidebar and page.' },
-            source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
+            source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. For a CAD panel with a working OBJ mesh importer, use a single file input accepting .obj (and .stl if implemented). The host adds .stp/.step and Rhino .3dm selection and hands the panel a triangulated millimeter OBJ. Use its actual faces in the viewer and section. For pointer interactions, copy coordinates and the current drag state before scheduling React state updates; releasing the pointer clears the ref. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
           },
         },
         readme: { type: 'string', minLength: 1, maxLength: 2400, description: 'Optional Markdown explaining the input, behavior, example and expected output.' },
@@ -190,19 +190,20 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
   if (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews)
     || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length)) throw invalid('草稿缺少实现。提供界面 panel 或工具源码 source，原生回调和模块接口需要 source。');
   if (readme !== undefined && !validText(readme, 2400, 8000)) throw invalid('插件说明须为非空文本，最多 2400 个字符、8000 字节。');
-  let checkedPanel: { title: string; source: string } | undefined;
+  let checkedPanel: { title: string; source: string; revisionOf?: string } | undefined;
   if (panel !== undefined) {
     if (!panel || typeof panel !== 'object' || Array.isArray(panel)) {
       throw new ChatPluginDraftRepairError({ section: 'panel', message: 'panel 必须是包含 title 和 source 的对象。' });
     }
-    const { title, source: panelSource } = panel as Record<string, unknown>;
-    if (Object.keys(panel).some(key => key !== 'title' && key !== 'source')
+    const { title, source: panelSource, revisionOf } = panel as Record<string, unknown>;
+    if (Object.keys(panel).some(key => !['title','source','revisionOf'].includes(key))
+      || (revisionOf !== undefined && (typeof revisionOf !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(revisionOf)))
       || !validText(title, 60, 180)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面仅支持 title 和 source，标题需为 1 至 60 个字符。' });
     if (!validText(panelSource, 96000, 128000)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面源码须为非空文本，最多 96000 个字符、128000 字节。' });
     if (!/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
       throw new ChatPluginDraftRepairError({ section: 'panel', message: '请提供标题和完整的 function Panel(...) 主体。去掉 JSX、模块导入和 Markdown 代码围栏。' });
     }
-    checkedPanel = { title, source: panelSource };
+    checkedPanel = { title, source: panelSource, ...(typeof revisionOf === 'string' && { revisionOf }) };
   }
   return { name, description, ...(source !== undefined && { source }), ...(readme !== undefined && { readme }),
     ...(checkedPanel && { panel: checkedPanel }), ...(drawer && { drawer }) };
@@ -290,7 +291,7 @@ export function describeSavedChatPlugin(call: ChatToolCall) {
 
 export function isChatPluginArchive(file: ChatGeneratedFile) {
   const archiveId = /^plugin-draft-([a-f0-9]{20})$/u.exec(file.id)?.[1];
-  return Boolean(archiveId && file.format === 'tgz' && /^[a-z0-9][a-z0-9-]{1,47}-0\.1\.0\.tgz$/u.test(file.name)
+  return Boolean(archiveId && file.format === 'tgz' && /^[a-z0-9][a-z0-9-]{1,47}-\d+\.\d+\.\d+\.tgz$/u.test(file.name)
     && /^[A-Za-z]:[\\/]/u.test(file.path) && file.path.replace(/\\/g, '/').endsWith(`/dsh-plugins/${archiveId}/${file.name}`));
 }
 
@@ -319,7 +320,9 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
   const draft = validateChatPluginDraft(args);
   const receipt = await callPluginDraft<ChatPluginDraftReceipt>('plugin_draft_create', draft, approvedPluginDraftRoot, context);
   const file = receipt?.files?.[0];
-  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== '0.1.0' || receipt.files?.length !== 1
+  const previous = draft.panel?.revisionOf?.split('.');
+  const expectedVersion = previous ? [previous[0], previous[1], Number(previous[2]) + 1].join('.') : '0.1.0';
+  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== expectedVersion || receipt.files?.length !== 1
     || receipt.panelTitle !== draft.panel?.title.trim()
     || file?.name !== `${receipt.name}-${receipt.version}.tgz` || file.format !== 'tgz'
     || typeof file.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(file.path)

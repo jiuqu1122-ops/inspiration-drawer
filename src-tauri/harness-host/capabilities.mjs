@@ -880,7 +880,8 @@ async function operate(request) {
     case 'plugin_install_authored': {
       const { archiveId, path } = request;
       const fileName = typeof path === 'string' && basename(path);
-      const packageName = fileName && /^([a-z0-9][a-z0-9-]{1,47})-0\.1\.0\.tgz$/u.exec(fileName)?.[1];
+      const match = fileName && /^([a-z0-9][a-z0-9-]{1,47})-(\d+\.\d+\.\d+)\.tgz$/u.exec(fileName);
+      const [, packageName, version] = match || [];
       if (typeof archiveId !== 'string' || !/^[a-f0-9]{20}$/u.test(archiveId) || !packageName || !isAbsolute(path)) {
         throw new Error('无效的聊天插件包。');
       }
@@ -893,14 +894,51 @@ async function operate(request) {
       requireWalletCompatible(packageName);
       const installed = async () => (await plugins.listBundles()).find(bundle => bundle.name === packageName && bundle.installed);
       const alreadyInstalled = await installed();
-      if (alreadyInstalled) {
-        if (alreadyInstalled.version !== '0.1.0') throw new Error('已安装该插件的其他版本，请在插件管理中处理。');
+      if (alreadyInstalled?.version === version) {
+        const archived = alreadyInstalled.source?.replace(/^file:/u, '');
+        if (!archived || !isAbsolute(archived) || (resolve(archived) !== file
+          && !(await readFile(archived)).equals(await readFile(file)))) {
+          throw new Error('该插件的同一版本已从另一份内容安装，无法确认此文件已生效。请生成更高版本。');
+        }
         return { application: 'already-installed', enabled: alreadyInstalled.enabled === true };
       }
-      const result = await plugins.installBundle(`file:${file}`, { expected: { name: packageName, version: '0.1.0' } });
+      const install = (archive, targetVersion, enabled) => plugins.installBundle('file:' + archive, {
+        expected: { name: packageName, version: targetVersion }, enabled,
+      });
+      if (alreadyInstalled) {
+        const previousVersion = alreadyInstalled.version;
+        const prior = alreadyInstalled.source;
+        const previousFile = prior?.startsWith('file://') ? fileURLToPath(prior) : prior?.replace(/^file:/u, '');
+        const previousParts = previousVersion?.split('.') || [];
+        const [major, minor, patch] = version.split('.');
+        if (!alreadyInstalled.removable || !previousFile || !isAbsolute(previousFile)
+          || basename(dirname(dirname(previousFile))) !== 'dsh-plugins' || !/^[a-f0-9]{20}$/u.test(basename(dirname(previousFile)))
+          || basename(previousFile) !== packageName + '-' + previousVersion + '.tgz'
+          || previousParts[0] !== major || previousParts[1] !== minor || Number(previousParts[2]) >= Number(patch)) {
+          throw new Error('当前安装来自其他来源或版本更新，请在插件管理中处理。');
+        }
+        const [oldManifest, newManifest] = await Promise.all([readLocalPluginManifest(previousFile), readLocalPluginManifest(file)]);
+        if (oldManifest?.name !== packageName || oldManifest.version !== previousVersion
+          || newManifest?.name !== packageName || newManifest.version !== version) throw new Error('未能校验新旧插件包，无法更新。');
+        const removed = await plugins.removeBundle(packageName);
+        if (['failed', 'cancelled'].includes(removed.application)) return removed;
+        try {
+          const upgrade = await install(file, version, true);
+          // DSH can retain the previous module path in the running Node process after a local archive upgrade.
+          if (upgrade.application === 'applied') return { ...upgrade, application: 'restart-required', restartReason: 'local-package-upgrade' };
+          if (!['failed', 'cancelled'].includes(upgrade.application)) return upgrade;
+          if (upgrade.stage === 'enable') await plugins.removeBundle(packageName);
+          throw new Error(upgrade.error?.diagnostic || upgrade.error?.message || '插件更新未成功。');
+        } catch (error) {
+          const restored = await install(previousFile, previousVersion, alreadyInstalled.enabled).catch(() => null);
+          const recovered = ['applied','overridden','restart-required'].includes(restored?.application);
+          throw new Error(String(error?.message || error) + (recovered ? ' 已恢复原版本。' : ' 原版本恢复失败，原始聊天文件卡仍可用于安装。'));
+        }
+      }
+      const result = await install(file, version, true);
       if (result.application === 'failed' && result.error?.code === 'already-installed') {
         const existing = await installed();
-        if (existing?.version === '0.1.0') return { application: 'already-installed', enabled: existing.enabled === true };
+        if (existing?.version === version) return { application: 'already-installed', enabled: existing.enabled === true };
       }
       return result;
     }

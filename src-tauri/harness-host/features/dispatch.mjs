@@ -17,6 +17,7 @@ const handlers = Object.freeze({
   'change-selection': async () => (await import('./change-selection.mjs')).handleChangeSelection,
   office: async () => (await import('../dsh-office-product.mjs')).handleOfficeProduct,
   skill: async () => (await import('../dsh-skill-product.mjs')).handleProductSkill,
+  'plugin-panel-replay': async () => (await import('./plugin-panel-replay.mjs')).replayPluginPanel,
   'plugin-draft': async () => (await import('./plugin-draft.mjs')).handlePluginDraft,
 });
 export const hasLocalFeature = op => typeof op === 'string' && Object.hasOwn(routes, op);

@@ -55,6 +55,106 @@ window.__ModuleLoader__.load({
         }, 'drawer plugin chat drafts');
       });
 
+      // Adapt existing single-model OBJ panels at their declared file input boundary.
+      // Panels that advertise their own STEP implementation keep their native path.
+      const modelInputs = new Map();
+      const refreshModelInputs = () => {
+        for (const [input, state] of modelInputs) {
+          if (input.isConnected && !input.multiple && input.accept === state.extended
+              && input.closest('[data-drawer-authored-panel]') === state.panel) continue;
+          state.dispose();
+          modelInputs.delete(input);
+        }
+        for (const input of document.querySelectorAll('[data-drawer-authored-panel] input[type=file][accept]')) {
+          if (input.multiple || modelInputs.has(input)) continue;
+          const formats = input.accept.toLowerCase().split(',').map(x => x.trim());
+          if (!formats.includes('.obj')) continue;
+          const panel = input.closest('[data-drawer-authored-panel]');
+          const original = input.accept;
+          const additions = ['.stp', '.step', '.3dm'].filter(ext => !formats.includes(ext)
+            && !(ext !== '.3dm' && formats.includes('model/step')));
+          if (!additions.length) continue;
+          const extended = [original, ...additions].join(',');
+          input.accept = extended;
+          const bar = document.createElement('div');
+          bar.style.cssText = 'display:flex;align-items:center;gap:.7em;flex-wrap:wrap;margin:.4em 0;color:var(--drawer-panel-text,inherit)';
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = '直接导入 CAD（' + additions.join(' / ') + '）';
+          button.title = '本机读取曲面与网格，并按毫米传给此面板';
+          button.dataset.drawerAction = 'secondary';
+          button.onclick = () => input.click();
+          const status = document.createElement('span');
+          status.setAttribute('role', 'status');
+          bar.append(button, status);
+          panel.prepend(bar);
+          const state = { panel, status, additions, extended, worker: null, dispose() {
+            state.worker?.terminate();
+            state.worker = null;
+            if (input.accept === extended) input.accept = original;
+            bar.remove();
+          } };
+          modelInputs.set(input, state);
+        }
+      };
+      const modelView = new MutationObserver(refreshModelInputs);
+      modelView.observe(document.getElementById('root') ?? document.body,
+        { subtree: true, childList: true, attributes: true, attributeFilter: ['accept', 'type', 'multiple'] });
+      refreshModelInputs();
+      const readModel = event => {
+        const input = event.target;
+        const state = modelInputs.get(input);
+        if (!state) return;
+        const file = input.files?.[0];
+        const extension = file?.name.match(/\.[^.]+$/)?.[0].toLowerCase();
+        const needsMesh = state.additions.includes(extension);
+        const format = extension === '.3dm' ? '3DM' : 'STEP';
+        if (event.type === 'input') {
+          if (needsMesh) event.stopImmediatePropagation();
+          return;
+        }
+        state.worker?.terminate();
+        state.worker = null;
+        if (!needsMesh) { state.status.textContent = ''; return; }
+        event.stopImmediatePropagation();
+        input.value = '';
+        if (file.size > 64 * 1024 * 1024) {
+          state.status.textContent = format + ' 超过 64 MiB，请单独导出所需零件。';
+          return;
+        }
+        state.status.textContent = '正在本机读取 ' + file.name + '…';
+        let worker;
+        try { worker = new Worker('/drawer-cad/cad-worker.js'); }
+        catch { state.status.textContent = '本机 CAD 读取器未能启动，请检查安装文件。'; return; }
+        state.worker = worker;
+        const finish = error => {
+          worker.terminate();
+          state.worker = null;
+          if (error) state.status.textContent = format + ' 导入失败。' + error;
+        };
+        worker.onerror = () => {
+          if (state.worker === worker) finish('本机读取器未能完成解析，请检查安装文件或尝试导出较小的零件。');
+        };
+        worker.onmessage = ({ data }) => {
+          if (state.worker !== worker || !input.isConnected) return;
+          finish(data.error);
+          if (data.error) return;
+          try {
+            const transfer = new DataTransfer();
+            transfer.items.add(new File([data.mesh], file.name + '.obj', { type: 'text/plain' }));
+            input.files = transfer.files;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            state.status.textContent = file.name + ' · ' + data.faces.toLocaleString() + ' 个三角面 · 单位 mm';
+          } catch {
+            state.status.textContent = format + ' 已解析，当前面板未能接收转换后的网格。';
+          }
+        };
+        worker.postMessage(file);
+      };
+      window.addEventListener('input', readModel, true);
+      window.addEventListener('change', readModel, true);
+
       const paletteTokens = {
         background: '--dsw-alias-bg-base',
         surface: '--dsw-alias-bg-layer-1',
@@ -191,6 +291,10 @@ window.__ModuleLoader__.load({
           window.removeEventListener('drawer-plugin-select', select);
           window.removeEventListener('drawer-plugin-theme', syncTheme);
           imageView.disconnect();
+          modelView.disconnect();
+          window.removeEventListener('input', readModel, true);
+          window.removeEventListener('change', readModel, true);
+          for (const state of modelInputs.values()) state.dispose();
           releasePalettes.forEach(release => release());
           style.remove();
         };

@@ -100,6 +100,7 @@
     "feature": "skill",
     "scope": "conversation"
   },
+  "plugin_panel_replay": { "feature": "plugin-panel-replay", "scope": "conversation" },
   "plugin_draft_prepare": {
     "feature": "plugin-draft",
     "scope": "project"

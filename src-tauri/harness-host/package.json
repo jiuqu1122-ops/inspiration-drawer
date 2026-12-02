@@ -104,8 +104,12 @@
     "@kadaliao/dsh-images": "0.9.1",
     "@philomelcc/dsh-ui-design": "0.3.8",
     "dsh-memory": "https://codeload.github.com/qwert702/dsh-memory/tar.gz/3bbbe5320d6e56d1e3a51001993b237896f2bb54",
+    "earcut": "2.2.4",
     "koffi": "3.1.1",
+    "occt-import-js": "0.0.23",
+    "playwright-core": "1.65.2",
     "pnpm": "10.33.4",
+    "rhino3dm": "8.35.0",
     "yaml": "2.8.2"
   },
   "optionalDependencies": {
