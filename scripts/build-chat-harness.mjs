@@ -4,6 +4,14 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
+// The CAD readers are loaded by fixed paths in the plugin worker. Upstream packages
+// also publish sample models, development sources, and alternate architectures.
+const cadDistribution = {
+  'occt-import-js': ['package.json', 'dist/occt-import-js.js', 'dist/occt-import-js.wasm', 'dist/license.occt-import-js.txt', 'dist/license.occt.txt'],
+  rhino3dm: ['package.json', 'rhino3dm.min.js', 'rhino3dm.wasm'],
+  earcut: ['package.json', 'LICENSE', 'dist/earcut.min.js'],
+};
+
 if (process.platform !== 'win32' || process.arch !== 'x64') process.exit(0);
 const root = fileURLToPath(new URL('../', import.meta.url));
 const host = join(root, 'src-tauri', 'harness-host');
@@ -31,14 +39,6 @@ try {
     await rm(actual, { recursive: true, force: true });
   }
 }
-
-// The CAD readers are loaded by fixed paths in the plugin worker. Upstream packages
-// also publish sample models, development sources, and alternate architectures.
-const cadDistribution = {
-  'occt-import-js': ['package.json', 'dist/occt-import-js.js', 'dist/occt-import-js.wasm', 'dist/license.occt-import-js.txt', 'dist/license.occt.txt'],
-  rhino3dm: ['package.json', 'rhino3dm.min.js', 'rhino3dm.wasm'],
-  earcut: ['package.json', 'LICENSE', 'dist/earcut.min.js'],
-};
 
 async function buildHost() {
   if (staging) for (const f of ['package.json','package-lock.json']) await copyFile(join(host,f),join(installDir,f));
