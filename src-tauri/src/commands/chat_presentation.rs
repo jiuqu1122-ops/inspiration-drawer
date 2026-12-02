@@ -801,7 +801,12 @@ fn line_width(text: &str, pt: u32) -> i64 {
     text.chars().map(|ch| char_width(ch, pt)).sum()
 }
 
+fn ideographic_break(ch: char) -> bool {
+    matches!(ch as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af)
+}
+
 fn wrap_text(text: &str, width: i64, pt: u32) -> Vec<String> {
+    const CLOSING: &str = "，。；：！？、）》】〕”’％%!?;:,.)]";
     let available = width - 8 * EMU_PER_PT;
     let mut result = Vec::new();
     for source in normalized(text).split('\n') {
@@ -814,18 +819,18 @@ fn wrap_text(text: &str, width: i64, pt: u32) -> Vec<String> {
             // room for it before choosing a break, rather than emitting a page
             // or line starting with a comma/semicolon/closing bracket.
             let closing_width = units.get(unit_index + 1)
-                .filter(|next| next.chars().next().is_some_and(|c| "，。；：！？、）》】〕”’％%!?;:,.)]".contains(c)))
+                .filter(|next| next.chars().next().is_some_and(|c| CLOSING.contains(c)))
                 .map(|next| line_width(next, pt)).unwrap_or(0);
             if used + advance + closing_width > available && !line.is_empty() {
-                // Prefer word boundaries, retaining spaces and every character.
-                if let Some((idx, space)) = line.char_indices().rev().find(|(idx, c)| {
-                    c.is_whitespace()
-                        && !line[idx + c.len_utf8()..]
-                            .chars()
-                            .next()
-                            .is_some_and(extends_cluster)
+                // A CJK character is also a word-wrap opportunity. Backtracking
+                // only to spaces can put a list marker on a line of its own.
+                if let Some((idx, ch)) = line.char_indices().rev().find(|(idx, c)| {
+                    let next = line[idx + c.len_utf8()..].chars().next().or_else(|| unit.chars().next());
+                    (c.is_whitespace() || ideographic_break(*c) || next.is_some_and(ideographic_break))
+                        && *c != '\u{200d}'
+                        && !next.is_some_and(|n| extends_cluster(n) || CLOSING.contains(n))
                 }) {
-                    let cut = idx + space.len_utf8();
+                    let cut = idx + ch.len_utf8();
                     let tail = line.split_off(cut);
                     result.push(std::mem::take(&mut line));
                     line = tail;
@@ -1307,13 +1312,15 @@ fn item_rect_with_takeaway(layout: Layout, index: usize, count: usize, has_takea
             )
         }
         Layout::Process => {
-            let width = 11.15 / count as f64;
-            rect(
-                0.9 + index as f64 * width,
-                if has_takeaway { 3.95 } else { 3.82 },
-                width - 0.12,
-                if has_takeaway { 2.25 } else { 2.4 },
-            )
+            let pitch = inch(11.15) / count as i64;
+            let gap = inch(0.12);
+            let row_width = pitch * count as i64 - gap;
+            Rect {
+                x: (SLIDE_W - row_width) / 2 + index as i64 * pitch,
+                y: inch(if has_takeaway { 3.95 } else { 3.82 }),
+                w: pitch - gap,
+                h: inch(if has_takeaway { 2.25 } else { 2.4 }),
+            }
         }
         Layout::Comparison => rect(
             0.9 + index as f64 * 5.85,
@@ -2077,8 +2084,11 @@ fn text_box(
     style: TextStyle<'_>,
     placeholder: Option<&str>,
 ) -> String {
-    let centered = name == "Process marker";
-    let (anchor, align) = if centered { ("ctr", "ctr") } else { ("t", "l") };
+    let (anchor, align) = match name {
+        "Process marker" => ("ctr", "ctr"),
+        "Process step" | "Process detail" => ("t", "ctr"),
+        _ => ("t", "l"),
+    };
     let ph = placeholder
         .map(|kind| format!("<p:ph type=\"{kind}\" idx=\"1\"/>"))
         .unwrap_or_default();
@@ -4015,6 +4025,41 @@ mod tests {
         assert!(part(&parts, "ppt/slides/slide1.xml").contains("Process marker"));
         p.slides[0].items[0].value = Some("This cannot fit in a process node".into());
         assert!(plan_presentation(&p, &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn cjk_body_paragraphs_keep_the_marker_with_the_text() {
+        let text = "• 重力与张力共同塑造灯罩轮廓，软质编织与刚性框架形成对照。";
+        let lines = wrap_text(text, inch(5.7), 18);
+        assert_eq!(lines.concat(), text);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("• 重力与张力"));
+        assert!(!lines[1].starts_with('，'));
+    }
+
+    #[test]
+    fn process_labels_and_timeline_share_the_node_centers() {
+        for count in 3..=5 {
+            let mut p = deck();
+            let mut slide = slide("process");
+            slide.items = (0..count).map(|i| PresentationItem {
+                title: format!("Step {i}"), value: None, body: Some("Detail".into()),
+            }).collect();
+            p.slides = vec![slide];
+            let (_, parts) = archive(&p, &HashMap::new());
+            let xml = part(&parts, "ppt/slides/slide1.xml");
+            for name in ["Process marker", "Process step", "Process detail"] {
+                let shape_name = format!("name=\"{name}\"");
+                let shapes: Vec<_> = xml.split("<p:sp>").filter(|s| s.contains(&shape_name)).collect();
+                assert_eq!(shapes.len(), count);
+                for shape in shapes {
+                    assert!(shape.split("</p:sp>").next().unwrap().contains("algn=\"ctr\""));
+                }
+            }
+            let first = item_rect_with_takeaway(Layout::Process, 0, count, false);
+            let last = item_rect_with_takeaway(Layout::Process, count - 1, count, false);
+            assert!((first.x - (SLIDE_W - last.x - last.w)).abs() <= 1);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ const frameSchema = {
 // The native writer accepts up to 40 requested slides and may paginate to 60.
 export const CHAT_PRESENTATION_SCHEMA = {
   type: ['object', 'null'],
-  description: '仅 PPTX 使用，format=pptx 时必须提供。使用可编辑的结构化幻灯片，不要传整页图片或 Markdown 大纲。',
+  description: '仅 PPTX 使用，format=pptx 时必须提供。使用可编辑的结构化幻灯片，不要传整页图片或 Markdown 大纲。正文、图注分行请传解码后含实际换行的字符串，列表优先用 bullets 数组。',
   properties: {
     title: { type: 'string' },
     subtitle: { type: ['string', 'null'] },

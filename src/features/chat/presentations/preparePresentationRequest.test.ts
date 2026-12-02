@@ -5,6 +5,32 @@ const attachment = { id: 'image-1', type: 'image' as const, path: 'C:/private/us
 const context: ChatToolExecutionContext = { conversationId: 'current', messageId: 'assistant', userText: '做一份 PPT', recentMessages: [], currentUserAttachments: [attachment] };
 const args = (imageAttachmentId: string | null = null) => ({ fileName: '方案.pptx', format: 'pptx', presentation: { title: '产品方案', slides: [{ title: '封面', imageAttachmentId, bullets: null }] } });
 describe('presentation request binding', () => {
+  it('repairs double-escaped prose breaks before fitting without unescaping code or file paths', () => {
+    const technical = [
+      String.raw`C:\new folder\notes.txt`, String.raw`\\server\new\notes`, String.raw`assets\notes.png`,
+      String.raw`..\草稿。\n中文.txt`, 'print("first.\\nNext")', '`line。\\n• example`',
+      '```js\nconst example = "first。\\n• second";\n```', String.raw`literal\\n•`,
+    ].join('\n');
+    const result = preparePresentationFileRequest({ ...args('image-1'), presentation: { title: '调研', slides: [{
+      title: '案例', layout: 'image-right', imageAttachmentId: 'image-1',
+      body: '• 第一项。\\n• 第二项。\\r\\n第三项。\n' + technical,
+      imageCaption: '灯罩。\\n图片：案例方', notes: String.raw`示例。\n原样`,
+    }] } }, context);
+    expect(result).toMatchObject({ presentation: { slides: [{
+      body: '• 第一项。\n• 第二项。\n第三项。\n' + technical,
+      imageCaption: '灯罩。\n图片：案例方', notes: String.raw`示例。\n原样`,
+    }] } });
+  });
+
+  it('preserves authored canvas text and its placement when template metadata repeats it', () => {
+    const text = String.raw`字面示例。\n下一行`;
+    const element = { kind: 'text', text, x: 17, y: 23, width: 35, height: 20, color: '#111111' };
+    const result = preparePresentationFileRequest({ format: 'pptx', presentation: { title: text, slides: [
+      { layout: 'canvas', title: text, body: text, elements: [element] },
+    ] } }, context);
+    expect(result).toMatchObject({ presentation: { slides: [{ elements: [element] }] } });
+  });
+
   it('composes an editable research cover and keeps the original photo for case evidence', () => {
     const request = { format: 'pptx', presentation: { title: '材料调研', subtitle: '年度观察', theme: 'warm', designStyle: 'editorial',
       slides: [{ layout: 'cover', title: '材料调研', imageAttachmentId: 'image-1' },

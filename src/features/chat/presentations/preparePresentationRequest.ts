@@ -62,6 +62,17 @@ const cleanSlideText = (value: unknown) => {
   return lines.join('\n').trim();
 };
 
+// Some tool payloads escape prose separators twice. Only repair recognizable
+// paragraph/list boundaries outside code and quoted literals. A bare \n can
+// also be part of a path or an example and must round-trip as supplied.
+const restoreProseBreaks = (value: unknown) => {
+  if (typeof value !== 'string' || !value.includes('\\n')) return value;
+  const protectedSpan = /(```[\s\S]*?(?:```|$)|`[^`\n]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:[A-Za-z]:\\|\\\\|\.\.?\\)[^\s"'`]+)/g;
+  const parts = value.split(protectedSpan);
+  const proseBreak = /(?<!\\)(?:\\r)?\\n(?=[ \t]*(?:[•●▪]|[-*]\s|\d+[.)、]\s))|(?<=[。！？.!?])(?:\\r)?\\n(?=[\p{Script=Han}\p{Lu}“「])/gu;
+  return parts.map((part, i) => i % 2 ? part : part.replace(proseBreak, '\n')).join('');
+};
+
 // Standard comparison and grid pages reserve a common image scale and caption row.
 // Freeform canvases retain the author's exact rectangles.
 function arrangePhotoComparison(slide: Record<string, unknown>, dark: boolean, page: number) {
@@ -143,6 +154,7 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
   const slides = presentation.slides.map((value, index) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`PPT 第 ${index + 1} 页结构无效`);
     const slide = value as Record<string, unknown>;
+    const cleanBody = (text: unknown) => cleanSlideText(slide.layout === 'canvas' ? text : restoreProseBreaks(text));
     const id = String(slide.imageAttachmentId || '').trim();
     if (id && !imageIds.has(id)) throw new Error(`PPT 第 ${index + 1} 页图片 ID 不在当前会话已提供的附件或生成结果中，请重新附图；不能猜测路径或下载网址`);
     if (slide.canvasImages != null && (!Array.isArray(slide.canvasImages) || slide.canvasImages.length > 6 || (slide.canvasImages.length && !['canvas', 'comparison', 'grid'].includes(String(slide.layout)))
@@ -159,13 +171,17 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
         const next = { ...(item as Record<string, unknown>) };
         if (containsUncondensedResearchDump(next.body)) throw new Error(`PPT 第 ${index + 1} 页的结构化内容包含未提炼检索原文，请改成短标题、短证据和来源`);
         if ('title' in next) next.title = cleanSlideText(next.title);
-        if ('body' in next) { const cleanedBody = cleanSlideText(next.body); next.body = cleanedBody; }
+        if ('body' in next) next.body = cleanBody(next.body);
         if ('value' in next) next.value = cleanSlideText(next.value);
         return [next];
       })
       : [];
     const cleaned: Record<string, unknown> = { ...slide, items, elements: sanitizePresentationElements(slide.elements), bullets: Array.isArray(slide.bullets) ? slide.bullets.map(cleanSlideText).filter(value => typeof value === 'string' && value) : [], imageAttachmentId: id || null };
-    for (const key of ['subtitle', 'body', 'leftTitle', 'leftBody', 'rightTitle', 'rightBody', 'takeaway', 'eyebrow', 'notes']) {
+    if (slide.layout !== 'canvas' && 'imageCaption' in slide) cleaned.imageCaption = restoreProseBreaks(slide.imageCaption);
+    for (const key of ['body', 'leftBody', 'rightBody']) {
+      if (key in cleaned) cleaned[key] = cleanBody(cleaned[key]);
+    }
+    for (const key of ['subtitle', 'leftTitle', 'rightTitle', 'takeaway', 'eyebrow', 'notes']) {
       if (key in cleaned) cleaned[key] = cleanSlideText(cleaned[key]);
     }
     // Keep the source with its claim without letting a long address wrap onto another slide.
