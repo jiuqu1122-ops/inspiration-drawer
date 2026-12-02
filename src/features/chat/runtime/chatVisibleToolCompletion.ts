@@ -1,3 +1,5 @@
+import { toolFailureReason } from '../model/chatFailureReason';
+import { getChatToolLabel } from '../tools/chatToolLabels';
 import { illustratedFileWasWritten, documentNotDelivered, resolveDocumentGoal, type DocumentGoal } from '../office/illustratedDocument';
 import { isPlainFilename } from '../model/chatRequestedFileDelivery';
 import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
@@ -222,9 +224,14 @@ export const summarizeCompletedVisibleToolCalls = (
       let detail = ''; let target = call.toolName;
       try { target = deliveryTarget(call.toolName, JSON.parse(call.argumentsJson)) || target; } catch { /* invalid args */ }
       try { const error = JSON.parse(call.resultJson || '{}').error; if (typeof error === 'string') detail = error; } catch { /* no structured receipt */ }
-      if (detail) failures.set(target, detail.replace(/^Error: /, '').slice(0, 400));
+      if (detail || ['error', 'declined', 'cancelled'].includes(call.status)) failures.set(target, toolFailureReason(call));
     }
-    const lines = ['**没有可确认交付的文件**', ...missingDetails,
+    const lastStep = [...calls].reverse().find(call => call.toolName !== 'finish_task');
+    const stage = !attempts.length
+      ? ['本轮尚未调用文件写入工具。', lastStep && (lastStep.status === 'completed' ? '最后完成了“' + getChatToolLabel(lastStep.toolName) + '”。'
+        : getChatToolLabel(lastStep.toolName) + '：' + toolFailureReason(lastStep))].filter(Boolean).join('')
+      : !failures.size ? '已调用文件工具，但没有收到可验证的保存结果。' : '';
+    const lines = ['**没有可确认交付的文件**', stage, ...missingDetails,
       ...Array.from(failures, ([name, detail]) => `${name}：${detail}`)];
     return { mediaCount: 0, fileCount: 0, incomplete: true, content: lines.filter(Boolean).join('\n\n') };
   }
@@ -323,7 +330,7 @@ export const finalizeOrphanedStreamingChatMessage = (
   // not evidence that the process reached turn/end. Never replay on hydration.
   if (message.dshTurnId || message.thinkingSteps?.some(step => step.id.endsWith(':thinking:dsh-session'))
     || interruptedCalls.some(call => /^dsh-r\d+-t\d+-/.test(call.id))) {
-    const notice = 'DSH 任务中断，未确认最终完成。';
+    const notice = 'DSH 任务中断，未确认最终完成。应用恢复会话时没有找到任务结束回执。';
     const saved = interruptedCalls.filter(call => call.status === 'completed').length;
     const sourceRead = message.thinkingSteps?.some(step => step.id.endsWith(':thinking:public-page-read') && step.status === 'completed');
     let detail = saved ? `已保留 ${saved} 条已执行的工具记录。` : '';
@@ -335,7 +342,9 @@ export const finalizeOrphanedStreamingChatMessage = (
       });
       detail = delivery && delivery.incomplete ? delivery.content : message.content;
     }
-    return finalizeChatMessageState({ ...recovered, content: [notice, detail].filter(Boolean).join('\n\n') },
+    const interrupted = mappedCalls.find((call, index) => call !== message.toolCalls[index]);
+    const stage = interrupted ? '中断步骤为“' + getChatToolLabel(interrupted.toolName) + '”。' : '';
+    return finalizeChatMessageState({ ...recovered, content: [notice, detail, stage].filter(Boolean).join('\n\n') },
       'error', now, '未收到 DSH 结束回执');
   }
 

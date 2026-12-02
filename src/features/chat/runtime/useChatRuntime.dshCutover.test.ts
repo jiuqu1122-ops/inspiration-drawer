@@ -12,7 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
-import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
+import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
 import { listChatMessages } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
@@ -495,14 +495,14 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       await turn.done;
     });
     const [message] = persisted(turn.t.conversationId);
-    expect(message).toMatchObject({ status: 'error', content: '模型繁忙' });
+    expect(message).toMatchObject({ status: 'error', content: '模型服务返回 HTTP 400，本次请求没有取得可用回复。' });
     expect(JSON.stringify(persisted(turn.t.conversationId))).not.toContain('private-channel-42');
     messages.set(message.id, {
       ...message,
       content: '请求未完成：UPSTREAM_UNAVAILABLE: Agent 渠道请求失败：private-channel-42: HTTP 400',
     });
     const history = await listChatMessages(turn.t.conversationId);
-    expect(history.messages.find(row => row.id === message.id)?.content).toBe('模型繁忙');
+    expect(history.messages.find(row => row.id === message.id)?.content).toBe('模型服务返回 HTTP 400，本次请求没有取得可用回复。');
   });
 
   it('relays real failed and passing command receipts, permits repair, and completes after the project review', async () => {
@@ -778,10 +778,89 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       await turn.done;
     });
     const assistant = persisted(turn.t.conversationId)[0];
-    expect(assistant.content).toBe(UNSAVED_PLUGIN_DRAFT);
-    expect(visibleTraceCalls(assistant.toolCalls)).toEqual([]);
+    expect(assistant.status).toBe('error');
+    expect(assistant.content).toContain('插件界面第 2 行未通过校验');
+    expect(assistant.content).toContain('Invalid or unexpected token');
+    expect(visibleTraceCalls(assistant.toolCalls, true).map(call => call.toolName)).toEqual(['create_dsh_plugin']);
     expect(execute).not.toHaveBeenCalled();
     expect(hook.pendingToolApproval).toBeNull();
+  });
+
+  it('resumes one premature final from the rejected source and keeps the reason on a follow-up', async () => {
+    await renderRuntime('chat');
+    const first = await start('为灵感抽屉做个吸塑偏差推演插件。');
+    const draft = { name: 'forming-preview', description: 'preview',
+      panel: { title: '偏差推演', source: 'function Panel() {\\nreturn @\\n}' } };
+    await toolReply(first.t, 1, call('bad-panel', 'create_dsh_plugin', draft), true);
+    await act(async () => {
+      finish(first.t, 2, '稍后继续。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+      expect(JSON.stringify(turns[1].request.messages)).toContain('forming-preview');
+      expect(JSON.stringify(turns[1].request.messages)).toContain('Invalid or unexpected token');
+      finish(turns[1], 1, '没有交付。');
+      await first.done;
+    });
+    expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('插件界面第 2 行') });
+    const second = await start('咋没给我做');
+    expect(JSON.stringify(second.t.request.messages)).toContain('上一份未保存的插件草稿');
+    expect(JSON.stringify(second.t.request.messages)).toContain('forming-preview');
+    const corrected = { ...draft, panel: { ...draft.panel, source: 'function Panel() { return null; }' } };
+    await act(async () => {
+      toolRound(second.t, 1, call('repair-panel', 'create_dsh_plugin', corrected));
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.status === 'awaiting-approval')).toBe(true));
+    });
+    await act(async () => {
+      await hook.resolveToolApproval(hook.pendingToolApproval!.id, true);
+      finish(second.t, 2, '已保存。');
+      await second.done;
+    });
+    expect(persisted(second.t.conversationId).slice(-1)[0].content).toContain('已保存插件包');
+  });
+
+  it('allows one new generation after a settled empty plugin response and reports a second output limit', async () => {
+    await renderRuntime('chat');
+    const first = await start('给灵感抽屉做一个单位换算插件。');
+    const reason = '模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。';
+    await act(async () => {
+      roundFrame(first.t, 1, []);
+      first.t.native.reject(new Error(reason));
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+      expect(JSON.stringify(turns[1].request.messages)).toContain('控制实现长度');
+      roundFrame(turns[1], 1, []);
+      turns[1].native.reject(new Error(reason));
+      await first.done;
+    });
+    expect(turns).toHaveLength(2);
+    expect(execute).not.toHaveBeenCalled();
+    expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('输出长度上限') });
+  });
+
+  it('resubmits a split plugin proposal through a fresh named call and requires consent', async () => {
+    await renderRuntime('chat');
+    const first = await start('帮我开发一个灵感抽屉内置插件。');
+    const draft = { name: 'retained-panel', description: 'test',
+      panel: { title: '查看', source: 'function Panel() { return null; }' } };
+    await act(async () => {
+      roundFrame(first.t, 1, [call('header', 'create_dsh_plugin', {}), call('body', 'tool', draft)]);
+      await vi.waitFor(() => expect(toolRows.size).toBe(2));
+      first.t.native.reject(new Error('模型请求了本轮未提供的工具，本批工具没有执行。'));
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    const retained = [...toolRows.values()].find(row => row.toolName === 'tool')!;
+    expect(retained.status).toBe('error');
+    expect(JSON.stringify(turns[1].request.messages)).toContain(retained.id);
+    expect(execute).not.toHaveBeenCalled();
+    await act(async () => {
+      toolRound(turns[1], 1, call('fresh-call', 'create_dsh_plugin', { draftId: retained.id }));
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.status === 'awaiting-approval')).toBe(true));
+    });
+    expect(hook.pendingToolApproval).not.toBeNull();
+    await act(async () => {
+      await hook.resolveToolApproval(hook.pendingToolApproval!.id, true);
+      finish(turns[1], 2, '已保存。');
+      await first.done;
+    });
+    expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'completed', content: expect.stringContaining('retained-panel') });
   });
 
   it('regenerates a historical saved plugin from its original request and requires a new approval', async () => {

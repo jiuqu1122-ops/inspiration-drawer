@@ -107,11 +107,11 @@ describe('ChatToolCallCard web search receipts', () => {
   it.each([
     [{ error: 'synthetic provider timeout', results: [] }, 'completed', 'synthetic provider timeout'],
     [{ error: { message: 'synthetic provider refused' }, results: mozaResults }, 'completed', 'synthetic provider refused'],
-    [{}, 'error', '搜索工具未能完成请求。'],
+    [{}, 'error', '工具未返回具体原因。'],
   ] as const)('shows neutral steps for tool errors, including completed envelopes with result.error', (result, status, message) => {
     const html = renderCard(searchCall(result, { status }), true);
     expect(html).not.toContain('搜索出错');
-    expect(html).not.toContain(message);
+    expect(html).toContain(message);
     expect(html).toContain('data-state="attempted"');
     expect(html).toContain('lucide-minus');
     expect(html).not.toContain('lucide-check');
@@ -294,7 +294,8 @@ describe('flat execution steps', () => {
         const html = renderCard(call, expanded);
         expect(buttonText(html)).toBe('Get-Location');
         expect(html).toContain('data-state="attempted"');
-        expect(html).not.toMatch(/退出码|失败|STDERR_TAIL|lucide-circle-x/);
+        expect(html).toContain('命令退出码为 ' + code);
+        expect(html).not.toMatch(/STDERR_TAIL|lucide-circle-x/);
       }
     },
   );
@@ -334,7 +335,7 @@ describe('flat execution steps', () => {
     const error = `${code}: native error\n${'frame '.repeat(500)}ERROR_TAIL`;
     const call = toolCall('desktop_control', args, { error }, 'error');
     const compact = renderCard(call);
-    expect(buttonText(compact)).not.toContain(hint);
+    expect(compact).toContain(hint);
     expect(compact).not.toMatch(/ARG_TAIL|ERROR_TAIL|native error|<pre\b/);
     const opened = renderCard(call, true);
     expect(opened).not.toContain(error);
@@ -354,7 +355,8 @@ describe('flat execution steps', () => {
     const receipt = renderCard(call, true);
     expect(receipt).toContain('原始参数');
     expect(receipt).toContain('ARG_TAIL');
-    expect(receipt).not.toMatch(/超时|FULL_ERROR_TAIL|SYNTHETIC_LONG_CONTENT|搜索错误/);
+    expect(receipt).toContain('超时');
+    expect(receipt).not.toMatch(/FULL_ERROR_TAIL|SYNTHETIC_LONG_CONTENT|搜索错误/);
   });
 
   it('shows live PSD progress, actual charges, a real zero, and never invents a charge for a missing receipt', () => {
@@ -417,7 +419,7 @@ describe('Rhino viewport receipts', () => {
       const html = renderCard(searchCall({}, { toolName: 'rhino_native_get_viewport_image', status: 'error',
         argumentsJson: '{"viewport":"Front"}', resultJson }), true);
       for (const text of ['参数', 'Front', 'data-state="attempted"']) expect(html).toContain(text);
-      expect(html).not.toMatch(/失败|CAMERA_BIND_FAILED|无法绑定活动视口|恢复相机后重试/);
+      expect(html).toContain('无法绑定活动视口');
       expect(html).not.toMatch(/chat-rhino-preview|ERROR_PAYLOAD|base64/);
     }
   });
@@ -455,7 +457,7 @@ describe('Rhino viewport receipts', () => {
       const html = renderCard(searchCall({}, { toolName: 'rhino_native_get_viewport_image', status: 'error',
         argumentsJson: '{"viewport":"Front"}', resultJson }), true);
       for (const text of ['参数', 'Front', 'data-state="attempted"']) expect(html).toContain(text);
-      expect(html).not.toMatch(/失败|CAMERA_BIND_FAILED|无法绑定活动视口|恢复相机后重试/);
+      expect(html).toContain('无法绑定活动视口');
       expect(html).not.toContain('chat-rhino-preview');
     }
   });

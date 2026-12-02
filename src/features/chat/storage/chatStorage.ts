@@ -9,7 +9,7 @@ import type {
 } from '../model/chatTypes';
 
 import { deleteRhinoConversationPreviews } from './rhinoStepPreviews';
-import { CHAT_MODEL_BUSY, isChatModelBusyError } from '../runtime/chatStream';
+import { publicModelFailure, isChatModelBusyError } from '../runtime/chatStream';
 
 const LEGACY_CONVERSATIONS_KEY = 'drawer_agent_conversations_v1';
 const LEGACY_MIGRATION_MARKER = 'drawer_chat_sqlite_migration_v1';
@@ -63,9 +63,9 @@ export const listChatMessages = (
   messages: page.messages.map(message => {
     if (message.role !== 'assistant' || message.status !== 'error') return message;
     const content = /^请求未完成[：:]/.test(message.content) && isChatModelBusyError(message.content)
-      ? CHAT_MODEL_BUSY : message.content;
+      ? publicModelFailure(message.content) : message.content;
     const thinkingSteps = message.thinkingSteps?.map(step => step.status === 'error' && isChatModelBusyError(step.detail)
-      ? { ...step, detail: CHAT_MODEL_BUSY } : step);
+      ? { ...step, detail: publicModelFailure(step.detail) } : step);
     return { ...message, content, thinkingSteps };
   }),
 }));

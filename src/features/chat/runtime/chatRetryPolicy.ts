@@ -5,6 +5,7 @@ import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tool
 import { CREATE_DSH_PLUGIN, isInternalPluginRepair, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
 
 export const readOnlyRetryTools = new Set([READ_CHAT_ATTACHMENT, SEARCH_CHAT_AGENT_KNOWLEDGE, 'web_search', 'search_github_skills', 'inspect_github_skill', 'list_workflows', 'canvas_get_context', 'app_get_context']);
+const pluginReadSteps = new Set(['search_tools', 'inspect_drawer_plugin_host', 'read_ui_design_guidance']);
 const retryBookkeeping = new Set(['todo_write', 'finish_task']);
 const terminalRead = (call: ChatToolCall) => (readOnlyRetryTools.has(call.toolName) || retryBookkeeping.has(call.toolName))
   && ['completed', 'error', 'cancelled'].includes(call.status);
@@ -29,7 +30,8 @@ export function getChatRetryAction(message: ChatMessage, desktop: boolean, plugi
   }
   const calls = message.toolCalls;
   if (pluginAuthoring && (message.status === 'completed' || message.status === 'error')
-    && calls.some(canRetryPluginDraft) && calls.every(call => terminalRead(call) || canRetryPluginDraft(call))) return { kind: 'plugin-draft' };
+    && calls.some(canRetryPluginDraft) && calls.every(call => terminalRead(call) || canRetryPluginDraft(call)
+      || (pluginReadSteps.has(call.toolName) && ['completed', 'error'].includes(call.status)))) return { kind: 'plugin-draft' };
   if (desktop && calls.some(call => readOnlyRetryTools.has(call.toolName)) && calls.every(terminalRead)) return { kind: 'read-only' };
   if (desktop && message.status === 'error') {
     const attempts = calls.filter(call => call.toolName === 'create_agent');

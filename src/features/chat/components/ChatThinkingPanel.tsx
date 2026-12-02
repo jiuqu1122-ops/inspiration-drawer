@@ -24,7 +24,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message }: { 
   const [now, setNow] = useState(Date.now);
   const panelId = useId();
   const phrases = useContext(DrawerChatStatusPhrases);
-  const calls = visibleTraceCalls(message.toolCalls);
+  const calls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
   const live = message.status === 'streaming';
   const active = live ? calls.find(c => c.status === 'awaiting-approval') ?? [...calls].reverse().find(c => c.status === 'running' || c.status === 'pending') : undefined;
   const reading = live ? message.thinkingSteps?.find(s => s.id.endsWith(':public-page-read') && s.status === 'running') : undefined;

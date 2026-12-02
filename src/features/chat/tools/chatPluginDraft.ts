@@ -1,3 +1,4 @@
+import { toolFailureReason } from '../model/chatFailureReason';
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
 import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
@@ -23,6 +24,38 @@ export function isInternalPluginRepair(call: ChatToolCall) {
   return result?.kind === PLUGIN_DRAFT_REPAIR || (call.toolName === CREATE_DSH_PLUGIN
     && typeof result?.error === 'string' && legacySyntaxError.test(result.error));
 }
+export function latestRejectedPluginDraft(calls: readonly ChatToolCall[]) {
+  const last = [...calls].reverse().find(call => call.toolName === CREATE_DSH_PLUGIN);
+  return last && isInternalPluginRepair(last) ? last : undefined;
+}
+
+// A few compatible providers return a named, empty call followed by an unnamed
+// argument object. Keep it as data. A fresh, explicitly named call must claim
+// the draft and pass the ordinary validation, confirmation and persistence path.
+export function detachedPluginDraft(calls: readonly ChatToolCall[]) {
+  const tail = calls[calls.length - 1];
+  const header = calls[calls.length - 2];
+  if (!tail || !header || tail.messageId !== header.messageId || header.toolName !== CREATE_DSH_PLUGIN
+    || tail.toolName !== 'tool' || ![tail, header].every(c => c.status === 'pending' || c.status === 'error')) return;
+  const round = /^dsh-r(\d+)-t2-/.exec(tail.id)?.[1];
+  if (!round || !header.id.startsWith('dsh-r' + round + '-t1-') || header.argumentsJson.trim() !== '{}') return;
+  const args = parseChatToolResult(tail.argumentsJson);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return;
+  try { validateChatPluginDraft(args as Record<string, unknown>); } catch { return; }
+  return tail;
+}
+
+export function rejectedPluginMessage(call: ChatToolCall) {
+  return '插件包未生成。' + toolFailureReason(call);
+}
+
+// Keep the full draft as data so a repair does not have to reconstruct the plugin from a summary.
+export function pluginRepairContext(call: ChatToolCall) {
+  const draft = parseChatToolResult(call.argumentsJson);
+  const diagnosis = toolFailureReason(call);
+  return JSON.stringify({ diagnosis, draft }).slice(0, 150_000);
+}
+
 const packageName = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const callbackName = /^[a-z][\w-]{0,63}$/i;
 const callbackToolField = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' };
@@ -44,7 +77,7 @@ export const chatPluginDraftTool = {
           description: 'Optional embedded plugin page. The host registers the sidebar entry and page.',
           properties: {
             title: { type: 'string', minLength: 1, maxLength: 60, description: 'The short visible name for the plugin sidebar and page.' },
-            source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences or trailing semicolon. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
+            source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
           },
         },
         readme: { type: 'string', minLength: 1, maxLength: 2400, description: 'Optional Markdown explaining the input, behavior, example and expected output.' },
@@ -144,11 +177,15 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
   const { name, description, source, readme, panel } = args;
   const authoredPanel = typeof name === 'string' && panel !== undefined ? 'drawer-authored-' + name : undefined;
   const drawer = validateDrawerDeclaration(args.drawer, authoredPanel);
-  if (Object.keys(args).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
-    || typeof name !== 'string' || !packageName.test(name)
-    || !validText(description, 300, 900) || (source !== undefined && !validText(source, 32000, 64000))
-    || (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length))
-    || (readme !== undefined && !validText(readme, 2400, 8000))) throw new ChatPluginDraftRepairError({ section: 'draft', message: '请提供合法的包名、用途和完整的工具或界面源码。只使用工具声明中的字段并遵守长度限制。' });
+  const invalid = (message: string) => new ChatPluginDraftRepairError({ section: 'draft', message });
+  const unknown = Object.keys(args).filter(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key));
+  if (unknown.length) throw invalid('不支持的插件字段 ' + unknown.join('、').slice(0, 100));
+  if (typeof name !== 'string' || !packageName.test(name)) throw invalid('包名需为 2 至 48 位小写字母、数字或连字符，以字母或数字开头。');
+  if (!validText(description, 300, 900)) throw invalid('请填写插件用途，最多 300 个字符、900 字节。');
+  if (source !== undefined && !validText(source, 32000, 64000)) throw invalid('工具源码须为非空文本，最多 32000 个字符、64000 字节。');
+  if (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews)
+    || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length)) throw invalid('草稿缺少实现。提供界面 panel 或工具源码 source，原生回调和模块接口需要 source。');
+  if (readme !== undefined && !validText(readme, 2400, 8000)) throw invalid('插件说明须为非空文本，最多 2400 个字符、8000 字节。');
   let checkedPanel: { title: string; source: string } | undefined;
   if (panel !== undefined) {
     if (!panel || typeof panel !== 'object' || Array.isArray(panel)) {
@@ -156,8 +193,9 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
     }
     const { title, source: panelSource } = panel as Record<string, unknown>;
     if (Object.keys(panel).some(key => key !== 'title' && key !== 'source')
-      || !validText(title, 60, 180) || !validText(panelSource, 32000, 64000)
-      || !/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
+      || !validText(title, 60, 180)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面仅支持 title 和 source，标题需为 1 至 60 个字符。' });
+    if (!validText(panelSource, 96000, 128000)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面源码须为非空文本，最多 96000 个字符、128000 字节。' });
+    if (!/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
       throw new ChatPluginDraftRepairError({ section: 'panel', message: '请提供标题和完整的 function Panel(...) 主体。去掉 JSX、模块导入和 Markdown 代码围栏。' });
     }
     checkedPanel = { title, source: panelSource };

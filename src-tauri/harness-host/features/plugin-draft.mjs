@@ -33,7 +33,7 @@ function validateDraft(draft) {
   if (panel !== undefined && (!panel || typeof panel !== 'object' || Array.isArray(panel)
     || Object.keys(panel).some(key => key !== 'title' && key !== 'source')
     || !hasText(panel.title, 180) || panel.title.length > 60
-    || !hasText(panel.source, 64_000) || !/^function\s+Panel\s*\(/u.test(panel.source.trim()))) {
+    || !hasText(panel.source, 128_000) || !/^function\s+Panel\s*\(/u.test(panel.source.trim()))) {
     throw new Error('插件界面需要标题和完整的 Panel 函数。');
   }
 }
@@ -41,7 +41,10 @@ function validateDraft(draft) {
 function syntaxIssue(section, diagnostic, message) {
   const line = /^(?:panel\.js|\[stdin\]):(\d+)$/m.exec(diagnostic)?.[1];
   const detail = /^SyntaxError: ([^\r\n]+)/m.exec(diagnostic)?.[1] || message;
-  return { section, ...(line && { line: Number(line) }), message: detail.slice(0, 300) };
+  const rows = diagnostic.split(/\r?\n/);
+  const caret = rows[2]?.indexOf('^') ?? -1;
+  const excerpt = line && caret >= 0 ? rows[1]?.slice(Math.max(0, caret - 80), caret + 80) : undefined;
+  return { section, ...(line && { line: Number(line) }), ...(excerpt && { column: caret + 1, excerpt }), message: detail.slice(0, 300) };
 }
 
 function checkSyntax(source) {
@@ -114,6 +117,11 @@ const panelStyles = `
 }
 `;
 
+// A declaration may legally be followed by a semicolon. The bundle embeds it as an expression.
+function panelExpression(source) {
+  return source.replace(/;\s*$/u, '');
+}
+
 function createPanelClient(draft) {
   const id = JSON.stringify('drawer-authored-' + draft.name);
   const title = JSON.stringify(draft.panel.title.trim());
@@ -122,7 +130,7 @@ function createPanelClient(draft) {
   factory(require) {
     const React = require('react');
     const Panel = (
-${draft.panel.source}
+${panelExpression(draft.panel.source)}
     );
     return {
       inject: ['slots', 'uiWorkspace'],
@@ -228,7 +236,7 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
       if (draft.panel) {
         // Parse the same parenthesized function embedded in the generated client.
         // Starting it on line one keeps diagnostics relative to the supplied source.
-        try { new Script(`(${draft.panel.source}\n)`, { filename: 'panel.js' }); }
+        try { new Script(`(${panelExpression(draft.panel.source)}\n)`, { filename: 'panel.js' }); }
         catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           return { prepared: false, repair: syntaxIssue('panel', error.stack || '', error.message) };

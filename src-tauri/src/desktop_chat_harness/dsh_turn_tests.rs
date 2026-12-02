@@ -905,6 +905,9 @@ fn bounds_and_receipt_validation_apply_before_product_tool_dispatch() {
         no_tools.finish_reason = Some(finish.into());
         assert!(check(&no_tools).is_err());
     }
+    let mut truncated = receipt(ROOT, &[]);
+    truncated.finish_reason = Some("length".into());
+    assert!(check(&truncated).unwrap_err().contains("输出长度上限"));
     let mut no_final = receipt(ROOT, &[]);
     no_final.content = "\u{200b}".into();
     assert!(check(&no_final).is_err());

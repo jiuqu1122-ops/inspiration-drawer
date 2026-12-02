@@ -174,7 +174,7 @@ localTest('revalidates an expired draft on a new approval gesture without granti
 localTest('packages a browser-only panel and binds its exact source to the approval', async ({ request, prepare, approve, dispatch, root }) => {
   const { source, ...metadata } = request.draft;
   const title = 'Text formatter';
-  const panel = { title, source: 'function Panel({ React }) { return React.createElement("h1", null, "Formatter"); }' };
+  const panel = { title, source: 'function Panel({ React }) { return React.createElement("h1", null, "Formatter"); };' };
   const draft = { ...metadata, panel };
   const invalidPanel = await prepare({ draft: { ...draft, panel: { title, source: 'function Panel() {\nreturn @\n}' } } });
   assert.equal(invalidPanel.prepared, false);

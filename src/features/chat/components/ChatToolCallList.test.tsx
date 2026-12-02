@@ -26,7 +26,7 @@ describe('共享的对话执行记录', () => {
     const awaiting = trace([call(0, 'awaiting-approval')], 'streaming');
     expect(awaiting).toContain('等待确认'); expect(awaiting).not.toMatch(/>(?:允许(?:一次)?|拒绝)</);
   });
-  it('执行记录统一计步，展开后把检查和搜索的失败都显示为普通步骤', () => {
+  it('执行记录保留检查与搜索各自的失败原因', () => {
     const theme = { ...call(1, 'error'), toolName: 'apply_drawer_theme',
       resultJson: JSON.stringify({ error: 'Error: 浅色配色的文字或强调色对比度不足，请提高前景和底色之间的对比度。' }) };
     const validation = { ...call(2, 'error'), toolName: 'schedule_create',
@@ -37,7 +37,7 @@ describe('共享的对话执行记录', () => {
     expect(summary).not.toContain('项失败');
     const steps = renderToStaticMarkup(<ChatToolCallList message={{ ...base, toolCalls: [theme, validation, network] }} />);
     expect(steps.match(/data-state="attempted"/g)).toHaveLength(3);
-    expect(steps).not.toMatch(/失败|需调整|网络连接超时/);
+    for (const detail of ['对比度不足', '请填写运行日期', '网络连接超时']) expect(steps).toContain(detail);
   });
   it('同一回执只显示一次；按实际发生顺序排列，而非重复运行时的工具状态', () => {
     const message = { ...base, toolCalls: [call(2), call(1)], thinkingSteps: [
