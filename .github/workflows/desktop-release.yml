@@ -116,6 +116,9 @@ jobs:
             if ($run.ExitCode) { throw "Installer failed ($mode) with exit code $($run.ExitCode)" }
             if (Test-Path -LiteralPath $legacyTunnel) { throw "Obsolete tunnel binary present after $mode" }
             $runtime = Join-Path $base 'h'
+            $installedHost = Get-FileHash -LiteralPath (Join-Path $runtime 'capabilities.mjs')
+            $expectedHost = Get-FileHash -LiteralPath 'src-tauri/harness-host/capabilities.mjs'
+            if ($installedHost.Hash -ne $expectedHost.Hash) { throw "Installed chat capabilities differ from release source ($mode)" }
             $css = 'node_modules\@deepseek-ai\dsh-experimental-cot-translation-bundle\node_modules\@deepseek-ai\dsh-experimental-client-ui-cot-translation\src\client\Translation.module.css'
             if (!(Test-Path -LiteralPath (Join-Path $runtime $css) -PathType Leaf)) { throw 'Incomplete installation of the chat runtime' }
             $env:DRAWER_DSH_TURN_RUNTIME = $runtime
