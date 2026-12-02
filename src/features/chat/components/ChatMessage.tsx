@@ -113,7 +113,9 @@ export const ChatMessage = memo(function ChatMessage({
         </div>}
         {message.content && (
           message.role === 'assistant'
-            ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml} />
+            ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml}
+                conversationId={message.status === 'completed' ? message.conversationId : undefined}
+                filePaths={generatedFiles.map(file => file.path)} onPreviewMedia={onPreviewMedia} />
             : <ChatMessageText content={message.content} />
         )}
         {blenderPreviews.length > 0 && <div className={blenderPreviews.length > 1 ? 'chat-blender-previews' : undefined} aria-label="Blender 渲染预览">
@@ -138,7 +140,7 @@ export const ChatMessage = memo(function ChatMessage({
         ))}
         {generatedFiles.map(file => {
           const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
-          return <ChatGeneratedFileCard key={file.id} file={file}
+          return <ChatGeneratedFileCard key={file.id} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}

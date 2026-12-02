@@ -137,7 +137,7 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
     return prepareOpenRhinoTurn(conversationId, canvasId, userText, requestedMajor);
   if (isExplicitGhComponentsRequest(userText))
     return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
-  return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor);
+  return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor, userText);
 }
 async function selectOrCreateDocumentConversation(runtime: Runtime, documentId: number, canvasId: string, connection: RhinoBinding['connection']) {
   const { conversations, activeConversationId } = liveConversationState(runtime);
@@ -602,7 +602,7 @@ export function useRhinoBridge(options: {
             assertRhinoCanvas(binding, latest.current.canvasId);
             const prepare = (id: string) => {
               assertRhinoCanvas(binding, latest.current.canvasId);
-              return prepareBackgroundRhinoTurn(id, live.canvasId, requestedRhinoMajor(userRequest));
+              return prepareBackgroundRhinoTurn(id, live.canvasId, requestedRhinoMajor(userRequest), userRequest);
             };
             const previousIds = new Set(runtime.messagesForConversation(conversationId).map(m => m.id));
             rememberPanelDraft(conversationId);

@@ -32,6 +32,18 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static object Call(JsonObject rpc, string directory)
     {
+        if (rpc["method"]?.GetValue<string>() == "drawer/preparePluginPreview")
+        {
+            using var coreForArchive = new RhinoCore();
+            return ArchivePluginCheckpoint.Prepare(directory);
+        }
+        if (rpc["method"]?.GetValue<string>() == "drawer/previewArchive")
+        {
+            // The desktop stages a validated snapshot in a private temporary folder.
+            // This method never opens the modeling workspace or its active checkpoint.
+            using var previewCore = new RhinoCore();
+            return Convert.ToBase64String(BackgroundRhinoModel.PreviewArchive(Path.Combine(directory, "snapshot.3dm")));
+        }
         if (rpc["method"]?.GetValue<string>() != "tools/call") throw new ArgumentException("Unsupported MCP method.");
         var parameters = rpc["params"]!.AsObject();
         var tool = parameters["name"]?.GetValue<string>() ?? throw new ArgumentException("Missing background tool name.");

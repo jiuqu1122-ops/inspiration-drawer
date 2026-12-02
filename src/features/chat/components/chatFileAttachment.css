@@ -38,6 +38,11 @@
 .chat-file-attachment__thumbnail { grid-column: 1 / -1; display: grid; place-items: center; width: 100%; max-height: 150px; margin-top: 8px; padding: 4px; border: 0; border-radius: var(--ui-radius-control); background: repeating-conic-gradient(#eeeeec 0% 25%, #fff 0% 50%) 50% / 18px 18px; }
 button.chat-file-attachment__thumbnail { cursor: zoom-in; }
 .chat-file-attachment__thumbnail img { max-width: 100%; max-height: 138px; object-fit: contain; }
+.chat-rhino-preview { grid-column: 1 / -1; min-height: 1px; }
+.chat-rhino-preview img { display: block; max-width: 100%; max-height: 360px; object-fit: contain; border-radius: var(--ui-radius-control); }
+.chat-rhino-preview button { display: block; max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.chat-rhino-preview [role="status"] { color: var(--chat-muted); font-size: 0.875em; }
+.chat-rhino-preview button:has(img) { cursor: zoom-in; }
 @container (max-width: 360px) {
   .chat-file-attachment { grid-template-columns: 21px minmax(0, 1fr) auto; column-gap: 6px; }
   .chat-file-attachment__glyph { width: 20px; }

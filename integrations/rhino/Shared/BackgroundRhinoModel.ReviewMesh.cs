@@ -4,7 +4,7 @@ namespace InspirationDrawer.Rhino;
 
 internal static partial class BackgroundRhinoModel
 {
-    private static byte[] ReviewSheet(ReviewPart[] parts)
+    private static byte[] ReviewSheet(ReviewPart[] parts, string unit = "mm")
     {
         var triangles = new List<ReviewTriangle>();
         using var parameters = MeshingParameters.Default;
@@ -15,6 +15,8 @@ internal static partial class BackgroundRhinoModel
             {
                 Brep brep => Mesh.CreateFromBrep(brep, parameters),
                 SubD subd when Mesh.CreateFromSubD(subd, 2) is { } mesh => [mesh],
+                Mesh savedMesh => [savedMesh.DuplicateMesh()],
+                Extrusion extrusion => MeshExtrusion(extrusion, parameters),
                 _ => null,
             };
             var start = triangles.Count;
@@ -46,6 +48,12 @@ internal static partial class BackgroundRhinoModel
                 if (triangles.Count > 200_000) throw new InvalidOperationException("The mesh is too complex for the chat preview.");
             }
         }
-        return RenderReviewSheet(triangles);
+        return RenderReviewSheet(triangles, unit);
+    }
+
+    private static Mesh[]? MeshExtrusion(Extrusion extrusion, MeshingParameters parameters)
+    {
+        using var brep = extrusion.ToBrep(true);
+        return brep == null ? null : Mesh.CreateFromBrep(brep, parameters);
     }
 }

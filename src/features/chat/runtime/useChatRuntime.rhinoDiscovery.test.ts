@@ -184,6 +184,55 @@ it('publishes a downloadable 3DM after a committed background modeling step', as
   expect(release).toHaveBeenCalledTimes(1);
 });
 
+it.each(['rejected', 'both parts present', 'replaced'])('requires a real replacement after rejecting removal of the delivery (%s)', async outcome => {
+  const name = RHINO_HEADLESS_BUILD_TOOL;
+  const build: RhinoNativeTool = { name, description: 'Build parts', readOnly: false, destructive: false, workflowPhase: 'build',
+    inputSchema: { type: 'object', properties: { operation: { type: 'string' }, ids: { type: 'array', items: { type: 'string' } } } } };
+  const exportModel = vi.fn(async () => ({ readback: { verified: true }, files: [{ format: '3dm', path: 'C:/fixture/replacement.3dm' }] }));
+  const runtime = setup(undefined, { additionalTools: id => {
+    registerRhinoNativeTools(id, [build]);
+    return [{ type: 'function', function: { name, description: build.description, parameters: build.inputSchema } }];
+  } });
+  const old = nativePart('old', bodyPart.id, 'Brep'), fresh = nativePart('replacement', wingPart.id, 'Brep');
+  const removal = { operation: 'remove', ids: [old.id] };
+  executed.mockResolvedValueOnce({ committed: true, operation: 'box', objects: [old] })
+    .mockRejectedValueOnce(new RhinoHeadlessGeometryError('WOULD_EMPTY_WORKSPACE: 删除未执行，请先创建替换件。'));
+  h.replies.push(call('old', { operation: 'box' }, name), call('wipe', removal, name));
+  if (outcome !== 'rejected') {
+    executed.mockResolvedValueOnce({ committed: true, operation: 'sphere', objects: [old, fresh] });
+    h.replies.push(call('new', { operation: 'sphere' }, name));
+  }
+  if (outcome === 'replaced') {
+    executed.mockResolvedValueOnce({ committed: true, operation: 'remove', objects: [fresh] });
+    h.replies.push(call('cleanup', removal, name));
+  }
+  h.replies.push({ content: '已完成替换。', toolCalls: [] });
+  await runtime.sendMessage('帮我建模并替换旧部件', [], undefined, undefined, undefined, 'rhino', undefined, undefined,
+    async () => ({ context: '{}', documentName: 'test', exportModel, release: vi.fn() }));
+  expect(last().status).toBe(outcome === 'replaced' ? 'completed' : 'error');
+  expect(last().toolCalls.find(c => c.status === 'error')?.resultJson).toContain('would_empty_workspace');
+  expect(exportModel).toHaveBeenCalledTimes(outcome === 'replaced' ? 1 : 0);
+});
+
+it.each([
+  ['清空后台草稿，删除唯一的物体', true],
+  ['先删除唯一的物体，再创建替换件', false],
+] as const)('handles an empty committed inventory for %s', async (request, allowEmptyResult) => {
+  const name = RHINO_HEADLESS_BUILD_TOOL, exportModel = vi.fn();
+  const build: RhinoNativeTool = { name, description: 'Remove parts', readOnly: false, destructive: false, workflowPhase: 'build',
+    inputSchema: { type: 'object', properties: { operation: { type: 'string' }, ids: { type: 'array', items: { type: 'string' } } } } };
+  const runtime = setup(undefined, { additionalTools: id => {
+    registerRhinoNativeTools(id, [build]);
+    return [{ type: 'function', function: { name, description: build.description, parameters: build.inputSchema } }];
+  } });
+  executed.mockResolvedValueOnce({ committed: true, operation: 'remove', objects: [] });
+  h.replies.push(call('clear', { operation: 'remove', ids: [bodyPart.id] }, name), { content: '完成。', toolCalls: [] });
+  await runtime.sendMessage(request, [], undefined, undefined, undefined, 'rhino', undefined, undefined,
+    async () => ({ context: '{}', documentName: 'test', allowEmptyResult, exportModel, release: vi.fn() }));
+  expect(last().status).toBe(allowEmptyResult ? 'completed' : 'error');
+  expect(exportModel).not.toHaveBeenCalled();
+});
+
 it('repairs only the failed background part and does not resend the same rejected cage', async () => {
   const name = RHINO_HEADLESS_BUILD_TOOL;
   const exportModel = vi.fn(async () => ({ readback: { verified: true }, files: [{ id: 'model', name: '模型.3dm', format: '3dm', path: 'C:/generated/model.3dm' }] }));
@@ -1106,10 +1155,14 @@ it('rejects a claimed editable NURBS delivery when the only verified result is a
   expect(executed).toHaveBeenCalledTimes(1);
 });
 
-it.each([true, false])('only offers a panel draft after verified 3DM readback (%s)', async verified => {
+it.each(['verified', 'readback failed', 'empty workspace'])('offers a panel draft only after verified 3DM readback (%s)', async outcome => {
   const name = RHINO_HEADLESS_BUILD_TOOL;
   const release = vi.fn();
-  const exportModel = vi.fn(async () => ({ files: [{ format: '3dm', path: 'C:/fixture/draft.3dm' }], readback: { verified } }));
+  const verified = outcome === 'verified';
+  const exportModel = vi.fn(async () => {
+    if (outcome === 'empty workspace') throw new Error('There is no model to export.');
+    return { files: [{ format: '3dm', path: 'C:/fixture/draft.3dm' }], readback: { verified } };
+  });
   const prepare = vi.fn(async () => ({ context: '{}', documentName: '测试草稿', release, exportModel }));
   const runtime = setup(undefined, { additionalTools: (id, source) => {
     if (source !== 'rhino') return [];
@@ -1126,5 +1179,7 @@ it.each([true, false])('only offers a panel draft after verified 3DM readback (%
   expect(release).toHaveBeenCalledTimes(1);
   expect(exportModel).toHaveBeenCalledTimes(1);
   expect(last().status).toBe(verified ? 'completed' : 'error');
+  if (!verified) expect(last().content).not.toContain('后台模型已保留');
+  if (outcome === 'empty workspace') expect(last().content).toContain('当前后台工作区没有可导出的模型');
   expect(last().toolCalls.some(receipt => receipt.toolName === 'rhino_headless_export')).toBe(verified);
 });

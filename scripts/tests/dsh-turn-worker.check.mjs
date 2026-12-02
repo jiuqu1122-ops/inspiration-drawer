@@ -303,11 +303,21 @@ test('stdio cancellation, EOF, invalid bytes and duplicate frames fail closed', 
   });
 });
 
+test('one provider receipt can dispatch a large batch without starting another model round', opts, async t => {
+  const p = peer(t);
+  await p.start();
+  const calls = Array.from({ length: 130 }, (_, i) => call(`sample-read-${i}`));
+  p.send(result(1, batch(...calls)));
+  for (const c of calls) {
+    await p.expect(tool(1, c));
+    p.send(receipt(1, c.id, 'ok'));
+  }
+  await p.expect(provider(2));
+  p.send(result(2, answer()));
+  await p.success(2);
+});
+
 test('resource ceilings reject the entire inadmissible batch, without a last unfinishable side effect', opts, async t => {
-  await t.test('provider receipt exceeds its per-batch tool limit', async t => {
-    const p = peer(t, { limits: { callsPerRound: 1 } }); await p.start();
-    p.send(result(1, batch(call('first'), call('second')))); await p.error(/one provider receipt/iu);
-  });
   await t.test('oversize unfinished frame', async t => {
     const p = peer(t, { limits: { frameBytes: 512 } }); await p.start(); p.input.write(' '.repeat(513)); await p.error(/byte budget/i);
   });

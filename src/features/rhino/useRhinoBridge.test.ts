@@ -66,6 +66,33 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup?.(); cleanup = undefined; vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe('Canvas Chat target discovery', () => {
+  it('pins removal policy, final IDs and export to each conversation across interleaved turns', async () => {
+    const a = await prepareCanvasRhinoTurn('bolt-chat', 'canvas', '帮我调用rhino9建模一套国标螺丝');
+    mocks.invoke.mockResolvedValueOnce({ objects: [{ id: 'obsolete' }] });
+    const b = await prepareCanvasRhinoTurn('clear-chat', 'canvas', '删除指定的最后一个对象');
+    try {
+      const workspaces = mocks.invoke.mock.calls.filter(([, p]) => p.tool === 'context').map(([, p]) => p.workspaceId);
+      expect(new Set(workspaces).size).toBe(2);
+      const execute = withRhinoTools(vi.fn(), 'canvas');
+      for (const [index, conversationId] of ['bolt-chat', 'clear-chat'].entries()) {
+        mocks.invoke.mockResolvedValueOnce({ committed: true, operation: 'remove', objects: index ? [] : [{ id: 'bolt' }] });
+        await execute('rhino_native_headless_build', { operation: 'remove', ids: ['obsolete'] },
+          { conversationId, messageId: 'task', executionSource: 'rhino', userText: '', recentMessages: [] });
+        expect(mocks.invoke).toHaveBeenLastCalledWith('rhino_headless_mcp_call', expect.objectContaining({
+          workspaceId: workspaces[index], conversationId, arguments: expect.objectContaining({ requireRemainingPart: !index }),
+        }));
+      }
+      b.release();
+      if (!('exportModel' in a) || typeof a.exportModel !== 'function') throw new Error('Expected a bound background export');
+      mocks.invoke.mockResolvedValueOnce({ readback: { verified: true, objects: [{ id: 'other' }] } });
+      await expect(a.exportModel!()).rejects.toThrow('对象 ID 不一致');
+      mocks.invoke.mockResolvedValueOnce({ readback: { verified: true, objects: [{ id: 'bolt' }] } });
+      await expect(a.exportModel!()).resolves.toMatchObject({ readback: { verified: true } });
+      expect(mocks.invoke).toHaveBeenLastCalledWith('rhino_headless_mcp_call', expect.objectContaining({
+        tool: 'export', conversationId: 'bolt-chat', workspaceId: workspaces[0],
+      }));
+    } finally { a.release(); b.release(); }
+  });
   it('passes the explicitly requested Rhino version to the background host', async () => {
     mocks.invoke.mockResolvedValue({ rhinoVersion: '9.0.26300.9401', objects: [] });
     const target = await prepareCanvasRhinoTurn('background-rhino-nine', 'canvas-one', '帮我在rhino9用犀牛建模这个');

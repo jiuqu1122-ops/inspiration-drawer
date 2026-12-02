@@ -1,6 +1,7 @@
 //! Locally preview only an authorized document snapshot. Source paths are never
 //! sent to the converter or returned to the renderer.
-mod paths;
+pub(crate) mod paths;
+pub mod rhino;
 #[cfg(all(test, windows))]
 mod tests;
 

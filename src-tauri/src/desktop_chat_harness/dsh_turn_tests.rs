@@ -883,18 +883,22 @@ fn pre_dispatch_cancel_keeps_pending_and_late_ipc_closed() {
 fn bounds_and_receipt_validation_apply_before_product_tool_dispatch() {
     let offered = offered_tools(&initial()).unwrap();
     let check = |r: &_| check_receipt(r, &offered, &mut HashSet::new());
+    let names: Vec<_> = (0..130).map(|n| format!("call-{n}")).collect();
+    let mut ids: Vec<_> = names.iter().map(String::as_str).collect();
+    assert!(check(&receipt(ROOT, &ids)).is_ok());
+    ids.push(&names[0]);
+    assert!(check(&receipt(ROOT, &ids)).is_err());
     for ids in [
         vec!["a", "a"],
         vec![""],
         vec!["a\n"],
-        vec!["a"; MAX_CALLS + 1],
     ] {
         assert!(check(&receipt(ROOT, &ids)).is_err());
     }
     let mut r = receipt(ROOT, &["a"]);
     assert!(check(&r).is_ok());
     r.tool_calls[0].name = "unoffered".into();
-    assert!(check(&r).is_err());
+    assert!(check(&r).unwrap_err().contains("（unoffered）"));
     r.tool_calls[0].name = "inspect".into();
     for bad in ["", "[]", "null", "{\"truncated\":"] {
         r.tool_calls[0].arguments = bad.into();
@@ -1017,6 +1021,49 @@ fn test_runtime() -> PathBuf {
         "staged worker differs from the source under review"
     );
     runtime
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the offline chat-harness Node/DSH bundle"]
+fn packaged_worker_executes_one_large_batch_then_continues_with_all_receipts() {
+    tauri::async_runtime::block_on(async {
+        let profile = TestProfile::create();
+        let book = Turns::default();
+        let mut turn = book.begin(SESSION, ROOT).unwrap();
+        let mut child = turn.start_worker(profile.0.clone(), &test_runtime()).await.unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let frames = worker_frames(child.stdout.take().unwrap());
+        let ids: Vec<_> = (0..257).map(|n| format!("read-sample-{n}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let mut requests = 0;
+        let mut dispatched = Vec::new();
+        let out = timeout(Duration::from_secs(25), drive(&mut turn, initial(), frames, &mut input, |request| {
+            requests += 1;
+            if requests == 1 { return ready(Ok(receipt(&request.request_id, &ids))); }
+            assert_eq!(requests, 2);
+            assert_eq!(request.request_id, provider_id(ROOT, 2));
+            assert!(request.messages.len() <= MAX_HISTORY_MESSAGES);
+            let archive: Value = serde_json::from_str(request.messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+            let results = archive["earlierToolResults"].as_array().unwrap();
+            assert_eq!(results.len(), ids.len());
+            for (result, id) in results.iter().zip(&ids) {
+                assert_eq!(result["id"], *id);
+                assert_eq!(result["output"], *id);
+            }
+            ready(Ok(receipt(&request.request_id, &[])))
+        }, |_| panic!("unexpected stop"), |event| {
+            if event["type"] == "tool" {
+                let id = event["callId"].as_str().unwrap();
+                dispatched.push(id.to_owned());
+                book.deliver(SESSION, ROOT, reply(id, json!(id), false))?;
+            }
+            Ok(())
+        })).await.expect("stalled worker").unwrap();
+        assert_eq!(out["content"], "real final");
+        assert_eq!(dispatched, ids);
+        assert_eq!(requests, 2);
+    });
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1775,6 +1822,50 @@ fn search_catalog_only_bills_discovered_tools_and_accepts_large_local_catalogs()
             peer.model(3).await;
             peer.send(packet("done", 3)).await;
         }).await.unwrap();
+    });
+}
+
+#[test]
+fn bound_workspace_can_be_read_on_the_first_discovery_round() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let mut request = finish_request();
+        let project = json!({"type":"function","function":{"name":"local_project","parameters":{
+            "type":"object","properties":{"operation":{"enum":["read"]},"path":{"type":"string"}},
+            "required":["operation","path"]}}});
+        request.tools.push(project.clone());
+        request.tools.push(json!({"type":"function","function":{"name":SEARCH_TOOLS,"parameters":{"type":"object"}}}));
+        const READ: &str = r#"{"operation":"read","path":"sample.txt"}"#;
+        let mut reads = 0;
+        scenario(&book, request, |r| {
+            assert_eq!(r.tools.iter().find(|t| tool_name(t) == Some("local_project")), Some(&project));
+            assert!(r.tools.iter().any(|t| tool_name(t) == Some(FINISH_TASK)));
+            assert!(!r.tools.iter().any(|t| tool_name(t) == Some("inspect")));
+            let mut result = receipt(&r.request_id, if r.request_id == ROOT { &["read1"] } else { &[] });
+            if let Some(call) = result.tool_calls.first_mut() {
+                call.name = "local_project".into();
+                call.arguments = READ.into();
+            }
+            ready(Ok(result))
+        }, |_| panic!(), |event| {
+            if event["type"] == "tool" {
+                assert_eq!(event["name"], "local_project");
+                reads += 1;
+                book.deliver(SESSION, ROOT, reply("read1", json!({"text":"sample"}), false))?;
+            }
+            Ok(())
+        }, |mut peer| async move {
+            peer.recv("start").await;
+            peer.model(1).await;
+            let mut read = tool("read1");
+            read["name"] = json!("local_project");
+            read["arguments"] = json!(READ);
+            peer.send(read).await;
+            peer.recv("tool_result").await;
+            peer.model(2).await;
+            peer.send(packet("done", 2)).await;
+        }).await.unwrap();
+        assert_eq!(reads, 1);
     });
 }
 

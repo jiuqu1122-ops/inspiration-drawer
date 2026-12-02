@@ -59,8 +59,6 @@ const MAX_TURN_OBSERVATION_BYTES = 8_000_000;
 const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
 const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
 const MAX_RECEIVED_BYTES = 64 * MiB;
-const MAX_QUEUED = 64;
-const MAX_CALLS_PER_ROUND = 64;
 const TURN_TIMEOUT_MS = 60 * 60_000;
 const FINAL_RECEIPT_GRACE_MS = 10_000;
 const ERROR_RECEIPT_GRACE_MS = 1_000;
@@ -159,7 +157,6 @@ function providerResult(value: unknown, stage: string): ChatProviderResult {
   if (!id(value.requestId)) throw invalid('模型回执的请求标识无效');
   if (typeof value.content !== 'string') throw invalid('模型回执的正文字段格式异常');
   if (!Array.isArray(value.toolCalls)) throw invalid('模型回执的工具调用列表格式异常');
-  if (value.toolCalls.length > MAX_CALLS_PER_ROUND) throw invalid('单轮工具调用超过 64 个');
   if (value.reasoning != null && typeof value.reasoning !== 'string') throw invalid('模型回执的推理摘要格式异常');
   if (value.finishReason != null && typeof value.finishReason !== 'string') throw invalid('模型回执的结束原因格式异常');
   if (value.usage != null && !record(value.usage)) throw invalid('模型回执的用量字段格式异常');
@@ -182,7 +179,7 @@ function providerResult(value: unknown, stage: string): ChatProviderResult {
 class RoundReceipts {
   private readonly rounds: ChatProviderResult[] = [];
   private readonly providerIds = new Set<string>();
-  private readonly callIds = new Set<string>();
+  private readonly calls = new Map<string, DshToolCall>();
   private readonly claimed = new Set<string>();
   private readonly sent = new Set<string>();
   private finishReply?: DshTurnResult;
@@ -229,16 +226,20 @@ class RoundReceipts {
     return result;
   }
 
-  authorizeCalls(result: ChatProviderResult) {
+  authorizeCalls(round: number, result: ChatProviderResult) {
     // Rust emits the actual settlement *before* checking whether the worker can continue.
     // A rejected tool does not invalidate that model receipt, but it must never run.
     if (!result.toolCalls.length) return;
     const last = result.toolCalls[result.toolCalls.length - 1];
-    if (result.finishReason !== undefined && !['stop', 'tool_calls'].includes(result.finishReason)) {
+    if (result.finishReason !== undefined && !['stop', 'tool_calls', 'completed'].includes(result.finishReason)) {
       throw protocolError('invalid tool round');
     }
     for (const call of result.toolCalls) {
-      if (!id(call.id) || !this.offered.has(call.name) || this.callIds.has(call.id)) throw protocolError('unoffered tool or reused call ID in receipt');
+      if (!id(call.id) || this.calls.has(call.id)) throw protocolError('invalid or reused call ID in receipt');
+      if (!this.offered.has(call.name)) {
+        const label = /^[A-Za-z0-9_.:-]{1,128}$/u.test(call.name) ? `（${call.name}）` : '';
+        throw new Error(`模型请求了本轮未提供的工具${label}，本批工具没有执行。`);
+      }
       if (call.arguments.length > MAX_ARGUMENT_BYTES || encoder.encode(call.arguments).length > MAX_ARGUMENT_BYTES) {
         throw protocolError('tool arguments exceed the IPC limit');
       }
@@ -246,20 +247,20 @@ class RoundReceipts {
       try { args = JSON.parse(call.arguments); } catch { throw protocolError('invalid tool arguments'); }
       if (!record(args)) throw protocolError('invalid tool arguments');
       if (call.name === 'finish_task' && (call !== last || !finishSummary(args))) throw protocolError('invalid finish_task');
-      this.callIds.add(call.id);
+      this.calls.set(call.id, { round, callId: call.id, name: call.name, arguments: call.arguments });
     }
   }
 
   claim(round: number, frame: Record<string, unknown>): DshToolCall | undefined {
-    const call = this.rounds[round - 1]?.toolCalls.find(c => c.id === frame.callId);
-    if (!call || call.name !== frame.name || call.arguments !== frame.arguments) throw protocolError('tool does not match its round receipt');
-    if (this.claimed.has(call.id)) return; // Never replay an effect or retry a possibly accepted reply.
+    const call = typeof frame.callId === 'string' && this.calls.get(frame.callId);
+    if (!call || call.round !== round || call.name !== frame.name || call.arguments !== frame.arguments) throw protocolError('tool does not match its round receipt');
+    if (this.claimed.has(call.callId)) return; // Never replay an effect or retry a possibly accepted reply.
     if (round !== this.rounds.length) throw protocolError('stale tool round');
-    if (call.name === 'finish_task' && this.rounds[round - 1].toolCalls.some(c => c.id !== call.id && !this.sent.has(c.id))) {
+    if (call.name === 'finish_task' && this.rounds[round - 1].toolCalls.some(c => c.id !== call.callId && !this.sent.has(c.id))) {
       throw protocolError('finish_task before preceding tool replies');
     }
-    this.claimed.add(call.id);
-    return { round, callId: call.id, name: call.name, arguments: call.arguments };
+    this.claimed.add(call.callId);
+    return { ...call };
   }
 
   dispatch(round: number, callId: string, output: unknown, isError: boolean) {
@@ -405,7 +406,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           if (closed) return;
           if (nativeFailure) return fail(nativeFailure, false);
           if (returned && !continuing && !sameJson(result, returned)) throw protocolError('final result does not match its round receipt');
-          receipts.authorizeCalls(result);
+          receipts.authorizeCalls(round, result);
         } else if (frame.type === 'steering') {
           const ids = frame.ids;
           if (!onSteering || round !== receipts.nextRound || receipts.terminal || !Array.isArray(ids)
@@ -486,7 +487,14 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       async function drain() {
         draining = true;
         try {
-          while (!closed && queue.length) await receive(queue.shift());
+          // Events can arrive while receive is awaiting persistence or a tool reply.
+          // Use a cursor so draining a burst does not repeatedly shift the remaining frames.
+          for (let i = 0; !closed && i < queue.length; i++) {
+            const frame = queue[i];
+            queue[i] = undefined;
+            await receive(frame);
+          }
+          queue.length = 0;
           draining = false;
           finish();
         } catch (error) { fail(error); }
@@ -494,7 +502,6 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       events.onmessage = value => {
         if (closed) return;
         try {
-          if (queue.length >= MAX_QUEUED) throw protocolError('too many channel events');
           const frame = wireJson(value, MAX_FRAME_BYTES, 'event');
           receivedBytes += frame.bytes;
           if (receivedBytes > MAX_RECEIVED_BYTES) throw protocolError('turn exceeds channel byte budget');

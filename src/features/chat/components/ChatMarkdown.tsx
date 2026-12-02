@@ -1,10 +1,12 @@
 import { ModelFileLink } from './ModelFileLink';
+import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
+import type { ChatGeneratedMedia } from '../model/chatTypes';
 import { modelPathFromLink, remarkModelFileLinks } from './chatModelFileLinks';
 import { htmlCodeArtifactId, isHtmlLanguage } from '../html/chatHtmlArtifacts';
 import { Check, Copy, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
-import { isValidElement, memo, useState, type ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { isValidElement, memo, useCallback, useState, type ComponentProps, type ReactNode } from 'react';
+import ReactMarkdown, { type ExtraProps } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 
@@ -55,16 +57,24 @@ const isSafeExternalUrl = (value?: string) => {
   }
 };
 
-export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument }: {
+export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument, conversationId, filePaths = [], onPreviewMedia }: {
   content: string; messageId?: string; onPreviewHtml?: (id: string) => void; localDocument?: boolean;
+  conversationId?: string; filePaths?: string[]; onPreviewMedia?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
 }) {
   const openLink = useChatLinkNavigation();
+  const paragraph = useCallback(({ node, children }: ComponentProps<'p'> & ExtraProps) => {
+    const path = node?.properties.dataRhinoPreview;
+    return conversationId && typeof path === 'string'
+      ? <ChatRhinoModelPreview key={conversationId + path} path={path} conversationId={conversationId} onPreview={onPreviewMedia} />
+      : <p>{children}</p>;
+  }, [conversationId, onPreviewMedia]);
   return (
     <div className="chat-markdown">
       <ReactMarkdown
-        remarkPlugins={messageId ? [remarkGfm, remarkBreaks, remarkModelFileLinks] : [remarkGfm, remarkBreaks]}
+        remarkPlugins={messageId ? [remarkGfm, remarkBreaks, [remarkModelFileLinks, conversationId ? { excludeRhinoPreviews: filePaths } : undefined]] : [remarkGfm, remarkBreaks]}
         skipHtml
         components={{
+          p: paragraph,
           ...(localDocument ? { img: ({ alt }: { alt?: string }) => alt ? <span>{alt}</span> : null } : {}),
           a: ({ href, children }) => {
             const path = messageId && modelPathFromLink(href);

@@ -101,7 +101,10 @@ export const headlessGeometryRejection = (toolName: string, error: Error, args: 
   error: error.message,
   dispatched,
   documentChanged: false,
-  instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.',
+  ...(args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
+    reason: 'would_empty_workspace',
+    instruction: 'Deletion was rejected. Build replacement parts first, then remove the obsolete IDs. The unchanged draft does not complete this request.',
+  } : { instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.' }),
 });
 
 /** Independent read searches do not share an unresolved repair chain once a real

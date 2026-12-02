@@ -197,16 +197,28 @@ mod windows {
         Ok(handles)
     }
 
-    pub(super) fn snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    pub(super) fn snapshot(
+        path: &Path,
+        limit: u64,
+        allow: Option<&dyn Fn(&Path) -> bool>,
+    ) -> Result<Vec<u8>, String> {
         let path = absolute(path)?;
         let _directories = open_directories(path.parent().ok_or(INVALID_PATH)?, false)?;
         let file = open(&path, false).map_err(|_| INVALID_PATH)?;
         check(&file, false)?;
+        if let Some(allow) = allow {
+            // All ancestors and the ordinary file are pinned against rename here.
+            // Check the long path too, e.g. a DOS 8.3 alias inside a bound project.
+            let resolved = absolute(&fs::canonicalize(&path).map_err(|_| INVALID_PATH)?)?;
+            if !allow(&resolved) {
+                return Err(INVALID_PATH.into());
+            }
+        }
         read_bounded(file, limit)
     }
 }
 
-pub(super) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {
+pub(crate) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {
     #[cfg(windows)]
     return windows::open_directories(path, create);
     #[cfg(not(windows))]
@@ -216,14 +228,23 @@ pub(super) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, S
     }
 }
 
-pub(super) fn snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
-    return windows::snapshot(path, limit);
+    return windows::snapshot(path, limit, None);
     #[cfg(not(windows))]
     {
         let _ = (path, limit);
         Err(INVALID_PATH.into())
     }
+}
+
+#[cfg(windows)]
+pub(super) fn snapshot_where(
+    path: &Path,
+    limit: u64,
+    allow: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<u8>, String> {
+    windows::snapshot(path, limit, Some(allow))
 }
 
 #[cfg(windows)]

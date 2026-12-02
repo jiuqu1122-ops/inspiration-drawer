@@ -14,7 +14,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 
 const MiB = 1024 ** 2;
 const LIMITS = Object.freeze({
-  callsPerRound: 64, argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
+  argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
   childBytes: 32 * 1024,
   frameBytes: 16 * MiB, totalBytes: 64 * MiB,
   timeoutMs: 60 * 60_000, flushMs: 4000,
@@ -376,7 +376,6 @@ class WalletAdapter extends LlmAdapter {
     }
     check(calls.length || visible(result.content), 'No visible final provider response');
     this.terminalBatch = calls.at(-1)?.name === 'finish_task' && calls.filter(c => c?.name === 'finish_task').length === 1;
-    check(calls.length <= limits.callsPerRound, 'Too many calls in one provider receipt');
     for (const call of calls) {
       check(record(call) && validCallId(call.id) && !this.seenCallIds.has(call.id) && this.defs.has(call.name), 'Invalid, duplicate or undeclared tool call');
       check(typeof call.arguments === 'string' && Buffer.byteLength(call.arguments) <= limits.argumentBytes, 'Invalid or oversized tool arguments');

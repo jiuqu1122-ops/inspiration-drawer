@@ -43,7 +43,6 @@ use delegation::{ChildIdentity, Delegation};
 mod team;
 
 const MAX_TRACKED_TURNS: usize = 65_536;
-const MAX_CALLS: usize = 64; // per receipt
 const MIB: usize = 1 << 20;
 const MAX_ARGUMENT: usize = MIB / 2;
 const FINISH_TASK: &str = "finish_task";
@@ -178,7 +177,7 @@ struct ToolReply {
 struct Active {
     session: String,
     cancel: watch::Sender<bool>,
-    replies: mpsc::Sender<ToolReply>,
+    replies: mpsc::UnboundedSender<ToolReply>,
     pending: HashMap<(u32, String), Option<ObservationTarget>>,
     bytes: usize,
     image_count: usize,
@@ -231,7 +230,7 @@ struct Turn<'a> {
     session: String,
     id: String,
     cancel: watch::Receiver<bool>,
-    replies: mpsc::Receiver<ToolReply>,
+    replies: mpsc::UnboundedReceiver<ToolReply>,
 }
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
@@ -297,7 +296,8 @@ impl Turns {
             return Err("无法开始新的 DSH 会话".into());
         }
         let (cancel_tx, cancel) = watch::channel(false);
-        let (reply_tx, replies) = mpsc::channel(MAX_CALLS);
+        // Every reply consumes a one-use pending grant and the turn's byte budget.
+        let (reply_tx, replies) = mpsc::unbounded_channel();
         book.used.insert(key);
         book.active.insert(
             id.into(),
@@ -440,7 +440,7 @@ impl Turns {
             return Err("窗口或视口图像数据无效".into());
         }
         self.scoped(session, id, |live| {
-            if live.replies.try_send(reply).is_err() {
+            if live.replies.send(reply).is_err() {
                 live.stop();
                 return Err(STOPPED.into());
             }
@@ -758,9 +758,10 @@ fn has_search_catalog(request: &AgentOpenAiChatRequest) -> bool {
         && request.tools.iter().any(|tool| tool_name(tool) == Some(SEARCH_TOOLS))
 }
 
-// Keep the already-scoped Rhino workflow visible across searches for supporting tools.
+// Keep core chat actions visible. The catalog already contains only this session's
+// authorized schemas; a missing workspace or restricted operation stays unavailable.
 fn baseline_tool(name: &str) -> bool {
-    matches!(name, SEARCH_TOOLS | "rhino_get_context" | "rhino_native_headless_inspect"
+    matches!(name, SEARCH_TOOLS | "local_project" | FINISH_TASK | "rhino_get_context" | "rhino_native_headless_inspect"
         | "rhino_native_headless_build" | "rhino_native_run_python" | "rhino_native_drawer_subd_build"
         | "rhino_review_viewport" | "rhino_native_get_viewport_image" | "rhino_assess_reference_view")
 }
@@ -888,9 +889,6 @@ fn check_receipt(
         return Ok(());
     }
     let last = result.tool_calls.last().expect("nonempty tool batch");
-    if result.tool_calls.len() > MAX_CALLS {
-        return Err("单批工具回执过大".into());
-    }
     if !matches!(finish, None | Some("completed" | "tool_calls" | "stop")) {
         return Err("模型工具调用未正常完成".into());
     }
@@ -903,6 +901,11 @@ fn check_receipt(
             return Err("模型返回的工具调用标识格式无效，本批工具没有执行。".into());
         }
         if !offered.contains(&call.name) {
+            if !call.name.is_empty() && call.name.len() <= 128 && call.name.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+            {
+                return Err(format!("模型请求了本轮未提供的工具（{}），本批工具没有执行。", call.name));
+            }
             return Err("模型请求了本轮未提供的工具，本批工具没有执行。".into());
         }
         if !call_ids.insert(call.id.clone()) {
@@ -935,8 +938,8 @@ fn assistant_message(result: &AgentOpenAiChatResult) -> Value {
 }
 
 // Combine older tool exchanges for the wallet's message limit while retaining
-// their arguments and receipts as data. Leave the newest batch and any fresh
-// screenshot/viewport observations in their original format.
+// their arguments and receipts as data. Compress the newest batch too if needed.
+// Separate screenshot/viewport messages always keep their original contents.
 fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize) {
     if messages.len() <= MAX_HISTORY_MESSAGES {
         return;
@@ -951,9 +954,7 @@ fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize
         let Some(results) = messages.get(index + 1..end) else {
             continue;
         };
-        let next = messages.get(end);
-        let has_observation = next.is_some_and(|next| next["role"] == "user" && next["content"].is_array());
-        if next.is_some() && !has_observation && message["role"] == "assistant"
+        if message["role"] == "assistant"
             && calls.iter().zip(results).all(|(call, result)| result["role"] == "tool" && result["tool_call_id"] == call["id"])
         {
             ranges.push(index..end);
@@ -1029,6 +1030,7 @@ where
     let mut outputs = HashMap::new();
     let mut grants = HashSet::new();
     let mut child_calls = HashSet::new();
+    let calls: HashMap<_, _> = result.tool_calls.iter().map(|call| (call.id.as_str(), call)).collect();
     let finish = result.tool_calls.last().filter(|c| c.name == FINISH_TASK);
     while outputs.len() < result.tool_calls.len() {
         let budget = if issued.len() > outputs.len() {
@@ -1055,10 +1057,8 @@ where
                 arguments,
                 ..
             }) => {
-                let call = result
-                    .tool_calls
-                    .iter()
-                    .find(|c| c.id == call_id && c.name == name && c.arguments == arguments)
+                let call = calls.get(call_id.as_str())
+                    .filter(|c| c.name == name && c.arguments == arguments)
                     .ok_or(BAD_FRAME)?;
                 if !issued.insert(call.id.clone()) {
                     return Err(BAD_FRAME.into());
@@ -1091,10 +1091,7 @@ where
                 {
                     return Err(BAD_FRAME.into());
                 }
-                let call = result
-                    .tool_calls
-                    .iter()
-                    .find(|call| call.id == reply.call_id)
+                let call = calls.get(reply.call_id.as_str())
                     .ok_or(BAD_FRAME)?;
                 if call.name == team::NAME && !reply.is_error {
                     if reply.output != json!({"dshLocalGrant":true}) || !reply.observation_images.is_empty() {
@@ -1166,10 +1163,7 @@ where
                 child_name,
                 ..
             }) => {
-                let call = result
-                    .tool_calls
-                    .iter()
-                    .find(|call| call.id == call_id)
+                let call = calls.get(call_id.as_str())
                     .ok_or(BAD_FRAME)?;
                 if !grants.contains(&call_id) || !child_calls.insert(call_id.clone()) {
                     return Err(BAD_FRAME.into());
@@ -1206,10 +1200,7 @@ where
                 is_error,
                 ..
             }) => {
-                let call = result
-                    .tool_calls
-                    .iter()
-                    .find(|call| call.id == call_id)
+                let call = calls.get(call_id.as_str())
                     .ok_or(BAD_FRAME)?;
                 if !grants.remove(&call_id)
                     || outputs.contains_key(&call_id)

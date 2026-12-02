@@ -1,6 +1,12 @@
 //! Fixed-purpose local MCP host. Its workspace is selected by the desktop, not by model arguments.
 use serde_json::Value;
 
+#[cfg(windows)]
+#[path = "rhino_headless_archive.rs"]
+mod archive;
+#[cfg(windows)]
+pub(crate) use archive::{prefer_rhino9, render_archive};
+
 #[tauri::command]
 pub async fn rhino_headless_mcp_call(
     app_handle: tauri::AppHandle,
@@ -42,6 +48,8 @@ mod windows_host {
     struct KernelBinding {
         major: u8,
         instance: Option<String>,
+        #[serde(default)]
+        guarded_remove: bool,
     }
 
     fn registry_string(root: HKEY, subkey: &str, value_name: &str) -> Option<OsString> {
@@ -61,7 +69,7 @@ mod windows_host {
         path.is_absolute().then_some(path)
     }
 
-    fn installed_system(major: u8) -> Option<PathBuf> {
+    pub(super) fn installed_system(major: u8) -> Option<PathBuf> {
         let key = format!(r"SOFTWARE\McNeel\Rhinoceros\{major}.0\Install");
         registry_path(HKEY_LOCAL_MACHINE, &key, "Path")
             .filter(|path| path.join("RhinoCommon.dll").is_file() && path.join("RhinoCore.dll").is_file())
@@ -142,7 +150,7 @@ mod windows_host {
         Err("Rhino 9 隐藏进程未在启动时限内连接。请确认 Rhino 已授权，且已更新灵感抽屉插件。".into())
     }
 
-    fn worker_path(app: &tauri::AppHandle, major: u8) -> Result<PathBuf, String> {
+    pub(super) fn worker_path(app: &tauri::AppHandle, major: u8) -> Result<PathBuf, String> {
         let relative = format!("rhino-headless/{major}/{WORKER}");
         let installed = app.path().resolve(&relative, BaseDirectory::Resource).map_err(|err| err.to_string())?;
         if installed.is_file() { return Ok(installed); }
@@ -155,6 +163,10 @@ mod windows_host {
     }
 
     fn execute(worker: &Path, system: &Path, folder: &Path, request: &[u8]) -> Result<Value, String> {
+        execute_with_timeout(worker, system, folder, request, Duration::from_secs(75))
+    }
+
+    pub(super) fn execute_with_timeout(worker: &Path, system: &Path, folder: &Path, request: &[u8], budget: Duration) -> Result<Value, String> {
         let mut child = Command::new(worker)
             .arg(system).arg(folder)
             .current_dir(system)
@@ -172,7 +184,7 @@ mod windows_host {
         let writer = thread::spawn(move || {
             pipe.write_all(&payload).and_then(|_| pipe.write_all(b"\n"))
         });
-        let timeout = Instant::now() + Duration::from_secs(75);
+        let timeout = Instant::now() + budget;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -197,7 +209,7 @@ mod windows_host {
         Err("Rhino 后台进程未能初始化。请确认本机 Rhino 可正常授权，并已安装对应的 .NET 桌面运行时。".into())
     }
 
-    async fn use_plugin(instance: &str, major: u8, conversation: &str, workspace: &str, tool: &str, args: &Value) -> Result<Value, String> {
+    pub(super) async fn use_plugin(instance: &str, major: u8, conversation: &str, workspace: &str, tool: &str, args: &Value) -> Result<Value, String> {
         let reply = crate::rhino_beta::rhino_beta_request(instance.to_owned(), "/mcp".to_owned(), json!({
             "jsonrpc": "2.0", "id": 1, "method": "drawer/backgroundModel",
             "params": {"conversationId": conversation, "workspaceId": workspace, "rhinoMajor": major, "tool": tool, "arguments": args}
@@ -213,6 +225,43 @@ mod windows_host {
         let folder = folder.to_path_buf();
         tauri::async_runtime::spawn_blocking(move || execute(&worker, &system, &folder, &request))
             .await.map_err(|_| "Rhino 后台任务异常退出".to_owned())?
+    }
+
+    fn legacy_remove_guard(args: &Value, inventory: &Value) -> Result<(), String> {
+        let invalid = "RHINO_HEADLESS_GEOMETRY_REJECTED: 请使用当前工作区检查回执中的对象 ID。";
+        let ids = args["ids"].as_array().ok_or(invalid)?;
+        let objects = inventory["objects"].as_array().ok_or("无法读取当前 Rhino 工作区对象清单，删除未执行。")?;
+        let live: Vec<&str> = objects.iter().map(|obj| obj["id"].as_str().ok_or(invalid)).collect::<Result<_,_>>()?;
+        // Accept IDs as returned by inspect. Guid.Parse also accepts compact and
+        // braced forms which could bypass an unchecked string comparison.
+        let mut targets = std::collections::HashSet::new();
+        for id in ids {
+            let id = id.as_str().ok_or(invalid)?;
+            let current = live.iter().find(|value| value.eq_ignore_ascii_case(id)).ok_or(invalid)?;
+            if !targets.insert(*current) { return Err(invalid.into()); }
+        }
+        if ids.is_empty() || ids.len() > 16 { return Err(invalid.into()); }
+        if targets.len() == live.len() {
+            return Err("RHINO_HEADLESS_GEOMETRY_REJECTED: WOULD_EMPTY_WORKSPACE: 本轮需要交付非空模型。删除未执行；如需替换，请先创建新部件，再移除旧件。".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod delivery_tests {
+        use super::*;
+
+        #[test]
+        fn legacy_guard_checks_the_bound_inventory_before_deletion() {
+            let inventory = json!({"objects":[{"id":"aa"},{"id":"bb"}]});
+            assert!(legacy_remove_guard(&json!({"ids":["AA"]}), &inventory).is_ok());
+            assert!(legacy_remove_guard(&json!({"ids":["BB","AA"]}), &inventory).unwrap_err().contains("WOULD_EMPTY_WORKSPACE"));
+            for invalid in [json!([]), json!(["aa","AA"]), json!(["foreign"]), json!(["{aa}"])] {
+                assert!(legacy_remove_guard(&json!({"ids":invalid}), &inventory).is_err());
+            }
+            assert!(legacy_remove_guard(&json!({"ids":["aa"]}), &json!({})).is_err());
+            assert!(!serde_json::from_value::<KernelBinding>(json!({"major":9,"instance":"plugin"})).unwrap().guarded_remove);
+        }
     }
 
     pub(super) async fn call(app: tauri::AppHandle, conversation: String, workspace: String, tool: String, args: Value, requested_major: Option<u8>) -> Result<Value, String> {
@@ -233,16 +282,29 @@ mod windows_host {
             Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| "后台 Rhino 会话绑定损坏。".to_owned())?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(folder.join("kernel-version")).ok()
                 .and_then(|text| text.parse::<u8>().ok())
-                .map(|major| KernelBinding { major, instance: None }),
+                .map(|major| KernelBinding { major, instance: None, guarded_remove: false }),
             Err(error) => return Err(error.to_string()),
         };
         if tool != "context" {
             let bound = existing.ok_or("请先连接 Rhino 后台任务")?;
-            if let Some(instance) = bound.instance {
-                return use_plugin(&instance, bound.major, &conversation, &workspace, &tool, &args).await;
+            let run_bound = |name, input: Value, payload| {
+                let (app, folder, conversation, workspace, bound) = (&app, &folder, &conversation, &workspace, &bound);
+                async move {
+                    if let Some(instance) = &bound.instance {
+                        return use_plugin(instance, bound.major, conversation, workspace, name, &input).await;
+                    }
+                    let system = installed_system(bound.major).ok_or("原模型使用的 Rhino 版本已卸载。")?;
+                    use_standalone(app, bound.major, system, folder, payload).await
+                }
+            };
+            // Older installed plug-ins and workers lack the atomic native guard.
+            // Keep both calls under KERNEL and on the same bound workspace.
+            if !bound.guarded_remove && tool == "build" && args["operation"] == "remove" && args["requireRemainingPart"] == true {
+                let inspect = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"inspect","arguments":{}}}"#.to_vec();
+                let inventory = run_bound("inspect", json!({}), inspect).await?;
+                legacy_remove_guard(&args, &inventory)?;
             }
-            let system = installed_system(bound.major).ok_or("原模型使用的 Rhino 版本已卸载。")?;
-            return use_standalone(&app, bound.major, system, &folder, request).await;
+            return run_bound(&tool, args, request).await;
         }
         let previous_major = existing.as_ref().map(|bound| bound.major);
         if let (Some(requested), Some(bound)) = (requested_major, previous_major) {
@@ -286,7 +348,8 @@ mod windows_host {
                     if let Some(record) = context.as_object_mut() {
                         record.insert("kernelHost".into(), json!(if instance.is_some() { "rhino-plugin" } else { "standalone" }));
                     }
-                    let binding = serde_json::to_vec(&KernelBinding { major, instance }).map_err(|e| e.to_string())?;
+                    let guarded_remove = context["capabilities"]["guardedRemove"] == true;
+                    let binding = serde_json::to_vec(&KernelBinding { major, instance, guarded_remove }).map_err(|e| e.to_string())?;
                     let pending = folder.join("kernel-binding.tmp");
                     fs::write(&pending, binding).and_then(|_| fs::rename(&pending, &binding_path))
                         .map_err(|_| "无法保存 Rhino 后台会话".to_owned())?;

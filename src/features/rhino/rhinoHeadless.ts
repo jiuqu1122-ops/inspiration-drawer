@@ -4,6 +4,7 @@ import { RHINO_MODELING_SKILL_RESOURCE_TOOL } from './rhinoProductModelingKnowle
 import { readRhinoModelingSkillResource } from './rhinoRuntime';
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
+import { headlessDeliveryIntent } from './rhinoRequestIntent';
 
 export const RHINO_HEADLESS_BUILD_TOOL = 'rhino_native_headless_build';
 export const RHINO_HEADLESS_INSPECT_TOOL = 'rhino_native_headless_inspect';
@@ -55,7 +56,7 @@ const backgroundTools: RhinoNativeTool[] = [
         removedMaterialPoints: { type: 'array', items: xyz, minItems: 1, maxItems: 32, description: 'Difference only. XYZ witnesses in mm at intended recess locations: each must be inside the original ids[0] and outside ALL resulting solids, more than 0.01 mm from either boundary. Only a committed materialRemoval receipt with status passed and still-present resultIds verifies the specified points. Requires context.capabilities.removedMaterialPoints.' },
         vector: { ...xyz, description: 'Extrusion direction and length, or translation for move.' },
         angleDegrees: { type: 'number', minimum: -360, maximum: 360 },
-        ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+        ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16, description: 'Use object IDs from the current workspace inventory. Remove only obsolete parts. Keep the deliverable in the workspace after preview for automatic export. Construct replacements before removing the last parts.' },
         color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
         cageVertices: { type: 'array', items: xyz, minItems: 3, maxItems: 384, description: 'For subd: XYZ control cage coordinates in millimeters. Adjacent faces share vertex indices.' },
         cageFaces: { type: 'array', items: { type: 'array', items: cageIndex, minItems: 3, maxItems: 4 }, minItems: 1, maxItems: 512, description: 'For subd: ordered triangles or quads of zero-based cageVertices indices. Use opposite directions on shared edges. Prefer quads for continuous surface flow.' },
@@ -77,7 +78,26 @@ const backgroundTools: RhinoNativeTool[] = [
 type Target = { canvasId: string; workspaceId: string };
 const geometryOptions = { profileCurve: 'smoothLoftProfiles', removedMaterialPoints: 'removedMaterialPoints', preserveIds: 'preserveIds', perforations: 'planarPerforations' } as const;
 type Capability = typeof geometryOptions[keyof typeof geometryOptions];
-const active = new Map<string, Target & { capabilities: ReadonlySet<Capability> }>();
+type ActiveTarget = Target & { capabilities: ReadonlySet<Capability>; protectRemove: boolean; removableSoleId?: string; committedIds?: string[] };
+const active = new Map<string, ActiveTarget>();
+
+function inventoryIds(objects: unknown): string[] {
+  if (!Array.isArray(objects) || objects.some(obj => typeof obj?.id !== 'string' || !obj.id))
+    throw new Error('后台 Rhino 没有返回有效的模型对象清单。');
+  return objects.map(obj => obj.id.toLowerCase()).sort();
+}
+
+async function exportCommittedModel(conversationId: string, target: ActiveTarget) {
+  const result = await call(conversationId, target, 'export');
+  const expected = target.committedIds;
+  if (expected) {
+    const readback = result.readback as { objects?: unknown } | undefined;
+    const savedIds = inventoryIds(readback?.objects);
+    if (!savedIds.length || savedIds.length !== expected.length || savedIds.some((id, i) => id !== expected[i]))
+      throw new Error('导出的 3DM 与本会话最后一次提交的对象 ID 不一致。');
+  }
+  return result;
+}
 
 function geometryCapabilities(value: unknown) {
   const result = new Set<Capability>();
@@ -115,19 +135,23 @@ export function getHeadlessRhinoTools() {
   ];
 }
 
-export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9) {
+export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '') {
   const workspace = { canvasId, workspaceId: workspaceFor(conversationId, canvasId) };
   const unlock = lockRhinoCanvas(`rhino-headless:${conversationId}`);
   try {
     const context = await call(conversationId, workspace, 'context', {}, requestedMajor);
-    const target = { ...workspace, capabilities: geometryCapabilities(context.capabilities) };
+    const { protectRemove, allowEmptyResult, allowSoleRemoval } = headlessDeliveryIntent(request);
+    const removableSoleId = allowSoleRemoval && Array.isArray(context.objects) && context.objects.length === 1
+      ? inventoryIds(context.objects)[0] : undefined;
+    const target = { ...workspace, protectRemove, removableSoleId, capabilities: geometryCapabilities(context.capabilities) };
     active.set(conversationId, target);
     registerRhinoNativeTools(conversationId, backgroundTools);
     return {
       context: JSON.stringify(context),
+      allowEmptyResult: allowEmptyResult && (!allowSoleRemoval || !!removableSoleId),
       documentName: typeof context.rhinoVersion === 'string' ? `本机后台 Rhino ${context.rhinoVersion}` : '本机后台 Rhino',
       modelingInstruction: 'This turn uses local headless Rhino. The background build tool can create and edit native Rhino SubD in the same working document. For SubD or 细分建模 requests, use operation subd with an explicit control cage, then inspect its native control points and edges with subdId and refine with edit_subd. Plan matching openings and mating surfaces into the cage topology. Model separate parts separately as required by the assembly. Preserve native SubD through the exported 3DM. The host saves each validated step and automatically exports a 3DM and a preview. Verify geometry type, bounds, closure where required, fit and silhouette with inspection and fresh previews. Interactive Rhino and Grasshopper commands are unavailable in this mode.',
-      exportModel: () => call(conversationId, target, 'export'),
+      exportModel: () => exportCommittedModel(conversationId, target),
       release: () => {
         if (active.get(conversationId) === target) {
           active.delete(conversationId);
@@ -154,7 +178,14 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
         if (field in args && !target.capabilities.has(flag))
           throw new RhinoHeadlessGeometryError(`Host did not advertise ${flag}. Update the background host; do not retry by dropping ${field}.`, false);
       }
-      try { return await call(conversationId, target, 'build', args); }
+      try {
+        const soleRemoval = typeof target.removableSoleId === 'string' && Array.isArray(args.ids) && args.ids.length === 1
+          && typeof args.ids[0] === 'string' && args.ids[0].toLowerCase() === target.removableSoleId;
+        const input = args.operation === 'remove' ? { ...args, requireRemainingPart: target.protectRemove && !soleRemoval } : args;
+        const result = await call(conversationId, target, 'build', input);
+        if (result.committed === true && Array.isArray(result.objects)) target.committedIds = inventoryIds(result.objects);
+        return result;
+      }
       catch (error) {
         const message = String(error);
         const prefix = 'RHINO_HEADLESS_GEOMETRY_REJECTED: ';

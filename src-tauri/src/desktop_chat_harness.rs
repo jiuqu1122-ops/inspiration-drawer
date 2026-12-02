@@ -191,7 +191,7 @@ fn execution_directory(
     Ok(path)
 }
 
-fn conversation_execution_directory(app: &AppHandle, conversation_id: &str) -> PathBuf {
+pub(crate) fn conversation_execution_directory(app: &AppHandle, conversation_id: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let session = hex::encode(Sha256::digest(conversation_id.as_bytes()));
     crate::get_user_data_dir(app).join("harness").join("working-directories").join(session)

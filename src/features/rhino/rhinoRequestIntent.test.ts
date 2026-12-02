@@ -1,9 +1,23 @@
-import { isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest } from './rhinoRequestIntent';
+import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
 
 describe('Canvas Chat Rhino routing', () => {
+  it.each([
+    ['不要删除模型，给它补螺纹', true, false, false],
+    ['不要清空', true, false, false],
+    ['如何清空 Rhino 工作区？', true, false, false],
+    ['删除一个零件，保留另一个', true, false, false],
+    ['Do not clear the workspace. Keep the nut.', true, false, false],
+    ['帮我调用rhino9建模一套国标螺丝', true, false, false],
+    ['把各部件替换成新的部件', true, false, false],
+    ['删除指定的最后一个对象', true, true, true],
+    ['清空后台草稿', false, true, false],
+    ['先清空，再创建替换件', false, false, false],
+  ] as const)('binds delivery and removal scope to the request %s', (text, protectRemove, allowEmptyResult, allowSoleRemoval) => {
+    expect(headlessDeliveryIntent(text)).toEqual({ protectRemove, allowEmptyResult, allowSoleRemoval });
+  });
   it.each(['帮我用细分建模这个', '帮我用 SubD 做一个外壳', 'Build a SubD housing', '把这个 SubD 的控制点往里收'])('routes native SubD edits and creation: %s', text => {
     expect(isCanvasRhinoModelingRequest(text)).toBe(true);
     expect(isRhinoCanvasImageRequest(text, 1)).toBe(false);

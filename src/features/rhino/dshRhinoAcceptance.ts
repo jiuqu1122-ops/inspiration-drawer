@@ -13,7 +13,7 @@ import { buildGhSolveRecoveryInstruction, isStructuredGhSolveFailure, summarizeG
 import { collectGhPythonComponentIds, isRhinoViewportObservationTool, VERIFY_GH_TOOL } from './rhinoGhSafety';
 import { rhinoPostprocessFailure } from './rhinoPostprocessFailure';
 import { getRhinoNativeTool, isRhinoReadTool, RHINO_PLUGIN_SUBD_BUILD_TOOL } from './rhinoProtocol';
-import { isExplicitGhComponentsRequest, isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, requestsRhinoModelingReference } from './rhinoRequestIntent';
+import { headlessDeliveryIntent, isExplicitGhComponentsRequest, isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, requestsRhinoModelingReference } from './rhinoRequestIntent';
 import { GEOMETRY_PREFLIGHT_REJECTION, SAFE_PROFILE_TOOL } from './rhinoSafeModeling';
 import { RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION } from './rhinoProductModelingKnowledge';
 import { buildRhinoRefinementInstruction, rhinoQualityIncompleteMessage, bindRhinoVisualFidelityAssessment, getRhinoVisualFidelityAssessmentState, isRhinoVisualRefinementTool, rhinoReferenceFidelityAssessmentTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS } from './rhinoVisualFidelity';
@@ -52,7 +52,7 @@ export const dshRhinoVisualReviewTool = {
 };
 const guardKind = 'dsh_rhino_guard';
 const reviewToolAvailability = /(?:\b(?:no|without|missing|only)\b.{0,90}\b(?:writes?|write tools?|editing|modeling|geometry tools?|read-only)\b|只(?:读|有.{0,10}读)|缺少.{0,16}(?:写入|修改|建模|编辑)(?:工具|接口)|没有.{0,16}(?:写入|修改|建模|编辑)(?:工具|接口))/i;
-const guid = (v: unknown) => typeof v === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(v);
+const guid = (v: unknown): v is string => typeof v === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(v);
 const positive = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 const sameIds = (a: unknown, b: unknown) => Array.isArray(a) && Array.isArray(b) && a.length > 0
   && a.length === b.length && new Set(a).size === a.length && a.every(id => guid(id) && b.includes(id));
@@ -407,6 +407,19 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
     }
     const target = correctionTool(call);
     if (target) {
+      if (name === headless && r.kind === RHINO_HEADLESS_GEOMETRY_REJECTION && r.reason === 'would_empty_workspace'
+        && argsOf(call).operation === 'remove') {
+        const ids = argsOf(call).ids;
+        const latest = calls.slice(index + 1).reverse().find(c => c.toolName === headless && structuralProof(turn, c));
+        const objects = latest && receipt(latest).objects;
+        const removed = new Set(Array.isArray(ids) ? ids.filter(guid).map(id => id.toLowerCase()) : []);
+        if (Array.isArray(ids) && removed.size > 0 && removed.size === ids.length && Array.isArray(objects) && objects.length && objects.every(obj => {
+          const id = record(obj).id;
+          return guid(id) && !removed.has(id.toLowerCase());
+        })) continue;
+        if (candidate?.toolName === headless && (latest || !isUnchangedRhinoFailureReplay(call, name, argsOf(candidate)))) continue;
+        return String(r.error);
+      }
       const corrected = calls.slice(index + 1).some(c => c.status === 'completed' && !receipt(c).reusedCompletedReceipt && matchesCorrection(call, c));
       if (corrected) continue;
       if (candidate && matchesCorrection(call, candidate)) {
@@ -532,6 +545,7 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
     instruction, nextTools:names.filter(name => isRhinoReadTool(name) || !!getRhinoNativeTool(name,turn.conversationId)),
   });
   const correction = correctionTool(call);
+  if (correction === headless && r.reason === 'would_empty_workspace') return advise(String(r.instruction), [headless, 'rhino_native_headless_inspect']);
   if (correction) return advise(`Read the local rejection and correct the indicated arguments once. Preserve completed work. ${r.error || geometryFailureSummary(r)}`,[correction]);
   if (call.status === 'error' || r.isError || isRhinoUnconfirmedWriteFailure(call)) {
     if (readOnly(turn,call.toolName)) return advise('Report the failed read and its diagnostic; it supplies no evidence of completion.',[]);
@@ -576,6 +590,10 @@ export function assessDshRhinoFinal(turn: DshRhinoTurn) {
   if (!calls.length) return isRhinoDocumentWriteRequest(turn.userText) ? result('尚无本回合已确认的 Rhino 写入回执。') : result('', false);
   const why = writeBlocker(turn, calls);
   if (why) return result(why);
+  const lastBuild = writes.slice().reverse().find(c => c.toolName === headless && c.status === 'completed' && receipt(c).committed === true);
+  const committed = lastBuild && receipt(lastBuild);
+  if (committed?.operation === 'remove' && Array.isArray(committed.objects) && !committed.objects.length
+    && !headlessDeliveryIntent(turn.userText).allowEmptyResult) return result('最后一次删除已清空当前后台工作区，尚无可交付的模型。');
   for (const [index, denied] of calls.entries()) {
     if (!guardReceipt(denied)) continue;
     const revision = receipt(denied).reviewAvailabilityRecheck;

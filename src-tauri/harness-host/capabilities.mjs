@@ -37,7 +37,8 @@ const pluginPanelsOverlay = join(profileDir, 'drawer-plugin-panels.patch.yml');
 const pluginPanels = createPluginPanels(pluginPanelsOverlay);
 const canvasLinksFile = join(profileDir, 'drawer-canvas-plugins.json');
 const anchor = join(runtime, 'package.json');
-const bundledPlugins = ['@kadaliao/dsh-images', '@philomelcc/dsh-ui-design'];
+const imagePlugin = '@kadaliao/dsh-images';
+const bundledPlugins = [imagePlugin, '@philomelcc/dsh-ui-design'];
 const core = [
   pluginWebServer,
   { id: 'session-store', name: '@deepseek-ai/dsh-session' },
@@ -365,12 +366,19 @@ function pluginSchema(tool) {
   };
 }
 
-async function installedTools(ctx) {
+async function pluginInventory(ctx) {
   const [plugins, bundles] = await Promise.all([ctx.pluginManager.listPlugins(), ctx.pluginManager.listBundles()]);
+  return { plugins, bundles };
+}
+
+function registeredPluginTools(ctx, { plugins, bundles }, { includeShippedImages = false } = {}) {
   const active = new Set(plugins.filter(plugin => plugin.enabled && plugin.fiberPhase === 'active').map(plugin => plugin.entryId));
   const owners = new Map();
   for (const bundle of bundles) {
-    if (!bundle.installed || !bundle.enabled || bundle.availability !== 'profile' || !bundle.version || bundle.error
+    const profileInstalled = bundle.installed && bundle.availability === 'profile';
+    // For installation-owned bundles, DSH's installed flag only reports a profile dependency.
+    const shippedImages = includeShippedImages && bundle.name === imagePlugin && bundle.availability === 'installation';
+    if ((!profileInstalled && !shippedImages) || !bundle.enabled || !bundle.version || bundle.error
       || !walletCompatible(bundle.name)) continue;
     for (const row of bundle.rows) {
       if (!active.has(row.entryId) || protectedEntries.has(row.rowId)) continue;
@@ -387,23 +395,39 @@ async function installedTools(ctx) {
       || definition.name.startsWith('mcp__') || definition.name.startsWith('rhino_native_')) return [];
     const bundle = owner.bundle.name;
     // The Drawer image generator is funded and configured by the wallet.
-    if (bundle === '@kadaliao/dsh-images' && definition.name === 'generate_image') return [];
+    if (bundle === imagePlugin && definition.name === 'generate_image') return [];
     const name = `dsh_plugin__${createHash('sha256').update(`${bundle}\0${definition.name}`).digest('hex').slice(0, 16)}_${definition.name.slice(0, 32)}`;
     return [{ name, definition, bundle, version: owner.bundle.version, offer: registration.offer }];
   });
+}
+
+async function installedTools(ctx) {
+  return registeredPluginTools(ctx, await pluginInventory(ctx));
 }
 
 async function readImageRecipe(ctx, ref) {
   if (typeof ref !== 'string' || !/^(?:builtin|mine|community|image|s[a-f0-9]{8}):[A-Za-z0-9-]{1,60}$/.test(ref)) {
     throw new Error('无效的图片玩法编号');
   }
-  const tool = (await installedTools(ctx)).find(candidate =>
-    candidate.bundle === '@kadaliao/dsh-images' && candidate.definition.name === 'image_recipes');
-  if (!tool) throw new Error('图片插件的玩法工具未启用。请在插件管理中检查图片插件。');
+  const inventory = await pluginInventory(ctx);
+  const tool = registeredPluginTools(ctx, inventory, { includeShippedImages: true }).find(candidate =>
+    candidate.bundle === imagePlugin && candidate.definition.name === 'image_recipes');
+  if (!tool) {
+    const bundle = inventory.bundles.find(bundle => bundle.name === imagePlugin);
+    const entries = inventory.plugins.filter(plugin => plugin.moduleName === imagePlugin
+      && bundle?.rows.some(row => row.entryId === plugin.entryId));
+    if (bundle?.enabled === false || (entries.length > 0 && entries.every(entry => entry.enabled === false))) {
+      throw new Error('图片插件已停用，请在插件管理中检查图片插件。');
+    }
+    throw new Error('图片插件的玩法工具当前不可用，请检查图片插件的工具状态。');
+  }
   const value = await executePlugin(ctx, tool, randomUUID(), JSON.stringify({ action: 'get', ref }), AbortSignal.timeout(5_000));
   const receipt = typeof value === 'string' ? JSON.parse(value) : value;
-  if (receipt?.ok !== true || receipt.recipe?.ref !== ref || typeof receipt.recipe.prompt !== 'string') {
+  if (receipt?.ok === false && receipt.action === 'get' && receipt.reason === `no recipe "${ref}"`) {
     throw new Error('图片插件找不到这个玩法：' + ref);
+  }
+  if (receipt?.ok !== true || receipt.recipe?.ref !== ref || typeof receipt.recipe.prompt !== 'string') {
+    throw new Error('图片插件未返回可用的玩法。');
   }
   return receipt.recipe;
 }

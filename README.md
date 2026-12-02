@@ -4,13 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.1.1**
+当前已发布版本：**10.1.2**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.1/Inspiration.Drawer_10.1.1_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.1)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.2/Inspiration.Drawer_10.1.2_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.2)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.2 更新
+
+Rhino 聊天可以直接预览和放大另存的模型，导出前能保护仍需交付的零件。长任务可在一轮内连续调用更多工具。[查看 10.1.2 更新说明](docs/releases/10.1.2.md)
 
 ## 10.1.1 更新
 

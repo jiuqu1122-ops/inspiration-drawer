@@ -9,10 +9,6 @@ function localModel(path: string) {
     && !path.slice(2).includes(':') && !path.split(/[\\/]/).includes('..');
 }
 
-function modelLink(path: string, children: PhrasingContent[]): Link {
-  return { type: 'link', url: marker + encodeURIComponent(path), children };
-}
-
 export function modelPathFromLink(url = '') {
   if (!url.startsWith(marker)) return;
   try {
@@ -22,7 +18,15 @@ export function modelPathFromLink(url = '') {
 }
 
 // Work on Markdown nodes so samples in code blocks and external URLs stay intact.
-export function remarkModelFileLinks() {
+export function remarkModelFileLinks(options?: { excludeRhinoPreviews: string[] }) {
+  const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase();
+  const excluded = new Set(options?.excludeRhinoPreviews.map(pathKey));
+  const previews = new Map<string, string>();
+  function modelLink(path: string, children: PhrasingContent[]): Link {
+    const key = pathKey(path);
+    if (options && /\.3dm$/i.test(path) && !excluded.has(key)) previews.set(key, path);
+    return { type: 'link', url: marker + encodeURIComponent(path), children };
+  }
   function transform(node: Root | RootContent) {
     if (!('children' in node)) return;
     for (let i = 0; i < node.children.length; i++) {
@@ -30,7 +34,7 @@ export function remarkModelFileLinks() {
       if (child.type === 'link') {
         try {
           const path = decodeURIComponent(child.url.replace(/^file:\/\/\/(?=[A-Za-z]:)/i, ''));
-          if (localModel(path)) child.url = marker + encodeURIComponent(path);
+          if (localModel(path)) child.url = modelLink(path, child.children).url;
         } catch { /* Keep original URL for normal Markdown handling. */ }
       } else if (child.type === 'inlineCode' && localModel(child.value)) {
         node.children.splice(i, 1, modelLink(child.value, [{ type: 'text', value: child.value.split(/[\\/]/).pop()! }]));
@@ -53,5 +57,11 @@ export function remarkModelFileLinks() {
       } else transform(child);
     }
   }
-  return transform;
+  return (root: Root) => {
+    previews.clear();
+    transform(root);
+    for (const path of previews.values()) {
+      root.children.push({ type: 'paragraph', children: [], data: { hProperties: { dataRhinoPreview: path } } });
+    }
+  };
 }

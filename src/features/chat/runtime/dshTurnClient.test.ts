@@ -768,11 +768,38 @@ describe('DSH cancellation and transport failures', () => {
     await expect(turn).rejects.toThrow(/tool output/); expect(ipc.reply).not.toHaveBeenCalled(); expect(ipc.cancel).toHaveBeenCalledOnce();
   });
 
-  it('bounds queued events behind a stalled callback and discards them on failure', async () => {
+  it.each([65, 130])('drains a burst of %i Responses tool calls in order and settles each receipt once', async count => {
+    const ipc = simulatedIpc();
+    const write = deferred();
+    ipc.onRound.mockReturnValueOnce(write.promise);
+    const calls = Array.from({ length: count }, (_, i) => ({ ...search, id: 'search-' + i, arguments: JSON.stringify({ query: String(i) }) }));
+    const first = { ...receipt(requestId, ...calls), finishReason: 'completed' };
+    const turn = ipc.start();
+    ipc.send(roundFrame(1, first));
+    ipc.send(roundFrame(1, first));
+    for (const call of calls) ipc.send(toolFrame(1, call));
+    ipc.send(toolFrame(1, calls[count - 1]));
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(first, 1);
+    expect(ipc.ack).not.toHaveBeenCalled(); expect(ipc.onTool).not.toHaveBeenCalled();
+    write.resolve();
+    await vi.waitFor(() => expect(ipc.reply).toHaveBeenCalledTimes(count));
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+    expect(ipc.onTool.mock.calls.map(([call]) => call.callId)).toEqual(calls.map(call => call.id));
+    expect(ipc.reply.mock.calls.map(([reply]) => reply.callId)).toEqual(calls.map(call => call.id));
+    const final = receipt(requestId + '.dsh-r2');
+    ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onRound).toHaveBeenCalledTimes(2);
+    expect(ipc.ack.mock.calls.flat()).toEqual([{ requestId }, { requestId: final.requestId }]);
+    expect(ipc.cancel).not.toHaveBeenCalled();
+  });
+
+  it('bounds queued events behind a stalled callback by their cumulative wire bytes', async () => {
     const ipc = simulatedIpc(); const paused = deferred(); ipc.onRound.mockReturnValueOnce(paused.promise);
     const turn = ipc.start(); ipc.send(roundFrame(1, receipt(requestId, image)));
-    for (let i = 0; i < 100; i++) ipc.send(toolFrame(1, image));
-    await expect(turn).rejects.toThrow(/too many channel events/); paused.reject(new Error('write cancelled')); await flush();
+    const frame = { ...toolFrame(1, image), arguments: 'x'.repeat(4 * 1024 * 1024 - 1024) };
+    for (let i = 0; i < 17; i++) ipc.send(frame);
+    await expect(turn).rejects.toThrow(/turn exceeds channel byte budget/); paused.reject(new Error('write cancelled')); await flush();
     expect(ipc.onTool).not.toHaveBeenCalled(); expect(ipc.ack).not.toHaveBeenCalled(); expect(ipc.cancel).toHaveBeenCalledOnce();
   });
 

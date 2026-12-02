@@ -59,7 +59,7 @@ internal static partial class BackgroundRhinoModel
             throw new InvalidOperationException($"Rhino {RhinoApp.Version} 未通过后台几何检查。可打开目标 Rhino 文档，在灵感抽屉插件面板继续建模。", error);
         }
         return new { document = "Background Rhino document", units = "Millimeters", rhinoVersion = RhinoApp.Version.ToString(),
-            capabilities = new { smoothLoftProfiles = true, removedMaterialPoints = true, preserveIds = true, planarPerforations = true }, objects = Inventory(doc) };
+            capabilities = new { smoothLoftProfiles = true, removedMaterialPoints = true, preserveIds = true, planarPerforations = true, guardedRemove = true }, objects = Inventory(doc) };
     }
 
     private const ObjectType ModelObjectTypes = ObjectType.Brep | ObjectType.SubD;
@@ -102,6 +102,8 @@ internal static partial class BackgroundRhinoModel
         if (op == "remove")
         {
             if (targets.Length == 0) throw new ArgumentException("Remove requires explicit object IDs.");
+            if (input["requireRemainingPart"]?.GetValue<bool>() == true && doc.Objects.GetObjectList(ModelObjectTypes).All(obj => ids.Contains(obj.Id)))
+                throw new ArgumentException("WOULD_EMPTY_WORKSPACE: 本轮需要交付非空模型。删除未执行；如需替换，请先创建新部件，再移除旧件。");
             foreach (var target in targets)
                 if (!doc.Objects.Delete(target.Id, true)) throw new InvalidOperationException("Could not remove the specified object.");
         }

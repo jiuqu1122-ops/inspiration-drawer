@@ -259,6 +259,10 @@ beforeEach(async () => {
         if (op === 'project_skill_catalog') return { tool: null, skills: [], userSkills: [], complete: true, projectRevision: 'fixture-project' };
         if (op === 'plugin_image_recipe_read') {
           const { ref } = args.request as { ref: string };
+          if (ref === 'builtin:kid-crayon-redraw') return { ref, title: { zh: '小朋友画的' },
+            prompt: 'Make the uploaded picture look as if it was drawn by a {{age}} child.',
+            slots: [{ name: 'age', label: { zh: '小朋友几岁' }, default: 'five-year-old' }],
+            inputs: [{ label: { zh: '照片或插画', en: 'A photo or illustration' } }], params: { size: 'auto' } };
           if (ref === 'builtin:loose-watercolor-wash') return { ref, title: { zh: '写意水彩' },
             prompt: 'Watercolor wash of {{subject}}.', slots: [{ name: 'subject', label: { zh: '画什么' }, default: 'a red fox curled up asleep' }],
             inputs: [], params: {} };
@@ -817,6 +821,24 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(second.t.conversationId).slice(-1)[0].content).toContain('已保存插件包');
   });
 
+  it.each(['read_ui_design_guidance', 'not_a_session_tool'])('reports a batch rejected for %s once without blaming the last proposed file read', async name => {
+    workspacePath = directory;
+    await renderRuntime('chat');
+    const first = await start('读取工作区里的 sample.txt');
+    const reason = '模型请求了本轮未提供的工具（' + name + '），本批工具没有执行。';
+    await act(async () => {
+      roundFrame(first.t, 1, [
+        call('guide', name, {}),
+        call('read', 'local_project', { operation: 'read', path: 'sample.txt' }),
+      ]);
+      await vi.waitFor(() => expect(toolRows.size).toBe(2));
+      first.t.native.reject(new Error(reason));
+      await first.done;
+    });
+    expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'error', content: '请求未完成：' + reason });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('allows one new generation after a settled empty plugin response and reports a second output limit', async () => {
     await renderRuntime('chat');
     const first = await start('给灵感抽屉做一个单位换算插件。');
@@ -993,16 +1015,33 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 2, '完成');
   });
 
-  it('reports an unavailable recipe without opening an ordinary image turn', async () => {
+  it('prepares the kid crayon draft with the reference attached to the current message', async () => {
+    await renderRuntime('chat');
+    const turn = await start('用「小朋友画的」玩法画一张图（recipe: builtin:kid-crayon-redraw）。\n参考图已附上：照片或插画。',
+      [{ id: 'kid-reference', type: 'image', path: 'picture.png', mimeType: 'image/png' }]);
+    expect(turn.t.request.tools.map(tool => tool.function)).toMatchObject([{ name: 'generate_image' }, { name: 'search_tools' }]);
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'drawing', path: 'drawing.png', type: 'image' }] });
+    await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: 'ignored' }));
+    expect(generateImage).toHaveBeenCalledExactlyOnceWith('generate_image', expect.objectContaining({
+      prompt: 'Make the uploaded picture look as if it was drawn by a five-year-old child.\n\nUse the supplied images in this order: A photo or illustration',
+      referenceImages: ['picture.png'], count: 1,
+    }));
+    await complete(turn, 2, '完成');
+  });
+
+  it.each([
+    ['用「已有玩法」玩法画一张图（recipe: mine:missing）。', '图片插件找不到这个玩法'],
+    ['用「小朋友画的」玩法画一张图（recipe: builtin:kid-crayon-redraw）。\n参考图已附上：照片或插画。', '「小朋友画的」需要 1 张参考图，请在这条消息里附上图片后重试。'],
+  ])('reports the recipe failure once and stops before model dispatch for %s', async (draft, reason) => {
     await renderRuntime('chat');
     await act(async () => {
-      await hook.sendMessage('用「已有玩法」玩法画一张图（recipe: mine:missing）。');
+      await hook.sendMessage(draft);
     });
     expect(turns).toHaveLength(0);
     expect(generateImage).not.toHaveBeenCalled();
     expect(persisted(hook.activeConversationId!)).toMatchObject([{
-      status: 'error', content: expect.stringContaining('图片插件找不到这个玩法'),
-      toolCalls: [expect.objectContaining({ toolName: 'read_image_recipe', status: 'error' })],
+      status: 'error', content: '读取图片玩法失败：' + reason,
+      toolCalls: [expect.objectContaining({ toolName: 'read_image_recipe', status: 'error', resultJson: JSON.stringify({ error: reason }) })],
     }]);
   });
 
@@ -1118,6 +1157,28 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await act(async () => { storageGate!.wait.resolve(); await done; });
     expect(persisted(t.conversationId)).toMatchObject([{ status: 'completed', content, toolCalls: [] }]);
     expect(ackIds()).toEqual([t.request.requestId]); expect(turns).toHaveLength(1); expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('persists all 130 tool results from one completed Responses batch and acknowledges its charge once', async () => {
+    await renderRuntime('chat');
+    const turn = await start('检查安装的工作流。');
+    const { t } = turn;
+    const calls = Array.from({ length: 130 }, (_, i) => call('lookup-' + i, 'list_workflows', { query: 'workflow-' + i }));
+    const result = { requestId: t.request.requestId, content: '', toolCalls: calls, finishReason: 'completed',
+      usage: { walletCharge: { requestId: t.request.requestId, credits: '0.75' } } };
+    await act(async () => {
+      t.events.onmessage({ type: 'round', ...scope(t), round: 1, result });
+      for (const tool of calls) t.events.onmessage({ type: 'tool', ...scope(t), round: 1, callId: tool.id, name: tool.name, arguments: tool.arguments });
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toHaveLength(calls.length));
+    });
+    expect(ackIds()).toEqual([t.request.requestId]);
+    expect(argsFor('desktop_dsh_tool_result').map(r => [r.callId, r.isError])).toEqual(calls.map(c => [c.id, false]));
+    const message = await complete(turn, 2, '工作流检查完毕。');
+    expect(message.toolCalls.map(c => [c.argumentsJson, c.status])).toEqual(calls.map(c => [c.arguments, 'completed']));
+    expect(toolRows.size).toBe(calls.length);
+    expect(message.usage).toMatchObject({ settledCredits: '0.75', charges: { [t.request.requestId]: '0.75' } });
+    expect(ackIds()).toEqual([t.request.requestId, providerId(t, 2)]);
+    expect(turns).toHaveLength(1);
   });
 
   it.each([false, true])('overwrites an interrupted reply in place when later messages exist: %s', async historical => {

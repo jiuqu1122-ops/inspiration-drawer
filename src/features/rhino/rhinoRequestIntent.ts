@@ -10,6 +10,30 @@ const subdWriteIntent = /(?:\b(?:build|create|make|model|edit|sculpt|modify|move
 export const isRhinoModelingContinuation = (text: string) =>
   /^(?:请\s*)?(?:继续|接着做|继续做|继续建模|按刚才的方案继续|再试试(?:看)?|再试一次|重试(?:一下)?|重新试(?:一下)?|重新建模|continue|go ahead|try again|retry)[！!。.]?$/i.test(rhinoUserRequest(text));
 
+const negatedRhinoClause = /(?:不要|不用|无需|不需要|先别|先不|(?<!分)别(?=再?(?:删|移除|清))|勿|禁止|不能|不允许|\b(?:don't|do not|never)\b)[^，。；;,.！!\n]*/gi;
+
+/** Empty is a valid outcome only for an affirmative removal-only request. A
+ * clear-then-rebuild may pass through empty but still owes a model at delivery. */
+export function headlessDeliveryIntent(text: string) {
+  const request = rhinoUserRequest(text);
+  const removal = /清空|清除|删(?:除|掉)?|移除|\b(?:clear|delete|remove|empty)\b/i;
+  const forbidden = request.match(negatedRhinoClause)?.some(clause => removal.test(clause)) === true;
+  const positive = request.replace(negatedRhinoClause, ' ');
+  const mentionsRemoval = removal.test(positive);
+  const removes = mentionsRemoval && isRhinoDocumentWriteRequest('Rhino ' + positive);
+  const retain = /保留|留下|留着|保持|\b(?:keep|retain|preserve|leave)\b/i.test(positive);
+  const clearAll = removes && /清空|(?:删(?:除|掉)?|移除|清除)\s*(?:全部|所有)|(?:全部|全都|统统)\s*(?:删|移除)|\b(?:clear|empty)\s+(?:the\s+)?(?:draft|model|workspace|document|scene)\b|\b(?:delete|remove)\s+(?:all|every|everything)\b/i.test(positive);
+  const construct = /建模(?!草稿|工作区|文档)|重建|新建|创建|生成|建造|制作|替换|换成|换上|改成|做成|添加|新增|加上|补上|导出|交付|\b(?:build|rebuild|create|make|replace|reconstruct|add|export|deliver)\b/i.test(positive);
+  // A second, different instruction must not inherit authorization to finish empty.
+  const clauses = positive.split(/[，。；;,！!\n]|(?:然后|之后|接着)|\b(?:then|and then)\b/i).map(s => s.trim()).filter(Boolean);
+  const removalOnly = removes && !construct && !retain && !forbidden && clauses.every(clause => removal.test(clause));
+  return {
+    protectRemove: forbidden || retain || (!clearAll && (mentionsRemoval || construct || isCanvasRhinoModelingRequest(positive))),
+    allowEmptyResult: removalOnly,
+    allowSoleRemoval: removalOnly && !clearAll,
+  };
+}
+
 export function requestedRhinoMajor(text: string): 8 | 9 | undefined {
   const request = rhinoUserRequest(text).replace(
     /(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi, '',
@@ -73,7 +97,7 @@ export const isRhinoExplicitRenderedCaptureRequest=(text:string)=>/(?:\u5207\u63
 
 /** Requests that need Rhino document/GH write tools, not read-only context. */
 export function isRhinoDocumentWriteRequest(text: string) {
-  const request = rhinoUserRequest(text).replace(/(?:不要|不用|无需|不需要|先别|先不|don't|do not)\s*(?:帮我|进行)?[^，。；;\n]*/gi, ' ');
+  const request = rhinoUserRequest(text).replace(negatedRhinoClause, ' ');
   // Preflight stays conservative; questions/analysis are not document mutations.
   if (/(?:如何|怎么|为什么|解释|说明|教程|步骤|分析|查询|查看|读取|列出|检查|\b(?:how|why|explain|describe|list|inspect|analy[sz]e|check)\b)/i.test(request) && !/(?:直接|立即|现在|马上).{0,8}(?:执行|创建|建模|修改|删除)|\b(?:execute|apply)\b/i.test(request)) return false;
   if (!request) return false;

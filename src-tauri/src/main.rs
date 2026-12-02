@@ -16213,6 +16213,7 @@ fn main() {
             commands::chat_files::chat_save_layered_psd,
             commands::chat_files::chat_copy_generated_file,
             commands::chat_files::preview::chat_preview_document,
+            commands::chat_files::preview::rhino::chat_rhino_model_preview,
             browser_extension::browser_extension_get_status,
             browser_extension::browser_extension_begin_install,
             browser_extension::browser_extension_retry_pairing,

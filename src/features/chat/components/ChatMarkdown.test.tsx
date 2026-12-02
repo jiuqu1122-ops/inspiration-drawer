@@ -36,6 +36,18 @@ describe('ChatMarkdown', () => {
     expect(html).toContain('text-align:right">12</td>');
   });
 
+  it('adds one Rhino preview per delivered model across historical links and paths', () => {
+    const path = 'C:/工作区/GB-T-5783-threaded.3dm';
+    const content = ['[打开带螺纹的 Rhino 模型](<' + path + '>)', '`' + path.split('/').join('\\') + '`',
+      '~~~\nD:/example.3dm\n~~~', '[远程](https://example.com/other.3dm)'].join('\n\n');
+    const render = (conversationId?: string, filePaths?: string[]) => renderToStaticMarkup(
+      <ChatMarkdown messageId="m" content={content} conversationId={conversationId} filePaths={filePaths} />);
+    expect(render('c').match(/class="chat-rhino-preview"/g)).toHaveLength(1);
+    expect(render('c')).toContain('GB-T-5783-threaded.3dm 预览');
+    expect(render('c', [path.toUpperCase()])).not.toContain('chat-rhino-preview');
+    expect(render()).not.toContain('chat-rhino-preview');
+  });
+
   it('does not execute or render raw HTML', () => {
     const html = renderToStaticMarkup(
       <ChatMarkdown content={'安全文本<script>alert(1)</script><iframe src="https://example.com"></iframe>\n\n[危险链接](javascript:alert(1))\n\n[安全链接](https://example.com)'} />,

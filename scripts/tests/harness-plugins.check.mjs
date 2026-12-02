@@ -44,6 +44,46 @@ async function launch(directory, fetchPage) {
   return { call, async close() { child.stdin.end(); await exit; } };
 }
 
+test('reads the shipped kid crayon recipe only while its bundle, entry and tool are active', { timeout: 60_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-image-recipe-'));
+  let runtime = await launch(directory);
+  t.after(async () => { await runtime.close(); await rm(directory, { recursive: true }); });
+  const name = '@kadaliao/dsh-images';
+  const ref = 'builtin:kid-crayon-redraw';
+  const list = await runtime.call('plugin_list');
+  const bundle = list.bundles.find(bundle => bundle.name === name);
+  assert.equal(bundle.availability, 'installation');
+  assert.equal(bundle.installed, false);
+  assert.equal(bundle.enabled, true);
+  const entry = list.plugins.find(plugin => plugin.moduleName === name);
+  assert.equal(entry.fiberPhase, 'active');
+  const read = () => runtime.call('plugin_image_recipe_read', { ref });
+  const recipe = await read();
+  assert.equal(recipe.ref, ref);
+  assert.equal(recipe.title.zh, '小朋友画的');
+  assert.equal(recipe.inputs[0].name, 'picture');
+  assert.match(recipe.prompt, /{{age}}/);
+  const tools = await runtime.call('plugin_tools', { conversationId: 'chat-conversation-images' });
+  assert.ok(!tools.some(tool => tool.bundle === name));
+  await runtime.call('plugin_image_recipe_read', { ref: 'builtin:missing' }, /找不到这个玩法/);
+
+  await runtime.call('plugin_enable', { name: entry.entryId, enabled: false });
+  await runtime.call('plugin_image_recipe_read', { ref }, /已停用/);
+  await runtime.call('plugin_enable', { name: entry.entryId, enabled: true });
+  assert.equal((await read()).ref, ref);
+  await runtime.call('bundle_enable', { name, enabled: false });
+  await runtime.call('plugin_image_recipe_read', { ref }, /已停用/);
+  await runtime.close();
+  runtime = await launch(directory);
+  await runtime.call('plugin_image_recipe_read', { ref }, /已停用/);
+
+  // The Images plugin also has its own switch. Its panel can exist without registering tools.
+  await mkdir(join(directory, 'cache', 'images'), { recursive: true });
+  await writeFile(join(directory, 'cache', 'images', 'enabled.json'), '{"enabled":false}');
+  await runtime.call('bundle_enable', { name, enabled: true });
+  await runtime.call('plugin_image_recipe_read', { ref }, /玩法工具当前不可用/);
+});
+
 test('installs a local chat plugin and preserves it after the attachment snapshot is removed', { timeout: 60_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'drawer-chat-install-'));
   let runtime;

@@ -1,8 +1,9 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { ChatGeneratedFile } from '../model/chatTypes';
+import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
+import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketchCopy';
 import { svgPreviewDataUrl } from '../tools/chatSvgTool';
 import { installChatPluginArchive, isChatPluginArchive } from '../tools/chatPluginDraft';
@@ -31,8 +32,10 @@ const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
 const noop = () => {};
 type Action = 'open' | 'save' | 'folder' | 'install';
 
-export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument }: {
+export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia }: {
   file: ChatGeneratedFile;
+  conversationId?: string;
+  onPreviewMedia?: (media: ChatGeneratedMedia) => void;
   onPreview?: () => void;
   onPreviewDocument?: (source: ChatDocumentSource) => void;
 }) {
@@ -136,7 +139,8 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument }: {
     {busy === 'install' && <p className="chat-file-attachment__saved" role="status">正在安装插件…</p>}
     {installed && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{installed}</p>}
     {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}
-    {format === '3dm' && file.previewPath && <div className="chat-file-attachment__thumbnail"><img src={convertFileSrc(file.previewPath)} alt="Rhino 模型预览" loading="lazy" /></div>}
+    {format === '3dm' && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
+      path={file.path} previewPath={file.previewPath} conversationId={conversationId} onPreview={onPreviewMedia} />}
     {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
   </div>;
 }

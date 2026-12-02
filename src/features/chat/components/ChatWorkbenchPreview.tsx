@@ -129,7 +129,8 @@ export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onExpan
       {mode === 'media' && <div className="chat-workbench-preview__media">
         {!media.length && !files.length && <p>当前会话还没有图片或文件。</p>}
         {media.map(item => <ChatGeneratedImageCard key={item.id} media={item} onAddToCanvas={onAddToCanvas} onEdit={onEdit} onPreview={onPreviewMedia} />)}
-        {files.map(item => <ChatGeneratedFileCard key={item.id} file={item} onPreviewDocument={documents?.onOpen} />)}
+        {files.map(item => <ChatGeneratedFileCard key={item.id} file={item} onPreviewDocument={documents?.onOpen}
+          conversationId={documents?.conversationId} onPreviewMedia={onPreviewMedia} />)}
       </div>}
     </div>
   </aside>;

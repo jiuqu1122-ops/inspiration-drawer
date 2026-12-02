@@ -214,6 +214,7 @@ export type UseChatRuntimeOptions = {
     context: string;
     documentName: string;
     modelingInstruction?: string;
+    allowEmptyResult?: boolean;
     exportModel?: () => Promise<Record<string, unknown>>;
     release: () => void;
   }>;
@@ -455,7 +456,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   useEffect(()=>{const owned=dshTurns.current; return ()=>{for(const controller of owned.values())controller.abort();};},[]);
   const pendingApprovalsRef = useRef(new Map<string, PendingApprovalRun>());
   const activeToolMessagesRef = useRef(new Map<string, string>());
-  const canvasRhinoTurnsRef = useRef(new Map<string, { messageId: string; panelDraft?: boolean; exportModel?: () => Promise<Record<string, unknown>>; release: () => void }>());
+  const canvasRhinoTurnsRef = useRef(new Map<string, { messageId: string; panelDraft?: boolean; allowEmptyResult?: boolean; exportModel?: () => Promise<Record<string, unknown>>; release: () => void }>());
   const steeringRef = useRef(new Map<string, ChatMessage[]>());
   const lastSteeringAtRef = useRef(new Map<string, number>());
   const cancelledToolRunsRef = useRef(new Set<string>());
@@ -637,11 +638,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const releaseCanvasRhinoTurn = useCallback(async (conversationId: string, messageId: string) => {
     const turn = canvasRhinoTurnsRef.current.get(conversationId);
     if (turn?.messageId !== messageId || pendingApprovalsRef.current.has(conversationId)) return;
-    const writes = messageCacheRef.current.get(messageId)?.toolCalls.some(call =>
+    const lastBuild = messageCacheRef.current.get(messageId)?.toolCalls.slice().reverse().find(call =>
       call.toolName === RHINO_HEADLESS_BUILD_TOOL && call.status === 'completed');
+    let failureStage = '3DM 导出或重读未完成';
     try {
       if (messageCacheRef.current.get(messageId)?.status !== 'completed') return;
-      if (turn.exportModel && writes) {
+      if (turn.exportModel && lastBuild) {
+        const receipt = parseArguments(lastBuild.resultJson || '{}');
+        if (receipt.committed !== true) throw new Error('最后一次建模操作缺少提交回执。');
+        if (receipt.operation === 'remove' && Array.isArray(receipt.objects) && !receipt.objects.length) {
+          if (turn.allowEmptyResult) return;
+          throw new Error('最后一次删除已清空当前后台工作区，尚无可交付的模型。');
+        }
         updateConversationBusy(conversationId, true);
         const exported = await turn.exportModel();
         if ((exported.readback as { verified?: boolean } | undefined)?.verified !== true
@@ -653,18 +661,21 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           id: createChatId('rhino-export'), messageId, toolName: RHINO_HEADLESS_EXPORT_TOOL,
           argumentsJson: '{}', resultJson: JSON.stringify(exported), status: 'completed', createdAt: now, completedAt: now,
         };
+        failureStage = '3DM 已通过重读，保存交付记录失败';
         await upsertChatToolCall(fileCall);
         patchMessage(messageId, current => ({ ...current, toolCalls: [...current.toolCalls, fileCall] }), true);
       }
     } catch (error) {
       patchMessage(messageId, current => finalizeChatMessageState({
         ...current,
-        content: '后台模型已保留，3DM 导出或重读未完成：' + String(error),
-      }, 'error', Date.now(), '3DM 重读未通过'), true);
+        content: /^(?:Error: )?There is no model to export\.?$/i.test(String(error))
+          ? '当前后台工作区没有可导出的模型，未生成 3DM。'
+          : failureStage + '：' + String(error),
+      }, 'error', Date.now(), failureStage), true);
     } finally {
       canvasRhinoTurnsRef.current.delete(conversationId);
       turn.release();
-      if (writes && turn.exportModel) updateConversationBusy(conversationId, false);
+      if (lastBuild && turn.exportModel) updateConversationBusy(conversationId, false);
     }
   }, [patchMessage, updateConversationBusy]);
 
@@ -1346,6 +1357,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 if (previous.status !== 'error' || !isUnchangedRhinoFailureReplay(previous, call.toolName, args)) continue;
                 const receipt = JSON.parse(previous.resultJson || '{}');
                 if (receipt.kind === RHINO_HEADLESS_GEOMETRY_REJECTION) {
+                  // A replacement built since this rejection can make the original
+                  // remove valid. The kernel still checks the current inventory.
+                  if (receipt.reason === 'would_empty_workspace' && priorCalls.slice(priorCalls.indexOf(previous) + 1).some(c =>
+                    c.toolName === call.toolName && c.status === 'completed' && parseArguments(c.resultJson || '{}').committed === true)) continue;
                   throw new RhinoHeadlessGeometryError(`Same rejected geometry was skipped. ${receipt.error}`, false);
                 }
               }
@@ -1907,6 +1922,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         } catch (error) {
           receipt.status = controller.signal.aborted ? 'cancelled' : 'error';
           receipt.resultJson = JSON.stringify({ error: error instanceof Error ? error.message : String(error) });
+          if (receipt.status === 'error') endAtReceipt('error', '读取图片玩法失败：' + toolFailureReason(receipt));
           throw error;
         } finally {
           receipt.completedAt = Date.now();
@@ -2138,7 +2154,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         offered.has('derive_workflow') ? '新建用 create_workflow；根据已有工作流另存时先用 list_workflows 读取所选画布节点、模板或附件 ID，再用 derive_workflow 保存副本。只有用户要求运行时才运行。' : '',
         offered.has('collect_web_images') ? '收集真实参考图片时检索 collect_web_images，按实际保存数量提供来源与路径。图片搜索结果不证明品牌、售价或设计工艺，需单独核验。' : '',
         '执行请求未完成时，最终回复必须说明完成了什么、停在哪一步、工具或服务给出的具体原因。未调用执行工具时如实说明原因；原因无法确认时，说出最后一个已确认步骤和缺失的回执。只报告有依据的权限、校验、连接或取消状态，不把计划当成交付。',
-        rhino ? '根据用户目标使用已提供的 Rhino 工具。需要其他操作时，用 search_tools 按原生工具名称检索，并在下一轮执行。' : '需要工具时先用 search_tools 搜索当前步骤的关键词或确切工具名；下一轮使用返回的原生工具。普通文字回答可直接回复。',
+        rhino ? '根据用户目标使用已提供的 Rhino 工具。需要其他操作时，用 search_tools 按原生工具名称检索，并在下一轮执行。' : '可以直接调用本轮工具列表中的函数。需要其他工具时，先用 search_tools 搜索，等下一轮收到工具定义后再调用。普通文字回答可直接回复。',
         executionSource === 'desktop' && productProfile === 'chat' && !prefs.planning && !readingRetry
           ? '用户明确要求通过 MCP 操作本机应用时，先用只读工具验证场景或文档连接。若工具可见但连接失败，检索并使用本轮获准的本机工具检查应用和插件状态；应用未运行时，使用系统的正常启动入口打开已安装的应用，保留现有场景。启动命令返回后，限时等待并重试只读探测；工具列表、进程和监听端口都不能代替实际读取。插件需要连接时通过可用的应用接口或已授权的桌面控件完成。读到真实场景或文档后，在同一轮继续用户任务。权限不足时遵循本轮实际可用的权限申请流程；用户拒绝时停止相应操作。只有遇到确实需要用户在场的步骤或恢复仍失败时才交给用户。' : '',
         productProfile === 'chat' ? '建模任务保存后，核实实际模型文件的绝对路径，在最终回复中以行内代码给出完整路径，聊天界面会提供文件定位链接。' : '',
@@ -2985,20 +3001,23 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     } catch(error){
       const approvalFailure = controller.signal.reason instanceof ChatApprovalFailure ? controller.signal.reason : undefined;
       const cancelled = controller.signal.aborted && !approvalFailure;
+      const requestFailure = visibleChatRequestError(error);
+      const rejectedBatch = !cancelled && requestFailure.includes('本批工具没有执行');
       flushStreamDelta(assistantMessageId);
       for(const c of activeCalls.values()) if(['pending','running','awaiting-approval'].includes(c.status)){
         const settledChild = isDshDelegationTool(c.toolName) ? parseArguments(c.resultJson || '{}') : {};
         const state = c.status === 'awaiting-approval' ? '等待确认时结束，工具未获准执行。'
           : c.status === 'pending' ? '本步骤尚未收到执行确认。' : '工具已开始，未收到最终结果。';
-        const cause = cancelled ? '任务已停止。' : visibleChatRequestError(error);
+        const cause = cancelled ? '任务已停止。' : requestFailure;
+        const detail = rejectedBatch && c.status === 'pending' ? cause : state + cause;
         c.status = cancelled ? 'cancelled' : 'error';
         c.completedAt = Date.now();
-        c.resultJson = JSON.stringify({ ...settledChild, error: state + cause });
+        c.resultJson = JSON.stringify({ ...settledChild, error: detail });
         await upsertChatToolCall(c).catch(()=>{});
       }
       const unfinishedRepair = !cancelled && !authoredPluginResponse() && latestRejectedPluginDraft([...activeCalls.values()]);
       const steps = [...activeCalls.values()].filter(call => call.toolName !== 'finish_task');
-      const lastStep = steps[steps.length - 1];
+      const lastStep = rejectedBatch ? steps.filter(call => call.status === 'completed').pop() : steps[steps.length - 1];
       const checkpoint = lastStep && (lastStep.status === 'completed'
         ? '最后完成的步骤是“' + getChatToolLabel(lastStep.toolName) + '”。'
         : '停在“' + getChatToolLabel(lastStep.toolName) + '”。' + toolFailureReason(lastStep));
@@ -3007,8 +3026,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const stopNotice = declined ? '你拒绝了“' + getChatToolLabel(declined.toolName) + '”，这一步没有执行。'
         : '任务已停止。' + (checkpoint || '还没有工具执行回执。');
       const failureContent = productStop?.content ?? approvalFailure?.message ?? (cancelled ? stopNotice
-        : unfinishedRepair ? [rejectedPluginMessage(unfinishedRepair), visibleChatRequestError(error)].join('\n')
-          : [visibleChatRequestError(error), checkpoint].filter(Boolean).join('\n'));
+        : unfinishedRepair ? [rejectedPluginMessage(unfinishedRepair), requestFailure].join('\n')
+          : [requestFailure, checkpoint].filter(Boolean).join('\n'));
       const content = !cancelled && executionSource === 'rhino' && rhinoProgress.length
         ? ['任务未完成。以下是中途记录，最终状态以工具回执为准。', ...rhinoProgress, failureContent, '已执行的工具步骤已保留。'].join('\n\n') : failureContent;
       patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content,toolCalls:mergePresentationToolCalls(m.toolCalls,[...activeCalls.values()])},status),true);
@@ -3321,7 +3340,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         try {
           await ensureRhinoRuntimeLoaded();
           const target = await prepareCanvasRhino(conversationId, rhinoRoutingText);
-          canvasRhinoTurnsRef.current.set(conversationId, { messageId: assistantMessage.id, panelDraft: Boolean(preparePanelDraft), exportModel: target.exportModel, release: target.release });
+          canvasRhinoTurnsRef.current.set(conversationId, { messageId: assistantMessage.id, panelDraft: Boolean(preparePanelDraft), allowEmptyResult: target.allowEmptyResult, exportModel: target.exportModel, release: target.release });
           rhinoSceneContext = target.context;
           rhinoModelingInstruction = target.modelingInstruction;
           patchThinkingStep(assistantMessage.id, 'rhino-connection', {
