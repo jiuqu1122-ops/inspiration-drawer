@@ -73,6 +73,8 @@ mod win {
         pub web_images: Vec<NativeWebImage>,
         pub texts: Vec<String>,
         pub drop_position: Option<(i32, i32)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub drawer_item_id: Option<String>,
     }
 
     // oleidl.h passes POINTL by value. winapi 0.3 declares these three entries
@@ -275,8 +277,13 @@ mod win {
                 ) {
                     eprintln!("virtual drop enqueue failed: {err}");
                 }
-            } else if !has_primary_payload && !payload.texts.is_empty() {
-                let _ = target.app.emit("native-drop", payload);
+            } else if !has_primary_payload {
+                if payload.texts.is_empty() && target.label == "main" {
+                    payload.drawer_item_id = read_drawer_item_id(data_object);
+                }
+                if payload.drawer_item_id.is_some() || !payload.texts.is_empty() {
+                    let _ = target.app.emit("native-drop", payload);
+                }
             }
 
             virtual_drop::diagnostics::warn_slow_drop(&target.label, callback_started.elapsed());
@@ -382,6 +389,7 @@ mod win {
             web_images: Vec::new(),
             texts: Vec::new(),
             drop_position: None,
+            drawer_item_id: None,
         };
 
         payload.paths.extend(read_hdrop_paths(data));
@@ -462,6 +470,45 @@ mod win {
 
     fn read_cf_unicode_text(data: *const IDataObject) -> Option<String> {
         read_hglobal_utf16(data, CF_UNICODETEXT_VALUE, -1)
+    }
+
+    fn read_drawer_item_id(data: *const IDataObject) -> Option<String> {
+        let format = register_clipboard_format("Chromium Web Custom MIME Data Format")?;
+        let mut medium = get_hglobal_medium(data, format, -1)?;
+        let bytes = unsafe { hglobal_to_bytes(medium_hglobal(&medium)) };
+        unsafe { ReleaseStgMedium(&mut medium) };
+        drawer_item_id_from_pickle(&bytes?)
+    }
+
+    // WebView2 serializes custom DataTransfer entries as a Chromium Pickle:
+    // payload size, entry count, then pairs of DWORD-aligned UTF-16 strings.
+    fn drawer_item_id_from_pickle(bytes: &[u8]) -> Option<String> {
+        fn uint(input: &mut &[u8]) -> Option<usize> {
+            let (head, rest) = input.split_at_checked(4)?;
+            *input = rest;
+            Some(u32::from_le_bytes(head.try_into().ok()?) as usize)
+        }
+        fn string_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let len = uint(input)?.checked_mul(2)?;
+            let (aligned, rest) = input.split_at_checked(len.checked_add(3)? & !3)?;
+            *input = rest;
+            aligned.get(..len)
+        }
+        let mut input = bytes;
+        let size = uint(&mut input)?;
+        input = input.get(..size)?;
+        let count = uint(&mut input)?;
+        for _ in 0..count {
+            let key = string_bytes(&mut input)?;
+            let value = string_bytes(&mut input)?;
+            if key.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .eq("application/drawer-item-id".encode_utf16()) {
+                let id = String::from_utf16(&value.chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()).ok()?;
+                return (!id.is_empty()).then_some(id);
+            }
+        }
+        None
     }
 
     fn read_registered_hglobal_text(data: *const IDataObject, name: &str) -> Option<String> {
@@ -1255,7 +1302,33 @@ mod win {
 
     #[cfg(test)]
     mod tests {
-        use super::{extract_urls_from_drag_text, should_use_virtual_file_fallback};
+        use super::{drawer_item_id_from_pickle, extract_urls_from_drag_text, should_use_virtual_file_fallback};
+
+        #[test]
+        fn reads_only_the_drawer_id_from_webview_custom_drag_data() {
+            fn pickle(entries: &[(&str, &str)]) -> Vec<u8> {
+                let mut payload = (entries.len() as u32).to_le_bytes().to_vec();
+                for &(key, value) in entries {
+                    for field in [key, value] {
+                        let units: Vec<_> = field.encode_utf16().collect();
+                        payload.extend((units.len() as u32).to_le_bytes());
+                        payload.extend(units.into_iter().flat_map(u16::to_le_bytes));
+                        payload.resize(payload.len().next_multiple_of(4), 0);
+                    }
+                }
+                let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
+                bytes.extend(payload);
+                bytes
+            }
+            let key = "application/drawer-item-id";
+            let bytes = pickle(&[("other", "x"), (key, "素材-37")]);
+            assert_eq!(drawer_item_id_from_pickle(&bytes).as_deref(), Some("素材-37"));
+            assert_eq!(drawer_item_id_from_pickle(&pickle(&[("text/plain", key)])), None);
+            assert_eq!(drawer_item_id_from_pickle(&pickle(&[(key, "")])), None);
+            for len in 0..bytes.len() {
+                assert_eq!(drawer_item_id_from_pickle(&bytes[..len]), None);
+            }
+        }
 
         #[test]
         fn imports_an_image_fragment_instead_of_the_link_describing_the_drag_source() {

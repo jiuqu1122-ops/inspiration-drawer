@@ -63,7 +63,7 @@ export const CHAT_ATTACHMENT_TARGET = '[data-chat-attachment-target], [data-asse
 export const CHAT_ATTACHMENT_DROP = 'chat-attachment-drop';
 export const CHAT_ATTACHMENT_HOVER = 'chat-attachment-hover';
 
-export type ChatAttachmentDrop = { paths: string[]; imageUrls?: string[] };
+export type ChatAttachmentDrop = { paths: string[]; imageUrls?: string[]; drawerItemId?: string };
 type ChatDropPoint = { x: number; y: number };
 let activeHoverTarget: Element | null = null;
 
@@ -78,8 +78,10 @@ export function updateChatAttachmentHover(point?: ChatDropPoint) {
 }
 
 export function routeChatAttachmentDrop(point: ChatDropPoint, detail: ChatAttachmentDrop) {
-  if (!detail.paths.length && !detail.imageUrls?.length) return false;
-  const target = chatDropTargetAt(point);
+  if (!detail.paths.length && !detail.imageUrls?.length && !detail.drawerItemId) return false;
+  const target = detail.drawerItemId
+    ? document.elementFromPoint(point.x, point.y)?.closest('[data-asset-drop-target]')
+    : chatDropTargetAt(point);
   return target?.dispatchEvent(new CustomEvent(CHAT_ATTACHMENT_DROP, { detail, cancelable: true })) === false;
 }
 

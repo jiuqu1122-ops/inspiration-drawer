@@ -164,6 +164,7 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
         paths?: string[];
         web_images?: { url?: string; name?: string; fallback_urls?: string[] }[];
         texts?: string[];
+        drawer_item_id?: string;
         drop_position?: [number, number];
       };
 
@@ -172,7 +173,7 @@ export const runDrawerAssetsEffect02 = (ctx: Pick<drawerAssetsEffectContext, 'ad
       const client = payload.source?.split('/')[0] === 'main' && payload.drop_position
         ? await readCurrentCanvasDropClient(payload.drop_position) : undefined;
       if (client && routeChatAttachmentDrop(client, {
-        paths, imageUrls: webImages.map(image => image.url as string),
+        paths, imageUrls: webImages.map(image => image.url as string), drawerItemId: payload.drawer_item_id,
       })) return;
 
       const isVirtualWebFallback = payload.source?.endsWith('/web-fallback') === true;

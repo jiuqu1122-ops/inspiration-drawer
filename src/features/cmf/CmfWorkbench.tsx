@@ -127,17 +127,26 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
     setDocumentPage(undefined); setViewId(views[views.length - 1].id); resetSegmentation(); setMode('pin');
   }
 
+  async function addDrawerView(id: string) {
+    const asset = await getAssetById(id);
+    if (!asset || asset.isDirectory || !['image', 'file'].includes(asset.type)) throw new Error('请拖入图片素材。');
+    await addViews([{ source: drawerAttachmentSource(asset), name: asset.name || '产品图' }]);
+  }
+
   useEffect(() => {
     const target = editor.current;
     if (!target) return;
     const hover = (event: Event) => setDragging(Boolean((event as CustomEvent).detail));
     const drop = (event: Event) => {
-      const { paths, imageUrls = [] } = (event as CustomEvent<ChatAttachmentDrop>).detail;
+      const { paths, imageUrls = [], drawerItemId } = (event as CustomEvent<ChatAttachmentDrop>).detail;
       event.preventDefault();
       setDragging(false);
-      void run('读取产品图…', () => addViews([...new Set([...paths, ...imageUrls])].map(source => ({
-        source, name: source.startsWith('data:') ? '产品图' : source.split(/[\\/]/).pop()?.split('?')[0] || '产品图',
-      }))));
+      void run('读取产品图…', () => {
+        if (drawerItemId) return addDrawerView(drawerItemId);
+        return addViews([...new Set([...paths, ...imageUrls])].map(source => ({
+          source, name: source.startsWith('data:') ? '产品图' : source.split(/[\\/]/).pop()?.split('?')[0] || '产品图',
+        })));
+      });
     };
     target.addEventListener(CHAT_ATTACHMENT_DROP, drop);
     target.addEventListener(CHAT_ATTACHMENT_HOVER, hover);
@@ -366,12 +375,8 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
           setDragging(false);
           if (!id && !files.length) return;
           event.preventDefault(); event.stopPropagation();
-          void run('读取产品图…', async () => {
-            if (!id) return addViews(files.map(file => ({ source: file, name: file.name })));
-            const asset = await getAssetById(id);
-            if (!asset || asset.isDirectory || !['image', 'file'].includes(asset.type)) throw new Error('请拖入图片素材。');
-            await addViews([{ source: drawerAttachmentSource(asset), name: asset.name || '产品图' }]);
-          });
+          void run('读取产品图…', () => id ? addDrawerView(id)
+            : addViews(files.map(file => ({ source: file, name: file.name }))));
         }}>
         {view ? <>
           <div className="cmf-editor-tools">
