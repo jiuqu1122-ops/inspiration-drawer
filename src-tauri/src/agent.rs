@@ -681,6 +681,32 @@ fn openai_request_cancelled(cancellations: &Arc<Mutex<HashSet<String>>>, request
         .unwrap_or(false)
 }
 
+// A task POST can reach the wallet even when its HTTP response is lost. The
+// wallet exposes the original receipt under the authenticated account and request ID.
+async fn lookup_chat_submission(
+    client: &reqwest::Client,
+    endpoint: &str,
+    access_token: &str,
+    request_id: &str,
+) -> Result<WalletTaskSubmission, String> {
+    let mut url = reqwest::Url::parse(endpoint).map_err(|_| "任务查询地址无效")?;
+    url.path_segments_mut().map_err(|_| "任务查询路径无效")?
+        .extend(["by-request", "agent_chat", request_id]);
+    let response = client.get(url).bearer_auth(access_token).timeout(Duration::from_secs(8))
+        .send().await.map_err(|_| "按原请求号查询时连接失败")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("按原请求号查询时，后台尚无任务记录".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!("按原请求号查询返回 HTTP {}", response.status()));
+    }
+    let receipt: Value = response.json().await.map_err(|_| "原任务回执不完整")?;
+    if receipt["requestId"].as_str() != Some(request_id) || receipt["type"].as_str() != Some("agent_chat") {
+        return Err("后台回执与原任务不匹配".into());
+    }
+    serde_json::from_value(receipt).map_err(|_| "原任务回执缺少任务编号或状态".into())
+}
+
 async fn submit_wallet_task(
     app_handle: &tauri::AppHandle,
     clients: &WalletTaskSubmitClients<'_>,
@@ -694,25 +720,38 @@ async fn submit_wallet_task(
         "requestId": request_id,
         "payload": payload,
     });
-    let (response, used_direct) = send_wallet_task_submission(
+    let endpoint = "https://api.unmind.art/v1/ai/tasks";
+    let chat = task_type == "agent_chat" && payload["usageContext"].as_str() == Some("chat");
+    let sent = send_wallet_task_submission(
         clients,
-        "https://api.unmind.art/v1/ai/tasks",
+        endpoint,
         access_token,
         &body,
         Duration::from_secs(WALLET_TASK_SUBMISSION_TIMEOUT_SECS),
     )
-    .await?;
+    .await;
     let client = clients.primary();
     let direct_client = clients.direct();
+    let (response, used_direct) = match sent {
+        Ok(sent) => sent,
+        Err(error) if chat => return lookup_chat_submission(client, endpoint, access_token, request_id).await
+            .map(|receipt| (receipt, false)).map_err(|reason| format!("{error}；{reason}")),
+        Err(error) => return Err(error),
+    };
     let mut status = response.status();
     crate::commands::license::observe_cloud_auth_rejection(app_handle, access_token, status, "task_submit");
-    let mut value = response
-        .json::<Value>()
-        .await
-        .map_err(|error| {
+    let mut value = match response.json::<Value>().await {
+        Ok(value) => value,
+        Err(error) => {
             crate::commands::license::observe_cloud_response_failure(app_handle, status, "task_submit", &error);
-            format!("读取后台任务提交响应失败：{error}")
-        })?;
+            if chat && status == reqwest::StatusCode::ACCEPTED {
+                let route = if used_direct { direct_client.unwrap_or(client) } else { client };
+                return lookup_chat_submission(route, endpoint, access_token, request_id).await
+                    .map(|receipt| (receipt, used_direct)).map_err(|reason| format!("任务提交回执未收全；{reason}"));
+            }
+            return Err(format!("读取后台任务提交响应失败：{error}"));
+        }
+    };
     if !clients.native_canvas_text(&body)
         && wallet_task_submission_allows_legacy_tool_choice_retry(task_type, payload, status, &value)
     {
@@ -2915,6 +2954,29 @@ mod wallet_text_submit_transport_tests {
             .connect_timeout(Duration::from_secs(1))
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn chat_submission_lookup_recovers_only_the_original_receipt_by_get() {
+        for recorded_id in ["round-id", "other-round"] {
+            let payload = json!({ "taskId": "previous-task", "status": "running",
+                "type": "agent_chat", "requestId": recorded_id }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(), payload
+            );
+            let (url, certificate, received, server) = tls_origin(response.into_bytes(), Duration::ZERO, true);
+            let result = tauri::async_runtime::block_on(super::lookup_chat_submission(
+                &direct(&certificate), &url, "fixture-token", "round-id",
+            ));
+            server.join().unwrap();
+            assert!(received.lock().unwrap().starts_with(b"GET /v1/ai/tasks/by-request/agent_chat/round-id HTTP/1.1"));
+            if recorded_id == "round-id" {
+                assert_eq!(result.unwrap().task_id, "previous-task");
+            } else {
+                assert!(matches!(result, Err(error) if error.contains("不匹配")));
+            }
+        }
     }
 
     fn stalled_proxy(

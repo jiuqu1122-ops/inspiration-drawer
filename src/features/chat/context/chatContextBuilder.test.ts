@@ -26,6 +26,17 @@ const message = (
 });
 
 describe('Chat context builder', () => {
+  it.each([true, false])('includes layout instructions in conversation image edits with deferred tool guidance %s', async deferToolGuidance => {
+    const previous = message('message-1', 'user', '给展会做一张竖版邀请图');
+    const latest = message('message-2', 'user', '日期要第一眼看到，左边留给我后期加字');
+    const context = await buildChatContext({ messages: [previous, latest], latestUserMessage: latest, deferToolGuidance });
+    const instructions = String(context[0].content);
+    expect(instructions).toContain('提交给生图或改图工具的 prompt');
+    expect(instructions).toContain('组间留白大于组内间距');
+    expect(instructions).toContain('后期加字时只留干净空间');
+    expect(context[context.length - 1]).toMatchObject({ role: 'user', content: latest.content });
+  });
+
   it('projects guidance from the final tools and deck delivery scope', () => {
     expect(chatToolGuidance(new Set())).toBe('');
     const restricted = chatToolGuidance(new Set(['enhance_video', 'web_search']));

@@ -18,8 +18,10 @@
 //! pane; arbitrary-length notes are not guaranteed to fit a printed notes page.
 
 use super::chat_presentation_graphics::{
-    normalize_color, render_elements, validate_canvas_text, validate_elements, PresentationElement,
+    normalize_color, render_elements, validate_elements, PresentationElement,
 };
+#[path = "chat_presentation_canvas.rs"]
+mod canvas;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
@@ -394,6 +396,7 @@ struct Page {
     left_rect: Rect,
     right_rect: Rect,
     elements: Vec<PresentationElement>,
+    canvas_frames: Vec<PresentationImageFrame>,
     left: Vec<Block>,
     right: Vec<Block>,
     image_index: Option<usize>,
@@ -568,7 +571,6 @@ fn validate_model(p: &ChatPresentation) -> Result<Palette, String> {
             return Err(format!("{prefix} exceeds 40 custom elements"));
         }
         validate_elements(&s.elements).map_err(|e| format!("{prefix}: {e}"))?;
-        if layout == Layout::Canvas { validate_canvas_text(&s.elements).map_err(|error| format!("{prefix}: {error}"))?; }
         let element_json = serde_json::to_value(&s.elements)
             .map_err(|e| format!("{prefix}: cannot inspect vector element text: {e}"))?;
         validate_element_text(
@@ -1525,15 +1527,21 @@ fn plan_presentation(
         let image_index = s.image_attachment_id.as_deref().map(|id| media_indices[id]);
         if layout == Layout::Canvas {
             if plan.pages.len() >= MAX_OUTPUT_SLIDES { return Err(format!("Presentation exceeds {MAX_OUTPUT_SLIDES} output slides")); }
+            let background = s.background_color.as_deref().map(normalize_color).transpose()?;
+            let ink = accent_ink(background.as_deref().unwrap_or(plan.palette.background));
+            let canvas = canvas::plan_canvas(s, ink);
+            if let Some(change) = canvas.change {
+                plan.warnings.push(format!("{label}: {change}"));
+            }
             plan.pages.push(Page {
                 source, continuation: 0, layout,
                 title: Vec::new(), title_pt: 32, subtitle: Vec::new(), subtitle_pt: 17,
                 body_pt: 22, body_line_pt: 28, body_gap_pt: 0,
                 left_rect: rect(0.0, 0.0, 0.0, 0.0), right_rect: rect(0.0, 0.0, 0.0, 0.0),
-                elements: s.elements.clone(), left: Vec::new(), right: Vec::new(),
-                image_index, caption: Vec::new(), notes: s.notes.clone(),
+                elements: canvas.elements, canvas_frames: canvas.frames, left: Vec::new(), right: Vec::new(),
+                image_index, caption: Vec::new(), notes: canvas.notes,
                 eyebrow: Vec::new(), takeaway: Vec::new(), items: Vec::new(),
-                background_color: s.background_color.as_deref().map(normalize_color).transpose()?,
+                background_color: background,
             });
             continue;
         }
@@ -1810,6 +1818,7 @@ fn plan_presentation(
                 left_rect: first_rect,
                 right_rect,
                 elements: elements.clone(),
+                canvas_frames: Vec::new(),
                 left: left_iter.next().unwrap_or_default(),
                 right: right_iter.next().unwrap_or_default(),
                 image_index,
@@ -2444,13 +2453,15 @@ fn slide_xml(
         let background = page.background_color.as_deref().unwrap_or(palette.background);
         write!(output, "<p:cSld name=\"{}\"><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{background}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>{}", escape(&presentation.slides[page.source].title), group_tree()).unwrap();
         let source = &presentation.slides[page.source];
-        if let (Some(idx), Some(frame)) = (page.image_index, &source.image_frame) {
+        let mut frames = page.canvas_frames.iter();
+        if let Some(idx) = page.image_index {
+            let frame = frames.next().expect("planned main canvas image frame");
             let image = &images[&plan.media[idx].id];
             output.push_str(&picture(2, 2, contained(frame.area(), image.width, image.height), source.image_caption.as_deref().unwrap_or(&source.title)));
         }
-        for (i, item) in source.canvas_images.iter().flatten().enumerate() {
+        for (i, (item, frame)) in source.canvas_images.iter().flatten().zip(frames).enumerate() {
             let image = &images[&item.image_attachment_id];
-            output.push_str(&picture(4 + i as u32, 4 + i, contained(item.frame.area(), image.width, image.height), item.alt.as_deref().unwrap_or("")));
+            output.push_str(&picture(4 + i as u32, 4 + i, contained(frame.area(), image.width, image.height), item.alt.as_deref().unwrap_or("")));
         }
         output.push_str(&render_elements(&page.elements, 1000));
         output.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
@@ -3900,16 +3911,46 @@ mod tests {
         assert!(xml.contains("<p:pic>") && xml.contains("Fit and feedback"));
     }
     #[test]
-    fn canvas_rejects_invisible_or_clipped_titles_instead_of_silently_losing_content() {
+    fn canvas_reflows_a_tiny_title_box_without_losing_the_visible_title() {
         let mut p = deck(); p.slides = vec![serde_json::from_value(serde_json::json!({
             "layout":"canvas", "title":"Visible", "elements":[
                 {"kind":"text","x":5,"y":5,"width":1,"height":1,"text":"Visible","color":"#111111"}
             ]
         })).unwrap()];
-        assert!(plan_presentation(&p, &HashMap::new()).unwrap_err().contains("canvas"));
+        let (plan, parts) = archive(&p, &HashMap::new());
+        assert_eq!(plan.pages.len(), 1);
+        assert!(plan.pages[0].elements[0].width > 1.0);
+        assert!(part(&parts, "ppt/slides/slide1.xml").contains("Visible</a:t>"));
         p.slides[0].elements[0].width=70.0; p.slides[0].elements[0].height=20.0;
         p.slides[0].elements[0].text=Some("Other".into());
         assert!(plan_presentation(&p, &HashMap::new()).unwrap_err().contains("title"));
+    }
+
+    #[test]
+    fn canvas_grows_into_free_space_but_reflows_around_pictures_and_preserves_dense_copy() {
+        let mut p = deck();
+        let slide: ChatPresentationSlide = serde_json::from_value(serde_json::json!({
+            "layout":"canvas","title":"传媒项目","notes":"原有备注","elements":[
+                {"kind":"text","x":4,"y":15,"width":30,"height":2,"text":"传媒项目","fontSize":22,"color":"#191919"}
+            ]
+        })).unwrap();
+        p.slides = vec![slide.clone(), slide.clone(), slide];
+        let text = "受众洞察与渠道安排。".repeat(290);
+        p.slides[1].elements.push(serde_json::from_value(serde_json::json!({
+            "kind":"text","x":4,"y":82,"width":25,"height":2,"text":text
+        })).unwrap());
+        p.slides[1].canvas_images = Some(vec![CanvasImage { image_attachment_id:"photo".into(),
+            frame: PresentationImageFrame { x:0., y:84., width:55., height:16. }, alt:Some("海报".into()) }]);
+        let (plan, parts) = archive(&p, &HashMap::from([("photo".into(),png())]));
+        verify_package(&parts);
+        assert_eq!(plan.pages.len(), 3);
+        assert_eq!(plan.pages[0].elements[0].x, 4.0);
+        assert!(plan.pages[0].elements[0].height > 2.0);
+        let notes = plan.pages[1].notes.as_deref().unwrap();
+        assert!(notes.contains(&text) && notes.contains("原有备注"));
+        let xml = part(&parts, "ppt/slides/slide2.xml");
+        assert!(xml.contains("<p:pic>") && xml.contains("完整内容见演讲者备注"));
+        assert!(plan.pages[1].canvas_frames[0].x > 50.0);
     }
 
     #[test]

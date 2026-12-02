@@ -82,7 +82,7 @@ fn element_char_width(ch: char, font_size: f64) -> f64 {
     font_size * EMU_PER_PT * em
 }
 
-fn wrap_element_text(text: &str, width_emu: f64, font_size: f64) -> Vec<String> {
+pub(super) fn wrap_element_text(text: &str, width_emu: f64, font_size: f64) -> Vec<String> {
     let available = (width_emu - 9.0 * EMU_PER_PT).max(1.0);
     let mut lines = Vec::new();
     for source in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
@@ -191,21 +191,16 @@ pub fn validate_elements(elements: &[PresentationElement]) -> Result<(), String>
     Ok(())
 }
 
-/// Canvas pages cannot silently clip authored evidence or titles.
-pub fn validate_canvas_text(elements: &[PresentationElement]) -> Result<(), String> {
-    for (index, element) in elements.iter().enumerate().filter(|(_, e)| e.kind == "text") {
-        if element.color.is_none() {
-            return Err(format!("canvas text element {} needs an explicit color", index + 1));
-        }
-        let width = f64::from(element.width) * SLIDE_W / 100.0;
-        let height = f64::from(element.height) * SLIDE_H / 100.0;
-        let lines = wrap_element_text(element.text.as_deref().unwrap_or(""), width, 12.0);
-        if width < 9.0 * EMU_PER_PT || height < 16.0 * EMU_PER_PT
-            || lines.len() as f64 * 12.0 * 1.3 * EMU_PER_PT > height - 4.0 * EMU_PER_PT {
-            return Err(format!("canvas text element {} cannot fit at readable size; enlarge its box or condense text and put details in notes", index + 1));
-        }
-    }
-    Ok(())
+/// Required slide-relative height at the selected size, using the writer's line metrics.
+pub(super) fn canvas_text_height(text: &str, width_pct: f32, pt: f32) -> Option<f32> {
+    let width = f64::from(width_pct) * SLIDE_W / 100.0;
+    let available = width - 9.0 * EMU_PER_PT;
+    let pt = f64::from(pt);
+    if available <= 0.0 || text.chars().filter(|ch| !matches!(ch, '\n' | '\r'))
+        .any(|ch| element_char_width(ch, pt) > available) { return None; }
+    let lines = wrap_element_text(text, width, pt).len() as f64;
+    // Round up to a hundredth of a percent so serializing the shape to integer EMUs still fits.
+    Some((((4.01 + lines * 1.3 * pt) * EMU_PER_PT / SLIDE_H * 10_000.0).ceil() / 100.0) as f32)
 }
 
 fn escape(text: &str) -> String {
@@ -249,7 +244,8 @@ fn line_xml(color: Option<&str>, width: f32, opacity: f32) -> String {
 /// Render validated elements as native editable PresentationML `p:sp` shapes.
 /// Starts IDs at the caller-provided reserved range and uses only internal XML.
 pub fn render_elements(elements: &[PresentationElement], start_id: u32) -> String {
-    debug_assert!(validate_elements(elements).is_ok());
+    // Layout repair may split one validated text box into a title and body.
+    debug_assert!(elements.chunks(40).all(|chunk| validate_elements(chunk).is_ok()));
     let mut xml = String::new();
     for (index, element) in elements.iter().enumerate() {
         let id = start_id.saturating_add(index as u32);

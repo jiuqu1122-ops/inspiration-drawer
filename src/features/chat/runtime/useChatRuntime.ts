@@ -2940,7 +2940,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       flushStreamDelta(assistantMessageId);
       for(const c of activeCalls.values()) if(['pending','running','awaiting-approval'].includes(c.status)){
         const settledChild = isDshDelegationTool(c.toolName) ? parseArguments(c.resultJson || '{}') : {};
-        c.status=cancelled?'cancelled':'error';c.completedAt=Date.now();c.resultJson=JSON.stringify({...settledChild,error:'DSH 结束时未收到最终工具回执；未自动重试。'});await upsertChatToolCall(c).catch(()=>{});
+        const state = c.status === 'awaiting-approval' ? '等待确认时结束，工具未获准执行。'
+          : c.status === 'pending' ? '本步骤尚未收到执行确认。' : '工具已开始，未收到最终结果。';
+        const cause = cancelled ? '任务已停止。' : visibleChatRequestError(error);
+        c.status = cancelled ? 'cancelled' : 'error';
+        c.completedAt = Date.now();
+        c.resultJson = JSON.stringify({ ...settledChild, error: state + cause });
+        await upsertChatToolCall(c).catch(()=>{});
       }
       const unfinishedRepair = !cancelled && !authoredPluginResponse() && latestRejectedPluginDraft([...activeCalls.values()]);
       const steps = [...activeCalls.values()].filter(call => call.toolName !== 'finish_task');
