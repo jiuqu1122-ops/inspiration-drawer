@@ -122,6 +122,18 @@ localTest('installs the authored archive only on approval and invokes the regist
     await rpc('plugin_install_authored', { ...target, archiveId: 'a'.repeat(20) }, /无效的聊天插件包目录/);
     assert.equal((await rpc('plugin_install_authored', target)).application, 'applied');
     assert.deepEqual(await rpc('plugin_install_authored', target), { application: 'already-installed', enabled: true });
+    const revisionDraft = { name: direct.name, description: 'A revised panel', panel: {
+      title: 'Formatter', revisionOf: '0.1.0', source: 'function Panel({ React }) { return React.createElement("h1", null, "Updated"); }',
+    } };
+    const revision = await save({ callId: 'direct-revision', draft: revisionDraft });
+    const updated = { archiveId: revision.files[0].id.slice('plugin-draft-'.length), path: revision.files[0].path };
+    assert.equal(revision.version, '0.1.1');
+    assert.equal((await rpc('plugin_install_authored', updated)).application, 'restart-required');
+    assert.equal((await rpc('plugin_list')).bundles.find(item => item.name === direct.name)?.version, '0.1.1');
+    await rpc('plugin_install_authored', target, /版本更新/);
+    const conflict = await save({ callId: 'different-content', draft: { ...revisionDraft, description: 'Different release' } });
+    await rpc('plugin_install_authored', { archiveId: conflict.files[0].id.slice('plugin-draft-'.length),
+      path: conflict.files[0].path }, /同一版本/);
   } finally {
     child.stdin.end();
     await exited;
@@ -174,7 +186,7 @@ localTest('revalidates an expired draft on a new approval gesture without granti
 localTest('packages a browser-only panel and binds its exact source to the approval', async ({ request, prepare, approve, dispatch, root }) => {
   const { source, ...metadata } = request.draft;
   const title = 'Text formatter';
-  const panel = { title, source: 'function Panel({ React }) { return React.createElement("h1", null, "Formatter"); }' };
+  const panel = { title, source: 'function Panel({ React }) { return React.createElement("h1", null, "Formatter"); };' };
   const draft = { ...metadata, panel };
   const invalidPanel = await prepare({ draft: { ...draft, panel: { title, source: 'function Panel() {\nreturn @\n}' } } });
   assert.equal(invalidPanel.prepared, false);

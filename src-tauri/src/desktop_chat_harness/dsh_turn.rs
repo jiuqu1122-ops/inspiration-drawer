@@ -850,11 +850,17 @@ fn check_receipt(
     call_ids: &mut HashSet<String>,
 ) -> Result<(), String> {
     let finish = result.finish_reason.as_deref();
+    match finish {
+        Some("length" | "max_tokens" | "max_output_tokens") => return Err("模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。".into()),
+        Some("content_filter") => return Err("模型服务过滤了这次回复，本批工具没有执行。".into()),
+        _ => {}
+    }
     if result.tool_calls.is_empty() {
-        if !matches!(finish, None | Some("completed" | "stop"))
-            || !has_visible_chat_provider_content(&result.content)
-        {
-            return Err("模型未返回成功的最终答复".into());
+        if !matches!(finish, None | Some("completed" | "stop")) {
+            return Err("模型提前结束，没有提交完整的工具调用或最终答复。".into());
+        }
+        if !has_visible_chat_provider_content(&result.content) {
+            return Err("模型结束了本轮生成，没有提交可显示的答复或工具调用。".into());
         }
         return Ok(());
     }
@@ -870,12 +876,20 @@ fn check_receipt(
             || call.id != call.id.trim()
             || call.id.len() > 256
             || call.id.chars().any(char::is_control)
-            || !offered.contains(&call.name)
-            || !call_ids.insert(call.id.clone())
-            || call.arguments.len() > MAX_ARGUMENT
-            || !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object())
         {
-            return Err("模型返回了未提供、重复或无效的工具调用".into());
+            return Err("模型返回的工具调用标识格式无效，本批工具没有执行。".into());
+        }
+        if !offered.contains(&call.name) {
+            return Err("模型请求了本轮未提供的工具，本批工具没有执行。".into());
+        }
+        if !call_ids.insert(call.id.clone()) {
+            return Err("模型重复使用工具调用标识，本批工具没有执行。".into());
+        }
+        if call.arguments.len() > MAX_ARGUMENT {
+            return Err("工具参数超过单次传输上限，本批工具没有执行。".into());
+        }
+        if !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object()) {
+            return Err("模型提交的工具参数不是完整的 JSON 对象，本批工具没有执行。".into());
         }
         if call.name == FINISH_TASK
             && (call.id != last.id

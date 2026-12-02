@@ -12,12 +12,12 @@ import { canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentP
 import './chatFileAttachment.css';
 
 const FORMATS: Record<string, string> = {
-  psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
+  exe: 'Windows 应用程序', psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
   zip: '旧版 ZIP 原型包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
   csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', tgz: 'Harness 插件包',
 };
 const ICONS: Record<string, typeof FileText> = {
-  sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
+  exe: FileCode2, sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
   csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box,
 };
 const formatBytes = (value?: number) => {

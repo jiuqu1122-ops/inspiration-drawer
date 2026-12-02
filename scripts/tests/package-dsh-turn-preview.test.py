@@ -61,6 +61,8 @@ class Preview(unittest.TestCase):
             self.make(ref, 'license'); write(self.hr/n, 'license')
         for n in ['dsh-cua-windows.exe','LICENSE.txt','ThirdPartyNotices.txt']:
             write(self.rt/'cua'/n,n); write(self.target/'harness-cua'/n,n)
+        for n in ('client.js','package.json','cad-worker.js','rhino-mesh.js','LICENSE.rhino3dm.txt'):
+            for root in (self.h, self.rt): write(root/'plugin-panel-client'/n, 'fixture')
         # A nested import, a re-export, a package subpath and JSON are all required. None of this code may run.
         modules={'worker.mjs':"import './session-commands.mjs';",'turn-worker.mjs':"throw Error('DO NOT EXECUTE'); await import('./turn/adapter.mjs');",
                  'turn/adapter.mjs':"export * from './part.mjs'; import ui from './routes.json' with {type:'json'};",'turn/routes.json':'{}',
@@ -68,7 +70,7 @@ class Preview(unittest.TestCase):
                  'capabilities.mjs':'export {};','features-host.mjs':"import './features/jobs.mjs';",'features/jobs.mjs':'export {};' }
         for n,v in modules.items(): write(self.h/n,v); write(self.rt/n,v)
         vendor={'@deepseek-ai/'+n for n in ['dsh-agent-loop','dsh-api-session-controller','dsh-cua-windows','dsh-new-module']}
-        for n in ['session-commands.mjs','windows-native-runtime.mjs']:
+        for n in ['session-commands.mjs','windows-native-runtime.mjs','panel-test-react.js']:
             raw=(ROOT/'src-tauri/resources/chat-harness/runtime'/n).read_bytes(); write(self.rt/n,raw)
             for spec in re.findall(rb'from "([^"\r\n]+)"',raw):
                 s=spec.decode(); name='/'.join(s.split('/')[:2]) if s.startswith('@') else s.split('/')[0]

@@ -51,7 +51,8 @@ RT = 'chat-harness/runtime/'
 MANIFEST = 'MANIFEST.sha256'
 ENTRIES = ['worker.mjs', 'turn-worker.mjs', 'local-tools.mjs', 'capabilities.mjs', 'features-host.mjs']
 # Both prior company and canonical outputs agree after removing ONLY esbuild's random install-directory prefix.
-GENERATED = {'session-commands.mjs':'002a11be44b2e91b1a68b64d71e3b6e74e351d351865a984311f626046b82ba9',
+GENERATED = {'panel-test-react.js':'d1fdeb7d8c248664839d1b49db54298b309b08c8e5b1199ecc187542c1953cf7',
+             'session-commands.mjs':'002a11be44b2e91b1a68b64d71e3b6e74e351d351865a984311f626046b82ba9',
              'windows-native-runtime.mjs':'5b3c2309ccb3450270f0eebaaffdac7e9d76d57a0a7924efe668d968bc56ee71'}
 NOTICES = ['DeepSeek-THIRD_PARTY_NOTICES.md','LICENSE.DeepSeek','LICENSE.Node.js','LICENSE.xterm','LICENSE.xterm-addon-fit']
 CUA = ['dsh-cua-windows.exe','LICENSE.txt','ThirdPartyNotices.txt']
@@ -126,7 +127,7 @@ function plain(file, root=rt) {
 }
 for(const rel of queue){ if(owned.has(rel))continue;
  const f=path.join(rt,rel),url=pathToFileURL(f); plain(f); owned.add(rel);
- const root=['session-commands.mjs','windows-native-runtime.mjs'].includes(rel)?rt:host;
+ const root=['session-commands.mjs','windows-native-runtime.mjs','panel-test-react.js'].includes(rel)?rt:host;
  const src=path.join(root,rel); plain(src,root); const bytes=fs.readFileSync(src),text=bytes.toString('utf8');
  digests[rel]=createHash('sha256').update(bytes).digest('hex');
  if(rel.endsWith('.json')){JSON.parse(text);continue;}
@@ -296,7 +297,7 @@ def verify(zpath, expected_set=None, trusted=None):
         required.update(RT+'node_modules/@deepseek-ai/'+n+'/package.json' for n in ['dsh-agent-loop','dsh-api-session-controller','dsh-cua-windows'])
         check(required<=entries.keys(), 'Mandatory payload missing from archive')
         for name in entries:
-            check(allowed(name) and (name in required or name=='README.txt' or name.startswith(RT+'node_modules/') or
+            check(allowed(name) and (name in required or name=='README.txt' or name==RT+'plugin-panel-client/LICENSE.rhino3dm.txt' or name.startswith(RT+'node_modules/') or
                   (name.startswith(RT) and name.endswith(('.js','.mjs','.cjs','.json')))), f'Excluded or out-of-scope ZIP member: {name}')
         for name,item in entries.items():
             with z.open(item) as f: check(digest(f)==listed[name], f'Manifest SHA-256 mismatch: {name}')
@@ -345,7 +346,7 @@ def pack(root, exe_arg, rt_arg, cache_arg, tag, started, node):
     for n in CUA: matched(RT+'cua/'+n,rt/'cua'/n,target/'harness-cua'/n)
     matched(RT+'package.json',rt/'package.json',host/'package.json')
     # The Node adapter entry is already followed through the worker graph.
-    for file in ['package.json', 'client.js']:
+    for file in ['package.json', 'client.js', 'cad-worker.js', 'rhino-mesh.js', 'LICENSE.rhino3dm.txt']:
         name = 'plugin-panel-client/' + file
         matched(RT+name, rt/name, host/name)
     for n in [*ENTRIES,*GENERATED]: regular(rt/n)

@@ -119,7 +119,7 @@ describe('rehydrating an interrupted DSH turn', () => {
     id: 'answer', conversationId: 'chat', role: 'assistant', status: 'streaming', createdAt: 1,
     dshTurnId: 'native-request', content, attachments: [], toolCalls,
   });
-  const notice = 'DSH 任务中断，未确认最终完成。';
+  const notice = 'DSH 任务中断，未确认最终完成。应用恢复会话时没有找到任务结束回执。';
 
   it('recognizes a persisted turn ID before any round or thinking step', () => {
     expect(finalizeOrphanedStreamingChatMessage(row(''), 100)).toMatchObject({

@@ -759,9 +759,9 @@ impl CapabilityHost {
         let mut command = worker_command(runtime);
         if local_only {
             // Keep the UI-only process away from provider/API env vars and inherited
-            // startup flags. Absolute node.exe is used; no external command is needed.
+            // startup flags. The panel replay uses a browser from the standard install directories.
             command.env_clear();
-            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
                 if let Some(value) = std::env::var_os(key) { command.env(key, value); }
             }
         } else {

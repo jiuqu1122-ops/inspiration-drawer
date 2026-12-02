@@ -4,17 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.0.10**
+当前已发布版本：**10.0.11**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.10/Inspiration.Drawer_10.0.10_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.10)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.0.11/Inspiration.Drawer_10.0.11_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.0.11)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
 
-## 10.0.10 更新
+## 10.0.11 更新
 
-新版改善调研演示稿的检索、配图和自由排版，支持预览 PPT、读取 SVG 原图和按确认的历史图片修改。[查看 10.0.10 更新说明](docs/releases/10.0.10.md)
+聊天可复现并修复已生成的插件界面，可直接导入 STEP 和 Rhino 模型，也可将工作区生成的 Windows 程序作为文件卡交付。[查看 10.0.11 更新说明](docs/releases/10.0.11.md)
 
 
 ## 10.0.9 更新

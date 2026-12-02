@@ -32,6 +32,14 @@ try {
   }
 }
 
+// The CAD readers are loaded by fixed paths in the plugin worker. Upstream packages
+// also publish sample models, development sources, and alternate architectures.
+const cadDistribution = {
+  'occt-import-js': ['package.json', 'dist/occt-import-js.js', 'dist/occt-import-js.wasm', 'dist/license.occt-import-js.txt', 'dist/license.occt.txt'],
+  rhino3dm: ['package.json', 'rhino3dm.min.js', 'rhino3dm.wasm'],
+  earcut: ['package.json', 'LICENSE', 'dist/earcut.min.js'],
+};
+
 async function buildHost() {
   if (staging) for (const f of ['package.json','package-lock.json']) await copyFile(join(host,f),join(installDir,f));
   const modules = join(installDir, 'node_modules');
@@ -52,6 +60,11 @@ async function buildHost() {
   for (const [name, file] of [['xterm', 'LICENSE.xterm'], ['addon-fit', 'LICENSE.xterm-addon-fit']]) {
     await copyFile(join(root, 'node_modules', '@xterm', name, 'LICENSE'), join(resources, file));
   }
+  await build({
+    entryPoints: [join(root, 'scripts', 'plugin-test-react.ts')], outfile: join(runtime, 'panel-test-react.js'),
+    bundle: true, minify: true, format: 'iife', platform: 'browser', legalComments: 'eof',
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
   await copyFile(join(host, 'worker.mjs'), join(runtime, 'worker.mjs'));
   await copyFile(join(host, 'turn-worker.mjs'), join(runtime, 'turn-worker.mjs'));
   await copyFile(join(host, 'local-tools.mjs'), join(runtime, 'local-tools.mjs'));
@@ -77,6 +90,13 @@ async function buildHost() {
     filter: path => {
       const name = path.split(/[\\/]/).at(-1);
       if (['node-win-x64', '.bin'].includes(name)) return false;
+      if (!staging) {
+        const [pkg, ...parts] = relative(modules, path).split(sep);
+        if (Object.hasOwn(cadDistribution, pkg) && parts.length) {
+          const subpath = parts.join('/');
+          return cadDistribution[pkg].some(file => file === subpath || file.startsWith(subpath + '/'));
+        }
+      }
       // NSIS uses the full source path when reading resources on Windows.
       // Long dependency paths are typically source maps or compiler declarations.
       return staging || !/(?:\.map|\.d\.[cm]?ts)$/i.test(name);

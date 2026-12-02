@@ -60,6 +60,8 @@ describe('生成文件交付行', () => {
     const archiveId = '46adb4d92dd037631ed0';
     const file = { id: `plugin-draft-${archiveId}`, name: 'cmf-0.1.0.tgz', path: `C:/generated/dsh-plugins/${archiveId}/cmf-0.1.0.tgz` };
     expect(render('tgz', file)).toContain('安装并启用此插件');
+    const revision = { ...file, name: file.name.replace('0.1.0', '0.1.1'), path: file.path.replace('0.1.0', '0.1.1') };
+    expect(render('tgz', revision)).toContain('安装并启用此插件');
     expect(render('tgz', { ...file, path: 'C:/downloads/cmf-0.1.0.tgz' })).not.toContain('安装并启用此插件');
     expect(render('tgz', { ...file, pluginInstallation: '已安装并启用' })).toContain('已安装并启用');
   });

@@ -25,7 +25,7 @@ import { drawerActionPermission, isDshDrawerAction } from './dshDrawerActions';
 import { invokeDshInstalledPluginTool, isDshInstalledPluginTool, isDshPluginManagementTool, type PluginRunProposal } from './dshInstalledPlugins';
 import { READ_CHAT_ATTACHMENT, readChatAttachmentBatch } from '../attachments/chatAttachmentPages';
 import { agentKnowledgeAttachmentIntent, resolveAgentKnowledgeAttachments } from '../skills/chatAgentKnowledge';
-import { CREATE_DSH_PLUGIN, getChatPluginDraftWorkspace, prepareChatPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
+import { CREATE_DSH_PLUGIN, checkPluginFileImport, getChatPluginDraftWorkspace, prepareChatPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
 import { APPLY_DRAWER_THEME } from './chatDrawerAdaptation';
 import { applyDrawerTheme, parseDrawerTheme } from '../../drawer/drawerVisualStyle';
 import { defaultAutomationTimeZone, describeAutomation, listAutomation, saveAutomation } from '../../drawer/drawerAutomation';
@@ -128,6 +128,7 @@ export const routeChatToolCall = async (input: {
       throw new ToolInputIssue('请在拥有写入权限的主聊天中创建灵感抽屉插件。');
     }
     const draft = validateChatPluginDraft(input.args);
+    checkPluginFileImport(draft, context.userText);
     if (context.recentMessages.some(message => message.id === context.messageId
       && message.toolCalls.some(call => call.toolName === name && call.status === 'completed'))) {
       throw new ToolInputIssue('本轮插件包已保存，请查看已有结果。');

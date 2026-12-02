@@ -1,6 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
 
 const require = createRequire(import.meta.url);
@@ -13,6 +15,16 @@ const clientPackages = [
   'client-ui-layout', 'client-ui-renderer', 'client-ui-session',
   'client-ui-session-status', 'client-ui-settings', 'client-ui-sidebar', 'client-ui-theme', 'client-ui-workspace',
 ];
+// Only bundled, fixed assets are reachable on the authenticated plugin origin.
+const cadAssets = new Map([
+  ['/drawer-cad/cad-worker.js', ['./plugin-panel-client/cad-worker.js', 'text/javascript']],
+  ['/drawer-cad/rhino-mesh.js', ['./plugin-panel-client/rhino-mesh.js', 'text/javascript']],
+  ['/drawer-cad/rhino3dm.js', ['./node_modules/rhino3dm/rhino3dm.min.js', 'text/javascript']],
+  ['/drawer-cad/rhino3dm.wasm', ['./node_modules/rhino3dm/rhino3dm.wasm', 'application/wasm']],
+  ['/drawer-cad/earcut.js', ['./node_modules/earcut/dist/earcut.min.js', 'text/javascript']],
+  ['/drawer-cad/occt-import-js.js', ['./node_modules/occt-import-js/dist/occt-import-js.js', 'text/javascript']],
+  ['/drawer-cad/occt-import-js.wasm', ['./node_modules/occt-import-js/dist/occt-import-js.wasm', 'application/wasm']],
+]);
 const launchPath = '/drawer-plugin-launch';
 const catalogPath = '/drawer-plugin-catalog';
 const draftPath = '/drawer-plugin-chat-draft';
@@ -105,6 +117,16 @@ export function createPluginPanels(overlay) {
       }
       if (!authenticated(request.headers)) {
         response.writeHead(401).end();
+        return;
+      }
+      const cadAsset = cadAssets.get(url.pathname);
+      if (cadAsset && request.method === 'GET') {
+        try {
+          const body = await readFile(join(dirname(fileURLToPath(import.meta.url)), cadAsset[0]));
+          response.writeHead(200, { 'Content-Type': cadAsset[1] }).end(body);
+        } catch {
+          response.writeHead(503).end('STEP reader unavailable');
+        }
         return;
       }
       if (['/__dsh_images/settings', '/__dsh_images/models', '/__dsh_images/catalog'].includes(url.pathname)) {

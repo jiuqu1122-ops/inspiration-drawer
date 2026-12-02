@@ -8,7 +8,12 @@ import { parseDrawerExtension } from './drawer-extensions.mjs';
 
 const outputFolder = 'dsh-plugins';
 const packageName = /^[a-z0-9][a-z0-9-]{1,47}$/u;
-const version = '0.1.0';
+function packageVersion(draft) {
+  const previous = draft.panel?.revisionOf;
+  if (!previous) return '0.1.0';
+  const [major, minor, patch] = previous.split('.');
+  return [major, minor, Number(patch)+1].join('.');
+}
 const preparedDrafts = new Map();
 const validId = value => typeof value === 'string' && !!value.trim()
   && value.length <= 300 && !/[\u0000-\u001f\u007f]/u.test(value);
@@ -31,9 +36,10 @@ function validateDraft(draft) {
     throw new Error('工作区模块声明必须指向本插件的页面。');
   }
   if (panel !== undefined && (!panel || typeof panel !== 'object' || Array.isArray(panel)
-    || Object.keys(panel).some(key => key !== 'title' && key !== 'source')
+    || Object.keys(panel).some(key => !['title','source','revisionOf'].includes(key))
+    || (panel.revisionOf !== undefined && (typeof panel.revisionOf !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(panel.revisionOf)))
     || !hasText(panel.title, 180) || panel.title.length > 60
-    || !hasText(panel.source, 64_000) || !/^function\s+Panel\s*\(/u.test(panel.source.trim()))) {
+    || !hasText(panel.source, 128_000) || !/^function\s+Panel\s*\(/u.test(panel.source.trim()))) {
     throw new Error('插件界面需要标题和完整的 Panel 函数。');
   }
 }
@@ -41,7 +47,10 @@ function validateDraft(draft) {
 function syntaxIssue(section, diagnostic, message) {
   const line = /^(?:panel\.js|\[stdin\]):(\d+)$/m.exec(diagnostic)?.[1];
   const detail = /^SyntaxError: ([^\r\n]+)/m.exec(diagnostic)?.[1] || message;
-  return { section, ...(line && { line: Number(line) }), message: detail.slice(0, 300) };
+  const rows = diagnostic.split(/\r?\n/);
+  const caret = rows[2]?.indexOf('^') ?? -1;
+  const excerpt = line && caret >= 0 ? rows[1]?.slice(Math.max(0, caret - 80), caret + 80) : undefined;
+  return { section, ...(line && { line: Number(line) }), ...(excerpt && { column: caret + 1, excerpt }), message: detail.slice(0, 300) };
 }
 
 function checkSyntax(source) {
@@ -114,6 +123,11 @@ const panelStyles = `
 }
 `;
 
+// A declaration may legally be followed by a semicolon. The bundle embeds it as an expression.
+function panelExpression(source) {
+  return source.replace(/;\s*$/u, '');
+}
+
 function createPanelClient(draft) {
   const id = JSON.stringify('drawer-authored-' + draft.name);
   const title = JSON.stringify(draft.panel.title.trim());
@@ -121,8 +135,21 @@ function createPanelClient(draft) {
   id: ${JSON.stringify(draft.name)},
   factory(require) {
     const React = require('react');
+    class PanelBoundary extends React.Component {
+      state = { error: null };
+      static getDerivedStateFromError(error) {
+        return { error: String(error?.message || error || '未知界面错误').slice(0, 500) };
+      }
+      render() {
+        if (!this.state.error) return this.props.children;
+        return React.createElement('div', { role: 'alert' },
+          React.createElement('p', null, '插件界面未能完成本次操作。' + this.state.error),
+          React.createElement('button', { type: 'button', 'data-drawer-action': 'secondary',
+            onClick: () => this.setState({ error: null }) }, '重新打开面板'));
+      }
+    }
     const Panel = (
-${draft.panel.source}
+${panelExpression(draft.panel.source)}
     );
     return {
       inject: ['slots', 'uiWorkspace'],
@@ -134,7 +161,7 @@ ${draft.panel.source}
         };
         const view = () => React.createElement('div', { 'data-drawer-authored-panel': '' },
           React.createElement('style', null, ${JSON.stringify(panelStyles)}),
-          React.createElement(Panel, { React, openChatDraft }));
+          React.createElement(PanelBoundary, null, React.createElement(Panel, { React, openChatDraft })));
         const icon = () => React.createElement('span', { 'aria-hidden': true }, '◇');
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: ${id}, label: ${title},
@@ -147,7 +174,7 @@ ${draft.panel.source}
 `;
 }
 
-function createArchive(draft) {
+function createArchive(draft, version) {
   const manifest = {
     name: draft.name, version, description: draft.description.trim(), type: 'module', main: './index.mjs',
     dsh: { bundle: { patch: './cordis.patch.yml' } },
@@ -215,7 +242,7 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
   const key = approvalKey(request);
   const digest = createHash('sha256').update(JSON.stringify([
     root, draft.name, draft.description, draft.source ?? null, draft.readme ?? null,
-    draft.panel?.title ?? null, draft.panel?.source ?? null, draft.drawer ?? null,
+    draft.panel?.title ?? null, draft.panel?.source ?? null, draft.panel?.revisionOf ?? null, draft.drawer ?? null,
   ])).digest('hex');
   pruneApprovals();
   const pending = preparedDrafts.get(key);
@@ -228,13 +255,20 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
       if (draft.panel) {
         // Parse the same parenthesized function embedded in the generated client.
         // Starting it on line one keeps diagnostics relative to the supplied source.
-        try { new Script(`(${draft.panel.source}\n)`, { filename: 'panel.js' }); }
+        try { new Script(`(${panelExpression(draft.panel.source)}\n)`, { filename: 'panel.js' }); }
         catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           return { prepared: false, repair: syntaxIssue('panel', error.stack || '', error.message) };
         }
       }
-      preparedDrafts.set(key, { digest, deadline: Date.now() + 300_000, approved: false });
+      let replay;
+      if (draft.panel && /(?:onPointerMove|onMouseMove|['"]canvas['"])/.test(draft.panel.source)) {
+        const { replayPluginPanel } = await import('./plugin-panel-replay.mjs');
+        replay = await replayPluginPanel({ source: draft.panel.source }, { signal });
+        if (!replay.passed) return { prepared: false, repair: { section: 'panel', line: replay.line,
+          message: '隔离复测在「' + replay.failedStep + '」失败。' + replay.message + (replay.excerpt ? '\n' + replay.excerpt : '') } };
+      }
+      preparedDrafts.set(key, { digest, replay, deadline: Date.now() + 300_000, approved: false });
     }
     return { prepared: true };
   }
@@ -246,9 +280,10 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
   await verifyDirectory(output);
   const archiveId = createHash('sha256').update(conversationKey).update('\0').update(messageId).update('\0').update(callId).digest('hex').slice(0, 20);
   const target = join(output, archiveId);
+  const version = packageVersion(draft);
   const name = `${draft.name}-${version}.tgz`;
   const path = join(target, name);
-  const archive = createArchive(draft);
+  const archive = createArchive(draft, version);
   signal.throwIfAborted();
 
   const acquired = await mkdir(target).then(() => true, error => {
@@ -276,6 +311,7 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
   }
   return {
     saved: true, name: draft.name, version, installSpec: `file:${path}`,
+    ...(pending.replay?.passed && { testedSteps: pending.replay.steps }),
     ...(draft.panel && { panelTitle: draft.panel.title.trim() }),
     files: [{ id: `plugin-draft-${archiveId}`, name, path, format: 'tgz', size: archive.length }],
   };

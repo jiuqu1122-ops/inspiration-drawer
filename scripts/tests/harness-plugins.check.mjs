@@ -205,6 +205,18 @@ test('loads an installed client bundle in the embedded plugin surface and withdr
   assert.match(html, /__DSH_BOOT__/);
   assert.match(html, /drawer-plugin-panel-fixture/);
   assert.match(html, /drawer-plugin-panel-client/);
+  for (const [asset, type] of [
+    ['cad-worker.js', 'text/javascript'], ['rhino-mesh.js', 'text/javascript'], ['earcut.js', 'text/javascript'],
+    ['rhino3dm.js', 'text/javascript'], ['occt-import-js.js', 'text/javascript'],
+    ['rhino3dm.wasm', 'application/wasm'], ['occt-import-js.wasm', 'application/wasm'],
+  ]) {
+    const path = '/drawer-cad/' + asset;
+    assert.equal((await fetch(new URL(path, origin))).status, 401);
+    const response = await get(path);
+    assert.equal(response.status, 200, asset);
+    assert.equal(response.headers.get('content-type'), type);
+    if (asset.endsWith('.wasm')) assert.deepEqual([...new Uint8Array(await response.arrayBuffer()).slice(0, 4)], [0, 97, 115, 109]);
+  }
   assert.match(html, /"owner":false/);
   const assetPath = html.match(new RegExp(`plugins/\\?\\?${name}/client\\.js&rev=[a-f0-9]+`))?.[0];
   assert(assetPath, 'the DSH loader published a client asset URL');
@@ -220,7 +232,7 @@ test('loads an installed client bundle in the embedded plugin surface and withdr
   assert.equal((await reportCatalog('https://outside.example', report)).status, 403);
   assert.equal((await reportCatalog(origin, { entries: [{ id: 'bad id', title: 'bad' }] })).status, 400);
   assert.equal((await reportCatalog(origin, report)).status, 204);
-  assert.deepEqual(await call('plugin_ui_catalog'), report);
+  assert.deepEqual(await call('plugin_ui_catalog'), { ...report, themes: [] });
   await call('bundle_enable', { name, enabled: false });
   assert.doesNotMatch(await (await get('/')).text(), /drawer-plugin-panel-fixture/);
   assert.equal((await get(assetPath)).status, 404);

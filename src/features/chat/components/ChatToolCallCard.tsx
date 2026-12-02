@@ -1,3 +1,4 @@
+import { toolFailureReason } from '../model/chatFailureReason';
 import { CREATE_DSH_PLUGIN } from '../tools/chatPluginDraft';
 import { Ban, Check, ChevronDown, Clock3, LoaderCircle, Minus, Pause, Square, SquareTerminal } from 'lucide-react';
 import { useId, useState } from 'react';
@@ -184,6 +185,7 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
       {note && <span className="chat-tool-receipt__note" aria-live={batch || psd ? 'polite' : undefined}>{note}</span>}
       <ChevronDown size={12} strokeWidth={1.5} aria-hidden="true" className="chat-tool-receipt__chevron" />
     </button>
+    {attempted && <p className="chat-tool-receipt__reason">{toolFailureReason(call)}</p>}
     {viewport && <ChatRhinoStepPreview call={call} />}
     {call.status === 'awaiting-approval' && call.toolName.startsWith('rhino_native_') && (
       <div className="chat-tool__approval">

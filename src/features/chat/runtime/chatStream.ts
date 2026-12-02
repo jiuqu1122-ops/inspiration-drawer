@@ -116,6 +116,22 @@ export const isChatModelBusyError = (error: unknown) => {
     || /模型繁忙|UPSTREAM_INVALID_RESPONSE|MODEL_ROUTE_NOT_AVAILABLE|provider_(?:request_failed|unavailable|stream_interrupted|invalid_response)/i.test(text));
 };
 
+// Translate recorded transport facts without exposing the provider's private routing details.
+export function publicModelFailure(error: unknown) {
+  const raw = String(error instanceof Error ? error.message : error || '');
+  const code = /\bHTTP(?:\/[\d.]+)?[\s:]+([45]\d{2})\b/i.exec(raw)?.[1];
+  if (code === '413') return '模型服务拒绝了过大的请求（HTTP 413）。';
+  if (code === '429') return '模型服务限制了请求频率或额度（HTTP 429）。';
+  if (code === '401' || code === '403') return '模型服务未授权这次请求（HTTP ' + code + '）。';
+  if (code === '408' || code === '504' || /timeout|timed\s*out|超时/i.test(raw)) return '等待模型服务响应超时。';
+  if (code) return '模型服务返回 HTTP ' + code + '，本次请求没有取得可用回复。';
+  if (/invalid[_ ](?:provider receipt|response)|UPSTREAM_INVALID_RESPONSE/i.test(raw)) return '模型回复未通过格式校验，无法继续执行。';
+  if (/MODEL_ROUTE_NOT_AVAILABLE/i.test(raw)) return '所选模型目前没有可用渠道。';
+  if (/stream_interrupted/i.test(raw)) return '模型回复传输中断，未收到完整内容。';
+  if (raw.trim() === CHAT_MODEL_BUSY) return CHAT_MODEL_BUSY;
+  return '模型服务未返回可用回复，服务端没有提供更具体的原因。';
+}
+
 export const isRecoverableChatRequestError = (error: unknown) => {
   const text = String(error instanceof Error ? error.message : error || '');
   if (/MODEL_FALLBACK_EXHAUSTED/i.test(text)) return false;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { win32 as path } from 'node:path';
@@ -13,6 +13,7 @@ const maxOutput = 24 * 1024 * 1024;
 const maxImages = 4;
 const maxImageBytes = 4 * 1024 * 1024;
 const maxFiles = 4;
+const maxExecutableBytes = 512 * 1024 * 1024;
 const tools = ['present', 'office_convert', 'office_recalculate', 'office_render'];
 const packages = Object.freeze({
   'dsh-tool-present': [version, () => requireHost('@deepseek-ai/dsh-tool-present/package.json'), () => import('@deepseek-ai/dsh-tool-present')],
@@ -26,7 +27,7 @@ const packages = Object.freeze({
     () => import('koffi')],
 });
 const deliverableExtensions = new Set(['.doc', '.docx', '.odt', '.xls', '.xlsx', '.ods', '.ppt', '.pptx', '.odp',
-  '.pdf', '.txt', '.csv', '.md', '.png', '.jpg', '.jpeg', '.webp']);
+  '.exe', '.pdf', '.txt', '.csv', '.md', '.png', '.jpg', '.jpeg', '.webp']);
 const deviceName = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu;
 let bindings;
 let running = 0;
@@ -285,34 +286,57 @@ async function execute(request, workspace, scope, productId, signal) {
   let outputDir;
   let ctx;
   let scratch;
-  let remaining = maxOutput;
+  let remaining = name === 'present' && args.files.some(file => path.extname(file.path).toLowerCase() === '.exe')
+    ? maxExecutableBytes : maxOutput;
   let complete = false;
   try {
-    const save = async (name, data) => {
+    const writeArtifact = async (name, size, write) => {
       signal.throwIfAborted();
-      if (!validPart(name) || !data.length || data.length > remaining) throw new Error('Invalid or oversized Office output.');
+      if (!validPart(name) || !size || size > remaining) throw new Error('Invalid or oversized output file.');
       outputDir ??= await mkdtemp(path.join(scope, 'artifact-'));
       const artifactDirectory = path.join(outputDir, randomUUID());
       const file = path.join(artifactDirectory, name);
-      await withPath(artifactDirectory, signal, true, () => writeFile(file, data, { flag: 'wx', mode: 0o600, signal }), true);
-      remaining -= data.length;
-      const artifact = { path: file, name, bytes: data.length };
+      await withPath(artifactDirectory, signal, true, () => write(file), true);
+      remaining -= size;
+      const artifact = { path: file, name, bytes: size };
       outputs.push(artifact);
       return artifact;
     };
+    const save = (name, data) => writeArtifact(name, data.length, file => writeFile(file, data, { flag: 'wx', mode: 0o600, signal }));
     const readEntry = async input => {
       if (resolved.has(input)) return resolved.get(input);
       const absolute = scopedPath(input, workspace, scope);
-      if (name === 'present' && !deliverableExtensions.has(path.extname(absolute).toLowerCase())) throw pathUnavailable();
-      const isPrivate = isArtifact(scope, absolute);
-      const data = await snapshot(absolute, name === 'present' ? Math.min(maxInput, remaining) : maxInput, signal);
       let deliveredPath = absolute;
+      let data, size;
       if (name === 'present') {
-        // Snapshot project deliveries so delayed UI opens cannot follow a newly swapped project path.
-        if (!isPrivate) deliveredPath = (await save(path.basename(absolute), data)).path;
-        else remaining -= data.length;
+        const ext = path.extname(absolute).toLowerCase();
+        // Keep the scoped source handle locked throughout the copy. EXEs can be much larger than Office inputs.
+        size = await withPath(absolute, signal, false, async (os, handle, length) => {
+          if (!deliverableExtensions.has(ext)) throw new Error('当前不支持将此类型作为聊天文件交付。');
+          const limit = Math.min(remaining, ext === '.exe' ? maxExecutableBytes : maxInput);
+          if (!length || length > limit) throw new Error('文件为空或超过本次文件卡容量限制。');
+          if (isArtifact(scope, absolute)) remaining -= length;
+          else {
+            const output = await writeArtifact(path.basename(absolute), length, async file => {
+              const dest = await open(file, 'wx', 0o600);
+              try {
+                for (let copied = 0; copied < length;) {
+                  signal.throwIfAborted();
+                  const chunk = await os.read(handle, Math.min(length - copied, 1024 * 1024));
+                  await dest.writeFile(chunk);
+                  copied += chunk.length;
+                }
+              } finally { await dest.close(); }
+            });
+            deliveredPath = output.path;
+          }
+          return length;
+        });
+      } else {
+        data = await snapshot(absolute, maxInput, signal);
+        size = data.length;
       }
-      const entry = { displayPath: absolute, deliveredPath, data, info: { type: 'file', size: data.length, version: randomUUID() } };
+      const entry = { displayPath: absolute, deliveredPath, data, info: { type: 'file', size, version: randomUUID() } };
       resolved.set(input, entry);
       return entry;
     };

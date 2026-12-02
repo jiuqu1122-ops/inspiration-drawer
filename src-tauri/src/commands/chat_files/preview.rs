@@ -120,7 +120,7 @@ fn is_office_folder(value: &str) -> bool {
     })
 }
 
-fn is_office_name(parts: &[&str]) -> bool {
+pub(super) fn is_office_name(parts: &[&str]) -> bool {
     match parts {
         [folder, uuid, _name] => is_office_folder(folder) && is_uuid_v4(uuid),
         // An earlier Office host kept the UUID and display name in one component.

@@ -1,3 +1,4 @@
+import { toolFailureReason } from '../model/chatFailureReason';
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
 import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
@@ -23,6 +24,38 @@ export function isInternalPluginRepair(call: ChatToolCall) {
   return result?.kind === PLUGIN_DRAFT_REPAIR || (call.toolName === CREATE_DSH_PLUGIN
     && typeof result?.error === 'string' && legacySyntaxError.test(result.error));
 }
+export function latestRejectedPluginDraft(calls: readonly ChatToolCall[]) {
+  const last = [...calls].reverse().find(call => call.toolName === CREATE_DSH_PLUGIN);
+  return last && isInternalPluginRepair(last) ? last : undefined;
+}
+
+// A few compatible providers return a named, empty call followed by an unnamed
+// argument object. Keep it as data. A fresh, explicitly named call must claim
+// the draft and pass the ordinary validation, confirmation and persistence path.
+export function detachedPluginDraft(calls: readonly ChatToolCall[]) {
+  const tail = calls[calls.length - 1];
+  const header = calls[calls.length - 2];
+  if (!tail || !header || tail.messageId !== header.messageId || header.toolName !== CREATE_DSH_PLUGIN
+    || tail.toolName !== 'tool' || ![tail, header].every(c => c.status === 'pending' || c.status === 'error')) return;
+  const round = /^dsh-r(\d+)-t2-/.exec(tail.id)?.[1];
+  if (!round || !header.id.startsWith('dsh-r' + round + '-t1-') || header.argumentsJson.trim() !== '{}') return;
+  const args = parseChatToolResult(tail.argumentsJson);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return;
+  try { validateChatPluginDraft(args as Record<string, unknown>); } catch { return; }
+  return tail;
+}
+
+export function rejectedPluginMessage(call: ChatToolCall) {
+  return '插件包未生成。' + toolFailureReason(call);
+}
+
+// Keep the full draft as data so a repair does not have to reconstruct the plugin from a summary.
+export function pluginRepairContext(call: ChatToolCall) {
+  const draft = parseChatToolResult(call.argumentsJson);
+  const diagnosis = toolFailureReason(call);
+  return JSON.stringify({ diagnosis, draft }).slice(0, 150_000);
+}
+
 const packageName = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const callbackName = /^[a-z][\w-]{0,63}$/i;
 const callbackToolField = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' };
@@ -31,7 +64,7 @@ export const chatPluginDraftTool = {
   type: 'function' as const,
   function: {
     name: CREATE_DSH_PLUGIN,
-    description: 'Propose a new installable plugin for 灵感抽屉 using its DeepSeek Harness runtime. Use only when the user wants the plugin built and 灵感抽屉 is established as its host by the latest request or relevant conversation. If the host is unclear, ask before proposing a bundle. For a reference-based panel, first inspect the supplied screenshots or call read_ui_design_guidance with the supplied website address. Implement the requested regions, states and interactions before packaging. A valid package is not proof of visual or functional testing. Use complete code: panel for an embedded page or visual controls, source for tools callable from Chat, or both. The host chooses the destination and lets the user save the package or save and install it from the same confirmation. Use the actual receipt to report the outcome.',
+    description: 'Propose a new installable plugin for 灵感抽屉 using its DeepSeek Harness runtime. Use only when the user wants the plugin built and 灵感抽屉 is established as its host by the latest request or relevant conversation. If the host is unclear, ask before proposing a bundle. For a reference-based panel, first inspect the supplied screenshots or call read_ui_design_guidance with the supplied website address. For a complex panel, discover stage_plugin_panel and submit short sections across separate model rounds, then reference the assembled code using panel.source="@staged-panel:N". Implement the requested regions, states and interactions before packaging. A valid package is not proof of visual or functional testing. Use complete code: panel for an embedded page or visual controls, source for tools callable from Chat, or both. The host chooses the destination and lets the user save the package or save and install it from the same confirmation. Use the actual receipt to report the outcome.',
     parameters: {
       type: 'object', additionalProperties: false,
       required: ['name', 'description'],
@@ -41,10 +74,10 @@ export const chatPluginDraftTool = {
         source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Optional host-side JavaScript ESM for Chat tools. Export const inject = ["tools"] and export function apply(ctx). Register with ctx.tools.register({name,description,parameters,output,execute}); parameters are field schemas, output has a schema and render(_args,value) returning text blocks. No external dependencies or Markdown fences.' },
         panel: {
           type: 'object', additionalProperties: false, required: ['title', 'source'],
-          description: 'Optional embedded plugin page. The host registers the sidebar entry and page.',
+          description: 'Optional embedded plugin page. The host automatically registers the sidebar entry and page. For an ordinary embedded panel use only name, description and panel. Omit drawer and the root version field. Read real input content when implementing file import.',
           properties: {
             title: { type: 'string', minLength: 1, maxLength: 60, description: 'The short visible name for the plugin sidebar and page.' },
-            source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences or trailing semicolon. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
+            source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. For a CAD panel with a working OBJ mesh importer, use a single file input accepting .obj (and .stl if implemented). The host adds .stp/.step and Rhino .3dm selection and hands the panel a triangulated millimeter OBJ. Use its actual faces in the viewer and section. For pointer interactions, copy coordinates and the current drag state before scheduling React state updates; releasing the pointer clears the ref. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
           },
         },
         readme: { type: 'string', minLength: 1, maxLength: 2400, description: 'Optional Markdown explaining the input, behavior, example and expected output.' },
@@ -88,10 +121,11 @@ const validText = (value: unknown, length: number, bytes: number): value is stri
 
 function validateDrawerDeclaration(value: unknown, panelId: string | undefined) {
   if (value === undefined) return undefined;
-  const invalid = () => new ChatPluginDraftRepairError({ section: 'draft', message: '请使用有效的原生插件入口和回调声明。' });
+  const invalid = (message = '请使用有效的原生插件入口和回调声明。') => new ChatPluginDraftRepairError({ section: 'draft', message });
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
   const { version, observeTool, reviewTool, entries = [], chatStatus, themeViews, workbenchModules, desktopChat, moduleApi = [], ...extra } = value as Record<string, unknown>;
-  if (version !== 1 || Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
+  if (version !== 1) throw invalid('原生扩展版本字段须为 drawer.version（值为 1）。普通插件页面只需 name、description、panel，侧栏入口由宿主自动注册。');
+  if (Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
     || [observeTool, reviewTool].some(tool => tool !== undefined && (typeof tool !== 'string' || !callbackName.test(tool)))) throw invalid();
   const seen = new Set<string>();
   const checked = entries.map((entry): NativePluginEntry => {
@@ -101,7 +135,9 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
       || !validText(label, 50, 200) || !['sidebar', 'composer', 'menu', 'rail'].includes(placement)) throw invalid();
     seen.add(id);
     if (panel !== undefined) {
-      if (placement !== 'rail' || !panelId || panel !== panelId || prompt !== undefined) throw invalid();
+      if (placement !== 'rail' || !panelId || panel !== panelId || prompt !== undefined) {
+        throw invalid('指向页面的入口必须使用 placement="rail"，panel 须为 drawer-authored- 加包名。普通页面可直接省略 drawer。');
+      }
       return { id, label: label.trim(), placement, panel: panelId };
     }
     if (!validText(prompt, 1200, 4800)) throw invalid();
@@ -143,27 +179,49 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
 export function validateChatPluginDraft(args: Record<string, unknown>) {
   const { name, description, source, readme, panel } = args;
   const authoredPanel = typeof name === 'string' && panel !== undefined ? 'drawer-authored-' + name : undefined;
+  const invalid = (message: string) => new ChatPluginDraftRepairError({ section: 'draft', message });
+  const unknown = Object.keys(args).filter(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key));
+  if (unknown.length) throw invalid('不支持的插件字段 ' + unknown.join('、').slice(0, 100)
+    + (unknown.includes('version') ? '。包版本由宿主填写。普通页面只需 name、description、panel，省略 version 和 drawer。' : '。'));
   const drawer = validateDrawerDeclaration(args.drawer, authoredPanel);
-  if (Object.keys(args).some(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key))
-    || typeof name !== 'string' || !packageName.test(name)
-    || !validText(description, 300, 900) || (source !== undefined && !validText(source, 32000, 64000))
-    || (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews) || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length))
-    || (readme !== undefined && !validText(readme, 2400, 8000))) throw new ChatPluginDraftRepairError({ section: 'draft', message: '请提供合法的包名、用途和完整的工具或界面源码。只使用工具声明中的字段并遵守长度限制。' });
-  let checkedPanel: { title: string; source: string } | undefined;
+  if (typeof name !== 'string' || !packageName.test(name)) throw invalid('包名需为 2 至 48 位小写字母、数字或连字符，以字母或数字开头。');
+  if (!validText(description, 300, 900)) throw invalid('请填写插件用途，最多 300 个字符、900 字节。');
+  if (source !== undefined && !validText(source, 32000, 64000)) throw invalid('工具源码须为非空文本，最多 32000 个字符、64000 字节。');
+  if (source === undefined && ((panel === undefined && !drawer?.entries.length && !drawer?.chatStatus && !drawer?.themeViews)
+    || drawer?.observeTool || drawer?.reviewTool || drawer?.desktopChat || drawer?.moduleApi?.length)) throw invalid('草稿缺少实现。提供界面 panel 或工具源码 source，原生回调和模块接口需要 source。');
+  if (readme !== undefined && !validText(readme, 2400, 8000)) throw invalid('插件说明须为非空文本，最多 2400 个字符、8000 字节。');
+  let checkedPanel: { title: string; source: string; revisionOf?: string } | undefined;
   if (panel !== undefined) {
     if (!panel || typeof panel !== 'object' || Array.isArray(panel)) {
       throw new ChatPluginDraftRepairError({ section: 'panel', message: 'panel 必须是包含 title 和 source 的对象。' });
     }
-    const { title, source: panelSource } = panel as Record<string, unknown>;
-    if (Object.keys(panel).some(key => key !== 'title' && key !== 'source')
-      || !validText(title, 60, 180) || !validText(panelSource, 32000, 64000)
-      || !/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
+    const { title, source: panelSource, revisionOf } = panel as Record<string, unknown>;
+    if (Object.keys(panel).some(key => !['title','source','revisionOf'].includes(key))
+      || (revisionOf !== undefined && (typeof revisionOf !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(revisionOf)))
+      || !validText(title, 60, 180)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面仅支持 title 和 source，标题需为 1 至 60 个字符。' });
+    if (!validText(panelSource, 96000, 128000)) throw new ChatPluginDraftRepairError({ section: 'panel', message: '界面源码须为非空文本，最多 96000 个字符、128000 字节。' });
+    if (!/^function\s+Panel\s*\(/u.test(panelSource.trim())) {
       throw new ChatPluginDraftRepairError({ section: 'panel', message: '请提供标题和完整的 function Panel(...) 主体。去掉 JSX、模块导入和 Markdown 代码围栏。' });
     }
-    checkedPanel = { title, source: panelSource };
+    checkedPanel = { title, source: panelSource, ...(typeof revisionOf === 'string' && { revisionOf }) };
   }
   return { name, description, ...(source !== undefined && { source }), ...(readme !== undefined && { readme }),
     ...(checkedPanel && { panel: checkedPanel }), ...(drawer && { drawer }) };
+}
+
+// Catch a metadata-only file picker before presenting it as a working importer.
+// Where a reader, decoder or host-side implementation exists, its behavior needs a real file test.
+export function checkPluginFileImport(draft: ReturnType<typeof validateChatPluginDraft>, request: string) {
+  const panel = draft.panel?.source;
+  if (!panel || draft.source || !/(?:导入|读取|解析|import|load).{0,50}(?:模型|几何|网格|mesh|model|OBJ|STL)/iu.test(request)) return;
+  const explicitlyNeedsGeometry = /变形|偏差|剖面|截面|形变|deform|cross.section/iu.test(request);
+  const describedLimitation = /(?:未(?:将|把)|不(?:会)?(?:将|把)).{0,20}(?:网格|几何|顶点).{0,20}(?:变形|计算|剖面)|(?:未(?:实现|使用)|不支持).{0,8}(?:网格变形|网格剖切)|(?:变形|剖面).{0,12}(?:不使用|不读取|不依赖).{0,12}(?:网格|顶点|几何)/iu.test(panel);
+  if (explicitlyNeedsGeometry && describedLimitation) throw new ChatPluginDraftRepairError({ section: 'panel',
+    message: '草稿说明了导入的网格没有参与用户要求的运算。保留输入的顶点与面，用其坐标计算预测形状和真实截面。保留对物理精度的说明。' });
+  const metadataPicker = /\.files\b/.test(panel) && /\.(?:name|size)\b/.test(panel);
+  const handlesFileContent = /\b(?:FileReader(?:Sync)?|Response|FormData|Worker|createObjectURL|arrayBuffer|readAs\w+|createImageBitmap|fetch|postMessage)\b|\.(?:text|stream|bytes|slice|load\w*|parse\w*|decode\w*)\s*\(/u.test(panel);
+  if (metadataPicker && !handlesFileContent) throw new ChatPluginDraftRepairError({ section: 'panel',
+    message: '文件选择器只展示了文件信息，未发现读取模型内容的实现。读取文件中的真实几何，让视图、计算和剖面随导入的网格更新。' });
 }
 
 export async function getChatPluginDraftWorkspace(conversationId: string) {
@@ -233,7 +291,7 @@ export function describeSavedChatPlugin(call: ChatToolCall) {
 
 export function isChatPluginArchive(file: ChatGeneratedFile) {
   const archiveId = /^plugin-draft-([a-f0-9]{20})$/u.exec(file.id)?.[1];
-  return Boolean(archiveId && file.format === 'tgz' && /^[a-z0-9][a-z0-9-]{1,47}-0\.1\.0\.tgz$/u.test(file.name)
+  return Boolean(archiveId && file.format === 'tgz' && /^[a-z0-9][a-z0-9-]{1,47}-\d+\.\d+\.\d+\.tgz$/u.test(file.name)
     && /^[A-Za-z]:[\\/]/u.test(file.path) && file.path.replace(/\\/g, '/').endsWith(`/dsh-plugins/${archiveId}/${file.name}`));
 }
 
@@ -262,7 +320,9 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
   const draft = validateChatPluginDraft(args);
   const receipt = await callPluginDraft<ChatPluginDraftReceipt>('plugin_draft_create', draft, approvedPluginDraftRoot, context);
   const file = receipt?.files?.[0];
-  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== '0.1.0' || receipt.files?.length !== 1
+  const previous = draft.panel?.revisionOf?.split('.');
+  const expectedVersion = previous ? [previous[0], previous[1], Number(previous[2]) + 1].join('.') : '0.1.0';
+  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== expectedVersion || receipt.files?.length !== 1
     || receipt.panelTitle !== draft.panel?.title.trim()
     || file?.name !== `${receipt.name}-${receipt.version}.tgz` || file.format !== 'tgz'
     || typeof file.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(file.path)

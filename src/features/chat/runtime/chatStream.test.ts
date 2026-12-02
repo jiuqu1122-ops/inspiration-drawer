@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
-import { acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion, requestHarnessCompletion } from './chatStream';
+import { publicModelFailure, acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion, requestHarnessCompletion } from './chatStream';
 import { MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 
 describe('normalized Chat stream events', () => {
@@ -62,6 +62,13 @@ describe('Chat request recovery', () => {
     expect(requestCalls).toHaveLength(2);
     expect(requestCalls.map(call => call[1].request.requestId)).toEqual(['request-1', 'request-1']);
     expect(invoke).toHaveBeenCalledWith('agent_ack_wallet_task', { requestId: 'request-1' });
+  });
+
+  it('retains upstream failure categories without exposing private routing diagnostics', () => {
+    expect(publicModelFailure('Agent 渠道请求失败 HTTP 400 /internal?token=private')).toBe('模型服务返回 HTTP 400，本次请求没有取得可用回复。');
+    expect(publicModelFailure('HTTP 429')).toContain('限制');
+    expect(publicModelFailure('invalid provider receipt')).toContain('格式校验');
+    expect(publicModelFailure('provider_stream_interrupted')).toContain('传输中断');
   });
 
   it('does not retry permanent request errors', async () => {

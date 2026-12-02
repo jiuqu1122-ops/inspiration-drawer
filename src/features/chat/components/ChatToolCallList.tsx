@@ -1,7 +1,7 @@
 import { Check, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
 import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
-import { isInternalPluginRepair } from '../tools/chatPluginDraft';
+import { isInternalPluginRepair, latestRejectedPluginDraft } from '../tools/chatPluginDraft';
 import { isPluginAdaptationPreflight } from '../tools/chatDrawerAdaptation';
 import { isProjectPluginReview } from '../tools/chatProjectPluginEvents';
 import { ChatToolCallCard } from './ChatToolCallCard';
@@ -13,8 +13,9 @@ function internalTraceCall(call: ChatToolCall) {
     && typeof (parseChatToolResult(call.resultJson ?? '') as { reusedUnsupportedPageCallId?: unknown } | null)?.reusedUnsupportedPageCallId === 'string';
 }
 
-export function visibleTraceCalls(calls: ChatToolCall[]) {
-  return calls.filter(call => call.toolName !== CHAT_TASK_PLAN_TOOL && !internalTraceCall(call) && !(call.toolName === 'batch_image_operation' && (call.status === 'awaiting-approval' || call.status === 'declined')));
+export function visibleTraceCalls(calls: ChatToolCall[], terminal = false) {
+  const rejected = terminal && latestRejectedPluginDraft(calls);
+  return calls.filter(call => call === rejected || call.toolName !== CHAT_TASK_PLAN_TOOL && !internalTraceCall(call) && !(call.toolName === 'batch_image_operation' && (call.status === 'awaiting-approval' || call.status === 'declined')));
 }
 const statusLabel = { completed: '已完成', cancelled: '已停止', pending: '准备中', running: '进行中', 'awaiting-approval': '等待确认' };
 
@@ -33,7 +34,7 @@ export function ChatToolCallList({ message, previewsOnly = false }: { message: C
   const hiddenSteps = new Set(message.toolCalls.filter(internalTraceCall)
     .map(call => `${message.id}:thinking:tool-${call.id}`));
   const steps = previewsOnly ? [] : (message.thinkingSteps ?? []).filter(step => step.type !== 'progress' && !hiddenSteps.has(step.id));
-  const visibleCalls = visibleTraceCalls(message.toolCalls);
+  const visibleCalls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
   const calls = previewsOnly ? visibleCalls.filter(call => rhinoStepPreviewCount(call) > 0) : visibleCalls;
   const hasSummaries = steps.some(step => step.id.startsWith(`${message.id}:thinking:model-summary-`));
   const events = [

@@ -773,9 +773,9 @@ pub fn chat_copy_generated_file(
     let office_delivery = fs::canonicalize(office_root).is_ok_and(|root| {
         let Ok(relative) = source.strip_prefix(root) else { return false; };
         let parts = relative.components().map(|value| value.as_os_str().to_str().unwrap_or_default()).collect::<Vec<_>>();
-        matches!(parts.as_slice(), [scope, folder, name]
+        matches!(parts.as_slice(), [scope, artifact @ ..]
             if scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
-                && folder.starts_with("artifact-") && !name.is_empty())
+                && preview::is_office_name(artifact))
     });
     if !source.is_file() || !(source.starts_with(&resolved_root) || office_delivery) {
         return Err("只能另存由 AI Chat 生成的文件".to_string());
