@@ -74,7 +74,7 @@ export const chatPluginDraftTool = {
         source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Optional host-side JavaScript ESM for Chat tools. Export const inject = ["tools"] and export function apply(ctx). Register with ctx.tools.register({name,description,parameters,output,execute}); parameters are field schemas, output has a schema and render(_args,value) returning text blocks. No external dependencies or Markdown fences.' },
         panel: {
           type: 'object', additionalProperties: false, required: ['title', 'source'],
-          description: 'Optional embedded plugin page. The host registers the sidebar entry and page.',
+          description: 'Optional embedded plugin page. The host automatically registers the sidebar entry and page. For an ordinary embedded panel use only name, description and panel. Omit drawer and the root version field. Read real input content when implementing file import.',
           properties: {
             title: { type: 'string', minLength: 1, maxLength: 60, description: 'The short visible name for the plugin sidebar and page.' },
             source: { type: 'string', minLength: 1, maxLength: 96000, description: 'Complete standalone function Panel({ React, openChatDraft }) { ... } using React.createElement and React hooks. No JSX, imports, module exports, Markdown fences. Use var(--drawer-panel-bg), workspace, surface, text, muted, border, hover and radius with the same --drawer-panel- prefix. These adapt to the host theme. Use data-drawer-action="primary" or "secondary" on buttons and data-drawer-control on inputs to get host styles. Never hardcode light backgrounds or text colors for the app chrome. User-selected swatch colors may render as given. openChatDraft(prompt) opens an unsent Drawer chat draft.' },
@@ -121,10 +121,11 @@ const validText = (value: unknown, length: number, bytes: number): value is stri
 
 function validateDrawerDeclaration(value: unknown, panelId: string | undefined) {
   if (value === undefined) return undefined;
-  const invalid = () => new ChatPluginDraftRepairError({ section: 'draft', message: '请使用有效的原生插件入口和回调声明。' });
+  const invalid = (message = '请使用有效的原生插件入口和回调声明。') => new ChatPluginDraftRepairError({ section: 'draft', message });
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
   const { version, observeTool, reviewTool, entries = [], chatStatus, themeViews, workbenchModules, desktopChat, moduleApi = [], ...extra } = value as Record<string, unknown>;
-  if (version !== 1 || Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
+  if (version !== 1) throw invalid('原生扩展版本字段须为 drawer.version（值为 1）。普通插件页面只需 name、description、panel，侧栏入口由宿主自动注册。');
+  if (Object.keys(extra).length || !Array.isArray(entries) || entries.length > 8
     || [observeTool, reviewTool].some(tool => tool !== undefined && (typeof tool !== 'string' || !callbackName.test(tool)))) throw invalid();
   const seen = new Set<string>();
   const checked = entries.map((entry): NativePluginEntry => {
@@ -134,7 +135,9 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
       || !validText(label, 50, 200) || !['sidebar', 'composer', 'menu', 'rail'].includes(placement)) throw invalid();
     seen.add(id);
     if (panel !== undefined) {
-      if (placement !== 'rail' || !panelId || panel !== panelId || prompt !== undefined) throw invalid();
+      if (placement !== 'rail' || !panelId || panel !== panelId || prompt !== undefined) {
+        throw invalid('指向页面的入口必须使用 placement="rail"，panel 须为 drawer-authored- 加包名。普通页面可直接省略 drawer。');
+      }
       return { id, label: label.trim(), placement, panel: panelId };
     }
     if (!validText(prompt, 1200, 4800)) throw invalid();
@@ -176,10 +179,11 @@ function validateDrawerDeclaration(value: unknown, panelId: string | undefined) 
 export function validateChatPluginDraft(args: Record<string, unknown>) {
   const { name, description, source, readme, panel } = args;
   const authoredPanel = typeof name === 'string' && panel !== undefined ? 'drawer-authored-' + name : undefined;
-  const drawer = validateDrawerDeclaration(args.drawer, authoredPanel);
   const invalid = (message: string) => new ChatPluginDraftRepairError({ section: 'draft', message });
   const unknown = Object.keys(args).filter(key => !['name', 'description', 'source', 'readme', 'panel', 'drawer'].includes(key));
-  if (unknown.length) throw invalid('不支持的插件字段 ' + unknown.join('、').slice(0, 100));
+  if (unknown.length) throw invalid('不支持的插件字段 ' + unknown.join('、').slice(0, 100)
+    + (unknown.includes('version') ? '。包版本由宿主填写。普通页面只需 name、description、panel，省略 version 和 drawer。' : '。'));
+  const drawer = validateDrawerDeclaration(args.drawer, authoredPanel);
   if (typeof name !== 'string' || !packageName.test(name)) throw invalid('包名需为 2 至 48 位小写字母、数字或连字符，以字母或数字开头。');
   if (!validText(description, 300, 900)) throw invalid('请填写插件用途，最多 300 个字符、900 字节。');
   if (source !== undefined && !validText(source, 32000, 64000)) throw invalid('工具源码须为非空文本，最多 32000 个字符、64000 字节。');
@@ -202,6 +206,17 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
   }
   return { name, description, ...(source !== undefined && { source }), ...(readme !== undefined && { readme }),
     ...(checkedPanel && { panel: checkedPanel }), ...(drawer && { drawer }) };
+}
+
+// Catch a metadata-only file picker before presenting it as a working importer.
+// Where a reader, decoder or host-side implementation exists, its behavior needs a real file test.
+export function checkPluginFileImport(draft: ReturnType<typeof validateChatPluginDraft>, request: string) {
+  const panel = draft.panel?.source;
+  if (!panel || draft.source || !/(?:导入|读取|解析|import|load).{0,50}(?:模型|几何|网格|mesh|model|OBJ|STL)/iu.test(request)) return;
+  const metadataPicker = /\.files\b/.test(panel) && /\.(?:name|size)\b/.test(panel);
+  const handlesFileContent = /\b(?:FileReader(?:Sync)?|Response|FormData|Worker|createObjectURL|arrayBuffer|readAs\w+|createImageBitmap|fetch|postMessage)\b|\.(?:text|stream|bytes|slice|load\w*|parse\w*|decode\w*)\s*\(/u.test(panel);
+  if (metadataPicker && !handlesFileContent) throw new ChatPluginDraftRepairError({ section: 'panel',
+    message: '文件选择器只展示了文件信息，未发现读取模型内容的实现。读取文件中的真实几何，让视图、计算和剖面随导入的网格更新。' });
 }
 
 export async function getChatPluginDraftWorkspace(conversationId: string) {

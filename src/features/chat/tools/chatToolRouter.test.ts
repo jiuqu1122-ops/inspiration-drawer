@@ -1,7 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import { checkPluginFileImport, validateChatPluginDraft } from './chatPluginDraft';
 import { routeChatToolCall } from './chatToolRouter';
 
 describe('Chat tool router', () => {
+  it('distinguishes imported geometry from a filename and size display', () => {
+    const src = 'function Panel(e){ const file=e.target.files[0]; return file.name + file.size; }';
+    const draft = { name: 'mesh-preview', description: 'Viewer', panel: { title: 'Viewer', source: src } };
+    expect(() => checkPluginFileImport(draft, '导入箱壳 3D 模型推演')).toThrow('未发现读取模型内容');
+    expect(() => checkPluginFileImport(draft, '列出文件名称和大小')).not.toThrow();
+    expect(() => checkPluginFileImport({ ...draft, panel: { ...draft.panel, source: src.replace('file.name + file.size', 'file.arrayBuffer()') } }, '导入网格模型')).not.toThrow();
+    expect(() => validateChatPluginDraft({ ...draft, version: 1, drawer: { entries: [] } })).toThrow('普通页面只需');
+  });
+
   it.each([
     '\u5e2e\u6211\u751f\u6210\u4e00\u6bb5\u56fe\u7247\u63d0\u793a\u8bcd',
     'Write an image-generation prompt for a product render',
