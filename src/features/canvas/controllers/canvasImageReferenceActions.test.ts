@@ -209,7 +209,7 @@ function referenceRunScenario(capabilities: AiModelCapabilities, savedCapabiliti
     publishLocalAiInputs: vi.fn(async sources => ({ urls: sources, shareIds: [] })), stopTemporaryReferenceShares: vi.fn(async () => {}),
   };
   type PrepareReferences = Parameters<typeof runCanvasAiGeneratorTargetImpl>[0]['getCanvasImageInputsForNode'];
-  const prepare = vi.fn<PrepareReferences>((target, mode = 'stable', delivery = 'auto', items = state.ref.current, format = 'any', preference = 'cloudflared-first', portable = false, provider) => (
+  const prepare = vi.fn<PrepareReferences>((target, mode = 'stable', delivery = 'auto', items = state.ref.current, format = 'any', preference = 'hosted-first', portable = false, provider) => (
     getCanvasImageInputsForNodeImpl(inputContext, target, mode, delivery, items, format, preference, portable, provider)
   ));
   const context = { ...state.context, activeCanvasIdRef: { current: 'canvas' }, canvasesRef: { current: [] },

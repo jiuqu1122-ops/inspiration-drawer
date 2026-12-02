@@ -10,7 +10,14 @@ export type PresentationDesignSkill =
 export type PresentationDesignPlan = { skill: PresentationDesignSkill; title: string; guidance: string[]; preferredLayouts: string[] };
 const categories = [
   { skill: 'product-research', pattern: /(?:调研|研究|竞品|用户研究|行业分析).{0,40}(?:产品|工业设计|工业品|设备|硬件|消费品)|(?:产品|工业设计|工业品|设备|汽车|硬件|消费品).{0,40}(?:调研|研究|竞品)/i,
-    guidance: ['围绕真实研究问题讲述：结论 → 证据与来源 → 竞品比较 → 用户/场景 → 设计机会 → 建议。', '产品图和 AI 图只作视觉参考；竞品特征、材料参数和市场数据必须有来源，无来源就标注待验证。', '优先安排 insight、comparison、process、image-right、grid；不要把搜索摘要逐段复制成页面。'] },
+    guidance: [
+      '围绕真实研究问题讲述：结论 → 证据与来源 → 竞品比较 → 用户/场景 → 设计机会 → 建议。产品参数、工艺与市场数据注明来源；把图中可见的特征与设计推断分开。',
+      '对于可自由定风格的产品形态与材料调研，优先使用 designPreset=material-atlas，theme=warm、designStyle=editorial。用标准 cover 配题名、图片和可选副题。封面主图可裁切取景，需展示完整轮廓的案例用 image-left/image-right。发现、对照、分类和步骤分别用 insight、comparison、grid 和 process，由软件依内容编排。已有品牌或指定模板时选 designPreset=none，明确的自定义画布保持原样。',
+      '形态、工艺或材料调研可采用产品设计样册的编排。封面只呈现一次题名，搭配一张能看清轮廓或质感的案例主图。按原图比例预留约半页到三分之二页宽，白底产品图可与白底页面衔接。用户已有模板时沿用模板。',
+      '样册保留稳定的页边距和标题基线，用材料本色作底、深色排正文，强调色只标记要比较的细节。画布可先按页宽约 6% 留边，标题从 32–40 pt、正文从 18–22 pt 试排；文字拥挤时先精简或拆分论点。',
+      '案例页让照片回答标题中的问题。例如用全景交代编面在产品的哪个部位，再用对应细节说明孔距、编向或收边；可用两张已取得的原图做同尺度对照。每张图紧邻一句可从图上核对的观察，只给需要识别的部位加标注。',
+      '按证据选版式：实物差异用并排照片，材料或使用条件用标签与说明逐行对齐，打样步骤用 process。相邻的分类页若传达同一层信息，优先合并；页面只放一项判断和关键依据，长出处与补充解释放 notes。只有文字时，可用原生剖面或结构示意解释已有证据。',
+    ] },
   { skill: 'comparison', pattern: /(?:比较|对比|选型|评估).{0,35}(?:方案|产品|供应商|竞品|版本|方向|配置)|(?:compare|comparison|versus|vs\.)/i,
     guidance: ['先建立相同评价维度，再并列呈现差异、权衡和选择条件。', '只有来源支持的参数进入表格或数字页；缺失值写待确认，不填猜测数字。', '结构化双方案用 comparison，多项目用 grid，不把两段长文伪装成比较。'] },
   { skill: 'executive-brief', pattern: /(?:汇报|经营|季度|月度|年度|复盘|董事会|管理层|决策|执行摘要|业绩)/i,
@@ -116,6 +123,15 @@ const storyArcs: Record<PresentationDesignSkill, StoryBeat[]> = {
   ],
 };
 
+// Native PPTX adaptations. Upstream revisions and MIT notices ship in
+// public/third-party-notices/presentation-design.txt.
+const presentationAestheticGuidance = [
+  '先确定底色、主次文字色，以及强调色的用途，例如突出关键数据或结论。每页先选出首要焦点，再用字号、位置和留白安排阅读顺序。装饰避开标题、正文和图注。',
+  '用户的模板、品牌和风格要求优先。需要自定方向时，可选择瑞士网格（对齐、非对称、少量强调色）、纸本编辑（暖底、深色文字、宽边距）或高对比发布会构图（深浅分区、大标题、单一主视觉）。以现有 theme、designStyle 和 canvas 表达，整套沿用同一视觉方向，根据页面任务变化构图。',
+  '并列对比采用同一尺度与基线，明确先后用单向连线，组成关系用分组或局部标注。图注紧贴对应照片；图内标签须完整落在可见图像内且与背景对比充足。用支持的原生图元实现。',
+  '交付前只读标题，确认能串出内容主线。能预览时检查缩略图上的首要焦点，再按正常阅读尺寸核对图注归属、对比度、文字重叠和边距。有数值的对比检查单位、比例和来源。',
+];
+
 const makeStoryboardGuidance = (skill: PresentationDesignSkill, count: number) => {
   const arc = storyArcs[skill];
   const beats = count === 1
@@ -134,9 +150,12 @@ const makeStoryboardGuidance = (skill: PresentationDesignSkill, count: number) =
     });
   return `内容节拍建议（${count} 页；只约束叙事任务，不是固定模板）：${beats.map((beat, i) => `${i + 1}.${beat.objective}`).join('；')}。根据本页素材和全篇视觉方向自行选择不同 layout；可合并、替换或调整节奏，但保留关键证据与结论。`;
 };
+const selectCategory = (brief: string) => categories.find(entry => entry.pattern.test(brief));
+export const isProductResearchBrief = (brief: string) => selectCategory(brief)?.skill === 'product-research';
+
 export const planPresentationDesign = (brief: string): PresentationDesignPlan => {
   const text = brief.trim();
-  const selected = categories.find(entry => entry.pattern.test(text)) || {
+  const selected = selectCategory(text) || {
     skill: 'general-story' as const,
     guidance: ['将材料整理成面向目标受众的清晰故事：背景/问题 → 关键发现 → 可执行结论。', '只展示简短支持信息，避免长段落与仅换标题的重复页面。', '根据内容交替选择 insight、comparison、process、image-right、grid 和简短 content。'],
   };
@@ -161,7 +180,7 @@ export const planPresentationDesign = (brief: string): PresentationDesignPlan =>
       '调研中先查案例名称与官方原始页，再按缺失的比较项或相反例证补查。用已读正文记录每项事实对应的机构、具体页链接、时间或单位；把 URL 放在该页备注，可见页只保留简短署名。对涉及外观、材质或应用的个案，通过 collect_web_images 从相应案例页取得原图，确认主体和出处，按图的形状排一张大图配短注。没有真实图片 ID 时，不选择 image-left/image-right；改用 insight、statement 或可编辑原生示意图。elements 按每页实际构图与安全区域安放，不固定在封面右侧，不遮挡标题、正文和来源。',
       '每份输出都必须填写 theme 和 designStyle；用户本轮风格/品牌/颜色要求优先。未指定时按本次内容重新选择 editorial、technical、minimal、cinematic、brutalist、soft 或 custom，并配套选择 light/dark/warm/mono/vivid/pastel 与协调的强调色；不要固定回退到同一套蓝白 editorial。逐页至少填写 layout、title；有洞见时填写 takeaway，有比较/步骤/分类时使用 items，图示需要时填写 elements。不要省略 layout 让 writer 猜版式；指标没有来源时改用 insight，不要编造数字。',
       '先在内部规划每页一个独立任务和支持证据，再生成页面；不同类型页面采用真正不同的视觉结构。',
-      '视觉系统在整套内一致，但封面、洞见、证据、比较、流程和收尾的构图可以显著不同；按本次视觉方向使用字体层级、留白、图片裁切、色块、边线和图形语汇，不要只通过换主题色伪装风格变化，也不要每页套同一标题+列表模板。',
+      ...presentationAestheticGuidance,
       '设计类调研优先用真实附件或获准的 AI 概念图；没有视觉素材时仍用原生矢量构图建立层级，不能退化为重复白底文字页。不编造来源、数字、产品外观或引用。',
       '整套采用连贯的 typography/配色/图元系统，但不要每页重复同一条色线、页眉、底线和白底文字框。需要突破固定标题位置或封面构图时选 canvas：全部可见内容使用 text/rect/ellipse/line 图元，title 仅为页名且须由 text 图元显示，渲染器不再叠加标题或页码；不要混用模板正文与 items。canvas 可用 imageAttachmentId + imageFrame 指定原图的页内位置和面积。',
       '先写清观众在每一页要看出的差异，据此选择每页 layout。可比较的量用相同单位、基线和尺度，必要时用原生色条或条形图；区分预测、观察和设计建议。形态与工艺用原图的整体和细节，配色用面积和相邻色展示比例。对照产品或作品细节时用 canvasImages 在同一张 canvas 摆放多张独立照片与简短图注。单图页让主视觉占足空间，以原图的留白定标题位置。全篇维持稳定的字体和对齐线，结论页与证据页改变节奏。',

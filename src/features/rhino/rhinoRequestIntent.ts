@@ -14,7 +14,7 @@ export function requestedRhinoMajor(text: string): 8 | 9 | undefined {
   const request = rhinoUserRequest(text).replace(
     /(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi, '',
   );
-  const versions = new Set(Array.from(request.matchAll(/(?:\brhino\s*|犀牛\s*)([89])(?!\d)/gi), match => match[1]));
+  const versions = new Set(Array.from(request.matchAll(/(?:\brhino?\s*|犀牛\s*)([89])(?!\d)/gi), match => match[1]));
   if (versions.size !== 1) return undefined;
   return versions.has('9') ? 9 : 8;
 }
@@ -22,7 +22,7 @@ export function requestedRhinoMajor(text: string): 8 | 9 | undefined {
 /** Canvas Chat needs a write intent and a CAD target before connecting to Rhino. */
 export function namesRhinoTarget(text: string) {
   const request = rhinoUserRequest(text).replace(/(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi, '');
-  return /\brhino(?:ceros)?(?:\s*[89])?\b|犀牛|\bgrasshopper\b/i.test(request);
+  return /\brhino(?:ceros)?(?:\s*[89])?\b|\brhin\s*[89]\b|犀牛|\bgrasshopper\b/i.test(request);
 }
 
 export function isCanvasRhinoModelingRequest(text: string, followsModeling = false) {

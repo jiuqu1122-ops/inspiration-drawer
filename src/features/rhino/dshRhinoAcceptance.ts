@@ -233,7 +233,8 @@ export function buildDshRhinoProductGuidance<T extends {function:{name:string}}>
     tools.some(t => t.function.name === 'web_search') && buildWebSearchTurnInstruction(0,new Date().toLocaleDateString('sv-SE'),{semanticDecision:true}),
     'Within this DSH turn, inspect native receipts before finishing. An uncertain dispatched write permits only read-only inspection. A fresh call ID or a changed script does not authorize another write. Preserve the exact error and verified partial results.',
     turn.hasReferenceImage && RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION,
-    turn.hasReferenceImage && 'After a verified revision, obtain a fresh bound-document viewport. When the next provider request actually includes its pixels and all original references, submit rhino_assess_reference_view alone. Only a host-accepted needs_improvement verdict permits a targeted refinement. Reinspect the new revision.',
+    turn.hasReferenceImage && tools.some(tool => tool.function.name === headless) && 'In the isolated Rhino workspace, use headless_build to complete each requested component, checking its structural receipt before the next write. Capture and review the overall viewport after the initial assembly is in place. Once a visual verdict exists, review each refinement before another.',
+    turn.hasReferenceImage && 'After assembling the requested components or making a refinement, obtain a fresh bound-document viewport. When the next provider request actually includes its pixels and all original references, submit rhino_assess_reference_view alone. Only a host-accepted needs_improvement verdict permits a targeted refinement. Reinspect the new revision.',
   ].filter(Boolean).join('\n');
   return {tools,instructions};
 }
@@ -503,6 +504,11 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
     const graphVerified = graphState && gh2AuditPassed(prior,turn);
     const revision = [...prior].reverse().find(c => structuralProof(turn,c) || (graphVerified && c.id === graphState.latestWriteId));
     if (revision) {
+      // An isolated initial assembly can span multiple verified headless writes.
+      // Live documents and changes after the first visual verdict retain revision-by-revision review.
+      const assemblingHeadless = name === headless && revision.toolName === headless
+        && !prior.some(call => call.toolName === internalReview && call.status === 'completed');
+      if (assemblingHeadless) return allowed;
       const review = reviewAfter(turn, prior, revision);
       const tool = getRhinoNativeTool(name, turn.conversationId);
       const edits = getRhinoVisualFidelityAssessmentState(prior).improvementCount;
@@ -554,7 +560,12 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
   }
   if (call.toolName === GH2_REPAIR_OUTPUTS_TOOL) return advise('重新求解当前 GH2 图，然后重新检查最终输出。',['rhino_native_g2_solve_canvas',GH2_VERIFY_MODEL_TOOL]);
   if (stagedGraph(call) && call.toolName.startsWith('rhino_native_g2_')) return advise('在结束前读取当前文档和输出端口，验收最终几何及预览。',[GH2_VERIFY_MODEL_TOOL]);
-  if (turn.hasReferenceImage && structuralProof(turn,call)) return advise(needsReview,['rhino_review_viewport']);
+  if (turn.hasReferenceImage && structuralProof(turn,call)) {
+    if (call.toolName === headless && !prior.some(previous => previous.toolName === internalReview && previous.status === 'completed')) {
+      return advise('The current write passed structural validation. Continue adding any remaining requested parts. Once all requested components are present, capture a fresh viewport for assembly review.', [headless, 'rhino_review_viewport']);
+    }
+    return advise(needsReview,['rhino_review_viewport']);
+  }
 }
 
 /** Only host-side receipts count. No model text, observations from older turns, retries or tool dispatch. */

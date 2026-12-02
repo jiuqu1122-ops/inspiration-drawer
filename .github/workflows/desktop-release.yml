@@ -109,9 +109,12 @@ jobs:
         run: |
           $base = Join-Path $env:SystemDrive 'Users\Administrator.CH-202205151116\AppData\Local\Inspiration Drawer'
           $installer = (Get-ChildItem dist-updater -Filter '*.exe' -File -ErrorAction Stop).FullName
+          $legacyTunnel = Join-Path $base 'cloudflared.exe'
           foreach ($mode in @('/S', '/S /UPDATE')) {
+            if ($mode -eq '/S /UPDATE') { Set-Content -LiteralPath $legacyTunnel -Value 'Legacy installation fixture' }
             $run = Start-Process -FilePath $installer -ArgumentList "$mode /D=$base" -Wait -PassThru -WindowStyle Hidden
             if ($run.ExitCode) { throw "Installer failed ($mode) with exit code $($run.ExitCode)" }
+            if (Test-Path -LiteralPath $legacyTunnel) { throw "Obsolete tunnel binary present after $mode" }
             $runtime = Join-Path $base 'h'
             $css = 'node_modules\@deepseek-ai\dsh-experimental-cot-translation-bundle\node_modules\@deepseek-ai\dsh-experimental-client-ui-cot-translation\src\client\Translation.module.css'
             if (!(Test-Path -LiteralPath (Join-Path $runtime $css) -PathType Leaf)) { throw 'Incomplete installation of the chat runtime' }

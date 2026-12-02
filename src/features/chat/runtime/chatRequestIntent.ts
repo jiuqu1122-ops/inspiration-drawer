@@ -8,7 +8,7 @@ export type ChatSpecialRoute = 'public-page' | 'embedded-browser' | 'rhino';
 const routeCriteria: Record<ChatSpecialRoute, string> = {
   'public-page': '用户的主要目标是读取或解释公开网页本身的源代码，或继续分析同一页已有的网页证据。即使缺网址，这个目标也可以成立。检查软件包、修复代码、适配插件或以网页为参考交付作品时，使用一般处理流程。',
   'embedded-browser': '用户的主要目标是明确要求在灵感抽屉的内置浏览器中打开或观察网页。讨论浏览器功能、引用一句指令、或把网址和浏览器作为更大交付任务里的手段时，使用一般处理流程。',
-  rhino: '用户的主要目标是实际在绑定的 Rhino 或 Grasshopper 文件中建模，或继续该建模任务。概念讨论、只要代码示例、做界面或参考产品建模用语时，使用一般处理流程。',
+  rhino: '用户需要实际创建或修改可编辑的 CAD 几何、交付独立的 3DM 文件、操作指定的 Rhino 或 Grasshopper 文档，或继续这类建模任务。独立后台建模无需已有文档。若用户指定其他建模软件、只想要渲染图或讨论建模方法，应走一般流程。概念讨论、只要代码示例、做界面或参考产品建模用语时，使用一般处理流程。',
 };
 
 function excerpt(text: string, limit: number) {

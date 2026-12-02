@@ -388,14 +388,17 @@ impl Turns {
                 .ok_or(NOT_PENDING)?;
             let urls = &reply.observation_images;
             if !urls.is_empty() {
-                // Rhino can capture each of four reviewed revisions twice. Desktop keeps its four-image limit.
-                let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino)) {
+                let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino | ObservationTarget::Blender)) {
                     8
                 } else {
                     4
                 };
                 let scoped = match observation {
                     Some(ObservationTarget::Rhino) => fresh_viewport_receipt(&reply.output, urls.len()),
+                    Some(ObservationTarget::Blender) => reply.output["source"] == "blender-render"
+                        && reply.output["imageCount"].as_u64() == Some(urls.len() as u64)
+                        && reply.output["names"].as_array().is_some_and(|names| names.len() == urls.len()
+                            && names.iter().all(Value::is_string)),
                     Some(ObservationTarget::Desktop { app_id, window_id }) => {
                         reply.output["source"] == "desktop" && reply.output["appId"] == app_id
                             && reply.output["windowId"] == window_id && reply.output["screenshotCount"] == 1
@@ -512,11 +515,13 @@ pub async fn desktop_dsh_tool_result(
 
 enum ObservationTarget {
     Rhino,
+    Blender,
     Desktop { app_id: String, window_id: String },
 }
 
 fn observation_target(name: &str, arguments: &str) -> Option<ObservationTarget> {
     if viewport_tool(name) { return Some(ObservationTarget::Rhino); }
+    if name == "blender_review_render" { return Some(ObservationTarget::Blender); }
     if name != "desktop_control" { return None; }
     let args: Value = serde_json::from_str(arguments).ok()?;
     if args["operation"] != "screenshot" { return None; }
@@ -753,26 +758,44 @@ fn has_search_catalog(request: &AgentOpenAiChatRequest) -> bool {
         && request.tools.iter().any(|tool| tool_name(tool) == Some(SEARCH_TOOLS))
 }
 
+// Keep the already-scoped Rhino workflow visible across searches for supporting tools.
+fn baseline_tool(name: &str) -> bool {
+    matches!(name, SEARCH_TOOLS | "rhino_get_context" | "rhino_native_headless_inspect"
+        | "rhino_native_headless_build" | "rhino_native_run_python" | "rhino_native_drawer_subd_build"
+        | "rhino_review_viewport" | "rhino_native_get_viewport_image" | "rhino_assess_reference_view")
+}
+
 // Only successful receipts for search_tools can select definitions from the trusted local catalog.
 fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, messages: &[Value], active: &mut Vec<Value>) {
+    let limit = MAX_WALLET_TOOLS.saturating_sub(catalog.iter()
+        .filter(|tool| tool_name(tool).is_some_and(baseline_tool)).count());
+    let available: HashSet<_> = catalog.iter().filter_map(tool_name).collect();
     let mut selected = Vec::new();
-    let mut searched = false;
+    let mut seen = HashSet::new();
     for call in result.tool_calls.iter().filter(|call| call.name == SEARCH_TOOLS) {
         let output = messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(call.id.as_str()))
             .and_then(|m| m["content"].as_str()).and_then(|text| serde_json::from_str::<Value>(text).ok());
         let Some(rows) = output.as_ref().and_then(|value| value["tools"].as_array()) else { continue };
-        searched = true;
         for name in rows.iter().filter_map(|row| row["name"].as_str()) {
-            if name != SEARCH_TOOLS && selected.len() < MAX_WALLET_TOOLS - 1 && !selected.iter().any(|s| s == name)
-                && catalog.iter().any(|tool| tool_name(tool) == Some(name)) {
+            if !baseline_tool(name) && available.contains(name) && seen.insert(name.to_owned()) {
                 selected.push(name.to_owned());
             }
         }
     }
-    if searched {
-        *active = catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name|
-            name == SEARCH_TOOLS || selected.iter().any(|selected| selected == name))).cloned().collect();
+    if selected.is_empty() {
+        return;
     }
+    // Keep recent discoveries so looking up how to inspect or save doesn't remove the build step.
+    // Active tool order records recency. When full, the newest search results take precedence.
+    for name in active.iter().filter_map(tool_name) {
+        if !baseline_tool(name) && available.contains(name) && seen.insert(name.to_owned()) {
+            selected.push(name.to_owned());
+        }
+    }
+    *active = catalog.iter().filter(|tool| tool_name(tool).is_some_and(baseline_tool)).cloned()
+        .chain(selected.iter().take(limit).filter_map(|name|
+            catalog.iter().find(|tool| tool_name(tool) == Some(name.as_str())).cloned()))
+        .collect();
 }
 
 fn check_history(request: &AgentOpenAiChatRequest) -> Result<(), String> {
@@ -1371,7 +1394,7 @@ where
     // The worker registers the local catalog for native dispatch. Only the active subset goes to the wallet.
     let catalog = if has_search_catalog(&request) {
         let catalog = std::mem::take(&mut request.tools);
-        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool) == Some(SEARCH_TOOLS)).cloned());
+        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool).is_some_and(baseline_tool)).cloned());
         catalog
     } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);

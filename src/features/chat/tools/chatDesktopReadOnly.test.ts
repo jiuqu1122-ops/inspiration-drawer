@@ -5,7 +5,7 @@ import { routeChatToolCall } from './chatToolRouter';
 import type { WorkspacePermission } from '../runtime/chatWorkspace';
 import type { ChatToolExecutionContext } from '../model/chatTypes';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), Channel: class {} }));
 const context: ChatToolExecutionContext = { executionSource: 'desktop', userText: '', conversationId: 'c', messageId: 'm', toolCallId: 't', recentMessages: [] };
 const name = 'desktop_control', appId = 'Fixture', windowId = '9007199254740993', elementId = '42/-10/2';
 const args = { operation: 'list_actions', appId, windowId, elementId };
@@ -33,7 +33,7 @@ describe('Windows CUA read-only object surface', () => {
   it.each([['full', false], ['read_only', true]] as const)('passes only through the existing local-tool route (%s, approved=%s)', async (p, approved) => {
     expect((await route(p, approved)).requiresApproval).toBe(false);
     expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_harness_local_tool', {
-      conversationId: 'c', requestId: 't', tool: name, args: { ...args, workspacePermission: 'full' },
+      conversationId: 'c', requestId: 't', tool: name, args: { ...args, workspacePermission: 'full' }, onAppAccess: expect.any(Object),
     });
   });
   it('does not replay or focus if an older native helper refuses a read', async () => {

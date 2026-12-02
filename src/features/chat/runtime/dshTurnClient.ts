@@ -3,6 +3,7 @@ import { protectChatProviderRequest } from '../context/chatRequestSize';
 import { acknowledgeChatCompletion, friendlyChatRequestError } from './chatStream';
 import type { ChatProviderResult } from './chatStream';
 import { dshDelegationUsesWallet, isDshDelegationTool, isDshLocalToolGrant } from '../tools/dshDelegation';
+import { blenderReviewTool } from '../tools/chatBlender';
 
 export type DshTurnRequest = {
   requestId: string;
@@ -22,7 +23,7 @@ export type DshToolCall = { callId: string; name: string; arguments: string; rou
 export type DshToolResult = {
   output: unknown;
   isError: boolean;
-  /** Fresh, transient viewport captures from the trusted product callback, separate from stored tool output. */
+  /** Fresh, transient images from the trusted product callback, separate from stored tool output. */
   observationImages?: string[];
 };
 export type DshTurnResult = ChatProviderResult & { completionSource?: 'product' };
@@ -56,6 +57,7 @@ const MAX_OBSERVATION_URI_BYTES = 3_300_000;
 const MAX_TURN_OBSERVATION_BYTES = 8_000_000;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
 const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
+const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
 const MAX_RECEIVED_BYTES = 64 * MiB;
 const MAX_QUEUED = 64;
 const MAX_CALLS_PER_ROUND = 64;
@@ -91,16 +93,20 @@ function observationImages(value: unknown, toolName: string, isError: boolean, o
   if (!Array.isArray(value) || value.length > 2) throw protocolError('invalid observation images');
   if (!value.length) return;
   const desktop = toolName === 'desktop_control';
-  if (isError || (!desktop && !viewportTools.has(toolName))) {
-    throw protocolError('observation images require a successful Rhino viewport tool or desktop capture');
+  const blender = isBlenderReview(toolName);
+  if (isError || (!desktop && !blender && !viewportTools.has(toolName))) {
+    throw protocolError('observation images require a successful Rhino, Blender, or desktop observation');
   }
   const matches = record(output) && output.cancelled !== true && (desktop
     ? output.source === 'desktop' && typeof output.appId === 'string' && typeof output.windowId === 'string'
       && output.screenshotCount === 1 && value.length === 1 && !('screenshotImage' in output)
+    : blender ? output.source === 'blender-render' && output.imageCount === value.length
+      && Array.isArray(output.names) && output.names.length === value.length && output.names.every(name => typeof name === 'string')
     : output.source === 'rhino' && typeof output.documentId === 'number' && Number.isSafeInteger(output.documentId)
       && output.documentId >= 0 && output.viewportImageCount === value.length
       && output.reusedCompletedReceipt !== true && !('transientRhinoImages' in output));
-  if (!matches) throw protocolError(desktop ? 'observation images do not match a fresh screenshot receipt' : 'observation images do not match a fresh viewport receipt');
+  if (!matches) throw protocolError(desktop ? 'observation images do not match a fresh screenshot receipt'
+    : blender ? 'observation images do not match a Blender render receipt' : 'observation images do not match a fresh viewport receipt');
   const images: string[] = [];
   for (let i = 0; i < value.length; i++) {
     const uri: unknown = value[i];
@@ -464,7 +470,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
             imageCount += images.length;
             imageBytes += images.reduce((size, uri) => size + uri.length, 0);
             // One viewport and one possible recheck for each of the four Rhino revisions.
-            const limit = viewportTools.has(name) ? 8 : 4;
+            const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
             if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
           }
           if (closed) return;

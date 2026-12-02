@@ -5,7 +5,6 @@ const SERVER_KEYWORDS = [
   'app server',
   'codex server',
   'tunnel',
-  'cloudflared',
   'provider',
   '模型配置',
   '启动服务',

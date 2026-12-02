@@ -820,14 +820,15 @@ export const ChatView = memo(function ChatView({
       files: [...new Map(files.map(item => [item.id, item])).values()],
     };
   }, [runtime.messages, sessionId, showPreview]);
-  const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string }>();
+  const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string; related?: ChatGeneratedMedia[] }>();
   const sentImagePreview = imagePreview?.id.startsWith('attachment:');
   const galleryImages = useMemo(() => sentImagePreview
     ? runtime.messages.filter(message => message.conversationId === sessionId)
       .flatMap(message => message.attachments.filter(item => item.type === 'image' && item.path).map(attachmentGalleryImage))
-    : previewResults.media.filter(item => item.type === 'image'), [sentImagePreview, runtime.messages, sessionId, previewResults.media]);
-  const openImagePreview = useCallback((media: ChatGeneratedMedia) => {
-    setImagePreview({ conversationId: runtime.activeConversationId, id: media.id });
+    : (imagePreview?.related ?? previewResults.media).filter(item => item.type === 'image'),
+    [sentImagePreview, runtime.messages, sessionId, previewResults.media, imagePreview?.related]);
+  const openImagePreview = useCallback((media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => {
+    setImagePreview({ conversationId: runtime.activeConversationId, id: media.id, related });
   }, [runtime.activeConversationId]);
   const updatePreviewWidth = (width: number) => setPreviewWidth(Math.max(32, Math.min(66, width)));
   const newWorkbenchConversation = async (directory?: string, onCreated?: (id: string) => void) => {

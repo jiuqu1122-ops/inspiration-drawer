@@ -22,7 +22,7 @@ export function ChatTurnChanges({ conversationId, requestId, onOpen }: {
   }, [conversationId, requestId]);
   if (!summary?.files.length) return null;
   return <details className="chat-turn-changes"><summary>查看本轮代码变更 · {summary.files.length}{summary.truncated ? '+' : ''} 个文件
-    <span><b className="change-add">+{summary.files.reduce((n, f) => n + f.added, 0)}</b>　<b className="change-delete">−{summary.files.reduce((n, f) => n + f.deleted, 0)}</b></span></summary>
+    <span><b className="change-add">+{summary.files.reduce((n, f) => n + f.added, 0)}</b>&#x3000;<b className="change-delete">−{summary.files.reduce((n, f) => n + f.deleted, 0)}</b></span></summary>
     {!summary.truncated && summary.files.every(file => file.selectable) && <button type="button" disabled={pending} onClick={() => {
       setPending(true); setNotice('');
       void invoke<{ applied: string[]; error?: string }>('desktop_harness_capability', {
@@ -38,7 +38,7 @@ export function ChatTurnChanges({ conversationId, requestId, onOpen }: {
     {summary.truncated && <p>显示前 {summary.files.length} 个文件，增删行数为所列文件合计。</p>}
     {summary.files.map((f, index) => <button key={f.path} type="button" disabled={f.kind !== 'text' || !onOpen}
       onClick={() => onOpen?.({ kind: 'changes', name: f.path, path: requestId, index }, conversationId)}>
-      <span>{f.path}</span><small>{f.kind === 'text' ? `+${f.added}　−${f.deleted}` : f.kind === 'binary' ? '二进制' : '无逐行预览'}</small></button>)}
+      <span>{f.path}</span><small>{f.kind === 'text' ? `+${f.added}\u3000−${f.deleted}` : f.kind === 'binary' ? '二进制' : '无逐行预览'}</small></button>)}
   </details>;
 }
 
@@ -46,7 +46,7 @@ export function ChatDiff({ hunks, children }: { hunks: ChangeHunk[]; children?: 
   return <div className="chat-turn-diff">{hunks.length ? hunks.map((h, i) => {
     let before=h.oldStart, after=h.newStart;
     return <section key={i}>
-    <header>@@ −{h.oldStart}　+{h.newStart} @@{children?.(i)}</header>
+    <header>@@ −{h.oldStart}&#x3000;+{h.newStart} @@{children?.(i)}</header>
     {h.lines.map((line, n) => <pre key={n} data-sign={line[0]}><i>{line[0]==='+' ? '' : before++}</i><i>{line[0]==='-' ? '' : after++}</i>{line}</pre>)}</section>;}) : '文件内容相同或为空'}</div>;
 }
 

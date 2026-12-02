@@ -14,6 +14,7 @@ export const CHAT_PRESENTATION_SCHEMA = {
     subtitle: { type: ['string', 'null'] },
     theme: { type: 'string', enum: [...PRESENTATION_THEMES] },
     designStyle: { type: 'string', enum: [...PRESENTATION_DESIGN_STYLES] },
+    designPreset: { type: ['string', 'null'], enum: ['material-atlas', 'none', null], description: 'material-atlas 为暖色编辑风格的产品研究图册。指定品牌、模板或精确排版时选 none。' },
     accentColor: { type: ['string', 'null'], pattern: '^#[0-9A-Fa-f]{6}$', description: '可选强调色，仅接受 #RRGGBB 十六进制颜色。' },
     slides: {
       type: 'array',
@@ -101,6 +102,7 @@ export const CHAT_PRESENTATION_SCHEMA = {
 };
 
 export const CHAT_PRESENTATION_SYSTEM_RULES = [
+  '提供独立的标题区、正文区和图片区，按左缘或共同基线对齐。普通图文页使用 image-left/image-right 的默认图片区域；自定义 canvas 的图片框不要跨进文字区。流程优先用原生 process 和 items 居中编号。图片要确实说明该页的产品、材料或细节，避免把人物、品牌标志或同一张纹样当作多个产品案例。',
   '排版时让图文沿共同边线排列，图注靠近所指图片，保留清晰的组间留白。文字拥挤时先使用邻近空白扩框，保持标题与正文的字号层级；空间仍不足时在本页重排，正文突出结论，把完整细节保存在该页 notes。遵守指定页数，并继续导出可编辑文件。',
   '用户明确要求制作演示文稿、生成 PPT、PowerPoint、PPTX 或承接前文演示文稿请求要求导出文件时，必须调用 create_file 创建真实、可编辑的 .pptx 文件：format="pptx"，fileName 以 .pptx 结尾，并提供 presentation（title、theme、designStyle、slides；subtitle/accentColor 可选），不要只给大纲、把内容贴在聊天里或伪造下载链接。',
   '先做逐页分镜（storyboard）；检索型任务在分镜前必须先做信息综合：从检索结果中合并重复事实、提炼结论、证据、差异和待验证项，禁止整段复制网页或搜索摘要。根据用户目标、受众、行业和资料决定每页的结论、证据、视觉任务与构图，再填内容；slides 中每页都必须显式填写 layout、title，洞见页用 takeaway，比较/步骤/分类页优先用结构化 items；不要留空 layout 让生成器猜测，也不必把内部计划输出给用户。默认 8–12 页，用户指定页数时遵从，内容少时可更短；不要把少量内容拆成 24 页或用空洞章节凑页数。每次最多请求 40 张幻灯片；每个 slides[i] 应是一张完整的叙事页，不依赖自动分页；每页正文保持短小，证据和细节完整放入 notes，不把半句拆成下一页。有效证据不足时缩短为研究启动稿并说明边界，不硬凑 10 页。最终最多 60 页，不要靠堆积长文规避限制。',

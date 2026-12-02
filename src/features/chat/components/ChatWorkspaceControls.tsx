@@ -94,12 +94,14 @@ export function ChatPermissionPicker({ open, onOpen, permission, onChange, disab
   const current = permissions.find(item => item.value === (planning ? 'read_only' : permission)) ?? permissions[1];
   const CurrentIcon = current.icon;
   return <div className="chat-workspace-picker chat-workspace-permission" ref={popover}>
-    <button type="button" disabled={disabled} aria-label="会话权限" aria-expanded={open} onClick={() => onOpen(!open)}>
+    <button type="button" disabled={disabled} aria-label="会话权限" aria-expanded={open}
+      data-permission={current.value} onClick={() => onOpen(!open)}>
       <CurrentIcon size={14} aria-hidden="true" /><span>{current.label}</span><ChevronDown size={11} />
     </button>
     {open && <div className="chat-workspace-menu">
       {planning && <p>计划模式下仅可查看。选择可修改的权限会退出计划模式。</p>}
       {permissions.map(({ value, label, description, icon: Icon }) => <button type="button" key={value} aria-pressed={current.value === value}
+        data-permission={value}
         onClick={() => { if (current.value !== value) onChange(value); onOpen(false); }}>
         <Icon size={15} aria-hidden="true" />
         <span><strong>{label}</strong><small>{description}</small></span>{current.value === value && <Check size={13} aria-hidden="true" />}

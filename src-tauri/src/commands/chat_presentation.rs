@@ -71,6 +71,10 @@ pub struct ChatPresentationSlide {
     #[serde(default)]
     pub image_frame: Option<PresentationImageFrame>,
     #[serde(default)]
+    pub crop_main_photo: bool,
+    #[serde(default)]
+    pub atlas_typography: bool,
+    #[serde(default)]
     pub canvas_images: Option<Vec<CanvasImage>>,
     #[serde(default)]
     pub image_caption: Option<String>,
@@ -388,6 +392,7 @@ struct Page {
     layout: Layout,
     title: Vec<String>,
     title_pt: u32,
+    title_area: Rect,
     subtitle: Vec<String>,
     subtitle_pt: u32,
     body_pt: u32,
@@ -397,6 +402,7 @@ struct Page {
     right_rect: Rect,
     elements: Vec<PresentationElement>,
     canvas_frames: Vec<PresentationImageFrame>,
+    photo_area: Option<Rect>,
     left: Vec<Block>,
     right: Vec<Block>,
     image_index: Option<usize>,
@@ -419,6 +425,7 @@ struct FittedItemText {
 #[derive(Debug, Clone)]
 struct PlannedItem {
     area: Rect,
+    regions: [ItemTextRegion; 3],
     title: FittedItemText,
     body: FittedItemText,
     value: FittedItemText,
@@ -1099,11 +1106,17 @@ fn paginate(
 
 fn reserve_element_band(mut area: Rect, elements: &[PresentationElement]) -> Rect {
     for element in elements {
-        if element.y < 50.0 { continue; }
         let x = (f64::from(element.x) * SLIDE_W as f64 / 100.0).round() as i64;
         let y = (f64::from(element.y) * SLIDE_H as f64 / 100.0).round() as i64;
         let w = (f64::from(element.width) * SLIDE_W as f64 / 100.0).round() as i64;
-        if x < area.x + area.w && x + w > area.x && y > area.y && y < area.y + area.h {
+        let h = (f64::from(element.height) * SLIDE_H as f64 / 100.0).round() as i64;
+        if x >= area.x + area.w || x + w <= area.x || y >= area.y + area.h || y + h <= area.y {
+            continue;
+        }
+        let width_left = x - area.x - inch(0.22);
+        if element.y < 65.0 && width_left >= inch(5.4) && w >= inch(0.12) {
+            area.w = width_left;
+        } else if element.y >= 50.0 && y > area.y {
             area.h = (y - area.y - inch(0.16)).max(inch(0.4));
         }
     }
@@ -1255,6 +1268,14 @@ fn picture_rect(layout: Layout, caption: bool, has_takeaway: bool) -> Rect {
     }
 }
 
+fn caption_rect(area: Rect) -> Rect {
+    Rect { x: area.x, y: area.y + area.h + inch(0.12), w: area.w, h: inch(0.52) }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x + a.w > b.x && b.x + b.w > a.x && a.y + a.h > b.y && b.y + b.h > a.y
+}
+
 fn takeaway_rect(layout: Layout, has_image: bool) -> Rect {
     if has_image && layout == Layout::ImageLeft {
         return rect(6.95, 5.98, 5.65, 0.72);
@@ -1355,10 +1376,10 @@ fn item_text_regions(layout: Layout, area: Rect, has_value: bool) -> [ItemTextRe
                 region(0.0, 0.8, 0.0, 0.68, 18, 23, 2),
                 ItemTextRegion {
                     area: Rect {
-                        x: area.x + area.w / 2 - inch(0.35),
-                        y: area.y + inch(0.10),
-                        w: inch(0.70),
-                        h: inch(0.45),
+                        x: area.x + area.w / 2 - inch(0.31),
+                        y: area.y + inch(0.02),
+                        w: inch(0.62),
+                        h: inch(0.62),
                     },
                     pt: 13,
                     line_pt: 15,
@@ -1407,6 +1428,22 @@ fn item_text_regions(layout: Layout, area: Rect, has_value: bool) -> [ItemTextRe
         ],
         _ => unreachable!("Item text regions require a structured layout"),
     }
+}
+
+// Three short observations read as a field guide: label at the left and
+// evidence on the same baseline, with room to read two or three lines.
+fn editorial_grid_row(index: usize, subtitle: bool, takeaway: bool) -> (Rect, [ItemTextRegion; 3]) {
+    let top = if subtitle { 3.12 } else { 2.32 };
+    let bottom = if takeaway { 6.25 } else { 6.76 };
+    let step = (bottom - top) / 3.0;
+    let y = top + index as f64 * step;
+    let h = step - 0.14;
+    let area = rect(0.88, y, 11.55, h);
+    let region = |x, w, pt, line_pt| ItemTextRegion {
+        area: rect(x, y, w, h), pt, line_pt,
+        max_lines: (inch(h) / (line_pt * EMU_PER_PT)) as usize,
+    };
+    (area, [region(1.08, 3.42, 22, 28), region(1.08, 3.42, 16, 20), region(4.76, 7.67, 19, 25)])
 }
 
 fn choose_layout(s: &ChatPresentationSlide, index: usize) -> Layout {
@@ -1529,16 +1566,16 @@ fn plan_presentation(
             if plan.pages.len() >= MAX_OUTPUT_SLIDES { return Err(format!("Presentation exceeds {MAX_OUTPUT_SLIDES} output slides")); }
             let background = s.background_color.as_deref().map(normalize_color).transpose()?;
             let ink = accent_ink(background.as_deref().unwrap_or(plan.palette.background));
-            let canvas = canvas::plan_canvas(s, ink);
+            let canvas = canvas::plan_canvas(s, ink, images);
             if let Some(change) = canvas.change {
                 plan.warnings.push(format!("{label}: {change}"));
             }
             plan.pages.push(Page {
                 source, continuation: 0, layout,
-                title: Vec::new(), title_pt: 32, subtitle: Vec::new(), subtitle_pt: 17,
+                title: Vec::new(), title_pt: 32, title_area: rect(0., 0., 0., 0.), subtitle: Vec::new(), subtitle_pt: 17,
                 body_pt: 22, body_line_pt: 28, body_gap_pt: 0,
                 left_rect: rect(0.0, 0.0, 0.0, 0.0), right_rect: rect(0.0, 0.0, 0.0, 0.0),
-                elements: canvas.elements, canvas_frames: canvas.frames, left: Vec::new(), right: Vec::new(),
+                elements: canvas.elements, canvas_frames: canvas.frames, photo_area: None, left: Vec::new(), right: Vec::new(),
                 image_index, caption: Vec::new(), notes: canvas.notes,
                 eyebrow: Vec::new(), takeaway: Vec::new(), items: Vec::new(),
                 background_color: background,
@@ -1567,23 +1604,22 @@ fn plan_presentation(
             plan.warnings.push(format!("{label}: layout changed to image-right to keep the image and all text within separate slide regions"));
             layout = Layout::ImageRight;
         }
-        let title_area = title_rect(layout, has_image);
+        // In the editorial photo layout the default image starts below the
+        // headline. Use that full header band, including on a left-image page.
+        let title_area = if plan.style == DesignStyle::Editorial
+            && matches!(layout, Layout::ImageLeft | Layout::ImageRight)
+            && s.image_frame.is_none() && s.elements.is_empty()
+        {
+            rect(0.82, 0.83, 11.73, 1.15)
+        } else {
+            title_rect(layout, has_image)
+        };
         if title_area.x < 0
             || title_area.y < 0
             || title_area.x + title_area.w > SLIDE_W
             || title_area.y + title_area.h > SLIDE_H
         {
             return Err(format!("{label}: title geometry leaves slide bounds"));
-        }
-        if has_image {
-            let photo = picture_rect(layout, s.image_caption.is_some(), s.takeaway.is_some());
-            if photo.x < 0
-                || photo.y < 0
-                || photo.x + photo.w > SLIDE_W
-                || photo.y + photo.h > SLIDE_H
-            {
-                return Err(format!("{label}: image geometry leaves slide bounds"));
-            }
         }
         let following = layout.continuation(has_image);
         let subtitle = s
@@ -1632,22 +1668,32 @@ fn plan_presentation(
                     }
                 ));
             }
+            let use_rows = layout == Layout::Grid && plan.style == DesignStyle::Editorial
+                && source_items.len() == 3 && s.elements.is_empty()
+                && s.bullets.is_empty()
+                && [&s.body, &s.left_title, &s.left_body, &s.right_title, &s.right_body]
+                    .iter().all(|field| field.as_deref().unwrap_or_default().trim().is_empty())
+                && source_items.iter().all(|item| item.value.as_deref().unwrap_or_default().is_empty()
+                    && item.body.as_deref().is_some_and(|body| !body.trim().is_empty()));
             source_items
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    let area = if layout == Layout::Comparison {
-                        comparison_item_rect(i, has_subtitle, s.body.as_deref().is_some_and(|v| !v.trim().is_empty()) || (!s.bullets.is_empty() && !bullets_promoted), s.takeaway.is_some())
+                    let (area, regions) = if use_rows {
+                        editorial_grid_row(i, has_subtitle, s.takeaway.is_some())
                     } else {
-                        item_rect_with_takeaway(layout, i, source_items.len(), s.takeaway.is_some())
+                        let area = if layout == Layout::Comparison {
+                            let has_summary = s.body.as_deref().is_some_and(|v| !v.trim().is_empty())
+                                || (!s.bullets.is_empty() && !bullets_promoted);
+                            comparison_item_rect(i, has_subtitle, has_summary, s.takeaway.is_some())
+                        } else {
+                            item_rect_with_takeaway(layout, i, source_items.len(), s.takeaway.is_some())
+                        };
+                        (area, item_text_regions(layout, area, item.value.as_deref().is_some_and(|v| !v.is_empty())))
                     };
-                    let [title, value, body] = item_text_regions(
-                        layout,
-                        area,
-                        item.value.as_deref().is_some_and(|v| !v.is_empty()),
-                    );
+                    let [title, value, body] = regions;
                     Ok(PlannedItem {
-                        area,
+                        area, regions,
                         title: fit_item_text(&item.title, title, &format!("{label} item {} title", i + 1))?,
                         body: fit_item_text(item.body.as_deref().unwrap_or(""), body, &format!("{label} item {} body", i + 1))?,
                         value: fit_item_text(item.value.as_deref().unwrap_or(""), value, &format!("{label} item {} value", i + 1))?,
@@ -1663,6 +1709,27 @@ fn plan_presentation(
             plan.warnings.push(format!("{label}: comparison text exceeds the panel; full text is preserved in speaker notes"));
         }
         let mut elements = s.elements.clone();
+        let body_area = body_rect(layout, has_image, has_subtitle, false, s.takeaway.is_some());
+        let mut text_bands = vec![title_area];
+        if s.body.as_deref().is_some_and(|body| !body.trim().is_empty()) || !s.bullets.is_empty() {
+            text_bands.push(body_area);
+        }
+        for element in &mut elements {
+            if !matches!(element.kind.as_str(), "rect" | "line") || element.width > 3.0 || element.height < 3.0 * element.width {
+                continue;
+            }
+            let original_x = element.x;
+            for band in &text_bands {
+                let left = band.x as f32 * 100.0 / SLIDE_W as f32;
+                let top = band.y as f32 * 100.0 / SLIDE_H as f32;
+                let bottom = (band.y + band.h) as f32 * 100.0 / SLIDE_H as f32;
+                if original_x >= left - 1.5 && original_x <= left + 1.5
+                    && element.y < bottom && element.y + element.height > top
+                {
+                    element.x = element.x.min((left - element.width - 1.0).max(0.0));
+                }
+            }
+        }
         if !elements.is_empty() && !matches!(layout, Layout::Cover | Layout::Section) && s.takeaway.is_some() {
             let lower = elements.iter().filter(|e| e.y >= 65.0).collect::<Vec<_>>();
             if !lower.is_empty() {
@@ -1672,7 +1739,7 @@ fn plan_presentation(
                 for element in elements.iter_mut().filter(|e| e.y >= 65.0) { element.y -= shift; }
             }
         }
-        let first_rect = reserve_element_band(body_rect(layout, has_image, has_subtitle, false, s.takeaway.is_some()), &elements);
+        let first_rect = reserve_element_band(body_area, &elements);
         let right_rect = reserve_element_band(body_rect(layout, has_image, has_subtitle, true, s.takeaway.is_some()), &elements);
         let next_rect = body_rect(
             following,
@@ -1777,8 +1844,44 @@ fn plan_presentation(
         if plan.pages.len() + count > MAX_OUTPUT_SLIDES {
             return Err(format!("Presentation exceeds {MAX_OUTPUT_SLIDES} output slides; condense source content"));
         }
-        let caption = if let Some(c) = &s.image_caption {
-            short_text(c, inch(5.7), 14, 2, &format!("{label} imageCaption"))?
+        let photo_area = image_index.map(|idx| {
+            let lane = picture_rect(layout, s.image_caption.is_some(), s.takeaway.is_some());
+            if let Some(frame) = &s.image_frame {
+                let custom = frame.area();
+                let image = &images[&plan.media[idx].id];
+                let picture = contained(custom, image.width, image.height);
+                let caption_ok = s.image_caption.as_deref().is_none_or(|caption| {
+                    caption_rect(custom).y + caption_rect(custom).h <= SLIDE_H - inch(0.45)
+                        && short_text(caption, custom.w, 13, 2, "imageCaption").is_ok()
+                });
+                let mut occupied = vec![title_area];
+                if s.eyebrow.as_deref().is_some_and(|v| !v.trim().is_empty()) { occupied.push(eyebrow_rect(layout)); }
+                if has_subtitle { occupied.push(subtitle_rect(layout, true)); }
+                if left_pages.iter().any(|page| !page.is_empty()) { occupied.push(first_rect); }
+                if right_pages.iter().any(|page| !page.is_empty()) { occupied.push(right_rect); }
+                if s.takeaway.as_deref().is_some_and(|v| !v.trim().is_empty()) { occupied.push(takeaway_rect(layout, true)); }
+                if count == 1 && caption_ok && occupied.iter().all(|&body| {
+                    !rects_overlap(picture, body) && (s.image_caption.is_none() || !rects_overlap(caption_rect(custom), body))
+                }) {
+                    return custom;
+                }
+                plan.warnings.push(format!("{label}: 已调整图片位置，为标题、正文和结论留出独立空间"));
+            }
+            // With an unframed editorial photo, align the caption to the
+            // visible image when it fits there at the normal caption size.
+            if plan.style == DesignStyle::Editorial && s.image_frame.is_none()
+                && matches!(layout, Layout::ImageLeft | Layout::ImageRight)
+            {
+                let image = &images[&plan.media[idx].id];
+                let fitted = contained(lane, image.width, image.height);
+                if s.image_caption.as_deref().is_some_and(|caption| short_text(caption, fitted.w, 13, 2, "imageCaption").is_ok()) {
+                    return fitted;
+                }
+            }
+            lane
+        });
+        let caption = if let (Some(c), Some(area)) = (&s.image_caption, photo_area) {
+            short_text(c, area.w, 13, 2, &format!("{label} imageCaption"))?
         } else {
             Vec::new()
         };
@@ -1786,9 +1889,11 @@ fn plan_presentation(
         let mut right_iter = right_pages.into_iter();
         for continuation in 0..count {
             let this_layout = if continuation == 0 { layout } else { following };
+            let header = if this_layout == layout { title_area } else { title_rect(this_layout, has_image) };
+            let title_area = reserve_element_band(header, &elements);
             let (title, title_pt) = fit_title(
                 &s.title,
-                title_rect(this_layout, has_image),
+                title_area,
                 this_layout.title_pt(),
                 title_max_lines(this_layout),
                 &format!("{label} title"),
@@ -1810,6 +1915,7 @@ fn plan_presentation(
                 layout: this_layout,
                 title,
                 title_pt,
+                title_area,
                 subtitle: subtitle_lines,
                 subtitle_pt,
                 body_pt: fitted_body_pt,
@@ -1819,6 +1925,7 @@ fn plan_presentation(
                 right_rect,
                 elements: elements.clone(),
                 canvas_frames: Vec::new(),
+                photo_area,
                 left: left_iter.next().unwrap_or_default(),
                 right: right_iter.next().unwrap_or_default(),
                 image_index,
@@ -1924,10 +2031,10 @@ fn run_properties(pt: u32, color: &str, bold: bool) -> String {
     format!("<a:rPr lang=\"zh-CN\" altLang=\"en-US\" sz=\"{}\" b=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>{}</a:rPr>", pt * 100, u8::from(bold), font_elements())
 }
 
-fn paragraph(block: &Block, pt: u32, line_pt: i64, color: &str, gap_pt: i64) -> String {
+fn paragraph(block: &Block, pt: u32, line_pt: i64, color: &str, gap_pt: i64, align: &str) -> String {
     let margin = if block.indented { 24 * EMU_PER_PT } else { 0 };
     let indent = if block.bullet { -18 * EMU_PER_PT } else { 0 };
-    let mut s = format!("<a:p><a:pPr marL=\"{margin}\" indent=\"{indent}\" algn=\"l\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:spcAft><a:spcPts val=\"{}\"/></a:spcAft>", line_pt * 100, gap_pt * 100);
+    let mut s = format!("<a:p><a:pPr marL=\"{margin}\" indent=\"{indent}\" algn=\"{align}\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:spcAft><a:spcPts val=\"{}\"/></a:spcAft>", line_pt * 100, gap_pt * 100);
     if block.bullet {
         s.push_str("<a:buFont typeface=\"{FONT}\"/><a:buChar char=\"&#8226;\"/>");
     } else {
@@ -1970,10 +2077,12 @@ fn text_box(
     style: TextStyle<'_>,
     placeholder: Option<&str>,
 ) -> String {
+    let centered = name == "Process marker";
+    let (anchor, align) = if centered { ("ctr", "ctr") } else { ("t", "l") };
     let ph = placeholder
         .map(|kind| format!("<p:ph type=\"{kind}\" idx=\"1\"/>"))
         .unwrap_or_default();
-    let mut s = format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"t\" vertOverflow=\"overflow\" horzOverflow=\"overflow\"><a:noAutofit/></a:bodyPr><a:lstStyle/>", escape(name), xfrm(r));
+    let mut s = format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"{anchor}\" vertOverflow=\"overflow\" horzOverflow=\"overflow\"><a:noAutofit/></a:bodyPr><a:lstStyle/>", escape(name), xfrm(r));
     if blocks.is_empty() {
         s.push_str("<a:p/>");
     }
@@ -1984,6 +2093,7 @@ fn text_box(
             style.line_pt,
             style.color,
             style.gap_pt,
+            align,
         ));
     }
     s.push_str("</p:txBody></p:sp>");
@@ -2015,8 +2125,24 @@ fn contained(box_rect: Rect, width: u32, height: u32) -> Rect {
     }
 }
 
-fn picture(id: u32, relationship: usize, r: Rect, description: &str) -> String {
-    format!("<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"Embedded image\" descr=\"{}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId{relationship}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", escape(description), xfrm(r))
+fn canvas_photo_area(frame: &PresentationImageFrame, image: &PresentationImage, crop: bool) -> Rect {
+    if crop { frame.area() } else { contained(frame.area(), image.width, image.height) }
+}
+
+fn crop_to_frame(area: Rect, image: &PresentationImage) -> String {
+    let frame_ratio = area.w as f64 / area.h as f64;
+    let image_ratio = f64::from(image.width) / f64::from(image.height);
+    let crop = |fraction: f64| ((50_000.0 * (1.0 - fraction)).round() as u32).min(49_999);
+    let (x, y) = if frame_ratio < image_ratio {
+        (crop(frame_ratio / image_ratio), 0)
+    } else {
+        (0, crop(image_ratio / frame_ratio))
+    };
+    format!("<a:srcRect l=\"{x}\" r=\"{x}\" t=\"{y}\" b=\"{y}\"/>")
+}
+
+fn picture(id: u32, relationship: usize, r: Rect, description: &str, crop: &str) -> String {
+    format!("<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"Embedded image\" descr=\"{}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId{relationship}\"/>{crop}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", escape(description), xfrm(r))
 }
 
 fn native_shape(
@@ -2182,21 +2308,7 @@ fn draw_page_motif(out: &mut String, page: &Page, plan: &Plan, palette: &Palette
                 rect(6.52, 2.4, 0.018, 3.15), "rect", palette.rule, None, None));
             *id += 1;
         }
-        Layout::Content => {
-            if plan.style == DesignStyle::Editorial {
-                out.push_str(&native_shape(
-                    *id,
-                    "Editorial content rail",
-                    rect(0.82, 2.96, 0.06, 3.78),
-                    "rect",
-                    accent,
-                    None,
-                    None,
-                ));
-                *id += 1;
-            }
-        }
-        Layout::Grid | Layout::Canvas => {}
+        Layout::Content | Layout::Grid | Layout::Canvas => {}
         Layout::Metrics => {}
         Layout::Process => {
             if page.items.len() > 1 {
@@ -2238,28 +2350,18 @@ fn draw_page_motif(out: &mut String, page: &Page, plan: &Plan, palette: &Palette
             }
         }
         Layout::ImageLeft | Layout::ImageRight => {
-            let photo = picture_rect(
-                page.layout,
-                !page.caption.is_empty(),
-                !page.takeaway.is_empty(),
-            );
-            let pad = inch(0.11);
-            out.push_str(&native_shape(
-                *id,
-                "Image matte",
-                Rect {
-                    x: photo.x - pad,
-                    y: photo.y - pad,
-                    w: photo.w + 2 * pad,
-                    h: photo.h + 2 * pad,
-                },
-                "roundRect",
-                palette.panel_alt,
-                None,
-                Some(palette.rule),
-            ));
-            *id += 1;
-            if matches!(plan.style, DesignStyle::Editorial | DesignStyle::Soft) {
+            if plan.style != DesignStyle::Editorial {
+                let photo = picture_rect(page.layout, !page.caption.is_empty(), !page.takeaway.is_empty());
+                let pad = inch(0.11);
+                out.push_str(&native_shape(
+                    *id,
+                    "Image matte",
+                    Rect { x: photo.x - pad, y: photo.y - pad, w: photo.w + 2 * pad, h: photo.h + 2 * pad },
+                    "roundRect", palette.panel_alt, None, Some(palette.rule),
+                ));
+                *id += 1;
+            }
+            if plan.style == DesignStyle::Soft {
                 let rail = if page.layout == Layout::ImageLeft {
                     6.78
                 } else {
@@ -2294,7 +2396,8 @@ fn draw_page_motif(out: &mut String, page: &Page, plan: &Plan, palette: &Palette
                 out.push_str(&native_shape(
                     *id,
                     "Editorial title accent",
-                    rect(0.82, 0.87, 0.075, 1.28),
+                    Rect { x: page.title_area.x - inch(0.25), y: page.title_area.y,
+                        w: inch(0.055), h: inch(0.48) },
                     "rect",
                     accent,
                     None,
@@ -2327,7 +2430,7 @@ fn item_shapes(page: &Page, plan: &Plan, palette: &Palette, start_id: u32) -> (S
     let mut id = start_id;
     for (index, item) in page.items.iter().enumerate() {
         let area = item.area;
-        let regions = item_text_regions(page.layout, area, !item.value.lines.is_empty());
+        let regions = item.regions;
         match page.layout {
             Layout::Metrics | Layout::Grid => {
                 out.push_str(&native_shape(
@@ -2457,13 +2560,15 @@ fn slide_xml(
         if let Some(idx) = page.image_index {
             let frame = frames.next().expect("planned main canvas image frame");
             let image = &images[&plan.media[idx].id];
-            output.push_str(&picture(2, 2, contained(frame.area(), image.width, image.height), source.image_caption.as_deref().unwrap_or(&source.title)));
+            let area = canvas_photo_area(frame, image, source.crop_main_photo);
+            let crop = if source.crop_main_photo { crop_to_frame(area, image) } else { String::new() };
+            output.push_str(&picture(2, 2, area, source.image_caption.as_deref().unwrap_or(&source.title), &crop));
         }
         for (i, (item, frame)) in source.canvas_images.iter().flatten().zip(frames).enumerate() {
             let image = &images[&item.image_attachment_id];
-            output.push_str(&picture(4 + i as u32, 4 + i, contained(frame.area(), image.width, image.height), item.alt.as_deref().unwrap_or("")));
+            output.push_str(&picture(4 + i as u32, 4 + i, contained(frame.area(), image.width, image.height), item.alt.as_deref().unwrap_or(""), ""));
         }
-        output.push_str(&render_elements(&page.elements, 1000));
+        output.push_str(&super::chat_presentation_graphics::render_canvas_elements(&page.elements, 1000, source.atlas_typography));
         output.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
         return output;
     }
@@ -2557,7 +2662,7 @@ fn slide_xml(
     s.push_str(&text_box(
         id,
         "Title",
-        title_rect(page.layout, has_image),
+        page.title_area,
         &lines_block(&page.title, true),
         TextStyle {
             pt: title_pt,
@@ -2704,24 +2809,18 @@ fn slide_xml(
     }
     if let Some(idx) = page.image_index {
         let image = &images[&plan.media[idx].id];
-        let area = presentation.slides[page.source].image_frame.as_ref().map(PresentationImageFrame::area)
-            .unwrap_or_else(|| picture_rect(page.layout, !page.caption.is_empty(), !page.takeaway.is_empty()));
+        let area = page.photo_area.expect("planned photo lane");
         s.push_str(&picture(
             id, 2,
             contained(area, image.width, image.height),
-            &page.caption.join(" "),
+            &page.caption.join(" "), "",
         ));
         id += 1;
         if !page.caption.is_empty() {
             s.push_str(&text_box(
                 id,
                 "Image caption",
-                Rect {
-                    x: area.x,
-                    y: area.y + area.h + inch(0.12),
-                    w: area.w,
-                    h: inch(0.5),
-                },
+                caption_rect(area),
                 &lines_block(&page.caption, false),
                 TextStyle {
                     pt: 13,
@@ -3668,6 +3767,102 @@ mod tests {
     }
 
     #[test]
+    fn portrait_image_across_the_text_lane_is_repositioned_during_export() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"image-right","title":"织面与产品","body":"保留真实材质和结构",
+            "imageAttachmentId":"photo","imageFrame":{"x":21,"y":0,"width":59,"height":100}
+        })).unwrap()];
+        let (plan, parts) = archive(&p, &HashMap::from([("photo".into(), png())]));
+        let page = &plan.pages[0];
+        let photo = page.photo_area.unwrap();
+        assert!(photo.x > page.left_rect.x + page.left_rect.w);
+        assert!(plan.warnings.iter().any(|warning| warning.contains("已调整图片位置")));
+        verify_package(&parts);
+    }
+
+    #[test]
+    fn statement_title_accent_and_right_diagram_leave_the_reading_lane_clear() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"statement","title":"编织承担多个功能","body":"主判断与右侧图示应该分别占据自己的阅读区。",
+            "elements":[
+                {"kind":"rect","x":6.1,"y":12,"width":0.55,"height":16,"fill":"B96742"},
+                {"kind":"rect","x":60,"y":25,"width":25,"height":50,"fill":"B96742"},
+                {"kind":"line","x":65,"y":30,"width":0,"height":38,"fill":"FFFFFF"}
+            ]
+        })).unwrap()];
+        let (plan, parts) = archive(&p, &HashMap::new());
+        let page = &plan.pages[0];
+        assert!(page.elements[0].x + page.elements[0].width < 5.85);
+        assert!(page.left_rect.x + page.left_rect.w < SLIDE_W * 60 / 100);
+        assert!(part(&parts, "ppt/slides/slide1.xml").contains("prst=\"line\""));
+    }
+
+    #[test]
+    fn canvas_preserves_a_split_cover_and_its_linebroken_heading_during_repair() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"canvas", "title":"编织产品趋势调研", "imageAttachmentId":"photo",
+            "imageFrame":{"x":44,"y":10,"width":45,"height":80},
+            "elements":[{"kind":"text","x":7,"y":27,"width":38,"height":30,
+                "text":"编织产品\n趋势调研","fontSize":40},
+                {"kind":"text","x":7,"y":71,"width":32,"height":10,"text":"家具与配件"}]
+        })).unwrap()];
+        let images = HashMap::from([("photo".into(), png())]);
+        let (plan, _) = archive(&p, &images);
+        let page = &plan.pages[0];
+        assert_eq!(page.canvas_frames[0].width, 45.0);
+        assert_eq!(page.elements[0].font_size, Some(40.0));
+        assert!(page.elements[0].x + page.elements[0].width < 44.0);
+        // A deep collision still needs full reflow. Keep the other copy but
+        // don't emit a second title just because the author added a line break.
+        p.slides[0].elements[0].width = 62.0;
+        let (plan, _) = archive(&p, &images);
+        let page = &plan.pages[0];
+        assert!(page.canvas_frames[0].width < 45.0);
+        let all_text: String = page.elements.iter().filter_map(|e| e.text.as_deref())
+            .flat_map(str::split_whitespace).collect();
+        assert_eq!(all_text.matches("编织产品趋势调研").count(), 1);
+        assert!(all_text.contains("家具与配件"));
+    }
+
+    #[test]
+    fn editorial_grid_rows_share_baselines_and_leave_space_for_the_takeaway() {
+        let mut p = deck();
+        p.design_style = Some("editorial".into());
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"grid","title":"材料比较","subtitle":"实验条件","takeaway":"在同一环境下比较",
+            "items":[{"title":"纸绳","body":"基准样本"},{"title":"藤条","body":"观察收边"},
+                {"title":"竹篾","body":"观察开孔"}]
+        })).unwrap()];
+        let (plan, _) = archive(&p, &HashMap::new());
+        let items = &plan.pages[0].items;
+        assert!(items[0].area.y > subtitle_rect(Layout::Grid, false).y + subtitle_rect(Layout::Grid, false).h);
+        for item in items {
+            let [label, _, evidence] = item.regions;
+            assert_eq!(label.area.y, evidence.area.y);
+            assert!(label.area.x + label.area.w < evidence.area.x);
+            assert!(item.body.pt >= 18);
+        }
+        assert!(items.windows(2).all(|pair| pair[0].area.y + pair[0].area.h < pair[1].area.y));
+        assert!(items[2].area.y + items[2].area.h < takeaway_rect(Layout::Grid, false).y);
+    }
+
+    #[test]
+    fn canvas_reflows_existing_text_that_crosses_an_image_even_when_text_already_fits() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"canvas","title":"编织照片","imageAttachmentId":"photo",
+            "imageFrame":{"x":22,"y":0,"width":57,"height":100},
+            "elements":[{"kind":"text","x":6,"y":16,"width":42,"height":15,"text":"编织照片","fontSize":28}]
+        })).unwrap()];
+        let (plan, _) = archive(&p, &HashMap::from([("photo".into(), png())]));
+        let page = &plan.pages[0];
+        assert!(f64::from(page.elements[0].x + page.elements[0].width) < page.canvas_frames[0].x);
+    }
+
+    #[test]
     fn images_are_contained_and_signature_checked() {
         let mut p = deck();
         p.slides[0].layout = Some("image-right".into());
@@ -3896,6 +4091,30 @@ mod tests {
         assert!(xml.find("<p:pic>").unwrap() < xml.find("Gallery</a:t>").unwrap());
         p.slides[0].image_frame.as_mut().unwrap().width = 70.;
         assert!(plan_presentation(&p, &images).unwrap_err().contains("bounds"));
+    }
+
+    #[test]
+    fn atlas_cover_crops_only_the_main_original_and_sets_display_type() {
+        let mut p = deck();
+        p.slides = vec![serde_json::from_value(serde_json::json!({
+            "layout":"canvas", "title":"Gallery", "atlasTypography":true, "cropMainPhoto":true,
+            "imageAttachmentId":"photo", "imageFrame":{"x":50,"y":0,"width":50,"height":100},
+            "canvasImages":[{"imageAttachmentId":"photo","frame":{"x":0,"y":70,"width":25,"height":25}}],
+            "elements":[{"kind":"text","x":5,"y":10,"width":39,"height":20,"text":"Gallery","fontSize":32,"color":"#111111"}]
+        })).unwrap()];
+        let images = HashMap::from([("photo".into(), png())]);
+        let (plan, parts) = archive(&p, &images);
+        verify_package(&parts);
+        assert_eq!(plan.media.len(), 1);
+        let xml = part(&parts, "ppt/slides/slide1.xml");
+        assert_eq!(xml.matches("<a:srcRect").count(), 1);
+        assert!(xml.contains("<a:srcRect l=\"5556\" r=\"5556\" t=\"0\" b=\"0\"/>"));
+        assert!(xml.contains("SimSun") && xml.contains("Georgia"));
+        p.slides[0].crop_main_photo = false;
+        p.slides[0].atlas_typography = false;
+        let (_, parts) = archive(&p, &images);
+        let xml = part(&parts, "ppt/slides/slide1.xml");
+        assert!(!xml.contains("<a:srcRect") && !xml.contains("SimSun"));
     }
 
     #[test]

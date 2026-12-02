@@ -394,7 +394,10 @@ describe('Chat PPTX file tool', () => {
     expect(slide.type).toBe('object');
     expect(slide.required).toEqual(['title']);
     expect(slide.additionalProperties).toBe(false);
-    expect(Object.keys(presentation.properties!)).toEqual(['title', 'subtitle', 'theme', 'designStyle', 'accentColor', 'slides']);
+    expect(Object.keys(presentation.properties!)).toEqual(['title', 'subtitle', 'theme', 'designStyle', 'designPreset', 'accentColor', 'slides']);
+    expect(presentation.properties!.designPreset).toMatchObject({
+      type: ['string', 'null'], enum: ['material-atlas', 'none', null],
+    });
     expect(Object.keys(slide.properties!)).toEqual([
       'layout', 'title', 'subtitle', 'body', 'bullets', 'leftTitle', 'leftBody',
       'rightTitle', 'rightBody', 'imageAttachmentId', 'imageFrame', 'canvasImages', 'imageCaption', 'notes', 'eyebrow', 'takeaway', 'items', 'backgroundColor', 'elements',

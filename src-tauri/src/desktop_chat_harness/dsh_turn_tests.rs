@@ -1744,8 +1744,8 @@ fn search_catalog_only_bills_discovered_tools_and_accepts_large_local_catalogs()
             let mut result = receipt(&request.request_id, if round <= 2 { &["find"] } else { &[] });
             match round {
                 1 => assert_eq!(names, [SEARCH_TOOLS]),
-                2 => assert_eq!(names, ["inspect", SEARCH_TOOLS]),
-                3 => assert_eq!(names, ["extra_139", SEARCH_TOOLS]),
+                2 => assert_eq!(names, [SEARCH_TOOLS, "inspect"]),
+                3 => assert_eq!(names, [SEARCH_TOOLS, "extra_139", "inspect"]),
                 _ => unreachable!(),
             }
             if let Some(call) = result.tool_calls.first_mut() {
@@ -1776,6 +1776,51 @@ fn search_catalog_only_bills_discovered_tools_and_accepts_large_local_catalogs()
             peer.send(packet("done", 3)).await;
         }).await.unwrap();
     });
+}
+
+#[test]
+fn repeated_skill_searches_preserve_bound_rhino_tools() {
+    let make = |name| json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}});
+    let core = ["rhino_native_headless_build", "rhino_review_viewport", "rhino_assess_reference_view"];
+    let catalog: Vec<_> = [SEARCH_TOOLS, core[0], core[1], core[2], "read_skill", "inspect"]
+        .into_iter().map(make).collect();
+    let mut active: Vec<_> = catalog.iter().filter(|tool| tool_name(tool).is_some_and(baseline_tool)).cloned().collect();
+    let mut result = receipt("rhino-test", &["search"]);
+    result.tool_calls[0].name = SEARCH_TOOLS.into();
+    for (query, expected) in [("read_skill", vec!["read_skill"]), ("inspect", vec!["inspect", "read_skill"])] {
+        let rows = json!({"tools":[{"name":query},{"name":"not_in_catalog"}]});
+        let messages = [json!({"role":"tool","tool_call_id":"search","content":rows.to_string()})];
+        select_search_results(&catalog, &result, &messages, &mut active);
+        let names: Vec<_> = active.iter().filter_map(tool_name).collect();
+        assert_eq!(names, [SEARCH_TOOLS].into_iter().chain(core).chain(expected).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn capped_tool_search_keeps_new_matches_and_ignores_empty_or_unavailable_results() {
+    let make = |name: &str| json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}});
+    let names: Vec<_> = (0..MAX_WALLET_TOOLS).map(|i| format!("tool_{i}")).collect();
+    let mut catalog = vec![make(SEARCH_TOOLS), make("rhino_native_headless_inspect")];
+    catalog.extend(names.iter().map(|name| make(name)));
+    let mut active = catalog[..2].to_vec();
+    let mut result = receipt("rhino-test", &["search"]);
+    result.tool_calls[0].name = SEARCH_TOOLS.into();
+    for chunk in names.chunks(6) {
+        let rows: Vec<_> = chunk.iter().map(|name| json!({"name":name})).collect();
+        let messages = [json!({"role":"tool","tool_call_id":"search","content":json!({"tools":rows}).to_string()})];
+        select_search_results(&catalog, &result, &messages, &mut active);
+    }
+    assert_eq!(active.len(), MAX_WALLET_TOOLS);
+    let active_names: Vec<_> = active.iter().filter_map(tool_name).collect();
+    assert!(active_names.contains(&names.last().unwrap().as_str()));
+    assert_eq!(names[..6].iter().filter(|name| !active_names.contains(&name.as_str())).count(), 2);
+    assert!(active_names.contains(&"rhino_native_headless_inspect"));
+    let previous = active.clone();
+    for rows in [json!([]), json!([{"name":"rhino_native_headless_build"}])] {
+        let messages = [json!({"role":"tool","tool_call_id":"search","content":json!({"tools":rows}).to_string()})];
+        select_search_results(&catalog, &result, &messages, &mut active);
+        assert_eq!(active, previous);
+    }
 }
 
 #[test]

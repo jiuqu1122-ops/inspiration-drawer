@@ -20,7 +20,7 @@ export type RhinoNativeTool = {
   destructive: boolean;
   workflowPhase?: string;
 };
-export type RhinoNativeBinding = { tools: RhinoNativeTool[] };
+export type RhinoNativeBinding = { tools: RhinoNativeTool[]; discoveryIssue?: string };
 export type RhinoBinding = { connection: RhinoConnection; documentId: number; canvasId: string; native?: RhinoNativeBinding };
 
 const nativeToolsByConversation = new Map<string, Map<string, RhinoNativeTool>>();

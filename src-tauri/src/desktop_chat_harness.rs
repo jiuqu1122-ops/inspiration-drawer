@@ -2,6 +2,8 @@
 pub mod dsh_turn;
 #[path = "desktop_chat_harness/local_video.rs"]
 pub mod local_video;
+#[path = "desktop_chat_harness/blender_previews.rs"]
+pub mod blender_previews;
 #[cfg(windows)]
 #[path = "desktop_chat_harness/local_computer.rs"]
 mod local_computer;
@@ -59,6 +61,26 @@ pub fn desktop_harness_computer_available(window: WebviewWindow, app: AppHandle)
 #[tauri::command]
 pub fn desktop_harness_project_available(window: WebviewWindow, app: AppHandle) -> bool {
     window.label() == "main" && runtime_path(&app).is_some()
+}
+
+#[tauri::command]
+pub async fn desktop_harness_blender_environment(window: WebviewWindow, conversation_id: String) -> Result<Value, String> {
+    validate_session(&window, &conversation_id)?;
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
+        let mut probe = Command::new(PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        probe.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("desktop_chat_harness/blender_locator.ps1")])
+            .creation_flags(0x08000000).kill_on_drop(true);
+        let result = timeout(Duration::from_secs(12), probe.output()).await
+            .map_err(|_| "查找 Blender 超时")?.map_err(|e| e.to_string())?;
+        if !result.status.success() { return Err("无法读取 Blender 安装信息".into()); }
+        let path = PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
+        if path.is_absolute() && path.is_file() {
+            return Ok(json!({"executable": path}));
+        }
+    }
+    Ok(json!({"executable": null, "detail": "没有在 PATH 或已登记的安装目录找到 Blender。便携版可使用用户指定的程序路径。"}))
 }
 
 #[tauri::command]
@@ -158,17 +180,21 @@ fn execution_directory(
     conversation_id: String,
     permission: HarnessPermission,
 ) -> Result<PathBuf, String> {
-    use sha2::{Digest, Sha256};
     if let Some(path) = desktop_harness_project(window, app.clone(), state, conversation_id.clone())? {
         return Ok(path);
     }
     if permission == HarnessPermission::Full {
         return app.path().home_dir().map_err(|error| error.to_string());
     }
-    let session = hex::encode(Sha256::digest(conversation_id.as_bytes()));
-    let path = crate::get_user_data_dir(&app).join("harness").join("working-directories").join(session);
+    let path = conversation_execution_directory(&app, &conversation_id);
     fs::create_dir_all(&path).map_err(|error| error.to_string())?;
     Ok(path)
+}
+
+fn conversation_execution_directory(app: &AppHandle, conversation_id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let session = hex::encode(Sha256::digest(conversation_id.as_bytes()));
+    crate::get_user_data_dir(app).join("harness").join("working-directories").join(session)
 }
 
 fn plugin_draft_workspace(
@@ -266,6 +292,7 @@ fn system_command_args(args: &Value) -> Result<Value, String> {
 #[tauri::command]
 pub async fn desktop_harness_local_tool(
     window: WebviewWindow,
+    on_app_access: Option<tauri::ipc::JavaScriptChannelId>,
     app: AppHandle,
     state: State<'_, AgentRuntimeState>,
     conversation_id: String,
@@ -287,6 +314,7 @@ pub async fn desktop_harness_local_tool(
     let runtime = if system && shell_args.is_none() { None } else {
         Some(runtime_path(&app).ok_or("DeepSeek Harness 运行组件不可用")?)
     };
+    let access_channel = on_app_access.map(|id| id.channel_on(window.as_ref().clone()));
     let root = match tool.as_str() {
         "local_project" => Some(execution_directory(window, app.clone(), state.clone(), conversation_id.clone(), permission)?),
         "local_computer" if shell_args.is_some() => Some(app.path().home_dir().map_err(|error| error.to_string())?),
@@ -294,6 +322,21 @@ pub async fn desktop_harness_local_tool(
         "desktop_control" if runtime.as_ref().is_some_and(|runtime| runtime.join("cua/dsh-cua-windows.exe").is_file()) => None,
         _ => return Err("本地工具不可用".into()),
     };
+    // Redirected TEMP can lack the ACL rights required by the restricted-token
+    // runner. Share the scratch parent so workers retain their project lock.
+    let scratch = if cfg!(windows) && tool == "local_project" && matches!(operation, "run" | "mkdir") && permission == HarnessPermission::Workspace {
+        let project = root.as_deref().ok_or("缺少工作区")?.canonicalize().map_err(|error| error.to_string())?;
+        let app_data = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+        fs::create_dir_all(&app_data).map_err(|error| format!("无法准备应用临时目录：{error}"))?;
+        if app_data.canonicalize().map_err(|error| error.to_string())?.starts_with(&project) {
+            // The runner needs a scratch root outside the project. Fall back to inherited TEMP.
+            None
+        } else {
+            let base = app_data.join("harness-scratch");
+            fs::create_dir_all(&base).map_err(|error| format!("无法准备工作区临时目录：{error}"))?;
+            (!base.canonicalize().map_err(|error| error.to_string())?.starts_with(&project)).then_some(base)
+        }
+    } else { None };
     let (cancel, cancelled) = watch::channel(false);
     {
         let mut active = state
@@ -316,7 +359,7 @@ pub async fn desktop_harness_local_tool(
         } else {
             json!({"type":"start", "tool":tool, "root":root, "sandboxMode":sandbox_mode, "args":args})
         };
-        dispatch_local(runtime, frame, cancelled, &app, &state, &conversation_id).await
+        dispatch_local(runtime, frame, cancelled, &state, &conversation_id, access_channel.as_ref(), scratch.as_deref()).await
     } else {
         #[cfg(windows)]
         { tokio::task::spawn_blocking(move || local_computer::execute(args, cancelled))
@@ -330,12 +373,34 @@ pub async fn desktop_harness_local_tool(
     result
 }
 
+#[tauri::command]
+pub fn desktop_harness_answer_app_access(window: WebviewWindow, state: State<'_, AgentRuntimeState>,
+    challenge: String, allowed: bool) -> Result<(), String> {
+    if window.label() != "main" { return Err("应用授权只能在主窗口中确认".into()); }
+    state.harness_access_replies.lock().map_err(|_| "无法读取授权请求")?
+        .remove(&challenge).ok_or("此应用授权请求已结束")?.send(allowed).map_err(|_| "此应用授权请求已结束".into())
+}
+
+struct AppAccessPrompt<'a> {
+    challenge: String,
+    channel: &'a tauri::ipc::Channel<Value>,
+    state: &'a AgentRuntimeState,
+}
+
+impl Drop for AppAccessPrompt<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.state.harness_access_replies.lock() { pending.remove(&self.challenge); }
+        let _ = self.channel.send(json!({"closed": true, "challenge": self.challenge}));
+    }
+}
+
 async fn authorize_desktop_application(
-    app: &AppHandle,
+    channel: Option<&tauri::ipc::Channel<Value>>,
     state: &AgentRuntimeState,
     conversation_id: &str,
     requested: &Value,
-) -> Result<Option<String>, String> {
+    window_discovery_only: bool,
+) -> Result<(Option<String>, bool), String> {
     let id = requested["id"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("窗口助手返回的应用身份无效")?;
     let name = requested["name"].as_str().filter(|name| !name.is_empty()).ok_or("应用名称无效")?;
@@ -346,30 +411,39 @@ async fn authorize_desktop_application(
     let mut grants = state.harness_application_grants.lock().await;
     let allowed = if let Some(allowed) = grants.get(&key) {
         *allowed
+    } else if window_discovery_only {
+        return Ok((Some(id.to_owned()), true));
     } else {
         let (send, reply) = oneshot::channel();
-        let details = if path.is_empty() { name } else { format!("{name}\n{path}") };
-        app.dialog().message(format!("允许当前会话读取这个应用的窗口内容和截图吗？完全权限会话也可以操作该应用的窗口。\n\n{details}"))
-            .title("DSH 应用访问")
-            .buttons(MessageDialogButtons::OkCancelCustom("允许本会话".into(), "拒绝".into()))
-            .show(move |allowed| { let _ = send.send(allowed); });
+        let prompt = AppAccessPrompt { challenge: format!("{:032x}", rand::random::<u128>()),
+            channel: channel.ok_or("请从主聊天窗口确认应用访问")?, state };
+        state.harness_access_replies.lock().map_err(|_| "无法记录授权请求")?.insert(prompt.challenge.clone(), send);
+        prompt.channel.send(json!({"challenge":prompt.challenge, "name":name, "path":path})).map_err(|_| "无法显示应用访问确认")?;
         let allowed = timeout(Duration::from_secs(300), reply).await
             .map_err(|_| "应用访问确认超时")?.map_err(|_| "应用访问确认已关闭")?;
         grants.insert(key, allowed);
         allowed
     };
-    Ok(allowed.then(|| id.to_owned()))
+    Ok((allowed.then(|| id.to_owned()), false))
 }
 
 async fn dispatch_local(
     runtime: PathBuf,
     frame: Value,
     mut cancelled: watch::Receiver<bool>,
-    app: &AppHandle,
     state: &AgentRuntimeState,
     conversation_id: &str,
+    access_channel: Option<&tauri::ipc::Channel<Value>>,
+    scratch: Option<&Path>,
 ) -> Result<Value, String> {
-    let mut worker = spawn_worker(&runtime, "local-tools.mjs")?;
+    let window_discovery_only = frame["tool"] == "desktop_control" && frame["args"]["operation"] == "list_windows"
+        && frame["sandboxMode"] == "danger-full-access";
+    let mut command = worker_command(&runtime);
+    command.arg(runtime.join("local-tools.mjs"));
+    if let Some(scratch) = scratch {
+        command.env("TEMP", scratch).env("TMP", scratch);
+    }
+    let mut worker = command.spawn().map_err(|error| format!("启动 DeepSeek Harness 失败：{error}"))?;
     let mut input = worker.stdin.take().ok_or("无法打开工具输入")?;
     let mut output = BufReader::new(worker.stdout.take().ok_or("无法读取工具输出")?).lines();
     let operation = async {
@@ -384,9 +458,17 @@ async fn dispatch_local(
         let reply = recv(&mut output, deadline).await?;
         if desktop {
             if let Some(request) = reply.get("applicationAccess") {
-                let allowed = authorize_desktop_application(app, state, conversation_id, request).await?;
+                let (allowed, ids_only) = authorize_desktop_application(access_channel, state, conversation_id, request, window_discovery_only).await?;
                 send(&mut input, json!({"type":"application_access","allowedId":allowed})).await?;
-                return recv(&mut output, deadline).await;
+                let mut response = recv(&mut output, deadline).await?;
+                if ids_only {
+                    if let Some(result) = response.get_mut("result") {
+                        let windows: Vec<_> = result["windows"].as_array().ok_or("窗口列表无效")?.iter()
+                            .filter_map(|w| w["windowId"].as_str()).map(|id| json!({"windowId":id})).collect();
+                        *result = json!({"appId":result["appId"], "windows":windows});
+                    }
+                }
+                return Ok::<Value, String>(response);
             }
         }
         Ok(reply)

@@ -13,6 +13,9 @@ import { CmfReferencePanel } from './CmfReferencePanel';
 import { exportDocumentPage, frontMatterView, summaryRows } from './cmfFrontMatter';
 import { CmfSheetControls } from './CmfSheetControls';
 import { useCmfSegmentation } from './useCmfSegmentation';
+import { getAssetById } from '../../services/assetsApi';
+import { DRAWER_ITEM_DRAG_TYPE } from '../dragData';
+import { CHAT_ATTACHMENT_DROP, CHAT_ATTACHMENT_HOVER, drawerAttachmentSource, type ChatAttachmentDrop } from '../chat/attachments/chatLocalFileAttachments';
 import './cmf.css';
 
 type Props = { selectedImage?: string; onProjectChange?: (project: CmfProject | null) => void; onOpenMcpSettings?: () => void };
@@ -58,6 +61,8 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
   const bomInput = useRef<HTMLInputElement>(null), idInput = useRef<HTMLInputElement>(null);
   const replacement=useRef<HTMLInputElement>(null);
   const running = useRef(false);
+  const editor = useRef<HTMLElement>(null);
+  const [dragging, setDragging] = useState(false);
   const view = project.views.find(item => item.id === viewId);
   const document = useMemo(() => {
     if(documentPage===undefined)return;
@@ -102,19 +107,48 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
     if (file) void run(label, () => action(file));
   }
 
-  async function addView(file: Blob, name: string) {
-    if (project.views.length >= 20) throw new Error('最多可添加 20 个视图。');
-    const image = await readCmfImage(file);
-    const next = { id: crypto.randomUUID(), name: name.replace(/\.[^.]+$/, ''), ...image, marks: [] };
-    setProject(current => ({ ...current, views: [...current.views, next] }));
-    setDocumentPage(undefined); setViewId(next.id); resetSegmentation(); setMode('pin');
+  async function addViews(inputs: Array<{ name: string; source: Blob | string }>) {
+    if (!inputs.length) return;
+    if (project.views.length + inputs.length > 20) throw new Error('最多可添加 20 个视图。');
+    const views: CmfView[] = [];
+    for (const { name, source } of inputs) {
+      let file: Blob;
+      if (typeof source === 'string') {
+        const local = /^(?:[a-z]:[\\/]|\\\\)/i.test(source);
+        const url = local ? await invoke<string>('read_local_image_data_url', { path: source }) : source;
+        if (!/^(?:https?:\/\/|data:image\/)/i.test(url)) throw new Error('无法读取素材原图。');
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('无法读取素材原图。');
+        file = await response.blob();
+      } else file = source;
+      views.push({ id: crypto.randomUUID(), name: name.replace(/\.[^.]+$/, ''), ...await readCmfImage(file), marks: [] });
+    }
+    setProject(current => ({ ...current, views: [...current.views, ...views] }));
+    setDocumentPage(undefined); setViewId(views[views.length - 1].id); resetSegmentation(); setMode('pin');
   }
+
+  useEffect(() => {
+    const target = editor.current;
+    if (!target) return;
+    const hover = (event: Event) => setDragging(Boolean((event as CustomEvent).detail));
+    const drop = (event: Event) => {
+      const { paths, imageUrls = [] } = (event as CustomEvent<ChatAttachmentDrop>).detail;
+      event.preventDefault();
+      setDragging(false);
+      void run('读取产品图…', () => addViews([...new Set([...paths, ...imageUrls])].map(source => ({
+        source, name: source.startsWith('data:') ? '产品图' : source.split(/[\\/]/).pop()?.split('?')[0] || '产品图',
+      }))));
+    };
+    target.addEventListener(CHAT_ATTACHMENT_DROP, drop);
+    target.addEventListener(CHAT_ATTACHMENT_HOVER, hover);
+    return () => { target.removeEventListener(CHAT_ATTACHMENT_DROP, drop); target.removeEventListener(CHAT_ATTACHMENT_HOVER, hover); };
+  });
 
   async function addSelectedImage() {
     if (!selectedImage) return;
     const response = await fetch(selectedImage);
     if (!response.ok) throw new Error('无法读取所选图片，请通过文件添加。');
-    await addView(await response.blob(), '所选产品图');
+    await addViews([{ source: await response.blob(), name: '所选产品图' }]);
   }
 
   function changeView(transform: (value: CmfView) => CmfView) {
@@ -279,10 +313,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
     })} />
     <input hidden ref={images} type="file" multiple accept="image/png,image/jpeg,image/webp" onChange={event=>{
       const files=Array.from(event.target.files??[]); event.target.value='';
-      if(files.length) void run('读取产品图…',async()=>{
-        if(project.views.length+files.length>20) throw new Error('最多可添加 20 个视图。');
-        for(const file of files) await addView(file,file.name);
-      });
+      if (files.length) void run('读取产品图…', () => addViews(files.map(file => ({ source: file, name: file.name }))));
     }}/> 
     <input hidden ref={replacement} type="file" accept="image/png,image/jpeg,image/webp" onChange={event=>pickFile(event,'替换图片…',async file=>{
       const image=await readCmfImage(file);
@@ -323,7 +354,25 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
           onClick={() => selectPart(item.id)}><strong>{item.code}</strong><span>{item.name}</span>
           {shownView && <i data-marked={shownView.marks.some(entry => entry.partId === item.id)} aria-hidden="true" />}</button>}</li>)}</ul></>}
       </aside>
-      <main className="cmf-editor">
+      <main className="cmf-editor" ref={editor} data-asset-drop-target="" data-dragging={dragging || undefined}
+        onDragOver={event => {
+          if (!event.dataTransfer.types.some(type => type === 'Files' || type === DRAWER_ITEM_DRAG_TYPE)) return;
+          event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragging(true);
+        }}
+        onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false); }}
+        onDrop={event => {
+          const id = event.dataTransfer.getData(DRAWER_ITEM_DRAG_TYPE);
+          const files = Array.from(event.dataTransfer.files);
+          setDragging(false);
+          if (!id && !files.length) return;
+          event.preventDefault(); event.stopPropagation();
+          void run('读取产品图…', async () => {
+            if (!id) return addViews(files.map(file => ({ source: file, name: file.name })));
+            const asset = await getAssetById(id);
+            if (!asset || asset.isDirectory || !['image', 'file'].includes(asset.type)) throw new Error('请拖入图片素材。');
+            await addViews([{ source: drawerAttachmentSource(asset), name: asset.name || '产品图' }]);
+          });
+        }}>
         {view ? <>
           <div className="cmf-editor-tools">
             <div className="cmf-views" aria-label="产品视图">{project.cover && <button aria-pressed={documentPage==="cover"} onClick={()=>{resetSegmentation();setDocumentPage("cover");}}>封面</button>}{project.views.map((item, index) => <button type="button" key={item.id} disabled={saving}
@@ -399,7 +448,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
               }}><Check />应用蒙版</button>
             </div>
           </div>}
-        </> : <div className="cmf-empty"><ImagePlus size={28} /><h3>添加产品图</h3><p>在产品图上点选位置，添加第一条 CMF 标注。</p>
+        </> : <div className="cmf-empty"><ImagePlus size={28} /><h3>添加产品图</h3><p>从文件夹或软件抽屉拖入产品图，点选图片开始标注。</p>
           <div className="cmf-actions"><button type="button" disabled={saving} onClick={() => images.current?.click()}>选择图片</button>
             {selectedImage && <button type="button" disabled={saving} onClick={() => void run('读取所选图片…', addSelectedImage)}>使用当前选图</button>}</div>
         </div>}

@@ -67,6 +67,9 @@ describe('internal bound Rhino geometry snapshot adapter',()=>{
 
 describe('native Rhino modeling write capability',()=>{
  it('requires an advertised non-read-only build/connect/solve/write tool',()=>{
+  const subdOnly = { tools: [{ name:'rhino_native_drawer_subd_build', description:'SubD', inputSchema:{}, readOnly:false, destructive:false }] };
+  expect(hasRhinoNativeWriteTools(subdOnly)).toBe(false);
+  expect(hasRhinoNativeWriteTools(subdOnly, true)).toBe(true);
   expect(hasRhinoNativeWriteTools(undefined)).toBe(false);
   expect(hasRhinoNativeWriteTools({tools:[{name:'rhino_native_get_context',description:'read',inputSchema:{},readOnly:true,destructive:false,workflowPhase:'context'}]})).toBe(false);
   expect(hasRhinoNativeWriteTools({tools:[{name:'rhino_native_run_python',description:'run',inputSchema:{},readOnly:false,destructive:true,workflowPhase:'write'}]})).toBe(true);

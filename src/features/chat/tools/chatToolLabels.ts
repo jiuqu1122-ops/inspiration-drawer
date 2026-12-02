@@ -10,6 +10,8 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   canvas_list_installable_skills: '读取可安装的画布技能',
   canvas_install_skill: '为画布启用技能',
   todo_write: '更新任务清单',
+  blender_environment: '定位本机 Blender',
+  blender_review_render: '查看 Blender 渲染图',
   local_project: '本地项目',
   local_computer: '本机操作',
   search_tools: '检索可用工具',

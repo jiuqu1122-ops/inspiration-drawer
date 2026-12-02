@@ -55,7 +55,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as SysCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::menu::{Menu, MenuItem};
@@ -154,13 +154,6 @@ fn save_snip_png_fast(
         screenshots::image::ColorType::Rgba8,
     )
     .map_err(|e| e.to_string())
-}
-
-struct CloudflaredShare {
-    child: Child,
-    dir: PathBuf,
-    server_stop: Arc<AtomicBool>,
-    server_thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -266,7 +259,6 @@ struct R2Share {
     keys: Vec<String>,
 }
 
-static CLOUDFLARED_SHARES: OnceLock<Mutex<HashMap<String, CloudflaredShare>>> = OnceLock::new();
 static R2_SHARES: OnceLock<Mutex<HashMap<String, R2Share>>> = OnceLock::new();
 static LOCAL_MEDIA_CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static FFMPEG_TOOLS_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -286,10 +278,6 @@ type RealEsrganEstimateTaskHandle = Arc<Mutex<RealEsrganEstimateTaskState>>;
 struct RealEsrganEstimateTaskGuard {
     progress_id: String,
     state: RealEsrganEstimateTaskHandle,
-}
-
-fn cloudflared_shares() -> &'static Mutex<HashMap<String, CloudflaredShare>> {
-    CLOUDFLARED_SHARES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn r2_shares() -> &'static Mutex<HashMap<String, R2Share>> {
@@ -421,7 +409,7 @@ impl Drop for RealEsrganEstimateTaskGuard {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CloudflaredPublicImageUrls {
+struct PublishedImageUrls {
     share_id: String,
     urls: Vec<String>,
 }
@@ -10267,7 +10255,7 @@ fn replace_media_extension(path: &Path, ext: &str) -> PathBuf {
     path.with_extension(normalized_ext)
 }
 
-fn cloudflared_ref_stem(index: usize) -> String {
+fn reference_file_stem(index: usize) -> String {
     const STEMS: [&str; 26] = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
         "s", "t", "u", "v", "w", "x", "y", "z",
@@ -10276,59 +10264,6 @@ fn cloudflared_ref_stem(index: usize) -> String {
         .get(index)
         .map(|value| value.to_string())
         .unwrap_or_else(|| format!("r{}", index + 1))
-}
-
-fn source_to_cloudflared_image_file(
-    source: &str,
-    dir: &PathBuf,
-    index: usize,
-) -> Result<String, String> {
-    let trimmed = source.trim();
-    if trimmed.is_empty() {
-        return Err("参考文件为空".to_string());
-    }
-
-    if trimmed.starts_with("data:image/")
-        || trimmed.starts_with("data:video/")
-        || trimmed.starts_with("data:audio/")
-    {
-        let (mime, bytes) = decode_data_url(trimmed)?;
-        let (bytes, mime) = if mime.starts_with("image/") {
-            normalize_ai_reference_image_bytes(bytes, mime)?
-        } else {
-            (bytes, mime)
-        };
-        let ext = media_ext_from_mime(&mime).unwrap_or_else(|| image_ext_from_mime(&mime));
-        let file_name = format!("{}.{}", cloudflared_ref_stem(index), ext);
-        fs::write(dir.join(&file_name), bytes).map_err(|e| e.to_string())?;
-        return Ok(file_name);
-    }
-
-    let local = local_path_from_url_like(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
-    if !local.is_file() {
-        return Err("本地参考需要本地图片、视频或 data URL".to_string());
-    }
-
-    let mime = guess_mime_from_path(&local).to_string();
-    let fallback_ext = local
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| is_supported_media_ext(value))
-        .unwrap_or_else(|| "jpg".to_string());
-    if !mime.starts_with("image/") {
-        let file_name = format!("{}.{}", cloudflared_ref_stem(index), fallback_ext);
-        fs::copy(local, dir.join(&file_name)).map_err(|e| e.to_string())?;
-        return Ok(file_name);
-    }
-    let bytes = fs::read(&local).map_err(|e| e.to_string())?;
-    let (bytes, mime) = normalize_ai_reference_image_bytes(bytes, mime)?;
-    let ext = media_ext_from_mime(&mime)
-        .map(str::to_string)
-        .unwrap_or(fallback_ext);
-    let file_name = format!("{}.{}", cloudflared_ref_stem(index), ext);
-    fs::write(dir.join(&file_name), bytes).map_err(|e| e.to_string())?;
-    Ok(file_name)
 }
 
 struct R2PreparedObject {
@@ -10507,7 +10442,7 @@ fn r2_object_key(config: &R2LocalConfig, suffix: &str, index: usize, ext: &str) 
     let file_name = format!(
         "{}{}.{}",
         suffix,
-        cloudflared_ref_stem(index),
+        reference_file_stem(index),
         if safe_ext.is_empty() {
             "png"
         } else {
@@ -10690,7 +10625,7 @@ fn litterbox_file_name(suffix: &str, index: usize, ext: &str) -> String {
     format!(
         "{}{}.{}",
         suffix,
-        cloudflared_ref_stem(index),
+        reference_file_stem(index),
         if safe_ext.is_empty() {
             "png"
         } else {
@@ -10793,563 +10728,11 @@ fn upload_tmpfiles_object(
     Err(format!("Tmpfiles 返回的 URL 无效：{}", raw_url))
 }
 
-fn extract_trycloudflare_url(line: &str) -> Option<String> {
-    line.split_whitespace()
-        .map(|part| {
-            part.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | ','
-                )
-            })
-        })
-        .map(|part| part.trim_end_matches(['.', ',', ';']).to_string())
-        .filter(|part| part.starts_with("https://") && part.contains("trycloudflare.com"))
-        .find(|url| url.contains("trycloudflare.com"))
-}
-
-fn compact_cloudflared_output(lines: &[String]) -> String {
-    let useful = lines
-        .iter()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed.contains("Thank you for trying Cloudflare Tunnel")
-                || trimmed.contains("without a Cloudflare account")
-                || trimmed.contains("Online Services Terms of Use")
-                || trimmed.contains("account-less Tunnels have no uptime guarantee")
-            {
-                return None;
-            }
-            Some(trimmed.to_string())
-        })
-        .take(5)
-        .collect::<Vec<_>>();
-
-    if useful.is_empty() {
-        "没有拿到 trycloudflare 公网 URL，可能是 Cloudflare quick tunnel 暂时不可用或当前网络阻止了连接。".to_string()
-    } else {
-        useful.join("；")
-    }
-}
-
-fn push_cloudflared_candidate(candidates: &mut Vec<PathBuf>, path: PathBuf) {
-    if !candidates.iter().any(|candidate| candidate == &path) {
-        candidates.push(path);
-    }
-}
-
-fn add_cloudflared_candidates_from_dir(candidates: &mut Vec<PathBuf>, dir: &Path, exe_name: &str) {
-    let mut current = Some(dir);
-    while let Some(dir) = current {
-        push_cloudflared_candidate(candidates, dir.join(exe_name));
-        push_cloudflared_candidate(candidates, dir.join("bin").join(exe_name));
-        push_cloudflared_candidate(candidates, dir.join("_up_").join(exe_name));
-        push_cloudflared_candidate(candidates, dir.join("resources").join(exe_name));
-        push_cloudflared_candidate(
-            candidates,
-            dir.join("resources").join("_up_").join(exe_name),
-        );
-        current = dir.parent();
-    }
-}
-
-fn cloudflared_binary(app_handle: &tauri::AppHandle) -> (PathBuf, String) {
-    let exe_name = if cfg!(target_os = "windows") {
-        "cloudflared.exe"
-    } else {
-        "cloudflared"
-    };
-    let mut candidates = Vec::new();
-
-    if let Ok(resource_dir) = app_handle.path().resource_dir() {
-        add_cloudflared_candidates_from_dir(&mut candidates, &resource_dir, exe_name);
-    }
-
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(dir) = current_exe.parent() {
-            add_cloudflared_candidates_from_dir(&mut candidates, dir, exe_name);
-        }
-    }
-
-    if let Ok(current_dir) = std::env::current_dir() {
-        add_cloudflared_candidates_from_dir(&mut candidates, &current_dir, exe_name);
-    }
-
-    #[cfg(debug_assertions)]
-    {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        add_cloudflared_candidates_from_dir(&mut candidates, &manifest_dir, exe_name);
-    }
-
-    for path in &candidates {
-        if path.is_file() {
-            return (
-                fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
-                String::new(),
-            );
-        }
-    }
-
-    let checked = candidates
-        .iter()
-        .take(12)
-        .map(|path| path.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("；");
-    (PathBuf::from(exe_name), checked)
-}
-
-fn parse_http_range_header(value: &str, total_len: usize) -> Option<(usize, usize)> {
-    if total_len == 0 {
-        return None;
-    }
-    let lower = value.trim().to_ascii_lowercase();
-    let range = lower.strip_prefix("bytes=")?;
-    let (start_text, end_text) = range.split_once('-')?;
-    let start = start_text.trim().parse::<usize>().ok()?;
-    if start >= total_len {
-        return None;
-    }
-    let end = end_text
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .unwrap_or(total_len.saturating_sub(1))
-        .min(total_len.saturating_sub(1));
-    if end < start {
-        return None;
-    }
-    Some((start, end))
-}
-
-fn serve_cloudflared_file(mut stream: TcpStream, dir: &PathBuf) -> std::io::Result<()> {
-    let mut request_line = String::new();
-    let mut header_lines: Vec<String> = Vec::new();
-    {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        reader.read_line(&mut request_line)?;
-        loop {
-            let mut line = String::new();
-            let read = reader.read_line(&mut line)?;
-            if read == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            header_lines.push(line);
-        }
-    }
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("/");
-    if method != "GET" && method != "HEAD" {
-        stream.write_all(
-            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )?;
-        return Ok(());
-    }
-
-    let file_name = raw_path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("/")
-        .trim_start_matches('/');
-
-    if file_name.is_empty()
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains("..")
-    {
-        stream.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )?;
-        return Ok(());
-    }
-
-    let path = dir.join(file_name);
-    if !path.is_file() {
-        stream.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )?;
-        return Ok(());
-    }
-
-    let bytes = fs::read(&path)?;
-    let content_type = guess_mime_from_path(&path);
-    let range = header_lines.iter().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("range") {
-            parse_http_range_header(value, bytes.len())
-        } else {
-            None
-        }
-    });
-
-    if method == "GET" {
-        if let Some((start, end)) = range {
-            let body = &bytes[start..=end];
-            let headers = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                content_type,
-                body.len(),
-                start,
-                end,
-                bytes.len()
-            );
-            stream.write_all(headers.as_bytes())?;
-            stream.write_all(body)?;
-            return Ok(());
-        }
-    }
-
-    let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        content_type,
-        bytes.len()
-    );
-    stream.write_all(headers.as_bytes())?;
-    if method == "GET" {
-        stream.write_all(&bytes)?;
-    }
-    Ok(())
-}
-
-fn start_cloudflared_file_server(
-    dir: PathBuf,
-) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>), String> {
-    let listener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("启动本地图片服务失败：{}", e))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("设置本地图片服务失败：{}", e))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-
-    let handle = thread::spawn(move || {
-        while !thread_stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = serve_cloudflared_file(stream, &dir);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(40));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    Ok((port, stop, handle))
-}
-
-fn spawn_cloudflared_tunnel(
-    app_handle: &tauri::AppHandle,
-    port: u16,
-) -> Result<(String, Child), String> {
-    let (binary, checked_paths) = cloudflared_binary(app_handle);
-    let url = format!("http://127.0.0.1:{}", port);
-    let mut cmd = SysCommand::new(&binary);
-    hide_console_window(&mut cmd);
-    let mut child = cmd
-        .args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--url"])
-        .arg(&url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            let checked_note = if checked_paths.is_empty() {
-                String::new()
-            } else {
-                format!("已检查：{}。", checked_paths)
-            };
-            format!(
-                "无法启动 cloudflared：{}。请将 cloudflared.exe 放到项目根目录、应用资源目录、程序同目录或系统 PATH。{}",
-                e, checked_note
-            )
-        })?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<String>();
-
-    if let Some(stdout) = stdout {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().flatten() {
-                let _ = tx.send(line);
-            }
-        });
-    }
-
-    if let Some(stderr) = stderr {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().flatten() {
-                let _ = tx.send(line);
-            }
-        });
-    }
-
-    let started_at = Instant::now();
-    let mut recent_output: Vec<String> = Vec::new();
-    while started_at.elapsed() < Duration::from_secs(25) {
-        while let Ok(line) = rx.try_recv() {
-            if recent_output.len() > 12 {
-                recent_output.remove(0);
-            }
-            recent_output.push(line.clone());
-            if let Some(url) = extract_trycloudflare_url(&line) {
-                return Ok((url, child));
-            }
-        }
-
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "cloudflared 隧道进程已退出（{}）。{}",
-                status,
-                compact_cloudflared_output(&recent_output)
-            ));
-        }
-
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => {
-                if recent_output.len() > 12 {
-                    recent_output.remove(0);
-                }
-                recent_output.push(line.clone());
-                if let Some(url) = extract_trycloudflare_url(&line) {
-                    return Ok((url, child));
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    Err("cloudflared 启动超时：25 秒内没有拿到 trycloudflare 公网 URL，请确认网络可用".to_string())
-}
-
-fn probe_cloudflared_public_url(client: &Client, url: &str) -> Result<bool, String> {
-    let head_result = client
-        .head(url)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .send();
-
-    match head_result {
-        Ok(response) if response.status().is_success() || response.status().as_u16() == 405 => {}
-        Ok(_) => {
-            return Ok(false);
-        }
-        Err(err) => {
-            return Err(format!("{} 访问失败：{}", url, err));
-        }
-    }
-
-    client
-        .get(url)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .header(reqwest::header::RANGE, "bytes=0-31")
-        .send()
-        .map(|response| response.status().is_success())
-        .map_err(|err| format!("{} 访问失败：{}", url, err))
-}
-
-fn warm_up_cloudflared_public_urls(
-    app_handle: &tauri::AppHandle,
-    urls: &[String],
-) -> Option<String> {
-    if urls.is_empty() {
-        return None;
-    }
-
-    let client = build_http_client(Some(app_handle), None, 10)
-        .or_else(|_| build_direct_http_client(10))
-        .ok()?;
-    let started_at = Instant::now();
-    let mut last_error = String::new();
-    let mut ready_rounds = 0;
-
-    while started_at.elapsed() < Duration::from_secs(18) {
-        let mut all_ready = true;
-        for url in urls {
-            match probe_cloudflared_public_url(&client, url) {
-                Ok(true) => {}
-                Ok(false) => {
-                    all_ready = false;
-                    last_error = format!("{} 尚未返回可用图片", url);
-                    break;
-                }
-                Err(err) => {
-                    all_ready = false;
-                    last_error = err;
-                    break;
-                }
-            }
-        }
-
-        if all_ready {
-            ready_rounds += 1;
-            if ready_rounds >= 2 {
-                return None;
-            }
-        } else {
-            ready_rounds = 0;
-        }
-        thread::sleep(Duration::from_millis(800));
-    }
-
-    Some(format!(
-        "cloudflared 公网图片 URL 预热未确认完成。{}",
-        last_error
-    ))
-}
-
-#[tauri::command]
-async fn create_cloudflared_public_image_urls(
-    app_handle: tauri::AppHandle,
-    sources: Vec<String>,
-    dir: Option<String>,
-    max_url_length: Option<usize>,
-) -> Result<CloudflaredPublicImageUrls, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if sources.is_empty() {
-            return Err("没有需要公开的本地参考图".to_string());
-        }
-
-        let cache_dir = dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| normalize_web_image_cache_dir(&app_handle, value))
-            .unwrap_or_else(|| read_web_image_cache_dir(&app_handle));
-        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-
-        let share_id = format!("cloudflared_ai_{}", now_millis_u128());
-        let share_dir = cache_dir.join("cloudflared-ai-refs").join(&share_id);
-        fs::create_dir_all(&share_dir).map_err(|e| e.to_string())?;
-
-        let mut file_names = Vec::new();
-        for (index, source) in sources.iter().take(13).enumerate() {
-            file_names.push(source_to_cloudflared_image_file(source, &share_dir, index)?);
-        }
-
-        let (port, server_stop, server_thread) =
-            match start_cloudflared_file_server(share_dir.clone()) {
-                Ok(value) => value,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&share_dir);
-                    return Err(err);
-                }
-            };
-
-        let max_url_length = max_url_length.unwrap_or(64).clamp(64, 2048);
-        let tunnel_attempts = if max_url_length > 64 { 1 } else { 5 };
-        let mut selected_tunnel: Option<(String, Child, Vec<String>)> = None;
-        let mut last_tunnel_error = String::new();
-        for attempt in 0..tunnel_attempts {
-            let (base_url, mut child) = match spawn_cloudflared_tunnel(&app_handle, port) {
-                Ok(value) => value,
-                Err(err) => {
-                    last_tunnel_error = err;
-                    break;
-                }
-            };
-            let base = base_url.trim_end_matches('/').to_string();
-            let urls = file_names
-                .iter()
-                .map(|name| format!("{}/{}", base, name))
-                .collect::<Vec<_>>();
-            if urls.iter().all(|url| url.len() <= max_url_length) {
-                if let Some(warning) = warm_up_cloudflared_public_urls(&app_handle, &urls) {
-                    last_tunnel_error = warning;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                selected_tunnel = Some((base, child, urls));
-                break;
-            }
-            last_tunnel_error = format!(
-                "cloudflared 第 {} 次生成的公网 URL 超过 {} 字符，已重试",
-                attempt + 1,
-                max_url_length,
-            );
-            let _ = child.kill();
-            let _ = child.wait();
-            thread::sleep(Duration::from_millis(500));
-        }
-
-        let (_base_url, child, urls) = match selected_tunnel {
-            Some(value) => value,
-            None => {
-                server_stop.store(true, Ordering::Relaxed);
-                let _ = server_thread.join();
-                let _ = fs::remove_dir_all(&share_dir);
-                return Err(if last_tunnel_error.is_empty() {
-                    format!(
-                        "cloudflared 没有生成符合 {} 字符限制的公网 URL",
-                        max_url_length
-                    )
-                } else {
-                    last_tunnel_error
-                });
-            }
-        };
-
-        cloudflared_shares()
-            .lock()
-            .map_err(|_| "cloudflared 分享状态锁定失败".to_string())?
-            .insert(
-                share_id.clone(),
-                CloudflaredShare {
-                    child,
-                    dir: share_dir,
-                    server_stop,
-                    server_thread: Some(server_thread),
-                },
-            );
-
-        Ok(CloudflaredPublicImageUrls { share_id, urls })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn stop_cloudflared_share(share_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let share = cloudflared_shares()
-            .lock()
-            .map_err(|_| "cloudflared 分享状态锁定失败".to_string())?
-            .remove(&share_id);
-
-        if let Some(mut share) = share {
-            let _ = share.child.kill();
-            let _ = share.child.wait();
-            share.server_stop.store(true, Ordering::Relaxed);
-            if let Some(handle) = share.server_thread.take() {
-                let _ = handle.join();
-            }
-            let _ = fs::remove_dir_all(share.dir);
-        }
-
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 #[tauri::command]
 async fn create_r2_public_image_urls(
     app_handle: tauri::AppHandle,
     sources: Vec<String>,
-) -> Result<CloudflaredPublicImageUrls, String> {
+) -> Result<PublishedImageUrls, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if sources.is_empty() {
             return Err("没有需要上传到 R2 的本地参考图".to_string());
@@ -11392,7 +10775,7 @@ async fn create_r2_public_image_urls(
             .map_err(|_| "R2 临时分享状态锁定失败".to_string())?
             .insert(share_id.clone(), R2Share { config, keys });
 
-        Ok(CloudflaredPublicImageUrls { share_id, urls })
+        Ok(PublishedImageUrls { share_id, urls })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -11705,7 +11088,7 @@ async fn upload_wallet_reference_images(
 async fn create_oss_public_image_urls(
     app_handle: tauri::AppHandle,
     sources: Vec<String>,
-) -> Result<CloudflaredPublicImageUrls, String> {
+) -> Result<PublishedImageUrls, String> {
     if sources.is_empty() {
         return Err("没有需要上传到 OSS 的本地参考图".to_string());
     }
@@ -11903,7 +11286,7 @@ async fn create_litterbox_public_image_urls(
     app_handle: tauri::AppHandle,
     sources: Vec<String>,
     time: Option<String>,
-) -> Result<CloudflaredPublicImageUrls, String> {
+) -> Result<PublishedImageUrls, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if sources.is_empty() {
             return Err("没有需要上传到 Litterbox 的本地参考图".to_string());
@@ -11925,7 +11308,7 @@ async fn create_litterbox_public_image_urls(
             return Err("Litterbox 没有返回可用公网 URL".to_string());
         }
 
-        Ok(CloudflaredPublicImageUrls {
+        Ok(PublishedImageUrls {
             share_id: format!("litterbox_{}", suffix),
             urls,
         })
@@ -11938,7 +11321,7 @@ async fn create_litterbox_public_image_urls(
 async fn create_tmpfiles_public_image_urls(
     app_handle: tauri::AppHandle,
     sources: Vec<String>,
-) -> Result<CloudflaredPublicImageUrls, String> {
+) -> Result<PublishedImageUrls, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if sources.is_empty() {
             return Err("没有需要上传到 Tmpfiles 的本地参考图".to_string());
@@ -11959,7 +11342,7 @@ async fn create_tmpfiles_public_image_urls(
             return Err("Tmpfiles 没有返回可用的公网图片 URL".to_string());
         }
 
-        Ok(CloudflaredPublicImageUrls {
+        Ok(PublishedImageUrls {
             share_id: format!("tmpfiles_{}", suffix),
             urls,
         })
@@ -16856,9 +16239,12 @@ fn main() {
             agent::desktop_harness::dsh_turn::desktop_turn_changes,
             agent::desktop_harness::desktop_harness_project,
             agent::desktop_harness::desktop_harness_project_available,
+            agent::desktop_harness::desktop_harness_blender_environment,
+            agent::desktop_harness::blender_previews::desktop_harness_blender_previews,
             agent::desktop_harness::local_video::desktop_harness_local_video,
             agent::desktop_harness::desktop_harness_permission,
             agent::desktop_harness::desktop_harness_local_tool,
+            agent::desktop_harness::desktop_harness_answer_app_access,
             agent::desktop_harness::desktop_harness_capability,
             workbench_browser::workbench_browser_tab,
             workbench_browser::workbench_browser_page_structure,
@@ -16897,8 +16283,6 @@ fn main() {
             get_network_proxy,
             set_network_proxy,
             upload_wallet_reference_images,
-            create_cloudflared_public_image_urls,
-            stop_cloudflared_share,
             create_tmpfiles_public_image_urls,
             create_litterbox_public_image_urls,
             create_r2_public_image_urls,

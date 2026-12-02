@@ -75,6 +75,9 @@ FunctionEnd
   !insertmacro RebrandHarnessShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$SMPROGRAMS\$AppStartMenuFolder\${HARNESS_LINK_NAME}.lnk"
   !insertmacro RebrandHarnessShortcut "$SMPROGRAMS\Inspiration Drawer\${PRODUCTNAME}.lnk" "$SMPROGRAMS\Inspiration Drawer\${HARNESS_LINK_NAME}.lnk"
   ${If} $ExistingInstallBeforeCopy = 1
+    ${If} ${FileExists} "$INSTDIR\cloudflared.exe"
+      Delete /REBOOTOK "$INSTDIR\cloudflared.exe"
+    ${EndIf}
     FileOpen $0 "$INSTDIR\.inspiration-drawer-post-install" w
     FileWrite $0 "1"
     FileClose $0

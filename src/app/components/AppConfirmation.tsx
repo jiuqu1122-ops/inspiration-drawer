@@ -2,7 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import '../../features/chat/components/chatToolApproval.css';
 import './appConfirmation.css';
 
-type Options = { title?: string; okLabel?: string; cancelLabel?: string; kind?: string };
+type Options = { title?: string; okLabel?: string; cancelLabel?: string; kind?: string; signal?: AbortSignal };
 type Request = { message: string; options: Options; resolve: (accepted: boolean) => void };
 const pending: Request[] = [];
 const listeners = new Set<() => void>();
@@ -14,7 +14,21 @@ const subscribe = (listener: () => void) => {
 
 export function confirm(message: string, options: Options = {}): Promise<boolean> {
   return new Promise(resolve => {
-    pending.push({ message, options, resolve });
+    const signal = options.signal;
+    if (signal?.aborted) { resolve(false); return; }
+    const request: Request = { message, options, resolve: accepted => {
+      signal?.removeEventListener('abort', abort);
+      resolve(accepted);
+    } };
+    const abort = () => {
+      const index = pending.indexOf(request);
+      if (index < 0) return;
+      pending.splice(index, 1);
+      request.resolve(false);
+      notify();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    pending.push(request);
     notify();
   });
 }

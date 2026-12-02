@@ -1,3 +1,5 @@
+import { composeMaterialAtlas } from './composeMaterialAtlas';
+import { isProductResearchBrief } from './presentationSkillPlanner';
 import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { getGeneratedMediaFromToolCall, type ChatToolExecutionContext } from '../model/chatTypes';
 import { resolvePresentationArtDirection } from './presentationArtDirection';
@@ -213,6 +215,13 @@ export const preparePresentationFileRequest = (args: Record<string, unknown>, co
     return cleaned;
   });
   validatePresentationQuality(slides);
-  const normalizedPresentation: Record<string, unknown> = { ...presentation, ...artDirection, slides };
+  const { designPreset, ...metadata } = presentation;
+  const brief = context.userText || '';
+  const useAtlas = designPreset === 'material-atlas' || (designPreset == null && isProductResearchBrief(brief)
+    && !/模板|品牌色|品牌规范|母版|沿用.*版式|template|brand (?:colou?r|guideline)/i.test(brief));
+  const designed = useAtlas && artDirection.designStyle === 'editorial' && artDirection.theme === 'warm'
+    ? composeMaterialAtlas(slides, String(metadata.subtitle || ''), metadata.accentColor)
+    : slides;
+  const normalizedPresentation: Record<string, unknown> = { ...metadata, ...artDirection, slides: designed };
   return { ...args, format: 'pptx', presentation: normalizedPresentation };
 };

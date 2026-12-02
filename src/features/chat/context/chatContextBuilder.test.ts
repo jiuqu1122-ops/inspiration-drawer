@@ -37,6 +37,25 @@ describe('Chat context builder', () => {
     expect(context[context.length - 1]).toMatchObject({ role: 'user', content: latest.content });
   });
 
+  it('injects built-in aesthetic guidance only for an active presentation brief', async () => {
+    const latest = message('message-1', 'user', '制作一份 PPT，沿用品牌色，不用 AI 生图');
+    const context = await buildChatContext({
+      messages: [latest], latestUserMessage: latest, deferToolGuidance: true,
+    });
+    const guidance = context.find(item => item.role === 'system'
+      && String(item.content).includes('内部自动路由的演示文稿设计 skill'));
+    expect(guidance?.content).toContain('每页先选出首要焦点');
+    expect(guidance?.content).toContain('用户的模板、品牌和风格要求优先');
+    expect(guidance?.content).toContain('图注紧贴对应照片');
+    expect(guidance?.content).toContain('交付前只读标题');
+
+    const question = message('message-2', 'user', '怎么选 PPT 封面的标题字号？');
+    const advice = await buildChatContext({
+      messages: [question], latestUserMessage: question, deferToolGuidance: true,
+    });
+    expect(advice.some(item => String(item.content).includes('内部自动路由的演示文稿设计 skill'))).toBe(false);
+  });
+
   it('projects guidance from the final tools and deck delivery scope', () => {
     expect(chatToolGuidance(new Set())).toBe('');
     const restricted = chatToolGuidance(new Set(['enhance_video', 'web_search']));

@@ -156,12 +156,12 @@ export function RhinoPluginSetup({ expanded, onToggle }: { expanded: boolean; on
         <details className="text-[11px] text-stone-500 dark:text-stone-400">
           <summary className="cursor-pointer py-1">版本与回退</summary>
           <div className="mt-1 space-y-1.5 border-l border-stone-200 pl-3 dark:border-stone-700">
-            <p>当前建模模块　{runtime.version === 'bundled' ? '桌面内置版本' : runtime.version}</p>
+            <p>当前建模模块&#x3000;{runtime.version === 'bundled' ? '桌面内置版本' : runtime.version}</p>
             {components?.components.map(component => <p key={component.id}>
-              {componentNames[component.id] || component.id}（已准备）　{component.error ? `校验失败 · ${component.error}` : component.version}
+              {componentNames[component.id] || component.id}（已准备）&#x3000;{component.error ? `校验失败 · ${component.error}` : component.version}
             </p>)}
             <p>启动 Rhino 后可刷新检测实际加载状态。软件升级后会自动同步已启用的托管插件。</p>
-            {automaticSync && <p className="break-words whitespace-pre-wrap">最近一次自动同步　{automaticSync.message}</p>}
+            {automaticSync && <p className="break-words whitespace-pre-wrap">最近一次自动同步&#x3000;{automaticSync.message}</p>}
             <button type="button" disabled={busy || !components?.canRollback} onClick={() => void rollback()}
               className="rounded-lg border border-stone-200 px-2 py-1.5 disabled:opacity-40 dark:border-stone-600">
               {step === 'rollback' ? '正在回退…' : '回退上次更新'}

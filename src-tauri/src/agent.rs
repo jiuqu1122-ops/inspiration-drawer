@@ -96,6 +96,7 @@ pub struct AgentRuntimeState {
     harness_local_features: tokio::sync::Mutex<Option<desktop_harness::CapabilityHost>>,
     harness_project_lock: Mutex<()>,
     harness_application_grants: tokio::sync::Mutex<HashMap<(String, String), bool>>,
+    harness_access_replies: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
 }
 
 fn settings_path(app_handle: &tauri::AppHandle) -> std::path::PathBuf {
@@ -685,15 +686,25 @@ fn openai_request_cancelled(cancellations: &Arc<Mutex<HashSet<String>>>, request
 // wallet exposes the original receipt under the authenticated account and request ID.
 async fn lookup_chat_submission(
     client: &reqwest::Client,
+    alternate: Option<&reqwest::Client>,
     endpoint: &str,
     access_token: &str,
     request_id: &str,
-) -> Result<WalletTaskSubmission, String> {
+) -> Result<(WalletTaskSubmission, bool), String> {
     let mut url = reqwest::Url::parse(endpoint).map_err(|_| "任务查询地址无效")?;
     url.path_segments_mut().map_err(|_| "任务查询路径无效")?
         .extend(["by-request", "agent_chat", request_id]);
-    let response = client.get(url).bearer_auth(access_token).timeout(Duration::from_secs(8))
-        .send().await.map_err(|_| "按原请求号查询时连接失败")?;
+    let lookup = |client: &reqwest::Client| client.get(url.clone()).bearer_auth(access_token)
+        .timeout(Duration::from_secs(8)).send();
+    let (response, switched) = match lookup(client).await {
+        Ok(response) => (response, false),
+        Err(first) => {
+            let detail = crate::describe_reqwest_error(&first);
+            let message = format!("按原请求号查询时连接失败：{detail}");
+            let next = alternate.ok_or(message.clone())?;
+            (lookup(next).await.map_err(|error| format!("{message}；备用线路：{}", crate::describe_reqwest_error(&error)))?, true)
+        }
+    };
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("按原请求号查询时，后台尚无任务记录".into());
     }
@@ -704,7 +715,7 @@ async fn lookup_chat_submission(
     if receipt["requestId"].as_str() != Some(request_id) || receipt["type"].as_str() != Some("agent_chat") {
         return Err("后台回执与原任务不匹配".into());
     }
-    serde_json::from_value(receipt).map_err(|_| "原任务回执缺少任务编号或状态".into())
+    serde_json::from_value(receipt).map(|receipt| (receipt, switched)).map_err(|_| "原任务回执缺少任务编号或状态".into())
 }
 
 async fn submit_wallet_task(
@@ -734,8 +745,8 @@ async fn submit_wallet_task(
     let direct_client = clients.direct();
     let (response, used_direct) = match sent {
         Ok(sent) => sent,
-        Err(error) if chat => return lookup_chat_submission(client, endpoint, access_token, request_id).await
-            .map(|receipt| (receipt, false)).map_err(|reason| format!("{error}；{reason}")),
+        Err(error) if chat => return lookup_chat_submission(client, direct_client, endpoint, access_token, request_id).await
+            .map_err(|reason| format!("{error}；{reason}")),
         Err(error) => return Err(error),
     };
     let mut status = response.status();
@@ -746,8 +757,9 @@ async fn submit_wallet_task(
             crate::commands::license::observe_cloud_response_failure(app_handle, status, "task_submit", &error);
             if chat && status == reqwest::StatusCode::ACCEPTED {
                 let route = if used_direct { direct_client.unwrap_or(client) } else { client };
-                return lookup_chat_submission(route, endpoint, access_token, request_id).await
-                    .map(|receipt| (receipt, used_direct)).map_err(|reason| format!("任务提交回执未收全；{reason}"));
+                let alternate = if used_direct { Some(client) } else { direct_client };
+                return lookup_chat_submission(route, alternate, endpoint, access_token, request_id).await
+                    .map(|(receipt, switched)| (receipt, used_direct != switched)).map_err(|reason| format!("任务提交回执未收全；{reason}"));
             }
             return Err(format!("读取后台任务提交响应失败：{error}"));
         }
@@ -2967,12 +2979,12 @@ mod wallet_text_submit_transport_tests {
             );
             let (url, certificate, received, server) = tls_origin(response.into_bytes(), Duration::ZERO, true);
             let result = tauri::async_runtime::block_on(super::lookup_chat_submission(
-                &direct(&certificate), &url, "fixture-token", "round-id",
+                &direct(&certificate), None, &url, "fixture-token", "round-id",
             ));
             server.join().unwrap();
             assert!(received.lock().unwrap().starts_with(b"GET /v1/ai/tasks/by-request/agent_chat/round-id HTTP/1.1"));
             if recorded_id == "round-id" {
-                assert_eq!(result.unwrap().task_id, "previous-task");
+                assert_eq!(result.unwrap().0.task_id, "previous-task");
             } else {
                 assert!(matches!(result, Err(error) if error.contains("不匹配")));
             }

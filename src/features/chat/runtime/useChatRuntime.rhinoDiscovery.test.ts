@@ -90,6 +90,13 @@ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 
 describe('DSH Rhino receipt handoff in the Chat runtime', () => {
+ it('continues a modeling request once when the model finishes before calling Rhino', async () => {
+  executed.mockResolvedValueOnce(writeReceipt);
+  h.replies.push({ content:'马上建模。', toolCalls:[] },call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'完成。', toolCalls:[]});
+  await setup().sendMessage('帮我生成一颗M6的内六角沉头螺钉',[],undefined,undefined,undefined,'rhino');
+  expect(executed).toHaveBeenCalledTimes(1);
+  expect(last().status).toBe('completed');
+ });
  it('retains an uncertain write, permits inspection and refuses a materially changed script in the same task', async () => {
   const python = 'rhino_native_run_python';
   executed.mockRejectedValueOnce(Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: lost response after dispatch'));
@@ -155,7 +162,7 @@ it('keeps the settled sibling receipt and stops without dispatching the rest of 
 
 it('publishes a downloadable 3DM after a committed background modeling step', async () => {
   const name = 'rhino_native_headless_build';
-  const exportModel = vi.fn(async () => ({ files: [{ id: 'model', name: '模型.3dm', format: '3dm', path: 'C:/generated/model.3dm', previewPath: 'C:/generated/model.png' }] }));
+  const exportModel = vi.fn(async () => ({ readback: { verified: true }, files: [{ id: 'model', name: '模型.3dm', format: '3dm', path: 'C:/generated/model.3dm', previewPath: 'C:/generated/model.png' }] }));
   const release = vi.fn();
   const tool: RhinoNativeTool = {
     name, description: 'Build a solid', readOnly: false, destructive: false, workflowPhase: 'build',
@@ -179,7 +186,7 @@ it('publishes a downloadable 3DM after a committed background modeling step', as
 
 it('repairs only the failed background part and does not resend the same rejected cage', async () => {
   const name = RHINO_HEADLESS_BUILD_TOOL;
-  const exportModel = vi.fn(async () => ({ files: [{ id: 'model', name: '模型.3dm', format: '3dm', path: 'C:/generated/model.3dm' }] }));
+  const exportModel = vi.fn(async () => ({ readback: { verified: true }, files: [{ id: 'model', name: '模型.3dm', format: '3dm', path: 'C:/generated/model.3dm' }] }));
   const build = vi.fn<ChatToolExecutor>();
   const tool: RhinoNativeTool = {
     name, description: 'Build SubD', readOnly: false, destructive: false, workflowPhase: 'build',
@@ -214,6 +221,7 @@ it('repairs only the failed background part and does not resend the same rejecte
 it.each([
   ['canvas', '按参考图建模'],
   ['desktop', '帮我调用rhino9建模这个'],
+  ['desktop', '帮我调用rhin9建模一颗M6的内六角沉头螺钉'],
 ] as const)('routes a %s Chat request through Rhino, passing actual image pixels and the verified scene context', async (conversationScope, content) => {
   const release = vi.fn();
   const prepareCanvasRhinoTurn = vi.fn(async () => ({
@@ -802,6 +810,43 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(JSON.stringify(h.requests[3].messages)).toContain('leave that part separate');
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, python, view]);
   expect(last().status).toBe('completed');
+ });
+ it.each([true, false])('builds both zipper components and exports only after assembly review (%s)', async reviewed => {
+  const build = RHINO_HEADLESS_BUILD_TOOL;
+  const exportModel = vi.fn(async () => ({
+    readback: { verified: true },
+    files: [{ format: '3dm', path: 'C:/fixture/zipper.3dm' }],
+  }));
+  const runtime = setup(async () => inlinePng(referencePixels), {
+    prepareCanvasRhinoTurn: async () => ({
+      context: '{}', documentName: '后台 Rhino 9', exportModel, release: vi.fn(),
+    }),
+    additionalTools: (id, source) => {
+      if (source !== 'rhino') return [];
+      const headless: RhinoNativeTool = { name: build, description: 'Build a part', readOnly: false,
+        destructive: false, workflowPhase: 'build',
+        inputSchema: { type: 'object', properties: { operation: { type: 'string' }, name: { type: 'string' } } } };
+      registerRhinoNativeTools(id, [headless]);
+      return [...rhinoToolDefinitions, { type: 'function',
+        function: { name: build, description: headless.description, parameters: headless.inputSchema },
+      }];
+    },
+  });
+  const tape = nativePart('布带', 'b7b99998-46ac-4fc5-881f-b80da3ffdf09', 'Brep');
+  const slider = nativePart('拉头', 'f882a9a3-12e0-4a2a-a80a-cf5834596283', 'Brep');
+  executed.mockResolvedValueOnce({ committed: true, operation: 'box', objects: [tape] })
+    .mockResolvedValueOnce({ committed: true, operation: 'box', objects: [tape, slider] });
+  h.replies.push(call('tape', { operation: 'box', name: tape.name }, build),
+    call('slider', { operation: 'box', name: slider.name }, build));
+  if (reviewed) {
+    executed.mockResolvedValueOnce(shot);
+    h.replies.push(call('assembly-view', {}, view), pass());
+  }
+  h.replies.push(text('已完成拉链。'));
+  await runtime.sendMessage('调用rhino9帮我建模这个拉链', [reference]);
+  expect(executed.mock.calls.map(([name]) => name)).toEqual(reviewed ? [build, build, view] : [build, build]);
+  expect(last().status, last().content).toBe(reviewed ? 'completed' : 'error');
+  expect(exportModel).toHaveBeenCalledTimes(reviewed ? 1 : 0);
  });
  it('binds the coarse review and the fresh post-refinement review to different verified write receipts', async () => {
   const coarsePixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABBklEQVR4nO3RsQmAMAAAwYzhovaOLAjWWUELCfgHP8DDjfO6tbCx/CAeAADtAABoBwBAOwAA2gEA0A4AgHYvALb90MMAAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgH4I8A+iIAANoBANAOAIB2AAC0AwCgHQAA7QAsbgI6fBXRz6JLwQAAAABJRU5ErkJggg==';

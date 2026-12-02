@@ -5,6 +5,37 @@ const attachment = { id: 'image-1', type: 'image' as const, path: 'C:/private/us
 const context: ChatToolExecutionContext = { conversationId: 'current', messageId: 'assistant', userText: '做一份 PPT', recentMessages: [], currentUserAttachments: [attachment] };
 const args = (imageAttachmentId: string | null = null) => ({ fileName: '方案.pptx', format: 'pptx', presentation: { title: '产品方案', slides: [{ title: '封面', imageAttachmentId, bullets: null }] } });
 describe('presentation request binding', () => {
+  it('composes an editable research cover and keeps the original photo for case evidence', () => {
+    const request = { format: 'pptx', presentation: { title: '材料调研', subtitle: '年度观察', theme: 'warm', designStyle: 'editorial',
+      slides: [{ layout: 'cover', title: '材料调研', imageAttachmentId: 'image-1' },
+        { layout: 'image-left', title: '边缘与接触面', body: '保留完整轮廓。', imageAttachmentId: 'image-1', notes: '案例来源' }] } };
+    const render = (userText: string, designPreset?: string) => preparePresentationFileRequest({
+      ...request, presentation: { ...request.presentation, designPreset },
+    }, { ...context, userText });
+    expect(render('做一份产品趋势调研 PPT')).toMatchObject({ presentation: { slides: [
+      { layout: 'canvas', atlasTypography: true, cropMainPhoto: true, elements: expect.arrayContaining([expect.objectContaining({ text: '年度观察' })]) },
+      { layout: 'canvas', cropMainPhoto: false, imageAttachmentId: 'image-1', notes: '案例来源' },
+    ] } });
+    for (const result of [render('做一份产品调研 PPT', 'none'), render('产品调研 PPT 沿用品牌模板'), render('做一份经营汇报')]) {
+      expect(result).toMatchObject({ presentation: { slides: [{ layout: 'cover' }, { layout: 'image-left' }] } });
+    }
+  });
+
+  it('keeps authored canvases, values, and dense copy on their original rendering paths', () => {
+    const elements = [{ kind: 'text', text: '自定义', x: 2, y: 3, width: 60, height: 20, color: '#111111' }];
+    const body = '实物观察与出处。'.repeat(130);
+    const items = [{ title: '甲', value: '20 mm' }, { title: '乙', value: '30 mm' }];
+    const res = preparePresentationFileRequest({ format: 'pptx', presentation: {
+      title: '研究', theme: 'warm', designStyle: 'editorial', designPreset: 'material-atlas', slides: [
+        { layout: 'canvas', title: '自定义', elements }, { layout: 'comparison', title: '距离', items },
+        { layout: 'image-right', title: '观察', body, imageAttachmentId: 'image-1' },
+      ],
+    } }, context);
+    expect(res).toMatchObject({ presentation: { slides: [
+      { layout: 'canvas', elements }, { layout: 'comparison', items }, { layout: 'image-right', body },
+    ] } });
+  });
+
   it('keeps existing document generation unchanged', () => {
     const request = { fileName: '报告.docx', format: 'docx', content: '# Report' };
     expect(preparePresentationFileRequest(request, context)).toBe(request);

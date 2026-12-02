@@ -59,7 +59,7 @@ const getExtension = (path: string) => {
 };
 
 export const getChatLocalFileExtension = getExtension;
-export const CHAT_ATTACHMENT_TARGET = '[data-chat-attachment-target]';
+export const CHAT_ATTACHMENT_TARGET = '[data-chat-attachment-target], [data-asset-drop-target]';
 export const CHAT_ATTACHMENT_DROP = 'chat-attachment-drop';
 export const CHAT_ATTACHMENT_HOVER = 'chat-attachment-hover';
 

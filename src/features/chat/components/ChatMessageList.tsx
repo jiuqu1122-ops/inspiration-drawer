@@ -36,7 +36,7 @@ export function ChatMessageList({
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
   onRegenerateMedia?: (media: ChatGeneratedMedia, messageId: string) => void;
   onEditMedia?: (media: ChatGeneratedMedia) => void;
-  onPreviewMedia?: (media: ChatGeneratedMedia) => void;
+  onPreviewMedia?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
   onPreviewHtml?: (id: string) => void;
   onPreviewDocument?: (source: ChatDocumentSource, conversationId: string) => void;
   onOpenBrowser?: (url: string) => void;

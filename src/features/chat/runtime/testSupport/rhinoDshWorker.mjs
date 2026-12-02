@@ -47,9 +47,9 @@ export function createRhinoDshWorkerTransport({forward, fallback}) {
             if (!Number.isInteger(i) || i < 0 || i >= messages.length) throw Error('Unknown context slot');
             return messages[i];
           });
-          const supplied = await Promise.race([forward(structuredClone({...request,requestId:id,messages:[...approved,...history]})),stopped]);
+          const supplied = await Promise.race([forward(globalThis.structuredClone({...request,requestId:id,messages:[...approved,...history]})),stopped]);
           result = {...supplied,requestId:id};
-          events.onmessage({type:'round',requestId,conversationId,round,result:structuredClone(result)});
+          events.onmessage({type:'round',requestId,conversationId,round,result:globalThis.structuredClone(result)});
           if (supplied.toolCalls.length) history.push({role:'assistant',content:supplied.content || null,
             tool_calls:supplied.toolCalls.map(c => ({id:c.id,type:'function',function:{name:c.name,arguments:c.arguments}}))});
           send({type:'result',round,result:supplied});

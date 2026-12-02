@@ -190,7 +190,7 @@ describe('durable desktop video recovery', () => {
       getCanvasImageInputBufferItemsForNode: () => sources as never,
       prepareCanvasAiInputSource: async item => ({ source: item.path || '', remoteFallback: undefined, usedRemoteFirst: false }),
       uploadWalletReferenceInputs: upload, publishLocalAiInputs: publish, stopTemporaryReferenceShares: vi.fn(),
-    }, node, 'stable', 'remote-only', [node], 'any', 'cloudflared-first', true, 'minimax');
+    }, node, 'stable', 'remote-only', [node], 'any', 'hosted-first', true, 'minimax');
     expect(publish).not.toHaveBeenCalled();
     expect(upload.mock.calls).toEqual([[['local.mp4', 'local.mp3'], true], [['local.png']]]);
     expect(result).toMatchObject({

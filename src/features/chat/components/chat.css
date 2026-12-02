@@ -2519,6 +2519,12 @@
   border-radius: var(--ui-radius-control);
 }
 
+.chat-blender-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 8px;
+}
+
 .chat-generated-media__actions {
   display: flex;
   flex-wrap: wrap;
@@ -2940,8 +2946,17 @@
   font-size: var(--workbench-meta, 11px);
   line-height: 1.35;
 }
-.chat-workspace-permission { margin-right: auto; flex: none; }
+.chat-workspace-permission {
+  --chat-full-permission: #b83a18;
+  margin-right: auto;
+  flex: none;
+}
+.dark .chat-workspace-permission { --chat-full-permission: #ff8b68; }
 .chat-workspace-permission > button { border-radius: var(--chat-composer-inner-radius); }
+.chat-workspace-permission > button[data-permission="full"],
+.chat-workspace-permission .chat-workspace-menu > button[data-permission="full"] {
+  color: var(--chat-full-permission);
+}
 .chat-workspace-permission .chat-workspace-menu {
   inset: auto auto calc(100% + 5px) 0;
   width: min(260px, calc(100cqi - 52px));
@@ -3118,6 +3133,11 @@
 .chat-workspace-terminal button { justify-self: start; }
 .chat-workspace-home p, .chat-workspace-home small { margin: 0; color: var(--chat-text-soft); font-size: var(--workbench-meta); overflow-wrap: anywhere; }
 .chat-workspace-home pre { margin: 0; padding: 8px; border-radius: var(--ui-radius-control); background: var(--chat-soft); white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--workbench-meta); user-select: text; }
+.chat-shell--canvas .chat-header__conversation { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; overflow: hidden; }
+.chat-shell--canvas .chat-header__conversation > strong { max-width: 100%; line-height: 1.2; }
+.chat-shell--canvas .chat-current-agent { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--chat-text-soft); font-size: 12px; line-height: 16px; }
+.chat-shell--canvas .chat-current-agent svg { flex: none; width: 12px; height: 12px; }
+.chat-shell--canvas .chat-header__actions { flex-shrink: 0; }
 .chat-current-agent { max-width: min(17em, 38vw); min-width: 0; }
 .chat-current-agent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-workspace-usage { display: flex; justify-content: center; flex-wrap: wrap; gap: 5px 14px; margin-top: 6px; color: var(--chat-text-soft); font-size: var(--workbench-meta); font-variant-numeric: tabular-nums; }

@@ -291,7 +291,7 @@ def verify(zpath, expected_set=None, trusted=None):
             m=re.fullmatch(r'([0-9a-f]{64})  (.+)',line); check(m is not None and m[2] not in listed,'Malformed or duplicate manifest row')
             listed[m[2]]=m[1]
         check(entries.keys()==listed.keys() and (expected_set is None or listed==expected_set), 'Manifest/file set or source hashes disagree')
-        required={APP+'.exe','cloudflared.exe','BUILD-INFO.json',*(RT+x for x in [*ENTRIES,*GENERATED,'node.exe','package.json']),
+        required={APP+'.exe','BUILD-INFO.json',*(RT+x for x in [*ENTRIES,*GENERATED,'node.exe','package.json']),
                   *(RT+'cua/'+x for x in CUA), *('chat-harness/'+x for x in NOTICES),
                   *('browser-extension/'+x for x in BROWSER), *('rhino-headless/'+x for x in RHINO)}
         required.update(RT+'node_modules/@deepseek-ai/'+n+'/package.json' for n in ['dsh-agent-loop','dsh-api-session-controller','dsh-cua-windows'])
@@ -331,7 +331,7 @@ def pack(root, exe_arg, rt_arg, cache_arg, tag, started, node):
     def matched(name, source, reference):
         check(regular(reference).stat().st_size>0, f'Empty reference: {reference}')
         references[reference]=sha(reference); add(name,source,references[reference])
-    add(exe.name,exe,build_sha); add('cloudflared.exe',root/'cloudflared.exe')
+    add(exe.name,exe,build_sha)
     for rel in RHINO: add('rhino-headless/'+rel,tauri/'resources/rhino-headless'/rel)
     ext=root/'browser-extension'; ext_manifest=json.loads(regular(ext/'build/manifest.json').read_bytes())
     bg=ext_manifest['background']['service_worker']; scripts={s for c in ext_manifest['content_scripts'] for s in c.get('js',[])+c.get('css',[])}

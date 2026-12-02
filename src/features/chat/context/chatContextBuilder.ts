@@ -69,6 +69,7 @@ const toolGuidance = [
   { tools: ['create_file'], text: '用户后续修改已有 HTML 时，保留原有内容和交互并交付完整更新版本，不只输出补丁。工具完成后现有文件卡片和 Canvas 预览会提供打开、预览、另存为；不要再重复粘贴整份 HTML，也不要编造链接或声称没有文件生成能力。' },
   { tools: ['create_ui_prototype'], text: CHAT_PROTOTYPE_CREATION_RULES },
   { tools: ['get_ui_prototype', 'animate_ui_prototype'], text: CHAT_PROTOTYPE_MOTION_RULES },
+  { tools: ['create_file'], text: '如果本轮按语义和上下文应产出 PPTX（如一套要逐页展示的汇报、路演或提案），即使用户没说 PPT，在调用前规划每页结论、证据和构图。把标题、正文、照片分配到独立区域，沿共同边线对齐，给图注和步骤留空间。研究配图须与该页案例一致。只请审阅或讨论设计时，应用同样标准评价版式。' },
   { tools: ['create_file'], presentation: true, text: CHAT_PRESENTATION_SYSTEM_RULES },
   { tools: ['create_agent'], text: '当用户用普通语言要求创建可复用的 Chat 智能体、技能、skill、skills（包括常见拼写 skllis），且说明了用途或职责时，必须调用 create_agent 保存到智能体列表，不能只在回复中写一份提示词冒充已创建。根据需求写出具体可用的技能指令；若用户只问创建方法，或未说明要做什么，则先回答或询问，待用户补充后再调用工具。' },
 ];

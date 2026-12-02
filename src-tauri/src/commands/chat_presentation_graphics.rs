@@ -88,9 +88,14 @@ pub(super) fn wrap_element_text(text: &str, width_emu: f64, font_size: f64) -> V
     for source in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         let mut line = String::new();
         let mut width = 0.0;
-        for ch in source.chars() {
+        let mut characters = source.chars().peekable();
+        while let Some(ch) = characters.next() {
             let advance = element_char_width(ch, font_size);
-            if width + advance > available && !line.is_empty() {
+            let trailing = characters.peek().copied()
+                .filter(|next| "，。；：！？、）》】〕”’％%!?;:,.)]".contains(*next))
+                .map(|next| element_char_width(next, font_size))
+                .unwrap_or(0.0);
+            if width + advance + trailing > available && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 width = 0.0;
             }
@@ -153,9 +158,6 @@ pub fn validate_elements(elements: &[PresentationElement]) -> Result<(), String>
         }
         if element.kind == "line" && element.width <= 0.0 && element.height <= 0.0 {
             return Err(format!("{label} line must have a visible length"));
-        }
-        if element.kind == "line" && element.stroke.is_none() {
-            return Err(format!("{label} line requires a stroke color"));
         }
         if let Some(value) = element.opacity {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -244,6 +246,10 @@ fn line_xml(color: Option<&str>, width: f32, opacity: f32) -> String {
 /// Render validated elements as native editable PresentationML `p:sp` shapes.
 /// Starts IDs at the caller-provided reserved range and uses only internal XML.
 pub fn render_elements(elements: &[PresentationElement], start_id: u32) -> String {
+    render_canvas_elements(elements, start_id, false)
+}
+
+pub(super) fn render_canvas_elements(elements: &[PresentationElement], start_id: u32, atlas: bool) -> String {
     // Layout repair may split one validated text box into a title and body.
     debug_assert!(elements.chunks(40).all(|chunk| validate_elements(chunk).is_ok()));
     let mut xml = String::new();
@@ -258,7 +264,9 @@ pub fn render_elements(elements: &[PresentationElement], start_id: u32) -> Strin
         let alpha = element.opacity.unwrap_or(1.0);
         let fill = solid_fill(element.fill.as_deref(), alpha);
         let stroke = line_xml(
-            element.stroke.as_deref(),
+            element.stroke.as_deref().or_else(|| {
+                (element.kind == "line").then(|| element.fill.as_deref().or(element.color.as_deref()).unwrap_or("64748B"))
+            }),
             element.stroke_width.unwrap_or(1.0),
             alpha,
         );
@@ -292,13 +300,16 @@ pub fn render_elements(elements: &[PresentationElement], start_id: u32) -> Strin
             f64::from(element.font_size.unwrap_or(18.0)),
         );
         let sz = (pt * 100.0).round() as u32;
+        let display = atlas && pt >= 28.0;
+        let latin = if display { "Georgia" } else { FONT };
+        let east_asian = if display { "SimSun" } else { FONT };
         let color_fill = solid_fill(Some(&color), alpha);
         write!(xml, "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name_xml}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"45720\" tIns=\"22860\" rIns=\"45720\" bIns=\"22860\"><a:noAutofit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn=\"l\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:buNone/></a:pPr>", ((pt * 1.3) * 100.0).round() as u32).expect("write to String");
         for (line_index, line) in lines.iter().enumerate() {
             if line_index > 0 {
-                write!(xml, "<a:br><a:rPr lang=\"zh-CN\" sz=\"{sz}\"><a:latin typeface=\"{FONT}\"/><a:ea typeface=\"{FONT}\"/></a:rPr></a:br>").expect("write to String");
+                write!(xml, "<a:br><a:rPr lang=\"zh-CN\" sz=\"{sz}\"><a:latin typeface=\"{latin}\"/><a:ea typeface=\"{east_asian}\"/></a:rPr></a:br>").expect("write to String");
             }
-            write!(xml, "<a:r><a:rPr lang=\"zh-CN\" sz=\"{sz}\" dirty=\"0\">{color_fill}<a:latin typeface=\"{FONT}\"/><a:ea typeface=\"{FONT}\"/></a:rPr><a:t xml:space=\"preserve\">{}</a:t></a:r>", escape(line)).expect("write to String");
+            write!(xml, "<a:r><a:rPr lang=\"zh-CN\" sz=\"{sz}\" dirty=\"0\">{color_fill}<a:latin typeface=\"{latin}\"/><a:ea typeface=\"{east_asian}\"/></a:rPr><a:t xml:space=\"preserve\">{}</a:t></a:r>", escape(line)).expect("write to String");
         }
         write!(
             xml,

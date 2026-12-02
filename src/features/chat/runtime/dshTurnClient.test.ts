@@ -630,6 +630,26 @@ describe('DSH transient Rhino observation images', () => {
     expect(JSON.stringify(ipc.onRound.mock.calls)).not.toContain('data:image/');
   });
 
+  it.each([true, false])('only forwards Blender pixels with a matching render receipt (%s)', async valid => {
+    const ipc = simulatedIpc();
+    const call = { ...capture, name: 'blender_review_render' };
+    const output = { source: 'blender-render', imageCount: 1, names: valid ? ['detail.png'] : [] };
+    ipc.onTool.mockResolvedValueOnce({ output, isError: false, observationImages: [png] });
+    const turn = start(ipc, call);
+    sendTool(ipc, call);
+    if (!valid) {
+      await expect(turn).rejects.toThrow(/Blender render receipt/);
+      expect(ipc.reply).not.toHaveBeenCalled();
+      return;
+    }
+    await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: call.id, output,
+      isError: false, observationImages: [png] });
+    const final = receipt('blender-next-model');
+    ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    expect(await turn).toEqual(final);
+  });
+
   it('rejects image injection from a native event before invoking the product tool', async () => {
     const ipc = simulatedIpc(); const turn = start(ipc); ipc.send(roundFrame(1, receipt(requestId, capture)));
     ipc.send({ ...toolFrame(1, capture), observationImages: [png] });

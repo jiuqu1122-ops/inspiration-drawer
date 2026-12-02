@@ -1,8 +1,9 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
+import { invoke } from '@tauri-apps/api/core';
 import { hasSuccessfulSearchToolReceipt } from '../runtime/chatSearchContinuation';
 import { Check, Copy, RotateCcw, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
@@ -11,10 +12,29 @@ import type { ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
 import { ChatTaskPlan } from './ChatTaskPlan';
-import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, parseChatToolResult, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
 const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+function useBlenderPreviews(message: ChatMessageType) {
+  const { conversationId, id: messageId, role, toolCalls } = message;
+  const receiptKey = role === 'assistant' ? toolCalls.filter(call => {
+    if (call.toolName !== 'local_project' || call.status !== 'completed' || !call.resultJson?.includes('Saved: ')) return false;
+    const result = parseChatToolResult(call.resultJson) as { exitCode?: number } | undefined;
+    return result?.exitCode === 0;
+  }).map(call => call.id).join('|') : '';
+  const [previews, setPreviews] = useState<{ messageId: string; media: ChatGeneratedMedia[] }>();
+  useEffect(() => {
+    if (!receiptKey) return;
+    let current = true;
+    void invoke<ChatGeneratedMedia[]>('desktop_harness_blender_previews', { conversationId, messageId })
+      .then(media => { if (current) setPreviews({ messageId, media }); })
+      .catch(() => {});
+    return () => { current = false; };
+  }, [conversationId, messageId, receiptKey]);
+  return receiptKey && previews?.messageId === messageId ? previews.media : [];
+}
 
 function ChatMessageText({ content }: { content: string }) {
   const openLink = useChatLinkNavigation();
@@ -64,7 +84,7 @@ export const ChatMessage = memo(function ChatMessage({
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
   onRegenerateMedia?: (media: ChatGeneratedMedia, messageId: string) => void;
   onEditMedia?: (media: ChatGeneratedMedia) => void;
-  onPreviewMedia?: (media: ChatGeneratedMedia) => void;
+  onPreviewMedia?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
   onPreviewHtml?: (id: string) => void;
   onPreviewDocument?: (source: ChatDocumentSource, conversationId: string) => void;
 }) {
@@ -73,6 +93,7 @@ export const ChatMessage = memo(function ChatMessage({
     step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
   ) : undefined;
   const generated = message.toolCalls.flatMap(getGeneratedMediaFromToolCall);
+  const blenderPreviews = useBlenderPreviews(message);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const generatedFiles = message.toolCalls.flatMap(getGeneratedFilesFromToolCall);
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
@@ -95,6 +116,10 @@ export const ChatMessage = memo(function ChatMessage({
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml} />
             : <ChatMessageText content={message.content} />
         )}
+        {blenderPreviews.length > 0 && <div className={blenderPreviews.length > 1 ? 'chat-blender-previews' : undefined} aria-label="Blender 渲染预览">
+          {blenderPreviews.map(media => <ChatGeneratedImageCard key={media.id} media={media}
+            onPreview={onPreviewMedia && (image => onPreviewMedia(image, blenderPreviews))} />)}
+        </div>}
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}

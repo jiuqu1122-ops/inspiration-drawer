@@ -206,7 +206,7 @@ it.each([
   target.inputs = references.map(item => item.id);
   ctx.canvasAiCloudImageModels = { provider, models: [model], catalog: [{ id: model, displayName: model, modality: 'image', capabilities }] };
   ctx.getCanvasImageInputBufferItemsForNode = () => references;
-  ctx.getCanvasImageInputsForNode = (node, mode = 'stable', delivery = 'auto', sources = [], format = 'any', preference = 'cloudflared-first', portable = false, provider) => (
+  ctx.getCanvasImageInputsForNode = (node, mode = 'stable', delivery = 'auto', sources = [], format = 'any', preference = 'hosted-first', portable = false, provider) => (
     getCanvasImageInputsForNodeImpl({
       canvasAiProvider: 'new-api', getCanvasAiErrorSummary: String,
       getCanvasImageInputBufferItemsForNode: () => references,

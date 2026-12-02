@@ -83,7 +83,6 @@ try {
   $desktopRoot=Join-Path $outputRoot 'desktop'
   New-Item -ItemType Directory -Force -Path $desktopRoot | Out-Null
   Copy-Item -LiteralPath (Join-Path $cargoTargetRoot 'release/inspiration-drawer.exe') -Destination $desktopRoot
-  Copy-Item 'cloudflared.exe' $desktopRoot
   if (-not $SkipInstaller) {
    # The verified cargo build above already produced this frontend/binary.
    # Bundle that exact binary instead of triggering a second release compile.

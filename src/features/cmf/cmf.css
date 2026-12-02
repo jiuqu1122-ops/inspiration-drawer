@@ -166,6 +166,7 @@
 .cmf-parts strong { font: 600 11px ui-monospace, monospace; color: var(--cmf-quiet); max-width: 7ch; }
 .cmf-parts i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid var(--cmf-quiet); }
 .cmf-parts i[data-marked="true"] { background: var(--cmf-quiet); }
+.cmf-editor[data-dragging] { outline: 2px dashed currentColor; outline-offset: -4px; }
 .cmf-editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .cmf-editor-tools {
   display: grid; gap: 0;

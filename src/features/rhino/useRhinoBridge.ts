@@ -95,7 +95,9 @@ function rememberDocumentBinding(conversationId: string, binding: RhinoBinding) 
   try { localStorage.setItem(bindingStorageKey(conversationId), JSON.stringify({ documentId: binding.documentId, canvasId: binding.canvasId, instanceId: binding.connection.instanceId })); } catch { /* Keep the in-memory pin if storage is unavailable. */ }
 }
 
-async function prepareOpenRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9) {
+const requestsSubD = (text: string) => /\bsub[ -]?d\b|细分(?:曲面|建模)|控制笼/i.test(rhinoUserRequest(text));
+
+async function prepareOpenRhinoTurn(conversationId: string, canvasId: string, userText: string, requestedMajor?: 8 | 9) {
   const pinned = bindingForConversation(conversationId);
   if (pinned && pinned.canvasId !== canvasId) throw new Error('这段建模对话已绑定另一张画布。请返回原画布，或新建对话。');
   const releaseCanvas = lockRhinoCanvas(`canvas-rhino:${conversationId}`);
@@ -116,8 +118,8 @@ async function prepareOpenRhinoTurn(conversationId: string, canvasId: string, re
     const binding: RhinoBinding = { connection, documentId: document.documentId, canvasId };
     releaseDocument = reserveDocumentExecution(connection.instanceId, document.documentId);
     binding.native = await discoverNativeRhino(binding, conversationId);
-    if (!hasRhinoNativeWriteTools(binding.native)) {
-      throw new Error(rhinoWriteCapabilityNotice(document.rhinoVersion, Boolean(binding.native)));
+    if (!hasRhinoNativeWriteTools(binding.native, requestsSubD(userText))) {
+      throw new Error(binding.native?.discoveryIssue || rhinoWriteCapabilityNotice(document.rhinoVersion, Boolean(binding.native)));
     }
     rememberDocumentBinding(conversationId, binding);
     return { context: JSON.stringify(document), documentName: document.name, release };
@@ -132,7 +134,7 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
   const explicitOpenDocument = /(?:在|写入|修改).{0,10}(?:当前|已打开).{0,10}(?:Rhino|犀牛)?.{0,4}文档|(?:Rhino|犀牛).{0,6}(?:当前|已打开).{0,4}文档|\b(?:current|open|active) Rhino(?:\s*[89])? document\b/i.test(userText);
   const explicitlyBackground = /后台|无界面|\b(?:headless|background)\b/i.test(userText);
   if (explicitOpenDocument || (!explicitlyBackground && bindingForConversation(conversationId)?.canvasId === canvasId))
-    return prepareOpenRhinoTurn(conversationId, canvasId, requestedMajor);
+    return prepareOpenRhinoTurn(conversationId, canvasId, userText, requestedMajor);
   if (isExplicitGhComponentsRequest(userText))
     return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
   return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor);
@@ -613,12 +615,14 @@ export function useRhinoBridge(options: {
             binding.native = await discoverNativeRhino(binding, conversationId, live.onNotice);
           }
           let context = await callRhinoTool(binding, 'rhino_get_context');
-          if (documentWriteRequest && !hasRhinoNativeWriteTools(binding.native)) {
+          if (documentWriteRequest && !hasRhinoNativeWriteTools(binding.native, requestsSubD(userRequest))) {
             const hostVersion = context.reduce((value, block) => {
               if (value || block.type !== 'text') return value;
               try { return String((JSON.parse(block.text || '{}') as Record<string, unknown>).rhinoVersion || ''); } catch { return ''; }
             }, '');
-            const guidance = rhinoWriteCapabilityNotice(hostVersion, Boolean(binding.native));
+            const guidance = binding.native?.discoveryIssue
+              ? `面板已连接，但当前文档的 RhinoAI 建模 MCP 未就绪。${binding.native.discoveryIssue}`
+              : rhinoWriteCapabilityNotice(hostVersion, Boolean(binding.native));
             live.onNotice?.(guidance);
             throw new Error(guidance);
           }

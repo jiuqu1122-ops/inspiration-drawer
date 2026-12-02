@@ -49,7 +49,6 @@ class Preview(unittest.TestCase):
         for n in ['src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/build.rs','package-lock.json','vite.config.ts','index.html','note.html',
                   'src/new-turn.ts','src-tauri/src/new-turn.rs','dist/index.html']: self.make(n, 'fixture')
         for n in ['package.json','src-tauri/tauri.conf.json']: self.make(n, {'version':'9.0.7'})
-        self.make('cloudflared.exe', 'cloud fixture')
         for v in ['8','9']:
             for n in ['InspirationDrawer.Rhino.Headless.'+ext for ext in ['exe','dll','deps.json','runtimeconfig.json']]+['Rhino.Inside.dll']:
                 self.make('src-tauri/resources/rhino-headless/'+v+'/'+n, n)

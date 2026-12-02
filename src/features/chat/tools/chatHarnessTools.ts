@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { confirm } from '../../../app/components/AppConfirmation';
 import { cancelChatCompletion } from '../runtime/chatStream';
 import type { ChatToolExecutionContext } from '../model/chatTypes';
 import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
@@ -140,9 +141,21 @@ export async function executeHarnessLocalTool(name: string, args: Record<string,
   const isMcp = isHarnessMcpTool(name);
   const stop = () => { void (isMcp ? mcpRequest('mcp_cancel') : cancelChatCompletion(requestId)).catch(() => {}); };
   context.signal?.addEventListener('abort', stop, { once: true });
+  const prompt = new AbortController();
+  const closePrompt = () => prompt.abort();
+  context.signal?.addEventListener('abort', closePrompt, { once: true });
   try {
     if (isMcp) return await mcpRequest('mcp_call');
-    return await invoke('desktop_harness_local_tool', { conversationId: context.conversationId, requestId, tool: name, args });
+    const onAppAccess = name === DESKTOP_CONTROL ? new Channel<{ challenge: string; closed?: boolean; name?: string; path?: string }>() : undefined;
+    if (onAppAccess) onAppAccess.onmessage = event => {
+      if (event.closed) { closePrompt(); return; }
+      if (!event.name || prompt.signal.aborted) return;
+      void confirm(`允许本会话访问「${event.name}」的窗口内容和截图？完全权限下也可以操作其窗口。${event.path ? '\n' + event.path : ''}`,
+        { title: '应用访问', okLabel: '允许本会话', cancelLabel: '拒绝', signal: prompt.signal }).then(allowed => {
+        if (!prompt.signal.aborted) return invoke('desktop_harness_answer_app_access', { challenge: event.challenge, allowed });
+      }).catch(() => {});
+    };
+    return await invoke('desktop_harness_local_tool', { conversationId: context.conversationId, requestId, tool: name, args, ...(onAppAccess && { onAppAccess }) });
   } catch (error) {
     if (name === DESKTOP_CONTROL && String(error).includes('FOREGROUND_REQUIRED')) {
       if (args.operation === 'observe' || args.operation === 'list_actions') throw new Error('FOREGROUND_REQUIRED：当前 Windows 助手未返回指定窗口的内容。');
@@ -150,6 +163,8 @@ export async function executeHarnessLocalTool(name: string, args: Record<string,
     }
     throw error;
   } finally {
+    closePrompt();
+    context.signal?.removeEventListener('abort', closePrompt);
     context.signal?.removeEventListener('abort', stop);
   }
 }

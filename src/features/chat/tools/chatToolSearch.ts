@@ -4,7 +4,7 @@ import type { DshProductToolDefinition } from './dshProductRegistry';
 export const SEARCH_TOOLS = 'search_tools';
 export const searchToolsDefinition: DshProductToolDefinition = { type: 'function', function: {
   name: SEARCH_TOOLS,
-  description: 'Search this session’s available tools before using them. Use a short English or Chinese keyword, exact function name, server or plugin name. Matching functions become callable on the next model round. Search again for a different action.',
+  description: 'Search this session’s available tools before using them. Use a short English or Chinese keyword, exact function name, server or plugin name. Matching functions become callable on the next model round. Recent results can stay available. Search by exact name if an earlier result is no longer offered.',
   parameters: { type: 'object', additionalProperties: false, required: ['query'], properties: {
     query: { type: 'string', minLength: 1, description: 'Task keywords or an exact tool name.' },
     offset: { type: 'integer', minimum: 0, description: 'Use nextOffset to see more matches for the same query.' },

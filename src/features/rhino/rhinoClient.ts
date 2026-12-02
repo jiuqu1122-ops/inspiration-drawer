@@ -9,6 +9,8 @@ import { canUseSafeProfileTool, SAFE_PROFILE_TOOL, safeProfileTool } from './rhi
 import { invoke } from '@tauri-apps/api/core';
 import {
   registerRhinoNativeTools,
+  RHINO_PLUGIN_SUBD_BUILD_TOOL,
+  RHINO_PLUGIN_SUBD_INSPECT_TOOL,
   validateRhinoConnection,
   type RhinoBinding,
   type RhinoConnection,
@@ -82,19 +84,29 @@ function nativeToolDefinitions(value: unknown): RhinoNativeTool[] {
 }
 
 /** All advertised mutations count, including future tools not in phase heuristics. */
-export const hasRhinoNativeWriteTools = (binding: RhinoNativeBinding | undefined): boolean => Boolean(binding?.tools.some(tool =>
-  tool.readOnly === false,
-));
+export const hasRhinoNativeWriteTools = (binding: RhinoNativeBinding | undefined, allowSubDOnly = false): boolean =>
+  Boolean(binding?.tools.some(tool => !tool.readOnly && (allowSubDOnly || tool.name !== RHINO_PLUGIN_SUBD_BUILD_TOOL)));
 
 const initialized = new Map<string, Promise<void>>();
-export async function discoverNativeRhino(binding: RhinoBinding, conversationId: string, onNotice?: (message: string) => void): Promise<RhinoNativeBinding | undefined> {
-  try {
-    registerRhinoNativeTools(conversationId, []);
+async function readNativeCatalog(binding: RhinoBinding) {
     const blocks = await callRhinoTool(binding, 'rhino_list_native_tools');
-    const payload = blocks.flatMap(block => {
+    return blocks.flatMap(block => {
       if (block.type !== 'text') return [];
       try { const value = JSON.parse(block.text || ''); return value && typeof value === 'object' ? [value as Record<string, unknown>] : []; } catch { return []; }
     })[0];
+}
+
+export async function discoverNativeRhino(binding: RhinoBinding, conversationId: string, onNotice?: (message: string) => void): Promise<RhinoNativeBinding | undefined> {
+  try {
+    registerRhinoNativeTools(conversationId, []);
+    let payload = await readNativeCatalog(binding);
+    // Older panel versions report available=true while the process-scoped MCP warms up.
+    // Poll the read-only catalog. Writes and their receipts are never replayed here.
+    for (const delay of [500, 1000, 2000, 3000]) {
+      if (!String(payload?.reason ?? '').includes('正在处理另一项操作')) break;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      payload = await readNativeCatalog(binding);
+    }
     if (!payload || payload.available !== true) {
       const reason = typeof payload?.reason === 'string' ? payload.reason : 'No matching RhinoAI native MCP listener was found.';
       onNotice?.(`RhinoAI MCP unavailable: ${reason}`);
@@ -105,7 +117,8 @@ export async function discoverNativeRhino(binding: RhinoBinding, conversationId:
     if (canUseSafeProfileTool(tools) && tools.some(tool => tool.name === 'rhino_native_g2_get_canvas_graph')) tools.push(gh2ParametersTool(), ...gh2ModelTools());
     if (!tools.length) { onNotice?.("RhinoAI MCP returned no usable tools"); return undefined; }
     registerRhinoNativeTools(conversationId, tools);
-    return { tools };
+    const external = tools.some(tool => ![RHINO_PLUGIN_SUBD_BUILD_TOOL, RHINO_PLUGIN_SUBD_INSPECT_TOOL].includes(tool.name));
+    return { tools, ...(!external && typeof payload.reason === 'string' && { discoveryIssue: payload.reason }) };
   } catch (error) {
     onNotice?.(`RhinoAI MCP connection failed: ${String(error)}`);
     return undefined;
