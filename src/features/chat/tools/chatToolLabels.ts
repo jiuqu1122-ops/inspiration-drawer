@@ -31,6 +31,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   plugin_manager: '管理 Harness 插件',
   install_chat_plugin: '安装会话插件附件',
   plugin_market: '查找 Harness 插件',
+  stage_plugin_panel: '记录插件界面源码',
   create_dsh_plugin: '保存 Harness 插件包',
   inspect_drawer_plugin_host: '检查插件适配入口',
   apply_drawer_theme: '应用原生主题',

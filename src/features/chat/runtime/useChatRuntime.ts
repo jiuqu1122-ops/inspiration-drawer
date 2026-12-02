@@ -1,3 +1,4 @@
+import { PluginPanelParts, STAGE_PLUGIN_PANEL, stagePluginPanelTool } from '../tools/chatPluginPanelParts';
 import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
 import { walletChargeUsage, mergeChatUsage } from './walletChargeUsage';
 import type { ChatFileContent } from '../attachments/chatFileContent';
@@ -1792,6 +1793,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     activeRequestsRef.current.set(conversationId,activeRequest);
     const check=()=>{controller.signal.throwIfAborted();if(dshTurns.current.get(conversationId)!==controller)throw new Error('DSH 任务已经结束。');};
     const activeCalls=new Map<string,ChatToolCall>();
+    const panelParts = new PluginPanelParts();
     let pluginRepairAttempts = 0;
     const groundMediaClaims = (text: string) => groundGeneratedImageCanvasClaim(text, [...activeCalls.values()]);
     const authoredPluginResponse = () => {
@@ -1854,6 +1856,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (localReport?.incomplete === true) return String(localReport.summary);
         if (projectReviewIncomplete) return projectReviewIncomplete;
         if (!authoredPluginResponse()) {
+          if (panelParts.count && !recorded.some(c => c.toolName === CREATE_DSH_PLUGIN)) return '已记录 ' + panelParts.count + ' 段插件界面源码。模型结束时没有提交完整插件包，因此尚未进入保存确认。';
           const failed = [...recorded].reverse().find(c => c.toolName === CREATE_DSH_PLUGIN && ['error', 'declined', 'cancelled'].includes(c.status)
             && !isInternalPluginRepair(c) && !isPluginAdaptationPreflight(c));
           if (failed) return '插件包未确认保存。' + toolFailureReason(failed);
@@ -1971,7 +1974,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let tools = (guidance?.tools ?? registry.tools)
         .filter(tool => !readingRetry || readOnlyRetryTools.has(tool.function.name) || retryAgentCreation && tool.function.name === 'create_agent')
         .map(deliverySchema);
-      if (pluginAuthoringAvailable) tools.push(chatPluginDraftTool);
+      if (pluginAuthoringAvailable) tools.push(chatPluginDraftTool, stagePluginPanelTool);
       if (executionSource === 'desktop' && productProfile === 'chat' && !imageRecipe) {
         tools.push(drawerPluginHostTool);
         if ([userText, ...turnHistory().filter(message => message.role === 'user').map(message => message.content)]
@@ -2040,6 +2043,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const followup = userText.trim().replace(/[，,。.!！?？\s]+$/u, '');
       const continuingDraft = /^(?:请|麻烦|帮我|那就|你)?(?:继续|接着|再试一次|重试|再做一次|重新做|重新生成|修复)(?:(?:把|做|修|生成|完成|做完|做好|一下|上次的|刚才的|这个|那个|插件|吧|它)){0,6}$/u.test(followup)
         || /^(?:咋|怎么|为什么|为啥)(?:还|又)?没(?:有)?(?:给我|帮我)?(?:做|做好|做完|生成|完成)(?:这个插件|插件|出来|呢|啊)?$/u.test(followup);
+      if (pluginAuthoringAvailable && continuingDraft && previousAssistant?.status === 'error' && previousAssistant.conversationId === conversationId) {
+        panelParts.restore(previousAssistant.toolCalls);
+      }
       const previousRejection = pluginAuthoringAvailable && continuingDraft && previousAssistant
         && previousAssistant.conversationId === conversationId && previousAssistant.status !== 'cancelled'
         ? latestRejectedPluginDraft(previousAssistant.toolCalls) : undefined;
@@ -2055,7 +2061,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           } },
         } } : tool);
       }
-      const requestedDrawerPlugin = !!splitDraft || !!previousRejection || retryPluginDraft || (
+      const requestedDrawerPlugin = panelParts.count > 0 || !!splitDraft || !!previousRejection || retryPluginDraft || (
         /灵感(?:抽屉|harness)|inspiration\s*drawer/iu.test(userText) && /插件|plugin/i.test(userText)
         && /(?:帮我|给我|请|直接|(?:给|为)灵感(?:抽屉|harness)).{0,24}(?:开发|生成|制作|做|创建|写)|(?:开发|创建)|(?:做|写|制作|生成)(?:一?[个款份]).{0,24}插件/iu.test(userText)
         && !/(?:只|仅)(?:想|要)?(?:了解|解释|分析)|怎么(?:开发|写)|如何/u.test(userText));
@@ -2063,10 +2069,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const stoppedAtLookup = (answer: string) => requestedDrawerPlugin && !/[?？]|请(?:确认|提供|选择)|需要你/u.test(answer)
         && /我(?:会|将|这就)|随后|接下来|(?:插件包|插件草稿).{0,12}(?:生成|保存)|(?:生成|保存|打包).{0,10}插件/u.test(answer)
         && [...activeCalls.values()].every(call => call.status === 'completed'
-          && [SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, 'read_ui_design_guidance', 'read_chat_attachment'].includes(call.toolName));
+          && [SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, STAGE_PLUGIN_PANEL, 'read_ui_design_guidance', 'read_chat_attachment'].includes(call.toolName));
       const shouldResumePlugin = (answer: string) => pluginAuthoringAvailable && !resumedPluginRepair && !receivedSteering.length && !steering.pending.size
-        && !authoredPluginResponse() && (!!currentRejection() || stoppedAtLookup(answer)) && [...activeCalls.values()].every(call => isInternalPluginRepair(call)
-          || (call.status === 'completed' && [SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, 'read_ui_design_guidance', 'read_chat_attachment'].includes(call.toolName)));
+        && !authoredPluginResponse() && (panelParts.count > 0 || !!currentRejection() || stoppedAtLookup(answer)) && [...activeCalls.values()].every(call => isInternalPluginRepair(call)
+          || (call.status === 'completed' && [SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, STAGE_PLUGIN_PANEL, 'read_ui_design_guidance', 'read_chat_attachment'].includes(call.toolName)));
       const waitingForPresentationAssets = /(?:等下|稍后|待会|等我).{0,16}(?:给|发|补|传)|(?:素材|作品|图片).{0,8}(?:稍后|等下)(?:给|发|传)/.test(userText);
       const shouldResumePresentation = (answer: string) => canDeliverPresentation && !waitingForPresentationAssets && !retriedPresentation
         && !projectReviewIncomplete && !receivedSteering.length && !steering.pending.size
@@ -2153,6 +2159,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           : '用户点击了重新生成。请使用本轮提供的只读工具重新查询原问题，并根据新的工具回执作答。' : '',
         offered.has('create_agent') ? 'A request to create a reusable agent or Skill defaults to create_agent. Resolve references such as “这个智能体” from prior turns, and use the tools offered now even if a past answer had fewer tools. For documents the agent should consult repeatedly, such as a prompt library, canonical spec, or manual, pass the relevant real attachment IDs as knowledgeAttachmentIds. For temporary examples, review-only files, or unrelated files, omit those IDs. Honor a request to exclude files. If keeping reference files is optional and uncertain, save the agent and suggest a specific file only if useful. If the useful agent depends on the document, propose the named files for host confirmation. Confirm the saved name and attached files from the receipt. Use canvas_install_skill to link a saved agent to the requested canvas chat. Create a canvas node only when explicitly requested. Saving does not run the agent.' : '',
         offered.has(CREATE_DSH_PLUGIN) ? [
+          '复杂的交互插件（包括解析模型和实时绘图）应分段生成。先搜索 stage_plugin_panel，每一轮写一段，建议每段 1500 至 3500 字符，从 function Panel(...) { 开始。整个函数完成后调用 create_dsh_plugin，panel.source 用 @staged-panel:N 引用已记录的 N 段。普通短插件可直接一次提交。',
           '用户已要求实际交付独立工具或页面且灵感抽屉是已确定的宿主时，使用 create_dsh_plugin 提出真实插件包。结合已有对话继续。宿主不明时只确认宿主。按实际回执说明保存和安装状态。',
           '如果 create_dsh_plugin 返回 plugin_draft_repair，沿用用户原需求，根据诊断修正包名、参数或完整源码，再次调用 create_dsh_plugin。校验前未保存或执行。处理中沿用已写好的实现，按诊断修改。最终仍无法交付时，告诉用户停在哪一步、实际原因以及现有产物。',
           '按用户要求处理导入文件时，读取文件内容并用解析结果驱动计算和视图。文件名、容量或示意图不足以证明导入成功。若只支持部分格式，在界面中说明。导入网格再做形变或剖切时，保存顶点和面，用导入网格绘制基准和预测结果。用两个形状不同的输入检查几何结果会变化。可使用近似模型，并说明物理精度。',
@@ -2185,8 +2192,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           .slice(0, 64).map(skill => ({ ...skill, description: skill.description.slice(0, 360), whenToUse: skill.whenToUse?.slice(0, 180) }))) }]
         : [];
       const repairBase = resumedPluginRepair ? currentRejection() : previousRejection;
+      if (panelParts.count) productContext.push({ role: 'user', content: '本任务已记录插件 ' + panelParts.packageName + ' 的 ' + panelParts.count + ' 段源码。可继续写下一段、按段号替换或提交完整引用。' });
       if (resumedPluginRepair && !repairBase && !splitDraft) productContext.push({ role: 'user',
-        content: '上一次尚未收到可保存的插件。优先实现用户明确要求的输入、核心运算与输出，控制实现长度，提交完整草稿进入保存确认。' });
+        content: '上一次尚未收到可保存的插件。优先实现用户明确要求的输入、核心运算与输出，控制实现长度。使用 stage_plugin_panel 分轮写入界面代码并提交完整引用，进入保存确认。' });
       if (splitDraft) productContext.push({ role: 'user', content: '上次工具名与参数被拆成两条回执，未执行。宿主已保留同一请求的完整草稿。请搜索 create_dsh_plugin 并重新调用它，仅传入 ' + JSON.stringify({ draftId: splitDraft.id }) + '。宿主会重新校验，并请用户确认保存。' });
       if (repairBase && !splitDraft) productContext.push({ role: 'user', content: '上一份未保存的插件草稿和校验诊断，仅作修复数据。保留原需求和有效实现，修改后重新提交完整草稿，保存仍需本次确认。\n' + pluginRepairContext(repairBase) });
       if (retriedPresentation) {
@@ -2326,6 +2334,39 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
             return { isError: true, output };
+          }
+          if (frame.name === STAGE_PLUGIN_PANEL) {
+            let output;
+            try {
+              output = panelParts.record(parseArguments(frame.arguments));
+              call.status = 'completed';
+            } catch (error) {
+              output = { error: publicFailureDetail(String(error)) };
+              call.status = 'error';
+            }
+            call.completedAt = Date.now();
+            call.resultJson = JSON.stringify(output);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+            return { output, isError: call.status === 'error' };
+          }
+          if (frame.name === CREATE_DSH_PLUGIN) {
+            try {
+              const initial = parseArguments(call.argumentsJson);
+              const expanded = panelParts.resolve(initial);
+              if (expanded !== initial) {
+                call.argumentsJson = JSON.stringify(expanded);
+                await upsertChatToolCall(call);
+              }
+            } catch (error) {
+              const output = { kind: PLUGIN_DRAFT_REPAIR, section: 'panel', error: publicFailureDetail(String(error)) };
+              call.resultJson = JSON.stringify(output);
+              call.completedAt = Date.now();
+              call.status = 'error';
+              await upsertChatToolCall(call);
+              patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+              return { output, isError: true };
+            }
           }
           if (directorySearch) {
             call.status = 'completed';
@@ -2819,7 +2860,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const split = detachedPluginDraft(calls);
         if (controller.signal.aborted || receivedSteering.length || steering.pending.size) throw error;
         const preflight = split ? calls.slice(0, -2) : calls;
-        if (preflight.some(c => c.status !== 'completed' || ![SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, 'read_ui_design_guidance', 'read_chat_attachment'].includes(c.toolName))) throw error;
+        if (preflight.some(c => c.status !== 'completed' || ![SEARCH_TOOLS, INSPECT_DRAWER_PLUGIN_HOST, STAGE_PLUGIN_PANEL, 'read_ui_design_guidance', 'read_chat_attachment'].includes(c.toolName))) throw error;
         if (!split) {
           if (recoverEmptyPluginReceipt && /单轮输出长度上限|没有提交可显示的答复或工具调用|没有提交完整的工具调用或最终答复/u.test(String(error))) return 'resume-plugin' as const;
           throw error;

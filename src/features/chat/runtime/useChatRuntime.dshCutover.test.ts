@@ -835,6 +835,29 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('输出长度上限') });
   });
 
+  it('assembles recorded panel sections in order and saves only the approved complete function', async () => {
+    await renderRuntime('chat');
+    const t = await start('请为灵感抽屉制作一个长界面插件。');
+    const name = 'staged-preview';
+    const first = 'function Panel({React}) {';
+    const second = "return React.createElement('b', null, 'ready'); }";
+    await toolReply(t.t, 1, call('outoforder', 'stage_plugin_panel', { name, part: 2, source: second }), true);
+    await toolReply(t.t, 2, call('first', 'stage_plugin_panel', { name, part: 1, source: first }));
+    await toolReply(t.t, 3, call('last', 'stage_plugin_panel', { name, part: 2, source: second }));
+    expect(execute).not.toHaveBeenCalled();
+    await act(async () => {
+      toolRound(t.t, 4, call('save', 'create_dsh_plugin', { name, description: 'test', panel: { title: '预览', source: '@staged-panel:2' } }));
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.status === 'awaiting-approval')).toBe(true));
+    });
+    const proposal = [...toolRows.values()].find(row => row.toolName === 'create_dsh_plugin')!;
+    expect(JSON.parse(proposal.argumentsJson).panel.source).toBe(first + '\n' + second);
+    await act(async () => {
+      await hook.resolveToolApproval(hook.pendingToolApproval!.id, true);
+      finish(t.t, 5, '已保存。'); await t.done;
+    });
+    expect(persisted(t.t.conversationId)[0].content).toContain('已保存插件包');
+  });
+
   it('resubmits a split plugin proposal through a fresh named call and requires consent', async () => {
     await renderRuntime('chat');
     const first = await start('帮我开发一个灵感抽屉内置插件。');
