@@ -1,6 +1,7 @@
 export const MAX_INLINE_VISION_BYTES = 2.5 * 1024 * 1024;
 export const MAX_CHAT_VISION_IMAGES = 9;
 export const CHAT_REQUEST_WARN_BYTES = 1024 * 1024;
+export const isChatReferenceObjectKey = (url: string) => /^reference-images\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(url);
 
 export type ChatRequestSizeStats = {
   requestBytes: number;

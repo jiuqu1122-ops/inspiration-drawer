@@ -13,6 +13,17 @@ const attachment = (id: string): ChatAttachment => ({
 });
 
 describe('Chat Vision attachment resolver', () => {
+  it('prepares a remote Rhino reference for the same review path as a local upload', async () => {
+    const invokeCommand = vi.fn().mockResolvedValueOnce('C:/cache/zipper.png')
+      .mockResolvedValueOnce({ path: 'C:/cache/vision.png', byteLength: 100 })
+      .mockResolvedValueOnce(['reference-images/zipper.png']);
+    const source = 'https://example.test/zipper.png';
+    const resolver = createChatVisionAttachmentResolver({ invokeCommand, prepareRemoteReferences: true });
+    const result = await resolver.resolve({ ...attachment('zipper'), path: source });
+    expect(invokeCommand).toHaveBeenNthCalledWith(1, 'cache_web_image', { url: source, name: 'chat-reference' });
+    expect(invokeCommand).toHaveBeenNthCalledWith(2, 'prepare_chat_vision_image', { source: 'C:/cache/zipper.png' });
+    expect(result.url).toBe('reference-images/zipper.png');
+  });
   it('uses the canvas image source when its saved local path is missing', async () => {
     const invokeCommand = vi.fn().mockRejectedValue(new Error('file no longer exists'));
     const resolver = createChatVisionAttachmentResolver({ invokeCommand });

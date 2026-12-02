@@ -19,7 +19,7 @@ import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { CHAT_PRESENTATION_SYSTEM_RULES, isChatPresentationRequest } from '../presentations/chatPresentation';
 import { DESIGN_QUALITY_GUIDANCE } from '../../designQualityGuidance';
 import { planPresentationDesign } from '../presentations/presentationSkillPlanner';
-import { estimateDataUrlBytes, MAX_CHAT_VISION_IMAGES, MAX_INLINE_VISION_BYTES } from './chatRequestSize';
+import { estimateDataUrlBytes, isChatReferenceObjectKey, MAX_CHAT_VISION_IMAGES, MAX_INLINE_VISION_BYTES } from './chatRequestSize';
 import {
   DEFAULT_CHAT_CONTEXT_BUDGET,
   estimateChatTokens,
@@ -247,9 +247,8 @@ const buildAttachmentContent = async (
     const historical = reusedFromHistory || (latestMessageId !== undefined && attachment.messageId !== latestMessageId);
     const origin = attachment.generated ? '历史生成图' : historical ? '历史图片附件' : '图片附件';
     const label = `${origin} ${attachment.generatedOrdinal ?? ++counts[origin]}\nattachmentId: ${attachment.id}`;
-    const isReferenceObjectKey = /^reference-images\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(url);
     const oversizedInline = /^data:image\//i.test(url) && estimateDataUrlBytes(url) > MAX_INLINE_VISION_BYTES;
-    if (oversizedInline || (!/^https:\/\//i.test(url) && !/^data:image\//i.test(url) && !isReferenceObjectKey)) {
+    if (oversizedInline || (!/^https:\/\//i.test(url) && !/^data:image\//i.test(url) && !isChatReferenceObjectKey(url))) {
       if (requiredVisionAttachmentIds?.has(attachment.id)) {
         throw new RequiredChatVisionError('有建模参考图未能读取或上传。请重新选择画布原图，或直接把原图附到消息里。Rhino 文档未修改。');
       }

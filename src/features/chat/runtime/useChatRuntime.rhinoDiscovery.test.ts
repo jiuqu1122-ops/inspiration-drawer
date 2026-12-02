@@ -763,8 +763,13 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
   const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
 
-  describe.each([{ localInference: false }, { localInference: true }])('scoped viewport review %j', ({ localInference }) => {
+  describe.each([
+    { localInference: false, uploaded: false },
+    { localInference: false, uploaded: true },
+    { localInference: true, uploaded: false },
+  ])('scoped viewport review %j', ({ localInference, uploaded }) => {
     it.skipIf(localInference && !ollamaVision)('binds the actual images and completes after the model review', async () => {
+      const referenceUrl = uploaded ? 'reference-images/zipper-fixture.png' : inlinePng(referencePixels);
       const imageUrls = (messages: Array<Record<string, any>>) => messages.flatMap(message =>
         Array.isArray(message.content) ? message.content.filter(part => part.type === 'image_url').map(part => part.image_url.url) : []);
       executed.mockImplementation(async name => name === python ? writeReceipt : {
@@ -774,7 +779,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         call('initial', { script: 'build_fixture_housing()' }, python),
         call('viewport', {}, view),
         async request => {
-          expect(imageUrls(request.messages)).toEqual([inlinePng(referencePixels), inlinePng(viewportPixels)]);
+          expect(imageUrls(request.messages)).toEqual([referenceUrl, inlinePng(viewportPixels)]);
           expect(request.tools).toContainEqual(dshRhinoVisualReviewTool);
           let assessment = { status: 'complete', issues: [] as string[], correctionPlan: '', blockedReason: '' };
           if (localInference) {
@@ -801,7 +806,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         },
         text('已完成参考图外观复查。'),
       );
-      await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模并核对外观。', [reference], undefined, undefined, undefined, 'rhino');
+      await setup(async () => referenceUrl).sendMessage('根据参考图建模并核对外观。', [reference], undefined, undefined, undefined, 'rhino');
       expect(h.requests, last()?.content).toHaveLength(4);
       expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
       const result = last();

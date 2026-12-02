@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ChatAttachment } from '../model/chatTypes';
-import { estimateDataUrlBytes, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
+import { estimateDataUrlBytes, isChatReferenceObjectKey, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 import { formatReferenceUploadError } from '../../referenceUploadError';
 import { isChatSvg } from './chatLocalFileAttachments';
 
@@ -63,6 +63,7 @@ const createTaskLimiter = (limit: number) => {
 export const createChatVisionAttachmentResolver = (options: {
   invokeCommand?: InvokeCommand;
   concurrency?: number;
+  prepareRemoteReferences?: boolean;
 } = {}): ChatVisionAttachmentResolver => {
   const invokeCommand = options.invokeCommand || ((command, args) => invoke(command, args));
   const runLimited = createTaskLimiter(Math.max(1, Math.min(3, options.concurrency || CHAT_VISION_UPLOAD_CONCURRENCY)));
@@ -72,7 +73,7 @@ export const createChatVisionAttachmentResolver = (options: {
   const resolveSource = async (attachment: ChatAttachment, source: string): Promise<ChatVisionAttachmentResolution> => {
     const svg = isChatSvg({ ...attachment, path: source });
     const remote = /^https:\/\//i.test(source) && !/^https:\/\/asset\.localhost(?=[:/]|$)/i.test(source);
-    if (remote && !svg) {
+    if (remote && !svg && !options.prepareRemoteReferences) {
       return {
         attachmentId: attachment.id,
         url: source,
@@ -90,8 +91,8 @@ export const createChatVisionAttachmentResolver = (options: {
     }
     let failureStage: 'prepare' | 'upload' = 'prepare';
     try {
-      const localSource = remote && svg
-        ? await invokeCommand('cache_web_image', { url: source, name: 'chat-reference.svg' })
+      const localSource = remote
+        ? await invokeCommand('cache_web_image', { url: source, name: svg ? 'chat-reference.svg' : 'chat-reference' })
         : source;
       const prepared = await invokeCommand('prepare_chat_vision_image', { source: localSource, ...(svg ? { svg: true } : {}) }) as PreparedVisionImage;
       failureStage = 'upload';
@@ -100,7 +101,7 @@ export const createChatVisionAttachmentResolver = (options: {
           sources: [prepared.path],
         }) as string[];
         const url = String(uploaded?.[0] || '').trim();
-        if (!/^reference-images\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(url)) {
+        if (!isChatReferenceObjectKey(url)) {
           throw new Error('参考图上传服务没有返回有效的对象标识');
         }
         return {

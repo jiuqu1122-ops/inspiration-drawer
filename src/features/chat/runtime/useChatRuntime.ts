@@ -41,7 +41,7 @@ import { ensureRhinoRuntimeLoaded } from '../../rhino/rhinoRuntime';
 import { isRhinoVisualRefinementTool, RHINO_VISUAL_REFINEMENT_MARKER } from '../../rhino/rhinoVisualFidelity';
 import { collectGhPythonComponentIds,isRhinoViewportObservationTool,splitRhinoVisionObservation,VERIFY_GH_TOOL } from '../../rhino/rhinoGhSafety';
 import { isChatFileDeliveryRequest } from '../presentations/chatPresentation';
-import { estimateDataUrlBytes, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
+import { estimateDataUrlBytes, isChatReferenceObjectKey, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 import type { DshRhinoVisualDelivery, DshRhinoTurn } from '../../rhino/dshRhinoAcceptance';
 import { isStructuredGhSolveFailure } from '../../rhino/rhinoGhSolveRecovery';
 import { PRODUCT_RULES, productCompletionIssue, productRequest } from '../../rhino/rhinoProductTurn';
@@ -222,7 +222,7 @@ export type UseChatRuntimeOptions = {
   defaultExecutionSource?: ChatExecutionSource;
   resolveAttachmentUrl?: (attachment: ChatAttachment) => Promise<string>;
   resolveFileAttachment?: (attachment: ChatAttachment) => Promise<ChatFileContent>;
-  createVisionAttachmentResolver?: () => ChatVisionAttachmentResolver;
+  createVisionAttachmentResolver?: (options?: { prepareRemoteReferences?: boolean }) => ChatVisionAttachmentResolver;
   prepareAttachment?: (attachment: PendingChatAttachment) => Promise<PendingChatAttachment>;
   onNotice?: (message: string) => void;
   confirmFullPermission?: (reason: string, conversationId: string, signal: AbortSignal) => Promise<boolean>;
@@ -1841,9 +1841,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const userContent = [...messages].reverse().find(message => message.role === 'user')?.content;
       const hasReferenceImage = Array.isArray(userContent) && userContent.some(part => part?.type === 'image_url');
       const references = Array.isArray(userContent) ? userContent.filter(p => p?.type === 'image_url') : [];
-      const inlineReferences = references.length > 0 && references.every(p => {
+      const reviewableReferences = references.length > 0 && references.every(p => {
         const url = p.image_url?.url;
-        return typeof url === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(url) && estimateDataUrlBytes(url) <= MAX_INLINE_VISION_BYTES;
+        // The wallet resolves an owned upload for every provider request that carries the key.
+        return typeof url === 'string' && (isChatReferenceObjectKey(url) ||
+          (/^data:image\/(?:png|jpeg|webp);base64,/i.test(url) && estimateDataUrlBytes(url) <= MAX_INLINE_VISION_BYTES));
       });
       let referenceReview: DshRhinoTurn['referenceReview'];
       let canRefine = false;
@@ -2024,7 +2026,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (projectSkill?.tool) tools.push(projectSkill.tool);
       const delegationEnabled = executionSource === 'desktop' && !readingRetry && permission !== 'read_only' && Boolean(productProfile);
       if (delegationEnabled) tools.push(...dshDelegationTools);
-      if (rhino && inlineReferences && tools.some(t => isRhinoViewportObservationTool(t.function.name))) {
+      if (rhino && reviewableReferences && tools.some(t => isRhinoViewportObservationTool(t.function.name))) {
         tools.push(rhino.dshRhinoVisualReviewTool);
         canRefine = permission !== 'read_only' && !prefs.planning && tools.some(tool => {
           const native = getRhinoNativeTool(tool.function.name, conversationId);
@@ -2864,7 +2866,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               }
               if (rhino && !receipt.isError && receipt.observationImages?.length && isRhinoViewportObservationTool(call.toolName)) {
                 visualDelivery = { conversationId, messageId: assistantMessageId, providerRound: frame.round + 1,
-                  viewportRound: frame.round, viewportCallId: call.id, referenceImagesDelivered: inlineReferences,
+                  viewportRound: frame.round, viewportCallId: call.id, referenceImagesDelivered: reviewableReferences,
                   viewportImagesDelivered: receipt.observationImages.length };
               }
               const terminalIssue = rhino?.dshRhinoTerminalRecoveryIssue(rhinoTurn());
@@ -3284,7 +3286,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
     }
     const visionResolver = visionImages.length > 0 || executionSource === 'desktop'
-      ? optionsRef.current.createVisionAttachmentResolver?.()
+      ? optionsRef.current.createVisionAttachmentResolver?.({ prepareRemoteReferences: executionSource === 'rhino' })
       : undefined;
     try {
       if (replacement) {
