@@ -1,4 +1,5 @@
 import { defersVisualGeneration } from '../chat/context/chatVisualIntent';
+import type { ChatMessage } from '../chat/model/chatTypes';
 
 /** Use only the user's request, never appended scene data, to pick a workflow. */
 export function rhinoUserRequest(text: string) {
@@ -7,17 +8,93 @@ export function rhinoUserRequest(text: string) {
 
 const subdWriteIntent = /(?:\b(?:build|create|make|model|edit|sculpt|modify|move|crease)\b|用|创建|生成|建|做|修改|编辑|调整|移动|挪动|设为|改成|改为).{0,30}(?:\bsub[ -]?d\b|细分曲面|控制笼)|(?:\bsub[ -]?d\b|细分曲面|控制笼).{0,24}(?:内缩|外扩|往里收|往外推|加折痕|去掉折痕)/i;
 
-export const isRhinoModelingContinuation = (text: string) =>
-  /^(?:请\s*)?(?:继续|接着做|继续做|继续建模|按刚才的方案继续|再试试(?:看)?|再试一次|重试(?:一下)?|重新试(?:一下)?|重新建模|continue|go ahead|try again|retry)[！!。.]?$/i.test(rhinoUserRequest(text));
+const shortContinuation = /^(?:请\s*)?(?:继续|接着做|继续做|继续建模|按刚才的方案继续|再试试(?:看)?|再试一次|重试(?:一下)?|重新试(?:一下)?|重新建模|continue|go ahead|try again|retry)[！!。.]?$/i;
+const questionOrExplanation = /(?:如何|怎么|为什么|能否|能不能|可不可以|可以吗|能做到吗|什么是|告诉我|只(?:想|是)?问|只(?:需|要)?回答|只解释|\b(?:how|why|what|can you|could you|please explain|just tell me)\b)/i;
+const explanationOnly = /^(?:(?:请|我)\s*)?(?:只(?:想|是)?问|只(?:需|要)?回答|只(?:需|要)?解释|(?:please\s+)?(?:just|only) (?:tell me|explain|answer)\b)/i;
+const leaveRhino = /(?:不要|不用|无需|不需要|先别|别再|别用|先不|停止|暂停|取消|do not|don't|stop|cancel)\s*(?:再|用|使用|调用|操作|继续|接着|本轮|当前|the|using|continue|with|in|\s)*(?:rhino\b|犀牛|grasshopper|建模|这个任务|modeling)|^(?:请\s*)?(?:停止|暂停|取消|stop|cancel)(?:[！!。.,，\s]|$)/i;
+const switchesSoftware = /(?:换用|换成|换到|改用|切换到|转用|改在|用|调用|在|switch (?:to|over to)|use|in)\s*(?:(?:blender|maya|houdini|solid\s*works|fusion\s*360|sketchup|cinema\s*4d|c4d|3ds\s*max|freecad|onshape|zbrush)\b|别的软件|其他软件)|^(?:请\s*)?(?:换个话题|另一个话题|新话题|new topic\b)/i;
+const cadAction = /修正|修复|改进|完善|调整|修改|编辑|删除|删掉|移除|清空|导出|另存|复评|复核|重做|\b(?:finish|fix|refine|adjust|modify|edit|delete|remove|clear|export|save|review|reassess|redo)\b/i;
+const previousWork = /刚才|之前|上次|上一轮|上一步|先前|未完成|原来|现有|已有|当前|这(?:个|份|件|套)|\b(?:previous|earlier|existing|current|unfinished|last turn|last step|this|the same)\b/i;
+const cadWork = /建模|模型|工作件|几何|零件|部件|对象|实体|后台草稿|布尔|曲面|曲线|圆角|倒角|壁厚|\.3dm\b|\b(?:model|part|geometry|brep|subd|solid|surface|mesh)\b/i;
+const nonCadModel = /(?:训练|统计|财务|数据|预测|语言|数学|业务|机器学习|风险|需求|概念|AI)\s*(?:建模|模型)|\b(?:data|statistical|language|financial|machine learning)\s+model\b/i;
+
+function blocksRhinoModeling(request: string) {
+  return leaveRhino.test(request) || switchesSoftware.test(request.replace(negatedRhinoClause, ' ')) || explanationOnly.test(request);
+}
+
+/** A different user topic ends the segment. Assistant text cannot establish a Rhino target. */
+export function rhinoModelingSegment(history: readonly ChatMessage[], conversationId: string, desktop: boolean) {
+  const continuations: ChatMessage[] = [];
+  let nativeRoute = false;
+  for (let index = history.length - 1; index >= 0; index--) {
+    const message = history[index];
+    if (message.conversationId !== conversationId) continue;
+    if (message.role === 'assistant') {
+      nativeRoute ||= message.thinkingSteps?.some(step => step.id === `${message.id}:thinking:rhino-connection`) === true
+        || message.toolCalls.some(call => call.toolName.startsWith('rhino_') && call.status === 'completed');
+    }
+    if (message.role !== 'user' || message.id.startsWith('chat-user-steering-')) continue;
+    if (isRhinoModelingContinuation(message.content)) {
+      continuations.push(message);
+      continue;
+    }
+    const modeled = isCanvasRhinoModelingRequest(message.content) && (!desktop || namesRhinoTarget(message.content) || nativeRoute);
+    return { reachedBoundary: true, requests: modeled ? [...continuations, message] : [] };
+  }
+  return { reachedBoundary: false, requests: [] };
+}
+
+export function isRhinoModelingContinuation(text: string) {
+  const request = rhinoUserRequest(text);
+  const openingClause = request.split(/[，。；！？,;!?\n]/, 1)[0];
+  if (blocksRhinoModeling(request) || questionOrExplanation.test(openingClause)) return false;
+  if (shortContinuation.test(request)) return true;
+  const positive = request.replace(negatedRhinoClause, ' ').trim();
+  if (nonCadModel.test(positive)) return false;
+  const referencesWork = previousWork.test(positive) && cadWork.test(positive);
+  return (referencesWork && (/^(?:请\s*)?(?:继续|接着|continue\b|resume\b)/i.test(positive) || cadAction.test(positive)))
+    || (selectsOpenRhinoDocument(positive) && namesRhinoTarget(positive) && cadAction.test(positive))
+    || /^(?:请\s*)?(?:只|仅)?\s*(?:复评|复核|导出|另存为|review|reassess|export|save as).{0,32}\.3dm\b/i.test(positive);
+}
+
+export function selectsOpenRhinoDocument(text: string) {
+  return /(?:在|写入|修改|使用|用|选|对).{0,10}(?:当前|已打开).{0,10}(?:Rhino|犀牛)?.{0,4}(?:文档|文件)|(?:Rhino|犀牛).{0,6}(?:当前|已打开).{0,4}(?:文档|文件)|\b(?:current|open|active) Rhino(?:\s*[89])? (?:document|file)\b/i.test(
+    rhinoUserRequest(text).replace(negatedRhinoClause, ' '),
+  );
+}
+
+export const requestsRhino3dmExport = (text: string) =>
+  /(?:导出|另存|\bexport\b|\bsave as\b).{0,28}\b3dm\b/i.test(rhinoUserRequest(text).replace(negatedRhinoClause, ' '));
+
+export const declinesRhinoReference = (text: string) =>
+  /(?:不需要|不用|无需|别|不要|取消)\s*(?:再)?\s*(?:用|看|按|参考|使用|对照)?\s*(?:原图|旧图|参考图|图片|图纸|附图)|\b(?:without|ignore|do not (?:use|review))\s+(?:the\s+)?(?:(?:original|old)\s+)?(?:references?|images?|photos?)\b/i.test(rhinoUserRequest(text));
+
+export type RhinoContinuation = { requestedMajor?: 8 | 9; useExistingWorkspace: boolean };
 
 const negatedRhinoClause = /(?:不要|不用|无需|不需要|先别|先不|(?<!分)别(?=再?(?:删|移除|清))|勿|禁止|不能|不允许|\b(?:don't|do not|never)\b)[^，。；;,.！!\n]*/gi;
+const removal = /清空|清除|删(?:除|掉)?|移除|\b(?:clear|delete|remove|empty)\b/i;
+
+export const forbidsRhinoRemoval = (text: string) =>
+  rhinoUserRequest(text).match(negatedRhinoClause)?.some(clause => removal.test(clause)) === true;
+
+export const requestsRhinoRemoval = (text: string) =>
+  removal.test(rhinoUserRequest(text).replace(negatedRhinoClause, ' '));
+
+export const keepsRhinoGeometryUnchanged = (text: string) =>
+  /(?:不要|不许|不用|无需|不需要|先别|先不|停止|勿|禁止|不能|不允许|(?:^|[，。；;]\s*)别)\s*(?:再|继续)?\s*(?:改动|修改|变更|改变|编辑|重建)\s*(?:现有|当前|原有|任何)?\s*(?:模型|几何|文档|工作件|草稿|对象|零件)|^(?:请\s*)?(?:只|仅)\s*(?:复评|复核|核对|导出|另存)|\b(?:do not|don't|never)\s+(?:change|modify|edit|rebuild)\s+(?:the\s+)?(?:model|geometry|document)|\b(?:review|export) only\b/i.test(rhinoUserRequest(text));
+
+export function requiresRhinoContinuationWrite(text: string) {
+  const request = rhinoUserRequest(text);
+  return !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRemoval(request)
+    || /修正|修复|调整|修改|编辑|重做|重建|替换|添加|新增|补上|\b(?:fix|adjust|modify|edit|redo|rebuild|replace|add)\b/i
+      .test(request.replace(negatedRhinoClause, ' ')));
+}
 
 /** Empty is a valid outcome only for an affirmative removal-only request. A
  * clear-then-rebuild may pass through empty but still owes a model at delivery. */
 export function headlessDeliveryIntent(text: string) {
   const request = rhinoUserRequest(text);
-  const removal = /清空|清除|删(?:除|掉)?|移除|\b(?:clear|delete|remove|empty)\b/i;
-  const forbidden = request.match(negatedRhinoClause)?.some(clause => removal.test(clause)) === true;
+  const forbidden = forbidsRhinoRemoval(request);
   const positive = request.replace(negatedRhinoClause, ' ');
   const mentionsRemoval = removal.test(positive);
   const removes = mentionsRemoval && isRhinoDocumentWriteRequest('Rhino ' + positive);
@@ -50,19 +127,22 @@ export function namesRhinoTarget(text: string) {
 }
 
 export function isCanvasRhinoModelingRequest(text: string, followsModeling = false) {
+  if (blocksRhinoModeling(rhinoUserRequest(text))) return false;
   const request = rhinoUserRequest(text).replace(
     /(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi,
     '',
   ).trim();
   if (!request || /(?:教程|提示词|工作流|写.{0,12}脚本|\b(?:tutorial|prompt|workflow)\b)/i.test(request)) return false;
+  if (/\bmodel\b.{0,40}\b(?:in|using|with)\s+(?:rhino|rhinoceros)\b/i.test(request)
+    && !/(?:\b(?:how|why)\b|如何|怎么|为什么)/i.test(request)) return true;
   if (/(?:生成|制作|画|设计).{0,20}(?:效果图|示意图|概念图|三视图|海报|图片|渲染图)/.test(request)
     && !/(?:先.{0,16}建模|建模.{0,12}(?:后|再|然后)|\brhino\b)/i.test(request)) return false;
   if (followsModeling && isRhinoModelingContinuation(request)) return true;
-  if (/(?:训练|统计|财务|数据|预测|语言|数学|业务|机器学习|风险|需求|概念|AI)\s*(?:建模|模型)/i.test(request)) return false;
+  if (nonCadModel.test(request)) return false;
   if (!isRhinoDocumentWriteRequest(request)) {
     if (/(?:如何|怎么|为什么|说明|教程|检查|查看|\b(?:how|why|check)\b)/i.test(request)) return false;
     return /先.{0,12}建模.{0,12}(?:再|然后|之后)|(?:建|造)(?:个|一根|一段|一条)\s*(?:圆柱|球体|立方体|长方体|曲线|曲面)/i.test(request)
-      || /(?:在|用|通过)\s*(?:rhino|犀牛|grasshopper).{0,36}(?:建个|做进|做出来|嵌入|并入)/i.test(request)
+      || /(?:在|用|通过)\s*(?:rhino|犀牛|grasshopper).{0,36}(?:建个|建出来|做进|做出来|嵌入|并入)/i.test(request)
       || (followsModeling && /(?:截面|壁厚|边缘|外壳|孔|槽|零件|按钮).{0,18}(?:一点|一些|\d+\s*(?:mm|cm|毫米|厘米)|加宽|缩小|放大|内缩|嵌入)/i.test(request));
   }
   if (subdWriteIntent.test(request)) return true;

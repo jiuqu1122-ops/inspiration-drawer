@@ -1,4 +1,4 @@
-import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest } from './rhinoRequestIntent';
+import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
@@ -152,5 +152,45 @@ describe('explicit Grasshopper component preference',()=>{
   it('ignores appended read-only Rhino context',()=>{
     const contextualRequest=['make a model',readOnlyContext,'use GH components'].join(String.fromCharCode(10,10));
     expect(isExplicitGhComponentsRequest(contextualRequest)).toBe(false);
+  });
+});
+describe('Rhino continuation intent', () => {
+  it.each([
+    '继续刚才未完成的拉链模型，复评并导出 .3dm',
+    '把上次的模型再完善一下，保留已有零件',
+    '复核现有几何，再另存为 .3dm',
+    'Resume the unfinished enclosure model and export it as .3dm',
+    '不要删旧零件，继续调整刚才的模型',
+    '删除刚才模型里的那个零件',
+    '继续刚才的模型并复评，同时告诉我还有哪些差距',
+  ])('recognizes a CAD continuation: %s', prompt => {
+    expect(isRhinoModelingContinuation(prompt)).toBe(true);
+    expect(isCanvasRhinoModelingRequest(prompt, true)).toBe(true);
+  });
+
+  it.each([
+    '先别继续刚才的建模',
+    '请停止，暂不处理刚才的模型',
+    '怎么把刚才的模型导出为 .3dm？',
+    '你能不能继续之前的模型？我只是问问。',
+    '我只想问 Rhino 9 能不能建这个模型',
+    '不用 Rhino，改用 Blender 继续刚才的模型',
+    '继续刚才的模型，换成 Blender 来做',
+    '继续刚才的营销数据模型分析',
+    '继续写刚才的故事',
+    '请继续修改这份 Word 文档',
+    '继续完善刚才的文档草稿',
+  ])('does not carry Rhino into a stop, question or new task: %s', prompt => {
+    expect(isRhinoModelingContinuation(prompt)).toBe(false);
+    expect(isCanvasRhinoModelingRequest(prompt, true)).toBe(false);
+  });
+
+  it.each([
+    'Could you model this in Rhino?',
+    '能不能帮我用 Rhino 9 把这个零件建出来',
+    'Could you model this in Rhino and tell me what tolerances you used?',
+    '请用 Rhino 9 建模，同时告诉我你采用的公差',
+  ])('preserves explicit modeling despite a polite question: %s', prompt => {
+    expect(isCanvasRhinoModelingRequest(prompt)).toBe(true);
   });
 });

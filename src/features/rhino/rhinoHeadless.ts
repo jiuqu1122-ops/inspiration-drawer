@@ -4,7 +4,7 @@ import { RHINO_MODELING_SKILL_RESOURCE_TOOL } from './rhinoProductModelingKnowle
 import { readRhinoModelingSkillResource } from './rhinoRuntime';
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
-import { headlessDeliveryIntent } from './rhinoRequestIntent';
+import { forbidsRhinoRemoval, headlessDeliveryIntent, requestsRhinoRemoval } from './rhinoRequestIntent';
 
 export const RHINO_HEADLESS_BUILD_TOOL = 'rhino_native_headless_build';
 export const RHINO_HEADLESS_INSPECT_TOOL = 'rhino_native_headless_inspect';
@@ -78,7 +78,7 @@ const backgroundTools: RhinoNativeTool[] = [
 type Target = { canvasId: string; workspaceId: string };
 const geometryOptions = { profileCurve: 'smoothLoftProfiles', removedMaterialPoints: 'removedMaterialPoints', preserveIds: 'preserveIds', perforations: 'planarPerforations' } as const;
 type Capability = typeof geometryOptions[keyof typeof geometryOptions];
-type ActiveTarget = Target & { capabilities: ReadonlySet<Capability>; protectRemove: boolean; removableSoleId?: string; committedIds?: string[] };
+type ActiveTarget = Target & { capabilities: ReadonlySet<Capability>; protectRemove: boolean; forbidRemove: boolean; removableSoleId?: string; committedIds?: string[] };
 const active = new Map<string, ActiveTarget>();
 
 function inventoryIds(objects: unknown): string[] {
@@ -109,15 +109,17 @@ function geometryCapabilities(value: unknown) {
   return result;
 }
 
-function workspaceFor(conversationId: string, canvasId: string) {
+function workspaceFor(conversationId: string, canvasId: string, useExistingWorkspace: boolean) {
   const key = `rhino-headless-workspace:${conversationId}:${canvasId}`;
+  let saved: string | null | undefined;
+  try { saved = localStorage.getItem(key); } catch { /* A new turn can use a session-only workspace. */ }
+  if (saved && /^[a-f0-9-]{36}$/.test(saved)) return saved;
+  if (useExistingWorkspace) throw new Error('找不到此会话和画布绑定的 Rhino 后台工作区。请先打开原工作件。');
+  const created = crypto.randomUUID();
   try {
-    const saved = localStorage.getItem(key);
-    if (saved && /^[a-f0-9-]{36}$/.test(saved)) return saved;
-    const created = crypto.randomUUID();
     localStorage.setItem(key, created);
-    return created;
-  } catch { return crypto.randomUUID(); }
+  } catch { /* Use the new workspace for this turn only. */ }
+  return created;
 }
 
 const call = (conversationId: string, target: Target, tool: string, args: Record<string, unknown> = {}, requestedMajor?: 8 | 9) =>
@@ -135,19 +137,24 @@ export function getHeadlessRhinoTools() {
   ];
 }
 
-export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '') {
-  const workspace = { canvasId, workspaceId: workspaceFor(conversationId, canvasId) };
+export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '', useExistingWorkspace = false) {
+  const workspace = { canvasId, workspaceId: workspaceFor(conversationId, canvasId, useExistingWorkspace) };
   const unlock = lockRhinoCanvas(`rhino-headless:${conversationId}`);
   try {
     const context = await call(conversationId, workspace, 'context', {}, requestedMajor);
     const { protectRemove, allowEmptyResult, allowSoleRemoval } = headlessDeliveryIntent(request);
     const removableSoleId = allowSoleRemoval && Array.isArray(context.objects) && context.objects.length === 1
       ? inventoryIds(context.objects)[0] : undefined;
-    const target = { ...workspace, protectRemove, removableSoleId, capabilities: geometryCapabilities(context.capabilities) };
+    const existingObjects = useExistingWorkspace && Array.isArray(context.objects) && context.objects.length > 0
+      && context.objects.every(object => object?.valid === true) ? inventoryIds(context.objects) : undefined;
+    const target: ActiveTarget = { ...workspace, protectRemove: protectRemove || (useExistingWorkspace && !allowEmptyResult),
+      forbidRemove: useExistingWorkspace && (forbidsRhinoRemoval(request) || !requestsRhinoRemoval(request)), removableSoleId,
+      capabilities: geometryCapabilities(context.capabilities), committedIds: existingObjects };
     active.set(conversationId, target);
     registerRhinoNativeTools(conversationId, backgroundTools);
     return {
       context: JSON.stringify(context),
+      hasExistingRevision: !!existingObjects,
       allowEmptyResult: allowEmptyResult && (!allowSoleRemoval || !!removableSoleId),
       documentName: typeof context.rhinoVersion === 'string' ? `本机后台 Rhino ${context.rhinoVersion}` : '本机后台 Rhino',
       modelingInstruction: 'This turn uses local headless Rhino. The background build tool can create and edit native Rhino SubD in the same working document. For SubD or 细分建模 requests, use operation subd with an explicit control cage, then inspect its native control points and edges with subdId and refine with edit_subd. Plan matching openings and mating surfaces into the cage topology. Model separate parts separately as required by the assembly. Preserve native SubD through the exported 3DM. The host saves each validated step and automatically exports a 3DM and a preview. Verify geometry type, bounds, closure where required, fit and silhouette with inspection and fresh previews. Interactive Rhino and Grasshopper commands are unavailable in this mode.',
@@ -173,6 +180,8 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
     case RHINO_MODELING_SKILL_RESOURCE_TOOL: return readRhinoModelingSkillResource(args.resourcePath);
     case RHINO_HEADLESS_INSPECT_TOOL: return call(conversationId, target, 'inspect', args);
     case RHINO_HEADLESS_BUILD_TOOL:
+      if (args.operation === 'remove' && target.forbidRemove)
+        throw new Error('本轮未授权删除这些 Rhino 对象。');
       // Old kernels silently ignore unknown JSON keys. Never send a request whose semantics they cannot honor.
       for (const [field, flag] of Object.entries(geometryOptions)) {
         if (field in args && !target.capabilities.has(flag))

@@ -181,7 +181,7 @@ export function ChatHost({
     productProfile: productProfile ?? (inCanvas ? 'canvas' : 'chat'),
     conversationScope: inCanvas ? 'canvas' : 'desktop',
     getActiveCanvasId,
-    prepareCanvasRhinoTurn: (conversationId, text) => prepareCanvasRhinoTurn(conversationId, canvasId, text),
+    prepareCanvasRhinoTurn: (conversationId, text, continuation) => prepareCanvasRhinoTurn(conversationId, canvasId, text, continuation),
   });
   useDrawerAutomationRunner(!inCanvas && !runtime.loading && model.trim() && account ? account.email || 'wallet' : null, runtime.executeAutomationRun);
   const automationSelection = useAutomationConversation();

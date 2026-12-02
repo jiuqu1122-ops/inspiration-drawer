@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../utils/canvasImageData';
 import { useEffect, useRef } from 'react';
 import { selectedChatImageReferences, selectionToChatAttachments } from '../chat/attachments/chatSelectionAttachments';
-import { isExplicitGhComponentsRequest, isRhinoExplicitRenderedCaptureRequest, requestedRhinoMajor, rhinoUserRequest } from './rhinoRequestIntent';
+import { isExplicitGhComponentsRequest, isRhinoExplicitRenderedCaptureRequest, requestedRhinoMajor, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation } from './rhinoRequestIntent';
 import { resolveDirectVisualTool } from '../chat/tools/chatToolDefinitions';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../chat/context/chatVisualIntent';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatExecutionSource, type ChatMessage, type ChatToolExecutor, type PendingChatAttachment } from '../chat/model/chatTypes';
@@ -129,15 +129,16 @@ async function prepareOpenRhinoTurn(conversationId: string, canvasId: string, us
   }
 }
 
-export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string, userText: string) {
-  const requestedMajor = requestedRhinoMajor(userText);
-  const explicitOpenDocument = /(?:在|写入|修改).{0,10}(?:当前|已打开).{0,10}(?:Rhino|犀牛)?.{0,4}文档|(?:Rhino|犀牛).{0,6}(?:当前|已打开).{0,4}文档|\b(?:current|open|active) Rhino(?:\s*[89])? document\b/i.test(userText);
-  const explicitlyBackground = /后台|无界面|\b(?:headless|background)\b/i.test(userText);
-  if (explicitOpenDocument || (!explicitlyBackground && bindingForConversation(conversationId)?.canvasId === canvasId))
+export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string, userText: string, continuation?: RhinoContinuation) {
+  const explicitOpenDocument = selectsOpenRhinoDocument(userText);
+  const requestedMajor = requestedRhinoMajor(userText) ?? (explicitOpenDocument ? undefined : continuation?.requestedMajor);
+  const explicitlyBackground = /后台|无界面|\b(?:headless|background)\b/i.test(rhinoUserRequest(userText));
+  const pinned = bindingForConversation(conversationId);
+  if (explicitOpenDocument || (!explicitlyBackground && pinned && (pinned.canvasId === canvasId || continuation?.useExistingWorkspace)))
     return prepareOpenRhinoTurn(conversationId, canvasId, userText, requestedMajor);
   if (isExplicitGhComponentsRequest(userText))
     return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
-  return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor, userText);
+  return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor, userText, continuation?.useExistingWorkspace);
 }
 async function selectOrCreateDocumentConversation(runtime: Runtime, documentId: number, canvasId: string, connection: RhinoBinding['connection']) {
   const { conversations, activeConversationId } = liveConversationState(runtime);

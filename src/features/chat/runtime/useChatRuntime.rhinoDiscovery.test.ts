@@ -23,6 +23,8 @@ import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL } fr
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_REPAIR_OUTPUTS_TOOL } from '../../rhino/rhinoGh2Model';
 import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from '../../rhino/rhinoDocumentGeometry';
 import { RHINO_HEADLESS_BUILD_TOOL, RhinoHeadlessGeometryError } from '../../rhino/rhinoHeadless';
+import { getRhinoTools, prepareCanvasRhinoTurn as prepareBoundRhinoTurn, withRhinoTools } from '../../rhino/useRhinoBridge';
+import { createChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
 const executed=vi.fn(async(_name:string): Promise<Record<string,unknown>>=>({source:'rhino',content:'{"hits":[]}'}));
 const search='rhino_native_g1_search_components';
 const tools:RhinoNativeTool[]=[
@@ -309,12 +311,50 @@ it('retains the Rhino route across consecutive short retries after a failed SubD
     expect(last()).toMatchObject({ status: 'error', content: expect.stringContaining('Rhino test connection unavailable') });
   }
   expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(3);
-  expect(prepareCanvasRhinoTurn.mock.calls).toEqual(Array.from({ length: 3 }, () => [expect.any(String), original]));
+  expect(prepareCanvasRhinoTurn.mock.calls).toEqual([
+    [expect.any(String), original, undefined],
+    [expect.any(String), '再试试', { requestedMajor: 9, useExistingWorkspace: true }],
+    [expect.any(String), '重试一下。', { requestedMajor: 9, useExistingWorkspace: true }],
+  ]);
   expect(h.requests).toHaveLength(0);
   h.replies.push({ content: '换个话题。', toolCalls: [] }, { content: '普通对话。', toolCalls: [] });
   expect(await runtime.sendMessage('讲一个故事')).toBe(true);
   expect(await runtime.sendMessage('再试试')).toBe(true);
   expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(3);
+});
+
+it('keeps a fresh chat and ordinary desktop URL attachments out of the previous Rhino route', async () => {
+  const prepareCanvasRhinoTurn = vi.fn(async () => { throw new Error('Fixture: original attempt interrupted'); });
+  const prepareImage = vi.fn(async () => { throw Error('Unexpected desktop URL preparation'); });
+  const createVisionAttachmentResolver = vi.fn((options?: { prepareRemoteReferences?: boolean }) =>
+    createChatVisionAttachmentResolver({ ...options, invokeCommand: prepareImage }));
+  const runtime = setup(undefined, { prepareCanvasRhinoTurn, createVisionAttachmentResolver, conversationScope: 'desktop' });
+  await runtime.sendMessage('在 Rhino 9 里建一个外壳模型');
+  await runtime.newConversation();
+  const remote = 'https://example.test/desktop-reference.png';
+  h.replies.push({ content: '普通桌面回复。', toolCalls: [] });
+  await runtime.sendMessage('继续建模', [{ id: 'ordinary', type: 'image', path: remote }]);
+  expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(1);
+  expect(createVisionAttachmentResolver).toHaveBeenCalledExactlyOnceWith({ prepareRemoteReferences: false });
+  expect(prepareImage).not.toHaveBeenCalled();
+  expect(h.requests[0].messages[h.requests[0].messages.length - 1].content).toContainEqual(expect.objectContaining({
+    type: 'image_url', image_url: expect.objectContaining({ url: remote }),
+  }));
+});
+
+it('uses the current document and new reference instead of the historical Rhino 9 route and picture', async () => {
+  const prepareCanvasRhinoTurn = vi.fn()
+    .mockRejectedValueOnce(new Error('Fixture: original attempt interrupted'))
+    .mockResolvedValueOnce({ context: '{"documentId":28}', documentName: 'Current document', release: vi.fn() });
+  const resolveReference = vi.fn(async (attachment: { id: string }) => `reference-images/${attachment.id}.png`);
+  const runtime = setup(resolveReference, { prepareCanvasRhinoTurn, conversationScope: 'desktop' });
+  await runtime.sendMessage('在 Rhino 9 里建一个外壳模型', [{ id: 'original-photo', type: 'image', path: 'old.png' }]);
+  const conversationId = last().conversationId;
+  h.replies.push(call('ctx', {}, 'rhino_get_context'), { content: '已读取当前工作件。', toolCalls: [] });
+  const request = '使用当前打开的 Rhino 文件，按新参考图复评模型';
+  await runtime.sendMessage(request, [{ id: 'selected-photo', type: 'image', path: 'new.png' }]);
+  expect(prepareCanvasRhinoTurn).toHaveBeenLastCalledWith(conversationId, request, { requestedMajor: undefined, useExistingWorkspace: false });
+  expect(resolveReference.mock.calls.map(([image]) => image.id)).toEqual(['selected-photo']);
 });
 
 it('reports missing canvas references before starting reference-based Rhino modeling', async () => {
@@ -762,6 +802,98 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const shot = { source: 'rhino', documentId: 12, content: 'Current model', transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }] };
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
   const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
+
+  it.each(['complete', 'needs_improvement'] as const)('reopens the same Rhino 9 workspace for the exact recovery and exports after a %s review', async verdict => {
+    const canvas = 'zipper-canvas';
+    const prompt = '调用rhino9帮我建模这个拉链';
+    const recovery = '继续刚才未完成的拉链模型，复评并导出 .3dm';
+    const remote = 'https://example.test/original-zipper.png';
+    const referenceKey = 'reference-images/zipper-original.png';
+    const part = nativePart('zipper fixture', bodyPart.id, 'Brep');
+    const file = { id: 'exported', name: '拉链.3dm', path: 'C:/fixture/exported.3dm', format: '3dm', previewPath: 'C:/fixture/exported.png' };
+    const kernelCalls = vi.fn();
+    let savedObjects: typeof part[] = [];
+    let captures = 0;
+    const transport = h.invoke.getMockImplementation()!;
+    h.invoke.mockImplementation((command, args) => {
+      if (command !== 'rhino_headless_mcp_call') return transport(command, args);
+      kernelCalls(args);
+      switch (args.tool) {
+        case 'context': return Promise.resolve({ rhinoVersion: '9.0', objects: savedObjects });
+        case 'build':
+          savedObjects = [part];
+          return Promise.resolve({ committed: true, operation: 'box', objects: savedObjects });
+        case 'preview': return Promise.resolve({ data: captures++ === 0 ? viewportPixels : referencePixels });
+        case 'export': return Promise.resolve({ readback: { verified: true, objects: savedObjects }, files: [file] });
+        default: throw new Error(`Unexpected native action: ${args.tool}`);
+      }
+    });
+    const prepareImage = vi.fn(async (command: string) => {
+      if (command === 'cache_web_image') return 'C:/fixture/cached.png';
+      if (command === 'prepare_chat_vision_image') return { path: 'C:/fixture/prepared.png', byteLength: 400_000 };
+      if (command === 'upload_wallet_reference_images') return [referenceKey];
+      throw Error(command);
+    });
+    const createVisionAttachmentResolver = vi.fn((options?: { prepareRemoteReferences?: boolean }) =>
+      createChatVisionAttachmentResolver({ ...options, invokeCommand: prepareImage }));
+    const prepareCanvasRhinoTurn = vi.fn((id, text, continuation) => prepareBoundRhinoTurn(id, canvas, text, continuation));
+    const options = {
+      conversationScope: 'desktop' as const,
+      getActiveCanvasId: () => canvas,
+      prepareCanvasRhinoTurn,
+      createVisionAttachmentResolver,
+      additionalTools: getRhinoTools,
+      executeTool: withRhinoTools(executed, canvas),
+    };
+
+    h.replies.push(call('original-build', { operation: 'box', name: part.name }, RHINO_HEADLESS_BUILD_TOOL), Error('TLS fixture interruption'));
+    const original = setup(undefined, options);
+    await original.sendMessage(prompt, [{ id: 'original-zipper', type: 'image', path: remote }]);
+    const conversationId = last().conversationId;
+    expect(last().status).toBe('error');
+    expect(savedObjects).toEqual([part]);
+    // The previous recovery was sent by the old client and fell through to generic tools.
+    h.messages.set('prior-recovery', { id: 'prior-recovery', conversationId, role: 'user', content: recovery,
+      createdAt: last().createdAt + 1, status: 'completed', attachments: [], toolCalls: [] });
+
+    const imagesSeen = (request: DshTurnRequest) => request.messages.flatMap(message => Array.isArray(message.content)
+      ? message.content.filter(part => part.type === 'image_url').map(part => part.image_url.url) : []);
+    h.replies.push(
+      async request => {
+        expect(imagesSeen(request)).toEqual([referenceKey]);
+        return call('first-viewport', {}, view);
+      },
+      async request => {
+        expect(imagesSeen(request)).toEqual([referenceKey, inlinePng(viewportPixels)]);
+        expect(request.tools).toContainEqual(dshRhinoVisualReviewTool);
+        return call('invalid-review', { status: 'complete', issues: ['拉片孔尚待修正'], correctionPlan: '', blockedReason: '' }, DSH_RHINO_VISUAL_REVIEW_TOOL);
+      },
+      call('replacement-viewport', {}, view),
+      async request => {
+        const images = imagesSeen(request);
+        expect(images.filter(url => url === referenceKey)).toHaveLength(1);
+        expect(images[images.length - 1]).toBe(inlinePng(referencePixels));
+        return verdict === 'complete' ? pass() : improve();
+      },
+      call('finish', { summary: '已复评现有工作件。' }, 'finish_task'),
+    );
+    await original.sendMessage(recovery, [], undefined, undefined, undefined, 'desktop', conversationId);
+    expect(prepareCanvasRhinoTurn).toHaveBeenLastCalledWith(conversationId, recovery, { requestedMajor: 9, useExistingWorkspace: true });
+    const invocations = kernelCalls.mock.calls.map(([args]) => args);
+    expect(invocations.map(args => args.tool), last().content)
+      .toEqual(['context', 'build', 'context', 'preview', 'preview', 'export']);
+    expect(invocations.every(args => args.conversationId === conversationId && args.workspaceId === invocations[0].workspaceId)).toBe(true);
+    expect(invocations[2].requestedMajor).toBe(9);
+    expect(createVisionAttachmentResolver.mock.calls).toEqual([[{ prepareRemoteReferences: true }], [{ prepareRemoteReferences: true }]]);
+    expect(prepareImage.mock.calls.filter(([command]) => command === 'cache_web_image')).toHaveLength(2);
+    expect(last()).toMatchObject({ status: verdict === 'complete' ? 'completed' : 'error', conversationId });
+    if (verdict === 'needs_improvement') expect(last().content).toContain('已另存当前可重读的 3DM 草稿');
+    const resumedCalls = last().toolCalls;
+    expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: view, resultJson: expect.stringContaining('"viewportImageCount":1') }));
+    expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: quality, resultJson: expect.stringContaining(`${last().id}:rhino-workspace`) }));
+    expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: 'rhino_headless_export', resultJson: expect.stringContaining(file.previewPath) }));
+    expect([...h.messages.values()].filter(message => message.content === prompt).flatMap(message => message.attachments).map(image => image.path)).toEqual([remote]);
+  });
 
   describe.each([
     { localInference: false, uploaded: false },
