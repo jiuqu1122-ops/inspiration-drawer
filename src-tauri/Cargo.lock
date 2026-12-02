@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "inspiration-drawer"
-version = "10.0.11"
+version = "10.1.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
