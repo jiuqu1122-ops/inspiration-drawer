@@ -173,6 +173,27 @@ describe('PPT delivery through the real runtime (synthetic IPC)', () => {
     expect(system).toContain('后期加字时只留干净空间');
   });
 
+  it('keeps an implicit audience and viewing distance in scope when the model chooses the deliverable', async () => {
+    const runtime = desktopRuntime();
+    const brief = '明天在礼堂给采购看三种外壳，大屏上每次看一种。';
+    const proposal = '可以做成可逐页翻看的文件，每页保留同一个视角，方便比较。';
+    const followUp = '就这么做。最后一排也得看得清。';
+    harness.replies.push(textReply(proposal), fileReply(), deckFinal());
+    await runtime.sendMessage(brief);
+    await runtime.sendMessage(followUp);
+
+    const decision = harness.requests[1];
+    expect(decision.messages).toEqual(expect.arrayContaining([
+      { role: 'user', content: brief },
+      expect.objectContaining({ role: 'assistant', content: proposal }),
+      { role: 'user', content: followUp },
+      { role: 'system', content: expect.stringContaining('根据成品给谁看、在哪里看') },
+    ]));
+    expect(decision.toolChoice).toBeUndefined();
+    expect(executed()).toEqual(['create_file']);
+    expect(fileCards().map(card => card.format)).toEqual(['pptx']);
+  });
+
   it.each([
     ['工作流颜色太多了，只点评界面，先不用改。', '工作流状态用图标或文字'],
     ['看看这张中文海报的排版哪里太挤了，只给建议。', '检查行首标点'],

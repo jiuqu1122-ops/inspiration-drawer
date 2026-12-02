@@ -1,7 +1,7 @@
 import type { ChatMessage } from '../model/chatTypes';
 import { replaceBareWebAddresses } from './bareWebAddress';
 
-export const CHAT_REQUEST_INTENT_INSTRUCTION = '先在内部结合用户当前整条消息、最近对话、参考资料和应用状态，判断实际想达成的结果。区分主目标、例子、参考资料和实现步骤，再决定直接作答、使用工具或澄清。不要凭单个词选流程。只在关键目标确实不明确时提问。只向用户展示答复、成果和必要的进度，不输出内部判断。';
+export const CHAT_REQUEST_INTENT_INSTRUCTION = '先在内部结合用户当前整条消息、本次对话的相关上文、参考资料和应用状态，判断实际想达成的结果。从用途、受众和这次期望的变化推断省略的要求。追问或改稿时沿用所指对象；用户换了任务或只想听意见时，以本轮要求为准。区分主目标、例子、参考资料和实现步骤，再决定直接作答、使用工具或澄清。不要凭单个词选流程。只在关键目标确实不明确时提问。只向用户展示答复、成果和必要的进度，不输出内部判断。';
 
 export type ChatSpecialRoute = 'public-page' | 'embedded-browser' | 'rhino';
 
