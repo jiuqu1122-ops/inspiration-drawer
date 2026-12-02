@@ -111,6 +111,18 @@ test('the official catalog exposes only admitted tools and official file-referen
   assert.equal(images.tools.find(tool => tool.name === 'present').parameters.properties.files.type, 'array');
 });
 
+test('presents a project-built EXE across multiple chunks without using the Office input limit', options, async t => {
+  const { root, execute } = await setup(t);
+  const name = '你好计数器.EXE';
+  const data = Buffer.alloc(17 * 1024 * 1024 + 31);
+  for (let i = 0; i < data.length; i += 250003) data[i] = i % 251;
+  await writeFile(join(root, name), data);
+  const { files } = await execute('present', { files: [{ path: join(root, name) }] });
+  assert.equal(files[0].bytes, data.length);
+  assert.equal(files[0].name, name);
+  assert.deepEqual(await readFile(files[0].path), data);
+});
+
 test('official present delivers an immutable, byte-accurate snapshot and the bound receipt', options, async t => {
   const { root, execute, context, directory, conversationKey } = await setup(t);
   const name = 'Design handoff 中文.txt';
