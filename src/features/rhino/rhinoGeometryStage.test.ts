@@ -53,7 +53,9 @@ for name in ("System", "Rhino", "Rhino.Geometry", "Rhino.DocObjects", "scriptcon
 sys.modules["scriptcontext"].doc = types.SimpleNamespace(ModelAbsoluteTolerance=0.01)
 exec(compile(sys.stdin.read(), "<native-host>", "exec"), {})`;
 const executePython = (wrapped: string) => {
-  const run = spawnSync('python', ['-I', '-X', 'utf8', '-c', bootstrap], {input: wrapped, encoding: 'utf8', timeout: 8000});
+  // This fixture only uses the standard library. Skip site initialization and
+  // allow for a cold interpreter on the shared Windows release runner.
+  const run = spawnSync('python', ['-I', '-S', '-X', 'utf8', '-c', bootstrap], {input: wrapped, encoding: 'utf8', timeout: 30_000});
   if (run.error) throw run.error;
   return run;
 };
@@ -71,7 +73,7 @@ const nestedAssert = [
   'build()',
 ].join('\n');
 
-describe('native run_python → actual wrapper exception → failed receipt → chat explanation', () => {
+describe('native run_python → actual wrapper exception → failed receipt → chat explanation', { timeout: 45_000 }, () => {
   it.each(['isError with joined native blocks', 'false success with stdout only', 'stderr only'])('%s', async mode => {
     let calls = 0;
     invoke.mockImplementation(async (_command, {body}) => {
