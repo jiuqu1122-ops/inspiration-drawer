@@ -9,6 +9,9 @@ describe('Chat tool router', () => {
     expect(() => checkPluginFileImport(draft, '导入箱壳 3D 模型推演')).toThrow('未发现读取模型内容');
     expect(() => checkPluginFileImport(draft, '列出文件名称和大小')).not.toThrow();
     expect(() => checkPluginFileImport({ ...draft, panel: { ...draft.panel, source: src.replace('file.name + file.size', 'file.arrayBuffer()') } }, '导入网格模型')).not.toThrow();
+    const summaryOnly = { ...draft, panel: { ...draft.panel, source: src.replace('file.name + file.size', "file.text() + '未将网格用于变形计算'") } };
+    expect(() => checkPluginFileImport(summaryOnly, '导入模型做偏差推演')).toThrow('导入的网格没有参与');
+    expect(() => checkPluginFileImport(summaryOnly, '导入模型统计包围盒')).not.toThrow();
     expect(() => validateChatPluginDraft({ ...draft, version: 1, drawer: { entries: [] } })).toThrow('普通页面只需');
   });
 

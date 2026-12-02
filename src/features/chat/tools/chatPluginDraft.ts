@@ -213,6 +213,10 @@ export function validateChatPluginDraft(args: Record<string, unknown>) {
 export function checkPluginFileImport(draft: ReturnType<typeof validateChatPluginDraft>, request: string) {
   const panel = draft.panel?.source;
   if (!panel || draft.source || !/(?:导入|读取|解析|import|load).{0,50}(?:模型|几何|网格|mesh|model|OBJ|STL)/iu.test(request)) return;
+  const explicitlyNeedsGeometry = /变形|偏差|剖面|截面|形变|deform|cross.section/iu.test(request);
+  const describedLimitation = /(?:未(?:将|把)|不(?:会)?(?:将|把)).{0,20}(?:网格|几何|顶点).{0,20}(?:变形|计算|剖面)|(?:未(?:实现|使用)|不支持).{0,8}(?:网格变形|网格剖切)|(?:变形|剖面).{0,12}(?:不使用|不读取|不依赖).{0,12}(?:网格|顶点|几何)/iu.test(panel);
+  if (explicitlyNeedsGeometry && describedLimitation) throw new ChatPluginDraftRepairError({ section: 'panel',
+    message: '草稿说明了导入的网格没有参与用户要求的运算。保留输入的顶点与面，用其坐标计算预测形状和真实截面。保留对物理精度的说明。' });
   const metadataPicker = /\.files\b/.test(panel) && /\.(?:name|size)\b/.test(panel);
   const handlesFileContent = /\b(?:FileReader(?:Sync)?|Response|FormData|Worker|createObjectURL|arrayBuffer|readAs\w+|createImageBitmap|fetch|postMessage)\b|\.(?:text|stream|bytes|slice|load\w*|parse\w*|decode\w*)\s*\(/u.test(panel);
   if (metadataPicker && !handlesFileContent) throw new ChatPluginDraftRepairError({ section: 'panel',
