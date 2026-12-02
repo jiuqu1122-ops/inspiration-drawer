@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { DEFAULT_AGENT_SETTINGS, type AgentCanvasVisualReference } from '../../agentModel';
 import type { CanvasImageItem } from '../../canvasModel';
+import { DESIGN_QUALITY_GUIDANCE } from '../../designQualityGuidance';
 import { MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 import { buildCanvasTextAgentUserContentImpl, runCanvasTextAgentNodeImpl, runCanvasTextAgentTargetImpl } from './chatCanvasActions';
 import type { ChatProviderResult } from './chatStream';
@@ -81,7 +82,7 @@ describe('canvas DSH receipt delivery', () => {
     const { native, done, emit, receipt } = await s.start();
     expect(native.request).toMatchObject({ requestId:expect.stringMatching(/^canvas_text_agent_/), usageContext:'canvas_text_agent',
       model:'default', tools:[], stream:false });
-    expect(native.request.messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('中文标题按语义断行') });
+    expect(native.request.messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining(DESIGN_QUALITY_GUIDANCE) });
     const parts = native.request.messages[1].content as { type: string; image_url?: { url: string; detail: string } }[];
     const image = parts.find(part => part.type === 'image_url')?.image_url;
     expect(image?.url === source).toBe(true); expect(image?.detail).toBe('low');
