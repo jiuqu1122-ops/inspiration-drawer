@@ -45,6 +45,7 @@ import {
   getSelectedWorkflowAttachmentLabel,
   getWorkflowSelectionKey,
   type ChatWorkflowAttachmentOption,
+  type ChatWorkflowAttachmentSnapshot,
 } from '../attachments/chatWorkflowAttachments';
 import { clearChatWorkflowDraft, loadChatWorkflowDraft, saveChatWorkflowDraft } from '../attachments/chatWorkflowDraftStore';
 import { setCanvasChatSidebarWidth } from '../runtime/canvasChatVisibility';
@@ -126,6 +127,7 @@ export type ChatViewProps = {
   onClearSelectedItems?: () => void;
   workflowResult?: WorkflowResultCardData;
   workflowAttachmentOptions?: ChatWorkflowAttachmentOption[];
+  resolveSelectedWorkflowSnapshot?: (nodeId: string) => ChatWorkflowAttachmentSnapshot | undefined;
 };
 
 const CANVAS_CHAT_HISTORY_WIDTH = 116;
@@ -165,6 +167,7 @@ export const ChatView = memo(function ChatView({
   onClearSelectedItems,
   workflowResult,
   workflowAttachmentOptions = [],
+  resolveSelectedWorkflowSnapshot,
 }: ChatViewProps) {
   const inWorkbench = variant === 'drawer' && workbench?.active;
   const inCanvas = variant === 'canvas';
@@ -549,7 +552,9 @@ export const ChatView = memo(function ChatView({
       setWorkflowCandidateBaselineKey(workflowSelectionKey);
       return;
     }
-    const snapshot = createCanvasWorkflowSnapshot(
+    const selectedWorkflow = selectedItems.length === 1 && selectedItems[0].type === 'workflow'
+      ? resolveSelectedWorkflowSnapshot?.(selectedItems[0].id) : undefined;
+    const snapshot = selectedWorkflow ?? createCanvasWorkflowSnapshot(
       selectedItems.map(item => ({ ...item })),
       selectedWorkflowAttachmentLabel,
       'selection',
@@ -565,7 +570,7 @@ export const ChatView = memo(function ChatView({
     setWorkflowCandidateActive(false);
     setWorkflowCandidateBaselineKey('');
     setWorkflowPickerOpen(false);
-  }, [selectedItems, selectedWorkflowAttachmentLabel, selectionAttachments, workflowCandidateActive, workflowCandidateBaselineKey, workflowSelectionKey]);
+  }, [resolveSelectedWorkflowSnapshot, selectedItems, selectedWorkflowAttachmentLabel, selectionAttachments, workflowCandidateActive, workflowCandidateBaselineKey, workflowSelectionKey]);
   useEffect(() => {
     const move = (event: PointerEvent) => {
       if (!resizeRef.current || !onWidthChange) return;

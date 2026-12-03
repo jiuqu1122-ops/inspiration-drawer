@@ -2192,7 +2192,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         resumedPluginRepair ? '原任务要求交付插件包。沿用当前需求和已有诊断，调用 create_dsh_plugin 提交实际草稿；如有具体阻碍，说明实际原因。' : '',
         retriedRhino ? '上一轮没有执行任何 Rhino 写入。按用户原请求，在已绑定的目标中调用已提供的建模工具，检查实际写入回执再结束。' : '',
         retriedPresentation && canDeliverPresentation ? '上一轮只有文字，还缺少文件。继续同一任务，检索实际可用的工具并继续。素材、价格和案例只能采用可核验的来源；若仍缺证据，报告具体缺项，不虚构或声称全部完成。' : '',
-        offered.has('derive_workflow') ? '新建用 create_workflow；根据已有工作流另存时先用 list_workflows 读取所选画布节点、模板或附件 ID，再用 derive_workflow 保存副本。只有用户要求运行时才运行。' : '',
+        offered.has('derive_workflow') ? '修改已有工作流时，先检索 list_workflows、derive_workflow。用 list_workflows 读取附件 ID、画布节点或模板，并按回执中的 imageOutputs 匹配序号。用 keepImageOutputs 保留指定输出及依赖，用 imageModel 替换保留生图步骤的型号。型号找不到时告知目录实际选项，勿猜测成另一个型号。另存只提交新版模板或画布节点，不会写回原 JSON；只有明确要求运行时才运行。' : '',
         offered.has('collect_web_images') ? '收集真实参考图片时检索 collect_web_images，按实际保存数量提供来源与路径。图片搜索结果不证明品牌、售价或设计工艺，需单独核验。' : '',
         '执行请求未完成时，最终回复必须说明完成了什么、停在哪一步、工具或服务给出的具体原因。未调用执行工具时如实说明原因；原因无法确认时，说出最后一个已确认步骤和缺失的回执。只报告有依据的权限、校验、连接或取消状态，不把计划当成交付。',
         rhino ? '根据用户目标使用已提供的 Rhino 工具。需要其他操作时，用 search_tools 按原生工具名称检索，并在下一轮执行。' : '可以直接调用本轮工具列表中的函数。需要其他工具时，先用 search_tools 搜索，等下一轮收到工具定义后再调用。普通文字回答可直接回复。',

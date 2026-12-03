@@ -6,16 +6,21 @@ import { CHAT_AUTO_IMAGE_SETTING } from '../../chat/runtime/chatImageGenerationS
 import { getCanvasChatOffsetRight, setCanvasChatVisibility } from '../../chat/runtime/canvasChatVisibility';
 import { getDrawerFolderPathName } from '../../folderModel';
 import type { DrawerFolderTreeEntry } from '../../folderModel';
+import type { CanvasImageItem } from '../../canvasModel';
+import type { CanvasWorkflowTemplate } from '../../canvasTemplates';
+import { getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
+import { createWorkflowTemplateSnapshot } from '../../chat/attachments/chatWorkflowAttachments';
 
 export type DrawerInteractionOverlaysScope = Record<string, any> & {
   orderedFolderEntries: DrawerFolderTreeEntry[];
   folderMoveTargetEntries: DrawerFolderTreeEntry[];
 };
 
-export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanvasId }: {
+export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanvasId, canvasItemsRef }: {
   scope: DrawerInteractionOverlaysScope;
   workbenchChat: ChatWorkbenchProps;
   getActiveCanvasId?: ChatHostProps['getActiveCanvasId'];
+  canvasItemsRef: { current: CanvasImageItem[] };
 }) {
   const { activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addChatMediaToCanvas, agentModels, agentModelsLoading, buildCanvasAgentSelectedItems, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, closeFolderModal, commitQuickText, completeChatBatchCanvasGroup, createChatBatchCanvasGroup, createFolderAndMoveSelected, drawerAgentSelectedItems, executeChatTool, fillChatBatchCanvasSlot, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, handleAddFolder, handleCloseTextInput, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, isCanvasChromeHidden, isCanvasMode, isDrawerAgentOpen, isInvalidFolderMoveTarget, isMovingFolders, isShortcutReveal, lastSelectedDrawerItemIdRef, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, orderedFolderEntries, quickText, refreshAgentModels, selectedIds, setCanvasAgentSidebarWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setFolderMoveTargetId, setIsDrawerAgentOpen, setMoveFolderName, setNewFolderName, setQuickText, setSelectedIds, setShowMoveExistingFolderModal, setShowMoveFolderModal, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showToast, updateCanvasSelection } = scope;
   const sharedChatProps = {
@@ -78,19 +83,16 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
         selectedItems={canvasAgentSelectedItems}
         resolveSelectedItems={buildCanvasAgentSelectedItems}
         onClearSelectedItems={() => updateCanvasSelection([])}
-        workflowAttachmentOptions={(scope.canvasWorkflowTemplates || []).map((workflow: any) => ({
+        resolveSelectedWorkflowSnapshot={nodeId => {
+          const module = canvasItemsRef.current.find(node => node.id === nodeId);
+          const workflow = getCanvasWorkflowTemplateFromNode(module);
+          return workflow ? createWorkflowTemplateSnapshot(workflow, 'canvas', module?.ai?.workflowOutputMode) : undefined;
+        }}
+        workflowAttachmentOptions={(scope.canvasWorkflowTemplates || []).map((workflow: CanvasWorkflowTemplate) => ({
           id: workflow.id,
           label: workflow.label,
           source: 'template' as const,
-          snapshot: {
-            schema: 'inspiration-workflow-snapshot' as const,
-            version: 1 as const,
-            source: 'template' as const,
-            label: workflow.label,
-            nodes: workflow.nodes || [],
-            edges: [],
-            metadata: { templateId: workflow.id, hint: workflow.hint, userInput: workflow.userInput },
-          },
+          snapshot: createWorkflowTemplateSnapshot(workflow, 'template'),
         }))}
       />
 

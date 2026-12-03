@@ -1,6 +1,7 @@
 import { chatLocalAssetUrl } from './chatLocalAssetUrl';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
+import type { CanvasWorkflowTemplate } from '../../canvasTemplates';
 
 export type ChatWorkflowAttachmentSource = 'canvas' | 'selection' | 'template' | 'file';
 
@@ -84,6 +85,15 @@ export const createCanvasWorkflowSnapshot = (
   });
   const snapshot = { schema: 'inspiration-workflow-snapshot' as const, version: 1 as const, source, label, nodes, edges };
   return { ...snapshot, metadata: { structureHash: workflowSnapshotHash(snapshot) } };
+};
+
+export const createWorkflowTemplateSnapshot = (
+  workflow: CanvasWorkflowTemplate,
+  source: 'canvas' | 'template',
+  outputMode?: 'all' | 'final',
+): ChatWorkflowAttachmentSnapshot => {
+  const snapshot = createCanvasWorkflowSnapshot(workflow.nodes, workflow.label, source);
+  return { ...snapshot, metadata: { ...snapshot.metadata, templateId: workflow.id, hint: workflow.hint, userInput: workflow.userInput, outputMode } };
 };
 
 export const parseWorkflowAttachmentSnapshot = (attachment: PendingChatAttachment) => {

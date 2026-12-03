@@ -23,7 +23,8 @@ import { importChatAgentKnowledgeAttachment, removeChatAgentKnowledgeFiles, reso
 
 import type { CanvasWorkflowTemplate } from '../../canvasTemplates';
 import { getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
-import { readAttachedWorkflows, workflowDetails, deriveWorkflow } from './chatWorkflowEditing';
+import { readAttachedWorkflows, workflowDetails, deriveWorkflow, type ChatWorkflowSource } from './chatWorkflowEditing';
+import type { resolveWorkflowImageModel } from './workflowImageModelResolver';
 
 type WorkflowDescriptor = Pick<CanvasWorkflowTemplate, 'id' | 'label'> & Partial<CanvasWorkflowTemplate>;
 
@@ -109,7 +110,9 @@ export const createInspirationChatToolExecutor = (input: {
     args: Record<string, unknown>,
   ) => Promise<unknown>;
   listWorkflowDescriptors: () => WorkflowDescriptor[];
-  saveDerivedWorkflow?: (workflow: CanvasWorkflowTemplate) => string;
+  resolveWorkflowImageModel?: (model: string) => ReturnType<typeof resolveWorkflowImageModel>;
+  listWorkflowImageModels?: () => string[];
+  saveDerivedWorkflow?: (workflow: CanvasWorkflowTemplate) => string | undefined;
   collectWebImages?: (query: string, count: number, signal?: AbortSignal, sourceUrls?: string[]) => Promise<unknown>;
   searchWeb: typeof searchChatWeb;
   createPrototype?: typeof createPrototypePackage;
@@ -416,29 +419,43 @@ export const createInspirationChatToolExecutor = (input: {
     return input.collectWebImages(query, count, context.signal);
   }
   if (name === 'list_workflows' || name === 'derive_workflow') {
-    const files = readAttachedWorkflows(context);
+    const currentCanvas = context.canvasId && context.canvasId === input.getActiveCanvasId?.() ? input.getCanvasItems?.() ?? [] : [];
+    const resolveCanvasWorkflow = (id: string): ChatWorkflowSource | undefined => {
+      const module = currentCanvas.find(item => item.id === id);
+      const template = getCanvasWorkflowTemplateFromNode(module);
+      return template ? { template, outputMode: module?.ai?.workflowOutputMode === 'final' ? 'final' : 'all' } : undefined;
+    };
+    const files = readAttachedWorkflows(context, resolveCanvasWorkflow);
     const id = String(args.workflowId || args.sourceId || '');
     if (id) {
-      const module = context.canvasId && context.canvasId === input.getActiveCanvasId?.()
-        ? input.getCanvasItems?.().find(item => item.id === id) : undefined;
-      const source = getCanvasWorkflowTemplateFromNode(module) || files.find(file => file.id === id)?.template
-        || input.listWorkflowDescriptors().find(item => item.id === id);
-      if (!source?.nodes?.length) throw new Error('未找到完整工作流，请检查所选节点 ID 或列出工作流。');
-      const template = { ...source, hint: source.hint || '', nodes: source.nodes };
-      if (name === 'list_workflows') return workflowDetails(template, args);
+      const source = files.find(file => file.id === id) || resolveCanvasWorkflow(id);
+      const workflow = source?.template ?? input.listWorkflowDescriptors().find(item => item.id === id);
+      if (!workflow?.nodes?.length) throw new Error('未找到完整工作流。请从当前画布选择一个工作流节点，或附上完整工作流 JSON。');
+      const template = { ...workflow, hint: workflow.hint || '', nodes: workflow.nodes };
+      const outputMode = source?.outputMode ?? 'all';
+      if (name === 'list_workflows') return { workflowId: id, ...workflowDetails(template, args, outputMode),
+        availableImageModels: input.listWorkflowImageModels?.() ?? [] };
       if (!input.saveDerivedWorkflow) throw new Error('当前宿主无法保存工作流。');
       if (context.canvasId) assertCanvas();
       context.signal?.throwIfAborted();
-      const variant = deriveWorkflow(template, args);
+      const requestedModel = args.imageModel;
+      const imageModel = typeof requestedModel === 'string' && requestedModel.trim()
+        ? input.resolveWorkflowImageModel?.(requestedModel.trim()) : undefined;
+      if (requestedModel !== undefined && (!imageModel || !imageModel.ok)) {
+        const choices = imageModel?.availableModels ?? [];
+        throw new Error(choices.length ? `当前图片模型目录无法唯一匹配「${String(requestedModel)}」。可选模型有 ${choices.join('、')}。`
+          : '当前没有可核对的图片模型，请先在画布的生图节点里确认可用模型。');
+      }
+      const { variant, selectedOutputNodeIds, imageNodeIds } = deriveWorkflow(template, args, { outputMode, imageModel: imageModel?.ok ? imageModel.patch : undefined });
       const nodeId = input.saveDerivedWorkflow(variant);
-      return { workflowId: variant.id, nodeId, label: variant.label, steps: variant.nodes.length, executed: false };
+      return { workflowId: variant.id, nodeId, label: variant.label, steps: variant.nodes.length, selectedOutputNodeIds, imageNodeIds,
+        ...(imageModel?.ok && { imageModel: imageModel.label }), executed: false };
     }
     if (name === 'derive_workflow') throw new Error('请指定来源工作流 ID。');
-    const modules = context.canvasId && context.canvasId === input.getActiveCanvasId?.()
-      ? (input.getCanvasItems?.() ?? []).filter(item => item.ai?.type === 'workflow').map(item => ({
+    const modules = currentCanvas.filter(item => item.ai?.type === 'workflow').map(item => ({
         id: item.id, label: item.ai?.presetLabel || item.item.name || '画布工作流',
         hint: '当前画布节点',
-      })) : [];
+      }));
     const query = String(args.query || '').trim().toLowerCase();
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 12));
     return {

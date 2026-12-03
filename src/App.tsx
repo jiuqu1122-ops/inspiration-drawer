@@ -1,6 +1,7 @@
 import { useRhinoPluginAutoUpdate } from './features/rhino/useRhinoPluginAutoUpdate';
 import { resolveChatImageModelCapabilities } from './features/chat/runtime/chatImageModelCapabilities';
 import { resolveChatImageModelValue } from './features/chat/runtime/chatImageModelSelection';
+import { listWorkflowImageModelLabels, resolveWorkflowImageModel } from './features/chat/tools/workflowImageModelResolver';
 import { createCanvasPersistedItemsCache, createCanvasStatePersistence } from './features/canvas/canvasStatePersistence';
 import { isRhinoCanvasLocked } from './features/rhino/rhinoProtocol';
 import { createCanvasViewportScheduler, readCanvasVisualViewport, scheduleCanvasViewportPublication, CANVAS_LIVE_VIEWPORT_INTERVAL_MS } from './features/canvas/canvasViewportScheduler';
@@ -5794,12 +5795,17 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     executeExistingTool: (name, args, execution) => canvasAgent.executeExternalTool(name, args, execution),
     generateMedia: generateChatMedia,
     listWorkflowDescriptors: () => canvasWorkflowTemplates,
+    listWorkflowImageModels: () => listWorkflowImageModelLabels(canvasAiUnifiedImageModelOptions, canvasAiCloudImageModels),
+    resolveWorkflowImageModel: (model: string) => resolveWorkflowImageModel(model, canvasAiUnifiedImageModelOptions, canvasAiCloudImageModels),
     saveDerivedWorkflow: (workflow: CanvasWorkflowTemplate) => {
-      const module = buildCanvasWorkflowModuleNode(workflow, getCanvasDropPosition(0), []);
-      if (!module) throw new Error('无法创建工作流节点。');
-      appendCanvasItems([module], '另存工作流');
+      let nodeId: string | undefined;
+      if (isCanvasModeRef.current) {
+        const module = buildCanvasWorkflowModuleNode(workflow, getCanvasDropPosition(0), []);
+        if (!module || appendCanvasItems([module], '另存工作流') !== 1) throw new Error('无法创建工作流节点。');
+        nodeId = module.id;
+      }
       setCustomCanvasWorkflows(previous => [workflow, ...previous]);
-      return module.id;
+      return nodeId;
     },
     collectWebImages: async (query: string, count: number, signal?: AbortSignal, sourceUrls: string[] = []) => {
       const folder = activeFolderIdStateRef.current;

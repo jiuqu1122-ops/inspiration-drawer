@@ -4,13 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.1.3**
+当前已发布版本：**10.1.4**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.3/Inspiration.Drawer_10.1.3_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.3)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.4/Inspiration.Drawer_10.1.4_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.4)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.4 更新
+
+画布聊天可从现有工作流另存新版，按预览出图编号保留对应的生图步骤及其依赖，并从当前可用的图片模型中选择替换模型。[查看 10.1.4 更新说明](docs/releases/10.1.4.md)
 
 ## 10.1.3 更新
 
