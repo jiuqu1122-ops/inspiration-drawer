@@ -18,6 +18,7 @@ import { listChatMessages } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { searchChatWeb } from '../tools/chatWebSearch';
+import * as workspaceTools from '../tools/dshWorkspaceTools';
 import { enableDshCanvasPlugin } from '../tools/dshCanvasPlugins';
 import type { ChatProviderResult, ChatProviderToolCall } from './chatStream';
 import type { DshTurnRequest } from './dshTurnClient';
@@ -70,6 +71,7 @@ let canvasTarget: string | undefined, workspacePath: string | null;
 let mcpNames: string[];
 let workspaceSandboxUnavailable: boolean;
 let nativePermission: 'workspace' | 'full';
+let webSearchAvailable: boolean;
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
 const searchResponses: Array<Error | { results: Record<string, string>[] }> = [];
@@ -106,6 +108,7 @@ beforeEach(async () => {
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
   nativePermission = 'workspace'; mcpNames = [];
+  webSearchAvailable = true;
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
   searchResponses.length = 0;
@@ -298,6 +301,13 @@ beforeEach(async () => {
         if (response instanceof Error) throw response;
         return response;
       }
+      case 'chat_read_attachment_page': {
+        expect(args.attachmentId).toBe('research-notes');
+        const offset = Number(args.offset);
+        expect([0, 8000, 16000, 24000]).toContain(offset);
+        return { attachmentId: args.attachmentId, fileName: 'notes.txt', offset, totalBytes: 32000,
+          text: 'x'.repeat(8000), nextOffset: offset === 24000 ? null : offset + 8000 };
+      }
       default: unexpected.push(cmd); throw new Error(`Unexpected IPC: ${cmd}`);
     }
   });
@@ -313,7 +323,7 @@ beforeEach(async () => {
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
   function Probe({ profile }: { profile: 'chat' | 'canvas' }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
-      productProfile: profile, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage, confirmFullPermission });
+      productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage, confirmFullPermission });
     return null;
   }
   root = createRoot(container as unknown as HTMLElement);
@@ -1291,6 +1301,51 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     });
     await complete(turn, 2, 'The official publication date is 25 November.');
     expect(argsFor('chat_web_search')).toHaveLength(2);
+  });
+
+  it('discovers the attachment reader, reads four native pages to EOF, then searches through the product executor', async () => {
+    await renderRuntime('chat');
+    const file: PendingChatAttachment = { id: 'research-notes', type: 'file', path: 'C:/fixture/notes.txt', mimeType: 'text/plain' };
+    const turn = await start('读完附件，再核对样品的公开来源。', [file]);
+    const found = await toolReply(turn.t, 1, call('find-reader', 'search_tools', { query: 'read_chat_attachment' }));
+    expect(found).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'read_chat_attachment' })]) });
+    expect(found).not.toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'web_search' })]) });
+    const read = await toolReply(turn.t, 2, call('read-notes', 'read_chat_attachment', { attachmentId: file.id }));
+    expect(read).toMatchObject({ nativePagesRead: 4, nextCursor: null });
+    searchResponses.push({ results: [{ title: 'Cobalt', url: 'https://example.org/cobalt', readStatus: 'read', content: 'Verified sample.' }] });
+    const result = await toolReply(turn.t, 3, call('check-source', 'web_search', { queries: [{ query: 'cobalt', sourceDomain: 'example.org' }] }));
+    expect(result).toMatchObject({ searchBudget: { used: 1 }, results: [{ url: 'https://example.org/cobalt' }] });
+    await complete(turn, 4, '已读完四段并核对公开来源。');
+    expect(argsFor('chat_web_search')).toEqual([{ query: 'cobalt', limit: 6, sourceDomain: 'example.org' }]);
+  });
+
+  it.each(['host-disabled', 'offline', 'planning-offline'])('keeps %s search out of merged catalogs, lookup results and mixed dispatch', async mode => {
+    workspacePath = directory;
+    webSearchAvailable = mode !== 'host-disabled';
+    await renderRuntime('chat');
+    if (mode === 'planning-offline') saveWorkspacePreferences(hook.activeConversationId!, { ...defaultWorkspacePreferences, planning: true });
+    const extra = vi.spyOn(workspaceTools, 'discoverDshOfficeTools').mockResolvedValue({
+      projectRevision: 'fixture', tools: [{ type: 'function', function: { name: 'web_search', description: 'extra catalog',
+        parameters: { type: 'object' } } }],
+    });
+    try {
+      const turn = await start(mode === 'host-disabled' ? '核对公开来源。' : '分析这份记录。请不要联网。');
+      if (mode !== 'planning-offline') expect(extra).toHaveBeenCalled();
+      const names = turn.t.request.tools.map(tool => (tool.function as { name: string }).name);
+      expect(names).not.toContain('web_search');
+      if (mode === 'planning-offline') expect(names).not.toContain('create_file');
+      const found = await toolReply(turn.t, 1, call('find-search', 'search_tools', { query: 'web_search' }));
+      expect(found).not.toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'web_search' })]) });
+      const valid = call('lookup', 'list_workflows', {});
+      await act(async () => {
+        roundFrame(turn.t, 2, [valid, call('unavailable', 'web_search', { query: 'fixture' })]);
+        turn.t.events.onmessage({ type: 'tool', ...scope(turn.t), round: 2, callId: valid.id, name: valid.name, arguments: valid.arguments });
+        await turn.done;
+      });
+      expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1); // Only the earlier directory lookup.
+      expect(argsFor('chat_web_search')).toHaveLength(0);
+      expect(execute).not.toHaveBeenCalled();
+    } finally { extra.mockRestore(); }
   });
 
   it('reads an explicitly supplied GitHub repository through the source reader without web search', async () => {

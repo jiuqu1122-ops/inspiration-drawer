@@ -88,6 +88,7 @@ for (let offset: number | null = 0; offset !== null; offset = nativeFixturePage(
 
 const provider = vi.fn<(request: DshTurnRequest, round: number) => DshTestModelResult>();
 const executeTool = vi.fn(async () => { throw new Error('Unexpected external tool executor'); });
+const searchWeb = vi.fn<(query: string, limit?: number, domain?: string) => Promise<unknown>>();
 const executeCanvas = vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>();
 const fetchStub = vi.fn(async () => { throw new Error('Unexpected network request'); });
 const conversations = new Map<string, ChatConversation>();
@@ -134,6 +135,7 @@ beforeEach(() => {
   knowledgeImport.mockReset();
   savePluginDraft.mockReset();
   executeTool.mockClear();
+  searchWeb.mockReset().mockRejectedValue(new Error('Search offline'));
   executeCanvas.mockReset().mockRejectedValue(new Error('Unexpected canvas action'));
   fetchStub.mockClear();
 
@@ -234,7 +236,7 @@ async function mount(canvasId?: string, productProfile: 'chat' | 'canvas' = 'cha
     executeExistingTool: executeCanvas,
     generateMedia: executeTool,
     listWorkflowDescriptors: () => [],
-    searchWeb: executeTool,
+    searchWeb,
     createFile: executeTool,
   });
   function Probe() {
@@ -381,6 +383,80 @@ describe('DSH plugin drafts in Chat', () => {
 });
 
 describe('desktop chat text attachment paging', () => {
+  it('uses the current attachment text to answer after a rejected tool batch without replaying it', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
+      .mockReturnValueOnce({ content: '', toolCalls: [call('bad', 'unregistered_reader', {})] })
+      .mockImplementationOnce(request => {
+        expect(request.tools).toEqual([]);
+        expect(userContext(request)).toContain(savedText);
+        expect(userContext(request)).not.toContain(txt.path);
+        return answer('记录中把样品描述为 amber，原句明确给出了颜色。');
+      });
+    const response = await send('检查本版样品描述有无矛盾', [txt]);
+    expect(response.content).toContain('原句明确给出了颜色');
+    expect(response.content).toContain('已顺序读到末尾');
+    expect(response.content).toContain('本次未进行联网搜索');
+    expect(response.toolCalls.find(c => c.toolName === 'unregistered_reader')?.status).toBe('error');
+    expect(pageInvokes()).toHaveLength(1);
+    expect(provider).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows the verified passage and scope if the text-only analysis also produces a pseudo-call', async () => {
+    await mount();
+    const pseudo = 'call:default_api:web_search{queries:[{query:"amber"}]}';
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
+      .mockReturnValueOnce(answer(pseudo))
+      .mockImplementationOnce(request => {
+        expect(request.tools).toEqual([]);
+        return answer(pseudo);
+      });
+    const response = await send('只根据这个附件给建议，不要联网。', [txt]);
+    expect(response.content).toContain(savedText);
+    expect(response.content).toContain('尚未生成完整分析');
+    expect(response.content).not.toContain('default_api');
+    expect(provider).toHaveBeenCalledTimes(3);
+    expect(pageInvokes()).toHaveLength(1);
+  });
+
+  it('recovers a textual search request using only the registered search tool and its real results', async () => {
+    await mount();
+    const publicText = 'The reference describes amber as yellow-orange.';
+    searchWeb.mockResolvedValueOnce({ results: [{ title: 'Colour reference', url: 'https://example.com/colour', content: publicText }] });
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
+      .mockReturnValueOnce(answer('call:default_api:web_search{queries:[{query:"do not replay this"}]}'))
+      .mockImplementationOnce(request => {
+        expect(request.tools.map(t => (t.function as { name: string }).name)).toEqual(['web_search']);
+        expect(userContext(request)).toContain(savedText);
+        return { content: '', toolCalls: [call('structured', 'web_search', { query: 'amber colour reference' })] };
+      })
+      .mockImplementationOnce(request => {
+        expect(receipt(request, 'structured')).toMatchObject({ results: [expect.objectContaining({ content: publicText })] });
+        return answer('样品记录与检索到的颜色说明相符。');
+      });
+    const response = await send('检查附件样品，并查阅公开资料。', [txt]);
+    expect(searchWeb.mock.calls.map(args => args[0])).toEqual(['amber colour reference']);
+    expect(response.content).toContain('样品记录与检索到的颜色说明相符');
+    expect(response.content).toContain('取得了 1 个网页的正文摘录');
+    expect(pageInvokes()).toHaveLength(1);
+  });
+
+  it('reports an attempted search with no results and still analyzes the document', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
+      .mockReturnValueOnce({ content: '', toolCalls: [call('lookup', 'web_search', { queries: [{ query: 'amber' }] })] })
+      .mockReturnValueOnce(answer('联网搜索失败。'))
+      .mockImplementationOnce(request => {
+        expect(request.tools).toEqual([]);
+        expect(userContext(request)).toContain(savedText);
+        return answer('附件明确记录样品为 amber。');
+      });
+    const response = await send('分析附件，再联网核对。', [txt]);
+    expect(response.content).toContain('附件明确记录样品为 amber');
+    expect(response.content).toContain('已调用联网搜索，未取得');
+    expect(searchWeb).toHaveBeenCalledTimes(1);
+  });
+
   it('offers attachment batches and the Markdown excerpt in read-only mode', async () => {
     permission = 'read_only';
     await mount('read-only-canvas');

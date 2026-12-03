@@ -36,6 +36,8 @@ export interface DshProductCatalogOptions {
   planning?: boolean;
   /** Exact public product names backed by this executor, including any required approval UI. */
   capabilities?: Iterable<string>;
+  /** Host capability or per-turn network restriction. Can only narrow the manifest. */
+  webSearchAvailable?: boolean;
   /** From getHarnessLocalTools for this conversation. Omit if local dispatch is not wired. */
   localTools?: readonly DshProductToolDefinition[];
   /** From getRhinoTools on the bound turn only. Native names are checked against that conversation. */
@@ -138,6 +140,7 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
   const capabilities = new Set(options.capabilities);
   const tools = new Map<string, DshProductToolDefinition>();
   const add = (tool: DshProductToolDefinition) => {
+    if (tool.function.name === 'web_search' && (options.webSearchAvailable === false || !capabilities.has('web_search'))) return;
     if (!tools.has(tool.function.name)) tools.set(tool.function.name, tool);
   };
   for (const tool of CHAT_TOOL_DEFINITIONS) {

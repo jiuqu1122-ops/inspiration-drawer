@@ -114,6 +114,18 @@ describe('DSH product tool catalog', () => {
     expect(buildDshProductToolCatalog(desktop)).toEqual([]); // no implicit full executor in the lower-level builder
   });
 
+  it.each(['desktop', 'rhino'] as const)('admits only backed, enabled web search across %s catalog sources', executionSource => {
+    const extra = schema('web_search');
+    const inputs = { executionSource, localTools: [extra], additionalTools: [extra], permission: 'full' as const };
+    for (const options of [{ capabilities: [], webSearchAvailable: true }, { capabilities: ['web_search'], webSearchAvailable: false }]) {
+      const scoped = registry({ ...inputs, ...options });
+      expect(names(scoped.tools)).not.toContain('web_search');
+      expect(scoped.instructions).not.toContain('web_search.sourceDomain');
+    }
+    const scoped = registry({ ...inputs, capabilities: ['web_search', 'create_file'], planning: true });
+    expect(scoped.tools).toEqual(CHAT_TOOL_DEFINITIONS.filter(tool => tool.function.name === 'web_search'));
+  });
+
   it.each(['read_only', 'workspace', 'full'] as const)('intersects the manifest with the existing %s workspace policy', permission => {
     expect(names(registry({ ...features, permission }).tools)).toEqual(names(CHAT_TOOL_DEFINITIONS).filter(name => workspaceAllowsTool(name, undefined, permission)));
   });

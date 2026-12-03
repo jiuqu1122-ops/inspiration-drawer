@@ -1,9 +1,12 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { invoke } from '@tauri-apps/api/core';
 import { hasSuccessfulSearchToolReceipt } from '../runtime/chatSearchContinuation';
+import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
+import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } from '../runtime/chatReadRecovery';
+import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
 import { Check, Copy, RotateCcw, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
@@ -68,7 +71,8 @@ function ChatMessageText({ content }: { content: string }) {
 }
 
 export const ChatMessage = memo(function ChatMessage({
-  message,
+  message: storedMessage,
+  userText,
   onRetry,
   retryDisabled,
   onAddToCanvas,
@@ -79,6 +83,7 @@ export const ChatMessage = memo(function ChatMessage({
   onPreviewDocument,
 }: {
   message: ChatMessageType;
+  userText?: string;
   onRetry?: (messageId: string) => void;
   retryDisabled?: boolean;
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
@@ -88,6 +93,29 @@ export const ChatMessage = memo(function ChatMessage({
   onPreviewHtml?: (id: string) => void;
   onPreviewDocument?: (source: ChatDocumentSource, conversationId: string) => void;
 }) {
+  // Historical records may predate runtime filtering. Use a display copy for
+  // Markdown, per-message copy, progress and reasoning excerpts alike.
+  const recoveredReadError = useMemo(() => recoverHistoricalReadError(storedMessage), [storedMessage]);
+  const message = useMemo(() => {
+    if (storedMessage.role !== 'assistant') return storedMessage;
+    const phase = storedMessage.status === 'streaming' ? 'stream' : 'final';
+    const inspect = (text: string) => inspectGeminiPseudoToolText(text, { phase, userText });
+    const reply = inspect(storedMessage.content);
+    let content = recoveredReadError ?? reply.visibleText;
+    if (phase === 'final' && reply.detected && !normalizeVisibleChatText(content)) {
+      const evidence = collectReadRecovery(storedMessage.toolCalls);
+      content = evidence ? formatReadRecovery(evidence) : '这条回复的正文只有工具调用文本。';
+    }
+    return {
+      ...storedMessage,
+      content,
+      reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
+      thinkingSteps: storedMessage.thinkingSteps?.map(step => {
+        const modelText = step.type === 'progress' || step.type === 'reasoning' || step.id.includes(':thinking:dsh-round-');
+        return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
+      }),
+    };
+  }, [storedMessage, userText, recoveredReadError]);
   const [copied, setCopied] = useState(false);
   const progress = message.role === 'assistant' ? message.thinkingSteps?.filter(step =>
     step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
@@ -144,7 +172,7 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
-        {message.role === 'assistant' && message.status === 'error' && (
+        {message.role === 'assistant' && message.status === 'error' && !recoveredReadError && (
           <div className="chat-message__error">{hasSuccessfulSearchToolReceipt(message.toolCalls)
             ? `检索步骤已完成，后续处理未完成。${retryHint}`
             : retryHint}</div>

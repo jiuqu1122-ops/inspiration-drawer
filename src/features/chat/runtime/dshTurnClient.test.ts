@@ -134,6 +134,23 @@ describe('DSH Channel turn', () => {
     expect(ipc.onTool).not.toHaveBeenCalled();
   });
 
+  it('checks a new host restriction against the whole paid batch after steering', async () => {
+    const ipc = simulatedIpc();
+    const web = { ...search, name: 'web_search' };
+    const tools = [...request.tools, { type: 'function', function: { name: web.name, parameters: { type: 'object' } } }];
+    let online = true;
+    const turn = ipc.start({ request: { ...request, tools }, onSteering: () => { online = false; },
+      isToolEnabled: name => name !== web.name || online });
+    ipc.send({ ...roundFrame(1, receipt(requestId)), continueWithSteering: true });
+    ipc.send({ type: 'steering', ...scope, round: 2, ids: ['offline-addendum'] });
+    ipc.send(roundFrame(2, receipt('next', image, web)));
+    ipc.send(toolFrame(2, image));
+    await expect(turn).rejects.toThrow('（web_search）');
+    expect(ipc.ack).toHaveBeenCalledTimes(2);
+    expect(ipc.onTool).not.toHaveBeenCalled();
+    expect(ipc.reply).not.toHaveBeenCalled();
+  });
+
   it('identifies the stage and field without exposing malformed provider data', async () => {
     const ipc = simulatedIpc();
     const turn = ipc.start();

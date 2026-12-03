@@ -1826,6 +1826,88 @@ fn search_catalog_only_bills_discovered_tools_and_accepts_large_local_catalogs()
 }
 
 #[test]
+fn web_search_after_attachment_eof_uses_the_scoped_round_catalog() {
+    const READ: &str = "read_chat_attachment";
+    const WEB: &str = "web_search";
+    tauri::async_runtime::block_on(async {
+        for (enabled, invalid_sibling) in [(true, false), (false, false), (true, true)] {
+            let book = Turns::default();
+            let mut request = initial(); // Also includes "inspect", registered but never discovered.
+            for name in [SEARCH_TOOLS, READ, WEB] {
+                if name != WEB || enabled {
+                    request.tools.push(json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}));
+                }
+            }
+            let calls = [
+                ("discover", SEARCH_TOOLS, r#"{"query":"read_chat_attachment"}"#),
+                ("read", READ, r#"{"attachmentId":"notes"}"#),
+                ("research", WEB, r#"{"queries":[{"query":"cobalt"}]}"#),
+            ];
+            let mut dispatched = Vec::new();
+            let mut step = 0;
+            let outcome = scenario(&book, request, |req| {
+                let offered = offered_tools(&req).unwrap();
+                assert_eq!(offered.contains(WEB), enabled, "model round {}", step + 1);
+                assert_eq!(offered.contains(READ), step > 0);
+                assert!(!offered.contains("inspect"));
+                let mut result = receipt(&req.request_id, &[]);
+                if let Some(&(id, name, args)) = calls.get(step) {
+                    result = receipt(&req.request_id, &[id]);
+                    result.tool_calls[0].name = name.into();
+                    result.tool_calls[0].arguments = args.into();
+                    if name == WEB && invalid_sibling {
+                        result.tool_calls.extend(receipt(&req.request_id, &["hidden"]).tool_calls);
+                    }
+                }
+                step += 1;
+                ready(Ok(result))
+            }, |_| panic!("unexpected cancellation"), |frame| {
+                if frame["type"] == "tool" {
+                    let name = frame["name"].as_str().unwrap();
+                    let output = match name {
+                        // Even a lookup receipt naming search cannot add its missing schema.
+                        SEARCH_TOOLS if !enabled => json!({"tools":[{"name":READ},{"name":WEB}]}),
+                        SEARCH_TOOLS => json!({"tools":[{"name":READ}]}),
+                        READ => json!({"nativePagesRead":4,"nextCursor":null,"text":"cobalt"}),
+                        WEB => json!({"results":[]}),
+                        _ => panic!("unexpected dispatch: {name}"),
+                    };
+                    dispatched.push(name.to_owned());
+                    let mut response = reply(frame["callId"].as_str().unwrap(), output, false);
+                    response.round = frame["round"].as_u64().unwrap() as u32;
+                    book.deliver(SESSION, ROOT, response)?;
+                }
+                Ok(())
+            }, |mut peer| async move {
+                peer.recv("start").await;
+                for (index, (id, name, args)) in calls.into_iter().enumerate() {
+                    let round = index as u32 + 1;
+                    if name == WEB && (!enabled || invalid_sibling) {
+                        peer.send(packet("provider", round)).await;
+                        assert!(peer.input.next_line().await.unwrap().is_none());
+                        return;
+                    }
+                    peer.model(round).await;
+                    peer.send(json!({"type":"tool","requestId":ROOT,"round":round,
+                        "callId":id,"name":name,"arguments":args})).await;
+                    peer.recv("tool_result").await;
+                }
+                peer.model(4).await;
+                peer.send(packet("done", 4)).await;
+            }).await;
+            if enabled && !invalid_sibling {
+                assert_eq!(outcome.unwrap()["content"], "real final");
+                assert_eq!(dispatched, [SEARCH_TOOLS, READ, WEB]);
+            } else {
+                let rejected = if enabled { "inspect" } else { WEB };
+                assert!(outcome.unwrap_err().contains(&format!("（{rejected}）")));
+                assert_eq!(dispatched, [SEARCH_TOOLS, READ]);
+            }
+        }
+    });
+}
+
+#[test]
 fn bound_workspace_can_be_read_on_the_first_discovery_round() {
     tauri::async_runtime::block_on(async {
         let book = Turns::default();

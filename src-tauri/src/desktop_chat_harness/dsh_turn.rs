@@ -761,7 +761,7 @@ fn has_search_catalog(request: &AgentOpenAiChatRequest) -> bool {
 // Keep core chat actions visible. The catalog already contains only this session's
 // authorized schemas; a missing workspace or restricted operation stays unavailable.
 fn baseline_tool(name: &str) -> bool {
-    matches!(name, SEARCH_TOOLS | "local_project" | FINISH_TASK | "rhino_get_context" | "rhino_native_headless_inspect"
+    matches!(name, SEARCH_TOOLS | "web_search" | "local_project" | FINISH_TASK | "rhino_get_context" | "rhino_native_headless_inspect"
         | "rhino_native_headless_build" | "rhino_native_run_python" | "rhino_native_drawer_subd_build"
         | "rhino_review_viewport" | "rhino_native_get_viewport_image" | "rhino_assess_reference_view")
 }
@@ -1419,6 +1419,9 @@ where
                 steering_ids.extend(pending.into_iter().map(|(id, _)| id));
             }
         }
+        // Bind the whole returned batch to the schemas on this exact provider request.
+        // The worker's registered definitions include undiscovered tools.
+        let round_offered = offered_tools(&next_request)?;
         let root = turn.id.clone();
         let ProviderSettlement { result, aborted } = request_provider(
             turn,
@@ -1455,7 +1458,7 @@ where
         if let Some(reason) = aborted {
             return Err(reason);
         }
-        check_receipt(&result, &offered_tools(&request)?, &mut call_ids)?;
+        check_receipt(&result, &round_offered, &mut call_ids)?;
         let continue_with_steering = continuation?;
         let mut frame = json!({"type":"result", "requestId":turn.id, "round":round, "result":&result});
         if continue_with_steering { frame["continueWithSteering"] = json!(true); }

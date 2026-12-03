@@ -70,8 +70,7 @@ export function createDshTestTransport(options: {
           return result;
         }
         const lastCall = calls[calls.length - 1];
-        if (calls.length > 64 ||
-            (result.finishReason != null && !['completed', 'stop', 'tool_calls'].includes(result.finishReason))) {
+        if (result.finishReason != null && !['completed', 'stop', 'tool_calls'].includes(result.finishReason)) {
           throw error('incomplete tool round');
         }
         // Native validates the whole receipt before forwarding any effect, including the first sibling.

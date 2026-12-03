@@ -40,6 +40,8 @@ export type DshTurnOptions = {
   onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
+  /** A live host restriction (e.g. an offline supplement) may narrow the original offer. */
+  isToolEnabled?: (name: string) => boolean;
   onChildRound?: (call: DshToolCall, childName: string, result: ChatProviderResult) => Promise<void>;
   onLocalToolReceipt?: (call: DshToolCall, output: string, isError: boolean) => Promise<void>;
 };
@@ -192,7 +194,14 @@ class RoundReceipts {
     this.appliedSteeringRound = round;
   }
 
-  constructor(private readonly requestId: string, private readonly offered: Set<string>) {}
+  constructor(private readonly requestId: string, private readonly offered: Set<string>,
+    private readonly isToolEnabled?: (name: string) => boolean) {}
+
+  private checkOffer(name: string) {
+    if (this.offered.has(name) && (!this.isToolEnabled || this.isToolEnabled(name))) return;
+    const label = /^[A-Za-z0-9_.:-]{1,128}$/u.test(name) ? `（${name}）` : '';
+    throw new Error(`模型请求了本轮未提供的工具${label}，本批工具没有执行。`);
+  }
 
   get terminal(): DshTurnResult | undefined {
     if (this.localDone) return this.finishReply;
@@ -236,10 +245,7 @@ class RoundReceipts {
     }
     for (const call of result.toolCalls) {
       if (!id(call.id) || this.calls.has(call.id)) throw protocolError('invalid or reused call ID in receipt');
-      if (!this.offered.has(call.name)) {
-        const label = /^[A-Za-z0-9_.:-]{1,128}$/u.test(call.name) ? `（${call.name}）` : '';
-        throw new Error(`模型请求了本轮未提供的工具${label}，本批工具没有执行。`);
-      }
+      this.checkOffer(call.name);
       if (call.arguments.length > MAX_ARGUMENT_BYTES || encoder.encode(call.arguments).length > MAX_ARGUMENT_BYTES) {
         throw protocolError('tool arguments exceed the IPC limit');
       }
@@ -256,6 +262,7 @@ class RoundReceipts {
     if (!call || call.round !== round || call.name !== frame.name || call.arguments !== frame.arguments) throw protocolError('tool does not match its round receipt');
     if (this.claimed.has(call.callId)) return; // Never replay an effect or retry a possibly accepted reply.
     if (round !== this.rounds.length) throw protocolError('stale tool round');
+    if (this.isToolEnabled && !this.isToolEnabled(call.name)) throw protocolError('会话权限已更改，工具调用已停止。');
     if (call.name === 'finish_task' && this.rounds[round - 1].toolCalls.some(c => c.id !== call.callId && !this.sent.has(c.id))) {
       throw protocolError('finish_task before preceding tool replies');
     }
@@ -293,7 +300,7 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, preservePreparedMessages, signal, onRound, onSteering, onTool, onChildRound, onLocalToolReceipt }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, preservePreparedMessages, signal, onRound, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt }: DshTurnOptions): Promise<DshTurnResult> {
   if (signal?.aborted) throw abortError();
   const { requestId, model, tools, usageContext, toolChoice, reasoningEffort } = request;
   const toolFree = usageContext === 'canvas_text_agent' || usageContext === 'prompt_optimization';
@@ -321,7 +328,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
     offered.add(tool.function.name);
   }
   const scope = { conversationId, requestId };
-  const receipts = new RoundReceipts(requestId, offered);
+  const receipts = new RoundReceipts(requestId, offered, isToolEnabled);
   const grantedLocalCalls = new Map<string, DshToolCall>();
   const childCallIds = new Set<string>();
   const childProviderIds = new Set<string>();

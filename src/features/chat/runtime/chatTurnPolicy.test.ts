@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CHAT_TOOL_DEFINITIONS, getChatToolDefinitions } from '../tools/chatToolDefinitions';
+import { userDisallowsWebSearch } from '../tools/chatWebSearch';
 import {
   buildWebSearchTurnInstruction,
   buildRhinoTurnInstruction,
@@ -148,6 +149,13 @@ describe('ordinary Chat turn policy', () => {
     expect(instruction).toContain('按需调用 web_search');
     expect(instruction).toContain('普通问答可直接回答');
     expect(instruction).toContain('用户要求离线');
+  });
+
+  it('uses explicit offline instructions as a veto while allowing research about offline products', () => {
+    for (const text of ['读附件，不要联网。', '只根据附件作答', '本轮请离线分析。', 'Check this without browsing.',
+      'Please do not search the web.', 'No network access.']) expect(userDisallowsWebSearch(text)).toBe(true);
+    for (const text of ['请联网查询哪些设备支持离线模式。', 'Read first, then search the web.',
+      "Don't search the local project, check the web."]) expect(userDisallowsWebSearch(text)).toBe(false);
   });
 
   it('uses the centralized search limit in the provider tool description', () => {

@@ -100,6 +100,8 @@ export function ChatMessageList({
       </div>
     );
   }
+  let userConversationId: string | undefined;
+  let userText = '';
   return (
     <div
       className="chat-message-list"
@@ -116,11 +118,17 @@ export function ChatMessageList({
           </button>
         )}
         {messages.map(message => {
+          if (message.role === 'user') {
+            userText = message.id.startsWith('chat-user-steering-') && userConversationId === message.conversationId
+              ? userText + '\n\n' + message.content : message.content;
+            userConversationId = message.conversationId;
+          }
           const failedPage = onOpenBrowser ? failedPublicPageAddress(message) : undefined;
           return (
             <Fragment key={message.id}>
             <ChatMessage
               message={message}
+              userText={message.role === 'assistant' && userConversationId === message.conversationId ? userText : undefined}
               onRetry={onRetry}
               retryDisabled={retryDisabled || message.status === 'streaming'}
               onPreviewHtml={onPreviewHtml}

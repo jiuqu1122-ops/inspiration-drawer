@@ -130,13 +130,15 @@ normalizeCompletedRhinoNativeMessage,
 summarizeCompletedVisibleToolCalls,
 } from './chatVisibleToolCompletion';
 import { appendRhinoVisibleProgress, buildWebSearchTurnInstruction, reserveWebSearchBatch } from './chatTurnPolicy';
-import { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
+import { MAX_WEB_SEARCH_QUERIES_PER_TURN, userDisallowsWebSearch } from '../tools/chatWebSearch';
 import { buildChatRequestIntentMessages, CHAT_REQUEST_INTENT_INSTRUCTION, type ChatSpecialRoute } from './chatRequestIntent';
 import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocalFileWriter } from './chatDeliveryLedger';
 import { isNamedResearchDeck,mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
 import { imageAttachments,isHistoricalImageContinuation,readEarlierImageMessages,selectChatImageAttachments } from './chatHistoricalAttachments';
 import { resolveChatReferenceArguments } from './chatReferenceArguments';
 import { normalizeVisibleChatText } from './chatVisibleText';
+import { collectReadRecovery, formatReadRecovery, readRecoveryMessages } from './chatReadRecovery';
+import { inspectGeminiPseudoToolText } from './geminiPseudoToolText';
 import { repeatedGhLoopFailureAfterCorrection } from './rhinoGhFailureGuard';
 import {
 appendChatStreamBuffers,
@@ -209,6 +211,7 @@ export type UseChatRuntimeOptions = {
   imageResolutionOptions?: string[];
   approvalMode?: 'ask' | 'auto';
   executeTool: ChatToolExecutor;
+  webSearchAvailable?: boolean;
   drawerActionsEnabled?: boolean;
   openWorkbenchModule?: (module: ChatWorkbenchModule) => void;
   getActiveCanvasId?: () => string | undefined;
@@ -2000,7 +2003,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return { ...review, blocked };
       };
       check();
+      const canSearchWeb = () => optionsRef.current.webSearchAvailable !== false && !userDisallowsWebSearch(currentUserText);
       const registry=buildDshProductRegistry({conversationId,messageId:assistantMessageId,executionSource,permission,planning:prefs.planning,localTools:[...localTools, ...pluginTools],
+        webSearchAvailable: canSearchWeb(),
         additionalTools:optionsRef.current.additionalTools?.(conversationId,executionSource)||[],questionTool:question,planTool:plan?.tool,
         githubSkillsEnabled:executionSource==='desktop',desktopFileToolsEnabled:executionSource==='desktop',
         drawerActionsEnabled: optionsRef.current.drawerActionsEnabled,
@@ -2087,6 +2092,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       if (videoExecutionPreference(userText) === 'local') tools = tools.filter(tool => tool.function.name !== 'generate_video');
       if (imageRecipe) tools = tools.filter(tool => tool.function.name === 'generate_image');
+      // Only the scoped product executor may supply web_search, even after merging other catalogs.
+      const productSearch = registry.tools.find(tool => tool.function.name === 'web_search');
+      const isToolEnabled = (name: string) => name !== 'web_search' || (!!productSearch && canSearchWeb());
+      tools = tools.filter(tool => tool.function.name !== 'web_search' || (tool === productSearch && canSearchWeb()));
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
       const blenderReviews = new Set<string>();
@@ -2318,11 +2327,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           } catch (error) { console.warn('保存追加需求失败', error); }
         }
       };
-      const result=await runDshTurn({conversationId,signal:controller.signal,expectedWalletAccount,request:{requestId,messages:[{role:'system',content:instructions},...productContext,...messages],model:requestModel,tools,usageContext:'chat',stream:true},
-        onSteering: applySteering,
+      let searchDispatched = false;
+      const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
+      const callModel = (input: typeof messages, roundTools: typeof tools, recovering = false) => runDshTurn({
+        conversationId,signal:controller.signal,expectedWalletAccount,
+        request:{requestId,messages:input,model:requestModel,tools:roundTools.filter(t => isToolEnabled(t.function.name)),usageContext:'chat',stream:!recovering},
+        onSteering: recovering ? undefined : applySteering,
+        isToolEnabled,
         onRound:async (receipt,round,continuing = false)=>{
           check();await validateDesignMemoryMessages(messages);check();
-          if (!receipt.toolCalls.length && !continuing) {
+          if (!recovering && !receipt.toolCalls.length && !continuing) {
             const review = await reviewProject();
             if (review?.blocked.length) projectReviewIncomplete = '项目结束前检查仍有待复查项。\n' + review.blocked.map(row => `${row.plugin} · ${row.feedback}`).join('\n').slice(0, 3400);
           }
@@ -2343,12 +2357,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const usage=normalizeUsage(receipt.usage);
           // Persist before acknowledging the native/wallet result or beginning an action.
           await Promise.all(calls.map(upsertChatToolCall));check();flushStreamDelta(assistantMessageId);
-          const visible = calls.length && activeRequest.verifyContentBeforeDisplay ? '' : normalizeVisibleChatText(groundMediaClaims(receipt.content));
-          const stageNote = rhino && calls.length ? normalizeVisibleChatText(receipt.content).trim() : '';
+          const inspected = inspectAnswer(receipt.content);
+          const visible = calls.length && activeRequest.verifyContentBeforeDisplay ? '' : normalizeVisibleChatText(groundMediaClaims(inspected.visibleText));
+          const stageNote = rhino && calls.length ? normalizeVisibleChatText(inspected.visibleText).trim() : '';
           if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
           const isProgress = continuing || ((productProfile === 'chat' || !!rhino) && calls.length > 0);
           const resume = !continuing && !calls.length && (shouldResumeRhino(receipt.content) || shouldResumePresentation(receipt.content) || shouldResumePlugin(receipt.content));
-          const content = resume || continuing ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
+          const content = resume || continuing || recovering || inspected.detected ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
           patchMessage(assistantMessageId, message => {
@@ -2393,12 +2408,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         },
         onTool:async (frame)=>{
           check();const call=activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
-          if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending')throw new Error('DSH 工具未注册或回执已消费');
+          if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending'
+            || (recovering && !roundTools.some(t => t.function.name === frame.name)))throw new Error('DSH 工具未注册或回执已消费');
           let directorySearch;
           try {
             const args = JSON.parse(frame.arguments);
             assertDshToolCallOffered(tools, frame.name, args);
-            if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(tools, args);
+            if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(roundTools.filter(t => isToolEnabled(t.function.name)), args);
           } catch (error) {
             if (frame.name !== LOCAL_COMPUTER && frame.name !== SEARCH_TOOLS) throw error;
             const output = { error: error instanceof Error ? error.message : String(error), nextStep: '请修正工具参数后继续。' };
@@ -2868,6 +2884,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           return new Promise<DshToolResult>((resolve,reject)=>{
             const abort=()=>reject(new Error('DSH 工具调用已停止'));controller.signal.addEventListener('abort',abort,{once:true});
             const settle=(receipt:DshToolResult)=>{
+              if (frame.name === 'web_search' && run.dsh.dispatched) searchDispatched = true;
               const confirmFullPermission = optionsRef.current.confirmFullPermission;
               if (isProjectCommand && permission === 'workspace' && !sandboxUnavailable
                 && receipt.isError && confirmFullPermission && isWindowsWorkspaceSandboxUnavailable(receipt.output)
@@ -2957,6 +2974,89 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           });
         },
       });
+      const currentEvidence = () => collectReadRecovery([...activeCalls.values()], searchDispatched);
+      const closeUnexecutedCalls = async (detail: string) => {
+        for (const c of activeCalls.values()) {
+          if (c.status !== 'pending') continue;
+          c.status = 'error';
+          c.completedAt = Date.now();
+          c.resultJson = JSON.stringify({ error: detail });
+          await upsertChatToolCall(c);
+          patchThinkingStep(assistantMessageId, 'tool-' + c.id, { type: c.toolName === 'web_search' ? 'search' : 'tool',
+            title: getChatToolStepTitle(c.toolName, 'error'), status: 'error', detail });
+        }
+      };
+      const requestEvidenceAnswer = async (canSearch: boolean) => {
+        const evidence = currentEvidence()!;
+        requestId = createChatId('dsh-turn');
+        steering.requestId = activeRequest.requestId = requestId;
+        activeRequest.verifyContentBeforeDisplay = true;
+        dshSteering.current.delete(conversationId);
+        flushStreamDelta(assistantMessageId);
+        patchMessage(assistantMessageId, m => ({ ...m, dshTurnId: requestId, content: '' }), true);
+        patchThinkingStep(assistantMessageId, requestId, { type: 'context', status: 'running',
+          title: canSearch ? '继续核对外部资料' : '根据已读资料整理回答' });
+        check();
+        const response = await callModel(readRecoveryMessages(currentUserText, evidence, canSearch),
+          canSearch ? tools.filter(t => t.function.name === 'web_search') : [], true);
+        check();
+        const inspected = inspectAnswer(response.content);
+        if (response.toolCalls.length || inspected.detected || !inspected.visibleText.trim()) return;
+        // A narrated or empty lookup provides no new evidence for a sourced answer.
+        if (canSearch && !currentEvidence()?.sources.length) return;
+        return normalizeVisibleChatText(inspected.visibleText);
+      };
+      let result: Awaited<ReturnType<typeof callModel>>;
+      try {
+        result = await callModel([{role:'system',content:instructions},...productContext,...messages], tools);
+        const inspected = inspectAnswer(result.content);
+        if (inspected.detected) throw new Error('模型把 web_search 请求写入了正文，未通过工具接口调用。');
+        const calls = [...activeCalls.values()];
+        if (!result.content.trim() && calls.some(c => c.toolName === 'read_chat_attachment' || c.toolName === 'web_search')) {
+          throw new Error('模型没有给出最终回复。');
+        }
+        if (calls.some(c => c.toolName === 'read_chat_attachment' && c.status === 'completed')
+          && calls.some(c => c.toolName === 'web_search')
+          && !currentEvidence()?.sources.length) {
+          if (result.content.length < 200 && /(?:搜索|检索|联网|工具).{0,18}(?:失败|错误|不可用|未完成)|(?:无法|未能)(?:进行)?(?:搜索|检索|联网)|(?:failed|unable) to search/iu.test(result.content)) {
+            throw new Error('搜索没有给出可核对的结果，仍需根据已读资料回答。');
+          }
+          const evidence = currentEvidence();
+          if (evidence && !result.content.includes(evidence.searchStatus)) {
+            result = { ...result, content: result.content.trimEnd() + '\n\n' + evidence.searchStatus };
+          }
+        }
+      } catch (error) {
+        check();
+        const evidence = currentEvidence();
+        const reason = String(error);
+        const calls = [...activeCalls.values()];
+        const interruptedTool = /未提供的工具|\bunoffered\b|未通过工具接口|未提供、重复或无效|invalid tool arguments|没有(?:提交|给出)|no final model answer|单轮输出长度上限/iu.test(reason);
+        const toolFailed = calls.some(c => c.status === 'error');
+        if (!evidence || (!interruptedTool && !toolFailed) || error instanceof DshPermissionChanged || productStop
+          || rhino || documentGoal || presentationText || isChatFileDeliveryRequest(currentUserText) || requestedDrawerPlugin
+          || steering.pending.size || calls.some(c => ['running','cancelled','declined','awaiting-approval'].includes(c.status))) throw error;
+        await closeUnexecutedCalls(visibleChatRequestError(error));
+        let analysis: string | undefined;
+        const retryWeb = canSearchWeb() && !searchDispatched && offered.has('web_search') && /web_search/u.test(reason);
+        for (const canSearch of retryWeb ? [true, false] : [false]) {
+          try { analysis = await requestEvidenceAnswer(canSearch); }
+          catch (recoveryError) {
+            check();
+            await closeUnexecutedCalls(visibleChatRequestError(recoveryError));
+          }
+          if (analysis) break;
+        }
+        check();
+        const remaining = new Set([...activeCalls.values()].filter(c => c.status === 'error'
+          && c.toolName !== 'web_search' && c.toolName !== SEARCH_TOOLS).map(c => getChatToolLabel(c.toolName)));
+        const content = [formatReadRecovery(currentEvidence()!, analysis),
+          remaining.size ? '“' + [...remaining].join('”、“') + '”尚未完成。' : ''].filter(Boolean).join('\n\n');
+        patchMessage(assistantMessageId, m => finalizeChatMessageState({ ...m, content,
+          toolCalls: mergePresentationToolCalls(m.toolCalls, [...activeCalls.values()]) }, 'completed'), true);
+        await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
+        return;
+      }
       check();flushStreamDelta(assistantMessageId);
       const savedPlugin = authoredPluginResponse();
       const incompleteReason = checkFinalContent(result.content);

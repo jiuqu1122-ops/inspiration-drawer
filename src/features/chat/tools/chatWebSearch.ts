@@ -3,6 +3,18 @@ import { invoke } from '@tauri-apps/api/core';
 export const MAX_WEB_SEARCH_QUERIES_PER_BATCH = 4;
 export const MAX_WEB_SEARCH_QUERIES_PER_TURN = 256;
 
+/** Only the user's own turn text may narrow search. Attachment text and discovery
+ * receipts do not participate in this decision. */
+export function userDisallowsWebSearch(text: string): boolean {
+  const prohibit = /(?:不要|禁止|请勿|不许|不得|不允许|不用|不必|无需|别)(?:再|进行|使用)?\s*(?:联网|上网|网络(?:搜索|访问)|访问网络|使用网络|搜索网页|web_search|搜索$)/iu;
+  const offline = /^(?:(?:本轮|本次|这次|全程|请|务必|但|并)\s*)*(?:禁网|不联网|(?:仅|只)?离线(?:处理|回答|完成|分析|$)|(?:只|仅)(?:基于|依据|根据|使用)附件(?:内容)?(?:回答|作答|$))/u;
+  const english = /\b(?:no (?:web[ _]search|internet|network access)|(?:do not|don['’]t|never) (?:browse|search(?: the web| online|$)|use (?:the internet|web[ _]search))|(?:work|stay|answer) offline|offline only|without (?:browsing|searching(?: online| the web|$)|internet access))\b/iu;
+  return text.split(/[\n,，。.!！?？:：;；]/u).some(part => {
+    const clause = part.trim();
+    return prohibit.test(clause) || offline.test(clause) || english.test(clause);
+  });
+}
+
 const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 export function readWebSearchSourceDomain(args: Record<string, unknown>): string | undefined {
