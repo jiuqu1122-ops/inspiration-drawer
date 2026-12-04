@@ -64,13 +64,21 @@ const guardReceipt = (call: ChatToolCall) => call.status === 'error' && receipt(
 
 export function isSupersededRhinoReviewRejection(turn: DshRhinoTurn, call: ChatToolCall) {
   const accepted = turn.referenceReview;
-  if (!accepted || call.toolName !== DSH_RHINO_VISUAL_REVIEW_TOOL || !guardReceipt(call)) return false;
+  if (!accepted || !guardReceipt(call)) return false;
   const calls = currentCalls(turn);
   const rejectedAt = calls.findIndex(item => item.id === call.id);
+  if (rejectedAt < 0) return false;
+  if (call.toolName === headless && receipt(call).waitingForVisualReview) {
+    // The denied operation never ran. Require an actual subsequent commit of that operation.
+    return calls.slice(rejectedAt + 1).some(item => item.toolName === headless && structuralProof(turn, item)
+      && isUnchangedRhinoFailureReplay(call, item.toolName, argsOf(item)));
+  }
+  if (call.toolName !== DSH_RHINO_VISUAL_REVIEW_TOOL) return false;
   if (!turn.resumedRevisionId) {
-    if (receipt(call).missingReviewRevision !== true || rejectedAt < 0) return false;
-    const write = calls.slice(rejectedAt + 1).find(c => c.id === accepted.writeId);
-    if (!write || !reviewAfter(turn, calls, write) || !structuralProof(turn, write)) return false;
+    const write = calls.find(c => c.id === accepted.writeId);
+    if (!write || !reviewAfter(turn, calls, write) || !structuralProof(turn, write)
+      || !calls.slice(rejectedAt + 1).some(c => c.id === accepted.viewportCallId)) return false;
+    if (write.toolName !== headless && (receipt(call).missingReviewRevision !== true || calls.indexOf(write) <= rejectedAt)) return false;
   }
   return rejectedAt >= 0 && calls.slice(rejectedAt + 1).some(item => item.id === accepted.assessmentCallId
     && item.toolName === internalReview && item.status === 'completed' && receipt(item).reviewedWriteId === accepted.writeId);
@@ -208,6 +216,27 @@ function reviewAfter(turn: DshRhinoTurn, calls: ChatToolCall[], write?: ChatTool
 }
 const needsReview = '当前几何版本尚未通过参考图外观验收，需要该版本的新视口图像及对应的只读评审。';
 
+/** Only a verified nonempty headless commit may start or summarize automatic follow-through. */
+export function headlessReviewCheckpoint(turn: DshRhinoTurn) {
+  if (!turn.hasReferenceImage) return;
+  const calls = currentCalls(turn);
+  if (calls.some(c => ['pending','running','awaiting-approval','declined','cancelled'].includes(c.status))
+    || calls.some(c => c.status === 'error' && !isRhino(c.toolName) && c.toolName !== 'finish_task')
+    || writeBlocker(turn, calls)) return;
+  const write = reviewRevision(turn, calls)?.write;
+  if (!write || write.toolName !== headless) return;
+  const objects = receipt(write).objects;
+  if (!Array.isArray(objects) || !objects.length || !objects.every(p => guid(record(p).id))
+    || new Set(objects.map(p => p.id.toLowerCase())).size !== objects.length) return;
+  const after = calls.slice(calls.indexOf(write) + 1);
+  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName));
+  const assessment = reviewAfter(turn, calls, write);
+  const exhausted = getRhinoVisualFidelityAssessmentState(calls).improvementCount > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS;
+  return { write, objects, assessment, exhausted,
+    viewport: view && freshView(view, 0) ? view : undefined,
+    recapture: !!view && after.slice(after.indexOf(view) + 1).some(c => c.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL && guardReceipt(c)) };
+}
+
 /** Inputs describe the native provider request actually sent, never fields parsed from model arguments. */
 export interface DshRhinoVisualDelivery {
   conversationId: string;
@@ -217,6 +246,8 @@ export interface DshRhinoVisualDelivery {
   viewportCallId: string;
   referenceImagesDelivered: boolean;
   viewportImagesDelivered: number;
+  /** A new DSH request explicitly includes these previously validated pixels with the original references. */
+  attachedToFirstRequest?: true;
 }
 
 export function acceptDshRhinoVisualReview(turn: DshRhinoTurn, call: ChatToolCall, context: {
@@ -228,7 +259,8 @@ export function acceptDshRhinoVisualReview(turn: DshRhinoTurn, call: ChatToolCal
   const { delivery, round, roundCallIds } = context;
   if (!turn.hasReferenceImage || !delivery || delivery.conversationId !== turn.conversationId || delivery.messageId !== turn.messageId
     || delivery.referenceImagesDelivered !== true || !positive(delivery.viewportImagesDelivered)
-    || !positive(round) || !positive(delivery.viewportRound) || delivery.providerRound !== round || delivery.viewportRound + 1 !== round) {
+    || !positive(round) || !positive(delivery.viewportRound) || delivery.providerRound !== round
+    || (delivery.attachedToFirstRequest ? round !== 1 : delivery.viewportRound + 1 !== round)) {
     return reject('本次推理未收到匹配的原参考图与上一轮视口图像。');
   }
   const calls = currentCalls(turn);
@@ -533,7 +565,7 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
     }
     return allowed;
   }
-  if (turn.resumedRevisionId && isRhino(name) && keepsRhinoGeometryUnchanged(turn.userText)) {
+  if (isRhino(name) && keepsRhinoGeometryUnchanged(turn.userText) && (turn.resumedRevisionId || requestsOnlyRhinoReview(turn.userText))) {
     return deny('本轮仅复评或导出，未执行几何修改。');
   }
   if (all.slice(index + 1).some(c => isRhino(c.toolName) && !readOnly(turn, c.toolName) && c.status !== 'pending')) return deny('同批写入的执行顺序无法确认。');
@@ -580,8 +612,16 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
       const review = reviewAfter(turn, prior, revision);
       const tool = getRhinoNativeTool(name, turn.conversationId);
       const edits = getRhinoVisualFidelityAssessmentState(prior).improvementCount;
-      if (review?.status !== 'needs_improvement' || !tool || !isRhinoVisualRefinementTool(tool)
-        || edits > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS) return deny(needsReview);
+      if (name !== headless) return review?.status === 'needs_improvement' && tool && isRhinoVisualRefinementTool(tool)
+        && edits <= RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS ? allowed : deny(needsReview);
+      if (review?.status === 'needs_improvement' && edits > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS) {
+        return deny(rhinoQualityIncompleteMessage(review, `已用完 ${RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS} 轮自动完善。`));
+      }
+      if (!review) {
+        const denial = deny(needsReview);
+        return { ...denial, receipt: { ...denial.receipt, waitingForVisualReview: revision?.id ?? turn.resumedRevisionId } };
+      }
+      if (review.status !== 'needs_improvement' || !tool || !isRhinoVisualRefinementTool(tool)) return deny('当前外观评审未授权这项几何修改。');
     }
   }
   return allowed;

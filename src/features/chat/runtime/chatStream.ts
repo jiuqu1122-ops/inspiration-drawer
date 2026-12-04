@@ -35,10 +35,25 @@ export type ChatStreamEvent = {
   stage?: string;
   status?: string;
   progress?: number;
+  retryAttempt?: number;
+  retryLimit?: number;
   usage?: Record<string, unknown>;
   error?: string;
   timestamp?: number;
 };
+
+const positiveInteger = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+export function reconnectLabel({ retryAttempt, retryLimit }: ChatStreamEvent) {
+  if (!retryAttempt || (retryLimit && retryAttempt > retryLimit)) return '正在重新连接';
+  return retryLimit ? `正在重新连接 · ${retryAttempt}/${retryLimit}` : `正在重新连接 · 第 ${retryAttempt} 次`;
+}
+
+export function submissionReconnectFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : error;
+  if (message === '已尝试重新连接 5 次，后台仍未收到本次请求。网络恢复后可继续。'
+    || message === '已尝试重新连接 5 次，暂时无法确认后台是否收到本次请求。') return message;
+}
 
 export const normalizeChatStreamEvent = (payload: unknown): ChatStreamEvent | null => {
   if (!payload || typeof payload !== 'object') return null;
@@ -75,6 +90,8 @@ export const normalizeChatStreamEvent = (payload: unknown): ChatStreamEvent | nu
     toolStatus: String(value.toolStatus || '').trim() || undefined,
     stage: String(value.stage || '').trim() || undefined,
     status: String(value.status || '').trim() || undefined,
+    retryAttempt: positiveInteger(value.retryAttempt),
+    retryLimit: positiveInteger(value.retryLimit),
     progress: Number.isFinite(Number(value.progress)) ? Number(value.progress) : undefined,
     usage: value.usage && typeof value.usage === 'object'
       ? value.usage as Record<string, unknown>
@@ -134,6 +151,7 @@ export function publicModelFailure(error: unknown) {
 
 export const isRecoverableChatRequestError = (error: unknown) => {
   const text = String(error instanceof Error ? error.message : error || '');
+  if (submissionReconnectFailure(error)) return false;
   if (/MODEL_FALLBACK_EXHAUSTED/i.test(text)) return false;
   if (isUpstreamUnavailableChatError(text)) return false;
   if (/\b(?:400|401|403|413)\b|unauthori[sz]ed|forbidden|invalid api|payload too large|content too large|余额|配额|quota/i.test(text)) {

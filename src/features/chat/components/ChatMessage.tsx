@@ -74,6 +74,7 @@ function ChatMessageText({ content }: { content: string }) {
 
 export const ChatMessage = memo(function ChatMessage({
   message: storedMessage,
+  reconnectLabel,
   userText,
   onRetry,
   retryDisabled,
@@ -85,6 +86,7 @@ export const ChatMessage = memo(function ChatMessage({
   onPreviewDocument,
 }: {
   message: ChatMessageType;
+  reconnectLabel?: string;
   userText?: string;
   onRetry?: (messageId: string) => void;
   retryDisabled?: boolean;
@@ -112,12 +114,13 @@ export const ChatMessage = memo(function ChatMessage({
       if (evidence) content = formatReadRecovery(evidence);
       else if (reply.detected) content = '这条回复的正文只有工具调用文本。';
     }
-    const interruption = rhinoReview
+    const interruption = rhinoReview?.diagnostic
       ? { summary: '参考图评审诊断', detail: rhinoReview.diagnostic }
       : modelInterruption;
     const message = {
       ...storedMessage,
       content,
+      toolCalls: rhinoReview?.committed ? storedMessage.toolCalls.filter(c => c.messageId === storedMessage.id) : storedMessage.toolCalls,
       reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
       thinkingSteps: storedMessage.thinkingSteps?.map(step => {
         const modelText = step.type === 'progress' || step.type === 'reasoning' || step.id.includes(':thinking:dsh-round-');
@@ -152,7 +155,9 @@ export const ChatMessage = memo(function ChatMessage({
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
         {!interrupted && progressText}
         {message.content && (
-          message.role === 'assistant'
+          message.role === 'assistant' && rhinoReview?.committed
+            ? <div className="chat-message__text">{message.content}</div>
+          : message.role === 'assistant'
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml}
                 conversationId={message.status === 'completed' ? message.conversationId : undefined}
                 filePaths={generatedFiles.map(file => file.path)} onPreviewMedia={onPreviewMedia} />
@@ -165,7 +170,7 @@ export const ChatMessage = memo(function ChatMessage({
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
-        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} />}
+        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel} />}
         {!rhinoReview && message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
@@ -202,7 +207,7 @@ export const ChatMessage = memo(function ChatMessage({
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className="chat-message__actions">
             {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}
-            {onRetry && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
+            {onRetry && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
             {message.status !== 'streaming' && sentTime && <time>{sentTime}</time>}
           </div>
         )}

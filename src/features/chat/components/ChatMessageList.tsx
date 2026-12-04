@@ -9,6 +9,7 @@ import type { ChatDocumentSource } from './ChatDocumentPreview';
 
 export function ChatMessageList({
   messages,
+  reconnectLabels,
   visible,
   loading,
   loadingOlder,
@@ -26,6 +27,7 @@ export function ChatMessageList({
   workflowResult,
 }: {
   messages: ChatMessageType[];
+  reconnectLabels?: ReadonlyMap<string, string>;
   visible: boolean;
   loading: boolean;
   loadingOlder: boolean;
@@ -128,6 +130,7 @@ export function ChatMessageList({
             <Fragment key={message.id}>
             <ChatMessage
               message={message}
+              reconnectLabel={reconnectLabels?.get(message.id)}
               userText={message.role === 'assistant' && userConversationId === message.conversationId ? userText : undefined}
               onRetry={onRetry}
               retryDisabled={retryDisabled || message.status === 'streaming'}

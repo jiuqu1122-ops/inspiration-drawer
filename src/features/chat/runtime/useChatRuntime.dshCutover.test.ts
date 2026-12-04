@@ -36,7 +36,16 @@ vi.mock('@tauri-apps/api/core', async original => ({
   ...await original<typeof import('@tauri-apps/api/core')>(), invoke: ipc, isTauri: () => true,
   Channel: class { onmessage = (_frame: unknown) => {}; },
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+const streamListeners = new Set<(event: { payload: unknown }) => void>();
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
+    if (name === 'agent-openai-stream') streamListeners.add(listener);
+    return () => streamListeners.delete(listener);
+  },
+}));
+function emitStream(requestId: string, event: Record<string, unknown>) {
+  for (const listener of streamListeners) listener({ payload: { requestId, ...event } });
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void;
@@ -405,6 +414,70 @@ async function waitForPermissionHandoff(original: Turn) {
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it.each(['chat', 'canvas'] as const)('reattaches scoped live reconnect counts and clears them on progress or cancellation in %s', async profile => {
+    await renderRuntime(profile);
+    const first = await start('Hello');
+    const firstId = persisted(first.t.conversationId)[0].id;
+    const reconnect = (requestId: string, attempt: number, limit?: number) =>
+      emitStream(requestId, { kind: 'status', stage: 'reconnecting', retryAttempt: attempt, retryLimit: limit });
+    await act(async () => { reconnect(providerId(first.t, 1), 2, 5); });
+    expect(hook.reconnectLabels.get(firstId)).toBe('正在重新连接 · 2/5');
+    await act(async () => { await hook.newConversation(); });
+    const other = await start('Hello from another chat');
+    const otherId = persisted(other.t.conversationId)[0].id;
+    await act(async () => {
+      reconnect(providerId(other.t, 1), 1, 5);
+      reconnect(providerId(first.t, 1), 3, 5);
+      reconnect(providerId(other.t, 2), 4, 5);
+      reconnect(providerId(first.t, 1) + '.dsh-r-child-1', 5, 5);
+      await hook.selectConversation(first.t.conversationId);
+    });
+    expect(hook.reconnectLabels.get(otherId)).toBe('正在重新连接 · 1/5');
+    expect(hook.reconnectLabels.get(firstId)).toBe('正在重新连接 · 3/5');
+    expect(hook.messages.some(message => message.id === firstId)).toBe(true);
+    await act(async () => { emitStream(providerId(first.t, 1), { kind: 'status', stage: 'queued' }); });
+    expect(hook.reconnectLabels.has(firstId)).toBe(false);
+    await act(async () => { reconnect(providerId(first.t, 1), 7); });
+    expect(hook.reconnectLabels.get(firstId)).toBe('正在重新连接 · 第 7 次');
+    await toolReply(first.t, 1, call('discover', 'search_tools', { query: 'local_project' }));
+    expect(hook.reconnectLabels.has(firstId)).toBe(false);
+    await act(async () => {
+      reconnect(providerId(first.t, 2), 4, 5);
+      emitStream(providerId(first.t, 1), { kind: 'completed' });
+    });
+    expect(hook.reconnectLabels.get(firstId)).toBe('正在重新连接 · 4/5');
+    await act(async () => { emitStream(providerId(first.t, 2), { kind: 'reasoning_delta', delta: '继续' }); });
+    expect(hook.reconnectLabels.has(firstId)).toBe(false);
+    await act(async () => { reconnect(providerId(first.t, 2), 2); });
+    await complete(first, 2, 'Done.');
+    await act(async () => {
+      await hook.stop(other.t.conversationId);
+      reconnect(providerId(other.t, 1), 2, 5);
+      other.t.native.reject(new Error('Agent 请求已取消'));
+      await other.done;
+      reconnect(providerId(first.t, 2), 5);
+    });
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(persisted(other.t.conversationId)[0].status).toBe('cancelled');
+    expect(JSON.stringify(argsFor('chat_upsert_message'))).not.toContain('正在重新连接');
+  });
+
+  it.each([
+    '已尝试重新连接 5 次，后台仍未收到本次请求。网络恢复后可继续。',
+    '已尝试重新连接 5 次，暂时无法确认后台是否收到本次请求。',
+  ])('retains the native exhausted submission outcome: %s', async diagnostic => {
+    const { t, done } = await start('Hello');
+    await act(async () => {
+      emitStream(t.request.requestId, { kind: 'status', stage: 'reconnecting', retryAttempt: 5, retryLimit: 5 });
+      emitStream(t.request.requestId, { kind: 'error', error: diagnostic });
+      t.native.reject(new Error(diagnostic));
+      await done;
+    });
+    expect(persisted(t.conversationId)[0]).toMatchObject({ content: diagnostic, status: 'error' });
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(turns).toHaveLength(1);
+  });
+
   it.each(['chat', 'canvas'] as const)('builds from real image parts and revises the same local model in %s', async profile => {
     withRhinoBridge = true;
     await renderRuntime(profile);

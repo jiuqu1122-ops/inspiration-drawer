@@ -19,7 +19,7 @@ function latestReasoningLine(message: ChatMessage) {
   return (start > lineStart ? '…' : '') + source.slice(start).trim();
 }
 
-export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message }: { message: ChatMessage }) {
+export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel }: { message: ChatMessage; reconnectLabel?: string }) {
   const [choice, setChoice] = useState<boolean | null>(null);
   const [now, setNow] = useState(Date.now);
   const panelId = useId();
@@ -40,20 +40,22 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message }: { 
   if (message.role !== 'assistant' || (!live && !calls.length && !message.reasoning?.trim() && !message.thinkingSteps?.length)) return null;
   const duration = message.generationCompletedAt || live ? formatChatDuration(message.generationStartedAt || message.createdAt, message.generationCompletedAt, now) : '';
   const action = active && readToolAction(active);
-  const title = active && action ? `${active.status === 'awaiting-approval' ? '等待确认' : '正在运行'} ${action.command?.trim().replace(/\s+/g, ' ') || action.label}`
+  const reconnect = live ? reconnectLabel : undefined;
+  const title = reconnect || (active && action ? `${active.status === 'awaiting-approval' ? '等待确认' : '正在运行'} ${action.command?.trim().replace(/\s+/g, ' ') || action.label}`
     : reading ? `${reading.title}${reading.detail ? ` · ${reading.detail}` : ''}`
     : message.status === 'cancelled' ? '已停止'
     : waitingForFirstReply ? providerStatus?.title || '已收到，正在准备处理'
     : live ? message.content && message.reasoningStatus !== 'streaming' ? '正在生成回答' : '正在思考'
-    : calls.length ? `执行记录 · ${calls.length} 步` : message.status === 'error' ? '执行记录' : '已完成';
+    : calls.length ? `执行记录 · ${calls.length} 步` : message.status === 'error' ? '执行记录' : '已完成');
   const elapsed = Math.max(0, now - (message.generationStartedAt || message.createdAt));
   const genericWait = !providerStatus || (!providerStatus.detail
     && ['正在等待模型处理', '正在等待模型返回正文'].includes(providerStatus.title));
-  const phrase = waitingForFirstReply && genericWait && !reading && phrases.length
+  const phrase = !reconnect && waitingForFirstReply && genericWait && !reading && phrases.length
     ? phrases[Math.floor(elapsed / 6000) % phrases.length] : undefined;
-  const excerpt = live && !active && !expanded ? latestReasoningLine(message) : '';
+  const excerpt = live && !reconnect && !active && !expanded ? latestReasoningLine(message) : '';
   const Icon = active?.toolName === 'local_project' ? SquareTerminal : live ? LoaderCircle : ListChecks;
   return <section className="chat-trace" aria-label="执行记录">
+    {live && <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{reconnect}</span>}
     <button type="button" className="chat-trace__toggle" aria-expanded={expanded} aria-controls={panelId} onClick={() => setChoice(!expanded)}>
       <Icon size={15} className={Icon === LoaderCircle ? 'chat-spin' : undefined} aria-hidden="true" />
       <span className="chat-trace__title" title={title} aria-label={phrase ? title : undefined}>{phrase || title}</span>

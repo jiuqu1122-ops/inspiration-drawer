@@ -335,6 +335,14 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
     }
     offered.add(tool.function.name);
   }
+  // Native sends this initial frame to turn-worker (16 MiB). Report oversized Rhino reference
+  // groups before IPC; subsequent native rounds independently check wallet history and viewport bytes.
+  if (offered.has('rhino_assess_reference_view')) {
+    const start = { type: 'start', requestId, sessionId: conversationId, model, messages, tools };
+    if (encoder.encode(JSON.stringify(start)).byteLength > 16 * MiB) {
+      throw new Error('参考图与上下文合计超过 Rhino 评审首轮载荷上限（16 MiB），本轮未发送。请压缩原图或分批发送。');
+    }
+  }
   const scope = { conversationId, requestId };
   const receipts = new RoundReceipts(requestId, offered, isToolEnabled);
   const grantedLocalCalls = new Map<string, DshToolCall>();
