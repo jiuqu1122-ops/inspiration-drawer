@@ -74,6 +74,16 @@ describe('Chat generation bridge', () => {
     })]);
   });
 
+  it('retains the original job detail when the generator cannot deliver an image', async () => {
+    await expect(runChatMediaGeneration({
+      toolName: 'edit_image', args: { prompt: '调整颜色' }, sourceItems: () => [], buildGeneratorNode: generatorNode,
+      runGenerator: async (_target, options) => {
+        options.updateAi({ status: 'recovery', error: '原任务结果待确认。请求 ID：test-request' });
+        return [];
+      },
+    })).rejects.toThrow('test-request');
+  });
+
   it('passes resolution, ratio and quality selections into the actual image generator', async () => {
     const runGenerator = vi.fn(async (target: CanvasImageItem) => {
       expect(target.ai).toMatchObject({ resolution: '4k', aspectRatio: '16:9', quality: 'high' });

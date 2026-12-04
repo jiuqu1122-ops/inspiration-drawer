@@ -108,7 +108,7 @@ describe('inspiration Chat tool executor', () => {
       createFile: vi.fn(),
     });
     await executor('generate_image', { prompt: '未来主义建筑' }, context);
-    expect(generateMedia).toHaveBeenCalledWith('generate_image', { prompt: '未来主义建筑', count: 1 });
+    expect(generateMedia).toHaveBeenCalledWith('generate_image', { prompt: '未来主义建筑', count: 1 }, context);
   });
 
   it('keeps video generation on the existing media-generation bridge', async () => {
@@ -121,7 +121,7 @@ describe('inspiration Chat tool executor', () => {
       createFile: vi.fn(),
     });
     await executor('generate_video', { prompt: '产品展示视频' }, context);
-    expect(generateMedia).toHaveBeenCalledWith('generate_video', { prompt: '产品展示视频' });
+    expect(generateMedia).toHaveBeenCalledWith('generate_video', { prompt: '产品展示视频' }, context);
   });
 
   it.each([

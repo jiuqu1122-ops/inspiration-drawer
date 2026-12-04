@@ -170,7 +170,7 @@ describe('historical rejected tool batch after a verified read', () => {
     history(named, receipt('web_search', { results: [{ title: '线索', url: 'https://example.org', snippet: '摘要' }] })),
   ])('leaves other failures and messages lacking a read passage visible', assistant => {
     const html = render(assistant);
-    expect(html).toContain('chat-message__error');
+    expect(html).toContain('<summary>本批工具未执行 · 查看详情</summary>');
     expect(html).toContain('本批工具没有执行');
     expect(html).not.toContain(savedText);
     expect(html).not.toContain('本次未进行联网搜索');

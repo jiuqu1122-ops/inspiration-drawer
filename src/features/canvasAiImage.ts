@@ -584,6 +584,7 @@ const CLOUD_WALLET_IMAGE_LOOKUP_RESULT_STATUSES = new Set([
 
 const shouldReconcileCloudWalletImageError = (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error || '');
+  if (/HTTP\s*408\b|该生图请求已经提交过|该生图重试已经由另一个请求接管/i.test(message)) return true;
   if (/(?:duplicate_request|request already submitted|already been submitted|璇ョ敓鍥捐姹傚凡缁忔彁浜よ繃)/i.test(message)) {
     return true;
   }
@@ -662,6 +663,7 @@ type CloudVideoGenerationResult = {
 };
 
 const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
+  options.signal?.throwIfAborted();
   const clientRequestId = options.clientRequestId?.trim()
     || `canvas-image-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   const model = String(options.model || '').trim();
@@ -710,104 +712,77 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
         count: Math.max(1, Math.min(options.imageCapabilities?.maxOutputs ?? 4, Math.round(options.count || 1))),
       },
     });
-    let requestError: unknown = null;
-    let requestReturnedUsableImages = false;
-    let terminalError: CloudWalletImageTerminalError | null = null;
-    const requestImagesPromise = requestPromise
-      .then(result => {
-        const images = Array.from(new Set((result.images || [])
-          .map(value => String(value || '').trim())
-          .filter(Boolean)));
-        requestReturnedUsableImages = images.length > 0;
-        return images;
-      })
-      .catch(error => {
-        requestError = error;
-        return null;
-      });
-    let recoveryPromise: Promise<string[] | null> | null = null;
-    const startRecovery = (force = false) => {
-      if (!force && recoveryPromise) return recoveryPromise;
-      recoveryPromise = (async () => {
-      const deadline = Date.now() + CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS;
-      await delay(Math.min(1_200, CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS));
-      while (!finished && !requestReturnedUsableImages && Date.now() <= deadline) {
-        if (terminalError) throw terminalError;
-        if (requestError && !shouldReconcileCloudWalletImageError(requestError)) return null;
+    const startedAt = Date.now();
+    const deadline = startedAt + CANVAS_AI_IMAGE_TASK_TIMEOUT_MS;
+    let submittedResponseAt: number | undefined;
+    let requestError: unknown;
+    const direct = requestPromise.then(result => {
+      submittedResponseAt = Date.now();
+      return Array.from(new Set((result.images || []).map(image => image.trim()).filter(Boolean)));
+    }, error => {
+      submittedResponseAt = Date.now();
+      if (!shouldReconcileCloudWalletImageError(error)) throw error;
+      requestError = error;
+      return [];
+    });
+    // The POST and lookup observe the same paid job. Either may deliver first.
+    // A slow POST or an empty receipt must not stop read-side reconciliation.
+    const reconcile = async (): Promise<string[]> => {
+      await delay(1_200);
+      let observedJob = false;
+      let triedOriginalTaskRecovery = false;
+      while (!finished && Date.now() < deadline) {
+        options.signal?.throwIfAborted();
+        const slowJob = Date.now() - startedAt >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS;
+        let nextPollMs = CLOUD_WALLET_IMAGE_RECOVERY_POLL_INTERVAL_MS * (slowJob ? 3 : 1);
         try {
-          const lookup = await getCloudWalletImageGenerationByRequest(clientRequestId);
+          let lookup = await getCloudWalletImageGenerationByRequest(clientRequestId);
+          if (finished) return [];
+          options.signal?.throwIfAborted();
+          if (lookup.confirmationRequired && lookup.recoveryStatus === 'manual_confirmation_required' && !triedOriginalTaskRecovery) {
+            // The recovery endpoint only resumes the journaled provider task by ID.
+            triedOriginalTaskRecovery = true;
+            observedJob = true;
+            lookup = await invoke<CloudImageGenerationLookup>('recover_cloud_image_generation', { clientRequestId });
+            if (finished) return [];
+            options.signal?.throwIfAborted();
+          }
           const images = getCloudWalletImageLookupImages(lookup);
-          if (images.length > 0) {
+          if (images.length) {
             if (options.maskImage && lookup.maskApplied !== true) {
               throw new CloudWalletImageTerminalError('mask_unsupported: 云端任务查询未确认 Mask 已应用，拒绝接受该图片结果。');
             }
             return images;
           }
           if (lookup.confirmationRequired && lookup.recoveryStatus === 'manual_confirmation_required') {
-            throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 图片结果待确认，已停止自动重发。请保留请求 ID 联系管理员恢复原任务。');
+            throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 云端暂时无法确认原任务结果。');
           }
           const status = String(lookup.status || '').trim().toLowerCase();
-          if (status === 'failed' || status === 'refunded' || status === 'cancelled' || status === 'canceled') {
-            terminalError = new CloudWalletImageTerminalError(lookup.error?.message?.trim()
-              || (requestError ? getErrorMessage(requestError) : `云端生图任务已${status === 'cancelled' || status === 'canceled' ? '取消' : '失败'}`));
-            throw terminalError;
+          if (['failed', 'failure', 'error', 'refunded', 'cancelled', 'canceled'].includes(status)) {
+            throw new CloudWalletImageTerminalError(lookup.error?.message?.trim()
+              || (requestError ? getErrorMessage(requestError) : '云端生图任务已结束，未生成图片。'));
           }
+          if (status) observedJob = true;
         } catch (error) {
+          options.signal?.throwIfAborted();
           if (error instanceof CloudWalletImageTerminalError || error instanceof CloudWalletImageConfirmationError) throw error;
-          if (isCanvasAiLookupTerminalError(error)) return null;
-          // A just-submitted row may not exist yet. Rate limiting and auth
-          // refreshes need a longer pause than normal pending-state polling.
-          const retryDelay = getCanvasAiLookupRetryDelay(error);
-          if (retryDelay > 8_000) {
-            await delay(Math.min(retryDelay, Math.max(0, deadline - Date.now())));
-          }
+          if (isCanvasAiLookupTerminalError(error)) return [];
+          nextPollMs = Math.max(nextPollMs, getCanvasAiLookupRetryDelay(error));
         }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await delay(Math.min(CLOUD_WALLET_IMAGE_RECOVERY_POLL_INTERVAL_MS, remaining));
+        if (!observedJob && submittedResponseAt !== undefined && Date.now() - submittedResponseAt >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS) break;
+        await delay(Math.min(nextPollMs, Math.max(0, deadline - Date.now())));
       }
-      return null;
-      })();
-      return recoveryPromise;
+      if (!finished) throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
+      return [];
     };
-    // Start the normal recovery window immediately, but allow one fresh window
-    // after a late POST failure.  This covers an upstream 504 that arrives
-    // after the original 90s reconciliation window without ever re-submitting.
-    const recoveredImagesPromise = startRecovery();
-    let lateRecoveryPromise: Promise<string[] | null> | null = null;
-    const startLateRecovery = () => {
-      if (terminalError) return Promise.reject(terminalError);
-      if (finished || (requestError && !shouldReconcileCloudWalletImageError(requestError))) return Promise.resolve(null);
-      lateRecoveryPromise ||= startRecovery(true);
-      return lateRecoveryPromise;
-    };
-    const requestOutcome = requestImagesPromise.then(async images => {
-      if (images && images.length > 0) return { images };
-      if (requestError && !shouldReconcileCloudWalletImageError(requestError)) throw requestError;
-      const recovered = await recoveredImagesPromise;
-      if (recovered && recovered.length > 0) return { images: recovered };
-      if (requestError) {
-        const lateRecovery = await startLateRecovery();
-        if (lateRecovery && lateRecovery.length > 0) return { images: lateRecovery };
-        throw requestError;
-      }
-      return { images: [] };
-    });
-    const recoveredOutcome = recoveredImagesPromise.then(async images => {
-      if (images && images.length > 0) return { images };
-      const requested = await requestImagesPromise;
-      if (requested && requested.length > 0) return { images: requested };
-      if (requestError) {
-        const lateRecovery = await startLateRecovery();
-        if (lateRecovery && lateRecovery.length > 0) return { images: lateRecovery };
-        throw requestError;
-      }
-      return { images: [] };
-    });
-    const result = await Promise.race([requestOutcome, recoveredOutcome]);
-    const images = Array.from(new Set(result.images.map(value => value.trim()).filter(Boolean)));
-    if (images.length === 0) throw new Error('授权钱包渠道没有返回图片数据');
-    return images;
+    const lookupResult = reconcile();
+    const first = await Promise.race([direct, lookupResult]);
+    if (first.length) return first;
+    const [submitted, recovered] = await Promise.all([direct, lookupResult]);
+    if (!submitted.length && !recovered.length) {
+      throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
+    }
+    return submitted.length ? submitted : recovered;
   } catch (error) {
     throw new Error(getErrorMessage(error));
   } finally {
@@ -999,6 +974,7 @@ export type CanvasAiVideoInputMode = 'REF' | 'FLF';
 
 export type CanvasAiImageOptions = CanvasAiBaseImageOptions & {
   provider: CanvasAiImageProvider;
+  signal?: AbortSignal;
   clientRequestId?: string;
 };
 

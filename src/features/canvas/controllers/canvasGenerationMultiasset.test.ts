@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { resolveChatReferenceArguments } from '../../chat/runtime/chatReferenceArguments';
+import { runChatMediaGeneration } from '../../chat/tools/chatGenerationBridge';
 import { generateCanvasAiProviderImages } from '../../canvasAiImage';
 import { cloneCanvasAiGeneratorForRerunImpl, generateCanvasAiGeneratorNodeImpl, runCanvasAiGeneratorNodeImpl, runCanvasAiGeneratorTargetImpl } from './canvasGenerationActions';
 import {
@@ -313,6 +315,40 @@ it.each(['success', 'failure'])('does not let a late initial generation %s repla
   expect(target.ai?.imageClientRequestId).toBe('new-request');
   expect(target.ai?.outputs?.map(output => output.sourceUrl)).toEqual(['https://cdn.example/new.png']);
   expect(ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a cloud image available to the next chat edit when its local cache is unavailable', async () => {
+  const { ctx, target } = fixture('single_asset');
+  const firstUrl = 'https://cdn.example/chat-first.png';
+  const nextUrl = 'https://cdn.example/chat-edit.png';
+  const localPath = 'C:/cache/chat-edit.png';
+  vi.mocked(generateCanvasAiProviderImages).mockResolvedValueOnce([firstUrl]).mockResolvedValueOnce([nextUrl]);
+  ctx.cacheCanvasGeneratedImageSource = vi.fn(async source => ({
+    sourceUrl: source, url: source, path: source === nextUrl ? localPath : '',
+  }));
+  ctx.createCanvasImagePreviewThumbnail = vi.fn(async () => '');
+  ctx.getCanvasImageInputsForNode = vi.fn(async (node: CanvasImageItem, _mode, _delivery, sources?: CanvasImageItem[]) => ({
+    images: (sources || []).filter(item => node.inputs?.includes(item.id)).map(item => item.item.url || item.item.path || ''),
+    videos: [], audios: [], usedRemoteFirst: false, temporaryShareIds: [],
+  }));
+  const bridge = {
+    buildGeneratorNode: (_position: { x: number; y: number }, inputs: string[]) =>
+      ({ ...target, inputs, item: { ...target.item, content: '' } }),
+    sourceItems: () => [],
+    runGenerator: (node: CanvasImageItem, options: Parameters<typeof runCanvasAiGeneratorTargetImpl>[2]) =>
+      runCanvasAiGeneratorTargetImpl(ctx, node, options),
+  };
+  const first = await runChatMediaGeneration({ ...bridge, toolName: 'generate_image', args: { prompt: '一盏台灯' } });
+  expect(first.media[0]).toMatchObject({ url: firstUrl, path: undefined });
+  const args = resolveChatReferenceArguments({ toolName: 'edit_image', args: { prompt: '改为蓝色' },
+    currentImageAttachments: [], latestGenerated: first.media[0] });
+  const second = await runChatMediaGeneration({ ...bridge, toolName: 'edit_image', args });
+  expect(second.media[0]).toMatchObject({ path: localPath });
+  const [firstRequest, editRequest] = vi.mocked(generateCanvasAiProviderImages).mock.calls.map(([request]) => request);
+  expect(editRequest.inputImages).toEqual([firstUrl]);
+  expect(editRequest.clientRequestId).not.toBe(firstRequest.clientRequestId);
+  expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(2);
+  expect(ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(2);
 });
 
 it('creates a fresh receipt and output IDs for each completed generation', async () => {

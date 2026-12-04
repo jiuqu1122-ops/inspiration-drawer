@@ -50,6 +50,17 @@ describe('Chat reference argument resolution', () => {
     }).referenceImages).toEqual(attachments.map(item => item.path));
   });
 
+  it('resolves chat media IDs in the reference list and keeps the previous edit base first', () => {
+    const latestGenerated = { type: 'image' as const, id: 'canvas_ai_output_previous', path: 'C:/cache/previous.png' };
+    const input = { toolName: 'edit_image', currentImageAttachments: attachments.slice(0, 1), latestGenerated };
+    for (const extra of [{ referenceImages: ['attachment-1', latestGenerated.id] }, { attachmentIds: ['attachment-1'] }]) {
+      expect(resolveChatReferenceArguments({ ...input, args: { sourceImageId: latestGenerated.id, ...extra } }).referenceImages)
+        .toEqual([latestGenerated.path, attachments[0].path]);
+    }
+    expect(() => resolveChatReferenceArguments({ ...input, args: { referenceImages: ['canvas_ai_output_missing'] } }))
+      .toThrow('指定的图片');
+  });
+
   it('restores the same active references for independent image variants', () => {
     expect(resolveChatReferenceArguments({
       toolName: 'generate_image_variants',

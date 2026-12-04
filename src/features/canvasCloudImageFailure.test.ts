@@ -18,6 +18,17 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('cloud image terminal failure delivery', () => {
+  it.each(['HTTP 408: 请求超时', 'HTTP 409: 该生图请求已经提交过'])('recovers the original receipt after %s', async error => {
+    invoke.mockImplementation(async command => {
+      if (command === 'generate_cloud_images') throw new Error(error);
+      return { status: 'succeeded', images: ['https://fixture.example/original.png'] };
+    });
+    const result = generate();
+    await vi.advanceTimersByTimeAsync(1_200);
+    await expect(result).resolves.toEqual(['https://fixture.example/original.png']);
+    expect(postCount()).toBe(1);
+  });
+
   it.each(['failed', 'refunded', 'cancelled'])('settles %s from lookup even while the original POST is still pending', async status => {
     invoke.mockImplementation(async command => command === 'generate_cloud_images'
       ? new Promise(() => {}) : { status, images: [], error: { message: '参考图片被渠道安全策略拒绝' } });
@@ -51,7 +62,7 @@ describe('cloud image terminal failure delivery', () => {
     expect(postCount()).toBe(1); expect(getCount()).toBe(1);
   });
 
-  it('surfaces manual confirmation while keeping the accepted request available and never resubmitting', async () => {
+  it('retains the original request when same-task recovery still needs manual reconciliation', async () => {
     invoke.mockImplementation(async command => command === 'generate_cloud_images'
       ? new Promise(() => {}) : { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' });
     let failure: unknown; void generate().catch(error => { failure = error; });
@@ -59,6 +70,21 @@ describe('cloud image terminal failure delivery', () => {
     expect((failure as Error).message).toContain('IMAGE_TASK_RECOVERY_REQUIRED');
     await vi.advanceTimersByTimeAsync(180_000);
     expect(postCount()).toBe(1); expect(getCount()).toBe(1);
+  });
+
+  it('automatically resumes the original accepted provider task without another generation', async () => {
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'generate_cloud_images') return new Promise(() => {});
+      expect(args).toEqual({ clientRequestId: 'image-failure-fixture' });
+      if (command === 'recover_cloud_image_generation') return { status: 'succeeded', images: ['https://fixture.example/resumed.png'] };
+      return { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+    });
+    const result = generate();
+    await vi.advanceTimersByTimeAsync(1_200);
+    await expect(result).resolves.toEqual(['https://fixture.example/resumed.png']);
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      'generate_cloud_images', 'get_cloud_image_generation_by_request', 'recover_cloud_image_generation',
+    ]);
   });
 
   it('recovers usable results and stops polling when a pending POST has already delivered through lookup', async () => {
@@ -77,6 +103,23 @@ describe('cloud image terminal failure delivery', () => {
       ? new Promise(() => {}) : { status: 'failed', images: ['https://fixture.example/partial.png'] });
     const result = generate(); await vi.advanceTimersByTimeAsync(1_200);
     await expect(result).resolves.toEqual(['https://fixture.example/partial.png']);
+    expect(postCount()).toBe(1);
+  });
+
+  it.each(['empty', 'pending'])('delivers a late image from the same job after a %s POST', async outcome => {
+    const started = Date.now();
+    invoke.mockImplementation(async (command, args) => {
+      if (command === 'generate_cloud_images') {
+        return outcome === 'empty' ? { images: [] } : new Promise(() => {});
+      }
+      expect(args.clientRequestId).toBe('image-failure-fixture');
+      return Date.now() - started >= 115_000
+        ? { status: 'succeeded', images: ['https://fixture.example/late.png'] }
+        : { status: 'processing', images: [] };
+    });
+    const result = generate();
+    await vi.advanceTimersByTimeAsync(125_000);
+    await expect(result).resolves.toEqual(['https://fixture.example/late.png']);
     expect(postCount()).toBe(1);
   });
 

@@ -50,7 +50,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 
 import { AppToastHost,showAppToast } from './components/AppToastHost';
 import { useBrowserExtensionDragCollector } from './features/browserExtension/useBrowserExtensionDragCollector';
-import type { ChatGeneratedMedia,ChatImageModelOption,ChatToolExecutionContext,ChatToolExecutor } from './features/chat/model/chatTypes';
+import type { ChatGeneratedMedia,ChatImageModelOption,ChatToolExecutionContext } from './features/chat/model/chatTypes';
 import {
 getCanvasChatVisibility,
 setCanvasChatVisibility,
@@ -4350,6 +4350,7 @@ function MainApp() {
       toastLabel?: string;
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
+      preferLocalImageOutputs?: boolean;
       persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
       signal?: AbortSignal;
     }
@@ -5759,7 +5760,9 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
         buildCanvasAiGeneratorNode(position, undefined, inputIds, mediaType)
       ),
       runGenerator: (target, options) => {
-        if (toolName !== 'generate_video') return runCanvasAiGeneratorTarget(target, options);
+        if (toolName !== 'generate_video') return runCanvasAiGeneratorTarget(target, {
+          ...options, canvasId: execution?.canvasId, signal: execution?.signal,
+        });
         const { onProgress, toolCallId, signal } = execution ?? {};
         if (!onProgress || !toolCallId) throw new Error('视频任务缺少可保存的工具记录');
         return runCanvasAiGeneratorTarget(target, {
@@ -5833,13 +5836,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     getCanvasItems: () => canvasItemsRef.current,
     getSelectedCanvasIds: () => canvasSelectedIdsRef.current,
   } satisfies Parameters<typeof createInspirationChatToolExecutor>[0];
-  const defaultChatToolExecutor = createInspirationChatToolExecutor(chatToolBindings);
-  const executeChatTool: ChatToolExecutor = (name, args, execution) => name === 'generate_video'
-    ? createInspirationChatToolExecutor({
-      ...chatToolBindings,
-      generateMedia: (tool, mediaArgs) => generateChatMedia(tool, mediaArgs, execution),
-    })(name, args, execution)
-    : defaultChatToolExecutor(name, args, execution);
+  const executeChatTool = createInspirationChatToolExecutor(chatToolBindings);
 
   const addChatMediaToCanvas = async (
     media: ChatGeneratedMedia,

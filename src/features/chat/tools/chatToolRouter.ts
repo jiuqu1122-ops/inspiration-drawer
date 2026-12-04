@@ -13,10 +13,11 @@ import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissi
 import type { LegacyAgentAction } from '../../appAgent/commands/commandTypes';
 import type { ChatToolExecutionContext, ChatToolExecutor } from '../model/chatTypes';
 import { compactChatToolResult } from './chatToolResult';
-import { isImagePromptTextRequest } from '../context/chatVisualIntent';
+import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldComposeImageVariants, shouldUseIndependentImageVariants } from './chatToolDefinitions';
 import { normalizeImageVariants } from './imageVariantNormalization';
 import { normalizeChatToolName } from './chatToolNames';
+import { isCanvasChatImageCall, isChatImageCreationTool } from './canvasImageApproval';
 import { getRhinoNativeTool, isRhinoNativeTool, isRhinoReadTool } from '../../rhino/rhinoProtocol';
 import { validateRhinoNativeArguments } from '../../rhino/rhinoWorkflow';
 import { canUseHarnessLocalTools, executeHarnessLocalTool, isHarnessLocalTool, LOCAL_COMPUTER, validateHarnessLocalTool } from './chatHarnessTools';
@@ -219,8 +220,7 @@ export const routeChatToolCall = async (input: {
     return { requiresApproval: false, permission, result: await input.executor(name, input.args, { ...input.context, approvedLayeredPsd: plan }) };
   }
   if(name==='create_svg')validateSvgToolArguments(input.args);
-  if (isImagePromptTextRequest(input.context.userText)
-    && ['generate_image', 'generate_image_variants', 'edit_image', 'batch_image_operation'].includes(name)) {
+  if (isChatImageCreationTool(name) && isImagePromptTextRequest(input.context.userText)) {
     throw new Error('The user requested image-prompt text, not image generation. Return the prompt as text unless a separate image-render request is present.');
   }
   if (name === 'create_agent') {
@@ -330,7 +330,11 @@ export const routeChatToolCall = async (input: {
   const canvasAction = CANVAS_MEDIA_TOOLS.has(name) || ['add_to_canvas', 'create_canvas_generator', 'create_workflow', 'derive_workflow', 'run_workflow'].includes(name);
   if (canvasAction && input.context.executionSource === 'desktop') {
     if (input.workspacePermission === 'read_only') throw new ToolInputIssue('当前会话仅允许查看画布。');
-    permission.requiresConfirmation = input.workspacePermission !== 'full';
+    const canvasImage = isCanvasChatImageCall(name, input.context);
+    if (canvasImage && defersVisualGeneration(input.context.userText)) throw new ToolInputIssue('用户要求暂缓出图或仅提供文字说明。');
+    const directCanvasImage = canvasImage && input.workspacePermission === 'workspace';
+    permission.requiresConfirmation = input.workspacePermission !== 'full' && !directCanvasImage;
+    if (directCanvasImage) permission.reasons = ['risk:costly', 'canvas-chat-image'];
   } else if (CANVAS_MEDIA_TOOLS.has(name)) {
     permission.requiresConfirmation = false;
   }

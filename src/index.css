@@ -323,7 +323,7 @@ body,
   .chat-markdown,
   .chat-tool,
   .chat-message__actions,
-  .chat-message__error,
+  .chat-message__status,
   .chat-generated-media__actions,
   .chat-empty,
   .chat-load-older

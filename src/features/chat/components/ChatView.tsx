@@ -786,17 +786,17 @@ export const ChatView = memo(function ChatView({
   const loadOlderMessages = useCallback(() => {
     void runtime.loadOlderMessages();
   }, [runtime.loadOlderMessages]);
-  const retryLastMessage = useCallback((messageId: string) => {
+  const retryLastMessage = useCallback((messageId: string, canvasImageId?: string) => {
     void runtime.retryLast(messageId, reason => confirm(
       reason === 'upstream'
         ? '上一轮结果尚未确认。重新生成会发起新请求，可能再次消耗积分。是否继续？'
         : '上一轮包含工具操作。重新生成可能再次执行操作或消耗积分。是否继续？',
       { title: '重新生成', kind: 'warning' },
-    ));
+    ), canvasImageId);
   }, [runtime.retryLast]);
-  const regenerateMedia = useCallback((_media: ChatGeneratedMedia, messageId: string) => {
-    retryLastMessage(messageId);
-  }, [retryLastMessage]);
+  const regenerateMedia = useCallback((media: ChatGeneratedMedia, messageId: string) => {
+    retryLastMessage(messageId, inCanvas && media.type === 'image' ? media.id : undefined);
+  }, [inCanvas, retryLastMessage]);
   const editMedia = useCallback((media: ChatGeneratedMedia) => {
     setInput('继续编辑这张图：');
     if (media.path || media.url) {

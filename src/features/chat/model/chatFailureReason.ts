@@ -4,6 +4,9 @@ export function publicFailureDetail(value: unknown) {
   if (typeof value !== 'string') return '';
   // A public diagnostic is one short line, never an execution log or an inline attachment.
   const line = value.trim().split(/[\r\n]/, 1)[0].replace(/^Error:\s*/i, '');
+  if (/^(?:AbortError:\s*)?(?:signal is aborted without reason|the operation was aborted)\.?$/i.test(line)) {
+    return '已停止等待这一步的结果。';
+  }
   return line.replace(/data:[^\s,]+,[^\s]*/gi, '[附件]')
     .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [已隐藏]')
     .replace(/((?:api[_-]?key|access[_-]?token|token|password|secret|authorization)\s*["']?\s*[:=]\s*["']?)[^\s,"';&]+/gi, '$1[已隐藏]')
