@@ -31,6 +31,24 @@ const plan = schema(CHAT_TASK_PLAN_TOOL, { type: 'object', properties: { todos: 
 beforeEach(() => { ipc.mockReset(); });
 
 describe('DSH product tool catalog', () => {
+  it('limits Forma to a scoped desktop product executor and rechecks live permission and edit revision at dispatch', async () => {
+    const name = 'create_forma_model';
+    for (const productProfile of ['chat', 'canvas'] as const) {
+      expect(operations(registry({ productProfile, permission: 'workspace' }).tools, name)).toEqual(['build', 'read']);
+      expect(operations(registry({ productProfile, permission: 'full', planning: true }).tools, name)).toEqual(['read']);
+      expect(operations(registry({ productProfile, executionSource: 'rhino' }).tools, name)).toBeUndefined();
+      expect(operations(registry({ productProfile, capabilities: [] }).tools, name)).toBeUndefined();
+    }
+    const context = { executionSource: 'desktop', productProfile: 'chat', conversationId: 'fixture', messageId: 'test', userText: '建模', recentMessages: [] } as const;
+    const input = { name, context: { ...context, recentMessages: [] }, executor: vi.fn(), args: { operation: 'build', code: 'part = box(1,2,3)' } };
+    await expect(routeChatToolCall({ ...input, workspacePermission: 'read_only' })).rejects.toThrow();
+    await expect(routeChatToolCall({ ...input, workspacePermission: 'full', context: { ...input.context, executionSource: 'rhino' } })).rejects.toThrow();
+    for (const extra of [{ expectedRevision: 1 }, { modelId: 'id' }, { modelId: 'id', expectedRevision: 0 }, { conversationId: 'elsewhere' }, { previewPath: 'override.png' }]) {
+      await expect(routeChatToolCall({ ...input, workspacePermission: 'workspace', args: { ...input.args, ...extra } })).rejects.toThrow();
+    }
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
   it('offers local computer operations without a project, only for the full-access desktop chat that discovered them', async () => {
     const conversationId = 'chat-conversation-computer-fixture';
     ipc.mockImplementation(async command => command === 'desktop_harness_system_available' ? true : null);

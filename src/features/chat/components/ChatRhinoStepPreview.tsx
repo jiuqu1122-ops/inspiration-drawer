@@ -1,11 +1,13 @@
 import { X, ZoomIn } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { ChatToolCall } from '../model/chatTypes';
 import { loadRhinoStepPreviews } from '../storage/rhinoStepPreviews';
 import './chatRhinoStepPreview.css';
 
 export const isRhinoViewportTool = (name: string) =>
   name === 'rhino_review_viewport' || name === 'rhino_native_get_viewport_image';
+
+export const RhinoPreviewsInMessageBody = createContext(false);
 
 export function rhinoStepPreviewCount(call: ChatToolCall): 0 | 1 | 2 {
   if (call.status !== 'completed' || !isRhinoViewportTool(call.toolName) || !call.resultJson) return 0;
@@ -16,8 +18,9 @@ export function rhinoStepPreviewCount(call: ChatToolCall): 0 | 1 | 2 {
 }
 
 export function ChatRhinoStepPreview({ call }: { call: ChatToolCall }) {
+  const inMessageBody = useContext(RhinoPreviewsInMessageBody);
   const count = rhinoStepPreviewCount(call);
-  if (!count) return null;
+  if (inMessageBody || !count) return null;
   // A different receipt must never briefly render the previous thumbnails or its open dialog.
   return <RhinoStepImages key={JSON.stringify([call.messageId, call.id, call.toolName, count])}
     messageId={call.messageId} callId={call.id} count={count} />;

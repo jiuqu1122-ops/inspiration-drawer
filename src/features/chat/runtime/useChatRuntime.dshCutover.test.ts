@@ -70,7 +70,7 @@ let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
 let mcpNames: string[];
 let workspaceSandboxUnavailable: boolean;
-let nativePermission: 'workspace' | 'full';
+let nativePermission: 'read_only' | 'workspace' | 'full';
 let webSearchAvailable: boolean;
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
@@ -95,6 +95,11 @@ const generateImage = vi.fn(async (): Promise<unknown> => forbiddenEffect());
 const insertImage = vi.fn(async (): Promise<string | undefined> => undefined);
 const workflow = { id: 'local-fixture', label: 'Cutover fixture', hint: '' };
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kfxkAAAAASUVORK5CYII=';
+const renderedPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC';
+const formaModelId = 'forma-fixture';
+const formaSource = 'flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))';
+let previewAvailable = true, withRhinoBridge = false;
+const prepareRhino = vi.fn(async () => { throw new Error('Fixture Rhino document unavailable'); });
 const execute = vi.fn(createInspirationChatToolExecutor({
   listWorkflowDescriptors: () => [workflow], createFile: request => invoke('chat_create_file', { request }),
   executeExistingTool: forbiddenEffect, generateMedia: generateImage,
@@ -108,6 +113,8 @@ beforeEach(async () => {
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
   nativePermission = 'workspace'; mcpNames = [];
+  previewAvailable = true; withRhinoBridge = false; prepareRhino.mockClear();
+  const modelSources = new Map<string, string[]>();
   webSearchAvailable = true;
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
@@ -116,6 +123,23 @@ beforeEach(async () => {
   workflow.hint = `receipt-${crypto.randomUUID()}`;
   ipc.mockReset().mockImplementation(async (cmd, args = {}) => {
     switch (cmd) {
+      case 'chat_forma_model': {
+        const session = String(args.conversationId);
+        const scripts = modelSources.get(session) ?? [];
+        if (args.operation === 'build') {
+          if (args.modelId !== undefined && (args.modelId !== formaModelId || args.expectedRevision !== scripts.length)) throw new Error('模型版本已更改');
+          scripts.push(String(args.code)); modelSources.set(session, scripts);
+        } else if (args.modelId !== formaModelId || !scripts.length) throw new Error('当前对话没有这个模型');
+        const revision = args.operation === 'read' ? Number(args.expectedRevision ?? scripts.length) : scripts.length;
+        const base = 'C:/fixture/forma/rev-' + revision;
+        return { modelId: formaModelId, revision, title: '法兰', code: scripts[revision - 1], modelPath: base + '/scene.glb',
+          previewPath: base + '/preview.png', sourcePath: base + '/scene.forma' };
+      }
+      case 'read_local_image_data_url': {
+        expect(args.path).toMatch(/^C:\/fixture\/forma\/rev-\d+\/preview\.png$/);
+        if (!previewAvailable) throw new Error('fixture preview unavailable');
+        return renderedPng;
+      }
       case 'desktop_dsh_turn': {
         const t: Turn = { ...args as Pick<Turn, 'conversationId' | 'request' | 'events'>, native: deferred<ChatProviderResult>() };
         if (t.request.requestId.startsWith('chat-intent-')) {
@@ -323,6 +347,7 @@ beforeEach(async () => {
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
   function Probe({ profile }: { profile: 'chat' | 'canvas' }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
+      prepareCanvasRhinoTurn: withRhinoBridge ? prepareRhino : undefined,
       productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage, confirmFullPermission });
     return null;
   }
@@ -380,6 +405,132 @@ async function waitForPermissionHandoff(original: Turn) {
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it.each(['chat', 'canvas'] as const)('builds from real image parts and revises the same local model in %s', async profile => {
+    withRhinoBridge = true;
+    await renderRuntime(profile);
+    const first = await start('请根据这张参考图建模，做一个法兰模型。', [{ id: 'flange-ref', type: 'image', path: 'reference.png', mimeType: 'image/png' }]);
+    expect(first.t.request.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])).toContainEqual(
+      expect.objectContaining({ type: 'image_url', image_url: { url: png, detail: 'high' } }));
+    const discovery = await toolReply(first.t, 1, call('find', 'search_tools', { query: '建模' }));
+    expect(discovery).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'create_forma_model' })]) });
+    const create = { operation: 'build', title: '法兰', code: formaSource };
+    const receipt = await toolReply(first.t, 2, call('build', 'create_forma_model', create));
+    expect(argsFor('chat_forma_model')).toEqual([{ ...create, conversationId: first.t.conversationId }]);
+    expect(receipt).toMatchObject({ modelId: formaModelId, revision: 1, operation: 'build', source: 'forma-model', imageCount: 1,
+      files: [expect.objectContaining({ format: 'glb', path: 'C:/fixture/forma/rev-1/scene.glb', previewPath: 'C:/fixture/forma/rev-1/preview.png' })] });
+    expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'build')?.observationImages).toEqual([renderedPng]);
+    const message = await complete(first, 3, '已对照预览完成模型。无标尺的尺寸按比例估算。');
+    const build = message.toolCalls.find(c => c.toolName === 'create_forma_model')!;
+    expect(getGeneratedFilesFromToolCall(build)).toMatchObject([{ name: '法兰.glb', revision: 1 }]);
+    expect(build.resultJson).not.toContain('data:image/');
+    const next = await start('把孔径加大一点。');
+    expect(next.t.conversationId).toBe(first.t.conversationId);
+    expect(next.t.request.messages.some(m => typeof m.content === 'string' && m.content.includes('本对话已生成的模型') && m.content.includes(formaModelId))).toBe(true);
+    const read = await toolReply(next.t, 1, call('read', 'create_forma_model', { operation: 'read', modelId: formaModelId }));
+    expect(read).toMatchObject({ code: formaSource, revision: 1, modelId: formaModelId });
+    expect(read).not.toHaveProperty('files');
+    const revise = { operation: 'build', modelId: formaModelId, expectedRevision: 1, code: formaSource.replace('0.5', '0.6') };
+    expect(await toolReply(next.t, 2, call('revise', 'create_forma_model', revise))).toMatchObject({ revision: 2, modelId: formaModelId, imageCount: 1 });
+    await act(async () => { finish(next.t, 3, '已加大孔径。'); await next.done; });
+    expect(argsFor('chat_forma_model')[2]).toEqual({ ...revise, conversationId: first.t.conversationId });
+    expect(prepareRhino).not.toHaveBeenCalled();
+    expect(argsFor('read_local_image_data_url').map(a => a.path)).toEqual(['C:/fixture/forma/rev-1/preview.png', 'C:/fixture/forma/rev-2/preview.png']);
+  });
+
+  it('keeps the delivered GLB when its final preview cannot be observed', async () => {
+    previewAvailable = false;
+    const turn = await start('建模一个法兰。');
+    const receipt = await toolReply(turn.t, 1, call('build', 'create_forma_model', { operation: 'build', code: formaSource }));
+    expect(receipt).toMatchObject({ files: [expect.objectContaining({ format: 'glb' })], imageCount: 0 });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('observationImages');
+    await act(async () => { finish(turn.t, 2, '模型及预览均已核对。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].content).toContain('视觉自检尚未完成');
+    expect(argsFor('chat_forma_model')).toHaveLength(1);
+  });
+
+  it('reads a historical revision in read-only mode without issuing a new file or demanding a build', async () => {
+    const original = await start('请建模一个法兰。');
+    await toolReply(original.t, 1, call('create', 'create_forma_model', { operation: 'build', code: formaSource }));
+    await complete(original, 2, '法兰模型已完成。');
+    nativePermission = 'read_only';
+    const inspect = await start('只读，解释上次法兰的孔径。');
+    expect(await toolReply(inspect.t, 1, call('history', 'create_forma_model', { operation: 'read', modelId: formaModelId, expectedRevision: 1 })))
+      .toMatchObject({ code: formaSource, revision: 1 });
+    const answer = '上次已生成的法兰用了半径 0.5 的圆柱切孔，直径为 1。';
+    await act(async () => { finish(inspect.t, 2, answer); await inspect.done; });
+    const message = persisted(inspect.t.conversationId)[1];
+    expect(message).toMatchObject({ content: answer, status: 'completed' });
+    expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toEqual([]);
+    expect(argsFor('read_local_image_data_url')).toHaveLength(1);
+    expect(argsFor('chat_forma_model').map(a => a.operation)).toEqual(['build', 'read']);
+  });
+
+  it('lets the next model round inspect the final PNG before accepting finish_task', async () => {
+    const turn = await start('按这张参考图建模。', [{ id: 'ref', type: 'image', path: 'ref.png' }]);
+    const build = call('create', 'create_forma_model', { operation: 'build', code: formaSource });
+    const early = call('early', 'finish_task', { summary: '已核对。' });
+    await act(async () => {
+      roundFrame(turn.t, 1, [build, early]);
+      for (const item of [build, early]) {
+        turn.t.events.onmessage({ type: 'tool', ...scope(turn.t), round: 1, callId: item.id, name: item.name, arguments: item.arguments });
+        await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result').some(r => r.callId === item.id)).toBe(true));
+      }
+    });
+    expect(argsFor('desktop_dsh_tool_result')).toMatchObject([
+      { callId: 'create', isError: false, observationImages: [renderedPng] }, { callId: 'early', isError: true },
+    ]);
+    const final = await toolReply(turn.t, 2, call('verified', 'finish_task', { summary: '已核对模型轮廓。' }));
+    expect(final).toEqual({ summary: '已核对模型轮廓。' });
+    await act(async () => {
+      turn.t.events.onmessage({ type: 'local_done', ...scope(turn.t), round: 2, summary: '已核对模型轮廓。' });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 2), content: '已核对模型轮廓。', toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: '已核对模型轮廓。' });
+    expect(argsFor('chat_forma_model')).toHaveLength(1);
+  });
+
+  it('prevents fabricated delivery when a modeling turn produces only prose twice', async () => {
+    const turn = await start('帮我建模一个法兰。');
+    await act(async () => { finish(turn.t, 1, '模型已完成。'); await vi.waitFor(() => expect(turns).toHaveLength(2)); });
+    await act(async () => { finish(turns[1], 1, '已生成模型。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('没有收到模型构建回执') });
+    expect(argsFor('chat_forma_model')).toEqual([]);
+  });
+
+  it('narrows the schema in read-only mode and rejects host identity in model arguments', async () => {
+    nativePermission = 'read_only';
+    const turn = await start('只读，查看模型。');
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({
+      name: 'create_forma_model', parameters: expect.objectContaining({ properties: expect.objectContaining({ operation: { type: 'string', enum: ['read'] } }) }),
+    }) }));
+    await toolReply(turn.t, 1, call('forbidden', 'create_forma_model', { operation: 'build', code: formaSource }), true);
+    await toolReply(turn.t, 2, call('spoof', 'create_forma_model', { operation: 'read', conversationId: 'other', modelId: formaModelId }), true);
+    expect(argsFor('chat_forma_model')).toEqual([]);
+    await complete(turn, 3, '当前仅可读取本对话的模型。');
+  });
+
+  it('accepts a truthful finish_task explanation of a read-only build refusal', async () => {
+    nativePermission = 'read_only';
+    const turn = await start('帮我建模一个法兰。');
+    await toolReply(turn.t, 1, call('blocked', 'create_forma_model', { operation: 'build', code: formaSource }), true);
+    const summary = '当前仅可读取本对话的模型，本轮没有生成新的 GLB。';
+    expect(await toolReply(turn.t, 2, call('finish', 'finish_task', { summary }))).toEqual({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ type: 'local_done', ...scope(turn.t), round: 2, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 2), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: summary });
+    expect(argsFor('chat_forma_model')).toEqual([]);
+  });
+
+  it.each(['请用 Blender 做一个可编辑的 .blend 模型', '请用 Rhino 建模，保存为 .3dm'])('preserves the explicitly requested model engine: %s', async request => {
+    const turn = await start(request);
+    expect(turn.t.request.tools).not.toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'create_forma_model' }) }));
+    await complete(turn, 1, '需要指定软件的执行环境。');
+  });
+
   it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
     nativePermission = 'full';
     mcpNames = Array.from({ length: 120 }, (_, i) => 'mcp__fixture__tool_' + i);

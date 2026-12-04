@@ -13,6 +13,7 @@ import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissi
 import type { LegacyAgentAction } from '../../appAgent/commands/commandTypes';
 import type { ChatToolExecutionContext, ChatToolExecutor } from '../model/chatTypes';
 import { compactChatToolResult } from './chatToolResult';
+import { executeFormaModel, FORMA_MODEL } from './chatFormaModel';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldComposeImageVariants, shouldUseIndependentImageVariants } from './chatToolDefinitions';
 import { normalizeImageVariants } from './imageVariantNormalization';
@@ -90,6 +91,18 @@ export const routeChatToolCall = async (input: {
   openInteraction?: (args: Record<string, unknown>) => Promise<void>;
 }) => {
   const name = normalizeChatToolName(input.name);
+  if (name === FORMA_MODEL) {
+    const { context, workspacePermission } = input;
+    if (context.executionSource !== 'desktop' || !['chat', 'canvas'].includes(context.productProfile ?? '')
+      || !context.conversationId || !workspaceAllowsTool(name, input.args, workspacePermission ?? 'read_only')) {
+      throw new ToolInputIssue('当前会话或工作区权限不允许此建模操作。');
+    }
+    await input.onExecuting?.();
+    context.signal?.throwIfAborted();
+    const result = await executeFormaModel(context.conversationId, input.args);
+    return { requiresApproval: false, permission: { riskLevel: input.args.operation === 'read' ? 'read' as const : 'safe_write' as const,
+      requiresConfirmation: false, reasons: ['conversation-model'] }, result };
+  }
   if (name === SCHEDULE_CREATE || name === SCHEDULE_LIST) {
     const { context, workspacePermission, approved } = input;
     if (context.executionSource !== 'desktop' || context.productProfile !== 'chat') throw new ToolInputIssue('请在桌面主聊天中管理自动化。');

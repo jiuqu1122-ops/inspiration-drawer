@@ -13,6 +13,27 @@ const render = (format: string, props: Partial<ChatGeneratedFile> = {}, onPrevie
     onPreview={onPreview} onPreviewDocument={onPreviewDocument} />);
 
 describe('生成文件交付行', () => {
+  it('显示两个版本的独立 GLB 附件和静态封面，保留原文件操作', () => {
+    const messages = [1, 2].map(revision => {
+      const dir = 'C:/generated/plate/' + revision;
+      const call = { id: 'build-' + revision, toolName: 'create_forma_model', status: 'completed',
+        resultJson: JSON.stringify({ modelId: 'plate', revision, sourcePath: dir + '/source.js',
+          files: [{ id: 'plate-glb', name: '安装板.glb', format: 'glb', path: dir + '/part.glb', previewPath: dir + '/view.png' }] }) } as ChatToolCall;
+      return { id: 'reply-' + revision, role: 'assistant' as const, status: 'completed' as const, conversationId: 'chat',
+        createdAt: revision, content: '', attachments: [], toolCalls: [call] };
+    });
+    const html = renderToStaticMarkup(<ChatMessageList messages={messages} visible loading={false} loadingOlder={false}
+      hasMore={false} onLoadOlder={vi.fn()} onRetry={vi.fn()} />);
+    for (const revision of [1, 2]) {
+      expect(html).toContain('版本 ' + revision);
+      expect(html).toContain('asset:C:/generated/plate/' + revision + '/view.png');
+    }
+    expect(html.match(/aria-label="交互预览 安装板.glb"/g)).toHaveLength(2);
+    expect(html.match(/title="打开文件"/g)).toHaveLength(2);
+    expect(html.match(/aria-label="更多文件操作"/g)).toHaveLength(2);
+    expect(html).not.toMatch(/<canvas|source\.js/);
+    expect(render('glb', { format: undefined })).toContain('交互预览');
+  });
   it('保留演示稿的真实文件和页数，附加说明默认收起', () => {
     const call = { toolName: 'create_file', status: 'completed', resultJson: JSON.stringify({ files: [{ id: 'file-ppt', name: '设计方案.pptx', format: 'pptx', path: 'C:/generated/deck.pptx', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', size: 12000, slideCount: 8 }], warnings: ['长内容已自动分页'] }) } as ChatToolCall;
     const [file] = getGeneratedFilesFromToolCall(call);

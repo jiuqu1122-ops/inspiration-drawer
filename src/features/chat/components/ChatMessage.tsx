@@ -1,6 +1,8 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { invoke } from '@tauri-apps/api/core';
 import { readChatInterruption } from './chatInterruption';
+import { readRhinoReviewInterruption } from './chatRhinoReviewInterruption';
+import { ChatRhinoStepPreview, RhinoPreviewsInMessageBody } from './ChatRhinoStepPreview';
 import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
 import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } from '../runtime/chatReadRecovery';
 import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
@@ -95,20 +97,24 @@ export const ChatMessage = memo(function ChatMessage({
 }) {
   // Historical records may predate runtime filtering. Use a display copy for
   // Markdown, per-message copy, progress and reasoning excerpts alike.
-  const { message, interruption } = useMemo(() => {
+  const { message, interruption, rhinoReview } = useMemo(() => {
     if (storedMessage.role !== 'assistant') return { message: storedMessage };
     const phase = storedMessage.status === 'streaming' ? 'stream' : 'final';
     const inspect = (text: string) => inspectGeminiPseudoToolText(text, { phase, userText });
     const reply = inspect(storedMessage.content);
     const interrupted = storedMessage.status === 'error';
-    const interruption = interrupted ? readChatInterruption(reply.visibleText) : undefined;
-    let content = recoverHistoricalReadError(storedMessage) ?? interruption?.body ?? reply.visibleText;
-    if (phase === 'final' && (reply.detected || (interrupted && !interruption?.rejectedBatch))
+    const rhinoReview = readRhinoReviewInterruption(storedMessage);
+    const modelInterruption = interrupted && !rhinoReview ? readChatInterruption(reply.visibleText) : undefined;
+    let content = rhinoReview?.summary ?? recoverHistoricalReadError(storedMessage) ?? modelInterruption?.body ?? reply.visibleText;
+    if (!rhinoReview && phase === 'final' && (reply.detected || (interrupted && !modelInterruption?.rejectedBatch))
       && !normalizeVisibleChatText(content)) {
       const evidence = collectReadRecovery(storedMessage.toolCalls);
       if (evidence) content = formatReadRecovery(evidence);
       else if (reply.detected) content = '这条回复的正文只有工具调用文本。';
     }
+    const interruption = rhinoReview
+      ? { summary: '参考图评审诊断', detail: rhinoReview.diagnostic }
+      : modelInterruption;
     const message = {
       ...storedMessage,
       content,
@@ -118,13 +124,14 @@ export const ChatMessage = memo(function ChatMessage({
         return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
       }),
     };
-    return { message, interruption };
+    return { message, interruption, rhinoReview };
   }, [storedMessage, userText]);
   const [copied, setCopied] = useState(false);
   const progress = message.role === 'assistant' ? message.thinkingSteps?.filter(step =>
     step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
   ) : undefined;
-  const generated = message.toolCalls.flatMap(getGeneratedMediaFromToolCall);
+  const generated = message.toolCalls.flatMap(call => rhinoReview && call.toolName.startsWith('rhino_')
+    ? [] : getGeneratedMediaFromToolCall(call));
   const blenderPreviews = useBlenderPreviews(message);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const generatedFiles = message.toolCalls.flatMap(getGeneratedFilesFromToolCall);
@@ -159,7 +166,7 @@ export const ChatMessage = memo(function ChatMessage({
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
         {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} />}
-        {message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
+        {!rhinoReview && message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
           <ChatGeneratedImageCard
@@ -173,11 +180,14 @@ export const ChatMessage = memo(function ChatMessage({
         ))}
         {generatedFiles.map(file => {
           const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
-          return <ChatGeneratedFileCard key={file.id} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}
+          return <ChatGeneratedFileCard key={JSON.stringify([file.id, file.path, file.revision])} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
-        {interrupted && progressText}
+        {interrupted && progressText && (rhinoReview
+          ? <details className="chat-message__status"><summary>中途记录</summary>{progressText}</details>
+          : progressText)}
+        {rhinoReview?.preview && <ChatRhinoStepPreview call={rhinoReview.preview} />}
         {interruption ? (
           <details className="chat-message__status">
             <summary>{interruption.summary} · 查看详情</summary>
@@ -186,7 +196,9 @@ export const ChatMessage = memo(function ChatMessage({
         ) : interrupted && !normalizeVisibleChatText(message.content) && (
           <p className="chat-message__status">本轮没有返回最终答复。</p>
         )}
-        {interrupted && <ChatThinkingPanel message={message} />}
+        {interrupted && <RhinoPreviewsInMessageBody.Provider value={!!rhinoReview}>
+          <ChatThinkingPanel message={message} />
+        </RhinoPreviewsInMessageBody.Provider>}
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className="chat-message__actions">
             {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}

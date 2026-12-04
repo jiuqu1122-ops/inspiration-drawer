@@ -4,7 +4,7 @@ import { RHINO_MODELING_SKILL_RESOURCE_TOOL } from './rhinoProductModelingKnowle
 import { readRhinoModelingSkillResource } from './rhinoRuntime';
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
-import { forbidsRhinoRemoval, headlessDeliveryIntent, requestsRhinoRemoval } from './rhinoRequestIntent';
+import { forbidsRhinoRemoval, headlessDeliveryIntent, requestsRhinoRemoval, requiresRhinoContinuationWrite } from './rhinoRequestIntent';
 
 export const RHINO_HEADLESS_BUILD_TOOL = 'rhino_native_headless_build';
 export const RHINO_HEADLESS_INSPECT_TOOL = 'rhino_native_headless_inspect';
@@ -78,8 +78,13 @@ const backgroundTools: RhinoNativeTool[] = [
 type Target = { canvasId: string; workspaceId: string };
 const geometryOptions = { profileCurve: 'smoothLoftProfiles', removedMaterialPoints: 'removedMaterialPoints', preserveIds: 'preserveIds', perforations: 'planarPerforations' } as const;
 type Capability = typeof geometryOptions[keyof typeof geometryOptions];
-type ActiveTarget = Target & { capabilities: ReadonlySet<Capability>; protectRemove: boolean; forbidRemove: boolean; removableSoleId?: string; committedIds?: string[] };
+type ActiveTarget = Target & {
+  capabilities: ReadonlySet<Capability>; protectRemove: boolean; forbidRemove: boolean; removableSoleId?: string;
+  committedIds?: string[]; inventoryChanged?: boolean; needsCommitForExport: boolean;
+  preview?: { id: string; revision?: string };
+};
 const active = new Map<string, ActiveTarget>();
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 
 function inventoryIds(objects: unknown): string[] {
   if (!Array.isArray(objects) || objects.some(obj => typeof obj?.id !== 'string' || !obj.id))
@@ -87,8 +92,15 @@ function inventoryIds(objects: unknown): string[] {
   return objects.map(obj => obj.id.toLowerCase()).sort();
 }
 
+function assertCurrentTarget(conversationId: string, target: ActiveTarget) {
+  if (active.get(conversationId) !== target || target.inventoryChanged) throw new Error('后台 Rhino 工作件或对象清单已变化，请重新打开原工作件。');
+}
+
 async function exportCommittedModel(conversationId: string, target: ActiveTarget) {
+  assertCurrentTarget(conversationId, target);
+  if (target.needsCommitForExport) throw new Error('本轮要求的建模或修改尚未取得提交回执，不能将原版本作为本次结果导出。');
   const result = await call(conversationId, target, 'export');
+  assertCurrentTarget(conversationId, target);
   const expected = target.committedIds;
   if (expected) {
     const readback = result.readback as { objects?: unknown } | undefined;
@@ -113,13 +125,9 @@ function workspaceFor(conversationId: string, canvasId: string, useExistingWorks
   const key = `rhino-headless-workspace:${conversationId}:${canvasId}`;
   let saved: string | null | undefined;
   try { saved = localStorage.getItem(key); } catch { /* A new turn can use a session-only workspace. */ }
-  if (saved && /^[a-f0-9-]{36}$/.test(saved)) return saved;
+  if (saved && uuid.test(saved)) return { key, workspaceId: saved, reused: true };
   if (useExistingWorkspace) throw new Error('找不到此会话和画布绑定的 Rhino 后台工作区。请先打开原工作件。');
-  const created = crypto.randomUUID();
-  try {
-    localStorage.setItem(key, created);
-  } catch { /* Use the new workspace for this turn only. */ }
-  return created;
+  return { key, workspaceId: crypto.randomUUID(), reused: false };
 }
 
 const call = (conversationId: string, target: Target, tool: string, args: Record<string, unknown> = {}, requestedMajor?: 8 | 9) =>
@@ -130,6 +138,41 @@ const call = (conversationId: string, target: Target, tool: string, args: Record
 
 export const hasHeadlessRhinoTurn = (conversationId: string) => active.has(conversationId);
 
+const stalePreview = '后台 Rhino 工作件或视口已变化，请重新获取四视图并验收。';
+const nativeRevision = /^(?:plugin|standalone):[89]:[a-f0-9]{64}$/;
+
+/** Check the exact host-issued capture selected for this review, including after a turn switch. */
+export async function verifyHeadlessReviewRevision(conversationId: string, viewportReceipt: unknown, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const target = active.get(conversationId);
+  const receipt = viewportReceipt && typeof viewportReceipt === 'object' ? viewportReceipt as Record<string, unknown> : undefined;
+  const id = receipt?.headlessPreviewId;
+  if (id === undefined && !target) return;
+  const preview = target?.preview;
+  if (!target || !preview?.revision || id !== preview.id || receipt?.source !== 'rhino' || receipt.documentId !== 0) throw new Error(stalePreview);
+  assertCurrentTarget(conversationId, target);
+  let onAbort: (() => void) | undefined;
+  try {
+    const read = call(conversationId, target, 'revision');
+    // A read-only native hash may still be queued behind another kernel request.
+    const result = signal ? await Promise.race([read, new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    })]) : await read;
+    signal?.throwIfAborted();
+    assertCurrentTarget(conversationId, target);
+    if (target.preview !== preview || result?.headlessRevision !== preview.revision
+      || result.cancelled || result.isError || result.error || result.reusedCompletedReceipt) throw new Error(stalePreview);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (target.preview === preview) target.preview = undefined;
+    throw new Error(error instanceof Error ? error.message : String(error));
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export function getHeadlessRhinoTools() {
   return [
     ...rhinoToolDefinitions.filter(tool => [RHINO_REFERENCE_REVIEW_TOOL, RHINO_MODELING_SKILL_RESOURCE_TOOL].some(name => name === tool.function.name)),
@@ -138,20 +181,28 @@ export function getHeadlessRhinoTools() {
 }
 
 export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '', useExistingWorkspace = false) {
-  const workspace = { canvasId, workspaceId: workspaceFor(conversationId, canvasId, useExistingWorkspace) };
-  const unlock = lockRhinoCanvas(`rhino-headless:${conversationId}`);
+  const { key, workspaceId, reused } = workspaceFor(conversationId, canvasId, useExistingWorkspace);
+  const workspace = { canvasId, workspaceId };
+  const unlock = lockRhinoCanvas(`rhino-headless:${conversationId}:${crypto.randomUUID()}`);
   try {
     const context = await call(conversationId, workspace, 'context', {}, requestedMajor);
     const { protectRemove, allowEmptyResult, allowSoleRemoval } = headlessDeliveryIntent(request);
     const removableSoleId = allowSoleRemoval && Array.isArray(context.objects) && context.objects.length === 1
       ? inventoryIds(context.objects)[0] : undefined;
-    const existingObjects = useExistingWorkspace && Array.isArray(context.objects) && context.objects.length > 0
-      && context.objects.every(object => object?.valid === true) ? inventoryIds(context.objects) : undefined;
-    const target: ActiveTarget = { ...workspace, protectRemove: protectRemove || (useExistingWorkspace && !allowEmptyResult),
-      forbidRemove: useExistingWorkspace && (forbidsRhinoRemoval(request) || !requestsRhinoRemoval(request)), removableSoleId,
-      capabilities: geometryCapabilities(context.capabilities), committedIds: existingObjects };
+    const ids = reused && !context.error && !context.isError && !context.cancelled && !context.reusedCompletedReceipt
+      && Array.isArray(context.objects) && context.objects.length && context.objects.every(obj => obj?.valid === true && typeof obj.id === 'string' && uuid.test(obj.id))
+      ? inventoryIds(context.objects) : undefined;
+    const existingObjects = ids && new Set(ids).size === ids.length ? ids : undefined;
+    const continuing = useExistingWorkspace || !!existingObjects;
+    const target: ActiveTarget = { ...workspace, protectRemove: protectRemove || (continuing && !allowEmptyResult),
+      forbidRemove: continuing && (forbidsRhinoRemoval(request) || !requestsRhinoRemoval(request)), removableSoleId,
+      capabilities: geometryCapabilities(context.capabilities), committedIds: existingObjects,
+      needsCommitForExport: !!existingObjects && requiresRhinoContinuationWrite(request) };
     active.set(conversationId, target);
     registerRhinoNativeTools(conversationId, backgroundTools);
+    if (!reused) {
+      try { localStorage.setItem(key, workspaceId); } catch { /* Keep the bound workspace for this turn only. */ }
+    }
     return {
       context: JSON.stringify(context),
       hasExistingRevision: !!existingObjects,
@@ -176,9 +227,20 @@ export async function prepareBackgroundRhinoTurn(conversationId: string, canvasI
 export async function executeHeadlessRhinoTool(conversationId: string, canvasId: string, name: string, args: Record<string, unknown>) {
   const target = active.get(conversationId);
   if (!target || target.canvasId !== canvasId) throw new Error('后台 Rhino 任务的画布或会话已切换。');
+  assertCurrentTarget(conversationId, target);
   switch (name) {
     case RHINO_MODELING_SKILL_RESOURCE_TOOL: return readRhinoModelingSkillResource(args.resourcePath);
-    case RHINO_HEADLESS_INSPECT_TOOL: return call(conversationId, target, 'inspect', args);
+    case RHINO_HEADLESS_INSPECT_TOOL: {
+      const result = await call(conversationId, target, 'inspect', args);
+      const expected = target.committedIds;
+      if (args.subdId === undefined && expected) {
+        const objects = result.objects;
+        const ids = Array.isArray(objects) && objects.every(obj => obj?.valid === true && typeof obj.id === 'string') ? inventoryIds(objects) : [];
+        target.inventoryChanged = ids.length !== expected.length || ids.some((id, i) => id !== expected[i]);
+      }
+      assertCurrentTarget(conversationId, target);
+      return result;
+    }
     case RHINO_HEADLESS_BUILD_TOOL:
       if (args.operation === 'remove' && target.forbidRemove)
         throw new Error('本轮未授权删除这些 Rhino 对象。');
@@ -191,8 +253,13 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
         const soleRemoval = typeof target.removableSoleId === 'string' && Array.isArray(args.ids) && args.ids.length === 1
           && typeof args.ids[0] === 'string' && args.ids[0].toLowerCase() === target.removableSoleId;
         const input = args.operation === 'remove' ? { ...args, requireRemainingPart: target.protectRemove && !soleRemoval } : args;
+        target.preview = undefined;
         const result = await call(conversationId, target, 'build', input);
-        if (result.committed === true && Array.isArray(result.objects)) target.committedIds = inventoryIds(result.objects);
+        assertCurrentTarget(conversationId, target);
+        if (result.committed === true && Array.isArray(result.objects)) {
+          target.committedIds = inventoryIds(result.objects);
+          if (result.operation === args.operation) target.needsCommitForExport = false;
+        }
         return result;
       }
       catch (error) {
@@ -202,8 +269,19 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
         throw error;
       }
     case RHINO_REFERENCE_REVIEW_TOOL: {
+      const preview: NonNullable<ActiveTarget['preview']> = { id: crypto.randomUUID() };
+      target.preview = preview;
       const result = await call(conversationId, target, 'preview');
-      return rhinoToolObservation(name, [{ type: 'image', mimeType: 'image/png', data: String(result.data || '') }], 0);
+      assertCurrentTarget(conversationId, target);
+      if (target.preview !== preview) throw new Error(stalePreview);
+      if (result?.cancelled || result?.isError || result?.error || result?.reusedCompletedReceipt) throw new Error(stalePreview);
+      if (typeof result?.headlessRevision !== 'string' || !nativeRevision.test(result.headlessRevision)) {
+        throw new Error('后台 Rhino 四视图缺少工作件修订，请重新取景。');
+      }
+      const observation = rhinoToolObservation(name, [{ type: 'image', mimeType: 'image/png', data: typeof result.data === 'string' ? result.data : undefined }], 0);
+      if (!observation.viewportImageCount) throw new Error('后台 Rhino 未返回有效的四视图图像，请重新取景。');
+      preview.revision = result.headlessRevision;
+      return { ...observation, headlessPreviewId: preview.id };
     }
     default: throw new Error('当前后台 Rhino 没有开放这个工具。');
   }

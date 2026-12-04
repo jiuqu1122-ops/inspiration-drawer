@@ -88,31 +88,39 @@ function finishSummary(value: unknown): value is { summary: string } {
     && /[^\p{White_Space}\u200B-\u200D\u2060\uFEFF]/u.test(value.summary) && encoder.encode(value.summary).length <= MAX_FINISH_SUMMARY_BYTES;
 }
 
-function observationImages(value: unknown, toolName: string, isError: boolean, output: unknown) {
+export function observationImages(value: unknown, toolName: string, isError: boolean, output: unknown, args?: Record<string, unknown>) {
   if (value === undefined) return;
   if (!Array.isArray(value) || value.length > 2) throw protocolError('invalid observation images');
   if (!value.length) return;
   const desktop = toolName === 'desktop_control';
   const blender = isBlenderReview(toolName);
-  if (isError || (!desktop && !blender && !viewportTools.has(toolName))) {
-    throw protocolError('observation images require a successful Rhino, Blender, or desktop observation');
+  const forma = toolName === 'create_forma_model';
+  if (isError || (!desktop && !blender && !forma && !viewportTools.has(toolName))) {
+    throw protocolError('observation images require a successful Rhino, Blender, Forma or desktop observation');
   }
   const matches = record(output) && output.cancelled !== true && (desktop
     ? output.source === 'desktop' && typeof output.appId === 'string' && typeof output.windowId === 'string'
       && output.screenshotCount === 1 && value.length === 1 && !('screenshotImage' in output)
+    : forma ? output.source === 'forma-model' && output.operation === 'build' && output.reusedCompletedReceipt !== true
+      && id(output.modelId) && args?.operation === 'build' && (args.modelId === undefined
+        ? args.expectedRevision === undefined && output.revision === 1
+        : args.modelId === output.modelId && Number.isSafeInteger(args.expectedRevision) && Number(args.expectedRevision) > 0
+          && output.revision === Number(args.expectedRevision) + 1)
+      && output.imageCount === 1 && value.length === 1
     : blender ? output.source === 'blender-render' && output.imageCount === value.length
       && Array.isArray(output.names) && output.names.length === value.length && output.names.every(name => typeof name === 'string')
     : output.source === 'rhino' && typeof output.documentId === 'number' && Number.isSafeInteger(output.documentId)
       && output.documentId >= 0 && output.viewportImageCount === value.length
       && output.reusedCompletedReceipt !== true && !('transientRhinoImages' in output));
   if (!matches) throw protocolError(desktop ? 'observation images do not match a fresh screenshot receipt'
+    : forma ? 'observation image does not match a Forma build receipt'
     : blender ? 'observation images do not match a Blender render receipt' : 'observation images do not match a fresh viewport receipt');
   const images: string[] = [];
   for (let i = 0; i < value.length; i++) {
     const uri: unknown = value[i];
     if (typeof uri !== 'string' || uri.length > MAX_OBSERVATION_URI_BYTES) throw protocolError('invalid observation image size');
     const header = /^data:image\/(png|jpeg|webp);base64,/.exec(uri);
-    if (!header) throw protocolError('invalid observation image type');
+    if (!header || (forma && header[1] !== 'png')) throw protocolError('invalid observation image type');
     const base64 = uri.slice(header[0].length);
     if (!base64.length || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
       throw protocolError('invalid observation image base64');
@@ -459,7 +467,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           const call = receipts.claim(round, frame);
           if (!call) return;
           if (returned) throw protocolError('tool request after native completion');
-          const { callId, name } = call;
+          const { callId, name, arguments: originalArgs } = call;
           const reply = await Promise.race([onTool(call), toolsStopped]);
           if (closed || nativeFailure) return;
           if (returned) throw protocolError('native completed before tool reply');
@@ -473,7 +481,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
               || (dshDelegationUsesWallet(name) && !onChildRound)) throw protocolError('invalid local tool grant');
             grantedLocalCalls.set(callId, call);
           }
-          const images = observationImages(reply.observationImages, name, isError, wireOutput);
+          const images = observationImages(reply.observationImages, name, isError, wireOutput,
+            name === 'create_forma_model' ? JSON.parse(originalArgs) : undefined);
           if (images) {
             imageCount += images.length;
             imageBytes += images.reduce((size, uri) => size + uri.length, 0);

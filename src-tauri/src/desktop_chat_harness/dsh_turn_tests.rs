@@ -1623,6 +1623,37 @@ fn viewport_reply(id: &str, images: Vec<String>) -> ToolReply {
 }
 
 #[test]
+fn forma_preview_requires_a_fresh_build_of_the_requested_model_revision() {
+    let build = json!({"operation":"build"});
+    let edit = json!({"operation":"build","modelId":"plate","expectedRevision":1});
+    let read = json!({"operation":"read","modelId":"plate"});
+    let png = viewport_fixture(ImageFormat::Png, "image/png");
+    let jpeg = viewport_fixture(ImageFormat::Jpeg, "image/jpeg");
+    for (args, id, revision, image, reused, valid) in [
+        (&build, "plate", 1, &png, false, true),
+        (&edit, "plate", 2, &png, false, true),
+        (&read, "plate", 1, &png, false, false),
+        (&edit, "other", 2, &png, false, false),
+        (&edit, "plate", 1, &png, false, false),
+        (&build, "plate", 1, &jpeg, false, false),
+        (&build, "plate", 1, &png, true, false),
+    ] {
+        let book = Turns::default();
+        let turn = book.begin(SESSION, ROOT).unwrap();
+        book.scoped(SESSION, ROOT, |live| {
+            let target = observation_target("create_forma_model", &args.to_string());
+            live.pending.insert((1, "render".into()), target);
+            Ok(())
+        }).unwrap();
+        let mut receipt = viewport_reply("render", vec![image.clone()]);
+        receipt.output = json!({"source":"forma-model","operation":"build","modelId":id,
+            "revision":revision,"imageCount":1,"reusedCompletedReceipt":reused});
+        assert_eq!(book.deliver(SESSION, ROOT, receipt).is_ok(), valid);
+        assert_eq!(*turn.cancel.borrow(), !valid);
+    }
+}
+
+#[test]
 fn viewport_grants_require_current_successful_native_receipts_and_bounded_real_raster_data() {
     let png = viewport_fixture(ImageFormat::Png, "image/png");
     for good in [

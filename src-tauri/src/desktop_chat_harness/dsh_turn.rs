@@ -224,6 +224,14 @@ fn turns(app: &AppHandle) -> State<'_, Turns> {
     app.state::<Turns>()
 }
 
+/// A product command can outlive its renderer callback. Pin cancellation to
+/// the turn that owned this conversation when the command started.
+pub(crate) fn session_cancellation(app: &AppHandle, session: &str) -> Result<Option<watch::Receiver<bool>>, String> {
+    let turns = turns(app);
+    let ledger = turns.0.lock().map_err(|_| STOPPED)?;
+    Ok(ledger.active.values().find(|turn| turn.session == session).map(|turn| turn.cancel.subscribe()))
+}
+
 struct Turn<'a> {
     review: Option<Value>,
     book: &'a Turns,
@@ -395,6 +403,20 @@ impl Turns {
                 };
                 let scoped = match observation {
                     Some(ObservationTarget::Rhino) => fresh_viewport_receipt(&reply.output, urls.len()),
+                    Some(ObservationTarget::Forma { model_id, revision }) => {
+                        let output = &reply.output;
+                        output["source"] == "forma-model"
+                            && output["operation"] == "build"
+                            && output["revision"].as_u64() == Some(revision)
+                            && output["modelId"].as_str().is_some_and(|id| {
+                                !id.is_empty() && model_id.as_deref().is_none_or(|expected| expected == id)
+                            })
+                            && output["imageCount"] == 1
+                            && urls.len() == 1
+                            && urls[0].starts_with("data:image/png;base64,")
+                            && output["cancelled"] != true
+                            && output["reusedCompletedReceipt"] != true
+                    }
                     Some(ObservationTarget::Blender) => reply.output["source"] == "blender-render"
                         && reply.output["imageCount"].as_u64() == Some(urls.len() as u64)
                         && reply.output["names"].as_array().is_some_and(|names| names.len() == urls.len()
@@ -516,12 +538,27 @@ pub async fn desktop_dsh_tool_result(
 enum ObservationTarget {
     Rhino,
     Blender,
+    Forma { model_id: Option<String>, revision: u64 },
     Desktop { app_id: String, window_id: String },
 }
 
 fn observation_target(name: &str, arguments: &str) -> Option<ObservationTarget> {
     if viewport_tool(name) { return Some(ObservationTarget::Rhino); }
     if name == "blender_review_render" { return Some(ObservationTarget::Blender); }
+    if name == "create_forma_model" {
+        let args: Value = serde_json::from_str(arguments).ok()?;
+        if args["operation"] != "build" {
+            return None;
+        }
+        let (model_id, revision) = match (args.get("modelId"), args.get("expectedRevision")) {
+            (None, None) => (None, 1),
+            (Some(id), Some(previous)) => {
+                (Some(id.as_str()?.to_owned()), previous.as_u64()?.checked_add(1)?)
+            }
+            _ => return None,
+        };
+        return Some(ObservationTarget::Forma { model_id, revision });
+    }
     if name != "desktop_control" { return None; }
     let args: Value = serde_json::from_str(arguments).ok()?;
     if args["operation"] != "screenshot" { return None; }

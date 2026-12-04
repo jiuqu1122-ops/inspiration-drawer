@@ -16210,6 +16210,7 @@ fn main() {
             public_page_source::chat_read_public_page_source,
             commands::chat_prototypes::chat_create_prototype,
             commands::chat_files::chat_create_file,
+            commands::chat_forma_model::chat_forma_model,
             commands::chat_files::chat_save_layered_psd,
             commands::chat_files::chat_copy_generated_file,
             commands::chat_files::preview::chat_preview_document,

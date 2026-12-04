@@ -11,6 +11,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   canvas_install_skill: '为画布启用技能',
   todo_write: '更新任务清单',
   blender_environment: '定位本机 Blender',
+  create_forma_model: '本地三维建模',
   blender_review_render: '查看 Blender 渲染图',
   local_project: '本地项目',
   local_computer: '本机操作',

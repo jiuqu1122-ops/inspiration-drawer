@@ -3,7 +3,7 @@ import type { ChatToolCall } from '../chat/model/chatTypes';
 import catalog from './rhinoAiToolCatalog.fixture.json';
 import failedPlan from './modeling/profile_failure_fixture.json';
 import correctedPlan from './modeling/profile_corrected_fixture.json';
-import { assessDshRhinoFinal, guardDshRhinoTool, type DshRhinoTurn } from './dshRhinoAcceptance';
+import { acceptDshRhinoVisualReview, assessDshRhinoFinal, DSH_RHINO_VISUAL_REVIEW_TOOL, getDshRhinoReceiptAdvice, guardDshRhinoTool, type DshRhinoTurn } from './dshRhinoAcceptance';
 import { compareDocumentGeometrySnapshots, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { geometryFailureReceipt } from './rhinoGeometryRecovery';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_MODEL_MARKER, GH2_REPAIR_OUTPUTS_TOOL } from './rhinoGh2Model';
@@ -47,6 +47,130 @@ beforeAll(() => registerRhinoNativeTools(conversationId, [
   ...gh2ModelTools(), ghVerificationTool(), safeProfileTool(),
 ]));
 afterAll(() => registerRhinoNativeTools(conversationId, []));
+
+describe('headless inspect, four-view sheet and reference assessment', () => {
+  const session = 'bound-headless-test', build = 'rhino_native_headless_build', inspect = 'rhino_native_headless_inspect';
+  const flags = { conversationId: session, hasReferenceImage: true, canRefine: true };
+  const resumed = { ...flags, resumedRevisionId: messageId + ':rhino-workspace' };
+  const objects = [{ id: component, name: '夹具', valid: true, closed: true, geometryType: 'Brep' }];
+  const readInventory = () => call(inspect, {}, 'completed', { objects });
+  const view = (documentId = 0) => call(RHINO_REFERENCE_REVIEW_TOOL, {}, 'completed', { source: 'rhino', documentId, viewportImageCount: 1 });
+  const committed = () => call(build, { operation: 'box', name: '夹具' }, 'completed', { operation: 'box', committed: true, objects });
+  const pending = () => call(DSH_RHINO_VISUAL_REVIEW_TOOL, { status: 'complete', issues: [], correctionPlan: '', blockedReason: '' });
+  const assess = (calls: ChatToolCall[], request: ChatToolCall, image: ChatToolCall, options: Partial<DshRhinoTurn>, delivered = session) =>
+    acceptDshRhinoVisualReview(turn([...calls, request], options), request, { round: 3, roundCallIds: [request.id], delivery: {
+      conversationId: delivered, messageId, providerRound: 3, viewportRound: 2, viewportCallId: image.id,
+      viewportImagesDelivered: 1, referenceImagesDelivered: true,
+    } });
+  beforeAll(() => registerRhinoNativeTools(session, [
+    { name: build, inputSchema: {}, description: '', readOnly: false, destructive: false, workflowPhase: 'build' },
+    { name: inspect, inputSchema: {}, description: '', readOnly: true, destructive: false, workflowPhase: 'context' },
+  ]));
+  afterAll(() => registerRhinoNativeTools(session, []));
+
+  it('guides a new task to its first commit and recovers from a premature assessment only after fresh proof', () => {
+    const inventory = readInventory(), image = view(), request = pending(), calls = [inventory, image];
+    for (const item of calls) expect(getDshRhinoReceiptAdvice(turn(calls, flags), item)?.nextTools).toEqual([build]);
+    expect(getDshRhinoReceiptAdvice(turn(calls, { ...flags, canRefine: false }), image)?.nextTools).toEqual([]);
+    const early = assess(calls, request, image, flags);
+    expect(early).toMatchObject({ accepted: false, receipt: { dispatched: false, nextTools: [build] } });
+    if (early.accepted) throw Error('expected a rejection');
+    calls.push({ ...request, status: 'error', resultJson: JSON.stringify(early.receipt) });
+    expect(final(calls, flags).canClaimCompleted).toBe(false);
+    const write = committed();
+    expect(guard(calls, { ...write, status: 'pending' }, flags).allow).toBe(true);
+    calls.push(write);
+    expect(assess(calls, pending(), image, flags).accepted).toBe(false);
+    const current = view(); calls.push(current);
+    expect(getDshRhinoReceiptAdvice(turn(calls, flags), current)?.nextTools).toEqual([DSH_RHINO_VISUAL_REVIEW_TOOL]);
+    const review = assess(calls, pending(), current, flags);
+    if (!review.accepted) throw Error(review.reason);
+    expect(review.referenceReview.writeId).toBe(write.id);
+    expect(final([...calls, review.call], { ...flags, referenceReview: review.referenceReview }).canClaimCompleted).toBe(true);
+  });
+
+  it('binds a resumed review to the reopened revision without treating inspection as the requested geometry change', () => {
+    const inventory = readInventory(), image = view(), calls = [inventory, image];
+    expect(getDshRhinoReceiptAdvice(turn(calls, resumed), inventory)?.nextTools).toEqual([RHINO_REFERENCE_REVIEW_TOOL]);
+    expect(getDshRhinoReceiptAdvice(turn(calls, resumed), image)?.nextTools).toEqual([DSH_RHINO_VISUAL_REVIEW_TOOL]);
+    expect(guard(calls, call(build, { operation: 'box' }), resumed).allow).toBe(false);
+    const review = assess(calls, pending(), image, resumed);
+    if (!review.accepted) throw Error(review.reason);
+    expect(review.referenceReview.writeId).toBe(resumed.resumedRevisionId);
+    const verified = { ...resumed, referenceReview: review.referenceReview };
+    calls.push(review.call);
+    expect(final(calls, { ...verified, userText: '只复评现有工作件并导出 .3dm' }).canClaimCompleted).toBe(true);
+    for (const userText of ['请修改现有模型', '请根据原图新建一个模型，然后导出 .3dm']) {
+      expect(final(calls, { ...verified, userText }).canClaimCompleted).toBe(false);
+    }
+    expect(final(calls, { ...verified, resumedRevisionId: 'another-revision' }).canClaimCompleted).toBe(false);
+    expect(guard(calls, call(build, { operation: 'rotate' }), { ...verified, userText: '只复评现有工作件' }).allow).toBe(false);
+  });
+
+  it('rejects a stale sheet, wrong document, foreign delivery, uncertain write and model-authored revision', () => {
+    const inventory = readInventory(), image = view();
+    for (const stale of [view(12), { ...image, messageId: 'older' }, { ...image, resultJson: JSON.stringify({
+      source: 'rhino', documentId: 0, viewportImageCount: 1, reusedCompletedReceipt: true }) }]) {
+      expect(assess([inventory, stale], pending(), stale, resumed).accepted).toBe(false);
+    }
+    expect(assess([inventory, image], pending(), image, resumed, 'foreign').accepted).toBe(false);
+    expect(assess([inventory, call(build, {}, 'error', { error: 'uncertain outcome' }), image], pending(), image, resumed).accepted).toBe(false);
+    const spoofed = { ...pending(), argumentsJson: JSON.stringify({ ...JSON.parse(pending().argumentsJson), reviewedWriteId: resumed.resumedRevisionId }) };
+    expect(assess([inventory, image], spoofed, image, resumed).accepted).toBe(false);
+  });
+
+  const reviewOnly = '用 Rhino 9 对照这三张图，检查搭扣外形。';
+  const issues = ['俯视参考图多出两个孔。', '侧视图的轮廓也有差异。'];
+  function assessedTurn(status: 'needs_improvement' | 'blocked' | 'complete', write?: ChatToolCall) {
+    const image = view(), calls = [write ?? readInventory(), image];
+    const assessment = call(DSH_RHINO_VISUAL_REVIEW_TOOL, {
+      status, issues: status === 'needs_improvement' ? issues : [],
+      correctionPlan: status === 'needs_improvement' ? '调整孔位后再核对。' : '',
+      blockedReason: status === 'blocked' ? '侧视图被遮挡，无法判断轮廓。' : '',
+    });
+    const review = assess(calls, assessment, image, resumed);
+    if (!review.accepted) throw Error(review.reason);
+    return { calls: [...calls, review.call], options: { ...resumed, referenceReview: review.referenceReview, userText: reviewOnly } };
+  }
+
+  it('finishes a review-only inspection of a reopened workpiece by reporting its accepted issues verbatim', () => {
+    const { calls, options } = assessedTurn('needs_improvement');
+    for (const userText of [reviewOnly, '只复核当前工作件，不修改，也不导出。', '帮我复查一下上一轮的模型，列出差异。',
+      '请只复核刚才的 Rhino 9 定位座工作件，不要修改现有几何。对照这次附上的三张零件参考图逐图检查，说明底座、凸台和孔位哪些相符，哪些看得到差异。']) {
+      expect(final(calls, { ...options, userText })).toEqual({
+        applies: true, canClaimCompleted: true, reason: '',
+        reviewSummary: '本轮仅复核了已恢复的工作件，对照参考图发现以下差异。\n\n- ' + issues.join('\n- '),
+      });
+    }
+    for (const userText of ['只复核当前工作件并导出 .3dm', '只复核，不修改但另存一份', '请修改后复核',
+      '用 Rhino 9 对照这三张图，检查搭扣外形并删除两个孔', '只复核后把两个孔往外挪一点', '继续完善现有工作件']) {
+      const result = final(calls, { ...options, userText });
+      expect(result.canClaimCompleted, userText).toBe(false);
+      expect(result.reviewSummary).toBeUndefined();
+    }
+    for (const referenceReview of [undefined, { ...options.referenceReview, writeId: 'older-revision' }]) {
+      const result = final(calls, { ...options, referenceReview });
+      expect(result.canClaimCompleted).toBe(false);
+      expect(result.reviewSummary).toBeUndefined();
+    }
+    const emptyIssues = calls.map(c => c.toolName === quality
+      ? { ...c, resultJson: JSON.stringify({ ...JSON.parse(c.resultJson!), issues: [] }) } : c);
+    for (const invalid of [emptyIssues, [...calls, call('write_file', {}, 'completed')]]) {
+      const result = final(invalid, options);
+      expect(result.canClaimCompleted).toBe(false);
+      expect(result.reviewSummary).toBeUndefined();
+    }
+  });
+
+  it('retains existing acceptance after a write, a blocked comparison, or a passing review', () => {
+    for (const [status, write] of [['needs_improvement', committed()], ['blocked', undefined], ['complete', undefined]] as const) {
+      const { calls, options } = assessedTurn(status, write);
+      const result = final(calls, options);
+      expect(result.canClaimCompleted).toBe(status === 'complete');
+      expect(result.reviewSummary).toBeUndefined();
+    }
+  });
+});
 
 describe('same-turn pre-dispatch guard against the installed Rhino catalog', () => {
   it.each(['error','pending','running','awaiting-approval','declined','cancelled'] as const)('locks writes after %s, including a changed call after inspection', status => {

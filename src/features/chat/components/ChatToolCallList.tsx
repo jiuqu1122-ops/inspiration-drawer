@@ -1,11 +1,12 @@
 import { Check, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
+import { useContext } from 'react';
 import { parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
 import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
 import { isInternalPluginRepair, latestRejectedPluginDraft } from '../tools/chatPluginDraft';
 import { isPluginAdaptationPreflight } from '../tools/chatDrawerAdaptation';
 import { isProjectPluginReview } from '../tools/chatProjectPluginEvents';
 import { ChatToolCallCard } from './ChatToolCallCard';
-import { rhinoStepPreviewCount } from './ChatRhinoStepPreview';
+import { RhinoPreviewsInMessageBody, rhinoStepPreviewCount } from './ChatRhinoStepPreview';
 
 function internalTraceCall(call: ChatToolCall) {
   if (isInternalPluginRepair(call) || isPluginAdaptationPreflight(call) || isProjectPluginReview(call)) return true;
@@ -31,6 +32,8 @@ function Step({ step }: { step: ChatThinkingStep }) {
 }
 
 export function ChatToolCallList({ message, previewsOnly = false }: { message: ChatMessage; previewsOnly?: boolean }) {
+  const previewsInBody = useContext(RhinoPreviewsInMessageBody);
+  if (previewsOnly && previewsInBody) return null;
   const hiddenSteps = new Set(message.toolCalls.filter(internalTraceCall)
     .map(call => `${message.id}:thinking:tool-${call.id}`));
   const steps = previewsOnly ? [] : (message.thinkingSteps ?? []).filter(step => step.type !== 'progress' && !hiddenSteps.has(step.id));
