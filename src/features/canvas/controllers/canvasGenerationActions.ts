@@ -620,6 +620,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       toastLabel?: string;
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
+      preferLocalImageOutputs?: boolean;
       persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
       signal?: AbortSignal;
     }) => {
@@ -672,7 +673,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
     const taskDeadlineAt = Date.now() + taskTimeoutMs;
     const deadlineError = () => mediaType === 'video'
       ? new WalletVideoRecoveryPendingError()
-      : new Error(`图片生成任务等待超过 ${taskTimeoutMinutes} 分钟，已自动取消`);
+      : new Error(`IMAGE_TASK_RECOVERY_REQUIRED: 等待原生图请求已达 ${taskTimeoutMinutes} 分钟，仍可凭请求 ID 查询。`);
     const waitForCanvasAiProviderTask = async <T,>(request: Promise<T>): Promise<T> => {
       const remainingMs = taskDeadlineAt - Date.now();
       if (remainingMs <= 0) {
@@ -1210,6 +1211,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       let generateOptions = {
         provider,
         cloudWallet: true,
+        signal: options.signal,
         prompt,
         negativePrompt,
         preserveReferenceIdentity,
@@ -1243,7 +1245,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       let xaisReferenceRetryCount = 0;
 
       const retryWithFreshRemoteInputs = async (cause: unknown) => {
-        if (mediaType === 'video') return false;
+        if (mediaType === 'video' || options.signal?.aborted) return false;
         if (mediaType === 'image' && isCanvasAiImageRateLimitError(cause)) return false;
         // An accepted/uncertain task needs read-side recovery, never changed references + another POST.
         const outcome = cause instanceof Error ? cause.message : String(cause || '');
@@ -1300,7 +1302,9 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         const source = url.trim();
         const durableOutputName = `${outputClientRequestId}${index > 0 ? `_${index + 1}` : ''}`;
         const requireLocalImage = mediaType === 'image' && options.requireLocalImageOutputs === true;
-        const publishRemoteMediaImmediately = /^https?:\/\//i.test(source) && !requireLocalImage;
+        const remoteSource = /^https?:\/\//i.test(source);
+        const preferLocalImage = mediaType === 'image' && options.preferLocalImageOutputs === true;
+        const publishRemoteMediaImmediately = remoteSource && !requireLocalImage && !preferLocalImage;
         const cached = publishRemoteMediaImmediately
           ? buildCanvasAiOutputRemoteResultPatch(source)
           : await cacheCanvasGeneratedImageSource(
@@ -1309,7 +1313,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
             { throwOnFailure: requireLocalImage },
           );
         if (!isCurrentGeneration()) return;
-        if (requireLocalImage && !cached.path) {
+        if ((requireLocalImage || (preferLocalImage && !/^https:\/\//i.test(source))) && !cached.path) {
           throw new Error('图片已生成，但下载到本地失败，已停止后续工作流节点');
         }
         const displayUrl = cached.url || source;
@@ -1337,7 +1341,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           name: durableOutputName,
           prompt,
           status: 'success',
-          cacheStatus: cached.path ? 'ready' : publishRemoteMediaImmediately ? 'pending' : 'failed',
+          cacheStatus: cached.path ? 'ready' : remoteSource ? 'pending' : 'failed',
           error: undefined,
           generatedAt,
           width: size.width,
@@ -1579,6 +1583,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           } catch (error) {
             if (
               mediaType === 'image'
+              && !options.signal?.aborted
               && transientRetryCount < 2
               && shouldRetrySameCanvasAiImageCandidate(error)
             ) {
@@ -1713,11 +1718,11 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       const message = err instanceof Error ? err.message : String(err);
       if (mediaType === 'image' && isCanvasImageRecoveryRequired(err)
         && new Set(currentOutputs.map(output => output.clientRequestId).filter(Boolean)).size <= 1) {
-        const recoveryMessage = `原任务结果待确认，积分仍预留。请求 ID：${clientRequestId}`;
+        const recoveryMessage = `原任务结果待确认。请求 ID：${clientRequestId}`;
         forceCanvasAiOutputs(currentOutputs.map(output => output.status === 'success' ? output : { ...output, status: 'recovery' as const, error: recoveryMessage }), {
           status: 'recovery', error: recoveryMessage, imageClientRequestId: clientRequestId,
         });
-        if (options.showResultToast !== false) showToast('图片结果待确认，已保留原任务和预扣积分');
+        if (options.showResultToast !== false) showToast('图片结果待确认，已保留原任务编号');
         return [] as CanvasAiGeneratedOutput[];
       }
       const errorSummary = getCanvasAiErrorSummary(message);

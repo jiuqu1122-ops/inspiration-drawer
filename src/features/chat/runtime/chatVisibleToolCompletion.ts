@@ -1,4 +1,4 @@
-import { toolFailureReason } from '../model/chatFailureReason';
+import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
 import { getChatToolLabel } from '../tools/chatToolLabels';
 import { illustratedFileWasWritten, documentNotDelivered, resolveDocumentGoal, type DocumentGoal } from '../office/illustratedDocument';
 import { isPlainFilename } from '../model/chatRequestedFileDelivery';
@@ -147,6 +147,12 @@ export const completedMediaToolIsMissingVisibleResult = (call: ChatToolCall) => 
   && (MEDIA_RESULT_TOOL_NAMES.has(call.toolName) || ['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'].includes(call.toolName))
   && getGeneratedMediaFromToolCall(call).length === 0
 );
+
+export function missingMediaResultReason(result: Record<string, unknown>) {
+  const details = [result.error, ...[result.failures, result.results].flatMap(rows =>
+    Array.isArray(rows) ? rows.map(row => row?.error) : [])];
+  return details.map(publicFailureDetail).find(Boolean) || '媒体工具未返回有效的图片或视频结果';
+}
 
 const uniqueByIdentity = <T extends { id?: string }>(
   values: T[],

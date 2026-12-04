@@ -1,6 +1,6 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { invoke } from '@tauri-apps/api/core';
-import { hasSuccessfulSearchToolReceipt } from '../runtime/chatSearchContinuation';
+import { readChatInterruption } from './chatInterruption';
 import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
 import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } from '../runtime/chatReadRecovery';
 import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
@@ -95,18 +95,21 @@ export const ChatMessage = memo(function ChatMessage({
 }) {
   // Historical records may predate runtime filtering. Use a display copy for
   // Markdown, per-message copy, progress and reasoning excerpts alike.
-  const recoveredReadError = useMemo(() => recoverHistoricalReadError(storedMessage), [storedMessage]);
-  const message = useMemo(() => {
-    if (storedMessage.role !== 'assistant') return storedMessage;
+  const { message, interruption } = useMemo(() => {
+    if (storedMessage.role !== 'assistant') return { message: storedMessage };
     const phase = storedMessage.status === 'streaming' ? 'stream' : 'final';
     const inspect = (text: string) => inspectGeminiPseudoToolText(text, { phase, userText });
     const reply = inspect(storedMessage.content);
-    let content = recoveredReadError ?? reply.visibleText;
-    if (phase === 'final' && reply.detected && !normalizeVisibleChatText(content)) {
+    const interrupted = storedMessage.status === 'error';
+    const interruption = interrupted ? readChatInterruption(reply.visibleText) : undefined;
+    let content = recoverHistoricalReadError(storedMessage) ?? interruption?.body ?? reply.visibleText;
+    if (phase === 'final' && (reply.detected || (interrupted && !interruption?.rejectedBatch))
+      && !normalizeVisibleChatText(content)) {
       const evidence = collectReadRecovery(storedMessage.toolCalls);
-      content = evidence ? formatReadRecovery(evidence) : '这条回复的正文只有工具调用文本。';
+      if (evidence) content = formatReadRecovery(evidence);
+      else if (reply.detected) content = '这条回复的正文只有工具调用文本。';
     }
-    return {
+    const message = {
       ...storedMessage,
       content,
       reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
@@ -115,7 +118,8 @@ export const ChatMessage = memo(function ChatMessage({
         return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
       }),
     };
-  }, [storedMessage, userText, recoveredReadError]);
+    return { message, interruption };
+  }, [storedMessage, userText]);
   const [copied, setCopied] = useState(false);
   const progress = message.role === 'assistant' ? message.thinkingSteps?.filter(step =>
     step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
@@ -125,7 +129,10 @@ export const ChatMessage = memo(function ChatMessage({
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const generatedFiles = message.toolCalls.flatMap(getGeneratedFilesFromToolCall);
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
-  const retryHint = onRetry ? '可以重新生成或发送补充要求。' : '本轮记录已保留，可以发送补充要求继续处理。';
+  const interrupted = message.role === 'assistant' && message.status === 'error';
+  const progressText = !!progress?.length && <div className="chat-message__progress">
+    {progress.map(step => <ChatMarkdown key={step.id} content={step.detail || ''} />)}
+  </div>;
   const copy = async () => {
     if (!message.content.trim()) return;
     await navigator.clipboard.writeText(message.content).catch(() => {});
@@ -136,9 +143,7 @@ export const ChatMessage = memo(function ChatMessage({
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
-        {!!progress?.length && <div className="chat-message__progress">
-          {progress.map(step => <ChatMarkdown key={step.id} content={step.detail || ''} />)}
-        </div>}
+        {!interrupted && progressText}
         {message.content && (
           message.role === 'assistant'
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml}
@@ -153,7 +158,7 @@ export const ChatMessage = memo(function ChatMessage({
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
-        {message.role === 'assistant' && <ChatThinkingPanel message={message} />}
+        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} />}
         {message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
@@ -172,11 +177,16 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
-        {message.role === 'assistant' && message.status === 'error' && !recoveredReadError && (
-          <div className="chat-message__error">{hasSuccessfulSearchToolReceipt(message.toolCalls)
-            ? `检索步骤已完成，后续处理未完成。${retryHint}`
-            : retryHint}</div>
+        {interrupted && progressText}
+        {interruption ? (
+          <details className="chat-message__status">
+            <summary>{interruption.summary} · 查看详情</summary>
+            <p>{interruption.detail}</p>
+          </details>
+        ) : interrupted && !normalizeVisibleChatText(message.content) && (
+          <p className="chat-message__status">本轮没有返回最终答复。</p>
         )}
+        {interrupted && <ChatThinkingPanel message={message} />}
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className="chat-message__actions">
             {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}

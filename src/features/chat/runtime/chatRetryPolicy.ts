@@ -1,6 +1,7 @@
 import { READ_CHAT_ATTACHMENT } from '../attachments/chatAttachmentPages';
 import { SEARCH_CHAT_AGENT_KNOWLEDGE } from '../skills/chatAgentKnowledge';
-import { parseChatToolResult, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import { isChatImageCreationTool } from '../tools/canvasImageApproval';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { CREATE_DSH_PLUGIN, isInternalPluginRepair, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
 
@@ -12,8 +13,8 @@ const terminalRead = (call: ChatToolCall) => (readOnlyRetryTools.has(call.toolNa
 
 export type AgentCreationRetry = { kind: 'agent-creation'; name: string; draft: Record<string, unknown> };
 export type ChatRetryConfirmation = 'upstream' | 'tool-effects';
-export type ChatRetryScope = 'regenerate' | 'read-only' | 'agent-creation' | 'plugin-draft' | AgentCreationRetry;
-type RetryAction = { kind: 'regenerate'; confirmation?: ChatRetryConfirmation }
+export type ChatRetryScope = 'regenerate' | 'canvas-image' | 'read-only' | 'agent-creation' | 'plugin-draft' | AgentCreationRetry;
+type RetryAction = { kind: 'regenerate' | 'canvas-image'; confirmation?: ChatRetryConfirmation }
   | { kind: 'read-only' | 'plugin-draft' } | AgentCreationRetry;
 
 function canRetryPluginDraft(call: ChatToolCall) {
@@ -51,7 +52,27 @@ export function getChatRetryAction(message: ChatMessage, desktop: boolean, plugi
   return calls.every(terminalRead) ? { kind: 'regenerate' } : { kind: 'regenerate', confirmation: 'tool-effects' };
 }
 
-export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessage, desktop: boolean, pluginAuthoring = desktop) {
+const imageRetryReads = new Set(['search_tools', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'read_ui_design_guidance']);
+export const canvasImageRetryAllowsTool = (name: string) => isChatImageCreationTool(name) || readOnlyRetryTools.has(name) || imageRetryReads.has(name);
+
+function fullyDeliveredImageCall(call: ChatToolCall) {
+  const receipt = parseChatToolResult(call.resultJson) as Record<string, unknown> | null;
+  if (call.status !== 'completed' || !receipt || receipt.error || receipt.partial || receipt.incomplete
+    || receipt.cancelled || receipt.failed || receipt.ok === false || receipt.confirmationRequired) return false;
+  const args = parseChatToolResult(call.argumentsJson) as Record<string, unknown> | null;
+  if (!args) return false;
+  const images = getGeneratedMediaFromToolCall(call).filter(item => item.type === 'image');
+  if (!images.length) return false;
+  if (call.toolName === 'batch_image_operation' || call.toolName === 'generate_image_variants') {
+    const rows = receipt.results;
+    return Array.isArray(rows) && rows.length > 0 && rows.length === receipt.total && rows.length === receipt.succeeded
+      && rows.every(row => row?.status === 'completed' && !row.error && row.media?.length === Number(args.outputCountPerImage ?? 1))
+      && images.length === rows.length * Number(args.outputCountPerImage ?? 1);
+  }
+  return images.length === Number(receipt.requestedCount ?? args.count ?? 1);
+}
+
+export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessage, desktop: boolean, pluginAuthoring = desktop, canvasImageId?: string) {
   let action = getChatRetryAction(assistant, desktop, pluginAuthoring);
   if (!action) return;
   const index = history.indexOf(assistant);
@@ -66,9 +87,18 @@ export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessa
   }
   const isLatest = index + additions.length === history.length - 1;
   const user = additions.length ? { ...original, content: [original.content, ...additions].join('\n') } : original;
+  if (desktop && canvasImageId && action.kind === 'regenerate' && assistant.toolCalls.every(call => canvasImageRetryAllowsTool(call.toolName))) {
+    const images = assistant.toolCalls.filter(call => isChatImageCreationTool(call.toolName));
+    if (images.some(call => getGeneratedMediaFromToolCall(call).some(item => item.type === 'image' && item.id === canvasImageId))) {
+      // A retry is a fresh paid request. A visible image alone cannot settle sibling jobs.
+      const delivered = assistant.status === 'completed' && images.every(fullyDeliveredImageCall)
+        && assistant.toolCalls.every(call => ['completed', 'error', 'cancelled'].includes(call.status));
+      action = delivered ? { kind: 'canvas-image' } : { kind: 'canvas-image', confirmation: 'upstream' };
+    }
+  }
   const requestedAgent = isLatest && (action.kind === 'agent-creation' || action.kind === 'read-only')
     && (isChatAgentCreationRequest(user.content) || isChatAgentCreationFollowup(preceding, user.content));
   if (action.kind === 'agent-creation' && !requestedAgent) action = { kind: 'regenerate', confirmation: 'tool-effects' };
-  const replaceFailedReply = assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT;
+  const replaceFailedReply = action.kind !== 'canvas-image' && (assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT);
   return { action, user, requestedAgent, replaceFailedReply, isLatest };
 }

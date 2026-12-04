@@ -1,0 +1,86 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import type { ChatMessage as Message } from '../model/chatTypes';
+import { ChatMessage } from './ChatMessage';
+
+const timeout = '等待模型服务响应超时。';
+const errorReply = (content: string, fields: Partial<Message> = {}): Message => ({
+  id: 'reply', conversationId: 'design', role: 'assistant', status: 'error',
+  content, createdAt: 1, attachments: [], toolCalls: [], ...fields,
+});
+const receipt = (toolName: string, result: unknown): Message['toolCalls'][number] => ({
+  id: toolName, toolName, messageId: 'reply', status: 'completed', createdAt: 1,
+  argumentsJson: '{}', resultJson: JSON.stringify(result),
+});
+const render = (message: Message) => renderToStaticMarkup(<ChatMessage message={message} />);
+
+describe('interrupted chat reply presentation', () => {
+  it('puts partial text and delivered artifacts before progress and the collapsed diagnostic', () => {
+    const message = errorReply('已整理出三种材质。\n\n' + timeout, {
+      thinkingSteps: [{ id: 'progress', type: 'progress', status: 'completed', title: '进展', detail: '我来整理材质。' }],
+      toolCalls: [
+        receipt('generate_image', { media: [{ name: '材质样本', url: 'https://example.org/sample.png' }] }),
+        receipt('create_file', { files: [{ name: '清单.txt', path: '清单.txt' }] }),
+      ],
+    });
+    const retry = vi.fn();
+    const html = renderToStaticMarkup(<ChatMessage message={message} onRetry={retry} retryDisabled />);
+    const [results, detail] = html.split('<details class="chat-message__status">');
+    expect(results).toContain('已整理出三种材质。');
+    expect(results).toContain('alt="材质样本"');
+    expect(results).toContain('清单.txt');
+    expect(results.indexOf('已整理出三种材质。')).toBeLessThan(results.indexOf('我来整理材质。'));
+    expect(results).not.toContain(timeout);
+    expect(detail).toContain('<summary>未收到完整回复 · 查看详情</summary><p>' + timeout + '</p>');
+    expect(html).not.toMatch(/chat-message__error|发送补充要求/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*重新生成<\/button>/);
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it.each([timeout, '请求未完成：TASK_TIMEOUT：后台任务执行超时'])('shows verified read excerpts before %s and its checkpoint', diagnostic => {
+    const checkpoint = '最后完成的步骤是“读取附件”。';
+    const source = errorReply(diagnostic + '\r\n' + checkpoint, {
+      toolCalls: [receipt('read_chat_attachment', { attachmentId: 'a', fileName: '样本.txt', text: '抗拉强度为 42 MPa。' })],
+    });
+    const original = structuredClone(source);
+    const [body, detail] = render(source).split('<details class="chat-message__status">');
+    expect(body).toContain('抗拉强度为 42 MPa。');
+    expect(body).toContain('已读取部分内容');
+    expect(body).not.toContain(checkpoint);
+    expect(detail).toContain(checkpoint);
+    expect(source).toEqual(original);
+  });
+
+  it.each([
+    '请求未完成：发送内容过大，请减少附件数量或稍后重试。',
+    '模型服务未授权这次请求（HTTP 403）。',
+    '渠道可能已接单，钱包服务未收到完整结果。本次未扣积分，原请求已保留。（UPSTREAM_RESULT_UNKNOWN）',
+    '请先打开需要修改的工作区。',
+    '请求未完成：模型需要你先登录，本批工具没有执行。',
+  ])('leaves actionable feedback in the body: %s', content => {
+    const html = render(errorReply(content));
+    expect(html).toContain(content);
+    expect(html).not.toContain('chat-message__status');
+  });
+
+  it('keeps a blocked step and its next action outside the technical details', () => {
+    const action = '停在“保存文件”。请先选择一个可写目录。';
+    const [body, detail] = render(errorReply(timeout + '\n' + action)).split('<details class="chat-message__status">');
+    expect(body).toContain(action);
+    expect(body).not.toContain(timeout);
+    expect(detail).toContain(timeout);
+    expect(detail).not.toContain(action);
+  });
+
+  it('provides a neutral empty state without claiming a result or offering an unavailable action', () => {
+    const html = render(errorReply(''));
+    expect(html).toContain('本轮没有返回最终答复。');
+    expect(html).not.toMatch(/重新生成|发送补充要求|复制|查看详情/);
+  });
+
+  it.each(['completed', 'streaming', 'cancelled'] as const)('leaves %s text intact', status => {
+    const html = render(errorReply(timeout, { status }));
+    expect(html).toContain(timeout);
+    expect(html).not.toContain('chat-message__status');
+  });
+});

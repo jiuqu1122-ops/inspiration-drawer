@@ -12,7 +12,7 @@ type GeneratorRunOptions = {
   getLatestTarget: () => CanvasImageItem;
   showResultToast: boolean;
   clientRequestId: string;
-  requireLocalImageOutputs: boolean;
+  preferLocalImageOutputs: boolean;
 };
 
 export const runChatMediaGeneration = async (input: {
@@ -29,7 +29,7 @@ export const runChatMediaGeneration = async (input: {
     options: GeneratorRunOptions,
   ) => Promise<CanvasAiGeneratedOutput[]>;
 }) => {
-  const mediaType = input.toolName === 'generate_video' ? 'video' : 'image';
+  const mediaType: 'video' | 'image' = input.toolName === 'generate_video' ? 'video' : 'image';
   const referenceGroups = [
     { values: input.args.referenceImages, type: 'image' as const, label: 'image' },
     { values: input.args.referenceVideos, type: 'video' as const, label: 'video' },
@@ -110,13 +110,13 @@ export const runChatMediaGeneration = async (input: {
     getLatestTarget: () => latestTarget,
     showResultToast: false,
     clientRequestId: createChatId(`chat-${mediaType}`),
-    requireLocalImageOutputs: mediaType === 'image',
+    preferLocalImageOutputs: mediaType === 'image',
   });
   if (outputs.length === 0) {
     if (mediaType === 'video' && latestTarget.ai?.status === 'error') {
       throw new ChatCloudVideoFailed(latestTarget.ai.error || '云视频生成已结束，未生成可用视频。');
     }
-    throw new Error(mediaType === 'video' ? '视频生成没有返回可用结果' : '图片生成没有返回可用结果');
+    throw new Error(latestTarget.ai?.error || (mediaType === 'video' ? '视频生成没有返回可用结果' : '本次生图尚未收到图片。'));
   }
   return {
     prompt: String(input.args.prompt || '').trim(),

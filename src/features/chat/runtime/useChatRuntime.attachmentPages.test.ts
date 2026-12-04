@@ -441,6 +441,68 @@ describe('desktop chat text attachment paging', () => {
     expect(pageInvokes()).toHaveLength(1);
   });
 
+  it.each([
+    ['TASK_TIMEOUT：后台任务执行超时', true],
+    ['UPSTREAM_RESULT_UNKNOWN：渠道结果未确认', false],
+    ['UPSTREAM_UNAVAILABLE：HTTP 403', false],
+    ['后台任务查询超时，任务可能仍在服务器运行；再次请求会继续接管原任务', false],
+  ] as const)('settles a search-only turn from its receipt after %s', async (failure, synthesize) => {
+    await mount();
+    const content = 'The sample absorbs blue light.';
+    searchWeb.mockResolvedValueOnce({ results: [{ title: 'Sample report', url: 'https://example.com/report', content }] });
+    provider.mockReturnValueOnce({ content: '', toolCalls: [call('lookup', 'web_search', { query: 'sample spectrum' })] })
+      .mockImplementationOnce(() => { throw new Error(failure); })
+      .mockImplementationOnce(request => {
+        expect(request.tools).toEqual([]);
+        expect(userContext(request)).toContain(content);
+        return answer('报告记录了蓝光吸收。');
+      });
+    await act(async () => { await chat.sendMessage('查阅公开资料，说明样品的吸收光谱。'); });
+    const response = chat.messages[chat.messages.length - 1];
+    expect(response.status).toBe(synthesize ? 'completed' : 'error');
+    expect(response.content).toContain(synthesize ? '报告记录了蓝光吸收' : content);
+    if (!synthesize) expect(response.content).toContain('尚未生成完整分析');
+    expect(response.toolCalls).toMatchObject([{ toolName: 'web_search', status: 'completed' }]);
+    expect(searchWeb).toHaveBeenCalledTimes(1);
+    expect(provider).toHaveBeenCalledTimes(synthesize ? 3 : 2);
+  });
+
+  it('keeps the excerpt and final error when text-only synthesis also fails', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('read', { attachmentId: txt.id })] })
+      .mockImplementationOnce(() => { throw new Error('TASK_TIMEOUT：后台任务执行超时'); })
+      .mockImplementationOnce(request => {
+        expect(request.tools).toEqual([]);
+        throw new Error('UPSTREAM_UNAVAILABLE：HTTP 503');
+      });
+    await act(async () => { await chat.sendMessage('Summarize the attached sample notes.', [txt]); });
+    const response = chat.messages[chat.messages.length - 1];
+    expect(response.status).toBe('error');
+    expect(response.content).toContain(savedText);
+    expect(response.content).toContain('HTTP 503');
+    expect(provider).toHaveBeenCalledTimes(3);
+    expect(pageInvokes()).toHaveLength(1);
+  });
+
+  it('keeps a settled write when the following wallet round times out', async () => {
+    permission = 'full';
+    await mount('summary-canvas');
+    executeCanvas.mockResolvedValueOnce({ created: true, nodeId: 'one-note' });
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('read', { attachmentId: txt.id })] })
+      .mockReturnValueOnce({ content: '', toolCalls: [call('note', 'canvas_add_text', { content: savedText })] })
+      .mockImplementationOnce(() => { throw new Error('TASK_TIMEOUT：后台任务执行超时'); });
+    await act(async () => { await chat.sendMessage('Read the attachment and add the note to my canvas.', [txt]); });
+    const response = chat.messages[chat.messages.length - 1];
+    expect(response.status).toBe('error');
+    expect(response.toolCalls).toMatchObject([
+      { toolName: 'read_chat_attachment', status: 'completed' },
+      { toolName: 'canvas_add_text', status: 'completed' },
+    ]);
+    expect(pageInvokes()).toHaveLength(1);
+    expect(executeCanvas).toHaveBeenCalledTimes(1);
+    expect(provider).toHaveBeenCalledTimes(3);
+  });
+
   it('reports an attempted search with no results and still analyzes the document', async () => {
     await mount();
     provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })

@@ -1460,13 +1460,16 @@
   background: var(--chat-soft);
 }
 
-.chat-message__error {
-  margin-top: 7px;
-  padding: 7px 9px;
-  color: #b91c1c;
-  border-radius: var(--ui-radius-small);
-  background: #fef2f2;
-  font-size: 9px;
+.chat-message__status {
+  margin: 7px 0;
+  color: var(--chat-text-soft);
+  font-size: var(--workbench-meta, 11px);
+}
+.chat-message__status summary { cursor: pointer; }
+.chat-message__status p {
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .chat-empty {
@@ -2621,8 +2624,7 @@
   color-scheme: dark;
 }
 
-.dark .chat-history__delete:hover,
-.dark .chat-message__error {
+.dark .chat-history__delete:hover {
   background: rgb(127 29 29 / 0.2);
 }
 

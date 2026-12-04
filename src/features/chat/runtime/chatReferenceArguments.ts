@@ -13,40 +13,43 @@ export const resolveChatReferenceArguments = (input: {
   }
   const args = { ...input.args };
   if (input.referencedTarget === 'ambiguous') throw new Error('尚未选定唯一的历史图片，请先确认要修改哪张。');
-  if (input.referencedTarget === 'selected') {
-    const paths = input.currentImageAttachments.map(item => item.path);
-    if (args.useAttachedImages === false || (Array.isArray(args.referenceImages) && args.referenceImages.some(path => !paths.includes(String(path))))) {
-      throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
-    }
+  if (args.useAttachedImages === false) {
+    if (input.referencedTarget === 'selected') throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
+    return args;
   }
-  if (args.useAttachedImages === false) return args;
-  const explicitReferenceImages = Array.isArray(args.referenceImages)
-    ? args.referenceImages.map(String).map(value => value.trim()).filter(Boolean)
-    : [];
-  if (explicitReferenceImages.length) return args;
-  const requestedAttachmentIds = Array.isArray(args.attachmentIds)
-    ? args.attachmentIds.map(String).map(value => value.trim()).filter(Boolean)
-    : [];
+  const available = input.availableImageAttachments ?? input.currentImageAttachments;
+  const byId = new Map(available.map(image => [image.id, image]));
   const maskAttachmentId = String(args.maskAttachmentId || '').trim();
   const isReference = (attachment: ChatAttachment) => {
     if (attachment.id === maskAttachmentId) return false;
     try { return JSON.parse(attachment.metadataJson || '{}').role !== 'mask'; } catch { return true; }
   };
-  const available = input.availableImageAttachments ?? input.currentImageAttachments;
+  const resolveSource = (value: string, allowPath: boolean): string[] => {
+    const attachment = byId.get(value);
+    if (attachment) return isReference(attachment) ? [attachment.path] : [];
+    const generated = input.latestGenerated;
+    if (generated?.type === 'image' && (value === generated.id || value === generated.assetId)) {
+      return [generated.path || generated.url || ''].filter(Boolean);
+    }
+    if (allowPath && !/^(?:canvas_ai_output_|chat-attachment-)/i.test(value)) return [value];
+    throw new Error('指定的图片不在本轮可用的对话图片中，请重新选择要处理的图片。');
+  };
+  const list = (value: unknown) => Array.isArray(value) ? value.map(String).map(id => id.trim()).filter(Boolean) : [];
+  const explicit = list(args.referenceImages);
+  const ids = list(args.attachmentIds);
   const sourceId = String(args.sourceImageId || '').trim();
-  const selectedIds = requestedAttachmentIds.length ? requestedAttachmentIds : sourceId ? [sourceId] : [];
-  if (selectedIds.length) {
-    const byId = new Map(available.map(image => [image.id, image]));
-    args.referenceImages = [...new Set(selectedIds)].flatMap(id => {
-      const attachment = byId.get(id);
-      if (attachment) return isReference(attachment) ? [attachment.path] : [];
-      const generated = input.latestGenerated;
-      if (generated?.type === 'image' && (generated.id === id || generated.assetId === id)) {
-        return [generated.path || generated.url].filter(Boolean);
-      }
-      throw new Error('指定的图片不在本轮可用的对话图片中，请重新选择要处理的图片。');
-    });
-    if (!(args.referenceImages as string[]).length) throw new Error('请选择一张源图，蒙版需单独指定。');
+  if (explicit.length || ids.length || sourceId) {
+    // Models may put an advertised media ID in referenceImages. Resolve it
+    // before the generator sees it as a local filename. Keep an edit's base first.
+    const sources = explicit.length ? explicit.flatMap(value => resolveSource(value, true))
+      : ids.flatMap(id => resolveSource(id, false));
+    if (sourceId && (input.toolName === 'edit_image' || !sources.length)) sources.unshift(...resolveSource(sourceId, false));
+    const paths = [...new Set(sources)];
+    if (!paths.length) throw new Error('请选择一张源图，蒙版需单独指定。');
+    if (input.referencedTarget === 'selected' && paths.some(path => !input.currentImageAttachments.some(image => image.path === path))) {
+      throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
+    }
+    args.referenceImages = paths;
     return args;
   }
   const currentSources = input.currentImageAttachments.filter(isReference).map(attachment => attachment.path);

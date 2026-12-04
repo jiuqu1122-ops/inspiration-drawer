@@ -17,7 +17,7 @@ const h = vi.hoisted(() => ({ state: new Map<string, unknown>(), composer: undef
   workspace: undefined as ComponentProps<typeof ChatWorkspaceHome> | undefined,
   activeConversationId: '',
   drain: undefined as (() => void) | undefined, send: vi.fn(), steer: vi.fn(), insert: vi.fn(), nativeInsertion: false,
-  open: vi.fn(), reviewRoute: vi.fn(), visibleUrl: vi.fn(), clipboard: vi.fn(),
+  open: vi.fn(), reviewRoute: vi.fn(), visibleUrl: vi.fn(), clipboard: vi.fn(), retryLast: vi.fn(),
   newConversation: vi.fn(), onNewConversationHandled: vi.fn(), startRailConversation: undefined as (() => void) | undefined }));
 
 vi.mock('@tauri-apps/api/core', async load => ({ ...await load<typeof import('@tauri-apps/api/core')>(),
@@ -73,7 +73,7 @@ function render(busy: boolean, messages: ChatMessage[] = [], id = 'A', variant: 
   h.dock = undefined;
   h.messages = undefined;
   h.workspace = undefined;
-  const runtime = { activeConversationId: id, conversations: [], busy, stoppable: busy, canAppendToActiveTurn: busy && !h.nativeInsertion,
+  const runtime = { activeConversationId: id, conversations: [], busy, stoppable: busy, retryLast: h.retryLast, canAppendToActiveTurn: busy && !h.nativeInsertion,
     canInsertIntoActiveTurn: busy && h.nativeInsertion, insertIntoActiveTurn: h.insert,
     getConversationState: () => ({ activeConversationId: h.activeConversationId }), messages, sendMessage: h.send, appendToActiveTurn: h.steer, reviewRequestRoute: h.reviewRoute,
     activeConversation: rail ? { id, title: rail.title } : undefined, loading: rail?.loading, newConversation: h.newConversation } as unknown as ChatViewProps['runtime'];
@@ -90,6 +90,17 @@ function type(text: string, history: ChatMessage[]) {
 }
 beforeEach(() => { h.state.clear(); h.drain = undefined; h.startRailConversation = undefined; h.nativeInsertion = false; vi.clearAllMocks();
   h.send.mockResolvedValue(true); h.steer.mockResolvedValue(true); h.insert.mockResolvedValue(true); h.reviewRoute.mockResolvedValue(true); });
+
+it('identifies an explicit redraw only for the canvas image card', () => {
+  const reply = { ...user('reply'), role: 'assistant' as const };
+  for (const variant of ['canvas', 'drawer'] as const) {
+    render(false, [reply], 'A', variant);
+    h.messages!.onRegenerateMedia!({ id: 'cat', type: 'image', path: 'cat.png' }, reply.id);
+    expect(h.retryLast).toHaveBeenLastCalledWith(reply.id, expect.any(Function), variant === 'canvas' ? 'cat' : undefined);
+    h.messages!.onRetry(reply.id);
+    expect(h.retryLast).toHaveBeenLastCalledWith(reply.id, expect.any(Function), undefined);
+  }
+});
 
 it('places the permission decision above the active conversation composer', () => {
   const card = { conversationId: 'A', reason: '需要连接 Blender。', resolve: vi.fn() };

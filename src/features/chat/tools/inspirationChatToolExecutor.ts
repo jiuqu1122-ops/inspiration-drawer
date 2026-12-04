@@ -108,6 +108,7 @@ export const createInspirationChatToolExecutor = (input: {
   generateMedia: (
     name: 'generate_image' | 'edit_image' | 'generate_video',
     args: Record<string, unknown>,
+    execution: ChatToolExecutionContext,
   ) => Promise<unknown>;
   listWorkflowDescriptors: () => WorkflowDescriptor[];
   resolveWorkflowImageModel?: (model: string) => ReturnType<typeof resolveWorkflowImageModel>;
@@ -124,10 +125,10 @@ export const createInspirationChatToolExecutor = (input: {
  const withImageSlot = withChatImageSlot;
  return async (rawName, args, context) => {
   const generateMedia = (name: 'generate_image' | 'edit_image' | 'generate_video', generationArgs: Record<string, unknown>) => name === 'generate_video'
-    ? input.generateMedia(name, generationArgs)
+    ? input.generateMedia(name, generationArgs, context)
     : executeChatImageOutputs({ args: generationArgs, signal: context.signal, generate: slotArgs => withImageSlot(async () => {
       if (context.signal?.aborted) throw new Error('图片生成已取消。');
-      return input.generateMedia(name, slotArgs);
+      return input.generateMedia(name, slotArgs, context);
     }) });
   const name = normalizeChatToolName(rawName);
   if (name === 'create_layered_psd') {

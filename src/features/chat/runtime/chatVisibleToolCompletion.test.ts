@@ -4,6 +4,7 @@ import type { ChatMessage } from '../model/chatTypes';
 import {
   completedMediaToolIsMissingVisibleResult,
   finalizeOrphanedStreamingChatMessage,
+  missingMediaResultReason,
   normalizeCompletedRhinoNativeMessage,
   summarizeCompletedRhinoNativeCalls,
   summarizeCompletedVisibleToolCalls,
@@ -92,6 +93,15 @@ describe('visible Chat tool completion', () => {
 
     expect(completedMediaToolIsMissingVisibleResult(completedWithoutMedia)).toBe(true);
     expect(summarizeCompletedVisibleToolCalls([completedWithoutMedia])).toBeNull();
+  });
+
+  it('keeps the first public image failure from a batch or variant receipt', () => {
+    expect(missingMediaResultReason({
+      failures: [{ error: '下载超时 token=example' }], results: [{ error: '次要原因' }],
+    })).toBe('下载超时 token=[已隐藏]');
+    expect(missingMediaResultReason({ results: [{}, { error: '图片源已过期' }] })).toBe('图片源已过期');
+    expect(missingMediaResultReason({ error: 'signal is aborted without reason' })).toBe('已停止等待这一步的结果。');
+    expect(missingMediaResultReason({ media: [] })).toContain('未返回有效');
   });
 
   it('deduplicates visible artifacts returned by multiple progress snapshots', () => {

@@ -1002,7 +1002,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: 'Red and gold', count: 5 }));
     expect(generateImage).toHaveBeenCalledExactlyOnceWith('generate_image', expect.objectContaining({
       count: 1, aspectRatio: '2:3', prompt: 'Off-white with cool blue stripes. Text: 万事如意. Date: 2027.01.01 星期五.',
-    }));
+    }), expect.objectContaining({ conversationId: turn.t.conversationId }));
     const assistant = await complete(turn, 2, '已生成线条汉字海报。');
     expect(assistant.toolCalls).toEqual(expect.arrayContaining([
       expect.objectContaining({ toolName: 'read_image_recipe', status: 'completed' }),
@@ -1020,8 +1020,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: 'a red fox' }));
     expect(generateImage).toHaveBeenCalledExactlyOnceWith('generate_image', expect.objectContaining({
       prompt: expect.stringContaining(subject), referenceImages: ['cat.png'],
-    }));
-    expect(generateImage).not.toHaveBeenCalledWith('generate_image', expect.objectContaining({ prompt: expect.stringContaining('red fox') }));
+    }), expect.objectContaining({ conversationId: turn.t.conversationId }));
+    expect(generateImage).not.toHaveBeenCalledWith('generate_image', expect.objectContaining({ prompt: expect.stringContaining('red fox') }), expect.any(Object));
     await complete(turn, 2, '完成');
   });
 
@@ -1035,7 +1035,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(generateImage).toHaveBeenCalledExactlyOnceWith('generate_image', expect.objectContaining({
       prompt: 'Make the uploaded picture look as if it was drawn by a five-year-old child.\n\nUse the supplied images in this order: A photo or illustration',
       referenceImages: ['picture.png'], count: 1,
-    }));
+    }), expect.objectContaining({ conversationId: turn.t.conversationId }));
     await complete(turn, 2, '完成');
   });
 
@@ -1085,6 +1085,100 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(turn.t.conversationId)).toMatchObject([{
       status: 'completed', content: receivesReceipt ? claim : '已生成 1 张图片，结果保留在对话中。',
     }]);
+  });
+
+  it('runs a canvas render followed by a reference edit without an approval round trip', async () => {
+    canvasTarget = 'design-board';
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'poster', path: 'poster.png', type: 'image' }] });
+    const first = await start('可以帮我画一只猫吗？');
+    await toolReply(first.t, 1, call('poster', 'generate_image', { prompt: '一只猫' }));
+    await act(async () => { finish(first.t, 2, '已画好。'); await first.done; });
+
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'revision', path: 'revision.png', type: 'image' }] });
+    const next = await start('把刚才那张的背景换成蓝色');
+    expect(next.t.conversationId).toBe(first.t.conversationId);
+    await toolReply(next.t, 1, call('revise', 'edit_image', { prompt: '蓝色背景', sourceImageId: 'poster' }));
+    await act(async () => { finish(next.t, 2, '已改成蓝色背景。'); await next.done; });
+
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(generateImage).toHaveBeenLastCalledWith('edit_image', expect.objectContaining({ referenceImages: ['poster.png'] }),
+      expect.objectContaining({ conversationId: next.t.conversationId, canvasId: canvasTarget, signal: expect.any(AbortSignal) }));
+    expect(argsFor('desktop_harness_capability').filter(row =>
+      (row.request as { operation: string }).operation === 'approval_review')).toHaveLength(0);
+    expect(argsFor('chat_upsert_tool_call').some(row => (row.call as ChatToolCall)?.status === 'awaiting-approval')).toBe(false);
+  });
+
+  it('redraws a delivered canvas image from its card, preserving the first receipt and limiting the new turn', async () => {
+    canvasTarget = 'design-board';
+    const first = await start('可以帮我画一只猫吗？');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'cat', path: 'cat.png', type: 'image' }] });
+    await toolReply(first.t, 1, call('draw', 'generate_image', { prompt: '猫' }));
+    await act(async () => { finish(first.t, 2, '已画好。'); await first.done; });
+    const original = structuredClone(persisted(first.t.conversationId)[0]);
+    const confirm = vi.fn(async () => false);
+    let pending!: Promise<boolean>;
+    await act(async () => {
+      pending = hook.retryLast(original.id, confirm, 'cat');
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    const redraw = turns[1];
+    const names = redraw.request.tools.map(tool => (tool.function as { name: string }).name);
+    expect(names).toContain('generate_image');
+    for (const other of ['create_file', 'local_project', 'run_workflow', 'generate_video']) expect(names).not.toContain(other);
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'redrawn', path: 'redrawn.png', type: 'image' }] });
+    await toolReply(redraw, 1, call('draw-again', 'generate_image', { prompt: '猫' }));
+    await act(async () => { finish(redraw, 2, '已重新生成。'); expect(await pending).toBe(true); });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(messages.get(original.id)).toEqual(original);
+    expect(persisted(first.t.conversationId)).toHaveLength(2);
+  });
+
+  it('does not resubmit an unsettled sibling job when its delivered image card is clicked', async () => {
+    canvasTarget = 'design-board';
+    const first = await start('画两张猫图');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'cat', path: 'cat.png', type: 'image' }] })
+      .mockRejectedValueOnce(new Error('IMAGE_TASK_RECOVERY_REQUIRED: 原任务结果待确认'));
+    await toolReply(first.t, 1, call('draw-two', 'generate_image', { prompt: '猫', count: 2 }));
+    await act(async () => { finish(first.t, 2, '收到其中一张。'); await first.done; });
+    const original = structuredClone(persisted(first.t.conversationId)[0]);
+    const decline = vi.fn(async () => false);
+    await act(async () => { expect(await hook.retryLast(original.id, decline, 'cat')).toBe(false); });
+    expect(decline).toHaveBeenCalledExactlyOnceWith('upstream');
+    expect(turns).toHaveLength(1);
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(messages.get(original.id)).toEqual(original);
+  });
+
+  it.each(['canvas', 'chat'] as const)('routes a two-reference batch through the %s approval boundary', async profile => {
+    canvasTarget = 'design-board';
+    await renderRuntime(profile);
+    const attachments = ['first', 'second'].map(id => ({ id, path: id + '.png', type: 'image' as const, mimeType: 'image/png' }));
+    const { t, done } = await start('这两张都换成蓝底吧', attachments);
+    const batch = call('both', 'batch_image_operation', { mode: 'one_per_image', instruction: '逐张换蓝底' });
+    if (profile === 'chat') {
+      await act(async () => {
+        toolRound(t, 1, batch);
+        await vi.waitFor(() => expect([...toolRows.values()].some(c => c.status === 'awaiting-approval')).toBe(true));
+      });
+      expect(generateImage).not.toHaveBeenCalled();
+      await act(async () => { await hook.resolveToolApproval(hook.pendingToolApproval!.id, false); await done; finish(t, 2, ''); });
+      return;
+    }
+    for (const { id } of attachments) generateImage.mockResolvedValueOnce({ media: [{ id: id + '-blue', path: id + '-blue.png', type: 'image' }] });
+    // The provider can return a read alongside the batch in the same round.
+    const calls = [call('lookup', 'list_workflows', {}), batch];
+    await act(async () => {
+      roundFrame(t, 1, calls);
+      for (const tool of calls) t.events.onmessage({ type: 'tool', ...scope(t), round: 1, callId: tool.id, name: tool.name, arguments: tool.arguments });
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result').map(row => [row.callId, row.isError]))
+        .toEqual(calls.map(tool => [tool.id, false])));
+    });
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    for (const { path } of attachments) expect(generateImage).toHaveBeenCalledWith('generate_image', expect.objectContaining({ referenceImages: [path] }),
+      expect.objectContaining({ conversationId: t.conversationId, canvasId: canvasTarget, signal: expect.any(AbortSignal) }));
+    expect(hook.pendingToolApproval).toBeNull();
+    await act(async () => { finish(t, 2, '两张都已完成。'); await done; });
   });
 
   it('offers and runs the Office plugin only on an enabled canvas with a bound project', async () => {
