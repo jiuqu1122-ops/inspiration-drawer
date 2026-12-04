@@ -11,6 +11,7 @@ use tauri::{Emitter, State};
 
 #[path = "desktop_chat_harness.rs"]
 pub mod desktop_harness;
+mod chat_reconnect;
 
 const AGENT_SETTINGS_FILE: &str = "agent_config.json";
 const AGENT_WALLET_TASKS_FILE: &str = "agent_wallet_tasks.json";
@@ -386,6 +387,7 @@ pub async fn agent_analyze_inspiration(
         },
         &access_token,
         &request_id,
+        &request_id,
         "inspiration_analysis",
         &payload,
         || openai_request_cancelled(&state.openai_cancellations, &request_id),
@@ -682,66 +684,12 @@ fn openai_request_cancelled(cancellations: &Arc<Mutex<HashSet<String>>>, request
         .unwrap_or(false)
 }
 
-// A task POST can reach the wallet even when its HTTP response is lost. The
-// wallet exposes the original receipt under the authenticated account and request ID.
-async fn lookup_chat_submission(
-    client: &reqwest::Client,
-    alternate: Option<&reqwest::Client>,
-    endpoint: &str,
-    access_token: &str,
-    request_id: &str,
-    cancelled: impl Fn() -> bool,
-) -> Result<(WalletTaskSubmission, bool), String> {
-    let mut url = reqwest::Url::parse(endpoint).map_err(|_| "任务查询地址无效")?;
-    url.path_segments_mut().map_err(|_| "任务查询路径无效")?
-        .extend(["by-request", "agent_chat", request_id]);
-    let mut route = client;
-    let mut switched = false;
-    // The POST and the first lookup can race. Only GET the original request,
-    // including across a route switch, and cap the total number of lookups.
-    let mut retries = 0;
-    loop {
-        // Even if cancellation crossed the POST, the initial GET may recover
-        // its task ID so the normal poller can cancel that exact task.
-        if retries > 0 && cancelled() { return Err("Agent 请求已取消".into()); }
-        let response = route.get(url.clone()).bearer_auth(access_token)
-            .timeout(Duration::from_secs(8)).send().await;
-        let reason = match response {
-            Err(error) => {
-                if let Some(next) = alternate {
-                    route = next;
-                    switched = true;
-                }
-                format!("按原请求号查询时连接失败：{}", crate::describe_reqwest_error(&error))
-            }
-            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND =>
-                "按原请求号查询时，后台尚无任务记录".to_owned(),
-            Ok(response) if wallet_poll_status_is_retryable(response.status()) =>
-                format!("按原请求号查询返回 HTTP {}", response.status()),
-            Ok(response) if !response.status().is_success() =>
-                return Err(format!("按原请求号查询返回 HTTP {}", response.status())),
-            Ok(response) => match response.json::<Value>().await {
-                Ok(receipt) => {
-                    if receipt["requestId"].as_str() != Some(request_id) || receipt["type"].as_str() != Some("agent_chat") {
-                        return Err("后台回执与原任务不匹配".into());
-                    }
-                    return serde_json::from_value(receipt).map(|receipt| (receipt, switched))
-                        .map_err(|_| "原任务回执缺少任务编号或状态".into());
-                }
-                Err(_) => "原任务回执不完整".to_owned(),
-            },
-        };
-        if retries == 2 { return Err(reason); }
-        tokio::time::sleep(Duration::from_millis(500 << retries)).await;
-        retries += 1;
-    }
-}
-
 async fn submit_wallet_task(
     app_handle: &tauri::AppHandle,
     clients: &WalletTaskSubmitClients<'_>,
     access_token: &str,
     request_id: &str,
+    event_request_id: &str,
     task_type: &str,
     payload: &Value,
     cancelled: impl Fn() -> bool,
@@ -763,29 +711,32 @@ async fn submit_wallet_task(
     .await;
     let client = clients.primary();
     let direct_client = clients.direct();
-    let recover = |used_direct: bool| {
-        let route = if used_direct { direct_client.unwrap_or(client) } else { client };
-        let alternate = if used_direct { Some(client) } else { direct_client };
-        let lookup = lookup_chat_submission(route, alternate, endpoint, access_token, request_id, &cancelled);
-        async move { lookup.await.map(|(receipt, switched)| (receipt, used_direct != switched)) }
+    let progress = |attempt| {
+        let _ = app_handle.emit("agent-openai-stream", json!({
+            "requestId": event_request_id, "kind": "status", "status": "running",
+            "stage": "reconnecting", "retryAttempt": attempt, "retryLimit": chat_reconnect::LIMIT,
+        }));
     };
+    let recover = |used_direct| chat_reconnect::recover(
+        client, direct_client, used_direct, endpoint, access_token, &body, &cancelled, progress,
+        Duration::from_millis(500),
+    );
     let (response, used_direct) = match sent {
         Ok(sent) => sent,
-        Err(error) if chat => return recover(false).await
-            .map_err(|reason| format!("{error}；{reason}")),
+        Err(_) if chat => return recover(false).await,
         Err(error) => return Err(error),
     };
     let mut status = response.status();
     crate::commands::license::observe_cloud_auth_rejection(app_handle, access_token, status, "task_submit");
-    if chat && matches!(status.as_u16(), 408 | 502 | 503 | 504 | 524) {
-        return recover(used_direct).await.map_err(|reason| format!("提交后台任务 HTTP {status}；{reason}"));
+    if chat && (status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error()) {
+        return recover(used_direct).await;
     }
     let mut value = match response.json::<Value>().await {
         Ok(value) => value,
         Err(error) => {
             crate::commands::license::observe_cloud_response_failure(app_handle, status, "task_submit", &error);
             if chat && status == reqwest::StatusCode::ACCEPTED {
-                return recover(used_direct).await.map_err(|reason| format!("任务提交回执未收全；{reason}"));
+                return recover(used_direct).await;
             }
             return Err(format!("读取后台任务提交响应失败：{error}"));
         }
@@ -836,7 +787,7 @@ async fn submit_wallet_task(
     }
     match serde_json::from_value(value) {
         Ok(submission) => Ok((submission, used_direct)),
-        Err(_) if chat => recover(used_direct).await.map_err(|reason| format!("任务提交回执缺少编号或状态；{reason}")),
+        Err(_) if chat => recover(used_direct).await,
         Err(error) => Err(format!("后台任务提交响应格式无效：{error}")),
     }
 }
@@ -949,6 +900,7 @@ async fn poll_wallet_task(
                         "taskId": task_id,
                         "status": "running",
                         "stage": "reconnecting",
+                        "retryAttempt": consecutive_errors,
                         "progress": 0,
                         "pollCount": poll_count,
                     }),
@@ -978,6 +930,7 @@ async fn poll_wallet_task(
                     "taskId": task_id,
                     "status": "running",
                     "stage": "reconnecting",
+                    "retryAttempt": consecutive_errors,
                     "progress": 0,
                     "pollCount": poll_count,
                 }),
@@ -999,6 +952,7 @@ async fn poll_wallet_task(
                         "taskId": task_id,
                         "status": "running",
                         "stage": "reconnecting",
+                        "retryAttempt": consecutive_errors,
                         "progress": 0,
                         "pollCount": poll_count,
                         "detail": format!("任务状态响应暂时无法解析：{error}"),
@@ -1031,6 +985,7 @@ async fn poll_wallet_task(
                         "taskId": task_id,
                         "status": "running",
                         "stage": "reconnecting",
+                        "retryAttempt": consecutive_errors,
                         "progress": 0,
                         "pollCount": poll_count,
                         "detail": format!("后台任务状态格式暂时无效：{error}"),
@@ -1926,7 +1881,7 @@ async fn agent_wallet_chat(
                     return Err(WalletTaskPollError::terminal("Agent 请求已取消"));
                 }
                 submit_wallet_task(
-                    &app_handle, &submission_clients, &token, &submission_id, "agent_chat", &payload,
+                    &app_handle, &submission_clients, &token, &submission_id, &request_id, "agent_chat", &payload,
                     || openai_request_cancelled(&cancellations, &request_id),
                 ).await.map_err(WalletTaskPollError::recoverable)?
             };
@@ -3008,8 +2963,8 @@ mod wallet_text_submit_transport_tests {
                 payload.len(), payload
             );
             let (url, certificate, received, server) = tls_origin(response.into_bytes(), Duration::ZERO, true);
-            let result = tauri::async_runtime::block_on(super::lookup_chat_submission(
-                &direct(&certificate), None, &url, "fixture-token", "round-id", || false,
+            let result = tauri::async_runtime::block_on(super::chat_reconnect::recover(
+                &direct(&certificate), None, false, &url, "fixture-token", &json!({"type":"agent_chat","requestId":"round-id"}), &|| false, |_| {}, Duration::ZERO,
             ));
             server.join().unwrap();
             assert!(received.lock().unwrap().starts_with(b"GET /v1/ai/tasks/by-request/agent_chat/round-id HTTP/1.1"));
@@ -3026,7 +2981,7 @@ mod wallet_text_submit_transport_tests {
         let receipt = r#"{"requestId":"round-id","type":"agent_chat","taskId":"original","status":"running"}"#;
         for (statuses, cancelled, expected) in [
             (vec![404, 503, 200], false, "original"),
-            (vec![404, 404, 404], false, "尚无任务记录"),
+            (vec![404; 6], false, "暂时无法确认"),
             (vec![404], true, "取消"),
             (vec![403], false, "403"),
         ] {
@@ -3042,9 +2997,13 @@ mod wallet_text_submit_transport_tests {
                 }
             });
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let result = tauri::async_runtime::block_on(super::lookup_chat_submission(
-                &client, None, &url, "fixture-token", "round-id", || cancelled,
+            let attempts = Mutex::new(Vec::new());
+            let result = tauri::async_runtime::block_on(super::chat_reconnect::recover(
+                &client, None, false, &url, "fixture-token", &json!({"type":"agent_chat","requestId":"round-id"}), &|| cancelled,
+                |n| attempts.lock().unwrap().push(n), Duration::ZERO,
             ));
+            if cancelled { assert!(attempts.lock().unwrap().is_empty()); }
+            if expected == "暂时无法确认" { assert_eq!(*attempts.lock().unwrap(), vec![1, 2, 3, 4, 5]); }
             assert!(match result {
                 Ok((task, false)) => task.task_id == expected,
                 Err(detail) => detail.contains(expected),
@@ -3052,6 +3011,44 @@ mod wallet_text_submit_transport_tests {
             });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn chat_reconnect_replays_identical_missing_task_and_recovers_its_lost_receipt() {
+        let original = body("chat");
+        let expected_body = original.clone();
+        let id = original["requestId"].as_str().unwrap();
+        let accepted = json!({"requestId": id, "type":"agent_chat", "taskId":"one-task", "status":"running"}).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/ai/tasks", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for (index, phase) in ["GET", "POST", "GET", "POST", "GET"].into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().unwrap();
+                let bytes = read_request(&mut socket);
+                let wire = String::from_utf8(bytes).unwrap();
+                let (headers, payload) = wire.split_once("\r\n\r\n").unwrap();
+                assert!(headers.to_lowercase().contains("authorization: bearer fixture-token"));
+                if phase == "POST" {
+                    assert!(headers.starts_with("POST /v1/ai/tasks HTTP"));
+                    assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), expected_body);
+                    // Lose the response both before registration and after it.
+                    continue;
+                }
+                assert!(headers.starts_with("GET /v1/ai/tasks/by-request/agent_chat/same-text-task-receipt HTTP"));
+                let (status, content) = if index == 4 { (200, accepted.as_str()) }
+                    else { (404, r#"{"error":"not_found","message":"任务不存在或已过期"}"#) };
+                write!(socket, "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}", content.len()).unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().retry(reqwest::retry::never()).build().unwrap();
+        let attempts = Mutex::new(Vec::new());
+        let (task, _) = tauri::async_runtime::block_on(super::chat_reconnect::recover(
+            &client, None, false, &url, "fixture-token", &original, &|| false,
+            |n| attempts.lock().unwrap().push(n), Duration::ZERO,
+        )).unwrap();
+        server.join().unwrap();
+        assert_eq!(*attempts.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(task.task_id, "one-task");
     }
 
     fn stalled_proxy(
