@@ -4,6 +4,7 @@ import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCod
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
+import { ChatGlbPreview } from './ChatGlbPreview';
 import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketchCopy';
 import { svgPreviewDataUrl } from '../tools/chatSvgTool';
 import { installChatPluginArchive, isChatPluginArchive } from '../tools/chatPluginDraft';
@@ -15,11 +16,11 @@ import './chatFileAttachment.css';
 const FORMATS: Record<string, string> = {
   exe: 'Windows 应用程序', psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
   zip: '旧版 ZIP 原型包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
-  csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', tgz: 'Harness 插件包',
+  csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', glb: 'GLB 3D 模型', tgz: 'Harness 插件包',
 };
 const ICONS: Record<string, typeof FileText> = {
   exe: FileCode2, sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
-  csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box,
+  csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box, glb: Box,
 };
 const formatBytes = (value?: number) => {
   if (value == null || !Number.isFinite(value) || value < 0) return '';
@@ -50,7 +51,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   const more = useRef<HTMLButtonElement>(null);
   const notesId = useId();
   const extension = file.name.match(/\.([^./\\]+)$/)?.[1]?.toLowerCase();
-  const format = extension === 'sketch' ? 'sketch' : file.format?.toLowerCase() || extension || 'file';
+  const format = extension === 'sketch' || extension === 'glb' ? extension : file.format?.toLowerCase() || extension || 'file';
   const isSketch = format === 'sketch';
   const isPluginDraft = format === 'tgz' && file.id.startsWith('plugin-draft-');
   const canInstall = isPluginDraft && isChatPluginArchive(file);
@@ -63,7 +64,8 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     ...(isSketch && !warnings.includes(SKETCH_EXPORT_LIMITATIONS) ? [sketchInteractionHint] : []),
     ...warnings,
   ])];
-  const info = [FORMATS[format] ?? format.toUpperCase(), file.slideCount ? `${file.slideCount} 页` : '', formatBytes(file.size)].filter(Boolean).join(' · ');
+  const info = [FORMATS[format] ?? format.toUpperCase(), file.revision != null ? `版本 ${file.revision}` : '',
+    file.slideCount ? `${file.slideCount} 页` : '', formatBytes(file.size)].filter(Boolean).join(' · ');
   const closeMenu = useCallback((restoreFocus = true) => { setMenuOpen(false); if (restoreFocus) more.current?.focus({ preventScroll: true }); }, []);
   const closeSvg = useCallback(() => setSvgOpen(false), []);
   useEffect(() => {
@@ -141,6 +143,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}
     {format === '3dm' && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
       path={file.path} previewPath={file.previewPath} conversationId={conversationId} onPreview={onPreviewMedia} />}
+    {format === 'glb' && <ChatGlbPreview key={file.path} file={file} />}
     {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
   </div>;
 }

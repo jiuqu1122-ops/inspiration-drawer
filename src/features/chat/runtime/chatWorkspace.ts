@@ -59,6 +59,7 @@ const referenceMcpTools = new Set([
 export function workspaceAllowsTool(name: string, args: Record<string, unknown> | undefined, permission: WorkspacePermission) {
   if (permission === 'full') return true;
   if (name === 'local_computer') return false;
+  if (name === 'create_forma_model') return !args || args.operation === 'read' || (permission === 'workspace' && args.operation === 'build');
   if (/^mcp__/.test(name)) return referenceMcpTools.has(name);
   if (isDshInstalledPluginTool(name)) return permission === 'workspace' && !isDshPluginManagementTool(name);
   if (name === 'local_project') return !args || ['list', 'read', ...(permission === 'workspace' ? ['mkdir', 'write', 'replace', 'insert', 'run'] : [])].includes(String(args.operation));

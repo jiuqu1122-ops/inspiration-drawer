@@ -647,6 +647,21 @@ describe('DSH transient Rhino observation images', () => {
     expect(JSON.stringify(ipc.onRound.mock.calls)).not.toContain('data:image/');
   });
 
+  it.each([
+    ['read operation', { operation: 'read', modelId: 'p' }, {}, png],
+    ['different model', { operation: 'build', modelId: 'q', expectedRevision: 1 }, {}, png],
+    ['wrong revision', { operation: 'build', modelId: 'p', expectedRevision: 2 }, {}, png],
+    ['reused receipt', { operation: 'build', modelId: 'p', expectedRevision: 1 }, { reusedCompletedReceipt: true }, png],
+    ['JPEG', { operation: 'build', modelId: 'p', expectedRevision: 1 }, {}, jpeg],
+  ] as const)('rejects Forma preview with %s', async (_label, args, extra, image) => {
+    const ipc = simulatedIpc(), call = { ...capture, name: 'create_forma_model', arguments: JSON.stringify(args) };
+    ipc.onTool.mockResolvedValueOnce({ output: { source: 'forma-model', operation: 'build', modelId: 'p', revision: 2, imageCount: 1, ...extra },
+      isError: false, observationImages: [image] });
+    const turn = start(ipc, call); sendTool(ipc, call);
+    await expect(turn).rejects.toThrow(/Forma build receipt|image type/);
+    expect(ipc.reply).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('only forwards Blender pixels with a matching render receipt (%s)', async valid => {
     const ipc = simulatedIpc();
     const call = { ...capture, name: 'blender_review_render' };

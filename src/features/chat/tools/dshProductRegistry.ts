@@ -6,6 +6,7 @@ import { getRhinoNativeTool, rhinoToolDefinitions } from '../../rhino/rhinoProto
 import { isDiscoveredComputerTool, isDiscoveredProjectRunner, isHarnessMcpTool, LOCAL_COMPUTER, validateHarnessLocalTool } from './chatHarnessTools';
 import { CHAT_TASK_PLAN_TOOL } from './chatTaskPlan';
 import { CHAT_TOOL_DEFINITIONS } from './chatToolDefinitions';
+import { FORMA_MODEL, formaModelTool, formaWorkflow } from './chatFormaModel';
 import { dshDrawerActions, isDshCanvasLinkAction } from './dshDrawerActions';
 import { isDiscoveredDshPluginTool } from './dshInstalledPlugins';
 
@@ -16,6 +17,7 @@ export type DshProductToolDefinition = (typeof CHAT_TOOL_DEFINITIONS)[number];
 export const DSH_PRODUCT_TOOL_GROUPS = {
   web: ['web_search', 'collect_web_images'],
   files: ['create_file', 'create_svg'],
+  modeling: [FORMA_MODEL],
   prototypes: ['create_ui_prototype', 'get_ui_prototype', 'animate_ui_prototype'],
   layeredPsd: ['create_layered_psd'],
   assets: ['search_assets'],
@@ -31,6 +33,7 @@ const publicProductNames = new Set<string>(Object.values(DSH_PRODUCT_TOOL_GROUPS
 export interface DshProductCatalogOptions {
   /** Actual executor for this turn, not the type of window displaying it. */
   executionSource: ChatExecutionSource;
+  productProfile?: 'chat' | 'canvas';
   /** Resolved by the host, never taken from tool arguments. Planning can only narrow it. */
   permission: WorkspacePermission;
   planning?: boolean;
@@ -58,6 +61,7 @@ export function productToolInstructions(offered: ReadonlySet<string>) {
     'Tool availability is not authorization. Respect planning mode, workspace limits, sandbox, billing and required host approvals. A clarification or a task plan is not approval.',
     'Do not substitute another tool to bypass a restriction. Bound Rhino operations must pass the existing document, argument and geometry checks.',
     offered.has('enhance_image') && 'For an uploaded image that needs 高清化, upscaling or sharpening, search for enhance_image and pass its attachmentId when available.',
+    offered.has(FORMA_MODEL) && formaWorkflow,
     'Use actual results to verify the requested deliverables. Do not repeat a successful write or paid action merely to get a receipt; report what is missing if it cannot be verified.',
     offered.has('web_search') && [
       'For web research, use verified page excerpts for claims. Search results without an excerpt are leads.',
@@ -83,6 +87,7 @@ function hasListArgument(tool: DshProductToolDefinition | undefined, name: strin
 }
 
 const localOperations = {
+  [FORMA_MODEL]: ['build', 'read'],
   local_project: ['list', 'read', 'mkdir', 'write', 'replace', 'insert', 'run', 'ssh'],
   desktop_control: ['get_capabilities', 'list_apps', 'list_windows', 'observe', 'list_actions', 'screenshot', 'focus', 'click', 'type', 'press_key'],
 };
@@ -154,6 +159,9 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
     add(tool);
   }
   if (executionSource === 'desktop') {
+    if (conversationId && (options.productProfile === 'chat' || options.productProfile === 'canvas') && capabilities.has(FORMA_MODEL)) {
+      add(formaModelTool(permission === 'read_only'));
+    }
     for (const tool of options.localTools ?? []) {
       if (!isToolDefinition(tool)) continue;
       const scoped = scopedLocalTool(tool, permission, conversationId);
@@ -191,7 +199,7 @@ export function assertDshToolCallOffered(tools: readonly DshProductToolDefinitio
   const offered = tools.find(tool => tool.function.name === name);
   if (!offered || !isRecord(args)) throw new Error('DSH 未提供该工具，或工具参数不是对象。');
   if (name === LOCAL_COMPUTER) { validateHarnessLocalTool(name, args); return; }
-  if (name !== 'local_project' && name !== 'desktop_control') return;
+  if (name !== 'local_project' && name !== 'desktop_control' && name !== FORMA_MODEL) return;
   const properties = offered.function.parameters.properties;
   if (typeof args.operation !== 'string' || !localOperations[name].includes(args.operation) || !isRecord(properties)
     || !isRecord(properties.operation) || !Array.isArray(properties.operation.enum) || !properties.operation.enum.includes(args.operation)
@@ -209,7 +217,6 @@ export interface DshProductRegistryOptions extends Omit<DshProductCatalogOptions
   desktopFileToolsEnabled?: boolean;
   drawerActionsEnabled?: boolean;
   canvasTargetAvailable?: boolean;
-  productProfile?: 'chat' | 'canvas';
   hasPrototypeArtifact?: boolean;
 }
 

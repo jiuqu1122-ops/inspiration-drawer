@@ -7,6 +7,10 @@ mod archive;
 #[cfg(windows)]
 pub(crate) use archive::{prefer_rhino9, render_archive};
 
+#[cfg(windows)]
+#[path = "rhino_headless_revision.rs"]
+mod revision;
+
 #[tauri::command]
 pub async fn rhino_headless_mcp_call(
     app_handle: tauri::AppHandle,
@@ -267,14 +271,16 @@ mod windows_host {
     pub(super) async fn call(app: tauri::AppHandle, conversation: String, workspace: String, tool: String, args: Value, requested_major: Option<u8>) -> Result<Value, String> {
         let valid_id = |value: &str| !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'));
         if !valid_id(&conversation) || !valid_id(&workspace)
-            || !matches!(tool.as_str(), "context" | "inspect" | "build" | "preview" | "export")
+            || !matches!(tool.as_str(), "context" | "inspect" | "build" | "preview" | "export" | "revision")
             || requested_major.is_some_and(|major| !matches!(major, 8 | 9) || tool != "context")
             || !args.is_object() {
             return Err("Rhino 后台请求无效".into());
         }
         let _kernel = KERNEL.lock().await;
         let folder = crate::commands::chat_files::generated_root(&app)?.join(&conversation).join("rhino").join(&workspace);
-        fs::create_dir_all(&folder).map_err(|_| "无法创建 Rhino 模型保存目录".to_owned())?;
+        if tool != "revision" {
+            fs::create_dir_all(&folder).map_err(|_| "无法创建 Rhino 模型保存目录".to_owned())?;
+        }
         let request = serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args}})).map_err(|e|e.to_string())?;
         if request.len() > 64 * 1024 { return Err("Rhino 后台工具参数过大".into()); }
         let binding_path = folder.join("kernel-binding.json");
@@ -297,6 +303,18 @@ mod windows_host {
                     use_standalone(app, bound.major, system, folder, payload).await
                 }
             };
+            if matches!(tool.as_str(), "preview" | "revision") {
+                let roaming = if bound.instance.is_some() {
+                    Some(app.path().data_dir().map_err(|_| "无法确定 Rhino 插件工作目录。")?)
+                } else { None };
+                let checkpoint = super::revision::Checkpoint::bound(
+                    &folder, roaming.as_deref(), &conversation, &workspace, bound.major,
+                );
+                if tool == "revision" {
+                    return Ok(json!({ "headlessRevision": checkpoint.revision().await? }));
+                }
+                return checkpoint.preview(run_bound("preview", args, request)).await;
+            }
             // Older installed plug-ins and workers lack the atomic native guard.
             // Keep both calls under KERNEL and on the same bound workspace.
             if !bound.guarded_remove && tool == "build" && args["operation"] == "remove" && args["requireRemainingPart"] == true {

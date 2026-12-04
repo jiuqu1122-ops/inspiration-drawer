@@ -1,6 +1,6 @@
 [package]
 name = "inspiration-drawer"
-version = "10.1.4"
+version = "10.1.5"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -62,6 +62,7 @@ tauri-plugin-process = "2.3.1"
 tauri-plugin-updater = { version = "2.10.1", default-features = false, features = ["native-tls", "zip"] }
 resvg = "0.45.1"
 data-url = "0.3"
+gltf = { version = "=1.4.1", default-features = false, features = ["names"] }
 
 [dev-dependencies]
 rcgen = "0.13"

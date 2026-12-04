@@ -4,13 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.1.4**
+当前已发布版本：**10.1.5**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.4/Inspiration.Drawer_10.1.4_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.4)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.5/Inspiration.Drawer_10.1.5_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.5)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.5 更新
+
+主页聊天支持用参考图建立 Forma 模型，在消息里旋转查看并继续修改。Rhino 可以在原对话中重新打开工作件，对照多张参考图逐项报告差异。画布聊天也改进了连续生图时的结果接收。[查看 10.1.5 更新说明](docs/releases/10.1.5.md)
 
 ## 10.1.4 更新
 

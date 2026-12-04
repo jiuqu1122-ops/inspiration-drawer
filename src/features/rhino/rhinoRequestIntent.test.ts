@@ -1,7 +1,17 @@
-import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation } from './rhinoRequestIntent';
+import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
+
+it('routes an explicit local Rhino build or reference inspection according to the requested action', () => {
+  const build = '请用本机 Rhino 9 后台建一个毫米单位的工装定位座。';
+  expect(isCanvasRhinoModelingRequest(build)).toBe(true);
+  expect(isRhinoDocumentWriteRequest(build)).toBe(true);
+  expect(isCanvasRhinoModelingRequest('如何用本机 Rhino 9 后台建一个工装定位座？')).toBe(false);
+  expect(requestsRhinoReferenceInspection('用 Rhino 9 对照这三张图，检查搭扣外形。')).toBe(true);
+  expect(requestsRhinoReferenceInspection('怎么用 Rhino 对照参考图检查模型？')).toBe(false);
+  expect(requestsRhinoReferenceInspection('用 Rhino 对照参考图检查外形，然后修改侧面。')).toBe(false);
+});
 
 describe('Canvas Chat Rhino routing', () => {
   it.each([

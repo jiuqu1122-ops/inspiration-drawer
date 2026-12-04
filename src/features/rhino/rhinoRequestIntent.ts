@@ -81,11 +81,13 @@ export const requestsRhinoRemoval = (text: string) =>
   removal.test(rhinoUserRequest(text).replace(negatedRhinoClause, ' '));
 
 export const keepsRhinoGeometryUnchanged = (text: string) =>
+  requestsRhinoReferenceInspection(text) ||
   /(?:不要|不许|不用|无需|不需要|先别|先不|停止|勿|禁止|不能|不允许|(?:^|[，。；;]\s*)别)\s*(?:再|继续)?\s*(?:改动|修改|变更|改变|编辑|重建)\s*(?:现有|当前|原有|任何)?\s*(?:模型|几何|文档|工作件|草稿|对象|零件)|^(?:请\s*)?(?:只|仅)\s*(?:复评|复核|核对|导出|另存)|\b(?:do not|don't|never)\s+(?:change|modify|edit|rebuild)\s+(?:the\s+)?(?:model|geometry|document)|\b(?:review|export) only\b/i.test(rhinoUserRequest(text));
 
 export function requiresRhinoContinuationWrite(text: string) {
   const request = rhinoUserRequest(text);
   return !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRemoval(request)
+    || (isCanvasRhinoModelingRequest(request) && /建模|新建|创建|制作|(?:做|建).{0,12}模型|\b(?:build|create|make|model this)\b/i.test(request.replace(negatedRhinoClause, ' ')))
     || /修正|修复|调整|修改|编辑|重做|重建|替换|添加|新增|补上|\b(?:fix|adjust|modify|edit|redo|rebuild|replace|add)\b/i
       .test(request.replace(negatedRhinoClause, ' ')));
 }
@@ -126,6 +128,18 @@ export function namesRhinoTarget(text: string) {
   return /\brhino(?:ceros)?(?:\s*[89])?\b|\brhin\s*[89]\b|犀牛|\bgrasshopper\b/i.test(request);
 }
 
+/** An explicit comparison of reference views with a Rhino workpiece is a native read. */
+export function requestsRhinoReferenceInspection(text: string) {
+  const request = rhinoUserRequest(text);
+  return namesRhinoTarget(request) && !blocksRhinoModeling(request) && !questionOrExplanation.test(request)
+    && /参考图|附图|照片|张图|视图|reference (?:views?|images?|photos?)/i.test(request)
+    && /复查|复评|复核|核对|对照|对比|比对|检查|\b(?:compare|inspect|review)\b/i.test(request)
+    && /模型|外形|轮廓|外观|几何|工作件|\b(?:model|geometry|silhouette)\b/i.test(request)
+    && !/(?:建模|创建|重建|改动|修改|调整|修正|修复|导出|另存|\b(?:build|create|modify|fix|export|save)\b)/i.test(request.replace(negatedRhinoClause, ' '));
+}
+
+const directRhinoBuild = /(?:用|在|调用)\s*(?:本地|本机)?\s*(?:rhino(?:ceros)?|犀牛)\s*[89]?\s*(?:后台|里|中)?\s*(?:帮我)?建(?:一)?(?:个|件|块|套|根|座)/i;
+
 export function isCanvasRhinoModelingRequest(text: string, followsModeling = false) {
   if (blocksRhinoModeling(rhinoUserRequest(text))) return false;
   const request = rhinoUserRequest(text).replace(
@@ -139,6 +153,7 @@ export function isCanvasRhinoModelingRequest(text: string, followsModeling = fal
     && !/(?:先.{0,16}建模|建模.{0,12}(?:后|再|然后)|\brhino\b)/i.test(request)) return false;
   if (followsModeling && isRhinoModelingContinuation(request)) return true;
   if (nonCadModel.test(request)) return false;
+  if (!questionOrExplanation.test(request) && directRhinoBuild.test(request)) return true;
   if (!isRhinoDocumentWriteRequest(request)) {
     if (/(?:如何|怎么|为什么|说明|教程|检查|查看|\b(?:how|why|check)\b)/i.test(request)) return false;
     return /先.{0,12}建模.{0,12}(?:再|然后|之后)|(?:建|造)(?:个|一根|一段|一条)\s*(?:圆柱|球体|立方体|长方体|曲线|曲面)/i.test(request)
@@ -181,6 +196,7 @@ export function isRhinoDocumentWriteRequest(text: string) {
   // Preflight stays conservative; questions/analysis are not document mutations.
   if (/(?:如何|怎么|为什么|解释|说明|教程|步骤|分析|查询|查看|读取|列出|检查|\b(?:how|why|explain|describe|list|inspect|analy[sz]e|check)\b)/i.test(request) && !/(?:直接|立即|现在|马上).{0,8}(?:执行|创建|建模|修改|删除)|\b(?:execute|apply)\b/i.test(request)) return false;
   if (!request) return false;
+  if (!questionOrExplanation.test(request) && !nonCadModel.test(request) && directRhinoBuild.test(request)) return true;
   if (isRhinoGeometryOnlyRequest(request)) return true;
 
   const visualOnly = /(?:\b(?:render|rendering|visuali[sz]ation|generate|create|edit)\b.{0,32}\b(?:image|picture|render)\b|(?:\u6e32\u67d3|\u6548\u679c\u56fe|\u751f\u56fe|\u51fa\u56fe|\u751f\u6210.{0,12}(?:\u56fe\u7247|\u56fe\u50cf)))/i.test(request);

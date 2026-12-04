@@ -69,6 +69,7 @@ export type ChatGeneratedFile = {
   name: string;
   path: string;
   previewPath?: string;
+  revision?: string | number;
   format: string;
   mimeType?: string;
   size?: number;
@@ -225,12 +226,13 @@ export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGenerated
 
 export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGeneratedFile[] => {
   if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export',
-    'present', 'office_convert', 'office_recalculate', 'create_dsh_plugin'].includes(call.toolName) || call.status !== 'completed') return [];
+    'present', 'office_convert', 'office_recalculate', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName) || call.status !== 'completed') return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!parsed || typeof parsed !== 'object') return [];
   const files = Array.isArray((parsed as Record<string, unknown>).files)
     ? (parsed as Record<string, unknown>).files as unknown[]
     : [];
+  const revision = call.toolName === 'create_forma_model' ? (parsed as Record<string, unknown>).revision : undefined;
   return files.flatMap((value, index) => {
     if (!value || typeof value !== 'object') return [];
     const file = value as Record<string, unknown>;
@@ -240,7 +242,9 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
       id: String(file.id || (call.id + ':file:' + index)),
       name: String(file.name || 'AI 生成文件'),
       path,
-      previewPath: call.toolName === 'rhino_headless_export' && typeof file.previewPath === 'string' ? file.previewPath : undefined,
+      previewPath: typeof file.previewPath === 'string' && (call.toolName === 'rhino_headless_export'
+        || call.toolName === 'create_forma_model' || /\.glb$/i.test(path)) ? file.previewPath : undefined,
+      revision: typeof revision === 'number' || typeof revision === 'string' ? revision : undefined,
       format: String(file.format || '').trim().toLowerCase(),
       mimeType: String(file.mimeType || '').trim() || undefined,
       size: Number.isFinite(Number(file.size)) ? Number(file.size) : undefined,

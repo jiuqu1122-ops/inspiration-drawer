@@ -100,14 +100,15 @@ mod windows {
         DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK,
     };
-    use winapi::um::winnt::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
+    use winapi::um::winnt::{FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-    fn open(path: &Path, directory: bool) -> std::io::Result<File> {
-        // Deny writes and renames while validating. Opening the reparse point
+    fn open(path: &Path, directory: bool, publish_here: bool) -> std::io::Result<File> {
+        // Always deny renames. A publisher needs write sharing on the immediate
+        // parent for an atomic rename of a child. Opening the reparse point
         // itself ensures even a link installed immediately before this open fails.
         OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(if publish_here { FILE_SHARE_READ | FILE_SHARE_WRITE } else { FILE_SHARE_READ })
             .custom_flags(
                 FILE_FLAG_OPEN_REPARSE_POINT
                     | if directory {
@@ -168,11 +169,11 @@ mod windows {
         Ok(())
     }
 
-    pub(super) fn open_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {
+    pub(super) fn open_directories(path: &Path, create: bool, publish_in: Option<&Path>) -> Result<Vec<File>, String> {
         let absolute = absolute(path)?;
         let mut handles = Vec::new();
         for directory in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let file = match open(directory, true) {
+            let file = match open(directory, true, publish_in == Some(directory)) {
                 Ok(file) => file,
                 Err(error)
                     if create
@@ -184,7 +185,7 @@ mod windows {
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
                         Err(_) => return Err(INVALID_PATH.into()),
                     }
-                    open(directory, true).map_err(|_| INVALID_PATH)?
+                    open(directory, true, publish_in == Some(directory)).map_err(|_| INVALID_PATH)?
                 }
                 Err(_) => return Err(INVALID_PATH.into()),
             };
@@ -201,10 +202,11 @@ mod windows {
         path: &Path,
         limit: u64,
         allow: Option<&dyn Fn(&Path) -> bool>,
+        publish_in: Option<&Path>,
     ) -> Result<Vec<u8>, String> {
         let path = absolute(path)?;
-        let _directories = open_directories(path.parent().ok_or(INVALID_PATH)?, false)?;
-        let file = open(&path, false).map_err(|_| INVALID_PATH)?;
+        let _directories = open_directories(path.parent().ok_or(INVALID_PATH)?, false, publish_in)?;
+        let file = open(&path, false, false).map_err(|_| INVALID_PATH)?;
         check(&file, false)?;
         if let Some(allow) = allow {
             // All ancestors and the ordinary file are pinned against rename here.
@@ -218,9 +220,22 @@ mod windows {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn lock_revision_parent(path: &Path, create: bool) -> Result<Vec<File>, String> {
+    let dir = absolute(path)?;
+    windows::open_directories(&dir, create, Some(&dir))
+}
+
+#[cfg(windows)]
+pub(crate) fn revision_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let path = absolute(path)?;
+    let parent = path.parent().and_then(Path::parent).ok_or(INVALID_PATH)?;
+    windows::snapshot(&path, limit, None, Some(parent))
+}
+
 pub(crate) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {
     #[cfg(windows)]
-    return windows::open_directories(path, create);
+    return windows::open_directories(path, create, None);
     #[cfg(not(windows))]
     {
         let _ = (path, create);
@@ -230,7 +245,7 @@ pub(crate) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, S
 
 pub(crate) fn snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
-    return windows::snapshot(path, limit, None);
+    return windows::snapshot(path, limit, None, None);
     #[cfg(not(windows))]
     {
         let _ = (path, limit);
@@ -244,7 +259,7 @@ pub(super) fn snapshot_where(
     limit: u64,
     allow: &dyn Fn(&Path) -> bool,
 ) -> Result<Vec<u8>, String> {
-    windows::snapshot(path, limit, Some(allow))
+    windows::snapshot(path, limit, Some(allow), None)
 }
 
 #[cfg(windows)]

@@ -801,7 +801,60 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const viewportPixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABbklEQVR4nO3Ru1HEUBREwQ0EC5McCYA0MTEhASIA9iNx9XS66gQwNX35+PzSYJfxBfEAAGgHAEA7AADaAQDQDgCAdgAAtLsB4Pn1TVcGAEA7AADaAQDQDgCAdgAAtAMA4Ofen15+b/y+0wL8ef1pGA4HcNP1J2A4FsDd769rcBSAB69flwEAgE3fX85gHmDz99cyANAG2On9hQwAhAF2fX8VAwAAAAAAAAAAAAAAAAAAAADAfwHsbTB+LoD5f48OsJ/B+LMA5s9dA2APg/FbFwPY1mD8UwDzt64HsAnD+JvLAzxiMH7lSQDuYBg/8YQAVzKM33dygEIAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtdgHQHgEA0A4AgHYAALQDAKAdAADtAABoB2C4bw5WO04KHXTAAAAAAElFTkSuQmCC';
   const shot = { source: 'rhino', documentId: 12, content: 'Current model', transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }] };
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
+  const headlessRevision = 'plugin:9:' + 'a'.repeat(64);
   const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
+
+  it.each([
+    ['desktop', 'complete', false],
+    ['rhino', 'complete', false],
+    ['desktop', 'needs_improvement', false],
+    ['desktop', 'needs_improvement', true],
+  ] as const)('reviews a saved headless model from %s against three references (%s, finish=%s)', async (source, verdict, finishTask) => {
+    const canvas = 'plate-review';
+    const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
+    const part = nativePart('buckle', bodyPart.id, 'Brep');
+    const nativeTools: string[] = [];
+    const transport = h.invoke.getMockImplementation()!;
+    h.invoke.mockImplementation((command, args) => {
+      if (command !== 'rhino_headless_mcp_call') return transport(command, args);
+      expect(args.workspaceId).toBe(workspace);
+      nativeTools.push(args.tool);
+      if (args.tool === 'context' || args.tool === 'inspect') return Promise.resolve({ objects: [part], rhinoVersion: '9.0' });
+      if (args.tool === 'preview') return Promise.resolve({ data: viewportPixels, headlessRevision });
+      if (args.tool === 'revision') return Promise.resolve({ headlessRevision });
+      throw new Error('Unexpected native operation ' + args.tool);
+    });
+    const prepare = (id: string, prompt: string) => prepareBoundRhinoTurn(id, canvas, prompt);
+    const runtime = setup(async ref => 'reference-images/' + ref.id + '.png', {
+      conversationScope: 'desktop', getActiveCanvasId: () => canvas, additionalTools: getRhinoTools,
+      prepareCanvasRhinoTurn: (id, prompt, continuation) => prepareBoundRhinoTurn(id, canvas, prompt, continuation),
+      executeTool: withRhinoTools(executed, canvas),
+    });
+    const conversation = await runtime.newConversation('搭扣外形复查');
+    localStorage.setItem(`rhino-headless-workspace:${conversation.id}:${canvas}`, workspace);
+    const refs = ['front', 'side', 'back'].map(id => ({ id, type: 'image' as const, path: 'C:/fixture/' + id + '.png' }));
+    h.replies.push(
+      call('inspect', {}, 'rhino_native_headless_inspect'),
+      call('viewport', {}, view),
+      async request => {
+        const images = request.messages.flatMap(m => Array.isArray(m.content)
+          ? m.content.filter(part => part.type === 'image_url').map(part => part.image_url.url) : []);
+        expect(images).toEqual([...refs.map(r => 'reference-images/' + r.id + '.png'), inlinePng(viewportPixels)]);
+        return verdict === 'complete' ? pass() : call('compare', {
+          status: verdict, issues: ['俯视参考图多出两个孔。'], correctionPlan: '如需调整，可补充两孔。', blockedReason: '',
+        }, DSH_RHINO_VISUAL_REVIEW_TOOL);
+      },
+      finishTask ? call('finish', { summary: '所有孔位均一致。' }, 'finish_task') : text('已对照三个角度复核搭扣外形。'),
+    );
+    await runtime.sendMessage('用 Rhino 9 对照这三张图，检查搭扣外形。', refs, undefined, undefined, undefined, source, conversation.id, undefined, source === 'rhino' ? prepare : undefined);
+    expect(nativeTools, last()?.content).toEqual(['context', 'inspect', 'preview', 'revision']);
+    expect(last().status, last().content).toBe('completed');
+    expect(last().toolCalls).toContainEqual(expect.objectContaining({ toolName: quality, status: 'completed' }));
+    if (verdict === 'needs_improvement') {
+      expect(last().content).toContain('俯视参考图多出两个孔');
+      expect(last().content).not.toContain('所有孔位均一致');
+    }
+  });
 
   it.each(['complete', 'needs_improvement'] as const)('reopens the same Rhino 9 workspace for the exact recovery and exports after a %s review', async verdict => {
     const canvas = 'zipper-canvas';
@@ -823,7 +876,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         case 'build':
           savedObjects = [part];
           return Promise.resolve({ committed: true, operation: 'box', objects: savedObjects });
-        case 'preview': return Promise.resolve({ data: captures++ === 0 ? viewportPixels : referencePixels });
+        case 'preview': return Promise.resolve({ data: captures++ === 0 ? viewportPixels : referencePixels, headlessRevision });
+        case 'revision': return Promise.resolve({ headlessRevision });
         case 'export': return Promise.resolve({ readback: { verified: true, objects: savedObjects }, files: [file] });
         default: throw new Error(`Unexpected native action: ${args.tool}`);
       }
@@ -881,7 +935,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     expect(prepareCanvasRhinoTurn).toHaveBeenLastCalledWith(conversationId, recovery, { requestedMajor: 9, useExistingWorkspace: true });
     const invocations = kernelCalls.mock.calls.map(([args]) => args);
     expect(invocations.map(args => args.tool), last().content)
-      .toEqual(['context', 'build', 'context', 'preview', 'preview', 'export']);
+      .toEqual(['context', 'build', 'context', 'preview', 'preview', 'revision', 'export']);
     expect(invocations.every(args => args.conversationId === conversationId && args.workspaceId === invocations[0].workspaceId)).toBe(true);
     expect(invocations[2].requestedMajor).toBe(9);
     expect(createVisionAttachmentResolver.mock.calls).toEqual([[{ prepareRemoteReferences: true }], [{ prepareRemoteReferences: true }]]);

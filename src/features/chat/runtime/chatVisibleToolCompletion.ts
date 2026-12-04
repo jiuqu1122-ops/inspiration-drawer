@@ -52,7 +52,7 @@ function deliveryRequestText(text: string) {
 // A terminal prose answer to a delivery request needs evidence regardless of its phrasing.
 // A clarification, example or refusal can stand alone. If the reply separately claims a
 // successful delivery, that claim still needs a receipt.
-function needsReceiptForReply(text: string) {
+export function needsReceiptForReply(text: string) {
   const prose = unquotedText(text).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
   const sentences = prose.split(/(?<=[。！？!?；;\n])|(?<=\.)\s+/).map(s => s.trim()).filter(Boolean);
   const dialogue = (s: string) => discussion.test(s) || /[?？]$/.test(s)

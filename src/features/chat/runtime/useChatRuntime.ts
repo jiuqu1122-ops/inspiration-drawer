@@ -4,7 +4,8 @@ import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReas
 import { walletChargeUsage, mergeChatUsage } from './walletChargeUsage';
 import type { ChatFileContent } from '../attachments/chatFileContent';
 import { invoke } from '@tauri-apps/api/core';
-import { DshPermissionChanged, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
+import { DshPermissionChanged, observationImages as validateObservationImages, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
+import { claimsFormaBuild, conversationFormaModels, formaBuildReceipt, FORMA_MODEL, isFormaBuildRequest, requestedModelEngine } from '../tools/chatFormaModel';
 import { goalProgressTool, goalPrompt } from '../tools/dshGoalProgress';
 import { navigateInChat, openChatBrowserTool } from '../browser/chatOpenLink';
 import { openAppModuleTool, readChatWorkbenchModule, type ChatWorkbenchModule } from '../tools/chatWorkbenchActions';
@@ -31,7 +32,7 @@ import { resolveChatTurnSkills } from '../skills/dshTurnSkills';
 import { chatAgentKnowledgeTool, getTurnKnowledgeFiles, parseKnowledgeQuery, searchChatAgentKnowledge, SEARCH_CHAT_AGENT_KNOWLEDGE } from '../skills/chatAgentKnowledge';
 import { canvasImageRetryAllowsTool, getChatRetryContext, readOnlyRetryTools, type ChatRetryConfirmation, type ChatRetryScope } from './chatRetryPolicy';
 import { GITHUB_SKILL_DISCOVERY_INSTRUCTIONS, isGithubSkillTool, pinGithubSkillForTurn } from '../skills/githubSkillTools';
-import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RhinoHeadlessGeometryError } from '../../rhino/rhinoHeadless';
+import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RhinoHeadlessGeometryError, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
 import { mergeHtmlToolDraft,type HtmlToolDraftState } from '../html/chatHtmlToolDraft';
 import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { geometryFailureReceipt } from '../../rhino/rhinoGeometryRecovery';
@@ -51,7 +52,7 @@ import { GEOMETRY_PREFLIGHT_REJECTION,RhinoGeometryPreflightError,SAFE_PROFILE_T
 import {
   declinesRhinoReference, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isRhinoDocumentWriteRequest,
   isRhinoGeometryOnlyRequest, isRhinoModelingContinuation, keepsRhinoGeometryUnchanged, namesRhinoTarget, requestedRhinoMajor, requestsRhino3dmExport,
-  requestsRhinoModelingReference, rhinoModelingSegment, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation,
+  requestsRhinoModelingReference, requestsRhinoReferenceInspection, rhinoModelingSegment, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation,
 } from '../../rhino/rhinoRequestIntent';
 import { connectDesignMemoryEvents,designMemory } from '../../designMemory/storage';
 import { beginChatDesignSummaryMemory,completeChatDesignSummaryMemory,designMemoryProjectId,rememberExplicitChatDesign } from '../../designMemory/sources';
@@ -128,6 +129,7 @@ groundGeneratedImageCanvasClaim,
 isChatGeneratedImageTool,
 finalizeOrphanedStreamingChatMessage,
 normalizeCompletedRhinoNativeMessage,
+needsReceiptForReply,
 summarizeCompletedVisibleToolCalls,
 } from './chatVisibleToolCompletion';
 import { appendRhinoVisibleProgress, buildWebSearchTurnInstruction, reserveWebSearchBatch } from './chatTurnPolicy';
@@ -1630,6 +1632,17 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }
           await progressQueue;
           let toolResult = routed.result;
+          if (call.toolName === FORMA_MODEL && args.operation === 'build') {
+            const receipt = toolResult as Record<string, unknown>;
+            const observed = { ...receipt, imageCount: 1 };
+            try {
+              const png = await invoke<string>('read_local_image_data_url', { path: receipt.previewPath });
+              observationImages = validateObservationImages([png], FORMA_MODEL, false, observed, args);
+              toolResult = observed;
+            } catch {
+              toolResult = { ...receipt, imageCount: 0, visualReview: '模型已生成，本次无法读取最终 PNG 供视觉自检。' };
+            }
+          }
           if (call.toolName === 'desktop_control' && args.operation === 'screenshot' && toolResult && typeof toolResult === 'object') {
             const { screenshotImage, ...receipt } = toolResult as Record<string, unknown>;
             if (receipt.source !== 'desktop' || receipt.appId !== args.appId || receipt.windowId !== args.windowId
@@ -1863,6 +1876,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let fullPermissionAsked = false;
     let retriedPresentation = false;
     let retriedRhino = false;
+    let retriedForma = false;
     let resumedPluginRepair = false;
     let replayEdits: ChatToolCall | undefined;
     let recoverEmptyPluginReceipt = false;
@@ -1886,6 +1900,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const rhinoTurn = () => ({ conversationId, messageId: assistantMessageId, userText, hasReferenceImage, canRefine,
         referenceReview, resumedRevisionId, calls: [...activeCalls.values()] });
       const history = turnHistory();
+      const productProfile = optionsRef.current.productProfile;
+      const lastAssistant = [...history].reverse().find(m => m.conversationId === conversationId && m.role === 'assistant' && m.id !== assistantMessageId);
+      const modelEngine = requestedModelEngine(userText, lastAssistant);
+      const editingForma = lastAssistant?.toolCalls.some(call => call.toolName === FORMA_MODEL && call.status === 'completed');
+      const formaDemand = executionSource === 'desktop' && !!productProfile && !modelEngine && isFormaBuildRequest(userText, editingForma);
+      const formaDeliveryIssue = (calls: ChatToolCall[], answer: string) => {
+        const attempt = [...calls].reverse().find(c => c.toolName === FORMA_MODEL && parseArguments(c.argumentsJson).operation === 'build');
+        const receipt = attempt && formaBuildReceipt(attempt);
+        if (receipt) {
+          if (receipt.imageCount !== 1) return `已生成 ${receipt.title}（版本 ${receipt.revision}），最终 PNG 未能回传，视觉自检尚未完成。`;
+        } else if ((attempt || formaDemand) && claimsFormaBuild(answer)) {
+          return '本轮没有收到模型构建回执，无法确认已生成或修改 GLB。' + (attempt ? toolFailureReason(attempt) : '');
+        }
+      };
       const rhinoProductDemand = rhino ? productRequest(userText, history) : '';
       const rhinoProductIssue = (calls: ChatToolCall[]) => {
         const issue = rhinoProductDemand ? productCompletionIssue(rhinoProductDemand, calls) : undefined;
@@ -1893,7 +1921,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       const documentGoal = resolveDocumentGoal(userText, history, conversationId, assistantMessageId);
       const presentationText = resolvePresentationTurnText(userText, history);
-      activeRequest.verifyContentBeforeDisplay = !!(rhino || documentGoal || presentationText || isChatFileDeliveryRequest(userText));
+      activeRequest.verifyContentBeforeDisplay = !!(rhino || formaDemand || documentGoal || presentationText || isChatFileDeliveryRequest(userText));
       const deliveryFor = (calls: ChatToolCall[], finalText: string) =>
         calls.some(call => call.toolName === CREATE_DSH_PLUGIN) && !documentGoal && !presentationText
           ? undefined : summarizeCompletedVisibleToolCalls(calls, currentUserText, true, { documentGoal, presentationText, finalText });
@@ -1911,6 +1939,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const local = [...recorded].reverse().find(c => c.toolName === 'finish_task' && c.status === 'completed');
         const localReport = local && parseArguments(local.resultJson || '{}');
         if (localReport?.incomplete === true) return String(localReport.summary);
+        const formaIssue = formaDeliveryIssue(recorded, answer);
+        if (formaIssue) return formaIssue;
         if (projectReviewIncomplete) return projectReviewIncomplete;
         if (!authoredPluginResponse()) {
           if (panelParts.count && !recorded.some(c => c.toolName === CREATE_DSH_PLUGIN)) return '已记录 ' + panelParts.count + ' 段插件界面源码。模型结束时没有提交完整插件包，因此尚未进入保存确认。';
@@ -1936,7 +1966,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const prefs=readWorkspacePreferences(conversationId);
       const permission=retryScope === 'read-only' ? 'read_only' : await resolveWorkspacePermission(conversationId,prefs.planning);
       if (fullPermissionAsked && permission !== 'full') throw new Error('会话权限已更改，任务已停止。');
-      const productProfile = optionsRef.current.productProfile;
       const batchNeedsApproval = permission !== 'full' && !(permission === 'workspace'
         && isCanvasChatImageCall('batch_image_operation', { executionSource, productProfile, canvasId }));
       const pluginAuthoringAvailable = executionSource === 'desktop' && productProfile === 'chat'
@@ -2034,6 +2063,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       const guidance = rhino?.buildDshRhinoProductGuidance(rhinoTurn(), registry.tools);
       let tools = (guidance?.tools ?? registry.tools)
+        .filter(tool => tool.function.name !== FORMA_MODEL || !modelEngine)
         .filter(tool => !readingRetry || retryScope === 'canvas-image' || readOnlyRetryTools.has(tool.function.name) || retryAgentCreation && tool.function.name === 'create_agent')
         .map(deliverySchema);
       if (pluginAuthoringAvailable) tools.push(chatPluginDraftTool, stagePluginPanelTool, testPluginPanelTool);
@@ -2086,7 +2116,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (goalRound) tools.push(goalProgressTool);
       if (localVideoAvailable) tools.push(localVideoTool);
       if (localVideoAvailable) tools.push(projectTerminalTool);
-      if (localVideoAvailable && !rhino && productProfile === 'chat') tools.push(blenderEnvironmentTool, blenderReviewTool);
+      if (localVideoAvailable && !rhino && (productProfile === 'chat' || (productProfile === 'canvas' && modelEngine === 'blender'))) tools.push(blenderEnvironmentTool, blenderReviewTool);
       if (executionSource === 'desktop' && productProfile === 'chat' && !imageRecipe && !readingRetry) {
         tools.push(openChatBrowserTool);
         if (optionsRef.current.openWorkbenchModule && !prefs.planning && !expectedWalletAccount && permission !== 'read_only') {
@@ -2155,6 +2185,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         && !/[?？]\s*$/u.test(answer.trim()) && !receivedSteering.length && !steering.pending.size
         && tools.some(tool => getRhinoNativeTool(tool.function.name, conversationId)?.readOnly === false)
         && [...activeCalls.values()].every(call => call.status === 'completed' && call.toolName === SEARCH_TOOLS);
+      const shouldResumeForma = (answer: string) => formaDemand && !retriedForma && !readingRetry && !prefs.planning
+        && permission !== 'read_only' && !receivedSteering.length && !steering.pending.size && needsReceiptForReply(answer)
+        && (claimsFormaBuild(answer) || /我(?:将|会|这就).{0,20}(?:建模|构建|生成模型)|\bI(?:'ll| will) (?:build|create|model)\b/i.test(answer))
+        && [...activeCalls.values()].every(call => call.status === 'completed' && (call.toolName === SEARCH_TOOLS
+          || (call.toolName === FORMA_MODEL && parseArguments(call.argumentsJson).operation === 'read')));
       const waitingForPresentationAssets = /(?:等下|稍后|待会|等我).{0,16}(?:给|发|补|传)|(?:素材|作品|图片).{0,8}(?:稍后|等下)(?:给|发|传)/.test(userText);
       const shouldResumePresentation = (answer: string) => canDeliverPresentation && !waitingForPresentationAssets && !retriedPresentation
         && !projectReviewIncomplete && !receivedSteering.length && !steering.pending.size
@@ -2195,6 +2230,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         canDeliverPresentation ? '用户要求交付 PowerPoint 文件。优先完成取材和设计，最后检索 create_file 导出。调研先围绕一个读者要做的选择，把主题拆为能查证的比较问题；用 web_search 分别读相关一手正文，再用产品名、技术名或矛盾点追查，标明时间、量纲与适用条件。面向实物、材料、作品或色彩的页面需要视觉证据时，从具体来源页用 collect_web_images 取相应原图，检查回执与主题是否对应，抓图失败改用其他相关来源或可编辑的比例图、结构图。作品集先盘点已有原作视角，等用户补齐素材。把主张、已读来源、对应视觉和可执行判断一起安排到页面，来源页名与完整链接放各自 notes。选最能说明差异的具体案例与数值，不堆术语和通用流程。单图用 canvas 的 imageFrame 排大幅主视觉，多图用 canvasImages 让同类产品或作品细节按相同尺度并排，其余页用可编辑的图表、注解或色样；同一章保持尺度和字体一致。收到文件回执后才能报告已交付。' : '',
         resumedPluginRepair ? '原任务要求交付插件包。沿用当前需求和已有诊断，调用 create_dsh_plugin 提交实际草稿；如有具体阻碍，说明实际原因。' : '',
         retriedRhino ? '上一轮没有执行任何 Rhino 写入。按用户原请求，在已绑定的目标中调用已提供的建模工具，检查实际写入回执再结束。' : '',
+        retriedForma && '本轮尚未执行模型构建。请按用户请求用 create_forma_model 构建模型，检查返回的预览后再交付。',
         retriedPresentation && canDeliverPresentation ? '上一轮只有文字，还缺少文件。继续同一任务，检索实际可用的工具并继续。素材、价格和案例只能采用可核验的来源；若仍缺证据，报告具体缺项，不虚构或声称全部完成。' : '',
         offered.has('derive_workflow') ? '修改已有工作流时，先检索 list_workflows、derive_workflow。用 list_workflows 读取附件 ID、画布节点或模板，并按回执中的 imageOutputs 匹配序号。用 keepImageOutputs 保留指定输出及依赖，用 imageModel 替换保留生图步骤的型号。型号找不到时告知目录实际选项，勿猜测成另一个型号。另存只提交新版模板或画布节点，不会写回原 JSON；只有明确要求运行时才运行。' : '',
         offered.has('collect_web_images') ? '收集真实参考图片时检索 collect_web_images，按实际保存数量提供来源与路径。图片搜索结果不证明品牌、售价或设计工艺，需单独核验。' : '',
@@ -2278,6 +2314,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           .slice(0, 64).map(skill => ({ ...skill, description: skill.description.slice(0, 360), whenToUse: skill.whenToUse?.slice(0, 180) }))) }]
         : [];
       const repairBase = resumedPluginRepair ? currentRejection() : previousRejection;
+      if (offered.has(FORMA_MODEL)) {
+        const models = conversationFormaModels(history, conversationId);
+        if (models.length) productContext.push({ role: 'user', content: '本对话已生成的模型（工具回执数据，可按 ID 读回）：' + JSON.stringify(models) });
+      }
       if (panelParts.count) productContext.push({ role: 'user', content: '本任务已记录插件 ' + panelParts.packageName + ' 的 ' + panelParts.count + ' 段源码。可继续写下一段、按段号替换或提交完整引用。' });
       if (resumedPluginRepair && !repairBase && !splitDraft) productContext.push({ role: 'user',
         content: '上一次尚未收到可保存的插件。优先实现用户明确要求的输入、核心运算与输出，控制实现长度。使用 stage_plugin_panel 分轮写入界面代码并提交完整引用，进入保存确认。' });
@@ -2359,7 +2399,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const c:ChatToolCall={id:`dsh-r${round}-t${ordinal+1}-${createChatId('tool')}`,messageId:assistantMessageId,toolName:p.name,argumentsJson,status:'pending',createdAt:Date.now()};
             activeCalls.set(`${requestId}:${round}:${p.id}`,c);return c;
           });
-          if (calls.some(call => call.toolName === CREATE_DSH_PLUGIN || isChatGeneratedImageTool(call.toolName))) activeRequest.verifyContentBeforeDisplay = true;
+          if (calls.some(call => call.toolName === CREATE_DSH_PLUGIN || call.toolName === FORMA_MODEL || isChatGeneratedImageTool(call.toolName))) activeRequest.verifyContentBeforeDisplay = true;
           const usage=normalizeUsage(receipt.usage);
           // Persist before acknowledging the native/wallet result or beginning an action.
           await Promise.all(calls.map(upsertChatToolCall));check();flushStreamDelta(assistantMessageId);
@@ -2368,7 +2408,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const stageNote = rhino && calls.length ? normalizeVisibleChatText(inspected.visibleText).trim() : '';
           if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
           const isProgress = continuing || ((productProfile === 'chat' || !!rhino) && calls.length > 0);
-          const resume = !continuing && !calls.length && (shouldResumeRhino(receipt.content) || shouldResumePresentation(receipt.content) || shouldResumePlugin(receipt.content));
+          const resume = !continuing && !calls.length && (shouldResumeForma(receipt.content) || shouldResumeRhino(receipt.content) || shouldResumePresentation(receipt.content) || shouldResumePlugin(receipt.content));
           const content = resume || continuing || recovering || inspected.detected ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
@@ -2422,7 +2462,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             assertDshToolCallOffered(tools, frame.name, args);
             if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(roundTools.filter(t => isToolEnabled(t.function.name)), args);
           } catch (error) {
-            if (frame.name !== LOCAL_COMPUTER && frame.name !== SEARCH_TOOLS) throw error;
+            if (frame.name !== LOCAL_COMPUTER && frame.name !== SEARCH_TOOLS && frame.name !== FORMA_MODEL) throw error;
             const output = { error: error instanceof Error ? error.message : String(error), nextStep: '请修正工具参数后继续。' };
             call.status = 'error';
             call.completedAt = Date.now();
@@ -2764,6 +2804,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               throw new Error('结束任务必须是本轮唯一的最后一步，并提供可展示的结果。');
             }
             const previous = [...activeCalls.values()].filter(c => c.id !== call.id);
+            if (batch.some(item => item.name === FORMA_MODEL && parseArguments(item.arguments).operation === 'build')
+              && previous.some(c => formaBuildReceipt(c)?.imageCount === 1)) {
+              const output = { kind: 'awaiting_forma_preview', error: '请在下一轮查看刚返回的模型 PNG，核对后再结束。无需重复构建。' };
+              call.status = 'error';
+              call.completedAt = Date.now();
+              call.resultJson = JSON.stringify(output);
+              await upsertChatToolCall(call);
+              patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+              return { output, isError: true };
+            }
             if (previous.some(c => ['pending', 'running', 'awaiting-approval'].includes(c.status))) throw new Error('仍有工具在执行。');
             const projectCheck = await reviewProject();
             if (projectCheck?.blocked.length) {
@@ -2798,16 +2848,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const assessment = rhino?.assessDshRhinoFinal(rhinoState);
             const videoIssue = videoDeliveryIssue(previous);
             const failure = previous.filter(c => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
+              && !(c.toolName === FORMA_MODEL && (!formaDemand || permission === 'read_only') && !claimsFormaBuild(summary))
+              && !(c.toolName === 'finish_task' && parseArguments(c.resultJson || '{}').kind === 'awaiting_forma_preview')
               && !(authoredPluginResponse() && parseArguments(c.resultJson || '{}').kind === 'detached_plugin_draft') && !isLocalVideoFallback(c) && !isInternalPluginRepair(c) && !isPluginAdaptationPreflight(c) && !isProjectPluginReview(c) &&
               !previous.slice(previous.indexOf(c) + 1).some(next => next.toolName === c.toolName && next.status === 'completed'));
-            const productIssue = rhinoProductIssue(previous);
+            const productIssue = formaDeliveryIssue(previous, summary) || rhinoProductIssue(previous);
             const report = projectReviewIncomplete || productIssue || videoIssue || (assessment && !assessment.canClaimCompleted ? assessment.reason
               : delivery?.incomplete ? delivery.content
               : failure.length ? failure.map(c => {
                 const reason = toolFailureReason(c);
                 return `${getChatToolStepTitle(c.toolName, c.status === 'declined' ? 'cancelled' : c.status)} · ${reason}`;
               }).join('\n').slice(0, 4000)
-              : authoredPluginResponse() ?? groundMediaClaims(summary.trim()));
+              : assessment?.reviewSummary ?? authoredPluginResponse() ?? groundMediaClaims(summary.trim()));
             const visibleReport = report.slice(0, 4000);
             call.status = 'completed';
             call.completedAt = Date.now();
@@ -2821,7 +2873,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             if (call.toolName === rhino.DSH_RHINO_VISUAL_REVIEW_TOOL) {
               const roundCallIds = (callsByRound.get(frame.round)?.toolCalls || [])
                 .map(p => activeCalls.get(`${requestId}:${frame.round}:${p.id}`)!.id);
-              const verdict = rhino.acceptDshRhinoVisualReview(rhinoTurn(), call, { round: frame.round, roundCallIds, delivery: visualDelivery });
+              const turn = rhinoTurn();
+              let verdict = rhino.acceptDshRhinoVisualReview(turn, call, { round: frame.round, roundCallIds, delivery: visualDelivery });
+              if (verdict.accepted) {
+                try {
+                  const { viewportCallId } = verdict.referenceReview;
+                  const view = turn.calls.find(item => item.id === viewportCallId);
+                  await verifyHeadlessReviewRevision(conversationId, parseArguments(view?.resultJson || '{}'), controller.signal);
+                } catch (error) {
+                  const reason = error instanceof Error ? error.message : String(error);
+                  verdict = { accepted: false, reason, receipt: { kind: 'dsh_rhino_guard', dispatched: false, error: reason } };
+                }
+                check();
+              }
               if (verdict.accepted) {
                 Object.assign(call, verdict.call);
                 referenceReview = verdict.referenceReview;
@@ -3083,11 +3147,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const savedPlugin = authoredPluginResponse();
       const incompleteReason = checkFinalContent(result.content);
       if (shouldResumeRhino(result.content)) return 'resume-rhino' as const;
+      if (shouldResumeForma(result.content)) return 'resume-forma' as const;
       if (shouldResumePlugin(result.content)) return 'resume-plugin' as const;
       if (shouldResumePresentation(result.content)) return 'resume-presentation' as const;
       if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
-      patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:mergeChatUsage(m.usage,normalizeUsage(result.usage))},incompleteReason ? 'error' : 'completed'),true);
+      const reviewSummary = rhino?.assessDshRhinoFinal(rhinoTurn()).reviewSummary;
+      patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || reviewSummary || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content)),usage:mergeChatUsage(m.usage,normalizeUsage(result.usage))},incompleteReason ? 'error' : 'completed'),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
     };
     const runUntilSettled = async () => {
@@ -3117,9 +3183,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       resumedPluginRepair = recovery === 'resume-plugin';
       retriedPresentation = recovery === 'resume-presentation';
       retriedRhino = recovery === 'resume-rhino';
+      retriedForma = recovery === 'resume-forma';
       requestId = createChatId('dsh-turn');
       steering.requestId = activeRequest.requestId = requestId;
-      patchThinkingStep(assistantMessageId,recovery,{type:'context',title:retriedRhino ? '继续执行 Rhino 建模' : replayEdits ? '重新提交插件复测修改' : resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
+      patchThinkingStep(assistantMessageId,recovery,{type:'context',title:retriedForma ? '继续本地三维建模' : retriedRhino ? '继续执行 Rhino 建模' : replayEdits ? '重新提交插件复测修改' : resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
       await runPermissionPhase();
     };
     try {
@@ -3393,15 +3460,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let continuation: RhinoContinuation | undefined;
     let inheritedReference: ChatMessage | undefined;
     const desktopChat = optionsRef.current.conversationScope === 'desktop';
+    const chatModeling = !!optionsRef.current.productProfile;
+    const previousAssistant = [...contextHistory].reverse().find(m => m.role === 'assistant' && m.conversationId === conversationId);
+    const modelEngine = requestedModelEngine(userMessage.content, chatModeling ? previousAssistant : undefined);
     let confirmRhinoIntent = false;
     if (!automation && (!freshRetry || freshRetry.scope === 'regenerate') && executionSource === 'desktop' && prepareDesktopRhino) {
       const request = userMessage.content;
       const explicitDocument = selectsOpenRhinoDocument(request);
-      const continuationRequest = isRhinoModelingContinuation(request);
+      const referenceInspection = imageAttachments(userMessage).length > 0 && requestsRhinoReferenceInspection(request);
+      const inheritedRhino = modelEngine === 'rhino' && !requestedModelEngine(request);
+      const continuationRequest = isRhinoModelingContinuation(request) || inheritedRhino;
       let priorRequests: ChatMessage[] = [];
       if (continuationRequest && contextHistory.length) {
         let segmentHistory = contextHistory;
-        let segment = rhinoModelingSegment(segmentHistory, conversationId, desktopChat);
+        let segment = rhinoModelingSegment(segmentHistory, conversationId, desktopChat || chatModeling);
         while (!segment.reachedBoundary) {
           const first = segmentHistory[0];
           const page = await listChatMessages(conversationId, { beforeCreatedAt: first.createdAt, beforeId: first.id, limit: PAGE_SIZE })
@@ -3410,18 +3482,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             && !segmentHistory.some(existing => existing.id === message.id));
           if (!older?.length) break;
           segmentHistory = [...older.sort((a, b) => a.createdAt - b.createdAt), ...segmentHistory];
-          segment = rhinoModelingSegment(segmentHistory, conversationId, desktopChat);
+          segment = rhinoModelingSegment(segmentHistory, conversationId, desktopChat || chatModeling);
           if (!page?.hasMore) break;
         }
         priorRequests = segment.requests;
       }
       const followsModeling = priorRequests.length > 0;
-      const namesRhino = namesRhinoTarget(request);
-      if ((!continuationRequest || followsModeling || namesRhino)
-        && (isCanvasRhinoModelingRequest(request, followsModeling) || (explicitDocument && continuationRequest && namesRhino))
+      const namesRhino = namesRhinoTarget(request) || requestedModelEngine(request) === 'rhino';
+      if ((!chatModeling || namesRhino || explicitDocument || followsModeling) && modelEngine !== 'blender'
+        && (!continuationRequest || followsModeling || namesRhino)
+        && (inheritedRhino || referenceInspection || isCanvasRhinoModelingRequest(request, followsModeling) || requestsRhino3dmExport(request) || (explicitDocument && continuationRequest && namesRhino))
         && await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning) !== 'read_only') {
-        confirmRhinoIntent = !followsModeling && (!desktopChat || !namesRhino);
+        confirmRhinoIntent = !followsModeling && !(chatModeling && namesRhino) && (!desktopChat || !namesRhino);
         prepareCanvasRhino = prepareDesktopRhino;
+        if (referenceInspection && !explicitDocument) continuation = { requestedMajor: requestedRhinoMajor(request), useExistingWorkspace: true };
         if (followsModeling) {
           // Choosing a different current document ends inheritance of the old document's version and references.
           const selection = priorRequests.findIndex(message => selectsOpenRhinoDocument(message.content));
@@ -3672,6 +3746,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (skill.github) pinGithubSkillForTurn({ conversationId, messageId: assistantMessage.id, userText: userMessage.content, executionSource, recentMessages: [] }, skill.id, skill.github.version, skill.instructions.length, Boolean(prepareCanvasRhino));
       }
       let requiredVisionAttachmentIds: Set<string> | undefined;
+      if (executionSource === 'desktop' && chatModeling && !modelEngine && !declinesRhinoReference(userMessage.content)
+        && isFormaBuildRequest(userMessage.content, previousAssistant?.toolCalls.some(c => !!formaBuildReceipt(c)))) {
+        let references = imageSelection.attachments;
+        if (!references.length && (requestsRhinoModelingReference(userMessage.content) || /这张图|这几张图|上张图|上图/.test(userMessage.content))) {
+          const source = visionImages[visionImages.length - 1];
+          if (!source) throw new RequiredChatVisionError('没有收到本次建模的参考图。请附上原图后继续。');
+          references = visionImages.filter(image => image.messageId === source.messageId);
+        }
+        if (references.length) requiredVisionAttachmentIds = new Set(references.map(image => image.id));
+      }
       if (executionSource === 'rhino' && (prepareCanvasRhino || isRhinoGeometryOnlyRequest(userMessage.content))) {
         let references = continuation ? visionImages : visionImages.filter(image => image.messageId === userMessage.id);
         if (requestsRhinoModelingReference(userMessage.content) && references.length === 0) {
@@ -3698,7 +3782,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         resolveFileAttachment: optionsRef.current.resolveFileAttachment,
         onFileAttachmentNotice: optionsRef.current.onNotice,
         // Rhino product reconstruction needs silhouettes and small transitions, not low-detail thumbnails.
-        visionDetail: executionSource === 'rhino' ? 'high' : undefined,
+        visionDetail: executionSource === 'rhino' || requiredVisionAttachmentIds?.size ? 'high' : undefined,
         visionAttachments: visionImages,
         requiredVisionAttachmentIds,
         reusedVisionAttachments: continuation && executionSource === 'rhino'
