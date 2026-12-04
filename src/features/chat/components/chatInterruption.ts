@@ -25,6 +25,14 @@ export function readChatInterruption(content: string) {
   const footer = /(?:^|\r?\n)([^\r\n]+)(?:\r?\n(最后完成的步骤是“[^”\r\n]+”。|停在“[^”\r\n]+”。[^\r\n]*))?$/u.exec(content.trimEnd());
   if (!footer) return;
   const reason = footer[1].replace(/^请求未完成[：:]\s*/u, '');
+  if (/^提交后台任务失败[：:].*peer closed connection.*；按原请求号查询时，后台尚无任务记录[。.]?$/iu.test(reason)) {
+    return {
+      body: [content.slice(0, footer.index).trimEnd(), '提交时连接中断，查询时后台尚无任务记录。', footer[2]].filter(Boolean).join('\n\n'),
+      summary: '连接诊断',
+      detail: footer[1],
+      rejectedBatch: false,
+    };
+  }
   const batch = /^(.+)，本批工具没有执行。$/u.exec(reason);
   const rejectedBatch = !!batch && (batchRejections.has(batch[1])
     || /^(?:模型请求了)?本轮未提供的工具(?:（[\w.:-]+）)?$/u.test(batch[1]));

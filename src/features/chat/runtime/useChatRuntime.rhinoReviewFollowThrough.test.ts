@@ -1,0 +1,165 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { ChatMessage } from '../model/chatTypes';
+import type { DshTurnRequest } from './dshTurnClient';
+import type { DshTestModelResult } from './testSupport/dshTestTransport';
+// @ts-expect-error Node-only installed DSH worker fixture.
+import { createRhinoDshWorkerTransport } from './testSupport/rhinoDshWorker.mjs';
+import { useChatRuntime } from './useChatRuntime';
+import { getRhinoTools, prepareCanvasRhinoTurn, withRhinoTools } from '../../rhino/useRhinoBridge';
+import { DSH_RHINO_VISUAL_REVIEW_TOOL as assess } from '../../rhino/dshRhinoAcceptance';
+import { RHINO_HEADLESS_BUILD_TOOL as build } from '../../rhino/rhinoHeadless';
+import { RHINO_REFERENCE_REVIEW_TOOL as view } from '../../rhino/rhinoProtocol';
+import { RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL as accepted } from '../../rhino/rhinoVisualFidelity';
+import { readRhinoReviewInterruption } from '../components/chatRhinoReviewInterruption';
+import { loadRhinoStepPreviews } from '../storage/rhinoStepPreviews';
+
+const h = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async () => ({ invoke: h.invoke, Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel }));
+vi.mock('@tauri-apps/api/event', () => ({listen: async () => () => {}}));
+vi.mock('react', async original => ({...await original<typeof import('react')>(), useEffect: () => {}, useRef: (current:unknown) => ({current}), useState: (v:unknown) =>
+  [typeof v === 'function' ? v() : v, () => {}], useCallback: (f:unknown) => f, useMemo: (f:() => unknown) => f()}));
+vi.mock('../../designMemory/context', async original => ({...await original<typeof import('../../designMemory/context')>(),
+  recallDesignMemoryForTurn: async () => null, validateDesignMemoryMessages: async () => {}, designMemoryKindsInMessages: () => [], getDesignMemoryTurnReport: () => null}));
+vi.mock('../../designMemory/sources', () => ({rememberExplicitChatDesign: async () => {}, designMemoryProjectId: (id:string) => id,
+  beginChatDesignSummaryMemory: async () => null, completeChatDesignSummaryMemory: async () => {}}));
+
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9ioAAAAASUVORK5CYII=';
+const ref = 'reference-images/mouse.png';
+let seq = 0;
+const tool = (name:string, args:object = {}) => ({content:'', toolCalls:[{id:'call-' + ++seq, name, arguments:JSON.stringify(args)}]});
+const write = (name:string) => tool(build, {operation:'box', name});
+const verdict = (good:boolean) => tool(assess, { status:good ? 'complete' : 'needs_improvement',
+  issues:good ? [] : ['底壳局部穿出','侧键、箭形灯标和细纹尚未还原'], correctionPlan:good ? '' : '调整底壳与侧键间距', blockedReason:'' });
+const final = {content:'全部验收并交付。', toolCalls:[]};
+const truncated = Error('模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。');
+const finish = () => tool('finish_task', {summary:'模型已完成。'});
+type Reply = DshTestModelResult | Error | ((req:DshTurnRequest) => DshTestModelResult | Promise<DshTestModelResult>);
+
+beforeEach(() => {
+  const values = new Map();
+  vi.stubGlobal('localStorage', {getItem:(k:string) => values.get(k) ?? null,setItem:(k:string,v:string) => values.set(k,v)});
+  vi.stubGlobal('window',Object.assign(new EventTarget(),{setTimeout,clearTimeout}));
+  vi.stubGlobal('createImageBitmap', async () => ({width:1,height:1,close() {}}));
+  vi.stubGlobal('document',{ createElement:() => ({ getContext:() => ({drawImage() {},fillRect() {}}),
+    toBlob:(done:BlobCallback) => done(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))],{type:'image/png'})) }) });
+});
+afterEach(() => { vi.unstubAllGlobals(); });
+
+function fixture(replies:Reply[], stale = false) {
+  const requests:DshTurnRequest[] = [], kernel:string[] = [], messages = new Map<string, ChatMessage>();
+  const objects:Array<{id:string; name:string; geometryType:string; valid:boolean; closed:boolean}> = [];
+  const revision = () => 'standalone:9:' + objects.length.toString(16).padStart(64,'0');
+  const transport = createRhinoDshWorkerTransport({
+    async forward(request:DshTurnRequest) {
+      if (request.requestId.startsWith('chat-intent-')) return {content:'specialized',toolCalls:[]};
+      requests.push(request);
+      const reply = replies.shift();
+      if (!reply || reply instanceof Error) throw reply ?? Error('Unexpected extra provider call');
+      return typeof reply === 'function' ? reply(request) : reply;
+    },
+    async fallback(cmd:string, args:Record<string,any>) {
+      if (cmd === 'chat_list_messages') return {messages:[...messages.values()],hasMore:false};
+      if (cmd === 'chat_upsert_message') { messages.set(args.message.id,args.message); return args.message; }
+      if (cmd === 'chat_upsert_tool_call') return args.call;
+      if (cmd === 'chat_upsert_conversation') return args.conversation;
+      if (cmd === 'github_skills_request') return [];
+      if (cmd !== 'rhino_headless_mcp_call') return null;
+      kernel.push(args.tool);
+      switch (args.tool) {
+        case 'context': return {rhinoVersion:'9.0',objects:[...objects]};
+        case 'inspect': return {objects:[...objects]};
+        case 'build':
+          if (args.arguments.operation === 'difference') objects.splice(-2);
+          if (args.arguments.operation === 'subd') objects.pop();
+          objects.push({id:crypto.randomUUID(),name:args.arguments.name,geometryType:args.arguments.operation === 'subd' ? 'SubD' : 'Brep', valid:true,closed:true});
+          return {operation:args.arguments.operation,committed:true,objects:[...objects]};
+        case 'preview': return {headlessRevision:revision(), data:png};
+        case 'revision': return {headlessRevision:stale ? 'standalone:9:' + 'f'.repeat(64) : revision()};
+        case 'export': return {readback:{verified:true,objects:[...objects]},files:[{format:'3dm',path:'C:/fixture/mouse.3dm'}]};
+        default: throw Error('Unexpected kernel tool: ' + args.tool);
+      }
+    },
+  });
+  h.invoke.mockImplementation(transport.invoke);
+  const runtime = useChatRuntime({ model:'fixture', approvalMode:'auto', resolveAttachmentUrl:async () => ref,
+    conversationScope:'desktop',getActiveCanvasId:() => 'canvas-mouse',
+    prepareCanvasRhinoTurn:(id,text,next) => prepareCanvasRhinoTurn(id,'canvas-mouse',text,next),
+    additionalTools:getRhinoTools,executeTool:withRhinoTools(vi.fn(), 'canvas-mouse') });
+  const last = () => [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+  return {requests, kernel, last, stop: () => runtime.stop(last().conversationId),
+    send:() => runtime.sendMessage('帮我调用rhino9建模这个鼠标',[{id:'mouse',type:'image',path:'C:/fixture/mouse.png'}])};
+}
+
+it.each([() => truncated, finish])('reuses only the latest of four captures after a truncated final or premature finish', async stop => {
+  const f = fixture([write('壳'),...Array.from({length:4},()=>tool(view)),stop(), req => {
+    expect(req.tools.map(t => (t.function as {name:string}).name)).toEqual([assess]);
+    expect(JSON.stringify(req.messages)).toContain(ref);
+    expect(JSON.stringify(req.messages)).toContain(png);
+    return verdict(true);
+  },final]);
+  await f.send();
+  expect(f.kernel, f.last()?.content).toEqual(['context','build','preview','preview','preview','preview','revision','export']);
+  expect(f.last().status).toBe('completed');
+});
+
+it('captures the last edit before accepting a fresh review',async () => {
+  const f = fixture([write('底壳'),tool(view),verdict(false),write('侧键'),truncated,tool(view),verdict(true),final]);
+  await f.send();
+  const calls = f.last().toolCalls;
+  expect(f.kernel, f.last().content).toEqual(['context','build','preview','revision','build','preview','revision','export']);
+  expect(calls.filter(c => c.toolName === accepted).map(c => JSON.parse(c.resultJson!).reviewedWriteId))
+    .toEqual(calls.filter(c => c.toolName === build).map(c => c.id));
+});
+
+it('automatically performs one authorized refinement when a premature finish follows a negative assessment',async () => {
+  const f = fixture([write('底壳'),tool(view),verdict(false),finish(),write('侧键'),tool(view),verdict(true),final]);
+  await f.send();
+  expect(f.kernel, f.last().content).toEqual(['context','build','preview','revision','revision','build','preview','revision','export']);
+});
+
+it('preserves the mouse ticket’s r24 SubD and r25 viewport after inspection and the undispatched r28 edit_subd', async () => {
+  const cut = () => tool(build, {operation:'difference',name:'前端缺口'});
+  const skill = (resourcePath:string) => tool('rhino_read_modeling_skill_resource',{resourcePath});
+  const initial = ['loft','loft','loft','loft','loft','box','difference','box','difference','revolve','extrude'];
+  const f = fixture([tool('search_tools',{query:'Rhino'}),skill('references/modeling-methods.md'),
+    ...initial.map((operation,i) => tool(build,{operation,name:'零件' + i})),skill('references/acceptance.md'),
+    tool(view),verdict(false),tool(build,{operation:'extrude',name:'切削体'}),cut(),tool(view),verdict(false),cut(),
+    tool(view),verdict(false),tool(build,{operation:'subd',name:'掌托'}),tool(view),verdict(false),
+    tool('rhino_native_headless_inspect'),tool(build,{operation:'edit_subd',name:'掌托'}),final]);
+  await f.send();
+  const m = f.last(), calls = m.toolCalls;
+  expect(calls, m.content).toHaveLength(28);
+  expect(f.kernel.filter(n => n === 'build')).toHaveLength(14);
+  expect(f.kernel.filter(n => n === 'revision')).toHaveLength(4);
+  expect(f.kernel).not.toContain('export');
+  expect(m.status).toBe('error');
+  expect(JSON.parse(calls[25].resultJson!).reviewedWriteId).toBe(calls[23].id);
+  expect(JSON.parse(calls[27].resultJson!)).toMatchObject({dispatched:false,error:expect.stringContaining('已用完 3 轮自动完善')});
+  expect(m.content).toContain('7 个几何对象');
+  expect(m.content).toContain('底壳局部穿出');
+  expect(m.content).toContain('侧键、箭形灯标和细纹尚未还原');
+  expect(m.content).not.toContain('需要该版本的新视口');
+  // A separately built desktop file in a subsequent message cannot become this turn's revision.
+  const shadow = {...calls[23],id:'other-model',messageId:'next-turn',
+    resultJson:JSON.stringify({operation:'subd',committed:true,objects:Array.from({length:33},() => ({id:crypto.randomUUID(),valid:true,closed:true,geometryType:'SubD',name:'掌托'}))})};
+  const display = readRhinoReviewInterruption({...m,toolCalls:[...calls,shadow]});
+  expect(display?.summary).toBe(m.content);
+  expect(display?.preview?.id).toBe(calls[24].id);
+  expect(await loadRhinoStepPreviews(m.id,calls[24].id)).toHaveLength(1);
+});
+
+it('rejects stale hashes through a fresh capture without certifying or exporting',async () => {
+  const f = fixture([write('壳'),tool(view),truncated,verdict(true),final,tool(view),verdict(true),final],true);
+  await f.send();
+  expect(f.kernel, f.last().content).toEqual(['context','build','preview','revision','preview','revision']);
+  expect(f.last().toolCalls.some(c => c.toolName === accepted)).toBe(false);
+  expect(f.last().content).toContain('工作件或视口已变化');
+  expect(readRhinoReviewInterruption(f.last())?.preview).toBeUndefined();
+});
+
+it('preserves cancellation during the recovery request',async () => {
+  const f = fixture([write('壳'),tool(view),truncated,async () => { await f.stop(); return verdict(true); }]);
+  await f.send();
+  expect(f.kernel, f.last().content).toEqual(['context','build','preview']);
+  expect(f.last().status).toBe('cancelled');
+});

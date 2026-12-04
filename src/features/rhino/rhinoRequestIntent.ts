@@ -26,29 +26,48 @@ function blocksRhinoModeling(request: string) {
 export function rhinoModelingSegment(history: readonly ChatMessage[], conversationId: string, desktop: boolean) {
   const continuations: ChatMessage[] = [];
   let nativeRoute = false;
+  let builtInReply = false;
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index];
     if (message.conversationId !== conversationId) continue;
     if (message.role === 'assistant') {
+      builtInReply ||= message.toolCalls.some(call => call.toolName === 'rhino_native_headless_build' && call.status === 'completed');
       nativeRoute ||= message.thinkingSteps?.some(step => step.id === `${message.id}:thinking:rhino-connection`) === true
         || message.toolCalls.some(call => call.toolName.startsWith('rhino_') && call.status === 'completed');
     }
     if (message.role !== 'user' || message.id.startsWith('chat-user-steering-')) continue;
-    if (isRhinoModelingContinuation(message.content)) {
+    if (isRhinoModelingContinuation(message.content) || requestsRhinoRefinement(message.content)) {
       continuations.push(message);
+      builtInReply = false;
+      nativeRoute = false;
       continue;
     }
-    const modeled = isCanvasRhinoModelingRequest(message.content) && (!desktop || namesRhinoTarget(message.content) || nativeRoute);
+    const request = rhinoUserRequest(message.content);
+    // Older home chats could bind Rhino after a terse image-based build request.
+    const legacyBuild = builtInReply && !blocksRhinoModeling(request) && !questionOrExplanation.test(request)
+      && message.attachments.some(a => a.type === 'image') && /(?:按图|照图|根据.{0,8}图)(?:帮我)?建(?!议)/.test(request);
+    const modeled = legacyBuild || requestsRhinoReferenceInspection(request)
+      || (isCanvasRhinoModelingRequest(request) && (!desktop || namesRhinoTarget(request) || nativeRoute));
     return { reachedBoundary: true, requests: modeled ? [...continuations, message] : [] };
   }
   return { reachedBoundary: false, requests: [] };
 }
 
+export const resumesRhinoTask = (text: string) => /^(?:请\s*)?(?:继续(?:做|吧)?|接着做|continue|go ahead)[！!。.]?$/i.test(rhinoUserRequest(text));
+
+export const requestsRhinoRefinement = (text: string) => /^(?:请\s*)?继续完善(?:一下|吧)?[！!。.]?$/.test(rhinoUserRequest(text));
+
+export const forbidsRhinoExport = (text: string) => {
+  const request = rhinoUserRequest(text);
+  return /(?:不|不必|别)再?(?:导出|另存|交付|保存)/.test(request) || request.match(negatedRhinoClause)
+    ?.some(clause => /导出|另存|交付|保存|\b(?:export|save|deliver)\b/i.test(clause)) === true;
+};
+
 export function isRhinoModelingContinuation(text: string) {
   const request = rhinoUserRequest(text);
   const openingClause = request.split(/[，。；！？,;!?\n]/, 1)[0];
   if (blocksRhinoModeling(request) || questionOrExplanation.test(openingClause)) return false;
-  if (shortContinuation.test(request)) return true;
+  if (shortContinuation.test(request) || resumesRhinoTask(request)) return true;
   const positive = request.replace(negatedRhinoClause, ' ').trim();
   if (nonCadModel.test(positive)) return false;
   const referencesWork = previousWork.test(positive) && cadWork.test(positive);
@@ -86,7 +105,7 @@ export const keepsRhinoGeometryUnchanged = (text: string) =>
 
 export function requiresRhinoContinuationWrite(text: string) {
   const request = rhinoUserRequest(text);
-  return !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRemoval(request)
+  return !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRefinement(request) || requestsRhinoRemoval(request)
     || (isCanvasRhinoModelingRequest(request) && /建模|新建|创建|制作|(?:做|建).{0,12}模型|\b(?:build|create|make|model this)\b/i.test(request.replace(negatedRhinoClause, ' ')))
     || /修正|修复|调整|修改|编辑|重做|重建|替换|添加|新增|补上|\b(?:fix|adjust|modify|edit|redo|rebuild|replace|add)\b/i
       .test(request.replace(negatedRhinoClause, ' ')));
@@ -196,6 +215,7 @@ export function isRhinoDocumentWriteRequest(text: string) {
   // Preflight stays conservative; questions/analysis are not document mutations.
   if (/(?:如何|怎么|为什么|解释|说明|教程|步骤|分析|查询|查看|读取|列出|检查|\b(?:how|why|explain|describe|list|inspect|analy[sz]e|check)\b)/i.test(request) && !/(?:直接|立即|现在|马上).{0,8}(?:执行|创建|建模|修改|删除)|\b(?:execute|apply)\b/i.test(request)) return false;
   if (!request) return false;
+  if (requestsRhinoRefinement(request)) return true;
   if (!questionOrExplanation.test(request) && !nonCadModel.test(request) && directRhinoBuild.test(request)) return true;
   if (isRhinoGeometryOnlyRequest(request)) return true;
 

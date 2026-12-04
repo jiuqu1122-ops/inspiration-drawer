@@ -1322,6 +1322,7 @@ export const ChatView = memo(function ChatView({
         {(inCanvas || inWorkbench) && agentPanelOpen && <ChatAgentPanel key={runtime.activeConversationId} canvas={inCanvas} conversationId={runtime.activeConversationId} skills={skills} selectedSkill={selectedSkill} onClose={() => setAgentPanelOpen(false)} onChange={() => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); }} />}
         {welcome ? <h1 className="chat-workbench-welcome">{inCanvas ? '在画布上聊点什么？' : '今天想做什么？'}</h1> : <ChatMessageList
           messages={visibleMessages}
+          reconnectLabels={runtime.reconnectLabels}
           visible={visible}
           loading={runtime.loading}
           loadingOlder={runtime.loadingOlder}

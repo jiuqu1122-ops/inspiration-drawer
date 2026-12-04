@@ -802,6 +802,218 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const shot = { source: 'rhino', documentId: 12, content: 'Current model', transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }] };
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
   const headlessRevision = 'plugin:9:' + 'a'.repeat(64);
+  it.each(['reviewed', 'early finish', 'export failed', 'review only', 'short build request', 'nine refs', 'ten refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects', 'new topic', 'unbound claim', 'already exported'] as const)(
+    'resumes legacy three-image home Chat on bare 继续 (%s)', async mode => {
+      const canvas = 'home-canvas';
+      const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
+      const objects = [
+        nativePart('S形主体', bodyPart.id, 'Brep'), nativePart('左钢丝弹扣', wingPart.id, 'Brep'),
+        nativePart('右钢丝弹扣', 'c1111111-1111-4111-8111-111111111111', 'Brep'),
+      ];
+      const actions: string[] = [];
+      const file = { id: 'buckle', name: '卡扣.3dm', format: '3dm', path: 'C:/fixture/buckle.3dm' };
+      const transport = h.invoke.getMockImplementation()!;
+      h.invoke.mockImplementation((command, args) => {
+        if (command !== 'rhino_headless_mcp_call') return transport(command, args);
+        expect(args.workspaceId).toBe(workspace);
+        actions.push(args.tool);
+        if (args.tool === 'context' || args.tool === 'inspect') return { objects, rhinoVersion: '9.0' };
+        if (args.tool === 'preview') return { data: viewportPixels, headlessRevision };
+        if (args.tool === 'revision') return { headlessRevision };
+        if (args.tool === 'export') return { readback: { verified: mode !== 'export failed', objects }, files: [file] };
+        throw Error(args.tool);
+      });
+      const resolve = (id: string) => mode === 'unreadable third' && id === 'third' ? ''
+        : mode === 'inline budget' ? 'data:image/png;base64,' + 'A'.repeat(3_000_000)
+        : 'reference-images/' + id + '.png';
+      const runtime = setup(async ref => resolve(ref.id), {
+        productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => canvas,
+        prepareCanvasRhinoTurn: (id, prompt, continuation) => prepareBoundRhinoTurn(id, canvas, prompt, continuation),
+        additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, canvas),
+      });
+      const { id: conversationId } = await runtime.newConversation('卡扣');
+      localStorage.setItem(`rhino-headless-workspace:${conversationId}:${mode === 'other canvas' ? 'old-canvas' : canvas}`, workspace);
+      const original = 'original-user';
+      const ids = ['front', 'side', 'third'];
+      if (['nine refs', 'ten refs', 'inline budget'].includes(mode)) {
+        const count = mode === 'ten refs' ? 10 : 9;
+        while (ids.length < count) ids.push('ref-' + (ids.length + 1));
+      }
+      const attachments = ids.map((id, index) => ({
+        id, messageId: original, type: 'image', path: 'C:/fixture/' + id + '.png', createdAt: 10 + index,
+      }));
+      // Only the storage adapter knows these turns. Legacy receipts predate the viewport revision field.
+      h.messages.set(original, { id: original, conversationId, role: 'user', createdAt: 10, status: 'completed',
+        content: mode === 'short build request' ? '按图建卡扣' : '用 Rhino 9 按图建模这个卡扣', attachments, toolCalls: [] });
+      h.messages.set('interrupted', { id: 'interrupted', conversationId, role: 'assistant', createdAt: 20, status: 'error',
+        content: '缺少当前几何版本的原生验收证据。', attachments: [], toolCalls: [{
+          id: 'old-build', messageId: 'interrupted', toolName: RHINO_HEADLESS_BUILD_TOOL, status: 'completed',
+          argumentsJson: '{"operation":"loft"}', resultJson: JSON.stringify({ committed: true, operation: 'loft', objects: mode === 'different objects' ? objects.slice(0, 2) : objects }), createdAt: 20,
+        }] });
+      if (mode === 'review only') h.messages.set('limit', { id: 'limit', conversationId, role: 'user', createdAt: 30,
+        status: 'completed', content: '只复核刚才的模型，不要导出。', attachments: [], toolCalls: [] });
+      if (mode === 'new topic' || mode === 'unbound claim') h.messages.set('topic', { id: 'topic', conversationId, role: 'user', createdAt: 30,
+        status: 'completed', content: '另一个话题，起草一封邮件', attachments: [], toolCalls: [] });
+      if (mode === 'already exported') h.messages.get('interrupted')!.toolCalls.push({ id: 'old-export', messageId: 'interrupted',
+        toolName: 'rhino_headless_export', status: 'completed', argumentsJson: '{}', createdAt: 22,
+        resultJson: JSON.stringify({ readback: { verified: true, objects }, files: [file] }) });
+      const claim = '没有可核实的文件路径。请查看本条成果附带的 Rhino .3dm。';
+      const images = (req: DshTurnRequest) => req.messages.flatMap(m => Array.isArray(m.content)
+        ? m.content.filter(p => p.type === 'image_url').map(p => p.image_url.url) : []);
+      const refs = attachments.map(a => resolve(a.id));
+      h.replies.push(async req => {
+        expect(images(req)).toEqual(refs);
+        return call('inspect', {}, 'rhino_native_headless_inspect');
+      }, call('viewport', {}, view), async req => {
+        expect(images(req)).toEqual([...refs, inlinePng(viewportPixels)]);
+        return mode === 'early finish' ? call('search', { query: 'rhino' }, 'search_tools') : pass();
+      });
+      if (mode === 'unbound claim') h.replies.length = 0;
+      if (mode === 'early finish') h.replies.push(call('skill', { resourcePath: 'references/acceptance.md' }, RHINO_MODELING_SKILL_RESOURCE_TOOL));
+      h.replies.push(call('finish', { summary: claim }, 'finish_task'));
+      await runtime.sendMessage('继续', [], undefined, undefined, undefined, 'desktop', conversationId);
+      const final = last();
+      if (['ten refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects'].includes(mode)) {
+        expect(final.status).toBe('error');
+        const reason = { 'ten refs': '第 10 张起', 'unreadable third': '第 3 张', 'inline budget': '16 MiB', 'other canvas': '工作区', 'different objects': '对象清单不符' };
+        expect(final.content).toContain(reason[mode as keyof typeof reason]);
+        expect(h.requests).toHaveLength(0);
+        expect(actions).not.toContain('export');
+        return;
+      }
+      if (mode === 'unbound claim') {
+        expect(actions).toEqual([]);
+        expect(final).toMatchObject({ status: 'error', content: '本轮没有可核实的 3DM 交付文件。' });
+        expect(final.toolCalls.find(c => c.toolName === 'finish_task')?.resultJson).toContain('"incomplete":true');
+        return;
+      }
+      if (mode === 'new topic') {
+        expect(actions).toEqual([]);
+        expect(h.requests[0].tools.some((t: {function: {name: string}}) => t.function.name === 'rhino_native_headless_inspect')).toBe(false);
+        return;
+      }
+      const finish = final.toolCalls.find(c => c.toolName === 'finish_task');
+      expect(finish, final.content).toBeDefined();
+      expect(JSON.parse(finish!.resultJson!).summary).not.toContain('本条成果附带');
+      expect(final.content).not.toContain('本条成果附带');
+      const reviewed = mode !== 'early finish';
+      const exporting = reviewed && mode !== 'review only' && mode !== 'already exported';
+      expect(actions, final.content).toEqual(['context', 'inspect', 'preview', ...(reviewed ? ['revision'] : []), ...(exporting ? ['export'] : [])]);
+      expect(final.toolCalls.some(c => c.toolName === 'rhino_headless_export' && c.resultJson?.includes(file.path)))
+        .toBe(exporting && mode !== 'export failed');
+      expect(final.status).toBe(reviewed && mode !== 'export failed' ? 'completed' : 'error');
+      if (exporting && mode !== 'export failed') expect(final.content).toContain(file.path);
+      expect([...h.messages.values()].find(m => m.content === '继续')?.attachments).toEqual([]);
+    });
+
+  it.each(['named mouse', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
+    'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic'] as const)(
+    'routes literal 继续完善 within its original Home Chat workpiece (%s)', async mode => {
+      const canvas = 'mouse-canvas';
+      const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
+      const part = nativePart('外壳', bodyPart.id, 'Brep');
+      const actions: string[] = [];
+      const editsModel = mode === 'named mouse' || mode === 'unnamed workpiece' || mode === 'retain no export';
+      const filePath = 'C:/fixture/refined-mouse.3dm';
+      const transport = h.invoke.getMockImplementation()!;
+      h.invoke.mockImplementation((command, args) => {
+        if (command !== 'rhino_headless_mcp_call') return transport(command, args);
+        expect(args.workspaceId).toBe(workspace);
+        actions.push(args.tool);
+        const revision = actions.includes('build') ? headlessRevision.replace(/a/g, 'b') : headlessRevision;
+        switch (args.tool) {
+          case 'context':
+          case 'inspect': return { objects: mode === 'empty workpiece' ? [] : mode === 'replaced workpiece' ? [wingPart] : [part], rhinoVersion: '9.0' };
+          case 'preview': return { data: actions.includes('build') ? referencePixels : viewportPixels, headlessRevision: revision };
+          case 'revision': return { headlessRevision: revision };
+          case 'build':
+            expect(args.arguments).toMatchObject({ operation: 'move', ids: [part.id] });
+            return { committed: true, operation: 'move', objects: [part] };
+          case 'export': return { readback: { verified: true, objects: [part] }, files: [{ format: '3dm', path: filePath }] };
+          default: throw Error(args.tool);
+        }
+      });
+      const runtime = setup(async ref => 'reference-images/' + ref.id + '.png', {
+        productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => canvas,
+        prepareCanvasRhinoTurn: (id, prompt, continuation) => prepareBoundRhinoTurn(id, canvas, prompt, continuation),
+        additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, canvas),
+      });
+      const { id: conversationId } = await runtime.newConversation('原工作件');
+      const oldId = mode === 'independent chat' ? 'other-chat' : conversationId;
+      localStorage.setItem(`rhino-headless-workspace:${oldId}:${mode === 'different canvas' ? 'other' : canvas}`, workspace);
+      h.messages.set('user-build', { id: 'user-build', conversationId: oldId, role: 'user', createdAt: 10, status: 'completed',
+        content: mode === 'unnamed workpiece' ? '按图建模' : '调用 Rhino 9 帮我建模这个鼠标' + (mode === 'retain no export' ? '，不要导出。' : ''),
+        attachments: [{ id: 'shape', messageId: 'user-build', type: 'image', path: 'C:/fixture/shape.png', createdAt: 10 }], toolCalls: [] });
+      h.messages.set('old-model', { id: 'old-model', conversationId: oldId, role: 'assistant', createdAt: 20, status: 'error',
+        content: '缺少验收证据。', attachments: [], toolCalls: [{ id: 'body', messageId: 'old-model', toolName: RHINO_HEADLESS_BUILD_TOOL,
+          createdAt: 20, status: 'completed', argumentsJson: '{"operation":"loft"}',
+          resultJson: JSON.stringify({ committed: true, operation: 'loft', objects: [part] }) }] });
+      if (mode === 'neutral retry' || mode === 'review only' || mode === 'new topic') {
+        h.messages.set('follow-up', { id: 'follow-up', conversationId, role: 'user', createdAt: 30, status: 'completed',
+          content: mode === 'neutral retry' ? '继续完善' : mode === 'review only' ? '只复核刚才的模型，不要导出。' : '帮我润色邮件',
+          attachments: [], toolCalls: [] });
+        // A desktop file from the old client cannot fulfill the requested native geometry edit.
+        if (mode === 'neutral retry') h.messages.set('misrouted', { id: 'misrouted', conversationId, role: 'assistant', createdAt: 40,
+          status: 'completed', content: '桌面另存好了。', attachments: [], toolCalls: [{ id: 'external', messageId: 'misrouted',
+            toolName: 'local_project', status: 'completed', createdAt: 40, argumentsJson: '{}', resultJson: '{"path":"Desktop/other.3dm"}' }] });
+      }
+      const separate = mode === 'independent chat' || mode === 'new topic';
+      const write = call('edit', { operation: 'move', ids: [part.id], x: 1, y: 0, z: 0 }, RHINO_HEADLESS_BUILD_TOOL);
+      if (separate) h.replies.push(text('请说明要完善的内容。'));
+      else if (mode === 'review only') h.replies.push(write);
+      else {
+        h.replies.push(call('inspect', {}, 'rhino_native_headless_inspect'), call('capture', {}, view));
+        if (editsModel) h.replies.push(improve(), write, call('recapture', {}, view));
+        h.replies.push(pass());
+      }
+      h.replies.push(call('finish', { summary: '请查看本条成果附带的 Rhino .3dm。' }, 'finish_task'));
+      await runtime.sendMessage(mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
+        [], undefined, undefined, undefined, 'desktop', conversationId);
+      const final = last();
+      if (separate) {
+        expect(actions).toEqual([]);
+        expect(h.requests[0].tools.some((t: {function: {name: string}}) => t.function.name === RHINO_HEADLESS_BUILD_TOOL)).toBe(false);
+      } else if (mode === 'empty workpiece' || mode === 'replaced workpiece' || mode === 'different canvas') {
+        expect(h.requests).toHaveLength(0);
+        expect(final.status).toBe('error');
+        expect(actions).toEqual(mode === 'different canvas' ? [] : ['context']);
+      } else {
+        expect(actions[0], final.content).toBe('context');
+        const tools = h.requests.flatMap(r => r.tools.map((t: {function: {name: string}}) => t.function.name));
+        expect(tools).toContain(RHINO_HEADLESS_BUILD_TOOL);
+        expect(tools).not.toContain('local_project');
+        expect(tools).not.toContain('desktop_control');
+        if (editsModel) {
+          const exportActions = mode === 'retain no export' ? [] : ['export'];
+          expect(actions, final.content).toEqual(['context', 'inspect', 'preview', 'revision', 'build', 'preview', 'revision', ...exportActions]);
+          expect(final.status).toBe('completed');
+          expect(final.content.includes(filePath)).toBe(exportActions.length > 0);
+        } else {
+          expect(actions).not.toContain('build');
+          expect(actions).not.toContain('export');
+          expect(final.status).toBe('error');
+          expect(final.content).toMatch(mode === 'review only' ? /复评|复核/ : /几何修改/);
+        }
+      }
+    });
+
+  it.each(['edit', 'unverified edit', 'review only'] as const)('resumes a bound open Rhino document in Home Chat (%s)', async mode => {
+    const prepare = vi.fn(async () => ({ context: '{"documentId":12}', documentName: 'Mouse.3dm', release: vi.fn() }));
+    const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn: prepare });
+    const { id: conversationId } = await runtime.newConversation('鼠标');
+    h.messages.set('start', { id: 'start', conversationId, role: 'user', content: '在当前 Rhino 文档建模这个鼠标',
+      createdAt: 10, status: 'completed', attachments: [], toolCalls: [] });
+    if (mode === 'review only') h.messages.set('limit', { id: 'limit', conversationId, role: 'user',
+      content: '只复核刚才的模型，不要导出。', createdAt: 20, status: 'completed', attachments: [], toolCalls: [] });
+    executed.mockResolvedValue(writeReceipt);
+    if (mode !== 'unverified edit') h.replies.push(call('edit', { script: 'refine_existing_body()' }, python));
+    h.replies.push(call('finish', { summary: '已完善。' }, 'finish_task'));
+    await runtime.sendMessage(mode === 'review only' ? '继续' : '继续完善', [], undefined, undefined, undefined, 'desktop', conversationId);
+    expect(prepare).toHaveBeenCalledWith(conversationId, expect.any(String), expect.objectContaining({ useExistingWorkspace: true }));
+    expect(executed).toHaveBeenCalledTimes(mode === 'edit' ? 1 : 0);
+    expect(last().status, last().content).toBe(mode === 'edit' ? 'completed' : 'error');
+  });
+
   const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
 
   it.each([

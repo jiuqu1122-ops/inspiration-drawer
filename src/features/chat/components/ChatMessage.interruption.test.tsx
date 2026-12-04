@@ -63,6 +63,19 @@ describe('interrupted chat reply presentation', () => {
     expect(html).not.toContain('chat-message__status');
   });
 
+  it('folds only the recorded submission disconnect and lookup miss, preserving the retry action', () => {
+    const diagnostic = '请求未完成：提交后台任务失败：自动代理线路 peer closed connection without sending TLS close_notify；按原请求号查询时，后台尚无任务记录';
+    const [body, details] = renderToStaticMarkup(<ChatMessage message={errorReply('中途进展。\n' + diagnostic)} onRetry={() => {}} />)
+      .split('<details class="chat-message__status">');
+    expect(body).toContain('中途进展。');
+    expect(body).toContain('提交时连接中断，查询时后台尚无任务记录。');
+    expect(body).not.toContain('peer closed');
+    expect(details).toContain(diagnostic);
+    expect(details).toContain('重新生成');
+    expect(body + details).not.toMatch(/5 次|[1-5]\/5/);
+    expect(render(errorReply(diagnostic.replace('peer closed connection', 'HTTP 403')))).not.toContain('连接诊断');
+  });
+
   it('keeps a blocked step and its next action outside the technical details', () => {
     const action = '停在“保存文件”。请先选择一个可写目录。';
     const [body, detail] = render(errorReply(timeout + '\n' + action)).split('<details class="chat-message__status">');

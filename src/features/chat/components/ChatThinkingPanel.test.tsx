@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
 import { createStreamingAssistantState, finalizeChatMessageState, upsertChatThinkingStep } from '../runtime/chatThinkingRuntime';
-import { ChatThinkingDetails, ChatThinkingPanel } from './ChatThinkingPanel';
+import { ChatThinkingDetails, ChatThinkingPanel, DrawerChatStatusPhrases } from './ChatThinkingPanel';
 
 const message = (): ChatMessage => createStreamingAssistantState({
   id: 'assistant-1',
@@ -21,6 +21,21 @@ describe('ChatThinkingPanel', () => {
     expect(html).toContain('正在思考');
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('正在分析问题');
+  });
+
+  it('announces the live attempt in the collapsed trace even with custom wait phrases, and retires it on completion', () => {
+    const active = { ...message(), dshTurnId: 'dsh-turn-fixture' };
+    const label = '正在重新连接 · 2/5';
+    const render = (current: ChatMessage) => renderToStaticMarkup(
+      <DrawerChatStatusPhrases.Provider value={['自定义等待提示']}>
+        <ChatThinkingPanel message={current} reconnectLabel={label} />
+      </DrawerChatStatusPhrases.Provider>,
+    );
+    const live = render(active);
+    expect(live).toContain('role="status" aria-live="polite" aria-atomic="true">' + label);
+    expect(live).toContain('class="chat-trace__title" title="' + label + '">' + label);
+    expect(live).not.toContain('自定义等待提示');
+    expect(render(finalizeChatMessageState(active, 'completed'))).not.toContain(label);
   });
 
   it('keeps elapsed time visible while the image tool is running and when it finishes', () => {

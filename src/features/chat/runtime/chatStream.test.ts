@@ -71,6 +71,15 @@ describe('Chat request recovery', () => {
     expect(publicModelFailure('provider_stream_interrupted')).toContain('传输中断');
   });
 
+  it.each([
+    '已尝试重新连接 5 次，后台仍未收到本次请求。网络恢复后可继续。',
+    '已尝试重新连接 5 次，暂时无法确认后台是否收到本次请求。',
+  ])('does not initiate another transport cycle after native submission exhaustion', async reason => {
+    invoke.mockRejectedValueOnce(reason);
+    await expect(requestChatCompletion({ requestId: 'request-2', messages: [], tools: [] })).rejects.toThrow(reason);
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
   it('does not retry permanent request errors', async () => {
     invoke.mockRejectedValueOnce(new Error('HTTP 401 unauthorized'));
     await expect(requestChatCompletion({

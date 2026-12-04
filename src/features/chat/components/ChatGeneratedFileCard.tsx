@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 import { ChatGlbPreview } from './ChatGlbPreview';
+import { formaExportFormats, formaExportRevision, saveFormaModelAs, type FormaExportFormat } from './saveFormaModelAs';
 import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketchCopy';
 import { svgPreviewDataUrl } from '../tools/chatSvgTool';
 import { installChatPluginArchive, isChatPluginArchive } from '../tools/chatPluginDraft';
@@ -30,7 +31,6 @@ const formatBytes = (value?: number) => {
 };
 const sketchImport = '将 .sketch 文件拖入 Figma 文件列表即可导入，无需安装插件。';
 const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
-const noop = () => {};
 type Action = 'open' | 'save' | 'folder' | 'install';
 
 export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia }: {
@@ -42,16 +42,18 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
 }) {
   const [busy, setBusy] = useState<Action | null>(null);
   const locked = useRef(false);
-  const [saved, setSaved] = useState(false);
+  const [savedPath, setSavedPath] = useState<string>();
   const [installation, setInstallation] = useState<string>();
   const [error, setError] = useState('');
   const [svgOpen, setSvgOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [formatsOpen, setFormatsOpen] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
   const notesId = useId();
   const extension = file.name.match(/\.([^./\\]+)$/)?.[1]?.toLowerCase();
   const format = extension === 'sketch' || extension === 'glb' ? extension : file.format?.toLowerCase() || extension || 'file';
+  const formaRevision = format === 'glb' ? formaExportRevision(file, conversationId) : undefined;
   const isSketch = format === 'sketch';
   const isPluginDraft = format === 'tgz' && file.id.startsWith('plugin-draft-');
   const canInstall = isPluginDraft && isChatPluginArchive(file);
@@ -66,25 +68,31 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   ])];
   const info = [FORMATS[format] ?? format.toUpperCase(), file.revision != null ? `版本 ${file.revision}` : '',
     file.slideCount ? `${file.slideCount} 页` : '', formatBytes(file.size)].filter(Boolean).join(' · ');
-  const closeMenu = useCallback((restoreFocus = true) => { setMenuOpen(false); if (restoreFocus) more.current?.focus({ preventScroll: true }); }, []);
+  const closeMenu = useCallback((restoreFocus = true) => {
+    setMenuOpen(false);
+    setFormatsOpen(false);
+    if (restoreFocus) more.current?.focus({ preventScroll: true });
+  }, []);
   const closeSvg = useCallback(() => setSvgOpen(false), []);
   useEffect(() => {
-    if (!saved) return;
-    const timer = window.setTimeout(() => setSaved(false), 2000);
+    if (!savedPath) return;
+    const timer = window.setTimeout(() => setSavedPath(undefined), 2000);
     return () => window.clearTimeout(timer);
-  }, [saved]);
+  }, [savedPath]);
 
-  const run = async (action: Action) => {
+  const run = async (action: Action | FormaExportFormat) => {
     if (locked.current) return;
-    locked.current = true; setBusy(action); setSaved(false); setError('');
+    locked.current = true; setBusy(typeof action === 'string' ? action : 'save'); setSavedPath(undefined); setError('');
     try {
-      if (action === 'install') {
+      if (typeof action !== 'string') {
+        if (formaRevision) setSavedPath(await saveFormaModelAs(formaRevision, file.name, action) ?? undefined);
+      } else if (action === 'install') {
         const outcome = await installChatPluginArchive(file);
         if (outcome.installed) setInstallation(outcome.message);
         else setError(outcome.message);
       } else if (action === 'save') {
         const destination = await save({ defaultPath: file.name, filters: [{ name: FORMATS[format] ?? format.toUpperCase(), extensions: [format] }] });
-        if (destination) { await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination }); setSaved(true); }
+        if (destination) { await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination }); setSavedPath(destination); }
       } else { await invoke(action === 'folder' ? 'show_in_folder' : 'open_file', { path: file.path }); }
     } catch (reason) { setError(String(reason || '文件操作失败')); }
     finally { locked.current = false; setBusy(null); }
@@ -109,7 +117,8 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     items.push({ label: '打开压缩包', icon: <ExternalLink />, action: menuAction(() => void run('open')) });
   }
   else {
-    if (!isSketch || preview) items.push({ label: '另存为…', icon: <Download />, action: menuAction(() => void run('save')) });
+    if (formaRevision) items.push({ label: '另存为…', icon: <Download />, submenu: true, action: () => setFormatsOpen(true) });
+    else if (!isSketch || preview) items.push({ label: '另存为…', icon: <Download />, action: menuAction(() => void run('save')) });
     items.push({ label: '定位文件', icon: <FolderOpen />, action: menuAction(() => void run('folder')) });
   }
 
@@ -129,15 +138,19 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
         <PrimaryIcon size={15} className={busy ? 'chat-spin' : undefined} aria-hidden="true" /><span>{primaryLabel}</span>
       </button>
       <button type="button" ref={more} className="chat-file-attachment__more" aria-label="更多文件操作" title="更多文件操作"
-        aria-haspopup="menu" aria-expanded={menuOpen} disabled={!!busy} onClick={() => setMenuOpen(!menuOpen)}
+        aria-haspopup="menu" aria-expanded={menuOpen} disabled={!!busy} onClick={() => menuOpen ? closeMenu(false) : setMenuOpen(true)}
         onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); setMenuOpen(true); } }}><Ellipsis size={17} aria-hidden="true" /></button>
     </div>
-    {menuOpen && more.current && <ChatHistoryPopover anchor={more.current} label="文件操作" align="end" items={items} onClose={closeMenu} onBack={noop} />}
+    {menuOpen && more.current && <ChatHistoryPopover anchor={more.current} label="文件操作" align="end" items={items} onClose={closeMenu}
+      onBack={() => setFormatsOpen(false)} submenu={formaRevision && formatsOpen ? { label: '另存为…', items: formaExportFormats.map(option => ({
+        label: `${option.name}（${option.extensions.map(ext => '.' + ext).join(' / ')}）`, action: menuAction(() => void run(option)),
+      })) } : undefined} />}
     {(notes.length > 0) && <div id={notesId} className="chat-file-attachment__notes" hidden={!notesOpen}>
       {notes.map(note => <p key={note}>{note}</p>)}
     </div>}
     {error && <p className="chat-file-attachment__error" role="alert">{error}</p>}
-    {saved && <p className="chat-file-attachment__saved" role="status"><Check size={13} />已保存</p>}
+    {savedPath && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{formaRevision ? '已保存至 ' + savedPath : '已保存'}</p>}
+    {formaRevision && busy === 'save' && <p className="chat-file-attachment__saved" role="status">正在另存为…</p>}
     {busy === 'install' && <p className="chat-file-attachment__saved" role="status">正在安装插件…</p>}
     {installed && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{installed}</p>}
     {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { ChatMessage as Message, ChatToolCall } from '../model/chatTypes';
 import { ChatMessage } from './ChatMessage';
 import { readRhinoReviewInterruption } from './chatRhinoReviewInterruption';
+import { rhinoQualityIncompleteMessage } from '../../rhino/rhinoVisualFidelity';
 
 const reason = '缺少当前几何版本的原生验收证据。';
 const row = (id: string, toolName: string, result: unknown, status: ChatToolCall['status'] = 'completed'): ChatToolCall => ({
@@ -108,5 +109,121 @@ describe('Rhino reference review interruption in the shared message body', () =>
     expect(body).not.toContain('aria-label="任务清单"');
     expect(detail).toContain(reason);
     expect(detail).toContain(claim);
+  });
+});
+
+const writeGate = '当前几何版本尚未通过参考图外观验收，需要本次写入后的视口图像及对应的只读评审。';
+const buildTool = 'rhino_native_headless_build';
+const parts = Array.from({ length: 7 }, (_, i) => ({
+  id: 'ea98203a-93f4-4000-9000-00000000000' + i, valid: true, closed: true, geometryType: i ? 'Brep' : 'SubD',
+}));
+const commit = (id: string) => ({ ...row(id, buildTool, { committed: true, operation: 'subd', objects: parts }),
+  argumentsJson: JSON.stringify({ operation: 'subd' }) });
+const deniedEdit = row('denied', buildTool, { kind: 'dsh_rhino_guard', dispatched: false, error: writeGate }, 'error');
+const newView = { ...view, id: 'after-last-write' };
+const issues = ['底壳在掌托两侧和尾端局部穿出。', '侧键、箭形灯标和细纹尚未还原。'];
+const review = (tool: string, writeId: string, findings: string[]) => row('verdict-' + writeId, tool, {
+  status: 'needs_improvement', issues: findings, correctionPlan: '局部修整', blockedReason: '', reviewedWriteId: writeId,
+});
+const renderWithRetry = (m: Message) => renderToStaticMarkup(<ChatMessage message={m} onRetry={() => {}} />);
+
+describe('interrupted committed headless model in history', () => {
+  it('retains host checkpoint prose and pairs it only with the applicable local viewport', () => {
+    const content = '已保留当前 Rhino 工作模型。最后一次提交含 7 个几何对象，其中 7 个已确认有效且闭合。\n\n当前版本的外观验收仍待完成。';
+    const step = { id: 'reply:thinking:rhino-review-checkpoint', type: 'context' as const, status: 'completed' as const, title: '已保留当前 Rhino 工作模型' };
+    const m = { ...message([commit('old'), view, commit('last'), newView], content), thinkingSteps: [step] };
+    expect(readRhinoReviewInterruption(m)).toMatchObject({ summary: content, preview: newView, committed: true });
+    for (const marker of [{ ...step, id: 'foreign:thinking:rhino-review-checkpoint' }, { ...step, status: 'running' as const }]) {
+      expect(readRhinoReviewInterruption({ ...m, thinkingSteps: [marker] })).toBeUndefined();
+    }
+    const stale = row('stale', guard.toolName, { kind: 'dsh_rhino_guard', dispatched: false, error: '后台 Rhino 工作件或视口已变化，请重新获取四视图并验收。' }, 'error');
+    expect(readRhinoReviewInterruption({ ...m, toolCalls: [...m.toolCalls, stale] })?.preview).toBeUndefined();
+    const unknown = row('unconfirmed', buildTool, { error: '结果未知' }, 'error');
+    expect(readRhinoReviewInterruption({ ...m, toolCalls: [...m.toolCalls, unknown] })).toBeUndefined();
+    expect(readRhinoReviewInterruption({ ...m, status: 'cancelled' })).toBeUndefined();
+  });
+
+  it.each(['rhino_assess_reference_view', 'rhino_reference_fidelity_assessment'])(
+    'uses native commits and the last revision seen by %s despite a denied edit after inspection', tool => {
+      const m = message([commit('first'), view, review(tool, 'first', ['旧问题']), deniedEdit, commit('last'), newView,
+        review(tool, 'last', issues), row('inspect-part', inventory.toolName, { vertices: 48 }), { ...deniedEdit, id: 'final-denial' }], writeGate);
+      const original = structuredClone(m);
+      const report = readRhinoReviewInterruption(m);
+      expect(report?.preview).toBe(newView);
+      const [body, details] = renderWithRetry(m).split('<details class="chat-message__status">');
+      expect(body).toContain('7 个几何对象（7 个有效，7 个闭合）');
+      expect(body).toContain('这次提交的四视图');
+      for (const issue of issues) expect(body).toContain(issue);
+      expect(body).not.toMatch(/旧问题|已导出|验收通过|重新生成/);
+      expect(details).toContain(writeGate);
+      expect(renderWithRetry(m)).not.toContain('重新生成');
+      expect(m).toEqual(original);
+    });
+
+  it('shows the current commit even if its final viewport or local pixels are missing', () => {
+    const previous = [commit('first'), view, review('rhino_assess_reference_view', 'first', ['旧问题'])];
+    for (const calls of [[...previous, commit('next')], [...previous, commit('next'), row('no-pixels', view.toolName, capture)],
+      [...previous, commit('next'), { ...newView, messageId: 'foreign' }]]) {
+      const report = readRhinoReviewInterruption(message(calls, writeGate));
+      expect(report?.summary).toContain('7 个几何对象');
+      expect(report?.summary).not.toContain('旧问题');
+      expect(report?.preview).toBeUndefined();
+    }
+    const stale = '后台 Rhino 工作件或视口已变化，请重新获取四视图并验收。';
+    const rejected = row('stale', guard.toolName, { kind: 'dsh_rhino_guard', dispatched: false, error: stale }, 'error');
+    expect(readRhinoReviewInterruption(message([...previous, rejected], stale))?.preview).toBeUndefined();
+    const wrongRevision = readRhinoReviewInterruption(message([commit('latest'), newView, review(guard.toolName, 'old', issues)], writeGate));
+    expect(wrongRevision?.summary).not.toContain(issues[0]);
+    expect(wrongRevision?.preview).toBeUndefined();
+  });
+
+  it('shows a current refinement-limit guard with the exact verdict, and preserves any independent failure', () => {
+    const reason = '已用完 3 轮自动完善。';
+    const full = rhinoQualityIncompleteMessage({ status: 'needs_improvement', issues, blockedReason: '',
+      correctionPlan: '局部修整', reviewedWriteId: 'last' }, reason);
+    const calls = [commit('last'), newView, review('rhino_reference_fidelity_assessment', 'last', issues),
+      row('denied', buildTool, { kind: 'dsh_rhino_guard', dispatched: false, error: full }, 'error')];
+    const report = readRhinoReviewInterruption(message(calls, full));
+    expect(report?.summary).toContain(reason);
+    expect(report?.summary).toContain(issues[0]);
+    expect(report?.preview).toBe(newView);
+    expect(readRhinoReviewInterruption(message(calls, full + '\n\n文件保存失败。'))).toBeUndefined();
+  });
+
+  it('keeps confirmed geometry when the final capture fails, without substituting a prior image', () => {
+    const error = 'Rhino 插件返回了空的视口图像。';
+    const failed = row('failed-view', view.toolName, { error }, 'error');
+    const calls = [commit('first'), view, commit('last'), failed];
+    const terminal = 'rhino_review_viewport 未完成。具体原因：' + error;
+    const wrapped = ['任务未完成。以下是中途记录，最终状态以工具回执为准。', '已经导出。', terminal, '已执行的工具步骤已保留。'].join('\n\n');
+    for (const content of [terminal, wrapped]) {
+      const report = readRhinoReviewInterruption(message(calls, content));
+      expect(report?.summary).toContain('最后一次视口取景失败');
+      expect(report?.summary).not.toContain('已经导出');
+      expect(report?.preview).toBeUndefined();
+      expect(report?.diagnostic).toContain(error);
+    }
+    expect(readRhinoReviewInterruption(message(calls, '文件保存失败。'))).toBeUndefined();
+    const cancelled = row('cancelled', view.toolName, { error: '已取消', cancelled: true }, 'error');
+    expect(readRhinoReviewInterruption(message([commit('last'), cancelled], '已取消'))).toBeUndefined();
+  });
+
+  it('leaves cancellation, unrelated failures and uncertain writes on their own presentation paths', () => {
+    const base = [commit('last'), newView, deniedEdit];
+    for (const m of [{ ...message(base, writeGate), status: 'cancelled' as const }, message(base, '用户已停止生成。'),
+      message(base, '账户余额不足。'), message([...base, row('other', 'finish_task', { error: 'other' }, 'error')], writeGate),
+      message([...base, row('uncertain', buildTool, { error: '连接中断，写入结果未知' }, 'error')], writeGate),
+      message([...base, row('other', 'local_project', {})], writeGate)]) {
+      expect(readRhinoReviewInterruption(m)).toBeUndefined();
+      expect(renderWithRetry(m)).toContain('重新生成');
+    }
+  });
+
+  it('renders model-reported issues as plain text, including filenames, Markdown and image URLs', () => {
+    const finding = '缺口仍在 ![图](https://example.invalid/x.png) [交付](C:/fake.3dm)';
+    const m = message([commit('last'), newView, review(guard.toolName, 'last', [finding]), deniedEdit], writeGate);
+    const body = renderWithRetry(m).split('<details')[0];
+    expect(body).toContain(finding);
+    expect(body).not.toMatch(/<img|href=|生成文件/);
   });
 });
