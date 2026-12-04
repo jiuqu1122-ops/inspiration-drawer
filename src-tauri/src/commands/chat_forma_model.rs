@@ -1,5 +1,7 @@
 //! Local Forma-Pipe models. A nonempty revision directory is the commit record.
 mod engine;
+mod blend_export;
+pub mod save_as;
 #[path = "../forma_cli_install.rs"]
 mod forma_cli_install;
 
@@ -58,7 +60,7 @@ impl Cancel {
 
 fn normalize_code(input: String) -> Result<String, String> {
     const DEFAULT: &str = "units(\"mm\")\n";
-    if input.trim().is_empty() || input.len() > CODE_LIMIT - DEFAULT.len() || input.contains('\0') {
+    if input.trim().is_empty() || input.len() > CODE_LIMIT || input.contains('\0') {
         return Err("请提供 64 KiB 以内的 Forma-Pipe 几何代码".into());
     }
     // File operations are not part of the accepted language. Strings and
@@ -127,8 +129,10 @@ fn normalize_code(input: String) -> Result<String, String> {
             return Err("请在第一条语句用 units(\"mm\") 声明单位（m/cm/mm/um/in/ft），整份模型使用同一单位。".into());
         }
         Ok(input)
-    } else {
+    } else if input.len() <= CODE_LIMIT - DEFAULT.len() {
         Ok(format!("{DEFAULT}{input}"))
+    } else {
+        Err("补全毫米单位声明后，Forma-Pipe 源码超过 64 KiB。".into())
     }
 }
 

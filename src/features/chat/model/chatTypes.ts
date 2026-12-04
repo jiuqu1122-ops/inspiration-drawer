@@ -69,6 +69,7 @@ export type ChatGeneratedFile = {
   name: string;
   path: string;
   previewPath?: string;
+  modelId?: string;
   revision?: string | number;
   format: string;
   mimeType?: string;
@@ -232,18 +233,21 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
   const files = Array.isArray((parsed as Record<string, unknown>).files)
     ? (parsed as Record<string, unknown>).files as unknown[]
     : [];
-  const revision = call.toolName === 'create_forma_model' ? (parsed as Record<string, unknown>).revision : undefined;
+  const forma = call.toolName === 'create_forma_model' ? parsed as Record<string, unknown> : undefined;
   return files.flatMap((value, index) => {
     if (!value || typeof value !== 'object') return [];
     const file = value as Record<string, unknown>;
     const path = String(file.path || '').trim();
     if (!path) return [];
+    const modelId = forma && (file.modelId ?? forma.modelId);
+    const revision = forma && (file.revision ?? forma.revision);
     return [{
       id: String(file.id || (call.id + ':file:' + index)),
       name: String(file.name || 'AI 生成文件'),
       path,
       previewPath: typeof file.previewPath === 'string' && (call.toolName === 'rhino_headless_export'
         || call.toolName === 'create_forma_model' || /\.glb$/i.test(path)) ? file.previewPath : undefined,
+      modelId: typeof modelId === 'string' ? modelId.trim() || undefined : undefined,
       revision: typeof revision === 'number' || typeof revision === 'string' ? revision : undefined,
       format: String(file.format || '').trim().toLowerCase(),
       mimeType: String(file.mimeType || '').trim() || undefined,

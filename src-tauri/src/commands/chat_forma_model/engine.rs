@@ -1,4 +1,8 @@
 use super::{snapshot, Cancel};
+
+#[cfg(test)]
+#[path = "engine_export_tests.rs"]
+mod export_tests;
 use futures_util::future::{select, try_join3, Either};
 use sha2::{Digest, Sha256};
 use std::{
@@ -139,12 +143,23 @@ async fn capture(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(super) async fn export(
+fn allow_fs(cmd: &mut Command, mode: &str, path: &Path) -> Result<(), String> {
+    // Node interprets '*' as a wildcard even without a shell.
+    if path.to_string_lossy().contains('*') {
+        return Err("Forma 安装或存储路径含通配符".into());
+    }
+    cmd.arg(format!("--allow-fs-{mode}={}", path.display()));
+    Ok(())
+}
+
+async fn run_scene(
     node: &Path,
     entry: &Path,
     stage: &Path,
+    verb: &str,
+    outputs: &[(&str, &str)],
     cancel: &Cancel,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let pkg = entry.parent().and_then(Path::parent).ok_or(INSTALL)?;
     let mut cmd = Command::new(node);
     cmd.env_clear()
@@ -159,20 +174,13 @@ pub(super) async fn export(
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd.arg("--permission");
-    for (mode, path) in [
-        ("read", pkg.to_owned()),
-        ("read", stage.join("scene.forma")),
-        ("write", stage.join("scene.glb")),
-        ("write", stage.join("preview.png")),
-    ] {
-        // Node interprets '*' as a wildcard even without a shell.
-        if path.to_string_lossy().contains('*') {
-            return Err("Forma 安装或存储路径含通配符".into());
-        }
-        cmd.arg(format!("--allow-fs-{mode}={}", path.display()));
+    allow_fs(&mut cmd, "read", pkg)?;
+    allow_fs(&mut cmd, "read", &stage.join("scene.forma"))?;
+    for &(_, name) in outputs {
+        allow_fs(&mut cmd, "write", &stage.join(name))?;
     }
     cmd.arg(entry).args([
-        "eval",
+        verb,
         "--dialect",
         "pipe",
         "--strict",
@@ -180,14 +188,14 @@ pub(super) async fn export(
         "--unit",
         "mm",
         "--json",
-        "--out",
-        "scene.glb",
-        "--render",
-        "preview.png",
-        "--size",
-        "512",
-        "scene.forma",
     ]);
+    for &(flag, name) in outputs {
+        cmd.args([flag, name]);
+        if flag == "--render" {
+            cmd.args(["--size", "512"]);
+        }
+    }
+    cmd.arg("scene.forma");
     let (out, err, status) = execute(cmd, cancel, Duration::from_secs(45)).await?;
     let report: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
     if !status.success() || report["ok"] != true {
@@ -208,8 +216,7 @@ pub(super) async fn export(
         ));
     }
     let parts = report["parts"].as_object().ok_or("Forma 缺少零件报告")?;
-    // Instance-only scenes can have zero named parts. The reachable GLB
-    // mesh check below still requires actual exported geometry.
+    // Instance-only assemblies legitimately have an empty named-parts map.
     if parts.values().any(|p| {
         p["watertight"] != true
             || p["consistent_winding"] != true
@@ -220,16 +227,64 @@ pub(super) async fn export(
     }) {
         return Err("Forma 未生成有效的封闭实体".into());
     }
+    Ok(parts
+        .keys()
+        .filter(|name| !name.starts_with('_'))
+        .cloned()
+        .collect())
+}
+
+pub(super) async fn export(
+    node: &Path,
+    entry: &Path,
+    stage: &Path,
+    cancel: &Cancel,
+) -> Result<(), String> {
+    let names = run_scene(
+        node,
+        entry,
+        stage,
+        "eval",
+        &[("--out", "scene.glb"), ("--render", "preview.png")],
+        cancel,
+    )
+    .await?;
     let glb = snapshot(&stage.join("scene.glb"), 64 << 20)?;
-    super::validate_glb(
-        &glb,
-        parts
-            .keys()
-            .filter(|name| !name.starts_with('_'))
-            .map(String::as_str),
-    )?;
+    super::validate_glb(&glb, names.iter().map(String::as_str))?;
     let png = snapshot(&stage.join("preview.png"), 4 << 20)?;
     super::validate_png(&png)
+}
+
+/// The caller stages validated Forma-Pipe source and resolves the pinned CLI with locate().
+pub(super) async fn export_scene(
+    node: &Path,
+    cli: &Path,
+    stage: &Path,
+    format: &str,
+) -> Result<(), String> {
+    let verb = match format {
+        "step" | "stl" | "obj" | "3mf" => "eval",
+        "svg" => "draw",
+        _ => return Err("不支持的 Forma 场景导出格式".into()),
+    };
+    // The CLI can write output before reporting a strict-mode error. Publish only on success.
+    let pending = tempfile::Builder::new()
+        .prefix(".export-")
+        .suffix(&format!(".{format}"))
+        .tempfile_in(stage)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    let name = pending
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Forma 临时文件名无效")?;
+    run_scene(node, cli, stage, verb, &[("--out", name)], &Cancel(None)).await?;
+    if pending.metadata().map_err(|e| e.to_string())?.len() == 0 {
+        return Err("Forma 导出结果为空".into());
+    }
+    pending
+        .persist(stage.join(format!("export.{format}")))
+        .map_err(|e| e.error.to_string())
 }
 
 async fn execute(
