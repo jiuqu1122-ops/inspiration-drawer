@@ -17,6 +17,8 @@ vi.mock('../../designMemory/context', async original => ({ ...await original<typ
 vi.mock('../../designMemory/sources', () => ({ rememberExplicitChatDesign: vi.fn(async () => {}), designMemoryProjectId: (id: string) => id, beginChatDesignSummaryMemory: vi.fn(async () => null), completeChatDesignSummaryMemory: vi.fn(async () => {}) }));
 import { RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL as quality } from '../../rhino/rhinoVisualFidelity';
 import { useChatRuntime } from './useChatRuntime';
+import * as liveBridge from '../../rhino/useRhinoBridge';
+import * as workspacePermission from './chatWorkspace';
 import { DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoVisualReviewTool } from '../../rhino/dshRhinoAcceptance';
 import { registerRhinoNativeTools, rhinoToolDefinitions, RHINO_REFERENCE_REVIEW_TOOL, type RhinoNativeTool } from '../../rhino/rhinoProtocol';
 import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL } from '../../rhino/rhinoProductModelingKnowledge';
@@ -90,6 +92,55 @@ beforeEach(()=>{
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
+
+describe('delivery from a bound live document', () => {
+ const bind = () => vi.spyOn(liveBridge, 'liveRhinoDeliveryTarget').mockReturnValue({instanceId:'fixture-instance',documentId:12});
+ const nativeCopy = () => {
+   const other = h.invoke.getMockImplementation()!;
+   h.invoke.mockImplementation((command, args) => command === 'rhino_export_live_document'
+     ? {documentId:12,readback:{verified:true,objectCount:1},files:[{format:'3dm',path:'D:/results/body.3dm',name:'Rhino 模型.3dm'}]}
+     : other(command,args));
+ };
+ it('delivers the requested existing model through a single local copy with zero modeling or cloud calls', async () => {
+   bind(); nativeCopy();
+   await setup().sendMessage('给我模型文件',[],undefined,undefined,undefined,'rhino');
+   expect(h.requests).toHaveLength(0);
+   expect(executed).not.toHaveBeenCalled();
+   expect(last().status).toBe('completed');
+   expect(last().toolCalls.map(c=>c.toolName)).toEqual(['rhino_live_document_export']);
+ });
+ it('rejects a file-only request without a write grant before model dispatch', async () => {
+   bind();
+   vi.spyOn(workspacePermission, 'resolveWorkspacePermission').mockResolvedValue('read_only');
+   await setup().sendMessage('给我模型文件',[],undefined,undefined,undefined,'rhino');
+   expect(h.requests).toHaveLength(0);
+   expect(executed).not.toHaveBeenCalled();
+   expect(h.invoke.mock.calls.some(([cmd])=>cmd==='rhino_export_live_document')).toBe(false);
+   expect(last().status).toBe('error');
+ });
+ it('keeps a bound work-in-progress when a subsequent refinement has no confirmed new commit', async () => {
+   bind(); nativeCopy();
+   const runtime = setup();
+   executed.mockResolvedValueOnce({...writeReceipt,instanceId:'fixture-instance'});
+   h.replies.push(call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'完成。',toolCalls:[]});
+   await runtime.sendMessage('帮我建模一个盒子',[],undefined,undefined,undefined,'rhino');
+   const first = last();
+   expect(first.toolCalls.some(c=>c.toolName==='rhino_live_document_export')).toBe(true);
+   h.replies.push(new Error('Rhino refinement interrupted'));
+   await runtime.sendMessage('继续完善',[],undefined,undefined,undefined,'rhino',first.conversationId);
+   const second = last();
+   expect(second.id).not.toBe(first.id);
+   expect(second.content).toContain('本轮修改尚未确认');
+   expect(second.toolCalls.some(c=>c.toolName==='rhino_live_document_export' && JSON.parse(c.resultJson!).draft)).toBe(true);
+ });
+ it('automatically attaches the verified copy after normal modeling without an explicit file request', async () => {
+   bind(); nativeCopy();
+   executed.mockResolvedValueOnce({...writeReceipt, instanceId:'fixture-instance'});
+   h.replies.push(call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'完成。',toolCalls:[]});
+   await setup().sendMessage('按图建模',[{id:'reference',type:'image',path:'fixture.png'}],undefined,undefined,undefined,'rhino');
+   expect(last().toolCalls.filter(c=>c.toolName==='rhino_live_document_export'), JSON.stringify({text:last().content,calls:last().toolCalls.map(c=>[c.toolName,c.status,c.resultJson?.slice(0,550)])})).toHaveLength(1);
+ });
+});
 
 describe('DSH Rhino receipt handoff in the Chat runtime', () => {
  it('continues a modeling request once when the model finishes before calling Rhino', async () => {
@@ -665,6 +716,42 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
  const run=(args:Record<string,unknown>,id='script')=>call(id,args,'rhino_native_run_python');
  const inspect=()=>call('inspect',{},'rhino_native_g1_get_canvas_graph');
  const request=()=>setup().sendMessage('Create the geometry with Python.',[],undefined,undefined,undefined,'rhino');
+ const difference = (operands: string) => [
+  'import Rhino.Geometry as rg',
+  'parts = rg.Brep.CreateBooleanDifference(' + operands + ', tol)',
+  'if not parts or len(parts)!=1: raise Exception("private detail")',
+ ].join('\n');
+ const booleanError = () => confirmedWriteFailure('Traceback (DrawerGeometryStage):\n  File "<drawer-user-script>", line 3\nException: 未保存自由文本。');
+ it.each([true,false])('tries changed Boolean constructions after verified zero-change failures, final repair succeeds=%s',async success=>{
+  const operands = ['body, cutter', 'outer, inner', 'capped_body, extended_cutter', 'joined_outer, closed_inner',
+    'outward_body, oriented_cutter', 'validated_shell, intersecting_cutter'];
+  const scripts = operands.map(difference);
+  const inventory=(id:string)=>call(id,{},'rhino_list_objects');
+  for (const [index,script] of scripts.entries()) {
+   if (index) h.replies.push(inventory('inspect-' + index));
+   h.replies.push(run({script}, 'construct-' + index));
+  }
+  if(success) h.replies.push(inventory('verify'),{content:'已验证盒身。',toolCalls:[]});
+  const inventoryReceipt = {source:'rhino',documentId:12,content:JSON.stringify({documentId:12,objects:[]})};
+  let attempts=0;
+  executed.mockImplementation(async name=>{
+   if(name==='rhino_list_objects')return inventoryReceipt;
+   if(++attempts===scripts.length && success)return writeReceipt;
+   throw booleanError();
+  });
+  await request();
+  expect(attempts).toBe(scripts.length);
+  for(const [index,script] of scripts.entries()){
+   expect(executed).toHaveBeenNthCalledWith(index*2+1,'rhino_native_run_python',{script},expect.anything());
+  }
+  expect(JSON.stringify(h.requests[1].messages)).toContain('valid closed outward solids');
+  expect(last().status).toBe(success?'completed':'error');
+  if(!success){
+   expect(last().content).toContain('布尔差集');
+   expect(last().content).toContain('0 个对象');
+   expect(last().content).not.toMatch(/Traceback|未保存自由文本|private detail/);
+  }
+ });
  it('can inspect and correct a new confirmed mesh failure after verifying an earlier correction', async () => {
   const python = (id: string) => run({ script: id + '()' }, id);
   const graph = (id: string) => call(id, {}, 'rhino_native_g1_get_canvas_graph');
@@ -908,7 +995,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
 
   it.each(['named mouse', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
     'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic',
-    'denied removal', 'lost write receipt', 'saved file only', 'unbound file request'] as const)(
+    'denied removal', 'lost write receipt', 'saved file only', 'accepted current', 'unbound file request'] as const)(
     'routes literal 继续完善 within its original Home Chat workpiece (%s)', async mode => {
       const canvas = 'mouse-canvas';
       const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
@@ -980,11 +1067,17 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         h.replies.push(pass());
       }
       h.replies.push(call('finish', { summary: '请查看本条成果附带的 Rhino .3dm。' }, 'finish_task'));
-      await runtime.sendMessage(mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
+      await runtime.sendMessage(mode === 'accepted current' ? '\u8fd9\u4e2a\u7a0b\u5ea6\u53ef\u4ee5\u4e86\uff0c\u76f4\u63a5\u63d0\u4ea4\u5f53\u524d\u7ed3\u679c' : mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
         : mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
         [], undefined, undefined, undefined, 'desktop', conversationId);
       const final = last();
-      if (mode === 'saved file only') {
+      if (mode === 'accepted current') {
+        expect(h.requests).toHaveLength(0);
+        expect(actions).toEqual(['context','export']);
+        expect(final.status).toBe('completed');
+        const exported=final.toolCalls.find(c=>c.toolName==='rhino_headless_export');
+        expect(JSON.parse(exported!.resultJson!)).toMatchObject({acceptedByUser:true,readback:{verified:true}});
+      } else if (mode === 'saved file only') {
         expect(h.requests).toHaveLength(0);
         expect(actions).toEqual(['context', 'export']);
         expect(final.status).toBe('completed');
@@ -1289,7 +1382,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模，加强筋和外壳一体，机械按键是嵌入件并需要贯穿孔。', [reference], undefined, undefined, undefined, 'rhino');
   expect(JSON.stringify(h.requests[0].messages)).toContain('plan how the relevant parts meet before choosing a construction method');
   expect(JSON.stringify(h.requests[0].messages)).toContain('Boolean difference if suitable');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('two overlapping objects fail that check');
+  expect(JSON.stringify(h.requests[3].messages)).toContain('valid continuous geometry incorporating the feature');
   expect(JSON.stringify(h.requests[3].messages)).toContain('section or mating-part evidence');
   expect(JSON.stringify(h.requests[3].messages)).toContain('leave that part separate');
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, python, view]);
@@ -1503,15 +1596,28 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(last().status).toBe('cancelled');
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
  });
- it('stops after three edits if the final revision still has material differences',async()=>{
+ it('uses all fifteen actual refinement rounds when a defect persists',async()=>{
   h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),improve('review-0'));
-  for(let i=1;i<=3;i++)h.replies.push(call(`edit-${i}`,{script:`fix_${i}()`},python),call(`view-${i}`,{},view),improve(`review-${i}`));
+  for(let i=1;i<=15;i++)h.replies.push(call(`edit-${i}`,{script:`fix_${i}()`},python),call(`view-${i}`,{},view),improve(`review-${i}`));
   h.replies.push(text('Still has material differences.'));
   executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
   await send();
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view,python,view,python,view,python,view]);
+  expect(executed.mock.calls.map(([name])=>name)).toEqual(Array.from({length:16},()=>[python,view]).flat());
   expect(last().status).toBe('error');
-  expect(last().content).toContain('已用完 3 轮自动完善');
+  expect(last().content).toContain('已完成 15 轮自动修正');
+ });
+ it('can finish a fourth refinement when successive native reviews identify different work',async()=>{
+  const issues = ['过渡曲面起伏','中心孔过小','配合面未对齐','轮廓圆角缺失'];
+  h.replies.push(call('initial',{script:'build()'},python),call('initial-view',{},view));
+  for (const [index,issue] of issues.entries()) {
+   h.replies.push(call('review-'+index,{status:'needs_improvement',issues:[issue],correctionPlan:'修正'+issue,blockedReason:''},DSH_RHINO_VISUAL_REVIEW_TOOL),
+    call('edit-'+index,{script:'fix_'+index+'()'},python),call('view-'+index,{},view));
+  }
+  h.replies.push(pass(),text('已完成修正。'));
+  executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
+  await send();
+  expect(executed.mock.calls.filter(([name])=>name===python)).toHaveLength(5);
+  expect(last().status).toBe('completed');
  });
  it('does not route a model-manufactured quality verdict outside a review, or gate read-only requests',async()=>{
   h.replies.push(text('这里只分析，没有修改模型。'));

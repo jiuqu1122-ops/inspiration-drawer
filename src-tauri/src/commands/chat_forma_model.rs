@@ -289,6 +289,53 @@ fn latest(dir: &Path) -> Result<u32, String> {
     Ok(latest)
 }
 
+fn locate_revision(dirs: &[PathBuf], requested: Option<u32>) -> Result<Option<(PathBuf, u32)>, String> {
+    let mut found = None;
+    for dir in dirs {
+        if !dir.try_exists().map_err(|e| e.to_string())? { continue; }
+        let _parents = lock_directories(dir, false)?;
+        let revision = match requested {
+            Some(n) if dir.join(format!("rev-{n}")).is_dir() => n,
+            Some(_) => continue,
+            None => latest(dir)?,
+        };
+        if revision > 0 && found.as_ref().is_none_or(|(_, n)| revision > *n) {
+            found = Some((dir.clone(), revision));
+        }
+    }
+    Ok(found)
+}
+
+fn model_dirs(roots: &[PathBuf], session: &str, id: &str) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        let location = root.as_path();
+        #[cfg(windows)]
+        let normalized = super::chat_files::preview::paths::absolute(location)?;
+        #[cfg(windows)]
+        let location = normalized.as_path();
+        let dir = model_dir(location, session, id)?;
+        if !dirs.contains(&dir) { dirs.push(dir); }
+    }
+    Ok(dirs)
+}
+
+fn known_revision(path: &Path) -> Result<u32, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "无法读取模型版本索引".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn current_revision(dirs: &[PathBuf], index: &Path) -> Result<Option<(PathBuf, u32)>, String> {
+    let latest = locate_revision(dirs, None)?;
+    if latest.as_ref().map_or(0, |(_, n)| *n) < known_revision(index)? {
+        return Err("最近的模型版本不在可访问的结果目录中，请重新连接原目录。".into());
+    }
+    Ok(latest)
+}
+
 fn read_text(path: &Path, max: usize) -> Result<String, String> {
     String::from_utf8(snapshot(path, max as u64)?).map_err(|_| "模型文件不是 UTF-8".into())
 }
@@ -331,6 +378,7 @@ struct Draft {
 }
 
 impl Draft {
+    #[cfg(test)]
     fn prepare(
         dir: &Path,
         id: String,
@@ -338,15 +386,23 @@ impl Draft {
         title: Option<String>,
         code: String,
     ) -> Result<Self, String> {
+        let current = locate_revision(&[dir.to_owned()], None)?;
+        Self::prepare_at(dir, id, expected, current, title, code)
+    }
+
+    fn prepare_at(
+        dir: &Path, id: String, expected: Option<u32>, current: Option<(PathBuf, u32)>,
+        title: Option<String>, code: String,
+    ) -> Result<Self, String> {
         let code = normalize_code(code)?;
         #[cfg(windows)]
-        let parents = lock_directories(dir, expected.is_none())?;
+        let parents = lock_directories(dir, true)?;
         #[cfg(not(windows))]
         let parents = {
-            lock_directories(dir, expected.is_none())?;
+            lock_directories(dir, true)?;
             Vec::new()
         };
-        let last = latest(dir)?;
+        let last = current.as_ref().map_or(0, |(_, n)| *n);
         if expected.unwrap_or(0) != last {
             return Err(CONFLICT.into());
         }
@@ -359,8 +415,10 @@ impl Draft {
                 value.trim().to_owned()
             }
             Some(_) => return Err("模型标题不能为空或超过 512 字节".into()),
-            None if last > 0 => read_text(&dir.join(format!("rev-{last}/title.txt")), 512)?,
-            None => "参数化模型".into(),
+            None => match current {
+                Some((previous, n)) => read_text(&previous.join(format!("rev-{n}/title.txt")), 512)?,
+                None => "参数化模型".into(),
+            },
         };
         let revision = last.checked_add(1).ok_or("模型版本数已达上限")?;
         let stage = tempfile::Builder::new()
@@ -415,13 +473,19 @@ pub async fn chat_forma_model(
     code: Option<String>,
 ) -> Result<Model, String> {
     desktop_harness::validate_session(&window, &conversation_id)?;
-    let root = super::chat_files::generated_root(&app)?;
+    let roots = crate::result_storage::chat_roots(&app)?;
+    let id = model_id.clone().unwrap_or_else(|| format!("forma-{:032x}", rand::random::<u128>()));
+    let dirs = model_dirs(&roots, &conversation_id, &id)?;
+    let profile = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let index = model_dir(&profile.join("revision-index"), &conversation_id, &id)?.with_extension("json");
     if operation == "read" {
-        let id = model_id.ok_or("读取模型需要 modelId")?;
-        let dir = model_dir(&root, &conversation_id, &id)?;
-        return tokio::task::spawn_blocking(move || read(&dir, id, expected_revision))
-            .await
-            .map_err(|e| e.to_string())?;
+        model_id.ok_or("读取模型需要 modelId")?;
+        return tokio::task::spawn_blocking(move || {
+            let location = if expected_revision.is_some() { locate_revision(&dirs, expected_revision)? }
+                else { current_revision(&dirs, &index)? };
+            let (dir, revision) = location.ok_or("找不到此对话中的模型版本。")?;
+            read(&dir, id, Some(revision))
+        }).await.map_err(|e| e.to_string())?;
     }
     if operation != "build" {
         return Err("未知的模型操作".into());
@@ -450,12 +514,15 @@ pub async fn chat_forma_model(
         &conversation_id,
     )?);
     cancel.check()?;
-    let id = model_id.unwrap_or_else(|| format!("forma-{:032x}", rand::random::<u128>()));
-    let dir = model_dir(&root, &conversation_id, &id)?;
-    let draft = Draft::prepare(
-        &dir,
-        id,
-        expected_revision,
+    // The lock uses a fixed profile path even when two windows choose different output roots.
+    fs::create_dir_all(index.parent().ok_or("无效的模型索引")?).map_err(|e| e.to_string())?;
+    let lock = fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(index.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|_| CONFLICT)?;
+    let current = current_revision(&dirs, &index)?;
+    let dir = dirs.first().ok_or("缺少生成结果目录")?;
+    let draft = Draft::prepare_at(
+        dir, id, expected_revision, current,
         title,
         code.ok_or("建模需要 code")?,
     )?;
@@ -472,7 +539,9 @@ pub async fn chat_forma_model(
         return Err(STOPPED.into());
     }
     require_write()?;
-    draft.publish(&cancel)
+    let model = draft.publish(&cancel)?;
+    crate::result_storage::write_atomic(&index, model.revision.to_string().as_bytes())?;
+    Ok(model)
 }
 
 #[cfg(test)]

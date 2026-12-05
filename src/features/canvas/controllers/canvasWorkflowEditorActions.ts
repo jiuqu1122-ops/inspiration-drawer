@@ -1,6 +1,7 @@
 import type { useCanvasAgentRuntime } from '../../useCanvasAgentRuntime';
 import { invoke } from '@tauri-apps/api/core';
-import { open,save } from '@tauri-apps/plugin-dialog';
+import { open } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import { DEFAULT_CANVAS_ID } from '../../../services/canvasApi';

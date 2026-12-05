@@ -178,8 +178,28 @@ function renderMessages(messages) {
       const img=document.createElement('img');img.className='message-image message-image--preview';img.src=source;img.alt='图片 · 点击放大预览';img.loading='lazy';img.dataset.previewSrc=source;img.dataset.messageId=message.id;img.dataset.imageIndex=String(message.imageIndices?.[imagePosition] ?? imagePosition);button.append(img);imageContainer.append(button);
     }
     if (imageContainer !== element && imageContainer.children.length) element.append(imageContainer);
-    for (const path of message.draftFiles || []) { const file=document.createElement('p'); file.className='draft-file'; file.textContent='独立 3DM 草稿：'+path; element.append(file); }
-    if (message.status === 'streaming' || message.status === 'error' || message.status === 'cancelled') { const status=document.createElement('div');status.className='status';status.textContent=message.status==='streaming'?'正在处理…':statuses[message.status];element.append(status); }
+    for (const item of message.modelFiles || []) {
+      const file = document.createElement('div'); file.className = 'draft-file';
+      const name = document.createElement('span'); name.textContent = item.name; file.append(name);
+      for (const [kind, label] of [['open-model', '打开'], ['save-model', '另存为…']]) {
+        const action = document.createElement('button'); action.type = 'button'; action.textContent = label;
+        action.addEventListener('click', () => void command(kind, { messageId: message.id, fileId: item.id }));
+        file.append(action);
+      }
+      element.append(file);
+    }
+    for (const path of message.modelFiles ? [] : message.draftFiles || []) { const file=document.createElement('p'); file.className='draft-file'; file.textContent='独立 3DM 草稿：'+path; element.append(file); }
+    if (message.status === 'streaming' || message.status === 'error' || message.status === 'cancelled') {
+      const status = document.createElement('div');
+      status.className = 'status';
+      if (message.status === 'error') {
+        const files = message.modelFiles ?? message.draftFiles;
+        status.textContent = files?.length ? '已提供当前模型文件，仍有工作待完成。' : '本次处理未完成';
+      } else {
+        status.textContent = message.status === 'streaming' ? '正在处理…' : statuses[message.status];
+      }
+      element.append(status);
+    }
     return element;
   }));
   if (follow) container.scrollTop = container.scrollHeight;

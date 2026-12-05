@@ -70,7 +70,7 @@ internal static partial class BackgroundRhinoModel
             Check(expected.Count == 0 && Hash() == hash, "Missing objects or changed checkpoint");
             Console.WriteLine($"PASS: PID={Environment.ProcessId}; standalone File3dm round trip: {saved.Length} verified rows, checkpoint={hash}");
             // Diagnostic only. Exercise the old expression on the same archive; SDK/runtime dependent.
-            try { _ = disk.Objects.Select(o => ReviewObject(o.Attributes, o.Geometry)).OrderBy(p => p.Id).ToArray(); }
+            try { _ = disk.Objects.Select(o => ReviewObject(o.Attributes, o.Geometry, disk.AllMaterials.FindIndex)).OrderBy(p => p.Id).ToArray(); }
             catch (NullReferenceException) { Console.WriteLine("Reproduced original IList projection failure on the same file."); }
             return 0;
         }

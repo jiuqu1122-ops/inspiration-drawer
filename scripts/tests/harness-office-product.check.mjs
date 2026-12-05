@@ -144,6 +144,39 @@ test('official present delivers an immutable, byte-accurate snapshot and the bou
     { ...context, conversationKey: 'b'.repeat(64) }), /inside the bound project/);
 });
 
+test('normal Office dispatch uses the last valid settings backup when the primary is damaged', options, async t => {
+  const { home, root } = await setup(t);
+  const dispatchUrl = new URL('features/dispatch.mjs', moduleUrl);
+  const { dispatchLocalFeature } = await import(dispatchUrl);
+  const data = join(home, 'profile', 'harness');
+  const chosen = join(home, 'selected');
+  await mkdir(data, { recursive: true });
+  await writeFile(join(dirname(data), 'result-directories.json'), '{');
+  await writeFile(join(dirname(data), 'result-directories.backup.json'), JSON.stringify({ current: chosen, previous: [] }));
+  await writeFile(join(root, 'proof.txt'), 'round-trip');
+  const result = await dispatchLocalFeature({ operation: 'product_office_execute', conversationId: 'office-proof',
+    name: 'present', args: { files: [{ path: 'proof.txt' }] }, round: 2, callId: 'fixture', root }, data, new AbortController().signal);
+  const prefix = join(chosen, 'chat', 'office', createHash('sha256').update('office-proof').digest('hex'));
+  assert.match(relative(prefix, result.files[0].path), /^artifact-/);
+  assert.equal(await readFile(result.files[0].path, 'utf8'), 'round-trip');
+});
+
+test('changing the output directory preserves prior files and conversation ownership', options, async t => {
+  const { home, root, execute, context } = await setup(t);
+  const name = '结果 中文.txt';
+  await writeFile(join(root, name), 'original bytes');
+  const first = { ...context, delivery: join(home, '甲 作品', 'chat', 'office') };
+  const next = { ...context, delivery: join(home, '乙 作品', 'chat', 'office'), priorDeliveries: [first.delivery] };
+  const deliver = (path, ctx) => execute('present', { files: [{ path }] }, {}, ctx).then(result => result.files[0].path);
+  const old = await deliver(name, first);
+  const current = await deliver(old, next);
+  assert.match(relative(join(first.delivery, context.conversationKey), old), /^artifact-/);
+  assert.match(relative(join(next.delivery, context.conversationKey), current), /^artifact-/);
+  assert.equal(await readFile(old, 'utf8'), 'original bytes');
+  assert.equal(await readFile(current, 'utf8'), 'original bytes');
+  await assert.rejects(deliver(old, { ...next, conversationKey: 'b'.repeat(64) }));
+});
+
 test('rejects escaping paths, reparse points, hard links, non-files, and unbound execution', options, async t => {
   const { home, root, execute } = await setup(t);
   const outside = join(home, 'outside');

@@ -64,7 +64,7 @@ internal static partial class BackgroundRhinoModel
             return (d, d.Objects.AddBrep(body, new()), d.Objects.AddBrep(new(4, 6), new()), d.Objects.AddBrep(new(20, 30), new()));
         }
         var (doc, target, cutter, existing) = Fresh();
-        object? Store(Point3d[]? witnesses, PreservedPart[]? preserved = null) => StoreBrepResults(doc, [doc.Objects.FindId(target)!, doc.Objects.FindId(cutter)!], split, new(), witnesses, preserved ?? []);
+        object? Store(Point3d[]? witnesses, PreservedPart[]? preserved = null) => StoreBrepResults(doc, [doc.Objects.FindId(target)!, doc.Objects.FindId(cutter)!], split, new(), witnesses, preserved ?? [], out _);
         var proof = JsonSerializer.SerializeToNode(Store(gap))!;
         Check((string?)proof["status"] == "passed" && (int?)proof["witnessCount"] == 2 && proof["targetId"]!.GetValue<Guid>() == target, "receipt status, count and original target ID");
         var ids = proof["resultIds"]!.Deserialize<Guid[]>()!;

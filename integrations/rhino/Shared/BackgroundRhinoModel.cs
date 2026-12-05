@@ -17,6 +17,7 @@ internal static partial class BackgroundRhinoModel
     {
         using var workspaceLock = new FileStream(Path.Combine(directory, "kernel.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var checkpoint = Path.Combine(directory, "working.3dm");
+        if (tool == "export") return ExportCheckpoint(directory, checkpoint);
         using var doc = File.Exists(checkpoint) ? RhinoDoc.OpenHeadless(checkpoint) : RhinoDoc.CreateHeadless(null);
         if (doc == null) throw new InvalidOperationException("Could not open the Rhino modeling document.");
         doc.ModelUnitSystem = UnitSystem.Millimeters;
@@ -27,7 +28,6 @@ internal static partial class BackgroundRhinoModel
             "inspect" => Inspect(doc, input),
             "build" => CommitStep(doc, input, checkpoint),
             "preview" => new { mimeType = "image/png", data = Convert.ToBase64String(Preview(doc)) },
-            "export" => Export(doc, directory),
             _ => throw new ArgumentException("Unknown background Rhino tool."),
         };
     }
@@ -59,7 +59,7 @@ internal static partial class BackgroundRhinoModel
             throw new InvalidOperationException($"Rhino {RhinoApp.Version} 未通过后台几何检查。可打开目标 Rhino 文档，在灵感抽屉插件面板继续建模。", error);
         }
         return new { document = "Background Rhino document", units = "Millimeters", rhinoVersion = RhinoApp.Version.ToString(),
-            capabilities = new { smoothLoftProfiles = true, removedMaterialPoints = true, preserveIds = true, planarPerforations = true, guardedRemove = true }, objects = Inventory(doc) };
+            capabilities = new { objectTransparency = true, cutterExtension = true, roundedRectangleSections = true, smoothLoftProfiles = true, removedMaterialPoints = true, preserveIds = true, planarPerforations = true, guardedRemove = true }, objects = Inventory(doc) };
     }
 
     private const ObjectType ModelObjectTypes = ObjectType.Brep | ObjectType.SubD;
@@ -79,6 +79,7 @@ internal static partial class BackgroundRhinoModel
                 geometryType = subd == null ? "Brep" : "SubD",
                 closed = subd?.IsSolid ?? brep?.IsSolid ?? false,
                 min = Coordinates(bounds.Min), max = Coordinates(bounds.Max),
+                material = ObjectMaterial(obj.Attributes, doc.Materials.FindIndex),
                 volume = volume?.Volume, controlVertices = subd?.Vertices.Count, controlFaces = subd?.Faces.Count,
             };
         }).ToArray();
@@ -88,10 +89,16 @@ internal static partial class BackgroundRhinoModel
     private static object Build(RhinoDoc doc, JsonObject input, string checkpoint)
     {
         var op = input["operation"]?.GetValue<string>();
+        if (input.ContainsKey("roundedRectangleSections") && op != "loft")
+            throw new ArgumentException("roundedRectangleSections is only supported for loft.");
         if (input.ContainsKey("profileCurve") && op != "loft")
             throw new ArgumentException("profileCurve is only supported for loft.");
         if (input.ContainsKey("perforations") && op != "extrude")
             throw new ArgumentException("perforations is only supported for extrude.");
+        if (input.ContainsKey("cutterExtension") && op != "difference")
+            throw new ArgumentException("cutterExtension is only supported for difference.");
+        if (input.ContainsKey("transparency") && op is ("move" or "rotate" or "remove" or "edit_subd"))
+            throw new ArgumentException("transparency applies to construction, replacement and Boolean results.");
         var removedPoints = ReadRemovedMaterialPoints(input, op);
         object? materialRemoval = null;
         var name = input["name"]?.GetValue<string>()?.Trim();
@@ -137,14 +144,18 @@ internal static partial class BackgroundRhinoModel
                 "loft" => Loft(input),
                 "revolve" => [Revolve(plane, input["points"])],
                 "union" when targets.Length >= 2 => Brep.CreateBooleanUnion(targets.Select(obj => (Brep)obj.Geometry), Tolerance) ?? [],
-                "difference" when targets.Length >= 2 => Brep.CreateBooleanDifference(
-                    new[] { (Brep)targets[0].Geometry }, targets.Skip(1).Select(obj => (Brep)obj.Geometry), Tolerance) ?? [],
+                "difference" when targets.Length >= 2 => Difference(targets, input),
                 _ => throw new ArgumentException("Unsupported operation or missing target and cutter IDs."),
             };
             try
             {
-                if (shapes.Length == 0 || shapes.Length > 16 || doc.Objects.Count + shapes.Length > MaxParts)
-                    throw new InvalidOperationException("The operation produced no usable solids or exceeded the document limit.");
+                if (shapes.Length == 0)
+                    throw new InvalidOperationException($"{op}: Rhino returned no solid. Check operand intersections and geometry.");
+                if (shapes.Length > 16)
+                    throw new InvalidOperationException($"{op}: produced {shapes.Length} pieces; at most 16 results per operation.");
+                var finalCount = doc.Objects.Count - targets.Length + shapes.Length;
+                if (finalCount > MaxParts)
+                    throw new InvalidOperationException($"{op}: this step would leave {finalCount} objects; the document limit is {MaxParts}.");
                 if (op == "union" && shapes.Length != 1)
                     throw new InvalidOperationException("The parts did not join into one solid. Check the mating surfaces.");
                 if (op is not ("union" or "difference") && targets.Length > 1)
@@ -165,8 +176,9 @@ internal static partial class BackgroundRhinoModel
                     if (before == null || !double.IsFinite(before.Volume - after) || before.Volume - after <= Tolerance * Tolerance)
                         throw new InvalidOperationException("The cutter did not remove a measurable volume. Check the fit and penetration.");
                 }
-                using var attributes = PartAttributes(input, name, targets.FirstOrDefault()?.Name ?? op ?? "Part");
-                materialRemoval = StoreBrepResults(doc, targets, shapes, attributes, removedPoints, preserved);
+                using var attributes = PartAttributes(doc, input, name, targets.FirstOrDefault(), op ?? "Part");
+                materialRemoval = StoreBrepResults(doc, targets, shapes, attributes, removedPoints, preserved, out var resultIds);
+                VerifyStoredMaterial(doc, attributes, input, resultIds);
             }
             finally { foreach (var shape in shapes) shape?.Dispose(); }
         }
@@ -183,7 +195,7 @@ internal static partial class BackgroundRhinoModel
         _ => false,
     };
 
-    private static ObjectAttributes PartAttributes(JsonObject input, string? name, string defaultName)
+    private static ObjectAttributes PartAttributes(RhinoDoc doc, JsonObject input, string? name, RhinoObject? previous, string defaultName)
     {
         var color = Color.Empty;
         if (input["color"] is JsonValue value && value.TryGetValue<string>(out var rgb))
@@ -191,16 +203,60 @@ internal static partial class BackgroundRhinoModel
             if (rgb.Length != 7 || rgb[0] != '#') throw new ArgumentException("Color must be #RRGGBB.");
             color = Color.FromArgb(255, Color.FromArgb(Convert.ToInt32(rgb[1..], 16)));
         }
+        var old = previous?.Attributes;
+        var assigned = old != null ? ObjectMaterial(old, doc.Materials.FindIndex) : null;
+        var transparency = input.ContainsKey("transparency") ? Number(input["transparency"], 0, 1) : assigned?.transparency;
         var attributes = new ObjectAttributes
         {
-            Name = string.IsNullOrWhiteSpace(name) ? defaultName : name[..Math.Min(name.Length, 100)],
+            Name = string.IsNullOrWhiteSpace(name) ? previous?.Name ?? defaultName : name[..Math.Min(name.Length, 100)],
         };
+        if (old?.ColorSource == ObjectColorSource.ColorFromObject && color.IsEmpty)
+        {
+            attributes.ObjectColor = old.ObjectColor;
+            attributes.ColorSource = old.ColorSource;
+        }
+        if (transparency.HasValue)
+        {
+            var diffuse = !color.IsEmpty ? color : assigned != null ? ColorTranslator.FromHtml(assigned.diffuse)
+                : attributes.ColorSource == ObjectColorSource.ColorFromObject ? attributes.ObjectColor : Color.FromArgb(200, 200, 200);
+            attributes.MaterialIndex = assigned != null && assigned.diffuse == Rgb(diffuse) && assigned.transparency == transparency
+                ? old!.MaterialIndex : MaterialIndex(doc, diffuse, transparency.Value);
+            attributes.MaterialSource = ObjectMaterialSource.MaterialFromObject;
+        }
         if (!color.IsEmpty)
         {
             attributes.ObjectColor = color;
             attributes.ColorSource = ObjectColorSource.ColorFromObject;
         }
         return attributes;
+    }
+
+    private static void VerifyStoredMaterial(RhinoDoc doc, ObjectAttributes attributes, JsonObject input, Guid[] ids)
+    {
+        var expected = ObjectMaterial(attributes, doc.Materials.FindIndex);
+        if (input.ContainsKey("transparency") && expected?.transparency != Number(input["transparency"], 0, 1))
+            throw new InvalidOperationException("Rhino did not retain the requested material transparency.");
+        if (expected == null) return;
+        foreach (var id in ids)
+        {
+            var part = doc.Objects.FindId(id) ?? throw new InvalidOperationException("The material target is missing.");
+            var actual = ObjectMaterial(part.Attributes, doc.Materials.FindIndex);
+            // Rhino can instantiate a new material UUID when it assigns a material to a new object.
+            if (actual?.diffuse != expected.diffuse || actual.transparency != expected.transparency)
+                throw new InvalidOperationException($"Rhino did not bind the intended object material to {id}.");
+        }
+    }
+
+    private static int MaterialIndex(RhinoDoc doc, Color diffuse, double transparency)
+    {
+        var label = FormattableString.Invariant($"Drawer {Rgb(diffuse)} T={transparency:R}");
+        var existing = doc.Materials.FirstOrDefault(m => !m.IsDeleted && m.Name == label
+            && Rgb(m.DiffuseColor) == Rgb(diffuse) && m.Transparency == transparency);
+        if (existing != null) return existing.MaterialIndex;
+        using var material = new Material { Name = label, DiffuseColor = diffuse, Transparency = transparency };
+        var index = doc.Materials.Add(material);
+        if (index < 0) throw new InvalidOperationException("Rhino did not add the object material.");
+        return index;
     }
 
     private static Brep BoxShape(Plane plane, JsonNode? dimensions)
@@ -285,8 +341,6 @@ internal static partial class BackgroundRhinoModel
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
-
-    private static object Export(RhinoDoc doc, string directory) => ExportVerified(doc, directory);
 
     private static byte[] Preview(RhinoDoc doc) => ReviewSheet(CurrentReviewParts(doc));
 }

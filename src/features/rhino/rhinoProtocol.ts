@@ -38,7 +38,7 @@ export function isRhinoNativeTool(name: string, conversationId: string) {
 }
 export type RhinoCommand = {
   id: string;
-  kind: 'send' | 'stop' | 'new' | 'select' | 'delete' | 'model' | 'image-model' | 'image-aspect-ratio' | 'image-resolution' | 'image-quality' | 'mask-mode' | 'approve-tool' | 'preview-image';
+  kind: 'send' | 'stop' | 'new' | 'select' | 'delete' | 'model' | 'image-model' | 'image-aspect-ratio' | 'image-resolution' | 'image-quality' | 'mask-mode' | 'approve-tool' | 'preview-image' | 'open-model' | 'save-model';
   conversationId?: string;
   content?: string;
   value?: string;
@@ -52,6 +52,7 @@ export type RhinoCommand = {
   approved?: boolean;
   messageId?: string;
   imageIndex?: number;
+  fileId?: string;
   documentId: number;
 };
 
@@ -73,7 +74,7 @@ export function validateRhinoConnection(value: unknown): RhinoConnection {
 export const RHINO_REFERENCE_REVIEW_TOOL = 'rhino_review_viewport';
 
 export const RHINO_READ_TOOLS = [
-  [RHINO_REFERENCE_REVIEW_TOOL, 'Read a fresh raster observation from the bound Rhino document’s active viewport for reference comparison. Does not change the document, camera, or display mode.'],
+  [RHINO_REFERENCE_REVIEW_TOOL, 'Capture the visible assembly in the bound Rhino document for reference comparison. Fits the full model for the observation and restores the view.'],
   ['rhino_get_context', '读取本会话绑定的 Rhino 文档、相机和当前选择。'],
   ['rhino_list_objects', '查询绑定文档的对象 ID、图层、名称和类型，可按图层过滤。'],
   ['rhino_list_layers', '查询绑定文档的图层路径、可见性与对象数。'],
@@ -82,7 +83,7 @@ export const RHINO_READ_TOOLS = [
 ] as const;
 
 export const isRhinoReadTool = (name: string) => RHINO_READ_TOOLS.some(([id]) => id === name);
-export const rhinoToolDefinitions = RHINO_READ_TOOLS.map(([name, description]) => ({
+const readTools = (live: boolean) => RHINO_READ_TOOLS.map(([name, description]) => ({
   type: 'function' as const,
   function: {
     name, description,
@@ -91,12 +92,15 @@ export const rhinoToolDefinitions = RHINO_READ_TOOLS.map(([name, description]) =
       properties: name === 'rhino_list_objects'
         ? { layer: { type: 'string', description: '可选的完整图层路径' }, limit: { type: 'integer', minimum: 1, maximum: 200 } }
         : name === 'rhino_list_parts' ? { limit: { type: 'integer', minimum: 1, maximum: 200, description: '分件上限' } }
+          : live && name === RHINO_REFERENCE_REVIEW_TOOL ? {detailObjectId: {type: 'string', format: 'uuid', description: 'Optional visible object ID. Include a close-up of this part after the full assembly view.'}}
           : name === RHINO_MODELING_SKILL_RESOURCE_TOOL ? { resourcePath: { type: 'string', enum: RHINO_MODELING_SKILL_RESOURCE_PATHS } } : {},
       ...(name === RHINO_MODELING_SKILL_RESOURCE_TOOL ? { required: ['resourcePath'] } : {}),
       additionalProperties: false,
     },
   },
 }));
+export const rhinoToolDefinitions = readTools(false);
+export const liveRhinoToolDefinitions = readTools(true);
 
 /** Pins the original target. A late tool/result must never use a newly selected canvas. */
 export function assertRhinoCanvas(binding: RhinoBinding, canvasId: string) {

@@ -21,6 +21,45 @@ pub(super) struct Checkpoint {
     major: u8,
 }
 
+/// Only an authenticated native context can supply this directory. The kernel
+/// fixes the suffix, even when its Windows profile differs from the desktop.
+pub(super) fn plugin_workspace(
+    reported: Option<&Path>, desktop_roaming: &Path, conversation: &str, workspace: &str,
+) -> Result<PathBuf, String> {
+    let suffix = Path::new("com.inspirationdrawer.app/generated/chat")
+        .join(conversation).join("rhino").join(workspace);
+    let Some(reported) = reported else { return Ok(desktop_roaming.join(suffix)); };
+    let directory = crate::commands::chat_files::preview::paths::absolute(reported)?;
+    if !directory.ends_with(suffix) {
+        return Err("Rhino 插件回报的工作目录与此对话或工作件不匹配。".into());
+    }
+    Ok(directory)
+}
+
+pub(super) fn legacy_export_workspace(
+    export: &Value, inventory: &Value, roaming: &Path, conversation: &str, workspace: &str,
+) -> Result<PathBuf, String> {
+    let invalid = "Rhino 交付回执与当前工作件的对象清单不符。";
+    let ids = |objects: &Value| -> Option<std::collections::BTreeSet<String>> {
+        let objects = objects.as_array()?;
+        let ids = objects.iter().map(|o| Some(o["id"].as_str()?.to_ascii_lowercase()))
+            .collect::<Option<std::collections::BTreeSet<_>>>()?;
+        (!ids.is_empty() && ids.len() == objects.len()).then_some(ids)
+    };
+    let expected = ids(inventory).ok_or(invalid)?;
+    if export["readback"]["verified"] != true || ids(&export["readback"]["objects"]) != Some(expected) {
+        return Err(invalid.into());
+    }
+    let file = &export["files"][0];
+    let path = Path::new(file["path"].as_str().ok_or(invalid)?);
+    let id = file["id"].as_str().ok_or(invalid)?;
+    if file["format"] != "3dm" || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || path.file_name().and_then(|s| s.to_str()) != Some(format!("{id}.3dm").as_str()) {
+        return Err(invalid.into());
+    }
+    plugin_workspace(Some(path.parent().ok_or(invalid)?), roaming, conversation, workspace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -28,12 +67,34 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn recovers_an_old_plugins_export_directory_only_for_the_bound_inventory_and_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let native = temp.path().join("plugin-profile/com.inspirationdrawer.app/generated/chat/chat-a/rhino/session");
+        let id = "2028aff03e944abcacee059db00e7a0c";
+        let objects = json!([{"id":"7fa646cc-f1a8-4cda-847d-55b67148ec22"}]);
+        let mut exported = json!({"readback":{"verified":true,"objects":objects},"files":[{
+            "id":id,"format":"3dm","path":native.join(format!("{id}.3dm"))
+        }]});
+        assert_eq!(legacy_export_workspace(&exported, &objects, temp.path(), "chat-a", "session").unwrap(), native);
+        assert!(legacy_export_workspace(&exported, &objects, temp.path(), "chat-b", "session").is_err());
+        assert!(legacy_export_workspace(&exported, &json!([{"id":"different"}]), temp.path(), "chat-a", "session").is_err());
+        exported["readback"]["verified"] = json!(false);
+        assert!(legacy_export_workspace(&exported, &objects, temp.path(), "chat-a", "session").is_err());
+    }
+
+    #[test]
     fn hashes_the_bound_file_and_pins_its_bytes_through_the_preview() {
         let temp = tempfile::tempdir().unwrap();
         let local = temp.path().join("beta-workspace");
-        let plugin = Checkpoint::bound(&local, Some(temp.path()), "chat-a", "session", 9);
-        let standalone = Checkpoint::bound(&local, None, "chat-a", "session", 9);
-        let other = Checkpoint::bound(&local, Some(temp.path()), "chat-b", "session", 9);
+        let plugin_folder = plugin_workspace(None, temp.path(), "chat-a", "session").unwrap();
+        let plugin = Checkpoint::bound(&plugin_folder, true, 9);
+        let standalone = Checkpoint::bound(&local, false, 9);
+        let other_folder = plugin_workspace(None, temp.path(), "chat-b", "session").unwrap();
+        let other = Checkpoint::bound(&other_folder, true, 9);
+        let foreign_profile = temp.path().join("other-profile")
+            .join("com.inspirationdrawer.app/generated/chat/chat-a/rhino/session");
+        assert_eq!(plugin_workspace(Some(&foreign_profile), temp.path(), "chat-a", "session").unwrap(), foreign_profile);
+        assert!(plugin_workspace(Some(&foreign_profile), temp.path(), "chat-b", "session").is_err());
         assert_eq!(
             plugin.path,
             temp.path()
@@ -89,28 +150,13 @@ mod tests {
 
 impl Checkpoint {
     pub(super) fn bound(
-        standalone_workspace: &Path,
-        plugin_roaming: Option<&Path>,
-        conversation: &str,
-        workspace: &str,
+        folder: &Path,
+        plugin: bool,
         major: u8,
     ) -> Self {
-        // Installed plug-ins (including older versions) use this fixed roaming root,
-        // even for a beta desktop with a different application identifier.
-        let (folder, host) = match plugin_roaming {
-            Some(roaming) => (
-                roaming
-                    .join("com.inspirationdrawer.app/generated/chat")
-                    .join(conversation)
-                    .join("rhino")
-                    .join(workspace),
-                "plugin",
-            ),
-            None => (standalone_workspace.to_owned(), "standalone"),
-        };
         Self {
             path: folder.join("working.3dm"),
-            host,
+            host: if plugin { "plugin" } else { "standalone" },
             major,
         }
     }

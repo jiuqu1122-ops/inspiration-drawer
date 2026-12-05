@@ -8,7 +8,7 @@ export const saveThreeSceneCapture = async (
   invokeCommand: InvokeCommand = (command, args) => invoke(command, args),
 ) => {
   if (!/^data:image\/png;base64,/i.test(dataUrl)) throw new Error('3D 视角截图数据无效');
-  const path = String(await invokeCommand('save_dropped_file', { fileName, dataUrl }) || '').trim();
+  const path = String(await invokeCommand('save_dropped_file', { fileName, dataUrl, generatedResult: true }) || '').trim();
   if (!path) throw new Error('3D 视角截图保存失败');
   return path;
 };

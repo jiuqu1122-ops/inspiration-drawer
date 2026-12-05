@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { parsePrototype, type PrototypeDocument } from './prototypeSchema';
 import { prototypeFileName } from './prototypeHtml';
 import { buildPrototypeSketch } from './prototypeSketch';
@@ -15,6 +15,6 @@ export async function savePrototypePackage(prototype: PrototypeDocument, convers
   if (!destination) return false;
   const file = existingFile?.format === 'sketch' ? existingFile : (await createPrototypePackage(prototype, conversationId)).files[0];
   if (!file?.path) throw new Error('尚未创建设计文件，不能导出');
-  await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination });
+  await invoke('chat_copy_generated_file', { conversationId, sourcePath: file.path, destinationPath: destination });
   return true;
 }

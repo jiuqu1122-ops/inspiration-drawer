@@ -501,6 +501,7 @@ try
         "parts-tool schema exposes only the supported limit filter");
     var captureSchema = listedTools?.FirstOrDefault(tool => tool?["name"]?.GetValue<string>() == "rhino_capture_viewport")?["inputSchema"];
     Check(captureSchema?["properties"]?["includeMask"] != null && captureSchema["properties"]?["maskLayer"] != null
+        && captureSchema["properties"]?["fitModel"] != null && captureSchema["properties"]?["detailObjectId"] != null
         && captureSchema["properties"]?["rendered"] != null && captureSchema["properties"]?["shaded"] != null,
         "viewport capture schema exposes rendered and shaded modes, optional mask, and layer source");
     var nativeCall = listedTools?.FirstOrDefault(tool => tool?["name"]?.GetValue<string>() == "rhino_call_native_tool");

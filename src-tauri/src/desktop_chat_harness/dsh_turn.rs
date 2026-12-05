@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -49,6 +49,8 @@ const FINISH_TASK: &str = "finish_task";
 const MAX_SUMMARY: usize = 32 * 1024;
 const MAX_OBSERVATION_URI: usize = 3_300_000;
 const MAX_OBSERVATION_BYTES: usize = 8_000_000;
+// Two captures of up to two views for the initial revision and fifteen refinements.
+const MAX_RHINO_VIEWPORT_IMAGES: usize = 16 * 2 * 2;
 const MAX_WALLET_TOOLS: usize = 100;
 const MAX_STEERING_MESSAGES: usize = 12;
 const MAX_STEERING_BYTES: usize = 12_000;
@@ -181,6 +183,8 @@ struct Active {
     pending: HashMap<(u32, String), Option<ObservationTarget>>,
     bytes: usize,
     image_count: usize,
+    rhino_image_count: usize,
+    rhino_reference_review: bool,
     image_bytes: usize,
     steering: Vec<(String, Value)>,
     steering_closed: bool,
@@ -316,6 +320,8 @@ impl Turns {
                 pending: HashMap::new(),
                 bytes: 0,
                 image_count: 0,
+                rhino_image_count: 0,
+                rhino_reference_review: false,
                 image_bytes: 0,
                 steering: Vec::new(),
                 steering_closed: false,
@@ -396,11 +402,9 @@ impl Turns {
                 .ok_or(NOT_PENDING)?;
             let urls = &reply.observation_images;
             if !urls.is_empty() {
-                let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino | ObservationTarget::Blender)) {
-                    8
-                } else {
-                    4
-                };
+                let rhino = live.rhino_reference_review && matches!(observation.as_ref(), Some(ObservationTarget::Rhino));
+                let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino | ObservationTarget::Blender)) { 8 } else { 4 };
+                let bytes: usize = urls.iter().map(String::len).sum();
                 let scoped = match observation {
                     Some(ObservationTarget::Rhino) => fresh_viewport_receipt(&reply.output, urls.len()),
                     Some(ObservationTarget::Forma { model_id, revision }) => {
@@ -430,16 +434,19 @@ impl Turns {
                 };
                 if !scoped || reply.is_error
                     || urls.len() > 2
-                    || live.image_count + urls.len() > image_limit
                     || urls.iter().any(|url| url.len() > MAX_OBSERVATION_URI)
-                    || urls.iter().map(String::len).sum::<usize>()
-                        > MAX_OBSERVATION_BYTES - live.image_bytes
+                    || (rhino && live.rhino_image_count + urls.len() > MAX_RHINO_VIEWPORT_IMAGES)
+                    || (!rhino && (live.image_count + urls.len() > image_limit || bytes > MAX_OBSERVATION_BYTES - live.image_bytes))
                 {
                     live.stop();
                     return Err("无效或超限的窗口或视口图像回执".into());
                 }
-                live.image_count += urls.len();
-                live.image_bytes += urls.iter().map(String::len).sum::<usize>();
+                if rhino {
+                    live.rhino_image_count += urls.len();
+                } else {
+                    live.image_count += urls.len();
+                    live.image_bytes += bytes;
+                }
             }
             let size = checked_size(
                 &reply.output,
@@ -1037,7 +1044,7 @@ fn tool_content(reply: &ToolReply) -> String {
 }
 
 enum ToolBatch {
-    Continue(Vec<Value>),
+    Continue { messages: Vec<Value>, rhino_capture: bool },
     Finish(String),
 }
 
@@ -1276,11 +1283,16 @@ where
     // Concurrent tools may finish in either order; history follows the native
     // assistant's order, never the child's projection or completion timing.
     let mut views = Vec::new();
+    let mut rhino_only = true;
     for call in &result.tool_calls {
         let (content, urls) = outputs.remove(&call.id).ok_or(BAD_FRAME)?;
         messages.push(json!({"role":"tool", "tool_call_id":call.id, "content":content}));
+        if !urls.is_empty() && !viewport_tool(&call.name) {
+            rhino_only = false;
+        }
         views.extend(urls);
     }
+    let rhino_capture = rhino_only && !views.is_empty();
     if !views.is_empty() {
         let mut content = vec![json!({"type":"text","text":OBSERVATION_SOURCE})];
         content.extend(
@@ -1290,7 +1302,18 @@ where
         );
         messages.push(json!({"role":"user","content":content}));
     }
-    Ok(ToolBatch::Continue(messages))
+    Ok(ToolBatch::Continue { messages, rhino_capture })
+}
+
+// Only remember indices of images appended by native Rhino receipts. Original references,
+// steering messages, other tools' images and the full geometry/review ledger keep their contents.
+fn remember_rhino_capture(history: &mut [Value], captures: &mut VecDeque<usize>) {
+    captures.push_back(history.len() - 1);
+    if captures.len() > 2 {
+        if let Some(old) = captures.pop_front() {
+            history[old]["content"] = json!("Earlier Rhino viewport captured. See its tool receipt and subsequent assessment.");
+        }
+    }
 }
 
 async fn read_step(
@@ -1408,6 +1431,11 @@ where
 {
     check_request_bounds(&request, !has_search_catalog(&request))?;
     let offered = offered_tools(&request)?;
+    let rhino_reference_review = offered.contains("rhino_assess_reference_view");
+    turn.book.scoped(&turn.session, &turn.id, |live| {
+        live.rhino_reference_review = rhino_reference_review;
+        Ok(())
+    })?;
     let mut call_ids = HashSet::new();
     let mut delegation = Delegation::new(&offered, request.usage_context.as_deref());
     let mut start = json!({"type":"start", "requestId":turn.id, "sessionId":turn.session,
@@ -1426,6 +1454,7 @@ where
         catalog
     } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);
+    let mut rhino_captures = VecDeque::new();
     let mut round = 0u32;
     loop {
         round = round.checked_add(1).ok_or(BAD_FRAME)?;
@@ -1528,11 +1557,14 @@ where
         )
         .await?
         {
-            ToolBatch::Continue(messages) => {
+            ToolBatch::Continue { messages, rhino_capture } => {
                 if !catalog.is_empty() {
                     select_search_results(&catalog, &result, &messages, &mut request.tools);
                 }
                 request.messages.extend(messages);
+                if rhino_capture && rhino_reference_review {
+                    remember_rhino_capture(&mut request.messages, &mut rhino_captures);
+                }
             }
             ToolBatch::Finish(summary) => {
                 let step = round.checked_add(1).ok_or(BAD_FRAME)?;

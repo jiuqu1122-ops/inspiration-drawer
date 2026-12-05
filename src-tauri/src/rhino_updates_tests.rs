@@ -28,6 +28,23 @@ fn envelope(value: serde_json::Value) -> Vec<u8> {
 fn catalog(components: Vec<Component>) -> Vec<u8> { envelope(serde_json::json!({"schema":1,"channel":"rhino-v1","hostApi":1,"components":components})) }
 
 #[test]
+fn stale_signed_mirror_cannot_hide_newer_components() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, runtime_bytes) = package("runtime", 2);
+    let (old, _) = package("plugin9", 1);
+    let (plugin, plugin_bytes) = package("plugin9", 2);
+    let mirrors = [catalog(vec![runtime, old]), catalog(vec![plugin])];
+    let verified: Vec<_> = mirrors.into_iter().map(|bytes| (verify_catalog(&bytes,&channel()).unwrap(), bytes)).collect();
+    apply_verified_catalogs(root.path(), &verified, |c| Ok(if c.id == "runtime" {runtime_bytes.clone()} else {plugin_bytes.clone()})).unwrap();
+    let state = read_state(root.path()).unwrap();
+    for name in ["plugin9","runtime"] {
+        assert_eq!(selected(root.path(), &state.current[name], &channel()).unwrap().0.revision, 2);
+    }
+    rollback_at(root.path(), &channel()).unwrap();
+    assert!(read_state(root.path()).unwrap().current.is_empty());
+}
+
+#[test]
 fn signatures_and_host_compatibility_are_required_before_download() {
     let (component, _) = package("runtime", 1);
     let valid = catalog(vec![component.clone()]);

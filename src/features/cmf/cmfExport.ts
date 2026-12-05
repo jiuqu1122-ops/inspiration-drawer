@@ -1,5 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import type { Layer } from 'ag-psd';
 import { loadLayerImage, makeLayerCanvas } from '../canvas/layers/canvasLayerAssets';

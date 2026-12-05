@@ -1,5 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { composeLayerGroup, layerAssetUrl, loadLayerImage, makeLayerCanvas, orderedLayers } from './canvasLayerAssets';
 import type { CanvasLayerGroup, LayerAsset } from './canvasLayerTypes';

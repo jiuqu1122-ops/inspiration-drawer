@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { registerRhinoNativeTools, rhinoToolDefinitions } from '../../rhino/rhinoProtocol';
+import { liveRhinoToolDefinitions, registerRhinoNativeTools, rhinoToolDefinitions } from '../../rhino/rhinoProtocol';
 import { ASK_USER_QUESTION, discoverChatQuestion } from '../interaction/chatInteraction';
 import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { GITHUB_SKILL_TOOL_NAMES, pinGithubSkillForTurn } from '../skills/githubSkillTools';
@@ -308,6 +308,8 @@ describe('DSH product tool catalog', () => {
     try {
       const options = { conversationId, capabilities: [], executionSource: 'rhino' as const, localTools: [opSchema('local_project', ['write'])] };
       const nativeTool = schema(native.name, native.inputSchema);
+      const detail = liveRhinoToolDefinitions.find(tool => tool.function.name === 'rhino_review_viewport')!;
+      expect(registry({ ...options, additionalTools: [detail] }).tools).toEqual([detail]);
       const additionalTools = [read, nativeTool, schema('rhino_native_not_discovered'), read, structuredClone(nativeTool), schema('rhino_headless_export')];
       expect(registry({ ...options, additionalTools: [schema(native.name)] }).tools).toEqual([]); // a mismatched snapshot must not widen
       expect(registry(options).tools).toEqual([]);

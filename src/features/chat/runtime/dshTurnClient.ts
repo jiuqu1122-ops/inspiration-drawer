@@ -57,6 +57,8 @@ const MAX_ARGUMENT_BYTES = MiB / 2;
 const MAX_FINISH_SUMMARY_BYTES = 32 * 1024;
 const MAX_OBSERVATION_URI_BYTES = 3_300_000;
 const MAX_TURN_OBSERVATION_BYTES = 8_000_000;
+// Initial model plus fifteen refinements, with two possible captures of two views per revision.
+const MAX_RHINO_VIEWPORT_IMAGES = 16 * 2 * 2;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
 const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
 const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
@@ -356,6 +358,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       let closed = false, submitted = false, draining = false;
       let receivedBytes = 0, outputBytes = 0;
       let imageCount = 0, imageBytes = 0;
+      let rhinoImageCount = 0;
       let accepting = false;
       let returned: DshTurnResult | undefined;
       let nativeFailure: Error | undefined;
@@ -492,11 +495,15 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           const images = observationImages(reply.observationImages, name, isError, wireOutput,
             name === 'create_forma_model' ? JSON.parse(originalArgs) : undefined);
           if (images) {
-            imageCount += images.length;
-            imageBytes += images.reduce((size, uri) => size + uri.length, 0);
-            // One viewport and one possible recheck for each of the four Rhino revisions.
-            const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
-            if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
+            if (viewportTools.has(name) && offered.has('rhino_assess_reference_view')) {
+              rhinoImageCount += images.length;
+              if (rhinoImageCount > MAX_RHINO_VIEWPORT_IMAGES) throw protocolError('turn exceeds observation image budget');
+            } else {
+              imageCount += images.length;
+              imageBytes += images.reduce((size, uri) => size + uri.length, 0);
+              const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
+              if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
+            }
           }
           if (closed) return;
           outputBytes += json.bytes;

@@ -20,9 +20,10 @@ internal static partial class BackgroundRhinoModel
         if (targets.Length > 1) throw new ArgumentException("A SubD cage may replace only one existing part.");
         if (targets.Length == 0 && doc.Objects.Count >= MaxParts) throw new ArgumentException("The document has reached its part limit.");
         using var subd = RhinoSubD.Create(input);
-        using var attributes = PartAttributes(input, name, targets.FirstOrDefault()?.Name ?? "SubD");
-        if (doc.Objects.AddSubD(subd, attributes) == Guid.Empty)
-            throw new InvalidOperationException("Rhino did not add the SubD object.");
+        using var attributes = PartAttributes(doc, input, name, targets.FirstOrDefault(), "SubD");
+        var id = doc.Objects.AddSubD(subd, attributes);
+        if (id == Guid.Empty) throw new InvalidOperationException("Rhino did not add the SubD object.");
+        VerifyStoredMaterial(doc, attributes, input, [id]);
         if (targets.Length == 1 && !doc.Objects.Delete(targets[0].Id, true))
             throw new InvalidOperationException("Could not replace the previous part.");
     }

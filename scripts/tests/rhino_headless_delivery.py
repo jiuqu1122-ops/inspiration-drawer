@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+from rhino_rounded_rectangle_loft import verify_rounded_loft, verify_thin_frame
 
 
 def verify(root, call):
@@ -40,6 +42,65 @@ def verify(root, call):
         file = receipt['files'][0]
         assert os.path.dirname(os.path.abspath(file['path'])) == os.path.abspath(folder)
         assert os.path.getsize(file['path']) == file['size'] and os.path.isfile(file['previewPath'])
+        with open(file['path'], 'rb') as archive:
+            assert hashlib.sha256(archive.read()).hexdigest() == checkpoint(folder)
+
+    verify_rounded_loft(root, call)
+    verify_thin_frame(root, call)
+
+    # Real open-container regression: a contained cutter ends 1 mm below the rim.
+    box_dir = os.path.join(root, 'container')
+    os.makedirs(box_dir)
+    assert call(box_dir, 'context', {})['capabilities']['cutterExtension'] is True
+    assert call(box_dir, 'context', {})['capabilities']['objectTransparency'] is True
+    outer, = build(box_dir, operation='box', name='Housing', size=[174, 100, 116], color='#BCDDE4', transparency=0.76)
+    lid, = build(box_dir, operation='box', name='Lid', origin=[-3,-3,108], size=[180,106,12]) - {outer}
+    cutter, = build(box_dir, operation='box', name='Cutter', origin=[2,2,3], size=[170,96,112]) - {outer, lid}
+    difference = dict(operation='difference', name='Hollow housing', ids=[outer, cutter], preserveIds=[lid],
+                      removedMaterialPoints=[[10,10,10], [87,50,50]])
+    glass = next(o['material'] for o in call(box_dir, 'inspect', {})['objects'] if o['id'] == outer)
+    assert glass['diffuse'] == '#BCDDE4' and abs(glass['transparency'] - 0.76) < 1e-9
+    # Exercise both the short in-workspace review name and the native MAX_PATH fallback.
+    for depth in (212, 292):
+        long_dir = os.path.join(root, 'depth-' + str(depth))
+        while len(long_dir) + 72 < depth:
+            long_dir = os.path.join(long_dir, 'p' * 68)
+        if len(long_dir) + 1 < depth:
+            long_dir = os.path.join(long_dir, 'w' * (depth - len(long_dir) - 1))
+        os.makedirs(long_dir)
+        shutil.copyfile(os.path.join(box_dir, 'working.3dm'), os.path.join(long_dir, 'working.3dm'))
+        export(long_dir, {outer, lid, cutter})
+        assert checkpoint(long_dir) == checkpoint(box_dir)
+    original = checkpoint(box_dir)
+    reject(box_dir, 'build', dict(operation='box', size=[5,5,5], transparency=1.1), 'out of range')
+    reject(box_dir, 'build', difference, '差集未返回实体')
+    reject(box_dir, 'build', dict(difference, cutterExtension={'direction': '+Z', 'distance': -1}), 'out of range')
+    assert checkpoint(box_dir) == original
+    cut = call(box_dir, 'build', dict(difference, cutterExtension={'direction': '+Z', 'distance': 4}))
+    proof = cut['materialRemoval']
+    assert cut['committed'] and proof['status'] == 'passed' and proof['witnessCount'] == 2
+    assert proof['targetId'] == outer and proof['preservedIds'] == [lid]
+    shell, = proof['resultIds']
+    assert ids(cut) == {lid, shell}
+    part = next(obj for obj in cut['objects'] if obj['id'] == shell)
+    assert part['valid'] and part['closed'] and abs(part['volume'] - (174*100*116 - 170*96*113)) < 0.01
+    assigned = part['material']
+    assert assigned['diffuse'] == glass['diffuse'] and assigned['transparency'] == glass['transparency']
+    export(box_dir, {lid, shell})
+    disk = call(box_dir, 'export', {})['readback']['objects']
+    shell_on_disk = next(o for o in disk if o['id'] == shell)
+    assert shell_on_disk['materialId'] == assigned['id'] and shell_on_disk['materialDiffuse'] == glass['diffuse']
+    assert shell_on_disk['transparency'] == glass['transparency']
+    assert next(o for o in disk if o['id'] == lid)['transparency'] is None
+
+    optical_dir = os.path.join(root, 'subd-material')
+    os.makedirs(optical_dir)
+    call(optical_dir, 'context', {})
+    subd, = build(optical_dir, operation='subd', name='Optical component', requireClosed=True, transparency=0.45,
+                  cageVertices=[[0,0,0],[6,0,0],[6,4,0],[0,4,0],[0,0,3],[6,0,3],[6,4,3],[0,4,3]],
+                  cageFaces=[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]])
+    optical = call(optical_dir, 'export', {})['readback']['objects'][0]
+    assert optical['id'] == subd and optical['geometryType'] == 'SubD' and optical['transparency'] == 0.45
 
     bolt = build(a, operation='cylinder', name='bolt', radius=3, height=18)
     sibling = build(b, operation='box', name='sibling', size=[4, 5, 6])

@@ -27,7 +27,7 @@ internal static partial class BackgroundRhinoModel
         _ => new((p.X + p.Y) / Math.Sqrt(2), (p.X - p.Y - 2 * p.Z) / Math.Sqrt(6), (p.X - p.Y + p.Z) / Math.Sqrt(3)),
     };
 
-    internal static byte[] RenderReviewSheet(IReadOnlyList<ReviewTriangle> scene, string unitName = "mm")
+    internal static byte[] RenderReviewSheet(IReadOnlyList<ReviewTriangle> scene, string unitName = "mm", string mode = "OPAQUE GEOMETRY VIEW")
     {
         if (scene.Count == 0) throw new InvalidOperationException("There is no visible geometry to preview.");
         using var sheet = new Bitmap(2 * TileWidth, 2 * (HeaderHeight + TileHeight));
@@ -46,6 +46,7 @@ internal static partial class BackgroundRhinoModel
                 using var tile = RenderView(scene, views[i].View, out var pixelsPerMm);
                 g.DrawImageUnscaled(tile, x, y + HeaderHeight);
                 g.DrawString(views[i].Label, label, ink, x + Padding, y + 8);
+                g.DrawString(mode, scaleLabel, ink, x + 185, y + 13);
                 // Views fit independently. A labeled scale bar prevents false size comparisons.
                 var targetMm = 90 / pixelsPerMm;
                 var unit = Math.Pow(10, Math.Floor(Math.Log10(targetMm)));

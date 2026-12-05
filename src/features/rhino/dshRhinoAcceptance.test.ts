@@ -3,7 +3,7 @@ import type { ChatToolCall } from '../chat/model/chatTypes';
 import catalog from './rhinoAiToolCatalog.fixture.json';
 import failedPlan from './modeling/profile_failure_fixture.json';
 import correctedPlan from './modeling/profile_corrected_fixture.json';
-import { acceptDshRhinoVisualReview, assessDshRhinoFinal, DSH_RHINO_VISUAL_REVIEW_TOOL, getDshRhinoReceiptAdvice, guardDshRhinoTool, type DshRhinoTurn } from './dshRhinoAcceptance';
+import { acceptDshRhinoVisualReview, assessDshRhinoFinal, DSH_RHINO_VISUAL_REVIEW_TOOL, getDshRhinoReceiptAdvice, guardDshRhinoTool, pendingRhinoModelRepair, type DshRhinoTurn } from './dshRhinoAcceptance';
 import { compareDocumentGeometrySnapshots, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { geometryFailureReceipt } from './rhinoGeometryRecovery';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_MODEL_MARKER, GH2_REPAIR_OUTPUTS_TOOL } from './rhinoGh2Model';
@@ -42,11 +42,32 @@ const verdict = (writeId: string, issues: string[] = []) => call(quality,{},'com
   status:issues.length?'needs_improvement':'complete',issues,correctionPlan:issues.length?'调整握把':'',blockedReason:'',
 },writeId));
 
+it('keeps an actionable review when it omits the unused blocker field', () => {
+  const assessment = { status: 'needs_improvement', issues: ['入口未贯通'], correctionPlan: '检查截面并延长刀具体' };
+  expect(bindRhinoVisualFidelityAssessment(assessment, 'write-2')).toEqual({ ...assessment, blockedReason: '', reviewedWriteId: 'write-2' });
+  expect(() => bindRhinoVisualFidelityAssessment({ status: 'blocked', issues: [] }, 'write-2')).toThrow('Blocked requires');
+  expect(() => bindRhinoVisualFidelityAssessment({ status: 'needs_improvement', issues: ['入口未贯通'] }, 'write-2')).toThrow('correction plan');
+});
+
 beforeAll(() => registerRhinoNativeTools(conversationId, [
   ...catalog.map(t => ({name:'rhino_native_'+t.name, description:t.title, inputSchema:{}, readOnly:t.readOnlyHint, destructive:t.destructiveHint})),
   ...gh2ModelTools(), ghVerificationTool(), safeProfileTool(),
 ]));
 afterAll(() => registerRhinoNativeTools(conversationId, []));
+
+it('continues a confirmed in-memory ring failure only after checking the same live document', () => {
+  const failed = call(python, {script: 'ring=rg.Brep.CreateBooleanDifference(outer,inner,tol)\nif not ring or len(ring)!=1 or not ring[0].IsValid or not ring[0].IsSolid: raise Exception("ring")'}, 'error', {
+    error: 'Traceback:\n  File "<drawer-user-script>", line 2\nException: 未保存自由文本。',
+    geometryVerification: {version:1, structuralOnly:true, writeFailed:true, documentWriteWasDispatched:true,
+      documentId:12, status:'no_geometry_change', documentChanged:false, afterObjectCount:0},
+  });
+  const inventory = (documentId: number) => call('rhino_list_objects', {}, 'completed', {source:'rhino',documentId,content:'{"objects":[]}'});
+  expect(pendingRhinoModelRepair(turn([failed]))).toBeUndefined();
+  expect(pendingRhinoModelRepair(turn([failed,inventory(18)]))).toBeUndefined();
+  const read = inventory(12);
+  expect(getDshRhinoReceiptAdvice(turn([failed,read]),read)?.nextTools).toEqual([python]);
+  expect(pendingRhinoModelRepair(turn([failed,read,written()]))).toBeUndefined();
+});
 
 describe('headless inspect, four-view sheet and reference assessment', () => {
   const session = 'bound-headless-test', build = 'rhino_native_headless_build', inspect = 'rhino_native_headless_inspect';
@@ -67,6 +88,65 @@ describe('headless inspect, four-view sheet and reference assessment', () => {
     { name: inspect, inputSchema: {}, description: '', readOnly: true, destructive: false, workflowPhase: 'context' },
   ]));
   afterAll(() => registerRhinoNativeTools(session, []));
+
+  it('finishes after an alternative construction supersedes an undispatched edit waiting for review', () => {
+    const initial = committed();
+    const rejected = call(build, {operation:'box',name:'unused cutter'}, 'error', {
+      kind:'dsh_rhino_guard',dispatched:false,waitingForVisualReview:initial.id,error:'Awaiting current review',
+    });
+    const changed = call(build,{operation:'extrude',name:'alternate seat'},'completed', {operation:'extrude',committed:true,objects:[{...objects[0],name:'alternate seat'}]});
+    const image = view();
+    const calls = [initial,rejected,changed,image];
+    const request = pending();
+    const review = assess(calls,request,image,flags);
+    expect(review.accepted).toBe(true);
+    if (!review.accepted) throw new Error(review.reason);
+    const accepted = {...flags,referenceReview:review.referenceReview};
+    expect(final([...calls,review.call],accepted).canClaimCompleted).toBe(true);
+    expect(final([...calls,review.call],{...accepted,referenceReview:undefined}).canClaimCompleted).toBe(false);
+    const dispatched = {...rejected,resultJson:JSON.stringify({error:'Unconfirmed dispatched write',dispatched:true})};
+    expect(final([initial,dispatched,changed,image,review.call],accepted).canClaimCompleted).toBe(false);
+  });
+
+  it('allows a measured, additive cutter repair after conflicting preservation and keeps the original cut pending', () => {
+    const failed = call(build,{operation:'difference',name:'Body seat',ids:[component,output],preserveIds:[output]},'error',{
+      kind:'rhino_headless_geometry_rejection',documentChanged:false,dispatched:false,reason:'conflicting_preserve_ids',error:'Conflict',
+    });
+    const candidate = call(build,{operation:'loft',name:'separate cutter'});
+    const local = {...flags,hasReferenceImage:false};
+    expect(guard([failed],candidate,local).allow).toBe(false);
+    expect(guard([failed,readInventory()],candidate,local).allow).toBe(true);
+    expect(guard([failed,readInventory()],call(build,{operation:'remove',ids:[component]}),local).allow).toBe(false);
+    const cutter = call(build,{operation:'loft',name:'separate cutter'},'completed',{committed:true,operation:'loft',objects:[{...objects[0],name:'separate cutter'}]});
+    expect(final([failed,readInventory(),cutter],local).canClaimCompleted).toBe(false);
+    expect(guard([failed,readInventory(),cutter],call(build,{operation:'difference',name:'Body seat',ids:[component,doc],preserveIds:[output]}),flags).allow).toBe(true);
+    expect(guard([failed,readInventory(),cutter],call(build,{operation:'difference',name:'Body seat',ids:[component,doc],preserveIds:[output]}),local).allow).toBe(true);
+  });
+
+  it('uses the inspected inventory to correct a mixed-up object ID before reviewing or finishing', () => {
+    const missing = call(build,{operation:'difference',ids:[output],name:'Body'},'error',{
+      kind:'rhino_headless_geometry_rejection',documentChanged:false,error:'Object '+output+' does not exist. Inspect current geometry.',
+    });
+    const inventory = readInventory();
+    expect(getDshRhinoReceiptAdvice(turn([missing],flags),missing)?.nextTools).toEqual([inspect]);
+    const repair = pendingRhinoModelRepair(turn([missing,inventory],flags));
+    expect(repair?.instruction).toContain(component);
+    expect(repair?.nextTools).toEqual([build]);
+    expect(pendingRhinoModelRepair(turn([missing,inventory,committed()],flags))).toBeUndefined();
+  });
+
+  it('keeps cavity witnesses and requires a changed cut after an empty difference', () => {
+    const operands = {operation:'difference',name:'Hollow container',ids:[component,output],preserveIds:[doc],removedMaterialPoints:[[10,10,10]]};
+    const rejected = call(build, operands, 'error', {kind:'rhino_headless_geometry_rejection', correctionTool:build,
+      operation:'difference',part:operands.name,documentChanged:false,error:'The operation produced no usable solids or exceeded the document limit.'});
+    const correction = {...operands,cutterExtension:{direction:'+Z',distance:5}};
+    expect(guard([rejected],call(build,{...operands,removedMaterialPoints:[]}),flags).allow).toBe(false);
+    expect(guard([rejected],call(build,{...correction,preserveIds:[]}),flags).allow).toBe(false);
+    expect(guard([rejected],call(build,correction),flags).allow).toBe(true);
+    const outcome = final([rejected],flags);
+    expect(outcome.canClaimCompleted).toBe(false);
+    expect(outcome.reason).toContain('切除前的形状');
+  });
 
   it('guides a new task to its first commit and recovers from a premature assessment only after fresh proof', () => {
     const inventory = readInventory(), image = view(), request = pending(), calls = [inventory, image];
@@ -207,6 +287,15 @@ describe('same-turn pre-dispatch guard against the installed Rhino catalog', () 
       expect(guard([missing],call(graph)).allow).toBe(false);
       expect(final([missing]).canClaimCompleted).toBe(false);
     }
+  });
+  it('continues a live modeling request after a measured query without counting the query as a model revision', () => {
+    const proof = compareDocumentGeometrySnapshots(snapshot([]), snapshot([]));
+    const query = call(python, {script:'print(doc.Objects.Count)'}, 'completed', {...native, geometryVerification:proof});
+    const build = written();
+    expect(guard([query],call(python, {script:'doc.Objects.AddBrep(part)'})).allow).toBe(true);
+    expect(final([query]).canClaimCompleted).toBe(false);
+    expect(final([build, query]).canClaimCompleted).toBe(true);
+    expect(guard([{...query,resultJson:JSON.stringify({...native,documentId:24,geometryVerification:proof})}],call(graph)).allow).toBe(false);
   });
   it('vetoes canonical duplicates, including a new provider ID, while keeping subsequent distinct graph edits eligible', () => {
     const built = call(graph,{x:1,y:[2]},'completed',native);

@@ -10,7 +10,7 @@ describe('saveThreeSceneCapture', () => {
       .resolves.toBe('C:\\assets\\three-view.png');
     expect(invokeCommand).toHaveBeenCalledWith('save_dropped_file', {
       fileName: 'three-view.png',
-      dataUrl,
+      dataUrl, generatedResult: true,
     });
   });
 

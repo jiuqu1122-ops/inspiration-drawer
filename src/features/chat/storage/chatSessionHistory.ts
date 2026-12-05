@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { conversationDisplayTitle } from '../model/chatConversationTitle';
 import type { ChatConversation, ChatMessageStatus } from '../model/chatTypes';

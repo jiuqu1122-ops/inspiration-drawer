@@ -69,6 +69,26 @@ fn competing_edits_and_stop_cannot_replace_an_immutable_revision() {
 }
 
 #[test]
+fn reads_history_and_inherits_title_across_output_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs: Vec<_> = ["one", "two", "default"].iter().map(|name| temp.path().join(name)).collect();
+    let index = temp.path().join("head");
+    for (i, dir) in dirs.iter().enumerate() {
+        let base = current_revision(&dirs, &index).unwrap();
+        let title = (i == 0).then(|| "saved title".into());
+        let expected = base.as_ref().map(|(_, n)| *n);
+        let draft = Draft::prepare_at(dir, "x".into(), expected, base, title, format!("p=box(1,2,{})",i+1)).unwrap();
+        let model = draft.publish(&Cancel(None)).unwrap();
+        fs::write(&index, model.revision.to_string()).unwrap();
+        assert_eq!(model.revision as usize, i+1);
+        assert_eq!(model.title, "saved title");
+    }
+    assert_eq!(locate_revision(&dirs,Some(1)).unwrap().unwrap().0,dirs[0]);
+    assert_eq!(locate_revision(&dirs,Some(2)).unwrap().unwrap().0,dirs[1]);
+    assert!(current_revision(&dirs[..2],&index).is_err());
+}
+
+#[test]
 #[ignore = "requires Node 24 and an external Forma CLI or access to the pinned npm archive"]
 fn external_cli_builds_reads_and_edits_two_part_scene() {
     tauri::async_runtime::block_on(async {

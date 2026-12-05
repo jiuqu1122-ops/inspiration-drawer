@@ -11,7 +11,7 @@ describe('save HTML artifact', () => {
     mocks.invoke.mockResolvedValueOnce({ files: [{ id: 'f', path: 'C:/generated/page.html' }] }).mockResolvedValueOnce('C:/user/prototype.html');
     await expect(saveChatHtmlArtifact(artifact, 'conversation-a')).resolves.toBe(true);
     expect(mocks.invoke).toHaveBeenNthCalledWith(1, 'chat_create_file', { request: { conversationId: 'conversation-a', fileName: '交互原型.html', format: 'html', content: artifact.source } });
-    expect(mocks.invoke).toHaveBeenNthCalledWith(2, 'chat_copy_generated_file', { sourcePath: 'C:/generated/page.html', destinationPath: 'C:/user/prototype.html' });
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, 'chat_copy_generated_file', { conversationId: 'conversation-a', sourcePath: 'C:/generated/page.html', destinationPath: 'C:/user/prototype.html' });
   });
   it('reuses the real generated file instead of regenerating or executing its script', async () => {
     mocks.invoke.mockResolvedValueOnce('C:/user/prototype.html');

@@ -226,10 +226,11 @@ export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGenerated
 };
 
 export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGeneratedFile[] => {
-  if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export',
+  if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export', 'rhino_live_document_export',
     'present', 'office_convert', 'office_recalculate', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName) || call.status !== 'completed') return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!parsed || typeof parsed !== 'object') return [];
+  if (call.toolName === 'rhino_live_document_export' && (parsed as { readback?: { verified?: boolean } }).readback?.verified !== true) return [];
   const files = Array.isArray((parsed as Record<string, unknown>).files)
     ? (parsed as Record<string, unknown>).files as unknown[]
     : [];

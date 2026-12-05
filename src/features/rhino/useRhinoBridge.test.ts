@@ -168,6 +168,13 @@ describe('Canvas Chat target discovery', () => {
   });
 });
 describe('Rhino desktop Chat bridge', () => {
+  it('routes a plain model file request without native discovery, viewport capture or geometry commands', async () => {
+    const {runtime}=setup({content:'给我模型文件',includeViewport:true});
+    await settle();
+    expect(mocks.discoverNative).not.toHaveBeenCalled();
+    expect(mocks.call).not.toHaveBeenCalled();
+    expect(runtime.sendMessage).toHaveBeenCalledWith('给我模型文件',[],undefined,undefined,undefined,'rhino',runtime.activeConversationId);
+  });
   it.each([
     ['image-aspect-ratio', '16:9', 'onImageAspectRatioChange'],
     ['image-resolution', '4k', 'onImageResolutionChange'],
@@ -682,6 +689,35 @@ describe('Rhino desktop Chat bridge', () => {
     expect(runtime.stop).toHaveBeenCalledOnce();
     expect(isRhinoCanvasLocked()).toBe(true);
     finish(true); await settle(); expect(isRhinoCanvasLocked()).toBe(false);
+  });
+});
+
+describe('Rhino panel model files', () => {
+  const path='D:/results/chat/test/rhino/live/model.3dm';
+  const file={ id:'verified-3dm',format:'3dm',name:'Rhino 工作稿.3dm',path };
+  const message={id:'model-message',role:'assistant',status:'error',content:'工作稿',createdAt:1,attachments:[],
+    toolCalls:[{id:'archive',messageId:'model-message',toolName:'rhino_live_document_export',status:'completed',createdAt:1,
+      argumentsJson:'{}',resultJson:JSON.stringify({readback:{verified:true},files:[file]})}]};
+  it('opens only a verified file looked up on the bound message', async () => {
+    setup({kind:'open-model',fileId:file.id,messageId:message.id,messages:[message],path:'D:/another.3dm'});
+    await settle();
+    expect(mocks.invoke).toHaveBeenCalledWith('open_file',{path});
+  });
+  it('rejects mismatched file identity', async () => {
+    setup({kind:'open-model',fileId:'unknown',messageId:message.id,messages:[message]});
+    await settle();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('open_file',expect.anything());
+    expect(mocks.request).toHaveBeenCalledWith(connection,'/drawer/ack',expect.objectContaining({status:'failed'}));
+  });
+  it.each([null,'D:/chosen.3dm'])('copies only after the save dialog returns a destination (%s)', async destination => {
+    const dialog=vi.spyOn(await import('../settings/saveResultAs'),'saveResultAs').mockResolvedValue(destination);
+    try {
+      setup({kind:'save-model',fileId:file.id,messageId:message.id,messages:[message]});
+      await settle();
+      expect(dialog).toHaveBeenCalledOnce();
+      if(destination) expect(mocks.invoke).toHaveBeenCalledWith('chat_save_model_copy',{path,destination});
+      else expect(mocks.invoke).not.toHaveBeenCalledWith('chat_save_model_copy',expect.anything());
+    } finally { dialog.mockRestore(); }
   });
 });
 

@@ -93,7 +93,7 @@ export function headlessGeometryRepairExhausted(calls: ChatToolCall[], toolName:
   return consecutive >= 2 || total >= 6;
 }
 
-export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' }, args: Record<string, unknown>) => ({
+export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' | 'ineffective_transform' | 'conflicting_preserve_ids' }, args: Record<string, unknown>) => ({
   kind: RHINO_HEADLESS_GEOMETRY_REJECTION,
   correctionTool: toolName,
   operation: typeof args.operation === 'string' ? args.operation.slice(0, 50) : undefined,
@@ -101,12 +101,18 @@ export const headlessGeometryRejection = (toolName: string, error: Error & { dis
   error: error.message,
   dispatched: error.dispatched,
   documentChanged: false,
-  ...(args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
+  ...(!error.dispatched && error.reason === 'conflicting_preserve_ids' ? {
+    reason: error.reason, instruction: error.message,
+  } : !error.dispatched && error.reason === 'ineffective_transform' ? {
+    reason: error.reason, instruction: error.message,
+  } : args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
     reason: 'removal_not_authorized',
     instruction: 'The delete did not run. Do not retry deletion. Inspect existing IDs and use authorized non-delete modeling operations that preserve the existing assembly, or leave this change pending.',
   } : args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
     reason: 'would_empty_workspace',
     instruction: 'Deletion was rejected. Build replacement parts first, then remove the obsolete IDs. The unchanged draft does not complete this request.',
+  } : args.operation === 'difference' ? {
+    instruction: 'Inspect the body and cutter IDs, bounds and intended opening. Correct the intersection geometry, keeping the original difference operation and part name. If the inspected prismatic cutter ends short, use cutterExtension when the host advertises it. Changing removedMaterialPoints alone cannot extend the cut. A rejection leaves the original body and cutters in the checkpoint.',
   } : { instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.' }),
 });
 
@@ -136,7 +142,9 @@ export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => (
   dispatched: false,
   required: tool.inputSchema.required || [],
   inputSchema: tool.inputSchema,
-  instruction: 'This call was rejected locally before dispatch; Rhino has not executed it. Correct the arguments using inputSchema and submit a new call once. For run_python/run_csharp supply the complete non-empty script string, not {}. Never repeat completed writes or retry an uncertain dispatched write. Do not ask the user to supply the script or approve it again.',
+  instruction: tool.name === 'rhino_native_headless_build'
+    ? 'No geometry was written. Inspect the current inventory, omit unused optional fields, and send only the arguments required for the intended operation. For Boolean difference create any missing cutter as a separate solid first, then use the confirmed subject and cutter IDs in order. Verify the cut before continuing with other features.'
+    : 'This call was rejected locally before dispatch; Rhino has not executed it. Correct the arguments using inputSchema and submit a new call once. For run_python/run_csharp supply the complete non-empty script string, not {}. Never repeat completed writes or retry an uncertain dispatched write. Do not ask the user to supply the script or approve it again.',
 });
 
 export const rhinoArgumentRepairInstruction = (toolName: string) => (
@@ -171,7 +179,7 @@ export const unresolvedRhinoArgumentRejection = (calls: ChatToolCall[]) => {
     const receipt = JSON.parse(rejected.resultJson || '{}');
     if (typeof receipt.correctionTool === 'string') correctionTool = receipt.correctionTool;
     headlessRejection = receipt.kind === RHINO_HEADLESS_GEOMETRY_REJECTION;
-    if (headlessRejection && typeof receipt.part === 'string') headlessPart = receipt.part;
+    if (headlessRejection && receipt.reason !== 'ineffective_transform' && typeof receipt.part === 'string') headlessPart = receipt.part;
   } catch { /* Keep the original tool name when the receipt is unstructured. */ }
   const laterCalls = calls.slice(lastIndex + 1);
   const repaired = laterCalls.some(call => {

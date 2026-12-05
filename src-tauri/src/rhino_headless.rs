@@ -8,8 +8,19 @@ mod archive;
 pub(crate) use archive::{prefer_rhino9, render_archive};
 
 #[cfg(windows)]
+#[path = "rhino_standalone_recovery.rs"]
+mod standalone_recovery;
+
+#[cfg(windows)]
 #[path = "rhino_headless_revision.rs"]
 mod revision;
+
+#[cfg(windows)]
+#[path = "rhino_export_storage.rs"]
+mod export_storage;
+
+#[path = "rhino_live_export.rs"]
+pub(crate) mod live;
 
 #[tauri::command]
 pub async fn rhino_headless_mcp_call(
@@ -54,6 +65,35 @@ mod windows_host {
         instance: Option<String>,
         #[serde(default)]
         guarded_remove: bool,
+        #[serde(default)]
+        native_workspace: Option<PathBuf>,
+    }
+
+    fn save_binding(path: &Path, binding: &KernelBinding) -> Result<(), String> {
+        let bytes = serde_json::to_vec(binding).map_err(|e| e.to_string())?;
+        let pending = path.with_extension("tmp");
+        fs::write(&pending, bytes).and_then(|_| fs::rename(&pending, path))
+            .map_err(|_| "无法保存 Rhino 后台会话".to_owned())
+    }
+
+    async fn locate_plugin_workspace(instance: &str, binding: &KernelBinding, roaming: &Path,
+        conversation: &str, workspace: &str) -> Result<PathBuf, String> {
+        use super::revision::{legacy_export_workspace, plugin_workspace};
+        if let Some(cached) = &binding.native_workspace {
+            let cached = plugin_workspace(Some(cached), roaming, conversation, workspace)?;
+            if cached.join("working.3dm").is_file() { return Ok(cached); }
+        }
+        let context = use_plugin(instance, binding.major, conversation, workspace, "context", &json!({})).await?;
+        if let Some(path) = context["nativeWorkspaceDirectory"].as_str() {
+            return plugin_workspace(Some(Path::new(path)), roaming, conversation, workspace);
+        }
+        // Legacy plug-ins only identify their real directory in an exported
+        // file receipt. Recover it from the original kernel without rerunning a write.
+        if context["objects"].as_array().is_some_and(|objects| !objects.is_empty()) {
+            let exported = use_plugin(instance, binding.major, conversation, workspace, "export", &json!({"draft": true})).await?;
+            return legacy_export_workspace(&exported, &context["objects"], roaming, conversation, workspace);
+        }
+        Err("当前 Rhino 实例的这份工作件尚无已保存的几何对象。".into())
     }
 
     fn registry_string(root: HKEY, subkey: &str, value_name: &str) -> Option<OsString> {
@@ -77,6 +117,11 @@ mod windows_host {
         let key = format!(r"SOFTWARE\McNeel\Rhinoceros\{major}.0\Install");
         registry_path(HKEY_LOCAL_MACHINE, &key, "Path")
             .filter(|path| path.join("RhinoCommon.dll").is_file() && path.join("RhinoCore.dll").is_file())
+    }
+
+    fn requires_rhino9_plugin(major: u8) -> bool {
+        major == 9 && registry_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\McNeel\Rhinoceros\9.0\Install", "Version")
+            .and_then(|v| v.into_string().ok()).is_some_and(|v| super::standalone_recovery::needs_plugin(&v))
     }
 
     fn rhino9_requires_plugin_confirmation() -> bool {
@@ -225,10 +270,42 @@ mod windows_host {
     }
 
     async fn use_standalone(app: &tauri::AppHandle, major: u8, system: PathBuf, folder: &Path, request: Vec<u8>) -> Result<Value, String> {
+        if requires_rhino9_plugin(major) {
+            return Err("本机 Rhino 9 构建的独立后台进程无法可靠取得几何授权，需要使用 Rhino 9 后台插件。".into());
+        }
         let worker = worker_path(app, major)?;
         let folder = folder.to_path_buf();
         tauri::async_runtime::spawn_blocking(move || execute(&worker, &system, &folder, &request))
             .await.map_err(|_| "Rhino 后台任务异常退出".to_owned())?
+    }
+
+    async fn recover_standalone(app: &tauri::AppHandle, folder: &Path, conversation: &str, workspace: &str)
+        -> Result<(KernelBinding, Value, Vec<fs::File>), String> {
+        let instance = crate::rhino_beta::rhino_background_connections()?.into_iter()
+            .filter(|c| c["backgroundRhinoMajor"] == 9)
+            .max_by_key(|c| c["backgroundOnly"] == true)
+            .and_then(|c| c["instanceId"].as_str().map(str::to_owned));
+        let host = match instance {
+            Some(host) => host,
+            None => wait_for_hidden_rhino9(installed_system(9).ok_or("未找到原工作稿使用的 Rhino 9。")?).await?,
+        };
+        let probe = use_plugin(&host, 9, conversation, workspace, "context", &json!({})).await?;
+        let reported = probe["nativeWorkspaceDirectory"].as_str()
+            .ok_or("恢复原独立工作稿需要插件确认其工作目录。请更新 Rhino 9 插件后重试。")?;
+        let roaming = app.path().data_dir().map_err(|e| e.to_string())?;
+        let native = super::revision::plugin_workspace(Some(Path::new(reported)), &roaming, conversation, workspace)?;
+        let (from, to) = (folder.to_owned(), native.clone());
+        let pins = tauri::async_runtime::spawn_blocking(move || super::standalone_recovery::pin_workpiece(&from, &to))
+            .await.map_err(|_| "恢复 Rhino 工作稿的任务异常退出。")??;
+        let mut context = use_plugin(&host, 9, conversation, workspace, "context", &json!({})).await?;
+        if context["nativeWorkspaceDirectory"] != reported || !context["objects"].is_array() {
+            return Err("Rhino 插件未能重新打开已核对的工作件。".into());
+        }
+        let guarded_remove = context["capabilities"]["guardedRemove"] == true;
+        let record = context.as_object_mut().ok_or("Rhino 插件未返回有效上下文。")?;
+        record.remove("nativeWorkspaceDirectory");
+        record.insert("kernelHost".into(), json!("rhino-plugin"));
+        Ok((KernelBinding { major: 9, instance: Some(host), guarded_remove, native_workspace: Some(native) }, context, pins))
     }
 
     fn legacy_remove_guard(args: &Value, inventory: &Value) -> Result<(), String> {
@@ -277,22 +354,42 @@ mod windows_host {
             return Err("Rhino 后台请求无效".into());
         }
         let _kernel = KERNEL.lock().await;
-        let folder = crate::commands::chat_files::generated_root(&app)?.join(&conversation).join("rhino").join(&workspace);
+        let default_root = crate::result_storage::default_chat_root(&app)?;
+        let relative = Path::new(&conversation).join("rhino").join(&workspace);
+        let folder = default_root.join(&relative);
         if tool != "revision" {
             fs::create_dir_all(&folder).map_err(|_| "无法创建 Rhino 模型保存目录".to_owned())?;
         }
         let request = serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args}})).map_err(|e|e.to_string())?;
         if request.len() > 64 * 1024 { return Err("Rhino 后台工具参数过大".into()); }
         let binding_path = folder.join("kernel-binding.json");
-        let existing: Option<KernelBinding> = match fs::read(&binding_path) {
+        let mut existing: Option<KernelBinding> = match fs::read(&binding_path) {
             Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| "后台 Rhino 会话绑定损坏。".to_owned())?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(folder.join("kernel-version")).ok()
                 .and_then(|text| text.parse::<u8>().ok())
-                .map(|major| KernelBinding { major, instance: None, guarded_remove: false }),
+                .map(|major| KernelBinding { major, instance: None, guarded_remove: false, native_workspace: None }),
             Err(error) => return Err(error.to_string()),
         };
+        // Reconnect before the requested operation. A build or export is never replayed.
+        if tool != "revision" && requested_major.is_none_or(|m| m == 9)
+            && existing.as_ref().is_some_and(|b| b.instance.is_none() && requires_rhino9_plugin(b.major)) {
+            let (binding, context, _pins) = recover_standalone(&app, &folder, &conversation, &workspace).await
+                .map_err(|e| format!("恢复 Rhino 9 后台工作件失败。{e} 原工作目录：{}", folder.display()))?;
+            save_binding(&binding_path, &binding)?;
+            if tool == "context" { return Ok(context); }
+            existing = Some(binding);
+        }
         if tool != "context" {
-            let bound = existing.ok_or("请先连接 Rhino 后台任务")?;
+            let mut bound = existing.ok_or("请先连接 Rhino 后台任务")?;
+            let native_folder = if let Some(instance) = bound.instance.as_deref().filter(|_| matches!(tool.as_str(), "preview" | "revision" | "export")) {
+                let roaming = app.path().data_dir().map_err(|_| "无法确定 Rhino 插件工作目录。")?;
+                let native = locate_plugin_workspace(instance, &bound, &roaming, &conversation, &workspace).await?;
+                if bound.native_workspace.as_ref() != Some(&native) {
+                    bound.native_workspace = Some(native.clone());
+                    save_binding(&binding_path, &bound)?;
+                }
+                native
+            } else { folder.clone() };
             let run_bound = |name, input: Value, payload| {
                 let (app, folder, conversation, workspace, bound) = (&app, &folder, &conversation, &workspace, &bound);
                 async move {
@@ -304,21 +401,25 @@ mod windows_host {
                 }
             };
             let draft_export = tool == "export" && args["draft"] == true;
-            if matches!(tool.as_str(), "preview" | "revision") || draft_export {
-                let roaming = if bound.instance.is_some() {
-                    Some(app.path().data_dir().map_err(|_| "无法确定 Rhino 插件工作目录。")?)
-                } else { None };
-                let checkpoint = super::revision::Checkpoint::bound(
-                    &folder, roaming.as_deref(), &conversation, &workspace, bound.major,
-                );
+            if matches!(tool.as_str(), "preview" | "revision" | "export") {
+                let checkpoint = super::revision::Checkpoint::bound(&native_folder, bound.instance.is_some(), bound.major);
                 if tool == "revision" {
                     return Ok(json!({ "headlessRevision": checkpoint.revision().await? }));
                 }
-                let result = checkpoint.with_stable_revision(run_bound(&tool, args, request)).await?;
-                if draft_export && result["readback"]["verified"] != true {
-                    return Err("Rhino 工作稿未通过 3DM 重读校验。".into());
+                let operation = run_bound(&tool, args, request);
+                let result = if tool == "preview" || draft_export {
+                    checkpoint.with_stable_revision(operation).await?
+                } else { operation.await? };
+                if tool != "export" { return Ok(result); }
+                if result["readback"]["verified"] != true {
+                    return Err("Rhino 文件未通过 3DM 重读校验。".into());
                 }
-                return Ok(result);
+                let selected = crate::result_storage::chat_root(&app)?;
+                let destination = selected.join(&relative);
+                if destination == native_folder { return Ok(result); }
+                return tauri::async_runtime::spawn_blocking(move ||
+                    super::export_storage::publish(result, &native_folder, &destination)
+                ).await.map_err(|_| "转存 Rhino 成果的任务异常退出。".to_owned())?;
             }
             // Older installed plug-ins and workers lack the atomic native guard.
             // Keep both calls under KERNEL and on the same bound workspace.
@@ -331,7 +432,8 @@ mod windows_host {
         }
         let previous_major = existing.as_ref().map(|bound| bound.major);
         if let (Some(requested), Some(bound)) = (requested_major, previous_major) {
-            if requested != bound && folder.join("working.3dm").exists() {
+            let previous_folder = existing.as_ref().and_then(|b| b.native_workspace.as_deref()).unwrap_or(&folder);
+            if requested != bound && previous_folder.join("working.3dm").exists() {
                 return Err(format!("此对话的已保存模型绑定了 Rhino {bound}。请新建对话使用 Rhino {requested} 后台建模。"));
             }
         }
@@ -368,14 +470,24 @@ mod windows_host {
             };
             match result {
                 Ok(mut context) => {
+                    let native_workspace = if instance.is_some() {
+                        let roaming = app.path().data_dir().map_err(|e| e.to_string())?;
+                        let reported = context.as_object_mut().and_then(|o| o.remove("nativeWorkspaceDirectory"));
+                        reported.as_ref().and_then(Value::as_str).map(|path|
+                            super::revision::plugin_workspace(Some(Path::new(path)), &roaming, &conversation, &workspace)).transpose()?
+                    } else { None };
+                    let same_instance = existing.as_ref().is_some_and(|b| b.instance == instance);
+                    let native_workspace = native_workspace.or_else(|| existing.as_ref().filter(|_| same_instance).and_then(|b| b.native_workspace.clone()));
+                    if let Some(previous) = existing.as_ref().and_then(|b| b.native_workspace.as_deref()) {
+                        if native_workspace.as_deref().unwrap_or(&folder) != previous && previous.join("working.3dm").is_file() {
+                            return Err("已有 Rhino 工作模型绑定到另一个工作目录。请连接原建模实例以继续。".into());
+                        }
+                    }
                     if let Some(record) = context.as_object_mut() {
                         record.insert("kernelHost".into(), json!(if instance.is_some() { "rhino-plugin" } else { "standalone" }));
                     }
                     let guarded_remove = context["capabilities"]["guardedRemove"] == true;
-                    let binding = serde_json::to_vec(&KernelBinding { major, instance, guarded_remove }).map_err(|e| e.to_string())?;
-                    let pending = folder.join("kernel-binding.tmp");
-                    fs::write(&pending, binding).and_then(|_| fs::rename(&pending, &binding_path))
-                        .map_err(|_| "无法保存 Rhino 后台会话".to_owned())?;
+                    save_binding(&binding_path, &KernelBinding { major, instance, guarded_remove, native_workspace })?;
                     return Ok(context);
                 }
                 Err(error) => failures.push(if error.starts_with(&format!("Rhino {major}")) { error } else { format!("Rhino {major}：{error}") }),

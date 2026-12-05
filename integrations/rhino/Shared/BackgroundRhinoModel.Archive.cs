@@ -7,11 +7,23 @@ namespace InspirationDrawer.Rhino;
 internal static partial class BackgroundRhinoModel
 {
     // Geometry wrappers are borrowed from the owning headless document / File3dm, never ActiveDoc.
-    private sealed record ReviewPart(Guid Id, string? Name, GeometryBase Shape, Color Color);
+    private sealed record AssignedMaterial(Guid id, string diffuse, double transparency);
+    private sealed record ReviewPart(Guid Id, string? Name, GeometryBase Shape, Color Color, AssignedMaterial? Material);
 
-    private static ReviewPart ReviewObject(ObjectAttributes attributes, GeometryBase shape) =>
+    private static string Rgb(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+
+    private static AssignedMaterial? ObjectMaterial(ObjectAttributes attributes, Func<int, Material?> lookup)
+    {
+        if (attributes.MaterialSource != ObjectMaterialSource.MaterialFromObject || attributes.MaterialIndex < 0) return null;
+        var m = lookup(attributes.MaterialIndex) ?? throw new InvalidDataException($"Missing material for {attributes.ObjectId}.");
+        if (m.Id == Guid.Empty || !double.IsFinite(m.Transparency) || m.Transparency is < 0 or > 1)
+            throw new InvalidDataException($"Invalid object material for {attributes.ObjectId}.");
+        return new(m.Id, Rgb(m.DiffuseColor), m.Transparency);
+    }
+
+    private static ReviewPart ReviewObject(ObjectAttributes attributes, GeometryBase shape, Func<int, Material?> lookup) =>
         new(attributes.ObjectId, attributes.Name, shape, attributes.ColorSource == ObjectColorSource.ColorFromObject
-            ? attributes.ObjectColor : Color.FromArgb(137, 164, 177));
+            ? attributes.ObjectColor : Color.FromArgb(137, 164, 177), ObjectMaterial(attributes, lookup));
 
     private static ReviewPart[] ReadArchiveParts(File3dm archive)
     {
@@ -26,7 +38,7 @@ internal static partial class BackgroundRhinoModel
         {
             if (obj?.Attributes is not { } attributes || obj.Geometry is not { } geometry)
                 throw new InvalidDataException($"3DM readback: missing object, attributes or geometry at enumerated row {parts.Count} of {count}.");
-            parts.Add(ReviewObject(attributes, geometry));
+            parts.Add(ReviewObject(attributes, geometry, archive.AllMaterials.FindIndex));
         }
         if (parts.Count != count)
             throw new InvalidDataException($"3DM readback: table reports {count} objects but enumerated {parts.Count}.");

@@ -18,7 +18,7 @@ internal static partial class BackgroundRhinoModel
         {
             if (obj.Attributes.Mode is ObjectMode.Hidden or ObjectMode.InstanceDefinitionObject) continue;
             if (archive.AllLayers.FindIndex(obj.Attributes.LayerIndex) is { IsVisible: false }) continue;
-            parts.Add(ReviewObject(obj.Attributes, obj.Geometry));
+            parts.Add(ReviewObject(obj.Attributes, obj.Geometry, archive.AllMaterials.FindIndex));
         }
         var unit = archive.Settings.ModelUnitSystem == UnitSystem.Millimeters ? "mm" : archive.Settings.ModelUnitSystem.ToString();
         try { return ReviewSheet(parts.ToArray(), unit); }
@@ -81,6 +81,6 @@ internal static partial class BackgroundRhinoModel
                 lines.Add(new(start, end, end, Color.FromArgb(48, 71, 83).ToArgb(), index + 1));
             }
         }
-        return RenderReviewSheet(lines, unit);
+        return RenderReviewSheet(lines, unit, "WIREFRAME");
     }
 }

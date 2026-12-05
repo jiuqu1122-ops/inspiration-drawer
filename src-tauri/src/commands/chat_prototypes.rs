@@ -19,7 +19,7 @@ struct SketchPage { id: String, content: Value }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SketchImage { name: String, data: String }
-fn safe_name(value: &str, fallback: &str) -> String {
+pub(super) fn safe_name(value: &str, fallback: &str) -> String {
     let name: String = value.chars().filter(|character| !character.is_control())
         .map(|character| if "<>:\"/\\|?*".contains(character) { '_' } else { character }).take(80).collect();
     let name = name.trim().trim_matches('.');
@@ -119,7 +119,7 @@ fn write_sketch(path: &Path, parts: &SketchParts, images: &[Vec<u8>]) -> Result<
 pub async fn chat_create_prototype(app_handle: tauri::AppHandle, request: PrototypeRequest) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move||{
         let(doc,parts,images)=validate_request(&request)?;
-        let directory=super::chat_files::generated_root(&app_handle)?.join(safe_name(&request.conversation_id,"conversation"));
+        let directory=super::chat_files::generated_root(&app_handle)?.join(super::chat_files::conversation_directory(&request.conversation_id));
         fs::create_dir_all(&directory).map_err(|e|format!("创建设计文件目录失败：{e}"))?;
         let id=format!("prototype-{}-{:08x}",chrono::Utc::now().timestamp_millis(),rand::random::<u32>());
         let name=format!("{}.sketch",safe_name(doc["name"].as_str().unwrap(),"交互原型"));let path=directory.join(format!("{id}-{name}"));

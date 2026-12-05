@@ -80,3 +80,14 @@ it('requires a new commit for an edit and still checks the exported inventory ag
   rpc.mockResolvedValueOnce({ readback: { verified: true, objects: [part] } });
   await expect(edited.exportModel()).resolves.toMatchObject({ readback: { verified: true } });
 });
+
+it('allows requested local refinement to remove a superseded part while requiring remaining geometry',async () => {
+  await prepare();
+  const kept = {...part,id:'cc000000-0000-4000-8000-000000000002'};
+  rpc.mockResolvedValueOnce({objects:[part,kept]});
+  const turn = await prepareBackgroundRhinoTurn('chat-a','canvas-a',9,'\u7ee7\u7eed\u5b8c\u5584\uff0c\u5b8c\u6210\u540e\u628a\u6a21\u578b\u6587\u4ef6\u7ed9\u6211\u3002',true);
+  releases.push(turn.release);
+  rpc.mockResolvedValueOnce({operation:'remove',committed:true,objects:[kept]});
+  await executeHeadlessRhinoTool('chat-a','canvas-a',RHINO_HEADLESS_BUILD_TOOL,{operation:'remove',ids:[part.id]});
+  expect(rpc.mock.calls[rpc.mock.calls.length-1][1]).toMatchObject({tool:'build',arguments:{operation:'remove',requireRemainingPart:true}});
+});

@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import type { ChatGeneratedFile } from '../model/chatTypes';
 import type { ChatHtmlArtifact } from './chatHtmlArtifacts';
 
@@ -23,6 +23,6 @@ export async function saveChatHtmlArtifact(artifact: ChatHtmlArtifact, conversat
     file = result.files[0];
     if (!file?.path) throw new Error('HTML 文件生成失败');
   }
-  await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination });
+  await invoke('chat_copy_generated_file', { conversationId, sourcePath: file.path, destinationPath: destination });
   return true;
 }

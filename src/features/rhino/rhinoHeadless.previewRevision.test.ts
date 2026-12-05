@@ -114,3 +114,23 @@ it('rechecks the active capture after awaiting a revision and discards cancelled
   rpc.mockResolvedValueOnce({ headlessRevision: first });
   await verifyHeadlessReviewRevision('qa', fresh);
 });
+
+it('keeps a completed earlier capture eligible when a later capture has the same native geometry hash', async () => {
+  await open();
+  rpc.mockResolvedValueOnce(image());
+  const reviewed = await capture();
+  rpc.mockResolvedValueOnce(image());
+  await capture();
+  rpc.mockResolvedValueOnce({headlessRevision:first});
+  await verifyHeadlessReviewRevision('qa',reviewed);
+  rpc.mockResolvedValueOnce({headlessRevision:changed});
+  await expect(verifyHeadlessReviewRevision('qa',reviewed)).rejects.toThrow();
+});
+
+it('rejects intersecting preservation and cutter IDs before the native build',async () => {
+  await open();
+  const id='cc000000-0000-4000-8000-000000000001';
+  await expect(executeHeadlessRhinoTool('qa','canvas',RHINO_HEADLESS_BUILD_TOOL,{operation:'difference',ids:[id],preserveIds:[id.toUpperCase()]}))
+    .rejects.toMatchObject({dispatched:false,reason:'conflicting_preserve_ids'});
+  expect(rpc).toHaveBeenCalledTimes(1);
+});

@@ -2,7 +2,7 @@ import type { ChatExecutionSource } from '../model/chatTypes';
 import { ASK_USER_QUESTION } from '../interaction/chatInteraction';
 import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { GITHUB_SKILL_TOOL_NAMES, hasCanvasRhinoSkillForTurn, isGithubSkillResourceTool, isGithubSkillTool } from '../skills/githubSkillTools';
-import { getRhinoNativeTool, rhinoToolDefinitions } from '../../rhino/rhinoProtocol';
+import { getRhinoNativeTool, liveRhinoToolDefinitions, rhinoToolDefinitions } from '../../rhino/rhinoProtocol';
 import { isDiscoveredComputerTool, isDiscoveredProjectRunner, isHarnessMcpTool, LOCAL_COMPUTER, validateHarnessLocalTool } from './chatHarnessTools';
 import { CHAT_TASK_PLAN_TOOL } from './chatTaskPlan';
 import { CHAT_TOOL_DEFINITIONS } from './chatToolDefinitions';
@@ -173,11 +173,14 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
     // including in planning mode. Its dedicated handler must reject sibling calls and never grant approval.
     if (hasListArgument(options.questionTool, ASK_USER_QUESTION, 'questions')) add(options.questionTool);
   } else if (conversationId) {
+    const readTools = getRhinoNativeTool('rhino_native_headless_build', conversationId)
+      ? rhinoToolDefinitions : [...liveRhinoToolDefinitions, ...rhinoToolDefinitions];
     for (const extra of options.rhinoTools ?? []) {
       if (!isToolDefinition(extra)) continue;
       const name = extra.function.name;
       if (!workspaceAllowsTool(name, undefined, permission)) continue;
-      const readTool = rhinoToolDefinitions.find(tool => tool.function.name === name);
+      const readTool = readTools.find(tool => tool.function.name === name &&
+        (tool.function.parameters === extra.function.parameters || JSON.stringify(tool.function.parameters) === JSON.stringify(extra.function.parameters)));
       const native = name.startsWith('rhino_native_') ? getRhinoNativeTool(name, conversationId) : undefined;
       const canonical = readTool ?? (native && { type: 'function' as const, function: {
         name, description: native.description, parameters: native.inputSchema,

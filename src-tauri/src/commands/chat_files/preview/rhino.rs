@@ -24,6 +24,7 @@ fn session_component(value: &str) -> bool {
 
 struct ModelRoots {
     generated: PathBuf,
+    other_generated: Vec<PathBuf>,
     private_workdir: PathBuf,
     project: Option<PathBuf>,
 }
@@ -45,11 +46,15 @@ impl ModelRoots {
                     .is_some_and(|p| p.eq_ignore_ascii_case(part))
             })
         };
-        if below(&self.generated) {
+        if let Some(root) = std::iter::once(&self.generated)
+            .chain(&self.other_generated)
+            .filter(|root| below(root))
+            .max_by_key(|root| root.components().count())
+        {
             return session_component(conversation)
                 && path
                     .iter()
-                    .nth(self.generated.iter().count())
+                    .nth(root.iter().count())
                     .is_some_and(|id| id == conversation);
         }
         if self.private_workdir.parent().is_some_and(below) {
@@ -194,7 +199,9 @@ pub async fn chat_rhino_model_preview(
             conversation_id.clone(),
         )?;
         let roots = ModelRoots {
-            generated: paths::absolute(&crate::commands::chat_files::generated_root(&app)?)?,
+            generated: paths::absolute(&crate::result_storage::default_chat_root(&app)?)?,
+            other_generated: crate::result_storage::chat_roots(&app)?.iter()
+                .map(|root| paths::absolute(root)).collect::<Result<_, _>>()?,
             private_workdir: paths::absolute(&private)?,
             project: project.and_then(|p| paths::absolute(&p).ok()),
         };

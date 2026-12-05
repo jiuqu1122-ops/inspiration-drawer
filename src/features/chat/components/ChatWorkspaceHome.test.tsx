@@ -200,6 +200,6 @@ it('keeps generated presentations in the existing file card', async () => {
   await settle();
   button(render(), '新建演示文稿');
   await settle();
-  expect(render().find(node => node.type === ChatGeneratedFileCard)?.props).toEqual({ file: presentation });
+  expect(render().find(node => node.type === ChatGeneratedFileCard)?.props).toEqual({ file: presentation, conversationId: 'chat-a' });
   expect(onPreviewDocument).not.toHaveBeenCalled();
 });

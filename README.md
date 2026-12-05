@@ -4,13 +4,17 @@
 
 ## 下载
 
-当前已发布版本：**10.1.7**
+当前已发布版本：**10.1.8**
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.7/Inspiration.Drawer_10.1.7_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.7)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.8/Inspiration.Drawer_10.1.8_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.8)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.8 更新
+
+Rhino 参考图建模会核对整件尺寸、截面轮廓和可见部件。切除内腔遇到问题时，聊天能依据文档回读调整建模方法，并说明工作稿已保存到哪一步。[查看 10.1.8 更新说明](docs/releases/10.1.8.md)
 
 ## 10.1.7 更新
 
