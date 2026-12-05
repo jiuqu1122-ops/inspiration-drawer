@@ -105,6 +105,18 @@ it.each([() => truncated, finish])('reuses only the latest of four captures afte
   expect(f.last().status).toBe('completed');
 });
 
+it('completes after changing construction following an edit rejected until the current review',async () => {
+  const f = fixture([write('body'),tool(view),verdict(false),write('front seat'),write('back seat'),
+    tool(view),verdict(false),write('alternative seat'),tool(view),verdict(true),final]);
+  await f.send();
+  expect(f.last().status,f.last().content).toBe('completed');
+  expect(f.last().toolCalls.some(c => c.toolName === build && c.status === 'error')).toBe(true);
+  expect(f.kernel.filter(name => name === 'build')).toHaveLength(3);
+  const delivery = JSON.parse(f.last().toolCalls[f.last().toolCalls.length - 1].resultJson!);
+  expect(delivery.draft).not.toBe(true);
+  expect(delivery.readback).toMatchObject({verified:true});
+});
+
 it('captures the last edit before accepting a fresh review',async () => {
   const f = fixture([write('底壳'),tool(view),verdict(false),write('侧键'),truncated,tool(view),verdict(true),final]);
   await f.send();

@@ -1,4 +1,4 @@
-import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
+import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
@@ -203,4 +203,11 @@ describe('Rhino continuation intent', () => {
   ])('preserves explicit modeling despite a polite question: %s', prompt => {
     expect(isCanvasRhinoModelingRequest(prompt)).toBe(true);
   });
+});
+
+it('retains a modeling continuation when delivery follows in another clause', () => {
+  const request = '\u7ee7\u7eed\u5b8c\u5584\uff0c\u5b8c\u6210\u540e\u628a\u6a21\u578b\u6587\u4ef6\u7ed9\u6211\u3002';
+  expect(requestsRhinoRefinement(request)).toBe(true);
+  expect(isRhinoModelingContinuation(request)).toBe(true);
+  expect(requestsRhinoRefinement('\u7ee7\u7eed\u5b8c\u5584\u68c0\u67e5\u62a5\u544a\uff0c\u53ea\u7ed9\u5efa\u8bae')).toBe(false);
 });

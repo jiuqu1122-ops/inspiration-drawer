@@ -55,7 +55,10 @@ export function rhinoModelingSegment(history: readonly ChatMessage[], conversati
 
 export const resumesRhinoTask = (text: string) => /^(?:请\s*)?(?:继续(?:做|吧)?|接着做|continue|go ahead)[！!。.]?$/i.test(rhinoUserRequest(text));
 
-export const requestsRhinoRefinement = (text: string) => /^(?:请\s*)?继续完善(?:一下|吧)?[！!。.]?$/.test(rhinoUserRequest(text));
+export const requestsRhinoRefinement = (text: string) => {
+  const opening = rhinoUserRequest(text).split(/[\uFF0C\u3002\uFF1B\uFF01\uFF1F,;!?\n]/, 1)[0].trim();
+  return /^(?:请\s*)?继续完善(?:一下|吧)?[！!。.]?$/.test(opening);
+};
 
 export const requestsSavedRhinoFile = (text: string) =>
   /^(?:请\s*)?(?:把\s*)?(?:(?:给我|发我|发给我|导出|另存(?:为)?)\s*(?:(?:这(?:个|份)|当前|现在的|刚才的|最终的)\s*)?(?:Rhino\s*)?(?:模型文件|3[ＤD]模型文件|\.3dm(?:\s*文件)?)|(?:模型文件|\.3dm(?:\s*文件)?)\s*(?:给我|发给我|另存一份))(?:啊|吧|一下)?[！!。.]?$/i.test(rhinoUserRequest(text));
@@ -70,7 +73,7 @@ export function isRhinoModelingContinuation(text: string) {
   const request = rhinoUserRequest(text);
   const openingClause = request.split(/[，。；！？,;!?\n]/, 1)[0];
   if (blocksRhinoModeling(request) || questionOrExplanation.test(openingClause)) return false;
-  if (shortContinuation.test(request) || resumesRhinoTask(request) || requestsSavedRhinoFile(request)) return true;
+  if (shortContinuation.test(request) || requestsRhinoRefinement(request) || resumesRhinoTask(request) || requestsSavedRhinoFile(request)) return true;
   const positive = request.replace(negatedRhinoClause, ' ').trim();
   if (nonCadModel.test(positive)) return false;
   const referencesWork = previousWork.test(positive) && cadWork.test(positive);

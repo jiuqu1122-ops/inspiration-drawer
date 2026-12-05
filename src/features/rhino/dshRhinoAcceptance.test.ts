@@ -89,6 +89,25 @@ describe('headless inspect, four-view sheet and reference assessment', () => {
   ]));
   afterAll(() => registerRhinoNativeTools(session, []));
 
+  it('finishes after an alternative construction supersedes an undispatched edit waiting for review', () => {
+    const initial = committed();
+    const rejected = call(build, {operation:'box',name:'unused cutter'}, 'error', {
+      kind:'dsh_rhino_guard',dispatched:false,waitingForVisualReview:initial.id,error:'Awaiting current review',
+    });
+    const changed = call(build,{operation:'extrude',name:'alternate seat'},'completed', {operation:'extrude',committed:true,objects:[{...objects[0],name:'alternate seat'}]});
+    const image = view();
+    const calls = [initial,rejected,changed,image];
+    const request = pending();
+    const review = assess(calls,request,image,flags);
+    expect(review.accepted).toBe(true);
+    if (!review.accepted) throw new Error(review.reason);
+    const accepted = {...flags,referenceReview:review.referenceReview};
+    expect(final([...calls,review.call],accepted).canClaimCompleted).toBe(true);
+    expect(final([...calls,review.call],{...accepted,referenceReview:undefined}).canClaimCompleted).toBe(false);
+    const dispatched = {...rejected,resultJson:JSON.stringify({error:'Unconfirmed dispatched write',dispatched:true})};
+    expect(final([initial,dispatched,changed,image,review.call],accepted).canClaimCompleted).toBe(false);
+  });
+
   it('uses the inspected inventory to correct a mixed-up object ID before reviewing or finishing', () => {
     const missing = call(build,{operation:'difference',ids:[output],name:'Body'},'error',{
       kind:'rhino_headless_geometry_rejection',documentChanged:false,error:'Object '+output+' does not exist. Inspect current geometry.',

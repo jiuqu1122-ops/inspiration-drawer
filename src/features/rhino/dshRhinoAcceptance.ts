@@ -78,8 +78,12 @@ export function isSupersededRhinoReviewRejection(turn: DshRhinoTurn, call: ChatT
     return item.toolName === expected && item.id === accepted.viewportCallId && isRhinoViewportObservationTool(item.toolName);
   })) return true;
   if (call.toolName === headless && receipt(call).waitingForVisualReview) {
-    // The denied operation never ran. Require an actual subsequent commit of that operation.
-    return calls.slice(rejectedAt + 1).some(item => item.toolName === headless && structuralProof(turn, item)
+    const later = calls.slice(rejectedAt + 1);
+    const reviewed = later.find(item => item.id === accepted.writeId && item.toolName === headless && structuralProof(turn, item));
+    // A different construction can resolve the original issue. Only a new verified
+    // revision with a host-bound complete assessment supersedes this unexecuted edit.
+    if (reviewed && reviewAfter(turn, calls, reviewed)?.status === 'complete') return true;
+    return later.some(item => item.toolName === headless && structuralProof(turn, item)
       && isUnchangedRhinoFailureReplay(call, item.toolName, argsOf(item)));
   }
   if (call.toolName !== DSH_RHINO_VISUAL_REVIEW_TOOL) return false;
