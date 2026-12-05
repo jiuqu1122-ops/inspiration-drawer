@@ -210,13 +210,12 @@ internal static partial class RhinoTools
         DisplayModeDescription? temporaryCaptureMode = null;
         var wasModified = doc.Modified;
         var undoRecordingWasEnabled = doc.UndoRecordingEnabled;
-        var projectionSaved = false;
+        using var originalProjection = frame is { IsValid: true } ? new ViewportInfo(viewport) : null;
+        var originalTarget = viewport.CameraTarget;
         try
         {
             if (frame is { IsValid: true } bounds)
             {
-                viewport.PushViewProjection();
-                projectionSaved = true;
                 if (!viewport.ZoomBoundingBox(bounds))
                     throw new InvalidOperationException("Rhino could not frame the visible model for review.");
                 view.Redraw();
@@ -261,7 +260,11 @@ internal static partial class RhinoTools
         }
         finally
         {
-            if (projectionSaved) viewport.PopViewProjection();
+            if (originalProjection != null)
+            {
+                viewport.SetCameraTarget(originalTarget, false);
+                viewport.SetViewProjection(originalProjection, false);
+            }
             RestoreDisplayModeOverrides(doc, viewport, changedOverrides);
             if (previousMode != null) viewport.DisplayMode = previousMode;
             if (temporaryCaptureMode is { })

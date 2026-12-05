@@ -8,6 +8,10 @@ mod archive;
 pub(crate) use archive::{prefer_rhino9, render_archive};
 
 #[cfg(windows)]
+#[path = "rhino_standalone_recovery.rs"]
+mod standalone_recovery;
+
+#[cfg(windows)]
 #[path = "rhino_headless_revision.rs"]
 mod revision;
 
@@ -113,6 +117,11 @@ mod windows_host {
         let key = format!(r"SOFTWARE\McNeel\Rhinoceros\{major}.0\Install");
         registry_path(HKEY_LOCAL_MACHINE, &key, "Path")
             .filter(|path| path.join("RhinoCommon.dll").is_file() && path.join("RhinoCore.dll").is_file())
+    }
+
+    fn requires_rhino9_plugin(major: u8) -> bool {
+        major == 9 && registry_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\McNeel\Rhinoceros\9.0\Install", "Version")
+            .and_then(|v| v.into_string().ok()).is_some_and(|v| super::standalone_recovery::needs_plugin(&v))
     }
 
     fn rhino9_requires_plugin_confirmation() -> bool {
@@ -261,10 +270,42 @@ mod windows_host {
     }
 
     async fn use_standalone(app: &tauri::AppHandle, major: u8, system: PathBuf, folder: &Path, request: Vec<u8>) -> Result<Value, String> {
+        if requires_rhino9_plugin(major) {
+            return Err("本机 Rhino 9 构建的独立后台进程无法可靠取得几何授权，需要使用 Rhino 9 后台插件。".into());
+        }
         let worker = worker_path(app, major)?;
         let folder = folder.to_path_buf();
         tauri::async_runtime::spawn_blocking(move || execute(&worker, &system, &folder, &request))
             .await.map_err(|_| "Rhino 后台任务异常退出".to_owned())?
+    }
+
+    async fn recover_standalone(app: &tauri::AppHandle, folder: &Path, conversation: &str, workspace: &str)
+        -> Result<(KernelBinding, Value, Vec<fs::File>), String> {
+        let instance = crate::rhino_beta::rhino_background_connections()?.into_iter()
+            .filter(|c| c["backgroundRhinoMajor"] == 9)
+            .max_by_key(|c| c["backgroundOnly"] == true)
+            .and_then(|c| c["instanceId"].as_str().map(str::to_owned));
+        let host = match instance {
+            Some(host) => host,
+            None => wait_for_hidden_rhino9(installed_system(9).ok_or("未找到原工作稿使用的 Rhino 9。")?).await?,
+        };
+        let probe = use_plugin(&host, 9, conversation, workspace, "context", &json!({})).await?;
+        let reported = probe["nativeWorkspaceDirectory"].as_str()
+            .ok_or("恢复原独立工作稿需要插件确认其工作目录。请更新 Rhino 9 插件后重试。")?;
+        let roaming = app.path().data_dir().map_err(|e| e.to_string())?;
+        let native = super::revision::plugin_workspace(Some(Path::new(reported)), &roaming, conversation, workspace)?;
+        let (from, to) = (folder.to_owned(), native.clone());
+        let pins = tauri::async_runtime::spawn_blocking(move || super::standalone_recovery::pin_workpiece(&from, &to))
+            .await.map_err(|_| "恢复 Rhino 工作稿的任务异常退出。")??;
+        let mut context = use_plugin(&host, 9, conversation, workspace, "context", &json!({})).await?;
+        if context["nativeWorkspaceDirectory"] != reported || !context["objects"].is_array() {
+            return Err("Rhino 插件未能重新打开已核对的工作件。".into());
+        }
+        let guarded_remove = context["capabilities"]["guardedRemove"] == true;
+        let record = context.as_object_mut().ok_or("Rhino 插件未返回有效上下文。")?;
+        record.remove("nativeWorkspaceDirectory");
+        record.insert("kernelHost".into(), json!("rhino-plugin"));
+        Ok((KernelBinding { major: 9, instance: Some(host), guarded_remove, native_workspace: Some(native) }, context, pins))
     }
 
     fn legacy_remove_guard(args: &Value, inventory: &Value) -> Result<(), String> {
@@ -322,13 +363,22 @@ mod windows_host {
         let request = serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args}})).map_err(|e|e.to_string())?;
         if request.len() > 64 * 1024 { return Err("Rhino 后台工具参数过大".into()); }
         let binding_path = folder.join("kernel-binding.json");
-        let existing: Option<KernelBinding> = match fs::read(&binding_path) {
+        let mut existing: Option<KernelBinding> = match fs::read(&binding_path) {
             Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| "后台 Rhino 会话绑定损坏。".to_owned())?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(folder.join("kernel-version")).ok()
                 .and_then(|text| text.parse::<u8>().ok())
                 .map(|major| KernelBinding { major, instance: None, guarded_remove: false, native_workspace: None }),
             Err(error) => return Err(error.to_string()),
         };
+        // Reconnect before the requested operation. A build or export is never replayed.
+        if tool != "revision" && requested_major.is_none_or(|m| m == 9)
+            && existing.as_ref().is_some_and(|b| b.instance.is_none() && requires_rhino9_plugin(b.major)) {
+            let (binding, context, _pins) = recover_standalone(&app, &folder, &conversation, &workspace).await
+                .map_err(|e| format!("恢复 Rhino 9 后台工作件失败。{e} 原工作目录：{}", folder.display()))?;
+            save_binding(&binding_path, &binding)?;
+            if tool == "context" { return Ok(context); }
+            existing = Some(binding);
+        }
         if tool != "context" {
             let mut bound = existing.ok_or("请先连接 Rhino 后台任务")?;
             let native_folder = if let Some(instance) = bound.instance.as_deref().filter(|_| matches!(tool.as_str(), "preview" | "revision" | "export")) {
