@@ -68,6 +68,9 @@ export function isSupersededRhinoReviewRejection(turn: DshRhinoTurn, call: ChatT
   const calls = currentCalls(turn);
   const rejectedAt = calls.findIndex(item => item.id === call.id);
   if (rejectedAt < 0) return false;
+  const completedReviewId = receipt(call).completedReviewId;
+  if (typeof completedReviewId === 'string' && calls.slice(0, rejectedAt).some(item =>
+    item.id === completedReviewId && item.toolName === internalReview && item.status === 'completed')) return true;
   const expected = receipt(call).expectedFollowThroughStep;
   if (expected && calls.slice(rejectedAt + 1).some(item => {
     if (item.toolName === internalReview && expected === DSH_RHINO_VISUAL_REVIEW_TOOL) return item.id === accepted.assessmentCallId;
@@ -140,6 +143,7 @@ function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
   const r = receipt(failed);
   if (r.kind === RHINO_HEADLESS_GEOMETRY_REJECTION) {
     const old = argsOf(failed), args = argsOf(next);
+    if (r.reason === 'ineffective_transform' && r.dispatched === false) return true;
     if (r.reason === 'removal_not_authorized') return typeof args.operation === 'string' && args.operation !== 'remove';
     return old.operation === args.operation && old.name === args.name
       && (!differenceWithoutResult(failed) || changesDifferenceGeometry(old, args));

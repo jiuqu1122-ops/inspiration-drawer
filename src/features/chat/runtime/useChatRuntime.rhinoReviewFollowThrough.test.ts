@@ -143,6 +143,32 @@ it('keeps the assessed view when an extra capture was rejected before dispatch',
   expect(f.last().status).toBe('completed');
 });
 
+it('starts a fresh refinement when the model proposes its next edit immediately after assessment', async () => {
+  const inspect = () => tool('rhino_native_headless_inspect');
+  const f = fixture([write('底壳'),tool(view),verdict(false),finish(),
+    req => {
+      expect(JSON.stringify(req.messages)).toContain(png);
+      return inspect();
+    },write('侧键'),tool(view),verdict(false),
+    write('提前提出的修正'),inspect(),write('倒角'),tool(view),verdict(true),final]);
+  await f.send();
+  const trace = f.last().toolCalls.map(c => [c.toolName, c.status, JSON.parse(c.resultJson || '{}').error]);
+  expect(f.last().status, JSON.stringify(trace)).toBe('completed');
+  expect(f.kernel.filter(n => n === 'build')).toHaveLength(3);
+  expect(f.kernel.filter(n => n === 'inspect')).toHaveLength(2);
+  expect(f.last().toolCalls.filter(c => c.toolName === accepted)).toHaveLength(3);
+});
+
+it.each([{operation:'move',vector:[0,0,0]}, {operation:'rotate',angleDegrees:360}])('requests a changed edit after an ineffective transform', async transform => {
+  const skipped = tool(build,{...transform,ids:['029d36ed-648b-481a-8803-a5382342ce87']});
+  const f = fixture([write('底壳'),tool(view),verdict(false),finish(),skipped,write('侧键'),tool(view),verdict(true),final]);
+  await f.send();
+  const trace = f.last().toolCalls.map(c => [c.toolName, c.status, JSON.parse(c.resultJson || '{}').error]);
+  expect(f.last().status, JSON.stringify(trace)).toBe('completed');
+  expect(f.kernel.filter(n => n === 'build')).toHaveLength(2);
+  expect(f.last().toolCalls.filter(c => c.toolName === accepted)).toHaveLength(2);
+});
+
 it('continues a targeted edit after a verified unchanged rejection without consuming another visual review', async () => {
   const edit = (width:number) => tool(build,{ operation:'box', name:'侧键', size:[width,4,2] });
   const f = fixture([write('底壳'),tool(view),verdict(false),finish(),edit(0),edit(6),tool(view),verdict(true),final]);

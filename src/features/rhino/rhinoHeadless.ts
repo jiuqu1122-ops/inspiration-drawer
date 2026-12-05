@@ -26,7 +26,7 @@ export function uncutRhinoDraftSummary(calls: ChatToolCall[], readback: unknown)
 }
 
 export class RhinoHeadlessGeometryError extends RhinoNativeArgumentError {
-  constructor(message: string, readonly dispatched = true, readonly reason?: 'removal_not_authorized') { super(message); }
+  constructor(message: string, readonly dispatched = true, readonly reason?: 'removal_not_authorized' | 'ineffective_transform') { super(message); }
 }
 
 const xyz = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
@@ -285,6 +285,10 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
       return result;
     }
     case RHINO_HEADLESS_BUILD_TOOL: {
+      if ((args.operation === 'move' && Array.isArray(args.vector) && args.vector.length === 3 && args.vector.every(v => v === 0))
+        || (args.operation === 'rotate' && typeof args.angleDegrees === 'number' && args.angleDegrees % 360 === 0)) {
+        throw new RhinoHeadlessGeometryError('这次变换会保持几何原样。请按评审意见提交实际形变；读取现状可用只读检查工具。', false, 'ineffective_transform');
+      }
       if (args.operation === 'remove' && target.forbidRemove)
         throw new RhinoHeadlessGeometryError('本轮未授权删除这些 Rhino 对象，此操作未执行。', false, 'removal_not_authorized');
       // Old kernels silently ignore unknown JSON keys. Never send a request whose semantics they cannot honor.

@@ -93,7 +93,7 @@ export function headlessGeometryRepairExhausted(calls: ChatToolCall[], toolName:
   return consecutive >= 2 || total >= 6;
 }
 
-export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' }, args: Record<string, unknown>) => ({
+export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' | 'ineffective_transform' }, args: Record<string, unknown>) => ({
   kind: RHINO_HEADLESS_GEOMETRY_REJECTION,
   correctionTool: toolName,
   operation: typeof args.operation === 'string' ? args.operation.slice(0, 50) : undefined,
@@ -101,7 +101,9 @@ export const headlessGeometryRejection = (toolName: string, error: Error & { dis
   error: error.message,
   dispatched: error.dispatched,
   documentChanged: false,
-  ...(args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
+  ...(!error.dispatched && error.reason === 'ineffective_transform' ? {
+    reason: error.reason, instruction: error.message,
+  } : args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
     reason: 'removal_not_authorized',
     instruction: 'The delete did not run. Do not retry deletion. Inspect existing IDs and use authorized non-delete modeling operations that preserve the existing assembly, or leave this change pending.',
   } : args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
@@ -175,7 +177,7 @@ export const unresolvedRhinoArgumentRejection = (calls: ChatToolCall[]) => {
     const receipt = JSON.parse(rejected.resultJson || '{}');
     if (typeof receipt.correctionTool === 'string') correctionTool = receipt.correctionTool;
     headlessRejection = receipt.kind === RHINO_HEADLESS_GEOMETRY_REJECTION;
-    if (headlessRejection && typeof receipt.part === 'string') headlessPart = receipt.part;
+    if (headlessRejection && receipt.reason !== 'ineffective_transform' && typeof receipt.part === 'string') headlessPart = receipt.part;
   } catch { /* Keep the original tool name when the receipt is unstructured. */ }
   const laterCalls = calls.slice(lastIndex + 1);
   const repaired = laterCalls.some(call => {

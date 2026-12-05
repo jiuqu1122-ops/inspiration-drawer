@@ -32,7 +32,7 @@ import { resolveChatTurnSkills } from '../skills/dshTurnSkills';
 import { chatAgentKnowledgeTool, getTurnKnowledgeFiles, parseKnowledgeQuery, searchChatAgentKnowledge, SEARCH_CHAT_AGENT_KNOWLEDGE } from '../skills/chatAgentKnowledge';
 import { canvasImageRetryAllowsTool, getChatRetryContext, readOnlyRetryTools, type ChatRetryConfirmation, type ChatRetryScope } from './chatRetryPolicy';
 import { GITHUB_SKILL_DISCOVERY_INSTRUCTIONS, isGithubSkillTool, pinGithubSkillForTurn } from '../skills/githubSkillTools';
-import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RhinoHeadlessGeometryError, uncutRhinoDraftSummary, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
+import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RHINO_HEADLESS_INSPECT_TOOL,RhinoHeadlessGeometryError, uncutRhinoDraftSummary, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
 import { mergeHtmlToolDraft,type HtmlToolDraftState } from '../html/chatHtmlToolDraft';
 import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { geometryFailureReceipt } from '../../rhino/rhinoGeometryRecovery';
@@ -1962,6 +1962,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let followThroughSteps: string[] | undefined;
       let assessedFollowThroughView: ChatToolCall | undefined;
       let followThroughCaptureAttempts = 0;
+      let followThroughInspections = 0;
       let invalidFollowThroughReviews = 0;
       const followThroughReminders = new Map<string, number>();
       const boundTurn = canvasRhinoTurnsRef.current.get(conversationId);
@@ -2538,7 +2539,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           check();const call=activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending'
             || (recovering && !roundTools.some(t => t.function.name === frame.name)))throw new Error('DSH 工具未注册或回执已消费');
-          if (followThroughSteps) {
+          const inspectingBeforeEdit = followThroughSteps?.[0] === RHINO_HEADLESS_BUILD_TOOL && frame.name === RHINO_HEADLESS_INSPECT_TOOL
+            && callsByRound.get(frame.round)?.toolCalls.length === 1 && ++followThroughInspections <= 5;
+          if (followThroughSteps && !inspectingBeforeEdit) {
             if (callsByRound.get(frame.round)?.toolCalls.length !== 1 || followThroughSteps[0] !== frame.name) {
               const next = followThroughSteps[0];
               const key = requestId + ':' + next;
@@ -3198,12 +3201,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         },
       });
       const currentEvidence = () => collectReadRecovery([...activeCalls.values()], searchDispatched);
-      const closeUnexecutedCalls = async (detail: string, rhinoGuard = false) => {
+      const closeUnexecutedCalls = async (detail: string, rhinoGuard = false, completedReviewId?: string) => {
         for (const c of activeCalls.values()) {
           if (c.status !== 'pending') continue;
           c.status = 'error';
           c.completedAt = Date.now();
-          c.resultJson = JSON.stringify({ error: detail, ...(rhinoGuard && { kind: 'dsh_rhino_guard', dispatched: false }) });
+          c.resultJson = JSON.stringify({ error: detail, ...(rhinoGuard && { kind: 'dsh_rhino_guard', dispatched: false, completedReviewId }) });
           await upsertChatToolCall(c);
           patchThinkingStep(assistantMessageId, 'tool-' + c.id, { type: c.toolName === 'web_search' ? 'search' : 'tool',
             title: getChatToolStepTitle(c.toolName, 'error'), status: 'error', detail });
@@ -3271,18 +3274,24 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           followThroughSteps = [...plan.names];
           assessedFollowThroughView = checkpoint.viewport;
           followThroughCaptureAttempts = 0;
+          followThroughInspections = 0;
           invalidFollowThroughReviews = 0;
           patchMessage(assistantMessageId, m => ({ ...m, dshTurnId: requestId, content: '' }), true);
           patchThinkingStep(assistantMessageId, requestId, { type:'context', status:'running', title:'继续核对当前 Rhino 工作模型' });
           try {
-            await callModel(plan.messages, tools.filter(t => plan.names.includes(t.function.name)), true);
+            const edit = plan.names[0] === RHINO_HEADLESS_BUILD_TOOL;
+            await callModel(plan.messages, tools.filter(t => plan.names.includes(t.function.name)
+              || (edit && t.function.name === RHINO_HEADLESS_INSPECT_TOOL)), true);
           } catch (error) {
             check();
             if (error instanceof DshPermissionChanged || productStop || steering.pending.size) throw error;
             diagnostic = visibleChatRequestError(error);
             // A pending call in this new request hasn't reached an executor. Preserve its receipt.
-            await closeUnexecutedCalls(diagnostic, true);
-            if (!interruptedRhinoReview(error)) break;
+            await closeUnexecutedCalls(diagnostic, true, !followThroughSteps.length ? referenceReview?.assessmentCallId : undefined);
+            // A provider may start the next edit inside a request scoped to the preceding
+            // revision. Its unexecuted call must not discard that revision's accepted verdict.
+            if (!followThroughSteps.length && state()?.assessment) diagnostic = '';
+            else if (!interruptedRhinoReview(error)) break;
           } finally {
             followThroughSteps = undefined;
             assessedFollowThroughView = undefined;
