@@ -254,6 +254,15 @@ describe('same-turn pre-dispatch guard against the installed Rhino catalog', () 
       expect(final([missing]).canClaimCompleted).toBe(false);
     }
   });
+  it('continues a live modeling request after a measured query without counting the query as a model revision', () => {
+    const proof = compareDocumentGeometrySnapshots(snapshot([]), snapshot([]));
+    const query = call(python, {script:'print(doc.Objects.Count)'}, 'completed', {...native, geometryVerification:proof});
+    const build = written();
+    expect(guard([query],call(python, {script:'doc.Objects.AddBrep(part)'})).allow).toBe(true);
+    expect(final([query]).canClaimCompleted).toBe(false);
+    expect(final([build, query]).canClaimCompleted).toBe(true);
+    expect(guard([{...query,resultJson:JSON.stringify({...native,documentId:24,geometryVerification:proof})}],call(graph)).allow).toBe(false);
+  });
   it('vetoes canonical duplicates, including a new provider ID, while keeping subsequent distinct graph edits eligible', () => {
     const built = call(graph,{x:1,y:[2]},'completed',native);
     expect(guard([built],call(graph,{y:[2],x:1})).allow).toBe(false);

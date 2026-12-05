@@ -484,6 +484,8 @@ internal sealed class BetaServer : IDisposable
         if (name == "rhino_capture_viewport")
         {
             properties["includeMask"] = new JsonObject { ["type"] = "boolean" };
+            properties["fitModel"] = new JsonObject { ["type"] = "boolean", ["description"] = "temporarily frame visible model geometry for an assembly review, then restore the view" };
+            properties["detailObjectId"] = new JsonObject { ["type"] = "string", ["description"] = "with fitModel, additionally frame this visible object in the bound document" };
             properties["shaded"] = new JsonObject { ["type"] = "boolean", ["description"] = "capture in a clean Shaded mode and restore the previous display mode" };
             properties["rendered"] = new JsonObject { ["type"] = "boolean", ["description"] = "capture in a clean Rendered mode and restore the previous display mode" };
             properties["maskLayer"] = new JsonObject { ["type"] = "string", ["description"] = "selection\uff08\u5f53\u524d\u9009\u62e9\uff09\u6216\u5b8c\u6574\u56fe\u5c42\u8def\u5f84" };
@@ -622,6 +624,11 @@ internal sealed class BetaServer : IDisposable
                     {
                         content.Add(new JsonObject { ["type"] = "image", ["data"] = value["imageData"]?.GetValue<string>(), ["mimeType"] = "image/png" });
                         value.AsObject().Remove("imageData");
+                        if (value["detailImageData"]?.GetValue<string>() is string detailData)
+                        {
+                            content.Add(new JsonObject { ["type"] = "image", ["data"] = detailData, ["mimeType"] = "image/png" });
+                            value.AsObject().Remove("detailImageData");
+                        }
                         if (value["maskImageData"]?.GetValue<string>() is string maskData)
                         {
                             content.Add(new JsonObject { ["type"] = "image", ["data"] = maskData, ["mimeType"] = "image/png" });

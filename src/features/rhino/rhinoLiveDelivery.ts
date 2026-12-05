@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getGeneratedFilesFromToolCall, parseChatToolResult, type ChatMessage, type ChatToolCall } from '../chat/model/chatTypes';
-import { forbidsRhinoExport, isRhinoDocumentWriteRequest, keepsRhinoGeometryUnchanged, requestsRhinoRefinement, resumesRhinoTask, requestsRhino3dmExport, requestsSavedRhinoFile, rhinoUserRequest } from './rhinoRequestIntent';
+import { forbidsRhinoExport, isRhinoDocumentWriteRequest, isRhinoModelingContinuation, keepsRhinoGeometryUnchanged, requestsRhinoRefinement, resumesRhinoTask, requestsRhino3dmExport, requestsSavedRhinoFile, rhinoUserRequest } from './rhinoRequestIntent';
 
 export const LIVE_DOCUMENT_EXPORT = 'rhino_live_document_export';
 export type LiveDocument = { instanceId: string; documentId: number };
@@ -16,7 +16,14 @@ export function liveDeliveryIntent(text: string) {
   if (forbidsRhinoExport(text)) return;
   if (requestsSavedRhinoFile(text)) return 'copy';
   if (keepsRhinoGeometryUnchanged(text)) return;
-  if (requestsRhinoRefinement(text) || resumesRhinoTask(text)) return 'continue';
+  const request = rhinoUserRequest(text);
+  const [opening] = request.split(/[，。；,;\n]/, 1);
+  // A request to edit the bound model can end with a separate verification instruction.
+  const editExisting = isRhinoModelingContinuation(opening) && isRhinoDocumentWriteRequest(opening);
+  const refineObject = /^(?:请\s*)?(?:继续|接着)完善(?:一下)?(?:这个|这块|这件|这套|该|当前的?|现有的?|已有的?|刚才的)\S+$/u.test(opening)
+    && !/[?？]|分析|报告|说明|建议|方案|教程|检查|列表|思路|文案|描述|计划|需求|提示词|图像|图片|渲染图/u.test(opening)
+    && !/(?:只|仅)(?:需|要)?(?:分析|解释|说明|检查|核对|查看|回答|给.{0,4}建议)/u.test(request);
+  if (requestsRhinoRefinement(request) || resumesRhinoTask(request) || editExisting || refineObject) return 'continue';
   if (isRhinoDocumentWriteRequest(text) || wantsLiveModelFile(text)) return 'model';
 }
 

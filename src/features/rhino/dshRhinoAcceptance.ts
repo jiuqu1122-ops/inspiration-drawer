@@ -16,7 +16,7 @@ import { getRhinoNativeTool, isRhinoReadTool, RHINO_PLUGIN_SUBD_BUILD_TOOL } fro
 import { headlessDeliveryIntent, isExplicitGhComponentsRequest, isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, keepsRhinoGeometryUnchanged, requestsRhinoModelingReference, requestsRhinoReferenceInspection, requiresRhinoContinuationWrite, rhinoUserRequest } from './rhinoRequestIntent';
 import { GEOMETRY_PREFLIGHT_REJECTION, SAFE_PROFILE_TOOL } from './rhinoSafeModeling';
 import { RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION } from './rhinoProductModelingKnowledge';
-import { buildRhinoRefinementInstruction, rhinoQualityIncompleteMessage, bindRhinoVisualFidelityAssessment, getRhinoVisualFidelityAssessmentState, isRhinoVisualRefinementTool, rhinoReferenceFidelityAssessmentTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, RHINO_REFINEMENT_LIMIT_REASON } from './rhinoVisualFidelity';
+import { buildRhinoRefinementInstruction, rhinoQualityIncompleteMessage, bindRhinoVisualFidelityAssessment, getRhinoVisualFidelityAssessmentState, isRhinoVisualRefinementTool, rhinoReferenceFidelityAssessmentTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, RHINO_REFERENCE_REVIEW_SCOPE, RHINO_REFINEMENT_LIMIT_REASON } from './rhinoVisualFidelity';
 import { buildRhinoWorkflowInstruction } from './rhinoRuntime';
 import { buildWebSearchTurnInstruction } from '../chat/runtime/chatTurnPolicy';
 import { getRhinoNativeWorkflowPhase } from './rhinoWorkflow';
@@ -216,9 +216,17 @@ function freshView(call: ChatToolCall, documentId: unknown) {
     && !r.error && !r.isError && !r.cancelled && !r.reusedCompletedReceipt && positive(r.viewportImageCount);
 }
 
+function verifiedGeometryQuery(call: ChatToolCall) {
+  if (call.status !== 'completed' || !script(call.toolName) || hasExplicitRhinoGeometryMutation(call.toolName, argsOf(call))) return false;
+  const r = receipt(call), proof = record(r.geometryVerification);
+  return r.source === 'rhino' && positive(r.documentId) && proof.documentId === r.documentId
+    && !r.error && !r.isError && !r.cancelled && !r.reusedCompletedReceipt && !proof.writeFailed
+    && proof.version === 1 && proof.structuralOnly === true && proof.status === 'no_geometry_change' && proof.documentChanged === false;
+}
+
 function reviewRevision(turn: DshRhinoTurn, calls: ChatToolCall[]) {
   const write = [...calls].reverse().find(c => stagedName(turn,c.toolName) && !guardReceipt(c)
-    && !isRhinoViewportObservationTool(c.toolName) && !correctionTool(c));
+    && !isRhinoViewportObservationTool(c.toolName) && !correctionTool(c) && !verifiedGeometryQuery(c));
   if (write) {
     if (structuralProof(turn, write) || (stagedGraph(write) && write.toolName.startsWith('rhino_native_g2_') && gh2AuditPassed(calls, turn))) {
       return { id: write.id, write };
@@ -351,6 +359,7 @@ export function buildDshRhinoProductGuidance<T extends {function:{name:string}}>
     tools.some(t => t.function.name === 'web_search') && buildWebSearchTurnInstruction(0,new Date().toLocaleDateString('sv-SE'),{semanticDecision:true}),
     'Within this DSH turn, inspect native receipts before finishing. An uncertain dispatched write permits only read-only inspection. A fresh call ID or a changed script does not authorize another write. Preserve the exact error and verified partial results.',
     turn.hasReferenceImage && RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION,
+    turn.hasReferenceImage && RHINO_REFERENCE_REVIEW_SCOPE,
     turn.hasReferenceImage && tools.some(tool => tool.function.name === headless) && (turn.resumedRevisionId
       ? 'The host reopened a verified model in this workspace. Inspect the existing assembly, capture a fresh viewport and review it against the references before any requested refinement. A review alone cannot deliver a requested change.'
       : 'In the isolated Rhino workspace, use headless_build to complete each requested component, checking its structural receipt before the next write. Capture and review the overall viewport after the initial assembly is in place. Once a visual verdict exists, review each refinement before another.'),
@@ -620,6 +629,7 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
       || content.error || content.isError || content.solved === false
       || isRhinoUnconfirmedWriteFailure(call)) return uncertain(call);
     if (structuralProof(turn, call)) continue;
+    if (verifiedGeometryQuery(call)) continue;
     const geometry = record(r.geometryVerification);
     if (script(name) && !isRhinoDocumentWriteRequest(turn.userText) && !hasExplicitRhinoGeometryMutation(name, argsOf(call))
       && geometry.version === 1 && geometry.structuralOnly === true && geometry.status === 'no_geometry_change'
@@ -821,7 +831,7 @@ export function assessDshRhinoFinal(turn: DshRhinoTurn): {
 } {
   const turnCalls = currentCalls(turn);
   const calls = turnCalls.filter(c => isRhino(c.toolName) || guardReceipt(c));
-  const writes = calls.filter(c => stagedName(turn,c.toolName) && !guardReceipt(c));
+  const writes = calls.filter(c => stagedName(turn,c.toolName) && !guardReceipt(c) && !verifiedGeometryQuery(c));
   const result = (reason: string, applies = true) => ({ applies, canClaimCompleted: !reason, reason });
   if (!calls.length && !turn.resumedRevisionId) return isRhinoDocumentWriteRequest(turn.userText) ? result('尚无本回合已确认的 Rhino 写入回执。') : result('', false);
   const why = writeBlocker(turn, calls);

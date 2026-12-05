@@ -14,6 +14,14 @@ describe('bound live document delivery', () => {
   });
   const target = {instanceId:'test-instance',documentId:17};
   it.each([
+    ["请继续完善这个盒子。读回工作稿后看到四个锁扣顶部距盖底还差 0.5 毫米，密封圈上下也有间隙。请把锁扣与盖沿的连接、密封圈与盒口的配合做好，保留现有透明材质和 174×100×116 毫米外廓。请将完整装配框入斜视图，再对照这张原图检查。", 'continue'],
+    ["请修改现有盒子模型，把锁扣接到盖沿，再检查尺寸。", 'continue'],
+    ["请继续完善这份检查报告。", undefined],
+    ["请继续完善这个盒子，不要导出。", undefined],
+    ["继续完善这个盒子的分析，只给我建议。", undefined],
+    ["请只检查当前模型的锁扣，不改几何。", undefined],
+    ["请解释如何继续完善这个盒子。", undefined],
+    ["请继续完善，但不要修改现有模型。", undefined],
     ['按图建模', 'model'], ['给我模型文件','copy'], ['继续完善','continue'],
     ['只检查这个模型', undefined], ['分析这个盒子', undefined], ['按图建模，不要导出', undefined],
   ])('classifies %s', (text, expected) => expect(liveDeliveryIntent(text!)).toBe(expected));

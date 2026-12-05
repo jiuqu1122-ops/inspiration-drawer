@@ -1,4 +1,4 @@
-import { deliveredRhinoFiles } from './rhinoLiveDelivery';
+import { deliveredRhinoFiles, liveDeliveryIntent } from './rhinoLiveDelivery';
 import { saveResultAs } from '../settings/saveResultAs';
 import { readableRhinoMcpFailure } from './rhinoErrorDiagnostic';
 import { productRequest, requiresSampledRecess } from './rhinoProductTurn';
@@ -25,7 +25,7 @@ import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type Chat
 import type { useChatRuntime } from '../chat/runtime/useChatRuntime';
 import type { AgentCanvasSelectionItem } from '../agentModel';
 import { callRhinoTool, discoverNativeRhino, discoverRhinoConnections, getActiveRhinoDocument, hasRhinoNativeWriteTools, isRhinoCSharpImmutableV9LoadFailure, rhinoRequest } from './rhinoClient';
-import { assertRhinoCanvas, getRhinoNativeTools, isRhinoNativeTool, isRhinoReadTool, lockRhinoCanvas, registerRhinoNativeTools, RHINO_PLUGIN_SUBD_BUILD_TOOL, RHINO_PLUGIN_SUBD_INSPECT_TOOL, RHINO_REFERENCE_REVIEW_TOOL, RhinoCommandLedger, rhinoToolDefinitions, type RhinoBinding, type RhinoCommand } from './rhinoProtocol';
+import { assertRhinoCanvas, getRhinoNativeTools, isRhinoNativeTool, isRhinoReadTool, liveRhinoToolDefinitions, lockRhinoCanvas, registerRhinoNativeTools, RHINO_PLUGIN_SUBD_BUILD_TOOL, RHINO_PLUGIN_SUBD_INSPECT_TOOL, RHINO_REFERENCE_REVIEW_TOOL, RhinoCommandLedger, type RhinoBinding, type RhinoCommand } from './rhinoProtocol';
 import { executeHeadlessRhinoTool, getHeadlessRhinoTools, hasHeadlessRhinoTurn, prepareBackgroundRhinoTurn } from './rhinoHeadless';
 
 type Runtime = ReturnType<typeof useChatRuntime>;
@@ -173,7 +173,7 @@ export const getRhinoTools = (conversationId: string, executionSource: ChatExecu
   if (executionSource !== 'rhino') return [];
   if (hasHeadlessRhinoTurn(conversationId)) return getHeadlessRhinoTools();
   return bindings.has(conversationId)
-    ? [...rhinoToolDefinitions, ...getRhinoNativeTools(conversationId).map(tool => ({ type: 'function' as const, function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } }))]
+    ? [...liveRhinoToolDefinitions, ...getRhinoNativeTools(conversationId).map(tool => ({ type: 'function' as const, function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } }))]
     : [];
 };
 export function assertRhinoResultTarget(conversationId: string, canvasId: string) {
@@ -199,8 +199,9 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
         const native=getRhinoNativeTools(context.conversationId).find(tool=>tool.name===name);
         const demand=productRequest(context.userText, context.recentMessages);
         const requireSurfaces=requiresEditableNurbs(demand);
+        const liveIntent = liveDeliveryIntent(context.userText);
         const automaticGeometryCheck=Boolean(native && isRhinoDocumentGeometryWrite(native,args)
-          && (requireSurfaces || requiresSampledRecess(demand) || isRhinoGeometryOnlyRequest(context.userText) || hasExplicitRhinoGeometryMutation(name,args)) && name!==SAFE_PROFILE_TOOL);
+          && (liveIntent === 'continue' || liveIntent === 'model' || requireSurfaces || requiresSampledRecess(demand) || isRhinoGeometryOnlyRequest(context.userText) || hasExplicitRhinoGeometryMutation(name,args)) && name!==SAFE_PROFILE_TOOL);
         const execute=()=>callRhinoTool(binding,name,args);
         if (name === RHINO_PLUGIN_SUBD_BUILD_TOOL || name === RHINO_PLUGIN_SUBD_INSPECT_TOOL) {
           const blocks = await execute();
@@ -243,7 +244,8 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
     if (!binding) throw new Error('\u672c\u4f1a\u8bdd\u6ca1\u6709\u7ed1\u5b9a Rhino \u6587\u6863\uff0c\u8bf7\u4ece Rhino \u9762\u677f\u91cd\u65b0\u53d1\u9001');
     if (name === RHINO_MODELING_SKILL_RESOURCE_TOOL) return readRhinoModelingSkillResource(args.resourcePath);
     if (name === RHINO_REFERENCE_REVIEW_TOOL) {
-      const blocks = await callRhinoTool(binding, 'rhino_capture_viewport', {});
+      const blocks = await callRhinoTool(binding, 'rhino_capture_viewport', {fitModel: true,
+        ...(typeof args.detailObjectId === 'string' && { detailObjectId: args.detailObjectId })});
       return rhinoToolObservation(name, blocks, binding.documentId);
     }
     const blocks = await callRhinoTool(binding, name, args);

@@ -201,7 +201,7 @@ internal static partial class RhinoTools
         }
     }
 
-    private static (Bitmap Viewport, Bitmap? Mask) CaptureViewAndOptionalMask(RhinoDoc doc, RhinoView view, int width, int height, bool includeMask, string? maskLayer, bool forceShaded, bool forceRendered)
+    private static (Bitmap Viewport, Bitmap? Mask) CaptureViewAndOptionalMask(RhinoDoc doc, RhinoView view, int width, int height, bool includeMask, string? maskLayer, bool forceShaded, bool forceRendered, BoundingBox? frame)
     {
         var viewport = view.ActiveViewport;
         var previousMode = viewport.DisplayMode;
@@ -210,8 +210,17 @@ internal static partial class RhinoTools
         DisplayModeDescription? temporaryCaptureMode = null;
         var wasModified = doc.Modified;
         var undoRecordingWasEnabled = doc.UndoRecordingEnabled;
+        var projectionSaved = false;
         try
         {
+            if (frame is { IsValid: true } bounds)
+            {
+                viewport.PushViewProjection();
+                projectionSaved = true;
+                if (!viewport.ZoomBoundingBox(bounds))
+                    throw new InvalidOperationException("Rhino could not frame the visible model for review.");
+                view.Redraw();
+            }
             var rendered = forceRendered;
             var sourceMode = DisplayModeDescription.GetDisplayMode(rendered ? DisplayModeDescription.RenderedId : DisplayModeDescription.ShadedId);
             if (forceRendered && sourceMode is null)
@@ -252,6 +261,7 @@ internal static partial class RhinoTools
         }
         finally
         {
+            if (projectionSaved) viewport.PopViewProjection();
             RestoreDisplayModeOverrides(doc, viewport, changedOverrides);
             if (previousMode != null) viewport.DisplayMode = previousMode;
             if (temporaryCaptureMode is { })
@@ -607,6 +617,9 @@ internal static partial class RhinoTools
             if (name == "rhino_capture_viewport")
             {
                 var view = doc.Views.ActiveView ?? throw new InvalidOperationException("Rhino has no active view");
+                var fitModel = args["fitModel"]?.GetValue<bool>() == true;
+                if (fitModel && view.ActiveViewport.IsParallelProjection)
+                    view = doc.Views.GetViewList(true, false).FirstOrDefault(v => !v.ActiveViewport.IsParallelProjection) ?? view;
                 var size = view.ActiveViewport.Size;
                 var scale = Math.Min(1d, 1600d / Math.Max(size.Width, size.Height));
                 var width = Math.Max(1, (int)Math.Round(size.Width * scale));
@@ -616,7 +629,7 @@ internal static partial class RhinoTools
                 var forceRendered = args["rendered"]?.GetValue<bool>() == true;
                 var maskLayer = args["maskLayer"]?.GetValue<string>();
                 if (string.Equals(maskLayer, "selection", StringComparison.OrdinalIgnoreCase)) maskLayer = null;
-                var captures = CaptureViewAndOptionalMask(doc, view, width, height, includeMask, maskLayer, forceShaded, forceRendered);
+                var captures = CaptureViewAndOptionalMask(doc, view, width, height, includeMask, maskLayer, forceShaded, forceRendered, fitModel ? doc.Objects.BoundingBoxVisible : null);
                 using var bitmap = captures.Viewport;
                 using var buffer = new MemoryStream();
                 bitmap.Save(buffer, ImageFormat.Png);
@@ -628,6 +641,28 @@ internal static partial class RhinoTools
                     ["captureMode"] = forceRendered ? "rendered" : forceShaded ? "shaded" : "current",
                     ["capturePipeline"] = "raster", ["captureValidated"] = true,
                 };
+                if (fitModel && !includeMask && args["detailObjectId"] is JsonValue target)
+                {
+                    if (!Guid.TryParse(target.GetValue<string>(), out var id) || doc.Objects.FindId(id) is not { IsDeleted: false, IsHidden: false } part
+                        || !part.Attributes.Visible || doc.Layers.FindIndex(part.Attributes.LayerIndex)?.IsVisible != true)
+                        result["detailStatus"] = "Object unavailable in this document. Inspect visible object IDs before requesting another detail.";
+                    else
+                    {
+                        var bounds = part.Geometry.GetBoundingBox(true);
+                        if (bounds.IsValid)
+                        {
+                            try
+                            {
+                                using var detail = CaptureViewAndOptionalMask(doc, view, width, height, false, null, forceShaded, forceRendered, bounds).Viewport;
+                                using var stream = new MemoryStream();
+                                detail.Save(stream, ImageFormat.Png);
+                                result["detailImageData"] = Convert.ToBase64String(stream.ToArray());
+                                result["detailObjectId"] = id.ToString();
+                            }
+                            catch (InvalidOperationException) { result["detailStatus"] = "Detail unavailable. The full assembly observation is attached."; }
+                        }
+                    }
+                }
                 if (captures.Mask is { } mask)
                 {
                     using (mask)
