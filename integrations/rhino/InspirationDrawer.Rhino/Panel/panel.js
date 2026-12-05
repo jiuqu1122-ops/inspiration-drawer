@@ -189,7 +189,17 @@ function renderMessages(messages) {
       element.append(file);
     }
     for (const path of message.modelFiles ? [] : message.draftFiles || []) { const file=document.createElement('p'); file.className='draft-file'; file.textContent='独立 3DM 草稿：'+path; element.append(file); }
-    if (message.status === 'streaming' || message.status === 'error' || message.status === 'cancelled') { const status=document.createElement('div');status.className='status';status.textContent=message.status==='streaming'?'正在处理…':statuses[message.status];element.append(status); }
+    if (message.status === 'streaming' || message.status === 'error' || message.status === 'cancelled') {
+      const status = document.createElement('div');
+      status.className = 'status';
+      if (message.status === 'error') {
+        const files = message.modelFiles ?? message.draftFiles;
+        status.textContent = files?.length ? '已提供当前模型文件，仍有工作待完成。' : '本次处理未完成';
+      } else {
+        status.textContent = message.status === 'streaming' ? '正在处理…' : statuses[message.status];
+      }
+      element.append(status);
+    }
     return element;
   }));
   if (follow) container.scrollTop = container.scrollHeight;
