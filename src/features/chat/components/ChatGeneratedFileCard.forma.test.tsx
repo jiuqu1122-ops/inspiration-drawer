@@ -75,12 +75,20 @@ it('opens the format submenu before the native dialog and reports its result on 
   expect(invoke).toHaveBeenCalledTimes(1);
 });
 
-it.each([{ file }, { file: { ...file, modelId: undefined }, conversationId: 'owner' }])(
+it('requires the owning conversation before opening a file picker', async () => {
+  const ui = card({ file });
+  ui.openSave().action();
+  await vi.waitFor(() => expect(ui.feedback('alert')).toContain('缺少文件所属会话'));
+  expect(save).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it.each([{ file: { ...file, modelId: undefined }, conversationId: 'owner' }])(
   'continues to copy the GLB directly when export identity is incomplete', async props => {
     const item = card(props).openSave();
     expect(item.submenu).toBeUndefined();
     vi.mocked(save).mockResolvedValueOnce('D:/copy.glb');
     item.action();
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledExactlyOnceWith('chat_copy_generated_file',
-      { sourcePath: file.path, destinationPath: 'D:/copy.glb' }));
+      { conversationId: 'owner', sourcePath: file.path, destinationPath: 'D:/copy.glb' }));
   });

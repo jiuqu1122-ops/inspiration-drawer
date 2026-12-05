@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { buildRhinoNativeFailureDiagnosisInstruction, hasRhinoFailureDiagnosis, hasRhinoFailureInspection, isFreshRhinoFailureInspection, isRhinoUnconfirmedWriteFailure, selectRhinoFailureInspectionTool, RHINO_FAILURE_DIAGNOSIS_MARKER, RHINO_FAILURE_INSPECTED_MARKER } from './rhinoFailureRecovery';
+import { buildRhinoNativeFailureDiagnosisInstruction, hasRhinoFailureDiagnosis, hasRhinoFailureInspection, isFreshRhinoFailureInspection, isRhinoUnconfirmedWriteFailure, rhinoBooleanDifferenceFailureLine, selectRhinoFailureInspectionTool, RHINO_FAILURE_DIAGNOSIS_MARKER, RHINO_FAILURE_INSPECTED_MARKER } from './rhinoFailureRecovery';
 
 const failedCall={toolName:'rhino_native_run_python',resultJson:JSON.stringify({error:"AttributeError: 'ObjectTable' object has no attribute 'FindByObjectName'",geometryVerification:{writeFailed:true,documentWriteWasDispatched:true,status:'no_geometry_change',documentChanged:false}})};
 
 describe('evidence-first Rhino failure recovery',()=>{
+ it('correlates the failing result check with its Python frame and assigned result',()=>{
+  const make = (script:string, frame:string) => ({...failedCall,argumentsJson:JSON.stringify({script}),
+   resultJson:JSON.stringify({error:'Traceback:\n  File "'+frame+'", line 2\nException: 未保存自由文本。'})});
+  const source='res=rg.Brep.CreateBooleanDifference(body,inner,tol)\nif not res or len(res)!=1 or not res[0].IsValid: raise Exception("box shell boolean failed")';
+  expect(rhinoBooleanDifferenceFailureLine(make(source,'<python>'))).toBe(2);
+  expect(rhinoBooleanDifferenceFailureLine(make(source.replace('.IsValid:', '.IsValid or not res[0].IsSolid:'),'<drawer-user-script>'))).toBe(2);
+  expect(rhinoBooleanDifferenceFailureLine(make(source.replace('.IsValid:', '.IsValid or not other[0].IsSolid:'),'<drawer-user-script>'))).toBeUndefined();
+  expect(rhinoBooleanDifferenceFailureLine(make(source,'<drawer-geometry-stage>'))).toBeUndefined();
+  expect(rhinoBooleanDifferenceFailureLine(make(source.replace('res=','other='),'<python>'))).toBeUndefined();
+  expect(rhinoBooleanDifferenceFailureLine(make('#'+source,'<python>'))).toBeUndefined();
+ });
  it('requires read-only diagnosis before any targeted correction and includes the actual receipt',()=>{
   const instruction=buildRhinoNativeFailureDiagnosisInstruction(failedCall);
   expect(instruction).toContain(RHINO_FAILURE_DIAGNOSIS_MARKER);

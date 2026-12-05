@@ -6,7 +6,7 @@ import {
   Check, Ellipsis, X, ShieldCheck, Film, Play, File as FileIcon, Link, StickyNote
 } from 'lucide-react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../features/settings/saveResultAs';
 import {
   imageSourceToPngDataUrl,
   writeImageSourceToClipboard,

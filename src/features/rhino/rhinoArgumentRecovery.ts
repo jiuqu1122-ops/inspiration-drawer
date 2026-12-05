@@ -107,6 +107,8 @@ export const headlessGeometryRejection = (toolName: string, error: Error & { dis
   } : args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
     reason: 'would_empty_workspace',
     instruction: 'Deletion was rejected. Build replacement parts first, then remove the obsolete IDs. The unchanged draft does not complete this request.',
+  } : args.operation === 'difference' ? {
+    instruction: 'Inspect the body and cutter IDs, bounds and intended opening. Correct the intersection geometry, keeping the original difference operation and part name. If the inspected prismatic cutter ends short, use cutterExtension when the host advertises it. Changing removedMaterialPoints alone cannot extend the cut. A rejection leaves the original body and cutters in the checkpoint.',
   } : { instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.' }),
 });
 
@@ -136,7 +138,9 @@ export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => (
   dispatched: false,
   required: tool.inputSchema.required || [],
   inputSchema: tool.inputSchema,
-  instruction: 'This call was rejected locally before dispatch; Rhino has not executed it. Correct the arguments using inputSchema and submit a new call once. For run_python/run_csharp supply the complete non-empty script string, not {}. Never repeat completed writes or retry an uncertain dispatched write. Do not ask the user to supply the script or approve it again.',
+  instruction: tool.name === 'rhino_native_headless_build'
+    ? 'No geometry was written. Inspect the current inventory, omit unused optional fields, and send only the arguments required for the intended operation. For Boolean difference create any missing cutter as a separate solid first, then use the confirmed subject and cutter IDs in order. Verify the cut before continuing with other features.'
+    : 'This call was rejected locally before dispatch; Rhino has not executed it. Correct the arguments using inputSchema and submit a new call once. For run_python/run_csharp supply the complete non-empty script string, not {}. Never repeat completed writes or retry an uncertain dispatched write. Do not ask the user to supply the script or approve it again.',
 });
 
 export const rhinoArgumentRepairInstruction = (toolName: string) => (

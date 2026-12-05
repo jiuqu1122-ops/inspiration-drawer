@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tauri::Manager;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -212,6 +211,19 @@ fn sanitize_component(value: &str, fallback: &str, max_chars: usize) -> String {
     }
 }
 
+pub(super) fn conversation_directory(session: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    // The usual generated IDs keep their original readable path. Other identifiers
+    // need an injective namespace on case-insensitive and sanitizing filesystems.
+    if session.len() <= 80 && !session.is_empty()
+        && session.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b,b'-'|b'_'))
+        && !matches!(session,"office"|"forma"|"session-files")
+        && preview::paths::relative(session).is_ok() {
+        return PathBuf::from(session);
+    }
+    PathBuf::from("session-files").join(hex::encode(Sha256::digest(session.as_bytes())))
+}
+
 fn normalized_file_name(value: &str, format: GeneratedFormat) -> String {
     let fallback = format!("AI生成文件.{}", format.extension());
     let mut name = sanitize_component(value, &fallback, 96);
@@ -231,11 +243,7 @@ fn normalized_file_name(value: &str, format: GeneratedFormat) -> String {
 }
 
 pub(crate) fn generated_root(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    app_handle
-        .path()
-        .app_data_dir()
-        .map(|path| path.join("generated").join("chat"))
-        .map_err(|error| format!("无法确定文件生成目录：{error}"))
+    crate::result_storage::chat_root(app_handle)
 }
 
 fn xml_escape(value: &str) -> String {
@@ -673,7 +681,7 @@ fn create_file_in(
         HashMap::new()
     };
     let file_name = normalized_file_name(&request.file_name, format);
-    let conversation = sanitize_component(&request.conversation_id, "conversation", 80);
+    let conversation = conversation_directory(&request.conversation_id);
     let directory = root.join(conversation);
     fs::create_dir_all(&directory).map_err(|error| format!("创建文件目录失败：{error}"))?;
     let id = format!(
@@ -725,7 +733,7 @@ pub async fn chat_save_layered_psd(
     let header = request.headers().get("x-chat-output")
         .and_then(|value| value.to_str().ok()).ok_or("缺少对话文件信息")?;
     let fields: HashMap<_, _> = url::form_urlencoded::parse(header.as_bytes()).collect();
-    let conversation = sanitize_component(fields.get("conversation").ok_or("缺少对话 ID")?, "conversation", 80);
+    let conversation = conversation_directory(fields.get("conversation").ok_or("缺少对话 ID")?);
     let name = sanitize_component(fields.get("name").ok_or("缺少 PSD 文件名")?, "图层组", 96);
     let directory = generated_root(&app_handle)?.join(conversation);
     let bytes = bytes.clone();
@@ -757,42 +765,32 @@ fn write_chat_psd(directory: &Path, name: &str, bytes: &[u8]) -> Result<ChatGene
     })
 }
 
-#[tauri::command]
-pub fn chat_copy_generated_file(
-    app_handle: tauri::AppHandle,
-    source_path: String,
-    destination_path: String,
-) -> Result<String, String> {
-    let root = generated_root(&app_handle)?;
-    fs::create_dir_all(&root).map_err(|error| format!("读取文件生成目录失败：{error}"))?;
-    let resolved_root =
-        fs::canonicalize(&root).map_err(|error| format!("读取文件生成目录失败：{error}"))?;
-    let source =
-        fs::canonicalize(&source_path).map_err(|error| format!("生成文件不存在：{error}"))?;
-    let office_root = crate::get_user_data_dir(&app_handle).join("harness").join("local-features").join("office");
-    let office_delivery = fs::canonicalize(office_root).is_ok_and(|root| {
-        let Ok(relative) = source.strip_prefix(root) else { return false; };
-        let parts = relative.components().map(|value| value.as_os_str().to_str().unwrap_or_default()).collect::<Vec<_>>();
-        matches!(parts.as_slice(), [scope, artifact @ ..]
-            if scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
-                && preview::is_office_name(artifact))
-    });
-    if !source.is_file() || !(source.starts_with(&resolved_root) || office_delivery) {
-        return Err("只能另存由 AI Chat 生成的文件".to_string());
-    }
-    let destination = PathBuf::from(destination_path);
-    let parent = destination
-        .parent()
-        .ok_or_else(|| "另存位置无效".to_string())?;
-    if !parent.is_dir() {
-        return Err("另存文件夹不存在".to_string());
-    }
-    fs::copy(&source, &destination).map_err(|error| format!("另存文件失败：{error}"))?;
-    Ok(destination.to_string_lossy().to_string())
-}
+pub mod copy;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn svg_receipt_points_to_the_selected_directory_after_a_preference_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let request: super::ChatCreateFileRequest = serde_json::from_value(serde_json::json!({
+            "conversationId":"chat-result-dir", "format":"svg", "fileName":"花卉卷草纹理.svg",
+            "content":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"
+        })).unwrap();
+        let make = || {
+            let dir = crate::result_storage::chat_root_in(profile).unwrap();
+            super::create_file_in(&dir, &request, || panic!("SVG does not need a database")).unwrap().files.remove(0).path
+        };
+        let old = std::path::PathBuf::from(make());
+        let chosen = profile.join("个人 作品");
+        std::fs::write(profile.join("result-directories.json"), serde_json::to_vec(
+            &serde_json::json!({ "current": chosen, "previous": [] })).unwrap()).unwrap();
+        let new = std::path::PathBuf::from(make());
+        assert!(old.starts_with(profile.join("generated/chat/chat-result-dir")));
+        assert!(new.starts_with(chosen.join("chat/chat-result-dir")));
+        assert_eq!(std::fs::read(new).unwrap(), std::fs::read(old).unwrap());
+    }
+
     #[test]
     fn psd_file_card_points_to_saved_binary() {
         let dir = std::env::temp_dir().join(format!("chat-psd-test-{:016x}", rand::random::<u64>()));

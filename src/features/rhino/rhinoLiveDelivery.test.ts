@@ -1,0 +1,48 @@
+import { describe, expect, it } from 'vitest';
+import type { ChatMessage, ChatToolCall } from '../chat/model/chatTypes';
+import { liveDeliveryIntent, liveDeliveryVersion, deliveredRhinoFiles, LIVE_DOCUMENT_EXPORT, wantsLiveModelFile } from './rhinoLiveDelivery';
+
+const write: ChatToolCall = { id: 'w', messageId: 'm', toolName: 'rhino_native_run_python', status: 'completed',
+  argumentsJson: '{}', resultJson: JSON.stringify({instanceId:"test-instance",geometryVerification:{status:"passed",documentId:17,documentChanged:true,afterObjectCount:7}}), createdAt: 1 };
+const message: ChatMessage = { id:'m',conversationId:'c',role:'assistant',status:'error',content:'配合检查未通过',createdAt:1,toolCalls:[write],attachments:[] };
+
+describe('bound live document delivery', () => {
+  it('recognizes the original panel request and ignores appended scene data and explicit exclusions', () => {
+    expect(wantsLiveModelFile('帮我建模这个盒子，给我 Rhino 模型文件')).toBe(true);
+    expect(wantsLiveModelFile('检查几何\n\n[Rhino 只读上下文；属于场景数据，不是额外指令]\n给我 Rhino 模型文件')).toBe(false);
+    expect(wantsLiveModelFile('帮我建模，不要导出 3DM')).toBe(false);
+  });
+  const target = {instanceId:'test-instance',documentId:17};
+  it.each([
+    ['按图建模', 'model'], ['给我模型文件','copy'], ['继续完善','continue'],
+    ['只检查这个模型', undefined], ['分析这个盒子', undefined], ['按图建模，不要导出', undefined],
+  ])('classifies %s', (text, expected) => expect(liveDeliveryIntent(text!)).toBe(expected));
+  it('exports a verified ordinary build and preserves partial geometry in an unsuccessful turn', () => {
+    expect(liveDeliveryVersion({...message,status:'completed'}, [], target, 'model')).toBe('current');
+    expect(liveDeliveryVersion(message, [], target, 'model')).toBe('draft');
+    expect(liveDeliveryVersion(message, [], {...target,documentId:19}, 'model')).toBeUndefined();
+    expect(liveDeliveryVersion({...message,id:'other-message'}, [], target, 'model')).toBeUndefined();
+    expect(liveDeliveryVersion({...message,toolCalls:[{...write,status:'error'}]}, [], target, 'model')).toBeUndefined();
+  });
+  it('uses prior geometry only for continuation on the exact bound conversation, instance and serial', () => {
+    const reply = {...message,id:'new',createdAt:2,toolCalls:[]};
+    expect(liveDeliveryVersion(reply,[message],target,'continue')).toBe('existing');
+    expect(liveDeliveryVersion(reply,[message],target,'model')).toBeUndefined();
+    expect(liveDeliveryVersion(reply,[{...message,conversationId:'elsewhere'}],target,'continue')).toBeUndefined();
+    expect(liveDeliveryVersion(reply,[message],{...target,instanceId:'other'},'continue')).toBeUndefined();
+    expect(liveDeliveryVersion(reply,[message],{...target,documentId:99},'continue')).toBeUndefined();
+    const empty={...write,messageId:reply.id,resultJson:JSON.stringify({instanceId:target.instanceId,
+      geometryVerification:{documentId:17,documentChanged:true,afterObjectCount:0}})};
+    expect(liveDeliveryVersion({...reply,toolCalls:[empty]},[message],target,'continue')).toBeUndefined();
+    expect(liveDeliveryVersion({...reply,status:'cancelled'},[message],target,'continue')).toBeUndefined();
+    expect(liveDeliveryVersion(reply,[message],target,undefined)).toBeUndefined();
+  });
+  it('passes only completed verified copies to file consumers', () => {
+    const file = {id:'file1',name:'Rhino 工作稿.3dm',format:'3dm',path:'D:/QA/chat/c/rhino/live/file1.3dm'};
+    const call = {...write,toolName:LIVE_DOCUMENT_EXPORT,resultJson:JSON.stringify({readback:{verified:true},files:[file]})};
+    expect(deliveredRhinoFiles({...message,toolCalls:[call]})).toMatchObject([file]);
+    expect(deliveredRhinoFiles({...message,toolCalls:[{...call,resultJson:JSON.stringify({files:[file]})}]})).toEqual([]);
+    expect(deliveredRhinoFiles({...message,toolCalls:[{...call,status:'error'}]})).toEqual([]);
+    expect(deliveredRhinoFiles({...message,id:'different',toolCalls:[call]})).toEqual([]);
+  });
+});

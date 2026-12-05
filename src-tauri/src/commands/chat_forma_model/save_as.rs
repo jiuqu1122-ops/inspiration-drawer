@@ -1,5 +1,5 @@
 use super::{
-    blend_export, engine, model_dir, normalize_code, snapshot, validate_glb, validate_png,
+    blend_export, engine, normalize_code, snapshot, validate_glb, validate_png,
     CODE_LIMIT,
 };
 use crate::agent::desktop_harness;
@@ -64,17 +64,22 @@ impl Format {
     }
 }
 
-fn save_path(root: &Path, destination: &Path) -> Result<PathBuf, String> {
+pub(crate) fn save_path(roots: &[PathBuf], destination: &Path) -> Result<PathBuf, String> {
     if !destination.is_absolute() {
         return Err("请选择完整的另存路径。".into());
     }
     let name = destination.file_name().ok_or("请选择文件名。")?;
     let parent = fs::canonicalize(destination.parent().ok_or("另存位置无效。")?)
         .map_err(|e| format!("读取另存目录失败：{e}"))?;
-    let models =
-        fs::canonicalize(root.join("forma")).map_err(|e| format!("读取模型目录失败：{e}"))?;
-    if parent.starts_with(models) {
-        return Err("请选择模型版本目录以外的位置另存。".into());
+    for root in roots {
+        let models = match fs::canonicalize(root.join("forma")) {
+            Ok(models) => models,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("读取模型目录失败：{e}")),
+        };
+        if parent.starts_with(models) {
+            return Err("请选择模型版本目录以外的位置另存。".into());
+        }
     }
     Ok(parent.join(name))
 }
@@ -112,9 +117,11 @@ pub async fn chat_export_forma_model(
     if !window.fs_scope().is_allowed(&destination_path) {
         return Err("请通过另存为对话框选择保存位置。".into());
     }
-    let root = crate::commands::chat_files::generated_root(&app)?;
-    let version = model_dir(&root, &conversation_id, &model_id)?.join(format!("rev-{revision}"));
-    let dest = save_path(&root, &destination_path)?;
+    let roots = crate::result_storage::chat_roots(&app)?;
+    let dirs = super::model_dirs(&roots, &conversation_id, &model_id)?;
+    let (dir, _) = super::locate_revision(&dirs, Some(revision))?.ok_or("找不到此对话中的模型版本。")?;
+    let version = dir.join(format!("rev-{revision}"));
+    let dest = save_path(&roots, &destination_path)?;
     let bytes = tokio::task::spawn_blocking(move || format.read_input(&version))
         .await
         .map_err(|e| e.to_string())??;
@@ -212,15 +219,18 @@ mod tests {
     fn exports_keep_revisions_and_prior_destination_on_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let model = model_dir(root, "chat", "plate").unwrap();
+        let model = super::super::model_dir(root, "chat", "plate").unwrap();
         let output = root.join("plate.forma");
         for n in [1, 2] {
             let revision = model.join(format!("rev-{n}"));
             fs::create_dir_all(&revision).unwrap();
             fs::write(revision.join("scene.forma"), format!("part = box({n},4,8)")).unwrap();
         }
-        assert!(save_path(root, &model.join("rev-2/scene.forma")).is_err());
-        let target = save_path(root, &output).unwrap();
+        assert!(save_path(&[root.to_owned()], &model.join("rev-2/scene.forma")).is_err());
+        let current = root.join("another-root");
+        fs::create_dir_all(current.join("forma")).unwrap();
+        assert!(save_path(&[current, root.to_owned()], &model.join("rev-1/scene.forma")).is_err());
+        let target = save_path(&[root.to_owned()], &output).unwrap();
         for n in [2, 1] {
             let bytes = Format::Source
                 .read_input(&model.join(format!("rev-{n}")))

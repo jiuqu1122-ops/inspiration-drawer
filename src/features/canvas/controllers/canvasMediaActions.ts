@@ -1640,6 +1640,7 @@ export const cacheCanvasGeneratedImageSourceImpl = async (ctx: Pick<canvasMediaA
       try {
         const cachedPath = await invoke<string>('cache_web_image', {
           // Rust follows the stable URL's bounded HTTPS redirect natively.
+          generatedResult: true,
           url: trimmed,
           name: name || AI_GENERATED_FOLDER_NAME,
           dir: latestCacheDir || undefined,

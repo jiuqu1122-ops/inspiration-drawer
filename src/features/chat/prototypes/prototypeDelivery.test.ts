@@ -45,14 +45,14 @@ describe('real prototype delivery and conversation artifacts',()=>{
   });
   it('saves the existing Sketch file without recreating and creates no output when cancelled',async()=>{
     native.invoke.mockResolvedValueOnce('saved');await expect(savePrototypePackage(makePrototypeFixture(),'c',file)).resolves.toBe(true);
-    expect(native.invoke).toHaveBeenCalledWith('chat_copy_generated_file',{sourcePath:file.path,destinationPath:'C:/user/prototype.sketch'});
+    expect(native.invoke).toHaveBeenCalledWith('chat_copy_generated_file',{conversationId:'c',sourcePath:file.path,destinationPath:'C:/user/prototype.sketch'});
     native.save.mockResolvedValueOnce(null);await expect(savePrototypePackage(makePrototypeFixture(),'c',file)).resolves.toBe(false);expect(native.invoke).toHaveBeenCalledTimes(1);
   });
   it('re-exports old ZIP artifacts as a new genuine Sketch file instead of renaming old bytes',async()=>{
     native.invoke.mockResolvedValueOnce({files:[file]}).mockResolvedValueOnce('saved');
     await savePrototypePackage(makePrototypeFixture(),'c',{...file,format:'zip',path:'C:/old/legacy.zip'});
     expect(native.invoke.mock.calls[0][0]).toBe('chat_create_prototype');
-    expect(native.invoke.mock.calls[1]).toEqual(['chat_copy_generated_file',{sourcePath:file.path,destinationPath:'C:/user/prototype.sketch'}]);
+    expect(native.invoke.mock.calls[1]).toEqual(['chat_copy_generated_file',{conversationId:'c',sourcePath:file.path,destinationPath:'C:/user/prototype.sketch'}]);
     expect(JSON.stringify(native.invoke.mock.calls)).not.toContain('C:/old/legacy.zip');
   });
   it('never saves Sketch archive bytes under an HTML filename when exporting the preview',async()=>{

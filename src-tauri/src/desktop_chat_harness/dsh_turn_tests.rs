@@ -1693,6 +1693,7 @@ fn viewport_grants_require_current_successful_native_receipts_and_bounded_real_r
         "reused",
         "per-call",
         "turn-count",
+        "rhino-review-count",
         "turn-bytes",
         "malformed",
     ] {
@@ -1704,6 +1705,10 @@ fn viewport_grants_require_current_successful_native_receipts_and_bounded_real_r
                 .insert((1, "view".into()), (case != "wrong-tool").then_some(ObservationTarget::Rhino));
             if case == "turn-count" {
                 live.image_count = 8;
+            }
+            if case == "rhino-review-count" {
+                live.rhino_reference_review = true;
+                live.rhino_image_count = MAX_RHINO_VIEWPORT_IMAGES;
             }
             if case == "turn-bytes" {
                 live.image_bytes = MAX_OBSERVATION_BYTES;
@@ -1729,6 +1734,24 @@ fn viewport_grants_require_current_successful_native_receipts_and_bounded_real_r
             .deliver(SESSION, ROOT, viewport_reply("view", vec![png.clone()]))
             .is_err());
     }
+}
+
+#[test]
+fn repeated_rhino_views_keep_latest_pair_and_leave_other_history_intact() {
+    let mut history = vec![json!({"role":"user","content":"original reference"})];
+    let mut captures = VecDeque::new();
+    for revision in 0..=15 {
+        history.push(json!({"role":"tool", "content":revision}));
+        history.push(json!({"role":"user", "content":[{"type":"image_url","revision":revision}]}));
+        remember_rhino_capture(&mut history, &mut captures);
+    }
+    assert_eq!(history[0]["content"], "original reference");
+    assert_eq!(history.iter().filter(|m| m["content"].is_array()).count(), 2);
+    for revision in 0..=15 {
+        assert_eq!(history[revision * 2 + 1]["content"], revision);
+    }
+    assert_eq!(history[30]["content"][0]["revision"], 14);
+    assert_eq!(history[32]["content"][0]["revision"], 15);
 }
 
 #[test]

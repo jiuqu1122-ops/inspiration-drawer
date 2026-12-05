@@ -1,6 +1,6 @@
 ﻿import { ArrowLeft, ArrowRight, Copy, Download, ImagePlus, LoaderCircle, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';

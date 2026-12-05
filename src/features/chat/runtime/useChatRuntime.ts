@@ -32,7 +32,7 @@ import { resolveChatTurnSkills } from '../skills/dshTurnSkills';
 import { chatAgentKnowledgeTool, getTurnKnowledgeFiles, parseKnowledgeQuery, searchChatAgentKnowledge, SEARCH_CHAT_AGENT_KNOWLEDGE } from '../skills/chatAgentKnowledge';
 import { canvasImageRetryAllowsTool, getChatRetryContext, readOnlyRetryTools, type ChatRetryConfirmation, type ChatRetryScope } from './chatRetryPolicy';
 import { GITHUB_SKILL_DISCOVERY_INSTRUCTIONS, isGithubSkillTool, pinGithubSkillForTurn } from '../skills/githubSkillTools';
-import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RhinoHeadlessGeometryError, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
+import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RhinoHeadlessGeometryError, uncutRhinoDraftSummary, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
 import { mergeHtmlToolDraft,type HtmlToolDraftState } from '../html/chatHtmlToolDraft';
 import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { geometryFailureReceipt } from '../../rhino/rhinoGeometryRecovery';
@@ -43,6 +43,7 @@ import { isRhinoVisualRefinementTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, 
 import { collectGhPythonComponentIds,isRhinoViewportObservationTool,splitRhinoVisionObservation,VERIFY_GH_TOOL } from '../../rhino/rhinoGhSafety';
 import { isChatFileDeliveryRequest } from '../presentations/chatPresentation';
 import { resolveRhinoReferenceGroup, reviewableRhinoImage, rhinoReferenceImages } from '../../rhino/rhinoReferenceImages';
+import { deliveredRhinoFiles, exportLiveDocument, liveDeliveryIntent, liveDeliveryVersion, wantsLiveModelFile, type LiveDocument } from '../../rhino/rhinoLiveDelivery';
 import { claimsRhinoFileDelivery, pendingRhinoDelivery, rhinoInventoryIds } from '../../rhino/rhinoPendingDelivery';
 import type { DshRhinoVisualDelivery, DshRhinoTurn } from '../../rhino/dshRhinoAcceptance';
 import { isStructuredGhSolveFailure } from '../../rhino/rhinoGhSolveRecovery';
@@ -732,7 +733,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         await upsertChatToolCall(fileCall);
         patchMessage(messageId, current => {
           const delivered = { ...current, toolCalls: [...current.toolCalls, fileCall],
-            content: draft ? [current.content, '已另存 Rhino 最后保存的 3DM 工作稿，并重新读取验证。可从下方打开或另存。'].filter(Boolean).join('\n\n')
+            content: draft ? [current.content, !directDelivery && uncutRhinoDraftSummary(calls, exported.readback), '已另存 Rhino 最后保存的 3DM 工作稿，并重新读取验证。可从下方打开或另存。'].filter(Boolean).join('\n\n')
               : `${current.content.replace(/3DM 文件待导出并重读。$/, '').trim()}\n\n已导出并重读 3DM 文件：${modelFile.path}`.trim(),
           };
           return directDelivery ? finalizeChatMessageState(delivered, 'completed') : delivered;
@@ -1959,6 +1960,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let visualDelivery: DshRhinoVisualDelivery | undefined;
       let lastCapture: { delivery: DshRhinoVisualDelivery; images: string[] } | undefined;
       let followThroughSteps: string[] | undefined;
+      let assessedFollowThroughView: ChatToolCall | undefined;
+      let followThroughCaptureAttempts = 0;
+      let invalidFollowThroughReviews = 0;
+      const followThroughReminders = new Map<string, number>();
       const boundTurn = canvasRhinoTurnsRef.current.get(conversationId);
       const resumedRevisionId = boundTurn?.resumedRevisionId;
       const rhinoScope = boundTurn?.scopeText ?? userText;
@@ -2110,7 +2115,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const canSearchWeb = () => optionsRef.current.webSearchAvailable !== false && !userDisallowsWebSearch(currentUserText);
       const registry=buildDshProductRegistry({conversationId,messageId:assistantMessageId,executionSource,permission,planning:prefs.planning,localTools:[...localTools, ...pluginTools],
         webSearchAvailable: canSearchWeb(),
-        additionalTools:optionsRef.current.additionalTools?.(conversationId,executionSource)||[],questionTool:question,planTool:plan?.tool,
+        additionalTools:(optionsRef.current.additionalTools?.(conversationId,executionSource)||[]).filter(tool =>
+          tool.function.name !== 'rhino_native_save_doc' || !wantsLiveModelFile(userText)),questionTool:question,planTool:plan?.tool,
         githubSkillsEnabled:executionSource==='desktop',desktopFileToolsEnabled:executionSource==='desktop',
         drawerActionsEnabled: optionsRef.current.drawerActionsEnabled,
         canvasTargetAvailable: !!canvasId,
@@ -2533,11 +2539,22 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending'
             || (recovering && !roundTools.some(t => t.function.name === frame.name)))throw new Error('DSH 工具未注册或回执已消费');
           if (followThroughSteps) {
-            if (callsByRound.get(frame.round)?.toolCalls.length !== 1 || followThroughSteps.shift() !== frame.name) {
-              throw new Error('自动收尾未收到所需的单步工具调用。');
+            if (callsByRound.get(frame.round)?.toolCalls.length !== 1 || followThroughSteps[0] !== frame.name) {
+              const next = followThroughSteps[0];
+              const key = requestId + ':' + next;
+              const error = next ? '本批没有执行。下一轮请单独调用 ' + next + '，再按回执继续。' : '当前版本已经评审，请结束本轮。';
+              if (!next || (followThroughReminders.has(key) && followThroughReminders.get(key) !== frame.round)) throw new Error(error);
+              followThroughReminders.set(key, frame.round);
+              const output = { kind: 'dsh_rhino_guard', dispatched: false, expectedFollowThroughStep: next, error };
+              call.status = 'error';
+              call.completedAt = Date.now();
+              call.resultJson = JSON.stringify(output);
+              await upsertChatToolCall(call);
+              patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+              return { output, isError: true };
             }
             if (frame.name === RHINO_HEADLESS_BUILD_TOOL) {
-              const view = rhino?.headlessReviewCheckpoint({ ...rhinoTurn(), calls: rhinoTurn().calls.filter(c => c !== call) })?.viewport;
+              const view = assessedFollowThroughView;
               if (!view || view.id !== referenceReview?.viewportCallId) throw new Error('局部修正缺少当前版本的评审视口。');
               await verifyHeadlessReviewRevision(conversationId, parseArguments(view.resultJson || '{}'), controller.signal);
               check();
@@ -2891,6 +2908,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               throw new Error('结束任务必须是本轮唯一的最后一步，并提供可展示的结果。');
             }
             const previous = [...activeCalls.values()].filter(c => c.id !== call.id);
+            const modelRepair = permission !== 'read_only' && !prefs.planning && !keepsRhinoGeometryUnchanged(rhinoScope)
+              && rhino?.pendingRhinoModelRepair(rhinoTurn());
+            if (modelRepair && !previous.some(c => c.toolName === 'finish_task'
+              && parseArguments(c.resultJson || '{}').repairFor === modelRepair.failedCallId)) {
+              const output = { kind: 'awaiting_rhino_model_repair', repairFor: modelRepair.failedCallId,
+                error: modelRepair.instruction, nextTools: modelRepair.nextTools };
+              call.status = 'error';
+              call.completedAt = Date.now();
+              call.resultJson = JSON.stringify(output);
+              await upsertChatToolCall(call);
+              patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+              return { output, isError: true };
+            }
             if (batch.some(item => item.name === FORMA_MODEL && parseArguments(item.arguments).operation === 'build')
               && previous.some(c => formaBuildReceipt(c)?.imageCount === 1)) {
               const output = { kind: 'awaiting_forma_preview', error: '请在下一轮查看刚返回的模型 PNG，核对后再结束。无需重复构建。' };
@@ -2936,7 +2966,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const videoIssue = videoDeliveryIssue(previous);
             const failure = previous.filter(c => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
               && !(c.toolName === FORMA_MODEL && (!formaDemand || permission === 'read_only') && !claimsFormaBuild(summary))
-              && !(c.toolName === 'finish_task' && parseArguments(c.resultJson || '{}').kind === 'awaiting_forma_preview')
+              && !(c.toolName === 'finish_task' && ['awaiting_forma_preview','awaiting_rhino_model_repair'].includes(String(parseArguments(c.resultJson || '{}').kind)))
               && !(authoredPluginResponse() && parseArguments(c.resultJson || '{}').kind === 'detached_plugin_draft') && !isLocalVideoFallback(c) && !isInternalPluginRepair(c) && !isPluginAdaptationPreflight(c) && !isProjectPluginReview(c) &&
               !previous.slice(previous.indexOf(c) + 1).some(next => next.toolName === c.toolName && next.status === 'completed'));
             const productIssue = formaDeliveryIssue(previous, summary) || rhinoProductIssue(previous);
@@ -2979,6 +3009,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               if (verdict.accepted) {
                 Object.assign(call, verdict.call);
                 referenceReview = verdict.referenceReview;
+                if (followThroughSteps?.[0] === frame.name) followThroughSteps.shift();
               } else {
                 call.status = 'error';
                 call.completedAt = Date.now();
@@ -2988,6 +3019,15 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
               await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
               const assessment = parseArguments(call.resultJson || '{}');
+              if (!verdict.accepted && followThroughSteps?.[0] === frame.name
+                && /未能返回有效的结构化验收|评审参数含有未声明的字段/u.test(verdict.reason)) {
+                if (++invalidFollowThroughReviews >= 3) throw new Error(verdict.reason);
+                const view = roundTools.find(t => isRhinoViewportObservationTool(t.function.name));
+                if (!view) throw new Error('评审格式需修正，请重新取得当前版本视口。' + verdict.reason);
+                followThroughSteps.unshift(view.function.name);
+                return { isError: true, output: { ...assessment, nextTools: [view.function.name],
+                  instruction: '当前几何已保存。重新取景后，按评审工具字段提交一次纠正后的结论。' } };
+              }
               return { output: verdict.accepted && verdict.correction ? { ...assessment, instruction: verdict.correction } : assessment,
                 isError: !verdict.accepted };
             }
@@ -3059,6 +3099,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 return;
               }
               controller.signal.removeEventListener('abort',abort);
+              if (followThroughSteps?.[0] === RHINO_HEADLESS_BUILD_TOOL && frame.name === RHINO_HEADLESS_BUILD_TOOL) {
+                const saved = parseArguments(call.resultJson || '{}');
+                if (!receipt.isError && saved.committed === true && !saved.reusedCompletedReceipt) followThroughSteps.shift();
+                else if (saved.dispatched !== false && saved.documentChanged !== false) {
+                  reject(new Error(toolFailureReason(call)));
+                  return;
+                }
+              }
               if (frame.name === 'web_search' && receipt.output && typeof receipt.output === 'object' && !Array.isArray(receipt.output)) {
                 const remaining = MAX_WEB_SEARCH_QUERIES_PER_TURN - acceptedSearches.size;
                 receipt = { ...receipt, output: {
@@ -3078,6 +3126,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                   viewportRound: frame.round, viewportCallId: call.id, referenceImagesDelivered: reviewableReferences,
                   viewportImagesDelivered: receipt.observationImages.length };
                 lastCapture = { delivery: visualDelivery, images: receipt.observationImages };
+                if (followThroughSteps?.[0] === call.toolName) followThroughSteps.shift();
+                followThroughCaptureAttempts = 0;
+              } else if (isRhinoViewportObservationTool(call.toolName)) {
+                visualDelivery = undefined;
+                lastCapture = undefined;
+                if (followThroughSteps?.[0] === call.toolName) {
+                  const detail = toolFailureReason(call);
+                  if (++followThroughCaptureAttempts >= 5) {
+                    reject(new Error(detail));
+                    return;
+                  }
+                  receipt = { ...receipt, isError: true, output: { error: detail, nextTools: [call.toolName],
+                    instruction: '尚未收到新视口。请重取当前工作件的视口，收到图像后再评审。' } };
+                }
               }
               const terminalIssue = rhino?.dshRhinoTerminalRecoveryIssue(rhinoTurn());
               if (terminalIssue) endAtReceipt('error', terminalIssue);
@@ -3184,8 +3246,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const viewTool = tools.find(t => isRhinoViewportObservationTool(t.function.name))?.function.name;
         const original = [...messages].reverse().find(m => m.role === 'user');
         let diagnostic = interruption ? visibleChatRequestError(interruption) : '';
-        let correctionRequested = false;
-        for (let attempt = 0; attempt < 2 && checkpoint; attempt++) {
+        const requestedSteps = new Set<string>();
+        while (checkpoint) {
           check();
           if (!reviewableReferences || !viewTool || !offered.has(rhino.DSH_RHINO_VISUAL_REVIEW_TOOL) || !original) {
             diagnostic = '本轮未能同时提供原始参考图、视口和只读评审工具。';
@@ -3198,13 +3260,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             } catch { capture = undefined; }
           }
           const plan = planRhinoFollowThrough(checkpoint, capture, viewTool,
-            !correctionRequested && canRefine && offered.has(RHINO_HEADLESS_BUILD_TOOL), original);
+            canRefine && offered.has(RHINO_HEADLESS_BUILD_TOOL), original);
           if (!plan) break;
-          correctionRequested ||= plan.names.includes(RHINO_HEADLESS_BUILD_TOOL);
+          const stepKey = checkpoint.write.id + ':' + plan.names.join(',');
+          if (requestedSteps.has(stepKey)) break;
+          requestedSteps.add(stepKey);
           requestId = createChatId('dsh-turn');
           steering.requestId = activeRequest.requestId = requestId;
           visualDelivery = plan.delivery;
           followThroughSteps = [...plan.names];
+          assessedFollowThroughView = checkpoint.viewport;
+          followThroughCaptureAttempts = 0;
+          invalidFollowThroughReviews = 0;
           patchMessage(assistantMessageId, m => ({ ...m, dshTurnId: requestId, content: '' }), true);
           patchThinkingStep(assistantMessageId, requestId, { type:'context', status:'running', title:'继续核对当前 Rhino 工作模型' });
           try {
@@ -3218,6 +3285,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             if (!interruptedRhinoReview(error)) break;
           } finally {
             followThroughSteps = undefined;
+            assessedFollowThroughView = undefined;
             patchThinkingStep(assistantMessageId, requestId, { type:'context', status:'completed', title:'已检查自动收尾回执' });
           }
           checkpoint = state();
@@ -3707,6 +3775,34 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const currentRhinoImages = rhinoReferenceImages(userMessage);
     const continuationImages = currentRhinoImages.length ? currentRhinoImages
       : inheritedReference ? rhinoReferenceImages(inheritedReference) : [];
+    let liveTarget: LiveDocument | undefined;
+    const requestedLiveDelivery = liveDeliveryIntent(userMessage.content);
+    const canSaveLiveFile = async () => !preparation.signal.aborted && !readWorkspacePreferences(conversationId).planning
+      && await resolveWorkspacePermission(conversationId, false) !== 'read_only';
+    const saveLiveCopy = async (version: 'existing' | 'draft' | 'current') => {
+      const draft = version !== 'current';
+      if (!liveTarget || preparation.signal.aborted) return false;
+      updateConversationBusy(conversationId, true);
+      try {
+        const fileCall = await exportLiveDocument(conversationId, assistantMessage.id, liveTarget, draft);
+        await upsertChatToolCall(fileCall);
+        patchMessage(assistantMessage.id, message => finalizeChatMessageState({ ...message,
+          toolCalls: [...message.toolCalls, fileCall],
+          content: [message.content, version === 'existing' ? '本轮修改尚未确认。已保存当前绑定文档中已有几何的 3DM 工作稿，并重新读取验证。'
+            : draft ? '已保留本轮几何工作稿，3DM 副本已重新读取验证。'
+            : '绑定文档的 3DM 副本已保存并重新读取验证。'].filter(Boolean).join('\n\n'),
+        }, draft ? 'error' : 'completed'), true);
+        return true;
+      } catch (error) {
+        patchMessage(assistantMessage.id, message => finalizeChatMessageState({ ...message,
+          content: [message.content, '3DM 副本交付失败：' + visibleChatRequestError(error)].filter(Boolean).join('\n\n'),
+        }, 'error'), true);
+        return false;
+      } finally {
+        updateConversationBusy(conversationId, false);
+        await Promise.all(messageWritesRef.current.get(assistantMessage.id) || []);
+      }
+    };
     let visionImages = imageSelection.visionAttachments;
     let visionResolver: ChatVisionAttachmentResolver | undefined;
     const generatedIds: string[] = [];
@@ -3820,6 +3916,17 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       }
       preparation.signal.throwIfAborted();
+      if (executionSource === 'rhino' && requestedLiveDelivery && !inheritedExportForbidden && !preparePanelDraft) {
+        const { liveRhinoDeliveryTarget } = await import('../../rhino/useRhinoBridge');
+        if (await canSaveLiveFile()) liveTarget = liveRhinoDeliveryTarget(conversationId);
+        if (requestedLiveDelivery === 'copy' && !canvasRhinoTurnsRef.current.get(conversationId)?.exportModel) {
+          if (liveTarget) return await saveLiveCopy('current');
+          patchMessage(assistantMessage.id, message => finalizeChatMessageState({ ...message,
+            content: '需要本会话已绑定的 Rhino 文档及工作区保存权限。' }, 'error'), true);
+          updateConversationBusy(conversationId, false);
+          return false;
+        }
+      }
       if (executionSource === 'rhino' && continuation) {
         visionImages = continuationImages;
         if (generatedIds.length) patchMessage(assistantMessage.id, message => ({ ...message, visionGeneratedIds: [] }));
@@ -4119,6 +4226,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           ...message, content: `${message.content}\n\n任务已结束，最后收到的追加需求已保留在对话中，可再次发送继续处理。`.trim(),
         }), true);
         lastSteeringAtRef.current.delete(assistantMessage.id);
+      }
+      if (liveTarget && !preparation.signal.aborted && !pendingApprovalsRef.current.has(conversationId)) {
+        const reply = messageCacheRef.current.get(assistantMessage.id);
+        if (reply && !deliveredRhinoFiles(reply).length) {
+          const version = liveDeliveryVersion(reply, existingMessages, liveTarget, requestedLiveDelivery);
+          if (version && await canSaveLiveFile()) await saveLiveCopy(version);
+        }
       }
       await releaseCanvasRhinoTurn(conversationId, assistantMessage.id, preparation.signal);
       if (preparingTurns.current.get(conversationId) === preparation) preparingTurns.current.delete(conversationId);

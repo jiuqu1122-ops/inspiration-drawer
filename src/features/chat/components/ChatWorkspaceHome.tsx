@@ -101,7 +101,7 @@ function WorkspaceHomeBody({ conversationId, projectPath, permission, planning, 
   const [terminal, setTerminal] = useState(false);
   const [showServices, setShowServices] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [presentation, setPresentation] = useState<ChatGeneratedFile>();
+  const [presentation, setPresentation] = useState<{ file: ChatGeneratedFile; conversationId: string }>();
   const [error, setError] = useState('');
   const generation = useRef(0);
   const resetResults = () => {
@@ -188,7 +188,7 @@ function WorkspaceHomeBody({ conversationId, projectPath, permission, planning, 
       const file = files[0];
       if (!file) throw new Error('未能创建文件');
       if (format === 'html') onPreviewPage({ id: file.id, messageId: '', name: file.name, source: pageSource, streaming: false, file });
-      else setPresentation(file);
+      else setPresentation({ file, conversationId: id });
     } catch (reason) { setError(String(reason)); }
     finally { setCreating(false); }
   };
@@ -232,7 +232,7 @@ function WorkspaceHomeBody({ conversationId, projectPath, permission, planning, 
       </div> : null}
       {conversationId && <ChatHarnessWorkspaceActions key={`${conversationId}:${projectPath}`} conversationId={conversationId} project={projectPath} onReference={onReferenceFile} />}
       <WorkspaceBookmarks bookmarks={bookmarks} onOpenUrl={onOpenUrl} />
-      {presentation && <ChatGeneratedFileCard file={presentation} />}
+      {presentation && <ChatGeneratedFileCard file={presentation.file} conversationId={presentation.conversationId} />}
       {projectPath ? <>
         <header className="chat-workspace-home__heading">
           {directory && <button type="button" aria-label="上一级目录" onClick={() => changeDirectory(directory.split('/').slice(0, -1).join('/'))}><ArrowLeft size={14} /></button>}

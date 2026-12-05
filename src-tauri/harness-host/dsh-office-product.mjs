@@ -65,7 +65,7 @@ function scopedPath(input, workspace, artifacts) {
   if (typeof input !== 'string' || !input || input.length > 1_024) throw pathUnavailable();
   if (/^[a-z]:[\\/]/iu.test(input)) {
     const { absolute } = absoluteLocal(input);
-    if (!inside(workspace, absolute) && !isArtifact(artifacts, absolute)) throw pathUnavailable();
+    if (!inside(workspace, absolute) && !artifacts.some(scope => isArtifact(scope, absolute))) throw pathUnavailable();
     return absolute;
   }
   const parts = input.split(/[\\/]/u);
@@ -274,7 +274,7 @@ function boundedFs(readEntry, workspace) {
   };
 }
 
-async function execute(request, workspace, scope, productId, signal) {
+async function execute(request, workspace, scope, productId, signal, deliveryScope, readableScopes) {
   const { name, args, round, callId, supportsImages } = request;
   if (name === 'office_render' && supportsImages !== true) throw new Error('Office render requires an image-capable model route.');
   const events = new Map();
@@ -293,7 +293,7 @@ async function execute(request, workspace, scope, productId, signal) {
     const writeArtifact = async (name, size, write) => {
       signal.throwIfAborted();
       if (!validPart(name) || !size || size > remaining) throw new Error('Invalid or oversized output file.');
-      outputDir ??= await mkdtemp(path.join(scope, 'artifact-'));
+      outputDir ??= await mkdtemp(path.join(deliveryScope, 'artifact-'));
       const artifactDirectory = path.join(outputDir, randomUUID());
       const file = path.join(artifactDirectory, name);
       await withPath(artifactDirectory, signal, true, () => write(file), true);
@@ -305,7 +305,7 @@ async function execute(request, workspace, scope, productId, signal) {
     const save = (name, data) => writeArtifact(name, data.length, file => writeFile(file, data, { flag: 'wx', mode: 0o600, signal }));
     const readEntry = async input => {
       if (resolved.has(input)) return resolved.get(input);
-      const absolute = scopedPath(input, workspace, scope);
+      const absolute = scopedPath(input, workspace, readableScopes);
       let deliveredPath = absolute;
       let data, size;
       if (name === 'present') {
@@ -315,7 +315,7 @@ async function execute(request, workspace, scope, productId, signal) {
           if (!deliverableExtensions.has(ext)) throw new Error('当前不支持将此类型作为聊天文件交付。');
           const limit = Math.min(remaining, ext === '.exe' ? maxExecutableBytes : maxInput);
           if (!length || length > limit) throw new Error('文件为空或超过本次文件卡容量限制。');
-          if (isArtifact(scope, absolute)) remaining -= length;
+          if (isArtifact(deliveryScope, absolute)) remaining -= length;
           else {
             const output = await writeArtifact(path.basename(absolute), length, async file => {
               const dest = await open(file, 'wx', 0o600);
@@ -411,7 +411,7 @@ async function execute(request, workspace, scope, productId, signal) {
 }
 
 /** The native dispatcher supplies the approved root and the conversation-owned state directory. */
-export async function handleOfficeProduct(request, { signal: hostSignal, directory, conversationKey }) {
+export async function handleOfficeProduct(request, { signal: hostSignal, directory, conversationKey, delivery = directory, priorDeliveries = [] }) {
   const deadline = AbortSignal.timeout(55_000);
   const signal = hostSignal ? AbortSignal.any([hostSignal, deadline]) : deadline;
   signal.throwIfAborted();
@@ -426,11 +426,14 @@ export async function handleOfficeProduct(request, { signal: hostSignal, directo
   if (!/^[0-9a-f]{64}$/u.test(conversationKey) || path.relative(workspace, privateDirectory) === ''
     || inside(workspace, privateDirectory) || inside(privateDirectory, workspace)) throw pathUnavailable();
   const scope = path.join(privateDirectory, conversationKey);
+  const deliveryScope = path.join(absoluteLocal(delivery).absolute, conversationKey);
+  const readableScopes = [scope, deliveryScope, ...priorDeliveries.map(dir => path.join(absoluteLocal(dir).absolute, conversationKey))];
   if (running >= 2) throw new Error('The Office tools are busy.');
   running++;
   try {
-    return await withPath(workspace, signal, true, () =>
-      withPath(scope, signal, true, () => execute(request, workspace, scope, conversationKey, signal), true));
+    const run = () => execute(request, workspace, scope, conversationKey, signal, deliveryScope, readableScopes);
+    return await withPath(workspace, signal, true, () => withPath(scope, signal, true, () =>
+      deliveryScope === scope ? run() : withPath(deliveryScope, signal, true, run, true), true));
   } finally { running--; }
 }
 

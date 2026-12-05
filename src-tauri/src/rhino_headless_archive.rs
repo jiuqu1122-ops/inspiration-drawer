@@ -81,20 +81,18 @@ fn plugin_preview(
     // full. Never pass the original path or archive bytes over the transport.
     execute_with_timeout(worker, system, dir, PREPARE, Duration::from_secs(15))?;
     let checkpoint = paths::snapshot(&dir.join("plugin-preview.3dm"), 128 * 1024 * 1024)?;
-    // This fixed roaming directory is the installed plugin's workspace convention,
-    // including when the calling desktop has a different QA/beta identifier.
-    let root = app
-        .path()
-        .data_dir()
-        .map_err(|e| e.to_string())?
-        .join("com.inspirationdrawer.app")
-        .join("generated")
-        .join("chat");
-    let _root = paths::lock_directories(&root, true)?;
+    // Ask the authenticated kernel for its own profile before staging another
+    // document. This reserved context never contains a user's geometry.
+    let context = tauri::async_runtime::block_on(use_plugin(instance, 9, "rhino-preview-root", "locator", "context", &json!({})))?;
+    let roaming = app.path().data_dir().map_err(|e| e.to_string())?;
+    let locator = super::revision::plugin_workspace(context["nativeWorkspaceDirectory"].as_str().map(Path::new),
+        &roaming, "rhino-preview-root", "locator")?;
+    let root = locator.ancestors().nth(3).ok_or("Rhino 预览目录无效")?;
+    let _root = paths::lock_directories(root, true)?;
     let scratch = tempfile::Builder::new()
         .prefix("rhino-preview-")
         .rand_bytes(24)
-        .tempdir_in(&root)
+        .tempdir_in(root)
         .map_err(|e| e.to_string())?;
     let workspace = scratch.path().join("rhino").join("archive");
     let _dirs = paths::lock_directories(&workspace, true)?;

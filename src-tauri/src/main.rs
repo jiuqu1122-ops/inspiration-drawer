@@ -13,6 +13,7 @@ mod drawer_bounds;
 mod main_window_shape;
 mod browser_extension;
 mod commands;
+mod result_storage;
 mod cmf;
 mod desktop_pet;
 mod db;
@@ -136,13 +137,12 @@ fn clear_snip_frozen_frame() {
 }
 
 fn save_snip_png_fast(
-    path: &std::path::Path,
+    file: &mut File,
     image: &screenshots::image::RgbaImage,
 ) -> Result<(), String> {
-    let file = File::create(path).map_err(|e| e.to_string())?;
-    let writer = BufWriter::new(file);
+    let mut writer = BufWriter::new(file);
     let encoder = screenshots::image::codecs::png::PngEncoder::new_with_quality(
-        writer,
+        &mut writer,
         screenshots::image::codecs::png::CompressionType::Fast,
         screenshots::image::codecs::png::FilterType::NoFilter,
     );
@@ -153,7 +153,8 @@ fn save_snip_png_fast(
         image.height(),
         screenshots::image::ColorType::Rgba8,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -6004,7 +6005,7 @@ async fn run_rife_frame_interpolation(
 
     let base_dir = rife_engine_base_dir()?;
     let work_root = base_dir.join("_work");
-    let outputs_dir = base_dir.join("outputs");
+    let outputs_dir = result_storage::processed_media(&app_handle, &base_dir)?;
     fs::create_dir_all(&work_root).map_err(|e| format!("创建 RIFE 工作目录失败: {}", e))?;
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("创建 RIFE 输出目录失败: {}", e))?;
 
@@ -6290,7 +6291,7 @@ async fn normalize_video_cfr_if_needed(
         ));
     }
     let base_dir = app_install_dir()?.join("engines").join("video-cfr");
-    let outputs_dir = base_dir.join("outputs");
+    let outputs_dir = result_storage::processed_media(&app_handle, &base_dir)?;
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("创建 CFR 输出目录失败: {}", e))?;
     let source_stem = source
         .file_stem()
@@ -6333,7 +6334,7 @@ async fn run_ffmpeg_quick_video_enhancement(
     }
     let info = probe_video_info(&ffprobe_path, &source)?;
     let base_dir = app_install_dir()?.join("engines").join("video-enhancement");
-    let outputs_dir = base_dir.join("outputs");
+    let outputs_dir = result_storage::processed_media(&app_handle, &base_dir)?;
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("创建快速增强输出目录失败: {}", e))?;
     let source_stem = source
         .file_stem()
@@ -6842,7 +6843,7 @@ fn run_realesrgan_image_enhancement_impl(
     let base_dir = realesrgan_engine_base_dir()
         .map_err(|_| "图片增强[准备目录]：无法访问本地引擎目录".to_string())?;
     let work_root = base_dir.join("_work");
-    let outputs_dir = base_dir.join("outputs");
+    let outputs_dir = result_storage::processed_media(&app_handle, &base_dir)?;
     fs::create_dir_all(&work_root)
         .map_err(|_| "图片增强[准备目录]：无法创建工作目录，请检查写入权限".to_string())?;
     fs::create_dir_all(&outputs_dir)
@@ -7054,7 +7055,7 @@ async fn run_realesrgan_video_enhancement(
 
     let base_dir = realesrgan_engine_base_dir()?;
     let work_root = base_dir.join("_work");
-    let outputs_dir = base_dir.join("outputs");
+    let outputs_dir = result_storage::processed_media(&app_handle, &base_dir)?;
     fs::create_dir_all(&work_root).map_err(|e| format!("创建 Real-ESRGAN 工作目录失败: {}", e))?;
     fs::create_dir_all(&outputs_dir)
         .map_err(|e| format!("创建 Real-ESRGAN 输出目录失败: {}", e))?;
@@ -8808,8 +8809,13 @@ fn save_dropped_file(
     app_handle: tauri::AppHandle,
     file_name: String,
     data_url: String,
+    generated_result: Option<bool>,
 ) -> Result<String, String> {
-    save_dropped_data_url_impl(&app_handle, &file_name, &data_url)
+    let uploads = || get_user_data_dir(&app_handle).join("uploads");
+    let directory = if generated_result == Some(true) {
+        result_storage::media_directory(&app_handle, uploads)?
+    } else { uploads() };
+    save_data_url_in(&directory, &file_name, &data_url)
 }
 
 pub(crate) fn save_dropped_data_url_impl(
@@ -8817,9 +8823,11 @@ pub(crate) fn save_dropped_data_url_impl(
     file_name: &str,
     data_url: &str,
 ) -> Result<String, String> {
-    let (_, bytes) = decode_data_url(data_url)?;
+    save_data_url_in(&get_user_data_dir(app_handle).join("uploads"), file_name, data_url)
+}
 
-    let uploads_dir = get_user_data_dir(&app_handle).join("uploads");
+fn save_data_url_in(uploads_dir: &Path, file_name: &str, data_url: &str) -> Result<String, String> {
+    let (_, bytes) = decode_data_url(data_url)?;
     fs::create_dir_all(&uploads_dir).map_err(|e| e.to_string())?;
 
     let safe_name = sanitize_file_name(file_name);
@@ -8834,9 +8842,8 @@ pub(crate) fn save_dropped_data_url_impl(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
-    let out_path = uploads_dir.join(format!("{}_{}", stamp, safe_name));
-
-    fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+    let target = uploads_dir.join(format!("{}_{}", stamp, safe_name));
+    let out_path = result_storage::publish_asset(&target, |file| file.write_all(&bytes).map_err(|e| e.to_string()))?;
     Ok(out_path.to_string_lossy().to_string())
 }
 
@@ -11359,10 +11366,14 @@ async fn cache_web_image(
     dir: Option<String>,
     proxy: Option<String>,
     timeout_secs: Option<u64>,
+    generated_result: Option<bool>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let timeout = timeout_secs.unwrap_or(GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS).clamp(1, 5 * 60);
-        cache_web_image_impl(app_handle, url, name, dir, proxy, timeout)
+        let output = if generated_result == Some(true) {
+            result_storage::custom(&app_handle)?.map(|dir| dir.join("media"))
+        } else { None };
+        cache_web_image_impl(app_handle, url, name, dir, proxy, timeout, output)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -11379,7 +11390,7 @@ async fn cache_web_image_to_dir(
     // 专门给“设置里的网页图片缓存路径”使用，参数名保持简单的 dir。
     // 避开 cache_dir / cacheDir 在 Tauri 参数映射里的歧义。
     tauri::async_runtime::spawn_blocking(move || {
-        cache_web_image_impl(app_handle, url, name, Some(dir), proxy, GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS)
+        cache_web_image_impl(app_handle, url, name, Some(dir), proxy, GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS, None)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -11472,6 +11483,7 @@ fn cache_web_image_impl(
     cache_dir: Option<String>,
     proxy: Option<String>,
     timeout_secs: u64,
+    output: Option<PathBuf>,
 ) -> Result<String, String> {
     let input = url.trim();
     if input.is_empty() {
@@ -11484,19 +11496,18 @@ fn cache_web_image_impl(
 
     // 优先使用前端传来的最新缓存路径；如果没有传，再读取后端保存的设置。
     // 这样可以避免拖拽监听和配置文件不同步时继续写入默认缓存目录。
-    let dir = cache_dir
+    let dir = output.clone().unwrap_or_else(|| cache_dir
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| normalize_web_image_cache_dir(&app_handle, value))
-        .unwrap_or_else(|| read_web_image_cache_dir(&app_handle));
+        .unwrap_or_else(|| read_web_image_cache_dir(&app_handle)));
 
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let saved_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-    let _ = fs::write(
-        web_image_cache_config_path(&app_handle),
-        saved_dir.to_string_lossy().as_bytes(),
-    );
+    if output.is_none() {
+        let _ = fs::write(web_image_cache_config_path(&app_handle), saved_dir.to_string_lossy().as_bytes());
+    }
     let dir = saved_dir;
 
     let requested_name = name
@@ -14331,6 +14342,10 @@ async fn capture_screen_to_file(
     Ok(String::new())
 }
 
+fn capture_result_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    result_storage::media_directory(app, || read_web_image_cache_dir(app))
+}
+
 fn crop_image_file_to_file_impl(
     app_handle: &tauri::AppHandle,
     path: &str,
@@ -14357,7 +14372,7 @@ fn crop_image_file_to_file_impl(
     let sh = (height * scale_y).round().max(1.0).min(max_h as f64) as u32;
 
     let cropped = image.crop_imm(sx, sy, sw, sh);
-    let out_dir = read_web_image_cache_dir(app_handle);
+    let out_dir = capture_result_directory(app_handle)?;
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let fallback_name = format!(
         "drawer_snip_area_{}.png",
@@ -14370,8 +14385,9 @@ fn crop_image_file_to_file_impl(
         .map(sanitize_file_name)
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(fallback_name);
-    let out_path = unique_file_path(out_dir.join(safe_name));
-    cropped.save(&out_path).map_err(|e| e.to_string())?;
+    let target = out_dir.join(safe_name);
+    let format = screenshots::image::ImageFormat::from_path(&target).map_err(|e| e.to_string())?;
+    let out_path = result_storage::publish_asset(&target, |file| cropped.write_to(file, format).map_err(|e| e.to_string()))?;
     Ok(out_path.to_string_lossy().to_string())
 }
 
@@ -14586,16 +14602,16 @@ async fn complete_snip_selection(
                 viewport_width,
                 viewport_height,
             );
-            let out_dir = read_web_image_cache_dir(&app_for_capture);
+            let out_dir = capture_result_directory(&app_for_capture)?;
             fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-            let out_path = unique_file_path(out_dir.join(format!(
+            let target = out_dir.join(format!(
                 "drawer_snip_area_{}.png",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_millis()
-            )));
-            save_snip_png_fast(&out_path, &cropped)?;
+            ));
+            let out_path = result_storage::publish_asset(&target, |file| save_snip_png_fast(file, &cropped))?;
             Ok(out_path.to_string_lossy().to_string())
         } else if let Some(path) = frozen_background_path.as_deref() {
             crop_image_file_to_file_impl(
@@ -14716,26 +14732,10 @@ fn capture_physical_area_to_file(
             .as_millis()
     );
     let out_dir = app_handle
-        .map(read_web_image_cache_dir)
+        .map(capture_result_directory).transpose()?
         .unwrap_or_else(std::env::temp_dir);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let out_path = out_dir.join(file_name);
-    let file = File::create(&out_path).map_err(|e| e.to_string())?;
-    let writer = BufWriter::new(file);
-    let encoder = screenshots::image::codecs::png::PngEncoder::new_with_quality(
-        writer,
-        screenshots::image::codecs::png::CompressionType::Fast,
-        screenshots::image::codecs::png::FilterType::NoFilter,
-    );
-    screenshots::image::ImageEncoder::write_image(
-        encoder,
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        screenshots::image::ColorType::Rgba8,
-    )
-    .map_err(|e| e.to_string())?;
-
+    let out_path = result_storage::publish_asset(&out_dir.join(file_name), |file| save_snip_png_fast(file, &image))?;
     Ok(out_path.to_string_lossy().to_string())
 }
 
@@ -16132,6 +16132,7 @@ fn main() {
             rhino_beta::rhino_beta_get_connection,
             rhino_beta::rhino_beta_get_connections,
             rhino_headless::rhino_headless_mcp_call,
+            rhino_headless::live::rhino_export_live_document,
             rhino_beta::rhino_beta_request,
             renderer_diagnostics::record_renderer_diagnostic,
             renderer_diagnostics::diagnostic_minimize_window,
@@ -16210,10 +16211,13 @@ fn main() {
             public_page_source::chat_read_public_page_source,
             commands::chat_prototypes::chat_create_prototype,
             commands::chat_files::chat_create_file,
+            result_storage::get_result_directory,
+            result_storage::choose_result_directory,
+            result_storage::reset_result_directory,
             commands::chat_forma_model::chat_forma_model,
             commands::chat_forma_model::save_as::chat_export_forma_model,
             commands::chat_files::chat_save_layered_psd,
-            commands::chat_files::chat_copy_generated_file,
+            commands::chat_files::copy::chat_copy_generated_file,
             commands::chat_files::preview::chat_preview_document,
             commands::chat_files::preview::rhino::chat_rhino_model_preview,
             browser_extension::browser_extension_get_status,

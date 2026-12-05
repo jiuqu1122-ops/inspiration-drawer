@@ -114,7 +114,7 @@ export function assessFileDelivery(calls: DeliveryCall[], text = '') {
   let conflicts = false;
   for (const c of calls) {
     const modelDelivered = c.toolName === 'create_forma_model' && parse(c.resultJson).operation === 'build' && fileHasReceipt(c);
-    if (!isLocalFileWriter(c.toolName) && c.toolName !== 'create_layered_psd' && c.toolName !== 'rhino_headless_export' && !modelDelivered) continue;
+    if (!isLocalFileWriter(c.toolName) && c.toolName !== 'create_layered_psd' && c.toolName !== 'rhino_headless_export' && c.toolName !== 'rhino_live_document_export' && !modelDelivered) continue;
     const args = parse(c.argumentsJson);
     const result = parse(c.resultJson);
     const files = filesOf(c);

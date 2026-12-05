@@ -1,5 +1,6 @@
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
-import { open,save } from '@tauri-apps/plugin-dialog';
+import { open } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import React from 'react';
 import { moveAssetsFromFolders } from '../../../services/assetsApi';
 import { DEFAULT_LIBRARY_ID } from '../../../services/canvasApi';

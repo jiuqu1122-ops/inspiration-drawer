@@ -65,7 +65,7 @@ it('persists the original layer PNG through native file commands without a WebVi
   expect(cacheImage).toHaveBeenCalledExactlyOnceWith(resultUrl, 'edit-result-0.png');
   expect(vi.mocked(invoke).mock.calls).toEqual([
     ['read_local_image_data_url', { path: cachedPath }],
-    ['save_dropped_file', { fileName: 'edit-result-0.png', dataUrl: image }],
+    ['save_dropped_file', { fileName: 'edit-result-0.png', dataUrl: image, generatedResult: true }],
   ]);
   expect(fetch).not.toHaveBeenCalled();
 });

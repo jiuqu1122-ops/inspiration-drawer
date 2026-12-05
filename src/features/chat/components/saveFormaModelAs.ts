@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import type { ChatGeneratedFile } from '../model/chatTypes';
 
 export const formaExportFormats = [

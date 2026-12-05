@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
@@ -91,8 +91,9 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
         if (outcome.installed) setInstallation(outcome.message);
         else setError(outcome.message);
       } else if (action === 'save') {
+        if (!conversationId) throw new Error('缺少文件所属会话，请从原对话另存。');
         const destination = await save({ defaultPath: file.name, filters: [{ name: FORMATS[format] ?? format.toUpperCase(), extensions: [format] }] });
-        if (destination) { await invoke('chat_copy_generated_file', { sourcePath: file.path, destinationPath: destination }); setSavedPath(destination); }
+        if (destination) { await invoke('chat_copy_generated_file', { conversationId, sourcePath: file.path, destinationPath: destination }); setSavedPath(destination); }
       } else { await invoke(action === 'folder' ? 'show_in_folder' : 'open_file', { path: file.path }); }
     } catch (reason) { setError(String(reason || '文件操作失败')); }
     finally { locked.current = false; setBusy(null); }

@@ -571,6 +571,7 @@ internal static partial class RhinoTools
 
     internal static Task<JsonNode> Call(string name, JsonObject args)
     {
+        if (name == "drawer_export_live_document") return ExportLiveArchive(args);
         var id = args["documentId"]?.GetValue<uint>() ?? throw new ArgumentException("Missing Rhino document ID");
         return OnUi(id, doc =>
         {

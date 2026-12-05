@@ -1,12 +1,12 @@
 import { DSH_RHINO_VISUAL_REVIEW_TOOL, type headlessReviewCheckpoint, type DshRhinoVisualDelivery } from './dshRhinoAcceptance';
-import { RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS } from './rhinoVisualFidelity';
+import { RHINO_REFINEMENT_LIMIT_REASON } from './rhinoVisualFidelity';
 
 type Checkpoint = NonNullable<ReturnType<typeof headlessReviewCheckpoint>>;
 type Capture = { delivery: DshRhinoVisualDelivery; images: string[] };
 const build = 'rhino_native_headless_build';
 
 export function interruptedRhinoReview(error: unknown) {
-  return /单轮输出长度上限|没有提交(?:可显示|完整)|没有给出最终回复|no final model answer|invalid tool round|(?:round|轮次).{0,20}(?:limit|上限)|turn exceeds observation image budget|invalid observation image|observation image signature|HTTP 50[0234]\b/iu.test(String(error));
+  return /单轮输出长度上限|没有提交(?:可显示|完整)|没有给出最终回复|评审格式需修正|no final model answer|invalid tool round|(?:round|轮次).{0,20}(?:limit|上限)|turn exceeds observation image budget|invalid observation image|observation image signature|HTTP 50[0234]\b/iu.test(String(error));
 }
 
 /** One pass may use one fresh capture, one independent verdict, and at most one already-authorized edit. */
@@ -34,6 +34,6 @@ export function rhinoCheckpointProgress(state: Checkpoint, diagnostic?: string) 
     assessment?.status === 'needs_improvement' ? '对照参考图后，当前版本仍需修正：\n' + assessment.issues.map(s => '- ' + s).join('\n')
       : assessment?.status === 'blocked' ? '外观验收受阻：' + assessment.blockedReason : '当前版本的外观验收仍待完成。',
     assessment?.correctionPlan && '下一步：' + assessment.correctionPlan,
-    state.exhausted && `已用完 ${RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS} 轮自动完善。`,
+    state.exhausted && RHINO_REFINEMENT_LIMIT_REASON,
     diagnostic && '本次停止原因：' + diagnostic.slice(0, 600)].filter(Boolean).join('\n\n');
 }

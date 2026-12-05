@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { AppWindow, Code2, Copy, File, Files, FolderOpen, Save } from 'lucide-react';
 import { useCallback, useRef, useState, type ReactNode } from 'react';

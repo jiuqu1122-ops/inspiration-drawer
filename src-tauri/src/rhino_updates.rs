@@ -200,22 +200,41 @@ fn status_at(root: &Path, channel: &Channel) -> Result<UpdateStatus, String> {
     }
     Ok(UpdateStatus { channel: channel.channel.clone(), components, can_rollback: state.previous.is_some() })
 }
-fn apply_catalog(root: &Path, envelope: &[u8], channel: &Channel, mut download: impl FnMut(&Component) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String> {
-    let catalog = verify_catalog(envelope, channel)?;
+#[cfg(any(test, debug_assertions))]
+fn apply_catalog(root: &Path, envelope: &[u8], channel: &Channel, download: impl FnMut(&Component) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String> {
+    apply_verified_catalogs(root, &[(verify_catalog(envelope, channel)?, envelope.to_vec())], download)
+}
+
+fn apply_verified_catalogs(root: &Path, catalogs: &[(Catalog, Vec<u8>)], mut download: impl FnMut(&Component) -> Result<Vec<u8>, String>) -> Result<Vec<String>, String> {
+    let mut newest: Vec<(&Component, &[u8])> = Vec::new();
+    for (catalog, envelope) in catalogs {
+        for component in &catalog.components {
+            if let Some(slot) = newest.iter_mut().find(|(existing, _)| existing.id == component.id) {
+                let existing = slot.0;
+                if existing.revision == component.revision && (existing.sha256 != component.sha256 || existing.version != component.version) {
+                    return Err(format!("Rhino mirrors disagree about immutable {} revision {}", component.id, component.revision));
+                }
+                if existing.revision < component.revision { *slot = (component, envelope); }
+            } else {
+                newest.push((component, envelope));
+            }
+        }
+    }
     let mut state = read_state(root)?;
     let previous = state.current.clone(); let mut updated = Vec::new();
-    for component in catalog.components {
+    for (component, envelope) in newest {
         if component.revision <= *state.highest.get(&component.id).unwrap_or(&0) { continue; }
-        let bytes = download(&component)?;
-        let files = decode_bundle(&bytes, &component)?;
+        let bytes = download(component)?;
+        let files = decode_bundle(&bytes, component)?;
         write_atomic(&root.join("bundles").join(format!("{}.json", component.sha256)), &bytes, true)?;
-        extract(root, &component, &files)?;
+        extract(root, component, &files)?;
+        let catalog_hash = sha(envelope);
+        write_atomic(&root.join("catalogs").join(format!("{}.json", catalog_hash)), envelope, true)?;
         state.highest.insert(component.id.clone(), component.revision);
-        state.current.insert(component.id.clone(), Reference { catalog: sha(envelope), id: component.id.clone() });
-        updated.push(component.id);
+        state.current.insert(component.id.clone(), Reference { catalog: catalog_hash, id: component.id.clone() });
+        updated.push(component.id.clone());
     }
     if !updated.is_empty() {
-        write_atomic(&root.join("catalogs").join(format!("{}.json", sha(envelope))), envelope, true)?;
         state.previous = Some(previous);
         // All downloads/extractions verify before a single atomic activation.
         save_state(root, &state)?;
@@ -268,16 +287,22 @@ fn download_component_with(component: &Component, mut get: impl FnMut(&str, &str
 fn check_updates(prepare_only: bool) -> Result<UpdateResult, String> {
     let _guard = UPDATE_LOCK.lock().map_err(|_| "Rhino updater is busy")?;
     let channel = config()?; let root = root()?;
-    let mut errors = Vec::new(); let mut envelope = None;
-    for endpoint in &channel.endpoints {
-        match download(endpoint, INDEX_FILE, MAX_CATALOG) {
-            Ok(Some(bytes)) => match verify_catalog(&bytes, &channel) { Ok(_) => { envelope = Some(bytes); break; }, Err(e) => errors.push(e) },
+    let responses = std::thread::scope(|scope| {
+        let checks: Vec<_> = channel.endpoints.iter().map(|endpoint|
+            scope.spawn(move || download(endpoint, INDEX_FILE, MAX_CATALOG))).collect();
+        checks.into_iter().map(|task| task.join().unwrap_or_else(|_| Err("Rhino mirror check interrupted".into()))).collect::<Vec<_>>()
+    });
+    let mut errors = Vec::new();
+    let mut catalogs = Vec::new();
+    for response in responses {
+        match response {
+            Ok(Some(bytes)) => match verify_catalog(&bytes, &channel) { Ok(catalog) => catalogs.push((catalog, bytes)), Err(e) => errors.push(e) },
             Ok(None) => (), Err(error) => errors.push(error),
         }
     }
-    let published = envelope.is_some();
+    let published = !catalogs.is_empty();
     if !published && !errors.is_empty() { return Err(errors.join("; ")); }
-    let updated = if let Some(envelope) = envelope { apply_catalog(&root, &envelope, &channel, download_component)? } else { Vec::new() };
+    let updated = if published { apply_verified_catalogs(&root, &catalogs, download_component)? } else { Vec::new() };
     // Retry any previously downloaded but incompletely registered plugin, even
     // if this catalog contains no newer revision. Matching installations skip.
     let (plugin_restart_required, installation_error) = if prepare_only {

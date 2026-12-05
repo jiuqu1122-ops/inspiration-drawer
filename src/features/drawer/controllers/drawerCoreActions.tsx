@@ -588,6 +588,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
             const cachedPath = await invoke<string>('cache_web_image', {
               // Keep the stable result URL intact. The native downloader follows
               // its short-lived HTTPS storage redirect without exposing that URL.
+              generatedResult: true,
               url: source,
               name: item.name || item.content || AI_GENERATED_FOLDER_NAME,
               dir: latestCacheDir || undefined,

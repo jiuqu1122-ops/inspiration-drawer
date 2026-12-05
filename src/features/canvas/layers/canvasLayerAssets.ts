@@ -40,7 +40,7 @@ export async function saveLayerPng(dataUrl: string, name: string) {
     if (!response.ok) throw new Error('无法保存本地图层缓存');
     return (await response.json() as { url: string }).url;
   }
-  return invoke<string>('save_dropped_file', { fileName: name + '.png', dataUrl });
+  return invoke<string>('save_dropped_file', { fileName: name + '.png', dataUrl, generatedResult: true });
 }
 export async function cacheLayerComposite(group: CanvasLayerGroup, name: string) {
   const full = await composeLayerGroup(group);

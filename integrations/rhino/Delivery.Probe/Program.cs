@@ -67,20 +67,33 @@ try
     var a = new Fixture(new(Guid.NewGuid(), "Housing", "Brep", true, false, true, 0, [0,0,0], [10,8,16]), "housing-cut-v2");
     var b = new Fixture(new(Guid.NewGuid(), "Insert", "SubD", true, false, false, 4, [-7,20,0], [8,28,16]), "cage-v1");
     Fixture[] live = [a, b];
-    object Deliver(string fileContents) => PublishReviewedFiles(dir.FullName, live.Length,
-        path => File.WriteAllText(path, fileContents), path =>
+    var materialFacts = new ReviewObjectFacts(Guid.NewGuid(), "Clear insert", "Brep", true, false, true, 0,
+        [0,0,0], [1,1,1], Guid.NewGuid(), "#B0FEFE", 0.72);
+    foreach (var changed in new[] { materialFacts with { transparency = null }, materialFacts with { transparency = 0 },
+        materialFacts with { materialDiffuse = "#123456" }, materialFacts with { materialId = Guid.NewGuid() } })
+    {
+        try { VerifyReadback(new[]{materialFacts}, new[]{changed}, f => f, (_, _) => null, 0.01); }
+        catch (InvalidDataException ex) when (ex.Message.Contains("object material")) { continue; }
+        throw new Exception("Material corruption passed independent file readback");
+    }
+    var checkpoint = Path.Combine(dir.FullName, "working.3dm");
+    object Deliver(string fileContents)
+    {
+        File.WriteAllText(checkpoint, fileContents);
+        return PublishReviewedFiles(dir.FullName, checkpoint, path =>
         {
             var read = JsonSerializer.Deserialize<Fixture[]>(File.ReadAllText(path))!;
-            return (VerifyReadback(live, read, p => p.Facts, (x,y) => x.Shape == y.Shape ? null : "native shape mismatch", .01), png);
+            return (live.Length, VerifyReadback(live, read, p => p.Facts, (x,y) => x.Shape == y.Shape ? null : "native shape mismatch", .01), png);
         });
+    }
     string Rejected(string reason, params Fixture[] items)
     {
         try { Deliver(JsonSerializer.Serialize(items)); }
-        catch (InvalidDataException ex) { Check(!dir.EnumerateFiles().Any(), $"{reason}: published a file"); return ex.Message; }
+        catch (InvalidDataException ex) { Check(dir.EnumerateFiles().All(f => f.FullName == checkpoint), $"{reason}: published a file"); return ex.Message; }
         throw new Exception(reason + ": returned success");
     }
     try { Deliver("{"); throw new Exception("corrupt fixture accepted"); }
-    catch (JsonException) { Check(!dir.EnumerateFiles().Any(), "read error left files"); }
+    catch (JsonException) { Check(dir.EnumerateFiles().All(f => f.FullName == checkpoint), "read error left files"); }
     Rejected("missing object", a); Rejected("extra object", a,b,b); Rejected("duplicate object",a,a);
     Rejected("different ID",a,b with { Facts=b.Facts with { id=Guid.NewGuid() } });
     Rejected("mesh replacement",a,b with { Facts=b.Facts with { geometryType="Mesh", isMesh=true } });
@@ -100,7 +113,12 @@ try
     Check((int)receipt["objectCount"]! == 2 && (string)file["format"]! == "3dm" && (string)file["name"]! == "Rhino 模型.3dm"
         && Path.GetFileNameWithoutExtension((string)file["path"]!) == (string)file["id"]! && new FileInfo((string)file["path"]!).Length == (long)file["size"]!
         && png.SequenceEqual(File.ReadAllBytes((string)file["previewPath"]!)), "legacy receipt and published files");
-    Console.WriteLine("Delivery gate PASS: independent fixture read, aggregate/per-object facts, legacy files, corrupt/stale/missing/extra/duplicate/changed geometry all fail closed.");
+    File.WriteAllText(checkpoint, "verified draft");
+    var withoutPreview = JsonSerializer.SerializeToNode(PublishReviewedFiles(dir.FullName, checkpoint, _ => (live.Length, proof, null)))!;
+    var draft = withoutPreview["files"]![0]!;
+    Check((bool)withoutPreview["previewUnavailable"]! && draft["previewPath"] == null
+        && File.ReadAllText((string)draft["path"]!) == "verified draft", "verified archive survives an unavailable preview");
+    Console.WriteLine("Delivery gate PASS: verified files with and without preview, independent readback, stale or invalid geometry rejected.");
 }
 finally { foreach (var file in dir.EnumerateFiles()) file.Delete(); dir.Delete(); }
 internal sealed record Fixture(ReviewObjectFacts Facts, string Shape);

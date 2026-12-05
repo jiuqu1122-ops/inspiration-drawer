@@ -18,10 +18,11 @@ fn model_path(value: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub async fn chat_save_model_copy(path: String, destination: String) -> Result<(), String> {
+pub async fn chat_save_model_copy(app: tauri::AppHandle, path: String, destination: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source = model_path(&path)?;
-        let target = PathBuf::from(destination);
+        let target = crate::commands::chat_forma_model::save_as::save_path(
+            &crate::result_storage::chat_roots(&app)?, Path::new(&destination))?;
         if fs::canonicalize(&target).ok().as_ref() == Some(&source) { return Ok(()); }
         let parent = target.parent().filter(|p| p.is_absolute()).ok_or("另存位置无效")?;
         let mut input = File::open(source).map_err(|e| e.to_string())?;

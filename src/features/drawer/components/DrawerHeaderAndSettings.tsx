@@ -3,6 +3,7 @@ import { WorkbenchSearchDisclosure } from './WorkbenchSearchField';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import type { WorkbenchPage } from './WorkbenchRail';
 import { resolveWorkbenchSettingsSection, WorkbenchSettings, WorkbenchThemePicker, WorkbenchChatStatusPicker, type WorkbenchAppearance } from './WorkbenchSettings';
+import { ResultDirectorySetting } from './ResultDirectorySetting';
 import { WorkbenchDesktopPetSettings } from './WorkbenchDesktopPetSettings';
 import { WorkbenchModuleSettings } from './WorkbenchModuleSettings';
 import { WorkbenchNetworkSettings } from './WorkbenchNetworkSettings';
@@ -571,6 +572,7 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                                       <ChevronRight className="w-3 h-3 opacity-45 transition-transform group-hover:translate-x-0.5" />
                                     </span>
                                   </button>
+                                  <ResultDirectorySetting />
                                   <EagleImportSettings
                                     mode={eagleImportMode}
                                     status={eagleImportStatus}

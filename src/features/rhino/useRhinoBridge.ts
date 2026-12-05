@@ -1,3 +1,5 @@
+import { deliveredRhinoFiles } from './rhinoLiveDelivery';
+import { saveResultAs } from '../settings/saveResultAs';
 import { readableRhinoMcpFailure } from './rhinoErrorDiagnostic';
 import { productRequest, requiresSampledRecess } from './rhinoProductTurn';
 import { requiresEditableNurbs } from './rhinoSurfaceContract';
@@ -16,7 +18,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../utils/canvasImageData';
 import { useEffect, useRef } from 'react';
 import { selectedChatImageReferences, selectionToChatAttachments } from '../chat/attachments/chatSelectionAttachments';
-import { isExplicitGhComponentsRequest, isRhinoExplicitRenderedCaptureRequest, requestedRhinoMajor, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation } from './rhinoRequestIntent';
+import { isExplicitGhComponentsRequest, isRhinoExplicitRenderedCaptureRequest, requestedRhinoMajor, requestsSavedRhinoFile, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation } from './rhinoRequestIntent';
 import { resolveDirectVisualTool } from '../chat/tools/chatToolDefinitions';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../chat/context/chatVisualIntent';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatExecutionSource, type ChatMessage, type ChatToolExecutor, type PendingChatAttachment } from '../chat/model/chatTypes';
@@ -86,6 +88,11 @@ const newDocumentConversationTitle = () => '\u65b0\u5bf9\u8bdd';
 const bindingBelongsTo = (binding: Pick<RhinoBinding, 'documentId' | 'canvasId'> & { instanceId: string } | undefined, documentId: number, canvasId: string, instanceId: string) => Boolean(
   binding && binding.documentId === documentId && binding.canvasId === canvasId && binding.instanceId === instanceId,
 );
+export function liveRhinoDeliveryTarget(conversationId: string) {
+  const binding = bindings.get(conversationId);
+  if (binding && !hasHeadlessRhinoTurn(conversationId)) return { instanceId: binding.connection.instanceId, documentId: binding.documentId };
+}
+
 function bindingForConversation(conversationId: string) {
   const live = bindings.get(conversationId);
   return live ? { documentId: live.documentId, canvasId: live.canvasId, instanceId: live.connection.instanceId } : persistedBinding(conversationId);
@@ -111,6 +118,12 @@ async function prepareOpenRhinoTurn(conversationId: string, canvasId: string, us
       : '没有连接到 Rhino。请打开目标文档，输入 InspirationDrawer 加载插件后再试。');
     if (candidates.length > 1) throw new Error('检测到多个 Rhino 实例。请只保留目标实例，或在目标文档的 Rhino 插件面板发送。');
     const connection = candidates[0];
+    if (requestsSavedRhinoFile(userText)) {
+      if (!pinned) throw new Error('此会话尚未绑定 Rhino 文档。');
+      releaseDocument = reserveDocumentExecution(connection.instanceId, pinned.documentId);
+      rememberDocumentBinding(conversationId, { connection, documentId: pinned.documentId, canvasId });
+      return { context: JSON.stringify({documentId:pinned.documentId}), documentName: '已绑定的 Rhino 文档', release };
+    }
     const document = await getActiveRhinoDocument(connection);
     if (requestedMajor && Number(document.rhinoVersion.split('.')[0]) !== requestedMajor)
       throw new Error(`请求指定了 Rhino ${requestedMajor}。请在对应版本里打开目标文档，从插件面板发送。`);
@@ -194,9 +207,9 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
           const content = blocks.find(block => block.type === 'text')?.text;
           const result = JSON.parse(content || 'null');
           if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Rhino SubD 返回了无效的结果。');
-          return { ...result, source: 'rhino', documentId: binding.documentId };
+          return { ...result, source: 'rhino', documentId: binding.documentId, instanceId: binding.connection.instanceId };
         }
-        if(name===SAFE_PROFILE_TOOL)return {source:'rhino',documentId:binding.documentId,...parseSafeProfileResult(await execute())};
+        if(name===SAFE_PROFILE_TOOL)return {...parseSafeProfileResult(await execute()),source:'rhino',documentId:binding.documentId,instanceId:binding.connection.instanceId};
         if(automaticGeometryCheck){
           const snapshot=async()=>parseDocumentGeometrySnapshot(await callRhinoTool(binding,SNAPSHOT_DOCUMENT_GEOMETRY_TOOL,{}));
           if(name==='rhino_native_run_csharp'){
@@ -204,7 +217,7 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
             try{
               const result=await execute();
               const verification=compareDocumentGeometrySnapshots(before,await snapshot(),isRhinoClosedSolidRequest(context.userText),requireSurfaces);
-              return {...rhinoToolObservation(name,result,binding.documentId),geometryVerification:verification};
+              return {...rhinoToolObservation(name,result,binding.documentId),instanceId:binding.connection.instanceId,geometryVerification:verification};
             }catch(error){
               if(isRhinoCSharpImmutableV9LoadFailure(error)){
                 try{
@@ -218,7 +231,7 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
             }
           }
           const checked=await runWithDocumentGeometryVerification({snapshot,write:execute,requireSurfaces,requireClosedSolids:isRhinoClosedSolidRequest(context.userText),inspectFailure:isConfirmedRhinoScriptFailure});
-          return {...rhinoToolObservation(name,checked.result,binding.documentId),geometryVerification:checked.verification};
+          return {...rhinoToolObservation(name,checked.result,binding.documentId),instanceId:binding.connection.instanceId,geometryVerification:checked.verification};
         }
         return rhinoToolObservation(name,await execute(),binding.documentId);
       } finally { release(); }
@@ -326,6 +339,7 @@ export async function summarizeRhinoMessages(messages: ChatMessage[]) {
     return {
       id: message.id, role: message.role, content: message.content.slice(0, 24_000), status: message.status,
       tools: message.toolCalls.map(call => ({ id: call.id, name: call.toolName, status: call.status, ...(call.status === 'error' ? { diagnostic: (() => { try { const r=JSON.parse(call.resultJson || '{}'); return geometryFailureSummary(r) || (call.toolName==='rhino_native_run_python' && r.error ? readableRhinoMcpFailure(r.error) : ''); } catch { return ''; } })() } : {}), ...(call.toolName.startsWith('rhino_native_') && call.status === 'awaiting-approval' ? { argumentsJson: call.argumentsJson.slice(0, 12_000) } : {}) })),
+      modelFiles: deliveredRhinoFiles(message).map(({ id, name }) => ({ id, name })),
       draftFiles: message.toolCalls.filter(call => call.toolName === 'rhino_headless_export').flatMap(getGeneratedFilesFromToolCall).filter(file => file.format === '3dm').map(file => file.path),
       attachmentImageCount: images.length,
       images: thumbnails.map(item => item.src),
@@ -462,13 +476,23 @@ export function useRhinoBridge(options: {
         const run = async () => {
           const live = latest.current;
           const runtime = live.runtime;
-          if (command.kind === 'preview-image') {
+          if (command.kind === 'preview-image' || command.kind === 'open-model' || command.kind === 'save-model') {
             const conversationId = command.conversationId || '';
             if (!conversationId || !liveConversationState(runtime).conversations.some(item => item.id === conversationId)
               || !bindingBelongsTo(bindingForConversation(conversationId), command.documentId, live.canvasId, connection.instanceId)
               || readDocumentConversationId(connection.instanceId, command.documentId, live.canvasId) !== conversationId)
               throw new Error('图片所属的 Rhino 文档或对话已切换，请重新打开预览。');
             const message = runtime.messagesForConversation(conversationId).find(item => item.id === command.messageId);
+            if (command.kind !== 'preview-image') {
+              const file = message && deliveredRhinoFiles(message).find(item => item.id === command.fileId);
+              if (!file) throw new Error('当前消息中的 Rhino 模型文件已不存在。');
+              if (command.kind === 'open-model') await invoke('open_file', { path: file.path });
+              else {
+                const destination = await saveResultAs({ defaultPath: file.name, filters: [{ name: 'Rhino 3DM', extensions: ['3dm'] }] });
+                if (destination) await invoke('chat_save_model_copy', { path: file.path, destination });
+              }
+              return;
+            }
             const imageIndex = command.imageIndex;
             if (!message || !Number.isInteger(imageIndex) || imageIndex! < 0 || imageIndex! > 100) throw new Error('图片已不存在。');
             const sources = rhinoMessageImageSources(message)[imageIndex!];
@@ -611,6 +635,13 @@ export function useRhinoBridge(options: {
             if (!accepted) throw rhinoSendFailure(runtime, conversationId, previousIds);
             return;
           }
+          if (requestsSavedRhinoFile(userRequest)) {
+            const attachments = await saveRhinoLocalImages(command, args => invoke<string>('save_dropped_file', args));
+            const previousIds = new Set(runtime.messagesForConversation(conversationId).map(message => message.id));
+            const ok = await runtime.sendMessage(userRequest, attachments, undefined, undefined, undefined, 'rhino', conversationId);
+            if (!ok) throw rhinoSendFailure(runtime, conversationId, previousIds);
+            return;
+          }
           // The native RhinoAI MCP is a separate listener. Match it to this document before exposing any write tool.
           if (command.kind === 'send' && typeof discoverNativeRhino === 'function') {
             binding.native = await discoverNativeRhino(binding, conversationId, live.onNotice);
@@ -675,12 +706,12 @@ export function useRhinoBridge(options: {
               }
               const image = images[0];
               if (!image?.data || image.mimeType !== 'image/png') throw new Error('Rhino 没有返回有效视口图片');
-              const path = await invoke<string>('save_dropped_file', { fileName: `rhino-${command.id}.png`, dataUrl: `data:image/png;base64,${image.data}` });
+              const path = await invoke<string>('save_dropped_file', { fileName: `rhino-${command.id}.png`, generatedResult: true, dataUrl: `data:image/png;base64,${image.data}` });
               attachments.push({ id: `rhino-${command.id}`, type: 'image', path, thumbnailPath: path, mimeType: 'image/png', metadataJson: JSON.stringify({ source: 'rhino', documentId: binding.documentId, role: visualCanvasRequest ? 'reference' : undefined, captureMode }) });
               if (useRhinoMask) {
                 const mask = images[1];
                 if (!mask?.data || mask.mimeType !== 'image/png') throw new Error('Rhino 未返回选中几何 Mask PNG；未启动图片编辑');
-                const maskPath = await invoke<string>('save_dropped_file', { fileName: `rhino-${command.id}-mask.png`, dataUrl: `data:image/png;base64,${mask.data}` });
+                const maskPath = await invoke<string>('save_dropped_file', { fileName: `rhino-${command.id}-mask.png`, generatedResult: true, dataUrl: `data:image/png;base64,${mask.data}` });
                 attachments.push({ id: `rhino-${command.id}-mask`, type: 'image', path: maskPath, thumbnailPath: maskPath, mimeType: 'image/png', metadataJson: JSON.stringify({ source: 'rhino', role: 'mask', documentId: binding.documentId, maskLayer: rhinoMaskLayer, semantics: 'transparent-captured-geometry' }) });
               }
             }

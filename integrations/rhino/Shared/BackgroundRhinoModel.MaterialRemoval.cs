@@ -30,11 +30,11 @@ internal static partial class BackgroundRhinoModel
         }).ToArray();
     }
 
-    private static object? StoreBrepResults(RhinoDoc doc, RhinoObject[] targets, Brep[] shapes, ObjectAttributes attributes, Point3d[]? witnesses, PreservedPart[] preserved)
+    private static object? StoreBrepResults(RhinoDoc doc, RhinoObject[] targets, Brep[] shapes, ObjectAttributes attributes, Point3d[]? witnesses, PreservedPart[] preserved, out Guid[] resultIds)
     {
         // This is a disposable per-call document. Nothing is checkpointed until Build succeeds.
         var targetIds = targets.Select(obj => obj.Id).ToArray();
-        var resultIds = new Guid[shapes.Length];
+        resultIds = new Guid[shapes.Length];
         for (int i = 0; i < shapes.Length; i++)
         {
             resultIds[i] = doc.Objects.AddBrep(shapes[i], attributes);

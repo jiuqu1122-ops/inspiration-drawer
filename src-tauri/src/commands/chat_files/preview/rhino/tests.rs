@@ -3,6 +3,7 @@ use super::*;
 fn roots(base: &Path) -> ModelRoots {
     ModelRoots {
         generated: base.join("generated/chat"),
+        other_generated: vec![base.join("作品/chat")],
         private_workdir: base.join("harness/working-directories/session-a"),
         project: Some(base.join("project")),
     }
@@ -19,6 +20,7 @@ fn accepts_only_the_requested_sessions_local_model_roots() {
         store.join("rhino/abc/threaded.3dm"),
         store.join("模型.3DM"),
         store.join("输出/零件.3dm"),
+        roots.other_generated[0].join("chat-a/rhino/file.3dm"),
         working.join("save-as.3dm"),
         project.join("out/parts.3dm"),
     ] {
@@ -27,6 +29,7 @@ fn accepts_only_the_requested_sessions_local_model_roots() {
     roots.project = Some(temp.path().to_owned()); // Includes both managed parent directories.
     for denied in [
         roots.generated.join("chat-b/other.3dm"),
+        roots.other_generated[0].join("chat-b/other.3dm"),
         roots.generated.join("chat-ab/other.3dm"),
         roots
             .private_workdir

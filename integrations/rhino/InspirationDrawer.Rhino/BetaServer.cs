@@ -283,7 +283,7 @@ internal sealed class BetaServer : IDisposable
         var id = body["id"]?.GetValue<string>() ?? "";
         var kind = body["kind"]?.GetValue<string>() ?? "";
         if (id.Length is < 8 or > 100 || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')) throw new ApiError(400, "Invalid command id");
-        if (kind is not ("send" or "stop" or "new" or "select" or "delete" or "model" or "image-model" or "image-aspect-ratio" or "image-resolution" or "image-quality" or "mask-mode" or "approve-tool" or "preview-image")) throw new ApiError(400, "Invalid command kind");
+        if (kind is not ("send" or "stop" or "new" or "select" or "delete" or "model" or "image-model" or "image-aspect-ratio" or "image-resolution" or "image-quality" or "mask-mode" or "approve-tool" or "preview-image" or "open-model" or "save-model")) throw new ApiError(400, "Invalid command kind");
         var documentId = body["documentId"]?.GetValue<uint>() ?? 0;
         if (documentId == 0) throw new ApiError(400, "Missing target document");
         if (kind == "send" && (string.IsNullOrWhiteSpace(body["content"]?.GetValue<string>()) || body["content"]!.GetValue<string>().Length > 12_000)) throw new ApiError(400, "Message length must be 1..12000 characters");
@@ -319,6 +319,18 @@ internal sealed class BetaServer : IDisposable
             var snapshotDocumentId = documentSnapshot["documentId"]?.GetValue<uint>() ?? 0;
             var sameDocumentSnapshot = snapshotDocumentId == documentId;
             PruneImagePreviews();
+            if (kind is "open-model" or "save-model")
+            {
+                var conversation = body["conversationId"]?.GetValue<string>();
+                var message = body["messageId"]?.GetValue<string>();
+                var file = body["fileId"]?.GetValue<string>();
+                if (!sameDocumentSnapshot || string.IsNullOrEmpty(conversation) || string.IsNullOrEmpty(message) || string.IsNullOrEmpty(file)
+                    || documentSnapshot["conversationId"]?.GetValue<string>() != conversation
+                    || documentSnapshot["messages"] is not JsonArray messages
+                    || !messages.OfType<JsonObject>().Any(m => m["id"]?.GetValue<string>() == message
+                        && m["modelFiles"] is JsonArray files && files.OfType<JsonObject>().Any(f => f["id"]?.GetValue<string>() == file)))
+                    throw new ApiError(409, "This model no longer belongs to this panel conversation");
+            }
             if (kind == "preview-image")
             {
                 var conversationId = body["conversationId"]?.GetValue<string>();
@@ -510,6 +522,19 @@ internal sealed class BetaServer : IDisposable
                 var args = body["params"]?.AsObject() ?? throw new ArgumentException("Missing background modeling parameters.");
                 var readOnly = args["tool"]?.GetValue<string>() is "context" or "inspect" or "preview";
                 result = nativeMcp == null ? await backgroundModel(args) : await nativeMcp.CallLocal(() => backgroundModel(args), readOnly);
+            }
+            catch (Exception error)
+            {
+                return new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["error"] = new JsonObject { ["code"] = -32000, ["message"] = error.Message } };
+            }
+        }
+        else if (method == "drawer/exportLiveDocument")
+        {
+            try
+            {
+                var args = body["params"]?.AsObject() ?? throw new ArgumentException("Missing document export parameters");
+                result = nativeMcp == null ? await callTool("drawer_export_live_document", args)
+                    : await nativeMcp.CallLocal(() => callTool("drawer_export_live_document", args), true);
             }
             catch (Exception error)
             {

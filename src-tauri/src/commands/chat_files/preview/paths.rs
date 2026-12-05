@@ -37,7 +37,7 @@ fn safe_part(part: &str) -> bool {
     })
 }
 
-pub(super) fn relative(input: &str) -> Result<PathBuf, String> {
+pub(crate) fn relative(input: &str) -> Result<PathBuf, String> {
     if input.is_empty() || input.len() > 1_024 {
         return Err(INVALID_PATH.into());
     }
@@ -54,7 +54,7 @@ pub(super) fn relative(input: &str) -> Result<PathBuf, String> {
 /// Accept a local drive path and Rust's exact verbatim-drive spelling. Expose
 /// ordinary DOS spelling to the viewer and reject UNC, device paths and ADS.
 #[cfg(windows)]
-pub(super) fn absolute(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, String> {
     let input = path
         .to_str()
         .filter(|text| text.len() <= 3_072)
@@ -198,6 +198,13 @@ mod windows {
         Ok(handles)
     }
 
+    pub(super) fn open_regular(path: &Path) -> Result<File, String> {
+        let _parents = open_directories(path.parent().ok_or(INVALID_PATH)?, false, None)?;
+        let file = open(path, false, false).map_err(|_| INVALID_PATH)?;
+        check(&file, false)?;
+        Ok(file)
+    }
+
     pub(super) fn snapshot(
         path: &Path,
         limit: u64,
@@ -231,6 +238,13 @@ pub(crate) fn revision_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, Stri
     let path = absolute(path)?;
     let parent = path.parent().and_then(Path::parent).ok_or(INVALID_PATH)?;
     windows::snapshot(&path, limit, None, Some(parent))
+}
+
+pub(crate) fn open_result_file(path: &Path) -> Result<File, String> {
+    #[cfg(windows)]
+    return windows::open_regular(&absolute(path)?);
+    #[cfg(not(windows))]
+    return File::open(path).map_err(|e| e.to_string());
 }
 
 pub(crate) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {

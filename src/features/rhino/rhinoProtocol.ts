@@ -38,7 +38,7 @@ export function isRhinoNativeTool(name: string, conversationId: string) {
 }
 export type RhinoCommand = {
   id: string;
-  kind: 'send' | 'stop' | 'new' | 'select' | 'delete' | 'model' | 'image-model' | 'image-aspect-ratio' | 'image-resolution' | 'image-quality' | 'mask-mode' | 'approve-tool' | 'preview-image';
+  kind: 'send' | 'stop' | 'new' | 'select' | 'delete' | 'model' | 'image-model' | 'image-aspect-ratio' | 'image-resolution' | 'image-quality' | 'mask-mode' | 'approve-tool' | 'preview-image' | 'open-model' | 'save-model';
   conversationId?: string;
   content?: string;
   value?: string;
@@ -52,6 +52,7 @@ export type RhinoCommand = {
   approved?: boolean;
   messageId?: string;
   imageIndex?: number;
+  fileId?: string;
   documentId: number;
 };
 

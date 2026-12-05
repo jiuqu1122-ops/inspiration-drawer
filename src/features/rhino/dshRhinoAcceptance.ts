@@ -3,7 +3,7 @@ import {
   RHINO_ARGUMENT_REJECTION, RHINO_HEADLESS_GEOMETRY_REJECTION, RHINO_RUNTIME_COMPATIBILITY_REJECTION,
   RHINO_SCRIPT_PREFLIGHT_REJECTION, headlessGeometryRepairExhausted, rhinoArgumentRepairExhausted,
 } from './rhinoArgumentRecovery';
-import { buildRhinoNativeFailureDiagnosisInstruction, isFreshRhinoFailureInspection, isRhinoFailureInspectionTool,
+import { buildRhinoNativeFailureDiagnosisInstruction, isFreshRhinoFailureInspection, isRhinoFailureInspectionTool, rhinoBooleanDifferenceFailureLine,
   isRhinoUnconfirmedWriteFailure, isUnchangedRhinoFailureReplay } from './rhinoFailureRecovery';
 import { rhinoOutwardMeshFailurePart } from './rhinoErrorDiagnostic';
 import { hasExplicitRhinoGeometryMutation } from './rhinoDocumentGeometry';
@@ -16,7 +16,7 @@ import { getRhinoNativeTool, isRhinoReadTool, RHINO_PLUGIN_SUBD_BUILD_TOOL } fro
 import { headlessDeliveryIntent, isExplicitGhComponentsRequest, isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, keepsRhinoGeometryUnchanged, requestsRhinoModelingReference, requestsRhinoReferenceInspection, requiresRhinoContinuationWrite, rhinoUserRequest } from './rhinoRequestIntent';
 import { GEOMETRY_PREFLIGHT_REJECTION, SAFE_PROFILE_TOOL } from './rhinoSafeModeling';
 import { RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION } from './rhinoProductModelingKnowledge';
-import { buildRhinoRefinementInstruction, rhinoQualityIncompleteMessage, bindRhinoVisualFidelityAssessment, getRhinoVisualFidelityAssessmentState, isRhinoVisualRefinementTool, rhinoReferenceFidelityAssessmentTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS } from './rhinoVisualFidelity';
+import { buildRhinoRefinementInstruction, rhinoQualityIncompleteMessage, bindRhinoVisualFidelityAssessment, getRhinoVisualFidelityAssessmentState, isRhinoVisualRefinementTool, rhinoReferenceFidelityAssessmentTool, RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL, RHINO_REFINEMENT_LIMIT_REASON } from './rhinoVisualFidelity';
 import { buildRhinoWorkflowInstruction } from './rhinoRuntime';
 import { buildWebSearchTurnInstruction } from '../chat/runtime/chatTurnPolicy';
 import { getRhinoNativeWorkflowPhase } from './rhinoWorkflow';
@@ -68,6 +68,12 @@ export function isSupersededRhinoReviewRejection(turn: DshRhinoTurn, call: ChatT
   const calls = currentCalls(turn);
   const rejectedAt = calls.findIndex(item => item.id === call.id);
   if (rejectedAt < 0) return false;
+  const expected = receipt(call).expectedFollowThroughStep;
+  if (expected && calls.slice(rejectedAt + 1).some(item => {
+    if (item.toolName === internalReview && expected === DSH_RHINO_VISUAL_REVIEW_TOOL) return item.id === accepted.assessmentCallId;
+    if (item.toolName === headless && expected === headless) return structuralProof(turn, item);
+    return item.toolName === expected && item.id === accepted.viewportCallId && isRhinoViewportObservationTool(item.toolName);
+  })) return true;
   if (call.toolName === headless && receipt(call).waitingForVisualReview) {
     // The denied operation never ran. Require an actual subsequent commit of that operation.
     return calls.slice(rejectedAt + 1).some(item => item.toolName === headless && structuralProof(turn, item)
@@ -105,13 +111,38 @@ function correctionTool(call: ChatToolCall) {
     && r.toolName === call.toolName && r.dispatched === false) return typeof r.correctionTool === 'string' ? r.correctionTool : call.toolName;
 }
 
+function differenceWithoutResult(call: ChatToolCall) {
+  const r = receipt(call);
+  return r.kind === RHINO_HEADLESS_GEOMETRY_REJECTION && r.documentChanged === false && argsOf(call).operation === 'difference'
+    && /operation produced no usable solids|差集未返回实体/.test(String(r.error));
+}
+
+function missingHeadlessObject(call: ChatToolCall) {
+  if (correctionTool(call) !== headless) return false;
+  const match = /^Object ([\da-f-]+) does not exist\. Inspect current geometry\.$/i.exec(String(receipt(call).error));
+  return !!match && guid(match[1]);
+}
+
+function changesDifferenceGeometry(old: Data, args: Data) {
+  const ids = (value: unknown) => Array.isArray(value) ? value.map(id => String(id).toLowerCase()) : [];
+  const [body, ...cutters] = ids(old.ids);
+  const [nextBody, ...nextCutters] = ids(args.ids);
+  const extension = record(old.cutterExtension), nextExtension = record(args.cutterExtension);
+  const changed = body !== nextBody || !sameIds(cutters,nextCutters)
+    || extension.distance !== nextExtension.distance || extension.direction !== nextExtension.direction;
+  const preserves = (key: string) => !Array.isArray(old[key]) || old[key].every(item =>
+    Array.isArray(args[key]) && args[key].some(value => JSON.stringify(item) === JSON.stringify(value)));
+  return changed && preserves('preserveIds') && preserves('removedMaterialPoints');
+}
+
 function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
   if (correctionTool(failed) !== next.toolName || isUnchangedRhinoFailureReplay(failed, next.toolName, argsOf(next))) return false;
   const r = receipt(failed);
   if (r.kind === RHINO_HEADLESS_GEOMETRY_REJECTION) {
     const old = argsOf(failed), args = argsOf(next);
     if (r.reason === 'removal_not_authorized') return typeof args.operation === 'string' && args.operation !== 'remove';
-    return old.operation === args.operation && old.name === args.name;
+    return old.operation === args.operation && old.name === args.name
+      && (!differenceWithoutResult(failed) || changesDifferenceGeometry(old, args));
   }
   return true;
 }
@@ -230,9 +261,9 @@ export function headlessReviewCheckpoint(turn: DshRhinoTurn) {
   if (!Array.isArray(objects) || !objects.length || !objects.every(p => guid(record(p).id))
     || new Set(objects.map(p => p.id.toLowerCase())).size !== objects.length) return;
   const after = calls.slice(calls.indexOf(write) + 1);
-  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName));
+  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName) && !guardReceipt(c));
   const assessment = reviewAfter(turn, calls, write);
-  const exhausted = getRhinoVisualFidelityAssessmentState(calls).improvementCount > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS;
+  const exhausted = getRhinoVisualFidelityAssessmentState(calls).exhausted;
   return { write, objects, assessment, exhausted,
     viewport: view && freshView(view, 0) ? view : undefined,
     recapture: !!view && after.slice(after.indexOf(view) + 1).some(c => c.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL && guardReceipt(c)) };
@@ -281,7 +312,7 @@ export function acceptDshRhinoVisualReview(turn: DshRhinoTurn, call: ChatToolCal
   }
   const { id: revisionId, write: revision } = proof;
   const after = revision ? prior.slice(prior.indexOf(revision)+1) : prior;
-  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName));
+  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName) && !guardReceipt(c));
   if (!view || view.id !== delivery.viewportCallId || !freshView(view, reviewDocument(turn, revision))
     || receipt(view).viewportImageCount !== delivery.viewportImagesDelivered
     || after.some(c => c.toolName === internalReview)) return reject('视口图像与当前版本不匹配，或该版本已经评审。');
@@ -401,6 +432,20 @@ function confirmedScriptFailure(call: ChatToolCall) {
     && proof.status === 'no_geometry_change' && proof.documentChanged === false;
 }
 
+function confirmedBooleanFailure(call: ChatToolCall) {
+  return confirmedScriptFailure(call) ? rhinoBooleanDifferenceFailureLine(call) : undefined;
+}
+
+const MAX_CONFIRMED_BOOLEAN_REPAIRS = 5;
+
+function scriptFailureSummary(call: ChatToolCall) {
+  const line = confirmedBooleanFailure(call);
+  if (!line) return String(receipt(call).error || uncertain(call));
+  const empty = record(receipt(call).geometryVerification).afterObjectCount === 0;
+  return `脚本第 ${line} 行检查布尔差集时，没有得到预期的单个可用实体。` +
+    (empty ? '回读确认当前文档里有 0 个对象，尚无可导出的模型。' : '回读确认这次操作没有改变现有几何。');
+}
+
 // A recovery is derived from the ordered native receipts. A successful read never
 // promotes an uncertain dispatch into a retryable write.
 function recovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, candidate?: ChatToolCall) {
@@ -413,9 +458,17 @@ function recovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, cand
   if (scriptFailure) {
     const prior = previous.filter(confirmedScriptFailure);
     const part = rhinoOutwardMeshFailurePart(receipt(failed));
-    if (prior.length > 1 || (prior.length && (!part || prior.some(call => rhinoOutwardMeshFailurePart(receipt(call)) === part)))) return;
+    if (!confirmedBooleanFailure(failed) && (prior.length > 1 || (prior.length
+      && (!part || prior.some(call => rhinoOutwardMeshFailurePart(receipt(call)) === part))))) return;
+    if (confirmedBooleanFailure(failed)) {
+      const latestCommit = [...previous].reverse().find(c => structuralProof(turn, c));
+      const sinceCommit = latestCommit ? previous.slice(previous.indexOf(latestCommit) + 1) : previous;
+      if (sinceCommit.filter(confirmedScriptFailure).length >= MAX_CONFIRMED_BOOLEAN_REPAIRS) {
+        return { reason: scriptFailureSummary(failed), terminal: true };
+      }
+    }
   }
-  const reason = gh ? summarizeGhSolveFailure(gh) : String(receipt(failed).error || uncertain(failed));
+  const reason = gh ? summarizeGhSolveFailure(gh) : scriptFailureSummary(failed);
   const later = calls.slice(index + 1).filter(call => !guardReceipt(call) && call.status !== 'pending');
   const documentId = gh ? receipt(failed).documentId : record(receipt(failed).geometryVerification).documentId;
   const inspectionTool = (name: string) => gh ? name === graphRead : isRhinoFailureInspectionTool(name, failed);
@@ -432,20 +485,27 @@ function recovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, cand
   const edit = writes[0];
   const permitsEdit = (call: ChatToolCall) => gh
     ? graphEdits.has(call.toolName) && Object.keys(argsOf(call)).length > 0
-    : call.toolName === failed.toolName && !isUnchangedRhinoFailureReplay(failed, call.toolName, argsOf(call));
+    : call.toolName === failed.toolName && !calls.slice(0,index+1).some(attempt =>
+      confirmedScriptFailure(attempt) && isUnchangedRhinoFailureReplay(attempt, call.toolName, argsOf(call)));
   if (!edit) return candidate && permitsEdit(candidate)
     ? { reason: '' }
-    : { reason: (candidate ? '只允许一次有变化的定向修正。' : '待执行一次定向修正。') + '\n' + reason };
+    : { reason: (candidate ? '只允许一次有变化的定向修正。' : '待执行一次定向修正。') + '\n' + reason,
+      nextTools: gh ? [...graphEdits] : [failed.toolName] };
+  // The changed repair can itself identify an in-memory Boolean failure. Hand off
+  // to that receipt's inspection/repair cycle only for this same unchanged document.
+  if (scriptFailure && permitsEdit(edit) && confirmedBooleanFailure(edit)
+    && record(receipt(edit).geometryVerification).documentId === inspectedDocument) return { reason: '' };
   if (!permitsEdit(edit) || edit.status !== 'completed' || receipt(edit).error || receipt(edit).isError
     || receipt(edit).reusedCompletedReceipt || (gh
       ? receipt(edit).source !== 'rhino' || receipt(edit).documentId !== inspectedDocument
       : !structuralProof(turn, edit) || record(receipt(edit).geometryVerification).documentId !== inspectedDocument)) {
-    return { reason: 'Rhino 定向修正未通过。\n' + String(receipt(edit).error || reason), terminal: true };
+    const detail = confirmedBooleanFailure(edit) ? scriptFailureSummary(edit) : String(receipt(edit).error || reason);
+    return { reason: 'Rhino 定向修正未通过。\n' + detail, terminal: true };
   }
   let verifyAfter = edit;
   if (gh) {
     const solve = writes[1];
-    if (!solve) return { reason: candidate?.toolName === graphSolve ? '' : '图已修正，待重新求解一次。\n' + reason };
+    if (!solve) return { reason: candidate?.toolName === graphSolve ? '' : '图已修正，待重新求解一次。\n' + reason, nextTools: [graphSolve] };
     const value = receipt(solve);
     const failure = structuredSolveFailure(solve);
     if (solve.toolName !== graphSolve || solve.status !== 'completed' || failure || value.error || value.isError
@@ -467,6 +527,32 @@ export function dshRhinoTerminalRecoveryIssue(turn: DshRhinoTurn) {
     const state = recovery(turn, calls, index);
     if (state?.terminal) return state.reason;
   }
+}
+
+// A verified zero-change operation and a fresh inventory allow the provider to
+// choose a changed repair. Never infer object IDs or repeat a submitted write.
+export function pendingRhinoModelRepair(turn: DshRhinoTurn) {
+  const calls = currentCalls(turn);
+  const failed = [...calls].reverse().find(c => stagedName(turn,c.toolName) && !guardReceipt(c));
+  if (!failed) return;
+  const index = calls.indexOf(failed);
+  if (confirmedScriptFailure(failed)) {
+    const step = recovery(turn, calls, index);
+    if (!step?.nextTools?.includes(failed.toolName)) return;
+    const guidance = confirmedBooleanFailure(failed)
+      ? '根据目标切除区域检查两实体的相交范围。贯穿切除需越过两端，盲切需保留设计深度以外的材料。'
+      : '结合报错位置与当前几何确定可验证的修正。若仍缺少条件，请说明具体阻碍。';
+    return { failedCallId: failed.id, nextTools: [failed.toolName], instruction: step.reason +
+      ' 已回读同一文档。' + guidance + '需要进一步检查时，使用只读工具。提交修正脚本时，把必要测量、临时几何验证和实际修正放在同一脚本中，保留已经通过的部件。' };
+  }
+  if (!missingHeadlessObject(failed) || headlessGeometryRepairExhausted(calls,headless)) return;
+  const inventory = calls.slice(index + 1).reverse().find(c => c.toolName === inspectHeadless && c.status === 'completed'
+    && !receipt(c).reusedCompletedReceipt && !receipt(c).error && Array.isArray(receipt(c).objects));
+  const objects = inventory && receipt(inventory).objects;
+  if (!Array.isArray(objects) || !objects.length || !objects.every(o => guid(record(o).id))) return;
+  const ids = objects.map(o => ({ name: record(o).name, id: record(o).id }));
+  return { failedCallId: failed.id, nextTools: [headless], instruction:
+    '上次引用的对象不存在，模型未改变。请用刚回读的零件名称匹配主体与刀具，逐字复制对应 ID，重新提交同名操作。preserveIds 仅列需保留的其他独立零件，与消耗的 ids 互斥。当前零件：' + JSON.stringify(ids) };
 }
 
 export function dshRhinoIsGraphRecoverySolve(turn: DshRhinoTurn, call: ChatToolCall) {
@@ -518,6 +604,11 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
         continue;
       }
       if (r.reason === 'removal_not_authorized') return String(r.error);
+      if (differenceWithoutResult(call)) {
+        if (candidate) return '这次差集没有写入。请调整主体与刀具的相交范围，并保留原有去料检查点和受保护的部件。';
+        return '这次切除没有完成，工作件保留了切除前的形状。' +
+          (String(r.error).startsWith('差集未返回实体。') ? String(r.error).slice('差集未返回实体。'.length) : '仍需核对主体与刀具的相交范围。');
+      }
       return `${name} 尚未修正。具体原因：${r.error || geometryFailureSummary(r) || name}`;
     }
     const content = typeof r.content === 'string' ? parse(r.content) : {};
@@ -613,12 +704,12 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
       if (assemblingHeadless) return allowed;
       const review = reviewAfter(turn, prior, revision);
       const tool = getRhinoNativeTool(name, turn.conversationId);
-      const edits = getRhinoVisualFidelityAssessmentState(prior).improvementCount;
-      if (name !== headless) return review?.status === 'needs_improvement' && tool && isRhinoVisualRefinementTool(tool)
-        && edits <= RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS ? allowed : deny(needsReview);
-      if (review?.status === 'needs_improvement' && edits > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS) {
-        return deny(rhinoQualityIncompleteMessage(review, `已用完 ${RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS} 轮自动完善。`));
+      const { exhausted } = getRhinoVisualFidelityAssessmentState(prior);
+      if (review?.status === 'needs_improvement' && exhausted) {
+        return deny(rhinoQualityIncompleteMessage(review, RHINO_REFINEMENT_LIMIT_REASON));
       }
+      if (name !== headless) return review?.status === 'needs_improvement' && tool && isRhinoVisualRefinementTool(tool)
+        ? allowed : deny(needsReview);
       if (!review) {
         const denial = deny(needsReview);
         return { ...denial, receipt: { ...denial.receipt, waitingForVisualReview: revision?.id ?? turn.resumedRevisionId } };
@@ -643,6 +734,7 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
       : isRhinoReadTool(name) || !!getRhinoNativeTool(name,turn.conversationId)),
   });
   const correction = correctionTool(call);
+  if (missingHeadlessObject(call)) return advise('该操作没有写入。先读取当前工作件清单，再逐字复制同名零件的完整 ID 修正操作。', [inspectHeadless]);
   if (correction === headless && r.reason === 'removal_not_authorized') return advise(String(r.instruction), [inspectHeadless, headless]);
   if (correction === headless && r.reason === 'would_empty_workspace') return advise(String(r.instruction), [headless, 'rhino_native_headless_inspect']);
   if (correction) return advise(`Read the local rejection and correct the indicated arguments once. Preserve completed work. ${r.error || geometryFailureSummary(r)}`,[correction]);
@@ -652,7 +744,7 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
       const gh = structuredSolveFailure(call);
       if (gh) return advise(buildGhSolveRecoveryInstruction(gh), [graphRead]);
       if (confirmedScriptFailure(call)) return advise(buildRhinoNativeFailureDiagnosisInstruction(call),
-        ['rhino_native_snapshot_document_geometry', 'rhino_get_context', 'rhino_list_objects']);
+        ['rhino_native_snapshot_document_geometry', 'rhino_list_objects', 'rhino_get_context'].filter(name => isRhinoFailureInspectionTool(name, call)));
     }
     return advise(`${uncertain(call)} ${r.error || ''}`,['rhino_get_context','rhino_list_objects']);
   }
@@ -661,7 +753,9 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
   if (gh && !isRhinoUnconfirmedWriteFailure(call)) return advise(buildGhSolveRecoveryInstruction(gh), [graphRead]);
   const index = prior.findIndex(item => item.id === call.id);
   const outstanding = prior.slice(0, index).map((_, i) => recovery(turn, prior, i)).find(state => state?.reason && !state.terminal);
-  if (outstanding) return advise(outstanding.reason, []);
+  const repair = pendingRhinoModelRepair({ ...turn, calls: prior.slice(0, index + 1) });
+  if (repair) return advise(repair.instruction, repair.nextTools);
+  if (outstanding) return advise(outstanding.reason, outstanding.nextTools ?? []);
   if (turn.hasReferenceImage && (call.toolName === inspectHeadless || isRhinoViewportObservationTool(call.toolName))) {
     const throughCall = prior.slice(0, index + 1);
     const blocker = writeBlocker(turn, throughCall);
@@ -740,12 +834,14 @@ export function assessDshRhinoFinal(turn: DshRhinoTurn): {
       && receipt(c).reviewedWriteId === revision)) continue;
     // A rejected replay of a known zero-write error can be followed by a genuinely different correction.
     const failed = calls.slice(0,index).reverse().find(c => correctionTool(c) && c.toolName === denied.toolName
-      && isUnchangedRhinoFailureReplay(c,denied.toolName,argsOf(denied)));
+      && (isUnchangedRhinoFailureReplay(c,denied.toolName,argsOf(denied))
+        || (differenceWithoutResult(c) && argsOf(denied).operation === 'difference' && argsOf(c).name === argsOf(denied).name
+          && !changesDifferenceGeometry(argsOf(c), argsOf(denied)))));
     if (!failed || !calls.slice(index+1).some(c => c.status === 'completed' && !receipt(c).reusedCompletedReceipt && matchesCorrection(failed,c))) {
       return result(String(receipt(denied).error));
     }
   }
-  const failedRead = calls.find((c,i) => readOnly(turn,c.toolName) && c.status !== 'completed'
+  const failedRead = calls.find((c,i) => readOnly(turn,c.toolName) && c.status !== 'completed' && !isSupersededRhinoReviewRejection(turn,c)
     && !calls.slice(i+1).some(n => n.status === 'completed' && n.toolName === c.toolName && !receipt(n).reusedCompletedReceipt));
   if (failedRead) return result(`${failedRead.toolName} 未完成。具体原因：${receipt(failedRead).error || failedRead.status}`);
   if (committed?.operation === 'remove' && Array.isArray(committed.objects) && !committed.objects.length) return result('');
@@ -793,9 +889,8 @@ export function assessDshRhinoFinal(turn: DshRhinoTurn): {
         return { ...result(''), reviewSummary: ['本轮仅复核了已恢复的工作件，对照参考图发现以下差异。', '',
           ...assessment.issues.map(issue => `- ${issue}`)].join('\n') };
       }
-      const exhausted = getRhinoVisualFidelityAssessmentState(calls).improvementCount > RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS;
-      return result(rhinoQualityIncompleteMessage(assessment, exhausted
-        ? `已用完 ${RHINO_VISUAL_FIDELITY_MAX_REFINEMENTS} 轮自动完善。` : needsReview));
+      const { exhausted } = getRhinoVisualFidelityAssessmentState(calls);
+      return result(rhinoQualityIncompleteMessage(assessment, exhausted ? RHINO_REFINEMENT_LIMIT_REASON : needsReview));
     }
     if (assessment?.status !== 'complete') return result(needsReview);
   }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import routes from './routes.json' with { type: 'json' };
 
 // These local product operations never boot the user plugin profile or the model
@@ -34,7 +35,24 @@ export async function dispatchLocalFeature(request, dataDir, signal) {
       ((scope === 'conversation' || scope === 'automation' || scope === 'design-memory') && hasRoot)) throw new Error('无效的项目绑定');
   if (!Object.hasOwn(handlers, feature)) throw new Error('本地 Harness 能力不可用');
   const run = await handlers[feature]();
-  const value = await run(request, { signal, directory: join(dataDir, 'local-features', feature), conversationKey: createHash('sha256').update(id).digest('hex') });
+  const directory = join(dataDir, 'local-features', feature);
+  const context = { signal, directory, conversationKey: createHash('sha256').update(id).digest('hex') };
+  if (feature === 'office' && request.operation === 'product_office_execute') {
+    for (const name of ['result-directories.json', 'result-directories.backup.json']) {
+      try {
+        const locations = JSON.parse(await readFile(join(dirname(dataDir), name), 'utf8'));
+        if (!locations || !(locations.current == null || typeof locations.current === 'string')
+          || !Array.isArray(locations.previous ?? []) || !(locations.previous ?? []).every(path => typeof path === 'string')) continue;
+        const officeDir = root => join(root, 'chat', 'office');
+        context.delivery = locations.current ? officeDir(locations.current) : directory;
+        context.priorDeliveries = (locations.previous ?? []).map(officeDir);
+        break;
+      } catch (error) {
+        if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+      }
+    }
+  }
+  const value = await run(request, context);
   if (request.operation === 'approval_review' && request.toolName === 'create_dsh_plugin') {
     const { recordPluginDraftApproval } = await import('./plugin-draft.mjs');
     if (!recordPluginDraftApproval(request, value) && value.outcome === 'allowed-once') throw new Error('这份插件草稿已过期，请重新发起。');

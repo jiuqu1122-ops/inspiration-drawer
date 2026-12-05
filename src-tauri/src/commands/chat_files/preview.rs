@@ -87,7 +87,7 @@ fn parts_below<'a>(path: &'a Path, root: &Path) -> Vec<&'a str> {
         .collect()
 }
 
-fn is_generated_name(name: &str) -> bool {
+pub(super) fn is_generated_name(name: &str) -> bool {
     let mut parts = name.splitn(3, '-');
     let (Some(timestamp), Some(nonce), Some(label)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -149,7 +149,10 @@ fn generated_path(
         && matches!(parts_below(&candidate, &generated.join(&conversation)).as_slice(),
             [name] if is_generated_name(name));
     let office_scope = hex::encode(Sha256::digest(conversation_id.as_bytes()));
-    if own_generated || is_office_name(&parts_below(&candidate, &office.join(office_scope))) {
+    let scoped = generated.join(super::conversation_directory(conversation_id));
+    if own_generated || matches!(parts_below(&candidate, &scoped).as_slice(), [name] if is_generated_name(name))
+        || is_office_name(&parts_below(&candidate, &office.join(&office_scope)))
+        || is_office_name(&parts_below(&candidate, &generated.join("office").join(office_scope))) {
         Ok(candidate)
     } else {
         Err(paths::INVALID_PATH.into())
@@ -418,7 +421,7 @@ pub async fn chat_preview_document(
             paths::absolute(&root)?.join(relative)
         }
         DocumentPreviewSource::Generated => {
-            let root = super::generated_root(&app)?;
+            let roots = crate::result_storage::chat_roots(&app)?;
             let office = app
                 .path()
                 .app_data_dir()
@@ -426,7 +429,8 @@ pub async fn chat_preview_document(
                 .join("harness")
                 .join("local-features")
                 .join("office");
-            generated_path(&path, &conversation_id, &root, &office)?
+            roots.iter().find_map(|root| generated_path(&path, &conversation_id, root, &office).ok())
+                .ok_or(paths::INVALID_PATH)?
         }
     };
     let kind = Format::from_path(&source)?;

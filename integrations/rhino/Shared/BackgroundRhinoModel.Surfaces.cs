@@ -8,6 +8,12 @@ internal static partial class BackgroundRhinoModel
 {
     private static Brep[] Loft(JsonObject input)
     {
+        if (input.ContainsKey("roundedRectangleSections"))
+        {
+            if (input.ContainsKey("sections") || input.ContainsKey("profileCurve"))
+                throw new ArgumentException("For exact rounded rectangles use roundedRectangleSections alone, without sections or profileCurve.");
+            return [RoundedRectangleLoft(input["roundedRectangleSections"])];
+        }
         if (input["sections"] is not JsonArray sections || sections.Count is < 2 or > 12)
             throw new ArgumentException("Loft needs 2–12 ordered corresponding profiles.");
         var mode = input.ContainsKey("profileCurve") ? input["profileCurve"]?.GetValue<string>() : "polyline";

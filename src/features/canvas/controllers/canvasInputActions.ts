@@ -1,6 +1,6 @@
 import { isCanvasWorkflowGeneratorType } from '../../canvasAiRuntime';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { saveResultAs as save } from '../../settings/saveResultAs';
 import React from 'react';
 import { type RoundedSelectOption } from '../../../components/RoundedSelect';
 import { CANVAS_TEMPLATE_EXPORT_TYPE,CANVAS_TEMPLATE_EXPORT_VERSION,getCanvasAiPresetPrompt,normalizeCanvasAiPromptPreset,normalizeCanvasWorkflowTemplate } from '../../../services/canvasTemplateStorage';

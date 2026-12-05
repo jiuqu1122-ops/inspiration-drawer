@@ -8,16 +8,24 @@ namespace InspirationDrawer.Rhino;
 internal static partial class BackgroundRhinoModel
 {
     private static ReviewPart[] CurrentReviewParts(RhinoDoc doc) => doc.Objects.GetObjectList(ModelObjectTypes)
-        .Select(obj => ReviewObject(obj.Attributes, obj.Geometry)).OrderBy(p => p.Id).ToArray();
+        .Select(obj => ReviewObject(obj.Attributes, obj.Geometry, doc.Materials.FindIndex)).OrderBy(p => p.Id).ToArray();
 
-    private static object ExportVerified(RhinoDoc doc, string directory)
+    private static object ExportCheckpoint(string directory, string checkpoint)
     {
-        var current = CurrentReviewParts(doc);
-        if (current.Length == 0) throw new InvalidOperationException("There is no model to export.");
-        return PublishReviewedFiles(directory, current.Length, path => Save(doc, path), path => ReviewSavedFile(path, current));
+        if (!File.Exists(checkpoint)) throw new InvalidOperationException("There is no model to export.");
+        return PublishReviewedFiles(directory, checkpoint, path =>
+        {
+            // Read the committed bytes through both native APIs under the workspace lock.
+            // Opening the bounded snapshot also works when OpenHeadless cannot open the original path.
+            using var doc = RhinoDoc.OpenHeadless(path) ?? throw new InvalidDataException("Could not open the saved Rhino checkpoint.");
+            var parts = CurrentReviewParts(doc);
+            if (parts.Length == 0) throw new InvalidOperationException("There is no model to export.");
+            var (proof, png) = ReviewSavedFile(path, parts);
+            return (parts.Length, proof, png);
+        });
     }
 
-    private static (object Readback, byte[] Png) ReviewSavedFile(string path, ReviewPart[] current)
+    private static (object Readback, byte[]? Png) ReviewSavedFile(string path, ReviewPart[] current)
     {
         using var archive = File3dm.Read(path) ?? throw new InvalidDataException("Rhino could not read back the exported 3DM.");
         if (archive.Settings.ModelUnitSystem != UnitSystem.Millimeters) throw new InvalidDataException("3DM readback: expected millimeters.");
@@ -25,7 +33,13 @@ internal static partial class BackgroundRhinoModel
         // consumed cutter or other unexpected object must fail the delivery.
         var saved = ReadArchiveParts(archive);
         var proof = VerifyReadback(current, saved, Describe, NativeMismatch, Tolerance);
-        return (proof, ReviewSheet(saved));
+        try { return (proof, ReviewSheet(saved)); }
+        catch (Exception e) when (e is InvalidDataException or InvalidOperationException or ArgumentException or System.Runtime.InteropServices.ExternalException)
+        {
+            // The model has already passed an independent native readback. A
+            // meshing or rasterization failure only affects the optional preview.
+            return (proof, null);
+        }
     }
 
     private static ReviewObjectFacts Describe(ReviewPart part)
@@ -45,7 +59,7 @@ internal static partial class BackgroundRhinoModel
                 Brep b => b.Edges.Count(e => e.Valence == EdgeAdjacency.Naked),
                 SubD s => s.Edges.Count(e => e.FaceCount == 1),
                 _ => 0,
-            }, Coordinates(box.Min), Coordinates(box.Max));
+            }, Coordinates(box.Min), Coordinates(box.Max), part.Material?.id, part.Material?.diffuse, part.Material?.transparency);
     }
 
     // IDs and bounding boxes alone cannot detect a stale cut or a changed interior cage vertex.
