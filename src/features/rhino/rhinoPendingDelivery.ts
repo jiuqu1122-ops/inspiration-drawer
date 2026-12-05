@@ -1,6 +1,6 @@
 import type { ChatMessage } from '../chat/model/chatTypes';
 import { parseChatToolResult } from '../chat/model/chatTypes';
-import { forbidsRhinoExport, keepsRhinoGeometryUnchanged, requestsRhino3dmExport, requiresRhinoContinuationWrite, resumesRhinoTask, selectsOpenRhinoDocument } from './rhinoRequestIntent';
+import { forbidsRhinoExport, keepsRhinoGeometryUnchanged, requestsRhino3dmExport, requestsSavedRhinoFile, requiresRhinoContinuationWrite, resumesRhinoTask, selectsOpenRhinoDocument } from './rhinoRequestIntent';
 
 // An invitation to open a file is a delivery claim even if another sentence admits the path is unknown.
 export const claimsRhinoFileDelivery = (text: string) => text.split(/[。！？!?\n]/).some(sentence =>
@@ -9,8 +9,9 @@ export const claimsRhinoFileDelivery = (text: string) => text.split(/[。！？!
 type Receipt = {
   objects?: Array<{ id?: string }>;
   committed?: boolean;
+  draft?: boolean;
   reusedCompletedReceipt?: boolean;
-  readback?: { verified?: boolean };
+  readback?: { verified?: boolean; objects?: Array<{ id?: string }> };
   files?: Array<{ format?: string; path?: string }>;
 };
 
@@ -22,7 +23,7 @@ export function rhinoInventoryIds(receipt: unknown) {
 
 /** A bare resume can finish the most recent user task. Only native receipts establish its pending file. */
 export function pendingRhinoDelivery(requests: ChatMessage[], history: ChatMessage[]) {
-  const task = requests.find(m => !resumesRhinoTask(m.content));
+  const task = requests.find(m => !resumesRhinoTask(m.content) && !requestsSavedRhinoFile(m.content));
   if (!task) return;
   const explicitExport = requestsRhino3dmExport(task.content);
   const readOnly = keepsRhinoGeometryUnchanged(task.content);
@@ -52,8 +53,15 @@ export function pendingRhinoDelivery(requests: ChatMessage[], history: ChatMessa
       }
       if (call.toolName === 'rhino_headless_export' && result?.readback?.verified === true
         && Array.isArray(result.files) && result.files.some(f => f?.format === '3dm' && f.path)) {
-        exported = true;
-        pendingIds = undefined;
+        if (result.draft === true) {
+          // A draft is delivered even after a lost write reply. Use the actual
+          // persisted inventory as the next turn's anchor, but keep the task open.
+          workspaceIds = rhinoInventoryIds(result.readback) ?? workspaceIds;
+          pendingIds = workspaceIds;
+        } else {
+          exported = true;
+          pendingIds = undefined;
+        }
       }
     }
   }

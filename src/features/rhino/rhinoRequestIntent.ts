@@ -57,6 +57,9 @@ export const resumesRhinoTask = (text: string) => /^(?:请\s*)?(?:继续(?:做|�
 
 export const requestsRhinoRefinement = (text: string) => /^(?:请\s*)?继续完善(?:一下|吧)?[！!。.]?$/.test(rhinoUserRequest(text));
 
+export const requestsSavedRhinoFile = (text: string) =>
+  /^(?:请\s*)?(?:把\s*)?(?:(?:给我|发我|发给我|导出|另存(?:为)?)\s*(?:(?:这(?:个|份)|当前|现在的|刚才的|最终的)\s*)?(?:Rhino\s*)?(?:模型文件|3[ＤD]模型文件|\.3dm(?:\s*文件)?)|(?:模型文件|\.3dm(?:\s*文件)?)\s*(?:给我|发给我|另存一份))(?:啊|吧|一下)?[！!。.]?$/i.test(rhinoUserRequest(text));
+
 export const forbidsRhinoExport = (text: string) => {
   const request = rhinoUserRequest(text);
   return /(?:不|不必|别)再?(?:导出|另存|交付|保存)/.test(request) || request.match(negatedRhinoClause)
@@ -67,7 +70,7 @@ export function isRhinoModelingContinuation(text: string) {
   const request = rhinoUserRequest(text);
   const openingClause = request.split(/[，。；！？,;!?\n]/, 1)[0];
   if (blocksRhinoModeling(request) || questionOrExplanation.test(openingClause)) return false;
-  if (shortContinuation.test(request) || resumesRhinoTask(request)) return true;
+  if (shortContinuation.test(request) || resumesRhinoTask(request) || requestsSavedRhinoFile(request)) return true;
   const positive = request.replace(negatedRhinoClause, ' ').trim();
   if (nonCadModel.test(positive)) return false;
   const referencesWork = previousWork.test(positive) && cadWork.test(positive);

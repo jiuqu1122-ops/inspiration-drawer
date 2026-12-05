@@ -213,7 +213,7 @@ it.each(['rejected', 'both parts present', 'replaced'])('requires a real replace
     async () => ({ context: '{}', documentName: 'test', exportModel, release: vi.fn() }));
   expect(last().status).toBe(outcome === 'replaced' ? 'completed' : 'error');
   expect(last().toolCalls.find(c => c.status === 'error')?.resultJson).toContain('would_empty_workspace');
-  expect(exportModel).toHaveBeenCalledTimes(outcome === 'replaced' ? 1 : 0);
+  expect(exportModel).toHaveBeenCalledExactlyOnceWith(outcome === 'replaced' ? undefined : 'draft');
 });
 
 it.each([
@@ -878,7 +878,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         const reason = { 'ten refs': '第 10 张起', 'unreadable third': '第 3 张', 'inline budget': '16 MiB', 'other canvas': '工作区', 'different objects': '对象清单不符' };
         expect(final.content).toContain(reason[mode as keyof typeof reason]);
         expect(h.requests).toHaveLength(0);
-        expect(actions).not.toContain('export');
+        expect(actions.includes('export')).toBe(['ten refs', 'unreadable third', 'inline budget'].includes(mode));
         return;
       }
       if (mode === 'unbound claim') {
@@ -897,17 +897,18 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       expect(JSON.parse(finish!.resultJson!).summary).not.toContain('本条成果附带');
       expect(final.content).not.toContain('本条成果附带');
       const reviewed = mode !== 'early finish';
-      const exporting = reviewed && mode !== 'review only' && mode !== 'already exported';
+      const exporting = mode !== 'review only' && mode !== 'already exported';
       expect(actions, final.content).toEqual(['context', 'inspect', 'preview', ...(reviewed ? ['revision'] : []), ...(exporting ? ['export'] : [])]);
       expect(final.toolCalls.some(c => c.toolName === 'rhino_headless_export' && c.resultJson?.includes(file.path)))
         .toBe(exporting && mode !== 'export failed');
       expect(final.status).toBe(reviewed && mode !== 'export failed' ? 'completed' : 'error');
-      if (exporting && mode !== 'export failed') expect(final.content).toContain(file.path);
+      if (exporting && mode !== 'export failed') expect(final.content).toContain(reviewed ? file.path : '3DM 工作稿');
       expect([...h.messages.values()].find(m => m.content === '继续')?.attachments).toEqual([]);
     });
 
   it.each(['named mouse', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
-    'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic'] as const)(
+    'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic',
+    'denied removal', 'lost write receipt', 'saved file only', 'unbound file request'] as const)(
     'routes literal 继续完善 within its original Home Chat workpiece (%s)', async mode => {
       const canvas = 'mouse-canvas';
       const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
@@ -928,8 +929,11 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
           case 'revision': return { headlessRevision: revision };
           case 'build':
             expect(args.arguments).toMatchObject({ operation: 'move', ids: [part.id] });
+            if (mode === 'lost write receipt') throw new Error('Rhino disconnected after dispatch');
             return { committed: true, operation: 'move', objects: [part] };
-          case 'export': return { readback: { verified: true, objects: [part] }, files: [{ format: '3dm', path: filePath }] };
+          case 'export':
+            if (['saved file only', 'review without edit', 'denied removal', 'lost write receipt'].includes(mode)) expect(args.arguments).toEqual({ draft: true });
+            return { readback: { verified: true, objects: [part] }, files: [{ format: '3dm', path: filePath }] };
           default: throw Error(args.tool);
         }
       });
@@ -939,7 +943,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, canvas),
       });
       const { id: conversationId } = await runtime.newConversation('原工作件');
-      const oldId = mode === 'independent chat' ? 'other-chat' : conversationId;
+      const oldId = mode === 'independent chat' || mode === 'unbound file request' ? 'other-chat' : conversationId;
       localStorage.setItem(`rhino-headless-workspace:${oldId}:${mode === 'different canvas' ? 'other' : canvas}`, workspace);
       h.messages.set('user-build', { id: 'user-build', conversationId: oldId, role: 'user', createdAt: 10, status: 'completed',
         content: mode === 'unnamed workpiece' ? '按图建模' : '调用 Rhino 9 帮我建模这个鼠标' + (mode === 'retain no export' ? '，不要导出。' : ''),
@@ -948,6 +952,12 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         content: '缺少验收证据。', attachments: [], toolCalls: [{ id: 'body', messageId: 'old-model', toolName: RHINO_HEADLESS_BUILD_TOOL,
           createdAt: 20, status: 'completed', argumentsJson: '{"operation":"loft"}',
           resultJson: JSON.stringify({ committed: true, operation: 'loft', objects: [part] }) }] });
+      if (mode === 'saved file only') {
+        h.messages.set('prior-file-request', { id: 'prior-file-request', conversationId, role: 'user', createdAt: 30,
+          status: 'completed', content: '给我模型文件啊', attachments: [], toolCalls: [] });
+        h.messages.set('prior-missed-file', { id: 'prior-missed-file', conversationId, role: 'assistant', createdAt: 40,
+          status: 'error', content: '没有可确认交付的文件', attachments: [], toolCalls: [] });
+      }
       if (mode === 'neutral retry' || mode === 'review only' || mode === 'new topic') {
         h.messages.set('follow-up', { id: 'follow-up', conversationId, role: 'user', createdAt: 30, status: 'completed',
           content: mode === 'neutral retry' ? '继续完善' : mode === 'review only' ? '只复核刚才的模型，不要导出。' : '帮我润色邮件',
@@ -957,9 +967,12 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
           status: 'completed', content: '桌面另存好了。', attachments: [], toolCalls: [{ id: 'external', messageId: 'misrouted',
             toolName: 'local_project', status: 'completed', createdAt: 40, argumentsJson: '{}', resultJson: '{"path":"Desktop/other.3dm"}' }] });
       }
-      const separate = mode === 'independent chat' || mode === 'new topic';
+      const separate = mode === 'independent chat' || mode === 'new topic' || mode === 'unbound file request';
       const write = call('edit', { operation: 'move', ids: [part.id], x: 1, y: 0, z: 0 }, RHINO_HEADLESS_BUILD_TOOL);
       if (separate) h.replies.push(text('请说明要完善的内容。'));
+      else if (mode === 'denied removal') h.replies.push(call('inspect', {}, 'rhino_native_headless_inspect'),
+        call('capture', {}, view), improve(), call('remove', { operation: 'remove', ids: [part.id] }, RHINO_HEADLESS_BUILD_TOOL));
+      else if (mode === 'lost write receipt') h.replies.push(call('capture', {}, view), improve(), write);
       else if (mode === 'review only') h.replies.push(write);
       else {
         h.replies.push(call('inspect', {}, 'rhino_native_headless_inspect'), call('capture', {}, view));
@@ -967,10 +980,29 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         h.replies.push(pass());
       }
       h.replies.push(call('finish', { summary: '请查看本条成果附带的 Rhino .3dm。' }, 'finish_task'));
-      await runtime.sendMessage(mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
+      await runtime.sendMessage(mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
+        : mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
         [], undefined, undefined, undefined, 'desktop', conversationId);
       const final = last();
-      if (separate) {
+      if (mode === 'saved file only') {
+        expect(h.requests).toHaveLength(0);
+        expect(actions).toEqual(['context', 'export']);
+        expect(final.status).toBe('completed');
+        expect(final.toolCalls).toContainEqual(expect.objectContaining({ toolName: 'rhino_headless_export',
+          status: 'completed', resultJson: expect.stringContaining(filePath) }));
+      } else if (mode === 'lost write receipt') {
+        expect(actions).toEqual(['context', 'preview', 'revision', 'build', 'export']);
+        expect(final.content).toContain('无法确认');
+        expect(final.content).toContain('3DM 工作稿');
+        expect(final.status).toBe('error');
+      } else if (mode === 'denied removal') {
+        expect(actions).toEqual(['context', 'inspect', 'preview', 'revision', 'export']);
+        expect(final.content).toContain('此操作未执行');
+        expect(final.content).toContain('3DM 工作稿');
+        expect(final.status).toBe('error');
+        const rejected = final.toolCalls.find(c => c.toolName === RHINO_HEADLESS_BUILD_TOOL);
+        expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ dispatched: false, documentChanged: false, reason: 'removal_not_authorized' });
+      } else if (separate) {
         expect(actions).toEqual([]);
         expect(h.requests[0].tools.some((t: {function: {name: string}}) => t.function.name === RHINO_HEADLESS_BUILD_TOOL)).toBe(false);
       } else if (mode === 'empty workpiece' || mode === 'replaced workpiece' || mode === 'different canvas') {
@@ -990,7 +1022,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
           expect(final.content.includes(filePath)).toBe(exportActions.length > 0);
         } else {
           expect(actions).not.toContain('build');
-          expect(actions).not.toContain('export');
+          expect(actions.includes('export')).toBe(mode === 'review without edit');
           expect(final.status).toBe('error');
           expect(final.content).toMatch(mode === 'review only' ? /复评|复核/ : /几何修改/);
         }
@@ -1147,13 +1179,13 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     expect(prepareCanvasRhinoTurn).toHaveBeenLastCalledWith(conversationId, recovery, { requestedMajor: 9, useExistingWorkspace: true });
     const invocations = kernelCalls.mock.calls.map(([args]) => args);
     expect(invocations.map(args => args.tool), last().content)
-      .toEqual(['context', 'build', 'context', 'preview', 'preview', 'revision', 'export']);
+      .toEqual(['context', 'build', 'export', 'context', 'preview', 'preview', 'revision', 'export']);
     expect(invocations.every(args => args.conversationId === conversationId && args.workspaceId === invocations[0].workspaceId)).toBe(true);
-    expect(invocations[2].requestedMajor).toBe(9);
+    expect(invocations[3].requestedMajor).toBe(9);
     expect(createVisionAttachmentResolver.mock.calls).toEqual([[{ prepareRemoteReferences: true }], [{ prepareRemoteReferences: true }]]);
     expect(prepareImage.mock.calls.filter(([command]) => command === 'cache_web_image')).toHaveLength(2);
     expect(last()).toMatchObject({ status: verdict === 'complete' ? 'completed' : 'error', conversationId });
-    if (verdict === 'needs_improvement') expect(last().content).toContain('已另存当前可重读的 3DM 草稿');
+    if (verdict === 'needs_improvement') expect(last().content).toContain('3DM 工作稿');
     const resumedCalls = last().toolCalls;
     expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: view, resultJson: expect.stringContaining('"viewportImageCount":1') }));
     expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: quality, resultJson: expect.stringContaining(`${last().id}:rhino-workspace`) }));
@@ -1298,7 +1330,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   await runtime.sendMessage('调用rhino9帮我建模这个拉链', [reference]);
   expect(executed.mock.calls.map(([name]) => name)).toEqual(reviewed ? [build, build, view] : [build, build]);
   expect(last().status, last().content).toBe(reviewed ? 'completed' : 'error');
-  expect(exportModel).toHaveBeenCalledTimes(reviewed ? 1 : 0);
+  expect(exportModel).toHaveBeenCalledExactlyOnceWith(reviewed ? undefined : 'draft');
  });
  it('binds the coarse review and the fresh post-refinement review to different verified write receipts', async () => {
   const coarsePixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABBklEQVR4nO3RsQmAMAAAwYzhovaOLAjWWUELCfgHP8DDjfO6tbCx/CAeAADtAABoBwBAOwAA2gEA0A4AgHYvALb90MMAAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgH4I8A+iIAANoBANAOAIB2AAC0AwCgHQAA7QAsbgI6fBXRz6JLwQAAAABJRU5ErkJggg==';
