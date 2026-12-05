@@ -124,6 +124,22 @@ function differenceWithoutResult(call: ChatToolCall) {
     && /operation produced no usable solids|差集未返回实体/.test(String(r.error));
 }
 
+function conflictingPreservation(call: ChatToolCall) {
+  const r = receipt(call);
+  return correctionTool(call) === headless && (r.reason === 'conflicting_preserve_ids'
+    || r.error === 'preserveIds must be distinct and disjoint from all consumed IDs.');
+}
+
+function preparesSeparateCutter(call: ChatToolCall, later: ChatToolCall[], candidate?: ChatToolCall) {
+  if (!candidate || !conflictingPreservation(call) || headlessGeometryRepairExhausted(later, headless)) return false;
+  const inspected = later.findIndex(item => item.toolName === inspectHeadless && item.status === 'completed'
+    && !receipt(item).error && !receipt(item).reusedCompletedReceipt && Array.isArray(receipt(item).objects));
+  const args = argsOf(candidate);
+  return inspected >= 0 && later.slice(inspected + 1).filter(item => item.toolName === headless && item.status === 'completed' && receipt(item).committed === true && !receipt(item).reusedCompletedReceipt).length < 4
+    && candidate.toolName === headless && ['box','cylinder','sphere','extrude','loft','revolve'].includes(String(args.operation))
+    && (!Array.isArray(args.ids) || args.ids.length === 0);
+}
+
 function missingHeadlessObject(call: ChatToolCall) {
   if (correctionTool(call) !== headless) return false;
   const match = /^Object ([\da-f-]+) does not exist\. Inspect current geometry\.$/i.exec(String(receipt(call).error));
@@ -271,16 +287,20 @@ export function headlessReviewCheckpoint(turn: DshRhinoTurn) {
   if (calls.some(c => ['pending','running','awaiting-approval','declined','cancelled'].includes(c.status))
     || calls.some(c => c.status === 'error' && !isRhino(c.toolName) && c.toolName !== 'finish_task')
     || writeBlocker(turn, calls)) return;
-  const write = reviewRevision(turn, calls)?.write;
-  if (!write || write.toolName !== headless) return;
-  const objects = receipt(write).objects;
+  const revision = reviewRevision(turn, calls);
+  const write = revision?.write;
+  if (!revision || (write && write.toolName !== headless) || !getRhinoNativeTool(headless,turn.conversationId)) return;
+  const inventory = write || [...calls].reverse().find(call => call.toolName === inspectHeadless && call.status === 'completed'
+    && !receipt(call).error && !receipt(call).reusedCompletedReceipt);
+  const objects = inventory && receipt(inventory).objects;
   if (!Array.isArray(objects) || !objects.length || !objects.every(p => guid(record(p).id))
     || new Set(objects.map(p => p.id.toLowerCase())).size !== objects.length) return;
-  const after = calls.slice(calls.indexOf(write) + 1);
-  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName) && !guardReceipt(c));
+  const after = write ? calls.slice(calls.indexOf(write) + 1) : calls;
   const assessment = reviewAfter(turn, calls, write);
+  const view = [...after].reverse().find(c => isRhinoViewportObservationTool(c.toolName) && !guardReceipt(c)
+    && (!assessment || c.id === turn.referenceReview?.viewportCallId));
   const exhausted = getRhinoVisualFidelityAssessmentState(calls).exhausted;
-  return { write, objects, assessment, exhausted,
+  return { write, revisionId: revision.id, objects, assessment, exhausted,
     viewport: view && freshView(view, 0) ? view : undefined,
     recapture: !!view && after.slice(after.indexOf(view) + 1).some(c => c.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL && guardReceipt(c)) };
 }
@@ -562,12 +582,14 @@ export function pendingRhinoModelRepair(turn: DshRhinoTurn) {
     return { failedCallId: failed.id, nextTools: [failed.toolName], instruction: step.reason +
       ' 已回读同一文档。' + guidance + '需要进一步检查时，使用只读工具。提交修正脚本时，把必要测量、临时几何验证和实际修正放在同一脚本中，保留已经通过的部件。' };
   }
-  if (!missingHeadlessObject(failed) || headlessGeometryRepairExhausted(calls,headless)) return;
+  if ((!missingHeadlessObject(failed) && !conflictingPreservation(failed)) || headlessGeometryRepairExhausted(calls,headless)) return;
   const inventory = calls.slice(index + 1).reverse().find(c => c.toolName === inspectHeadless && c.status === 'completed'
     && !receipt(c).reusedCompletedReceipt && !receipt(c).error && Array.isArray(receipt(c).objects));
   const objects = inventory && receipt(inventory).objects;
   if (!Array.isArray(objects) || !objects.length || !objects.every(o => guid(record(o).id))) return;
   const ids = objects.map(o => ({ name: record(o).name, id: record(o).id }));
+  if (conflictingPreservation(failed)) return { failedCallId: failed.id, nextTools: [headless], instruction:
+    'The rejected cut changed no geometry. Use the inspected inventory below. Keep the intended visible part as an independent part, construct a separate cutter, then complete the original cut. Preserve unrelated parts. ' + JSON.stringify({failed:argsOf(failed),objects:ids}) };
   return { failedCallId: failed.id, nextTools: [headless], instruction:
     '上次引用的对象不存在，模型未改变。请用刚回读的零件名称匹配主体与刀具，逐字复制对应 ID，重新提交同名操作。preserveIds 仅列需保留的其他独立零件，与消耗的 ids 互斥。当前零件：' + JSON.stringify(ids) };
 }
@@ -608,6 +630,7 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
         if (candidate?.toolName === headless && (latest || !isUnchangedRhinoFailureReplay(call, name, argsOf(candidate)))) continue;
         return String(r.error);
       }
+      if (preparesSeparateCutter(call, calls.slice(index + 1), candidate)) continue;
       const corrected = calls.slice(index + 1).some(c => c.status === 'completed' && !receipt(c).reusedCompletedReceipt && matchesCorrection(call, c));
       if (corrected) continue;
       if (candidate && matchesCorrection(call, candidate)) {
@@ -717,6 +740,10 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
     if (revision || turn.resumedRevisionId) {
       // An isolated initial assembly can span multiple verified headless writes.
       // Live documents and changes after the first visual verdict retain revision-by-revision review.
+      const repairingCut = name === headless && prior.some((failed,index) => conflictingPreservation(failed)
+        && !prior.slice(index+1).some(item => item.status === 'completed' && matchesCorrection(failed,item))
+        && (matchesCorrection(failed,call) || preparesSeparateCutter(failed,prior.slice(index+1),call)));
+      if (repairingCut) return allowed;
       const assemblingHeadless = name === headless && revision?.toolName === headless && !turn.resumedRevisionId
         && !prior.some(call => call.toolName === internalReview && call.status === 'completed');
       if (assemblingHeadless) return allowed;
@@ -752,9 +779,15 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
       : isRhinoReadTool(name) || !!getRhinoNativeTool(name,turn.conversationId)),
   });
   const correction = correctionTool(call);
+  if (conflictingPreservation(call)) return advise('The operation changed no geometry. Inspect the current IDs and bounds. Keep the intended visible part outside consumed ids, create a separate cutter if needed, then complete the corrected operation under the original part name. Preserve all other parts.', [inspectHeadless, headless]);
   if (missingHeadlessObject(call)) return advise('该操作没有写入。先读取当前工作件清单，再逐字复制同名零件的完整 ID 修正操作。', [inspectHeadless]);
   if (correction === headless && r.reason === 'removal_not_authorized') return advise(String(r.instruction), [inspectHeadless, headless]);
   if (correction === headless && r.reason === 'would_empty_workspace') return advise(String(r.instruction), [headless, 'rhino_native_headless_inspect']);
+  if (call.toolName === headless && call.status === 'completed' && r.committed === true) {
+    const unresolvedCut = prior.find((failed,index) => conflictingPreservation(failed)
+      && !prior.slice(index+1).some(item => item.status === 'completed' && matchesCorrection(failed,item)));
+    if (unresolvedCut) return advise('The separate cutter is ready. Complete the corrected original operation before requesting another visual review. Original operation: ' + JSON.stringify(argsOf(unresolvedCut)), [headless]);
+  }
   if (correction) return advise(`Read the local rejection and correct the indicated arguments once. Preserve completed work. ${r.error || geometryFailureSummary(r)}`,[correction]);
   if (call.status === 'error' || r.isError || isRhinoUnconfirmedWriteFailure(call)) {
     if (readOnly(turn,call.toolName)) return advise('Report the failed read and its diagnostic; it supplies no evidence of completion.',[]);

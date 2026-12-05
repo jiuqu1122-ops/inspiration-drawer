@@ -117,6 +117,14 @@ it('completes after changing construction following an edit rejected until the c
   expect(delivery.readback).toMatchObject({verified:true});
 });
 
+it('retains the accepted review viewport after an extra unaccepted capture',async () => {
+  const f = fixture([write('body'),tool(view),verdict(false),tool(view),verdict(true),finish(),
+    write('local correction'),tool(view),verdict(true),final]);
+  await f.send();
+  expect(f.last().status,f.last().content).toBe('completed');
+  expect(f.kernel.filter(name => name === 'build')).toHaveLength(2);
+});
+
 it('captures the last edit before accepting a fresh review',async () => {
   const f = fixture([write('底壳'),tool(view),verdict(false),write('侧键'),truncated,tool(view),verdict(true),final]);
   await f.send();

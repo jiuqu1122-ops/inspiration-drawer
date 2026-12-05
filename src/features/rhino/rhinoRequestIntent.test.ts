@@ -1,4 +1,4 @@
-import { headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
+import { acceptsCurrentRhinoResult, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
@@ -210,4 +210,16 @@ it('retains a modeling continuation when delivery follows in another clause', ()
   expect(requestsRhinoRefinement(request)).toBe(true);
   expect(isRhinoModelingContinuation(request)).toBe(true);
   expect(requestsRhinoRefinement('\u7ee7\u7eed\u5b8c\u5584\u68c0\u67e5\u62a5\u544a\uff0c\u53ea\u7ed9\u5efa\u8bae')).toBe(false);
+});
+
+it.each([
+ ['\u8fd9\u4e2a\u7a0b\u5ea6\u53ef\u4ee5\u4e86',true],
+ ['\u505a\u5230\u7c7b\u4f3c\u8fd9\u6837\u5c31\u53ef\u4ee5\u4e86',true],
+ ['\u76f4\u63a5\u7ed9\u6211\u5f53\u524d\u7ed3\u679c',true],
+ ['\u5dee\u4e0d\u591a\u4e86\uff0c\u4ea4\u4ed8\u5427',true],
+ ['\u8fd9\u6837\u53ef\u4ee5\u4e86\uff0c\u4f46\u8fd8\u8981\u628a\u76f4\u5f84\u6539\u6210 20mm',false],
+ ['\u5982\u679c\u7528\u6237\u8bf4\u8fd9\u6837\u5c31\u884c\u5462',false],
+ ['\u8fd9\u6837\u5c31\u884c\u5417?',false],
+] as const)('recognizes an actual current-result acceptance %s',(request,expected)=>{
+ expect(acceptsCurrentRhinoResult(request)).toBe(expected);
 });

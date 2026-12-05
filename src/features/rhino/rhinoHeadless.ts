@@ -26,7 +26,7 @@ export function uncutRhinoDraftSummary(calls: ChatToolCall[], readback: unknown)
 }
 
 export class RhinoHeadlessGeometryError extends RhinoNativeArgumentError {
-  constructor(message: string, readonly dispatched = true, readonly reason?: 'removal_not_authorized' | 'ineffective_transform') { super(message); }
+  constructor(message: string, readonly dispatched = true, readonly reason?: 'removal_not_authorized' | 'ineffective_transform' | 'conflicting_preserve_ids') { super(message); }
 }
 
 const xyz = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
@@ -116,7 +116,7 @@ type Capability = typeof geometryOptions[keyof typeof geometryOptions];
 type ActiveTarget = Target & {
   capabilities: ReadonlySet<Capability>; protectRemove: boolean; forbidRemove: boolean; removableSoleId?: string;
   committedIds?: string[]; inventoryChanged?: boolean; needsCommitForExport: boolean;
-  preview?: { id: string; revision?: string };
+  preview?: { id: string; revision?: string; sameRevisionIds?: string[] };
 };
 const active = new Map<string, ActiveTarget>();
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -184,7 +184,7 @@ export async function verifyHeadlessReviewRevision(conversationId: string, viewp
   const id = receipt?.headlessPreviewId;
   if (id === undefined && !target) return;
   const preview = target?.preview;
-  if (!target || !preview?.revision || id !== preview.id || receipt?.source !== 'rhino' || receipt.documentId !== 0) throw new Error(stalePreview);
+  if (!target || !preview?.revision || (id !== preview.id && (typeof id !== 'string' || !preview.sameRevisionIds?.includes(id))) || receipt?.source !== 'rhino' || receipt.documentId !== 0) throw new Error(stalePreview);
   assertCurrentTarget(conversationId, target);
   let onAbort: (() => void) | undefined;
   try {
@@ -230,7 +230,7 @@ export async function prepareBackgroundRhinoTurn(conversationId: string, canvasI
     const existingObjects = ids && new Set(ids).size === ids.length ? ids : undefined;
     const continuing = useExistingWorkspace || !!existingObjects;
     const target: ActiveTarget = { ...workspace, protectRemove: protectRemove || (continuing && !allowEmptyResult),
-      forbidRemove: continuing && (forbidsRhinoRemoval(request) || !requestsRhinoRemoval(request)), removableSoleId,
+      forbidRemove: continuing && (forbidsRhinoRemoval(request) || (!requestsRhinoRemoval(request) && !requiresRhinoContinuationWrite(request))), removableSoleId,
       capabilities: geometryCapabilities(context.capabilities), committedIds: existingObjects,
       needsCommitForExport: !!existingObjects && requiresRhinoContinuationWrite(request) };
     active.set(conversationId, target);
@@ -285,11 +285,20 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
       return result;
     }
     case RHINO_HEADLESS_BUILD_TOOL: {
+      if (Array.isArray(args.preserveIds)) {
+        const preserved = args.preserveIds.filter((id): id is string => typeof id === 'string').map(id => id.toLowerCase());
+        const consumed = new Set(Array.isArray(args.ids) ? args.ids.filter((id): id is string => typeof id === 'string').map(id => id.toLowerCase()) : []);
+        if (new Set(preserved).size !== preserved.length || preserved.some(id => consumed.has(id))) {
+          throw new RhinoHeadlessGeometryError('保留清单与切除对象重叠，或含重复对象。本次没有改动模型。请重读零件清单，保留独立部件，必要时先创建独立刀具再完成切除。', false, 'conflicting_preserve_ids');
+        }
+      }
       if ((args.operation === 'move' && Array.isArray(args.vector) && args.vector.length === 3 && args.vector.every(v => v === 0))
         || (args.operation === 'rotate' && typeof args.angleDegrees === 'number' && args.angleDegrees % 360 === 0)) {
         throw new RhinoHeadlessGeometryError('这次变换会保持几何原样。请按评审意见提交实际形变；读取现状可用只读检查工具。', false, 'ineffective_transform');
       }
-      if (args.operation === 'remove' && target.forbidRemove)
+      const removesWholeModel = target.protectRemove && !target.removableSoleId && Array.isArray(args.ids)
+        && target.committedIds?.every(id => (args.ids as unknown[]).some(candidate => typeof candidate === 'string' && candidate.toLowerCase() === id));
+      if (args.operation === 'remove' && (target.forbidRemove || removesWholeModel))
         throw new RhinoHeadlessGeometryError('本轮未授权删除这些 Rhino 对象，此操作未执行。', false, 'removal_not_authorized');
       // Old kernels silently ignore unknown JSON keys. Never send a request whose semantics they cannot honor.
       for (const [field, flag] of Object.entries(geometryOptions)) {
@@ -328,6 +337,7 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
       }
     }
     case RHINO_REFERENCE_REVIEW_TOOL: {
+      const previous = target.preview;
       const preview: NonNullable<ActiveTarget['preview']> = { id: crypto.randomUUID() };
       target.preview = preview;
       const result = await call(conversationId, target, 'preview');
@@ -340,6 +350,9 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
       const observation = rhinoToolObservation(name, [{ type: 'image', mimeType: 'image/png', data: typeof result.data === 'string' ? result.data : undefined }], 0);
       if (!observation.viewportImageCount) throw new Error('后台 Rhino 未返回有效的四视图图像，请重新取景。');
       preview.revision = result.headlessRevision;
+      if (previous?.revision === preview.revision) {
+        preview.sameRevisionIds = [previous.id, ...(previous.sameRevisionIds || [])].slice(0, 64);
+      }
       return { ...observation, previewDisplayMode: 'opaque-shaded-geometry', headlessPreviewId: preview.id };
     }
     default: throw new Error('当前后台 Rhino 没有开放这个工具。');

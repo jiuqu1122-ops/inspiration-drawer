@@ -93,7 +93,7 @@ export function headlessGeometryRepairExhausted(calls: ChatToolCall[], toolName:
   return consecutive >= 2 || total >= 6;
 }
 
-export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' | 'ineffective_transform' }, args: Record<string, unknown>) => ({
+export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' | 'ineffective_transform' | 'conflicting_preserve_ids' }, args: Record<string, unknown>) => ({
   kind: RHINO_HEADLESS_GEOMETRY_REJECTION,
   correctionTool: toolName,
   operation: typeof args.operation === 'string' ? args.operation.slice(0, 50) : undefined,
@@ -101,7 +101,9 @@ export const headlessGeometryRejection = (toolName: string, error: Error & { dis
   error: error.message,
   dispatched: error.dispatched,
   documentChanged: false,
-  ...(!error.dispatched && error.reason === 'ineffective_transform' ? {
+  ...(!error.dispatched && error.reason === 'conflicting_preserve_ids' ? {
+    reason: error.reason, instruction: error.message,
+  } : !error.dispatched && error.reason === 'ineffective_transform' ? {
     reason: error.reason, instruction: error.message,
   } : args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
     reason: 'removal_not_authorized',

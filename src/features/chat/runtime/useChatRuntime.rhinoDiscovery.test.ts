@@ -995,7 +995,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
 
   it.each(['named mouse', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
     'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic',
-    'denied removal', 'lost write receipt', 'saved file only', 'unbound file request'] as const)(
+    'denied removal', 'lost write receipt', 'saved file only', 'accepted current', 'unbound file request'] as const)(
     'routes literal 继续完善 within its original Home Chat workpiece (%s)', async mode => {
       const canvas = 'mouse-canvas';
       const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
@@ -1067,11 +1067,17 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         h.replies.push(pass());
       }
       h.replies.push(call('finish', { summary: '请查看本条成果附带的 Rhino .3dm。' }, 'finish_task'));
-      await runtime.sendMessage(mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
+      await runtime.sendMessage(mode === 'accepted current' ? '\u8fd9\u4e2a\u7a0b\u5ea6\u53ef\u4ee5\u4e86\uff0c\u76f4\u63a5\u63d0\u4ea4\u5f53\u524d\u7ed3\u679c' : mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
         : mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
         [], undefined, undefined, undefined, 'desktop', conversationId);
       const final = last();
-      if (mode === 'saved file only') {
+      if (mode === 'accepted current') {
+        expect(h.requests).toHaveLength(0);
+        expect(actions).toEqual(['context','export']);
+        expect(final.status).toBe('completed');
+        const exported=final.toolCalls.find(c=>c.toolName==='rhino_headless_export');
+        expect(JSON.parse(exported!.resultJson!)).toMatchObject({acceptedByUser:true,readback:{verified:true}});
+      } else if (mode === 'saved file only') {
         expect(h.requests).toHaveLength(0);
         expect(actions).toEqual(['context', 'export']);
         expect(final.status).toBe('completed');
@@ -1376,7 +1382,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模，加强筋和外壳一体，机械按键是嵌入件并需要贯穿孔。', [reference], undefined, undefined, undefined, 'rhino');
   expect(JSON.stringify(h.requests[0].messages)).toContain('plan how the relevant parts meet before choosing a construction method');
   expect(JSON.stringify(h.requests[0].messages)).toContain('Boolean difference if suitable');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('two overlapping objects fail that check');
+  expect(JSON.stringify(h.requests[3].messages)).toContain('valid continuous geometry incorporating the feature');
   expect(JSON.stringify(h.requests[3].messages)).toContain('section or mating-part evidence');
   expect(JSON.stringify(h.requests[3].messages)).toContain('leave that part separate');
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, python, view]);

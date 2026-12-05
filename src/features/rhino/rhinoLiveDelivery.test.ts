@@ -14,6 +14,7 @@ describe('bound live document delivery', () => {
   });
   const target = {instanceId:'test-instance',documentId:17};
   it.each([
+    ['\u8fd9\u4e2a\u7a0b\u5ea6\u53ef\u4ee5\u4e86\uff0c\u76f4\u63a5\u63d0\u4ea4\u5f53\u524d\u7ed3\u679c','copy'],
     ["请继续完善这个盒子。读回工作稿后看到四个锁扣顶部距盖底还差 0.5 毫米，密封圈上下也有间隙。请把锁扣与盖沿的连接、密封圈与盒口的配合做好，保留现有透明材质和 174×100×116 毫米外廓。请将完整装配框入斜视图，再对照这张原图检查。", 'continue'],
     ["请修改现有盒子模型，把锁扣接到盖沿，再检查尺寸。", 'continue'],
     ["请继续完善这份检查报告。", undefined],

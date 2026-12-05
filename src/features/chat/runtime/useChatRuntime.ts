@@ -54,7 +54,7 @@ import { GEOMETRY_PREFLIGHT_REJECTION,RhinoGeometryPreflightError,SAFE_PROFILE_T
 import {
   declinesRhinoReference, forbidsRhinoExport, requestsRhinoRefinement, resumesRhinoTask, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isRhinoDocumentWriteRequest,
   isRhinoGeometryOnlyRequest, isRhinoModelingContinuation, keepsRhinoGeometryUnchanged, namesRhinoTarget, requestedRhinoMajor, requestsRhino3dmExport,
-  requestsRhinoModelingReference, requestsRhinoReferenceInspection, requestsSavedRhinoFile, requiresRhinoContinuationWrite, rhinoModelingSegment, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation,
+  acceptsCurrentRhinoResult, requestsRhinoModelingReference, requestsRhinoReferenceInspection, requestsSavedRhinoFile, requiresRhinoContinuationWrite, rhinoModelingSegment, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation,
 } from '../../rhino/rhinoRequestIntent';
 import { connectDesignMemoryEvents,designMemory } from '../../designMemory/storage';
 import { beginChatDesignSummaryMemory,completeChatDesignSummaryMemory,designMemoryProjectId,rememberExplicitChatDesign } from '../../designMemory/sources';
@@ -497,6 +497,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     exportExisting?: boolean;
     exportExistingDraft?: boolean;
     deliverSavedModel?: boolean;
+    acceptedCurrentResult?: boolean;
     scopeText?: string;
     exportModel?: (mode?: 'draft') => Promise<Record<string, unknown>>;
     release: () => void;
@@ -695,9 +696,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       return result.dispatched !== false && result.documentChanged !== false;
     });
     const directDelivery = message?.status === 'streaming' && turn.deliverSavedModel;
-    const draft = directDelivery
+    const draft = directDelivery && !turn.acceptedCurrentResult
       || message?.status === 'error' && (saved || writeMayHaveRun || (!empty && turn.exportExistingDraft));
-    const shouldExport = !!turn.exportModel && (draft || message?.status === 'completed' && (lastBuild || turn.exportExisting));
+    const shouldExport = !!turn.exportModel && (directDelivery || draft || message?.status === 'completed' && (lastBuild || turn.exportExisting));
     let failureStage = '3DM 导出或重读未完成';
     try {
       if (shouldExport && turn.exportModel) {
@@ -723,7 +724,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           files: [{ ...modelFile, name: 'Rhino 工作稿.3dm' }],
           warnings: [directDelivery ? 'Rhino 最后保存的版本，已通过 3DM 文件重读。'
             : '工作稿来自 Rhino 最后保存的版本，已通过 3DM 文件重读。建模要求仍待完成。'],
-        } : exported;
+        } : turn.acceptedCurrentResult ? { ...exported, acceptedByUser: true } : exported;
         const now = Date.now();
         const fileCall: ChatToolCall = {
           id: createChatId('rhino-export'), messageId, toolName: RHINO_HEADLESS_EXPORT_TOOL,
@@ -3245,7 +3246,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         const state = () => rhino.headlessReviewCheckpoint(rhinoTurn());
         let checkpoint = state();
-        if (!checkpoint || checkpoint.assessment?.status === 'complete' && !interruption) return false;
+        if (!checkpoint || (!canRefine && checkpoint.assessment) || checkpoint.assessment?.status === 'complete' && !interruption) return false;
         const viewTool = tools.find(t => isRhinoViewportObservationTool(t.function.name))?.function.name;
         const original = [...messages].reverse().find(m => m.role === 'user');
         let diagnostic = interruption ? visibleChatRequestError(interruption) : '';
@@ -3265,7 +3266,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const plan = planRhinoFollowThrough(checkpoint, capture, viewTool,
             canRefine && offered.has(RHINO_HEADLESS_BUILD_TOOL), original);
           if (!plan) break;
-          const stepKey = checkpoint.write.id + ':' + plan.names.join(',');
+          const stepKey = checkpoint.revisionId + ':' + plan.names.join(',');
           if (requestedSteps.has(stepKey)) break;
           requestedSteps.add(stepKey);
           requestId = createChatId('dsh-turn');
@@ -3672,7 +3673,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       toolCalls: [],
     }, now + 1);
     let existingMessages = getConversationMessages(conversationId);
-    const savedFileRequest = requestsSavedRhinoFile(userMessage.content);
+    const acceptedCurrentResult = imageAttachments(userMessage).length === 0 && acceptsCurrentRhinoResult(userMessage.content);
+    const savedFileRequest = requestsSavedRhinoFile(userMessage.content) || acceptedCurrentResult;
     const rhinoFollowUp = resumesRhinoTask(userMessage.content) || requestsRhinoRefinement(userMessage.content) || savedFileRequest;
     if (existingMessages.length === 0 || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
       try {
@@ -3900,7 +3902,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             messageId: assistantMessage.id, panelDraft: Boolean(preparePanelDraft), allowEmptyResult: target.allowEmptyResult,
             resumedRevisionId: target.hasExistingRevision ? `${assistantMessage.id}:rhino-workspace` : undefined,
             scopeText, exportExisting: target.hasExistingRevision && (explicitExport || pendingDelivery?.exportExisting),
-            deliverSavedModel,
+            deliverSavedModel, acceptedCurrentResult,
             exportExistingDraft: target.hasExistingRevision && (explicitExport || !!pendingDelivery?.exportExisting
               || requiresRhinoContinuationWrite(userMessage.content)),
             exportModel: forbidsRhinoExport(userMessage.content) || inheritedExportForbidden || pendingDelivery?.allowExport === false ? undefined : target.exportModel,

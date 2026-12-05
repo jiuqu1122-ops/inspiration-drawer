@@ -108,6 +108,21 @@ describe('headless inspect, four-view sheet and reference assessment', () => {
     expect(final([initial,dispatched,changed,image,review.call],accepted).canClaimCompleted).toBe(false);
   });
 
+  it('allows a measured, additive cutter repair after conflicting preservation and keeps the original cut pending', () => {
+    const failed = call(build,{operation:'difference',name:'Body seat',ids:[component,output],preserveIds:[output]},'error',{
+      kind:'rhino_headless_geometry_rejection',documentChanged:false,dispatched:false,reason:'conflicting_preserve_ids',error:'Conflict',
+    });
+    const candidate = call(build,{operation:'loft',name:'separate cutter'});
+    const local = {...flags,hasReferenceImage:false};
+    expect(guard([failed],candidate,local).allow).toBe(false);
+    expect(guard([failed,readInventory()],candidate,local).allow).toBe(true);
+    expect(guard([failed,readInventory()],call(build,{operation:'remove',ids:[component]}),local).allow).toBe(false);
+    const cutter = call(build,{operation:'loft',name:'separate cutter'},'completed',{committed:true,operation:'loft',objects:[{...objects[0],name:'separate cutter'}]});
+    expect(final([failed,readInventory(),cutter],local).canClaimCompleted).toBe(false);
+    expect(guard([failed,readInventory(),cutter],call(build,{operation:'difference',name:'Body seat',ids:[component,doc],preserveIds:[output]}),flags).allow).toBe(true);
+    expect(guard([failed,readInventory(),cutter],call(build,{operation:'difference',name:'Body seat',ids:[component,doc],preserveIds:[output]}),local).allow).toBe(true);
+  });
+
   it('uses the inspected inventory to correct a mixed-up object ID before reviewing or finishing', () => {
     const missing = call(build,{operation:'difference',ids:[output],name:'Body'},'error',{
       kind:'rhino_headless_geometry_rejection',documentChanged:false,error:'Object '+output+' does not exist. Inspect current geometry.',

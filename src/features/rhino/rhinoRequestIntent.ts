@@ -69,11 +69,21 @@ export const forbidsRhinoExport = (text: string) => {
     ?.some(clause => /导出|另存|交付|保存|\b(?:export|save|deliver)\b/i.test(clause)) === true;
 };
 
+/** The user may approve a useful current model before the automatic refinement limit. */
+export function acceptsCurrentRhinoResult(text: string) {
+  const request = rhinoUserRequest(text);
+  if (/[?\uFF1F]|\u5982\u679c|\u5047\u5982|\u7528\u6237\u8bf4|\u600E\u4E48|\u5982\u4F55|\u8FD8\u4E0D\u884C|\u4E0D\u53EF\u4EE5|\u4E0D\u6EE1\u610F|\b(?:if|how|not good|not enough)\b/i.test(request)) return false;
+  const acceptance = /(?:\u5C31\u8FD9\u6837|\u5148\u8FD9\u6837|\u5DEE\u4E0D\u591A)(?:\u5C31)?(?:\u884C|\u53EF\u4EE5|\u591F)?|(?:\u5F53\u524D|\u73B0\u5728|\u8FD9\u4E2A\u7A0B\u5EA6|\u8FD9\u4E2A\u6548\u679C|\u8FD9\u6837|\u7C7B\u4F3C\u8FD9\u6837|\u50CF\u8FD9\u6837).{0,12}(?:\u53EF\u4EE5\u4E86|\u5C31\u53EF\u4EE5|\u5C31\u884C|\u591F\u4E86|\u6EE1\u610F)|(?:\u4E0D\u7528|\u4E0D\u8981|\u4E0D\u518D|\u65E0\u9700)\u518D?(?:\u4F18\u5316|\u5B8C\u5584).{0,12}(?:\u63D0\u4EA4|\u4EA4\u4ED8|\u5BFC\u51FA|\u7ED9\u6211)|\u76F4\u63A5.{0,5}(?:\u63D0\u4EA4|\u4EA4\u4ED8|\u7ED9\u6211).{0,8}(?:\u5F53\u524D|\u73B0\u5728\u7684|\u73B0\u6709).{0,8}(?:\u7ED3\u679C|\u6A21\u578B)|\b(?:good enough|looks good|this is fine|accept (?:the )?current)\b/i.test(request);
+  if (!acceptance) return false;
+  const positive = request.replace(negatedRhinoClause, ' ').replace(/(?:\u4E0D\u7528|\u4E0D\u8981|\u4E0D\u518D|\u65E0\u9700)\s*(?:\u7EE7\u7EED|\u518D)?\s*(?:\u4F18\u5316|\u5B8C\u5584|\u6539\u52A8|\u4FEE\u6539|\u8C03\u6574)/g, ' ');
+  return !/\u4FEE\u6B63|\u4FEE\u590D|\u8C03\u6574|\u4FEE\u6539|\u66FF\u6362|\u6DFB\u52A0|\u65B0\u589E|\u8865\u4E0A|\u5F00\u5B54|(?:\u518D|\u8FD8\u8981|\u7EE7\u7EED).{0,8}(?:\u6539|\u8C03|\u4F18\u5316|\u5B8C\u5584)|\u6539\u6210|\u6539\u4E3A|\b(?:fix|adjust|modify|replace|add|change)\b/i.test(positive);
+}
+
 export function isRhinoModelingContinuation(text: string) {
   const request = rhinoUserRequest(text);
   const openingClause = request.split(/[，。；！？,;!?\n]/, 1)[0];
   if (blocksRhinoModeling(request) || questionOrExplanation.test(openingClause)) return false;
-  if (shortContinuation.test(request) || requestsRhinoRefinement(request) || resumesRhinoTask(request) || requestsSavedRhinoFile(request)) return true;
+  if (acceptsCurrentRhinoResult(request) || shortContinuation.test(request) || requestsRhinoRefinement(request) || resumesRhinoTask(request) || requestsSavedRhinoFile(request)) return true;
   const positive = request.replace(negatedRhinoClause, ' ').trim();
   if (nonCadModel.test(positive)) return false;
   const referencesWork = previousWork.test(positive) && cadWork.test(positive);
@@ -111,7 +121,7 @@ export const keepsRhinoGeometryUnchanged = (text: string) =>
 
 export function requiresRhinoContinuationWrite(text: string) {
   const request = rhinoUserRequest(text);
-  return !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRefinement(request) || requestsRhinoRemoval(request)
+  return !acceptsCurrentRhinoResult(request) && !keepsRhinoGeometryUnchanged(request) && (requestsRhinoRefinement(request) || requestsRhinoRemoval(request)
     || (isCanvasRhinoModelingRequest(request) && /建模|新建|创建|制作|(?:做|建).{0,12}模型|\b(?:build|create|make|model this)\b/i.test(request.replace(negatedRhinoClause, ' ')))
     || /修正|修复|调整|修改|编辑|重做|重建|替换|添加|新增|补上|\b(?:fix|adjust|modify|edit|redo|rebuild|replace|add)\b/i
       .test(request.replace(negatedRhinoClause, ' ')));

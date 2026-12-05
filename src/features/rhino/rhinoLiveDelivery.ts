@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getGeneratedFilesFromToolCall, parseChatToolResult, type ChatMessage, type ChatToolCall } from '../chat/model/chatTypes';
-import { forbidsRhinoExport, isRhinoDocumentWriteRequest, isRhinoModelingContinuation, keepsRhinoGeometryUnchanged, requestsRhinoRefinement, resumesRhinoTask, requestsRhino3dmExport, requestsSavedRhinoFile, rhinoUserRequest } from './rhinoRequestIntent';
+import { acceptsCurrentRhinoResult, forbidsRhinoExport, isRhinoDocumentWriteRequest, isRhinoModelingContinuation, keepsRhinoGeometryUnchanged, requestsRhinoRefinement, resumesRhinoTask, requestsRhino3dmExport, requestsSavedRhinoFile, rhinoUserRequest } from './rhinoRequestIntent';
 
 export const LIVE_DOCUMENT_EXPORT = 'rhino_live_document_export';
 export type LiveDocument = { instanceId: string; documentId: number };
@@ -14,7 +14,7 @@ export function wantsLiveModelFile(text: string) {
 
 export function liveDeliveryIntent(text: string) {
   if (forbidsRhinoExport(text)) return;
-  if (requestsSavedRhinoFile(text)) return 'copy';
+  if (requestsSavedRhinoFile(text) || acceptsCurrentRhinoResult(text)) return 'copy';
   if (keepsRhinoGeometryUnchanged(text)) return;
   const request = rhinoUserRequest(text);
   const [opening] = request.split(/[，。；,;\n]/, 1);
