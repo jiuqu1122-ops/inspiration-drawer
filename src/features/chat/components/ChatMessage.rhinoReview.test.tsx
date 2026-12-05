@@ -23,6 +23,17 @@ const message = (toolCalls: ChatToolCall[], content = reason): Message => ({
 const render = (m: Message) => renderToStaticMarkup(<ChatMessage message={m} />);
 
 describe('Rhino reference review interruption in the shared message body', () => {
+  it('renders the downloadable working 3DM while the modeling result remains incomplete', () => {
+    const draft = row('draft', 'rhino_headless_export', {
+      draft: true, readback: { verified: true },
+      files: [{ format: '3dm', name: 'Rhino 工作稿.3dm', path: 'C:/fixture/draft.3dm' }],
+    });
+    const html = render(message([inventory, draft], '删除操作未执行。已另存当前模型。'));
+    expect(html).toContain('aria-label="生成文件：Rhino 工作稿.3dm"');
+    expect(html).toContain('更多文件操作');
+    expect(html).toContain('删除操作未执行');
+  });
+
   it('reports actual inspection counts and a four-view sheet, retaining the original error and diagnosis', () => {
     const m = message([inventory, view, { ...guard, argumentsJson: '{"status":"complete","issues":[]}' }]);
     const original = structuredClone(m);

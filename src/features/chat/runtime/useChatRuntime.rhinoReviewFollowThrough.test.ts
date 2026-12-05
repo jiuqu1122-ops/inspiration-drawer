@@ -128,10 +128,11 @@ it('preserves the mouse ticket’s r24 SubD and r25 viewport after inspection an
     tool('rhino_native_headless_inspect'),tool(build,{operation:'edit_subd',name:'掌托'}),final]);
   await f.send();
   const m = f.last(), calls = m.toolCalls;
-  expect(calls, m.content).toHaveLength(28);
+  expect(calls, m.content).toHaveLength(29);
   expect(f.kernel.filter(n => n === 'build')).toHaveLength(14);
   expect(f.kernel.filter(n => n === 'revision')).toHaveLength(4);
-  expect(f.kernel).not.toContain('export');
+  expect(f.kernel[f.kernel.length - 1]).toBe('export');
+  expect(JSON.parse(calls[28].resultJson!)).toMatchObject({ draft: true, readback: { verified: true } });
   expect(m.status).toBe('error');
   expect(JSON.parse(calls[25].resultJson!).reviewedWriteId).toBe(calls[23].id);
   expect(JSON.parse(calls[27].resultJson!)).toMatchObject({dispatched:false,error:expect.stringContaining('已用完 3 轮自动完善')});
@@ -148,10 +149,10 @@ it('preserves the mouse ticket’s r24 SubD and r25 viewport after inspection an
   expect(await loadRhinoStepPreviews(m.id,calls[24].id)).toHaveLength(1);
 });
 
-it('rejects stale hashes through a fresh capture without certifying or exporting',async () => {
+it('rejects stale visual evidence and delivers a draft without certifying appearance',async () => {
   const f = fixture([write('壳'),tool(view),truncated,verdict(true),final,tool(view),verdict(true),final],true);
   await f.send();
-  expect(f.kernel, f.last().content).toEqual(['context','build','preview','revision','preview','revision']);
+  expect(f.kernel, f.last().content).toEqual(['context','build','preview','revision','preview','revision','export']);
   expect(f.last().toolCalls.some(c => c.toolName === accepted)).toBe(false);
   expect(f.last().content).toContain('工作件或视口已变化');
   expect(readRhinoReviewInterruption(f.last())?.preview).toBeUndefined();

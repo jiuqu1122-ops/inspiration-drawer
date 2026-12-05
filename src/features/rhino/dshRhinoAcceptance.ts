@@ -110,6 +110,7 @@ function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
   const r = receipt(failed);
   if (r.kind === RHINO_HEADLESS_GEOMETRY_REJECTION) {
     const old = argsOf(failed), args = argsOf(next);
+    if (r.reason === 'removal_not_authorized') return typeof args.operation === 'string' && args.operation !== 'remove';
     return old.operation === args.operation && old.name === args.name;
   }
   return true;
@@ -516,6 +517,7 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
         }
         continue;
       }
+      if (r.reason === 'removal_not_authorized') return String(r.error);
       return `${name} 尚未修正。具体原因：${r.error || geometryFailureSummary(r) || name}`;
     }
     const content = typeof r.content === 'string' ? parse(r.content) : {};
@@ -641,6 +643,7 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
       : isRhinoReadTool(name) || !!getRhinoNativeTool(name,turn.conversationId)),
   });
   const correction = correctionTool(call);
+  if (correction === headless && r.reason === 'removal_not_authorized') return advise(String(r.instruction), [inspectHeadless, headless]);
   if (correction === headless && r.reason === 'would_empty_workspace') return advise(String(r.instruction), [headless, 'rhino_native_headless_inspect']);
   if (correction) return advise(`Read the local rejection and correct the indicated arguments once. Preserve completed work. ${r.error || geometryFailureSummary(r)}`,[correction]);
   if (call.status === 'error' || r.isError || isRhinoUnconfirmedWriteFailure(call)) {

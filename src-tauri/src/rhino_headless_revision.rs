@@ -51,7 +51,7 @@ mod tests {
                 let expected =
                     "plugin:9:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
                 let receipt = plugin
-                    .preview(async {
+                    .with_stable_revision(async {
                         assert!(fs::write(&plugin.path, b"changed").is_err());
                         assert!(fs::rename(&plugin.path, temp.path().join("moved")).is_err());
                         Ok(json!({"data":"pixels","headlessRevision":"untrusted"}))
@@ -73,14 +73,14 @@ mod tests {
                 assert_ne!(plugin.revision().await.unwrap(), expected);
                 assert_eq!(
                     plugin
-                        .preview(async { Err("renderer cancelled".into()) })
+                        .with_stable_revision(async { Err("renderer cancelled".into()) })
                         .await
                         .unwrap_err(),
                     "renderer cancelled"
                 );
                 fs::write(&plugin.path, b"").unwrap();
                 assert!(plugin
-                    .preview(async { panic!("empty checkpoint must not be rendered") })
+                    .with_stable_revision(async { panic!("empty checkpoint must not be rendered") })
                     .await
                     .is_err());
             });
@@ -145,18 +145,18 @@ impl Checkpoint {
         self.read().await.map(|(_, revision)| revision)
     }
 
-    pub(super) async fn preview(
+    pub(super) async fn with_stable_revision(
         &self,
-        render: impl Future<Output = Result<Value, String>>,
+        operation: impl Future<Output = Result<Value, String>>,
     ) -> Result<Value, String> {
         let (_pin, before) = self.read().await?;
-        let mut result = render.await?;
+        let mut result = operation.await?;
         if self.revision().await? != before {
             return Err(CHANGED.into());
         }
         result
             .as_object_mut()
-            .ok_or("后台 Rhino 四视图回执无效。")?
+            .ok_or("后台 Rhino 工作件回执无效。")?
             .insert("headlessRevision".into(), Value::String(before));
         Ok(result)
     }

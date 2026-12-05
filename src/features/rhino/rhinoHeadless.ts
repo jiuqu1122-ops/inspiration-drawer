@@ -10,7 +10,7 @@ export const RHINO_HEADLESS_BUILD_TOOL = 'rhino_native_headless_build';
 export const RHINO_HEADLESS_INSPECT_TOOL = 'rhino_native_headless_inspect';
 export const RHINO_HEADLESS_EXPORT_TOOL = 'rhino_headless_export';
 export class RhinoHeadlessGeometryError extends RhinoNativeArgumentError {
-  constructor(message: string, readonly dispatched = true) { super(message); }
+  constructor(message: string, readonly dispatched = true, readonly reason?: 'removal_not_authorized') { super(message); }
 }
 
 const xyz = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
@@ -209,7 +209,15 @@ export async function prepareBackgroundRhinoTurn(conversationId: string, canvasI
       allowEmptyResult: allowEmptyResult && (!allowSoleRemoval || !!removableSoleId),
       documentName: typeof context.rhinoVersion === 'string' ? `本机后台 Rhino ${context.rhinoVersion}` : '本机后台 Rhino',
       modelingInstruction: 'This turn uses local headless Rhino. The background build tool can create and edit native Rhino SubD in the same working document. For SubD or 细分建模 requests, use operation subd with an explicit control cage, then inspect its native control points and edges with subdId and refine with edit_subd. Plan matching openings and mating surfaces into the cage topology. Model separate parts separately as required by the assembly. Preserve native SubD through the exported 3DM. The host saves each validated step and automatically exports a 3DM and a preview. Verify geometry type, bounds, closure where required, fit and silhouette with inspection and fresh previews. Interactive Rhino and Grasshopper commands are unavailable in this mode.',
-      exportModel: () => exportCommittedModel(conversationId, target),
+      exportModel: async (mode?: 'draft') => {
+        if (mode !== 'draft') return exportCommittedModel(conversationId, target);
+        // A lost build receipt can leave either revision on disk. Export the
+        // bound saved document, with native readback, without replaying the write.
+        if (active.get(conversationId) !== target) throw new Error('后台 Rhino 任务的工作件已切换。');
+        const draft = await call(conversationId, target, 'export', { draft: true });
+        if (active.get(conversationId) !== target) throw new Error('后台 Rhino 任务的工作件已切换。');
+        return draft;
+      },
       release: () => {
         if (active.get(conversationId) === target) {
           active.delete(conversationId);
@@ -243,7 +251,7 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
     }
     case RHINO_HEADLESS_BUILD_TOOL:
       if (args.operation === 'remove' && target.forbidRemove)
-        throw new Error('本轮未授权删除这些 Rhino 对象。');
+        throw new RhinoHeadlessGeometryError('本轮未授权删除这些 Rhino 对象，此操作未执行。', false, 'removal_not_authorized');
       // Old kernels silently ignore unknown JSON keys. Never send a request whose semantics they cannot honor.
       for (const [field, flag] of Object.entries(geometryOptions)) {
         if (field in args && !target.capabilities.has(flag))

@@ -93,15 +93,18 @@ export function headlessGeometryRepairExhausted(calls: ChatToolCall[], toolName:
   return consecutive >= 2 || total >= 6;
 }
 
-export const headlessGeometryRejection = (toolName: string, error: Error, args: Record<string, unknown>, dispatched: boolean) => ({
+export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' }, args: Record<string, unknown>) => ({
   kind: RHINO_HEADLESS_GEOMETRY_REJECTION,
   correctionTool: toolName,
   operation: typeof args.operation === 'string' ? args.operation.slice(0, 50) : undefined,
   part: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : undefined,
   error: error.message,
-  dispatched,
+  dispatched: error.dispatched,
   documentChanged: false,
-  ...(args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
+  ...(args.operation === 'remove' && !error.dispatched && error.reason === 'removal_not_authorized' ? {
+    reason: 'removal_not_authorized',
+    instruction: 'The delete did not run. Do not retry deletion. Inspect existing IDs and use authorized non-delete modeling operations that preserve the existing assembly, or leave this change pending.',
+  } : args.operation === 'remove' && error.message.startsWith('WOULD_EMPTY_WORKSPACE:') ? {
     reason: 'would_empty_workspace',
     instruction: 'Deletion was rejected. Build replacement parts first, then remove the obsolete IDs. The unchanged draft does not complete this request.',
   } : { instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.' }),

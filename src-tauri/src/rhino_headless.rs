@@ -303,7 +303,8 @@ mod windows_host {
                     use_standalone(app, bound.major, system, folder, payload).await
                 }
             };
-            if matches!(tool.as_str(), "preview" | "revision") {
+            let draft_export = tool == "export" && args["draft"] == true;
+            if matches!(tool.as_str(), "preview" | "revision") || draft_export {
                 let roaming = if bound.instance.is_some() {
                     Some(app.path().data_dir().map_err(|_| "无法确定 Rhino 插件工作目录。")?)
                 } else { None };
@@ -313,7 +314,11 @@ mod windows_host {
                 if tool == "revision" {
                     return Ok(json!({ "headlessRevision": checkpoint.revision().await? }));
                 }
-                return checkpoint.preview(run_bound("preview", args, request)).await;
+                let result = checkpoint.with_stable_revision(run_bound(&tool, args, request)).await?;
+                if draft_export && result["readback"]["verified"] != true {
+                    return Err("Rhino 工作稿未通过 3DM 重读校验。".into());
+                }
+                return Ok(result);
             }
             // Older installed plug-ins and workers lack the atomic native guard.
             // Keep both calls under KERNEL and on the same bound workspace.

@@ -51,6 +51,8 @@ function committedReview(message: ChatMessage, calls: ChatToolCall[]): ReviewInt
   let previewError: string | undefined, guardError: string | undefined;
   for (const call of calls) {
     const r = parseChatToolResult(call.resultJson);
+    if (call.toolName === 'rhino_headless_export' && call.status === 'completed' && record(r)
+      && r.draft === true && record(r.readback) && r.readback.verified === true) continue;
     if (checkpoint && call.status === 'error' && record(r) && r.kind === 'dsh_rhino_guard' && r.dispatched === false
       && (call.toolName === build || reviewTools.has(call.toolName) || isRhinoViewportTool(call.toolName) || call.toolName === 'finish_task')) {
       if (typeof r.error !== 'string' || r.cancelled || /取消|用户停止|\bcancel(?:led|ed)\b|\baborted\b/i.test(r.error)) return;
