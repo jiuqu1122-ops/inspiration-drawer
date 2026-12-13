@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { CUA_MANIFEST, readCuaPayload, verifyReleaseCua, writeCuaManifest } from '../harness-cua-package.mjs';
 
+// Windows can supply TEMP as an 8.3 alias. Use the canonical parent like the release build.
+const tempRoot = realpathSync.native(tmpdir());
+
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'drawer-cua-payload-'));
+  const directory = mkdtempSync(join(tempRoot, 'drawer-cua-payload-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   for (const name of ['dsh-cua-windows.exe', 'dsh-cua-windows.exe.config', 'CuaProtocol.dll']) writeFileSync(join(directory, name), name);
   mkdirSync(join(directory, 'zh-Hans'));
@@ -49,12 +52,13 @@ test('a manifest cannot copy paths outside its payload or alias a Windows filena
   }
 });
 
-test('packaging refuses a redirected dependency directory', t => {
-  const directory = fixture(t), outside = mkdtempSync(join(tmpdir(), 'drawer-cua-outside-'));
+test('packaging refuses a redirected root or dependency directory', t => {
+  const directory = fixture(t), outside = mkdtempSync(join(tempRoot, 'drawer-cua-outside-'));
   t.after(() => rmSync(outside, { recursive: true, force: true }));
   writeFileSync(join(outside, 'dependency.dll'), 'outside');
   const link = join(directory, 'linked');
   symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => readCuaPayload(link), /Refusing redirected CUA payload/);
   const path = join(directory, CUA_MANIFEST), manifest = JSON.parse(readFileSync(path, 'utf8'));
   manifest.files['linked/dependency.dll'] = manifest.files['CuaProtocol.dll'];
   writeFileSync(path, JSON.stringify(manifest));
