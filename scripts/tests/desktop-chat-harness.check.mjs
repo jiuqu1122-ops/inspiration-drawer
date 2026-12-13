@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -111,11 +111,12 @@ test('Harness discovers applications through the bundled DeepSeek Windows provid
   assert(Array.isArray(response.result?.apps), JSON.stringify(response));
 });
 
-async function launchCapabilities(context, directory) {
+async function launchCapabilities(context, directory, scratch) {
   const executable = fileURLToPath(new URL('node.exe', runtime));
   const entry = fileURLToPath(new URL('capabilities.mjs', runtime));
   const child = spawn(executable, ['--expose-internals', entry, directory], {
-    windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, DSH_HOME: directory },
+    windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, DSH_HOME: directory,
+      ...(scratch && { TEMP: scratch, TMP: scratch, TMPDIR: scratch }) },
   });
   let errors = '';
   child.stderr.on('data', chunk => { errors += chunk; });
@@ -219,21 +220,26 @@ createInterface({ input: process.stdin }).on('line', line => {
 test('model terminal retains state and uses the DSH workspace boundary', { skip: !supported, timeout: 60_000 }, async context => {
   const directory = await mkdtemp(join(tmpdir(), 'drawer-model-terminal-'));
   const root = join(directory, 'project');
+  const scratch = join(directory, 'private-temp');
+  // Like the desktop's PrivateScratch, give the current user explicit control only
+  // of these new test folders. A redirected TEMP may inherit Modify access only.
   await mkdir(root);
-  const { call } = await launchCapabilities(context, directory);
+  await mkdir(scratch);
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference='Stop'
+    $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($p in $env:TEST_PROJECT, $env:TEST_SCRATCH) {
+      $folder=[System.IO.DirectoryInfo]::new($p)
+      $acl=$folder.GetAccessControl()
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+      $folder.SetAccessControl($acl)
+    }`], { windowsHide: true, env: { ...process.env, TEST_PROJECT: root, TEST_SCRATCH: scratch } });
+  const { call } = await launchCapabilities(context, directory, scratch);
   const terminal = { conversationId: 'fixture-model-terminal', terminalId: 'f61d55ef-2260-4f29-be3b-725f3bdc4e67',
     root, sandboxMode: 'workspace-write' };
   const outside = join(directory, 'outside-scope.txt').replaceAll("'", "''");
   const startup = "$drawerFixture = 'kept'; Write-Output ('READY-' + $drawerFixture)";
-  try {
-    await call('model_terminal_start', { ...terminal, command: startup });
-  } catch (error) {
-    assert.match(error.message, /workspace grant failed.*Win32 5/s);
-    await assert.rejects(access(join(root, 'in-scope.txt')), { code: 'ENOENT' });
-    context.diagnostic('Windows rejected the workspace ACL grant; native startup failed closed. Testing Full scope separately.');
-    terminal.sandboxMode = 'danger-full-access';
-    await call('model_terminal_start', { ...terminal, command: startup });
-  }
+  await call('model_terminal_start', { ...terminal, command: startup });
   let output = '';
   const collect = async until => {
     for (let step = 0; step < 80 && !until.test(output); step++) {
@@ -251,12 +257,10 @@ test('model terminal retains state and uses the DSH workspace boundary', { skip:
     await collect(/STATE-kept/);
     assert.match(output, /STATE-kept/);
     await access(join(root, 'in-scope.txt'));
-    if (terminal.sandboxMode === 'workspace-write') {
-      await call('model_terminal_send', { ...terminal, text: `try { [IO.File]::WriteAllText('${outside}','unexpected'); Write-Output ('OUTSIDE-'+'WRITTEN') } catch { Write-Output ('OUTSIDE-'+'DENIED') }\r` });
-      await collect(/OUTSIDE-(DENIED|WRITTEN)/);
-      assert.match(output, /OUTSIDE-DENIED/);
-      await assert.rejects(access(join(directory, 'outside-scope.txt')), { code: 'ENOENT' });
-    }
+    await call('model_terminal_send', { ...terminal, text: `try { [IO.File]::WriteAllText('${outside}','unexpected'); Write-Output ('OUTSIDE-'+'WRITTEN') } catch { Write-Output ('OUTSIDE-'+'DENIED') }\r` });
+    await collect(/OUTSIDE-(DENIED|WRITTEN)/);
+    assert.match(output, /OUTSIDE-DENIED/);
+    await assert.rejects(access(join(directory, 'outside-scope.txt')), { code: 'ENOENT' });
   } finally {
     await call('model_terminal_stop', terminal);
   }

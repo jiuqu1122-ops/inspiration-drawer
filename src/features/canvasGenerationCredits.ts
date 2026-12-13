@@ -188,7 +188,7 @@ const supportsImageOneK = (model?: string | null) => {
   return token !== 'nanobanana2' && token !== 'nanobananapro';
 };
 
-type PricedImageResolution = '1k' | '2k' | '4k';
+type PricedImageResolution = '1k' | '2k' | '4k' | '8k';
 
 const getPricedImageResolution = (
   model?: string | null,
@@ -196,7 +196,7 @@ const getPricedImageResolution = (
 ): PricedImageResolution => {
   const requested = String(resolution || '').trim().toLowerCase();
   const token = rawImageModelToken(model);
-  if (requested === '1k' || requested === '2k' || requested === '4k') {
+  if (requested === '1k' || requested === '2k' || requested === '4k' || requested === '8k') {
     if (requested === '1k' && !supportsImageOneK(model)) return '2k';
     return requested;
   }
@@ -223,6 +223,11 @@ export const getCanvasImageUnitCredits = (
     || (pricingToken !== token
       ? pricing?.imageModels.find(item => imageModelToken(item.model) === token)
       : undefined);
+  if (selectedResolution === '8k') {
+    const configured = configuredModel?.creditsByResolution?.['8k'];
+    const amount = configured === undefined || configured.trim() === '' ? NaN : Number(configured);
+    return Number.isFinite(amount) && amount >= 0 ? amount : NaN;
+  }
   if (configuredModel) {
     const configuredCredits = selectedResolution === '1k'
       ? configuredModel.credits1k ?? configuredModel.credits2k
@@ -347,7 +352,7 @@ const resolveServerImageResolution = (ai?: CanvasImageCreditInput | null) => {
   // model id (for example `Xais Nano Pro_2K`) and omit `ai.resolution`.
   // Recover only that explicit suffix; do not invent a default for an
   // otherwise ambiguous canonical model.
-  const encodedResolution = rawImageModelToken(ai?.model).match(/(?:1k|2k|4k)/)?.[0];
+  const encodedResolution = rawImageModelToken(ai?.model).match(/(?:1k|2k|4k|8k)/)?.[0];
   return encodedResolution || '';
 };
 
@@ -396,7 +401,7 @@ export const estimateCanvasImageGenerationCredits = (
   if (qualityCredits !== null || ai?.billingMode !== undefined) {
     const basePrice = billingType === 'image_flat' ? configuredModel?.creditsPerRequest
       : billingType === 'image_count' ? configuredModel?.creditsPerImage
-        : configuredModel?.creditsByResolution?.[resolution] ?? configuredModel?.creditsByResolution?.['2k'];
+        : configuredModel?.creditsByResolution?.[resolution] ?? (resolution !== '8k' ? configuredModel?.creditsByResolution?.['2k'] : undefined);
     const unitCredits = qualityCredits ?? nonNegativeCredit(basePrice);
     if (unitCredits === null) return unavailableImageEstimate(outputCount, resolution, 'pricing_unavailable', billingType);
     return { available: true, billingType, billingMode: ai?.billingMode, outputCount, resolution, unitCredits, totalCredits: unitCredits * (ai?.billingMode === 'per_request' || (ai?.billingMode !== 'per_image' && billingType === 'image_flat') ? 1 : outputCount) };
@@ -453,10 +458,11 @@ export const estimateCanvasImageGenerationCredits = (
         totalCredits: unitCredits * outputCount,
       };
     }
-    if (ai?.serverDriven) {
+    if (ai?.serverDriven || resolution === '8k') {
       return unavailableImageEstimate(outputCount, resolution, 'pricing_unavailable', billingType);
     }
   }
+  if (resolution === '8k') return unavailableImageEstimate(outputCount, resolution, 'pricing_unavailable', billingType);
   const unitCredits = getCanvasImageUnitCredits(ai?.model, resolution, pricing, ai?.capabilities);
   return {
     available: true,

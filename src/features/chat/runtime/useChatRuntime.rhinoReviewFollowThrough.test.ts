@@ -2,12 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
 import type { DshTurnRequest } from './dshTurnClient';
 import type { DshTestModelResult } from './testSupport/dshTestTransport';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 // @ts-expect-error Node-only installed DSH worker fixture.
 import { createRhinoDshWorkerTransport } from './testSupport/rhinoDshWorker.mjs';
 import { useChatRuntime } from './useChatRuntime';
-import { getRhinoTools, prepareCanvasRhinoTurn, withRhinoTools } from '../../rhino/useRhinoBridge';
+import { getRhinoTools, withRhinoTools } from '../../rhino/useRhinoBridge';
 import { DSH_RHINO_VISUAL_REVIEW_TOOL as assess } from '../../rhino/dshRhinoAcceptance';
-import { RHINO_HEADLESS_BUILD_TOOL as build } from '../../rhino/rhinoHeadless';
+import { RHINO_HEADLESS_BUILD_TOOL as build, prepareBackgroundRhinoTurn } from '../../rhino/rhinoHeadless';
+import { requestedRhinoMajor } from '../../rhino/rhinoRequestIntent';
 import { RHINO_REFERENCE_REVIEW_TOOL as view } from '../../rhino/rhinoProtocol';
 import { RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL as accepted } from '../../rhino/rhinoVisualFidelity';
 import { readRhinoReviewInterruption } from '../components/chatRhinoReviewInterruption';
@@ -58,6 +60,7 @@ function fixture(replies:Reply[], stale = false, initialPreviewFailures = 0) {
       return typeof reply === 'function' ? reply(request) : reply;
     },
     async fallback(cmd:string, args:Record<string,any>) {
+      const verification = syntheticVerificationFixture(cmd, args); if (verification) return verification;
       if (cmd === 'chat_list_messages') return {messages:[...messages.values()],hasMore:false};
       if (cmd === 'chat_upsert_message') { messages.set(args.message.id,args.message); return args.message; }
       if (cmd === 'chat_upsert_tool_call') return args.call;
@@ -86,7 +89,9 @@ function fixture(replies:Reply[], stale = false, initialPreviewFailures = 0) {
   h.invoke.mockImplementation(transport.invoke);
   const runtime = useChatRuntime({ model:'fixture', approvalMode:'auto', resolveAttachmentUrl:async () => ref,
     conversationScope:'desktop',getActiveCanvasId:() => 'canvas-mouse',
-    prepareCanvasRhinoTurn:(id,text,next) => prepareCanvasRhinoTurn(id,'canvas-mouse',text,next),
+    // Exercise the historical review/recovery algorithm with its explicit legacy fixture;
+    // the production desktop route now admits official MCP tools and never this fixed builder.
+    prepareCanvasRhinoTurn:(id,text,next) => prepareBackgroundRhinoTurn(id,'canvas-mouse',requestedRhinoMajor(text)??next?.requestedMajor,text,next?.useExistingWorkspace),
     additionalTools:getRhinoTools,executeTool:withRhinoTools(vi.fn(), 'canvas-mouse') });
   const last = () => [...messages.values()].filter(m => m.role === 'assistant').pop()!;
   return {requests, kernel, last, stop: () => runtime.stop(last().conversationId),

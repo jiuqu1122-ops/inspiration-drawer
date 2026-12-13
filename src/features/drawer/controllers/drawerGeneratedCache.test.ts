@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { addGeneratedImagesToDrawerImpl } from './drawerCoreActions';
+import { addGeneratedImagesToDrawerImpl, persistFoldersSnapshotImpl } from './drawerCoreActions';
 import type { CanvasImageItem } from '../../canvasModel';
 import type { BufferItem } from '../../../types';
 
@@ -12,6 +12,19 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+it('keeps saving the folder tree and drops the stale cache priority when WebView storage is full', () => {
+  const removeItem = vi.fn();
+  vi.stubGlobal('localStorage', { removeItem, setItem: () => { throw new DOMException('full', 'QuotaExceededError'); } });
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  const folders = [{ id: 'work', name: 'work', color: 'blue' }];
+  persistFoldersSnapshotImpl({
+    FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY: 'drawer_folders_cache_updated_at',
+    hasRestoredNonEmptyFoldersRef: { current: false },
+  }, folders);
+  expect(removeItem).toHaveBeenCalledWith('drawer_folders_cache_updated_at');
+  expect(invoke).toHaveBeenCalledWith('save_folders', expect.objectContaining({ folders }));
+});
 
 it.each(['same', 'new-source', 'old-download-fails'] as const)(
   'applies a delayed drawer image cache result only to its source (%s)', async change => {

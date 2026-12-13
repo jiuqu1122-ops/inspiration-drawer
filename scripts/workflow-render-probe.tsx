@@ -53,12 +53,15 @@ const scopeBase: Record<string, any> = new Proxy({
   DESIGN_AGENT_ARTIFACT_OPTIONS: [], DESIGN_AGENT_ROLE_OPTIONS: [], DESIGN_AGENT_THINKING_MODE_OPTIONS: [],
   threeSceneAnalyzingIds: [], pendingCanvasFusionRoleRef: ref(null),
   canvasScaledNodeRadius: 14, canvasWorkflowSingleEditGroupIds: [], canvasWorkflowTemplates: [],
+  // The toolbar reports its measured width on mount, even without gestures.
+  updateCanvasAiGeneratorData: noAction,
   getCanvasAiNodeDesignSizeForItem: getSize, getCanvasAiResolvedModel: () => 'gpt-image-1',
   getCanvasAiUnifiedImageModelValue: () => 'openai-compatible:gpt-image-1',
   getCanvasImageInputBufferItemsForNode: () => [], getStableCanvasImageSource: () => '',
 }, { get: (target, key) => key in target ? target[key as string] : noAction });
 
 const zoomState: any = {
+  canvasPanRef: ref(null),
   canvasContentRef: ref(null), canvasSurfaceRef: ref(null), isCanvasZoomingRef: ref(false),
   canvasViewportFrameRef: ref(null), canvasViewportDeferredDuringZoomRef: ref(false), canvasScaleRef: ref(0.7),
   canvasSizeRef: ref({ width: 2200, height: 1800 }), canvasSizeCommitDeferredRef: ref(false),
@@ -143,4 +146,7 @@ function Probe() {
       </div>
     </div></>;
 }
-createRoot(document.getElementById('root')!).render(<Probe />);
+createRoot(document.getElementById('root')!, {
+  // CanvasNodeBoundary can recover without dispatching a window error.
+  onCaughtError: error => diagnosticErrors.push(String(error)),
+}).render(<Probe />);

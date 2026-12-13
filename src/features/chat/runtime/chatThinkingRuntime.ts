@@ -6,6 +6,18 @@ import type {
 } from '../model/chatTypes';
 
 const STEP_LIMIT = 24;
+const PROGRESS_LIMIT = 64;
+
+// Tool and provider bookkeeping can produce several events per public update.
+// Keep the opening update and the most recent milestones independently of that churn.
+function boundThinkingSteps(steps: NonNullable<ChatMessage['thinkingSteps']>) {
+  if (steps.length <= STEP_LIMIT) return steps;
+  const milestones = steps.filter(step => step.type === 'progress');
+  const other = steps.filter(step => step.type !== 'progress');
+  if (other.length <= STEP_LIMIT && milestones.length <= PROGRESS_LIMIT) return steps;
+  const retained = new Set([...other.slice(-STEP_LIMIT), milestones[0], ...milestones.slice(1 - PROGRESS_LIMIT)]);
+  return steps.filter(step => retained.has(step));
+}
 const TERMINAL_STEP_STATUSES = new Set<ChatThinkingStepStatus>([
   'completed',
   'cancelled',
@@ -60,7 +72,7 @@ export const upsertChatThinkingStep = (
         ?? (TERMINAL_STEP_STATUSES.has(status) ? current.completedAt || now : current.completedAt),
     };
   }
-  return { ...message, thinkingSteps: steps.slice(-STEP_LIMIT) };
+  return { ...message, thinkingSteps: boundThinkingSteps(steps) };
 };
 
 export const finishChatThinkingSteps = (

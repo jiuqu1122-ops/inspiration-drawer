@@ -61,13 +61,15 @@ jobs:
           $dshSource = Join-Path $env:RUNNER_TEMP 'dsh-native-source'
           git init --quiet $dshSource
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git -C $dshSource fetch --depth=1 https://github.com/deepseek-ai/deepseek-harness.git 4b399c39a6d1479cd84ca591b4d7c88e24d38a96
+          git -C $dshSource fetch --depth=1 https://github.com/deepseek-ai/deepseek-harness.git da0d9842537f4ce472691d53ad9467eaa5a0b0a8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git -C $dshSource checkout --quiet --detach FETCH_HEAD
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build:chat-harness:computer -- $dshSource
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build:chat-harness
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test scripts/tests/desktop-release.check.mjs scripts/tests/harness-cua-package.check.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path 'src-tauri/resources/chat-harness/runtime/cua/dsh-cua-windows.exe' -PathType Leaf)) {
             throw 'Windows desktop helper is missing from the packaged Harness runtime.'
@@ -119,8 +121,8 @@ jobs:
             $installedHost = Get-FileHash -LiteralPath (Join-Path $runtime 'capabilities.mjs')
             $expectedHost = Get-FileHash -LiteralPath 'src-tauri/harness-host/capabilities.mjs'
             if ($installedHost.Hash -ne $expectedHost.Hash) { throw "Installed chat capabilities differ from release source ($mode)" }
-            $css = 'node_modules\@deepseek-ai\dsh-experimental-cot-translation-bundle\node_modules\@deepseek-ai\dsh-experimental-client-ui-cot-translation\src\client\Translation.module.css'
-            if (!(Test-Path -LiteralPath (Join-Path $runtime $css) -PathType Leaf)) { throw 'Incomplete installation of the chat runtime' }
+            node scripts/check-installed-harness.mjs src-tauri/resources/chat-harness/runtime $runtime
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:DRAWER_DSH_TURN_RUNTIME = $runtime
             & (Join-Path $runtime 'node.exe') --test --test-name-pattern='real stdio' scripts/tests/dsh-turn-worker.check.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -1,11 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useRef, useState } from 'react';
+import { mcpProbeSummary, mcpStateDiagnostic, type McpProbeResult, type McpServerState } from './mcpDiagnostics';
 
 type Transport = 'streamable-http' | 'stdio';
 type Entry = Record<string, unknown> & { transport: Transport; enabled?: boolean; command?: string; url?: string; cwd?: string; args?: string[] };
 type Servers = Record<string, Entry>;
-type ServerState = { name: string; configured: boolean; status: { state: string; toolCount?: number } };
+type ServerState = McpServerState;
 type Draft = { name: string; original?: Entry; entry: Entry; args: string };
 const request = <T,>(operation: string, args?: object) => invoke<T>('desktop_harness_capability', { request: { operation, ...args } });
 const stateLabels: Record<string, string> = { connected: '已连接', ready: '已连接', connecting: '连接中', reconnecting: '重连中',
@@ -91,7 +92,7 @@ export function WorkbenchMcpSettings() {
     }
     if (requiresApproval(entry) && !await confirm('保存后会在本机启动此服务器。确定继续？', { title: '保存 MCP 服务器' })) return;
     await update(name, entry, draft.original ?? null);
-    setDraft(undefined); setNotice(`已保存 ${name}。`);
+    setDraft(undefined); setNotice(`已保存 ${name} 的配置，是否连接成功请查看状态或测试连接。`);
   };
 
   const statusByName = new Map(states.map(state => [state.name, state.status]));
@@ -99,6 +100,7 @@ export function WorkbenchMcpSettings() {
   const visible = names.filter(name => `${name} ${formatConnection(Object.prototype.hasOwnProperty.call(servers, name) ? servers[name] : undefined)}`.toLowerCase().includes(query.trim().toLowerCase()));
   const setField = (field: keyof Entry, value: string) => setDraft(current => current && ({ ...current, entry: { ...current.entry, [field]: value } }));
   return <div className="workbench-mcp">
+    <p>连接测试只检查服务器与工具列表。工作区和只读会话仅提供获准的 ColorKit、CMF 查询工具；其他 MCP 工具需要会话完全权限，连接成功不会自动扩大权限。</p>
     <div className="workbench-harness-settings__form">
       <label className="workbench-field"><input aria-label="搜索 MCP 服务器" placeholder="搜索服务器" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <button type="button" className="workbench-control workbench-control--primary" disabled={Boolean(busy)}
@@ -130,18 +132,20 @@ export function WorkbenchMcpSettings() {
       {visible.map(name => {
         const entry = Object.prototype.hasOwnProperty.call(servers, name) ? servers[name] : undefined;
         const runtime = statusByName.get(name);
+        const diagnostic = mcpStateDiagnostic(states.find(row => row.name === name));
         const state = entry?.enabled === false ? 'disabled' : runtime?.state ?? 'disconnected';
         return <div key={name} className="workbench-settings__row">
           <div><h4>{name}</h4><p>{formatConnection(entry)} · {stateLabels[state] ?? state}
             {runtime?.toolCount !== undefined ? ` · ${runtime.toolCount} 个工具` : ''}</p>
+            {diagnostic && <p role="status">{diagnostic}</p>}
             {testResults[name] && <p role="status">{testResults[name]}</p>}</div>
           <div className="workbench-harness-settings__form">
             <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
               if (entry?.transport === 'stdio' && !await confirm('测试会启动此服务器的本地进程。确定继续？', { title: '测试 MCP 连接' })) return;
-              const probe = await request<{ ok: boolean; toolNames?: string[]; truncated?: boolean }>('mcp_probe', { name });
-              const count = probe.toolNames ? `${probe.toolNames.length}${probe.truncated ? '+' : ''}` : undefined;
-              setTestResults(previous => ({ ...previous, [name]: probe.ok ? `测试通过${count === undefined ? '' : `，发现 ${count} 个工具`}` : '测试失败，请检查服务器地址或配置。' }));
-              await refreshStatus();
+              try {
+                const probe = await request<McpProbeResult>('mcp_probe', { name });
+                setTestResults(previous => ({ ...previous, [name]: mcpProbeSummary(probe) }));
+              } finally { await refreshStatus(); }
             })}>测试连接</button>
             {entry && <>
               <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => setDraft({ name, original: entry, entry, args: JSON.stringify(entry.args ?? [], null, 2) })}>编辑</button>

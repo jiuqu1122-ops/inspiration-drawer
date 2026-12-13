@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Archive, CalendarDays, CircleArrowDown, Clock, Globe2, LayoutGrid, MessageSquare, Minus, Palette, Puzzle, Settings, Square, SquareStack, StickyNote, Wrench, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -182,7 +183,7 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
   const shown = panel || retainedPanel;
   const closing = !docked && !panel && !!retainedPanel;
   const [width, setWidth] = useState(() => {
-    const saved = Number(localStorage.getItem('drawer_workbench_sidebar_width'));
+    const saved = Number(uiPreferences.getItem('drawer_workbench_sidebar_width'));
     return saved >= 168 && saved <= 420 ? saved : 168;
   });
   const resize = useRef<{ x: number; width: number } | null>(null);
@@ -230,12 +231,12 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
           resize.current = { x: e.clientX, width };
         }}
         onPointerMove={e => { if (resize.current) setWidth(limitWidth(resize.current.width + e.clientX - resize.current.x)); }}
-        onLostPointerCapture={() => { if (resize.current) { resize.current = null; localStorage.setItem('drawer_workbench_sidebar_width', String(width)); } }}
+        onLostPointerCapture={() => { if (resize.current) { resize.current = null; uiPreferences.setItem('drawer_workbench_sidebar_width', String(width)); } }}
         onKeyDown={e => {
           if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
           e.preventDefault();
           const next = limitWidth(width + (e.key === 'ArrowLeft' ? -12 : 12));
-          setWidth(next); localStorage.setItem('drawer_workbench_sidebar_width', String(next));
+          setWidth(next); uiPreferences.setItem('drawer_workbench_sidebar_width', String(next));
         }}/>}
 
     </div>

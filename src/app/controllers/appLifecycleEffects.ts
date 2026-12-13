@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../utils/uiPreferences';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import React,{ startTransition } from 'react';
@@ -245,7 +246,7 @@ export const runAppLifecycleEffect11 = (ctx: Pick<appLifecycleEffectContext, 'AU
     if (
       !isDataLoaded
       || assetStorageMode !== 'json'
-      || localStorage.getItem(AUTO_INSPIRATION_ANALYSIS_RETRY_MIGRATION_KEY) === '1'
+      || uiPreferences.getItem(AUTO_INSPIRATION_ANALYSIS_RETRY_MIGRATION_KEY, '1') === '1'
     ) return;
     let changed = false;
     const nextItems = itemsRef.current.map(item => {
@@ -259,7 +260,7 @@ export const runAppLifecycleEffect11 = (ctx: Pick<appLifecycleEffectContext, 'AU
       autoInspirationAnalysisPendingIdsRef.current.delete(item.id);
       return { ...item, inspirationAnalysisFailure: undefined };
     });
-    localStorage.setItem(AUTO_INSPIRATION_ANALYSIS_RETRY_MIGRATION_KEY, '1');
+    if (!uiPreferences.setItem(AUTO_INSPIRATION_ANALYSIS_RETRY_MIGRATION_KEY, '1')) return;
     if (!changed) return;
     itemsRef.current = nextItems;
     startTransition(() => setItems(nextItems));
@@ -343,9 +344,9 @@ export const runAppLifecycleEffect13 = (ctx: Pick<appLifecycleEffectContext, 'AU
     if (
       !isDataLoaded
       || assetStorageMode !== 'json'
-      || localStorage.getItem(AUTO_INSPIRATION_ANALYSIS_NOTE_PAYLOAD_FIX_KEY) === '1'
+      || uiPreferences.getItem(AUTO_INSPIRATION_ANALYSIS_NOTE_PAYLOAD_FIX_KEY, '1') === '1'
     ) return;
-    localStorage.setItem(AUTO_INSPIRATION_ANALYSIS_NOTE_PAYLOAD_FIX_KEY, '1');
+    if (!uiPreferences.setItem(AUTO_INSPIRATION_ANALYSIS_NOTE_PAYLOAD_FIX_KEY, '1')) return;
     let changed = false;
     const nextItems = itemsRef.current.map(item => {
       if (!item.inspirationAnalysisFailure?.message.includes('异步任务请求格式无效')) return item;
@@ -363,7 +364,7 @@ export const runAppLifecycleEffect14 = (ctx: Pick<appLifecycleEffectContext, 'AI
     if (
       !isDataLoaded
       || !isFoldersLoaded
-      || localStorage.getItem(AI_GENERATED_IMAGE_PROMPT_NOTE_CLEANUP_KEY) === '1'
+      || uiPreferences.getItem(AI_GENERATED_IMAGE_PROMPT_NOTE_CLEANUP_KEY, '1') === '1'
     ) return;
     const generatedImageFolderIds = getAiGeneratedImageFolderIds(foldersRef.current);
     let changed = false;
@@ -380,7 +381,7 @@ export const runAppLifecycleEffect14 = (ctx: Pick<appLifecycleEffectContext, 'AI
       const { remark: _promptRemark, remarks: _promptRemarks, ...itemWithoutPromptNotes } = item;
       return itemWithoutPromptNotes as BufferItem;
     });
-    localStorage.setItem(AI_GENERATED_IMAGE_PROMPT_NOTE_CLEANUP_KEY, '1');
+    if (!uiPreferences.setItem(AI_GENERATED_IMAGE_PROMPT_NOTE_CLEANUP_KEY, '1')) return;
     if (!changed) return;
     itemsRef.current = nextItems;
     startTransition(() => setItems(nextItems));
@@ -458,7 +459,7 @@ export const runAppLifecycleEffect17 = (ctx: Pick<appLifecycleEffectContext, 'ap
 
 export const runAppLifecycleEffect19 = (ctx: Pick<appLifecycleEffectContext, 'setWebImageCacheDir' | 'webImageCacheDirRef'>) => {
   const { setWebImageCacheDir, webImageCacheDirRef } = ctx;
-    const storedDir = (localStorage.getItem('drawer_web_image_cache_dir') || '').trim();
+    const storedDir = (uiPreferences.getItem('drawer_web_image_cache_dir') || '').trim();
     const request = storedDir
       ? invoke<string>('set_web_image_cache_dir', { dir: storedDir })
       : invoke<string>('get_web_image_cache_dir');
@@ -468,7 +469,7 @@ export const runAppLifecycleEffect19 = (ctx: Pick<appLifecycleEffectContext, 'se
         if (dir) {
           setWebImageCacheDir(dir);
           webImageCacheDirRef.current = dir;
-          localStorage.setItem('drawer_web_image_cache_dir', dir);
+          uiPreferences.setItem('drawer_web_image_cache_dir', dir);
         }
       })
       .catch(() => {});

@@ -19,6 +19,27 @@ const MAX_CELL_CHARS: usize = 32_000;
 mod document;
 pub use document::ChatDocumentImage;
 pub mod preview;
+mod native_delivery;
+
+/// Recognize only a current-account artifact with a completed Native delivery
+/// receipt; callers must not treat the whole private Office tree as readable.
+pub(crate) fn is_native_delivered_file(
+    app: &tauri::AppHandle,
+    conversation_id: &str,
+    account: &str,
+    path: &Path,
+) -> Result<bool, String> {
+    if !crate::commands::license::cached_cloud_account_key_matches(account) {
+        return Err("钱包账户已切换，文件验收已停止".into());
+    }
+    let roots = crate::result_storage::chat_roots(app)?;
+    let office = crate::get_user_data_dir(app).join("harness/local-features/office");
+    let owned = native_delivery::authorized(app,path,account,conversation_id,&roots,&office)?.is_some();
+    if !crate::commands::license::cached_cloud_account_key_matches(account) {
+        return Err("钱包账户已切换，文件验收已停止".into());
+    }
+    Ok(owned)
+}
 
 mod xlsx_formula;
 #[cfg(test)]

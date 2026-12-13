@@ -143,7 +143,8 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
       const result = await invoke<AppUpdateInstallResult>('check_and_install_app_update_mirrors', {
         progressId,
         checkTimeoutMs: 8000,
-        downloadTimeoutMs: 180000,
+        // The native updater applies this to the whole installer, including the bundled runtimes.
+        downloadTimeoutMs: 15 * 60_000,
       });
 
       if (!result.available) {

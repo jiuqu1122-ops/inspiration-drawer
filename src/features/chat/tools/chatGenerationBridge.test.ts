@@ -43,7 +43,7 @@ describe('Chat generation bridge', () => {
       providerChannelId: 'fallback-channel',
     };
     const model = canvasAiGroupedModelChoiceValue('wallet', preferred, [preferred, fallback]);
-    const runGenerator = vi.fn(async (target: CanvasImageItem, options: { sourceItems: () => CanvasImageItem[] }) => {
+    const runGenerator = vi.fn(async (target: CanvasImageItem, options: { sourceItems: () => CanvasImageItem[]; preferLocalMediaOutputs: boolean }) => {
       expect(target.ai).toMatchObject({
         provider: 'xais-chat',
         model: 'Xais Nano Pro_2K',
@@ -52,6 +52,7 @@ describe('Chat generation bridge', () => {
         providerCandidates: [preferred, fallback],
       });
       expect(options.sourceItems().some(item => item.item.path === 'C:\\images\\reference.png')).toBe(true);
+      expect(options.preferLocalMediaOutputs).toBe(false);
       return [{ id: 'generated-asset', path: 'C:\\images\\generated.png', status: 'success' as const }];
     });
 
@@ -97,8 +98,9 @@ describe('Chat generation bridge', () => {
   });
 
   it('passes image, video and audio references plus FLF mode through the existing video generator', async () => {
-    const runGenerator = vi.fn(async (target: CanvasImageItem, options: { sourceItems: () => CanvasImageItem[] }) => {
+    const runGenerator = vi.fn(async (target: CanvasImageItem, options: { sourceItems: () => CanvasImageItem[]; preferLocalMediaOutputs: boolean }) => {
       expect(target.ai?.videoInputMode).toBe('FLF');
+      expect(options.preferLocalMediaOutputs).toBe(true);
       expect(options.sourceItems().map(item => item.item.type)).toEqual(['image', 'video', 'file']);
       return [{ id: 'generated-video', url: 'https://example.com/generated.mp4', mediaType: 'video' as const, status: 'success' as const }];
     });

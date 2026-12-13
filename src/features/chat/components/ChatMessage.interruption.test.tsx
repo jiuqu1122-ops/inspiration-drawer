@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatMessage as Message } from '../model/chatTypes';
 import { ChatMessage } from './ChatMessage';
+import { ChatToolCallList } from './ChatToolCallList';
 
 const timeout = '等待模型服务响应超时。';
 const errorReply = (content: string, fields: Partial<Message> = {}): Message => ({
@@ -15,7 +16,7 @@ const receipt = (toolName: string, result: unknown): Message['toolCalls'][number
 const render = (message: Message) => renderToStaticMarkup(<ChatMessage message={message} />);
 
 describe('interrupted chat reply presentation', () => {
-  it('puts partial text and delivered artifacts before progress and the collapsed diagnostic', () => {
+  it('puts partial text and delivered artifacts before the diagnostic and keeps stage commentary only in the trace', () => {
     const message = errorReply('已整理出三种材质。\n\n' + timeout, {
       thinkingSteps: [{ id: 'progress', type: 'progress', status: 'completed', title: '进展', detail: '我来整理材质。' }],
       toolCalls: [
@@ -29,7 +30,10 @@ describe('interrupted chat reply presentation', () => {
     expect(results).toContain('已整理出三种材质。');
     expect(results).toContain('alt="材质样本"');
     expect(results).toContain('清单.txt');
-    expect(results.indexOf('已整理出三种材质。')).toBeLessThan(results.indexOf('我来整理材质。'));
+    expect(results).not.toContain('我来整理材质。');
+    expect(results).not.toContain('chat-message__progress');
+    const trace = renderToStaticMarkup(<ChatToolCallList message={message} />);
+    expect(trace.match(/我来整理材质。/g)).toHaveLength(1);
     expect(results).not.toContain(timeout);
     expect(detail).toContain('<summary>未收到完整回复 · 查看详情</summary><p>' + timeout + '</p>');
     expect(html).not.toMatch(/chat-message__error|发送补充要求/);
@@ -54,7 +58,7 @@ describe('interrupted chat reply presentation', () => {
   it.each([
     '请求未完成：发送内容过大，请减少附件数量或稍后重试。',
     '模型服务未授权这次请求（HTTP 403）。',
-    '渠道可能已接单，钱包服务未收到完整结果。本次未扣积分，原请求已保留。（UPSTREAM_RESULT_UNKNOWN）',
+    '渠道可能已接单，钱包服务未收到完整结果。本次模型请求未结算积分；此前已完成请求的费用见下方。原请求已保留。（UPSTREAM_RESULT_UNKNOWN）',
     '请先打开需要修改的工作区。',
     '请求未完成：模型需要你先登录，本批工具没有执行。',
   ])('leaves actionable feedback in the body: %s', content => {

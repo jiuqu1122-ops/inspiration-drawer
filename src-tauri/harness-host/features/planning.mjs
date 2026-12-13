@@ -1,16 +1,18 @@
 import { createHash } from 'node:crypto';
+import policy from './alpha4-policy.json' with { type: 'json' };
 import { createRequire } from 'node:module';
 import { isAbsolute, resolve } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRegistry from '@deepseek-ai/dsh-llm';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import * as Todo from '@deepseek-ai/dsh-tool-todo';
-import Tools from '@deepseek-ai/dsh-tools';
+import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
 
 const requireHost = createRequire(import.meta.url);
 const TODO = 'todo_write';
@@ -58,29 +60,30 @@ function validate(request) {
 // The workspace controller's conditional exit tool is never registered in the todo executor.
 async function contextFor(kind) {
   if (contexts.has(kind)) return contexts.get(kind);
-  const domain = kind === 'todo' ? ['dsh-tool-todo', 'dsh-tool-executor-native'] : ['dsh-goal', 'dsh-plan-mode'];
-  for (const pkg of ['cordis', 'dsh-agent', 'dsh-agent-loop', 'dsh-llm', 'dsh-tools', 'dsh-system-prompt', 'dsh-session', 'dsh-session-projection', ...domain]) {
-    if (requireHost(`@deepseek-ai/${pkg}/package.json`).version !== (pkg === 'cordis' ? '4.2.0-alpha.1' : '0.2.3-alpha.2')) {
+  const domain = kind === 'todo' ? ['dsh-tool-todo'] : ['dsh-goal', 'dsh-plan-mode'];
+  for (const pkg of ['cordis', 'dsh-agent', 'dsh-agent-loop', 'dsh-llm', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-system-prompt', 'dsh-session', 'dsh-session-store', 'dsh-session-data-persisted', 'dsh-session-projection', ...domain]) {
+    if (requireHost(`@deepseek-ai/${pkg}/package.json`).version !== (pkg === 'cordis' ? '4.2.0-alpha.3' : '0.2.3-alpha.4')) {
       throw new Error(`计划能力与锁定的 Harness 版本不符：${pkg}`);
     }
   }
   const ctx = new Context();
   try {
     await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionData); // No persistence backend: planning mirrors remain memory-only.
     await ctx.plugin(SessionProjections);
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false });
     await ctx.plugin(Tools);
+    await ctx.plugin(NativeRegistry);
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(LlmRegistry); // Empty service required by the official Agent factory.
     await ctx.plugin(AgentLoop, { agents: [] });
     if (kind === 'todo') {
-      await ctx.plugin(NativeExecutor);
       await ctx.plugin(Todo, { allowParallelInProgress: true });
     } else {
       const [{ default: PlanMode }, { default: Goal }] = await Promise.all([
         import('@deepseek-ai/dsh-plan-mode'), import('@deepseek-ai/dsh-goal'),
       ]);
-      await ctx.plugin(PlanMode, { section: '只做调查和规划，保持桌面工作区的只读限制。' });
+      await ctx.plugin(PlanMode, { section: policy.plan.join('\n\n') });
       await ctx.plugin(Goal, { defaultMaxGoalRounds: 1 });
     }
     contexts.set(kind, ctx);
@@ -118,9 +121,10 @@ async function scopeFor(ctx, key, kind) {
 }
 
 function definition(ctx) {
-  const tool = ctx.tools.schemas().find(tool => tool.name === TODO);
-  if (!tool) throw new Error('官方任务清单工具不可用');
-  // schemas() returns detached parameters. Publish the product limits, not a second tool definition.
+  const definition = ctx.tools.get(TODO);
+  if (!definition) throw new Error('官方任务清单工具不可用');
+  const tool = projectToolSchema(definition, true);
+  // The detached schema publishes product limits without changing the registered definition.
   tool.parameters.additionalProperties = false;
   const list = tool.parameters.properties.todos;
   list.maxItems = MAX_ITEMS;

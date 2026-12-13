@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   compactChatToolResult,
   compactChatToolResultForProvider,
+  providerReceiptExcerpt,
   serializeChatToolResult,
 } from './chatToolResult';
 
@@ -10,7 +11,7 @@ describe('Chat tool-result compaction', () => {
     const compacted = compactChatToolResult('web_search', {
       query: '最新新闻',
       provider: 'test',
-      results: Array.from({ length: 8 }, (_, index) => ({
+      results: Array.from({ length: 12 }, (_, index) => ({
         title: `result-${index}`,
         url: `https://example.com/${index}`,
         snippet: 's'.repeat(2_000),
@@ -18,10 +19,10 @@ describe('Chat tool-result compaction', () => {
       })),
     }) as { results: Array<{ snippet?: string; content?: string }> };
 
-    expect(compacted.results).toHaveLength(5);
+    expect(compacted.results).toHaveLength(10);
     expect(compacted.results[0].snippet?.length).toBeLessThanOrEqual(521);
     expect(compacted.results[0].content?.length).toBeLessThanOrEqual(1_401);
-    expect(serializeChatToolResult(compacted).length).toBeLessThan(11_000);
+    expect(serializeChatToolResult(compacted).length).toBeLessThan(10 * 2_200);
   });
 
   it('carries native provenance through the local receipt and provider compaction', () => {
@@ -139,4 +140,21 @@ it('omits the UI-only viewport thumbnail marker when rebuilding historical tool 
     expect(compactChatToolResultForProvider(name,stored)).toEqual({source:'rhino',viewportImageCount:2});
     expect(stored.rhinoStepPreview.count).toBe(2);
   }
+});
+
+it.each(['read_image', 'view_image'])('keeps %s history hashes and resolved paths local even in recovery excerpts', toolName => {
+  const visible = { source: 'dsh-native', sourceInput: 'charts/chart.png', width: 400, height: 200 };
+  const local = { ...visible, sourcePath: 'C:/private/charts/chart.png', sourceSha256: 'a'.repeat(64) };
+  expect(compactChatToolResultForProvider(toolName, local)).toEqual(visible);
+  expect(providerReceiptExcerpt({ toolName, resultJson: JSON.stringify(local) }, 1600)).toBe(JSON.stringify(visible));
+  expect(local.sourcePath).toContain('private');
+});
+
+it('keeps media preview references local while preserving actual readback facts for the provider',()=>{
+  const stored={source:'dsh-native',nativeTool:'read_media',operation:'media_read',coverage:{complete:true,visualCoverage:'sampled_frames'},
+    frames:[{timestampSeconds:12}],mediaReadPreview:{version:1,indices:[0,2]}};
+  const {mediaReadPreview: _marker,...facts}=stored;
+  expect(compactChatToolResultForProvider('read_media',stored)).toEqual(facts);
+  expect(compactChatToolResult('read_media',stored)).toEqual(stored);
+  expect(stored.mediaReadPreview.indices).toEqual([0,2]);
 });

@@ -2,9 +2,11 @@ use crate::db::connection::open_connection;
 use crate::repositories::chat_repository::*;
 
 mod attachment_page;
+mod file_image;
+pub(crate) use file_image::{detect_file_image, FileImage};
 pub(crate) use attachment_page::{
     attachment_pdf_snapshot, confirm_version, extract_office_attachment, file_attachment_version,
-    open_attachment, open_user_file_attachment, read_attachment_page, AttachmentFileVersion,
+    open_attachment, open_user_file_attachment, open_user_media_attachment, read_attachment_page, AttachmentFileVersion,
     ChatAttachmentPage,
 };
 

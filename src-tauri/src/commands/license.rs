@@ -159,6 +159,26 @@ pub(crate) fn cloud_tokens_same_account(original: &str, current: &str) -> bool {
     }
 }
 
+fn cached_account_key(cached: Option<&CachedCloudToken>) -> Option<String> {
+    let subject = cached
+        .and_then(|cached| cloud_account_subject(&cached.value))
+        .filter(|subject| !subject.is_empty())?;
+    Some(hex::encode(Sha256::digest(subject.as_bytes())))
+}
+
+/// Identity gate for an already admitted Runtime. No network, disk read or token
+/// escapes this check. Cache refresh age does not change account identity; HTTP
+/// callers separately refresh and validate the exact token used for authorization.
+pub(crate) fn cached_cloud_account_key() -> Option<String> {
+    let _auth_guard = CLOUD_AUTH_WRITE_LOCK.lock().ok()?;
+    let guard = CLOUD_TOKEN_CACHE.get()?.lock().ok()?;
+    cached_account_key(guard.as_ref())
+}
+
+pub(crate) fn cached_cloud_account_key_matches(expected: &str) -> bool {
+    cached_cloud_account_key().as_deref() == Some(expected)
+}
+
 fn server_time(response: &reqwest::Response) -> Option<i64> {
     response
         .headers()
@@ -283,6 +303,22 @@ mod cloud_token_tests {
             &jwt("a", 100, 160),
             &jwt("b", 150, 210)
         ));
+    }
+    #[test]
+    fn cached_runtime_identity_gate_rejects_account_switch_logout_and_invalid_subject() {
+        let expected = hex::encode(Sha256::digest(b"runtime-account-a"));
+        let cached = |value: String| CachedCloudToken {
+            value,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            license_key: [0; 32],
+        };
+        let first = cached_account_key(Some(&cached(jwt("runtime-account-a", 100, 160))));
+        assert_eq!(first.as_ref(), Some(&expected));
+        assert_ne!(first.as_deref(), Some("runtime-account-a"));
+        assert_ne!(cached_account_key(Some(&cached(jwt("runtime-account-b", 100, 160)))), first);
+        assert_eq!(cached_account_key(None), None);
+        assert_eq!(cached_account_key(Some(&cached("malformed-token".into()))), None);
+        assert_eq!(cached_account_key(Some(&cached(jwt("", 100, 160)))), None);
     }
     #[test]
     fn response_metadata_comes_from_headers_and_operation_logs_hide_dynamic_ids() {
@@ -1503,12 +1539,20 @@ mod cloud_transport_tests {
             .unwrap_or(0)
     }
 
+    fn bind_test_http_listener() -> TcpListener {
+        // On Windows a local SOCKS5 probe can reach 127.0.0.1 before our HTTP
+        // client finishes its failed proxy attempt. Keep the single-accept
+        // HTTP fixtures on a separate loopback address and check every request.
+        let address = if cfg!(windows) { "127.0.0.2:0" } else { "127.0.0.1:0" };
+        TcpListener::bind(address).expect("test HTTP listener")
+    }
+
     fn spawn_test_server(
         status: &'static str,
         response_body: &'static [u8],
         response_delay: Duration,
     ) -> (String, Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener");
+        let listener = bind_test_http_listener();
         let address = listener.local_addr().expect("test address");
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_request = captured.clone();
@@ -1653,7 +1697,7 @@ mod cloud_transport_tests {
         let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = format!("http://{}/v1/ai/music/generations", unavailable.local_addr().unwrap());
         drop(unavailable);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_http_listener();
         let url = format!("http://{}/v1/ai/music/generations", listener.local_addr().unwrap());
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_request = captured.clone();
@@ -1689,7 +1733,7 @@ mod cloud_transport_tests {
     #[test]
     fn interrupted_put_rebuilds_the_same_body_but_post_is_not_replayed() {
         for method in ["PUT", "POST"] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = bind_test_http_listener();
             let url = format!("http://{}/upload", listener.local_addr().unwrap());
             let expected = if method == "PUT" { 2 } else { 1 };
             let server = thread::spawn(move || {
@@ -1788,7 +1832,7 @@ mod cloud_transport_tests {
     #[test]
     fn music_upload_completion_then_eof_never_replays_or_claims_unsent() {
         for failed_first_route in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_http_listener();
         let url = format!("http://{}/v1/ai/music/generations", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1831,7 +1875,7 @@ mod cloud_transport_tests {
 
     #[test]
     fn music_connect_timeout_is_not_an_unsent_retry_signal() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_http_listener();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1857,7 +1901,7 @@ mod cloud_transport_tests {
 
     #[test]
     fn music_response_body_interruption_does_not_replay_the_post() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_http_listener();
         let url = format!("http://{}/v1/ai/music/generations", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2040,6 +2084,7 @@ mod cloud_transport_tests {
 
         assert!(error.contains("请求超时"), "{error}");
         assert!(!error.contains("127.0.0.1"), "{error}");
+        assert!(!error.contains("127.0.0.2"), "{error}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         server.join().expect("test server");
     }

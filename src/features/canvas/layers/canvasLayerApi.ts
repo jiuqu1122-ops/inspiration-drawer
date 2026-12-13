@@ -24,13 +24,18 @@ export const getLayerCatalog = async (): Promise<LayerCatalog> => {
   return { split: catalog?.split ?? [], edit: catalog?.edit ?? [], referenceUpload: catalog?.referenceUpload === true };
 };
 
-const maximumReferenceBytes = 10 * 1024 * 1024;
+export const maximumReferenceBytes = 10 * 1024 ** 2;
+
+// Count the decoded payload without allocating another full-size image buffer.
+export function layerImageByteLength(dataUrl: string) {
+  const encodedLength = dataUrl.length - dataUrl.indexOf(',') - 1;
+  const padding = dataUrl.endsWith('==') ? 2 : dataUrl.endsWith('=') ? 1 : 0;
+  return encodedLength * 3 / 4 - padding;
+}
 
 export async function prepareLayerRequestImage(image: string, referenceUpload: boolean): Promise<string> {
   if (!referenceUpload || canvasLayerMockUrl || !isTauri()) return image;
-  const encodedLength = image.length - image.indexOf(',') - 1;
-  const padding = image.endsWith('==') ? 2 : image.endsWith('=') ? 1 : 0;
-  if (encodedLength * 3 / 4 - padding > maximumReferenceBytes) return image;
+  if (layerImageByteLength(image) > maximumReferenceBytes) return image;
 
   try {
     const [key] = await invoke<string[]>('upload_wallet_reference_images', { sources: [image], preserveImage: true });

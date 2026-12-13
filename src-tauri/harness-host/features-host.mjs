@@ -1,24 +1,67 @@
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
 import { dispatchLocalFeature } from './features/dispatch.mjs';
+import { cancelAuthoringJob, commandNames, commandOwner, disposeAuthoringJobs, revokeAuthoringJobs } from './features/authoring-jobs.mjs';
 
 // Separate from capabilities.mjs: no model provider, extensible profile,
-// terminal, MCP server, wallet credential or plugin manager in this process.
+// interactive terminal, MCP server, wallet credential or plugin manager in this process.
 console.log = (...args) => console.error(...args);
 const directory = resolve(process.argv[2]);
 const incoming = createInterface({input: process.stdin, crlfDelay: Infinity});
 const lifetime = new AbortController();
-const active = new Set();
+const active = new Map();
+const revocations = new Map();
 const reply = frame => process.stdout.write(`${JSON.stringify(frame)}\n`);
 incoming.on('line', line => {
   let req;
   try { req = JSON.parse(line); } catch { return; }
   if (typeof req?.id !== 'string' || !req.id || req.id.length > 100) return;
+  // Private Native control frame, deliberately absent from routes.json and the model catalog.
+  if (req.operation === 'cancel_office_request') {
+    const target = typeof req.targetId === 'string' ? active.get(req.targetId) : undefined;
+    if (target?.office) target.controller.abort(new Error('Native cancelled this file operation.'));
+    const detached = cancelAuthoringJob(req.targetId);
+    reply({ id: req.id, result: { cancelled: detached || Boolean(target?.office) } });
+    return;
+  }
+  if (req.operation === 'revoke_authoring_jobs') {
+    const owner = commandOwner(req);
+    if (!owner) return reply({ id: req.id, error: 'Invalid command scope.' });
+    if (!revocations.has(owner)) {
+      const scoped = [...active.values()].filter(item => item.owner === owner);
+      for (const item of scoped) item.controller.abort(new Error('Native command scope changed.'));
+      const stopped = Promise.allSettled(scoped.map(item => item.done))
+        .then(() => revokeAuthoringJobs(owner))
+        .finally(() => revocations.delete(owner));
+      revocations.set(owner, stopped);
+    }
+    void revocations.get(owner).then(
+      () => reply({ id: req.id, result: { revoked: true } }),
+      () => reply({ id: req.id, error: 'Unable to stop previous commands.' }),
+    );
+    return;
+  }
+  if (req.operation === 'rhino_native_mcp_cancel') {
+    const target = typeof req.targetId === 'string' ? active.get(req.targetId) : undefined;
+    if (target?.rhino) target.controller.abort(new Error('Native cancelled this Rhino request.'));
+    reply({ id: req.id, result: { cancelled: Boolean(target?.rhino) } });
+    return;
+  }
   if (active.has(req.id)) return;
   if (active.size >= 64) { reply({id:req.id, error:'本地任务繁忙，请稍后再试'}); return; }
-  active.add(req.id);
-  void dispatchLocalFeature(req, directory, lifetime.signal)
-    .then(value => reply({id:req.id, result:value ?? null}), e => reply({id:req.id, error:String(e?.message || e).slice(0, 1024)}))
+  const controller = new AbortController();
+  const office = req.operation === 'product_office_execute';
+  const owner = office && commandNames.includes(req.name) ? commandOwner(req) : undefined;
+  if (owner && revocations.has(owner)) return reply({ id: req.id, error: 'Native command scope is changing.' });
+  const item = { controller, office, owner, rhino: req.operation === 'rhino_native_mcp' };
+  active.set(req.id, item);
+  const signal = AbortSignal.any([lifetime.signal, controller.signal]);
+  item.done = dispatchLocalFeature(req, directory, signal)
+    .then(value => reply({id:req.id, result:value ?? null}), e => {
+      const code = office && req.name === 'run_command'
+        && ['SANDBOX_PREPARATION_FAILED', 'SANDBOX_INVALID_TEMP_ROOT'].includes(e?.code) ? `${e.code}: ` : '';
+      reply({id:req.id, error:(code + String(e?.message || e)).slice(0, 1024)});
+    })
     .finally(() => active.delete(req.id));
 });
-incoming.once('close', () => { lifetime.abort(); });
+incoming.once('close', () => { lifetime.abort(); void disposeAuthoringJobs(); });

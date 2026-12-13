@@ -1,0 +1,19 @@
+Inspiration Drawer native media runtime
+
+FFmpeg LGPL shared build: FFmpeg n9.1-34-g0cad0744d7, FFmpeg-Builds release
+autobuild-2026-12-10-15-30. The archive's licenses, documentation and shared
+libraries are retained in ffmpeg/. Corresponding source and build recipes:
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/autobuild-2026-12-10-15-30
+https://github.com/FFmpeg/FFmpeg/tree/0cad0744d7
+
+SenseVoiceSmall INT8 ONNX model and vocabulary: Alibaba Group / FunAudioLLM,
+converted by sherpa-onnx. Exact revision and SHA-256 are in assets.json.
+Original weights: https://huggingface.co/FunAudioLLM/SenseVoiceSmall/tree/3847d57b6bdf2dd8875cb1508d2af43d80a16bf7
+The FunASR Model Open Source License v1.1 is retained in licenses/.
+License revision: modelscope/FunASR 58830eca4012644aac0c3218c3ccc7d98f003fda.
+
+Silero VAD: https://github.com/snakers4/silero-vad, MIT license retained.
+sherpa-onnx: https://github.com/k2-fsa/sherpa-onnx, Apache-2.0; npm package
+license and metadata are retained with the exact 1.13.8 Windows runtime.
+The unmodified DeepSeek Harness alpha.4 SenseVoice worker uses MIT-licensed
+DeepSeek modules; their package metadata and distribution files are retained.

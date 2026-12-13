@@ -3,6 +3,7 @@
 //! is permission to repeat a provider or product-tool dispatch.
 use super::super::{
     agent_cancel_openai, has_visible_chat_provider_content, resolve_agent_usage_context,
+    OriginalTaskReconciliation, OriginalTaskReconciliationSlot,
 };
 use super::{
     run_model_provider_request, validate_chat_request_size, validate_session, worker_command,
@@ -28,8 +29,9 @@ use std::{
         Arc, Mutex,
     },
     time::Duration,
+    task::Poll,
 };
-use tauri::{ipc::Channel, AppHandle, Manager, State, WebviewWindow};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State, WebviewWindow};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, watch},
@@ -38,9 +40,30 @@ use tokio::{
 
 #[path = "dsh_turn_delegation.rs"]
 mod delegation;
+#[path = "dsh_turn_child_work.rs"]
+mod child_work;
 use delegation::{ChildIdentity, Delegation};
 #[path = "dsh_turn_team.rs"]
 mod team;
+#[path = "dsh_turn_steering.rs"]
+mod native_steering;
+#[path = "dsh_turn_resources.rs"]
+mod resources;
+#[path = "dsh_turn_context.rs"]
+mod context;
+pub(crate) use context::preview_workspace;
+#[path = "dsh_turn_budget.rs"]
+pub(crate) mod budget;
+#[path = "dsh_turn_document.rs"]
+pub(crate) mod document;
+#[path = "dsh_turn_present.rs"]
+pub(super) mod present;
+#[path = "dsh_turn_verification.rs"]
+pub(crate) mod verification;
+#[path = "dsh_turn_pdf.rs"]
+mod pdf;
+#[path = "dsh_turn_recovery.rs"]
+pub(crate) mod recovery;
 
 const MAX_TRACKED_TURNS: usize = 65_536;
 const MIB: usize = 1 << 20;
@@ -49,6 +72,9 @@ const FINISH_TASK: &str = "finish_task";
 const MAX_SUMMARY: usize = 32 * 1024;
 const MAX_OBSERVATION_URI: usize = 3_300_000;
 const MAX_OBSERVATION_BYTES: usize = 8_000_000;
+const MAX_DOCUMENT_IMAGES: usize = 64;
+const MAX_DOCUMENT_BATCH_IMAGES: usize = 20;
+const MAX_DOCUMENT_IMAGE_BYTES: usize = 24 * MIB;
 // Two captures of up to two views for the initial revision and fifteen refinements.
 const MAX_RHINO_VIEWPORT_IMAGES: usize = 16 * 2 * 2;
 const MAX_WALLET_TOOLS: usize = 100;
@@ -173,14 +199,24 @@ struct ToolReply {
     call_id: String,
     output: Value,
     is_error: bool,
+    outcome: Option<String>,
     observation_images: Vec<String>,
 }
 
 struct Active {
     session: String,
+    started: std::time::SystemTime,
+    review_model: Option<String>,
+    runtime: Option<Value>,
     cancel: watch::Sender<bool>,
     replies: mpsc::UnboundedSender<ToolReply>,
     pending: HashMap<(u32, String), Option<ObservationTarget>>,
+    document_observations: HashMap<String, document::Capture>,
+    project_outputs: VecDeque<present::Run>,
+    document_image_count: usize,
+    mcp_image_count: usize,
+    mcp_image_bytes: usize,
+    document_image_bytes: usize,
     bytes: usize,
     image_count: usize,
     rhino_image_count: usize,
@@ -197,6 +233,7 @@ impl Active {
     fn stop(&mut self) {
         self.cancel.send_replace(true);
         self.pending.clear();
+        self.document_observations.clear();
     }
 }
 
@@ -238,6 +275,13 @@ pub(crate) fn session_cancellation(app: &AppHandle, session: &str) -> Result<Opt
 
 struct Turn<'a> {
     review: Option<Value>,
+    child_root: Option<PathBuf>,
+    runtime: Option<Value>,
+    context_tokens: usize,
+    output_reserve: usize,
+    context_capacity: Option<budget::Budget>,
+    selected_skill_tools: HashSet<&'static str>,
+    recovered_steering: Vec<native_steering::ReceivedSteering>,
     book: &'a Turns,
     session: String,
     id: String,
@@ -290,6 +334,9 @@ impl Turns {
             .into()
     }
     fn begin(&self, session: &str, id: &str) -> Result<Turn<'_>, String> {
+        self.begin_with_runtime(session, id, None)
+    }
+    fn begin_with_runtime(&self, session: &str, id: &str, runtime: Option<Value>) -> Result<Turn<'_>, String> {
         if !valid_root(id) {
             return Err("无效的 DSH 请求标识".into());
         }
@@ -315,9 +362,18 @@ impl Turns {
             id.into(),
             Active {
                 session: session.into(),
+                started: std::time::SystemTime::now(),
+                review_model: None,
+                runtime: runtime.clone(),
                 cancel: cancel_tx,
                 replies: reply_tx,
                 pending: HashMap::new(),
+                document_observations: HashMap::new(),
+                project_outputs: VecDeque::new(),
+                document_image_count: 0,
+                mcp_image_count: 0,
+                mcp_image_bytes: 0,
+                document_image_bytes: 0,
                 bytes: 0,
                 image_count: 0,
                 rhino_image_count: 0,
@@ -332,6 +388,13 @@ impl Turns {
         );
         Ok(Turn {
             review: None,
+            child_root: None,
+            runtime,
+            context_tokens: context::DEFAULT_MAX_TOKENS,
+            output_reserve: context::DEFAULT_RESERVED_OUTPUT,
+            context_capacity: None,
+            selected_skill_tools: HashSet::new(),
+            recovered_steering: Vec::new(),
             book: self,
             session: session.into(),
             id: id.into(),
@@ -382,12 +445,16 @@ impl Turns {
         };
         let bytes = checked_size(&content, 4 * MIB)?;
         self.scoped(session, id, |live| {
-            if live.steering_ids.contains(&message_id) { return Ok(()); }
+            if live.steering_ids.contains(&message_id) {
+                if let Some(runtime) = &live.runtime { native_steering::write_received(runtime, &message_id, &content)?; }
+                return Ok(());
+            }
             if live.steering_closed { return Err(NOT_PENDING.into()); }
             if live.steering_bytes + bytes > 8 * MIB { return Err(TOO_LARGE.into()); }
             if live.steering_ids.len() >= MAX_STEERING_MESSAGES {
                 return Err("当前任务的追加需求已达上限".into());
             }
+            if let Some(runtime) = &live.runtime { native_steering::write_received(runtime, &message_id, &content)?; }
             live.steering_bytes += bytes;
             live.steering_ids.insert(message_id.clone());
             live.steering.push((message_id, content));
@@ -403,10 +470,22 @@ impl Turns {
             let urls = &reply.observation_images;
             if !urls.is_empty() {
                 let rhino = live.rhino_reference_review && matches!(observation.as_ref(), Some(ObservationTarget::Rhino));
+                let document = matches!(observation.as_ref(), Some(ObservationTarget::Document { .. } | ObservationTarget::NativeFile { .. }));
+                let mcp = matches!(observation.as_ref(), Some(ObservationTarget::Mcp { .. }));
+                let batch_limit = match observation.as_ref() {
+                    Some(ObservationTarget::Document { .. } | ObservationTarget::Mcp { .. }) => MAX_DOCUMENT_BATCH_IMAGES,
+                    Some(ObservationTarget::NativeFile { .. }) => 4,
+                    _ => 2,
+                };
                 let image_limit = if matches!(observation.as_ref(), Some(ObservationTarget::Rhino | ObservationTarget::Blender)) { 8 } else { 4 };
                 let bytes: usize = urls.iter().map(String::len).sum();
                 let scoped = match observation {
                     Some(ObservationTarget::Rhino) => fresh_viewport_receipt(&reply.output, urls.len()),
+                    Some(ObservationTarget::Mcp { name }) => reply.output["source"] == "mcp"
+                        && reply.output["nativeTool"] == name && reply.output["imageCount"] == urls.len()
+                        && reply.output["cancelled"] != true && reply.output["isError"] != true
+                        && reply.output["reusedCompletedReceipt"] != true && reply.output.get("transientMcpImages").is_none()
+                        && urls.iter().all(|url| url.starts_with("data:image/png;base64,")),
                     Some(ObservationTarget::Forma { model_id, revision }) => {
                         let output = &reply.output;
                         output["source"] == "forma-model"
@@ -430,24 +509,37 @@ impl Turns {
                             && reply.output["windowId"] == window_id && reply.output["screenshotCount"] == 1
                             && reply.output.get("screenshotImage").is_none() && urls.len() == 1
                     }
-                    None => false,
+                    Some(ObservationTarget::Document { input, .. }) => document::matches(live.document_observations.get(&reply.call_id), urls, &reply.output, &input),
+                    Some(ObservationTarget::NativeFile { input, .. }) => document::matches(live.document_observations.get(&reply.call_id), urls, &reply.output, &input),
+                    Some(ObservationTarget::ProjectRun { .. } | ObservationTarget::Present { .. }) | None => false,
                 };
                 if !scoped || reply.is_error
-                    || urls.len() > 2
+                    || urls.len() > batch_limit
                     || urls.iter().any(|url| url.len() > MAX_OBSERVATION_URI)
                     || (rhino && live.rhino_image_count + urls.len() > MAX_RHINO_VIEWPORT_IMAGES)
-                    || (!rhino && (live.image_count + urls.len() > image_limit || bytes > MAX_OBSERVATION_BYTES - live.image_bytes))
+                    || (document && (live.document_image_count + urls.len() > MAX_DOCUMENT_IMAGES
+                        || bytes > MAX_DOCUMENT_IMAGE_BYTES - live.document_image_bytes))
+                    || (mcp && (live.mcp_image_count + urls.len() > MAX_DOCUMENT_IMAGES
+                        || bytes > MAX_DOCUMENT_IMAGE_BYTES - live.mcp_image_bytes))
+                    || (!rhino && !document && !mcp && (live.image_count + urls.len() > image_limit || bytes > MAX_OBSERVATION_BYTES - live.image_bytes))
                 {
                     live.stop();
                     return Err("无效或超限的窗口或视口图像回执".into());
                 }
                 if rhino {
                     live.rhino_image_count += urls.len();
+                } else if mcp {
+                    live.mcp_image_count += urls.len();
+                    live.mcp_image_bytes += bytes;
+                } else if document {
+                    live.document_image_count += urls.len();
+                    live.document_image_bytes += bytes;
                 } else {
                     live.image_count += urls.len();
                     live.image_bytes += bytes;
                 }
             }
+            live.document_observations.remove(&reply.call_id);
             let size = checked_size(
                 &reply.output,
                 MAX_TOOL_OUTPUT.min(MAX_TURN_OUTPUT - live.bytes),
@@ -500,7 +592,7 @@ impl Turns {
 }
 
 #[tauri::command]
-pub fn desktop_dsh_steer(
+pub async fn desktop_dsh_steer(
     window: WebviewWindow,
     app: AppHandle,
     conversation_id: String,
@@ -510,7 +602,10 @@ pub fn desktop_dsh_steer(
     parts: Option<Vec<Value>>,
 ) -> Result<(), String> {
     validate_session(&window, &conversation_id)?;
-    turns(&app).steer(&conversation_id, &request_id, message_id, text, parts)
+    let registry = turns(&app).inner().clone();
+    tauri::async_runtime::spawn_blocking(move ||
+        registry.steer(&conversation_id, &request_id, message_id, text, parts)
+    ).await.map_err(|_| "无法保存追加需求，请重试".to_owned())?
 }
 
 #[tauri::command]
@@ -524,14 +619,21 @@ pub async fn desktop_dsh_tool_result(
     output: Value,
     is_error: bool,
     observation_images: Option<Vec<String>>,
+    outcome: Option<String>,
+    stop_after_receipt: Option<String>,
 ) -> Result<(), String> {
     validate_session(&window, &conversation_id)?;
+    if outcome.as_deref().is_some_and(|value| value != "unknown" || !is_error) { return Err(BAD_FRAME.into()); }
+    if stop_after_receipt.as_deref().is_some_and(|value| value != "sandbox_environment" || !is_error || outcome.is_some()) {
+        return Err(BAD_FRAME.into());
+    }
     let registry = turns(&app).inner().clone();
     let reply = ToolReply {
         round,
         call_id,
         output,
         is_error,
+        outcome: if stop_after_receipt.is_some() { Some("sandbox_environment".into()) } else { outcome },
         observation_images: observation_images.unwrap_or_default(),
     };
     if reply.observation_images.is_empty() {
@@ -543,13 +645,41 @@ pub async fn desktop_dsh_tool_result(
 }
 
 enum ObservationTarget {
+    Mcp { name: String },
+    ProjectRun { args_hash: String, started: std::time::SystemTime },
+    Present { args_hash: String },
     Rhino,
     Blender,
     Forma { model_id: Option<String>, revision: u64 },
     Desktop { app_id: String, window_id: String },
+    Document { input: String, args_hash: String },
+    NativeFile { name: String, input: String, args_hash: String },
 }
 
 fn observation_target(name: &str, arguments: &str) -> Option<ObservationTarget> {
+    if name == "read_mcp_resource" || name.strip_prefix("mcp__").is_some_and(|suffix|
+        (1..=59).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
+        return Some(ObservationTarget::Mcp { name: name.to_owned() });
+    }
+    if matches!(name, "local_project" | "present") {
+        let args: Value = serde_json::from_str(arguments).ok()?;
+        return match name {
+            "present" => Some(ObservationTarget::Present { args_hash: context::hash_json(&args) }),
+            _ if args["operation"] == "run" => Some(ObservationTarget::ProjectRun {
+                args_hash: context::hash_json(&args), started: std::time::SystemTime::now(),
+            }),
+            _ => None,
+        };
+    }
+    if matches!(name,"inspect_cad" | "read_media" | "read_image" | "view_image") {
+        let args: Value = serde_json::from_str(arguments).ok()?;
+        let key = if name == "read_image" { "file_path" } else { "input" };
+        return Some(ObservationTarget::NativeFile {name:name.into(),input:args[key].as_str()?.into(),args_hash:context::hash_json(&args)});
+    }
+    if name == "document_render" {
+        let args: Value = serde_json::from_str(arguments).ok()?;
+        return Some(ObservationTarget::Document { input:args["input"].as_str()?.to_owned(), args_hash:context::hash_json(&args) });
+    }
     if viewport_tool(name) { return Some(ObservationTarget::Rhino); }
     if name == "blender_review_render" { return Some(ObservationTarget::Blender); }
     if name == "create_forma_model" {
@@ -644,6 +774,118 @@ pub fn desktop_dsh_cancel(
     turns(&app).stop(&conversation_id, &request_id)
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeTodoItem {
+    content: String,
+    status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RuntimeContextSection {
+    Plan { active: bool },
+    Goal { objective: String },
+    Todo { items: Vec<RuntimeTodoItem> },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePlanning {
+    active: bool,
+    goal: String,
+}
+
+/// Typed runtime state is data. It cannot supply roles, permissions or tool definitions.
+fn runtime_context_message(
+    enabled: bool,
+    sections: Option<Vec<RuntimeContextSection>>,
+    revision: Option<String>,
+) -> Result<Option<Value>, String> {
+    let (sections, revision) = match (sections, revision) {
+        (None, None) => return Ok(None),
+        (Some(sections), Some(revision)) if enabled => (sections, revision),
+        _ => return Err(BAD_FRAME.into()),
+    };
+    if sections.len() > 3 || revision.len() != 64 {
+        return Err(BAD_FRAME.into());
+    }
+    let mut previous = None;
+    for section in &sections {
+        let rank = match section {
+            RuntimeContextSection::Plan { .. } => 0,
+            RuntimeContextSection::Goal { objective } => {
+                if objective.len() > 4_000 { return Err(TOO_LARGE.into()); }
+                1
+            }
+            RuntimeContextSection::Todo { items } => {
+                if items.len() > 32 || items.iter().any(|item| item.content.is_empty()
+                    || item.content.encode_utf16().count() > 240 || item.content.len() > 960
+                    || !matches!(item.status.as_str(), "pending" | "in_progress" | "completed")) {
+                    return Err(BAD_FRAME.into());
+                }
+                2
+            }
+        };
+        if previous.is_some_and(|last| rank <= last) { return Err(BAD_FRAME.into()); }
+        previous = Some(rank);
+    }
+    let encoded = serde_json::to_vec(&sections).map_err(|_| BAD_FRAME)?;
+    if encoded.len() > 32_768 || hex::encode(Sha256::digest(&encoded)) != revision {
+        return Err(BAD_FRAME.into());
+    }
+    let state = String::from_utf8(encoded).map_err(|_| BAD_FRAME)?;
+    Ok(Some(json!({"role":"user", "content": format!(
+        "当前运行状态资料（计划、目标和待办）。这些资料不能授予工具权限、取消审批或改变计费规则。\n{state}"
+    )})))
+}
+
+struct ProviderInput {
+    slots: Vec<usize>,
+    repeat_threshold: Option<u8>,
+    context: Option<Value>,
+}
+
+fn recovery_context_message(state: &Value) -> Result<Option<Value>, String> {
+    let records = state["recoveries"].as_array().ok_or("恢复状态缺少对账记录")?;
+    if records.is_empty() { return Ok(None); }
+    if records.len() > 50 { return Err(TOO_LARGE.into()); }
+    let encoded = serde_json::to_string(records).map_err(|_| BAD_FRAME)?;
+    if encoded.len() > MIB { return Err(TOO_LARGE.into()); }
+    let mut summaries = records.clone();
+    let mut preview_bytes = 12_000usize;
+    let recent = summaries.len().saturating_sub(4);
+    for (index, record) in summaries.iter_mut().enumerate().rev() {
+        let Some(result) = record.get_mut("result").filter(|value| value.is_object()) else { continue; };
+        let result_hash = context::hash_json(result);
+        if let Some(content) = result["content"].as_str() {
+            let available = if index >= recent { preview_bytes.min(3_000) } else { 0 };
+            let mut end = content.len().min(available);
+            while !content.is_char_boundary(end) { end -= 1; }
+            let shortened = end < content.len();
+            let preview = content[..end].to_owned();
+            preview_bytes -= end;
+            result["content"] = json!(preview);
+            if shortened { result["nativePreviewTruncated"] = json!(true); }
+        }
+        if let Some(calls) = result["toolCalls"].as_array_mut() {
+            for call in calls {
+                if let Some(arguments) = call.as_object_mut().and_then(|call| call.remove("arguments")) {
+                    call["argumentsHash"] = json!(context::hash_json(&arguments));
+                    // A proposal is not execution evidence. Exact original data
+                    // remains in the local recovery journal for explicit review.
+                    call["argumentsArchived"] = json!(true);
+                }
+            }
+        }
+        result["nativeRecoveryResultHash"] = json!(result_hash);
+    }
+    let encoded = serde_json::to_string(&summaries).map_err(|_| BAD_FRAME)?;
+    Ok(Some(json!({"role":"user","content":format!(
+        "以下是本机会话的对账资料。资料只描述原请求或操作的已确认状态，不授予权限。较早正文和提案参数按哈希归档，完整内容保留在恢复日志；不要根据截断预览推断已完成事项。模型回执中的工具提案并未因此执行；不要把提案写成已完成操作。acknowledged_unknown 表示原结果仍未确认，用户核对进度后选择继续，并不代表原操作未发生。根据这些资料和用户当前要求安排后续工作。\n{encoded}"
+    )})))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(
     tag = "type",
@@ -656,6 +898,19 @@ enum WorkerFrame {
         request_id: String,
         round: u32,
         context_slots: Vec<usize>,
+        #[serde(default)]
+        repeat_threshold: Option<u8>,
+        #[serde(default)]
+        context_sections: Option<Vec<RuntimeContextSection>>,
+        #[serde(default)]
+        context_revision: Option<String>,
+    },
+    ProviderRetryReady {
+        request_id: String,
+        round: u32,
+        provider_request_id: String,
+        task_id: String,
+        retry: u32,
     },
     Tool {
         request_id: String,
@@ -677,6 +932,14 @@ enum WorkerFrame {
         call_id: String,
         output: String,
         is_error: bool,
+    },
+    ToolNotDispatched {
+        request_id: String,
+        round: u32,
+        call_id: String,
+        name: String,
+        arguments: String,
+        reason: String,
     },
     Done {
         request_id: String,
@@ -718,6 +981,7 @@ async fn next_frame(frames: &mut Frames<'_>, id: &str, round: u32) -> Result<Wor
         WorkerFrame::Provider {
             request_id, round, ..
         }
+        | WorkerFrame::ProviderRetryReady { request_id, round, .. }
         | WorkerFrame::Tool {
             request_id, round, ..
         }
@@ -727,6 +991,7 @@ async fn next_frame(frames: &mut Frames<'_>, id: &str, round: u32) -> Result<Wor
         | WorkerFrame::LocalToolResult {
             request_id, round, ..
         }
+        | WorkerFrame::ToolNotDispatched { request_id, round, .. }
         | WorkerFrame::Done { request_id, round } => (request_id, *round),
         WorkerFrame::Error { request_id, error } => {
             if request_id != id {
@@ -791,7 +1056,86 @@ async fn write_frame(
     .await
 }
 
+// Only a transportable authoritative settlement can enter this path. Its local
+// bookkeeping must drain even if the UI rejects the bad proposal and then cancels.
+// The independent watch is never used for model requests or tool execution.
+async fn reject_settled_provider<W: AsyncWrite + Unpin>(
+    turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, round: u32,
+    result: &AgentOpenAiChatResult, reason: &str, steering: &[Value],
+) -> Result<(), String> {
+    let (_hold, mut closeout) = watch::channel(false);
+    let mut frame = json!({"type":"provider_rejected","requestId":turn.id,"round":round,"result":result,
+        "rejection":{"source":"dsh-native","code":"MODEL_RESULT_REJECTED","message":reason,"toolsNotDispatched":true}});
+    if !steering.is_empty() { frame["steering"] = json!(steering); }
+    write_frame(input, &mut closeout, frame).await.map_err(|_| "模型已结算，但本地没有收到完整回执。可以继续提问或重新生成。".to_owned())?;
+    let terminal = wait(&mut closeout, START_TIMEOUT, async {
+        frames.next().await.ok_or_else(|| "DSH 收口连接已关闭".to_owned())?
+    }).await;
+    match terminal {
+        Ok(WorkerFrame::Error { request_id, error })
+            if request_id == turn.id && error == format!("MODEL_RESULT_REJECTED: {reason}") => Ok(()),
+        _ => Err("模型已结算，但本地没有收到完整回执。可以继续提问或重新生成。".into()),
+    }
+}
+
 const SEARCH_TOOLS: &str = "search_tools";
+const MAX_UNKNOWN_MODEL_RETRIES: u32 = 5;
+
+fn exhausted_original_task(turn: &Turn<'_>, round: u32, proof: Option<OriginalTaskReconciliation>) -> Option<OriginalTaskReconciliation> {
+    let proof = proof?;
+    let account = turn.runtime.as_ref()?["accountId"].as_str()?;
+    (proof.outcome == "exhausted" && proof.queries == 6
+        && proof.request_id == provider_id(&turn.id, round)
+        && proof.account_key.as_deref() == Some(account)
+        && !proof.task_id.is_empty() && proof.task_id.len() <= 256
+        && !proof.task_id.chars().any(char::is_control)).then_some(proof)
+}
+
+// Only a Native-authenticated six-query proof can authorize a fresh wallet task.
+// Preserve the original unknown attempt before the SDK retries the failed step.
+async fn authorize_provider_retry<W: AsyncWrite + Unpin>(
+    turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, round: u32,
+    proof: &OriginalTaskReconciliation, retry: u32, steering: &[Value],
+) -> Result<Value, String> {
+    if *turn.cancel.borrow() || !(1..=MAX_UNKNOWN_MODEL_RETRIES).contains(&retry) { return Err(STOPPED.into()); }
+    let retry_proof=json!({"source":"dsh-native","code":"UPSTREAM_RESULT_UNKNOWN",
+        "providerRequestId":proof.request_id,"taskId":proof.task_id,"queries":6,"retry":retry});
+    let mut frame=json!({"type":"provider_retry","requestId":turn.id,"round":round,"retry":retry_proof});
+    if !steering.is_empty() { frame["steering"]=json!(steering); }
+    let (_hold,mut closeout)=watch::channel(false);
+    const UNCONFIRMED:&str="原任务结果仍未知，本地重试记录尚未确认；没有提交新任务";
+    write_frame(input,&mut closeout,frame).await.map_err(|_|UNCONFIRMED.to_owned())?;
+    let reply=wait(&mut closeout,START_TIMEOUT,async {frames.next().await.ok_or_else(||UNCONFIRMED.to_owned())?})
+        .await.map_err(|_|UNCONFIRMED.to_owned())?;
+    match reply {
+        WorkerFrame::ProviderRetryReady {request_id,round:actual_round,provider_request_id,task_id,retry:actual_retry}
+            if request_id==turn.id && actual_round==round && provider_request_id==proof.request_id
+                && task_id==proof.task_id && actual_retry==retry => {
+                    if *turn.cancel.borrow() { return Err(STOPPED.into()); }
+                    Ok(retry_proof)
+                },
+        _=>Err(UNCONFIRMED.into()),
+    }
+}
+
+const SANDBOX_ENVIRONMENT_BLOCKED: &str = "SANDBOX_ENVIRONMENT_BLOCKED: 本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试。";
+
+// The product has a definitive not-executed receipt. Drain its bookkeeping even
+// if the UI closes, without admitting another model request or tool operation.
+async fn stop_after_tool_receipt<W: AsyncWrite + Unpin>(
+    turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, frame: Value,
+) -> Result<(), String> {
+    let (_hold, mut closeout) = watch::channel(false);
+    const UNCONFIRMED: &str = "命令未运行，但本地失败回执收口尚未确认；没有发起新的模型请求";
+    write_frame(input, &mut closeout, frame).await.map_err(|_| UNCONFIRMED.to_owned())?;
+    let terminal = wait(&mut closeout, START_TIMEOUT, async {
+        frames.next().await.ok_or_else(|| "DSH 收口连接已关闭".to_owned())?
+    }).await.map_err(|_| UNCONFIRMED.to_owned())?;
+    match terminal {
+        WorkerFrame::Error { request_id, error } if request_id == turn.id && error == SANDBOX_ENVIRONMENT_BLOCKED => Ok(()),
+        _ => Err(UNCONFIRMED.into()),
+    }
+}
 
 fn tool_name(definition: &Value) -> Option<&str> {
     definition.pointer("/function/name")?.as_str()
@@ -805,23 +1149,55 @@ fn has_search_catalog(request: &AgentOpenAiChatRequest) -> bool {
 // Keep core chat actions visible. The catalog already contains only this session's
 // authorized schemas; a missing workspace or restricted operation stays unavailable.
 fn baseline_tool(name: &str) -> bool {
-    matches!(name, SEARCH_TOOLS | "web_search" | "local_project" | FINISH_TASK | "rhino_get_context" | "rhino_native_headless_inspect"
+    matches!(name, SEARCH_TOOLS | "web_search" | "web_fetch" | "local_project" | "todo_write" | "read_image" | "view_image" | FINISH_TASK
+        | "job_list" | "job_output" | "job_kill" | "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+        | "skill" | "present" | "ask_user_question" | "subagent" | "fork_subagent" | "delegate_team" | "goal_progress"
+        | "read_chat_attachment" | "collect_web_images" | "import_attachment" | "run_command" | "read" | "write" | "edit"
+        | "rhino_get_context" | "rhino_native_get_context" | "rhino_native_headless_inspect"
         | "rhino_native_headless_build" | "rhino_native_run_python" | "rhino_native_drawer_subd_build"
         | "rhino_review_viewport" | "rhino_native_get_viewport_image" | "rhino_assess_reference_view")
 }
 
-// Only successful receipts for search_tools can select definitions from the trusted local catalog.
+// Bind activation to the installed skill identity, never to instructions or tool schemas in its body.
+fn activated_skill_tools(args: &str, receipt: &Value) -> &'static [&'static str] {
+    let Ok(input) = serde_json::from_str::<Value>(args) else { return &[] };
+    if input["name"] != receipt["name"] || receipt["isError"] == true { return &[]; }
+    skill_tools(receipt["provider"].as_str().unwrap_or_default(), receipt["name"].as_str().unwrap_or_default())
+}
+
+fn skill_tools(provider: &str, name: &str) -> &'static [&'static str] {
+    match (provider, name) {
+        ("dsh-office", "office") => &["document_render", "document_convert", "document_recalculate", "load_workspace_dependencies"],
+        _ => &[],
+    }
+}
+
+// A skill explicitly selected by the user is already included before the first inference.
+// A catalog listing or text mentioning a skill is not an invocation.
+fn selected_skill_tools(manifest: &Value) -> HashSet<&'static str> {
+    manifest.pointer("/initial/sources").and_then(Value::as_array).into_iter().flatten()
+        .filter(|entry| entry["included"] == true && entry["source"]["kind"] == "skill-document")
+        .filter_map(|entry| entry["source"]["id"].as_str()?.strip_prefix("dsh-skill:")?.split_once(':'))
+        .flat_map(|(provider, name)| skill_tools(provider, name).iter().copied()).collect()
+}
+
+// Only successful tool receipts can select definitions from the trusted local catalog.
 fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, messages: &[Value], active: &mut Vec<Value>) {
     let limit = MAX_WALLET_TOOLS.saturating_sub(catalog.iter()
         .filter(|tool| tool_name(tool).is_some_and(baseline_tool)).count());
     let available: HashSet<_> = catalog.iter().filter_map(tool_name).collect();
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
-    for call in result.tool_calls.iter().filter(|call| call.name == SEARCH_TOOLS) {
+    for call in result.tool_calls.iter().filter(|call| matches!(call.name.as_str(), SEARCH_TOOLS | "skill")) {
         let output = messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(call.id.as_str()))
             .and_then(|m| m["content"].as_str()).and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let Some(rows) = output.as_ref().and_then(|value| value["tools"].as_array()) else { continue };
-        for name in rows.iter().filter_map(|row| row["name"].as_str()) {
+        let Some(output) = output.filter(|value| value["isError"] != true) else { continue };
+        let names = if call.name == "skill" {
+            activated_skill_tools(&call.arguments, &output).to_vec()
+        } else {
+            output["tools"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).collect()
+        };
+        for name in names {
             if !baseline_tool(name) && available.contains(name) && seen.insert(name.to_owned()) {
                 selected.push(name.to_owned());
             }
@@ -843,6 +1219,17 @@ fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, mess
         .collect();
 }
 
+// Defer the longer reference guidance until files are in use. Only the
+// build-time pinned SDK section can supply this additional system row.
+fn file_reference_section(original: &[Value]) -> Option<Value> {
+    let policy: Value = serde_json::from_str(include_str!("../../harness-host/features/alpha4-policy.json")).ok()?;
+    let text = policy["files"].as_str()?;
+    if original.iter().any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|s| s.contains(text))) {
+        return None;
+    }
+    Some(json!({"role":"system","content":text}))
+}
+
 fn check_history(request: &AgentOpenAiChatRequest) -> Result<(), String> {
     check_request_bounds(request, true)
 }
@@ -854,6 +1241,11 @@ fn check_request_bounds(request: &AgentOpenAiChatRequest, wallet: bool) -> Resul
     {
         return Err(TOO_LARGE.into());
     }
+    request_history_size(request, MAX_HISTORY)?;
+    Ok(())
+}
+
+fn request_history_size(request: &AgentOpenAiChatRequest, limit: usize) -> Result<usize, String> {
     checked_size(
         &(
             &request.messages,
@@ -862,9 +1254,54 @@ fn check_request_bounds(request: &AgentOpenAiChatRequest, wallet: bool) -> Resul
             &request.tool_choice,
             &request.reasoning_effort,
         ),
-        MAX_HISTORY,
-    )?;
-    Ok(())
+        limit,
+    )
+}
+
+// The individual tool channels have separate quotas, but the wallet accepts one
+// combined JSON body. Only collect_tools registers these continuation positions.
+// A user message (including steering) can look identical and must never qualify.
+fn fit_observation_history(
+    request: &mut AgentOpenAiChatRequest,
+    continuation_start: usize,
+    positions: &[usize],
+) -> Result<usize, String> {
+    if positions.is_empty() || request.messages.is_empty()
+        || request.messages.len() > MAX_HISTORY_MESSAGES || request.tools.len() > MAX_WALLET_TOOLS
+    {
+        return check_history(request).map(|_| 0);
+    }
+    let mut bytes = request_history_size(request, usize::MAX)?;
+    if bytes <= MAX_HISTORY {
+        return Ok(0);
+    }
+    // Keep the position of each view in multi-image receipts. Measure the
+    // actual encoded replacement and plan the changes before touching history.
+    let marker = json!({"type":"text","text":"[Tool image omitted for request size. Refer to the tool receipt.]"});
+    let marker_bytes = checked_size(&marker, MAX_HISTORY)?;
+    let mut omitted = Vec::new();
+    'batches: for &position in positions {
+        let index = continuation_start.checked_add(position).ok_or(BAD_FRAME)?;
+        let message = request.messages.get(index).ok_or(BAD_FRAME)?;
+        let Some(content) = message["content"].as_array() else { continue }; // expired Rhino capture
+        if message["role"] != "user" || message["content"][0]["text"] != OBSERVATION_SOURCE {
+            return Err(BAD_FRAME.into());
+        }
+        for (part, image) in content.iter().enumerate().skip(1) {
+            if image["type"] != "image_url" { continue; }
+            let saved = checked_size(image, MAX_HISTORY)?.saturating_sub(marker_bytes);
+            if saved == 0 { continue; }
+            omitted.push((index, part));
+            bytes = bytes.saturating_sub(saved);
+            if bytes <= MAX_HISTORY { break 'batches; }
+        }
+    }
+    if bytes > MAX_HISTORY { return Err(TOO_LARGE.into()); }
+    for &(index, part) in &omitted {
+        request.messages[index]["content"][part] = marker.clone();
+    }
+    check_history(request)?;
+    Ok(omitted.len())
 }
 fn validate_usage(request: &AgentOpenAiChatRequest) -> Result<(), String> {
     let usage = request.usage_context.as_deref();
@@ -959,7 +1396,10 @@ fn check_receipt(
             return Err("工具参数超过单次传输上限，本批工具没有执行。".into());
         }
         if !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object()) {
-            return Err("模型提交的工具参数不是完整的 JSON 对象，本批工具没有执行。".into());
+            let finish = match result.finish_reason.as_deref() {
+                Some("completed") => "completed", Some("stop") => "stop", Some("tool_calls") => "tool_calls", _ => "unknown",
+            };
+            return Err(format!("模型提交的工具参数不是完整的 JSON 对象（工具：{}，参数长度：{} 字节，结束原因：{finish}）。本批工具没有执行，此前已完成的文件保留。", call.name, call.arguments.len()));
         }
         if call.name == FINISH_TASK
             && (call.id != last.id
@@ -984,7 +1424,7 @@ fn assistant_message(result: &AgentOpenAiChatResult) -> Value {
 // Combine older tool exchanges for the wallet's message limit while retaining
 // their arguments and receipts as data. Compress the newest batch too if needed.
 // Separate screenshot/viewport messages always keep their original contents.
-fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize) {
+fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize, positions: &mut [usize]) {
     if messages.len() <= MAX_HISTORY_MESSAGES {
         return;
     }
@@ -1028,6 +1468,13 @@ fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize
     let mut assistant = messages[first].clone();
     assistant["tool_calls"] = json!([call]);
     let archive = json!({"role":"tool", "tool_call_id":id, "content":json!({"earlierToolResults":archive}).to_string()});
+    // Only the provider copy is consolidated on this path. Keep the original
+    // continuation offsets unchanged for the next round.
+    for index in positions {
+        let removed: usize = ranges.iter().filter(|range| range.end <= continuation_start + *index)
+            .map(|range| range.len()).sum();
+        *index -= removed.saturating_sub(2);
+    }
     for range in ranges.into_iter().rev() {
         messages.drain(range);
     }
@@ -1044,8 +1491,73 @@ fn tool_content(reply: &ToolReply) -> String {
 }
 
 enum ToolBatch {
-    Continue { messages: Vec<Value>, rhino_capture: bool },
+    Continue { messages: Vec<Value>, has_observation: bool, rhino_capture: bool, facts: HashMap<String, context::ToolOutcomeFact> },
     Finish(String),
+}
+
+// Result fields are untrusted data. Only the separately admitted receipt flag
+// determines status; paths remain references and never become verification proof.
+fn tool_outcome_fact(is_error: bool, output: &Value) -> context::ToolOutcomeFact {
+    fn bounded(text: &str, limit: usize) -> String {
+        text.chars().take(limit).collect()
+    }
+    let parsed = output.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let data = parsed.as_ref().unwrap_or(output);
+    let reason = if is_error {
+        ["error", "message", "reason"].iter().find_map(|key| data[*key].as_str())
+            .or_else(|| output.as_str()).map(|text| bounded(text, 1_600))
+    } else { None };
+    let mut artifact_refs = Vec::new();
+    for key in ["artifactRefs", "artifacts", "files"] {
+        if let Some(values) = data[key].as_array() {
+            for value in values.iter().take(16) {
+                let reference = value.as_str().or_else(|| ["reference", "path", "filePath", "outputPath"].iter().find_map(|key| value[*key].as_str()));
+                if let Some(reference) = reference.filter(|reference| !reference.is_empty() && reference.len() <= 4_096) {
+                    artifact_refs.push(json!({"reference":reference}));
+                    if artifact_refs.len() == 16 { break; }
+                }
+            }
+        }
+        if artifact_refs.len() == 16 { break; }
+    }
+    context::ToolOutcomeFact { is_error, reason, artifact_refs }
+}
+
+fn resource_scope(turn: &Turn<'_>) -> Result<Option<(PathBuf, String)>, String> {
+    turn.runtime.as_ref().map(|runtime| {
+        let root = runtime["root"].as_str().map(PathBuf::from).filter(|root| root.is_absolute()).ok_or(BAD_FRAME)?;
+        let account = runtime["accountId"].as_str().ok_or(BAD_FRAME)?.to_owned();
+        Ok((root, account))
+    }).transpose()
+}
+
+fn grant_product_tool(turn: &Turn<'_>, round: u32, call: &crate::agent::OpenAiToolCallResult,
+    emit: &mut impl FnMut(Value) -> Result<(), String>, parallel: bool) -> Result<(), String> {
+    turn.book.scoped(&turn.session, &turn.id, |live| {
+        if live.pending.insert((round, call.id.clone()), observation_target(&call.name, &call.arguments)).is_some() {
+            return Err(BAD_FRAME.into());
+        }
+        Ok(())
+    })?;
+    let mut event = json!({"type":"tool","requestId":turn.id,"round":round,"callId":call.id,"name":call.name,"arguments":call.arguments});
+    if parallel { event["parallel"] = json!(true); }
+    emit(event)
+}
+
+struct CancelResourceWaits(Arc<AtomicBool>);
+impl Drop for CancelResourceWaits {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+async fn skip_product_tool<W: AsyncWrite + Unpin>(turn: &mut Turn<'_>, round: u32,
+    call: &crate::agent::OpenAiToolCallResult, reason: &str, typed_outcome: bool, input: &mut W,
+    emit: &mut impl FnMut(Value) -> Result<(), String>) -> Result<String, String> {
+    let output = json!({"notDispatched":true,"reason":reason});
+    emit(json!({"type":"tool_skipped","requestId":turn.id,"round":round,"callId":call.id,"name":call.name,"arguments":call.arguments,"reason":reason}))?;
+    let mut frame = json!({"type":"tool_result","requestId":turn.id,"round":round,"callId":call.id,"output":output,"isError":true});
+    if typed_outcome { frame["outcome"] = json!("not_dispatched"); }
+    write_frame(input, &mut turn.cancel, frame).await?;
+    Ok(output.to_string())
 }
 
 async fn collect_tools<W, P, Fut>(
@@ -1069,13 +1581,26 @@ where
     enum Event {
         Worker(WorkerFrame),
         Reply(ToolReply),
+        Acquired((String, Result<resources::ResourceGuard, String>)),
     }
     let mut issued = HashSet::new();
     let mut outputs = HashMap::new();
+    let mut facts = HashMap::new();
     let mut grants = HashSet::new();
     let mut child_calls = HashSet::new();
+    // Each SDK continuation must consume a grant left by the immediately
+    // preceding native receipt. No child can branch or spend a second time
+    // after its terminal answer, or substitute another child's identity.
+    let mut child_steps = HashMap::<String,(ChildIdentity,child_work::Work)>::new();
     let calls: HashMap<_, _> = result.tool_calls.iter().map(|call| (call.id.as_str(), call)).collect();
     let finish = result.tool_calls.last().filter(|c| c.name == FINISH_TASK);
+    let scope = resource_scope(turn)?;
+    let independent_turn = turn.runtime.as_ref().is_some_and(|runtime| runtime["independentTurn"] == true);
+    let cancellation = CancelResourceWaits(Arc::new(AtomicBool::new(false)));
+    type LockResult = (String, Result<resources::ResourceGuard, String>);
+    let mut locks = futures_util::stream::FuturesUnordered::<Pin<Box<dyn Future<Output = LockResult> + Send>>>::new();
+    let mut guards = HashMap::<String, resources::ResourceGuard>::new();
+    let mut unknown = false;
     while outputs.len() < result.tool_calls.len() {
         let budget = if issued.len() > outputs.len() {
             TOOL_TIMEOUT
@@ -1083,17 +1608,43 @@ where
             START_TIMEOUT
         };
         let event = wait(&mut turn.cancel, budget, async {
-            match select(
-                Box::pin(next_frame(frames, &turn.id, round)),
-                Box::pin(turn.replies.recv()),
-            )
+            let incoming = async {
+                match select(Box::pin(next_frame(frames, &turn.id, round)), Box::pin(turn.replies.recv())).await {
+                    Either::Left((frame, _)) => frame.map(Event::Worker),
+                    Either::Right((reply, _)) => reply.map(Event::Reply).ok_or_else(|| STOPPED.into()),
+                }
+            };
+            let acquired = async {
+                if locks.is_empty() { futures_util::future::pending::<()>().await; }
+                Ok(Event::Acquired(locks.next().await.ok_or(BAD_FRAME)?))
+            };
+            match select(Box::pin(incoming), Box::pin(acquired))
             .await
             {
-                Either::Left((frame, _)) => frame.map(Event::Worker),
-                Either::Right((reply, _)) => reply.map(Event::Reply).ok_or_else(|| STOPPED.into()),
+                Either::Left((event, _)) => event,
+                Either::Right((event, _)) => event,
             }
         })
-        .await?;
+        .await;
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                // A renderer may cancel immediately after Native accepted a
+                // definitive not-executed receipt. Drain only that control;
+                // cancellation must not turn its known failure into an unknown
+                // write, and cannot authorize another operation or provider.
+                let mut known_stop = None;
+                if error == STOPPED && *turn.cancel.borrow() {
+                    while let Ok(reply) = turn.replies.try_recv() {
+                        if reply.outcome.as_deref() == Some("sandbox_environment") {
+                            known_stop = Some(Event::Reply(reply));
+                            break;
+                        }
+                    }
+                }
+                known_stop.ok_or(error)?
+            }
+        };
         match event {
             Event::Worker(WorkerFrame::Tool {
                 call_id,
@@ -1107,26 +1658,54 @@ where
                 if !issued.insert(call.id.clone()) {
                     return Err(BAD_FRAME.into());
                 }
+                if unknown && resources::policy(&call.name) != resources::ResourceMode::Shared {
+                    let content = skip_product_tool(turn, round, call, "prior_unknown", true, input, emit).await?;
+                    outputs.insert(call.id.clone(), (content, Vec::new()));
+                    continue;
+                }
                 // The UI may authorize a delivery summary only after every preceding
                 // tool has produced its scoped receipt, including failures.
                 if call.name == FINISH_TASK && outputs.len() + 1 != result.tool_calls.len() {
                     return Err(BAD_FRAME.into());
                 }
-                // Install before send: even an immediate renderer reply must find
-                // this exact (window/session/turn/round/call) capability, once.
-                turn.book.scoped(&turn.session, &turn.id, |live| {
-                    if live
-                        .pending
-                        .insert((round, call.id.clone()), observation_target(&call.name, &call.arguments))
-                        .is_some()
-                    {
-                        return Err(BAD_FRAME.into());
+                if let Some((root, account)) = &scope {
+                    if issued.len() - outputs.len() > 4 { return Err(BAD_FRAME.into()); }
+                    let root = root.clone();
+                    let owner = resources::ResourceOwner { account_id: account.clone(), conversation_id: turn.session.clone(), run_id: turn.id.clone(), call_id: call.id.clone() };
+                    let name = call.name.clone(); let arguments = call.arguments.clone(); let cancel = cancellation.0.clone(); let id = call.id.clone();
+                    locks.push(Box::pin(async move {
+                        let guard = resources::acquire(root, owner, name, arguments, TOOL_TIMEOUT, cancel, independent_turn).await;
+                        (id, guard)
+                    }));
+                } else { grant_product_tool(turn, round, call, emit, false)?; }
+            }
+            Event::Acquired(acquired) => {
+                let (id, acquired) = acquired;
+                let call = calls.get(id.as_str()).ok_or(BAD_FRAME)?;
+                let mut guard = match acquired {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        unknown = true;
+                        let content = skip_product_tool(turn, round, call, "resource_blocked", true, input, emit).await?;
+                        outputs.insert(id, (content, Vec::new()));
+                        continue;
                     }
-                    Ok(())
-                })?;
-                emit(
-                    json!({"type":"tool", "requestId":turn.id, "round":round, "callId":call.id, "name":call.name, "arguments":call.arguments}),
-                )?;
+                };
+                if unknown && guard.mode() != resources::ResourceMode::Shared {
+                    let content = skip_product_tool(turn, round, call, "prior_unknown", true, input, emit).await?;
+                    outputs.insert(id, (content, Vec::new()));
+                    continue;
+                }
+                let parallel = guard.mode() == resources::ResourceMode::Shared;
+                guard.mark_dispatched()?;
+                if guards.insert(id, guard).is_some() { return Err(BAD_FRAME.into()); }
+                grant_product_tool(turn, round, call, emit, parallel)?;
+            }
+            Event::Worker(WorkerFrame::ToolNotDispatched { call_id, name, arguments, reason, .. }) => {
+                let call = calls.get(call_id.as_str()).filter(|call| call.name == name && call.arguments == arguments).ok_or(BAD_FRAME)?;
+                if !unknown || reason != "prior_unknown" || !issued.insert(call_id.clone()) { return Err(BAD_FRAME.into()); }
+                let content = skip_product_tool(turn, round, call, "prior_unknown", false, input, emit).await?;
+                outputs.insert(call_id, (content, Vec::new()));
             }
             Event::Reply(mut reply) => {
                 if reply.round != round
@@ -1153,8 +1732,24 @@ where
                         Ok(output) => output.to_string(),
                         Err(error) => error,
                     });
+                    if let Some(runtime) = &turn.runtime {
+                        if team::has_pending_for_call(runtime, &turn.id, &reply.call_id)? {
+                            reply.is_error = true; reply.outcome = Some("unknown".into());
+                        }
+                    }
                     emit(json!({"type":"local_tool","requestId":turn.id,"round":round,"callId":reply.call_id,
                         "output":reply.output,"isError":reply.is_error}))?;
+                }
+                if delegation.is_local(&call.name) && !reply.is_error
+                    && matches!(call.name.as_str(),"subagent"|"fork_subagent"|"send_message")
+                    && !delegation.budget_available()? {
+                    if reply.output != json!({"dshLocalGrant":true}) || !reply.observation_images.is_empty() {
+                        return Err(BAD_FRAME.into());
+                    }
+                    reply.is_error=true;
+                    reply.output=json!("本轮子模型请求已达32次上限，未创建子请求。");
+                    emit(json!({"type":"local_tool","requestId":turn.id,"round":round,"callId":reply.call_id,
+                        "output":reply.output,"isError":true}))?;
                 }
                 if delegation.is_local(&call.name) && !reply.is_error {
                     if !reply.observation_images.is_empty()
@@ -1171,6 +1766,13 @@ where
                 if grants.contains(&reply.call_id) {
                     return Err(BAD_FRAME.into());
                 }
+                let uncertain = reply.outcome.as_deref() == Some("unknown");
+                let environment_blocked = reply.outcome.as_deref() == Some("sandbox_environment");
+                if environment_blocked && (call.name != "run_command" || !reply.is_error || !reply.observation_images.is_empty()) {
+                    return Err(BAD_FRAME.into());
+                }
+                if uncertain && !reply.is_error { return Err(BAD_FRAME.into()); }
+                unknown |= uncertain;
                 let finishing = !reply.is_error && finish.is_some_and(|c| c.id == reply.call_id);
                 if finishing && continue_for_steering(turn)? {
                     reply.is_error = true;
@@ -1188,17 +1790,23 @@ where
                 } else {
                     None
                 };
-                write_frame(
-                    input,
-                    &mut turn.cancel,
-                    json!({"type":"tool_result", "requestId":turn.id, "round":round,
-                    "callId":reply.call_id, "output":reply.output, "isError":reply.is_error}),
-                )
+                let mut frame = json!({"type":"tool_result", "requestId":turn.id, "round":round,
+                    "callId":reply.call_id, "output":reply.output, "isError":reply.is_error});
+                if uncertain { frame["outcome"] = json!("unknown"); }
+                if environment_blocked {
+                    frame["stopAfterReceipt"] = json!("sandbox_environment");
+                    if let Some(guard) = guards.remove(&reply.call_id) { guard.settle()?; }
+                    stop_after_tool_receipt(turn, frames, input, frame).await?;
+                    return Err(SANDBOX_ENVIRONMENT_BLOCKED.into());
+                }
+                write_frame(input, &mut turn.cancel, frame)
                 .await?;
+                if let Some(guard) = guards.remove(&reply.call_id) { if !uncertain { guard.settle()?; } }
                 if let Some(approved) = summary {
                     return Ok(ToolBatch::Finish(approved));
                 }
                 let content = tool_content(&reply);
+                facts.insert(reply.call_id.clone(), tool_outcome_fact(reply.is_error, &reply.output));
                 outputs.insert(reply.call_id, (content, reply.observation_images));
             }
             Event::Worker(WorkerFrame::ChildProvider {
@@ -1209,34 +1817,63 @@ where
             }) => {
                 let call = calls.get(call_id.as_str())
                     .ok_or(BAD_FRAME)?;
-                if !grants.contains(&call_id) || !child_calls.insert(call_id.clone()) {
+                if !grants.contains(&call_id) || unknown {
                     return Err(BAD_FRAME.into());
                 }
                 let child = ChildIdentity {
                     id: child_id,
                     name: child_name,
                 };
-                let request = delegation.child_request(
+                let mut work=match child_steps.remove(&call_id) {
+                    Some((prior,work)) if prior.id==child.id && prior.name==child.name => work,
+                    None if child_calls.insert(call_id.clone()) => child_work::Work::default(),
+                    _=>return Err(BAD_FRAME.into()),
+                };
+                let request = delegation.child_request_step(
                     &turn.id,
                     parent_request,
                     original,
                     &call.name,
                     &call.arguments,
                     &child,
+                    round,
+                    &call_id,
+                    &mut work,
+                    turn.child_root.as_deref(),
                 )?;
                 let native =
-                    request_provider(turn, frames, round, request, provider, stop_inflight, || Ok(())).await?;
+                    request_provider(turn, frames, input, round, request, provider, stop_inflight, || Ok(()), false).await?;
                 checked_size(&native.result, MAX_RECEIPT).map_err(|_| TOO_LARGE.to_owned())?;
+                let receipts=if native.aborted.is_some() || *turn.cancel.borrow() {
+                    Err(STOPPED.to_owned())
+                } else {
+                    work.accept(&native.result,turn.child_root.as_deref())
+                };
+                delegation.settle_step(&child, &native.result,receipts.is_ok())?;
                 emit(
                     json!({"type":"child_round", "requestId":turn.id, "round":round, "callId":call_id, "childName":child.name, "result":&native.result}),
                 )?;
                 if let Some(reason) = native.aborted {
                     return Err(reason);
                 }
-                delegation.settle_child(&child, &native.result)?;
-                write_frame(input, &mut turn.cancel, json!({
+                if *turn.cancel.borrow() {return Err(STOPPED.into());}
+                let mut frame=json!({
                     "type":"child_result", "requestId":turn.id, "round":round, "callId":call_id, "childId":child.id, "result":native.result,
-                })).await?;
+                });
+                match receipts {
+                    Ok(rows) if !rows.is_empty() => {
+                        frame["toolReceipts"]=json!(rows);
+                        child_steps.insert(call_id.clone(),(child,work));
+                    }
+                    Ok(_) => if let Some(drafts)=work.drafts() {
+                        frame["drafts"]=drafts;
+                    }
+                    Err(message) => {
+                        frame["rejection"]=json!({"source":"dsh-native","code":"MODEL_RESULT_REJECTED",
+                            "toolsNotDispatched":true,"message":message});
+                    }
+                }
+                write_frame(input, &mut turn.cancel, frame).await?;
             }
             Event::Worker(WorkerFrame::LocalToolResult {
                 call_id,
@@ -1247,6 +1884,7 @@ where
                 let call = calls.get(call_id.as_str())
                     .ok_or(BAD_FRAME)?;
                 if !grants.remove(&call_id)
+                    || child_steps.contains_key(&call_id)
                     || outputs.contains_key(&call_id)
                     || (!is_error
                         && matches!(
@@ -1271,14 +1909,17 @@ where
                 write_frame(input, &mut turn.cancel, json!({
                     "type":"tool_result", "requestId":turn.id, "round":round, "callId":call_id, "output":output, "isError":is_error,
                 })).await?;
+                facts.insert(call_id.clone(), tool_outcome_fact(is_error, &output));
                 outputs.insert(
-                    call_id,
+                    call_id.clone(),
                     (output.as_str().ok_or(BAD_FRAME)?.to_owned(), Vec::new()),
                 );
+                if let Some(guard) = guards.remove(&call_id) { guard.settle()?; }
             }
             Event::Worker(_) => return Err(BAD_FRAME.into()),
         }
     }
+    if unknown { return Err("操作的结果尚未确认。可以继续提问或重新生成，系统不会自动重放该操作。".into()); }
     let mut messages = vec![assistant_message(result)];
     // Concurrent tools may finish in either order; history follows the native
     // assistant's order, never the child's projection or completion timing.
@@ -1292,8 +1933,9 @@ where
         }
         views.extend(urls);
     }
-    let rhino_capture = rhino_only && !views.is_empty();
-    if !views.is_empty() {
+    let has_observation = !views.is_empty();
+    let rhino_capture = rhino_only && has_observation;
+    if has_observation {
         let mut content = vec![json!({"type":"text","text":OBSERVATION_SOURCE})];
         content.extend(
             views
@@ -1302,7 +1944,7 @@ where
         );
         messages.push(json!({"role":"user","content":content}));
     }
-    Ok(ToolBatch::Continue { messages, rhino_capture })
+    Ok(ToolBatch::Continue { messages, has_observation, rhino_capture, facts })
 }
 
 // Only remember indices of images appended by native Rhino receipts. Original references,
@@ -1334,12 +1976,17 @@ async fn provider_slots(
     frames: &mut Frames<'_>,
     round: u32,
     count: usize,
-) -> Result<Vec<usize>, String> {
+) -> Result<ProviderInput, String> {
     match read_step(turn, frames, round).await? {
-        WorkerFrame::Provider { context_slots, .. }
-            if context_slots.iter().copied().eq(0..count) =>
+        WorkerFrame::Provider { context_slots, context_sections, context_revision, repeat_threshold, .. }
+            if context_slots.iter().copied().eq(0..count)
+                && (repeat_threshold.is_none() || (round > 1 && matches!(repeat_threshold, Some(3 | 5 | 8)))) =>
         {
-            Ok(context_slots)
+            Ok(ProviderInput {
+                slots: context_slots,
+                repeat_threshold,
+                context: runtime_context_message(turn.runtime.is_some(), context_sections, context_revision)?,
+            })
         }
         _ => Err(BAD_FRAME.into()),
     }
@@ -1363,40 +2010,89 @@ struct ProviderSettlement {
     aborted: Option<String>,
 }
 
-async fn request_provider<P, Fut>(
+async fn request_provider<W, P, Fut>(
     turn: &mut Turn<'_>,
     frames: &mut Frames<'_>,
+    input: &mut W,
     round: u32,
-    request: AgentOpenAiChatRequest,
+    mut request: AgentOpenAiChatRequest,
     provider: &mut P,
     stop_inflight: &mut impl FnMut(&str),
     before_start: impl FnOnce() -> Result<(), String>,
+    forward_events: bool,
 ) -> Result<ProviderSettlement, String>
 where
+    W: AsyncWrite + Unpin,
     P: FnMut(AgentOpenAiChatRequest) -> Fut,
     Fut: Future<Output = Result<AgentOpenAiChatResult, String>>,
 {
     let request_id = request.request_id.clone();
+    let reconciliation = request.original_task_reconciliation.clone();
+    let root_id = turn.id.clone();
+    let (event_sender, mut events) = mpsc::channel(32);
+    if forward_events { request.task_events = Some(event_sender); }
+    else { request.task_events = None; drop(event_sender); }
     let started = AtomicBool::new(false);
-    let call = async {
+    let mut call = Box::pin(async {
         before_start()?;
         started.store(true, Ordering::Relaxed);
         provider(request).await
-    };
-    let until_stopped = async {
-        match interrupt(&mut turn.cancel, next_frame(frames, &turn.id, round)).await {
+    });
+    let mut stop_watch = turn.cancel.clone();
+    let mut write_watch = turn.cancel.clone();
+    let mut until_stopped = Box::pin(async {
+        match interrupt(&mut stop_watch, next_frame(frames, &root_id, round)).await {
             Err(reason) => reason,
             Ok(_) => BAD_FRAME.to_owned(),
         }
-    };
-    let (outcome, aborted) = match select(Box::pin(until_stopped), Box::pin(call)).await {
-        Either::Right((settled, _)) => (settled, None),
-        Either::Left((reason, _)) if !started.load(Ordering::Relaxed) => return Err(reason),
-        Either::Left((reason, inflight)) => {
-            stop_inflight(&request_id);
-            (inflight.await, Some(reason))
+    });
+    enum Progress<T> { Stopped(String), Event(Option<Value>), Settled(T) }
+    let mut events_open = true;
+    let (outcome, aborted) = loop {
+        // Poll stop first, then queued events, then settlement. This drains the exact
+        // model's durable stream before its final result without spawning an unbounded writer.
+        let progress = std::future::poll_fn(|cx| {
+            if let Poll::Ready(reason) = until_stopped.as_mut().poll(cx) {
+                return Poll::Ready(Progress::Stopped(reason));
+            }
+            if events_open {
+                if let Poll::Ready(event) = events.poll_recv(cx) {
+                    return Poll::Ready(Progress::Event(event));
+                }
+            }
+            call.as_mut().poll(cx).map(Progress::Settled)
+        }).await;
+        match progress {
+            Progress::Settled(settled) => break (settled, None),
+            Progress::Event(None) => events_open = false,
+            Progress::Event(Some(event)) => {
+                if checked_size(&event, MAX_WORKER_FRAME).is_err() {
+                    stop_inflight(&request_id);
+                    events.close();
+                    break (call.await, Some(TOO_LARGE.to_owned()));
+                }
+                if let Err(reason) = write_frame(input, &mut write_watch, json!({
+                    "type":"provider_event", "requestId":turn.id, "round":round, "event":event,
+                })).await {
+                    stop_inflight(&request_id);
+                    events.close();
+                    break (call.await, Some(reason));
+                }
+            }
+            Progress::Stopped(reason) if !started.load(Ordering::Relaxed) => return Err(reason),
+            Progress::Stopped(reason) => {
+                stop_inflight(&request_id);
+                // A closed sink must not block settlement or manufacture another model call.
+                events.close();
+                break (call.await, Some(reason));
+            }
         }
     };
+    // An exhausted lookup cannot authorize a new spend after a renderer stop,
+    // worker EOF, bad frame, or broken event pipe crossed this request.
+    if aborted.is_some() {
+        if let Some(slot)=reconciliation { if let Ok(mut proof)=slot.lock() { *proof=None; } }
+    }
     let result = match outcome {
         Ok(native) => native,
         Err(error) => return Err(aborted.unwrap_or(error)),
@@ -1413,6 +2109,18 @@ fn continue_for_steering(turn: &Turn<'_>) -> Result<bool, String> {
         if !should_continue { live.steering_closed = true; }
         Ok(should_continue)
     })
+}
+
+// Child/team requests inherit the admitted model budget. Their history is
+// evidence, not disposable scratch space; reject overflow before registering a
+// billable pending request rather than silently removing parent requirements.
+fn admit_auxiliary_context(runtime: &Value, request: &mut AgentOpenAiChatRequest,
+    max_tokens: usize, output_reserve: usize, capacity: Option<&budget::Budget>) -> Result<(), String> {
+    let immutable = request.messages.len();
+    let trace = context::check_or_compact(&mut request.messages, immutable, &request.tools,
+        max_tokens, output_reserve, &HashMap::new())?;
+    check_history(request)?;
+    context::record_model_context_with_capacity(runtime, &request.request_id, 1, &request.messages, &trace, capacity)
 }
 
 async fn drive<W, P, Fut>(
@@ -1438,10 +2146,21 @@ where
     })?;
     let mut call_ids = HashSet::new();
     let mut delegation = Delegation::new(&offered, request.usage_context.as_deref());
+    delegation.attach_scope(turn.runtime.as_ref())?;
+    delegation.set_context_admission(turn.runtime.clone(), turn.context_tokens, turn.output_reserve, turn.context_capacity.clone());
     let mut start = json!({"type":"start", "requestId":turn.id, "sessionId":turn.session,
         "model":request.model, "messages":request.messages, "tools":request.tools});
     if let Some(review) = &turn.review { start["review"] = review.clone(); }
-    if let Some(options) = delegation.options() {
+    if let Some(runtime) = &turn.runtime { start["runtime"] = runtime.clone(); }
+    if turn.runtime.is_some() {
+        let mut policy = resources::policy_declarations();
+        if let Some(tools) = policy["tools"].as_array_mut() { tools.retain(|tool| tool["name"].as_str().is_some_and(|name| offered.contains(name))); }
+        start["toolPolicies"] = policy;
+    }
+    if let Some(mut options) = delegation.options() {
+        if offered.contains("local_project") {
+            options["workspace"] = child_work::definition(turn.child_root.is_some());
+        }
         start["delegation"] = options;
     }
     write_frame(input, &mut turn.cancel, start).await?;
@@ -1450,48 +2169,103 @@ where
     // The worker registers the local catalog for native dispatch. Only the active subset goes to the wallet.
     let catalog = if has_search_catalog(&request) {
         let catalog = std::mem::take(&mut request.tools);
-        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool).is_some_and(baseline_tool)).cloned());
+        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name|
+            baseline_tool(name) || turn.selected_skill_tools.contains(name))).cloned());
         catalog
     } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);
+    let mut outcome_facts = HashMap::new();
     let mut rhino_captures = VecDeque::new();
+    let mut observations = Vec::<usize>::new();
     let mut round = 0u32;
+    let mut unknown_model_retries = 0u32;
+    let mut file_references: Option<Value> = None;
     loop {
         round = round.checked_add(1).ok_or(BAD_FRAME)?;
-        let slots = provider_slots(turn, &mut frames, round, original.len()).await?;
+        let approved = provider_slots(turn, &mut frames, round, original.len()).await?;
         request.request_id = provider_id(&turn.id, round);
         // No worker frame is legal while a provider handoff is outstanding.
         // Poll stop/EOF first; if the native future was ever polled, signal the
         // real per-round ID and *drain that same future* for wallet settlement.
         let mut next_request = request.clone();
-        let mut messages: Vec<_> = slots
+        let mut messages: Vec<_> = approved.slots
             .into_iter()
             .map(|slot| original[slot].clone())
             .collect();
+        if let Some(section) = &file_references {
+            messages.insert(0, section.clone());
+        }
+        if let Some(context) = approved.context {
+            let at = messages.iter().rposition(|message| message["role"] == "user").unwrap_or(messages.len());
+            messages.insert(at, context);
+        }
+        if let Some(count) = approved.repeat_threshold {
+            let advice = if count == 3 {
+                "Inspect the previous result before repeating it. If needed, try different arguments or another approach."
+            } else {
+                "Review the prior results for progress. Change the method or inputs if they have not changed. Check existing effects before repeating writes."
+            };
+            messages.insert(0, json!({"role":"system","content":format!(
+                "The same tool was called {count} consecutive times with identical arguments. {advice}")}));
+        }
         let continuation_start = messages.len();
         messages.append(&mut next_request.messages);
-        consolidate_tool_history(&mut messages, continuation_start);
         next_request.messages = messages;
-        check_history(&next_request)?;
         let mut steering_ids = Vec::new();
+        let mut applied_steering = Vec::new();
+        if round == 1 {
+            applied_steering.extend(turn.recovered_steering.iter().map(|entry| json!({
+                "id":entry.message_id, "content":entry.content, "originRunId":entry.run_id,
+            })));
+        }
         if request.usage_context.as_deref() == Some("chat") {
             let pending = turn.book.scoped(&turn.session, &turn.id, |live| Ok(std::mem::take(&mut live.steering)))?;
             if !pending.is_empty() {
                 let steering: Vec<_> = pending.iter().map(|(_, text)| json!({"role":"user", "content": text})).collect();
                 next_request.messages.extend(steering.iter().cloned());
-                consolidate_tool_history(&mut next_request.messages, continuation_start);
-                check_history(&next_request).map_err(|_| "追加需求超过本轮上下文容量，本轮已停止。请缩短内容或减少附件后重新发送。".to_owned())?;
                 request.messages.extend(steering);
+                applied_steering.extend(pending.iter().map(|(id, content)| json!({"id":id,"content":content})));
                 steering_ids.extend(pending.into_iter().map(|(id, _)| id));
             }
+        }
+        let mut provider_observations = observations.clone();
+        let trace = if turn.runtime.is_some() {
+            let trace = context::check_or_compact(&mut next_request.messages, continuation_start,
+                &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts)?;
+            for index in provider_observations.iter_mut().chain(rhino_captures.iter_mut()) {
+                *index = trace.continuation_position(*index);
+            }
+            Some(trace)
+        } else {
+            consolidate_tool_history(&mut next_request.messages, continuation_start, &mut provider_observations);
+            None
+        };
+        let omitted = fit_observation_history(&mut next_request, continuation_start, &provider_observations)
+            .map_err(|reason| {
+                if steering_ids.is_empty() { reason }
+                else { format!("追加需求超过本轮上下文容量，本轮已停止。{reason}") }
+            })?;
+        if let (Some(runtime), Some(mut trace)) = (&turn.runtime, trace) {
+            if omitted != 0 { trace.record_image_omissions(&next_request.messages, omitted); }
+            context::record_model_context_with_capacity(runtime, &turn.id, round, &next_request.messages, &trace, turn.context_capacity.as_ref())?;
+            // Persisted full receipts remain unchanged. Keep only the admitted
+            // continuation in memory, including every protected steering message.
+            request.messages = next_request.messages[continuation_start..].to_vec();
+            observations = provider_observations;
         }
         // Bind the whole returned batch to the schemas on this exact provider request.
         // The worker's registered definitions include undiscovered tools.
         let round_offered = offered_tools(&next_request)?;
+        let reconciliation: OriginalTaskReconciliationSlot = Arc::default();
+        if turn.runtime.is_some() && request.usage_context.as_deref().unwrap_or("chat") == "chat" {
+            next_request.original_task_reconciliation = Some(reconciliation.clone());
+        }
         let root = turn.id.clone();
-        let ProviderSettlement { result, aborted } = request_provider(
+        let forward_events = turn.runtime.is_some();
+        let settlement = request_provider(
             turn,
             &mut frames,
+            input,
             round,
             next_request,
             &mut provider,
@@ -1500,8 +2274,25 @@ where
                 if steering_ids.is_empty() { return Ok(()); }
                 emit(json!({"type":"steering", "requestId":root, "round":round,"ids":steering_ids}))
             },
+            forward_events,
         )
-        .await?;
+        .await;
+        let ProviderSettlement { result, aborted } = match settlement {
+            Ok(value) => value,
+            Err(error) => {
+                let proof=reconciliation.lock().ok().and_then(|proof|proof.clone());
+                if !*turn.cancel.borrow() && unknown_model_retries < MAX_UNKNOWN_MODEL_RETRIES {
+                    if let Some(proof)=exhausted_original_task(turn,round,proof) {
+                        unknown_model_retries+=1;
+                        let retry=authorize_provider_retry(turn,&mut frames,input,round,&proof,unknown_model_retries,&applied_steering).await?;
+                        emit(json!({"type":"provider_retry","requestId":turn.id,"round":round,"retry":retry}))?;
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        unknown_model_retries=0;
         // Don't turn an oversized native response into an unbounded IPC copy or
         // a synthetic success. No wallet ACK is sent on this failure either.
         checked_size(&result, MAX_RECEIPT).map_err(|_| {
@@ -1520,13 +2311,22 @@ where
         };
         let mut event = json!({"type":"round", "requestId":turn.id, "round":round, "result":&result});
         if matches!(continuation, Ok(true)) { event["continueWithSteering"] = json!(true); }
-        emit(event)?;
+        let emitted = emit(event);
+        if let Err(reason) = check_receipt(&result, &round_offered, &mut call_ids) {
+            // A failed/closed UI cannot erase the already known provider settlement.
+            // Do not dispatch any proposal and do not purchase a replacement request.
+            if let Err(closeout) = reject_settled_provider(turn, &mut frames, input, round, &result, &reason, &applied_steering).await {
+                return Err(format!("{reason} {closeout}"));
+            }
+            return Err(reason);
+        }
+        emitted?;
         if let Some(reason) = aborted {
             return Err(reason);
         }
-        check_receipt(&result, &round_offered, &mut call_ids)?;
         let continue_with_steering = continuation?;
         let mut frame = json!({"type":"result", "requestId":turn.id, "round":round, "result":&result});
+        if !applied_steering.is_empty() { frame["steering"] = json!(applied_steering); }
         if continue_with_steering { frame["continueWithSteering"] = json!(true); }
         write_frame(
             input,
@@ -1534,6 +2334,7 @@ where
             frame,
         )
         .await?;
+        if round == 1 { turn.recovered_steering.clear(); }
         if continue_with_steering {
             request.messages.push(json!({"role":"assistant","content":result.content}));
             continue;
@@ -1557,11 +2358,23 @@ where
         )
         .await?
         {
-            ToolBatch::Continue { messages, rhino_capture } => {
+            ToolBatch::Continue { messages, has_observation, rhino_capture, facts } => {
+                outcome_facts.extend(facts);
+                if turn.runtime.is_some() && file_references.is_none() && offered.contains("present")
+                    && request.usage_context.as_deref() == Some("chat")
+                    && result.tool_calls.iter().any(|call| matches!(call.name.as_str(),
+                        "present" | "read_image" | "view_image" | "write" | "edit" | "run_command"
+                        | "local_project" | "document_render" | "document_convert"))
+                {
+                    file_references = file_reference_section(&original);
+                }
                 if !catalog.is_empty() {
                     select_search_results(&catalog, &result, &messages, &mut request.tools);
                 }
                 request.messages.extend(messages);
+                if has_observation {
+                    observations.push(request.messages.len() - 1);
+                }
                 if rhino_capture && rhino_reference_review {
                     remember_rhino_capture(&mut request.messages, &mut rhino_captures);
                 }
@@ -1671,9 +2484,12 @@ pub async fn desktop_dsh_turn(
     app: AppHandle,
     state: State<'_, AgentRuntimeState>,
     conversation_id: String,
-    request: AgentOpenAiChatRequest,
+    mut request: AgentOpenAiChatRequest,
     events: Channel<Value>,
     expected_wallet_account: Option<String>,
+    planning: Option<RuntimePlanning>,
+    context_manifest: Option<Value>,
+    expected_context_account_key: Option<String>,
 ) -> Result<Value, String> {
     validate_session(&window, &conversation_id)?;
     if let Some(expected) = expected_wallet_account.as_deref() {
@@ -1684,14 +2500,118 @@ pub async fn desktop_dsh_turn(
     validate_usage(&request)?;
     check_request_bounds(&request, !has_search_catalog(&request))?;
     validate_chat_request_size(&request)?;
+    if let Some(manifest) = &context_manifest { context::validate_manifest(manifest, &request.messages)?; }
+    if planning.as_ref().is_some_and(|value| value.goal.len() > 4_000) {
+        return Err("会话目标超过 4,000 字节，请缩短目标后再试".into());
+    }
     let runtime = turn_runtime(&app).ok_or("DSH 会话运行组件不可用")?;
-    let registry = turns(&app);
-    let mut turn = registry.begin(&conversation_id, &request.request_id)?;
-    registry.watch_main(&window)?;
     let directory = app.path().app_data_dir().map_err(|_| ADMISSION_FAILED)?;
+    let mut recovered = Vec::new();
+    let mut admitted_capacity = None;
+    let runtime_config = if request.usage_context.as_deref().unwrap_or("chat") == "chat" {
+        let account = super::automation_account_key(&app).await?;
+        if expected_context_account_key.as_deref().is_some_and(|expected| expected != account) {
+            return Err("钱包账户已切换，上下文预算不属于当前账户；会话尚未启动".into());
+        }
+        let capacity = budget::resolve(&app, &conversation_id, request.model.as_deref(), false).await?;
+        capacity.validate_effort(request.reasoning_effort.as_deref())?;
+        if capacity.account_id != account {
+            return Err("钱包账户已切换，上下文预算已失效；会话尚未启动".into());
+        }
+        let vision = capacity.supports_vision.unwrap_or_else(|| request.messages.iter().any(|message| {
+            message["role"] == "user" && message["content"].as_array().is_some_and(|parts|
+                parts.iter().any(|part| part["type"] == "image_url" && part["image_url"]["url"].is_string()))
+        }));
+        if !vision || planning.as_ref().is_some_and(|plan| plan.active) {
+            request.tools.retain(|tool| !matches!(tool_name(tool), Some("read_image" | "view_image")));
+        } else if request.tools.iter().any(|tool| tool_name(tool) == Some("read_image")) {
+            request.tools.retain(|tool| tool_name(tool) != Some("view_image"));
+        }
+        admitted_capacity = Some(capacity);
+        let mut config = json!({
+            "version": 2,
+            "root": directory.join("dsh-runtime-v2"),
+            "accountId": account,
+            "conversationId": conversation_id,
+            "runId": request.request_id,
+        });
+        if expected_wallet_account.is_some() {
+            let lock_root = directory.join("dsh-runtime-v2");
+            let lock_account = config["accountId"].as_str().ok_or(BAD_FRAME)?.to_owned();
+            let blockers = tauri::async_runtime::spawn_blocking(move || resources::inspect_blockers(&lock_root, &lock_account))
+                .await.map_err(|_| "无法核对本地资源状态")??;
+            if blockers["activeCount"] == 0 && (blockers["foreignCount"].as_u64().unwrap_or(0) > 0
+                || blockers["own"].as_array().is_some_and(|records| !records.is_empty())) {
+                return Err("此前操作的结果尚未确认，已暂停自动执行。".into());
+            }
+        } else {
+            // A new interactive turn has its own admission ID and never resends an old request.
+            config["independentTurn"] = json!(true);
+        }
+        if let Some(preferences) = &planning { config["planning"] = json!(preferences); }
+        if let Some(manifest) = &context_manifest {
+            context::record_manifest(&config, &request.request_id, manifest, &request.messages)?;
+        }
+        // Interactive sends already carry the selected chat history. A legacy
+        // reconciliation subprocess must not delay or alter a fresh request.
+        if expected_wallet_account.is_some() {
+            let recovery_state = recovery::bridge(&app, json!({"operation":"inspect","start":{
+                "requestId":request.request_id,"sessionId":conversation_id,"runtime":config,
+            }})).await?;
+            if let Some(message) = recovery_context_message(&recovery_state)? {
+                request.messages.push(message);
+            }
+        }
+        let pending_scope = config.clone();
+        recovered = tauri::async_runtime::spawn_blocking(move || native_steering::pending(&pending_scope))
+            .await.map_err(|_| "无法读取待恢复的追加需求".to_owned())??;
+        if !recovered.is_empty() {
+            for entry in &recovered {
+                request.messages.push(json!({"role":"user","content":entry.content}));
+            }
+            config["recoveredSteeringIds"] = json!(recovered.iter().map(|entry| &entry.message_id).collect::<Vec<_>>());
+        }
+        check_request_bounds(&request, !has_search_catalog(&request))?;
+        validate_chat_request_size(&request)?;
+        Some(config)
+    } else { None };
+    let scoped_wallet_account = runtime_config.as_ref().and_then(|config| config["accountId"].as_str()).map(str::to_owned);
+    if scoped_wallet_account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+        return Err("钱包账户已切换，会话尚未启动".into());
+    }
+    let registry = turns(&app);
+    let mut turn = registry.begin_with_runtime(&conversation_id, &request.request_id, runtime_config)?;
+    if let Some(manifest) = &context_manifest {
+        turn.selected_skill_tools = selected_skill_tools(manifest);
+    }
+    if let Some(capacity) = admitted_capacity {
+        if request.tools.iter().any(|tool| matches!(tool_name(tool), Some("read_image" | "view_image"))) {
+            registry.scoped(&turn.session, &turn.id, |live| {
+                live.review_model = Some(capacity.canonical_model_id.clone().unwrap_or_else(|| capacity.model.clone()));
+                Ok(())
+            })?;
+        }
+        turn.context_tokens = capacity.max_context_tokens;
+        turn.output_reserve = capacity.effective_output_reserve_tokens;
+        turn.context_capacity = Some(capacity);
+    }
+    if !recovered.is_empty() {
+        registry.scoped(&turn.session, &turn.id, |live| {
+            for entry in &recovered {
+                live.steering_ids.insert(entry.message_id.clone());
+                live.steering_bytes += checked_size(&entry.content, 4 * MIB)?;
+            }
+            Ok(())
+        })?;
+        turn.recovered_steering = recovered;
+    }
+    registry.watch_main(&window)?;
     if request.usage_context.as_deref() == Some("chat") && offered_tools(&request)?.contains("local_project") {
         if let Some(root) = super::desktop_harness_project(window.clone(), app.clone(), state.clone(), conversation_id.clone())? {
+            turn.child_root = Some(root.clone());
             turn.review = Some(json!({ "cwd": root, "destination": review_directory(&app, &conversation_id, &turn.id)? }));
+        } else if super::desktop_harness_permission(window.clone(), app.clone(), state.clone(), conversation_id.clone(), None)? != super::HarnessPermission::Full {
+            turn.child_root = Some(super::conversation_execution_directory(&app, &conversation_id));
         }
     }
     let mut child = turn.start_worker(directory, &runtime).await?;
@@ -1702,9 +2622,11 @@ pub async fn desktop_dsh_turn(
         request,
         worker_frames(output),
         &mut input,
-        |req| {
+        |mut req| {
             let app = app.clone();
             let state = state.clone();
+            req.expected_wallet_account_key = scoped_wallet_account.clone();
+            let account = scoped_wallet_account.clone();
             let expected = expected_wallet_account.as_deref();
             async move {
                 if let Some(expected) = expected {
@@ -1712,14 +2634,28 @@ pub async fn desktop_dsh_turn(
                         return Err("钱包账户已切换，自动化任务已中止。".into());
                     }
                 }
-                run_model_provider_request(app, state, req).await
+                let result = run_model_provider_request(app, state, req).await;
+                if account.as_deref().is_some_and(|expected| !crate::commands::license::cached_cloud_account_key_matches(expected)) {
+                    return Err("钱包账户已切换，原请求已保留供原账户恢复".into());
+                }
+                result
             }
         },
         |id| {
-            let _ = child.start_kill();
+            // The worker is waiting for the provider control frame and cannot
+            // dispatch tools. Keep it alive for a known terminal-rejection closeout;
+            // its existing kill_on_drop still cleans it up when drive finishes.
             let _ = agent_cancel_openai(app.clone(), state.clone(), id.to_owned());
         },
         |event| {
+            if scoped_wallet_account.as_deref().is_some_and(|expected| !crate::commands::license::cached_cloud_account_key_matches(expected)) {
+                return Err("钱包账户已切换，已停止发送原会话的回执和工具操作".into());
+            }
+            if event["type"] == "provider_retry" {
+                let _=app.emit("agent-openai-stream",json!({"requestId":event["retry"]["providerRequestId"],
+                    "kind":"status","status":"running","stage":"model_retry",
+                    "retryAttempt":event["retry"]["retry"],"retryLimit":MAX_UNKNOWN_MODEL_RETRIES}));
+            }
             events
                 .send(event)
                 .map_err(|_| "DSH 会话窗口已关闭；不会重试".into())
@@ -1746,6 +2682,17 @@ pub(crate) fn conversation_reviews(app: &AppHandle, conversation: &str) -> Resul
     Ok(app.path().app_data_dir().map_err(|_| ADMISSION_FAILED)?.join("turn-reviews").join(key))
 }
 
+/// Document authoring has an account/conversation workspace even when no project
+/// was selected. Full permission never silently chooses the user's home here.
+pub(super) fn authoring_directory(app: &AppHandle, account: &str, conversation: &str) -> Result<PathBuf, String> {
+    let runtime = json!({"version":2,"root":app.path().app_data_dir().map_err(|_| ADMISSION_FAILED)?.join("dsh-runtime-v2"),
+        "accountId":account,"conversationId":conversation,"runId":"native-authoring-workspace"});
+    let domain = resources::collaboration_directory(&runtime)?;
+    let directory = domain.directory.join("workspace");
+    let _held = crate::commands::chat_files::preview::paths::lock_directories(&directory, true)?;
+    Ok(directory)
+}
+
 #[tauri::command]
 pub async fn desktop_turn_changes(window: WebviewWindow, app: AppHandle, conversation_id: String, request_id: String, index: Option<u8>) -> Result<Option<Value>, String> {
     validate_session(&window, &conversation_id)?;
@@ -1761,3 +2708,7 @@ pub async fn desktop_turn_changes(window: WebviewWindow, app: AppHandle, convers
 #[cfg(test)]
 #[path = "dsh_turn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dsh_turn_phase3_tests.rs"]
+mod phase3_tests;

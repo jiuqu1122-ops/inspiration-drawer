@@ -72,7 +72,7 @@ export async function executeLayeredPsd(context: ChatToolExecutionContext, image
   await followLayerJob(requestId, async () => ({
     operation: 'split', clientRequestId: requestId, prompt: plan.prompt, expectedCredits: offer.creditsPerRequest,
     expectedCreditsPerOutputImage: offer.creditsPerOutputImage,
-    image: await prepareLayerRequestImage(await normalizeLayerInput(await images.read(source.path)), plan.referenceUpload),
+    image: await prepareLayerRequestImage(await normalizeLayerInput(await images.read(source.path), plan.referenceUpload), plan.referenceUpload),
   }), async value => { receipt = value; }, value => { notice = value; });
   if (receipt?.status !== 'success') {
     throw new Error((receipt?.status === 'failed' ? receipt.message : notice || '尚未收到图层结果') + '（' + requestId + '）');

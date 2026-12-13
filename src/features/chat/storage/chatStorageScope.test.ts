@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 import { invoke } from '@tauri-apps/api/core';
 import { deleteRhinoConversationPreviews } from './rhinoStepPreviews';
+import { deleteMediaReadConversationPreviews } from './mediaReadPreviews';
 import { chatConversationInScope, deleteChatConversation, deleteChatConversations } from './chatStorage';
 vi.mock('./rhinoStepPreviews', () => ({deleteRhinoConversationPreviews: vi.fn(async()=>{})}));
+vi.mock('./mediaReadPreviews', () => ({deleteMediaReadConversationPreviews: vi.fn(async()=>{})}));
 import type { ChatConversation } from '../model/chatTypes';
 
 const conversation = (id: string, title: string): ChatConversation => ({
@@ -41,6 +43,8 @@ it('purges only the thumbnails of successfully deleted chats, including batch de
   vi.mocked(invoke).mockResolvedValueOnce(false).mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('busy'));
   await expect(deleteChatConversations(['kept','removed','busy'])).resolves.toEqual(['removed']);
   expect(vi.mocked(deleteRhinoConversationPreviews).mock.calls).toEqual([['removed']]);
+  expect(vi.mocked(deleteMediaReadConversationPreviews).mock.calls).toEqual([['removed']]);
   vi.mocked(invoke).mockResolvedValueOnce(true);vi.mocked(deleteRhinoConversationPreviews).mockRejectedValueOnce(new Error('unavailable'));
   await expect(deleteChatConversation('another')).resolves.toBe(true);
+  expect(vi.mocked(deleteMediaReadConversationPreviews).mock.calls).toEqual([['removed'], ['another']]);
 });

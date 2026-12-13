@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "target": "win-x64",
+  "upstreamSha": "da0d9842537f4ce472691d53ad9467eaa5a0b0a8",
+  "ffmpeg": {
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-lgpl-shared-9.1.zip",
+    "sha256": "508e7eeb8d723aab0d25f4a21d5c3a72f003acdd14540dcef8a90b4b7b9fa3de",
+    "bytes": 82802393,
+    "license": "LGPL-3.0-or-later",
+    "source": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/autobuild-2026-12-10-15-30"
+  },
+  "models": [
+    {"name":"model.int8.onnx","url":"https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/model.int8.onnx","bytes":239233841,"sha256":"c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"},
+    {"name":"tokens.txt","url":"https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/tokens.txt","bytes":315894,"sha256":"f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"},
+    {"name":"silero_vad.onnx","url":"https://huggingface.co/csukuangfj/vad/resolve/fba88cd2e921609e7675c3aaf51e0b9b295da4bc/silero_vad.onnx","bytes":1807522,"sha256":"a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28"}
+  ]
+}

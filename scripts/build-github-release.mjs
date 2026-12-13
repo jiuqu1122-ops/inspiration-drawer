@@ -2,8 +2,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { verifyReleaseCua } from './harness-cua-package.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
+// Keep development builds usable without the optional helper, but never ship a partial release.
+verifyReleaseCua(path.join(repoRoot, 'src-tauri', 'target', 'harness-cua'));
 const keyPath = process.env.TAURI_SIGNING_PRIVATE_KEY_PATH
   || path.join(os.homedir(), '.tauri', 'inspiration-drawer-updater.key');
 

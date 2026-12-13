@@ -3,6 +3,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import type { MsDocBlock } from '@file-viewer/doc';
 import type { ChatAttachment } from '../model/chatTypes';
 import { assertChatLocalFileSize, chatLocalAttachmentName, getChatLocalFileExtension } from './chatLocalFileAttachments';
+import { nativeFileReadHint } from './nativeFileKinds';
 
 const MAX_OFFICE_EXPANDED_BYTES = 128 * 1024 * 1024;
 const MAX_PDF_PAGES = 80;
@@ -191,6 +192,8 @@ export async function extractChatFileContent(bytes: Uint8Array, name: string): P
 
 export async function resolveChatFileContent(attachment: ChatAttachment): Promise<ChatFileContent> {
   const name = chatLocalAttachmentName(attachment);
+  const hint = nativeFileReadHint(name);
+  if (hint) return { text: hint, notes: '此处仅提供文件读取方式；尚未读取文件内容。' };
   const content = await extractChatFileContent(await readChatLocalFile(attachment.path, name), name);
   if (!content.text.trim() && !content.images?.length) throw new Error('未提取到可读取的内容。');
   return content;

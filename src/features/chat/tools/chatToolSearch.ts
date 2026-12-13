@@ -4,12 +4,34 @@ import type { DshProductToolDefinition } from './dshProductRegistry';
 export const SEARCH_TOOLS = 'search_tools';
 export const searchToolsDefinition: DshProductToolDefinition = { type: 'function', function: {
   name: SEARCH_TOOLS,
-  description: 'Search this session’s available tools before using them. Use a short English or Chinese keyword, exact function name, server or plugin name. Matching functions become callable on the next model round. Recent results can stay available. Search by exact name if an earlier result is no longer offered.',
+  description: 'Search available tools by keyword, server, plugin or several exact function names in one query. Use * to browse. Matches become callable next round. Search again by name if needed.',
   parameters: { type: 'object', additionalProperties: false, required: ['query'], properties: {
-    query: { type: 'string', minLength: 1, description: 'Task keywords or an exact tool name.' },
+    query: { type: 'string', minLength: 1, description: 'Keywords, space-separated tool names, or *.' },
     offset: { type: 'integer', minimum: 0, description: 'Use nextOffset to see more matches for the same query.' },
   } },
 } };
+
+// Lookup vocabulary only. These labels never route a request or grant a tool.
+const searchTerms = new Map([
+  ['web_fetch', '读取网页 打开链接 获取正文 阅读原文 网络资料 URL fetch read page'],
+  ['list_mcp_resources', 'MCP 资源目录 列出资源 文件 列表 server resources list'],
+  ['list_mcp_resource_templates', 'MCP 资源模板 参数化 URI server resource templates'],
+  ['read_mcp_resource', '读取 MCP 资源 图片 文件 内容 URI read resource contents'],
+  ['collect_web_images', '搜索图片 图片搜索 网络配图 官网图片 产品实拍 参考图 下载图片 图片素材 image search web photos download pictures'],
+  ['import_attachment', '导入图片 导入素材 工作区副本 插图 嵌入图片 import images workspace embed photo'],
+  ['read_image', '看图 查看图片 查看截图 预览图 界面检查 渲染图 视觉验收 screenshot visual review'],
+  ['view_image', '看图 查看图片 查看截图 预览图 界面检查 渲染图 视觉验收 screenshot visual review'],
+  ['read_media', '视频读取 视频分析 视频理解 读取音频 抽帧 剪辑 语音转写'],
+  ['inspect_cad', 'step stp 检查几何 三维实体'],
+  ['load_workspace_dependencies', 'word docx ppt pptx powerpoint excel xlsx office 文档制作 工作区依赖'],
+  ['skill', '项目技能 用户技能 本地技能 技能目录'],
+  ['desktop_control', '窗口截图 界面检查 交互测试 截屏'],
+  ['document_render', '文档预览 页面检查 页面渲染'],
+  ['subagent', '子智能体 独立审查 交叉检查 评审 生成草稿 文件检索'],
+  ['fork_subagent', '子智能体 带上下文审查'],
+  ['delegate_team', '并行分析 团队协作 多智能体 并行审查 并行实现 独立草稿'],
+  ['present', '交付文件 成果 文件链接'],
+]);
 
 export function searchChatTools(tools: DshProductToolDefinition[], input: Record<string, unknown>) {
   if (typeof input.query !== 'string' || !input.query.trim() || Object.keys(input).some(key => !['query', 'offset'].includes(key))
@@ -17,16 +39,30 @@ export function searchChatTools(tools: DshProductToolDefinition[], input: Record
     throw new Error('请输入工具名称或任务关键词；翻页时可传入非负整数 offset。');
   }
   const query = input.query.trim().toLowerCase();
-  const words = query.split(/[\s_./,:-]+/u).filter(Boolean);
-  const matches = tools.filter(tool => tool.function.name !== SEARCH_TOOLS).map(({ function: fn }) => {
+  // Keep full identifiers intact before tokenizing for fuzzy matches. Explicit
+  // names take precedence even when many other tools share their components.
+  const requested = new Map([...new Set(query.match(/[\w-]+/g))].map((word, i) => [word, i]));
+  const words = [...new Set(query.split(/[\s_./,:;、，：；-]+/u).filter(Boolean))];
+  const catalog = new Map(tools.filter(t => t.function.name !== SEARCH_TOOLS && /^[\w-]{1,64}$/.test(t.function.name))
+    .map(t => [t.function.name, t.function]));
+  const matches = [...catalog.values()].map(fn => {
     const name = fn.name.toLowerCase();
-    const label = getChatToolLabel(fn.name).toLowerCase();
-    const description = fn.description.toLowerCase();
-    const score = (name === query ? 1000 : 0) + words.reduce((sum, word) =>
+    const index = requested.get(name);
+    const local = getChatToolLabel(fn.name);
+    const title = typeof local === 'string' ? local : fn.name;
+    const label = title.toLowerCase() + ' ' + (searchTerms.get(name) ?? '');
+    // Search only trusted descriptions. Return local labels, never plugin text.
+    const description = /^(mcp|dsh_plugin)__/.test(name) ? '' : fn.description.toLowerCase();
+    const score = query === '*' ? 1 : words.reduce((sum, word) =>
       sum + (name.includes(word) ? 8 : 0) + (label.includes(word) ? 6 : 0) + (description.includes(word) ? 1 : 0), 0);
-    return { fn, score };
-  }).filter(row => row.score > 0).sort((a, b) => b.score - a.score);
+    return { name: fn.name, description: title, index, score };
+  }).filter(row => row.index !== undefined || row.score > 0)
+    .sort((a, b) => (a.index ?? requested.size) - (b.index ?? requested.size) || b.score - a.score);
   const start = Number(input.offset ?? 0);
-  const rows = matches.slice(start, start + 6).map(({ fn }) => ({ name: fn.name, description: fn.description.slice(0, 240) }));
-  return { tools: rows, total: matches.length, nextOffset: start + rows.length < matches.length ? start + rows.length : null };
+  const pageSize = Math.max(6, Math.min(24, matches.filter(row => row.index !== undefined).length));
+  const rows = matches.slice(start, start + pageSize).map(({ name, description }) => ({ name, description }));
+  return { tools: rows, total: matches.length, nextOffset: start + rows.length < matches.length ? start + rows.length : null,
+    // The host activates only tools[]. Keep suggestions separate on a miss.
+    ...(!matches.length && catalog.size ? { availableTools: [...catalog.keys()].slice(0, 32), availableTotal: catalog.size,
+      hint: 'Search by exact name or use * with nextOffset to browse.' } : {}) };
 }

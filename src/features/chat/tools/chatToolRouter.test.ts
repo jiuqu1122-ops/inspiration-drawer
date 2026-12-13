@@ -1,8 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { checkPluginFileImport, validateChatPluginDraft } from './chatPluginDraft';
 import { routeChatToolCall } from './chatToolRouter';
+import * as layeredPsd from './chatLayeredPsd';
+
+vi.mock('@tauri-apps/api/core', { spy: true });
 
 describe('Chat tool router', () => {
+  it('keeps Rhino document reads inside the active conversation and attachment reader', async () => {
+    const context = { executionSource: 'rhino' as const, conversationId: 'one', messageId: 'turn', userText: '按图建模',
+      recentMessages: [], signal: new AbortController().signal };
+    const args = { attachmentId: 'drawing' };
+    const input = { context, args, name: 'read_chat_attachment', executor: vi.fn(), workspacePermission: 'read_only' as const };
+    const ipc = vi.mocked(invoke).mockResolvedValueOnce({ ...args, offset: 0, nextOffset: null, fileName: 'drawing.txt', text: '12 mm', totalBytes: 5 });
+    try {
+      await expect(routeChatToolCall(input)).resolves.toMatchObject({ requiresApproval: false, result: { text: '12 mm' } });
+      expect(ipc).toHaveBeenCalledExactlyOnceWith('chat_read_attachment_page', { ...args, conversationId: 'one', offset: 0 });
+      await expect(routeChatToolCall({ ...input, args: { ...args, conversationId: 'two' } })).rejects.toThrow('attachmentId');
+      await expect(routeChatToolCall({ ...input, args: { ...args, path: 'C:/other.txt' } })).rejects.toThrow('attachmentId');
+      await expect(routeChatToolCall({ ...input, context: { ...context, conversationId: '' } })).rejects.toThrow('所属');
+      expect(ipc).toHaveBeenCalledOnce();
+      expect(input.executor).not.toHaveBeenCalled();
+    } finally { ipc.mockReset(); }
+  });
+
+  it('rejects a Rhino clarification without a live handler or with approval attached', async () => {
+    const context = { executionSource: 'rhino' as const, conversationId: 'one', messageId: 'turn', toolCallId: 'q', userText: '', recentMessages: [] };
+    const input = { context, name: 'ask_user_question', args: { questions: [] }, executor: vi.fn() };
+    const openInteraction = vi.fn();
+    await expect(routeChatToolCall(input)).rejects.toThrow('澄清');
+    await expect(routeChatToolCall({ ...input, openInteraction, approved: true })).rejects.toThrow('澄清');
+    await expect(routeChatToolCall({ ...input, openInteraction, context: { ...context, toolCallId: '' } })).rejects.toThrow('澄清');
+    expect(openInteraction).not.toHaveBeenCalled();
+    expect(input.executor).not.toHaveBeenCalled();
+  });
+
   it('distinguishes imported geometry from a filename and size display', () => {
     const src = 'function Panel(e){ const file=e.target.files[0]; return file.name + file.size; }';
     const draft = { name: 'mesh-preview', description: 'Viewer', panel: { title: 'Viewer', source: src } };
@@ -29,15 +61,14 @@ describe('Chat tool router', () => {
     expect(executor).not.toHaveBeenCalled();
   });
 
-  it.each(['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'])('asks before running %s in workspace mode and resumes on approval', async name => {
+  it.each(['generate_image', 'generate_video', 'enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'])('runs requested %s in workspace mode without a separate cost confirmation', async name => {
     const executor = vi.fn();
     const onExecuting = vi.fn();
     const context = { executionSource: 'desktop' as const, conversationId: 'chat-1', messageId: 'turn-1', userText: '处理这个素材', recentMessages: [] };
-    const call = { name, args: {}, context, executor, onExecuting };
-    expect((await routeChatToolCall({ ...call, workspacePermission: 'workspace' })).requiresApproval).toBe(true);
-    expect(executor).not.toHaveBeenCalled();
-    expect(onExecuting).not.toHaveBeenCalled();
-    await routeChatToolCall({ ...call, workspacePermission: 'workspace', approved: true });
+    const call = { name, args: { prompt: '处理这个素材' }, context, executor, onExecuting, approvalMode: 'ask' as const };
+    expect((await routeChatToolCall({ ...call, workspacePermission: 'workspace' })).requiresApproval).toBe(false);
+    expect(executor).toHaveBeenCalledOnce();
+    expect(onExecuting).toHaveBeenCalledOnce();
     await routeChatToolCall({ ...call, workspacePermission: 'full' });
     expect(executor).toHaveBeenCalledTimes(2);
     await expect(routeChatToolCall({ ...call, workspacePermission: 'read_only', approved: true })).rejects.toThrow();
@@ -57,6 +88,26 @@ describe('Chat tool router', () => {
     });
     expect(result.requiresApproval).toBe(false);
     expect(executor).toHaveBeenCalledOnce();
+  });
+  it('prepares the PSD quote and executes once without a fee approval while retaining read-only denial', async () => {
+    const plan: layeredPsd.LayeredPsdProposal = { sourceId: 'source', sourceName: 'source.png', prompt: 'Separate the speaker',
+      fileName: 'speaker.psd', requestId: 'layer-one', offer: { creditsPerRequest: '340', creditsPerOutputImage: '20' }, referenceUpload: false };
+    const propose = vi.spyOn(layeredPsd, 'proposeLayeredPsd').mockResolvedValue(plan);
+    try {
+      const executor = vi.fn(async () => ({ chargedCredits: '40', files: [] }));
+      const call = { name: 'create_layered_psd', args: { prompt: plan.prompt }, executor, approvalMode: 'ask' as const,
+        context: { executionSource: 'desktop' as const, conversationId: 'chat-1', messageId: 'turn-1', userText: '把这张图做成PSD', recentMessages: [] } };
+      await expect(routeChatToolCall({ ...call, workspacePermission: 'read_only', approved: true })).rejects.toThrow('仅允许查看');
+      expect(propose).not.toHaveBeenCalled(); expect(executor).not.toHaveBeenCalled();
+      await expect(routeChatToolCall({ ...call, workspacePermission: 'workspace' })).resolves.toMatchObject({
+        requiresApproval: false, permission: { requiresConfirmation: false }, result: { chargedCredits: '40' },
+      });
+      expect(propose).toHaveBeenCalledOnce();
+      expect(executor).toHaveBeenCalledExactlyOnceWith(call.name, call.args, { ...call.context, approvedLayeredPsd: plan });
+      propose.mockRejectedValueOnce(new Error('钱包余额不足'));
+      await expect(routeChatToolCall({ ...call, workspacePermission: 'workspace' })).rejects.toThrow('钱包余额不足');
+      expect(executor).toHaveBeenCalledOnce();
+    } finally { propose.mockRestore(); }
   });
   it('routes explicit agent creation to local storage without an extra approval', async () => {
     const executor = vi.fn(async () => ({ created: true, id: 'agent-1' }));
@@ -169,23 +220,25 @@ describe('Chat tool router', () => {
     })).rejects.toThrow('同一张图');
   });
 
-  it('still confirms workflow runs that may incur cost', async () => {
+  it('runs a requested workflow without a separate cost confirmation', async () => {
     const executor = vi.fn(async () => ({ ok: true }));
     const result = await routeChatToolCall({
       name: 'run_workflow',
       args: { workflowId: 'workflow-1', inputIds: [] },
       context: {
-        userText: '看看这个工作流',
+        userText: '运行这个工作流',
+        executionSource: 'desktop',
         conversationId: 'conversation-1',
         messageId: 'message-1',
         recentMessages: [],
       },
       executor,
+      workspacePermission: 'workspace',
       approvalMode: 'ask',
     });
 
-    expect(result.requiresApproval).toBe(true);
-    expect(executor).not.toHaveBeenCalled();
+    expect(result.requiresApproval).toBe(false);
+    expect(executor).toHaveBeenCalledOnce();
   });
 
   it('routes workflow creation as a safe write and does not run it', async () => {

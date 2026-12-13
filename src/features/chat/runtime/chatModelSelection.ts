@@ -47,6 +47,15 @@ export function readLastChatModel() {
   catch { return ''; }
 }
 
+// Capture the shared default when creating a chat. An existing conversation owns
+// its model, even if a later selection in a different chat changes that default.
+export function newDesktopChatModel(configured: string, models?: string[]) {
+  const remembered = readLastChatModel();
+  const available = resolveAvailableChatModels(models ?? [], remembered);
+  const last = available.find(model => model.toLowerCase() === remembered.toLowerCase());
+  return last || ((!configured || isAutomaticChatModel(configured)) && available[0]) || configured;
+}
+
 export function rememberChatModel(value: string) {
   const model = normalizeChatModelSelection(value);
   if (!model || isAutomaticChatModel(model)) return;

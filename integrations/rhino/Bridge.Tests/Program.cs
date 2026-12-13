@@ -54,6 +54,7 @@ async Task TestNativeMcpRebind()
     var timeoutEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var timeoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var forwarded = new List<string>();
+    var nativeFault = "";
     var serverLoop = Task.Run(async () =>
     {
         while (nativeServer.IsListening)
@@ -115,6 +116,14 @@ async Task TestNativeMcpRebind()
                         ["jsonrpc"] = "2.0", ["id"] = id,
                         ["result"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = payload.ToJsonString() }) },
                     };
+                    if (nativeFault == "context-error" && name == "get_context")
+                        response["result"]!["isError"] = true;
+                    if (nativeFault == "mismatched-list" && name == "list_objects")
+                        response["id"] = "other-list-call";
+                    if (nativeFault == "mismatched-write" && name == "save_doc")
+                        response["id"] = "other-save-call";
+                    if (nativeFault == "malformed-write" && name == "save_doc")
+                        response["result"]!["isError"] = "false";
                 }
                 var bytes = Encoding.UTF8.GetBytes(response.ToJsonString());
                 context.Response.ContentType = "application/json";
@@ -174,6 +183,29 @@ async Task TestNativeMcpRebind()
         var zoom = await native.Call(123, "zoom_to_layer", new JsonObject { ["layer"] = "Desktop Camera" });
         Check(zoom != null && forwarded.Count(name => name == "zoom_to_layer") == 1,
             "zoom after camera changes reaches the same uniquely identified document exactly once");
+        NativeRhinoMcpClient Client() => new(_ => Task.FromResult((JsonObject)local.DeepClone()), listenerPorts: () => [port]);
+        foreach (var fault in new[] { "context-error", "mismatched-list" })
+        {
+            nativeFault = fault;
+            var priorWrites = forwarded.Count;
+            var result = await Client().Call(123, "save_doc", new JsonObject());
+            Check(result == null && forwarded.Count == priorWrites, fault + " cannot establish a document match for a native write");
+        }
+        foreach (var fault in new[] { "mismatched-write", "malformed-write" })
+        {
+            nativeFault = fault;
+            var guarded = Client();
+            var priorWrites = forwarded.Count;
+            async Task<bool> Unconfirmed()
+            {
+                try { await guarded.Call(123, "save_doc", new JsonObject()); return false; }
+                catch (InvalidOperationException error) { return error.Message.StartsWith("RHINO_NATIVE_OUTCOME_UNCONFIRMED:"); }
+            }
+            Check(await Unconfirmed() && await Unconfirmed() && forwarded.Count == priorWrites + 1,
+                fault + " cannot confirm a write or allow a second mutation");
+            Check(await guarded.Call(123, "get_context", new JsonObject()) != null, fault + " keeps read-only inspection available");
+        }
+        nativeFault = "";
         var shortDeadline = new NativeRhinoMcpClient(_ => Task.FromResult((JsonObject)local.DeepClone()), listenerPorts: () => [port],
             callTimeout: TimeSpan.FromMilliseconds(800));
         var slowSave = shortDeadline.Call(123, "save_doc", new JsonObject { ["delayReply"] = true });
@@ -395,6 +427,52 @@ async Task TestIndependentRhinoInstances()
     a=await Send(left,$"panel/state?documentId={serial}");
     Check(a["state"]?["messages"]?[0]?["content"]?.GetValue<string>()=="old task finished","surviving Rhino panel continues updating after the other listener closes");
 }
+async Task TestCompleteActiveCommandCount()
+{
+    var nativeCalls = 0;
+    Func<string, JsonObject, Task<JsonNode>> tool = (_, args) => { nativeCalls++; return Task.FromResult<JsonNode>(args.DeepClone()); };
+    Func<uint, Task<JsonNode>> context = id => Task.FromResult<JsonNode>(new JsonObject { ["documentId"] = id });
+    using var countServer = new BetaServer(Path.Combine(directory, "active-count.json"), tool, context, context);
+    using var http = new HttpClient { BaseAddress = new Uri(countServer.Url) };
+    async Task<JsonNode> Send(string path, JsonObject? body = null)
+    {
+        using var message = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, path);
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", countServer.Token);
+        if (body != null) message.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        using var response = await http.SendAsync(message);
+        if (!response.IsSuccessStatusCode) throw new Exception("Active-count fixture transport failed: " + response.StatusCode);
+        return JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+    }
+    var owner = Guid.NewGuid().ToString();
+    await Send("drawer/heartbeat", new JsonObject { ["owner"] = owner, ["state"] = new JsonObject { ["documentId"] = 7, ["busy"] = false } });
+    async Task Ack(string id, string status) => _ = await Send("drawer/ack", new JsonObject { ["owner"] = owner, ["id"] = id, ["status"] = status });
+    var other = "other-document-active";
+    await Send("panel/command", new JsonObject { ["id"] = other, ["kind"] = "send", ["content"] = "Fixture only", ["documentId"] = 8 });
+    foreach (var kind in new[] { "model", "send" })
+    {
+        var id = "hidden-accepted-" + kind;
+        await Send("panel/command", new JsonObject { ["id"] = id, ["kind"] = kind, ["value"] = "fixture-model", ["content"] = "Fixture only", ["documentId"] = 7 });
+        Check((await Send("panel/state?documentId=7"))["activeCommandCount"]?.GetValue<int>() == 1, "active count includes a pending " + kind + " command");
+        await Ack(id, "accepted");
+        for (var index = 0; index < 8; index++)
+        {
+            var stopId = "terminal-stop-" + kind + "-" + index;
+            await Send("panel/command", new JsonObject { ["id"] = stopId, ["kind"] = "stop", ["documentId"] = 7 });
+            await Ack(stopId, "accepted");
+            await Ack(stopId, "completed");
+        }
+        var panel = await Send("panel/state?documentId=7");
+        var history = panel["commands"]!.AsArray();
+        Check(history.Count == 8 && history.All(item => item?["status"]?.GetValue<string>() == "completed") && history.All(item => item?["id"]?.GetValue<string>() != id),
+            "last-eight history excludes the older accepted " + kind + " command");
+        Check(panel["activeCommandCount"]?.GetValue<int>() == 1, "complete active count retains the hidden accepted " + kind + " command");
+        if (kind == "model") Check(panel["state"]?["busy"]?.GetValue<bool>() == false, "idle chat snapshot does not conceal an accepted settings command from the complete count");
+        Check((await Send("panel/state?documentId=8"))["activeCommandCount"]?.GetValue<int>() == 1, "active count remains isolated to each Rhino document");
+        await Ack(id, "completed");
+        Check((await Send("panel/state?documentId=7"))["activeCommandCount"]?.GetValue<int>() == 0, "active count becomes zero only after the hidden " + kind + " command is terminal");
+    }
+    Check(nativeCalls == 0, "active-count history checks do not execute native tools or replay accepted commands");
+}
 try
 {
     Check(File.Exists(file) && !string.IsNullOrEmpty(JsonNode.Parse(File.ReadAllText(file))?["token"]?.GetValue<string>()), "local discovery file exists");
@@ -439,6 +517,15 @@ try
         await Request("drawer/ack", new JsonObject { ["id"] = id, ["owner"] = owner, ["status"] = "completed" });
     }
     Check((await Request("drawer/heartbeat", Heartbeat(Guid.NewGuid().ToString()))).Code == HttpStatusCode.Conflict, "second runtime cannot steal live lease");
+    var currentTarget = new JsonObject { ["id"] = "request-explicit-current", ["kind"] = "send", ["content"] = "Use this document", ["documentId"] = 7, ["modelingTarget"] = "current" };
+    Check((await Request("panel/command", currentTarget)).Code == HttpStatusCode.OK, "explicit current-document target does not require isolated-draft support");
+    await Request("drawer/heartbeat", Heartbeat(owner));
+    await Request("drawer/ack", new JsonObject { ["id"] = "request-explicit-current", ["owner"] = owner, ["status"] = "accepted" });
+    await Request("drawer/ack", new JsonObject { ["id"] = "request-explicit-current", ["owner"] = owner, ["status"] = "completed" });
+    var unsupportedDraft = currentTarget.DeepClone().AsObject(); unsupportedDraft["id"] = "request-unsupported-draft"; unsupportedDraft["modelingTarget"] = "draft";
+    Check((await Request("panel/command", unsupportedDraft)).Code == HttpStatusCode.Conflict, "isolated drafts still require explicit desktop support");
+    var invalidTarget = currentTarget.DeepClone().AsObject(); invalidTarget["id"] = "request-invalid-target"; invalidTarget["modelingTarget"] = "anything";
+    Check((await Request("panel/command", invalidTarget)).Code == HttpStatusCode.Conflict, "unknown modeling target cannot be queued");
     var command = new JsonObject { ["id"] = "request-12345", ["kind"] = "send", ["content"] = "Build a box", ["documentId"] = 7 };
     Check((await Request("panel/command", command)).Code == HttpStatusCode.OK, "first send enqueued");
     Check((await Request("panel/command", command)).Code == HttpStatusCode.OK, "identical retry is idempotent");
@@ -571,6 +658,13 @@ try
     await Request("drawer/ack", deletionAck);
     Check((await Request("drawer/heartbeat", Heartbeat(owner))).Json["command"] == null, "accepted deletion is never replayed");
     deletionAck["status"] = "completed"; await Request("drawer/ack", deletionAck);
+    for (var i = 0; i < 17; i++)
+    {
+        var id = "older-command-" + i;
+        await Request("panel/command", new JsonObject { ["id"] = id, ["documentId"] = 7, ["kind"] = "model", ["value"] = "fixture-model" });
+        await Request("drawer/ack", new JsonObject { ["owner"] = owner, ["id"] = id, ["status"] = "accepted" });
+        await Request("drawer/ack", new JsonObject { ["owner"] = owner, ["id"] = id, ["status"] = "completed" });
+    }
     var previewState = Heartbeat(owner, busy: true);
     previewState["state"]!["messages"] = new JsonArray(new JsonObject { ["id"] = "generated-message", ["images"] = new JsonArray("data:image/jpeg;base64,aW1hZ2U="), ["imageIndices"] = new JsonArray(0) });
     await Request("drawer/heartbeat", previewState);
@@ -593,9 +687,35 @@ try
     previewAck["image"] = "data:image/jpeg;base64,aW1hZ2U=";
     Check((await Request("drawer/ack", previewAck)).Code == HttpStatusCode.OK, "bounded raster preview is stored separately");
     var previewResult = await Request("panel/image", previewQuery);
-    Check(previewResult.Json["image"]?.GetValue<string>() == "data:image/jpeg;base64,aW1hZ2U=", "preview is returned only to the bound document and conversation");
+    Check(previewResult.Json["image"]?.GetValue<string>() == "data:image/jpeg;base64,aW1hZ2U=", "preview remains readable after more than sixteen non-preview commands");
+    var failedPreview = previewCommand.DeepClone().AsObject();
+    failedPreview["id"] = "request-image-failed";
+    await Request("panel/command", failedPreview);
+    await Request("drawer/ack", new JsonObject { ["owner"] = owner, ["id"] = "request-image-failed", ["status"] = "accepted" });
+    await Request("drawer/ack", new JsonObject { ["owner"] = owner, ["id"] = "request-image-failed", ["status"] = "failed", ["error"] = "File not found" });
+    var failedQuery = previewQuery.DeepClone().AsObject(); failedQuery["id"] = "request-image-failed";
+    Check((await Request("panel/image", failedQuery)).Json["error"]?.GetValue<string>() == "File not found",
+        "recent preview errors remain available in long-running chats");
     var wrongDocument = previewQuery.DeepClone().AsObject(); wrongDocument["documentId"] = 8;
     Check((await Request("panel/image", wrongDocument)).Code == HttpStatusCode.Conflict, "another Rhino document cannot read the preview");
+    var lookup = new JsonObject { ["id"] = "request-12345", ["documentId"] = 7, ["instanceId"] = server.InstanceId };
+    Check((await Request("panel/resolve-command", lookup, auth: false)).Code == HttpStatusCode.Unauthorized,
+        "command reconciliation requires the panel token");
+    Check((await Request("panel/resolve-command", lookup)).Json["status"]?.GetValue<string>() == "completed",
+        "reconciliation retrieves a completed write outside the last eight receipts");
+    lookup["documentId"] = 8;
+    Check((await Request("panel/resolve-command", lookup)).Code == HttpStatusCode.Conflict,
+        "a different document cannot reconcile another document's command");
+    lookup["id"] = "undelivered-send"; lookup["instanceId"] = "stale";
+    Check((await Request("panel/resolve-command", lookup)).Code == HttpStatusCode.Conflict,
+        "another instance cannot close a missing command");
+    lookup["instanceId"] = server.InstanceId;
+    Check((await Request("panel/resolve-command", lookup)).Json["status"]?.GetValue<string>() == "failed",
+        "an absent command can be closed without dispatching a tool");
+    Check((await Request("panel/command", new JsonObject { ["id"] = "undelivered-send", ["documentId"] = 8, ["kind"] = "send", ["content"] = "Must not arrive late" })).Code == HttpStatusCode.Conflict,
+        "a late send cannot execute after the panel has confirmed non-delivery");
+    Check((await Request("drawer/heartbeat", previewState)).Json["command"] == null,
+        "resolving commands never replays or queues them");
     var leanState = await Request("panel/state?documentId=7");
     Check(!leanState.Json["commands"]!.ToJsonString().Contains("base64"), "large preview data never enters heartbeat command history");
     var switchedState = previewState.DeepClone().AsObject(); switchedState["state"]!["conversationId"] = "new-rhino-chat";
@@ -679,6 +799,7 @@ try
     await TestCanvasReferences(owner);
     await TestLocalReferenceImages();
     await TestIndependentRhinoInstances();
+    await TestCompleteActiveCommandCount();
     Console.WriteLine($"All {count} transport integration checks passed.");
 }
 finally { server.Dispose(); Directory.Delete(directory, true); }

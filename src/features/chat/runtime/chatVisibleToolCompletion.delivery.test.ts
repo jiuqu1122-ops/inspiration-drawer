@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getGeneratedFilesFromToolCall, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getPublishedVideoFiles, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
 import { resolveDocumentGoal } from '../office/illustratedDocument';
 import { resolvePresentationTurnText } from '../presentations/presentationTurn';
 import { buildChatPublicPageSourceContext, verifiedPublicPageAnswer } from './chatPublicPageSource';
@@ -51,8 +51,34 @@ describe('terminal file delivery requires receipts for the current request', () 
     expect(finish(request, [], { finalText })).toBeNull();
   });
 
+  it.each([
+    '帮我做一个桌面应用的交互原型，打包成 EXE',
+    '帮我做一个可点击流程，不要 HTML 原型',
+    '参考 HTML 原型，帮我做一个 Windows 桌面应用的 UI 原型',
+    '帮我把已有的 HTML 交互原型打包成 EXE',
+    '帮我做一个支持查看 HTML 文件的桌面应用交互原型',
+    'Build a clickable desktop prototype',
+  ])('does not require an HTML receipt for %s', text => {
+    const result = finish(text, [call('present', { files: [file('timer.exe', 'exe')] })]);
+    expect(result).toMatchObject({ fileCount: 1 });
+    expect(result?.incomplete).toBeUndefined();
+  });
+
+  it.each(['帮我做一个 HTML 交互原型', '帮我制作交互原型，导出为 HTML', '帮我做一个 HTML demo', 'Build an interactive HTML prototype'])(
+    'still verifies explicit HTML delivery with native and legacy receipts for %s', text => {
+      const exe = call('present', { files: [file('timer.exe', 'exe')] });
+      expect(finish(text, [exe])).toMatchObject({ incomplete: true, content: expect.stringContaining('html') });
+      for (const name of ['present', 'create_file']) {
+        const result = finish(text, [call(name, { files: [file('timer.html', 'html')] })]);
+        expect(result).toMatchObject({ fileCount: 1 });
+        expect(result?.incomplete).toBeUndefined();
+      }
+    },
+  );
+
   it('accepts legacy path-only receipts and keeps a wrong filename or format incomplete', () => {
     const old = call('create_file', { files: [{ id: 'file-abc', path: 'C:/archive/abc-Month End.csv' }] });
+    expect(getGeneratedFilesFromToolCall(old)).toMatchObject([{ name: 'Month End.csv', format: 'csv' }]);
     expect(finish('Export "Month End.csv"', [old])).toMatchObject({ fileCount: 1 });
     expect(finish('Export "Month End.csv"', [old])?.incomplete).toBeUndefined();
     const appendix = call('create_file', { files: [file('appendix.txt', 'txt')] });
@@ -111,6 +137,88 @@ describe('terminal file delivery requires receipts for the current request', () 
     expect(finish('按刚才确认的格式交付', [index], context)).toMatchObject({ incomplete: true, content: expect.stringContaining('gpkg') });
     expect(finish('按刚才确认的格式交付', [index, call('create_file', { files: [file('map.gpkg')] })], context)?.incomplete).toBeUndefined();
     expect(finish('换个话题，解释坐标投影。')).toBeNull();
+  });
+});
+
+describe('checking the actual output rather than a preview or a reference', () => {
+  const present = (...names: string[]) => call('present', {
+    source: 'dsh-native', nativeTool: 'present', files: names.map(name => file(name)),
+  }, { files: names.map(path => ({ path })) });
+  const preview = present('preview.png');
+  const published = call('local_video', {
+    source: 'local-render', media: [{ type: 'video', path: 'C:\\renders\\out.MP4', name: 'out.MP4' }],
+  }, { operation: 'publish', path: 'renders/out.mp4' });
+
+  it.each(['导出 out.mp4', '请导出 MP4 文件', 'Export as .mp4', '请交付一个文件'])('accepts a published local render for %s, shown once as media', request => {
+    expect(getPublishedVideoFiles(published)).toEqual([{ name: 'out.MP4', path: 'C:\\renders\\out.MP4', format: 'mp4' }]);
+    expect(getGeneratedFilesFromToolCall(published)).toEqual([]);
+    const result = finish(request, [published]);
+    expect(result).toMatchObject({ mediaCount: 1, fileCount: 0 });
+    expect(result?.incomplete).toBeUndefined();
+  });
+
+  it('keeps the project and the published animation as independent requirements', () => {
+    expect(finish('导出 .blend 和 MP4', [published])).toMatchObject({ incomplete: true, content: expect.stringContaining('blend') });
+    expect(finish('导出 .blend 和 MP4', [present('scene.blend'), published])?.incomplete).toBeUndefined();
+    expect(finish('请导出 final.mp4', [published])).toMatchObject({ incomplete: true, content: expect.stringContaining('final.mp4') });
+  });
+
+  it('rejects URLs, unrelated media, wrong sources, failed publication and non-publish observations', () => {
+    const args = { operation: 'publish', path: 'out.mp4' };
+    const output = { source: 'local-render', media: [{ type: 'video', path: '/tmp/out.mp4' }] };
+    for (const candidate of [
+      call('local_video', { ...output, media: [{ type: 'video', path: 'https://example.org/out.mp4' }] }, args),
+      call('local_video', { ...output, media: [{ type: 'image', path: '/tmp/out.mp4' }] }, args),
+      call('local_video', { ...output, source: 'reference' }, args),
+      call('local_video', { ...output, error: 'failed' }, args),
+      call('local_video', output, { ...args, operation: 'environment' }),
+      call('local_video', output, args, 'error'),
+      call('generate_video', output, args),
+    ]) {
+      expect(getPublishedVideoFiles(candidate)).toEqual([]);
+      expect(finish('导出 out.mp4', [candidate])).toMatchObject({ incomplete: true, content: expect.stringContaining('out.mp4') });
+    }
+  });
+
+  it.each([
+    ['请导出 model.3dm 和 preview.png', 'model.3dm'],
+    ['请导出「模型 A.3dm」和 preview.png', '模型 A.3dm'],
+    ['交付 “鼠标.3MF”', '鼠标.3MF'],
+    ['Export "part.7z"', 'part.7z'],
+  ])('checks named artifacts with numeric-leading extensions for %s', (request, name) => {
+    expect(finish(request, [preview])).toMatchObject({ incomplete: true, content: expect.stringContaining(name) });
+    expect(finish(request, [preview, present(name)])?.incomplete).toBeUndefined();
+  });
+
+  it.each(['.blend', '3DM', 'MP4', 'EXE', 'ZIP', 'GLB', 'STEP'])('requires the explicitly requested %s format', format => {
+    const request = '请导出 ' + format + ' 文件';
+    const ext = format.replace(/^\./, '').toLowerCase();
+    expect(finish(request, [preview])).toMatchObject({ incomplete: true, content: expect.stringContaining(ext) });
+    expect(finish(request, [present('output.' + ext)])?.incomplete).toBeUndefined();
+  });
+
+  it.each(['如何导出 .blend？', '参考 model.3dm，导出 preview.png', '请生成 12.50', '先别生成 EXE'])('does not treat instructions, input examples or decimals as outputs for %s', request => {
+    expect(finish(request, [preview])?.incomplete).toBeUndefined();
+  });
+
+  it.each(['office_render', 'document_render'])('retains %s previews on history cards without certifying the requested file', tool => {
+    const rendered = call(tool, { files: [file('page.png')], source: 'dsh-native', nativeTool: 'document_render' });
+    expect(getGeneratedFilesFromToolCall(rendered)).toMatchObject([{ name: 'page.png' }]);
+    expect(finish('请导出一个文件', [rendered])).toMatchObject({ incomplete: true, fileCount: 0 });
+    expect(finish('请导出一个文件', [rendered, present('report.pdf')])?.incomplete).toBeUndefined();
+  });
+
+  it('uses the same validated file entries when showing cards and when checking completion', () => {
+    const saved = file('kept.pdf');
+    for (const failure of [{ error: 'failed' }, { outcomeUnknown: true }, { success: false }]) {
+      const receipt = call('present', { files: [saved], ...failure });
+      expect(getGeneratedFilesFromToolCall(receipt)).toEqual([]);
+      expect(finish('导出 kept.pdf', [receipt])).toMatchObject({ incomplete: true, fileCount: 0 });
+    }
+    const partial = call('present', { files: [saved, { name: 'report.docx', path: {} },
+      { name: 'report.docx', path: 'https://example.org/report.docx' }] });
+    expect(getGeneratedFilesFromToolCall(partial).map(f => f.name)).toEqual(['kept.pdf']);
+    expect(finish('请导出 report.docx', [partial])).toMatchObject({ incomplete: true, fileCount: 1 });
   });
 });
 

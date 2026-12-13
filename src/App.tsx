@@ -1,3 +1,4 @@
+import { uiPreferences } from './utils/uiPreferences';
 import { useRhinoPluginAutoUpdate } from './features/rhino/useRhinoPluginAutoUpdate';
 import { resolveChatImageModelCapabilities } from './features/chat/runtime/chatImageModelCapabilities';
 import { resolveChatImageModelValue } from './features/chat/runtime/chatImageModelSelection';
@@ -439,9 +440,9 @@ const LOCAL_VISION_MODEL_STORAGE_KEY = 'drawer_local_vision_model';
 const DEFAULT_LOCAL_VISION_MODEL = 'qwen2.5vl:3b';
 const LEGACY_LOCAL_VISION_MODEL = 'qwen2.5vl:7b';
 const getStoredLocalVisionModel = () => {
-  const stored = (localStorage.getItem(LOCAL_VISION_MODEL_STORAGE_KEY) || '').trim();
+  const stored = (uiPreferences.getItem(LOCAL_VISION_MODEL_STORAGE_KEY) || '').trim();
   if (!stored || stored === LEGACY_LOCAL_VISION_MODEL) {
-    localStorage.setItem(LOCAL_VISION_MODEL_STORAGE_KEY, DEFAULT_LOCAL_VISION_MODEL);
+    uiPreferences.setItem(LOCAL_VISION_MODEL_STORAGE_KEY, DEFAULT_LOCAL_VISION_MODEL);
     return DEFAULT_LOCAL_VISION_MODEL;
   }
   return stored;
@@ -627,8 +628,8 @@ const normalizeAiClassificationDimension = (value: string | null): AiClassificat
   AI_CLASSIFICATION_DIMENSIONS.some(option => option.id === value) ? value as AiClassificationDimension : 'product'
 );
 const readFoldersFromCache = (): { folders: Folder[]; isValid: boolean; updatedAt: number } => {
-  const raw = localStorage.getItem(FOLDERS_CACHE_STORAGE_KEY);
-  const updatedAt = Number(localStorage.getItem(FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY) || 0) || 0;
+  const raw = uiPreferences.getItem(FOLDERS_CACHE_STORAGE_KEY);
+  const updatedAt = Number(uiPreferences.getItem(FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY) || 0) || 0;
   if (raw === null) return { folders: [], isValid: false, updatedAt };
   try {
     const parsed = JSON.parse(raw);
@@ -744,21 +745,21 @@ function MainApp() {
   useEffect(() => { foldersRef.current = folders; }, [folders]);
   useEffect(() => { activeFolderIdStateRef.current = activeFolderId; }, [activeFolderId]);
   useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
-  useEffect(() => { localStorage.removeItem('drawer_auto_ai_tags'); }, []);
+  useEffect(() => { uiPreferences.removeItem('drawer_auto_ai_tags'); }, []);
   useEffect(() => { return runAppLifecycleEffect01({ folders, lastSelectedFolderIdRef, setSelectedFolderIds }); }, [folders]);
   const [isCanvasMode, setIsCanvasMode] = useState(false);
-  const [isCanvasWorkbenchMode, setIsCanvasWorkbenchMode] = useState(() => localStorage.getItem(CANVAS_WORKBENCH_MODE_STORAGE_KEY) !== 'false');
-  const [isDrawerWorkbenchMode, setIsDrawerWorkbenchMode] = useState(() => localStorage.getItem(DRAWER_WORKBENCH_MODE_STORAGE_KEY) !== 'false');
+  const [isCanvasWorkbenchMode, setIsCanvasWorkbenchMode] = useState(() => uiPreferences.getItem(CANVAS_WORKBENCH_MODE_STORAGE_KEY) !== 'false');
+  const [isDrawerWorkbenchMode, setIsDrawerWorkbenchMode] = useState(() => uiPreferences.getItem(DRAWER_WORKBENCH_MODE_STORAGE_KEY) !== 'false');
   const isCanvasWorkbenchActive = isCanvasMode && isCanvasWorkbenchMode;
   const isDrawerWorkbenchActive = !isCanvasMode && isDrawerWorkbenchMode;
   const isMainWorkbenchActive = isCanvasWorkbenchActive || isDrawerWorkbenchActive || ((isChatHome || pluginsOpen) && !isCanvasMode);
   const isCanvasWorkbenchActiveRef = useRef(false);
   const isMainWorkbenchActiveRef = useRef(false);
   useEffect(() => {
-    localStorage.setItem(CANVAS_WORKBENCH_MODE_STORAGE_KEY, isCanvasWorkbenchMode ? 'true' : 'false');
+    uiPreferences.setItem(CANVAS_WORKBENCH_MODE_STORAGE_KEY, isCanvasWorkbenchMode ? 'true' : 'false');
   }, [isCanvasWorkbenchMode]);
   useEffect(() => {
-    localStorage.setItem(DRAWER_WORKBENCH_MODE_STORAGE_KEY, isDrawerWorkbenchMode ? 'true' : 'false');
+    uiPreferences.setItem(DRAWER_WORKBENCH_MODE_STORAGE_KEY, isDrawerWorkbenchMode ? 'true' : 'false');
   }, [isDrawerWorkbenchMode]);
   useEffect(() => {
     isCanvasWorkbenchActiveRef.current = isCanvasWorkbenchActive;
@@ -786,8 +787,8 @@ function MainApp() {
   const [canvasScale, setCanvasScale] = useState(1);
   const [canvasSize, setCanvasSize] = useState({ width: CANVAS_BASE_WIDTH, height: CANVAS_BASE_HEIGHT });
   const [isCanvasChromeHidden, setIsCanvasChromeHidden] = useState(false);
-  const [isCanvasNavigatorVisible, setIsCanvasNavigatorVisible] = useState(() => localStorage.getItem('drawer_canvas_navigator_visible') !== 'false');
-  const [isCanvasGeneratedListVisible, setIsCanvasGeneratedListVisible] = useState(() => localStorage.getItem('drawer_canvas_generated_list_visible') !== 'false');
+  const [isCanvasNavigatorVisible, setIsCanvasNavigatorVisible] = useState(() => uiPreferences.getItem('drawer_canvas_navigator_visible') !== 'false');
+  const [isCanvasGeneratedListVisible, setIsCanvasGeneratedListVisible] = useState(() => uiPreferences.getItem('drawer_canvas_generated_list_visible') !== 'false');
   const [isCanvasGeneratedMultiSelect, setIsCanvasGeneratedMultiSelect] = useState(false);
   const [canvasGeneratedSelectedIds, setCanvasGeneratedSelectedIds] = useState<string[]>([]);
   const [isInspirationSpaceOpen, setIsInspirationSpaceOpen] = useState(false);
@@ -1211,24 +1212,24 @@ function MainApp() {
   useEffect(() => { canvasContextMenuRef.current = canvasContextMenu; }, [canvasContextMenu]);
   useEffect(() => { return runAppLifecycleEffect07({ canvasInputPickTargetIdRef, canvasReferenceReplaceTargetRef, isCanvasMode, pendingCanvasFusionRoleRef, setCanvasContextMenu, setCanvasFolderImportPrompt, setCanvasInputMenuForId, setCanvasReferenceReplaceTarget, setIsCanvasPresetEditorOpen, setIsCanvasWorkflowManagerOpen }); }, [isCanvasMode]);
   useEffect(() => { canvasInputPickTargetIdRef.current = canvasInputPickTargetId; }, [canvasInputPickTargetId]);
-  useEffect(() => { localStorage.setItem('drawer_canvas_navigator_visible', isCanvasNavigatorVisible ? 'true' : 'false'); }, [isCanvasNavigatorVisible]);
-  useEffect(() => { localStorage.setItem('drawer_canvas_generated_list_visible', isCanvasGeneratedListVisible ? 'true' : 'false'); }, [isCanvasGeneratedListVisible]);
+  useEffect(() => { uiPreferences.setItem('drawer_canvas_navigator_visible', isCanvasNavigatorVisible ? 'true' : 'false'); }, [isCanvasNavigatorVisible]);
+  useEffect(() => { uiPreferences.setItem('drawer_canvas_generated_list_visible', isCanvasGeneratedListVisible ? 'true' : 'false'); }, [isCanvasGeneratedListVisible]);
   useEffect(() => {
     if (!isCanvasMode) setCanvasChatVisibility(false);
     else setIsDrawerAgentOpen(false);
   }, [isCanvasMode]);
   useEffect(() => {
-    localStorage.setItem(CANVAS_AI_CUSTOM_PROMPTS_STORAGE_KEY, JSON.stringify(customCanvasAiPromptPresets));
+    uiPreferences.setJSON(CANVAS_AI_CUSTOM_PROMPTS_STORAGE_KEY, customCanvasAiPromptPresets);
   }, [customCanvasAiPromptPresets]);
   useEffect(() => {
-    localStorage.setItem(CANVAS_AI_HIDDEN_BUILT_IN_PROMPTS_STORAGE_KEY, JSON.stringify(hiddenBuiltInCanvasAiPromptPresetIds));
+    uiPreferences.setJSON(CANVAS_AI_HIDDEN_BUILT_IN_PROMPTS_STORAGE_KEY, hiddenBuiltInCanvasAiPromptPresetIds);
   }, [hiddenBuiltInCanvasAiPromptPresetIds]);
   useEffect(() => { return runAppLifecycleEffect08({ setCustomCanvasAiPromptPresets }); }, []);
   useEffect(() => {
-    localStorage.setItem(CANVAS_CUSTOM_WORKFLOWS_STORAGE_KEY, JSON.stringify(customCanvasWorkflows));
+    uiPreferences.setJSON(CANVAS_CUSTOM_WORKFLOWS_STORAGE_KEY, customCanvasWorkflows);
   }, [customCanvasWorkflows]);
   useEffect(() => {
-    localStorage.setItem(CANVAS_HIDDEN_BUILT_IN_WORKFLOWS_STORAGE_KEY, JSON.stringify(hiddenBuiltInCanvasWorkflowIds));
+    uiPreferences.setJSON(CANVAS_HIDDEN_BUILT_IN_WORKFLOWS_STORAGE_KEY, hiddenBuiltInCanvasWorkflowIds);
   }, [hiddenBuiltInCanvasWorkflowIds]);
   useEffect(() => {
     canvasWorkflowSingleEditGroupIdsRef.current = new Set(canvasWorkflowSingleEditGroupIds);
@@ -1348,10 +1349,10 @@ function MainApp() {
   useEffect(() => { isDraggingTitleRef.current = isDraggingTitle; }, [isDraggingTitle]);
 
   const [theme, setTheme] = useState<WorkbenchTheme>(() => {
-    const mode = localStorage.getItem('drawer_workbench_theme_mode');
+    const mode = uiPreferences.getItem('drawer_workbench_theme_mode');
     if (mode === 'system' || mode === 'light' || mode === 'dark') return mode;
-    if (localStorage.getItem('drawer_follow_system_theme') === 'true') return 'system';
-    return localStorage.getItem('theme') === 'dark' ? 'dark' : 'light';
+    if (uiPreferences.getItem('drawer_follow_system_theme') === 'true') return 'system';
+    return uiPreferences.getItem('theme') === 'dark' ? 'dark' : 'light';
   });
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const { activeTheme: drawerTheme } = useDrawerVisualStyle();
@@ -1372,8 +1373,8 @@ function MainApp() {
     return () => query.removeEventListener('change', update);
   }, []);
   useEffect(() => {
-    localStorage.setItem('drawer_workbench_theme_mode', theme);
-    localStorage.setItem('drawer_follow_system_theme', String(theme === 'system'));
+    uiPreferences.setItem('drawer_workbench_theme_mode', theme);
+    uiPreferences.setItem('drawer_follow_system_theme', String(theme === 'system'));
   }, [theme]);
   useEffect(() => {
     if (!isTauri() || !/Windows/i.test(navigator.userAgent)) return;
@@ -1382,64 +1383,64 @@ function MainApp() {
   }, [isCanvasMode, isDark]);
   useEffect(() => {
     const effective = isDark ? 'dark' : 'light';
-    localStorage.setItem('theme', effective);
+    uiPreferences.setItem('theme', effective);
   }, [isDark]);
   const { appFontSize, appFontScale } = useAppFontSize();
 
   const [drawerSidebarLayout, setDrawerSidebarLayout] = useState<DrawerSidebarLayout>(() => (
-    normalizeDrawerSidebarLayout(localStorage.getItem(DRAWER_SIDEBAR_LAYOUT_STORAGE_KEY))
+    normalizeDrawerSidebarLayout(uiPreferences.getItem(DRAWER_SIDEBAR_LAYOUT_STORAGE_KEY))
   ));
   useEffect(() => {
-    localStorage.setItem(DRAWER_SIDEBAR_LAYOUT_STORAGE_KEY, drawerSidebarLayout);
+    uiPreferences.setItem(DRAWER_SIDEBAR_LAYOUT_STORAGE_KEY, drawerSidebarLayout);
   }, [drawerSidebarLayout]);
   const isFolderSidebarLayout = drawerSidebarLayout === 'folders';
   const [drawerClassificationView, setDrawerClassificationView] = useState<DrawerClassificationView>(() => (
-    normalizeDrawerClassificationView(localStorage.getItem(DRAWER_CLASSIFICATION_VIEW_STORAGE_KEY))
+    normalizeDrawerClassificationView(uiPreferences.getItem(DRAWER_CLASSIFICATION_VIEW_STORAGE_KEY))
   ));
   useEffect(() => {
-    localStorage.setItem(DRAWER_CLASSIFICATION_VIEW_STORAGE_KEY, drawerClassificationView);
+    uiPreferences.setItem(DRAWER_CLASSIFICATION_VIEW_STORAGE_KEY, drawerClassificationView);
   }, [drawerClassificationView]);
   const isDrawerAiClassificationMode = drawerClassificationView === 'ai';
   const [drawerAiClassificationDimension, setDrawerAiClassificationDimension] = useState<AiClassificationDimension>(() => (
-    normalizeAiClassificationDimension(localStorage.getItem(DRAWER_AI_CLASSIFICATION_DIMENSION_STORAGE_KEY))
+    normalizeAiClassificationDimension(uiPreferences.getItem(DRAWER_AI_CLASSIFICATION_DIMENSION_STORAGE_KEY))
   ));
   useEffect(() => {
-    localStorage.setItem(DRAWER_AI_CLASSIFICATION_DIMENSION_STORAGE_KEY, drawerAiClassificationDimension);
+    uiPreferences.setItem(DRAWER_AI_CLASSIFICATION_DIMENSION_STORAGE_KEY, drawerAiClassificationDimension);
   }, [drawerAiClassificationDimension]);
   const [activeDrawerAiClassificationLabel, setActiveDrawerAiClassificationLabel] = useState('all');
   const [drawerFolderSidebarWidth, setDrawerFolderSidebarWidth] = useState(() => (
     clamp(
-      Number(localStorage.getItem(DRAWER_FOLDER_SIDEBAR_WIDTH_STORAGE_KEY)) || DRAWER_FOLDER_SIDEBAR_DEFAULT_WIDTH,
+      Number(uiPreferences.getItem(DRAWER_FOLDER_SIDEBAR_WIDTH_STORAGE_KEY)) || DRAWER_FOLDER_SIDEBAR_DEFAULT_WIDTH,
       DRAWER_FOLDER_SIDEBAR_MIN_WIDTH,
       DRAWER_FOLDER_SIDEBAR_MAX_WIDTH,
     )
   ));
   useEffect(() => {
-    localStorage.setItem(DRAWER_FOLDER_SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(drawerFolderSidebarWidth)));
+    uiPreferences.setItem(DRAWER_FOLDER_SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(drawerFolderSidebarWidth)));
   }, [drawerFolderSidebarWidth]);
 
-  const [cardWidth, setCardWidth] = useState(() => Number(localStorage.getItem('drawer_card_width')) || 210);
-  useEffect(() => { localStorage.setItem('drawer_card_width', cardWidth.toString()); }, [cardWidth]);
+  const [cardWidth, setCardWidth] = useState(() => Number(uiPreferences.getItem('drawer_card_width')) || 210);
+  useEffect(() => { uiPreferences.setItem('drawer_card_width', cardWidth.toString()); }, [cardWidth]);
 
-  const [cardMediaHeight, setCardMediaHeight] = useState(() => Number(localStorage.getItem('drawer_media_height')) || 180);
-  useEffect(() => { localStorage.setItem('drawer_media_height', cardMediaHeight.toString()); }, [cardMediaHeight]);
+  const [cardMediaHeight, setCardMediaHeight] = useState(() => Number(uiPreferences.getItem('drawer_media_height')) || 180);
+  useEffect(() => { uiPreferences.setItem('drawer_media_height', cardMediaHeight.toString()); }, [cardMediaHeight]);
 
   const handleDrawerCardWheel = (event: React.WheelEvent) => { return handleDrawerCardWheelImpl({ setCardMediaHeight, setCardWidth }, event); };
 
-  const [folderRailHeight, setFolderRailHeight] = useState(() => Number(localStorage.getItem('drawer_folder_rail_height')) || 386);
+  const [folderRailHeight, setFolderRailHeight] = useState(() => Number(uiPreferences.getItem('drawer_folder_rail_height')) || 386);
   useEffect(() => {
-    localStorage.setItem('drawer_folder_rail_height', String(Math.round(folderRailHeight)));
+    uiPreferences.setItem('drawer_folder_rail_height', String(Math.round(folderRailHeight)));
   }, [folderRailHeight]);
   const [collapsedFolderIds, setCollapsedFolderIds] = useState<string[]>(() => {
     try {
-      const parsed = JSON.parse(localStorage.getItem(DRAWER_COLLAPSED_FOLDER_IDS_STORAGE_KEY) || '[]');
+      const parsed = JSON.parse(uiPreferences.getItem(DRAWER_COLLAPSED_FOLDER_IDS_STORAGE_KEY) || '[]');
       return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
     } catch (_) {
       return [];
     }
   });
   useEffect(() => {
-    localStorage.setItem(DRAWER_COLLAPSED_FOLDER_IDS_STORAGE_KEY, JSON.stringify(collapsedFolderIds));
+    uiPreferences.setJSON(DRAWER_COLLAPSED_FOLDER_IDS_STORAGE_KEY, collapsedFolderIds);
   }, [collapsedFolderIds]);
 
   const [isResizingCards, setIsResizingCards] = useState(false);
@@ -1449,7 +1450,7 @@ function MainApp() {
     drawerScrollRef.current = node;
     setDrawerScrollNode(current => current === node ? current : node);
   }, []);
-  const [isAntiTouchMode, setIsAntiTouchMode] = useState(() => localStorage.getItem('drawer_anti_touch_mode') === 'true');
+  const [isAntiTouchMode, setIsAntiTouchMode] = useState(() => uiPreferences.getItem('drawer_anti_touch_mode') === 'true');
   useEffect(() => {
     invoke('set_anti_touch_lock', { locked: isAntiTouchMode }).catch(() => {});
     if (isAntiTouchMode && !showUpdateLogRef.current) {
@@ -1467,18 +1468,18 @@ function MainApp() {
   const showUpdateLogRef = useRef(showUpdateLog);
   useEffect(() => { showUpdateLogRef.current = showUpdateLog; }, [showUpdateLog]);
   const [isGenerationDisclaimerAccepted, setIsGenerationDisclaimerAccepted] = useState(() => (
-    localStorage.getItem(GENERATION_DISCLAIMER_KEY) === 'true'
+    uiPreferences.getItem(GENERATION_DISCLAIMER_KEY) === 'true'
   ));
 
   const acceptGenerationDisclaimer = () => {
-    localStorage.setItem(GENERATION_DISCLAIMER_KEY, 'true');
+    uiPreferences.setItem(GENERATION_DISCLAIMER_KEY, 'true');
     setIsGenerationDisclaimerAccepted(true);
   };
 
   const closeUpdateLog = () => {
     setShowUpdateLog(false);
     showUpdateLogRef.current = false;
-    localStorage.setItem('drawer_v4_update_shown', 'true');
+    uiPreferences.setItem('drawer_v4_update_shown', 'true');
   };
 
   const acceptUpdateLogAndClose = () => {
@@ -1570,20 +1571,20 @@ function MainApp() {
   };
 
   const [calendarNotificationsEnabled, setCalendarNotificationsEnabled] = useState(
-    () => localStorage.getItem(CALENDAR_NOTIFICATIONS_ENABLED_STORAGE_KEY) === 'true',
+    () => uiPreferences.getItem(CALENDAR_NOTIFICATIONS_ENABLED_STORAGE_KEY) === 'true',
   );
   const [screenshotAutoPinNote, setScreenshotAutoPinNote] = useState(
-    () => localStorage.getItem(SCREENSHOT_AUTO_PIN_NOTE_STORAGE_KEY) === 'true',
+    () => uiPreferences.getItem(SCREENSHOT_AUTO_PIN_NOTE_STORAGE_KEY) === 'true',
   );
   const screenshotAutoPinNoteRef = useRef(screenshotAutoPinNote);
 
   useEffect(() => {
-    localStorage.setItem(CALENDAR_NOTIFICATIONS_ENABLED_STORAGE_KEY, String(calendarNotificationsEnabled));
+    uiPreferences.setItem(CALENDAR_NOTIFICATIONS_ENABLED_STORAGE_KEY, String(calendarNotificationsEnabled));
   }, [calendarNotificationsEnabled]);
 
   useEffect(() => {
     screenshotAutoPinNoteRef.current = screenshotAutoPinNote;
-    localStorage.setItem(SCREENSHOT_AUTO_PIN_NOTE_STORAGE_KEY, String(screenshotAutoPinNote));
+    uiPreferences.setItem(SCREENSHOT_AUTO_PIN_NOTE_STORAGE_KEY, String(screenshotAutoPinNote));
   }, [screenshotAutoPinNote]);
 
   const [noteManagerVersion, setNoteManagerVersion] = useState(0);
@@ -1726,7 +1727,7 @@ function MainApp() {
   } | null>(null);
 
 
-  const [webImageCacheDir, setWebImageCacheDir] = useState(() => localStorage.getItem('drawer_web_image_cache_dir') || '');
+  const [webImageCacheDir, setWebImageCacheDir] = useState(() => uiPreferences.getItem('drawer_web_image_cache_dir') || '');
   const webImageCacheDirRef = useRef(webImageCacheDir);
   useEffect(() => { webImageCacheDirRef.current = webImageCacheDir; }, [webImageCacheDir]);
 
@@ -4351,6 +4352,7 @@ function MainApp() {
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
       preferLocalImageOutputs?: boolean;
+      preferLocalMediaOutputs?: boolean;
       persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
       signal?: AbortSignal;
     }
@@ -4948,12 +4950,12 @@ function MainApp() {
 
   const [drawerWidth, setDrawerWidth] = useState(() => {
       migrateDrawerSizeDefaults();
-      const w = Number(localStorage.getItem('drawer_width'));
+      const w = Number(uiPreferences.getItem('drawer_width'));
       const max = MAX_DRAWER_WIDTH;
       return (!w || Number.isNaN(w) || w < MIN_DRAWER_WIDTH || w > max) ? DEFAULT_DRAWER_WIDTH : w;
   });
   const [drawerHeight, setDrawerHeight] = useState(() => {
-      const h = Number(localStorage.getItem('drawer_height'));
+      const h = Number(uiPreferences.getItem('drawer_height'));
       const max = MAX_DRAWER_HEIGHT;
       return (!h || Number.isNaN(h) || h < MIN_DRAWER_HEIGHT || h > max) ? DEFAULT_DRAWER_HEIGHT : h;
   });
@@ -4961,8 +4963,8 @@ function MainApp() {
   const isResizingState = useRef(false);
   useEffect(() => () => { void cancelDrawerResize(); }, []);
 
-  useEffect(() => { localStorage.setItem('drawer_width', drawerWidth.toString()); }, [drawerWidth]);
-  useEffect(() => { localStorage.setItem('drawer_height', drawerHeight.toString()); }, [drawerHeight]);
+  useEffect(() => { uiPreferences.setItem('drawer_width', drawerWidth.toString()); }, [drawerWidth]);
+  useEffect(() => { uiPreferences.setItem('drawer_height', drawerHeight.toString()); }, [drawerHeight]);
 
 
   const [drawerState, setDrawerState] = useState<'closed' | 'pre_open' | 'open' | 'closing'>(() => isMainDrawerWindow ? 'pre_open' : 'closed');
@@ -5066,7 +5068,8 @@ function MainApp() {
     const { asset, sourceLayer } = item.layerResult ?? {};
     const layer = canvasItemsRef.current.find(node => node.id === sourceLayer?.groupId)?.layerResult?.group?.layers
       .find(entry => entry.id === sourceLayer?.layerId && entry.path === sourceLayer?.path);
-    return Boolean(asset?.alpha && layer && asset.width === layer.width && asset.height === layer.height && (!layer.transparent || asset.transparent));
+    const native = layer?.original ?? layer;
+    return Boolean(asset?.alpha && layer && native && asset.width === native.width && asset.height === native.height && (!layer.transparent || asset.transparent));
   };
   const applyCanvasLayerReplacement = async (item: CanvasImageItem) => {
     if (!await canvasLayerReplacement(layerContext, item)) showToast('结果尺寸或透明度不适合替换，或原图层已经修改');
@@ -5669,7 +5672,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
       }))
   ), [canvasAiCloudImageModels, canvasAiUnifiedImageModelOptions]);
   const [chatImageModel, setChatImageModel] = useState(() => (
-    localStorage.getItem(CHAT_IMAGE_MODEL_STORAGE_KEY) || ''
+    uiPreferences.getItem(CHAT_IMAGE_MODEL_STORAGE_KEY) || ''
   ));
   const savedChatImageModel = resolveChatImageModelValue(chatImageModel, chatImageModelOptions);
   const matchedChatImageModel = chatImageModelOptions.find(option => option.value === savedChatImageModel)?.value;
@@ -5705,7 +5708,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
       : [{ value: '', label: '模型默认' }]),
   ]), [chatImageResolutionValues.join('|')]);
   const [chatImageResolution, setChatImageResolution] = useState(() => (
-    localStorage.getItem(CHAT_IMAGE_RESOLUTION_STORAGE_KEY) || CHAT_AUTO_IMAGE_SETTING
+    uiPreferences.getItem(CHAT_IMAGE_RESOLUTION_STORAGE_KEY) || CHAT_AUTO_IMAGE_SETTING
   ));
   const activeChatImageResolution = chatImageResolution === CHAT_AUTO_IMAGE_SETTING
     ? CHAT_AUTO_IMAGE_SETTING
@@ -5722,7 +5725,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     value, label: formatCanvasAiAspectRatioOptionLabel(value),
   }));
   const [chatImageAspectRatio, setChatImageAspectRatio] = useState(() => (
-    localStorage.getItem(CHAT_IMAGE_ASPECT_RATIO_STORAGE_KEY) || ''
+    uiPreferences.getItem(CHAT_IMAGE_ASPECT_RATIO_STORAGE_KEY) || ''
   ));
   const activeChatImageAspectRatio = chatImageAspectRatioValues.includes(chatImageAspectRatio)
     ? chatImageAspectRatio : chatImageAspectRatioValues[0] ?? '';
@@ -5730,13 +5733,13 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     // A temporarily empty/loading catalog must not erase the user's preference.
     // Only migrate a selection once an actual current option matched it.
     if (matchedChatImageModel && matchedChatImageModel !== chatImageModel) setChatImageModel(matchedChatImageModel);
-    localStorage.setItem(CHAT_IMAGE_MODEL_STORAGE_KEY, matchedChatImageModel ?? chatImageModel);
+    uiPreferences.setItem(CHAT_IMAGE_MODEL_STORAGE_KEY, matchedChatImageModel ?? chatImageModel);
   }, [matchedChatImageModel, chatImageModel]);
   useEffect(() => {
-    localStorage.setItem(CHAT_IMAGE_RESOLUTION_STORAGE_KEY, chatImageResolution);
+    uiPreferences.setItem(CHAT_IMAGE_RESOLUTION_STORAGE_KEY, chatImageResolution);
   }, [activeChatImageResolution, chatImageResolution]);
   useEffect(() => {
-    localStorage.setItem(CHAT_IMAGE_ASPECT_RATIO_STORAGE_KEY, chatImageAspectRatio);
+    uiPreferences.setItem(CHAT_IMAGE_ASPECT_RATIO_STORAGE_KEY, chatImageAspectRatio);
   }, [chatImageAspectRatio]);
 
   const generateChatMedia = async (

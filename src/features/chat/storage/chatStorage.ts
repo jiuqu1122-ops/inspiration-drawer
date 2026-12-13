@@ -9,6 +9,7 @@ import type {
 } from '../model/chatTypes';
 
 import { deleteRhinoConversationPreviews } from './rhinoStepPreviews';
+import { deleteMediaReadConversationPreviews } from './mediaReadPreviews';
 import { publicModelFailure, isChatModelBusyError } from '../runtime/chatStream';
 
 const LEGACY_CONVERSATIONS_KEY = 'drawer_agent_conversations_v1';
@@ -35,7 +36,7 @@ export const upsertChatConversation = (conversation: ChatConversation) => (
 
 export const deleteChatConversation = async (id: string) => {
   const deleted = await invoke<boolean>('chat_delete_conversation', { id });
-  if (deleted) await deleteRhinoConversationPreviews(id).catch(() => {});
+  if (deleted) await Promise.allSettled([deleteRhinoConversationPreviews(id), deleteMediaReadConversationPreviews(id)]);
   return deleted;
 };
 

@@ -1,3 +1,4 @@
+import { uiPreferences } from '../utils/uiPreferences';
 import { clamp } from './common';
 
 export const DEFAULT_DRAWER_WIDTH = 960;
@@ -14,19 +15,19 @@ export const CALENDAR_COMPACT_DRAWER_WIDTH = 480;
 export const CALENDAR_COMPACT_CANVAS_WIDTH = CALENDAR_COMPACT_DRAWER_WIDTH - DRAWER_SIDE_RAIL_WIDTH - DRAWER_CONTENT_X_PADDING;
 
 export const migrateDrawerSizeDefaults = () => {
-  if (localStorage.getItem('drawer_size_default_version') === DRAWER_SIZE_DEFAULT_VERSION) return;
+  if (uiPreferences.getItem('drawer_size_default_version', DRAWER_SIZE_DEFAULT_VERSION) === DRAWER_SIZE_DEFAULT_VERSION) return;
 
-  const savedWidth = Number(localStorage.getItem('drawer_width'));
+  const savedWidth = Number(uiPreferences.getItem('drawer_width'));
   if (!savedWidth || Number.isNaN(savedWidth) || Math.abs(savedWidth - 400) <= 2) {
-    localStorage.removeItem('drawer_width');
+    uiPreferences.removeItem('drawer_width');
   }
-  localStorage.setItem('drawer_size_default_version', DRAWER_SIZE_DEFAULT_VERSION);
+  uiPreferences.setItem('drawer_size_default_version', DRAWER_SIZE_DEFAULT_VERSION);
 };
 
 export const getStoredDrawerSize = () => {
   migrateDrawerSizeDefaults();
   return {
-    width: clamp(Number(localStorage.getItem('drawer_width')) || DEFAULT_DRAWER_WIDTH, MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH),
-    height: clamp(Number(localStorage.getItem('drawer_height')) || DEFAULT_DRAWER_HEIGHT, MIN_DRAWER_HEIGHT, MAX_DRAWER_HEIGHT),
+    width: clamp(Number(uiPreferences.getItem('drawer_width')) || DEFAULT_DRAWER_WIDTH, MIN_DRAWER_WIDTH, MAX_DRAWER_WIDTH),
+    height: clamp(Number(uiPreferences.getItem('drawer_height')) || DEFAULT_DRAWER_HEIGHT, MIN_DRAWER_HEIGHT, MAX_DRAWER_HEIGHT),
   };
 };

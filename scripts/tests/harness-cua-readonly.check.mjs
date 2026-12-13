@@ -18,15 +18,15 @@ function run(operation, args = {}, mode = '', allow = true, duplicate = false) {
 }
 
 test('discovery reports supported capabilities and native app selectors; window discovery first needs consent', async () => {
-  const caps = await run('get_capabilities', {}, 'lock-unknown');
-  assert.deepEqual(caps.result, { platform: 'windows', sessionLocked: null, permissions: { accessibility: true, screenRecording: true } });
+  const capabilityReply = await run('get_capabilities', {}, 'lock-unknown');
+  assert.deepEqual(capabilityReply.result, { platform: 'windows', sessionLocked: null, permissions: { accessibility: true, screenRecording: true } });
   assert.deepEqual((await run('list_apps')).result.apps, [
     { id: appId, name: 'Fixture', isRunning: true }, { id: 'stopped', name: 'Stopped', isRunning: false },
   ]);
   const { calls, requests, result } = await run('list_windows');
   assert.equal(requests.length, 1);
   assert.equal(requests[0].id, 'a'.repeat(64));
-  assert.deepEqual(calls, [['getCapabilities', {}], get, ['listWindows', { appHandle: target.appHandle }]]);
+  assert.deepEqual(calls, [caps, caps, get, ['listWindows', { appHandle: target.appHandle }]]);
   assert.deepEqual(result.windows.map(window => window.windowId), [windowId, '9007199254740992']);
   assert.doesNotMatch(JSON.stringify(result), /CACHE-ONLY|NOT-FOR-CHAT|appHandle/);
 });
@@ -34,16 +34,16 @@ test('discovery reports supported capabilities and native app selectors; window 
 test('authorized reads return native control labels and values, including in the background', async () => {
   for (const mode of ['background', 'native-other', 'native-unknown']) {
     const observed = await run('observe', {}, mode, true, true);
-    assert.deepEqual(observed.calls, [caps, get, state]);
+    assert.deepEqual(observed.calls, [caps, caps, get, state]);
     assert.equal(observed.result.windowId, windowId);
     assert.match(observed.result.tree, /Document selectionWritable=true/);
     assert.match(observed.result.tree, /"not a label to disclose"/);
     const described = await run('list_actions', { elementId }, mode);
-    assert.deepEqual(described.calls, [caps, get, state, actions]);
+    assert.deepEqual(described.calls, [caps, caps, get, state, actions]);
     assert.ok(described.result.actions.includes('Invoke.Invoke'));
   }
   const extended = await run('observe', { maxElements: 4000, maxDepth: 50, details: true }, 'large');
-  assert.deepEqual(extended.calls[2][1], { ...target, maxElements: 4000, maxDepth: 50, details: true });
+  assert.deepEqual(extended.calls[3][1], { ...target, maxElements: 4000, maxDepth: 50, details: true });
   assert.equal(extended.result.tree.split('\n').length, 128);
 });
 
@@ -52,16 +52,17 @@ test('a denied application never reaches state, action or screenshot capture', a
     const reply = await run(op, { elementId }, '', false);
     assert.match(reply.error, /APP_ACCESS_DENIED/);
     assert.equal(reply.result, undefined);
-    assert.deepEqual(reply.calls, [caps, get]);
+    assert.deepEqual(reply.calls, [caps, caps, get]);
   }
 });
 
 test('rejects substituted identities, missing permission and invalid snapshots', async () => {
   for (const [mode, code, calls] of [
     ['locked', 'SESSION_LOCKED', [caps]], ['lock-unknown', 'SESSION_LOCKED', [caps]], ['denied', 'PERMISSION_DENIED', [caps]],
-    ['stopped', 'APP_NOT_RUNNING', [caps, get]],
-    ['wrong-app', 'NATIVE_PROTOCOL', [caps, get, state]], ['wrong-window', 'NATIVE_PROTOCOL', [caps, get, state]],
-    ['no-snapshot', 'NATIVE_PROTOCOL', [caps, get, state]], ['timeout', 'NATIVE_TIMEOUT', [caps, get, state]],
+    ['locked-after-check', 'SESSION_LOCKED', [caps, caps]], ['denied-after-check', 'PERMISSION_DENIED', [caps, caps]],
+    ['stopped', 'APP_NOT_RUNNING', [caps, caps, get]],
+    ['wrong-app', 'NATIVE_PROTOCOL', [caps, caps, get, state]], ['wrong-window', 'NATIVE_PROTOCOL', [caps, caps, get, state]],
+    ['no-snapshot', 'NATIVE_PROTOCOL', [caps, caps, get, state]], ['timeout', 'NATIVE_TIMEOUT', [caps, caps, get, state]],
   ]) {
     const reply = await run('list_actions', { elementId }, mode);
     assert.match(reply.error, new RegExp(code), mode);
@@ -86,8 +87,8 @@ test('click uses only the exact geometry snapshot and respects the native foregr
   const root = ['getState', { ...target, maxElements: 1, maxDepth: 1 }];
   const click = ['click', { ...target, snapshotId: 'private-snapshot', x: 3, y: 4, clickCount: 1 }];
   for (const [mode, calls, error] of [
-    ['wrong-window', [caps, get, root], /NATIVE_PROTOCOL/],
-    ['background', [caps, get, root, click], /FOREGROUND_REQUIRED/], ['uncertain-click', [caps, get, root, click], /NATIVE_TIMEOUT/],
+    ['wrong-window', [caps, caps, get, root], /NATIVE_PROTOCOL/],
+    ['background', [caps, caps, get, root, click], /FOREGROUND_REQUIRED/], ['uncertain-click', [caps, caps, get, root, click], /NATIVE_TIMEOUT/],
   ]) {
     const reply = await run('click', { x: 3, y: 4 }, mode, true, true);
     assert.match(reply.error, error);

@@ -1,5 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import type { ChatMessage } from '../model/chatTypes';
 import lettering from '../tools/fixtures/reference-lettering.svg?raw';
 const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as DshTestModelResult[], requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>() }));
@@ -26,6 +27,7 @@ beforeEach(()=>{
       return h.replies.shift();
     },
     async fallback(command, args) {
+      const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       if (command === 'desktop_harness_permission') return 'full';
       if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
       if (command === 'chat_upsert_message') {

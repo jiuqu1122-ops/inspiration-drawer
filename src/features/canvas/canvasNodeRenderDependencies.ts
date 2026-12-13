@@ -18,6 +18,8 @@ export const getCanvasNodeRenderDependencies = (scope: Scope, item: CanvasImageI
   const image = isStandaloneCanvasImage(item);
   const outputId = item.layerOperation?.outputs?.[item.layerOperation.mode];
   const layerOutput = outputId ? scope.canvasItemsById.get(outputId) as CanvasImageItem | undefined : undefined;
+  const splitSource = item.layerResult?.group && (item.layerResult.splitInput?.id ??
+    (item.inputs?.[0] && scope.canvasItemsById.get(item.inputs[0])?.inputs?.[0]));
   return [
     item,
     item.item.type === 'video' || getCanvasAiMediaType(item.ai) === 'video'
@@ -47,6 +49,7 @@ export const getCanvasNodeRenderDependencies = (scope: Scope, item: CanvasImageI
     item.ai?.status === 'working' || item.layerResult?.status === 'processing' || layerOutput?.layerResult?.status === 'processing'
       ? scope.canvasWorkingTimerTick : null,
     item.layerResult?.sourceLayer ? scope.canvasItemsById.get(item.layerResult.sourceLayer.groupId) : null,
+    splitSource ? scope.canvasItemsById.get(splitSource) : null,
     ...(item.inputs || []).map(id => scope.canvasItemsById.get(id)),
   ];
 };

@@ -1,0 +1,5 @@
+# These build inputs are verified or copied byte-for-byte into pinned payloads.
+scripts/primary-runtime/** text=auto eol=lf
+scripts/cad-runtime/** text=auto eol=lf
+scripts/media-runtime/** text=auto eol=lf
+scripts/harness-cua-window-focus.patch text eol=lf

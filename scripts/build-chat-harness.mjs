@@ -3,6 +3,10 @@ import { access, copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm } from 'no
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { readCuaPayload } from './harness-cua-package.mjs';
+import { prepareHarnessPrimaryRuntime } from './build-harness-primary-runtime.mjs';
+import { prepareHarnessCadRuntime } from './build-harness-cad-runtime.mjs';
+import { prepareHarnessMediaRuntime } from './build-harness-media-runtime.mjs';
 
 // The CAD readers are loaded by fixed paths in the plugin worker. Upstream packages
 // also publish sample models, development sources, and alternate architectures.
@@ -33,11 +37,13 @@ const installDir = staging ? await mkdtemp(join(target, 'dsh-node-')) : host;
 try {
   await buildHost();
 } finally {
-  if (staging) {
-    const actual = await realpath(installDir);
-    if (actual.toLowerCase() !== resolve(installDir).toLowerCase() || !/^dsh-node-[a-z0-9]{6}$/i.test(relative(target, actual))) throw new Error('Unexpected temporary dependency folder');
-    await rm(actual, { recursive: true, force: true });
-  }
+  if (staging) await removeStagingDependencies();
+}
+
+async function removeStagingDependencies() {
+  const actual = await realpath(installDir);
+  if (actual.toLowerCase() !== resolve(installDir).toLowerCase() || !/^dsh-node-[a-z0-9]{6}$/i.test(relative(target, actual))) throw new Error('Unexpected temporary dependency folder');
+  await rm(actual, { recursive: true, force: true });
 }
 
 async function buildHost() {
@@ -67,21 +73,27 @@ async function buildHost() {
   });
   await copyFile(join(host, 'worker.mjs'), join(runtime, 'worker.mjs'));
   await copyFile(join(host, 'turn-worker.mjs'), join(runtime, 'turn-worker.mjs'));
+  await copyFile(join(host, 'runtime-recovery.mjs'), join(runtime, 'runtime-recovery.mjs'));
+  await copyFile(join(host, 'verify-artifact.mjs'), join(runtime, 'verify-artifact.mjs'));
+  await copyFile(join(host, 'tool-policies.json'), join(runtime, 'tool-policies.json'));
   await copyFile(join(host, 'local-tools.mjs'), join(runtime, 'local-tools.mjs'));
   await copyFile(join(host, 'capabilities.mjs'), join(runtime, 'capabilities.mjs'));
   await copyFile(join(host, 'plugin-panels.mjs'), join(runtime, 'plugin-panels.mjs'));
   await cp(join(host, 'plugin-panel-client'), join(runtime, 'plugin-panel-client'), { recursive: true });
   await copyFile(join(host, 'features-host.mjs'), join(runtime, 'features-host.mjs'));
-  for (const name of ['dsh-skill-product.mjs', 'dsh-office-product.mjs', 'dsh-workflow-product.mjs']) {
+  for (const name of ['dsh-skill-product.mjs', 'dsh-office-product.mjs', 'dsh-authoring-native.mjs', 'dsh-workflow-product.mjs',
+    'dsh-file-product.mjs', 'dsh-read-image.mjs', 'dsh-cad-product.mjs', 'dsh-media-native.mjs']) {
     await copyFile(join(host, name), join(runtime, name));
   }
   await cp(join(host, 'features'), join(runtime, 'features'), { recursive: true });
   await copyFile(join(host, 'package.json'), join(runtime, 'package.json'));
   const cua = join(root, 'src-tauri', 'target', 'harness-cua');
   if (await access(join(cua, 'dsh-cua-windows.exe')).then(() => true, () => false)) {
+    const payload = await readCuaPayload(cua);
     const destination = join(runtime, 'cua');
     await mkdir(destination);
-    for (const name of ['dsh-cua-windows.exe', 'LICENSE.txt', 'ThirdPartyNotices.txt']) {
+    for (const name of payload.files) {
+      await mkdir(resolve(destination, name, '..'), { recursive: true });
       await copyFile(join(cua, name), join(destination, name));
     }
   }
@@ -102,6 +114,28 @@ async function buildHost() {
       return staging || !/(?:\.map|\.d\.[cm]?ts)$/i.test(name);
     },
   });
+  // Validate the packaged client graph, including service dependencies not caught by imports.
+  execFileSync(join(runtime, 'node.exe'), ['--test', join(root, 'scripts/tests/plugin-client-graph.check.mjs')], {
+    env: { ...process.env, DRAWER_TEST_PLUGIN_HOST: join(runtime, 'capabilities.mjs') },
+    cwd: runtime, stdio: 'inherit', windowsHide: true,
+  });
+  // Fixed upstream Python/wheel payload. Prepare in target and publish the complete tree,
+  // never a host Python installation or a runtime.json-only placeholder.
+  const primaryOutput = join(target, 'harness-primary-v3');
+  await prepareHarnessPrimaryRuntime({ output: primaryOutput,
+    cache: process.env.DSH_PRIMARY_RUNTIME_CACHE ?? join(target, 'primary-runtime-downloads') });
+  await cp(join(primaryOutput, 'primary-runtime'), join(runtime, 'primary-runtime'), { recursive: true });
+  // A Python smoke test alone misses metadata rejected by the packaged DSH loader.
+  execFileSync(join(runtime, 'node.exe'), ['--input-type=module', '-e',
+    "import {resolvePrimaryRuntime} from '@deepseek-ai/dsh-tool-workspace-dependencies'; await resolvePrimaryRuntime(process.argv[1])",
+    join(runtime, 'primary-runtime')], { cwd: runtime, stdio: 'inherit', windowsHide: true });
+  const cadOutput = join(target, 'harness-cad-v4');
+  await prepareHarnessCadRuntime({output:cadOutput,primaryRuntime:join(primaryOutput,'primary-runtime'),
+    cache:join(target,'cad-runtime-downloads')});
+  await cp(join(cadOutput,'cad-runtime'),join(runtime,'cad-runtime'),{recursive:true});
+  const mediaOutput = join(target,'harness-media-v1');
+  await prepareHarnessMediaRuntime({output:join(mediaOutput,'media-runtime'),cache:join(target,'media-runtime-downloads'),npmCli:npm});
+  await cp(join(mediaOutput,'media-runtime'),join(runtime,'media-runtime'),{recursive:true});
   await build({
     entryPoints: [join(modules, '@deepseek-ai/dsh-api-session-controller/src/commands.ts')],
     outfile: join(runtime, 'session-commands.mjs'),

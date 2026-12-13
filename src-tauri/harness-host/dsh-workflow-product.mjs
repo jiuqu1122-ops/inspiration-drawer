@@ -8,12 +8,13 @@ import LlmRuntime from '@deepseek-ai/dsh-llm';
 import NodePtc from '@deepseek-ai/dsh-ptc-runtime-node';
 import SandboxLocal from '@deepseek-ai/dsh-sandbox-local';
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import Subagents from '@deepseek-ai/dsh-subagent';
 import SubprocessLocal from '@deepseek-ai/dsh-subprocess-local';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import WorkflowPtc from '@deepseek-ai/dsh-workflow-ptc';
@@ -88,7 +89,7 @@ if (await agent(${JSON.stringify(stagePrompt(templateId, index))}) !== ${JSON.st
 }
 
 async function mountRuntime(ctx, runtimeDirectory, pending) {
-  for (const plugin of [LlmRuntime, SessionStore, SessionProjection, SystemPrompt, ToolRuntime, NativeToolExecutor, AgentRegistry]) {
+  for (const plugin of [LlmRuntime, SessionStore, SessionData, SessionProjection, SystemPrompt, ToolRuntime, NativeRegistry, AgentRegistry]) {
     await ctx.plugin(plugin);
   }
   await ctx.plugin(AgentLoop, { agents: [] });
@@ -178,6 +179,7 @@ export async function installDshWorkflowProduct(ctx, { runtimeDirectory }) {
       if (!workflowAgent) {
         // An in-memory owner for the official engine. It carries no chat history or tools.
         ({ agent: workflowAgent } = await workflowCtx.agents.create({
+          sessionId: randomUUID(),
           agentOptions: { provider: 'product-workflow-local', model: 'none' }, signal,
         }));
         workflowAgents.set(parent, workflowAgent);

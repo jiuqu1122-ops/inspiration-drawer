@@ -11,16 +11,16 @@ const definition = (name: string, description: string, properties: Record<string
   ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 
 export const dshDelegationTools = [
-  definition('subagent', 'Delegate a focused text analysis to a fresh DSH child agent. Supply standalone context and expected evidence. Requires approval and uses the wallet. Returns its answer. The child has no product tools.',
-    { ...delegateProperties, agent_preset: { type: 'string', enum: ['analysis'] } }, ['prompt', 'description']),
-  definition('fork_subagent', 'Delegate focused analysis to a DSH child with bounded excerpts of this conversation. Requires approval and uses the wallet. Returns its answer. The child has no product tools.',
+  definition('subagent', 'Delegate a focused task to a fresh DSH child. Supply context and expected result. With workspace access it can inspect project text and return isolated draft files for your review. No commands or direct edits. Up to 5 wallet requests per task.',
+    { ...delegateProperties, agent_preset: { type: 'string', enum: ['analysis', 'reviewer', 'planner', 'researcher', 'implementer'] } }, ['prompt', 'description']),
+  definition('fork_subagent', 'Delegate with bounded conversation excerpts. With workspace access the child can inspect project text and propose drafts. It cannot run commands or change files. Up to 5 wallet requests per task.',
     delegateProperties, ['prompt', 'description']),
-  definition('send_message', 'Continue an existing child from list_agents. Supply the exact child name and the new task. Requires approval and uses the wallet.',
+  definition('send_message', 'Continue an existing child from list_agents under the current workspace grant. Supply the exact child name and new task. Up to 5 wallet requests.',
     { agent: childName, message: childPrompt }, ['agent', 'message']),
-  definition('delegate_team', 'Run 2 to 6 analysis tasks in a team. Tasks with no dependencies run concurrently. Optionally assign a named parent to synthesize a task’s results. Parent chains may span multiple levels and must be acyclic. Each agent has no product tools.',
+  definition('delegate_team', 'Run 2–6 independent tasks concurrently, each with up to 5 wallet requests. Give each task context. With workspace access they inspect project text and return isolated drafts. A named parent may synthesize child reports. No cycles.',
     { tasks: { type: 'array', minItems: 2, maxItems: 6, items: { type: 'object', additionalProperties: false, required: ['name','prompt'],
       properties: { name: childName, prompt: { ...childPrompt, maxLength: 8000 }, parent: childName } } } }, ['tasks']),
-  definition('list_agents', 'List the DSH child agents in this turn, including their names and status.'),
+  definition('list_agents', 'List the persisted DSH child agents in this Session, including their names and status.'),
   definition('interrupt_agent', 'Interrupt an existing DSH child.', { agent: childName }, ['agent']),
   definition('team_task_create', 'Create an unowned pending task on this turn’s DSH team board.',
     { subject: string, description: string, blocked_by: strings, write_scopes: strings }, ['subject', 'description']),

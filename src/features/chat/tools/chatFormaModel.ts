@@ -1,20 +1,20 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ToolInputIssue } from '../../toolInputIssue';
-import { isCanvasRhinoModelingRequest, isRhinoModelingContinuation, namesRhinoTarget } from '../../rhino/rhinoRequestIntent';
+import { isCanvasRhinoModelingRequest, isRhinoModelingContinuation, modelingTargets, namesRhinoTarget } from '../../rhino/rhinoRequestIntent';
 import { parseChatToolResult, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
 import type { DshProductToolDefinition } from './dshProductRegistry';
 
 export const FORMA_MODEL = 'create_forma_model';
 export function requestedModelEngine(text: string, previous?: ChatMessage) {
-  const positive = text.replace(/(?:不要|不用|无需|别用|do not use|don't use)\s*(?:使用|用)?\s*(?:blender|rhino|犀牛|grasshopper)\b/gi, '');
-  if (/\bblender\b|\.blend\b/i.test(positive)) return 'blender';
-  if (namesRhinoTarget(positive) || /\.3dm\b/i.test(positive)) return 'rhino';
+  const { positive, declined } = modelingTargets(text);
+  if (!declined.has('blender') && (/\bblender\b|\.blend\b/i.test(positive))) return 'blender';
+  if (!declined.has('rhino') && (namesRhinoTarget(positive) || /\.3dm\b/i.test(positive))) return 'rhino';
   if (!previous || /\bforma\b/i.test(positive) || !modelRevision(text)) return;
   for (const call of [...previous.toolCalls].reverse()) {
     if (call.status !== 'completed') continue;
     if (call.toolName === FORMA_MODEL) return;
-    if (/^(?:mcp__blender__|blender_)/.test(call.toolName)) return 'blender';
-    if (call.toolName.startsWith('rhino_')) return 'rhino';
+    if (/^(?:mcp__blender__|blender_)/.test(call.toolName)) return declined.has('blender') ? undefined : 'blender';
+    if (call.toolName.startsWith('rhino_')) return declined.has('rhino') ? undefined : 'rhino';
   }
 }
 
@@ -25,7 +25,12 @@ function modelRevision(text: string) {
 
 export function isFormaBuildRequest(text: string, editing = false) {
   if (requestedModelEngine(text) || /教程|如何|怎么|解释|只读|只看|先别建模|先不建模|\b(?:how to|explain|tutorial)\b/i.test(text)) return false;
-  return isCanvasRhinoModelingRequest(text, editing) || (editing && modelRevision(text));
+  const { declined } = modelingTargets(text);
+  if (declined.has('forma')) return false;
+  // A negated engine clause is not itself a build request. Keep only the separate positive instruction.
+  const request = declined.size ? text.split(/[，。；;,\n]|(?=改用|换用|切换到)/)
+    .filter(part => !modelingTargets(part).declined.size).join(' ').trim() : text;
+  return isCanvasRhinoModelingRequest(request, editing) || (editing && modelRevision(request));
 }
 
 /** Readbacks and explanations can describe a previous revision without promising a new file. */
@@ -36,13 +41,11 @@ export function claimsFormaBuild(answer: string) {
       && /已(?:经)?(?:为[你您]|成功|重新)?(?:生成|完成|建模|建好|创建|修改|更新|导出|交付|保存)|(?:模型|建模|glb).{0,10}(?:做好了|建好了|完成了|改好了|可下载)|(?:请|可以)下载|\b(?:created|built|updated|exported|ready for download|model is ready)\b/i.test(current);
   });
 }
-export const formaWorkflow = '普通三维建模、按参考图建模和修改已生成的 GLB，检索 create_forma_model。用户指定 Rhino、Blender 或其工程格式时走指定软件。先观察参考原图，按可见轮廓、比例、开孔、部件位置建立几何，说明缺少尺度依据的估算。修改前用 read 读回原脚本，用同一 modelId 和读到的 expectedRevision 提交完整修改。build 后在下一轮实际查看返回的 PNG，对照参考图核对几何后再结束；无法看图时说明原因。只有成功 build 的文件回执能证明本次建模或修改完成。';
-
 export function formaModelTool(readOnly: boolean): DshProductToolDefinition {
   return { type: 'function', function: {
     name: FORMA_MODEL,
     description: readOnly ? '读取本对话的本地三维模型和原始 Forma-Pipe 脚本，返回当前 revision。'
-      : '本地三维建模（首次使用需下载引擎），根据描述或参考图生成 GLB 和 PNG。Use declarative Forma-Pipe. Start with units("mm"), then assign named parts, e.g. part = box(12,8,4). cyl(r,h) takes radius then height. Chain booleans and transforms with | cut(...) | move(x,y,z) | rot(rx,ry,rz). For repeated holes use | cut(cyl(1,8), at=[(-3,0,0),(3,0,0)]). For material use | mat("blue",color=(0.2,0.4,0.8),metallic=0.2,roughness=0.5). Read the original script before editing.',
+      : '本地三维建模（首次使用需下载引擎），根据描述或参考图生成 GLB 和 PNG。Use declarative Forma-Pipe. Start with units("mm"), then assign named parts, e.g. part = box(12,8,4). cyl(r,h) takes radius then height. Chain booleans and transforms with | cut(...) | move(x,y,z) | rot(rx,ry,rz). For repeated holes use | cut(cyl(1,8), at=[(-3,0,0),(3,0,0)]). For material use | mat("blue",color=(0.2,0.4,0.8),metallic=0.2,roughness=0.5). Read the original script before editing, then reuse its modelId and current expectedRevision. Verify the returned build and preview.',
     parameters: { type: 'object', additionalProperties: false, required: readOnly ? ['operation', 'modelId'] : ['operation'], properties: {
       operation: { type: 'string', enum: readOnly ? ['read'] : ['build', 'read'] },
       modelId: { type: 'string', description: 'ID from a model receipt in this conversation. Omit for a new model.' },

@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -66,7 +67,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   const cmfProject = useRef<CmfProject | null>(null);
   const storeCmfProject = useCallback((project: CmfProject | null) => { cmfProject.current = project; }, []);
   const [automationPreset, setAutomationPreset] = useState<AutomationEditorPreset>();
-  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('drawer_workbench_sidebar_open'));
+  const [sidebarOpen, setSidebarOpen] = useState(() => uiPreferences.getItem('drawer_workbench_sidebar_open'));
   const [chatHistoryTarget, setChatHistoryTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationRequested, setNewConversationRequested] = useState(false);
   const clearNewConversationRequest = useCallback(() => setNewConversationRequested(false), []);
@@ -87,21 +88,21 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     setLayout(readModuleLayout(path));
   }, [workspace]);
   const updateLayout = (next: ModuleLayout) => {
-    localStorage.setItem(moduleStorageKey(workspace), JSON.stringify(next));
+    uiPreferences.setJSON(moduleStorageKey(workspace), next);
     setLayout(next);
   };
   const resetLayout = () => {
-    localStorage.removeItem(moduleStorageKey(workspace));
+    uiPreferences.removeItem(moduleStorageKey(workspace));
     setLayout(defaultModuleLayout());
   };
   const [selectedPlugin, setSelectedPlugin] = useState<string | null>(null);
   const [pinnedPlugins, setPinnedPlugins] = useState<string[]>(() => {
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem('drawer_pinned_plugins') ?? '[]');
+      const saved: unknown = JSON.parse(uiPreferences.getItem('drawer_pinned_plugins') ?? '[]');
       return Array.isArray(saved) ? saved.filter(id => typeof id === 'string') : [];
     } catch { return []; }
   });
-  useEffect(() => { localStorage.setItem('drawer_pinned_plugins', JSON.stringify(pinnedPlugins)); }, [pinnedPlugins]);
+  useEffect(() => { uiPreferences.setJSON('drawer_pinned_plugins', pinnedPlugins); }, [pinnedPlugins]);
   const [homePluginPickerOpen, setHomePluginPickerOpen] = useState(false);
   const searchingMaterials = !isCanvasMode && Boolean(scope.isSearchActive);
   const page = isCanvasMode ? 'canvas' : searchingMaterials ? 'drawer' : home.active ? 'chat' : pluginsOpen ? 'plugins'
@@ -127,8 +128,8 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   const [pluginSidebarOpen,setPluginSidebarOpen] = useState(!narrow);
   const sidebarExpanded = !showSettings && page !== 'cmf' && (page === 'plugins' ? pluginSidebarOpen
     : sidebarOpen !== null ? sidebarOpen === 'true' : !narrow && (page === 'drawer'
-      ? localStorage.getItem('drawer_workbench_library_sidebar') !== 'false'
-      : page === 'chat' && localStorage.getItem('drawer_workbench_history_open') === 'true'));
+      ? uiPreferences.getItem('drawer_workbench_library_sidebar') !== 'false'
+      : page === 'chat' && uiPreferences.getItem('drawer_workbench_history_open') === 'true'));
   const panel = showSettings ? null : sidebarExpanded ? page : hoverPanel;
   useEffect(() => {
     if (panel !== 'canvas' && isCanvasTrashOpen) setIsCanvasTrashOpen(false);
@@ -148,7 +149,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     const next = String(!sidebarExpanded);
     setPanel(null);
     setSidebarOpen(next);
-    localStorage.setItem('drawer_workbench_sidebar_open', next);
+    uiPreferences.setItem('drawer_workbench_sidebar_open', next);
   };
   const navigate = (next: WorkbenchPage, replaces?: ModuleSlot) => {
     setReplacementModule(replaces);

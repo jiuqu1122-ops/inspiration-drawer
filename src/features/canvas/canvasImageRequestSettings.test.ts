@@ -29,6 +29,20 @@ const resolve = (resolution: string, aspectRatio: string) => resolveCanvasImageR
 });
 
 describe('canvas image request settings', () => {
+  it('preserves explicit 8K only when the configured route offers it', () => {
+    expect(() => resolve('8K', '16:9')).toThrow(/8K/);
+    expect(resolveCanvasImageRequestSettings({
+      provider: 'new-api', model: 'nano-banana-3', resolution: '8K', aspectRatio: '16:9',
+      capabilities: { ...image2Capabilities, resolutions: ['2k', '8k'] },
+    }).resolution).toBe('8k');
+  });
+  it('resolves a saved Banana 3 workflow by its canonical model across configured providers', () => {
+    const route = {source: 'wallet' as const, provider: 'custom' as const, model:'vendor-image',
+      providerCandidates:[{source:'wallet' as const, provider:'custom' as const, model:'vendor-image', canonicalModelId:'nano-banana-3'}]};
+    expect(findCanvasImageModelChoice([route], {provider:'new-api', model:'nano-banana-3'})).toBe(route);
+    expect(findCanvasImageModelChoice([route], {provider:'new-api', model:'nano-banana-3',publicModel:'vendor-image'})).toBe(route);
+    expect(findCanvasImageModelChoice([{...route,providerCandidates:[]}], {provider:'new-api', model:'nano-banana-3',publicModel:'vendor-image'})).toBeUndefined();
+  });
   it('uses the latest visible 1K resolution and semantic ratio on first submit', () => {
     expect(resolve('1K', '16:9')).toEqual({ resolution: '1K', aspectRatio: '16:9' });
   });

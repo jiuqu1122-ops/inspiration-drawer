@@ -255,7 +255,7 @@ if (name === 'canvas_create_text_agent') {
               ...(aspectRatio ? { aspectRatio } : {}),
               ...(typeof generationSpec.targetSize === 'string' ? { targetSize: generationSpec.targetSize } : {}),
               ...(typeof generationSpec.resolution === 'string' ? { resolution: generationSpec.resolution } : {}),
-              ...(typeof generationSpec.provider === 'string' ? { provider: generationSpec.provider } : {}),
+              ...(typeof generationSpec.provider === 'string' || generationSpec.provider === null ? { provider: generationSpec.provider } : {}),
               ...(typeof generationSpec.model === 'string' ? { model: generationSpec.model } : {}),
               pageSpec: o.pageSpec && aspectRatio
                 ? { ...o.pageSpec, layout: { ...o.pageSpec.layout, aspectRatio } }
@@ -268,7 +268,7 @@ if (name === 'canvas_create_text_agent') {
             ...(typeof generationSpec.aspectRatio === 'string' ? { aspectRatio: generationSpec.aspectRatio } : {}),
             ...(typeof generationSpec.targetSize === 'string' ? { targetSize: generationSpec.targetSize } : {}),
             ...(typeof generationSpec.resolution === 'string' ? { resolution: generationSpec.resolution } : {}),
-            ...(typeof generationSpec.provider === 'string' ? { provider: generationSpec.provider } : {}),
+            ...(typeof generationSpec.provider === 'string' || generationSpec.provider === null ? { provider: generationSpec.provider } : {}),
             ...(typeof generationSpec.model === 'string' ? { model: generationSpec.model } : {}),
             ...(typeof generationSettings.modelFamily === 'string' ? { modelFamily: generationSettings.modelFamily } : {}),
             ...(typeof generationSettings.explicitModel === 'boolean' ? { explicitModel: generationSettings.explicitModel } : {}),

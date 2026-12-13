@@ -18,9 +18,18 @@ function renderApproval(call: ChatToolCall) {
 
 const detailsSection = /<details\b[^>]*>.*?<\/details>/s;
 const text = (html: string) => html.replace(/<[^>]+>/g, '').trim();
-const buttonLabels = (html: string) => Array.from(html.matchAll(/<button\b[^>]*>(.*?)<\/button>/gs), ([, body]) => text(body));
+const buttonLabels = (html: string) => {
+  const actions = html.match(/<div class="chat-approval__actions">(.*?)<\/div>/s)?.[1] ?? '';
+  return Array.from(actions.matchAll(/<button\b[^>]*>(.*?)<\/button>/gs), ([, body]) => text(body));
+};
 
 describe('ChatToolApproval', () => {
+  it('keeps cancellation in the header, then the full proposal, details and decision buttons', () => {
+    const html = renderApproval(desktop);
+    expect(html).toMatch(/chat-prompt__header.*操作确认.*<button type="button" class="chat-prompt__close" aria-label="关闭并取消".*chat-approval__copy.*<details.*操作详情.*chat-approval__actions/s);
+    expect(html).not.toContain('chat-approval__eyebrow');
+  });
+
   it('把 list_windows 描述为查看 Microsoft Edge 窗口，完整参数保留在详情中', () => {
     const html = renderApproval(desktop);
     const prompt = html.replace(detailsSection, '');

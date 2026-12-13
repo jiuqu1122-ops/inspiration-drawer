@@ -4,12 +4,13 @@ import { createRequire } from 'node:module';
 import { Context } from '@deepseek-ai/cordis';
 import Projection from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
+import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import UserQuestions from '@deepseek-ai/dsh-user-questions';
 import * as AskUser from '@deepseek-ai/dsh-tool-ask-user';
 import { z } from 'zod';
 
-const version = '0.2.3-alpha.2';
+const version = '0.2.3-alpha.4';
 const toolName = 'ask_user_question';
 const lifetime = 5 * 60_000;
 const live = new Map(); // At most one prompt per native conversation; never persisted or restored.
@@ -18,8 +19,8 @@ let runtime;
 
 async function start() {
   const require = createRequire(import.meta.url);
-  for (const name of ['cordis', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-user-questions', 'dsh-tool-ask-user']) {
-    if (require(`@deepseek-ai/${name}/package.json`).version !== (name === 'cordis' ? '4.2.0-alpha.1' : version)) {
+  for (const name of ['cordis', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-user-questions', 'dsh-tool-ask-user']) {
+    if (require(`@deepseek-ai/${name}/package.json`).version !== (name === 'cordis' ? '4.2.0-alpha.3' : version)) {
       throw new Error('澄清工具与锁定的 Harness 版本不一致');
     }
   }
@@ -28,6 +29,7 @@ async function start() {
     await ctx.plugin(Projection);
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false });
     await ctx.plugin(Tools);
+    await ctx.plugin(NativeRegistry);
     await ctx.plugin(UserQuestions);
     await ctx.plugin(AskUser, { mode: 'legacy' }); // No timeout-to-continued / late agent.steer().
     ctx.on('user-questions/request', (request, next) => {
@@ -39,8 +41,8 @@ async function start() {
       return slot.reply.promise;
     });
     const tool = ctx.tools.get(toolName);
-    const schema = ctx.tools.schemas().find(s => s.name === toolName);
-    if (!tool || !schema) throw new Error('官方澄清工具未注册');
+    if (!tool) throw new Error('官方澄清工具未注册');
+    const schema = projectToolSchema(tool, true);
     return { tool, schema };
   } catch (error) { await ctx.fiber.dispose(); throw error; }
 }

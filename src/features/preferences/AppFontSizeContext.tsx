@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../utils/uiPreferences';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -17,11 +18,11 @@ const AppFontSizeContext = createContext<AppFontSizeContextValue | null>(null);
 
 export function AppFontSizeProvider({ children }: { children: ReactNode }) {
   const [appFontSize, setAppFontSize] = useState<AppFontSize>(() => (
-    normalizeAppFontSize(localStorage.getItem(APP_FONT_SIZE_STORAGE_KEY))
+    normalizeAppFontSize(uiPreferences.getItem(APP_FONT_SIZE_STORAGE_KEY))
   ));
 
   useEffect(() => {
-    localStorage.setItem(APP_FONT_SIZE_STORAGE_KEY, appFontSize);
+    uiPreferences.setItem(APP_FONT_SIZE_STORAGE_KEY, appFontSize);
   }, [appFontSize]);
 
   const value = useMemo(() => ({

@@ -71,7 +71,7 @@ fn windows_candidates() -> Vec<PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
     use winapi::um::winreg::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let mut paths = Vec::new();
-    // Same Steam uninstall record used by desktop_chat_harness/blender_locator.ps1.
+    // Same Steam uninstall record used by harness-host/features/blender-locator.ps1.
     // Read it natively, including secondary libraries, without starting a shell.
     let name: Vec<_> = "InstallLocation".encode_utf16().chain([0]).collect();
     for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {

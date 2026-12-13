@@ -16,6 +16,17 @@ const message = (): ChatMessage => createStreamingAssistantState({
 }, 1_000);
 
 describe('ChatThinkingPanel', () => {
+  it('keeps public updates on screen between tools and collapses after the final reply', () => {
+    const current = upsertChatThinkingStep(message(), 'progress-1', {
+      type: 'progress', title: '任务进展', detail: '正在核对窄屏布局。', status: 'completed',
+    }, 1_400);
+    current.toolCalls.push({ id: 'review', messageId: current.id, toolName: 'view_image',
+      argumentsJson: '{"input":"small.png"}', status: 'completed', createdAt: 1_500 });
+    const render = (m: ChatMessage) => renderToStaticMarkup(<ChatThinkingPanel message={m} />);
+    expect(render(current)).toContain('正在核对窄屏布局。');
+    expect(render(finalizeChatMessageState(current, 'completed', 5_000))).not.toContain('正在核对窄屏布局。');
+  });
+
   it('shows live status with details collapsed even while streaming', () => {
     const html = renderToStaticMarkup(<ChatThinkingPanel message={message()} />);
     expect(html).toContain('正在思考');
@@ -57,14 +68,57 @@ describe('ChatThinkingPanel', () => {
       status: 'running',
     }, 2_000);
     const collapsed = renderToStaticMarkup(<ChatThinkingPanel message={withReasoning} />);
-    expect(collapsed).toContain('chat-trace__excerpt');
-    expect(collapsed).toContain('这是上游公开摘要');
+    expect(collapsed).not.toContain('chat-trace__excerpt');
+    expect(collapsed).not.toContain('这是上游公开摘要');
     expect(collapsed).not.toContain('先阅读资料。');
-    expect(collapsed).not.toContain('正在搜索素材库');
+    expect(collapsed).toContain('正在搜索素材库');
     const html = renderToStaticMarkup(<ChatThinkingDetails message={withReasoning} />);
     expect(html).toContain('上游公开推理摘要');
     expect(html).toContain('这是上游公开摘要');
     expect(html).toContain('正在搜索素材库');
+  });
+
+  it('uses the current public task instead of concatenated model headings, even before visible calls arrive', () => {
+    const headings = '**Inspecting model geometry****Reviewing hero render**';
+    const current = upsertChatThinkingStep({ ...message(), dshTurnId: 'turn', reasoning: headings },
+      'model-summary-1', { type: 'reasoning', status: 'running', title: '摘要', detail: headings }, 1_200);
+    const plan = { id: 'plan', messageId: current.id, toolName: 'todo_write', argumentsJson: '{}',
+      status: 'completed' as const, createdAt: 1_300,
+      resultJson: JSON.stringify({ todos: [{ content: '**核对模型轮廓**', status: 'in_progress' }] }) };
+    current.toolCalls.push(plan);
+    const render = () => renderToStaticMarkup(
+      <DrawerChatStatusPhrases.Provider value={['自定义等待提示']}><ChatThinkingPanel message={current} /></DrawerChatStatusPhrases.Provider>,
+    );
+    expect(render()).toContain('当前任务 · 核对模型轮廓');
+    expect(render()).not.toMatch(/Inspecting|Reviewing|\*\*|自定义等待提示/);
+    current.reasoning = undefined;
+    current.toolCalls.push({ ...plan, id: 'end', resultJson: '{"todos":[]}' });
+    expect(render()).not.toMatch(/Inspecting|Reviewing|核对模型轮廓/);
+    expect(render()).toContain('自定义等待提示');
+  });
+
+  it('separates adjacent Markdown headings only inside the optional public summary', () => {
+    const current = { ...message(), reasoning: '**Inspecting model geometry****Reviewing hero render**' };
+    expect(renderToStaticMarkup(<ChatThinkingPanel message={current} />)).not.toContain('Inspecting');
+    const details = renderToStaticMarkup(<ChatThinkingDetails message={current} />);
+    expect(details).toContain('<strong>Inspecting model geometry</strong>');
+    expect(details).toContain('<strong>Reviewing hero render</strong>');
+    expect(details).not.toContain('****');
+  });
+
+  it.each([
+    ['blender_review_render', '正在查看 Blender 渲染图', '正在分析 Blender 渲染图'],
+    ['rhino_native_get_viewport_image', '正在查看 Rhino 视口', '正在分析 Rhino 视口图'],
+    ['view_image', '正在查看本轮生成的图片', '正在分析图片'],
+  ])('shows %s activity before and after the tool runs, and retires it on completion', (toolName, running, reviewing) => {
+    const current = message();
+    current.toolCalls.push({ id: 'tool', messageId: current.id, toolName, argumentsJson: '{}', status: 'running', createdAt: 1_300 });
+    const render = (m: ChatMessage) => renderToStaticMarkup(<ChatThinkingPanel message={m} />);
+    expect(render(current)).toContain(`title="${running}"`);
+    current.toolCalls[0].status = 'completed';
+    expect(render(current)).toContain(`title="${reviewing}"`);
+    expect(render({ ...current, content: '本次结果' })).toContain('正在生成回答');
+    expect(render(finalizeChatMessageState(current, 'completed', 2_000))).not.toContain(reviewing);
   });
 
   it('lists command attempts without marking nonzero exit codes', () => {

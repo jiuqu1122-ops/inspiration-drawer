@@ -1,6 +1,8 @@
 //! Locally preview only an authorized document snapshot. Source paths are never
 //! sent to the converter or returned to the renderer.
 pub(crate) mod paths;
+pub mod reply_image;
+pub mod reveal;
 pub mod rhino;
 #[cfg(all(test, windows))]
 mod tests;
@@ -405,6 +407,12 @@ pub async fn chat_preview_document(
     path: String,
 ) -> Result<DocumentPreview, String> {
     desktop_harness::validate_session(&window, &conversation_id)?;
+    let account = desktop_harness::automation_account_key(&app).await.ok();
+    let assert_account = || {
+        if account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+            Err("钱包账户已切换，文档预览已停止".to_string())
+        } else { Ok(()) }
+    };
     let _capacity = PREVIEWS
         .try_acquire()
         .map_err(|_| "正在打开其他文档，请稍后再试")?;
@@ -429,8 +437,14 @@ pub async fn chat_preview_document(
                 .join("harness")
                 .join("local-features")
                 .join("office");
-            roots.iter().find_map(|root| generated_path(&path, &conversation_id, root, &office).ok())
-                .ok_or(paths::INVALID_PATH)?
+            match roots.iter().find_map(|root| generated_path(&path, &conversation_id, root, &office).ok()) {
+                Some(path) => path,
+                None => {
+                    let account = account.as_deref().ok_or("请登录文件所属的钱包账户后预览")?;
+                    super::native_delivery::authorized(&app,Path::new(&path),account,&conversation_id,&roots,&office)?
+                        .ok_or(paths::INVALID_PATH)?
+                }
+            }
         }
     };
     let kind = Format::from_path(&source)?;
@@ -438,6 +452,7 @@ pub async fn chat_preview_document(
         tauri::async_runtime::spawn_blocking(move || paths::snapshot(&source, kind.limit()))
             .await
             .map_err(|_| paths::INVALID_PATH)??;
+    assert_account()?;
     let pdf = match kind {
         Format::Text | Format::Markdown => return text_result(kind, bytes),
         Format::Pdf => bytes,
@@ -447,5 +462,8 @@ pub async fn chat_preview_document(
             convert_office(&runtime, extension, bytes).await?
         }
     };
-    publish_preview_pdf(&app, &conversation_id, pdf).await
+    assert_account()?;
+    let preview = publish_preview_pdf(&app, &conversation_id, pdf).await?;
+    assert_account()?;
+    Ok(preview)
 }

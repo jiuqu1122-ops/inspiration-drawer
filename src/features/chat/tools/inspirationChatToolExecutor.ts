@@ -13,7 +13,7 @@ import { executeBatchImageOperation } from './batchImageOperation';
 import { executeImageVariantOperation } from './imageVariantOperation';
 import { normalizeChatToolName } from './chatToolNames';
 import { CREATE_DSH_PLUGIN, executeChatPluginDraft } from './chatPluginDraft';
-import { executeWebSearchBatch, type searchChatWeb } from './chatWebSearch';
+import { executeWebSearchBatch, fetchChatWeb, type searchChatWeb } from './chatWebSearch';
 import { isDshDrawerAction } from './dshDrawerActions';
 import { listAvailableDshCanvasPlugins, setAvailableDshCanvasPlugin } from './dshCanvasPlugins';
 import { preparePresentationFileRequest } from '../presentations/preparePresentationRequest';
@@ -220,6 +220,7 @@ export const createInspirationChatToolExecutor = (input: {
     }
     return input.executeExistingTool(name, args, execution);
   }
+  if (name === 'web_fetch') return fetchChatWeb(args);
   if (name === 'web_search') {
     return executeWebSearchBatch(args, input.searchWeb);
   }

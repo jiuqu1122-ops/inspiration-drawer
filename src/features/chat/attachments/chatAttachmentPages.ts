@@ -39,7 +39,7 @@ export function isInlineChatAttachmentText(path: string): boolean {
 }
 
 export function readableChatAttachmentName(attachment: Pick<ChatAttachment, 'type' | 'path'>): string | undefined {
-  if (attachment.type !== 'file' || !/^(?:[a-z]:[\\/]|[\\/])/i.test(attachment.path)) return;
+  if (!['file', 'video', 'audio'].includes(attachment.type) || !/^(?:[a-z]:[\\/]|[\\/])/i.test(attachment.path)) return;
   return attachment.path.split(/[\\/]/).pop() || undefined;
 }
 

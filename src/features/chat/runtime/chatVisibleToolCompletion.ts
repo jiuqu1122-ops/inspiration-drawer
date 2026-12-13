@@ -1,17 +1,18 @@
 import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
 import { getChatToolLabel } from '../tools/chatToolLabels';
 import { illustratedFileWasWritten, documentNotDelivered, resolveDocumentGoal, type DocumentGoal } from '../office/illustratedDocument';
-import { isPlainFilename } from '../model/chatRequestedFileDelivery';
+import { isDeliveryFilename } from '../model/chatRequestedFileDelivery';
 import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
 import { resolvePrototypeDelivery } from '../prototypes/prototypeDeliveryPolicy';
 import {
   getGeneratedFilesFromToolCall,
   getGeneratedMediaFromToolCall,
+  getPublishedVideoFiles,
   parseChatToolResult,
   type ChatMessage,
   type ChatToolCall,
 } from '../model/chatTypes';
-import { assessFileDelivery, deliveryTarget, fileHasReceipt, isLocalFileWriter } from './chatDeliveryLedger';
+import { assessFileDelivery, deliveryTarget, isLocalFileWriter } from './chatDeliveryLedger';
 import { finalizeChatMessageState } from './chatThinkingRuntime';
 import { presentationInterruptedMessage, shouldContinuePresentationAfterMedia } from '../presentations/presentationTurn';
 
@@ -31,13 +32,12 @@ export type ChatDeliveryContext = {
   requiredFileFormats?: readonly string[];
 };
 
-const filename = /^[\p{L}\p{N}_()（） .-]+\.[a-z][a-z0-9]{0,11}$/iu;
 const exampleRequest = /(?:给我|提供|展示).{0,24}(?:的示例|的例子|的教程)[。！？!?\s]*$|^(?:show|give) me an example of\b/i;
 function unquotedText(text: string, keepFilename = false) {
   return text.replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/^[ \t]*>[^\n]*/gm, ' ')
     .replace(/`([^`\n]*)`|“([^”]*)”|"([^"\n]*)"|「([^」]*)」/g, (quoted, ...groups) => {
       const value = groups.slice(0, 4).find((v): v is string => typeof v === 'string');
-      return keepFilename && value && filename.test(value) ? quoted : ' ';
+      return keepFilename && value && isDeliveryFilename(value) ? quoted : ' ';
     });
 }
 // A file mentioned in a tutorial, example or reference transcript is not an output instruction.
@@ -56,6 +56,7 @@ export function needsReceiptForReply(text: string) {
   const prose = unquotedText(text).replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
   const sentences = prose.split(/(?<=[。！？!?；;\n])|(?<=\.)\s+/).map(s => s.trim()).filter(Boolean);
   const dialogue = (s: string) => discussion.test(s) || /[?？]$/.test(s)
+    || /^(?:当前)?需要(?:先)?[^。！？]{0,40}(?:运行|执行)环境[。.]?$/.test(s)
     || /(?:未能|尚未|无法|不能|没有|不支持|做不到|未生成|未创建|请(?:先)?(?:确认|选择|补充|说明|提供)|\b(?:cannot|can['’]t|unable to|not|please (?:clarify|confirm|specify))\b)/i.test(s);
   const assertions = sentences.filter(s => !dialogue(s));
   if (assertions.length === sentences.length) return assertions.length > 0;
@@ -74,29 +75,11 @@ function singleFilename(operand: string) {
   operand = operand.replace(/^(?:(?:一个|一份)?名为\s*|(?:a |the )?file (?:named|called)\s+)/i, '').replace(/的文件$/, '').trim();
   const quoted = operand.match(/^(?:`([^`]+)`|"([^"]+)"|“([^”]+)”|「([^」]+)」)$/);
   const name = quoted ? quoted.slice(1).find(Boolean) : operand;
-  return isPlainFilename(name) && filename.test(name) && (quoted || !/\s/.test(name)) ? name : undefined;
+  return name && isDeliveryFilename(name) && (quoted || !/\s/.test(name)) ? name : undefined;
 }
 
-// Normalize legacy receipts locally for verification; leave stored tool rows untouched.
-// A sibling file with a valid path cannot validate a malformed file in the same response.
-function verifiedFileReceipts(calls: ChatToolCall[]): ChatToolCall[] {
-  return calls.filter(fileHasReceipt).map(call => {
-    const record = JSON.parse(call.resultJson!);
-    const files = record.files.filter((f: { path?: unknown } | null) => typeof f?.path === 'string' && f.path.trim());
-    if (files.length === record.files.length && files.every((f: { name?: unknown; format?: unknown }) =>
-      typeof f.name === 'string' && f.name && typeof f.format === 'string' && f.format)) return call;
-    const normalized = files.map((f: { path: string; id?: unknown; name?: unknown; format?: unknown }) => {
-      const base = f.path.trim().split(/[\\/]/).pop()!;
-      const prefix = typeof f.id === 'string' && [f.id, f.id.replace(/^file-/, '')].find(id => id && base.startsWith(id + '-'));
-      const name = typeof f.name === 'string' && f.name.trim() || (prefix ? base.slice(prefix.length + 1) : base);
-      const format = typeof f.format === 'string' && f.format.trim() || name.match(/\.([^.]+)$/)?.[1];
-      return { ...f, name, format };
-    });
-    return { ...call, resultJson: JSON.stringify({ ...record, files: normalized }) };
-  });
-}
 function explicitFormat(operand: string) {
-  const format = operand.match(/^(?:(?:为|成|一份|一个|可下载的?|a\s+|an\s+|the\s+|downloadable\s+)\s*)*(docx|word|xlsx|excel|pdf|csv|json|html|markdown|md|txt|svg|psd)\s*(?:文件|报告|文档|表格|格式|file|report|document|spreadsheet)?$/i)?.[1].toLowerCase();
+  const format = operand.match(/^(?:(?:为|成|一份|一个|可下载的?|as\s+|a\s+|an\s+|the\s+|downloadable\s+)\s*)*\.?(docx|word|xlsx|excel|pdf|csv|json|html|markdown|md|txt|svg|psd|3dm|3mf|blend|stp|step|stl|obj|fbx|glb|gltf|mp4|mov|webm|exe|zip|7z)\s*(?:文件|报告|文档|表格|格式|工程|模型|视频|file|report|document|spreadsheet|video)?$/i)?.[1].toLowerCase();
   return format === 'word' ? 'docx' : format === 'excel' ? 'xlsx' : format === 'markdown' ? 'md' : format;
 }
 
@@ -179,11 +162,14 @@ export const summarizeCompletedVisibleToolCalls = (
     completedCalls.flatMap(getGeneratedMediaFromToolCall),
     value => value.path || value.url || '',
   );
-  const receiptedCalls = verifiedFileReceipts(completedCalls);
+  // Office page captures remain visible as previews. They cannot replace the
+  // requested document or count towards a minimum number of deliverables.
+  const receiptedCalls = completedCalls.filter(call => !['document_render', 'office_render'].includes(call.toolName));
   const files = uniqueByIdentity(
     receiptedCalls.flatMap(getGeneratedFilesFromToolCall),
     value => value.path || value.name || '',
   );
+  const delivered = [...files, ...completedCalls.flatMap(getPublishedVideoFiles)];
   const request = deliveryRequestText(userText);
   const hasGoal = !!(context.documentGoal || context.presentationText || context.requiredFileFormats?.length);
   const checkRequest = !terminal || files.length > 0 || media.length > 0 || calls.some(c => isLocalFileWriter(c.toolName))
@@ -202,16 +188,16 @@ export const summarizeCompletedVisibleToolCalls = (
     if (prototype) required.add(prototype.format);
     const operands = outputOperands(request);
     for (const operand of operands) {
-      const format = explicitFormat(operand);
-      if (format) required.add(format);
+      const formats = operand.split(/\s*(?:、|和|与|及|&|\band\b)\s*/i).map(explicitFormat);
+      if (formats.every(Boolean)) for (const format of formats) required.add(format!);
       const name = singleFilename(operand);
       if (!name) continue;
       const key = name.toLowerCase();
-      if (!files.some(f => f.name.toLowerCase() === key)) missing.add(name);
+      if (!delivered.some(f => f.name.toLowerCase() === key)) missing.add(name);
     }
-    const deliveredFormats = new Set(files.map(f => f.format));
+    const deliveredFormats = new Set(delivered.map(f => f.format));
     for (const format of required) if (!deliveredFormats.has(format)) formats.add(format);
-    missingFile = !files.length && (isChatFileDeliveryRequest(request)
+    missingFile = !delivered.length && (isChatFileDeliveryRequest(request)
       || operands.some(s => /^(?:一[份个]|an?\s+)?(?:可下载的?|downloadable\s+)?(?:文件|file)$/i.test(s)));
   }
   const missingDetails = [
@@ -223,12 +209,12 @@ export const summarizeCompletedVisibleToolCalls = (
   if (media.length === 0 && files.length === 0) {
     // A normal tool round can still repair a failed write. Once the provider
     // stops, disconnects, or the app restarts, prose cannot certify delivery.
-    const attempts = calls.filter(call => isLocalFileWriter(call.toolName));
+    const attempts = calls.filter(call => isLocalFileWriter(call.toolName) || ['write', 'edit', 'present', 'document_convert', 'document_recalculate'].includes(call.toolName));
     if (!terminal || (!attempts.length && !missingFile && !missingDetails.length)) return null;
     const failures = new Map<string, string>();
     for (const call of attempts) {
       let detail = ''; let target = call.toolName;
-      try { target = deliveryTarget(call.toolName, JSON.parse(call.argumentsJson)) || target; } catch { /* invalid args */ }
+      try { const args = JSON.parse(call.argumentsJson); target = deliveryTarget(call.toolName, args) || (typeof args.file_path === 'string' ? args.file_path : target); } catch { /* invalid args */ }
       try { const error = JSON.parse(call.resultJson || '{}').error; if (typeof error === 'string') detail = error; } catch { /* no structured receipt */ }
       if (detail || ['error', 'declined', 'cancelled'].includes(call.status)) failures.set(target, toolFailureReason(call));
     }

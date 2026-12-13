@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage, ChatToolCall } from '../model/chatTypes';
 import { ChatToolCallList } from './ChatToolCallList';
-import { ChatThinkingPanel } from './ChatThinkingPanel';
+import { ChatThinkingDetails, ChatThinkingPanel } from './ChatThinkingPanel';
 import { ChatMessage as MessageView } from './ChatMessage';
 
 const base: ChatMessage = { id: 'assistant-test', conversationId: 'timeline', role: 'assistant', content: '我会先查看文件。', status: 'completed', createdAt: 1_000, attachments: [], toolCalls: [] };
@@ -14,6 +14,43 @@ const call = (n: number, status: ChatToolCall['status'] = 'completed'): ChatTool
 const trace = (calls: ChatToolCall[], status: ChatMessage['status'] = 'completed') => renderToStaticMarkup(<ChatThinkingPanel message={{ ...base, toolCalls: calls, status }} />);
 
 describe('共享的对话执行记录', () => {
+  it('完整展示文档的二十张页图，超限或完成时不展示', () => {
+    const render = (imageCount: number) => ({ ...call(1), toolName: 'document_render', resultJson: JSON.stringify({
+      source: 'dsh-native', nativeTool: 'document_render', operation: 'render', imageCount,
+      files: Array.from({ length: imageCount }, (_, i) => ({ name: 'slide-' + (i + 1) + '.png' })),
+    }) });
+    const html = trace([render(20)], 'streaming');
+    expect(html).toContain('已查看 20 张图片');
+    expect(html).toContain('slide-20.png');
+    expect(trace([render(21)], 'streaming')).not.toContain('已查看 21 张图片');
+    expect(trace([render(20)])).not.toContain('slide-20.png');
+  });
+  it('文档渲染和 CAD 检查共用预览，未核验的结果不当成图片展示', () => {
+    const observations = ['document_render', 'inspect_cad', 'read_image'].map((toolName, n) => ({
+      ...call(n), toolName, resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: toolName,
+        sourceInput: n === 1 ? 'shape.step' : 'path/private.pdf', imageCount: n ? 1 : 2,
+        files: n ? [] : [{ name: 'first.png' }, { name: 'second.png' }], outcomeUnknown: n === 2 }),
+    }));
+    const html = trace(observations, 'streaming');
+    expect(html).toContain('已查看 3 张图片');
+    expect(html).toContain('first.png');
+    expect(html).toContain('shape.step');
+    expect(html).not.toContain('path/private.pdf');
+  });
+  it('连续读图合并为带文件名的预览，不跨过修改步骤，任务完成后默认收起', () => {
+    const image = (n: number, file: string, toolName = 'read_image') => ({ ...call(n), toolName,
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: toolName, operation: 'image_view',
+        sourceInput: 'private/' + file, imageCount: 1, width: 640, height: 360 }) });
+    const calls = [image(1, 'p10.png'), image(2, 'p2.png', 'view_image'), call(3), image(4, 'p1.png')];
+    const live = trace(calls, 'streaming');
+    expect(live).toContain('已查看 2 张图片');
+    expect(live).toContain('已查看 1 张图片');
+    expect(live).toContain('640 × 360');
+    expect(live).toContain('p2.png');
+    expect(live.indexOf('p2.png')).toBeLessThan(live.indexOf('p10.png'));
+    expect(live).not.toMatch(/原始结果|private\//);
+    expect(trace(calls)).not.toContain('p1.png');
+  });
   it('终态只显示一行摘要，不渲染工具卡或原始参数', () => {
     const html = trace([call(0), call(1, 'error'), call(2, 'error'), call(3, 'error')]);
     expect(html).toContain('4 步'); expect(html).not.toContain('项失败'); expect(html).toContain('aria-expanded="false"');
@@ -52,6 +89,45 @@ describe('共享的对话执行记录', () => {
     expect(html.match(/class="chat-trace"/g)).toHaveLength(1); expect(html.indexOf(base.content)).toBeLessThan(html.indexOf('class="chat-trace"'));
     expect(html).not.toContain('chat-tool-call-group');
   });
+  it('公开阶段说明按轮次穿插在对应工具之前，不混入公开推理摘要', () => {
+    const message: ChatMessage = { ...base, reasoning: '仅放在折叠区域的公开推理摘要', toolCalls: [call(2), call(1)], thinkingSteps: [
+      { id: `${base.id}:thinking:progress-root-2`, type: 'progress', status: 'completed', title: '任务进展', detail: '找到原因，接下来修复。', startedAt: 1_002 },
+      { id: `${base.id}:thinking:progress-1`, type: 'progress', status: 'completed', title: '任务进展', detail: '先读取真实文件。', startedAt: 1_001 },
+    ] };
+    const html = renderToStaticMarkup(<ChatToolCallList message={message} />);
+    expect(html.indexOf('先读取真实文件。')).toBeLessThan(html.indexOf('file1.txt'));
+    expect(html.indexOf('file1.txt')).toBeLessThan(html.indexOf('找到原因，接下来修复。'));
+    expect(html.indexOf('找到原因，接下来修复。')).toBeLessThan(html.indexOf('file2.txt'));
+    expect(html).not.toContain(message.reasoning);
+    expect(html.match(/chat-trace__phase/g)).toHaveLength(2);
+  });
+  it('阶段说明只在执行记录出现一次，正文不再重复灰字', () => {
+    const message: ChatMessage = { ...base, content: '最终回答。', status: 'streaming', toolCalls: [call(1, 'running')], thinkingSteps: [
+      { id: 'old-progress', type: 'progress', status: 'completed', title: '进展', detail: '找到原因，接下来修复。' },
+    ] };
+    const html = renderToStaticMarkup(<MessageView message={message} />);
+    expect(html.match(/找到原因，接下来修复。/g)).toHaveLength(1);
+    expect(html).not.toContain('chat-message__progress');
+    expect(html.indexOf('最终回答。')).toBeLessThan(html.indexOf('找到原因，接下来修复。'));
+  });
+  it('旧历史中的阶段说明也不暴露未核验交付链接或代码', () => {
+    const message: ChatMessage = { ...base, toolCalls: [call(1)], thinkingSteps: [
+      { id: 'legacy-progress', type: 'progress', status: 'completed', title: '进展',
+        detail: '找到原因，接下来修复。\n已生成[报告](sandbox:/mnt/data/report.docx)。\n```html\n<h1>UNVERIFIED</h1>\n```' },
+    ] };
+    const html = renderToStaticMarkup(<ChatToolCallList message={message} />);
+    expect(html).toContain('找到原因，接下来修复。'); expect(html).not.toMatch(/sandbox:|report\.docx|UNVERIFIED|已生成/);
+  });
+  it('公开推理摘要仍单独折叠，阶段说明不冒充内部思考', () => {
+    const message: ChatMessage = { ...base, reasoning: '上游实际返回的公开摘要。', toolCalls: [call(1)], thinkingSteps: [
+      { id: 'stage', type: 'progress', status: 'completed', title: '进展', detail: '找到原因，接下来修复。' },
+    ] };
+    const html = renderToStaticMarkup(<ChatThinkingDetails message={message} />);
+    const [trace, folded] = html.split('<details class="chat-trace__summary-text">');
+    expect(trace).toContain('找到原因，接下来修复。'); expect(trace).not.toContain(message.reasoning);
+    expect(folded).toContain('上游公开推理摘要'); expect(folded).toContain(message.reasoning);
+    expect(folded).not.toContain('找到原因');
+  });
 });
 
 describe('Rhino comparison steps in a long history', () => {
@@ -59,19 +135,18 @@ describe('Rhino comparison steps in a long history', () => {
     ...call(index), toolName, resultJson: JSON.stringify({ rhinoStepPreview: { version: 1, count: 1 } }),
   });
 
-  it('shows marked preview cards in order even when the full trace is collapsed', () => {
+  it('keeps Rhino thumbnails inside the trace and restores their order when expanded', () => {
     const calls = Array.from({ length: 42 }, (_, index) => call(index));
     calls[2] = viewport(2, 'rhino_review_viewport');
     calls[28] = viewport(28, 'rhino_native_get_viewport_image');
     calls[41] = call(41, 'awaiting-approval');
     const message = { ...base, toolCalls: calls.reverse() };
-    const html = renderToStaticMarkup(<ChatToolCallList message={message} previewsOnly />);
-    expect(html).toContain('aria-label="Rhino 视口预览"');
-    expect(html.match(/aria-expanded="false"/g)).toHaveLength(2);
-    expect(html.indexOf('对照 Rhino 视口与参考图')).toBeLessThan(html.indexOf('查看 Rhino 视口'));
-    expect(html).not.toMatch(/Get-Item|等待确认/);
+    const html = trace(message.toolCalls);
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toMatch(/chat-trace__steps|Rhino 视口|Get-Item|等待确认/);
 
     const full = renderToStaticMarkup(<ChatToolCallList message={message} />);
+    expect(full.indexOf('对照 Rhino 视口与参考图')).toBeLessThan(full.indexOf('查看 Rhino 视口'));
     expect(full.match(/class="chat-trace__item"/g)).toHaveLength(42);
     expect(full.match(/class="chat-tool-receipt__label">(?:对照 Rhino 视口与参考图|查看 Rhino 视口)</g)).toHaveLength(2);
     expect(full).toContain('等待确认');
@@ -82,6 +157,7 @@ describe('Rhino comparison steps in a long history', () => {
     const calls = [{ ...call(0), toolName: 'rhino_review_viewport', resultJson: '{"viewportImageCount":2}' },
       viewport(1, 'rhino_native_g1_solve_graph'),
       { ...viewport(2, 'rhino_native_get_viewport_image'), status: 'error' as const }];
-    expect(renderToStaticMarkup(<ChatToolCallList message={{ ...base, toolCalls: calls }} previewsOnly />)).toBe('');
+    expect(trace(calls)).not.toContain('chat-trace__steps');
+    expect(trace(calls, 'streaming').match(/class="chat-trace__item"/g)).toHaveLength(3);
   });
 });

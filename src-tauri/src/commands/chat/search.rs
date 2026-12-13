@@ -445,7 +445,7 @@ pub(crate) async fn run(
     expected_account: Option<&str>,
 ) -> Result<ChatWebSearchResult, String> {
     let (query, focus) = rank::search_request(query, source_domain)?;
-    let limit = limit.unwrap_or(6).clamp(1, 8);
+    let limit = limit.unwrap_or(6).clamp(1, 10);
     let wallet_hits = match wallet {
         Some(app) if focus.urls.is_empty() => wallet_candidates(app, &query, &focus, expected_account).await,
         _ => None,

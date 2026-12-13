@@ -112,7 +112,7 @@ describe('GitHub Skills through the real router and executor (offline native fix
     const selected = loadChatSkills()[0]; const full = await hydrateGithubSkill(selected);
     expect(full.instructions).toBe(long);
     const latest = { id: 'user', role: 'user', content: 'Apply this method', attachments: [], toolCalls: [], status: 'completed', createdAt: 1, conversationId: context.conversationId } as ChatMessage;
-    const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, skill: full, githubSkillsEnabled: true });
+    const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, skill: full });
     expect(messages.some(m => m.role === 'user' && String(m.content).includes('END_CRITICAL_STEP'))).toBe(true);
     expect(messages.filter(m => m.role === 'system').some(m => String(m.content).includes(long))).toBe(false);
   });

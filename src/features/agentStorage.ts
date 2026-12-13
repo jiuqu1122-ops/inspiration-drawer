@@ -72,24 +72,30 @@ export const clearStoredAgentConversations = () => {
   localStorage.removeItem(AGENT_ACTIVE_CONVERSATION_STORAGE_KEY);
 };
 
-export const readActiveAgentConversationId = () => (
-  localStorage.getItem(AGENT_ACTIVE_CONVERSATION_STORAGE_KEY) || ''
-);
+export const readActiveAgentConversationId = () => {
+  try { return localStorage.getItem(AGENT_ACTIVE_CONVERSATION_STORAGE_KEY) || ''; }
+  catch { return ''; }
+};
 
 export const writeActiveAgentConversationId = (id: string) => {
   localStorage.setItem(AGENT_ACTIVE_CONVERSATION_STORAGE_KEY, id);
 };
 
 export const readAgentSidebarWidth = () => {
-  const value = Number(localStorage.getItem(AGENT_SIDEBAR_WIDTH_STORAGE_KEY));
-  return Number.isFinite(value)
-    ? Math.min(AGENT_SIDEBAR_MAX_WIDTH, Math.max(AGENT_SIDEBAR_MIN_WIDTH, value))
-    : AGENT_SIDEBAR_DEFAULT_WIDTH;
+  try {
+    const value = Number(localStorage.getItem(AGENT_SIDEBAR_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(value)) {
+      return Math.min(AGENT_SIDEBAR_MAX_WIDTH, Math.max(AGENT_SIDEBAR_MIN_WIDTH, value));
+    }
+  } catch { /* A denied storage read must not prevent the canvas from mounting. */ }
+  return AGENT_SIDEBAR_DEFAULT_WIDTH;
 };
 
 export const writeAgentSidebarWidth = (width: number) => {
-  localStorage.setItem(
-    AGENT_SIDEBAR_WIDTH_STORAGE_KEY,
-    String(Math.round(Math.min(AGENT_SIDEBAR_MAX_WIDTH, Math.max(AGENT_SIDEBAR_MIN_WIDTH, width)))),
-  );
+  try {
+    localStorage.setItem(
+      AGENT_SIDEBAR_WIDTH_STORAGE_KEY,
+      String(Math.round(Math.min(AGENT_SIDEBAR_MAX_WIDTH, Math.max(AGENT_SIDEBAR_MIN_WIDTH, width)))),
+    );
+  } catch { /* The active window already holds its sidebar width in state. */ }
 };

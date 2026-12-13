@@ -1,4 +1,5 @@
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { Check,Clock,Tag,X } from 'lucide-react';
 import React,{ startTransition } from 'react';
 import { DEFAULT_CANVAS_ID,DEFAULT_LIBRARY_ID,type CanvasRecord } from '../../../services/canvasApi';
@@ -782,8 +783,13 @@ export const persistFoldersSnapshotImpl = (ctx: Pick<drawerCoreActionContext, 'F
     if (nextFolders.length === 0 && !hasRestoredNonEmptyFoldersRef.current) {
       return;
     }
-    localStorage.setItem(FOLDERS_CACHE_STORAGE_KEY, JSON.stringify(nextFolders));
-    localStorage.setItem(FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY, String(Date.now()));
+    // A full WebView cache must not block saving the folder tree to native storage.
+    if (uiPreferences.setJSON(FOLDERS_CACHE_STORAGE_KEY, nextFolders)) {
+      uiPreferences.setItem(FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY, String(Date.now()));
+    } else {
+      // Retain the fallback data, but do not prefer a stale copy to the saved tree on restart.
+      uiPreferences.removeItem(FOLDERS_CACHE_UPDATED_AT_STORAGE_KEY);
+    }
     invoke('save_folders', { folders: nextFolders, allowEmpty: true, allow_empty: true }).catch(err => {
       console.warn('保存文件夹树失败:', err);
     });

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "maxParallel": 4,
+  "tools": [
+    { "name": "app_get_context", "readOnly": true, "concurrencySafe": true },
+    { "name": "app_get_ui_snapshot", "readOnly": true, "concurrencySafe": true },
+    { "name": "canvas_get_context", "readOnly": true, "concurrencySafe": true },
+    { "name": "canvas_list_installable_skills", "readOnly": true, "concurrencySafe": true }
+  ]
+}

@@ -91,7 +91,8 @@ if(process.env.DRAWER_QA_PROJECTION_PROBE) {
     t.after(async()=>{if(child.exitCode===null && child.signalCode===null)child.kill();await closed;await rmdir(dir);});
     send({type:'start',sessionId,messages,tools:tools.map(def)});
     return {requestId,read,send,audit,
-      provider: async round=>assert.deepEqual(await read(),{type:'provider',requestId,round,contextSlots:messages.map((_,i)=>i)}),
+      provider: async (round,repeatThreshold)=>assert.deepEqual(await read(),{type:'provider',requestId,round,contextSlots:messages.map((_,i)=>i),
+        ...(repeatThreshold !== undefined && {repeatThreshold})}),
       tool: async (round,c)=>assert.deepEqual(await read(),{type:'tool',requestId,round,callId:c.id,name:c.name,arguments:c.arguments}),
       result:(round,result)=>send({type:'result',round,result}),
       receipt:(round,c,output,isError=false)=>send({type:'tool_result',round,callId:c.id,output,isError}),
@@ -196,7 +197,9 @@ if(process.env.DRAWER_QA_PROJECTION_PROBE) {
       const act=name(),p=await launch(t,[user(text())],{tools:[act,'finish_task']}),summary=text();
       const finalToolRound=20;
       for(let round=1;round<=finalToolRound;round++){
-        await p.provider(round);
+        // The first four identical calls cross 3, the next four cross 5 then 8.
+        // Later rounds continue the same chain and must not replay any notice.
+        await p.provider(round,round===2 ? 3 : round===3 ? 8 : undefined);
         const calls=Array.from({length:4},(_,i)=>call(round===finalToolRound && i===3?'finish_task':act));
         p.result(round,answer(calls));for(const c of calls){await p.tool(round,c);p.receipt(round,c,c.name==='finish_task'?{summary}:0);}
       }

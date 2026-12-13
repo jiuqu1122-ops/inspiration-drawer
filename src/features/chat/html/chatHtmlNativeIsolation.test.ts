@@ -17,7 +17,7 @@ describe('HTML native capability boundary', () => {
     expect(commands.length).toBeGreaterThan(100);
     expect(commands.every(command => /^[a-zA-Z0-9_:]+$/.test(command))).toBe(true);
   });
-  it('guides semantic file delivery without confusing interactive prototypes with images', () => {
-    for (const value of ['format="html"', '内联', '不是生图请求', '仅讲解', '完整更新版本', '联网 API']) expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain(value);
+  it('does not impose an HTML, image or legacy file workflow on desktop deliverables', () => {
+    expect(GENERAL_CHAT_SYSTEM_PROMPT).not.toMatch(/HTML|create_file|create_ui_prototype|generate_image/i);
   });
 });

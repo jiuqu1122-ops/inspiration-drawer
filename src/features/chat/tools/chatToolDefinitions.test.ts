@@ -19,7 +19,7 @@ describe('Chat tool exposure', () => {
     expect(CHAT_TOOL_DEFINITIONS.map(tool => tool.function.name)).toEqual([
       'create_ui_prototype',
       'create_layered_psd',
-      'web_search',
+      'web_fetch', 'web_search',
       'create_file',
       'create_agent',
       'get_canvas_selection',
@@ -321,20 +321,20 @@ describe('Chat tool exposure', () => {
   });
 
   it('offers web search on ordinary turns and removes it when the turn budget is exhausted', () => {
-    expect(getChatToolDefinitions('hello').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
+    expect(getChatToolDefinitions('hello').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', ...imageToolNames]);
     expect(getChatToolDefinitions('current news', false, false).map(tool => tool.function.name)).toEqual(['create_ui_prototype', ...imageToolNames]);
   });
 
   it('always exposes image capabilities for model-side intent classification', () => {
-    expect(getChatToolDefinitions('ordinary text query').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
+    expect(getChatToolDefinitions('ordinary text query').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', ...imageToolNames]);
   });
 
   it('exposes file creation on request while leaving visual intent to the model', () => {
     expect(getChatToolDefinitions('帮我生成一份可以下载的 Word 报告').map(tool => tool.function.name))
-      .toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
+      .toEqual(['create_ui_prototype', 'web_fetch', 'web_search', 'create_file', ...imageToolNames]);
     expect(getChatToolDefinitions('帮我做个 Excel 表格').map(tool => tool.function.name))
-      .toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
-    expect(getChatToolDefinitions('write a report').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
+      .toEqual(['create_ui_prototype', 'web_fetch', 'web_search', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions('write a report').map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', ...imageToolNames]);
   });
 });
 
@@ -352,7 +352,7 @@ describe('Chat PPTX file tool', () => {
     maxItems?: number;
     default?: unknown;
   };
-  const presentationTools = ['web_search', 'create_file', 'generate_image', 'generate_image_variants'];
+  const presentationTools = ['web_fetch', 'web_search', 'create_file', 'generate_image', 'generate_image_variants'];
   const parameters = fileTool.function.parameters as Schema;
   const properties = parameters.properties!;
   const presentation = properties.presentation;
@@ -452,7 +452,7 @@ describe('Chat PPTX file tool', () => {
   it.each([
     '给我文件', '请给我可下载的文件', 'Give me the file', 'Export a downloadable file',
   ])('does not automatically execute image tools for a formatless file follow-up: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', 'create_file', ...imageToolNames]);
   });
 
   it.each([
@@ -467,7 +467,7 @@ describe('Chat PPTX file tool', () => {
     'Create a PowerPoint without AI-generated images',
     '生成PPT，不使用AI生图', '生成PPT，不要额外调用AI生图',
   ])('suppresses optional AI illustration tools when the user opts out: %s', text => {
-    expect(getChatToolDefinitions(text, true, true, 3, true).map(tool => tool.function.name)).toEqual(['web_search', 'create_file']);
+    expect(getChatToolDefinitions(text, true, true, 3, true).map(tool => tool.function.name)).toEqual(['web_fetch', 'web_search', 'create_file']);
     expect(resolveDirectVisualTool(text, true, 3)).toBeNull();
     expect(shouldUseIndependentImageVariants(text)).toBe(false);
     expect(shouldComposeImageVariants(text)).toBe(false);
@@ -505,7 +505,7 @@ describe('Chat PPTX file tool', () => {
 
   it('offers web search for presentations while the turn has search budget', () => {
     expect(getChatToolDefinitions('制作演示文稿').map(tool => tool.function.name)).toEqual(presentationTools);
-    expect(getChatToolDefinitions('制作演示文稿', false, false).map(tool => tool.function.name)).toEqual(presentationTools.slice(1));
+    expect(getChatToolDefinitions('制作演示文稿', false, false).map(tool => tool.function.name)).toEqual(presentationTools.slice(2));
   });
 
   it.each([
@@ -513,7 +513,7 @@ describe('Chat PPTX file tool', () => {
     '生成一份PPT，只要大纲', 'Create a PowerPoint outline',
     '生成一份PPT，先只给大纲，不要制作文件', '不要生成PPT',
   ])('does not expose file creation for advice, outline-only work, or cancellation: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', ...imageToolNames]);
     expect(resolveDirectVisualTool(text)).toBeNull();
   });
 
@@ -527,7 +527,7 @@ describe('Chat PPTX file tool', () => {
     '帮我生成一份可以下载的 Word 报告', '帮我做个 Excel 表格', '帮我生成 PDF 文件',
     '帮我导出 CSV', '生成 JSON 文件', '创建 Markdown 文件', '给我 TXT 文件',
   ])('keeps existing non-PPT format exposure intact: %s', text => {
-    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_search', 'create_file', ...imageToolNames]);
+    expect(getChatToolDefinitions(text).map(tool => tool.function.name)).toEqual(['create_ui_prototype', 'web_fetch', 'web_search', 'create_file', ...imageToolNames]);
   });
 
   it('keeps PPTX optional for other formats and survives provider JSON serialization', () => {

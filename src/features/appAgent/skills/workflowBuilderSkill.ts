@@ -23,12 +23,12 @@ export type WorkflowOutputType =
 export type WorkflowFallbackMode = 'workflow' | 'multi-node';
 export type WorkflowCreationMode = 'workflow_module' | 'canvas_nodes_fallback';
 export type StrategyStepMode = 'auto' | 'enabled' | 'disabled';
-export type WorkflowModelFamily = 'nano' | 'image2';
+export type WorkflowModelFamily = 'nano' | 'image2' | 'nano-banana-3';
 
 export interface WorkflowGenerationSettings {
   aspectRatio?: string;
   targetSize?: string;
-  resolution?: '1K' | '2K' | '4K' | '1080p';
+  resolution?: '1K' | '2K' | '4K' | '8K' | '1080p';
   provider?: 'xais-chat' | 'new-api';
   model?: string;
   modelFamily?: WorkflowModelFamily;
@@ -117,6 +117,7 @@ export const resolveWorkflowModel = (input: {
   highQuality?: boolean;
   text?: string;
 }) => {
+  if (input.modelFamily === 'nano-banana-3') return 'nano-banana-3';
   const resolution = input.resolution || (input.modelFamily === 'image2' ? '1K' : '2K');
   const text = input.text || '';
   const modelToken = toWorkflowModelToken(text);
@@ -171,7 +172,10 @@ export function parseWorkflowGenerationSettings(
     reasons.push('aspectRatio:poster');
   }
 
-  if (/\b4\s*k\b|4K|超高清|超清/i.test(lower)) {
+  if (/(?:^|[^\d])8\s*k(?![a-z\d])/i.test(lower)) {
+    settings.resolution = '8K';
+    reasons.push('resolution:8K');
+  } else if (/\b4\s*k\b|4K|超高清|超清/i.test(lower)) {
     settings.resolution = '4K';
     reasons.push('resolution:4K');
   } else if (/\b2\s*k\b|2K/i.test(lower)) {
@@ -190,9 +194,9 @@ export function parseWorkflowGenerationSettings(
   if (image2Match?.index !== undefined) {
     modelMentions.push({ index: image2Match.index, family: 'image2', reason: 'explicit:image2' });
   }
-  const nanoMatch = /nano|banana|香蕉|纳米/i.exec(text);
-  if (nanoMatch?.index !== undefined) {
-    modelMentions.push({ index: nanoMatch.index, family: 'nano', reason: 'explicit:nano' });
+  for (const match of text.matchAll(/(?:gemini[\s_-]*)?(?:nano[\s_-]*)?banana[\s_-]*3(?![\da-z])|香蕉\s*3(?!\d)|nano|banana|香蕉|纳米/gi)) {
+    const family = match[0].endsWith('3') ? 'nano-banana-3' : 'nano';
+    modelMentions.push({ index: match.index, family, reason: `explicit:${family}` });
   }
 
   if (modelMentions.length > 0) {
@@ -211,7 +215,8 @@ export function parseWorkflowGenerationSettings(
     highQuality: settings.highQuality,
     text,
   });
-  settings.provider = settings.model === 'gpt-image-2' ? 'new-api' : 'xais-chat';
+  if (settings.modelFamily !== 'nano-banana-3')
+    settings.provider = settings.model === 'gpt-image-2' ? 'new-api' : 'xais-chat';
   reasons.push(`model:${settings.model}`);
 
   return settings;
@@ -360,7 +365,7 @@ export const workflowBuilderSkill: AppAgentSkill = {
     'Workflow creation has priority over single CMF/image intent. If the user asks for a workflow or a suite of outputs, do not collapse it into one generator.',
     'Industrial design review workflow must include a reference_image_bridge step id product_reference_image that accepts external image inputs and fans out directly to all image generators.',
     'Detail-page requests route to ecommerce-detail-page/product-detail-page draft and must not default to industrial-design-review.',
-    'When creating or editing workflow drafts, preserve user generation settings: aspect ratio, target size, clarity/resolution (1K/2K/4K/1080p), provider and model. Default detail-page and storyboard/animation-storyboard workflows to Image2 when no model is requested; default all other workflows to Nano.',
+    'When creating or editing workflow drafts, preserve user generation settings: aspect ratio, target size, clarity/resolution (1K/2K/4K/8K/1080p), provider and model. Route Nano Banana 3 through its configured catalog entry. Default detail-page and storyboard/animation-storyboard workflows to Image2 when no model is requested; default all other workflows to Nano.',
     'Do not add a strategy/text-agent step by default. Only add it when the user explicitly asks to analyze the product first or asks for a strategy-first workflow.',
     'When an industrial-design workflow explicitly includes requirement breakdown, inspiration analysis, strategy, review, or delivery writing, preserve each stage as a text_agent with designAgentConfig and connect it through inputStepIds. Do not collapse the stages into one prompt.',
     'Use image_generator nodes only for visual concept execution; Design Agent text nodes own design reasoning and text artifacts.',

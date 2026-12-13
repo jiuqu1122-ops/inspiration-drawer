@@ -1,21 +1,14 @@
 diff --git a/entry/DesktopExecutor.cs b/entry/DesktopExecutor.cs
-index a3fcba8..9dca9eb 100644
 --- a/entry/DesktopExecutor.cs
 +++ b/entry/DesktopExecutor.cs
-@@ -81,7 +81,7 @@ internal sealed class DesktopExecutor(MtaDispatcher mta, StaDispatcher sta) : IA
-                 var locked = DesktopSession.Locked();
-                 return new { permissions = new { accessibility = locked == false,
+@@ -87,3 +87,3 @@
                      screenRecording = locked == false && WindowCapture.IsSupported },
 -                    sessionLocked = locked };
 +                    sessionLocked = locked, activateWindowVersion = 1 };
              }
-             if (request.Method == "getActionSchema") return PatternActions.Schema(String(parameters, "action"));
-             if (request.Method is "requestPermission" or "openPermissionSettings")
-@@ -150,7 +150,14 @@ internal sealed class DesktopExecutor(MtaDispatcher mta, StaDispatcher sta) : IA
-                     return await mta.Invoke(() => Accessibility.State(app, target.Id, parameters.GetProperty("maxElements").GetInt32(),
-                         parameters.GetProperty("maxDepth").GetInt32(), Flag(parameters, "includeMenus"), Flag(parameters, "details"), context), cancellation);
-                 }
--                case "activate": Windows.Activate(app, null, context); return ActionResult(foreground);
+@@ -283,2 +283,10 @@
+                         parameters.GetProperty("maxDepth").GetInt32(), Flag(parameters, "includeMenus"), Flag(parameters, "details"), showDiff, state.Notifications, context), cancellation);
++                }
 +                case "activateWindow":
 +                {
 +                    var target = Selected(app, parameters, context);
@@ -23,71 +16,145 @@ index a3fcba8..9dca9eb 100644
 +                    Windows.RequireForeground(app, target, context);
 +                    return new { dispatched = true, windowId = target.Id.ToString(CultureInfo.InvariantCulture),
 +                        foregroundChanged = foreground == 0 ? (bool?)null : foreground != target.Handle };
-+                }
-                 case "show": return Windows.Show(app, WindowId(parameters), context);
-                 case "typeText":
-                 {
-diff --git a/entry/packages.lock.json b/entry/packages.lock.json
-index 54809c8..8c8947c 100644
---- a/entry/packages.lock.json
-+++ b/entry/packages.lock.json
-@@ -2,6 +2,12 @@
-   "version": 1,
-   "dependencies": {
-     "net10.0-windows10.0.19041": {
-+      "Microsoft.NET.ILLink.Tasks": {
-+        "type": "Direct",
-+        "requested": "[10.0.15, )",
-+        "resolved": "10.0.15",
-+        "contentHash": "u0WnRcZgBZYHlVFpbe/3Adpmb9rmNJ8/fmEwqc/xjB7fFppq+gfaLJd3Sdaw+J02zV0eP/T9dneQ3Dv5jWw6bw=="
-+      },
-       "PolySharp": {
-         "type": "Direct",
-         "requested": "[1.15.0, )",
+                 }
 diff --git a/protocol.schema.json b/protocol.schema.json
-index a0f3e7e..062d537 100644
 --- a/protocol.schema.json
 +++ b/protocol.schema.json
-@@ -127,7 +127,7 @@
-         },
-         "method": {
-           "type": "string",
--          "const": "activate"
+@@ -173,2 +173,38 @@
+             "appHandle"
++          ],
++          "additionalProperties": false
++        }
++      },
++      "required": [
++        "id",
++        "method",
++        "params"
++      ],
++      "additionalProperties": false
++    },
++    {
++      "type": "object",
++      "properties": {
++        "id": {
++          "type": "string"
++        },
++        "method": {
++          "type": "string",
 +          "const": "activateWindow"
-         },
-         "params": {
-           "type": "object",
-@@ -135,10 +135,15 @@
-             "appHandle": {
-               "type": "string",
-               "minLength": 1
++        },
++        "params": {
++          "type": "object",
++          "properties": {
++            "appHandle": {
++              "type": "string",
++              "minLength": 1
 +            },
 +            "windowId": {
 +              "type": "string",
 +              "pattern": "^[1-9][0-9]{0,18}$"
-             }
-           },
-           "required": [
--            "appHandle"
++            }
++          },
++          "required": [
 +            "appHandle",
 +            "windowId"
            ],
-           "additionalProperties": false
-         }
+diff --git a/protocol/CuaProtocol.csproj b/protocol/CuaProtocol.csproj
+--- a/protocol/CuaProtocol.csproj
++++ b/protocol/CuaProtocol.csproj
+@@ -12,3 +12,3 @@
+     <PackageReference Include="JsonSchema.Net" Version="9.4.0" />
+-    <PackageReference Include="System.Text.Json" Version="11.0.0" />
++    <PackageReference Include="System.Text.Json" Version="11.0.1" />
+     <EmbeddedResource Include="../protocol.schema.json" LogicalName="DeepSeek.Cua.NativeRequestSchema.json" />
 diff --git a/protocol/packages.lock.json b/protocol/packages.lock.json
-index 31188c4..91b252c 100644
 --- a/protocol/packages.lock.json
 +++ b/protocol/packages.lock.json
-@@ -11,6 +11,12 @@
-           "JsonPointer.Net": "7.0.2"
-         }
-       },
-+      "Microsoft.NET.ILLink.Tasks": {
-+        "type": "Direct",
-+        "requested": "[10.0.15, )",
-+        "resolved": "10.0.15",
-+        "contentHash": "u0WnRcZgBZYHlVFpbe/3Adpmb9rmNJ8/fmEwqc/xjB7fFppq+gfaLJd3Sdaw+J02zV0eP/T9dneQ3Dv5jWw6bw=="
-+      },
-       "PolySharp": {
+@@ -30,12 +30,12 @@
          "type": "Direct",
-         "requested": "[1.15.0, )",
+-        "requested": "[11.0.0, )",
+-        "resolved": "11.0.0",
+-        "contentHash": "hyLfq7fRYbq8m3ENGqgEYkqxLeLx2xmNMlf6UG1a7RQo9OsTsfm4Ch/E6O+A5vYQ2ThneLUn1CHF644lmH5QhA==",
++        "requested": "[11.0.1, )",
++        "resolved": "11.0.1",
++        "contentHash": "kG6MwRvVAzYZyiGYddvC9vqL5FXJva0nGCW69oAsCmWh3zxipvz2QC78o+Z42wH8lSCI4E7vP4Hk9TvhcLmCwA==",
+         "dependencies": {
+-          "Microsoft.Bcl.AsyncInterfaces": "11.0.0",
++          "Microsoft.Bcl.AsyncInterfaces": "11.0.1",
+           "System.Buffers": "4.6.1",
+-          "System.IO.Pipelines": "11.0.0",
++          "System.IO.Pipelines": "11.0.1",
+           "System.Memory": "4.6.3",
+           "System.Runtime.CompilerServices.Unsafe": "6.1.2",
+-          "System.Text.Encodings.Web": "11.0.0",
++          "System.Text.Encodings.Web": "11.0.1",
+           "System.Threading.Tasks.Extensions": "4.6.3",
+@@ -74,4 +74,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "Uw3pD0oeX6kNS+pa8U9VaqUh3tcdQeY/cUILF89zDLeYgvfat0pzIi9kjK1nkA9u+3R7ZtAY9GsU1cgqVS+u4A==",
++        "resolved": "11.0.1",
++        "contentHash": "Osa6UQkXbcAwUCKOUHQrIA+BhHp3y49IccCEE2ZYLwYbvdpPkIbrafd71Ry1psNLBz4pc729bbX1Gkrz/XVjFw==",
+         "dependencies": {
+@@ -106,4 +106,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "F3biHUDT5JWIKhEcZrRjKuYy7XGZOe3GOU2N6rSOQeZBx+Ko/PY7K+VaC3BwD+ofQ9k0MXIhEB7uqJSRkZAkQQ==",
++        "resolved": "11.0.1",
++        "contentHash": "feMBVdqRSSusRELiA8eS5GTUUbo3nacQMsqlLteqQ1BLkHoW960jgcW8fSwYr483UWn2QL6cZfpp7FFqmvu1tw==",
+         "dependencies": {
+@@ -136,4 +136,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "yNdu/KHBHq1rCu0d6TwKWNL1SvomZB4c/S0l4XKF1PX0gOIlPfnGVeBg7sQ3dmgy5e3UA+JGidak3abyBdlYAQ==",
++        "resolved": "11.0.1",
++        "contentHash": "v392Ljqdp5GlxJocaEJ+h0md6vf/7aBhSAYki0rMXw4KzZDkhFT6QdVy8njfdrl8T5Xy48GDa0QB0UTgYYzG8g==",
+         "dependencies": {
+diff --git a/entry/packages.lock.json b/entry/packages.lock.json
+--- a/entry/packages.lock.json
++++ b/entry/packages.lock.json
+@@ -89,4 +89,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "Uw3pD0oeX6kNS+pa8U9VaqUh3tcdQeY/cUILF89zDLeYgvfat0pzIi9kjK1nkA9u+3R7ZtAY9GsU1cgqVS+u4A==",
++        "resolved": "11.0.1",
++        "contentHash": "Osa6UQkXbcAwUCKOUHQrIA+BhHp3y49IccCEE2ZYLwYbvdpPkIbrafd71Ry1psNLBz4pc729bbX1Gkrz/XVjFw==",
+         "dependencies": {
+@@ -121,4 +121,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "F3biHUDT5JWIKhEcZrRjKuYy7XGZOe3GOU2N6rSOQeZBx+Ko/PY7K+VaC3BwD+ofQ9k0MXIhEB7uqJSRkZAkQQ==",
++        "resolved": "11.0.1",
++        "contentHash": "feMBVdqRSSusRELiA8eS5GTUUbo3nacQMsqlLteqQ1BLkHoW960jgcW8fSwYr483UWn2QL6cZfpp7FFqmvu1tw==",
+         "dependencies": {
+@@ -169,4 +169,4 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "yNdu/KHBHq1rCu0d6TwKWNL1SvomZB4c/S0l4XKF1PX0gOIlPfnGVeBg7sQ3dmgy5e3UA+JGidak3abyBdlYAQ==",
++        "resolved": "11.0.1",
++        "contentHash": "v392Ljqdp5GlxJocaEJ+h0md6vf/7aBhSAYki0rMXw4KzZDkhFT6QdVy8njfdrl8T5Xy48GDa0QB0UTgYYzG8g==",
+         "dependencies": {
+@@ -179,11 +179,11 @@
+         "type": "Transitive",
+-        "resolved": "11.0.0",
+-        "contentHash": "hyLfq7fRYbq8m3ENGqgEYkqxLeLx2xmNMlf6UG1a7RQo9OsTsfm4Ch/E6O+A5vYQ2ThneLUn1CHF644lmH5QhA==",
+-        "dependencies": {
+-          "Microsoft.Bcl.AsyncInterfaces": "11.0.0",
+-          "System.Buffers": "4.6.1",
+-          "System.IO.Pipelines": "11.0.0",
++        "resolved": "11.0.1",
++        "contentHash": "kG6MwRvVAzYZyiGYddvC9vqL5FXJva0nGCW69oAsCmWh3zxipvz2QC78o+Z42wH8lSCI4E7vP4Hk9TvhcLmCwA==",
++        "dependencies": {
++          "Microsoft.Bcl.AsyncInterfaces": "11.0.1",
++          "System.Buffers": "4.6.1",
++          "System.IO.Pipelines": "11.0.1",
+           "System.Memory": "4.6.3",
+           "System.Runtime.CompilerServices.Unsafe": "6.1.2",
+-          "System.Text.Encodings.Web": "11.0.0",
++          "System.Text.Encodings.Web": "11.0.1",
+           "System.Threading.Tasks.Extensions": "4.6.3",
+@@ -209,3 +209,3 @@
+           "JsonSchema.Net": "[9.4.0, )",
+-          "System.Text.Json": "[11.0.0, )"
++          "System.Text.Json": "[11.0.1, )"
+         }

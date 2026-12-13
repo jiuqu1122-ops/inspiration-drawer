@@ -1,4 +1,5 @@
-import { isChatSvg } from '../attachments/chatLocalFileAttachments';
+import { isChatSvg, MAX_CHAT_ATTACHMENTS } from '../attachments/chatLocalFileAttachments';
+import { isChatFileImageCandidate, recoverChatFileImage } from '../attachments/chatFileImage';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import {
@@ -75,7 +76,8 @@ export async function readEarlierImageMessages(
   while (!window.complete) {
     const page = await readPage(cursor);
     const candidates = page.messages.filter(message => !known.has(message.id) && (
-      (message.role === 'user' && explicitlyResetsVisualContext(message.content)) || imageAttachments(message).length > 0
+      (message.role === 'user' && (explicitlyResetsVisualContext(message.content)
+        || message.attachments.some(isChatFileImageCandidate))) || imageAttachments(message).length > 0
     ));
     older = [...candidates, ...older];
     window = collectTurnImages([...older, ...recent]);
@@ -84,7 +86,47 @@ export async function readEarlierImageMessages(
     cursor = { beforeCreatedAt: page.nextBeforeCreatedAt, beforeId: page.nextBeforeId ?? undefined };
   }
   const sourceIds = new Set(window.images.map(image => image.messageId));
+  // Retain only the nearest candidate's metadata, never inspect its contents on page load.
+  for (let i = older.length - 1; i >= 0; i--) {
+    const message = older[i];
+    if (message.role !== 'user') continue;
+    if (message.attachments.some(isChatFileImageCandidate)) {
+      sourceIds.add(message.id);
+      break;
+    }
+    if (explicitlyResetsVisualContext(message.content)) break;
+  }
   return older.filter(message => sourceIds.has(message.id));
+}
+
+// A direct reference can cross text-only turns. A short continuation can only
+// use the immediately preceding user input. Never probe more than one group.
+export async function recoverReferencedFileImages(history: ChatMessage[], current: ChatMessage) {
+  const text = current.content.trim();
+  if (current.attachments.length || explicitlyResetsVisualContext(text)) return;
+  const reference = /(?:上[一面]?|刚才|之前|前面|我发|这|那|参考|按照|根据|对照).{0,12}(?:图|照片|截图|原稿)|(?:原图|参考图)|\b(?:previous|earlier|original|reference|uploaded|this|that)\s+(?:image|photo|picture)\b/i.test(text);
+  if (!reference && !/^(?:继续|接着|再来|重试|按上次|就按刚才|基于刚才|continue\b|try again\b)/i.test(text)
+      && !isShortVisualFollowup(text) && !isVisualRevisionFollowup(text)) return;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const message = history[i];
+    if (message.conversationId !== current.conversationId || message.id === current.id || message.createdAt > current.createdAt) continue;
+    if (message.role !== 'user') {
+      if (!reference && imageAttachments(message).length) return;
+      continue;
+    }
+    if (message.attachments.some(isChatFileImageCandidate)) {
+      const attachments = [...message.attachments];
+      let changed = false;
+      for (let j = 0; j < Math.min(attachments.length, MAX_CHAT_ATTACHMENTS); j++) {
+        const file = attachments[j];
+        if (file.messageId !== message.id || !isChatFileImageCandidate(file)) continue;
+        attachments[j] = await recoverChatFileImage(file);
+        changed ||= attachments[j] !== file;
+      }
+      return changed ? { ...message, attachments } : undefined;
+    }
+    if (!reference || explicitlyResetsVisualContext(message.content) || imageAttachments(message).length) return;
+  }
 }
 
 export const isHistoricalImageContinuation = (text: string) => {

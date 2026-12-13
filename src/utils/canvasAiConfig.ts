@@ -33,7 +33,7 @@ export const CANVAS_AI_NEW_API_MODELS_STORAGE_KEY = 'drawer_canvas_ai_new_api_mo
 export const CANVAS_AI_XAIS_MODELS_STORAGE_KEY = 'drawer_canvas_ai_xais_models';
 export const CANVAS_AI_MIKOTO_MODELS_STORAGE_KEY = 'drawer_canvas_ai_mikoto_models';
 export const CANVAS_AI_OUTPUT_FORMATS = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
-export const CANVAS_AI_IMAGE_RESOLUTIONS = ['1k', '2k', '4k'];
+export const CANVAS_AI_IMAGE_RESOLUTIONS = ['1k', '2k', '4k', '8k'];
 export const CANVAS_AI_VIDEO_RESOLUTIONS = ['480p', '720p', '1080p'];
 export const CANVAS_AI_VIDEO_DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4);
 export const CANVAS_AI_DEFAULT_OUTPUT_FORMAT = 'jpg';

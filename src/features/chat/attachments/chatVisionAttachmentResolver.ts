@@ -3,6 +3,7 @@ import type { ChatAttachment } from '../model/chatTypes';
 import { estimateDataUrlBytes, isChatReferenceObjectKey, MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 import { formatReferenceUploadError } from '../../referenceUploadError';
 import { isChatSvg } from './chatLocalFileAttachments';
+import { verifiedFileImage } from './chatFileImage';
 
 export const CHAT_VISION_UPLOAD_CONCURRENCY = 2;
 
@@ -94,7 +95,10 @@ export const createChatVisionAttachmentResolver = (options: {
       const localSource = remote
         ? await invokeCommand('cache_web_image', { url: source, name: svg ? 'chat-reference.svg' : 'chat-reference' })
         : source;
-      const prepared = await invokeCommand('prepare_chat_vision_image', { source: localSource, ...(svg ? { svg: true } : {}) }) as PreparedVisionImage;
+      const fileImage = verifiedFileImage(attachment);
+      const prepared = await invokeCommand('prepare_chat_vision_image', {
+        source: localSource, ...(svg ? { svg: true } : {}), ...(fileImage && { fileImage }),
+      }) as PreparedVisionImage;
       failureStage = 'upload';
       try {
         const uploaded = await invokeCommand('upload_wallet_reference_images', {
@@ -139,7 +143,7 @@ export const createChatVisionAttachmentResolver = (options: {
   };
 
   const resolve = (attachment: ChatAttachment) => {
-    const fallback = canvasFallbackSource(attachment);
+    const fallback = verifiedFileImage(attachment) ? '' : canvasFallbackSource(attachment);
     const source = attachment.path.trim();
     const key = `${attachment.id}\u0000${source}\u0000${fallback}`;
     const existing = cache.get(key);

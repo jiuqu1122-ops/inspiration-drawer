@@ -13,6 +13,24 @@ const render = (format: string, props: Partial<ChatGeneratedFile> = {}, onPrevie
     onPreview={onPreview} onPreviewDocument={onPreviewDocument} />);
 
 describe('生成文件交付行', () => {
+  it('preserves native arbitrary file metadata and shows playback only for declared local media', () => {
+    for (const [name, mediaType, tag] of [['record.wav','audio/wav','audio'],['movie.mp4','video/mp4','video']] as const) {
+      const call = { toolName:'present',status:'completed',resultJson:JSON.stringify({ source:'dsh-native',nativeTool:'present',
+        files:[{path:`E:/delivered/${name}`,name,mediaType,bytes:2048}] }) } as ChatToolCall;
+      const [file] = getGeneratedFilesFromToolCall(call);
+      expect(file).toMatchObject({name,mimeType:mediaType,size:2048});
+      const html = renderToStaticMarkup(<ChatGeneratedFileCard file={file} conversationId="owner" />);
+      expect(html).toContain(`<${tag}`); expect(html).toContain('controls=""'); expect(html).toContain('preload="none"');
+      expect(html).toContain(`asset:E:/delivered/${name}`); expect(html).not.toContain('autoplay');
+      expect(html).toContain('更多文件操作');
+    }
+    expect(render('mp4',{mimeType:'application/octet-stream'})).not.toContain('<video');
+    expect(render('wav',{mimeType:'audio/wav',path:'https://external.example/track.wav'})).not.toContain('<audio');
+    expect(render('wav',{mimeType:'audio/wav',path:'\\\\external-host\\share\\track.wav'})).not.toContain('<audio');
+    expect(render('wav',{mimeType:'audio/wav',path:'//external-host/share/track.wav'})).not.toContain('<audio');
+    expect(render('vendor-format')).toContain('VENDOR-FORMAT');
+    expect(render('zip')).toContain('ZIP 压缩包');
+  });
   it('显示两个版本的独立 GLB 附件和静态封面，保留原文件操作', () => {
     const messages = [1, 2].map(revision => {
       const dir = 'C:/generated/plate/' + revision;

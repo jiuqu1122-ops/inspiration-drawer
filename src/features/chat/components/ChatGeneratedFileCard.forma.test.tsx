@@ -5,7 +5,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import { ChatHistoryPopover } from './ChatHistoryOverlays';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset:${path}` }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ save: vi.fn() }));
 
 // Exercise the card's event handlers in the Node runner. Only the popover anchor needs a DOM ref.
@@ -44,7 +44,7 @@ function card(props: ComponentProps<typeof ChatGeneratedFileCard>) {
     button.onClick();
     return popover().items.find(item => item.label === '另存为…')!;
   };
-  return { openSave, popover, more, feedback: (role: string) => render().find(node => node.props.role === role)?.props.children };
+  return { render, openSave, popover, more, feedback: (role: string) => render().find(node => node.props.role === role)?.props.children };
 }
 
 beforeEach(() => { hooks.slots = []; vi.resetAllMocks(); });
@@ -92,3 +92,27 @@ it.each([{ file: { ...file, modelId: undefined }, conversationId: 'owner' }])(
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledExactlyOnceWith('chat_copy_generated_file',
       { conversationId: 'owner', sourcePath: file.path, destinationPath: 'D:/copy.glb' }));
   });
+
+it('retains Save As after a local audio codec fails and does not launch a file on playback error', async () => {
+  const audio = {id:'audio',name:'record.wav',format:'wav',mimeType:'audio/wav',path:'E:/delivered/record.wav'};
+  const ui = card({file:audio,conversationId:'owner'});
+  const player = ui.render().find(node=>node.type==='audio')!.props as {onError:()=>void;autoPlay?:boolean};
+  expect(player.autoPlay).not.toBe(true);
+  player.onError();
+  expect(ui.render().some(node=>node.type==='audio')).toBe(false);
+  expect(ui.feedback('status')).toContain('可另存后用播放器打开');
+  expect(invoke).not.toHaveBeenCalled();
+  vi.mocked(save).mockResolvedValueOnce('D:/copy.wav');
+  ui.openSave().action();
+  await vi.waitFor(()=>expect(invoke).toHaveBeenCalledExactlyOnceWith('chat_copy_generated_file',{
+    conversationId:'owner',sourcePath:audio.path,destinationPath:'D:/copy.wav',
+  }));
+});
+
+it.each(['Dockerfile','.gitkeep'])('saves %s without forcing an artificial suffix', async name => {
+  const ui = card({file:{id:'plain',name,format:'',path:`E:/delivery/${name}`},conversationId:'owner'});
+  vi.mocked(save).mockResolvedValueOnce(null);
+  ui.openSave().action();
+  await vi.waitFor(()=>expect(save).toHaveBeenCalledExactlyOnceWith({defaultPath:name}));
+  expect(invoke).not.toHaveBeenCalled();
+});

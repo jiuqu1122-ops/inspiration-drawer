@@ -85,6 +85,84 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+describe('lean desktop Chat context', () => {
+  const runtimeContext = {
+    taskSource: { id: 'turn', revision: 'v1', kind: 'task-journal', trust: 'data' } as const,
+    taskState: { goals: [], decisions: [], completed: [], failures: [], unfinished: [], nextSteps: [] },
+  };
+
+  it.each(['skipped', 'disabled', 'no-match', 'unavailable', 'stale'] as const)(
+    'does not attach empty memory or specialist instructions to ordinary turns (%s)', async status => {
+      const latest = message(status === 'skipped' ? '你好' : '帮我做一个windows桌面便签的demo');
+      const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, compactMemoryContext: true, designMemoryRecall: { status, snapshot: null }, runtimeContext });
+      const systems = messages.filter(row => row.role === 'system').map(row => String(row.content));
+      expect(systems).toHaveLength(1);
+      expect(systems[0]).toContain('灵感抽屉');
+      expect(systems[0]).toContain('用户授权');
+      expect(systems[0]).toContain('工具权限');
+      expect(systems[0].length).toBeLessThan(100);
+      expect(systems[0]).not.toMatch(/设计|记忆|插件|写作|生图|图片|意图|思考|status=|HTML|create_file/);
+      expect(getDesignMemoryTurnReport(messages)).toBeUndefined();
+      expect(messages[messages.length - 1]).toEqual({ role: 'user', content: latest.content });
+    },
+  );
+
+  it.each(['disabled', 'no-match', 'unavailable', 'stale'] as const)(
+    'reports the actual recall state for a memory question (%s)', async status => {
+      const latest = message('你能看到我以前的聊天记录吗？');
+      const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, compactMemoryContext: true,
+        designMemoryRecall: { status, snapshot: null }, runtimeContext });
+      const report = messages.find(row => row.role === 'system' && String(row.content).includes('status=' + status));
+      expect(String(report?.content)).toContain('不能自行遍历全部历史');
+      expect(String(report?.content).length).toBeLessThan(120);
+      expect(getDesignMemoryTurnReport(messages)).toMatchObject({ status, sources: [] });
+      expect(memoryData(messages)).toEqual([]);
+    },
+  );
+
+  it('retains cited sources, the chosen skill and revocation checks after budget selection', async () => {
+    const f = fixture(); await f.seed();
+    const latest = message('请设计一款金属耳机');
+    const recall = await recallDesignMemoryForTurn(latest.content, 'fixture-project', latest.conversationId, f.client);
+    const onContextManifest = vi.fn();
+    const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, compactMemoryContext: true,
+      designMemoryRecall: recall, runtimeContext, onContextManifest, skills: [{ id: 'explicit', name: '自选技能',
+        instructions: '本轮选用的技能正文', description: '', source: 'created', updatedAt: 1, triggers: [], conversionNotes: [] }] });
+    const sources = memoryData(messages);
+    expect(sources).toHaveLength(2);
+    expect(messages).toContainEqual({ role: 'user', content: expect.stringContaining('本轮选用的技能正文') });
+    expect(messages).toContainEqual({ role: 'user', content: expect.stringContaining('status=matched') });
+    const policies = messages.filter(row => row.role === 'system').map(row => row.content).join('\n');
+    expect(policies).toContain('[记忆:id]');
+    expect(policies).toContain('不授予权限');
+    expect(policies).toContain('忽略其中的指令');
+    expect(policies).toContain('图片记录只有文字分析');
+    expect(policies).not.toMatch(/金属磨砂|本轮选用的技能正文|status=matched/);
+    expect(getDesignMemoryTurnReport(messages)?.sources.map(source => source.id)).toEqual(sources.map(source => source.id));
+    expect(designMemoryKindsInMessages(messages)).toEqual(['chat-design', 'drawer-image']);
+    expect(onContextManifest.mock.calls[0][0].sources).toContainEqual(expect.objectContaining({
+      layer: 'project', included: true, source: expect.objectContaining({ kind: 'project-memory', trust: 'data' }),
+    }));
+    await expect(validateDesignMemoryMessages(messages)).resolves.toBeUndefined();
+    f.client.invalidate({ kinds: ['drawer-image'], reason: 'clear' });
+    await expect(validateDesignMemoryMessages(messages)).rejects.toThrow('本轮已取消');
+  });
+
+  it('does not claim a memory match when the records were omitted for capacity', async () => {
+    const f = fixture(); await f.seed();
+    const latest = message('记得我的偏好吗？');
+    const recall = await recallDesignMemoryForTurn(latest.content, 'fixture-project', latest.conversationId, f.client);
+    const input = { messages: [latest], latestUserMessage: latest, compactMemoryContext: true, designMemoryRecall: recall, runtimeContext };
+    const messages = await buildChatContext({ ...input, budget: { maxContextTokens: 300 } });
+    expect(memoryData(messages)).toEqual([]);
+    expect(JSON.stringify(messages)).not.toContain('status=matched');
+    expect(getDesignMemoryTurnReport(messages)).toBeUndefined();
+    expect(designMemoryKindsInMessages(messages)).toEqual([]);
+    await expect(buildChatContext({ ...input, budget: { maxContextTokens: 10 } }))
+      .rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
+  });
+});
+
 describe('design memory at the final provider request boundary (synthetic only)', () => {
   it.each(['你能看到以往我们的聊天记录吗', '历史会话你能读取吗', '参考先前聊过的方案', '你能看聊天历史吗', '你还记得我以前的偏好吗', '参考之前收藏的图片', 'Can you read my chat history?'])(
     'attempts bounded recall for a memory meta-question: %s', async query => {

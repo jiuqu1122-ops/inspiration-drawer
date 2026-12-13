@@ -1,6 +1,7 @@
 import { parseChatToolResult, type ChatMessage, type ChatSummary } from '../model/chatTypes';
 import { readChatSearchResultItem } from '../tools/chatToolResult';
 import { estimateChatTokens } from './chatContextBudget';
+import { hasInterruptedWork } from './chatWorkArchive';
 
 type SearchSource = NonNullable<ChatSummary['interruptedSearchSources']>[number];
 
@@ -42,5 +43,5 @@ export const searchArchiveText = (sources: SearchSource[], tokenBudget: number) 
 
 export const isChatSummaryTurn = (message: ChatMessage) => (
   message.status === 'completed' ? message.role === 'user' || message.role === 'assistant'
-    : interruptedSearchSources(message).length > 0
+    : interruptedSearchSources(message).length > 0 || hasInterruptedWork(message)
 );

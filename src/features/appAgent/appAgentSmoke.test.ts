@@ -5,8 +5,8 @@ import { evaluateLegacyActionPermission } from './commands/permissionGate';
 import { resolveWorkflowInputs } from './commands/workflowInputResolver';
 import { buildAppAgentContext } from './context/appAgentContextBuilder';
 import { buildWorkflowDraftFromUserRequest, convertWorkflowDraftToDefinition, detectWorkflowDraftUpdateIntent } from './kernel/appAgentKernel';
-import { prepareAppAgentTurn } from './runtime/useAppAgentRuntime';
-import { selectAppAgentSkills } from './skills/skillRegistry';
+import { prepareAppAgentTurn } from './testSupport/legacyAppAgentTurn';
+import { selectAppAgentSkills } from './testSupport/legacySkillRegistry';
 import { extractCreativeBrief } from './skills/creativeProductDesignSkill';
 import { detectWorkflowTemplate, parseWorkflowBuilderIntent } from './skills/workflowBuilderSkill';
 import type { WorkflowOutputSpec, WorkflowRecipeDraft } from './workflows/workflowRecipeTypes';
@@ -912,6 +912,18 @@ export function runTemplateRoutingSmokeTests() {
     'Template-A: detail page draft should NOT include premium_mood');
 
   const detailRatioReq = '设计一个详情页工作流，要求9比16的比例';
+  for (const alias of ['Nano Banana 3', 'Gemini-Nano-Banana-3', 'banana3', '香蕉3']) {
+    const request = `设计一个详情页工作流，用${alias}制作8K超高清产品图`;
+    const turn = prepareAppAgentTurn({ userText: request, context: ctx });
+    const draft = getWorkflowDraftAction(turn.deterministicLegacyActions)?.arguments.workflowDraft as WorkflowRecipeDraft;
+    assert(draft?.outputs.length > 0 && draft.outputs.every(output => output.model === 'nano-banana-3' && output.resolution === '8K'),
+      'Banana 3 workflow drafts must retain the requested model and resolution for ' + alias);
+    const definition = convertWorkflowDraftToDefinition(draft, ['product-image-node'], request, 'workflow_module');
+    const steps = (definition.steps as Array<{ type: string; model?: string; resolution?: string }>).filter(step => step.type === 'image_generator');
+    assert(steps.length > 0 && steps.every(step => step.model === 'nano-banana-3' && step.resolution === '8K'), 'saved workflow must retain each generator target');
+    const edit = detectWorkflowDraftUpdateIntent('改成4K', draft);
+    assert(edit.outputSpec?.model === 'nano-banana-3' && edit.outputSpec.resolution === '4K', 'resolution-only edits must retain Banana 3');
+  }
   const detailRatioTurn = prepareAppAgentTurn({ userText: detailRatioReq, context: ctx });
   const detailRatioDraft = getWorkflowDraftAction(detailRatioTurn.deterministicLegacyActions)
     ?.arguments.workflowDraft as WorkflowRecipeDraft | undefined;

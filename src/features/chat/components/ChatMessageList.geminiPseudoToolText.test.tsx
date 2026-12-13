@@ -32,10 +32,24 @@ describe('historical assistant message display', () => {
     const html = render(message('u', 'user', '查一下上海设计展的日期'), assistant);
     expect(html).not.toContain('default_api');
     expect(html).toContain('请确认展会年份。');
-    expect(html).toContain('正在核对展期。');
+    expect(html).not.toContain('正在核对展期。');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('chat-message__progress');
+    // A running receipt opens the real trace by default. The same saved stage
+    // still passes through ChatMessage's display-copy sanitization when shown.
+    const expanded = render(message('u', 'user', '查一下上海设计展的日期'), { ...assistant, status: 'streaming',
+      toolCalls: [{ ...receipt('web_search', {}), status: 'running' }] });
+    expect(expanded).toContain('aria-expanded="true"');
+    expect(expanded).toContain('class="chat-trace__phase"');
+    expect(expanded.match(/正在核对展期。/g)).toHaveLength(1);
+    expect(expanded).not.toContain('default_api');
+    expect(expanded).not.toContain('chat-message__progress');
     expect(html).toContain('重新生成');
     expect(assistant.content).toContain(call);
     expect(assistant.thinkingSteps?.[0].detail).toContain(call);
+    expect(assistant.toolCalls).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
   });
 
   it('keeps a quoted user message and its API example, then filters the next turn independently', () => {

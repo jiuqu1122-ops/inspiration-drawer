@@ -211,10 +211,14 @@ window.__ModuleLoader__.load({
       let active = true;
       let pending = false;
       let lastReport = '';
+      let publishing;
       const publish = () => {
         if (!active || pending) return;
         pending = true;
         queueMicrotask(async () => {
+          const controller = new AbortController();
+          publishing = controller;
+          const deadline = setTimeout(() => controller.abort(), 4_000);
           try {
             if (!active) return;
             const mainKeys = new Set(ctx.slots.entries('main').map(entry => entry.options.key));
@@ -232,11 +236,16 @@ window.__ModuleLoader__.load({
             if (report !== lastReport) {
               const response = await fetch('/drawer-plugin-catalog', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: report,
+                signal: controller.signal,
               });
               if (response.ok) lastReport = report;
             }
           } catch { /* The next report retries when the host becomes available. */ }
-          finally { pending = false; }
+          finally {
+            clearTimeout(deadline);
+            if (publishing === controller) publishing = undefined;
+            pending = false;
+          }
         });
       };
       const select = event => {
@@ -286,6 +295,7 @@ window.__ModuleLoader__.load({
         publish();
         return () => {
           active = false;
+          publishing?.abort();
           clearInterval(timer);
           off.forEach(unsubscribe => unsubscribe());
           window.removeEventListener('drawer-plugin-select', select);

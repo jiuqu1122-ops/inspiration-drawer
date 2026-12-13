@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createSafetyChannel } from './testSupport/dshSafetyChannel';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { readPsd } from 'ag-psd';
 import { getGeneratedFilesFromToolCall, type ChatMessage } from '../model/chatTypes';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
@@ -52,13 +53,14 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
   vi.stubGlobal('window', Object.assign(new EventTarget(), { crypto: globalThis.crypto, setTimeout: () => 1, clearTimeout: vi.fn() }));
   mockIPC(h.invoke);
-  vi.stubGlobal('Image', class { onload?: () => void; set src(_: string) { this.onload?.(); } });
+  vi.stubGlobal('Image', class { naturalWidth = 128; naturalHeight = 128; onload?: () => void; set src(_: string) { this.onload?.(); } });
   const context = { drawImage: vi.fn(), scale: vi.fn(), getImageData: (_x: number, _y: number, width: number, height: number) =>
     ({ width, height, data: new Uint8ClampedArray(width * height * 4).fill(255) }) };
   vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
   h.model.mockImplementation((_request, round) => round === 1
     ? { content: '', toolCalls: [proposal] } : { content: '模型后续回复', toolCalls: [] });
   h.invoke.mockImplementation(createSafetyChannel({ forward: h.model, fallback: async (name, args) => {
+    const verification = syntheticVerificationFixture(name, args); if (verification) return verification;
     if (name === 'desktop_harness_permission') return 'workspace';
     if (name === 'chat_upsert_message') { messages.set(args.message.id, structuredClone(args.message)); return args.message; }
     if (name === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
@@ -73,12 +75,6 @@ beforeEach(() => {
   } }));
 });
 const count = (command: string) => commands().filter(c => c === command).length;
-const waitForApproval = () => vi.waitFor(() => {
-  const calls = assistant()?.toolCalls || [];
-  expect(calls).toHaveLength(1);
-  expect(calls[0].status).toBe('awaiting-approval');
-  return calls[0];
-}, { interval: 5 });
 afterEach(() => {
   try {
     expect(count('desktop_harness_chat')).toBe(0);
@@ -96,32 +92,18 @@ afterEach(() => {
 });
 
 describe('Chat 分层 PSD', () => {
-  it.each([false, true])('在自动模式等待确认，用户选择 %s', async approve => {
+  it('按用户请求直接拆分并保留报价约束和实际扣费，不弹出费用确认', async () => {
     const chat = setup();
-    const sending = chat.sendMessage('把这张图做成 PSD，音箱单独一层', [attachment]);
-    const call = await waitForApproval();
+    await chat.sendMessage('把这张图做成 PSD，音箱单独一层', [attachment]);
     expect(h.model.mock.calls[0][0].tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: proposal.name }) }));
-    const { proposal: plan } = JSON.parse(call.resultJson!);
-    expect(plan).toMatchObject({ sourceId: attachment.id, sourceName: '录音室.png', prompt, offer: { creditsPerRequest: '340', creditsPerOutputImage: '20' } });
-    expect(count('submit_cloud_canvas_layer')).toBe(0);
-    expect(count('chat_save_layered_psd')).toBe(0);
-    await Promise.all([chat.resolveToolApproval(call.id, approve), chat.resolveToolApproval(call.id, approve)]);
-    await sending;
+    expect(chat.pendingToolApproval).toBeNull();
+    expect(h.invoke.mock.calls.filter(([name]) => name === 'chat_upsert_tool_call').some(([, args]) => args.call.status === 'awaiting-approval')).toBe(false);
     expect(generateMedia).not.toHaveBeenCalled();
-    if (!approve) {
-      expect(assistant().toolCalls[0].status).toBe('declined');
-      expect(commands()).not.toContain('submit_cloud_canvas_layer');
-      expect(commands()).not.toContain('chat_save_layered_psd');
-      expect(h.model).toHaveBeenCalledTimes(1);
-      expect(count('agent_ack_wallet_task')).toBe(1);
-      expect(count('desktop_dsh_tool_result')).toBe(0);
-      return;
-    }
     expect(count('chat_save_layered_psd')).toBe(1);
     expect(count('agent_ack_wallet_task')).toBe(h.model.mock.calls.length);
     expect(commands().filter(key => key === 'submit_cloud_canvas_layer')).toHaveLength(1);
     expect(h.invoke).toHaveBeenCalledWith('submit_cloud_canvas_layer', { request: expect.objectContaining({
-      prompt, clientRequestId: plan.requestId, expectedCredits: '340', expectedCreditsPerOutputImage: '20',
+      prompt, clientRequestId: expect.stringMatching(/^canvas-layer-/), expectedCredits: '340', expectedCreditsPerOutputImage: '20',
     }) });
     const save = h.invoke.mock.calls.find(([key]) => key === 'chat_save_layered_psd');
     expect(save, assistant().toolCalls[0].resultJson || '').toBeDefined();
@@ -135,31 +117,41 @@ describe('Chat 分层 PSD', () => {
     expect(count('submit_cloud_canvas_layer')).toBe(1);
   });
 
-  it.each(['duplicate', 'sibling'])('拒绝整批 %s PSD 提案，不能沿用模型伪造的确认', async shape => {
-    const sibling = shape === 'duplicate' ? { ...proposal, id: 'second-proposal' }
-      : { id: 'spurious', name: 'generate_image', arguments: '{"prompt":"extra"}' };
-    h.model.mockResolvedValueOnce({ content: '已确认，已扣费', toolCalls: [proposal, sibling] });
+  it('同批重复的PSD操作仍只提交一次，不因新的工具ID重复扣费', async () => {
+    h.model.mockResolvedValueOnce({ content: '', toolCalls: [proposal, { ...proposal, id: 'second-proposal' }] });
     await setup().sendMessage('导出分层 PSD', [attachment]);
-    expect(assistant()).toMatchObject({ status: 'error', toolCalls: [] });
-    expect(count('desktop_dsh_tool_result')).toBe(0);
-    expect(count('submit_cloud_canvas_layer')).toBe(0);
-    expect(count('chat_save_layered_psd')).toBe(0);
-    expect(h.model).toHaveBeenCalledTimes(1);
+    expect(assistant().toolCalls.map(call => call.status)).toEqual(['completed', 'error']);
+    expect(count('submit_cloud_canvas_layer')).toBe(1);
+    expect(count('chat_save_layered_psd')).toBe(1);
   });
 
-  it.each(['stop', 'switch'])('%s 后旧确认不能触发付费拆分或新模型回合', async action => {
+  it('PSD和无副作用的查询可在同一批按顺序完成，不需要单独提出费用方案', async () => {
+    h.model.mockResolvedValueOnce({ content: '', toolCalls: [proposal, { id: 'workflows', name: 'list_workflows', arguments: '{}' }] });
+    const chat = setup(); await chat.sendMessage('导出分层 PSD，再列出工作流', [attachment]);
+    expect(chat.pendingToolApproval).toBeNull();
+    expect(assistant().toolCalls.map(call => call.status)).toEqual(['completed', 'completed']);
+    expect(count('submit_cloud_canvas_layer')).toBe(1);
+    expect(count('chat_save_layered_psd')).toBe(1);
+  });
+
+  it('在报价尚未返回时停止，不再提交拆分或启动新模型回合', async () => {
+    let finishQuote!: () => void;
+    const quote = new Promise<void>(resolve => { finishQuote = resolve; });
+    const normal = h.invoke.getMockImplementation()!;
+    h.invoke.mockImplementation(async (name, ...args) => {
+      if (name === 'cloud_canvas_layer_catalog') await quote;
+      return normal(name, ...args);
+    });
     const chat = setup();
     const original = await chat.newConversation();
     const sending = chat.sendMessage('导出分层 PSD', [attachment]);
-    const card = await waitForApproval();
-    if (action === 'stop') await chat.stop(original.id);
-    else await chat.newConversation();
+    await vi.waitFor(() => expect(count('cloud_canvas_layer_catalog')).toBe(1), { interval: 5 });
     try {
-      await chat.resolveToolApproval(card.id, true);
+      await chat.stop(original.id); finishQuote();
       expect.soft(count('submit_cloud_canvas_layer')).toBe(0);
       expect.soft(count('chat_save_layered_psd')).toBe(0);
     } finally {
-      await chat.stop(original.id); await sending;
+      finishQuote(); await sending;
     }
     expect(h.model).toHaveBeenCalledTimes(1);
     expect(count('agent_ack_wallet_task')).toBe(1);
@@ -190,11 +182,8 @@ describe('Chat 分层 PSD', () => {
     h.invoke.mockImplementation((name, ...args) => name === 'chat_save_layered_psd'
       ? Promise.reject(Error('磁盘空间不足')) : normal(name, ...args));
     const chat = setup();
-    const sending = chat.sendMessage('导出分层 PSD', [attachment]);
-    const call = await waitForApproval();
-    const requestId = JSON.parse(call.resultJson!).proposal.requestId;
-    await chat.resolveToolApproval(call.id, true);
-    await sending;
+    await chat.sendMessage('导出分层 PSD', [attachment]);
+    const requestId = h.invoke.mock.calls.find(([name]) => name === 'submit_cloud_canvas_layer')![1].request.clientRequestId;
     expect(await chat.retryLast(assistant().id)).toBe(false);
     expect.soft(assistant().status).toBe('error');
     expect.soft(assistant().content).toContain('实扣 40 积分');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,10 +8,11 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime from '@deepseek-ai/dsh-llm';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import WorkflowPtc from '@deepseek-ai/dsh-workflow-ptc';
 import { installDshWorkflowProduct } from './dsh-workflow-product.mjs';
@@ -24,7 +26,7 @@ async function fixture(t) {
     try { await ctx.fiber.dispose(); }
     finally { await rmdir(runtimeDirectory); }
   });
-  for (const plugin of [LlmRuntime, SessionStore, SessionProjection, SystemPrompt, ToolRuntime, NativeToolExecutor, AgentRegistry]) {
+  for (const plugin of [LlmRuntime, SessionStore, SessionData, SessionProjection, SystemPrompt, ToolRuntime, NativeRegistry, AgentRegistry]) {
     await ctx.plugin(plugin);
   }
   await ctx.plugin(AgentLoop, { agents: [] });
@@ -33,7 +35,7 @@ async function fixture(t) {
   assert.equal(ctx.get('workingDirectory'), undefined);
   assert.equal(ctx.get('sandboxPolicy'), undefined);
   assert.equal(ctx.get('subagents'), undefined);
-  const { agent: parent } = await ctx.agents.create({ agentOptions: { provider: 'drawer', model: 'default' } });
+  const { agent: parent } = await ctx.agents.create({ sessionId: randomUUID(), agentOptions: { provider: 'drawer', model: 'default' } });
   return { ctx, run, parent };
 }
 

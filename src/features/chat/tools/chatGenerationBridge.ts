@@ -13,6 +13,7 @@ type GeneratorRunOptions = {
   showResultToast: boolean;
   clientRequestId: string;
   preferLocalImageOutputs: boolean;
+  preferLocalMediaOutputs: boolean;
 };
 
 export const runChatMediaGeneration = async (input: {
@@ -111,6 +112,7 @@ export const runChatMediaGeneration = async (input: {
     showResultToast: false,
     clientRequestId: createChatId(`chat-${mediaType}`),
     preferLocalImageOutputs: mediaType === 'image',
+    preferLocalMediaOutputs: mediaType === 'video',
   });
   if (outputs.length === 0) {
     if (mediaType === 'video' && latestTarget.ai?.status === 'error') {

@@ -1,0 +1,127 @@
+import { Context } from '@deepseek-ai/cordis';
+import { createHash } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import * as ToolFs from '@deepseek-ai/dsh-tool-fs';
+import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh';
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local';
+import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs';
+import * as Dependencies from '@deepseek-ai/dsh-tool-workspace-dependencies';
+import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox';
+import Subprocess from '@deepseek-ai/dsh-subprocess-local';
+import Sandbox from '@deepseek-ai/dsh-sandbox-local';
+import { SandboxPwshExecutor } from '@deepseek-ai/dsh-pwsh-sandbox';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjection from '@deepseek-ai/dsh-session-projection';
+import * as ShellEnv from '@deepseek-ai/dsh-shell-env';
+
+import { commandNames } from './features/authoring-jobs.mjs';
+export { commandNames };
+export const authoringNames = Object.freeze(['load_workspace_dependencies', 'read', 'write', 'edit', ...commandNames]);
+const modes = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+// ToolJobs exposes completed for every normal process exit, including nonzero.
+// Preserve its lifecycle status and supply the registry's actual exit code.
+// Do not echo megabytes of earlier inline scripts on every status check.
+function commandJob(job, jobs) {
+  const label = job.label.length <= 240 ? job.label : job.label.slice(0, 239).toWellFormed() + '…';
+  const exitCode = job.status === 'completed' ? jobs.get(job.id).exitCode : undefined;
+  return { ...job, label, ...(Number.isInteger(exitCode) && { exitCode }) };
+}
+const beneath = (root, file) => { const rel = relative(root, file); return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)); };
+
+// Use only the file tool's own static SDK guidance. Assembling the whole session
+// prompt here would also pick up unrelated tools and runtime context.
+function fileDescription({ name, description, guidance }, sandboxMode) {
+  if (!['read', 'write', 'edit'].includes(name) || (sandboxMode === 'read-only' && name !== 'read')
+    || guidance?.order !== `TOOL_${name.toUpperCase()}`
+    || (guidance.section !== undefined && guidance.section !== `tool:${name}`)
+    || typeof guidance.text !== 'string' || !guidance.text) return description;
+  const combined = `${description} ${guidance.text}`;
+  // search_tools previews the first 240 characters. Never advertise a partial instruction.
+  return combined.length <= 240 ? combined : description;
+}
+
+// File tools are deliberately narrower than the SDK's general-purpose local provider.
+// Native chooses the workspace; model paths cannot read another account's journal or secrets.
+async function checkedPath(root, input) {
+  if (typeof input !== 'string' || !input || input.includes('\0') || input.length > 4096) throw new Error('Invalid workspace path.');
+  const absolute = resolve(root, input);
+  if (!beneath(root, absolute)) throw new Error('File path is outside the bound workspace.');
+  const tail = relative(root, absolute).split(sep).filter(Boolean);
+  let current = root;
+  for (const part of tail) {
+    if (/[:\u0000-\u001f]/u.test(part)) throw new Error('Invalid workspace path.');
+    current = join(current, part);
+    try {
+      const entry = await lstat(current);
+      if (entry.isSymbolicLink() || (!entry.isDirectory() && (!entry.isFile() || entry.nlink !== 1))) throw new Error('Linked workspace paths are unavailable.');
+      if (!beneath(root, await realpath(current))) throw new Error('Workspace path redirects outside its scope.');
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return absolute;
+}
+
+/** Compose the actual alpha.4 file/Pwsh/dependency plugins; no template writer or host Python fallback. */
+export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessionKey = '' }) {
+  if (!modes.has(sandboxMode)) throw new Error('Native authoring requires a trusted sandbox mode.');
+  if (typeof primaryRuntime !== 'string' || !isAbsolute(primaryRuntime)) throw new Error('Bundled primary runtime is unavailable.');
+  const workspace = await realpath(root);
+  const ctx = new Context();
+  const definitions = new Map();
+  const policy = Object.freeze({ mode: sandboxMode, workspaceRoot: workspace,
+    sessionId: `drawer-authoring-${createHash('sha256').update(JSON.stringify([workspace, sessionKey])).digest('hex')}` });
+  ctx.provide('sandboxPolicy', { defaultMode: sandboxMode, resolve: () => policy });
+  ctx.provide('workingDirectory', { get: () => workspace, ensure: async () => workspace, environment: () => undefined });
+  ctx.provide('tools', { register(tool) { definitions.set(tool.name, tool); return () => definitions.delete(tool.name); } });
+  try {
+    await ctx.plugin(SessionData);
+    await ctx.plugin(SessionProjection);
+    await ctx.plugin(SystemPrompt);
+    await ctx.plugin(SandboxedFileSystem, { cwd: workspace });
+    const fs = ctx.fs;
+    const originalResolve = fs.resolve.bind(fs);
+    fs.resolve = async (input, options) => originalResolve(await checkedPath(workspace, input), { ...options, cwd: workspace });
+    const originalLstat = fs.lstat.bind(fs);
+    fs.lstat = async (input, options, signal) => originalLstat(await checkedPath(workspace, input), { ...options, cwd: workspace }, signal);
+    await ctx.plugin(ToolFs, { read: true, write: true, edit: true, readImage: false, applyPatch: false,
+      readLimit: 200, readMaxLineLength: 2000, readMaxBytes: 32000, readStreamMinSize: 1024 * 1024 });
+    await ctx.plugin(Subprocess);
+    await ctx.plugin(Sandbox);
+    await ctx.plugin(SandboxPwshExecutor, { cwd: workspace, timeoutMs: 45_000, maxTimeoutMs: 600_000,
+      maxOutputBytes: 32_000, maxSpillBytes: 32_000 });
+    await ctx.plugin(ShellEnv, { dshHome: join(dirname(workspace), 'authoring-home') });
+    await ctx.plugin(LocalJobRegistry, { retainBytes: 32_000, settledRetainBytes: 16_000 });
+    await ctx.plugin(ToolJobs, { completionDelivery: 'quiet' });
+    await ctx.plugin(ToolPwsh, { enableRunInBackground: true, promoteOnTimeout: true });
+    await ctx.plugin(Dependencies, { source: primaryRuntime });
+    const selected = new Map();
+    for (const name of authoringNames) {
+      const actual = definitions.get(name === 'run_command' ? 'pwsh' : name);
+      if (!actual) throw new Error(`Official authoring tool failed to register: ${name} (${[...definitions.keys()].join(',')})`);
+      const tool = { ...actual, name, description: fileDescription(actual, sandboxMode), parameters: structuredClone(actual.parameters) };
+      // Native owns permission changes. Never advertise a second model-controlled escalation channel.
+      delete tool.parameters.properties?.sandbox_permissions;
+      delete tool.parameters.properties?.justification;
+      selected.set(name, tool);
+    }
+    return {
+      tools: selected,
+      jobs: ctx.jobs,
+      async execute(name, args, execution) {
+        if (args.sandbox_permissions !== undefined || args.justification !== undefined) {
+          throw new Error('Native permissions cannot be overridden by tool arguments.');
+        }
+        if (commandNames.includes(name) && sandboxMode === 'read-only') throw new Error('Native file policy is read-only.');
+        if (name === 'run_command' && args.workdir !== undefined) args = { ...args, workdir: await checkedPath(workspace, args.workdir) };
+        execution.signal.throwIfAborted();
+        const result = await selected.get(name).execute(args, { ...execution, agent: undefined });
+        // Rust adds the native receipt binding to object results only.
+        if (name === 'job_list') return { jobs: result.map(job => commandJob(job, ctx.jobs)) };
+        if (name === 'job_output' || name === 'job_kill') return { ...result, job: commandJob(result.job, ctx.jobs) };
+        return result;
+      },
+      dispose: () => ctx.fiber.dispose(),
+    };
+  } catch (error) { await ctx.fiber.dispose(); throw error; }
+}

@@ -1,6 +1,7 @@
 import type { BufferItem, FloatingNoteSnapshot } from '../types';
 import type { CanvasPersistedState } from '../types/canvasRuntime';
 import { clamp } from '../features/common';
+import { restoreCanvasNodeLists } from '../features/canvas/canvasStoredData';
 import {
   CANVAS_BASE_HEIGHT,
   CANVAS_BASE_WIDTH,
@@ -139,7 +140,7 @@ const normalizeInterruptedCanvasAiRun = (
   item: CanvasImageItem,
   activeRunNodeIds?: ReadonlySet<string>,
 ): CanvasImageItem => {
-  let cleanItem = stripCanvasItemDataImageProvenance(item);
+  let cleanItem = stripCanvasItemDataImageProvenance(restoreCanvasNodeLists(item));
   if (cleanItem.item.type === 'three-scene' && cleanItem.threeScene) {
     const sceneSpec = normalizeThreeSceneSpec(cleanItem.threeScene.sceneSpec);
     const persistedStatus = cleanItem.threeScene.status;

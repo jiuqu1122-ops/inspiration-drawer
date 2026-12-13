@@ -12,6 +12,8 @@ export function lockRhinoCanvas(requestId: string) {
 }
 export type RhinoConnection = { protocol: number; url: string; token: string; instanceId: string };
 export type RhinoNativeTool = {
+  transport?: 'official-mcp';
+  targetMode?: 'draft' | 'live';
   name: string;
   rawName?: string;
   description: string;
@@ -43,7 +45,7 @@ export type RhinoCommand = {
   content?: string;
   value?: string;
   maskLayer?: string;
-  modelingTarget?: 'draft';
+  modelingTarget?: 'draft' | 'current';
   includeViewport?: boolean;
   includeCanvasSelection?: boolean;
   canvasReferenceIds?: string[];

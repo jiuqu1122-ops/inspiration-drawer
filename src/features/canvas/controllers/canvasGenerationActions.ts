@@ -621,6 +621,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
       preferLocalImageOutputs?: boolean;
+      preferLocalMediaOutputs?: boolean;
       persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
       signal?: AbortSignal;
     }) => {
@@ -972,6 +973,10 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           || targetAi.model
           || selectedModel,
       );
+      if (imageCredentialSource === 'wallet' && targetAi.model === 'nano-banana-3'
+        && selectedCatalogModel?.id !== 'nano-banana-3' && !selectedCatalogModel?.aliases?.includes('nano-banana-3')) {
+        throw new Error('钱包模型目录中尚未配置 Nano Banana 3，请刷新模型列表或在管理端启用该模型。');
+      }
       if (hasServerAiCatalog(canvasAiCloudImageModels) && !selectedCatalogModel) {
         throw new Error('当前云端目录中不存在所选模型，请刷新模型列表后重新选择');
       }
@@ -1304,14 +1309,20 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         const requireLocalImage = mediaType === 'image' && options.requireLocalImageOutputs === true;
         const remoteSource = /^https?:\/\//i.test(source);
         const preferLocalImage = mediaType === 'image' && options.preferLocalImageOutputs === true;
-        const publishRemoteMediaImmediately = remoteSource && !requireLocalImage && !preferLocalImage;
+        const preferLocalMedia = options.preferLocalMediaOutputs === true;
+        const publishRemoteMediaImmediately = remoteSource && !requireLocalImage && !preferLocalImage && !preferLocalMedia;
         const cached = publishRemoteMediaImmediately
           ? buildCanvasAiOutputRemoteResultPatch(source)
           : await cacheCanvasGeneratedImageSource(
             source,
             mediaType === 'video' ? `${durableOutputName}.mp4` : durableOutputName,
             { throwOnFailure: requireLocalImage },
-          );
+          ).catch(error => {
+            // A confirmed generation must not become a new cloud generation or a
+            // local-render fallback just because its optional download failed.
+            if (preferLocalMedia && !requireLocalImage) return buildCanvasAiOutputRemoteResultPatch(source);
+            throw error;
+          });
         if (!isCurrentGeneration()) return;
         if ((requireLocalImage || (preferLocalImage && !/^https:\/\//i.test(source))) && !cached.path) {
           throw new Error('图片已生成，但下载到本地失败，已停止后续工作流节点');
@@ -1341,7 +1352,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           name: durableOutputName,
           prompt,
           status: 'success',
-          cacheStatus: cached.path ? 'ready' : remoteSource ? 'pending' : 'failed',
+          cacheStatus: cached.path ? 'ready' : preferLocalMedia ? 'failed' : remoteSource ? 'pending' : 'failed',
           error: undefined,
           generatedAt,
           width: size.width,
@@ -1386,7 +1397,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
             },
           });
         }
-        if (mediaType === 'video') {
+        if (mediaType === 'video' && (!preferLocalMedia || cached.path)) {
           const patchPublishedVideo = (patch: Partial<CanvasAiGeneratedOutput>) => {
             currentOutputs = currentOutputs.map(currentOutput => (
               currentOutput.id === output.id

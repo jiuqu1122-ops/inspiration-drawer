@@ -40,7 +40,7 @@ afterEach(() => {
 
 describe('canvas AI config', () => {
   it('keeps active resolutions and provider-specific default models', () => {
-    expect(CANVAS_AI_IMAGE_RESOLUTIONS).toEqual(['1k', '2k', '4k']);
+    expect(CANVAS_AI_IMAGE_RESOLUTIONS).toEqual(['1k', '2k', '4k', '8k']);
     expect(getCanvasAiDefaultModel('xais-chat')).toBe('Xais Nano Pro_2K');
     expect(getCanvasAiDefaultModel('new-api')).toBe('gpt-image-1');
     expect(getCanvasAiDefaultModel('new-api', 'video')).toBe('veo-3.1');

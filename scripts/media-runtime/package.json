@@ -1,0 +1,13 @@
+{
+  "name": "drawer-native-media-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/dsh-experimental-speech-to-text": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-experimental-speech-to-text-sensevoice": "0.2.3-alpha.4",
+    "sherpa-onnx-node": "1.13.8",
+    "sherpa-onnx-win-x64": "1.13.8"
+  },
+  "overrides": { "sherpa-onnx-node": { "sherpa-onnx-win-x64": "1.13.8" } }
+}

@@ -139,12 +139,17 @@ export type ChatMessagePage = {
   nextBeforeId?: string | null;
 };
 
-export type ChatUsage = {
-  settledCredits?: string;
-  charges?: Record<string, string>;
+export type ChatTokenCounts = {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
+};
+
+export type ChatUsage = ChatTokenCounts & {
+  settledCredits?: string;
+  charges?: Record<string, string>;
+  /** Native provider request IDs, independent of the wallet's settlement IDs. An empty row means no counts were reported. */
+  tokensByRequest?: Record<string, ChatTokenCounts>;
   raw?: Record<string, unknown>;
 };
 
@@ -225,42 +230,84 @@ export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGenerated
   });
 };
 
+// Replayed rows can carry an attempted path even if the host did not
+// confirm the operation. Cards and delivery checks must agree on these.
+export function isSuccessfulFileResult(result: unknown): result is Record<string, unknown> {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  const data = result as Record<string, unknown>;
+  return !data.error && !data.outcomeUnknown && data.ok !== false && data.success !== false
+    && !data.timedOut && !data.aborted && !(typeof data.exitCode === 'number' && data.exitCode !== 0);
+}
+
+export function isStoredFilePath(value: unknown): value is string {
+  // Older local writers also used relative paths. A URL is not a file card.
+  return typeof value === 'string' && !!value.trim() && !/\p{Cc}|^(?:[a-z][\w+.-]+:|\/\/)/iu.test(value.trim());
+}
+
+// Some older receipts store only the path with a host-generated ID prefix.
+// Never strip a prefix merely because it looks like an ID.
+export function receiptName(file: { id?: unknown; name?: unknown; path: string }) {
+  const base = (value: string) => value.split(/[\\/]/).pop()?.trim() || '';
+  const display = typeof file.name === 'string' && base(file.name);
+  if (display) return display;
+  const basename = base(file.path);
+  const prefix = typeof file.id === 'string' && [file.id, file.id.replace(/^file-/, '')].find(id => id && basename.startsWith(id + '-'));
+  return prefix ? basename.slice(prefix.length + 1) : basename;
+}
+
+// local_video publishes a checked MP4 as inline media. Let it satisfy file
+// requirements without adding a second attachment card for the same video.
+export function getPublishedVideoFiles(call: Pick<ChatToolCall, 'toolName' | 'status' | 'argumentsJson' | 'resultJson'>) {
+  if (call.toolName !== 'local_video' || call.status !== 'completed') return [];
+  const args = parseChatToolResult(call.argumentsJson) as { operation?: unknown; path?: unknown } | null;
+  const result = parseChatToolResult(call.resultJson);
+  if (args?.operation !== 'publish' || !isStoredFilePath(args.path) || !isSuccessfulFileResult(result)
+    || result.source !== 'local-render' || !Array.isArray(result.media) || result.media.length !== 1) return [];
+  const item = result.media[0];
+  if (item?.type !== 'video' || !isStoredFilePath(item.path)) return [];
+  const path = item.path.trim();
+  if (!/^(?:[a-z]:[\\/]|\/(?!\/)).+\.mp4$/i.test(path)) return [];
+  const name = receiptName({ path });
+  if (name.toLowerCase() !== receiptName({ path: args.path }).toLowerCase()) return [];
+  return [{ name, path, format: 'mp4' }];
+}
+
 export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGeneratedFile[] => {
   if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export', 'rhino_live_document_export',
-    'present', 'office_convert', 'office_recalculate', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName) || call.status !== 'completed') return [];
+    'present', 'document_convert', 'document_recalculate', 'document_render', 'office_convert', 'office_recalculate', 'office_render', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName) || call.status !== 'completed') return [];
   const parsed = parseChatToolResult(call.resultJson);
-  if (!parsed || typeof parsed !== 'object') return [];
-  if (call.toolName === 'rhino_live_document_export' && (parsed as { readback?: { verified?: boolean } }).readback?.verified !== true) return [];
-  const files = Array.isArray((parsed as Record<string, unknown>).files)
-    ? (parsed as Record<string, unknown>).files as unknown[]
-    : [];
-  const forma = call.toolName === 'create_forma_model' ? parsed as Record<string, unknown> : undefined;
+  if (!isSuccessfulFileResult(parsed)) return [];
+  if (call.toolName === 'rhino_live_document_export' && (parsed.readback as { verified?: boolean } | undefined)?.verified !== true) return [];
+  const files: unknown[] = Array.isArray(parsed.files) ? parsed.files : [];
+  const forma = call.toolName === 'create_forma_model' ? parsed : undefined;
   return files.flatMap((value, index) => {
     if (!value || typeof value !== 'object') return [];
     const file = value as Record<string, unknown>;
-    const path = String(file.path || '').trim();
-    if (!path) return [];
+    if (!isStoredFilePath(file.path)) return [];
+    const path = file.path.trim();
+    const name = receiptName({ id: file.id, name: file.name, path }) || 'AI 生成文件';
+    const format = typeof file.format === 'string' && file.format.trim() || name.match(/[^./\\]\.([^./\\]+)$/)?.[1];
     const modelId = forma && (file.modelId ?? forma.modelId);
     const revision = forma && (file.revision ?? forma.revision);
     return [{
       id: String(file.id || (call.id + ':file:' + index)),
-      name: String(file.name || 'AI 生成文件'),
+      name,
       path,
       previewPath: typeof file.previewPath === 'string' && (call.toolName === 'rhino_headless_export'
         || call.toolName === 'create_forma_model' || /\.glb$/i.test(path)) ? file.previewPath : undefined,
       modelId: typeof modelId === 'string' ? modelId.trim() || undefined : undefined,
       revision: typeof revision === 'number' || typeof revision === 'string' ? revision : undefined,
-      format: String(file.format || '').trim().toLowerCase(),
-      mimeType: String(file.mimeType || '').trim() || undefined,
-      size: Number.isFinite(Number(file.size)) ? Number(file.size) : undefined,
+      format: format?.toLowerCase() || '',
+      mimeType: String(file.mimeType || file.mediaType || '').trim() || undefined,
+      size: Number.isFinite(Number(file.size ?? file.bytes)) ? Number(file.size ?? file.bytes) : undefined,
       slideCount: Number.isSafeInteger(file.slideCount) && Number(file.slideCount) > 0 ? Number(file.slideCount) : undefined,
       pluginInstallation: call.toolName === 'create_dsh_plugin' && 'installation' in parsed
         && parsed.installation && typeof parsed.installation === 'object'
         && 'installed' in parsed.installation && parsed.installation.installed === true
         && 'message' in parsed.installation && typeof parsed.installation.message === 'string' ? parsed.installation.message : undefined,
-      svgSource: String(file.format||'').toLowerCase()==='svg'&&typeof (parsed as Record<string,unknown>).svgSource==='string'?(parsed as Record<string,unknown>).svgSource as string:undefined,
-      warnings: Array.isArray((parsed as Record<string, unknown>).warnings)
-        ? ((parsed as Record<string, unknown>).warnings as unknown[]).filter((value): value is string => typeof value === 'string').slice(0, 8)
+      svgSource: format?.toLowerCase() === 'svg' && typeof parsed.svgSource === 'string' ? parsed.svgSource : undefined,
+      warnings: Array.isArray(parsed.warnings)
+        ? parsed.warnings.filter((value): value is string => typeof value === 'string').slice(0, 8)
         : undefined,
     } satisfies ChatGeneratedFile];
   });

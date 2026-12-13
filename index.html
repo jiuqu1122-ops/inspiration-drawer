@@ -5,10 +5,26 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/app-icon.svg" />
     <title>灵感harness</title>
+    <style>
+      /* The entry bundle can fail before React or the diagnostics bridge loads. */
+      #startup-recovery {
+        position: fixed; inset: 0; display: grid; place-content: center;
+        visibility: hidden; animation: show-recovery 0s 8s forwards;
+        background: #191919; color: #eee; padding: 24px; font: 15px/1.6 system-ui;
+      }
+      #startup-recovery a { color: #a5cbff; }
+      @keyframes show-recovery { to { visibility: visible; } }
+    </style>
   </head>
 
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main id="startup-recovery" role="status">
+        <strong>灵感harness 仍在加载</strong>
+        <p>如果界面始终没有出现，请重新加载。返回后先核对任务记录，避免重复提交。</p>
+        <a href="./index.html">重新加载界面</a>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

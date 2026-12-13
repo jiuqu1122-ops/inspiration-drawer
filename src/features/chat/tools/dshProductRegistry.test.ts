@@ -87,10 +87,9 @@ describe('DSH product tool catalog', () => {
     const result = registry(features);
     expect(result.tools).toEqual(CHAT_TOOL_DEFINITIONS);
     expect(new Set(names(result.tools)).size).toBe(result.tools.length);
-    expect(result.instructions).toMatch(/paid action only when the user explicitly requests/i);
-    expect(result.instructions).toMatch(/not authorization/i);
-    expect(result.instructions).toMatch(/sandbox/);
-    expect(result.instructions).toMatch(/Rhino.*checks/);
+    expect(result.instructions).toContain('仅执行用户要求的操作');
+    expect(result.instructions).toContain('会话权限、沙盒、钱包计费和宿主确认');
+    expect(result.instructions).toContain('写入或付费结果不明时先核对');
     expect(ipc).not.toHaveBeenCalled();
   });
 
@@ -104,18 +103,13 @@ describe('DSH product tool catalog', () => {
       ...GITHUB_SKILL_TOOL_NAMES, 'local_project', 'desktop_control', ASK_USER_QUESTION, CHAT_TASK_PLAN_TOOL]) expect(offered).not.toContain(name);
   });
 
-  it('guides scoped searches toward a focused query and preserves verified partial coverage', () => {
+  it('keeps scoped query details on the search schema instead of the global instructions', () => {
     const result = registry();
-    expect(result.instructions).toContain('one focused topic');
-    expect(result.instructions).toContain('one representative year');
-    expect(result.instructions).toContain('the full requested period for evaluating coverage');
-    expect(result.instructions).toContain('the publisher, a link to the source, and the period it actually covers');
-    expect(result.instructions).toContain('which requested years or data remain unverified');
-
+    expect(result.instructions).not.toMatch(/web_search|one representative year|代表年份/);
     const search = result.tools.find(tool => tool.function.name === 'web_search')?.function;
     expect(search?.parameters).toMatchObject({
       required: ['queries'],
-      properties: { queries: { items: { required: ['query'], properties: { query: { description: expect.stringContaining('代表年份') } } } } },
+      properties: { queries: { items: { anyOf: [{ type: 'string' }, { required: ['query'], properties: { query: { description: expect.stringContaining('代表年份') } } }] } } },
     });
     expect(search?.description).toContain('引用发布方与原文链接');
     expect(search?.description).toContain('未核实的年份或数据');
@@ -281,7 +275,7 @@ describe('DSH product tool catalog', () => {
       .toEqual(CHAT_TOOL_DEFINITIONS.filter(t => t.function.name === 'create_file'));
   });
 
-  it('exposes question/plan independently only through dedicated desktop handlers, including in planning', async () => {
+  it('allows scoped clarification in desktop and Rhino turns but keeps task plans desktop-only', async () => {
     ipc.mockResolvedValueOnce(question.function).mockResolvedValueOnce(plan).mockResolvedValueOnce({ planning: true, goal: '' });
     const questionTool = await discoverChatQuestion(desktop.conversationId);
     const { tool: planTool } = await chatTaskPlanDefinition(desktop.conversationId, { planning: true, goal: '' });
@@ -295,7 +289,10 @@ describe('DSH product tool catalog', () => {
     expect(registry({ ...options, planTool, questionTool }).tools).toEqual([planTool, questionTool]);
     expect(registry({ ...options, planTool: question, questionTool: plan }).tools).toEqual([]);
     expect(registry({ ...options, questionTool: schema(ASK_USER_QUESTION), planTool: schema(CHAT_TASK_PLAN_TOOL) }).tools).toEqual([]);
-    expect(registry({ ...options, executionSource: 'rhino', planTool, questionTool }).tools).toEqual([]);
+    const rhino = { ...options, executionSource: 'rhino' as const, planTool };
+    expect(registry(rhino).tools).toEqual([]);
+    expect(registry({ ...rhino, questionTool }).tools).toEqual([questionTool]);
+    expect(registry({ ...rhino, questionTool, conversationId: '' }).tools).toEqual([]);
     expect(ipc).not.toHaveBeenCalled();
   });
 

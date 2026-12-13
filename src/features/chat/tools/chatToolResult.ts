@@ -12,7 +12,7 @@ export type ChatSearchResultItem = {
 
 const searchText = (value: unknown, limit: number) => {
   const text = typeof value === 'string' ? value.trim() : '';
-  return text.length > limit ? `${text.slice(0, limit)}…` : text || undefined;
+  return text.length > limit ? `${text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '')}…` : text || undefined;
 };
 
 const searchLink = (value: unknown) => {
@@ -71,7 +71,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
         if (seen.has(item.url)) return false;
         seen.add(item.url);
         return true;
-      }).slice(0, 5);
+      }).slice(0, 10);
     };
     if (Array.isArray(record.groups)) {
       const excerpts: ReturnType<typeof compact> = [];
@@ -196,11 +196,33 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
   return value;
 };
 
+// Never include the host-resolved absolute path or raw-file fingerprint when
+// replaying a screenshot receipt, including in summary and recovery prompts.
+export function imageReviewForProvider(value: Record<string, unknown>) {
+  const visible = { ...value };
+  delete visible.sourcePath;
+  delete visible.sourceSha256;
+  delete visible.nativeObservation;
+  return visible;
+}
+
+export function providerReceiptExcerpt(call: { toolName: string; resultJson?: string | null }, length: number) {
+  if (call.toolName !== 'read_image' && call.toolName !== 'view_image') return call.resultJson?.slice(0, length);
+  if (!call.resultJson) return;
+  try {
+    return JSON.stringify(imageReviewForProvider(JSON.parse(call.resultJson))).slice(0, length);
+  } catch { return; }
+}
+
 export const compactChatToolResultForProvider = (name: string, value: unknown): unknown => {
   const compact = compactChatToolResult(name, value);
-  if ((name === 'rhino_review_viewport' || name === 'rhino_native_get_viewport_image') && compact && typeof compact === 'object') {
-    const { rhinoStepPreview: _uiMarker, ...receipt } = compact as Record<string, unknown>;
+  if (name === 'read_image' || name === 'view_image') {
+    return compact && typeof compact === 'object' ? imageReviewForProvider(compact as Record<string, unknown>) : {};
+  }
+  if (['rhino_review_viewport', 'rhino_native_get_viewport_image', 'read_media'].includes(name) && compact && typeof compact === 'object') {
+    const { rhinoStepPreview: _uiMarker, mediaReadPreview: _mediaUiMarker, ...receipt } = compact as Record<string, unknown>;
     void _uiMarker;
+    void _mediaUiMarker;
     return receipt;
   }
   if((name==='create_svg'||name==='create_file')&&compact&&typeof compact==='object'){const {svgSource: _source,...receipt}=compact as Record<string,unknown>;void _source;return receipt;}

@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
@@ -12,7 +13,7 @@ const subscribe = (listener: () => void) => {
   window.addEventListener('storage', listener);
   return () => { window.removeEventListener(preference, listener); window.removeEventListener('storage', listener); };
 };
-const useSelection = () => useSyncExternalStore(subscribe, () => localStorage.getItem(preference) ?? '', () => '');
+const useSelection = () => useSyncExternalStore(subscribe, () => uiPreferences.getItem(preference) ?? '', () => '');
 const Views = createContext<{ owner: NativePluginExtension; load(slot: ThemeSlot): Promise<string> } | null>(null);
 
 export function ThemeViewPicker({ extensions }: { extensions: NativePluginExtension[] }) {
@@ -22,7 +23,7 @@ export function ThemeViewPicker({ extensions }: { extensions: NativePluginExtens
   return <div className="workbench-settings__row"><div><h4>主题组件</h4><p>在主窗口使用插件的动画、侧栏和角色外观。</p></div>
     <RoundedSelect aria-label="主题组件" className="workbench-control workbench-control--outlined" menuClassName="workbench-picker-menu"
       options={[{ value: '', label: '关闭' }, ...options]} value={options.some(row => row.value === selection) ? selection : ''}
-      onChange={value => { localStorage.setItem(preference, value); window.dispatchEvent(new Event(preference)); }} /></div>;
+      onChange={value => { uiPreferences.setItem(preference, value); window.dispatchEvent(new Event(preference)); }} /></div>;
 }
 
 export function ThemeViewProvider({ extensions, children }: { extensions: NativePluginExtension[]; children: ReactNode }) {

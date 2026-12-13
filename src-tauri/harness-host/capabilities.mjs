@@ -12,8 +12,12 @@ import { isSeq, parseDocument } from 'yaml';
 import { assertBundlePlatform, boot, createRuntimeResolution, evaluatePluginCompatibility, loadProfileDirectory, PluginPackages, readProfilePatches } from '@deepseek-ai/dsh-app-boot';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
 import { Config as McpClientConfig } from '@deepseek-ai/dsh-mcp-client';
+import { callMcp, mcpError, mcpErrorPayload, mcpStatus, probeMcp } from './features/mcp-diagnostics.mjs';
+import { blenderEndpoint, ensureBlenderConnection } from './features/blender-connection.mjs';
 import { resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local';
 import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
 import { createPluginPanels, pluginPanelEntryIds, pluginWebServer } from './plugin-panels.mjs';
 import { createDesktopChatBridge } from './features/desktop-chat-bridge.mjs';
 import { createWorkbenchModuleApi, moduleServices } from './features/workbench-module-api.mjs';
@@ -21,6 +25,7 @@ import { createProjectServices } from './features/project-services.mjs';
 import { createProjectGit } from './features/project-git.mjs';
 import { normalizePluginInstallSpec } from './features/plugin-install-spec.mjs';
 import { createDrawerExtensions, manifestDrawerExtension, runDrawerCallbacks, summarizeDrawerExtension } from './features/drawer-extensions.mjs';
+import { createMarketReadQueue, marketDefaults, upgradeMarketTimeout } from './features/plugin-market-reads.mjs';
 
 const runtime = dirname(fileURLToPath(import.meta.url));
 const directory = resolve(process.argv[2]);
@@ -41,13 +46,15 @@ const imagePlugin = '@kadaliao/dsh-images';
 const bundledPlugins = [imagePlugin, '@philomelcc/dsh-ui-design'];
 const core = [
   pluginWebServer,
-  { id: 'session-store', name: '@deepseek-ai/dsh-session' },
+  { id: 'session-store', name: '@deepseek-ai/dsh-session-store' },
+  { id: 'session-data', name: '@deepseek-ai/dsh-session-data-persisted' },
   { id: 'session-projection', name: '@deepseek-ai/dsh-session-projection' },
   { id: 'system-prompt', name: '@deepseek-ai/dsh-system-prompt', config: { includeHarnessIdentity: false, includeRuntimeContext: false } },
   { id: 'timer', name: '@deepseek-ai/cordis-plugin-timer' },
   { id: 'subprocess', name: '@deepseek-ai/dsh-subprocess-local' },
   { id: 'hmr', name: '@deepseek-ai/dsh-hmr', config: { root: [] } },
   { id: 'plugin-manager', name: '@deepseek-ai/dsh-plugin-manager' },
+  { id: 'mcp-resources', name: '@deepseek-ai/dsh-mcp-resources' },
   { id: 'mcp-manager', name: '@deepseek-ai/dsh-mcp-manager' },
   { id: 'config-editor', name: '@deepseek-ai/dsh-config-editor' },
   { id: 'settings', name: '@deepseek-ai/dsh-settings' },
@@ -61,11 +68,11 @@ const core = [
   { id: 'terminal-service', name: '@deepseek-ai/dsh-terminal' },
   { id: 'terminal-powershell', name: '@deepseek-ai/dsh-terminal-bash', config: { shellDialect: 'pwsh' } },
   { id: 'approval', name: '@deepseek-ai/dsh-user-approval', config: { policy: 'ask' } },
-  { id: 'native-tool-executor', name: '@deepseek-ai/dsh-tool-executor-native' },
+  { id: 'native-tool-executor', name: '@deepseek-ai/dsh-tool-registry-native' },
   { id: 'tool-plugin-manager', name: '@deepseek-ai/dsh-plugin-manager/tools' },
 ];
 const marketRows = [
-  { id: 'drawer-discover', name: '@deepseek-ai/dsh-plugin-market', disabled: true },
+  { id: 'drawer-discover', name: '@deepseek-ai/dsh-plugin-market', disabled: true, config: marketDefaults },
   { id: 'drawer-discover-model', name: '@deepseek-ai/dsh-plugin-market/tools', disabled: true },
 ];
 const protectedEntries = new Set([...core.map(row => row.id), ...marketRows.map(row => row.id), ...pluginPanelEntryIds]);
@@ -76,7 +83,9 @@ const nativeApprovalOwners = new WeakMap();
 
 class ProfileTools extends Tools {
   register(definition, options) {
-    const unregister = super.register(definition, options);
+    // Alpha.4 uses scoped registries. Dropping an old condition would widen authority.
+    if (options !== undefined) throw new Error('Harness alpha.4 requires a scoped registry instead of tool registration options');
+    const unregister = super.register(definition);
     let fiber = this.ctx.fiber;
     while (!fiber.entry && fiber.parent.fiber !== fiber) fiber = fiber.parent.fiber;
     registrations.set(definition, { entry: fiber.entry, offer: randomUUID() });
@@ -217,17 +226,20 @@ async function start() {
   for (const listener of readiness) listener();
   readiness.clear();
   if (!ctx.get('pluginManager') || !ctx.get('hmr') || !ctx.get('mcpManager') || !ctx.get('tools')
-    || !ctx.get('approval') || !ctx.tools.executable('plugin_manager')) {
+    || !ctx.get('approval') || !ctx.tools.get('plugin_manager')) {
     await ctx.fiber.dispose();
     throw new Error('Harness 扩展服务初始化失败');
   }
+  try { await upgradeMarketTimeout(ctx); }
+  catch (error) { await ctx.fiber.dispose(); throw error; }
   return ctx;
 }
 
 let started;
 const context = () => started ??= start();
 const size = (value, fallback, max) => Number.isInteger(value) && value > 0 && value <= max ? value : fallback;
-const validId = value => typeof value === 'string' && value.trim() && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value);
+const hasAsciiControl = value => Array.from(value).some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
+const validId = value => typeof value === 'string' && value.trim() && value.length <= 300 && !hasAsciiControl(value);
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const callKey = req => JSON.stringify([req.conversationId, req.messageId, req.callId]);
 const coreModelTools = new Map([['plugin_manager', core.find(row => row.id === 'tool-plugin-manager')], ['plugin_market', marketRows[1]]]);
@@ -312,7 +324,7 @@ function compatibilityReasons(compatibility) {
 }
 
 async function checkPluginInstall(ctx, { spec, registry, name, version }, listedCompatibility) {
-  if (typeof spec !== 'string' || spec.length > 2048 || /[\x00-\x1f\x7f]/u.test(spec) || !spec.trim()) {
+  if (typeof spec !== 'string' || spec.length > 2048 || hasAsciiControl(spec) || !spec.trim()) {
     throw new Error('无效的插件安装来源。');
   }
   const reasons = listedCompatibility?.compatible === false ? compatibilityReasons(listedCompatibility) : [];
@@ -342,7 +354,6 @@ async function checkPluginInstall(ctx, { spec, registry, name, version }, listed
   if (Array.isArray(client?.inject)) {
     const visibleModules = new Set(ctx.get('clientModules')?.graph().entries.map(entry => entry.id) ?? []);
     for (const id of pluginPanelEntryIds) visibleModules.add(id.replace(/^drawer-plugin-/u, '@deepseek-ai/dsh-'));
-    visibleModules.add('@deepseek-ai/dsh-client-ui-slots'); // The Web shell provides this static module.
     for (const dependency of client.inject) {
       if (typeof dependency === 'string' && /^@deepseek-ai\/dsh-client-[\w-]{1,100}$/u.test(dependency)
         && !visibleModules.has(dependency)) reasons.push(`当前插件窗口缺少 ${dependency}。`);
@@ -386,10 +397,10 @@ function registeredPluginTools(ctx, { plugins, bundles }, { includeShippedImages
       owners.set(row.entryId, owners.has(row.entryId) ? null : { bundle, moduleName: row.moduleName });
     }
   }
-  return ctx.tools.definitions().flatMap(definition => {
+  return ctx.tools.getAll().flatMap(definition => {
     const registration = registrations.get(definition);
     const entry = registration?.entry;
-    if (!entry || definition.deferLoading || ctx.tools.executable(definition.name) !== definition) return [];
+    if (!entry || definition.deferLoading || ctx.tools.get(definition.name) !== definition) return [];
     const owner = owners.get(entry.id);
     if (!owner || owner.moduleName !== entry.options.name || !walletCompatible(owner.moduleName) || !/^[\w-]{1,64}$/.test(definition.name)
       || definition.name.startsWith('mcp__') || definition.name.startsWith('rhino_native_')) return [];
@@ -467,7 +478,7 @@ async function offeredPlugins(ctx, request) {
   }
   const builtIns = [];
   for (const [name, row] of coreModelTools) {
-    const definition = ctx.tools.executable(name);
+    const definition = ctx.tools.get(name);
     const registration = definition && registrations.get(definition);
     if (registration?.entry?.options.id === row.id && registration.entry.options.name === row.name
       && (name !== 'plugin_market' || ctx.get('pluginMarket'))) {
@@ -544,10 +555,24 @@ async function guardManager(ctx, args) {
   }
 }
 
+const resourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']);
+
+// The SDK's resource tools are shared, unlike mcp__server__name tools. Restrict
+// both the schema and execution to this profile's connected, managed servers.
+function resourceServers(ctx) {
+  const configured = ctx.mcpManager.config.servers.get();
+  return ctx.mcpManager.list().filter(item => item.configured && item.status.state === 'connected'
+    && Object.hasOwn(configured, item.name)).map(item => item.name).sort();
+}
+
 function configuredMcpTool(ctx, name) {
-  if (!/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(name)) return;
-  const definition = ctx.tools.executable(name);
+  if (!resourceTools.has(name) && !/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(name)) return;
+  const definition = ctx.tools.get(name);
   const origin = definition && registrations.get(definition)?.entry?.options;
+  if (resourceTools.has(name)) {
+    if (origin?.id === 'mcp-resources' && origin.name === '@deepseek-ai/dsh-mcp-resources') return definition;
+    return;
+  }
   if (origin?.id !== 'mcp-manager' || origin.name !== '@deepseek-ai/dsh-mcp-manager') return;
   const server = ctx.mcpManager.list().filter(item => name.startsWith(`mcp__${item.name}__`))
     .sort((a, b) => b.name.length - a.name.length)[0];
@@ -573,7 +598,10 @@ function referenceMcpAllowed(ctx, name) {
 async function executePlugin(ctx, tool, callId, args, cancellation, requestId) {
   const manager = tool.name === 'plugin_manager';
   const signal = manager ? cancellation : AbortSignal.any([cancellation, AbortSignal.timeout(45_000)]);
-  const session = manager ? ctx.sessions.prepare() : undefined;
+  // Approval ownership is transient even if a profile plugin mounts persistence.
+  const sessionId = manager ? randomUUID() : undefined;
+  const data = manager ? new ArraySessionData(checkSessionLog(sessionId, buildSessionHeader(sessionId), undefined, undefined, 'snapshot')) : undefined;
+  const session = manager ? ctx.sessions.prepare(data, { mode: 'create' }) : undefined;
   const agent = session ? { session } : undefined;
   const detach = session && ctx.sessions.enter(session);
   const webLifetime = new AbortController();
@@ -585,7 +613,7 @@ async function executePlugin(ctx, tool, callId, args, cancellation, requestId) {
       nativeApprovalOwners.set(agent, callId);
     }
     signal.throwIfAborted();
-    if (ctx.tools.executable(tool.definition.name) !== tool.definition) throw new Error('插件工具已更新或停用，请重新发起');
+    if (ctx.tools.get(tool.definition.name) !== tool.definition) throw new Error('插件工具已更新或停用，请重新发起');
     const call = { type: 'tool-call', id: callId, name: tool.definition.name, arguments: args };
     const { results } = await pluginWebScope.run(webScope, () => ctx.tools.execute({ calls: [call], signal, ...(agent ? { agent } : {}) }));
     const result = results[0]?.result;
@@ -646,6 +674,7 @@ async function operateMarket(ctx, request) {
         throw error;
       }
     });
+    if (request.enabled) await upgradeMarketTimeout(ctx);
     return marketStatus(ctx);
   }
   const market = ctx.get('pluginMarket');
@@ -803,7 +832,12 @@ async function modelTerminal(ctx, request) {
   throw new Error('未知的模型终端操作');
 }
 
-async function operate(request) {
+async function operate(request, mcpSignal) {
+  if (request.operation === 'web_fetch') {
+    const { formatFetchOutput, fetchMetaFromValue, DEFAULT_FETCH_MAX_OUTPUT_CHARS } = await import('@deepseek-ai/dsh-tool-web');
+    const { page } = request;
+    return { ...fetchMetaFromValue(page, DEFAULT_FETCH_MAX_OUTPUT_CHARS), text: formatFetchOutput(page, DEFAULT_FETCH_MAX_OUTPUT_CHARS).toWellFormed() };
+  }
   const ctx = await context();
   const { operation } = request;
   if (operation.startsWith('terminal_')) return terminal(ctx, request);
@@ -981,7 +1015,7 @@ async function operate(request) {
     }
     case 'bundle_remove': return plugins.removeBundle(request.name);
     case 'plugin_reload': return ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
-    case 'mcp_list': return mcp.list();
+    case 'mcp_list': return mcpStatus(mcp);
     case 'mcp_config': return JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers || {};
     case 'mcp_save': case 'mcp_entry': {
       return ctx.hmr.runExclusive(async () => {
@@ -1014,7 +1048,9 @@ async function operate(request) {
         }
       });
     }
-    case 'mcp_probe': return mcp.probe(request.name);
+    case 'mcp_probe': return probeMcp({ getManager: () => ctx.mcpManager,
+      settled: () => ctx.hmr.runExclusive(async () => {}), name: request.name,
+      entry: mcp.config.servers.get()[request.name] });
     case 'mcp_restart': return mcp.restart(request.name);
     case 'mcp_reference': {
       const { source, action, value, library, section, category } = request;
@@ -1050,20 +1086,53 @@ async function operate(request) {
       return await tool.execute(args, { signal: AbortSignal.timeout(25_000) });
     }
     case 'mcp_catalog_tools':
-    case 'mcp_tools': return ctx.tools.schemas().filter(tool => configuredMcpTool(ctx, tool.name)
-      && (request.referenceOnly !== true || referenceMcpAllowed(ctx, tool.name)));
+    case 'mcp_tools': {
+      const servers = resourceServers(ctx);
+      const all = ctx.tools.getAll().filter(tool => configuredMcpTool(ctx, tool.name) === tool
+        && (!resourceTools.has(tool.name) || servers.length > 0));
+      const selected = all.filter(tool => request.referenceOnly !== true || referenceMcpAllowed(ctx, tool.name));
+      const tools = selected.map(tool => {
+        const schema = projectToolSchema(tool, true);
+        if (!resourceTools.has(tool.name)) return schema;
+        const { parameters } = schema;
+        return { ...schema, parameters: { ...parameters, properties: { ...parameters.properties,
+          server: { ...parameters.properties.server, enum: servers } } } };
+      });
+      return request.includeDiagnostics === true
+        ? { tools, servers: (await mcpStatus(ctx.mcpManager)).map(({ name, status, diagnostic }) => ({ name, status, ...(diagnostic && { diagnostic }) })),
+          restrictedToolCount: all.length - selected.length }
+        : tools;
+    }
     case 'mcp_call': {
-      if (!/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name)) throw new Error('无效的 MCP 工具名称');
+      const resource = resourceTools.has(request.name);
+      if (!resource && !/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name)) throw new Error('无效的 MCP 工具名称');
       if (request.referenceOnly === true && !referenceMcpAllowed(ctx, request.name)) throw new Error('此工具需要会话的完全权限。');
       const tool = configuredMcpTool(ctx, request.name);
-      if (!tool) throw new Error('MCP 工具已断开');
-      const key = `${request.conversationId}/${request.callId}`;
-      if (calls.has(key)) throw new Error('该工具调用正在执行');
-      const cancel = new AbortController();
-      calls.set(key, cancel);
-      try {
-        return await tool.execute(request.args || {}, { signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(45_000)]) });
-      } finally { calls.delete(key); }
+      if (!tool) throw mcpError(Object.assign(new Error('MCP 工具已断开，尚未派发；请检查连接状态。'), { code: 'MCP_SERVER_UNAVAILABLE' }));
+      if (resource) {
+        const args = request.args;
+        if (!isRecord(args) || !resourceServers(ctx).includes(args.server)) throw new Error('请从工具的 server 参数中选择已连接的 MCP 服务。');
+        const read = request.name === 'read_mcp_resource';
+        const field = read ? 'uri' : 'cursor';
+        if (Object.keys(args).some(key => key !== 'server' && key !== field)
+          || ((read || args[field] !== undefined) && (typeof args[field] !== 'string' || (read && !args.uri.trim())))) {
+          throw new Error('读取 MCP 资源需要 server 和 uri，列举资源只接受 server 和可选的 cursor。');
+        }
+      }
+      if (mcpSignal.aborted) throw Object.assign(new Error('MCP 调用已在派发前停止'), {
+        code: 'MCP_CANCELLED', outcome: 'not_dispatched',
+      });
+      if (process.platform === 'win32' && !request.referenceOnly && request.name.startsWith('mcp__blender__')) {
+        const entry = ctx.mcpManager.config.servers.get().blender;
+        const endpoint = blenderEndpoint(entry);
+        if (endpoint) {
+          await ensureBlenderConnection(endpoint, mcpSignal);
+          if (configuredMcpTool(ctx, request.name) !== tool) {
+            throw mcpError(Object.assign(new Error('等待 Blender 时工具配置发生了变化，尚未派发。'), { code: 'MCP_SERVER_UNAVAILABLE' }));
+          }
+        }
+      }
+      return await callMcp(tool, request.args || {}, mcpSignal);
     }
     default: throw new Error('无效的 Harness 操作');
   }
@@ -1071,6 +1140,8 @@ async function operate(request) {
 
 let management = Promise.resolve();
 let terminalInput = Promise.resolve();
+const marketReads = createMarketReadQueue();
+let inputClosed = false;
 input.on('line', line => {
   let request;
   try { request = JSON.parse(line); } catch { return; }
@@ -1093,17 +1164,35 @@ input.on('line', line => {
     return;
   }
   const respond = async () => {
-    try { reply(request.id, { result: await operate(request) ?? null }); }
-    catch (error) { reply(request.id, { error: String(error?.message || error) }); }
+    const key = `${request.conversationId}/${request.callId}`;
+    let cancel;
+    try {
+      // Register before context() yields so a following cancel can find this call.
+      if (request.operation === 'mcp_call') {
+        if (calls.has(key)) throw new Error('该工具调用正在执行');
+        cancel = new AbortController();
+        calls.set(key, cancel);
+      }
+      reply(request.id, { result: await operate(request, cancel?.signal) ?? null });
+    }
+    catch (error) { reply(request.id, request.operation.startsWith('mcp_') ? mcpErrorPayload(error) : { error: String(error?.message || error) }); }
+    finally { if (cancel) calls.delete(key); }
   };
-  if (['mcp_call', 'mcp_tools', 'mcp_reference', 'plugin_call', 'plugin_decide', 'plugin_tools', 'plugin_prepare', 'plugin_project_event', 'plugin_desktop_chat_claim', 'plugin_desktop_chat_result', 'plugin_desktop_chat_context', 'plugin_workbench_claim', 'plugin_workbench_result'].includes(request.operation)) void respond();
+  if (['plugin_market_search', 'plugin_market_detail'].includes(request.operation)) {
+    void marketReads.run(respond).catch(error => { if (!inputClosed) reply(request.id, { error: error.message }); });
+  } else if (['mcp_call', 'mcp_tools', 'mcp_reference', 'plugin_call', 'plugin_decide', 'plugin_tools', 'plugin_prepare', 'plugin_project_event', 'plugin_desktop_chat_claim', 'plugin_desktop_chat_result', 'plugin_desktop_chat_context', 'plugin_workbench_claim', 'plugin_workbench_result'].includes(request.operation)) void respond();
   else if (typeof request.operation === 'string' && /^(model_terminal|terminal|service)_/.test(request.operation)) terminalInput = terminalInput.then(respond);
   else management = management.then(respond);
 });
-input.on('close', () => void Promise.allSettled([management, terminalInput]).then(async () => {
-  for (const cancel of calls.values()) cancel.abort();
-  for (const cancel of executingPlugins.values()) cancel.abort();
-  await Promise.allSettled([...terminals.values()].map(session => session.handle.terminate()));
-  await projectServices.close();
-  await started?.then(ctx => ctx.fiber.dispose(), () => {});
-}));
+input.on('close', () => {
+  inputClosed = true;
+  marketReads.close();
+  void Promise.allSettled([management, terminalInput]).then(async () => {
+    for (const cancel of calls.values()) cancel.abort();
+    for (const cancel of executingPlugins.values()) cancel.abort();
+    await Promise.allSettled([...terminals.values()].map(session => session.handle.terminate()));
+    await projectServices.close();
+    await started?.then(ctx => ctx.fiber.dispose(), () => {});
+    await marketReads.drain();
+  });
+});

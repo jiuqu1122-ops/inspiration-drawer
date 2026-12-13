@@ -1,5 +1,5 @@
 use crate::{
-    public_page_source::{page_url, public_scoped_response, read_prefix},
+    public_page_source::{fixed_service_response, page_url, public_scoped_response, read_prefix},
     CollectedWebImage,
 };
 use kuchikiki::traits::TendrilSink;
@@ -69,25 +69,6 @@ fn page_images(html: &str, base: &Url, limit: usize) -> Vec<Candidate> {
     hits
 }
 
-// Keep Wikimedia redirects on the original API or media host.
-async fn wikimedia_response(url: &Url, accept: &'static str) -> Result<reqwest::Response, String> {
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(
-            url.host_str(),
-            Some("commons.wikimedia.org" | "upload.wikimedia.org")
-        )
-    {
-        return Err("无效的 Wikimedia 地址".into());
-    }
-    let origin = url.host_str();
-    let (_, response) =
-        public_scoped_response(url.as_str(), accept, |target| target.host_str() == origin).await?;
-    Ok(response)
-}
-
 async fn bounded_body(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     if !response.status().is_success() {
@@ -127,7 +108,7 @@ async fn source_page(raw: &str, limit: usize) -> Result<Vec<Candidate>, String> 
     Ok(page_images(&String::from_utf8_lossy(&body), &url, limit))
 }
 
-async fn commons(query: &str, count: usize) -> Result<Vec<Candidate>, String> {
+async fn commons(query: &str, count: usize, proxy: Option<&str>) -> Result<Vec<Candidate>, String> {
     let mut url = Url::parse("https://commons.wikimedia.org/w/api.php").unwrap();
     url.query_pairs_mut().extend_pairs([
         ("action", "query"),
@@ -140,7 +121,7 @@ async fn commons(query: &str, count: usize) -> Result<Vec<Candidate>, String> {
         ("prop", "imageinfo"),
         ("iiprop", "url|mime"),
     ]);
-    let mut response = wikimedia_response(&url, "application/json").await?;
+    let (_, mut response) = fixed_service_response(&url, "commons.wikimedia.org", "application/json", proxy).await?;
     let bytes = bounded_body(&mut response, 1024 * 1024).await?;
     let result: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "图库返回了无效响应")?;
@@ -172,18 +153,12 @@ async fn commons(query: &str, count: usize) -> Result<Vec<Candidate>, String> {
     Ok(hits)
 }
 
-async fn save_image(hit: Candidate, dir: &Path) -> Result<CollectedWebImage, String> {
-    let url = page_url(&hit.image, None)?;
-    let accept = "image/png,image/jpeg,image/webp,image/gif";
-    let (url, mut response) = if url.host_str() == Some("upload.wikimedia.org") {
-        let response = wikimedia_response(&url, accept).await?;
-        (url, response)
-    } else {
-        public_scoped_response(url.as_str(), accept, |_| true).await?
-    };
-    let bytes = bounded_body(&mut response, 24 * 1024 * 1024).await?;
+pub(crate) const MAX_REFERENCE_BYTES: usize = 24 * 1024 * 1024;
+
+// Collection and workspace import must agree on format, dimensions and content identity.
+pub(crate) fn reference_filename(bytes: &[u8]) -> Result<String, String> {
     use screenshots::image::{guess_format, io::Reader, ImageFormat};
-    let format = guess_format(&bytes).map_err(|_| "链接没有返回可识别的图片")?;
+    let format = guess_format(bytes).map_err(|_| "链接没有返回可识别的图片")?;
     let ext = match format {
         ImageFormat::Png => "png",
         ImageFormat::Jpeg => "jpg",
@@ -191,13 +166,25 @@ async fn save_image(hit: Candidate, dir: &Path) -> Result<CollectedWebImage, Str
         ImageFormat::Gif => "gif",
         _ => return Err("不支持的图片格式".into()),
     };
-    let (width, height) = Reader::with_format(std::io::Cursor::new(&bytes), format)
+    let (width, height) = Reader::with_format(std::io::Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(|_| "图片文件损坏")?;
     if width < 32 || height < 32 {
         return Err("图片尺寸过小".into());
     }
-    let path = dir.join(format!("{}.{}", hex::encode(Sha256::digest(&bytes)), ext));
+    Ok(format!("{}.{}", hex::encode(Sha256::digest(bytes)), ext))
+}
+
+async fn save_image(hit: Candidate, dir: &Path, proxy: Option<&str>) -> Result<CollectedWebImage, String> {
+    let url = page_url(&hit.image, None)?;
+    let accept = "image/png,image/jpeg,image/webp,image/gif";
+    let (url, mut response) = if url.host_str() == Some("upload.wikimedia.org") {
+        fixed_service_response(&url, "upload.wikimedia.org", accept, proxy).await?
+    } else {
+        public_scoped_response(url.as_str(), accept, |_| true).await?
+    };
+    let bytes = bounded_body(&mut response, MAX_REFERENCE_BYTES).await?;
+    let path = dir.join(reference_filename(&bytes)?);
     if !path.is_file() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
@@ -231,10 +218,11 @@ pub(crate) async fn collect_chat_reference_images(
         return Err("请提供关键词、1–30 张图片数量及最多 12 个来源页".into());
     }
     let dir = crate::read_web_image_cache_dir(&app_handle).join("chat-references");
+    let proxy = crate::effective_proxy(Some(&app_handle), None);
     let mut hits = Vec::new();
     let mut reason = String::from("没有找到可下载的公开图片");
     if source_urls.is_empty() {
-        hits = commons(query.trim(), count).await?;
+        hits = commons(query.trim(), count, proxy.as_deref()).await?;
     } else {
         let mut groups = Vec::new();
         for page in source_urls {
@@ -257,7 +245,7 @@ pub(crate) async fn collect_chat_reference_images(
         if !urls.insert(hit.image.clone()) {
             continue;
         }
-        match save_image(hit, &dir).await {
+        match save_image(hit, &dir, proxy.as_deref()).await {
             Ok(item) if paths.insert(item.path.clone()) => saved.push(item),
             Ok(_) => (),
             Err(error) => reason = error,
@@ -277,13 +265,39 @@ pub(crate) async fn collect_chat_reference_images(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires a public source URL in DSH_TEST_IMAGE_SOURCE"]
+    fn downloads_an_image_from_a_requested_public_page() {
+        let input = std::env::var("DSH_TEST_IMAGE_SOURCE").unwrap();
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let proxy = crate::effective_proxy(None, None);
+            let mut errors = Vec::new();
+            for hit in source_page(&input, 4).await.unwrap() {
+                let page = hit.page.clone();
+                match save_image(hit, directory.path(), proxy.as_deref()).await {
+                    Ok(image) => {
+                        assert_eq!(image.page_url, page);
+                        let path = Path::new(&image.path);
+                        let bytes = std::fs::read(path).unwrap();
+                        assert_eq!(path.file_name().unwrap().to_str().unwrap(), reference_filename(&bytes).unwrap());
+                        return;
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
+            panic!("No source image saved: {errors:?}");
+        });
+    }
+
+    #[test]
     #[ignore = "requires access to Wikimedia Commons"]
     fn downloads_a_real_commons_image() {
         tauri::async_runtime::block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let mut errors = Vec::new();
-            for hit in commons("desk lamp", 3).await.unwrap() {
-                match save_image(hit, directory.path()).await {
+            let proxy = crate::effective_proxy(None, None);
+            for hit in commons("desk lamp", 3, proxy.as_deref()).await.unwrap() {
+                match save_image(hit, directory.path(), proxy.as_deref()).await {
                     Ok(image) => {
                         assert!(image.page_url.starts_with("https://commons.wikimedia.org/"));
                         assert!(std::fs::metadata(image.path).unwrap().len() > 0);

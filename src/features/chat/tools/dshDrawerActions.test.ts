@@ -8,6 +8,7 @@ import type { ChatMessage } from '../model/chatTypes';
 import { executeDrawerAgentTool } from '../../appAgent/tools/drawerAgentToolActions';
 import { readChatWorkbenchModule } from './chatWorkbenchActions';
 import { isChatPluginInstallRequest } from './dshChatPluginInstall';
+import { drawerActionPermission } from './dshDrawerActions';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -75,6 +76,11 @@ describe('DSH desktop product actions', () => {
     expect(await routeChatToolCall({ ...base, approved: true })).toMatchObject({ requiresApproval: false, result: { saved: true } });
     expect(executeExistingTool).toHaveBeenCalledExactlyOnceWith('drawer_manage', base.args, { userRequest: context.userText });
   });
+  it('retains destructive canvas confirmation even with full permission and does not expose workflow execution in read-only mode', () => {
+    expect(drawerActionPermission('canvas_manage', { action: 'clear_canvas' }, 'full', '清空画布', 'auto'))
+      .toMatchObject({ riskLevel: 'destructive', requiresConfirmation: true });
+    expect(() => drawerActionPermission('canvas_run_workflow', { nodeIds: ['workflow-node'] }, 'read_only', '运行工作流', 'auto')).toThrow();
+  });
   it('enforces read-only mode and rejects attempts to run paid nodes through an editing action', async () => {
     const { invoke, executeExistingTool } = executor();
     const request = { context, executor: invoke, name: 'canvas_manage', args: { action: 'run_nodes', targetIds: ['demo-id'] }, approved: true };
@@ -95,7 +101,7 @@ describe('DSH desktop product actions', () => {
     expect(executeExistingTool).toHaveBeenCalledExactlyOnceWith(request.name, { prompt, autoRun: false }, { userRequest: context.userText });
   });
 
-  it('requires one existing workflow on the bound canvas, asks before spending and reports only this run', async () => {
+  it('runs one existing workflow on the bound canvas without a cost confirmation and reports only this run', async () => {
     const workflow = (status: 'idle' | 'success') => ({ id: 'workflow-node', item: { name: 'Sample workflow' },
       ai: { type: 'workflow', status, workflowRuntime: [] } }) as unknown as import('../../canvasModel').CanvasImageItem;
     let canvas = 'test-canvas';
@@ -111,12 +117,11 @@ describe('DSH desktop product actions', () => {
       executor: execute, workspacePermission: 'full' as const, approvalMode: 'auto' as const };
     expect(registry()).not.toContain(base.name);
     expect(registry({ canvasTargetAvailable: true })).toContain(base.name);
-    expect(await routeChatToolCall({ ...base, workspacePermission: 'workspace' })).toMatchObject({ requiresApproval: true });
     canvas = 'other-canvas';
-    await expect(routeChatToolCall({ ...base, approved: true })).rejects.toThrow('画布已切换');
+    await expect(routeChatToolCall({ ...base, workspacePermission: 'workspace' })).rejects.toThrow('画布已切换');
     expect(executeExistingTool).not.toHaveBeenCalled();
     canvas = 'test-canvas';
-    await expect(routeChatToolCall({ ...base, approved: true })).resolves.toMatchObject({
+    await expect(routeChatToolCall({ ...base, workspacePermission: 'workspace' })).resolves.toMatchObject({ requiresApproval: false,
       result: { canvasId: 'test-canvas', nodeId: 'fresh-copy', status: 'success' },
     });
     expect(executeExistingTool).toHaveBeenCalledExactlyOnceWith('canvas_run_workflow', base.args,
@@ -162,7 +167,7 @@ describe('DSH desktop product actions', () => {
     await expect(routeChatToolCall({ ...base, approved: true })).rejects.toThrow('画布已切换');
     active = 'canvas-a';
     await expect(routeChatToolCall({ ...base, approved: true, args: { pluginId: 'not-in-package' } })).rejects.toThrow('没有随当前版本提供');
-    await expect(routeChatToolCall({ ...base, approved: true })).resolves.toMatchObject({ result: { enabled: true, canvasId: active, version: '0.2.3-alpha.2' } });
+    await expect(routeChatToolCall({ ...base, approved: true })).resolves.toMatchObject({ result: { enabled: true, canvasId: active, version: '0.2.3-alpha.4' } });
     expect(isDshCanvasPluginEnabled('canvas-a', 'dsh-office')).toBe(true);
     expect(isDshCanvasPluginEnabled('canvas-b', 'dsh-office')).toBe(false);
   });

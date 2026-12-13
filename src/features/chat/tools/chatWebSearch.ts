@@ -1,19 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export const MAX_WEB_SEARCH_QUERIES_PER_BATCH = 4;
+export const MAX_WEB_SEARCH_QUERIES_PER_BATCH = 10;
+export const MAX_WEB_SEARCH_RESULTS = 10;
 export const MAX_WEB_SEARCH_QUERIES_PER_TURN = 256;
-
-/** Only the user's own turn text may narrow search. Attachment text and discovery
- * receipts do not participate in this decision. */
-export function userDisallowsWebSearch(text: string): boolean {
-  const prohibit = /(?:不要|禁止|请勿|不许|不得|不允许|不用|不必|无需|别)(?:再|进行|使用)?\s*(?:联网|上网|网络(?:搜索|访问)|访问网络|使用网络|搜索网页|web_search|搜索$)/iu;
-  const offline = /^(?:(?:本轮|本次|这次|全程|请|务必|但|并)\s*)*(?:禁网|不联网|(?:仅|只)?离线(?:处理|回答|完成|分析|$)|(?:只|仅)(?:基于|依据|根据|使用)附件(?:内容)?(?:回答|作答|$))/u;
-  const english = /\b(?:no (?:web[ _]search|internet|network access)|(?:do not|don['’]t|never) (?:browse|search(?: the web| online|$)|use (?:the internet|web[ _]search))|(?:work|stay|answer) offline|offline only|without (?:browsing|searching(?: online| the web|$)|internet access))\b/iu;
-  return text.split(/[\n,，。.!！?？:：;；]/u).some(part => {
-    const clause = part.trim();
-    return prohibit.test(clause) || offline.test(clause) || english.test(clause);
-  });
-}
 
 const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
@@ -36,14 +25,22 @@ export function searchChatWeb(query: string, limit: number, sourceDomain?: strin
   return invoke('chat_web_search', sourceDomain === undefined ? { query, limit } : { query, limit, sourceDomain });
 }
 
+export function fetchChatWeb(args: Record<string, unknown>) {
+  if (Object.keys(args).length !== 1 || typeof args.url !== 'string' || !args.url.trim()) {
+    throw new Error('web_fetch 需要一个公开网页的完整 URL。');
+  }
+  return invoke<Record<string, unknown>>('desktop_harness_capability', { request: { operation: 'web_fetch', url: args.url.trim() } });
+}
+
 type WebSearchQuery = { query: string; sourceDomain?: string; limit: number };
 
 function readWebSearchQuery(value: unknown): WebSearchQuery {
+  if (typeof value === 'string') return readWebSearchQuery({ query: value, limit: MAX_WEB_SEARCH_RESULTS });
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('每组请提供一个搜索词。');
   const args = value as Record<string, unknown>;
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   if (!query) throw new Error('联网搜索词不能为空。');
-  return { query, sourceDomain: readWebSearchSourceDomain(args), limit: Math.min(8, Math.max(1, Number(args.limit) || 6)) };
+  return { query, sourceDomain: readWebSearchSourceDomain(args), limit: Math.min(MAX_WEB_SEARCH_RESULTS, Math.max(1, Math.floor(Number(args.limit)) || 6)) };
 }
 
 export function readWebSearchBatch(args: Record<string, unknown>): WebSearchQuery[] {

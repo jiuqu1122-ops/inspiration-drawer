@@ -169,8 +169,16 @@ async function readComputer({ operation, appId, windowId, elementId, offset = 0,
     switch (method) {
       case 'getCapabilities': {
         const { permissions, sessionLocked } = await call(method);
+        // alpha.4 rechecks capabilities when getApp creates its scoped facade.
+        // A lock or permission change between the initial check and consent must stop here too.
+        if (!['get_capabilities', 'list_apps'].includes(operation)) {
+          if (sessionLocked !== false) throw new ReadRefusal('SESSION_LOCKED: 无法确认 Windows 会话已解锁');
+          if (operation === 'screenshot' ? !permissions?.screenRecording : !permissions?.accessibility) {
+            throw new ReadRefusal('PERMISSION_DENIED: Windows 当前不可用');
+          }
+        }
         return { permissions, sessionLocked, platform: 'windows', methods: readMethods,
-          keyboard: [], appLevelAccessibility: false, browser: false, coordinateSpace: 'screenshot-pixels' };
+          keyboard: [], systemInput: false, appLevelAccessibility: false, browser: false, coordinateSpace: 'screenshot-pixels' };
       }
       case 'listApps':
         return (await call(method)).filter(app => validAppId(app?.id));

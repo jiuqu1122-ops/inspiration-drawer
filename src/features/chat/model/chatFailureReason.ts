@@ -14,6 +14,10 @@ export function publicFailureDetail(value: unknown) {
     .slice(0, 320);
 }
 
+export function presentPathRejected(value: unknown) {
+  return typeof value === 'string' && /^(?:请求未完成[：:]\s*)?Office requires a regular file inside the bound project or this conversation[’']s deliverables\.?$/iu.test(value.trim());
+}
+
 export function toolFailureReason(call: ChatToolCall) {
   if (call.status === 'declined') return '用户未同意执行这一步。';
   if (call.status === 'cancelled') return '这一步已取消。';

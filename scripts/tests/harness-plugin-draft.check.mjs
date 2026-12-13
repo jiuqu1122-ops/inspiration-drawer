@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -61,6 +61,8 @@ localTest('writes a reproducible DSH bundle that installs as an npm archive', as
   await assert.rejects(save({ draft: { ...request.draft, description: 'Changed content' } }), /已有不同内容/);
   const profile = join(root, 'fixture-profile');
   await mkdir(profile);
+  // Give pnpm a real private project; otherwise it can select an unrelated ancestor package.json.
+  await writeFile(join(profile, 'package.json'), JSON.stringify({ name:'fixture-plugin-profile',private:true }));
   await promisify(execFile)(process.execPath, [npm, 'add', receipt.installSpec, '--ignore-scripts', '--offline'], { cwd: profile });
   const installed = join(profile, 'node_modules', request.draft.name);
   const read = name => readFile(join(installed, name), 'utf8');
@@ -200,6 +202,7 @@ localTest('packages a browser-only panel and binds its exact source to the appro
   assert.equal(receipt.panelTitle, title);
   const profile = join(root, 'fixture-panel-profile');
   await mkdir(profile);
+  await writeFile(join(profile, 'package.json'), JSON.stringify({ name:'fixture-panel-profile',private:true }));
   await promisify(execFile)(process.execPath, [npm, 'add', receipt.installSpec, '--ignore-scripts', '--offline'], { cwd: profile });
   const installed = join(profile, 'node_modules', draft.name);
   const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));

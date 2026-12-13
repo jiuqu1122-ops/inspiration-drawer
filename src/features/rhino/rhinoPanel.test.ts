@@ -33,17 +33,22 @@ async function setup(options: { busy?: boolean; connected?: boolean; nativeBridg
   const elements = new Map<string, ElementFixture>();
   for (const match of html.matchAll(/id="([^"]+)"/g)) elements.set(match[1], new ElementFixture());
   const initialState = {
+    documentId: 7,
     conversationId: 'rhino-chat-current', conversations: [{ id: 'rhino-chat-current', title: 'Rhino chat' }],
     busy: options.busy === true, stoppable: false, messages: [], model: 'model-a', modelOptions: ['model-a', 'model-b'], imageModel: 'image-a', imageModelOptions: [{ value:'image-a' }, { value:'image-b' }],
     imageResolution: '2k', imageResolutionOptions: [{ value: '2k', label: '2K' }, { value: '4k', label: '4K' }],
     imageAspectRatio: '1:1', imageAspectRatioOptions: [{ value: '1:1', label: 'Square' }, { value: '16:9', label: 'Landscape' }],
     imageQuality: 'high', imageQualityOptions: [{ value: 'high', label: 'High' }],
   };
-  const transport = { connected: options.connected !== false, instanceId: 'a'.repeat(32), processId: 12345, state: initialState, commands: [] };
+  const transport = { connected: options.connected !== false, instanceId: 'a'.repeat(32), processId: 12345, state: initialState, activeCommandCount: 0, commands: [] };
   const requests: Array<Record<string, unknown>> = [];
+  const commandResponse = { status: 200, error: '' };
   const fetch = vi.fn(async (path: string, input: { body?: string }) => {
-    if (path === '/panel/command') requests.push(JSON.parse(input.body || '{}'));
-    return { ok: true, json: async () => path.startsWith('/panel/state') ? transport : path.startsWith('/panel/parts') ? { parts: [] } : {} };
+    if (path === '/panel/command') {
+      requests.push(JSON.parse(input.body || '{}'));
+      if (commandResponse.status !== 200) return { ok: false, status: commandResponse.status, json: async () => ({ error: commandResponse.error }) };
+    }
+    return { ok: true, status: 200, json: async () => path.startsWith('/panel/state') ? transport : path.startsWith('/panel/parts') ? { parts: [] } : {} };
   });
   let sequence = 0;
   const postMessage = vi.fn();
@@ -56,8 +61,188 @@ async function setup(options: { busy?: boolean; connected?: boolean; nativeBridg
     crypto: { randomUUID: () => `request-test-${++sequence}` }, fetch, setTimeout: vi.fn(),
   }) as { poll: () => Promise<void>; notifyKeyboardOwner: (active: boolean) => void; renderMessages: (messages: Array<Record<string, any>>) => void; stageLocalImages: (images: Array<{ name: string; dataUrl: string }>) => void };
   await settle();
-  return { elements, requests, api, transport, document, postMessage };
+  return { elements, requests, api, transport, document, postMessage, commandResponse, fetch };
 }
+
+describe('Rhino panel transient command conflicts', () => {
+  it.each(['TimeoutError', 'AbortError', 'SyntaxError', 'TypeError'])('releases the composer after %s and confirmed non-delivery without resending the command or attachment', async name => {
+    const { elements, api, fetch, transport } = await setup();
+    const input = elements.get('input')!;
+    input.value = '建立壶身'; input.listeners.get('input')?.();
+    api.stageLocalImages([{name: 'ref.png', dataUrl: 'data:image/png;base64,cmVm'}]);
+    fetch.mockRejectedValueOnce(Object.assign(new Error('interrupted'), {name}));
+    elements.get('composer')!.listeners.get('submit')?.({preventDefault: vi.fn()});
+    await settle();
+    expect(elements.get('send')!.disabled).toBe(true);
+    const command = JSON.parse(fetch.mock.calls.find(([path]) => path === '/panel/command')![1].body!);
+    fetch.mockImplementationOnce(async () => ({ok: true, status: 200, json: async () => transport}));
+    fetch.mockImplementationOnce(async () => ({ok: true, status: 200, json: async () => ({
+      id: command.id, status: 'failed', error: '请求未送达', request: {documentId: 7},
+    })}));
+    await api.poll();
+    expect(fetch.mock.calls.filter(([path]) => path === '/panel/command')).toHaveLength(1);
+    const lookups = fetch.mock.calls.filter(([path]) => path === '/panel/resolve-command');
+    expect(lookups).toHaveLength(1);
+    expect(JSON.parse(lookups[0][1].body!)).toEqual({id:command.id, documentId:7, instanceId:transport.instanceId});
+    expect(elements.get('notice')!.textContent).toBe('请求未送达');
+    expect(elements.get('send')!.disabled).toBe(false);
+    expect(input.value).toBe('建立壶身');
+    expect(elements.get('local-image-list')!.children).toHaveLength(1);
+  });
+
+  it.each(['failed', 'completed', 'accepted'])('resolves an interrupted send using its actual %s receipt without a second submission', async status => {
+    const { elements, api, transport, fetch } = await setup();
+    const input = elements.get('input')!;
+    input.value = '在当前文档建模';
+    input.listeners.get('input')?.();
+    fetch.mockRejectedValueOnce(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+    elements.get('composer')!.listeners.get('submit')?.({ preventDefault: vi.fn() });
+    await settle();
+    const submitted = () => fetch.mock.calls.filter(([path]) => path === '/panel/command');
+    const command = JSON.parse(submitted()[0][1].body!);
+    expect(elements.get('notice')!.textContent).toContain('正在确认请求状态');
+    if (status === 'accepted') input.value = '下一条消息';
+    (transport.commands as any[]).push({ id: command.id, status, error: status === 'failed' ? '目标文档已关闭' : null, request: command });
+    await api.poll();
+    await api.poll();
+    expect(submitted()).toHaveLength(1);
+    expect(elements.get('notice')!.textContent).toBe(status === 'failed' ? '目标文档已关闭' : '');
+    expect(input.value).toBe(status === 'failed' ? '在当前文档建模' : status === 'completed' ? '' : '下一条消息');
+  });
+
+  const busyConflict = "Another command for this Rhino document is active; wait or stop that document's task";
+  async function rejectedCommand(status = 409, error = busyConflict) {
+    const fixture = await setup();
+    Object.assign(fixture.commandResponse, { status, error });
+    fixture.elements.get('input')!.value = 'Continue modeling';
+    fixture.elements.get('input')!.listeners.get('input')?.();
+    fixture.elements.get('composer')!.listeners.get('submit')?.({ preventDefault: vi.fn() });
+    await settle();
+    expect(fixture.requests).toHaveLength(1);
+    expect(fixture.elements.get('notice')!.textContent).toBe(error);
+    return fixture;
+  }
+
+  it('clears only the local busy conflict after the same document is explicitly idle, without resubmitting', async () => {
+    const { elements, api, transport, requests } = await rejectedCommand();
+    transport.state.busy = true;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.state.busy = false;
+    for (const status of ['pending', 'accepted']) {
+      (transport.commands as any[]).splice(0, 1, { id: 'active', status, request: { documentId: 7, kind: 'send' } });
+      await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    }
+    (transport.commands as any[])[0].status = 'completed';
+    await api.poll();
+    expect(elements.get('notice')!.hidden).toBe(true);
+    expect(elements.get('notice')!.textContent).toBe('');
+    expect(elements.get('input')!.value).toBe('Continue modeling');
+    expect(requests).toHaveLength(1);
+  });
+
+  it('requires the matching Rhino instance and document before clearing a busy conflict', async () => {
+    const { elements, api, transport } = await rejectedCommand();
+    transport.state.documentId = 8;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.state.documentId = 7; transport.instanceId = 'b'.repeat(32);
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.instanceId = 'a'.repeat(32);
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+  });
+
+  it('waits for a poll started after the conflict rather than clearing it with an older in-flight snapshot', async () => {
+    const { elements, api, transport, commandResponse, fetch, requests } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    fetch.mockImplementationOnce(async () => ({ ok: true, status: 200, json: async () => { await gate; return transport; } }));
+    const earlierPoll = api.poll();
+    await settle();
+    Object.assign(commandResponse, { status: 409, error: busyConflict });
+    elements.get('input')!.value = 'Continue modeling'; elements.get('input')!.listeners.get('input')?.();
+    elements.get('composer')!.listeners.get('submit')?.({ preventDefault: vi.fn() });
+    await settle();
+    expect(elements.get('notice')!.textContent).toBe(busyConflict);
+    release(); await earlierPoll;
+    expect(elements.get('notice')!.hidden).toBe(false);
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not treat a disconnected or incomplete snapshot as proof that the command is idle', async () => {
+    const { elements, api, transport } = await rejectedCommand();
+    transport.connected = false;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.connected = true;
+    delete (transport.state as any).documentId;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.state.documentId = 7;
+    delete (transport.state as any).busy;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.state.busy = false;
+    const commands = transport.commands;
+    delete (transport as any).commands;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.commands = commands;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+  });
+
+  it('keeps unidentified active receipts conservative without treating another document as active here', async () => {
+    const { elements, api, transport } = await rejectedCommand();
+    (transport.commands as any[]).push({ id: 'active', status: 'accepted' });
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    (transport.commands as any[])[0].request = { documentId: 8, kind: 'send' };
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+  });
+
+  it('does not infer idle from the last eight terminal receipts while an older accepted command remains active', async () => {
+    const { elements, api, transport, requests } = await rejectedCommand();
+    transport.activeCommandCount = 1;
+    (transport.commands as any[]).push(...Array.from({ length: 8 }, (_, n) => ({ id: `stop-${n}`, status: 'completed', request: { documentId: 7, kind: 'stop' } })));
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.activeCommandCount = 0;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each([undefined, null, -1, 1, 2, 0.5, '0', false])('requires an explicit numeric zero active count instead of %s', async count => {
+    const { elements, api, transport } = await rejectedCommand();
+    if (count === undefined) delete (transport as any).activeCommandCount;
+    else (transport as any).activeCommandCount = count;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(false);
+    transport.activeCommandCount = 0;
+    await api.poll(); expect(elements.get('notice')!.hidden).toBe(true);
+  });
+
+  it.each([[409, 'The solid has invalid orientation or volume.'], [500, busyConflict], [409, 'This model no longer belongs to this panel conversation']])(
+    'retains non-transient HTTP %s errors while idle', async (status, error) => {
+      const { elements, api } = await rejectedCommand(Number(status), String(error));
+      await api.poll(); await api.poll();
+      expect(elements.get('notice')!.hidden).toBe(false);
+      expect(elements.get('notice')!.textContent).toBe(error);
+    },
+  );
+
+  it('keeps a real failed command visible when an idle snapshot resolves the transient conflict', async () => {
+    const { elements, api, transport } = await rejectedCommand();
+    (transport.commands as any[]).push({ id: 'failed-geometry', status: 'failed', error: 'The solid has invalid orientation or volume.', request: { documentId: 7, kind: 'send' } });
+    await api.poll(); await api.poll();
+    expect(elements.get('notice')!.hidden).toBe(false);
+    expect(elements.get('notice')!.textContent).toBe('The solid has invalid orientation or volume.');
+  });
+
+  it('restores an already displayed failed receipt instead of clearing it with a later transient conflict', async () => {
+    const { elements, api, transport, requests } = await rejectedCommand();
+    (transport.commands as any[]).push({ id: 'failed-geometry', status: 'failed', error: 'Geometry remains invalid', request: { documentId: 7, kind: 'send' } });
+    await api.poll();
+    elements.get('composer')!.listeners.get('submit')?.({ preventDefault: vi.fn() });
+    await settle();
+    expect(elements.get('notice')!.textContent).toBe(busyConflict);
+    await api.poll();
+    expect(elements.get('notice')!.hidden).toBe(false);
+    expect(elements.get('notice')!.textContent).toBe('Geometry remains invalid');
+    expect(requests).toHaveLength(2);
+  });
+});
 
 describe('Rhino panel tool-history disclosure', () => {
   const findByClass = (root: ElementFixture, className: string): ElementFixture | undefined => {
@@ -383,4 +568,32 @@ it('never sends an opted-in draft to an older desktop or attaches the live viewp
   const send=()=>elements.get('composer')!.listeners.get('submit')?.({preventDefault:vi.fn()});send();expect(requests).toHaveLength(0);
   Object.assign(transport.state,{supportsIsolatedDraft:true});await api.poll();send();await settle();
   expect(requests[0]).toMatchObject({kind:'send',modelingTarget:'draft',includeViewport:false});
+});
+
+it('defaults a fresh panel conversation to the current document explicitly on a compatible desktop', async()=>{
+  const {api,elements,transport,requests}=await setup();
+  Object.assign(transport.state,{supportsIsolatedDraft:true,supportsModelingTargets:true});await api.poll();
+  expect(elements.get('draft-target')!.checked).toBe(false);
+  elements.get('input')!.value='建模';elements.get('input')!.listeners.get('input')?.();
+  elements.get('composer')!.listeners.get('submit')?.({preventDefault:vi.fn()});await settle();
+  expect(requests[0]).toMatchObject({kind:'send',modelingTarget:'current',documentId:7});
+});
+
+it('lets an idle historical draft explicitly switch to current without the next heartbeat pinning it back', async()=>{
+  const {api,elements,transport,requests}=await setup();
+  Object.assign(transport.state,{isIsolatedDraft:true,supportsIsolatedDraft:true,supportsModelingTargets:true});await api.poll();
+  const toggle=elements.get('draft-target')!;expect(toggle.checked).toBe(true);expect(toggle.disabled).toBe(false);
+  toggle.checked=false;toggle.listeners.get('change')?.();await api.poll();expect(toggle.checked).toBe(false);
+  elements.get('input')!.value='在当前文档建模';elements.get('input')!.listeners.get('input')?.();
+  elements.get('composer')!.listeners.get('submit')?.({preventDefault:vi.fn()});await settle();
+  expect(requests[0]).toMatchObject({kind:'send',modelingTarget:'current',documentId:7});
+});
+
+it('does not send a historical draft to an older desktop as an implicit current-document request', async()=>{
+  const {api,elements,transport,requests}=await setup();
+  Object.assign(transport.state,{isIsolatedDraft:true,supportsIsolatedDraft:true});await api.poll();
+  const toggle=elements.get('draft-target')!;toggle.checked=false;toggle.listeners.get('change')?.();
+  elements.get('input')!.value='改当前文档';elements.get('input')!.listeners.get('input')?.();
+  elements.get('composer')!.listeners.get('submit')?.({preventDefault:vi.fn()});await settle();
+  expect(requests).toHaveLength(0);expect(elements.get('notice')!.textContent).toContain('切换');
 });

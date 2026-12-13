@@ -34,12 +34,13 @@ describe('desktop release', () => {
     expect(tauri.identifier).toBe('com.inspirationdrawer.app'); expect(tauri.productName).toBe('Inspiration Drawer');
     expect(tauri.bundle.createUpdaterArtifacts).toBe(true);
   });
-  it('links to the matching published installer and release notes', () => {
+  it('links to the matching build installer and release notes', () => {
     const version = JSON.parse(packageSource).version;
-    const published = readme.match(/^当前已发布版本：\*\*(\d+\.\d+\.\d+)\*\*\r?$/m)?.[1];
-    expect(published).toBe(version);
-    expect(readme).toContain(`releases/download/v${published}/Inspiration.Drawer_${published}_x64-setup.exe)`);
-    expect(readme).toContain(`releases/tag/v${published})`);
+    const build = readme.match(/^当前构建版本 \*\*(\d+\.\d+\.\d+)\*\*\r?$/m)?.[1];
+    expect(build).toBe(version);
+    expect(readme).toContain(`releases/download/v${version}/Inspiration.Drawer_${version}_x64-setup.exe)`);
+    expect(readme).toContain(`releases/tag/v${version})`);
+    expect(readme).toContain(`docs/releases/${version}.md)`);
     expect(readme).toContain('downloads/windows/Inspiration-Harness-x64-setup.exe');
     expect(readme.split(/\r?\n/)).toContain(`## ${version} 更新`);
     for (const feature of ['8.0.28 更新', '8.0.29 更新', '8.0.30 更新', '8.0.34 更新', 'Canvas 预览', '.sketch', 'Rhino 8/9', 'GitHub Skills']) expect(readme).toContain(feature);

@@ -12,7 +12,10 @@ const clientPackages = [
   'api-gateway', 'api-remote-access', 'api-remotes', 'api-session-controller', 'api-settings-controller', 'api-workspace-controller',
   'client-file-upload', 'client-locale', 'client-shortcuts',
   'client-ui-commands', 'client-ui-context-menu', 'client-ui-conversation', 'client-ui-input-trigger',
-  'client-ui-layout', 'client-ui-renderer', 'client-ui-session',
+  // Alpha.4's web shell only supplies cordis, zod and client-store. These active
+  // rows provide React/React DOM and the slots/primitives used by the UI graph.
+  'client-ui-react', 'client-ui-slots', 'client-ui-primitives',
+  'client-ui-layout', 'client-ui-renderer', 'client-ui-responsive', 'client-ui-session',
   'client-ui-session-status', 'client-ui-settings', 'client-ui-sidebar', 'client-ui-theme', 'client-ui-workspace',
 ];
 // Only bundled, fixed assets are reachable on the authenticated plugin origin.

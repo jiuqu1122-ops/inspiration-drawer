@@ -5,11 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   effects: [] as Array<() => (() => void)>,
   discover: vi.fn(), activeDocument: vi.fn(), discoverNative: vi.fn(async (_binding: unknown, _conversationId: string, onNotice?: (message: string) => void): Promise<RhinoNativeBinding | undefined> => { onNotice?.('MCPStart required'); return undefined; }), hasNativeWrites: vi.fn((binding: RhinoNativeBinding | undefined) => Boolean(binding?.tools?.some(tool => tool.readOnly === false && ['build','connect','solve','write'].includes(tool.workflowPhase || '')))), request: vi.fn(), call: vi.fn(), invoke: vi.fn(),
+  officialPrepare: vi.fn(), officialHasTurn: vi.fn(), officialHasWorkspace: vi.fn(), officialTools: vi.fn(), officialExecute: vi.fn(),
 }));
 vi.mock('react', () => ({ useRef: (value: unknown) => ({ current: value }), useEffect: (effect: () => (() => void)) => mocks.effects.push(effect) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('./rhinoClient', () => ({ discoverRhinoConnections: mocks.discover, getActiveRhinoDocument: mocks.activeDocument, discoverNativeRhino: mocks.discoverNative, hasRhinoNativeWriteTools: mocks.hasNativeWrites, rhinoRequest: mocks.request, callRhinoTool: mocks.call }));
-import { getRhinoTools, isRhinoCanvasImageRequest, prepareCanvasRhinoTurn, useRhinoBridge, withRhinoTools } from './useRhinoBridge';
+vi.mock('./rhinoOfficialClient',()=>({prepareOfficialRhinoTurn:mocks.officialPrepare,hasOfficialRhinoTurn:mocks.officialHasTurn,
+  hasOfficialRhinoWorkspace:mocks.officialHasWorkspace,getOfficialRhinoTools:mocks.officialTools,executeOfficialRhinoTool:mocks.officialExecute}));
+import { prepareBackgroundRhinoTurn } from './rhinoHeadless';
+import { getRhinoTools, isRhinoCanvasImageRequest, prepareCanvasRhinoTurn, shouldForkRhinoTarget, useRhinoBridge, withRhinoTools } from './useRhinoBridge';
 import { isRhinoCanvasLocked } from './rhinoProtocol';
 import { RHINO_MODELING_SKILL_RESOURCE_TOOL } from './rhinoProductModelingKnowledge';
 import type { useChatRuntime } from '../chat/runtime/useChatRuntime';
@@ -63,13 +67,25 @@ beforeEach(() => {
   mocks.discoverNative.mockResolvedValue({ tools: [{ name: 'rhino_native_run_python', description: 'Python writes', inputSchema: { type: 'object' }, readOnly: false, destructive: true, workflowPhase: 'write' }] });
   mocks.call.mockResolvedValue([{ type: 'text', text: '{"documentId":12,"rhinoVersion":"9.0.26300.9401","rhinoMajorVersion":9,"rhinoMinorVersion":0}' }]);
   mocks.invoke.mockResolvedValue('C:/fixture/viewport.png');
+  mocks.officialHasTurn.mockReturnValue(false);mocks.officialHasWorkspace.mockReturnValue(false);mocks.officialTools.mockReturnValue([]);
+  mocks.officialPrepare.mockResolvedValue({context:'{"objects":[]}',documentName:'官方 Rhino 独立工作件',release:vi.fn()});
 });
 afterEach(() => { cleanup?.(); cleanup = undefined; vi.unstubAllGlobals(); vi.useRealTimers(); });
 describe('Canvas Chat target discovery', () => {
-  it('pins removal policy, final IDs and export to each conversation across interleaved turns', async () => {
-    const a = await prepareCanvasRhinoTurn('bolt-chat', 'canvas', '帮我调用rhino9建模一套国标螺丝');
+  it.each(['用 Rhino 在独立草稿里建模','用 Rhino 后台帮我建模一个球体','不要修改当前 Rhino 文档，用 Rhino 建模一个球体','Use Rhino to build a 3D model in a separate draft'])('does not reuse a live document for %s', async text => {
+    mocks.officialHasWorkspace.mockImplementation((_id,_canvas,mode)=>mode==='live');
+    expect(shouldForkRhinoTarget('live','canvas',text)).toBe(true);
+    await expect(prepareCanvasRhinoTurn('live','canvas',text)).rejects.toThrow('新建对话');
+    expect(mocks.officialPrepare).not.toHaveBeenCalled();
+  });
+  it.each(['不要用独立草稿，在当前 Rhino 文档建模','继续调整壁厚','如何在 Rhino 独立草稿里建模？','聊聊独立草稿'])('does not fork a live document for %s', text => {
+    mocks.officialHasWorkspace.mockImplementation((_id,_canvas,mode)=>mode==='live');
+    expect(shouldForkRhinoTarget('live','canvas',text)).toBe(false);
+  });
+  it('preserves the legacy workspace removal policy, final IDs and export across interleaved turns', async () => {
+    const a = await prepareBackgroundRhinoTurn('bolt-chat', 'canvas', 9, '帮我调用rhino9建模一套国标螺丝');
     mocks.invoke.mockResolvedValueOnce({ objects: [{ id: 'obsolete' }] });
-    const b = await prepareCanvasRhinoTurn('clear-chat', 'canvas', '删除指定的最后一个对象');
+    const b = await prepareBackgroundRhinoTurn('clear-chat', 'canvas', undefined, '删除指定的最后一个对象');
     try {
       const workspaces = mocks.invoke.mock.calls.filter(([, p]) => p.tool === 'context').map(([, p]) => p.workspaceId);
       expect(new Set(workspaces).size).toBe(2);
@@ -93,41 +109,45 @@ describe('Canvas Chat target discovery', () => {
       }));
     } finally { a.release(); b.release(); }
   });
-  it('passes the explicitly requested Rhino version to the background host', async () => {
-    mocks.invoke.mockResolvedValue({ rhinoVersion: '9.0.26300.9401', objects: [] });
+  it('passes the explicitly requested Rhino version to the official independent adapter', async () => {
     const target = await prepareCanvasRhinoTurn('background-rhino-nine', 'canvas-one', '帮我在rhino9用犀牛建模这个');
     try {
-      expect(mocks.invoke).toHaveBeenCalledWith('rhino_headless_mcp_call', expect.objectContaining({ tool: 'context', requestedMajor: 9 }));
-      expect(target.documentName).toBe('本机后台 Rhino 9.0.26300.9401');
+      expect(mocks.officialPrepare).toHaveBeenCalledWith('background-rhino-nine','canvas-one','帮我在rhino9用犀牛建模这个',expect.objectContaining({mode:'draft',requestedMajor:9}));
+      expect(target.documentName).toBe('官方 Rhino 独立工作件');
       expect(mocks.discover).not.toHaveBeenCalled();
+      expect(mocks.invoke).not.toHaveBeenCalled();
     } finally { target.release(); }
   });
-  it('rejects an open document in a different version before discovering write tools', async () => {
-    mocks.activeDocument.mockResolvedValueOnce({ documentId: 12, rhinoVersion: '8.0.23304.9001', name: 'Rhino 8 document' });
+  it('keeps a native version rejection without falling back to plugin discovery or an independent kernel', async () => {
+    mocks.officialPrepare.mockRejectedValueOnce(new Error('请求指定了 Rhino 9'));
     await expect(prepareCanvasRhinoTurn('open-rhino-nine', 'canvas-one', '在当前 Rhino 9 文档建模')).rejects.toThrow('请求指定了 Rhino 9');
     expect(mocks.discoverNative).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(mocks.officialPrepare).toHaveBeenCalledWith('open-rhino-nine','canvas-one','在当前 Rhino 9 文档建模',expect.objectContaining({mode:'live',requestedMajor:9}));
   });
-  it('uses the background tool host without discovering or changing any open Rhino window', async () => {
-    mocks.invoke.mockImplementation(async (command, args) => {
-      expect(command).toBe('rhino_headless_mcp_call');
-      return args.tool === 'context' ? { units: 'Millimeters', objects: [] } : { committed: true, objects: [{ id: 'part' }] };
-    });
+  it('uses official raw tools for independent work without exposing the legacy fixed builder', async () => {
+    mocks.officialHasTurn.mockImplementation(id=>id==='background-workspace');
+    const definition={type:'function',function:{name:'rhino_native_run_python',description:'Official Python',parameters:{type:'object',required:['script'],properties:{script:{type:'string'}}}}};
+    mocks.officialTools.mockReturnValue([definition]);mocks.officialExecute.mockResolvedValue({source:'rhino',content:'{"ok":true}'});
     const target = await prepareCanvasRhinoTurn('background-workspace', 'canvas-one', '根据这个图帮我建模');
     try {
       expect(mocks.discover).not.toHaveBeenCalled();
-      expect(getRhinoTools('background-workspace', 'rhino').map(tool => tool.function.name)).toContain('rhino_native_headless_build');
+      expect(getRhinoTools('background-workspace', 'rhino')).toEqual([definition]);
+      expect(getRhinoTools('background-workspace', 'rhino').map(tool => tool.function.name)).not.toContain('rhino_native_headless_build');
       expect(getRhinoTools('background-workspace', 'desktop')).toHaveLength(0);
       const execute = withRhinoTools(vi.fn(), 'canvas-one');
-      const request = { conversationId: 'background-workspace', messageId: 'task', executionSource: 'rhino' as const, userText: '帮我建模', recentMessages: [] };
-      expect(await execute('rhino_native_headless_build', { operation: 'box', size: [1, 2, 3] }, request)).toMatchObject({ committed: true });
-      expect(mocks.invoke.mock.calls[0][1].workspaceId).toBe(mocks.invoke.mock.calls[1][1].workspaceId);
+      const request = { conversationId: 'background-workspace', messageId: 'task', toolCallId:'native-call', executionSource: 'rhino' as const, userText: '帮我建模', recentMessages: [] };
+      const args={script:'fixture_script()'};await execute('rhino_native_run_python',args,request);
+      expect(mocks.officialExecute).toHaveBeenCalledWith('background-workspace','canvas-one','rhino_native_run_python',args,request);
+      expect(mocks.invoke).not.toHaveBeenCalled();expect(mocks.call).not.toHaveBeenCalled();
+      await expect(execute('rhino_native_run_python',args,{...request,executionSource:'desktop'})).rejects.toThrow('仅在已绑定');
     } finally { target.release(); }
   });
-  it('exposes SubD cage creation, inspection and edits through the same background document', async () => {
+  it('preserves legacy SubD cage inspection and edit contract without advertising it as the new desktop route', async () => {
     const id = '6bf3c007-8d6b-4d2a-b48f-59ad46386594';
     mocks.invoke.mockResolvedValue({ objects: [{ id, geometryType: 'SubD' }] });
     const conversationId = 'subd-workspace';
-    const target = await prepareCanvasRhinoTurn(conversationId, 'canvas-one', '帮我用 SubD 做一个外壳');
+    const target = await prepareBackgroundRhinoTurn(conversationId, 'canvas-one', undefined, '帮我用 SubD 做一个外壳');
     try {
       const build = getRhinoTools(conversationId, 'rhino').find(tool => tool.function.name === 'rhino_native_headless_build');
       expect(build?.function.parameters).toMatchObject({
@@ -146,25 +166,27 @@ describe('Canvas Chat target discovery', () => {
       }
     } finally { target.release(); }
   });
-  it('locks and pins the active document and never silently switches the same conversation to another document', async () => {
+  it('uses only the official live adapter and preserves its changed-target rejection', async () => {
+    mocks.officialPrepare.mockResolvedValueOnce({context:'{}',documentName:'Product Housing',release:vi.fn()});
     const target = await prepareCanvasRhinoTurn('canvas-model-thread', 'canvas-one', '在当前 Rhino 文档建模');
     try {
       expect(target.documentName).toBe('Product Housing');
-      expect(isRhinoCanvasLocked()).toBe(true);
-      expect(mocks.discoverNative).toHaveBeenCalledWith(expect.objectContaining({ documentId: 12, canvasId: 'canvas-one' }), 'canvas-model-thread');
+      expect(mocks.officialPrepare).toHaveBeenCalledWith('canvas-model-thread','canvas-one','在当前 Rhino 文档建模',expect.objectContaining({mode:'live'}));
+      mocks.officialPrepare.mockRejectedValueOnce(new Error('已有任务'));
       await expect(prepareCanvasRhinoTurn('another-thread', 'canvas-two', '在当前 Rhino 文档建模')).rejects.toThrow('已有任务');
     } finally { target.release(); }
-    mocks.activeDocument.mockResolvedValue({ documentId: 31, rhinoVersion: '9.0', name: 'Another Document' });
+    mocks.officialPrepare.mockRejectedValueOnce(new Error('绑定的文档不同'));
     await expect(prepareCanvasRhinoTurn('canvas-model-thread', 'canvas-one', '在当前 Rhino 文档建模')).rejects.toThrow('绑定的文档不同');
     expect(isRhinoCanvasLocked()).toBe(false);
   });
   it('does not guess among several Rhino instances or accept a read-only target', async () => {
-    mocks.discover.mockResolvedValueOnce([connection, { ...connection, instanceId: 'c'.repeat(32) }]);
+    mocks.officialPrepare.mockRejectedValueOnce(new Error('多个 Rhino 实例'));
     await expect(prepareCanvasRhinoTurn('ambiguous-thread', 'canvas-one', '在当前 Rhino 文档建模')).rejects.toThrow('多个 Rhino 实例');
     expect(mocks.activeDocument).not.toHaveBeenCalled();
-    mocks.discoverNative.mockResolvedValueOnce(undefined);
+    mocks.officialPrepare.mockRejectedValueOnce(new Error('Rhino-MCP-Platform 未开放写入'));
     await expect(prepareCanvasRhinoTurn('readonly-thread', 'canvas-one', '在当前 Rhino 文档建模')).rejects.toThrow('Rhino-MCP-Platform');
     expect(isRhinoCanvasLocked()).toBe(false);
+    expect(mocks.discover).not.toHaveBeenCalled();expect(mocks.invoke).not.toHaveBeenCalled();
   });
 });
 describe('Rhino desktop Chat bridge', () => {
@@ -273,6 +295,28 @@ describe('Rhino desktop Chat bridge', () => {
     const { runtime, command } = setup();
     mocks.request.mockImplementation(async (_connection, path) => { if (path.endsWith('ack')) throw new Error('lost acknowledgement'); return { command }; });
     await settle(); expect(runtime.sendMessage).not.toHaveBeenCalled();
+  });
+  it.each(['accepted', 'completed', 'failed'])('recovers a lost %s receipt without replaying the command', async lost => {
+    const { runtime, command } = setup();
+    if (lost === 'failed') runtime.sendMessage.mockResolvedValueOnce(false);
+    let status = 'pending', dropped = false;
+    mocks.request.mockImplementation(async (_connection, path, body) => {
+      if (path === '/drawer/heartbeat') return status === 'pending' ? { command } : {};
+      if (body.status === lost && !dropped) {
+        dropped = true;
+        // accepted reply lost after the host already recorded it. Terminal receipts lost en route.
+        if (lost === 'accepted') status = 'accepted';
+        throw new Error('lost acknowledgement');
+      }
+      if (body.status !== 'accepted' && status !== 'accepted') throw new Error('unclaimed command');
+      status = body.status;
+      return { status };
+    });
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(dropped).toBe(true);
+    expect(status).toBe(lost === 'completed' ? 'completed' : 'failed');
+    expect(runtime.sendMessage).toHaveBeenCalledTimes(lost === 'accepted' ? 0 : 1);
+    expect(isRhinoCanvasLocked()).toBe(false);
   });
   it('keeps two Rhino instances with the same document serial connected and isolated while the first task runs', async () => {
     const { runtime, command } = setup();
@@ -416,6 +460,55 @@ describe('Rhino desktop Chat bridge', () => {
     expect(send[0]).toContain('no Mask was requested or attached');
   });
 
+  it('keeps Stop available when a historical preview read hangs and shows it once ready', async () => {
+    const message = { id: 'late-image', role: 'user', content: '新建模型', status: 'completed', createdAt: 1,
+      attachments: [{ id: 'late-reference', type: 'image', path: 'C:/fixture/pending-heartbeat.png' }], toolCalls: [] };
+    const { runtime } = setup({ kind: 'stop', messages: [message] });
+    runtime.stoppable = true;
+    let finish!: (url: string) => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    vi.stubGlobal('Image', class {
+      width = 256; height = 256; onload?: () => void;
+      set src(_value: string) { this.onload?.(); }
+    });
+    vi.stubGlobal('document', { createElement: () => ({
+      getContext: () => ({ drawImage: vi.fn() }), toDataURL: () => 'data:image/jpeg;base64,bGF0ZQ==',
+    }) });
+    await vi.advanceTimersByTimeAsync(2_300);
+    const before = mocks.request.mock.calls.filter(([, path]) => path === '/drawer/heartbeat');
+    const stopCount = runtime.stop.mock.calls.length;
+    finish('data:image/png;base64,bGF0ZQ==');
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(before.length).toBeGreaterThanOrEqual(2);
+    expect(stopCount).toBe(1);
+    expect(before[0][2].state.messages[0].images).toEqual([]);
+    const last = mocks.request.mock.calls.filter(([, path]) => path === '/drawer/heartbeat').slice(-1)[0][2];
+    expect(last.state.messages[0].images).toEqual(['data:image/jpeg;base64,bGF0ZQ==']);
+  });
+  it('keeps image-heavy chat history below the native heartbeat limit without changing conversation data', async () => {
+    const thumbnail = 'data:image/jpeg;base64,' + 'Q'.repeat(150_000);
+    vi.stubGlobal('Image', class {
+      width = 512; height = 512; onload?: () => void;
+      set src(_value: string) { this.onload?.(); }
+    });
+    vi.stubGlobal('document', { createElement: () => ({
+      getContext: () => ({ drawImage: vi.fn() }), toDataURL: () => thumbnail,
+    }) });
+    const messages = Array.from({ length: 30 }, (_, index) => ({
+      id: 'reply-' + index, role: 'assistant', content: '查看建模'.repeat(6_000), status: 'completed', createdAt: index,
+      attachments: [], toolCalls: [{
+        id: 'tool-' + index, messageId: 'reply-' + index, toolName: 'generate_image', status: 'completed', argumentsJson: '{}',
+        resultJson: JSON.stringify({ media: Array.from({ length: 8 }, (_, imageIndex) => ({ type: 'image', path: 'C:/fixture/large-' + imageIndex + '.png' })) }),
+      }],
+    }));
+    const { runtime } = setup({ kind: 'stop', messages });
+    await vi.advanceTimersByTimeAsync(1_100);
+    const body = mocks.request.mock.calls.find(([, path]) => path === '/drawer/heartbeat')![2];
+    expect(new TextEncoder().encode(JSON.stringify(body)).length).toBeLessThan(8 * 1024 * 1024);
+    expect(body.state.messages[29].imageIndices).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(body.state.messages).toHaveLength(30);
+    expect(runtime.messages[22].toolCalls[0].resultJson).toContain('large-7.png');
+  });
   it('includes generated canvas images in Rhino panel history when media is returned by URL', async () => {
     class PreviewImage {
       width = 1200;
@@ -679,6 +772,45 @@ describe('Rhino desktop Chat bridge', () => {
     await expect(withRhinoTools(execute, 'wrong-canvas')('generate_image', {}, { conversationId: runtime.activeConversationId, messageId: 'message', userText: '', recentMessages: [] })).rejects.toThrow('画布已切换');
     expect(execute).not.toHaveBeenCalled();
   });
+  it('honors Stop during native MCP discovery before a chat request exists', async () => {
+    const { runtime, command } = setup({ content: '建一个壶身' });
+    let finish!: () => void;
+    mocks.discoverNative.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ tools: [{ name: 'rhino_native_run_python', description: 'write', inputSchema: {}, readOnly: false, destructive: true, workflowPhase: 'write' }] });
+    }));
+    await settle();
+    expect(mocks.discoverNative).toHaveBeenCalledOnce();
+    const stop = { ...command, kind: 'stop', id: command.id + '-stop' };
+    mocks.request.mockImplementation(async (_connection, path) => path === '/drawer/heartbeat' ? { command: stop } : {});
+    await vi.advanceTimersByTimeAsync(1_100);
+    finish(); await settle();
+    expect(runtime.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.call).not.toHaveBeenCalled();
+    expect(isRhinoCanvasLocked()).toBe(false);
+    expect(mocks.request).toHaveBeenCalledWith(connection, '/drawer/ack', expect.objectContaining({ id: stop.id, status: 'completed' }));
+    expect(mocks.request).toHaveBeenCalledWith(connection, '/drawer/ack', expect.objectContaining({ id: command.id, status: 'failed', error: expect.stringContaining('已停止') }));
+  });
+  it('never sends Stop to an unrelated canvas conversation for an unbound document', async () => {
+    const { runtime } = setup({ kind: 'stop', documentId: 99, conversationId: '' });
+    runtime.activeConversationId = 'ordinary-canvas-chat';
+    runtime.stoppable = true;
+    runtime.conversations.push({ id: runtime.activeConversationId });
+    await settle();
+    expect(runtime.stop).not.toHaveBeenCalled();
+  });
+  it('stops the running document conversation even if the panel pointer is stale', async () => {
+    const { runtime, command } = setup();
+    const original = runtime.activeConversationId;
+    let finish!: (value: boolean) => void;
+    runtime.sendMessage.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    await settle();
+    localStorage.setItem(`rhino-beta-document-conversation-v2:${connection.instanceId}:12:canvas-one`, 'stale-id');
+    const stop = { ...command, kind: 'stop', id: command.id + '-stop' };
+    mocks.request.mockImplementation(async (_connection, path) => path === '/drawer/heartbeat' ? { command: stop } : {});
+    await vi.advanceTimersByTimeAsync(1_100);
+    finish(true); await settle();
+    expect(runtime.stop).toHaveBeenCalledWith(original);
+  });
   it('keeps heartbeats alive during a long model request and releases the canvas afterwards', async () => {
     const { runtime, command } = setup();
     let finish!: (value: boolean) => void;
@@ -934,6 +1066,74 @@ it('routes an explicitly isolated panel draft through the scoped background prep
   expect(runtime.sendMessage).toHaveBeenCalledTimes(1);
   const [text,attachments,,,,source,conversationId,,prepare]=runtime.sendMessage.mock.calls[0];
   expect(text).toBe('帮我建模一个独立外壳');expect(attachments).toEqual([]);expect(source).toBe('rhino');expect(prepare).toBeTypeOf('function');
-  mocks.invoke.mockResolvedValueOnce({rhinoVersion:'9.0',objects:[]}); const target=await prepare(conversationId);
-  try { expect(mocks.invoke).toHaveBeenCalledWith('rhino_headless_mcp_call',expect.objectContaining({tool:'context',conversationId})); } finally {target.release()}
+  const target=await prepare(conversationId);
+  try { expect(mocks.officialPrepare).toHaveBeenCalledWith(conversationId,'canvas-one',text,expect.objectContaining({mode:'draft'}));expect(mocks.invoke).not.toHaveBeenCalled(); } finally {target.release()}
+});
+
+it('switches an explicitly current panel request out of an old draft using a new bound conversation', async () => {
+  const {runtime}=setup({kind:'send',modelingTarget:'current',content:'在当前文档建模',includeViewport:false});
+  const previous=runtime.activeConversationId;
+  localStorage.setItem('rhino-panel-isolated-draft-v1:'+previous,'1');
+  const oldWorkspace='7ae39338-8f36-4762-9fef-38c46fa9be74';
+  localStorage.setItem('rhino-headless-workspace:'+previous+':canvas-one',oldWorkspace);
+  const priorMessages=[{id:'old-draft',conversationId:previous,role:'assistant',status:'completed',createdAt:1,attachments:[],content:'草稿中的旧对象',
+    toolCalls:[{id:'old-call',messageId:'old-draft',conversationId:previous,toolName:'rhino_native_headless_build',argumentsJson:'{}',status:'completed',createdAt:1,resultJson:'{"objects":[{"id":"old-draft-object"}]}'}]}];
+  runtime.messagesForConversation=vi.fn((id:string)=>id===previous?priorMessages:[]);
+  await settle();
+  expect(runtime.newConversation).toHaveBeenCalledOnce();
+  const next=runtime.activeConversationId;expect(next).not.toBe(previous);
+  expect(runtime.conversations.some((item:{id:string})=>item.id===previous)).toBe(true);
+  expect(localStorage.getItem('rhino-panel-isolated-draft-v1:'+previous)).toBe('1');
+  expect(localStorage.getItem('rhino-headless-workspace:'+previous+':canvas-one')).toBe(oldWorkspace);
+  expect(runtime.sendMessage).toHaveBeenCalledOnce();expect(runtime.sendMessage.mock.calls[0][6]).toBe(next);
+  expect(mocks.discoverNative).toHaveBeenCalledWith(expect.objectContaining({documentId:12}),next,expect.any(Function));
+  expect(mocks.invoke.mock.calls.some(([name])=>name==='rhino_headless_mcp_call')).toBe(false);
+  expect(getRhinoTools(next,'rhino').some(tool=>tool.function.name==='rhino_native_headless_build')).toBe(false);
+  expect(runtime.messagesForConversation(next)).toEqual([]);
+});
+
+it('defaults a desktop request to an independent draft even when its chat was previously bound by the panel', async () => {
+  const id='desktop-panel-pin-default';
+  localStorage.setItem('rhino-beta-binding-v1:'+id,JSON.stringify({documentId:12,canvasId:'canvas-one',instanceId:connection.instanceId}));
+  const target=await prepareCanvasRhinoTurn(id,'canvas-one','用Rhino建模一个外壳');
+  try {
+    expect(mocks.discover).not.toHaveBeenCalled();
+    expect(mocks.officialPrepare).toHaveBeenCalledWith(id,'canvas-one','用Rhino建模一个外壳',expect.objectContaining({mode:'draft'}));
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(getRhinoTools(id,'rhino').some(tool=>tool.function.name==='rhino_native_headless_build')).toBe(false);
+  } finally {target.release();}
+});
+
+it('does not reuse an existing independent desktop draft or its object IDs for an explicit live-document request', async () => {
+  const id='desktop-draft-do-not-rebind',key='rhino-headless-workspace:'+id+':canvas-one';
+  const workspace='7ae39338-8f36-4762-9fef-38c46fa9be74';localStorage.setItem(key,workspace);
+  await expect(prepareCanvasRhinoTurn(id,'canvas-one','在当前 Rhino 文档建模')).rejects.toThrow('新建对话');
+  expect(mocks.discover).not.toHaveBeenCalled();expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(localStorage.getItem(key)).toBe(workspace);
+});
+
+it.each([true,false])('keeps an existing legacy workpiece read-only for review and export without any official spawn (host flag=%s)',async hostReadOnly=>{
+  const id='legacy-read-only-public',workspace='7ae39338-8f36-4762-9fef-38c46fa9be74',part={id:'6dfe5f8e-cf15-4616-b59a-1ae1e8200520',valid:true};
+  localStorage.setItem('rhino-headless-workspace:'+id+':canvas-one',workspace);
+  mocks.invoke.mockImplementation(async(_command,args)=>args.tool==='export'?{readback:{verified:true,objects:[part]},files:[{format:'3dm',path:'E:/fixture/existing.3dm'}]}:{objects:[part],legacyReadOnly:hostReadOnly});
+  const target=await prepareCanvasRhinoTurn(id,'canvas-one','只复核这个模型，不要修改模型',{useExistingWorkspace:true});
+  try {
+    expect(target.modelingInstruction).toContain('只读');expect(target.modelingInstruction).not.toContain('can create and edit');
+    expect(getRhinoTools(id,'rhino').some(tool=>tool.function.name==='rhino_native_headless_build')).toBe(false);
+    expect(getRhinoTools(id,'rhino').some(tool=>tool.function.name==='rhino_native_headless_inspect')).toBe(true);
+    const execute=withRhinoTools(vi.fn(),'canvas-one'),context={conversationId:id,messageId:'review',executionSource:'rhino' as const,userText:'只复核',recentMessages:[]};
+    await execute('rhino_native_headless_inspect',{},context);
+    await expect(execute('rhino_native_headless_build',{operation:'remove',ids:[part.id]},context)).rejects.toThrow('只读');
+    if(!target.exportModel)throw new Error('Expected a verified legacy export');await expect(target.exportModel()).resolves.toMatchObject({readback:{verified:true}});
+    expect(mocks.officialPrepare).not.toHaveBeenCalled();
+    expect(mocks.invoke.mock.calls.every(([,args])=>args.workspaceId===workspace&&['context','inspect','export'].includes(args.tool))).toBe(true);
+  } finally {target.release();}
+});
+
+it('does not silently rebuild or migrate a legacy draft when the user asks to continue writing',async()=>{
+  const id='legacy-write-needs-new-chat',workspace='7ae39338-8f36-4762-9fef-38c46fa9be74',key='rhino-headless-workspace:'+id+':canvas-one';
+  localStorage.setItem(key,workspace);
+  await expect(prepareCanvasRhinoTurn(id,'canvas-one','继续修改这个外壳',{useExistingWorkspace:true})).rejects.toThrow('旧 Rhino 草稿现以只读方式保留');
+  expect(mocks.officialPrepare).not.toHaveBeenCalled();expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(localStorage.getItem(key)).toBe(workspace);
 });

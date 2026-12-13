@@ -1,6 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { resolveImageModelCapabilities } from './aiModelCapabilities';
+
+describe('configured Banana3 8K capability', () => {
+  it('preserves 8K and exposes it only for routes with explicit server support', () => {
+    expect(normalizeCanvasAiImageResolution('8K')).toBe('8k');
+    const candidates = [{ source: 'wallet' as const, provider: 'new-api' as const, model: 'gemini-nano-banana-3',
+      modelCapabilities: { resolutions: ['2k', '8K'] } }];
+    expect(getCanvasAiImageResolutionValuesForCandidates(candidates)).toEqual(['2k', '8k']);
+    expect(selectCanvasAiImageCandidatesForResolution(candidates, '8k')).toHaveLength(1);
+    expect(selectCanvasAiImageCandidatesForResolution([{ ...candidates[0]!, modelCapabilities: { resolutions: ['2k'] } }], '8k')).toEqual([]);
+    expect(() => gptImage2SizeFromAspectRatio('16:9', '8k')).toThrow(/8K/);
+  });
+});
 import {
   CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES,
   CANVAS_AI_IMAGE_TASK_TIMEOUT_MS,

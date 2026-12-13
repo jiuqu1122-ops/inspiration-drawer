@@ -1,5 +1,6 @@
 import { explicitFileDelivery, isPlainFilename, MAX_DELIVERY_PLAN_NAMES as MAX_MANIFEST } from '../model/chatRequestedFileDelivery';
-import type { ChatToolCall } from '../model/chatTypes';
+import { presentPathRejected } from '../model/chatFailureReason';
+import { getPublishedVideoFiles, isStoredFilePath, isSuccessfulFileResult, receiptName, type ChatToolCall } from '../model/chatTypes';
 
 // The identity of a local delivery is its output, not the name of its writer.
 // Paid tools are accounted for, but never made eligible for automatic execution here.
@@ -37,23 +38,79 @@ export function deliverySchema<T extends {function: {name: string; description: 
 function readPlan(args: Args): string[] {
   return Array.isArray(args.deliveryPlan) ? args.deliveryPlan.slice(0, MAX_MANIFEST).filter(isPlainFilename) : [];
 }
-function filesOf(call: DeliveryCall): { id?: string; name?: string; path: string }[] {
+type ReceiptFile = { id?: string; name?: string; path: string; sourcePath?: string };
+function filesOf(call: DeliveryCall, result = parse(call.resultJson)): ReceiptFile[] {
   if (call.status !== 'completed') return [];
-  const result = parse(call.resultJson);
-  return !result.error && Array.isArray(result.files) ? result.files.filter(f => f && typeof f.path === 'string' && f.path.trim()) : [];
+  if (call.toolName === 'local_video') return getPublishedVideoFiles(call);
+  if (!isSuccessfulFileResult(result) || !Array.isArray(result.files)) return [];
+  if (call.toolName === 'rhino_live_document_export' && (result.readback as Args)?.verified !== true) return [];
+  return result.files.filter(f => isStoredFilePath(f?.path));
 }
-type ReceiptFile = ReturnType<typeof filesOf>[number];
-function receiptName(f: ReceiptFile) {
-  const display = base(f.name);
-  if (display) return display;
-  const basename = base(f.path);
-  // Older native receipts may lack the display name. Only strip a prefix
-  // demonstrably belonging to this receipt, not arbitrary leading digits.
-  const prefix = typeof f.id === 'string' && [f.id, f.id.replace(/^file-/, '')].find(id => id && basename.startsWith(`${id}-`));
-  return prefix ? basename.slice(prefix.length + 1) : basename;
+
+const pathKey = (path: string) => key(path.trim().replace(/\\/g, '/').replace(/(^|\/)(?:\.\/)+/g, '$1'));
+
+// Only the host can attest to the source of a delivered snapshot. An older
+// receipt without sourcePath can identify an unambiguous input in its own call.
+function scanPresent(calls: readonly DeliveryCall[]) {
+  const pending = new Map<string, { path: string; repair: boolean }>();
+  const failures = new Map<string, string[]>();
+  const files = new Map<string, ReceiptFile>();
+  for (const call of calls) {
+    if (call.toolName !== 'present') continue;
+    const result = parse(call.resultJson);
+    if (result.source !== 'dsh-native' || result.nativeTool !== 'present') continue;
+    const inputs = parse(call.argumentsJson).files;
+    const targets = new Map<string, string>();
+    if (Array.isArray(inputs)) for (const item of inputs) {
+      if (isStoredFilePath(item?.path) && base(item.path)) targets.set(pathKey(item.path), item.path);
+    }
+    const blocked = result.notDispatched || result.dispatched === false || result.cancelled || result.outcomeUnknown
+      || result.timedOut || result.aborted || result.code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN';
+    const unavailable = new Set(result.partial === true && Array.isArray(result.unavailableInputs)
+      ? result.unavailableInputs.filter(isStoredFilePath).map(pathKey) : []);
+    const confirmed = new Set<string>();
+    for (const file of blocked ? [] : filesOf(call, result)) {
+      const name = key(receiptName(file));
+      if (!name || (file.sourcePath !== undefined && !isStoredFilePath(file.sourcePath))) continue;
+      const source = file.sourcePath && pathKey(file.sourcePath);
+      if (source && base(source) !== name) continue;
+      if (source && unavailable.has(source)) continue;
+      const candidates = source && targets.has(source) ? [source] : [...targets.keys()].filter(input => !unavailable.has(input) && base(input) === name
+        && (!source || input === source || (!/^(?:[a-z]:|\/)/.test(input) && source.endsWith('/' + input))));
+      if (targets.size && candidates.length !== 1) continue;
+      const input = candidates[0] || source;
+      const stored = pathKey(file.path);
+      const identity = source || input || stored;
+      if (files.has(stored) && files.get(stored)?.sourcePath !== identity) continue;
+      files.set(stored, { ...file, sourcePath: identity });
+      if (input) confirmed.add(input);
+      if (source) confirmed.add(source);
+    }
+    for (const path of confirmed) pending.delete(path);
+    const failed: string[] = [];
+    for (const [input, path] of targets) {
+      if (confirmed.has(input)) continue;
+      const repair = !blocked && ((call.status === 'error' && presentPathRejected(result.error))
+        || (confirmed.size > 0 && unavailable.has(input)));
+      pending.set(input, { path, repair });
+      if (!blocked && (call.status === 'error' || repair)) failed.push(input);
+    }
+    if (failed.length) failures.set(call.id, failed);
+  }
+  const remaining = [...pending.values()];
+  return { files, state: {
+    missing: remaining.map(item => base(item.path)),
+    repairInputs: remaining.filter(item => item.repair).map(item => item.path),
+    repaired: (id: string) => failures.get(id)?.every(input => !pending.has(input)) ?? false,
+  } };
+}
+
+export function presentDeliveryState(calls: readonly DeliveryCall[]) {
+  return scanPresent(calls).state;
 }
 function requiresNamedReceipt(name: string) { return name === 'create_file' || name === 'create_svg'; }
-export const fileHasReceipt = (call: DeliveryCall) => filesOf(call).length > 0;
+export const fileHasReceipt = (call: DeliveryCall) => call.toolName === 'present'
+  ? scanPresent([call]).files.size > 0 : filesOf(call).length > 0;
 function writeKey(name: string, args: Args) {
   return key(deliveryTarget(name, args)) || `${name}:${base(args.artifactId) || '(unnamed)'}`;
 }
@@ -105,36 +162,43 @@ export function admitLocalFile(name: string, args: Args, previous: DeliveryCall[
   }
 }
 
+const officeWriters = new Set(['document_convert', 'document_recalculate', 'office_convert', 'office_recalculate']);
+const outputTools = new Set(['create_layered_psd', 'rhino_headless_export', 'rhino_live_document_export', 'local_video', ...officeWriters]);
+
 export function assessFileDelivery(calls: DeliveryCall[], text = '') {
   const requested = explicitFileDelivery(text);
   const expected = new Map<string, string>();
   for (const name of requested.names) expected.set(key(name), name);
-  const done = new Set<string>();
-  const paths = new Map<string, string>();
+  const { files: paths, state } = scanPresent(calls);
   let conflicts = false;
   for (const c of calls) {
-    const modelDelivered = c.toolName === 'create_forma_model' && parse(c.resultJson).operation === 'build' && fileHasReceipt(c);
-    if (!isLocalFileWriter(c.toolName) && c.toolName !== 'create_layered_psd' && c.toolName !== 'rhino_headless_export' && c.toolName !== 'rhino_live_document_export' && !modelDelivered) continue;
+    if (!isLocalFileWriter(c.toolName) && !outputTools.has(c.toolName) && c.toolName !== 'create_forma_model') continue;
     const args = parse(c.argumentsJson);
     const result = parse(c.resultJson);
-    const files = filesOf(c);
+    const files = filesOf(c, result);
+    if (c.toolName === 'create_forma_model' && (result.operation !== 'build' || !files.length)) continue;
+    if (c.toolName === 'local_video' && args.operation !== 'publish') continue;
     const target = deliveryTarget(c.toolName, args);
     for (const n of readPlan(args)) expected.set(key(n), n);
     if (c.status === 'error' && result.deliveryConflict === true) conflicts = true;
     if ((target && requiresNamedReceipt(c.toolName)) || (!files.length && !result.reusedCompletedFile)) {
-      const n = target || c.toolName;
-      expected.set(key(n), n);
+      // Conversion can be an intermediate step with a host-selected output
+      // name. Its tool name must never become a permanent missing filename.
+      const n = target || (officeWriters.has(c.toolName) ? base(args.output)
+        : c.toolName === 'local_video' ? base(args.path) : c.toolName);
+      if (n) expected.set(key(n), n);
     }
     for (const f of files) {
-      const path = key(f.path.replace(/\\/g, '/'));
-      const logicalName = key(receiptName(f));
-      if (paths.has(path) && paths.get(path) !== logicalName) continue;
-      paths.set(path, logicalName);
-      done.add(logicalName);
+      const path = pathKey(f.path);
+      if (!paths.has(path)) paths.set(path, f);
     }
   }
+  const done = new Set([...paths.values()].map(f => key(receiptName(f))));
+  const count = new Set([...paths].map(([path, f]) => isStoredFilePath(f.sourcePath) ? pathKey(f.sourcePath) : path)).size;
+  const missing = new Map([...expected].filter(([k]) => !done.has(k)));
+  for (const name of state.missing) missing.set(key(name), name);
   return {
-    missing: [...expected].filter(([k]) => !done.has(k)).map(([,name]) => name),
-    shortfall: Math.max(0, requested.minimum - done.size), conflicts, count: paths.size,
+    missing: [...missing.values()],
+    shortfall: Math.max(0, requested.minimum - count), conflicts, count,
   };
 }

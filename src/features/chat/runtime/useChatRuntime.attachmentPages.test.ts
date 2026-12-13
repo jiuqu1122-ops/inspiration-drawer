@@ -12,6 +12,7 @@ import { saveWorkspacePreferences, type WorkspacePermission } from './chatWorksp
 import { reviewChatApproval } from './chatHarnessApproval';
 import type { DshTurnRequest } from './dshTurnClient';
 import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { useChatRuntime } from './useChatRuntime';
 
 const ipc = vi.hoisted(() => vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>());
@@ -89,7 +90,7 @@ for (let offset: number | null = 0; offset !== null; offset = nativeFixturePage(
 const provider = vi.fn<(request: DshTurnRequest, round: number) => DshTestModelResult>();
 const executeTool = vi.fn(async () => { throw new Error('Unexpected external tool executor'); });
 const searchWeb = vi.fn<(query: string, limit?: number, domain?: string) => Promise<unknown>>();
-const executeCanvas = vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>();
+const executeCanvas = vi.fn<(name: string, args: Record<string, unknown>, execution?: { userRequest?: string }) => Promise<unknown>>();
 const fetchStub = vi.fn(async () => { throw new Error('Unexpected network request'); });
 const conversations = new Map<string, ChatConversation>();
 const messages = new Map<string, ChatMessage>();
@@ -157,6 +158,7 @@ beforeEach(() => {
   const transport = createDshTestTransport({
     forward: provider,
     fallback(command, args) {
+      const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       switch (command) {
         case 'chat_conversation_count': return conversations.size;
         case 'chat_list_conversations': return structuredClone([...conversations.values()]);
@@ -195,7 +197,7 @@ beforeEach(() => {
           if (operation === 'skill_bridge_select') return { skills: args.request.skills.map((skill: object) => ({ ...skill, provider: 'drawer-product' })) };
           if (['planning_todo_schema', 'interaction_schema', 'project_skill_catalog'].includes(operation)) return null;
           if (operation === 'mcp_tools' || operation === 'plugin_tools') return [];
-          if (operation === 'product_office_catalog' && projectRoot) return null;
+          if (operation === 'product_office_catalog') return null;
           if (operation === 'plugin_draft_workspace') return projectRoot ?? 'C:\\fixture-app-data';
           if (operation === 'plugin_draft_prepare') return { prepared: true };
           if (operation === 'approval_review' && args.request.toolName === CREATE_DSH_PLUGIN) return {
@@ -225,15 +227,26 @@ beforeEach(() => {
   ipc.mockReset().mockImplementation(transport.invoke);
 });
 
-async function mount(canvasId?: string, productProfile: 'chat' | 'canvas' = 'chat') {
+async function mount(canvasId?: string, productProfile: 'chat' | 'canvas' = 'chat',
+  resolveAttachmentUrl?: (attachment: ChatAttachment) => Promise<string>) {
   // The probe renders no DOM. Use React's real lifecycle with a minimal event container.
   const container = Object.assign(new EventTarget(), {
     nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: document, namespaceURI: 'http://www.w3.org/1999/xhtml',
   });
   const getActiveCanvasId = () => canvasId;
+  const actualCanvasNodes = new Map<string, { id: string; inputs: string[] }>();
   const productExecutor = createInspirationChatToolExecutor({
     getActiveCanvasId,
-    executeExistingTool: executeCanvas,
+    executeExistingTool: async (name, args, execution) => {
+      if (name === 'app_get_context' && execution?.userRequest === '宿主只读交付核验') {
+        return { canvas: { nodeCount: actualCanvasNodes.size, nodes: [...actualCanvasNodes.values()] } };
+      }
+      const result = await executeCanvas(name, args, execution);
+      if (result && typeof result === 'object' && 'nodeId' in result && typeof result.nodeId === 'string') {
+        actualCanvasNodes.set(result.nodeId, { id: result.nodeId, inputs: [] });
+      }
+      return result;
+    },
     generateMedia: executeTool,
     listWorkflowDescriptors: () => [],
     searchWeb,
@@ -242,7 +255,7 @@ async function mount(canvasId?: string, productProfile: 'chat' | 'canvas' = 'cha
   function Probe() {
     chat = useChatRuntime({
       model: 'fixture', approvalMode: 'ask', executeTool: productExecutor,
-      drawerActionsEnabled: true, getActiveCanvasId, productProfile,
+      drawerActionsEnabled: true, getActiveCanvasId, productProfile, resolveAttachmentUrl,
     });
     return null;
   }
@@ -293,8 +306,8 @@ describe('DSH plugin drafts in Chat', () => {
     if (root === null) {
       provider.mockImplementationOnce(first => {
         const system = first.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
-        expect(system).toContain('灵感抽屉是当前的宿主软件');
-        expect(system).toContain('宿主仍不明确时，只问一个简短问题');
+        expect(system).toContain('宿主确认');
+        expect(system).not.toContain('灵感抽屉是当前的宿主软件');
         expect(userContext(first)).toContain(inferredHost);
         return answer('你是想把它做成灵感抽屉里的插件吗？');
       });
@@ -315,9 +328,11 @@ describe('DSH plugin drafts in Chat', () => {
       path: `${expectedRoot}/dsh-plugins/${archiveId}/drawer-test-format-0.1.0.tgz`, format: 'tgz', size: 500 };
     savePluginDraft.mockReturnValue({ saved: true, name: args.name, version: '0.1.0', installSpec: `file:${file.path}`, files: [file] });
     let pending!: Promise<boolean>;
-    await act(async () => { pending = chat.sendMessage(root === null ? confirmHost : request); });
+    await act(async () => { pending = chat.sendMessage(root === null ? confirmHost : request);
+      await vi.waitFor(() => expect(ipc.mock.calls.some(([cmd, fields]) => cmd === 'chat_upsert_tool_call'
+        && (fields?.call as { status?: string })?.status === 'awaiting-approval')).toBe(true)); });
     const approval = chat.pendingToolApproval!;
-    expect(approval).toMatchObject({
+    expect(approval, JSON.stringify(chat.messages.slice(-1))).toMatchObject({
       toolName: CREATE_DSH_PLUGIN, status: 'awaiting-approval',
       resultJson: JSON.stringify({ proposal: { pluginDraftRoot: expectedRoot } }),
     });
@@ -354,8 +369,9 @@ describe('DSH plugin drafts in Chat', () => {
       await mount();
       provider.mockImplementationOnce(first => {
         const prompt = first.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
-        expect(prompt).toContain('明确指定其他宿主时按该宿主处理');
-        expect(prompt).toContain('先分清是在询问可行性或步骤');
+        expect(prompt).toContain('用户指定的平台');
+        expect(prompt).toContain('咨询或计划不能授权写入或付费');
+        expect(prompt).not.toContain('灵感抽屉插件可用 create_dsh_plugin');
         expect(userContext(first)).toContain(text);
         return answer('按你指定的目标说明。');
       });
@@ -370,7 +386,9 @@ describe('DSH plugin drafts in Chat', () => {
     await mount();
     provider.mockReturnValueOnce({ content: '', toolCalls: [call('draft', CREATE_DSH_PLUGIN, args)] });
     let pending!: Promise<boolean>;
-    await act(async () => { pending = chat.sendMessage(request); });
+    await act(async () => { pending = chat.sendMessage(request);
+      await vi.waitFor(() => expect(ipc.mock.calls.some(([cmd, fields]) => cmd === 'chat_upsert_tool_call'
+        && (fields?.call as { status?: string })?.status === 'awaiting-approval')).toBe(true)); });
     expect(chat.pendingToolApproval?.toolName).toBe(CREATE_DSH_PLUGIN);
     projectRoot = 'C:/different-workspace';
     await act(async () => {
@@ -383,6 +401,37 @@ describe('DSH plugin drafts in Chat', () => {
 });
 
 describe('desktop chat text attachment paging', () => {
+  it.each(['retry', 'failed retry', 'follow-up'])('recovers an old extensionless JPEG for a %s and keeps the corrected user attachment in memory', async mode => {
+    const key = 'reference-images/fixture-legacy.jpg';
+    const resolveImage = vi.fn(async () => key);
+    await mount(undefined, 'chat', resolveImage);
+    const fileVersion = { totalBytes: 1906953, modifiedAt: [13, 123] };
+    const dshFile = { name: '1796401719965', bytes: fileVersion.totalBytes, attachmentId: 'sha256:' + 'd'.repeat(64) };
+    const legacy: PendingChatAttachment = { id: 'legacy-image', type: 'file', mimeType: 'application/octet-stream',
+      path: 'C:/fixtures/' + dshFile.name, metadataJson: JSON.stringify({ fileVersion, dshFile }) };
+    if (mode === 'failed retry') provider.mockImplementationOnce(() => { throw new Error('TASK_TIMEOUT：后台任务执行超时'); });
+    await act(async () => { await chat.sendMessage('请看这张图片。', [legacy]); });
+    const previous = chat.messages[chat.messages.length - 1];
+    expect(previous.status).toBe(mode === 'failed retry' ? 'error' : 'completed');
+    expect(resolveImage).not.toHaveBeenCalled();
+    const originalInvoke = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (command, args) => {
+      if (command !== 'chat_file_attachment_metadata') return originalInvoke(command, args);
+      expect(args).toEqual({ path: legacy.path, detectImage: true, expectedVersion: fileVersion });
+      return { fileVersion, fileImage: { fileVersion, mimeType: 'image/jpeg', attachmentId: dshFile.attachmentId } };
+    });
+    if (mode !== 'follow-up') await act(async () => { expect(await chat.retryLast(previous.id)).toBe(true); });
+    else await send('再看一下刚才的图片。');
+    expect(JSON.stringify(provider.mock.lastCall![0].messages)).toContain(key);
+    const restored = [...chat.messages].reverse().find(item => item.role === 'user' && item.attachments.length);
+    expect(restored?.attachments[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
+    if (mode === 'retry') expect(restored?.attachments[0].id).not.toBe(legacy.id);
+    else expect(restored?.attachments[0].id).toBe(legacy.id);
+    await send('继续');
+    expect(JSON.stringify(provider.mock.lastCall![0].messages)).toContain(key);
+    expect(ipc.mock.calls.filter(([name]) => name === 'chat_file_attachment_metadata')).toHaveLength(1);
+    expect(attachments.get(legacy.id)?.type).toBe('file');
+  });
   it('uses the current attachment text to answer after a rejected tool batch without replaying it', async () => {
     await mount();
     provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
@@ -408,6 +457,10 @@ describe('desktop chat text attachment paging', () => {
     provider.mockReturnValueOnce({ content: '', toolCalls: [read('actual-read', { attachmentId: txt.id })] })
       .mockReturnValueOnce(answer(pseudo))
       .mockImplementationOnce(request => {
+        expect(request.tools.map(t => (t.function as { name: string }).name)).toEqual(['web_search']);
+        return answer(pseudo);
+      })
+      .mockImplementationOnce(request => {
         expect(request.tools).toEqual([]);
         return answer(pseudo);
       });
@@ -415,7 +468,8 @@ describe('desktop chat text attachment paging', () => {
     expect(response.content).toContain(savedText);
     expect(response.content).toContain('尚未生成完整分析');
     expect(response.content).not.toContain('default_api');
-    expect(provider).toHaveBeenCalledTimes(3);
+    expect(provider).toHaveBeenCalledTimes(4);
+    expect(searchWeb).not.toHaveBeenCalled();
     expect(pageInvokes()).toHaveLength(1);
   });
 
@@ -443,7 +497,6 @@ describe('desktop chat text attachment paging', () => {
 
   it.each([
     ['TASK_TIMEOUT：后台任务执行超时', true],
-    ['UPSTREAM_RESULT_UNKNOWN：渠道结果未确认', false],
     ['UPSTREAM_UNAVAILABLE：HTTP 403', false],
     ['后台任务查询超时，任务可能仍在服务器运行；再次请求会继续接管原任务', false],
   ] as const)('settles a search-only turn from its receipt after %s', async (failure, synthesize) => {
@@ -466,6 +519,33 @@ describe('desktop chat text attachment paging', () => {
     expect(searchWeb).toHaveBeenCalledTimes(1);
     expect(provider).toHaveBeenCalledTimes(synthesize ? 3 : 2);
   });
+
+  it.each(['UPSTREAM_RESULT_UNKNOWN：渠道结果未确认', 'UPSTREAM_RESULT_UNKNOWN: channel result unconfirmed'])(
+    'preserves the original unknown request and its actual search receipt after %s', async failure => {
+      await mount();
+      const content = 'The sample absorbs blue light.';
+      searchWeb.mockResolvedValueOnce({ results: [{ title: 'Sample report', url: 'https://example.com/report', content }] });
+      const extraRendererRequest = vi.fn(() => { throw new Error('Renderer must not synthesize after an unknown result'); });
+      provider.mockReturnValueOnce({ content: '', toolCalls: [call('lookup', 'web_search', { query: 'sample spectrum' })] })
+        .mockImplementationOnce(() => { throw new Error(failure); })
+        .mockImplementationOnce(extraRendererRequest);
+      await act(async () => { await chat.sendMessage('查阅公开资料，说明样品的吸收光谱。'); });
+      const response = chat.messages[chat.messages.length - 1];
+      expect(response.status).toBe('error');
+      expect(response.content).toContain('UPSTREAM_RESULT_UNKNOWN');
+      expect(response.content).toContain('原请求已保留');
+      expect(response.content).toContain('此前已完成请求的费用见下方');
+      expect(response.content).not.toMatch(/报告记录了蓝光吸收|尚未生成完整分析/);
+      expect(response.dshTurnId).toBe(provider.mock.calls[0][0].requestId);
+      expect(response.toolCalls).toMatchObject([{ toolName: 'web_search', status: 'completed' }]);
+      expect(JSON.parse(response.toolCalls[0].resultJson!)).toMatchObject({ results: [expect.objectContaining({ content })] });
+      expect(searchWeb).toHaveBeenCalledTimes(1);
+      expect(provider).toHaveBeenCalledTimes(2);
+      expect(extraRendererRequest).not.toHaveBeenCalled();
+      const nativeTurns = ipc.mock.calls.filter(([command]) => command === 'desktop_dsh_turn');
+      expect(nativeTurns).toHaveLength(1);
+    },
+  );
 
   it('keeps the excerpt and final error when text-only synthesis also fails', async () => {
     await mount();
@@ -626,7 +706,7 @@ describe('desktop chat text attachment paging', () => {
     expect(assistant.content).toBe(savedText);
   });
 
-  it('offers paging for desktop attachments including supplements, and keeps it out of Rhino turns', async () => {
+  it('offers paging for desktop supplements and scoped Rhino attachments without reading them eagerly', async () => {
     await mount();
     await send('Hello.');
     await send('Keep this for later.', [{ id: 'fixture-pdf', type: 'file', path: 'C:/private-fixtures/report.pdf' }]);
@@ -636,7 +716,8 @@ describe('desktop chat text attachment paging', () => {
     expect(empty).toBeDefined(); // A document can arrive as a supplement after the tools are offered.
     expect(pdf).toBeDefined();
     expect(userContext(provider.mock.calls[1][0])).toContain('fixture-pdf');
-    expect(rhino).toBeUndefined();
+    expect(rhino).toBeDefined();
+    expect(userContext(provider.mock.calls[2][0])).toContain(md.id);
     expect(pageInvokes()).toEqual([]);
   });
 
@@ -820,7 +901,9 @@ describe('reusable DSH Chat agent delivery', () => {
         return { content: '', toolCalls: [call('end-incomplete', 'finish_task', { summary: '智能体保存失败。' })] };
       });
     let pending!: Promise<boolean>;
-    await act(async () => { pending = chat.sendMessage('那帮我创建一下这个智能体。', []); });
+    await act(async () => { pending = chat.sendMessage('那帮我创建一下这个智能体。', []);
+      await vi.waitFor(() => expect(ipc.mock.calls.some(([cmd, fields]) => cmd === 'chat_upsert_tool_call'
+        && (fields?.call as { status?: string })?.status === 'awaiting-approval')).toBe(true)); });
     expect(chat.pendingToolApproval?.toolName).toBe('create_agent');
     await act(async () => {
       await chat.resolveToolApproval(chat.pendingToolApproval!.id, true);
@@ -841,7 +924,9 @@ describe('reusable DSH Chat agent delivery', () => {
       expect(receipt(request, 'retry-create')).toMatchObject({ created: true, name: draft.name, knowledgeFiles: [file.name] });
       return answer('原智能体与附件已保存。');
     });
-    await act(async () => { pending = chat.retryLast(previous.id); });
+    await act(async () => { pending = chat.retryLast(previous.id);
+      await vi.waitFor(() => expect(ipc.mock.calls.some(([cmd, fields]) => cmd === 'chat_upsert_tool_call'
+        && (fields?.call as { status?: string })?.status === 'awaiting-approval')).toBe(true)); });
     expect(chat.pendingToolApproval).toMatchObject({ toolName: 'create_agent', argumentsJson: JSON.stringify(draft) });
     expect(knowledgeImport).toHaveBeenCalledTimes(1);
     await act(async () => {

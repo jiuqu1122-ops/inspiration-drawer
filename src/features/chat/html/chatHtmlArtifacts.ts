@@ -51,6 +51,20 @@ export function getMessageHtmlArtifacts(message: ChatMessage): ChatHtmlArtifact[
     artifacts.push({ id: `${message.id}:draft:${draft.id}`, messageId: message.id, name: draft.name, source: draft.source, streaming: true });
   }
   for (const call of message.toolCalls) {
+    if (call.toolName === 'present' && call.status === 'completed') {
+      try {
+        const result = JSON.parse(call.resultJson || '{}');
+        if (result.source !== 'dsh-native' || result.nativeTool !== 'present' || !Array.isArray(result.files)) continue;
+        for (const file of getGeneratedFilesFromToolCall(call).filter(value => /^(?:html?|html5)$/i.test(value.format) || /\.html?$/i.test(value.name))) {
+          const delivered = result.files.find((raw: { path?: unknown; id?: unknown }) => raw && raw.path === file.path && raw.id === file.id);
+          const source: unknown = delivered?.htmlSource;
+          if (typeof source !== 'string' || !source.trim() || new TextEncoder().encode(source).byteLength > 150 * 1024) continue;
+          artifacts.push({ id: `${message.id}:file:${call.id}:${file.id}`, messageId: message.id,
+            name: file.name, source, streaming: false, file });
+        }
+      } catch { /* Malformed or incomplete Native receipts cannot become previews. */ }
+      continue;
+    }
     if (['create_ui_prototype','animate_ui_prototype'].includes(call.toolName) && call.status === 'completed') {
       const file = getGeneratedFilesFromToolCall(call)[0];
       if (file) try {

@@ -6,7 +6,7 @@ import { getRhinoNativeTool, liveRhinoToolDefinitions, rhinoToolDefinitions } fr
 import { isDiscoveredComputerTool, isDiscoveredProjectRunner, isHarnessMcpTool, LOCAL_COMPUTER, validateHarnessLocalTool } from './chatHarnessTools';
 import { CHAT_TASK_PLAN_TOOL } from './chatTaskPlan';
 import { CHAT_TOOL_DEFINITIONS } from './chatToolDefinitions';
-import { FORMA_MODEL, formaModelTool, formaWorkflow } from './chatFormaModel';
+import { FORMA_MODEL, formaModelTool } from './chatFormaModel';
 import { dshDrawerActions, isDshCanvasLinkAction } from './dshDrawerActions';
 import { isDiscoveredDshPluginTool } from './dshInstalledPlugins';
 
@@ -15,7 +15,7 @@ export type DshProductToolDefinition = (typeof CHAT_TOOL_DEFINITIONS)[number];
 /** Public names implemented by the fully wired Inspiration executor. Groups are conveniences,
  * not grants: a partial executor can supply individual names instead of enabling a group. */
 export const DSH_PRODUCT_TOOL_GROUPS = {
-  web: ['web_search', 'collect_web_images'],
+  web: ['web_search', 'web_fetch', 'collect_web_images'],
   files: ['create_file', 'create_svg'],
   modeling: [FORMA_MODEL],
   prototypes: ['create_ui_prototype', 'get_ui_prototype', 'animate_ui_prototype'],
@@ -39,7 +39,7 @@ export interface DshProductCatalogOptions {
   planning?: boolean;
   /** Exact public product names backed by this executor, including any required approval UI. */
   capabilities?: Iterable<string>;
-  /** Host capability or per-turn network restriction. Can only narrow the manifest. */
+  /** Whether the host provides network tools. Can only narrow the manifest. */
   webSearchAvailable?: boolean;
   /** From getHarnessLocalTools for this conversation. Omit if local dispatch is not wired. */
   localTools?: readonly DshProductToolDefinition[];
@@ -54,22 +54,13 @@ export interface DshProductCatalogOptions {
   taskPlanTool?: DshProductToolDefinition;
 }
 
-export function productToolInstructions(offered: ReadonlySet<string>) {
-  return [
-    'Choose tools by the user’s goal, conversation context and the schemas available in this turn. Answer directly when no tool is needed.',
-    'Use writes only for the requested changes. Start a paid action only when the user explicitly requests that action; asking for advice, a plan or a prompt is not a request to run it. Ask if the scope is unclear.',
-    'Tool availability is not authorization. Respect planning mode, workspace limits, sandbox, billing and required host approvals. A clarification or a task plan is not approval.',
-    'Do not substitute another tool to bypass a restriction. Bound Rhino operations must pass the existing document, argument and geometry checks.',
-    offered.has('enhance_image') && 'For an uploaded image that needs 高清化, upscaling or sharpening, search for enhance_image and pass its attachmentId when available.',
-    offered.has(FORMA_MODEL) && formaWorkflow,
-    'Use actual results to verify the requested deliverables. Do not repeat a successful write or paid action merely to get a receipt; report what is missing if it cannot be verified.',
-    offered.has('web_search') && [
-      'For web research, use verified page excerpts for claims. Search results without an excerpt are leads.',
-      'When you need a known official source, pass its bare domain in web_search.sourceDomain. Search each official domain separately. Keep each scoped query to one focused topic and, when time matters, one representative year likely to find a relevant publication. Keep the full requested period for evaluating coverage and do not list all its years in the query.',
-      'If a publisher verifies only part of the requested period, report those findings with the publisher, a link to the source, and the period it actually covers. State which requested years or data remain unverified and do not extrapolate into those gaps.',
-    ].join('\n'),
-  ].filter(Boolean).join('\n');
-}
+// Keep the unconditional text limited to host contracts. DSH selects the
+// authorized schemas on each round, including after a change of task.
+const desktopChatContract = [
+  '按用户指定的平台、运行方式和格式交付。多步任务在第一次工具调用前简述下一步，有重要进展再简报。',
+  '工具可见不代表获准执行。仅执行用户要求的操作，遵守会话权限、沙盒、钱包计费和宿主确认。咨询或计划不能授权写入或付费。',
+  '按实际回执核实交付，说明仍未完成的部分。写入或付费结果不明时先核对，禁止重复提交。',
+].join('\n');
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -145,7 +136,8 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
   const capabilities = new Set(options.capabilities);
   const tools = new Map<string, DshProductToolDefinition>();
   const add = (tool: DshProductToolDefinition) => {
-    if (tool.function.name === 'web_search' && (options.webSearchAvailable === false || !capabilities.has('web_search'))) return;
+    if (['web_search', 'web_fetch', 'collect_web_images'].includes(tool.function.name)
+      && (options.webSearchAvailable === false || !capabilities.has(tool.function.name))) return;
     if (!tools.has(tool.function.name)) tools.set(tool.function.name, tool);
   };
   for (const tool of CHAT_TOOL_DEFINITIONS) {
@@ -169,9 +161,6 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
     }
     if (hasListArgument(options.taskPlanTool, CHAT_TASK_PLAN_TOOL, 'todos')
       && workspaceAllowsTool(CHAT_TASK_PLAN_TOOL, undefined, permission)) add(options.taskPlanTool);
-    // As in openChatQuestionTurn, this is a read-only clarification outside workspace execution,
-    // including in planning mode. Its dedicated handler must reject sibling calls and never grant approval.
-    if (hasListArgument(options.questionTool, ASK_USER_QUESTION, 'questions')) add(options.questionTool);
   } else if (conversationId) {
     const readTools = getRhinoNativeTool('rhino_native_headless_build', conversationId)
       ? rhinoToolDefinitions : [...liveRhinoToolDefinitions, ...rhinoToolDefinitions];
@@ -191,6 +180,9 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
         || JSON.stringify(canonical.function.parameters) === JSON.stringify(extra.function.parameters))) add(canonical);
     }
   }
+  // Only a bound, interactive turn supplies this schema. The dedicated handler rejects
+  // sibling calls and cannot grant permission to run a desktop or Rhino operation.
+  if (conversationId && hasListArgument(options.questionTool, ASK_USER_QUESTION, 'questions')) add(options.questionTool);
   // A per-turn caller may further restrict a schema; never hand it shared mutable definitions.
   return structuredClone([...tools.values()]);
 }
@@ -247,6 +239,6 @@ export function buildDshProductRegistry(options: DshProductRegistryOptions): { t
   }
   return {
     tools,
-    instructions: productToolInstructions(new Set(tools.map(tool => tool.function.name))),
+    instructions: desktopChatContract,
   };
 }

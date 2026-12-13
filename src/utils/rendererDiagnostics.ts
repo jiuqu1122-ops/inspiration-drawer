@@ -25,12 +25,14 @@ let installed = false;
 let longTaskObserver: PerformanceObserver | undefined;
 
 const send = (event: string, fields: Record<string, unknown> = {}) => {
-  if (!isTauri()) return;
-  void invoke('record_renderer_diagnostic', { sample: {
-    event, workflowRunIds: [...workflowRuns].slice(-16), lastZoomAt,
-    pageVisible: document.visibilityState === 'visible',
-    zoomLayerPromotion: shouldPromoteCanvasZoomLayer(), ...fields,
-  } }).catch(() => { /* Diagnostics must never interrupt generation/rendering. */ });
+  try {
+    if (!isTauri()) return;
+    void invoke('record_renderer_diagnostic', { sample: {
+      event, workflowRunIds: [...workflowRuns].slice(-16), lastZoomAt,
+      pageVisible: document.visibilityState === 'visible',
+      zoomLayerPromotion: shouldPromoteCanvasZoomLayer(), ...fields,
+    } }).catch(() => {});
+  } catch { /* The bridge may be unavailable even during componentDidCatch. */ }
 };
 
 export const recordCanvasZoomDiagnostic = () => {
@@ -38,6 +40,10 @@ export const recordCanvasZoomDiagnostic = () => {
   if (lastZoomAt - lastZoomSentAt < 1000) return;
   lastZoomSentAt = lastZoomAt;
   send('zoom');
+};
+
+export const recordReactRenderError = (error: unknown) => {
+  send('react_render_error', { errorName: diagnosticErrorName(error) });
 };
 
 export const flushCanvasZoomDiagnostic = () => {
@@ -56,6 +62,11 @@ export const beginWorkflowDiagnostic = (runId: string) => {
 };
 
 export const installRendererDiagnostics = () => {
+  try { installMainWindowDiagnostics(); }
+  catch { /* Never prevent the renderer from mounting. */ }
+};
+
+const installMainWindowDiagnostics = () => {
   if (installed || !isTauri() || getCurrentWindow().label !== 'main') return;
   installed = true;
   window.addEventListener('error', event => send('frontend_error', {

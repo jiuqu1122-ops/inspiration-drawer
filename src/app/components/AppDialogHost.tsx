@@ -1293,7 +1293,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   </summary>
                   <div className="workbench-help-dialog__license-list" tabIndex={0} aria-label="开源许可证原文">
                     <p>灵感harness 集成了 DeepSeek Harness，并随安装包提供下列插件。以下组件按 MIT 许可证分发。</p>
-                    <h3>DeepSeek Harness v0.2.3-alpha.2</h3>
+                    <h3>DeepSeek Harness v0.2.3-alpha.4</h3>
                     <pre>{deepSeekLicense}</pre>
                     <h3>图片 · dsh-images v0.9.1</h3>
                     <pre>{imagesLicense}</pre>

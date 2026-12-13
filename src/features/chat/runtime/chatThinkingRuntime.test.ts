@@ -20,6 +20,24 @@ const streamingMessage = (now = 1_000): ChatMessage => createStreamingAssistantS
 }, now);
 
 describe('Chat thinking runtime', () => {
+  it('keeps public progress separate from provider and tool churn, bounded and in order', () => {
+    let state = streamingMessage();
+    for (let i = 0; i < 80; i++) {
+      state = upsertChatThinkingStep(state, 'progress-' + i, {
+        type: 'progress', title: '任务进展', detail: '阶段 ' + i, status: 'completed',
+      });
+      for (let j = 0; j < 3; j++) state = upsertChatThinkingStep(state, 'round-' + i + '-' + j, {
+        type: 'context', title: '模型回执', status: 'completed',
+      });
+    }
+    const steps = state.thinkingSteps!;
+    expect(steps.filter(step => step.type !== 'progress')).toHaveLength(24);
+    expect(steps.filter(step => step.type === 'progress').map(step => step.detail)).toEqual([
+      '阶段 0', ...Array.from({ length: 63 }, (_, i) => '阶段 ' + (17 + i)),
+    ]);
+    expect(steps[steps.length - 4]?.detail).toBe('阶段 79');
+  });
+
   it('batches and appends interleaved reasoning and answer deltas independently', () => {
     const reasoning = appendChatStreamBuffers(streamingMessage(), { reasoning: '公开摘要 A' }, 2_000);
     expect(reasoning.reasoning).toBe('公开摘要 A');

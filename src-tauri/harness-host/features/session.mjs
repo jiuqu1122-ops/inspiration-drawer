@@ -2,7 +2,9 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToHost } from 'node:timers/promises';
 import { Context } from '@deepseek-ai/cordis';
-import SessionStore from '@deepseek-ai/dsh-session';
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import { buildSessionEventSearchDocuments, compileSessionTextFilter, filterSessionEventDocuments } from '@deepseek-ai/dsh-session-query';
 import { titleProjectionDefinition } from '@deepseek-ai/dsh-session-title';
@@ -115,7 +117,9 @@ async function projectTranscript(id, { chat, messages }) {
       data: { title: chat.title, source: { kind: 'provider', provider: 'drawer-history' }, messageSeqs: [] } });
     seed.push(...messageEvents(messages, seed.length));
     const status = new Map(messages.map(row => [row.id, statuses.has(row.status) ? row.status : 'unknown']));
-    const session = ctx.sessions.prepare(id, { meta: { createdAt: chat.createdAt }, seed });
+    // A detached, array-backed view only: never create a second persisted history.
+    const data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id, { createdAt: chat.createdAt }), seed, undefined, 'snapshot'));
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
     const result = { conversationId: session.id, title: title.stateOf(session) ?? '',
       messages: session.deriveMessages().map(message => ({ id: message.id, role: message.role,
         text: message.content[0].text, status: status.get(message.id) })) };

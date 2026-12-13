@@ -9,7 +9,8 @@ import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem';
 import * as OfficeSkill from '@deepseek-ai/dsh-skill-office';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as ToolSkill from '@deepseek-ai/dsh-tool-skill';
-import Tools from '@deepseek-ai/dsh-tools';
+import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { isMap, parseDocument } from 'yaml';
 import { localPath, readSkillFile, skillFileSystem, skillFileVersion } from './features/skill-files.mjs';
 
@@ -221,7 +222,7 @@ export function createProductSkillService({
   let disposed;
   const ready = (async () => {
     await ctx.plugin(SkillRegistry);
-    await ctx.plugin(OfficeSkill, { pythonEnvironment: 'user' });
+    await ctx.plugin(OfficeSkill, { pythonEnvironment: 'workspace-dependencies' });
     const homes = { dshHome: resolveDshHome(dshHome), agentsHome: resolveAgentsHome(agentsHome) };
     const customRoots = customSkillDirs.map(localPath);
     const sharedRoots = [join(homes.dshHome, 'skills'), join(homes.agentsHome, 'skills'), ...customRoots];
@@ -270,6 +271,8 @@ export function createProductSkillService({
       };
     });
     ctx.provide('workingDirectory', {
+      // The product bridge admits only local workspaces, never remote environments.
+      environment() { return undefined; },
       async ensure(agent, signal) {
         signal.throwIfAborted();
         if (agent !== scope) throw new Error('Invalid project skill scope');
@@ -280,10 +283,11 @@ export function createProductSkillService({
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false });
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(Tools);
+    await ctx.plugin(NativeRegistry);
     await ctx.plugin(ToolSkill);
     const tool = ctx.tools.get('skill', scope);
-    const schema = ctx.tools.schemas(scope).find(entry => entry.name === tool?.name);
-    if (!tool || !schema) throw new Error('Official skill tool is unavailable');
+    if (!tool) throw new Error('Official skill tool is unavailable');
+    const schema = projectToolSchema(tool, true);
     return { tool, schema };
   })();
 

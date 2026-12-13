@@ -5,7 +5,7 @@
  * transform=legacy; cull=all (default live viewport);
  * burstMs=2600&idleMs=1200&revealGraceMs=1000&sampleEvery=1.
  */
-import { Profiler, useEffect, useRef, useState } from 'react';
+import { Profiler, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -273,6 +273,17 @@ class Recorder {
   paintedTiles: Array<{ x: number; y: number; width: number; height: number }> = [];
   observedItems: CanvasImageItem[] | null = null;
   itemsById = new Map<string, CanvasImageItem>();
+  committedIds = new Set<string>();
+  continuityEvents: Record<string, unknown>[] = [];
+  noteContinuity(kind: 'precommit-tile' | 'visible-loss', id: string) {
+    if (this.continuityEvents.length >= 32) return;
+    const image = this.images.get(id);
+    this.continuityEvents.push({ kind, id, phase: this.phase?.name, frame: this.frameIndex,
+      phaseMs: round(clock() - (this.phase?.start ?? 0)), committed: this.committedIds.has(id),
+      root: this.roots.has(id), overview: this.snapshotHost?.dataset.canvasOverviewActive === 'true',
+      paintedTiles: this.paintedTiles.length, loaded: Boolean(image?.complete && image.naturalWidth),
+      decoded: Boolean(image && this.decoded.get(image)?.ready) });
+  }
   prepareObservation = () => {
     if (this.observedFrame === this.frameIndex) return;
     this.observedFrame = this.frameIndex;
@@ -298,8 +309,15 @@ class Recorder {
       const left = Math.max(item.x, view.x), top = Math.max(item.y, view.y);
       const right = Math.min(item.x + item.width, view.x + view.width), bottom = Math.min(item.y + item.height, view.y + view.height);
       const tiles = this.paintedTiles;
-      return [[left + .1, top + .1], [right - .1, top + .1], [left + .1, bottom - .1], [right - .1, bottom - .1], [(left + right) / 2, (top + bottom) / 2]]
+      const covered = [[left + .1, top + .1], [right - .1, top + .1], [left + .1, bottom - .1], [right - .1, bottom - .1], [(left + right) / 2, (top + bottom) / 2]]
         .every(([x, y]) => tiles.some(tile => x >= tile.x && x <= tile.x + tile.width && y >= tile.y && y <= tile.y + tile.height));
+      // controller.items includes pending inserts before React commits. Tiles from
+      // the previous scene can cover those coordinates but cannot contain the new image.
+      if (covered && !this.committedIds.has(id)) {
+        this.noteContinuity('precommit-tile', id);
+        return false;
+      }
+      return covered;
     }
     if (config.snapshots && root?.querySelector('[data-canvas-snapshot-ready="true"]')) return true;
     const image = this.images.get(id);
@@ -326,7 +344,10 @@ class Recorder {
       if (image) this.decode(image); else if (!config.snapshots || (!this.roots.has(id) && this.snapshotHost?.dataset.canvasOverviewActive !== 'true')) missingMounted++;
       const ready = this.ready(id); if (!ready) missingDecoded++;
       const pixelsAvailable = config.snapshots ? ready : !!image?.isConnected && image.complete && image.naturalWidth > 0 && !!image.getAttribute('src');
-      if (this.previouslyVisible.get(id) === true && !pixelsAvailable) this.bump('retainedVisibleLosses');
+      if (this.previouslyVisible.get(id) === true && !pixelsAvailable) {
+        this.bump('retainedVisibleLosses');
+        this.noteContinuity('visible-loss', id);
+      }
       currentVisible.set(id, pixelsAvailable);
       if (this.burst && !this.burst.initialVisible.has(id)) {
         let exposure = this.burst.newlyExposed.get(id);
@@ -381,7 +402,7 @@ class Recorder {
   }
   report() {
     this.endPhase(); this.recordTasks(this.taskObserver?.takeRecords() || []);
-    return { counters: { ...this.counters }, visibilityChanges: this.visibilityChanges, phases: this.phases.map(p => {
+    return { counters: { ...this.counters }, continuityEvents: this.continuityEvents, visibilityChanges: this.visibilityChanges, phases: this.phases.map(p => {
       const tasks = this.longTasks.filter(t => t.start >= p.start && t.start < p.end);
       return { name: p.name, durationMs: round(p.end - p.start), frameIntervals: distribution(p.frames), explicitImageDecodePromise: distribution(p.decodeMs), reactCommitDuration: distribution(p.reactMs), imageInstrumentationCpu: distribution(p.imageSampleMs), viewportStart: p.viewportStart, viewportEnd: p.viewportEnd,
         counters: Object.fromEntries(Object.keys(p.after).map(key => [key, p.after[key as CounterName] - p.before[key as CounterName]])),
@@ -411,6 +432,12 @@ function Probe() {
   const itemsRef = useRef<CanvasImageItem[]>([]), surfaceRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null), sizerRef = useRef<HTMLDivElement>(null), statusRef = useRef<HTMLPreElement>(null);
   const recorderRef = useRef<Recorder | null>(null), abortRef = useRef<AbortController | null>(null), controllerRef = useRef<ProbeController | null>(null);
+  useLayoutEffect(() => {
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    recorder.committedIds = new Set(items.map(item => item.id));
+    recorder.observedFrame = -1;
+  }, [items]);
   const updateStatus = (message: string) => { api.status = message; if (statusRef.current) statusRef.current.textContent = message; };
   const source = (item: CanvasImageItem) => { recorderRef.current?.bump('sourceGetterCalls'); return item.item.thumbnail; };
   useEffect(() => {

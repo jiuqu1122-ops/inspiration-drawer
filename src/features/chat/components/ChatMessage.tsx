@@ -12,6 +12,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
+import { ChatBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import type { ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatMarkdown } from './ChatMarkdown';
@@ -23,22 +24,27 @@ const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
 const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 function useBlenderPreviews(message: ChatMessageType) {
-  const { conversationId, id: messageId, role, toolCalls } = message;
-  const receiptKey = role === 'assistant' ? toolCalls.filter(call => {
-    if (call.toolName !== 'local_project' || call.status !== 'completed' || !call.resultJson?.includes('Saved: ')) return false;
-    const result = parseChatToolResult(call.resultJson) as { exitCode?: number } | undefined;
-    return result?.exitCode === 0;
-  }).map(call => call.id).join('|') : '';
-  const [previews, setPreviews] = useState<{ messageId: string; media: ChatGeneratedMedia[] }>();
+  const { conversationId, id: messageId, role, toolCalls, dshTurnId } = message;
+  const receipts = role === 'assistant' ? toolCalls.filter(call => {
+    if ((call.toolName !== 'local_project' && call.toolName !== 'run_command')
+      || call.status !== 'completed' || !call.resultJson?.includes('Saved: ')) return false;
+    const result = parseChatToolResult(call.resultJson) as { exitCode?: number; source?: string; nativeTool?: string } | undefined;
+    return result?.exitCode === 0 && (call.toolName === 'local_project'
+      || (result.source === 'dsh-native' && result.nativeTool === 'run_command'));
+  }) : [];
+  const receiptKey = receipts.map(call => call.id).join('|');
+  const includeNative = receipts.some(call => call.toolName === 'run_command');
+  const turnKey = JSON.stringify([conversationId, messageId, dshTurnId]);
+  const [previews, setPreviews] = useState<{ turnKey: string; media: BlenderPreview[] }>();
   useEffect(() => {
     if (!receiptKey) return;
     let current = true;
-    void invoke<ChatGeneratedMedia[]>('desktop_harness_blender_previews', { conversationId, messageId })
-      .then(media => { if (current) setPreviews({ messageId, media }); })
+    void invoke<BlenderPreview[]>('desktop_harness_blender_previews', { conversationId, messageId, includeNative })
+      .then(media => { if (current) setPreviews({ turnKey, media }); })
       .catch(() => {});
     return () => { current = false; };
-  }, [conversationId, messageId, receiptKey]);
-  return receiptKey && previews?.messageId === messageId ? previews.media : [];
+  }, [conversationId, messageId, turnKey, receiptKey, includeNative]);
+  return receiptKey && previews?.turnKey === turnKey ? previews.media : [];
 }
 
 function ChatMessageText({ content }: { content: string }) {
@@ -130,9 +136,6 @@ export const ChatMessage = memo(function ChatMessage({
     return { message, interruption, rhinoReview };
   }, [storedMessage, userText]);
   const [copied, setCopied] = useState(false);
-  const progress = message.role === 'assistant' ? message.thinkingSteps?.filter(step =>
-    step.type === 'progress' && step.detail?.trim() && step.detail.trim() !== message.content.trim(),
-  ) : undefined;
   const generated = message.toolCalls.flatMap(call => rhinoReview && call.toolName.startsWith('rhino_')
     ? [] : getGeneratedMediaFromToolCall(call));
   const blenderPreviews = useBlenderPreviews(message);
@@ -140,9 +143,6 @@ export const ChatMessage = memo(function ChatMessage({
   const generatedFiles = message.toolCalls.flatMap(getGeneratedFilesFromToolCall);
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
   const interrupted = message.role === 'assistant' && message.status === 'error';
-  const progressText = !!progress?.length && <div className="chat-message__progress">
-    {progress.map(step => <ChatMarkdown key={step.id} content={step.detail || ''} />)}
-  </div>;
   const copy = async () => {
     if (!message.content.trim()) return;
     await navigator.clipboard.writeText(message.content).catch(() => {});
@@ -153,7 +153,6 @@ export const ChatMessage = memo(function ChatMessage({
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
-        {!interrupted && progressText}
         {message.content && (
           message.role === 'assistant' && rhinoReview?.committed
             ? <div className="chat-message__text">{message.content}</div>
@@ -163,14 +162,12 @@ export const ChatMessage = memo(function ChatMessage({
                 filePaths={generatedFiles.map(file => file.path)} onPreviewMedia={onPreviewMedia} />
             : <ChatMessageText content={message.content} />
         )}
-        {blenderPreviews.length > 0 && <div className={blenderPreviews.length > 1 ? 'chat-blender-previews' : undefined} aria-label="Blender 渲染预览">
-          {blenderPreviews.map(media => <ChatGeneratedImageCard key={media.id} media={media}
-            onPreview={onPreviewMedia && (image => onPreviewMedia(image, blenderPreviews))} />)}
-        </div>}
+        {blenderPreviews.length > 0 && <ChatBlenderPreviews media={blenderPreviews} message={message} onPreview={onPreviewMedia} />}
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
-        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel} />}
+        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel}
+          hasRenderPreviews={blenderPreviews.length > 0} />}
         {!rhinoReview && message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
@@ -189,9 +186,6 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
-        {interrupted && progressText && (rhinoReview
-          ? <details className="chat-message__status"><summary>中途记录</summary>{progressText}</details>
-          : progressText)}
         {rhinoReview?.preview && <ChatRhinoStepPreview call={rhinoReview.preview} />}
         {interruption ? (
           <details className="chat-message__status">

@@ -30,6 +30,7 @@ mod reference_upload;
 mod renderer_diagnostics;
 mod rhino_beta;
 mod rhino_headless;
+mod rhino_official_draft;
 mod rhino_installer;
 mod rhino_updates;
 use renderer_diagnostics::{window_action, WindowAction};
@@ -1786,8 +1787,28 @@ mod ai_image_result_url_tests {
             for response in responses {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let tcp = loop {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for HTTPS request"
+                    );
                     match listener.accept() {
-                        Ok((stream, _)) => break stream,
+                        Ok((stream, _)) => {
+                            stream
+                                .set_nonblocking(false)
+                                .expect("blocking HTTPS connection");
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            stream
+                                .set_read_timeout(Some(remaining))
+                                .expect("HTTPS fixture deadline");
+                            // Proxy discovery also probes open loopback ports with
+                            // plaintext SOCKS5/CONNECT. Keep those separate from
+                            // real TLS, whose handshake/request errors remain fatal.
+                            let mut first_byte = [0];
+                            let count = stream.peek(&mut first_byte).expect("HTTPS fixture prefix");
+                            if count == 0 || matches!(first_byte[0], 20..=23) {
+                                break stream;
+                            }
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(
                                 Instant::now() < deadline,
@@ -1798,8 +1819,6 @@ mod ai_image_result_url_tests {
                         Err(error) => panic!("HTTPS accept failed: {error}"),
                     }
                 };
-                tcp.set_nonblocking(false)
-                    .expect("blocking HTTPS connection");
                 let connection =
                     ServerConnection::new(config.clone()).expect("test TLS connection");
                 let mut stream = StreamOwned::new(connection, tcp);
@@ -2016,6 +2035,37 @@ mod ai_image_result_url_tests {
             fs::read(&output).expect("cached image"),
             b"\x89PNG\r\n\x1a\n"
         );
+        let _ = fs::remove_file(output);
+        server.join().expect("HTTPS server");
+    }
+
+    #[test]
+    fn foreign_proxy_probes_do_not_consume_https_fixture_responses() {
+        let (base_url, server) = spawn_https_server(|address| {
+            vec![
+                test_response(
+                    "302 Found",
+                    None,
+                    Some(format!("https://localhost:{}/signed.png", address.port())),
+                    b"",
+                ),
+                test_response("200 OK", Some("image/png"), None, b"\x89PNG\r\n\x1a\n"),
+            ]
+        });
+        let port = reqwest::Url::parse(&base_url).unwrap().port().unwrap();
+        for bytes in [&[5, 1, 0][..], &[5][..], &b"CONNECT example.invalid:443 HTTP/1.1\r\n\r\n"[..]] {
+            let mut probe = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            probe.write_all(bytes).unwrap();
+        }
+        let output = temporary_output("proxy-probe-fixture-test");
+        download_url_to_file_with_client(
+            &test_media_client(),
+            &format!("{base_url}/stable.png"),
+            &output,
+            image_download_options(),
+        )
+        .expect("image download after foreign probes");
+        assert_eq!(fs::read(&output).unwrap(), b"\x89PNG\r\n\x1a\n");
         let _ = fs::remove_file(output);
         server.join().expect("HTTPS server");
     }
@@ -2732,15 +2782,17 @@ fn sha256_bytes_upper(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes)).to_ascii_uppercase()
 }
 
-fn app_update_manifest_endpoints_from_config() -> Result<Vec<Url>, String> {
-    let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
-        .map_err(|e| format!("manifest 格式不符合预期：读取 tauri.conf.json 失败: {e}"))?;
+fn app_update_manifest_endpoints_from_config(config: &tauri::Config) -> Result<Vec<Url>, String> {
+    // Use the effective Tauri config, including build overrides. Reading the
+    // checked-in JSON here lets an isolated test build inherit production feeds.
     let endpoints = config
-        .get("plugins")
-        .and_then(|plugins| plugins.get("updater"))
+        .plugins.0.get("updater")
         .and_then(|updater| updater.get("endpoints"))
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "manifest 格式不符合预期：未配置 plugins.updater.endpoints".to_string())?;
+    if endpoints.is_empty() {
+        return Err("当前构建已禁用应用更新".to_string());
+    }
 
     let mut urls = Vec::new();
     let mut invalid = Vec::new();
@@ -2771,6 +2823,46 @@ fn app_update_manifest_endpoints_from_config() -> Result<Vec<Url>, String> {
         ));
     }
     Ok(urls)
+}
+
+#[cfg(test)]
+mod app_update_config_tests {
+    use super::app_update_manifest_endpoints_from_config;
+    use serde_json::json;
+
+    fn config() -> tauri::Config {
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    }
+
+    #[test]
+    fn effective_empty_test_override_disables_production_feeds() {
+        let mut effective = config();
+        assert!(!app_update_manifest_endpoints_from_config(&effective).unwrap().is_empty());
+        effective.identifier = "com.inspirationdrawer.harness-workspace".into();
+        effective.plugins.0.get_mut("updater").unwrap()["endpoints"] = json!([]);
+        assert_eq!(app_update_manifest_endpoints_from_config(&effective).unwrap_err(), "当前构建已禁用应用更新");
+    }
+
+    #[test]
+    fn effective_custom_feed_replaces_base_feeds_and_preserves_normalization() {
+        let mut effective = config();
+        effective.plugins.0.get_mut("updater").unwrap()["endpoints"] = json!([
+            " [Test channel](https://updates.example.invalid/test/latest.json) ",
+            "https://updates.example.invalid/test/latest.json"
+        ]);
+        let actual = app_update_manifest_endpoints_from_config(&effective).unwrap();
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].as_str(), "https://updates.example.invalid/test/latest.json");
+    }
+
+    #[test]
+    fn missing_or_invalid_effective_feeds_do_not_fall_back_to_production() {
+        let mut effective = config();
+        effective.plugins.0.remove("updater");
+        assert!(app_update_manifest_endpoints_from_config(&effective).is_err());
+        effective.plugins.0.insert("updater".into(), json!({"endpoints":[false,"not a URL"]}));
+        assert!(app_update_manifest_endpoints_from_config(&effective).is_err());
+    }
 }
 
 fn extract_app_update_version(raw_json: &serde_json::Value) -> Option<String> {
@@ -3184,7 +3276,7 @@ fn fetch_app_update_manifest_probe(
     progress_id: &str,
     timeout: Duration,
 ) -> Result<AppUpdateManifestProbe, String> {
-    let endpoints = app_update_manifest_endpoints_from_config()?;
+    let endpoints = app_update_manifest_endpoints_from_config(app_handle.config())?;
     let timeout_secs = timeout.as_secs().max(1);
     let routes = app_update_proxy_routes(app_handle);
     let mut failures = Vec::new();
@@ -3382,7 +3474,7 @@ fn fetch_app_update_manifest_probe_for_current_version(
     timeout: Duration,
     current_version: &str,
 ) -> Result<AppUpdateManifestProbe, String> {
-    let endpoints = app_update_manifest_endpoints_from_config()?;
+    let endpoints = app_update_manifest_endpoints_from_config(app_handle.config())?;
     let timeout_secs = timeout.as_secs().max(1);
     let routes = app_update_proxy_routes(app_handle);
     let mut failures = Vec::new();
@@ -3547,6 +3639,7 @@ async fn resolve_app_update_for_source(
     check_timeout: Duration,
     route: Option<&EffectiveProxy>,
 ) -> Result<tauri_plugin_updater::Update, String> {
+    app_update_manifest_endpoints_from_config(app_handle.config())?;
     let proxy = route.map(app_update_download_proxy).transpose()?;
     let manifest = app_update_manifest_for_source(raw_json, &source.url);
     let (local_endpoint, server_handle) = serve_one_app_update_manifest(manifest)?;
@@ -3646,6 +3739,7 @@ async fn download_app_update_from_source(
     check_timeout: Duration,
     download_timeout: Duration,
 ) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+    app_update_manifest_endpoints_from_config(app_handle.config())?;
     let routes = app_update_proxy_routes(app_handle);
     let routes_len = routes.len();
     let mut failures = Vec::new();
@@ -3686,6 +3780,8 @@ async fn check_and_install_app_update_mirrors(
     check_timeout_ms: Option<u64>,
     download_timeout_ms: Option<u64>,
 ) -> Result<AppUpdateInstallResult, String> {
+    // Stop before manifest access, cache changes, downloads or installer startup.
+    app_update_manifest_endpoints_from_config(app_handle.config())?;
     let progress_id = if progress_id.trim().is_empty() {
         "app-update".to_string()
     } else {
@@ -7632,13 +7728,17 @@ async fn prepare_chat_vision_image(
     app_handle: tauri::AppHandle,
     source: String,
     svg: Option<bool>,
+    file_image: Option<services::chat_service::FileImage>,
 ) -> Result<ChatVisionPreparedImage, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source = source.trim();
         if source.is_empty() {
             return Err("Chat Vision 图片路径为空".to_string());
         }
-        let (bytes, mime) = if source.starts_with("data:image/") {
+        let (bytes, mime) = if let Some(proof) = file_image {
+            // Decode/re-encode detected images to avoid forwarding arbitrary trailing bytes.
+            (proof.verified_bytes(std::path::Path::new(source))?, "application/octet-stream".into())
+        } else if source.starts_with("data:image/") {
             decode_data_image(source)?
         } else {
             let path = local_path_from_url_like(source).unwrap_or_else(|| PathBuf::from(source));
@@ -13698,10 +13798,58 @@ fn get_auto_start_impl() -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn get_auto_start() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(get_auto_start_impl)
+async fn get_auto_start(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    let identifier = app_handle.config().identifier.clone();
+    tauri::async_runtime::spawn_blocking(move || read_auto_start_for_app(&identifier, get_auto_start_impl))
         .await
         .map_err(|e| e.to_string())?
+}
+
+fn isolated_test_auto_start(identifier: &str) -> bool {
+    matches!(identifier, "com.inspirationdrawer.harness-workspace" | "com.inspirationdrawer.workbench-test")
+}
+
+fn read_auto_start_for_app(identifier: &str, read: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    if isolated_test_auto_start(identifier) { Ok(false) } else { read() }
+}
+
+fn write_auto_start_for_app(identifier: &str, auto_start: bool, write: impl FnOnce(bool) -> Result<(), String>) -> Result<(), String> {
+    if isolated_test_auto_start(identifier) {
+        return Err("测试版本不修改正式版的开机启动设置".to_string());
+    }
+    if identifier == "com.inspirationdrawer.rhino.beta" {
+        return Err("Rhino Beta 使用独立便携运行，不修改正式版的开机启动设置".to_string());
+    }
+    write(auto_start)
+}
+
+#[cfg(test)]
+mod app_test_auto_start_isolation_tests {
+    use super::{read_auto_start_for_app, write_auto_start_for_app};
+
+    #[test]
+    fn test_builds_never_read_write_or_delete_the_production_run_value() {
+        for identifier in ["com.inspirationdrawer.harness-workspace", "com.inspirationdrawer.workbench-test"] {
+            assert!(!read_auto_start_for_app(identifier, || panic!("must not read the production registry value")).unwrap());
+            for requested in [false, true] {
+                assert!(write_auto_start_for_app(identifier, requested, |_| panic!("must not modify the production registry value"))
+                    .unwrap_err().contains("测试版本"));
+            }
+        }
+    }
+
+    #[test]
+    fn production_dispatch_and_rhino_beta_write_rejection_are_preserved() {
+        assert!(read_auto_start_for_app("com.inspirationdrawer.app", || Ok(true)).unwrap());
+        for requested in [false, true] {
+            write_auto_start_for_app("com.inspirationdrawer.app", requested, |actual| {
+                assert_eq!(actual, requested); Ok(())
+            }).unwrap();
+            assert!(write_auto_start_for_app("com.inspirationdrawer.rhino.beta", requested, |_| panic!("Rhino Beta cannot write"))
+                .unwrap_err().starts_with("Rhino Beta"));
+        }
+        assert!(read_auto_start_for_app("com.inspirationdrawer.rhino.beta", || Ok(true)).unwrap());
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -13805,10 +13953,8 @@ fn set_auto_start_impl(auto_start: bool) -> Result<(), String> {
 
 #[tauri::command]
 async fn set_auto_start(app_handle: tauri::AppHandle, auto_start: bool) -> Result<(), String> {
-    if app_handle.config().identifier == "com.inspirationdrawer.rhino.beta" {
-        return Err("Rhino Beta 使用独立便携运行，不修改正式版的开机启动设置".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || set_auto_start_impl(auto_start))
+    let identifier = app_handle.config().identifier.clone();
+    tauri::async_runtime::spawn_blocking(move || write_auto_start_for_app(&identifier, auto_start, set_auto_start_impl))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -16044,6 +16190,12 @@ fn current_or_default_drawer_size(app: &tauri::AppHandle) -> (f64, f64) {
 
 fn request_force_rescue(app: &tauri::AppHandle, reason: &'static str) {
     renderer_diagnostics::record(app, "main", "main_reopen_requested", serde_json::json!({"reason": reason}));
+    if matches!(reason, "second_instance_launch" | "tray_open_menu" | "tray_left_click")
+        && (app.get_webview_window("main").is_none() || renderer_diagnostics::main_exit(app).is_some())
+    {
+        request_manual_main_reload(app);
+        return;
+    }
     set_startup_close_lock(0);
     ANTI_TOUCH_LOCKED.store(0, Ordering::Relaxed);
 
@@ -16056,6 +16208,43 @@ fn request_force_rescue(app: &tauri::AppHandle, reason: &'static str) {
         renderer_diagnostics::record(app, "main", "main_reopen_window_missing", serde_json::json!({"reason": reason}));
     }
     let _ = app.emit("force-rescue", ());
+}
+
+// Remain available from the native tray even when the page cannot render its
+// own recovery buttons. Normal launches and heartbeat gaps never reload it.
+fn request_manual_main_reload(app: &tauri::AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+    if PROMPT_OPEN.swap(true, Ordering::AcqRel) { return; }
+    if app.get_webview_window("main").is_none()
+        || renderer_diagnostics::main_exit(app) == Some(renderer_diagnostics::MainExit::Browser)
+    {
+        // A terminated WebView2 browser cannot load another page in this window.
+        app.dialog()
+            .message("主窗口或浏览器进程已退出。请右键托盘图标，选择「退出」后重新打开软件。已提交的任务可能仍在运行，请核对结果后再试。")
+            .title("需要重新打开软件")
+            .show(|_| PROMPT_OPEN.store(false, Ordering::Release));
+        return;
+    }
+    let target = app.clone();
+    app.dialog()
+        .message("仅在主界面空白或无响应时使用。重新加载可能丢失未保存的修改并中断正在运行的任务。任务可能已提交，请先核对结果再重试。")
+        .title("重新加载主界面？")
+        .buttons(MessageDialogButtons::OkCancelCustom("重新加载".into(), "取消".into()))
+        .show(move |confirmed| {
+            PROMPT_OPEN.store(false, Ordering::Release);
+            if !confirmed { return; }
+            let result = target.get_webview_window("main").map(|main| {
+                let _ = renderer_diagnostics::restore_main_window(&main, "manual_reload");
+                main.reload().is_ok()
+            });
+            renderer_diagnostics::record(&target, "main", "manual_reload_requested",
+                serde_json::json!({"windowPresent": result.is_some(), "ok": result == Some(true)}));
+            if result != Some(true) {
+                target.dialog().message("主界面无法重新加载。请先确认任务状态，再从托盘退出并重新打开软件。")
+                    .title("主界面恢复失败").show(|_| {});
+            }
+        });
 }
 
 fn window_is_visible(app: &tauri::AppHandle, label: &str) -> bool {
@@ -16085,6 +16274,21 @@ fn schedule_startup_drawer_rescue(app: tauri::AppHandle) {
 fn main() {
     tauri::Builder::default()
         .manage(renderer_diagnostics::DiagnosticState::default())
+        .on_window_event(|window, event| {
+            // Alt+F4 and the taskbar close button bypass the custom title bar.
+            // The hidden snip/note windows keep the single instance alive, so
+            // destroying main here would leave subsequent launches windowless.
+            if window.label() != "main" { return; }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let app = window.app_handle();
+                if let Some(main) = app.get_webview_window("main") {
+                    if window_action(&main, WindowAction::Hide, "native_main_close").is_err() {
+                        let _ = window_action(&main, WindowAction::Minimize, "native_main_close_fallback");
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let reason = if system_notification::queue_canvas_activation(app, &args) {
                 "canvas_notification"
@@ -16132,6 +16336,7 @@ fn main() {
             rhino_beta::rhino_beta_get_connection,
             rhino_beta::rhino_beta_get_connections,
             rhino_headless::rhino_headless_mcp_call,
+            rhino_official_draft::desktop_rhino_official_mcp,
             rhino_headless::live::rhino_export_live_document,
             rhino_beta::rhino_beta_request,
             renderer_diagnostics::record_renderer_diagnostic,
@@ -16219,6 +16424,8 @@ fn main() {
             commands::chat_files::chat_save_layered_psd,
             commands::chat_files::copy::chat_copy_generated_file,
             commands::chat_files::preview::chat_preview_document,
+            commands::chat_files::preview::reveal::chat_reveal_reply_path,
+            commands::chat_files::preview::reply_image::chat_preview_reply_image,
             commands::chat_files::preview::rhino::chat_rhino_model_preview,
             browser_extension::browser_extension_get_status,
             browser_extension::browser_extension_begin_install,
@@ -16237,6 +16444,10 @@ fn main() {
             agent::desktop_harness::desktop_harness_chat,
             agent::desktop_harness::dsh_turn::desktop_dsh_turn,
             agent::desktop_harness::dsh_turn::desktop_dsh_steer,
+            agent::desktop_harness::dsh_turn::verification::desktop_runtime_verification_scope,
+            agent::desktop_harness::dsh_turn::verification::desktop_runtime_verify_artifact,
+            agent::desktop_harness::dsh_turn::budget::desktop_runtime_context_budget,
+            agent::desktop_harness::dsh_turn::document::desktop_runtime_document_observation,
             agent::desktop_harness::dsh_turn::desktop_dsh_tool_result,
             agent::desktop_harness::dsh_turn::desktop_dsh_cancel,
             agent::desktop_harness::desktop_harness_computer_available,
@@ -16249,7 +16460,7 @@ fn main() {
             agent::desktop_harness::desktop_harness_blender_environment,
             agent::desktop_harness::blender_previews::desktop_harness_blender_previews,
             agent::desktop_harness::local_video::desktop_harness_local_video,
-            agent::desktop_harness::desktop_harness_permission,
+            agent::desktop_harness::authoring_scope::desktop_harness_permission,
             agent::desktop_harness::desktop_harness_local_tool,
             agent::desktop_harness::desktop_harness_answer_app_access,
             agent::desktop_harness::desktop_harness_capability,
@@ -16477,9 +16688,11 @@ fn main() {
                     MenuItem::with_id(app, "open_drawer", "打开灵感harness", true, None::<&str>)?;
                 let theme_item =
                     MenuItem::with_id(app, "toggle_theme", "切换主题", true, None::<&str>)?;
+                let reload_item =
+                    MenuItem::with_id(app, "reload_main", "重新加载主界面…", true, None::<&str>)?;
                 let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
                 let tray_menu =
-                    Menu::with_items(app, &[&open_item, &theme_item, &quit_item])?;
+                    Menu::with_items(app, &[&open_item, &theme_item, &reload_item, &quit_item])?;
 
                 let _ = TrayIconBuilder::new()
                     .icon(icon)
@@ -16493,6 +16706,7 @@ fn main() {
                         "toggle_theme" => {
                             let _ = app.emit("tray-toggle-theme", ());
                         }
+                        "reload_main" => request_manual_main_reload(app),
                         "quit" => {
                             app.exit(0);
                         }

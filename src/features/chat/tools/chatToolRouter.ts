@@ -34,7 +34,7 @@ import { defaultAutomationTimeZone, describeAutomation, listAutomation, saveAuto
 import { parseAutomationProposal, SCHEDULE_CREATE, SCHEDULE_LIST } from './chatAutomation';
 
 const SUPPORTED_TOOLS = new Set([
-  'create_svg', 'animate_ui_prototype', 'get_ui_prototype', 'create_ui_prototype', 'web_search', 'create_file', 'create_agent', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'generate_image', 'generate_image_variants', 'edit_image', 'generate_video',
+  'create_svg', 'animate_ui_prototype', 'get_ui_prototype', 'create_ui_prototype', 'web_search', 'web_fetch', 'create_file', 'create_agent', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'generate_image', 'generate_image_variants', 'edit_image', 'generate_video',
   'interpolate_video', 'enhance_image', 'enhance_video', 'fuse_images',
   'batch_image_operation', 'add_to_canvas', 'create_canvas_generator', 'create_workflow', 'derive_workflow', 'collect_web_images', 'list_workflows', 'run_workflow',
 ]);
@@ -53,7 +53,7 @@ const CANVAS_MEDIA_TOOLS = new Set([
 
 const permissionActionForChatTool = (name: string, args: Record<string, unknown>): LegacyAgentAction => {
   if (name === 'create_agent') return { tool: name, arguments: args };
-  if (name === 'create_svg' || name === 'animate_ui_prototype' || name === 'get_ui_prototype' || name === 'create_ui_prototype' || name === 'web_search' || name === 'create_file' || name === 'get_canvas_selection' || name === 'get_canvas_selected_shapes' || name === 'search_assets' || name === 'list_workflows') {
+  if (name === 'create_svg' || name === 'animate_ui_prototype' || name === 'get_ui_prototype' || name === 'create_ui_prototype' || name === 'web_search' || name === 'web_fetch' || name === 'create_file' || name === 'get_canvas_selection' || name === 'get_canvas_selected_shapes' || name === 'search_assets' || name === 'list_workflows') {
     return { tool: name === 'search_assets' ? 'drawer_search_inspirations' : 'app_get_context', arguments: args };
   }
   if (name === 'run_workflow') return { tool: 'canvas_run_workflow', arguments: args };
@@ -159,11 +159,14 @@ export const routeChatToolCall = async (input: {
     return { requiresApproval: false, permission, result: await input.executor(name, draft, context) };
   }
   if (name === READ_CHAT_ATTACHMENT) {
-    if (input.context.executionSource !== 'desktop' || !input.context.conversationId) throw new ToolInputIssue('附件只能在所属的桌面对话中读取。');
+    const { executionSource, conversationId } = input.context;
+    if ((executionSource !== 'desktop' && executionSource !== 'rhino') || !conversationId) {
+      throw new ToolInputIssue('附件只能在所属的对话中读取。');
+    }
     const permission = { riskLevel: 'read' as const, requiresConfirmation: false, reasons: [] };
     await input.onExecuting?.();
     return { requiresApproval: false, permission, result: await readChatAttachmentBatch(
-      input.context.conversationId, input.args, input.context.recentMessages, input.context.signal,
+      conversationId, input.args, input.context.recentMessages, input.context.signal,
     ) };
   }
   if (isDshDrawerAction(name)) {
@@ -174,7 +177,8 @@ export const routeChatToolCall = async (input: {
     return { requiresApproval: false, permission, result: await input.executor(name, input.args, input.context) };
   }
   if (name === ASK_USER_QUESTION) {
-    if (!input.openInteraction || input.context.executionSource !== 'desktop' || !input.context.conversationId
+    const { executionSource } = input.context;
+    if (!input.openInteraction || (executionSource !== 'desktop' && executionSource !== 'rhino') || !input.context.conversationId
       || !input.context.messageId || !input.context.toolCallId || input.approved || !input.args
       || Object.keys(input.args).some(key => key !== 'questions') || !Array.isArray(input.args.questions)) {
       throw new Error('澄清只能在所属会话的独立提问中打开，不能作为批准或工具执行入口。');
@@ -224,11 +228,10 @@ export const routeChatToolCall = async (input: {
   }
   if (name === 'create_layered_psd') {
     if (input.context.executionSource !== 'desktop') throw new ToolInputIssue('请在桌面 Chat 使用图层拆分。');
-    const full = input.workspacePermission === 'full';
-    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: !full, reasons: ['paid-layer-split'] };
+    if (!['workspace', 'full'].includes(input.workspacePermission ?? 'read_only')) throw new ToolInputIssue('当前会话仅允许查看，不能拆分图层。');
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: false, reasons: ['layer-split'] };
     const plan = input.approved === true ? input.context.approvedLayeredPsd : await proposeLayeredPsd(input.args, input.context);
     if (!plan) throw new Error('未找到图层拆分方案。');
-    if (!full && input.approved !== true) return { requiresApproval: true, permission, proposal: plan };
     await input.onExecuting?.();
     return { requiresApproval: false, permission, result: await input.executor(name, input.args, { ...input.context, approvedLayeredPsd: plan }) };
   }
@@ -345,9 +348,8 @@ export const routeChatToolCall = async (input: {
     if (input.workspacePermission === 'read_only') throw new ToolInputIssue('当前会话仅允许查看画布。');
     const canvasImage = isCanvasChatImageCall(name, input.context);
     if (canvasImage && defersVisualGeneration(input.context.userText)) throw new ToolInputIssue('用户要求暂缓出图或仅提供文字说明。');
-    const directCanvasImage = canvasImage && input.workspacePermission === 'workspace';
-    permission.requiresConfirmation = input.workspacePermission !== 'full' && !directCanvasImage;
-    if (directCanvasImage) permission.reasons = ['risk:costly', 'canvas-chat-image'];
+    const meteredExecution = CANVAS_MEDIA_TOOLS.has(name) || name === 'run_workflow';
+    permission.requiresConfirmation = input.workspacePermission !== 'full' && !meteredExecution;
   } else if (CANVAS_MEDIA_TOOLS.has(name)) {
     permission.requiresConfirmation = false;
   }

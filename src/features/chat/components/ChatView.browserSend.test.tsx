@@ -16,7 +16,9 @@ const h = vi.hoisted(() => ({ state: new Map<string, unknown>(), composer: undef
   dock: undefined as ComponentProps<typeof ChatWorkbenchPreview> | undefined,
   workspace: undefined as ComponentProps<typeof ChatWorkspaceHome> | undefined,
   activeConversationId: '',
-  drain: undefined as (() => void) | undefined, send: vi.fn(), steer: vi.fn(), insert: vi.fn(), nativeInsertion: false,
+  savedModels: new Map<string, string>(), running: new Map<string, 'running'>(),
+  applyModels: undefined as (() => void) | undefined, setModel: vi.fn(),
+  drain: undefined as (() => void) | undefined, send: vi.fn(), stop: vi.fn(), steer: vi.fn(), insert: vi.fn(), nativeInsertion: false,
   open: vi.fn(), reviewRoute: vi.fn(), visibleUrl: vi.fn(), clipboard: vi.fn(), retryLast: vi.fn(),
   newConversation: vi.fn(), onNewConversationHandled: vi.fn(), startRailConversation: undefined as (() => void) | undefined }));
 
@@ -36,6 +38,7 @@ vi.mock('react', async load => {
       typeof value === 'function' ? (value as (previous: T) => T)(h.state.get(id) as T) : value)];
   }, useEffect(callback: () => void, deps?: readonly unknown[]) {
     if (deps?.includes(h.send)) h.drain = callback;
+    if (deps?.includes(h.setModel)) h.applyModels = callback;
     if (deps?.includes(h.onNewConversationHandled)) h.startRailConversation = callback;
   } };
 });
@@ -74,10 +77,13 @@ function render(busy: boolean, messages: ChatMessage[] = [], id = 'A', variant: 
   h.messages = undefined;
   h.workspace = undefined;
   const runtime = { activeConversationId: id, conversations: [], busy, stoppable: busy, retryLast: h.retryLast, canAppendToActiveTurn: busy && !h.nativeInsertion,
-    canInsertIntoActiveTurn: busy && h.nativeInsertion, insertIntoActiveTurn: h.insert,
+    canInsertIntoActiveTurn: busy && h.nativeInsertion, insertIntoActiveTurn: h.insert, stop: h.stop,
     getConversationState: () => ({ activeConversationId: h.activeConversationId }), messages, sendMessage: h.send, appendToActiveTurn: h.steer, reviewRequestRoute: h.reviewRoute,
-    activeConversation: rail ? { id, title: rail.title } : undefined, loading: rail?.loading, newConversation: h.newConversation } as unknown as ChatViewProps['runtime'];
-  return renderToStaticMarkup(<ChatView runtime={runtime} permissionCard={permissionCard} variant={variant} workbench={{ active: rail?.active ?? variant === 'drawer', historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
+    activityById: h.running, setConversationModel: h.setModel,
+    activeConversation: h.savedModels.has(id) ? { id, model: h.savedModels.get(id) } : rail ? { id, title: rail.title } : undefined,
+    loading: rail?.loading, newConversation: h.newConversation } as unknown as ChatViewProps['runtime'];
+  return renderToStaticMarkup(<ChatView runtime={runtime} modelOptions={h.savedModels.size ? ['first', 'second'] : []}
+    permissionCard={permissionCard} variant={variant} workbench={{ active: rail?.active ?? variant === 'drawer', historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
     ...(rail ? { newConversationRequested: true, onNewConversationHandled: h.onNewConversationHandled } : {}),
     homePlugins: { entries: [{ id: 'ui-design', title: 'UI 设计' }], error: '', onOpen: () => {}, onRetry: () => {}, onPickerChange: () => {} } }}
     selectedItems={[]} onClose={() => {}} imageModel="" onImageModelChange={() => {}} imageAspectRatio="" onImageAspectRatioChange={() => {}}
@@ -90,6 +96,69 @@ function type(text: string, history: ChatMessage[]) {
 }
 beforeEach(() => { h.state.clear(); h.drain = undefined; h.startRailConversation = undefined; h.nativeInsertion = false; vi.clearAllMocks();
   h.send.mockResolvedValue(true); h.steer.mockResolvedValue(true); h.insert.mockResolvedValue(true); h.reviewRoute.mockResolvedValue(true); });
+
+beforeEach(() => {
+  h.running.clear();
+  h.savedModels.clear();
+  h.setModel.mockImplementation((value: string, id: string) => { h.savedModels.set(id, value); return Promise.resolve(true); });
+});
+
+it('returns to the saved model and submits it even when the catalog has another model first', async () => {
+  h.savedModels.set('A', 'second');
+  h.savedModels.set('B', 'first');
+  render(false, [], 'A');
+  expect(h.composer!.model).toBe('second');
+  render(false, [], 'B');
+  expect(h.composer!.model).toBe('first');
+  render(false, [], 'A');
+  h.composer!.onChange('继续');
+  render(false, [], 'A');
+  h.composer!.onSend();
+  expect(h.send.mock.calls[0][2]).toBe('second');
+  h.savedModels.set('A', 'removed');
+  render(false, [], 'A');
+  expect(h.composer!.model).toBe('removed');
+  expect(h.composer!.modelOptions).toEqual(['first', 'second']);
+});
+
+it('defers model changes by conversation and releases steering when the owning turn finishes', () => {
+  h.savedModels.set('A', 'first');
+  h.savedModels.set('B', 'second');
+  h.running.set('A', 'running');
+  h.running.set('B', 'running');
+  render(true, [], 'A');
+  h.composer!.onModelChange('second');
+  render(true, [], 'B');
+  h.composer!.onModelChange('first');
+  render(true, [], 'A');
+  h.applyModels!();
+  expect(h.setModel).not.toHaveBeenCalled();
+  expect(h.composer!.model).toBe('second');
+  expect(h.composer!.canAppendToActiveTurn).toBe(false);
+  h.running.delete('A');
+  render(true, [], 'B');
+  h.applyModels!();
+  expect(h.setModel.mock.calls).toEqual([['second', 'A']]);
+  expect(h.composer!.model).toBe('first');
+  h.running.delete('B');
+  render(false, [], 'B');
+  h.applyModels!();
+  expect(h.setModel.mock.calls).toEqual([['second', 'A'], ['first', 'B']]);
+  render(true, [], 'A');
+  expect(h.composer!.model).toBe('second');
+  expect(h.composer!.canAppendToActiveTurn).toBe(true);
+});
+
+it('lets an interrupted conversation retry directly from the message without a recovery panel', () => {
+  const request = user('按参考图建模');
+  const failed = { ...request, id: 'failed', role: 'assistant' as const, status: 'error' as const, content: 'HTTP 400' };
+  const html = render(false, [request, failed]);
+  expect(html).not.toMatch(/恢复中断的任务|确认任务恢复|chat-runtime-recovery/);
+  expect(h.retryLast).not.toHaveBeenCalled();
+  h.messages!.onRetry(failed.id);
+  expect(h.retryLast).toHaveBeenCalledTimes(1);
+  expect(h.retryLast).toHaveBeenCalledWith(failed.id, expect.any(Function), undefined);
+});
 
 it('identifies an explicit redraw only for the canvas image card', () => {
   const reply = { ...user('reply'), role: 'assistant' as const };
@@ -106,11 +175,14 @@ it('places the permission decision above the active conversation composer', () =
   const card = { conversationId: 'A', reason: '需要连接 Blender。', resolve: vi.fn() };
   const renderCard = (id: string) => render(true, [user('读取场景。', id)], id, 'drawer', undefined, card);
   const html = renderCard('A');
+  expect(html).toMatch(/会话权限确认.*chat-prompt__header.*会话权限.*chat-prompt__close.*关闭并取消.*chat-approval__copy.*chat-approval__actions/s);
   expect(html).toContain(card.reason);
   expect(html).toContain('保持当前权限');
   expect(html.indexOf('切换并继续')).toBeGreaterThan(0);
   expect(html.indexOf('切换并继续')).toBeLessThan(html.indexOf('aria-label="聊天消息"'));
   expect(renderCard('B')).not.toContain('切换并继续');
+  expect(renderCard('B')).not.toContain('会话权限确认');
+  expect(card.resolve).not.toHaveBeenCalled();
 });
 
 it('opens a new conversation when a rail request reaches the chat page', async () => {
@@ -139,6 +211,7 @@ it('keeps recorded Token usage in its own conversation and updates it while a re
   const pending: ChatMessage = { ...user('next reply'), role: 'assistant', status: 'streaming' };
   const queued = render(true, [previous, pending]);
   expect(queued).toContain('上次记录');
+  expect(queued).toContain('末次用量');
   expect(queued).toContain('123 输入 Token');
   expect(queued).toContain('45 输出 Token');
   const running = render(true, [previous, { ...pending, usage: { inputTokens: 321, outputTokens: 0 } }]);
@@ -149,6 +222,26 @@ it('keeps recorded Token usage in its own conversation and updates it while a re
   const unmetered = render(false, [{ ...pending, status: 'completed' }]);
   expect(unmetered).toContain('暂无 Token 用量');
   expect(unmetered).not.toContain('0 输出 Token');
+});
+
+it('shows the scope of recorded requests and distinguishes partial counts from a total', () => {
+  const base = { ...user('reply'), role: 'assistant' as const };
+  const first = { inputTokens: 100, outputTokens: 5, cachedTokens: 50 };
+  const second = { inputTokens: 20, outputTokens: 12, cachedTokens: 10 };
+  const total = render(false, [{ ...base, usage: { inputTokens: 120, outputTokens: 17, cachedTokens: 60,
+    tokensByRequest: { first, second }, settledCredits: '0.87' } }]);
+  expect(total).toContain('2 次调用 · 合计');
+  expect(total).toContain('已结算 0.87 积分');
+  expect(total).toContain('缓存命中 50%');
+  expect(total).toContain('120 输入 Token');
+  expect(total).toContain('17 输出 Token');
+  expect(total).not.toContain('末次用量');
+  const partial = render(false, [{ ...base, usage: { inputTokens: 100, outputTokens: 5, tokensByRequest: { first, third: {} } } }]);
+  expect(partial).toContain('2 次调用 · 部分用量');
+  expect(partial).not.toContain('缓存命中');
+  const creditsOnly = render(false, [{ ...base, usage: { settledCredits: '0', tokensByRequest: { first: {} } } }]);
+  expect(creditsOnly).toContain('未返回 Token');
+  expect(creditsOnly).not.toContain('0 输出 Token');
 });
 
 it('keeps the existing empty draft when the rail is clicked again', async () => {
@@ -202,7 +295,7 @@ it('adds Explorer clipboard paths as removable Chat attachments and sends the or
 });
 
 describe('real ChatView.send + ChatComposer busy routing', () => {
-  it.each([true, false])('automatically inserts ordinary supplements and follows up only if unapplied (%s)', applied => {
+  it.each([true, false])('never resends an accepted native supplement, including before its next round (%s)', async applied => {
     h.nativeInsertion = true;
     const text = '把按钮改成蓝色';
     expect(type(text, [])).toContain('title="追加到当前任务"');
@@ -210,9 +303,84 @@ describe('real ChatView.send + ChatComposer busy routing', () => {
     expect(h.insert).toHaveBeenCalledExactlyOnceWith('A', expect.any(String), text, expect.any(Function));
     expect(render(true)).toContain('1 条追加需求将在下一步插入');
     if (applied) h.insert.mock.calls[0][3]();
+    await Promise.resolve();
     render(false); h.drain!();
-    expect(h.send).toHaveBeenCalledTimes(applied ? 0 : 1);
-    if (!applied) expect(h.send.mock.calls[0][0]).toBe(text);
+    expect(h.send).not.toHaveBeenCalled();
+    const html = render(false, [user('设计应用')]);
+    if (applied) expect(html).not.toContain('无需重发');
+    else {
+      expect(html).toContain('无需重发');
+      expect(h.messages!.messages.map(message => message.content)).toContain(text);
+      h.composer!.onChange('只做说明');
+      render(false); h.composer!.onSend();
+      expect(h.send.mock.calls.map(call => call[0])).toEqual(['只做说明']);
+    }
+  });
+
+  it('waits for the insertion outcome and sends once after a definite native refusal on success', async () => {
+    let finish!: (accepted: boolean) => void;
+    h.nativeInsertion = true;
+    h.insert.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
+    type('把颜色改成蓝色', []); h.composer!.onSend();
+    render(false); h.drain!();
+    expect(h.send).not.toHaveBeenCalled();
+    finish(false);
+    await Promise.resolve();
+    render(false); h.drain!();
+    expect(h.send.mock.calls.map(call => call[0])).toEqual(['把颜色改成蓝色']);
+  });
+
+  it.each(['cancelled', 'error'] as const)('pauses independent follow-ups on %s and leaves newer drafts alone', async status => {
+    const running = { ...user('model'), role: 'assistant' as const, status: 'streaming' as const };
+    const finished = { ...running, status };
+    h.nativeInsertion = true;
+    h.insert.mockResolvedValueOnce(false);
+    type('再渲染两个角度', [running]); h.composer!.onSend();
+    await Promise.resolve();
+    render(true, [running]); h.composer!.onChange('新草稿');
+    render(false, [finished]); h.drain!();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(render(false, [finished])).toContain('取回草稿');
+    expect(h.composer!.value).toBe('新草稿');
+    expect(render(false, [], 'B')).not.toContain('取回草稿');
+  });
+
+  it('keeps later directions behind a pending native submission instead of overtaking it', async () => {
+    h.nativeInsertion = true;
+    const first = '使用这个材质';
+    const second = '然后导出预览';
+    type(first, []); h.composer!.onSend();
+    expect(type(second, [])).toContain('加入待发送');
+    h.composer!.onSend();
+    expect(h.insert).toHaveBeenCalledTimes(1);
+    h.insert.mock.calls[0][3]();
+    await Promise.resolve();
+    render(false); h.drain!();
+    expect(h.send.mock.calls.map(call => call[0])).toEqual([second]);
+  });
+
+  it('keeps the queue paused after a manual stop even when the last tool reports success', async () => {
+    h.nativeInsertion = true;
+    h.insert.mockResolvedValueOnce(false);
+    type('继续渲染', []); h.composer!.onSend();
+    render(true); h.composer!.onStop();
+    await Promise.resolve();
+    expect(h.stop).toHaveBeenCalledExactlyOnceWith('A');
+    expect(render(false, [{ ...user('已有成品'), role: 'assistant' }])).toContain('取回草稿');
+    h.drain!();
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it('does not restore a persisted message into the draft when later processing fails', async () => {
+    h.send.mockImplementationOnce(async (_text, _attachments, _model, accepted) => {
+      accepted({ conversationId: 'A', assistantMessageId: 'saved' });
+      return false;
+    });
+    render(false); h.composer!.onChange('做一个模型');
+    render(false); h.composer!.onSend();
+    await Promise.resolve();
+    render(false);
+    expect(h.composer!.value).toBe('');
   });
 
   it.each([

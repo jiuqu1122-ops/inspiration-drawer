@@ -1,7 +1,8 @@
-import { ModelFileLink } from './ModelFileLink';
+import { ReplyFileLink } from './ModelFileLink';
+import { ChatReplyImage } from './ChatReplyImage';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { modelPathFromLink, remarkModelFileLinks } from './chatModelFileLinks';
+import { replyPathFromLink, remarkReplyFileLinks } from './chatModelFileLinks';
 import { htmlCodeArtifactId, isHtmlLanguage } from '../html/chatHtmlArtifacts';
 import { Check, Copy, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
@@ -68,17 +69,30 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
       ? <ChatRhinoModelPreview key={conversationId + path} path={path} conversationId={conversationId} onPreview={onPreviewMedia} />
       : <p>{children}</p>;
   }, [conversationId, onPreviewMedia]);
+  const image = useCallback(({ src, alt = '' }: ComponentProps<'img'>) => {
+    const local = typeof src === 'string' && replyPathFromLink(src);
+    if (!localDocument && messageId && conversationId && local && !local.model) {
+      return <ChatReplyImage key={JSON.stringify([conversationId, messageId, local.path])}
+        src={String(src)} path={local.path} messageId={messageId} conversationId={conversationId}
+        alt={alt} onPreview={onPreviewMedia} />;
+    }
+    return !localDocument && typeof src === 'string' && isSafeExternalUrl(src)
+      ? <img src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />
+      : alt ? <span>{alt}</span> : null;
+  }, [localDocument, messageId, conversationId, onPreviewMedia]);
   return (
     <div className="chat-markdown">
       <ReactMarkdown
-        remarkPlugins={messageId ? [remarkGfm, remarkBreaks, [remarkModelFileLinks, conversationId ? { excludeRhinoPreviews: filePaths } : undefined]] : [remarkGfm, remarkBreaks]}
+        remarkPlugins={messageId && !localDocument ? [remarkGfm, remarkBreaks, [remarkReplyFileLinks, conversationId ? { excludeRhinoPreviews: filePaths } : undefined]] : [remarkGfm, remarkBreaks]}
         skipHtml
         components={{
           p: paragraph,
-          ...(localDocument ? { img: ({ alt }: { alt?: string }) => alt ? <span>{alt}</span> : null } : {}),
+          img: image,
           a: ({ href, children }) => {
-            const path = messageId && modelPathFromLink(href);
-            if (path) return <ModelFileLink href={href!} path={path}>{children}</ModelFileLink>;
+            const local = messageId && !localDocument && replyPathFromLink(href);
+            if (local && (local.model || conversationId)) {
+              return <ReplyFileLink href={href!} path={local.path} model={local.model} conversationId={conversationId}>{children}</ReplyFileLink>;
+            }
             return isSafeExternalUrl(href) ? (
             <a
               href={href}

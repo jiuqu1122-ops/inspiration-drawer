@@ -12,6 +12,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
+import { hasReasoningPreference, readChatModelBudget, reasoningPreference, saveReasoningPreference } from './chatReasoning';
+import { rememberChatModel } from './chatModelSelection';
 import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
 import { listChatMessages } from '../storage/chatStorage';
@@ -19,11 +21,13 @@ import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { searchChatWeb } from '../tools/chatWebSearch';
 import * as workspaceTools from '../tools/dshWorkspaceTools';
+import * as mediaReadPreviews from '../storage/mediaReadPreviews';
 import { enableDshCanvasPlugin } from '../tools/dshCanvasPlugins';
 import type { ChatProviderResult, ChatProviderToolCall } from './chatStream';
 import type { DshTurnRequest } from './dshTurnClient';
 import { sendDesktopPluginMessage } from './desktopPluginChat';
 import { useChatRuntime } from './useChatRuntime';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { reviewChatApproval } from './chatHarnessApproval';
 import { defaultWorkspacePreferences, saveWorkspacePreferences } from './chatWorkspace';
 import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../tools/chatDrawerAdaptation';
@@ -58,11 +62,16 @@ const providerId = (t: Turn, round: number) => round === 1 ? t.request.requestId
 const call = (id: string, name: string, args: Record<string, unknown>): ChatProviderToolCall => ({ id, name, arguments: JSON.stringify(args) });
 function roundFrame(t: Turn, round: number, toolCalls: ChatProviderToolCall[], content = '') {
   const result: ChatProviderResult = { requestId: providerId(t, round), content, toolCalls, finishReason: toolCalls.length ? 'tool_calls' : 'stop' };
+  for (const tool of toolCalls) if (nativeObservationTools.has(tool.name)) {
+    nativeObservationPending.set(nativeObservationKey(t.conversationId, round, tool.id), {
+      conversationId: t.conversationId, round, tool, produced: false, taken: false,
+    });
+  }
   t.events.onmessage({ type: 'round', ...scope(t), round, result });
   return result;
 }
-function toolRound(t: Turn, round: number, tool: ChatProviderToolCall) {
-  roundFrame(t, round, [tool]);
+function toolRound(t: Turn, round: number, tool: ChatProviderToolCall, content = '') {
+  roundFrame(t, round, [tool], content);
   t.events.onmessage({ type: 'tool', ...scope(t), round, callId: tool.id, name: tool.name, arguments: tool.arguments });
 }
 function finish(t: Turn, round: number, answer: string) { t.native.resolve(roundFrame(t, round, [], answer)); }
@@ -70,16 +79,30 @@ const argsFor = (cmd: string) => ipc.mock.calls.filter(([name]) => name === cmd)
 const ackIds = () => argsFor('agent_ack_wallet_task').map(args => args.requestId).filter(id => !String(id).startsWith('chat-intent-'));
 const legacy = () => ipc.mock.calls.map(([name]) => name).filter(name => ['desktop_harness_chat', 'agent_openai_chat'].includes(name));
 const turns: Turn[] = [], unexpected: string[] = [];
+const nativeObservationTools = new Set(['document_render', 'inspect_cad', 'read_media', 'read_image']);
+const nativeObservationKey = (conversationId: string, round: number, callId: string) => JSON.stringify([conversationId, round, callId]);
+const nativeObservationPending = new Map<string, { conversationId: string; round: number; tool: ChatProviderToolCall; produced: boolean; taken: boolean }>();
 const conversations = new Map<string, ChatConversation>(), messages = new Map<string, ChatMessage>(), toolRows = new Map<string, ChatToolCall>();
 const persisted = (id: string) => [...messages.values()].filter(m => m.conversationId === id && m.role === 'assistant');
-const txt = (name: string, content: string) => ({ fileName: name, content, format: 'txt' });
+const txt = (name: string, content: string) => ({ file_path: name, content });
+const nativeCalls = (name: string) => argsFor('desktop_harness_capability').filter(args => {
+  const request = args.request as { operation?: string; name?: string };
+  return request.operation === 'product_office_execute' && request.name === name;
+});
 let directory: string, root: Root | undefined, hook: ReturnType<typeof useChatRuntime>;
 let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
 let mcpNames: string[];
+let projectSkillCatalog: Array<{ name: string; description: string; provider: string }>;
+let mcpTransportUnknown: boolean;
+let mcpDiscoveryState: 'restricted' | 'configuration' | 'failed' | undefined;
 let workspaceSandboxUnavailable: boolean;
 let nativePermission: 'read_only' | 'workspace' | 'full';
+let nativeCommandResult: Record<string, unknown> | Error | undefined;
+let simulateSandboxProviderContinuation = false, sandboxProviderCalls = 0;
+let documentObservationAvailable: boolean;
+let routeVision: boolean | undefined;
 let webSearchAvailable: boolean;
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
 let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
@@ -101,28 +124,46 @@ const projectHookTool = 'dsh_plugin__2222222222222222_project_check';
 const preparedPlugins = new Map<string, { name: string; approved: boolean }>();
 const forbiddenEffect = vi.fn(async () => { throw new Error('Unexpected product side effect'); });
 const generateImage = vi.fn(async (): Promise<unknown> => forbiddenEffect());
-const insertImage = vi.fn(async (): Promise<string | undefined> => undefined);
+const insertImage = vi.fn(async (_media: unknown, _origin: unknown): Promise<string | undefined> => undefined);
 const workflow = { id: 'local-fixture', label: 'Cutover fixture', hint: '' };
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kfxkAAAAASUVORK5CYII=';
 const renderedPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC';
 const formaModelId = 'forma-fixture';
 const formaSource = 'flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))';
 let previewAvailable = true, withRhinoBridge = false;
+let artifactReadbackFailure = false;
 const prepareRhino = vi.fn(async () => { throw new Error('Fixture Rhino document unavailable'); });
+const actualCanvasNodes = new Map<string, { id: string; inputs: string[] }>();
 const execute = vi.fn(createInspirationChatToolExecutor({
   listWorkflowDescriptors: () => [workflow], createFile: request => invoke('chat_create_file', { request }),
-  executeExistingTool: forbiddenEffect, generateMedia: generateImage,
+  executeExistingTool: async (name, _args, execution) => {
+    if (name === 'app_get_context' && execution?.userRequest === '宿主只读交付核验') {
+      return { canvas: { nodeCount: actualCanvasNodes.size, nodes: [...actualCanvasNodes.values()] } };
+    }
+    return forbiddenEffect();
+  }, generateMedia: generateImage,
   searchWeb: searchChatWeb,
   psdImages: { read: forbiddenEffect, cacheImage: forbiddenEffect },
 }));
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'drawer-dsh-cutover-'));
+  actualCanvasNodes.clear();
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
+  nativeObservationPending.clear();
+  routeVision = undefined;
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
   canvasTarget = undefined; workspacePath = null;
   nativePermission = 'workspace'; mcpNames = [];
+  mcpTransportUnknown = false;
+  mcpDiscoveryState = undefined;
+  projectSkillCatalog = [];
   previewAvailable = true; withRhinoBridge = false; prepareRhino.mockClear();
+  artifactReadbackFailure = false;
+  nativeCommandResult = undefined;
+  simulateSandboxProviderContinuation = false; sandboxProviderCalls = 0;
+  documentObservationAvailable = true;
+  const writtenFiles = new Map<string, string>();
   const modelSources = new Map<string, string[]>();
   webSearchAvailable = true;
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
@@ -131,6 +172,17 @@ beforeEach(async () => {
   execute.mockClear(); forbiddenEffect.mockClear(); generateImage.mockClear(); insertImage.mockClear();
   workflow.hint = `receipt-${crypto.randomUUID()}`;
   ipc.mockReset().mockImplementation(async (cmd, args = {}) => {
+    if (cmd === 'desktop_runtime_verify_artifact' && (String(args.reference).startsWith(directory) || args.reference === 'value.txt')) {
+      const reference = String(args.reference);
+      const path = /^(?:[a-z]:[\\/]|[\\/])/i.test(reference) ? reference : join(directory, reference);
+      const bytes = new Uint8Array(await readFile(path));
+      const observedRevision = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return { reference: args.reference, observedRevision, exists: true, readable: !artifactReadbackFailure, format: args.format, parsed: true };
+    }
+    const verification = syntheticVerificationFixture(cmd, args);
+    if (verification && cmd === 'desktop_runtime_context_budget') return { ...await verification, supportsVision: routeVision };
+    if (verification) return verification;
     switch (cmd) {
       case 'chat_forma_model': {
         const session = String(args.conversationId);
@@ -157,9 +209,30 @@ beforeEach(async () => {
           return t.native.promise;
         }
         turns.push(t);
+        if (simulateSandboxProviderContinuation) sandboxProviderCalls++;
         return t.native.promise;
       }
-      case 'desktop_dsh_tool_result': return replyGate?.promise;
+      case 'desktop_dsh_tool_result': {
+        nativeObservationPending.delete(nativeObservationKey(String(args.conversationId), Number(args.round), String(args.callId)));
+        if (simulateSandboxProviderContinuation) {
+          const turn = turns.find(t => t.request.requestId === args.requestId);
+          if (args.stopAfterReceipt === 'sandbox_environment') {
+            expect(args.isError).toBe(true); expect(args).not.toHaveProperty('outcome');
+            queueMicrotask(() => turn!.native.reject(new Error('SANDBOX_ENVIRONMENT_BLOCKED: 本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试')));
+          } else {
+            sandboxProviderCalls++;
+            queueMicrotask(() => turn!.native.reject(new Error('fixture: another provider request began after the failed receipt')));
+          }
+        }
+        return replyGate?.promise;
+      }
+      case 'desktop_runtime_document_observation': {
+        const rendered = [...nativeObservationPending.values()].find(pending => pending.conversationId === args.conversationId && pending.tool.id === args.callId);
+        if (!rendered?.produced || rendered.taken) throw new Error('没有匹配的待处理 DSH 工具调用');
+        rendered.taken = true;
+        if (!documentObservationAvailable) throw new Error('Native rendered file observation unavailable');
+        return [renderedPng];
+      }
       case 'desktop_dsh_cancel': case 'desktop_dsh_steer': case 'agent_ack_wallet_task': return;
       case 'desktop_harness_chat': case 'agent_openai_chat': throw new Error(`Legacy model path: ${cmd}`);
       case 'chat_upsert_conversation': {
@@ -201,11 +274,18 @@ beforeEach(async () => {
       case 'desktop_harness_local_tool': {
         const input = args.args as { operation: string; command?: string; path?: string; content?: string; version?: string };
         if (args.tool === 'local_computer' && input.operation === 'run_command' && input.command === registryQuery) return { exitCode: 0, stdout: 'fixture' };
+        if (args.tool === 'local_project' && input.operation === 'run' && input.command === '__fixture_timeout') {
+          return { exitCode: null, timedOut: true, stdout: 'started', stderr: '' };
+        }
+        if (args.tool === 'local_project' && input.operation === 'ssh' && input.command === '__fixture_lost_reply') throw new Error('DeepSeek Harness 响应超时');
         if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
           throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
         }
         if (args.tool === 'local_project' && input.command === 'Get-Content package.json' && nativePermission === 'full') return { exitCode: 0, stdout: '{}' };
         if (args.tool === 'local_project' && input.command === 'node render.mjs') return { exitCode: 0, stdout: 'launch.mp4' };
+        if (args.tool === 'local_project' && input.command === 'dotnet publish notes') return {
+          exitCode: 0, timedOut: false, stdout: 'Name    Length  FullName\r\nNotes.exe 71586537 C:\\work\\notes\\publish\\Notes.exe\r\n',
+        };
         if (!projectHooksEnabled || args.tool !== 'local_project') throw new Error('Unexpected fixture project command');
         if (input.operation === 'read' && input.path === 'value.txt') return { path: 'value.txt', content: await readFile(join(directory, 'value.txt'), 'utf8'), version: 'v1' };
         if (input.operation === 'write' && input.path === 'value.txt' && input.version === 'v1') {
@@ -222,9 +302,22 @@ beforeEach(async () => {
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
         if (op === 'mcp_tools' || op === 'mcp_catalog_tools') {
+          if (op === 'mcp_tools' && mcpDiscoveryState === 'failed') throw new Error('Native MCP discovery unavailable');
+          if (op === 'mcp_tools' && mcpDiscoveryState) return { tools: [],
+            restrictedToolCount: mcpDiscoveryState === 'restricted' ? 3 : 0,
+            servers: mcpDiscoveryState === 'configuration' ? [{ name: 'blender', status: { state: 'failed' },
+              diagnostic: { code: 'MCP_COMMAND_NOT_FOUND', message: 'Configured executable was not found' } }] : [] };
           return mcpNames.map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
         }
+        if (op === 'web_fetch') {
+          expect(args.request).toEqual({ operation: 'web_fetch', url: 'https://example.org/doc' });
+          return { url: 'https://example.org/doc', statusCode: 200, text: 'Fetched example content', truncated: false };
+        }
         if (op === 'mcp_call') {
+          if ((args.request as { name: string }).name === 'mcp__studio__render') return {
+            source: 'mcp', nativeTool: 'mcp__studio__render', imageCount: 3, transientMcpImages: [png, png, png], text: 'Three views',
+          };
+          if (mcpTransportUnknown) throw new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: capability host closed');
           expect(args.request).toMatchObject({ name: 'mcp__blender__get_scene_info', args: {} });
           return { objectCount: 3 };
         }
@@ -292,7 +385,11 @@ beforeEach(async () => {
           return { saved: true, name: draft.name, version: '0.1.0', panelTitle: draft.panel.title, installSpec: 'file:' + path,
             files: [{ id: 'plugin-draft-0123456789abcdef0123', name, format: 'tgz', path }] };
         }
-        if (op === 'project_skill_catalog') return { tool: null, skills: [], userSkills: [], complete: true, projectRevision: 'fixture-project' };
+        if (op === 'project_skill_catalog') return {
+          tool: projectSkillCatalog.length ? { name: 'skill', description: 'Load a project skill',
+            parameters: { type: 'object', properties: { name: { type: 'string' } } } } : null,
+          skills: projectSkillCatalog, userSkills: [], complete: true, projectRevision: 'fixture-project',
+        };
         if (op === 'plugin_image_recipe_read') {
           const { ref } = args.request as { ref: string };
           if (ref === 'builtin:kid-crayon-redraw') return { ref, title: { zh: '小朋友画的' },
@@ -308,25 +405,66 @@ beforeEach(async () => {
               { name: 'date', label: { zh: '右上角日期' }, default: '2027.01.01 星期五' }],
             inputs: [], params: { size: '1024x1536' } };
         }
-        if (op === 'product_office_catalog' && workspacePath) return {
-          projectRevision: 'workspace-revision', tools: [{ name: 'present', description: 'Present a file',
-            parameters: { path: { type: 'string', required: true } } }],
+        if (op === 'product_office_catalog') return {
+          accountId: 'a'.repeat(64), projectRevision: 'workspace-revision', tools: ['write', 'edit', 'read', 'run_command', 'load_workspace_dependencies', 'present', 'document_render','inspect_cad','read_media','import_attachment','read_image'].map(name => ({
+            name, description: `Native ${name}`, provider: 'dsh-native', requiredLevel: ['read', 'load_workspace_dependencies', 'present', 'document_render','inspect_cad','read_media','read_image'].includes(name) ? 'read' : 'write',
+            parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' }, command: { type: 'string' },
+              files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } } },
+          })),
         };
-        if (op === 'product_office_execute' && workspacePath) return {
-          files: [{ name: 'evidence.pdf', path: `${workspacePath}/evidence.pdf`, bytes: 12 }],
-        };
+        if (op === 'product_office_execute') {
+          const request = args.request as { name: string; round: number; callId: string; args: { input?: string; file_path?: string; content?: string; files?: { path: string }[] } };
+          if (nativeObservationTools.has(request.name)) {
+            // Native authorizes the provider receipt's raw (round, callId, name, args), not the UI row ID.
+            const pending = nativeObservationPending.get(nativeObservationKey(String(args.conversationId), request.round, request.callId));
+            if (!pending || pending.tool.name !== request.name) throw new Error('没有匹配的待处理 DSH 工具调用');
+            expect(request.args).toEqual(JSON.parse(pending.tool.arguments));
+            pending.produced = true;
+          }
+          if (request.name === 'write') {
+            const name = request.args.file_path!;
+            if (!/^[a-z0-9-]+\.(?:txt|pyw|svg)$/.test(name) || typeof request.args.content !== 'string') throw new Error('Unexpected Native write');
+            const path = join(directory, `${args.conversationId}-${name}`);
+            let before: string | null = null;
+            if (writtenFiles.has(`${args.conversationId}:${name}`)) before = await readFile(path, 'utf8');
+            await writeFile(path, request.args.content);
+            writtenFiles.set(`${args.conversationId}:${name}`, path);
+            return { path, operation: before === null ? 'create' : 'update', before, after: request.args.content };
+          }
+          if (request.name === 'present' && request.args.files?.[0]?.path === 'notes/publish/Notes.exe') {
+            throw new Error('Office requires a regular file inside the bound project or this conversation’s deliverables.');
+          }
+          if (request.name === 'present') return { files: await Promise.all(request.args.files!.map(async file => {
+            const path = writtenFiles.get(`${args.conversationId}:${file.path}`) || file.path;
+            const name = file.path.split(/[\\/]/).pop()!;
+            return { name, path, bytes: path.startsWith(directory) ? (await readFile(path)).length : 12 };
+          })) };
+          if (request.name === 'run_command') {
+            if (nativeCommandResult instanceof Error) throw nativeCommandResult;
+            return nativeCommandResult || { cwd: directory, kind: 'foreground', exitCode: 0, timedOut: false, aborted: false,
+              stdout: { text: 'actual result', truncated: false }, stderr: { text: '', truncated: false } };
+          }
+          if (request.name === 'load_workspace_dependencies') return { python: 'C:/runtime/python.exe', pythonPackages: ['docx', 'pptx', 'openpyxl'] };
+          if (request.name === 'import_attachment') return {path:join(directory,'imported.step'),attachmentId:'source',bytes:12,imported:true};
+          if (request.name === 'read_image') return { sourceInput: request.args.file_path, operation: 'image_view', imageCount: 1,
+            width: 1280, height: 720, sourcePath: 'C:/private/' + request.args.file_path, sourceSha256: 'f'.repeat(64) };
+          if (['inspect_cad','read_media'].includes(request.name)) {
+            const audio=request.args.input==='audio-source';
+            return {sourceInput:request.args.input,operation:request.name==='inspect_cad'?'cad_inspect':'media_read',
+              imageCount:audio?0:1,transcript:audio?'The actual native speech fixture.':undefined,
+              files:audio?[]:[{path:'C:/fixture/native-cad-media.png',name:'native-cad-media.png',mediaType:'image/png'}]};
+          }
+          if (request.name === 'document_render') return { sourceInput: request.args.input, operation: 'render', imageCount: 1,
+            images: [{ attachmentId: 'native-doc-page', mediaType: 'image/png', width: 1, height: 1, bytes: 64 }],
+            files: [{ path: 'C:/fixture/native-doc-page.png', name: 'native-doc-page.png', mediaType: 'image/png', attachmentId: 'native-doc-page', bytes: 64 }] };
+          throw new Error(`Unexpected Native file tool: ${request.name}`);
+        }
         unexpected.push(op); throw new Error(`Unexpected capability: ${op}`);
       }
       case 'design_memory_get_settings': return structuredClone(DEFAULT_DESIGN_MEMORY_SETTINGS);
       case 'github_skills_request': return [];
       case 'cloud_canvas_layer_catalog': return { split: [{ creditsPerRequest: '12', creditsPerOutputImage: '3', maxOutputImages: 4 }] };
-      case 'chat_create_file': {
-        const { fileName, format, content, conversationId } = args.request as Record<string, unknown>;
-        if (format !== 'txt' || typeof fileName !== 'string' || !/^[a-z0-9-]+\.txt$/.test(fileName) || typeof content !== 'string' || !conversations.has(String(conversationId))) throw new Error('Unexpected TXT request');
-        const id = crypto.randomUUID(), path = join(directory, `${id}-${fileName}`), bytes = new TextEncoder().encode(content);
-        await writeFile(path, bytes, { flag: 'wx' });
-        return { files: [{ id, name: fileName, path, format, mimeType: 'text/plain', size: bytes.byteLength }] };
-      }
+      case 'chat_create_file': throw new Error('Desktop must use alpha.4 Native file tools');
       case 'chat_read_public_page_source': return { url: args.url, status: 200, truncated: false, html: '<html><title>Fixture</title><main>Public text</main></html>' };
       case 'chat_web_search': {
         const response = searchResponses.shift();
@@ -357,7 +495,9 @@ beforeEach(async () => {
   function Probe({ profile }: { profile: 'chat' | 'canvas' }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
       prepareCanvasRhinoTurn: withRhinoBridge ? prepareRhino : undefined,
-      productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: insertImage, confirmFullPermission });
+      productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
+        const nodeId = await insertImage(media, origin); if (nodeId) actualCanvasNodes.set(nodeId, { id: nodeId, inputs: [] }); return nodeId;
+      }, confirmFullPermission });
     return null;
   }
   root = createRoot(container as unknown as HTMLElement);
@@ -381,10 +521,10 @@ async function start(text: string, attachments: PendingChatAttachment[] = []) {
   await act(async () => { done = hook.sendMessage(text, attachments); await vi.waitFor(() => expect(turns.length).toBe(index + 1)); });
   return { t: turns[index], done };
 }
-async function toolReply(t: Turn, round: number, tool: ChatProviderToolCall, isError = false) {
+async function toolReply(t: Turn, round: number, tool: ChatProviderToolCall, isError = false, content = '') {
   const matching = () => argsFor('desktop_dsh_tool_result').filter(r => r.requestId === t.request.requestId && r.callId === tool.id);
   await act(async () => {
-    toolRound(t, round, tool);
+    toolRound(t, round, tool, content);
     await vi.waitFor(() => expect(matching().length || [...toolRows.values()].some(row =>
       row.toolName === tool.name && row.status === 'awaiting-approval')).toBeTruthy());
   });
@@ -414,6 +554,558 @@ async function waitForPermissionHandoff(original: Turn) {
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  it('applies the last selected model to new chats without rewriting earlier conversations', async () => {
+    await renderRuntime('chat');
+    const first = hook.activeConversationId;
+    rememberChatModel('second-model');
+    await act(async () => { await hook.newConversation(); });
+    expect(hook.activeConversation?.model).toBe('second-model');
+    await act(async () => { await hook.selectConversation(first); });
+    expect(hook.activeConversation?.model).toBe('fixture');
+  });
+
+  it.each(['fixture', 'next-model'])('keeps the submitted effort while a later choice for %s arrives during budget validation', async nextModel => {
+    await renderRuntime('chat');
+    const id = hook.activeConversationId;
+    const initial = { ...await readChatModelBudget(id, 'fixture', true), supportedReasoningEfforts: ['high', 'ultra'] };
+    const next = { ...initial, model: nextModel, canonicalModelId: nextModel };
+    saveReasoningPreference(id, initial, 'high');
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'desktop_runtime_context_budget') return previous(cmd, args);
+      saveReasoningPreference(id, next, 'ultra');
+      return initial;
+    });
+    const submitted = await start('帮我检查这段说明。');
+    expect(submitted.t.request.reasoningEffort).toBe('high');
+    expect(reasoningPreference(id, next)).toBe('ultra');
+    await complete(submitted, 1, '已检查。');
+  });
+
+  it.each(['ultra', 'none'])('propagates explicit reasoning %s to the native turn and forgets revoked choices', async effort => {
+    await renderRuntime('chat');
+    const previous = ipc.getMockImplementation()!;
+    let enabled = ['none', 'high', 'ultra'];
+    ipc.mockImplementation(async (cmd, args) => {
+      const result = await previous(cmd, args);
+      return cmd === 'desktop_runtime_context_budget' ? { ...result as object, supportedReasoningEfforts: enabled } : result;
+    });
+    const id = hook.activeConversationId!;
+    saveReasoningPreference(id, await readChatModelBudget(id, 'fixture', true), effort);
+    const selected = await start('用一句话介绍这项功能。');
+    expect(selected.t.request.reasoningEffort).toBe(effort);
+    await complete(selected, 1, '功能介绍。');
+    enabled = ['high'];
+    const revoked = await start('用一句话再说明一下。');
+    expect(revoked.t.request).not.toHaveProperty('reasoningEffort');
+    expect(hasReasoningPreference(id)).toBe(false);
+    expect(argsFor('desktop_runtime_context_budget').slice(-2)).toEqual([
+      { conversationId: id, model: 'fixture', refresh: true }, { conversationId: id, model: 'fixture', refresh: true },
+    ]);
+    await act(async () => { finish(revoked.t, 1, '已说明。'); await revoked.done; });
+  });
+
+  it.each(['saved', 'storage-failed', 'audio'] as const)('keeps optional Native media preview %s separate from the model receipt', async mode => {
+    await renderRuntime('chat');
+    const save = vi.spyOn(mediaReadPreviews, 'saveMediaReadPreviews');
+    if (mode === 'storage-failed') save.mockRejectedValueOnce(new Error('fixture preview storage unavailable'));
+    else save.mockResolvedValueOnce({ version: 1, indices: [0] });
+    try {
+      const turn = await start('读取真实媒体内容。');
+      const output = await toolReply(turn.t, 1, call('media-preview', 'read_media', { input: mode === 'audio' ? 'audio-source' : 'video-source' }));
+      const assistant = persisted(turn.t.conversationId)[0];
+      const row = assistant.toolCalls.find(call => call.toolName === 'read_media')!;
+      expect(row.status).toBe('completed');
+      expect(output).not.toHaveProperty('mediaReadPreview');
+      if (mode === 'audio') {
+        expect(save).not.toHaveBeenCalled();
+        expect(output).toMatchObject({ transcript: 'The actual native speech fixture.', imageCount: 0 });
+      } else {
+        expect(save).toHaveBeenCalledExactlyOnceWith(assistant.id, row.id, [renderedPng], turn.t.conversationId, 'read_media');
+        expect(argsFor('desktop_dsh_tool_result')[0].observationImages).toEqual([renderedPng]);
+      }
+      if (mode === 'saved') expect(JSON.parse(row.resultJson!)).toMatchObject({ mediaReadPreview: { version: 1, indices: [0] } });
+      else expect(JSON.parse(row.resultJson!)).not.toHaveProperty('mediaReadPreview');
+      await complete(turn, 2, '已根据实际媒体观察整理内容。');
+      expect(nativeCalls('read_media')).toHaveLength(1); expect(turns).toHaveLength(1);
+    } finally { save.mockRestore(); }
+  });
+
+  it.each(['chat', 'canvas'] as const)('preserves public media intent and findings before the corresponding tool round in %s', async profile => {
+    await renderRuntime(profile);
+    if (profile === 'canvas') {
+      workspacePath = 'C:/fixture'; canvasTarget = 'stage-media'; enableDshCanvasPlugin(canvasTarget, 'dsh-office');
+    }
+    const turn = await start('看看这个视频讲了什么。');
+    await toolReply(turn.t, 1, call('read-video-first', 'read_media', { input: 'video-source' }), false,
+      '我先读取音轨和关键画面，再概括视频内容。');
+    await toolReply(turn.t, 2, call('read-video-check', 'read_media', { input: 'video-source', startSeconds: 60 }), false,
+      '找到原因，接下来修复。');
+    const assistant = persisted(turn.t.conversationId)[0];
+    const phases = assistant.thinkingSteps!.filter(step => step.type === 'progress');
+    expect(phases.map(step => step.detail)).toEqual(['我先读取音轨和关键画面，再概括视频内容。', '找到原因，接下来修复。']);
+    expect(phases[0].id).not.toBe(phases[1].id);
+    for (const [index, phase] of phases.entries()) expect(phase.startedAt!).toBeLessThanOrEqual(assistant.toolCalls[index].createdAt);
+    expect(assistant.content).toBe('');
+    await complete(turn, 3, '已根据实际音轨和抽取画面整理内容。');
+    expect(nativeCalls('read_media')).toHaveLength(2);
+    expect(turns).toHaveLength(1);
+  });
+
+  it('keeps an Office action prelude without exposing unverified file delivery or artifact source', async () => {
+    await renderRuntime('chat');
+    const turn = await start('编写一个报告页面。');
+    const prelude = '先编写报告页面。\n已生成[完整报告](sandbox:/mnt/data/report.html)。\n'
+      + '```html\n<h1>UNVERIFIED_FINAL_PAGE</h1>\n```\n找到原因，接下来修复。';
+    await toolReply(turn.t, 1, call('write-stage', 'write', txt('report.txt', '<h1>Actual native file</h1>')), false, prelude);
+    const assistant = persisted(turn.t.conversationId)[0];
+    const phases = assistant.thinkingSteps!.filter(step => step.type === 'progress');
+    expect(phases).toMatchObject([{ detail: '先编写报告页面。\n找到原因，接下来修复。' }]);
+    expect(assistant.content).toBe('');
+    expect(JSON.stringify(phases)).not.toMatch(/sandbox:|完整报告|UNVERIFIED_FINAL_PAGE|已生成/);
+    await act(async () => { await hook.stop(); turn.t.native.reject(new Error('Agent 请求已取消')); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].thinkingSteps?.filter(step => step.type === 'progress')).toEqual(phases);
+    expect(turns).toHaveLength(1);
+  });
+
+  it('delivers a confirmed ordinary workspace write without a second host probe or a forced present', async () => {
+    await renderRuntime('chat');
+    const turn = await start('帮我做一个 Windows 桌面便签程序。');
+    artifactReadbackFailure = true;
+    await toolReply(turn.t, 1, call('write-app', 'write', txt('notes.pyw', 'print(42)')));
+    await complete(turn, 2, '程序源码已写入 notes.pyw。');
+    expect(argsFor('desktop_runtime_verify_artifact')).toHaveLength(0);
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(await fileNames()).toEqual([expect.stringMatching(/-notes\.pyw$/)]);
+  });
+
+  it('requests just one same-turn correction for a rejected present before finish without replaying the build', async () => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('请把 Notes.exe 作为附件交付。');
+    const files = [{ path: 'notes/publish/Notes.exe' }];
+    await toolReply(turn.t, 1, call('publish', 'present', { files }), true);
+    const summary = '附件已交付。';
+    const gate = await toolReply(turn.t, 2, call('premature', 'finish_task', { summary }), true);
+    expect(gate).toMatchObject({ kind: 'awaiting_file_delivery', inputs: [files[0].path] });
+    const final = await toolReply(turn.t, 3, call('finish', 'finish_task', { summary })) as { summary:string };
+    expect(final.summary).toContain('未交付');
+    expect(nativeCalls('present')).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(0);
+    await act(async () => { await hook.stop(); await turn.done; });
+  });
+
+  it.each(['reply', 'finish_task'])('keeps an evidenced local build in %s without inventing a chat attachment', async end => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('帮我做一个 Windows 桌面便签程序。');
+    await toolReply(turn.t, 1, call('build', 'local_project', { operation: 'run', command: 'dotnet publish notes' }));
+    const failure = await toolReply(turn.t, 2, call('publish', 'present', { files: [{ path: 'notes/publish/Notes.exe' }] }), true);
+    expect(failure).toMatchObject({ source: 'dsh-native', nativeTool: 'present', error: expect.stringContaining('regular file') });
+    const summary = '在本机双击 [Notes.exe](/C:/work/notes/publish/Notes.exe) 即可运行。聊天附件交付未成功。源码见[项目目录](/C:/work/notes)。';
+    if (end === 'finish_task') {
+      const result = await toolReply(turn.t, 3, call('finish', end, { summary })) as { summary: string };
+      await act(async () => {
+        turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 3, summary: result.summary });
+        turn.t.native.resolve({ requestId: providerId(turn.t, 3), content: result.summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+        await turn.done;
+      });
+    } else {
+      await act(async () => { finish(turn.t, 3, summary); await turn.done; });
+    }
+    const message = persisted(turn.t.conversationId)[0];
+    expect(message.content).toContain(summary);
+    expect(message.content).toContain('聊天附件未添加成功');
+    expect(message.status).toBe('error');
+    expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(0);
+    expect(turns).toHaveLength(1);
+    expect(nativeCalls('present')).toHaveLength(1);
+  });
+
+  it('pins a specialized Native file when it returns and rejects finish after a later content change', async () => {
+    await renderRuntime('chat');
+    const turn = await start('保存 report.svg 并验证交付内容。');
+    const written = await toolReply(turn.t, 1, call('write-report', 'write', txt('report.svg', '<svg/>'))) as { path: string };
+    await toolReply(turn.t, 2, call('present-report', 'present', { files: [{ path: 'report.svg' }] }));
+    await writeFile(written.path, 'changed after the receipt');
+    const gate = await toolReply(turn.t, 3, call('finish', 'finish_task', { summary: 'report.svg 已全部完成。' }), true);
+    expect(gate).toMatchObject({ kind: 'runtime_verification', nextAction: 'update_plan_then_repair' });
+    expect(nativeCalls('write')).toHaveLength(1); expect(nativeCalls('present')).toHaveLength(1);
+    await act(async () => { await hook.stop(); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).not.toBe('completed');
+    expect(await readFile(written.path, 'utf8')).toBe('changed after the receipt');
+  });
+
+  it.each(['restricted', 'configuration', 'failed'] as const)('keeps the actual MCP %s diagnostic visible without widening permissions or claiming uninstallation', async state => {
+    mcpDiscoveryState = state; await renderRuntime('chat');
+    const turn = await start('检查已配置 MCP 当前的连接和可用性。');
+    const context = JSON.stringify(turn.t.request.messages);
+    expect(context).toContain('不能据此断言未安装');
+    if (state === 'restricted') expect(context).toContain('3 个 MCP 工具受会话权限限制');
+    if (state === 'configuration') expect(context).toContain('MCP_COMMAND_NOT_FOUND');
+    if (state === 'failed') expect(context).toContain('Native MCP discovery unavailable');
+    expect(turn.t.request.tools.some(t => (t.function as { name: string }).name.startsWith('mcp__'))).toBe(false);
+    await complete(turn, 1, '当前诊断已保留，工具列表未取得不等同未安装。');
+    expect(persisted(turn.t.conversationId)[0].thinkingSteps?.some(step => step.title === 'MCP 连接与权限状态')).toBe(true);
+    expect(nativePermission).toBe('workspace'); expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('forwards only Native-captured document render images to the next model with file identities preserved', async () => {
+    await renderRuntime('chat');
+    const turn = await start('检查已有报告的第一页。');
+    const output = await toolReply(turn.t, 1, call('render-document', 'document_render', { input: 'report.pptx', pages: [1] }));
+    expect(output).toMatchObject({ source: 'dsh-native', nativeTool: 'document_render', sourceInput: 'report.pptx', operation: 'render', imageCount: 1,
+      media: [{ type: 'image', path: 'C:/fixture/native-doc-page.png' }] });
+    expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({ observationImages: [renderedPng], isError: false });
+    expect(argsFor('desktop_runtime_document_observation')[0]).toMatchObject({ conversationId: turn.t.conversationId, callId: 'render-document' });
+    expect([...toolRows.values()][0].resultJson).not.toContain('data:image/');
+    await complete(turn, 2, '已查看真实渲染页面，未修改原稿。');
+    expect(nativeCalls('document_render')).toHaveLength(1); expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('retains a settled render file but reports missing Native observation without pretending a visual review passed', async () => {
+    await renderRuntime('chat'); documentObservationAvailable = false;
+    const turn = await start('查看已有报告的第一页。');
+    const output = await toolReply(turn.t, 1, call('render-document', 'document_render', { input: 'report.pptx', pages: [1] }), true);
+    expect(output).toMatchObject({ files: [{ path: 'C:/fixture/native-doc-page.png' }], error: expect.stringContaining('observation unavailable') });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('observationImages');
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
+    await complete(turn, 2, '渲染文件已保留，但未取得页面图像，尚未完成视觉检查。');
+    expect(nativeCalls('document_render')).toHaveLength(1);
+  });
+
+  it.each(['inspect_cad','read_media'])('hands %s pixels to the model without treating observations as deliverables', async name => {
+    await renderRuntime('chat'); const turn=await start('检查附件内容，不修改原文件。');
+    const output=await toolReply(turn.t,1,call('native-read',name,{input:'source-reference'}));
+    expect(output).toMatchObject({source:'dsh-native',nativeTool:name,sourceInput:'source-reference',imageCount:1,
+      observationFiles:[{path:'C:/fixture/native-cad-media.png'}]});
+    expect(output).not.toHaveProperty('files');
+    expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({observationImages:[renderedPng],isError:false});
+    await complete(turn,2,'已检查本次真实观察结果。');
+  });
+
+  it('saves native previews by call without leaking pixels into chat history or claiming file delivery', async () => {
+    const save = vi.spyOn(mediaReadPreviews, 'saveMediaReadPreviews').mockResolvedValueOnce(undefined);
+    routeVision = true;
+    await renderRuntime('chat');
+    const turn = await start('检查这次生成的仪表板在小屏幕的布局。');
+    const output = await toolReply(turn.t, 1, call('inspect-chart', 'read_image', { file_path: 'preview/tablet.png' }));
+    expect(output).toMatchObject({ nativeTool: 'read_image', operation: 'image_view', imageCount: 1, width: 1280 });
+    expect(output).not.toHaveProperty('sourcePath');
+    expect(output).not.toHaveProperty('sourceSha256');
+    expect(JSON.stringify(persisted(turn.t.conversationId))).toContain('C:/private/preview/tablet.png');
+    expect(JSON.stringify(persisted(turn.t.conversationId))).toContain('f'.repeat(64));
+    expect(output).not.toHaveProperty('files');
+    expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({ observationImages: [renderedPng], isError: false });
+    expect(JSON.stringify(persisted(turn.t.conversationId))).not.toContain(renderedPng);
+    expect(save).toHaveBeenCalledWith(expect.any(String), expect.any(String), [renderedPng], turn.t.conversationId, 'read_image');
+    save.mockRestore();
+    await complete(turn, 2, '已检查预览。');
+  });
+
+  it('lets the model repair a missing preview and inspect a different local output in the very same turn', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    const turn = await start('预览这次图表并检查图例。');
+    documentObservationAvailable = false;
+    const failed = await toolReply(turn.t, 1, call('lost-preview', 'read_image', { file_path: '预览/图表 01.png' }), true);
+    expect(failed).toMatchObject({ error: expect.stringContaining('observation unavailable') });
+    const [reply] = argsFor('desktop_dsh_tool_result');
+    expect(reply).not.toHaveProperty('observationImages');
+    expect(reply).not.toHaveProperty('outcome');
+    expect(reply).not.toHaveProperty('stopAfterReceipt');
+    documentObservationAvailable = true;
+    const next = await toolReply(turn.t, 2, call('repaired-preview', 'read_image', { file_path: '预览/图表 修订版.png' }));
+    expect(next).toMatchObject({ imageCount: 1, sourceInput: '预览/图表 修订版.png' });
+    expect(argsFor('desktop_dsh_tool_result')[1]).toMatchObject({ observationImages: [renderedPng] });
+    await complete(turn, 3, '已检查修订版。');
+    expect(turns).toHaveLength(1);
+  });
+
+  it('blocks read_image after a mid-turn downgrade to read-only, without dispatching native image reads', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    const turn = await start('检查最新生成的商品预览图。');
+    nativePermission = 'read_only';
+    const result = await toolReply(turn.t, 1, call('denied-preview', 'read_image', { file_path: 'preview.png' }), true);
+    expect(result).toMatchObject({ error: expect.stringContaining('未执行') });
+    expect(nativeCalls('read_image')).toHaveLength(0);
+    expect(argsFor('desktop_runtime_document_observation')).toHaveLength(0);
+    await complete(turn, 2, '当前只读，未读取预览。');
+  });
+
+  it.each([false, undefined])('does not offer a local image channel to an unsupported or unknown route (%s)', async supportsVision => {
+    routeVision = supportsVision;
+    await renderRuntime('chat');
+    const turn = await start('检查图表。');
+    expect(turn.t.request.tools.map(t => (t.function as {name: string}).name)).not.toContain('read_image');
+    await complete(turn, 1, '未读取新图片。');
+  });
+
+  it('returns actual audio transcription without requesting nonexistent video pixels', async () => {
+    await renderRuntime('chat'); const turn=await start('转写音频附件。');
+    const output=await toolReply(turn.t,1,call('native-audio','read_media',{input:'audio-source'}));
+    expect(output).toMatchObject({nativeTool:'read_media',imageCount:0,transcript:'The actual native speech fixture.'});
+    expect(argsFor('desktop_runtime_document_observation')).toHaveLength(0);
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('observationImages');
+    await complete(turn,2,'已返回本次转写文字。');
+  });
+
+  it.each(['document_render', 'inspect_cad', 'read_media'])('uses the admitted raw ID for discovered %s execution and capture, while preserving UI artifact IDs', async name => {
+    await renderRuntime('chat');
+    const turn = await start('读取附件并检查实际内容。');
+    const discovered = await toolReply(turn.t, 1, call('provider-discovery', 'search_tools', { query: name }));
+    expect(discovered).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name })]) });
+    const rawId = 'provider-observation-call';
+    const args = name === 'document_render' ? { input: 'report.pptx', pages: [1] } : { input: 'source-reference' };
+    const output = await toolReply(turn.t, 2, call(rawId, name, args));
+    const row = [...toolRows.values()].find(row => row.toolName === name)!;
+    expect(row.id).not.toBe(rawId);
+    expect(row.id).toMatch(/^dsh-r2-t1-/);
+    expect(nativeCalls(name)[0]).toMatchObject({ conversationId: turn.t.conversationId,
+      request: { round: 2, callId: rawId, name, args } });
+    expect((nativeCalls(name)[0].request as Record<string, unknown>)).not.toHaveProperty('displayCallId');
+    expect(argsFor('desktop_runtime_document_observation')).toEqual([{ conversationId: turn.t.conversationId, callId: rawId }]);
+    expect(output).toMatchObject({ [name === 'document_render' ? 'files' : 'observationFiles']: [{ id: `${row.id}-file-1` }] });
+    expect(argsFor('desktop_dsh_tool_result').find(reply => reply.callId === rawId)).toMatchObject({ round: 2, isError: false, observationImages: [renderedPng] });
+    await complete(turn, 3, '已检查真实原生观察结果。');
+  });
+
+  it('keeps ordinary desktop questions free of unrelated instructions and diagnostics', async () => {
+    mcpDiscoveryState = 'failed';
+    await renderRuntime('chat');
+    const turn = await start('1加1等于几');
+    const instructions = turn.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(instructions.length).toBeLessThan(800);
+    expect(instructions).toMatch(/权限.*沙盒.*计费/);
+    expect(instructions).toContain('回执');
+    expect(instructions).not.toMatch(/MCP|Blender|建模|插件|Markdown|设计|PPTX|samplingMode|create_agent|Skill 目录|subagent/);
+    await complete(turn, 1, '2');
+  });
+
+  it('publishes scoped skill summaries as data and refreshes them without retaining removed skills', async () => {
+    const marker = 'project-example-untrusted-text';
+    projectSkillCatalog = [{ name: 'example', provider: 'project', description: marker }];
+    await renderRuntime('chat');
+    const turn = await start('看看当前项目提供哪些技能。');
+    const catalog = turn.t.request.messages.filter(message => JSON.stringify(message).includes(marker));
+    expect(catalog).toHaveLength(1);
+    expect(catalog[0].role).toBe('user');
+    const media = await toolReply(turn.t, 1, call('find-media', 'search_tools', { query: '视频分析' }));
+    expect(media).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'read_media' })]) });
+    expect(media).not.toHaveProperty('skills');
+    const discovery = await toolReply(turn.t, 2, call('find-project', 'search_tools', { query: '项目技能' }));
+    expect(discovery).toMatchObject({ skills: projectSkillCatalog });
+    await complete(turn, 3, '提供 example。');
+    projectSkillCatalog = [];
+    const next = await start('1加1等于几');
+    expect(JSON.stringify(next.t.request.messages)).not.toContain(marker);
+    await act(async () => { finish(next.t, 1, '2'); await next.done; });
+    expect(persisted(next.t.conversationId).slice(-1)[0]).toMatchObject({ content: '2', status: 'completed' });
+  });
+
+  it('keeps the desktop demo request free of legacy file tools and default HTML instructions', async () => {
+    await renderRuntime('chat');
+    const turn = await start('帮我做一个windows桌面便签的demo');
+    const { messages, tools } = turn.t.request;
+    const instructions = messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+    const names = tools.map(tool => (tool.function as { name: string }).name);
+    expect(names).toEqual(expect.arrayContaining(['write', 'present', 'create_ui_prototype']));
+    expect(instructions.match(/无需先选择项目/g)).toHaveLength(1);
+    expect(instructions).toContain('用户指定的平台、运行方式和格式');
+    expect(instructions).not.toMatch(/samplingMode|建模|HTML|Markdown|PPTX/);
+    expect(tools.filter(t => JSON.stringify(t).includes('samplingMode=overview')).map(t => (t.function as { name: string }).name)).toEqual(['read_media']);
+    expect(instructions).not.toContain('PPTX 先规划');
+    expect(instructions + JSON.stringify(tools)).not.toMatch(/create_file|单文件 HTML|自包含 HTML|普通交互原型优先|未指定格式的交互原型/);
+    await complete(turn, 1, '尚未生成文件。');
+  });
+
+  it('offers Native file authoring in desktop chat without a project or old template fallback', async () => {
+    await renderRuntime('chat'); expect(workspacePath).toBeNull();
+    const turn = await start('准备制作一份报告，先确认原生依赖。');
+    const names = turn.t.request.tools.map(t => (t.function as { name: string }).name);
+    expect(names).toEqual(expect.arrayContaining(['write', 'read', 'edit', 'run_command', 'present', 'load_workspace_dependencies']));
+    expect(names).not.toContain('create_file');
+    const result = await toolReply(turn.t, 1, call('deps', 'load_workspace_dependencies', {}));
+    expect(result).toMatchObject({ python: 'C:/runtime/python.exe', source: 'dsh-native' });
+    expect(result).not.toHaveProperty('files');
+    await complete(turn, 2, '已确认原生依赖路径，尚未创建报告。');
+    expect(argsFor('chat_create_file')).toHaveLength(0);
+  });
+
+  it.each(['timedOut', 'aborted', 'native-transport'] as const)('quarantines Native run_command %s before another model round or write', async kind => {
+    await renderRuntime('chat');
+    nativeCommandResult = kind === 'native-transport' ? new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: Native reply lost')
+      : { cwd: directory, kind: 'foreground', exitCode: null, timedOut: kind === 'timedOut', aborted: kind === 'aborted',
+        stdout: { text: 'partial', truncated: false }, stderr: { text: '', truncated: false } };
+    const turn = await start('运行原生文档脚本。');
+    const result = await toolReply(turn.t, 1, call('native-command', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
+    expect(result).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
+    expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'native-command')).toMatchObject({ isError: true, outcome: 'unknown' });
+    await act(async () => { toolRound(turn.t, 2, call('forbidden-next-write', 'write', txt('duplicate.txt', 'must not run'))); await turn.done; });
+    expect(nativeCalls('run_command')).toHaveLength(1); expect(nativeCalls('write')).toHaveLength(0);
+    expect(ackIds()).toEqual([turn.t.request.requestId]);
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+    expect(await fileNames()).toHaveLength(0);
+  });
+
+  it('retains a known nonzero Native command result for repair without marking it unknown', async () => {
+    await renderRuntime('chat');
+    nativeCommandResult = { cwd: directory, kind: 'foreground', exitCode: 2, signal: null, timedOut: false, aborted: false,
+      stdout: { text: '', truncated: false }, stderr: { text: 'SyntaxError: fixture', truncated: false } };
+    const turn = await start('检查脚本并修复已知错误。');
+    const failed = await toolReply(turn.t, 1, call('first', 'run_command', { command: 'python build.py', description: 'Inspect known failure' }), true);
+    expect(failed).toMatchObject({ exitCode: 2, stderr: { text: 'SyntaxError: fixture' } });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
+    nativeCommandResult = undefined;
+    await toolReply(turn.t, 2, call('repaired', 'run_command', { command: 'python build.py', description: 'Run repaired script' }));
+    await complete(turn, 3, '脚本检查已通过，未声称交付文件。');
+    expect(nativeCalls('run_command')).toHaveLength(2);
+  });
+
+  it.each(['coded-exception', 'legacy-exception', 'invalid-temp', 'native-receipt'] as const)('settles Native sandbox %s failure and stops before a second provider request', async kind => {
+    await renderRuntime('chat');
+    const diagnostic = 'sandbox-local: windows-acl temp directory ACL grant: Win32 5. The command did not run; check workspace and temp permissions.';
+    nativeCommandResult = kind === 'native-receipt'
+      ? { code: 'SANDBOX_PREPARATION_FAILED', error: diagnostic, sandbox: { runnerFailed: true } }
+      : kind === 'invalid-temp'
+        ? new Error('SANDBOX_INVALID_TEMP_ROOT: sandbox-local: windows-acl temp root must be outside the workspace. The command did not run.')
+        : new Error(`${kind === 'coded-exception' ? 'SANDBOX_PREPARATION_FAILED: ' : ''}${diagnostic}`);
+    simulateSandboxProviderContinuation = true;
+    const turn = await start('执行脚本检查实际文件。');
+    const result = await toolReply(turn.t, 1, call('sandbox-preflight', 'run_command', { command: 'python build.py', description: 'Inspect actual file' }), true);
+    await act(async () => { await turn.done; });
+    expect(sandboxProviderCalls).toBe(1);
+    expect(argsFor('desktop_dsh_tool_result')).toMatchObject([{ stopAfterReceipt: 'sandbox_environment', isError: true }]);
+    expect(result).toMatchObject({ source: 'dsh-native', nativeTool: 'run_command', dispatched: false,
+      code: kind === 'invalid-temp' ? 'SANDBOX_INVALID_TEMP_ROOT' : 'SANDBOX_PREPARATION_FAILED', environmentBlocked: true });
+    expect(result).not.toHaveProperty('outcomeUnknown');
+    expect(JSON.stringify(result)).toContain('The command did not run');
+    expect([...toolRows.values()].find(row => row.toolName === 'run_command')).toMatchObject({ status: 'error', resultJson: JSON.stringify(result) });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('修复环境后再试') });
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    expect(turns).toHaveLength(1);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(nativePermission).toBe('workspace');
+    if (kind === 'coded-exception') {
+      // A fresh user request after the environment is fixed is still admitted.
+      nativeCommandResult = undefined; simulateSandboxProviderContinuation = false;
+      const retry = await start('环境已修好，重新运行检查。');
+      await toolReply(retry.t, 1, call('sandbox-fixed', 'run_command', { command: 'python build.py', description: 'Retry after environment repair' }));
+      await act(async () => { finish(retry.t, 2, '检查已完成。'); await retry.done; });
+      const retriedMessages = persisted(retry.t.conversationId);
+      expect(retriedMessages[retriedMessages.length - 1]).toMatchObject({ status: 'completed', content: '检查已完成。' });
+      expect(nativeCalls('run_command')).toHaveLength(2);
+      expect(nativePermission).toBe('workspace');
+    }
+  });
+
+  it('rechecks Native file permissions immediately before dispatch and never marks preflight refusal unknown', async () => {
+    await renderRuntime('chat');
+    const turn = await start('保存一份本地记录。');
+    nativePermission = 'read_only';
+    const result = await toolReply(turn.t, 1, call('not-started', 'write', txt('denied.txt', 'must not write')), true);
+    expect(result).toMatchObject({ error: expect.stringContaining('未执行') });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
+    expect(nativeCalls('write')).toHaveLength(0); expect(await fileNames()).toHaveLength(0);
+    await act(async () => { finish(turn.t, 2, '权限已经变更，未执行文件写入。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+  });
+
+  it('offers only Native read capabilities during planning, preserving present/render without authoring', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    saveWorkspacePreferences(hook.activeConversationId!, { ...defaultWorkspacePreferences, planning: true });
+    const turn = await start('只检查现有文档，不修改。');
+    const names = turn.t.request.tools.map(t => (t.function as { name: string }).name);
+    expect(names).toEqual(expect.arrayContaining(['read', 'load_workspace_dependencies', 'document_render', 'present', 'read_media']));
+    for (const name of ['write', 'edit', 'run_command', 'create_file', 'read_image']) expect(names).not.toContain(name);
+    const instructions = turn.t.request.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+    expect(instructions).toContain('计划模式已开启');
+    expect(instructions).not.toContain('samplingMode=overview');
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({
+      function: expect.objectContaining({ name: 'read_media', description: expect.stringContaining('samplingMode=overview') }),
+    }));
+    expect(instructions).not.toMatch(/create_file|write\/read\/edit|修改媒体用/);
+    await complete(turn, 1, '当前只读，未执行修改。');
+  });
+
+  it('preserves an exact Native capability-host unknown code through a general MCP product tool', async () => {
+    nativePermission = 'full'; mcpNames = ['mcp__blender__get_scene_info']; mcpTransportUnknown = true;
+    await renderRuntime('chat');
+    const turn = await start('读取已连接应用的实际场景。');
+    await toolReply(turn.t, 1, call('discover-host-tool', 'search_tools', { query: 'mcp__blender__get_scene_info' }));
+    const output = await toolReply(turn.t, 2, call('unknown-host-tool', 'mcp__blender__get_scene_info', {}), true);
+    expect(output).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
+    expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'unknown-host-tool')).toMatchObject({ outcome: 'unknown' });
+    await act(async () => { finish(turn.t, 3, '尚未取得真实场景。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+  });
+
+  it('keeps mixed web evidence and a settled file without completing through the invalid-tool recovery bypass', async () => {
+    nativePermission = 'full';
+    searchResponses.push({ results: [{ title: 'Actual fixture source', url: 'https://example.com/fixture', content: '已读取的原始资料。' }] });
+    await renderRuntime('canvas');
+    canvasTarget = 'mixed-files'; enableDshCanvasPlugin(canvasTarget, 'dsh-office');
+    const turn = await start('查找公开资料并记录要点。');
+    await toolReply(turn.t, 1, call('read-source', 'web_search', { query: 'fixture source' }));
+    await toolReply(turn.t, 2, call('write-notes', 'write', txt('mixed-notes.svg', '<svg><text>实际保存的资料要点</text></svg>')));
+    await toolReply(turn.t, 3, call('present-notes', 'present', { files: [{ path: 'mixed-notes.svg' }] }));
+    artifactReadbackFailure = true;
+    await act(async () => {
+      turn.t.native.reject(new Error('未提供的工具：invalid-fixture-tool'));
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3_000 });
+    });
+    expect(turns[1].request.tools).toEqual([]);
+    await act(async () => { finish(turns[1], 1, '所有步骤已全部完成并保存。'); await turn.done; });
+    const assistant = persisted(turn.t.conversationId)[0];
+    expect(assistant.status, assistant.content).toBe('error');
+    expect(assistant.content).toContain('验证失败');
+    expect(assistant.content).not.toContain('所有步骤已全部完成');
+    expect(assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    expect(await fileNames()).toHaveLength(1);
+  });
+
+  it.each(['replace', 'insert'])('returns a missing %s version before dispatch and lets the same turn read the file', async operation => {
+    nativePermission = 'full'; workspacePath = directory; projectHooksEnabled = true;
+    await writeFile(join(directory, 'value.txt'), '41');
+    await renderRuntime('chat');
+    const turn = await start('检查项目文件并修复。');
+    const edit = { operation, path: 'value.txt', newText: '42', ...(operation === 'replace' ? { oldText: '41' } : { afterLine: 1 }) };
+    const error = await toolReply(turn.t, 1, call('missing-version', 'local_project', edit), true);
+    expect(error).toMatchObject({ dispatched: false, nextStep: expect.stringMatching(/read.*version/) });
+    expect(argsFor('desktop_dsh_tool_result')[0].outcome).not.toBe('unknown');
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(0);
+    expect(await toolReply(turn.t, 2, call('read-version', 'local_project', { operation: 'read', path: edit.path })))
+      .toMatchObject({ content: '41', version: 'v1' });
+    await complete(turn, 3, '已读取当前版本。');
+  });
+
+  it('forwards an actual dispatched Native project timeout as authoritative unknown', async () => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('运行项目检查并核对结果。');
+    await toolReply(turn.t, 1, call('discover-runner', 'search_tools', { query: 'local_project' }));
+    const output = await toolReply(turn.t, 2, call('timed-command', 'local_project', { operation: 'run', command: '__fixture_timeout' }), true);
+    expect(output).toMatchObject({ timedOut: true, exitCode: null });
+    expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'timed-command')).toMatchObject({ isError: true, outcome: 'unknown' });
+    await act(async () => { finish(turn.t, 3, '原操作结果尚未确认，请先查询。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+  });
+
+  it('quarantines a dispatched SSH invocation when the Native receive reply is lost', async () => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('核对已授权的远端服务状态。');
+    await toolReply(turn.t, 1, call('discover-runner', 'search_tools', { query: 'local_project' }));
+    const output = await toolReply(turn.t, 2, call('lost-ssh', 'local_project', { operation: 'ssh', command: '__fixture_lost_reply', ssh: { host: 'fixture.invalid' } }), true);
+    expect(output).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
+    expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'lost-ssh')).toMatchObject({ isError: true, outcome: 'unknown' });
+    await act(async () => { finish(turn.t, 3, '原渠道结果未知，没有重新发送命令。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+  });
+
   it.each(['chat', 'canvas'] as const)('reattaches scoped live reconnect counts and clears them on progress or cancellation in %s', async profile => {
     await renderRuntime(profile);
     const first = await start('Hello');
@@ -478,10 +1170,194 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
+  it.each(['chat', 'canvas'] as const)('shows six scoped original-task checks and accepts recovery on the same Native request in %s', async profile => {
+    await renderRuntime(profile);
+    const turn = await start('Hello');
+    const messageId = persisted(turn.t.conversationId)[0].id;
+    for (const attempt of [1, 3, 6]) {
+      await act(async () => { emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'checking_original',
+        taskId: 'original-wallet-task', retryAttempt: attempt, retryLimit: 6 }); });
+      expect(hook.reconnectLabels.get(messageId)).toBe(`正在查询原任务 ${attempt}/6`);
+      expect(hook.messages.find(message => message.id === messageId)?.status).toBe('streaming');
+    }
+    await act(async () => { emitStream(providerId(turn.t, 2), { kind: 'status', stage: 'checking_original', retryAttempt: 2, retryLimit: 6 }); });
+    expect(hook.reconnectLabels.get(messageId)).toBe('正在查询原任务 6/6');
+    await complete(turn, 1, '原任务返回的实际结果。');
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(turns).toHaveLength(1);
+    expect(argsFor('desktop_dsh_tool_result')).toHaveLength(0);
+  });
+
+  it('retains the exhausted original-task check count without starting a renderer model request', async () => {
+    const turn = await start('Hello');
+    await act(async () => {
+      emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'checking_original', taskId: 'original-wallet-task', retryAttempt: 6, retryLimit: 6 });
+      emitStream(providerId(turn.t, 1), { kind: 'error', error: 'UPSTREAM_RESULT_UNKNOWN: original result still unknown' });
+      turn.t.native.reject(new Error('UPSTREAM_RESULT_UNKNOWN: original result still unknown'));
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('已查询原任务 6 次，仍未确认结果') });
+    expect(persisted(turn.t.conversationId)[0].content).toContain('此前已完成请求的费用见下方');
+    expect(persisted(turn.t.conversationId)[0].content).toContain('UPSTREAM_RESULT_UNKNOWN');
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(turns).toHaveLength(1);
+  });
+
+  it('deduplicates streamed snapshots, round receipts and final IPC by provider ID while retaining each wallet settlement', async () => {
+    await renderRuntime('chat');
+    const { t, done } = await start('核对工作流信息。');
+    const lookup = call('lookup-metering', 'list_workflows', {});
+    const first = providerId(t, 1), second = providerId(t, 2);
+    await act(async () => {
+      emitStream(first, { kind: 'usage', usage: { prompt_tokens: 80, completion_tokens: 1 } });
+      emitStream(first, { kind: 'usage', usage: { prompt_tokens: 80, completion_tokens: 4 } });
+      t.events.onmessage({ type: 'round', ...scope(t), round: 1, result: {
+        requestId: first, content: '', toolCalls: [lookup],
+        usage: { prompt_tokens: 80, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10 },
+          walletCharge: { requestId: 'ledger-1', credits: '0.75' } },
+      } });
+      t.events.onmessage({ type: 'tool', ...scope(t), round: 1, callId: lookup.id, name: lookup.name, arguments: lookup.arguments });
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1));
+    });
+    expect(hook.usage).toMatchObject({ inputTokens: 80, outputTokens: 5, settledCredits: '0.75' });
+    await act(async () => {
+      emitStream(first, { kind: 'usage', usage: { output_tokens: 999 } });
+      emitStream(second, { kind: 'usage', usage: { input_tokens: 120, output_tokens: 0 } });
+    });
+    expect(hook.usage).toMatchObject({ inputTokens: 200, outputTokens: 5 });
+    const result = { requestId: second, content: '检查完成。', toolCalls: [], finishReason: 'stop',
+      usage: { input_tokens: 120, output_tokens: 9, input_tokens_details: { cached_tokens: 90 },
+        walletCharge: { requestId: 'ledger-2', credits: '0.125001' } } };
+    await act(async () => {
+      t.events.onmessage({ type: 'round', ...scope(t), round: 2, result });
+      t.native.resolve(result);
+      await done;
+    });
+    const saved = persisted(t.conversationId)[0].usage;
+    expect(saved).toMatchObject({ inputTokens: 200, outputTokens: 14, cachedTokens: 100,
+      settledCredits: '0.875001', charges: { 'ledger-1': '0.75', 'ledger-2': '0.125001' } });
+    expect(Object.keys(saved!.tokensByRequest!)).toEqual([first, second]);
+    expect(hook.usage).toEqual(saved);
+  });
+
+  it.each(['status-first', 'control-first'] as const)('rolls back only the unconfirmed provider projection when Native announces a new model task (%s)', async order => {
+    await renderRuntime('chat');
+    const turn = await start('检查工作流，再给一个普通回答。');
+    const kept = call('kept-lookup', 'list_workflows', {});
+    await act(async () => {
+      turn.t.events.onmessage({ type: 'round', ...scope(turn.t), round: 1, result: {
+        requestId: providerId(turn.t, 1), content: '之前已完成的检查。', reasoning: '已确认的上一轮推理。', toolCalls: [kept],
+        usage: { walletCharge: { requestId: providerId(turn.t, 1), credits: '0.75' } },
+      } });
+      turn.t.events.onmessage({ type: 'tool', ...scope(turn.t), round: 1, callId: kept.id, name: kept.name, arguments: kept.arguments });
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1));
+    });
+    const messageId = persisted(turn.t.conversationId)[0].id;
+    await act(async () => {
+      emitStream(providerId(turn.t, 2), { kind: 'content_delta', delta: '旧任务未确认的正文' });
+      emitStream(providerId(turn.t, 2), { kind: 'usage', usage: { input_tokens: 333, output_tokens: 100 } });
+      emitStream(providerId(turn.t, 2), { kind: 'reasoning_delta', delta: '旧任务未确认的推理' });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    });
+    expect(hook.messages.find(message => message.id === messageId)?.content).toContain('旧任务未确认的正文');
+    await act(async () => {
+      emitStream(providerId(turn.t, 2), { kind: 'tool_call_delta', toolCall: { index: 0, name: 'create_file',
+        argumentsDelta: '{"format":"html","fileName":"old.html","content":"<html>旧任务草稿' } });
+    });
+    expect(hook.messages.find(message => message.id === messageId)?.htmlDrafts).toMatchObject([{ source: '<html>旧任务草稿' }]);
+    await act(async () => {
+      emitStream(providerId(turn.t, 2), { kind: 'content_delta', delta: '仍在buffer的旧正文' });
+      emitStream(providerId(turn.t, 2), { kind: 'status', stage: 'checking_original', retryAttempt: 6, retryLimit: 6, taskId: 'old-task' });
+      emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'model_retry', taskId: 'wrong-provider' });
+    });
+    expect(hook.messages.find(message => message.id === messageId)?.content).toContain('旧任务未确认的正文');
+    expect(hook.reconnectLabels.get(messageId)).toBe('正在查询原任务 6/6');
+    await act(async () => {
+      const status = () => emitStream(providerId(turn.t, 2), { kind: 'status', stage: 'model_retry', taskId: 'new-task' });
+      const control = () => turn.t.events.onmessage({ type: 'provider_retry', ...scope(turn.t), round: 2, retry: {
+        source: 'dsh-native', code: 'UPSTREAM_RESULT_UNKNOWN', providerRequestId: providerId(turn.t, 2), taskId: 'old-task', queries: 6, retry: 1,
+      } });
+      if (order === 'status-first') { status(); control(); }
+      else { control(); await Promise.resolve(); status(); }
+    });
+    expect(hook.reconnectLabels.get(messageId)).toBe('重新请求模型');
+    const reset = hook.messages.find(message => message.id === messageId)!;
+    expect(reset.content).not.toContain('旧任务');
+    expect(reset.reasoning).toBe('已确认的上一轮推理。');
+    expect(reset.htmlDrafts).toBeUndefined();
+    expect(reset.thinkingSteps?.some(step => step.id.endsWith(':tool-0'))).toBe(false);
+    expect(reset.toolCalls).toMatchObject([{ toolName: kept.name, status: 'completed' }]);
+    expect(reset.usage).toMatchObject({ settledCredits: '0.75', charges: { [providerId(turn.t, 1)]: '0.75' } });
+    expect(Object.keys(reset.usage!.tokensByRequest!)).toEqual([providerId(turn.t, 1)]);
+    expect(reset.usage?.inputTokens).toBeUndefined();
+    expect(reset.thinkingSteps).toContainEqual(expect.objectContaining({ title: '任务进展', detail: '之前已完成的检查。' }));
+    await act(async () => {
+      emitStream(providerId(turn.t, 3), { kind: 'content_delta', delta: '新任务正文' });
+      emitStream(providerId(turn.t, 3), { kind: 'reasoning_delta', delta: '新任务推理' });
+      emitStream(providerId(turn.t, 2), { kind: 'content_delta', delta: '迟到的旧任务正文' });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    });
+    expect(hook.messages.find(message => message.id === messageId)?.content).toBe('新任务正文');
+    expect(hook.messages.find(message => message.id === messageId)?.reasoning).not.toContain('旧任务');
+    await complete(turn, 3, '新任务的实际结果。');
+    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 3)]);
+    expect(turns).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(0);
+  });
+
+  it('clears original-task lookup progress on user stop and ignores late recovery events', async () => {
+    const turn = await start('Hello');
+    const messageId = persisted(turn.t.conversationId)[0].id;
+    await act(async () => { emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'checking_original', retryAttempt: 2, retryLimit: 6 }); });
+    expect(hook.reconnectLabels.get(messageId)).toBe('正在查询原任务 2/6');
+    await act(async () => {
+      await hook.stop();
+      emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'model_retry', taskId: 'late-task' });
+      emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'checking_original', retryAttempt: 6, retryLimit: 6 });
+      turn.t.native.reject(new Error('Agent 请求已取消')); await turn.done;
+    });
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(persisted(turn.t.conversationId)[0].status).toBe('cancelled');
+    expect(turns).toHaveLength(1);
+  });
+
+  it('does not synthesize a new renderer model request after ASCII unknown with saved read evidence and a failed tool', async () => {
+    await renderRuntime('chat');
+    const file: PendingChatAttachment = { id: 'research-notes', type: 'file', path: 'C:/fixture/notes.txt', mimeType: 'text/plain' };
+    const turn = await start('分析这份记录，再核对公开来源。', [file]);
+    await toolReply(turn.t, 1, call('reader-lookup', 'search_tools', { query: 'read_chat_attachment' }));
+    await toolReply(turn.t, 2, call('read-saved', 'read_chat_attachment', { attachmentId: file.id }));
+    nativeCommandResult = { cwd: directory, kind: 'foreground', exitCode: 2, timedOut: false, aborted: false,
+      stdout: { text: '', truncated: false }, stderr: { text: 'SyntaxError: fixture', truncated: false } };
+    await toolReply(turn.t, 3, call('known-failed-check', 'run_command', { command: 'python bad.py', description: 'Check saved evidence' }), true);
+    const boundary = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args = {}) => {
+      if (cmd === 'desktop_dsh_turn' && !String((args.request as { requestId?: string })?.requestId).startsWith('chat-intent-')) {
+        throw new Error('UPSTREAM_RESULT_UNKNOWN: unexpected renderer model request');
+      }
+      return boundary(cmd, args);
+    });
+    await act(async () => {
+      emitStream(providerId(turn.t, 4), { kind: 'status', stage: 'checking_original', retryAttempt: 6, retryLimit: 6, taskId: 'unconfirmed-task' });
+      turn.t.native.reject(new Error('UPSTREAM_RESULT_UNKNOWN: original task remains unknown'));
+      await turn.done;
+    });
+    const modelInvocations = argsFor('desktop_dsh_turn').filter(args => !String((args.request as DshTurnRequest).requestId).startsWith('chat-intent-'));
+    expect(modelInvocations).toHaveLength(1);
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('UPSTREAM_RESULT_UNKNOWN') });
+    expect(argsFor('chat_read_attachment_page')).toHaveLength(4);
+  });
+
   it.each(['chat', 'canvas'] as const)('builds from real image parts and revises the same local model in %s', async profile => {
     withRhinoBridge = true;
     await renderRuntime(profile);
     const first = await start('请根据这张参考图建模，做一个法兰模型。', [{ id: 'flange-ref', type: 'image', path: 'reference.png', mimeType: 'image/png' }]);
+    if (profile === 'chat') {
+      const system = first.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+      expect(system).toContain('create_forma_model');
+      expect(system).toContain('每批预览');
+      expect(system).not.toMatch(/Blender|PPTX|samplingMode|插件草稿/);
+    }
     expect(first.t.request.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])).toContainEqual(
       expect.objectContaining({ type: 'image_url', image_url: { url: png, detail: 'high' } }));
     const discovery = await toolReply(first.t, 1, call('find', 'search_tools', { query: '建模' }));
@@ -536,6 +1412,40 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toEqual([]);
     expect(argsFor('read_local_image_data_url')).toHaveLength(1);
     expect(argsFor('chat_forma_model').map(a => a.operation)).toEqual(['build', 'read']);
+  });
+
+  it('resends the actual Blender reference in a fresh request after HTTP 400, without a recovery dialog', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    const first = await start('帮我建模这个鼠标 调用blender', [{ id: 'ref', type: 'image', path: 'ref.png' }]);
+    await act(async () => { first.t.native.reject(new Error('HTTP 400')); await first.done; });
+    const [failed] = persisted(first.t.conversationId);
+    expect(failed.status).toBe('error');
+    expect(turns).toHaveLength(1);
+    let pending!: Promise<boolean>;
+    const prompt = vi.fn(async () => false);
+    await act(async () => {
+      pending = hook.retryLast(failed.id, prompt);
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    expect(prompt).not.toHaveBeenCalled();
+    expect(turns[1].request.requestId).not.toBe(first.t.request.requestId);
+    for (const turn of turns) {
+      const parts = turn.request.messages.flatMap(m => Array.isArray(m.content) ? m.content : []);
+      expect(parts).toContainEqual(expect.objectContaining({ type: 'image_url', image_url: { url: png, detail: 'high' } }));
+    }
+    await act(async () => { finish(turns[1], 1, '已收到参考图。'); expect(await pending).toBe(true); });
+  });
+
+  it('retains a required modeling reference for retry on a vision route without dispatching text alone', async () => {
+    routeVision = false;
+    await renderRuntime('chat');
+    await act(async () => {
+      await hook.sendMessage('请按图用 Blender 建模。', [{ id: 'ref', type: 'image', path: 'ref.png' }]);
+    });
+    expect(turns).toHaveLength(0);
+    expect(hook.messages.some(m => m.role === 'user' && m.attachments.length === 1)).toBe(true);
+    expect(hook.messages[hook.messages.length - 1]).toMatchObject({ status: 'error', content: expect.stringContaining('图片输入') });
   });
 
   it('lets the next model round inspect the final PNG before accepting finish_task', async () => {
@@ -600,8 +1510,113 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
 
   it.each(['请用 Blender 做一个可编辑的 .blend 模型', '请用 Rhino 建模，保存为 .3dm'])('preserves the explicitly requested model engine: %s', async request => {
     const turn = await start(request);
+    expect(turn.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n')).toContain('每批预览');
     expect(turn.t.request.tools).not.toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'create_forma_model' }) }));
     await complete(turn, 1, '需要指定软件的执行环境。');
+  });
+
+  it('routes Blender animation through local review and delivery even without a bound project', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    const turn = await start('用 Blender 制作产品动画并导出 MP4，不要调用云端。');
+    const system = turn.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(system).toContain('read_image');
+    expect(system).toContain('关键帧');
+    expect(system).toContain('ffprobe');
+    expect(system).toContain('每批预览');
+    const names = turn.t.request.tools.map(tool => (tool.function as { name: string }).name);
+    expect(names).toContain('blender_environment');
+    for (const name of ['generate_image', 'generate_video', 'enhance_video', 'create_forma_model', 'blender_review_render']) {
+      expect(names).not.toContain(name);
+    }
+    const found = await toolReply(turn.t, 1, call('find-cloud', 'search_tools', { query: 'generate_video' }));
+    expect(found).not.toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'generate_video' })]) });
+    await complete(turn, 2, '尚未渲染。');
+  });
+
+  it.each([true, false])('reviews legacy Blender renders only with a project and vision (%s)', async supportsVision => {
+    routeVision = supportsVision;
+    workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('用 Blender 创建可编辑的三维装配模型。');
+    const system = turn.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(system).toContain('装配基准');
+    expect(system).toContain('只描述工具实际返回的结果和已查看的画面');
+    expect(system).not.toContain('ffprobe');
+    const names = turn.t.request.tools.map(tool => (tool.function as { name: string }).name);
+    expect(names.includes('blender_review_render')).toBe(supportsVision);
+    expect(system.includes('blender_review_render')).toBe(supportsVision);
+    await complete(turn, 1, '暂未渲染。');
+  });
+
+  it('can inspect eight successive single-view Blender revisions without replaying the same receipt', async () => {
+    routeVision = true;
+    workspacePath = directory;
+    await renderRuntime('chat');
+    const boundary = ipc.getMockImplementation()!;
+    let version = 0;
+    ipc.mockImplementation(async (cmd, args = {}) => {
+      if (cmd === 'desktop_harness_blender_previews') return [
+        { id: 'render-' + version + ':blender:0', name: 'side.png', imageData: renderedPng },
+      ];
+      return boundary(cmd, args);
+    });
+    const turn = await start('用 Blender 建模，检查侧面轮廓。');
+    const review = (round: number, error = false) =>
+      toolReply(turn.t, round, call('review-' + round, 'blender_review_render', {}), error);
+    for (version = 0; version < 8; version++) {
+      expect(await review(version + 1)).toMatchObject({
+        imageCount: 1, source: 'blender-render', names: ['side.png'], remainingImages: 7 - version,
+      });
+    }
+    expect(await review(9, true)).toMatchObject({ error: expect.stringContaining('额度不足') });
+    const replies = argsFor('desktop_dsh_tool_result');
+    expect(replies.filter(reply => reply.observationImages)).toHaveLength(8);
+    expect(JSON.stringify(persisted(turn.t.conversationId))).not.toContain(renderedPng);
+    await complete(turn, 10, '已核对当前视角。');
+  });
+
+  it('keeps public preview notes on Blender continuations without requiring Blender-specific receipts or extra calls', async () => {
+    await renderRuntime('chat');
+    const turn = await start('请用 Blender 建模一盏台灯。');
+    const note = '我会从侧面检查灯罩和支架是否相互遮挡。';
+    await toolReply(turn.t, 1, call('find-render', 'search_tools', { query: 'run_command' }), false, note);
+    const result = await complete(turn, 2, '还没有渲染。');
+    expect(result.thinkingSteps).toContainEqual(expect.objectContaining({ type: 'progress', detail: note }));
+    const follow = await start('继续');
+    const system = follow.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(system).toContain('每批预览');
+    expect(system).toContain('文件核验结果');
+    expect(system).toContain('先用副本试验');
+    expect(system).not.toContain('装配基准');
+    await act(async () => { finish(follow.t, 1, '暂未渲染。'); await follow.done; });
+    expect(turns).toHaveLength(2);
+  });
+
+  it('does not introduce Blender rendering instructions for a tutorial question', async () => {
+    await renderRuntime('chat');
+    const turn = await start('如何用 Blender 制作动画？只讲思路。');
+    const system = turn.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    expect(system).not.toMatch(/blender_review_render|ffprobe|关键帧|核实过的文件路径|每批预览/);
+    await complete(turn, 1, '这里可以按时间轴安排镜头。');
+    const follow = await start('继续');
+    expect(follow.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n')).not.toContain('每批预览');
+    await act(async () => { finish(follow.t, 1, '下面解释关键帧。'); await follow.done; });
+  });
+
+  it.each([true, false])('sends MCP pixels only to vision routes and keeps them out of stored tool output (%s)', async vision => {
+    nativePermission = 'full';
+    routeVision = vision;
+    const name = 'mcp__studio__render';
+    mcpNames = [name];
+    await renderRuntime('chat');
+    const turn = await start('Inspect the current studio scene.');
+    const result = await toolReply(turn.t, 1, call('views', name, {}));
+    expect(result).toMatchObject({ text: 'Three views', imageCount: vision ? 3 : 0 });
+    expect(JSON.stringify(result)).not.toContain('base64');
+    expect(JSON.stringify([...toolRows.values()])).not.toContain('base64');
+    expect(argsFor('desktop_dsh_tool_result')[0].observationImages).toEqual(vision ? [png, png, png] : undefined);
+    await complete(turn, 2, 'Scene checked.');
   });
 
   it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
@@ -752,7 +1767,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const turn = await start('检查项目测试并修复失败项。');
     expect(turn.t.request.tools.map(tool => (tool.function as { name: string }).name)).not.toContain(projectHookTool);
     const projectCall = async (round: number, id: string, args: Record<string, unknown>) => {
-      const output = await toolReply(turn.t, round, call(id, 'local_project', args));
+      const output = await toolReply(turn.t, round, call(id, 'local_project', args), id === 'failed-test');
       expect(hook.pendingToolApproval).toBeNull();
       return output;
     };
@@ -994,7 +2009,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(execute).toHaveBeenCalledTimes(1);
     await act(async () => { finish(turn.t, 5, '修复细节不应出现在最终结果。'); await turn.done; });
     const assistant = persisted(turn.t.conversationId)[0];
-    expect(assistant.status).toBe('completed');
+    expect(assistant.status, assistant.content).toBe('completed');
     expect(assistant.content).toContain('已保存插件包');
     expect(visibleTraceCalls(assistant.toolCalls).map(row => row.status)).toEqual(['completed']);
     expect(turns).toHaveLength(1);
@@ -1199,6 +2214,24 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(assistant?.toolCalls.some(tool => tool.toolName === 'goal_progress' && tool.status === 'completed')).toBe(true);
   });
 
+  it('narrows media discovery when a live supplement rules out cloud tools', async () => {
+    await renderRuntime('chat');
+    const turn = await start('做一段五秒宣传视频。');
+    const { t } = turn;
+    const find = (round: number) => toolReply(t, round, call('discover-' + round, 'search_tools', { query: 'generate_video' }));
+    const match = { tools: expect.arrayContaining([expect.objectContaining({ name: 'generate_video' })]) };
+    expect(await find(1)).toMatchObject(match);
+    const applied = vi.fn();
+    expect(await hook.insertIntoActiveTurn(t.conversationId, 'offline', '不要调用云端。', applied)).toBe(true);
+    await act(async () => {
+      t.events.onmessage({ type: 'steering', ...scope(t), round: 2, ids: ['offline'] });
+      await vi.waitFor(() => expect(applied).toHaveBeenCalledOnce());
+    });
+    expect(await find(2)).not.toMatchObject(match);
+    expect(generateImage).not.toHaveBeenCalled();
+    await complete(turn, 3, '尚未渲染。');
+  });
+
   it('continues a terminal cloud video failure through local rendering and publishes the verified result', async () => {
     workspacePath = directory;
     await renderRuntime('chat');
@@ -1374,21 +2407,12 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(messages.get(original.id)).toEqual(original);
   });
 
-  it.each(['canvas', 'chat'] as const)('routes a two-reference batch through the %s approval boundary', async profile => {
+  it.each(['canvas', 'chat'] as const)('executes a two-reference batch in %s without cost confirmation', async profile => {
     canvasTarget = 'design-board';
     await renderRuntime(profile);
     const attachments = ['first', 'second'].map(id => ({ id, path: id + '.png', type: 'image' as const, mimeType: 'image/png' }));
     const { t, done } = await start('这两张都换成蓝底吧', attachments);
     const batch = call('both', 'batch_image_operation', { mode: 'one_per_image', instruction: '逐张换蓝底' });
-    if (profile === 'chat') {
-      await act(async () => {
-        toolRound(t, 1, batch);
-        await vi.waitFor(() => expect([...toolRows.values()].some(c => c.status === 'awaiting-approval')).toBe(true));
-      });
-      expect(generateImage).not.toHaveBeenCalled();
-      await act(async () => { await hook.resolveToolApproval(hook.pendingToolApproval!.id, false); await done; finish(t, 2, ''); });
-      return;
-    }
     for (const { id } of attachments) generateImage.mockResolvedValueOnce({ media: [{ id: id + '-blue', path: id + '-blue.png', type: 'image' }] });
     // The provider can return a read alongside the batch in the same round.
     const calls = [call('lookup', 'list_workflows', {}), batch];
@@ -1419,9 +2443,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const enabled = await start('Deliver the existing evidence PDF.');
     expect(hasPresent(enabled.t)).toBe(true);
     const present = enabled.t.request.tools.find(tool => (tool.function as { name: string }).name === 'present');
-    expect(present).toMatchObject({ function: { parameters: { required: ['path'], properties: { path: { type: 'string' } } } } });
-    const output = await toolReply(enabled.t, 1, call('present-evidence', 'present', { path: 'evidence.pdf' }));
-    expect(output).toMatchObject({ source: 'dsh-office', files: [{ name: 'evidence.pdf', size: 12 }] });
+    expect(present).toMatchObject({ function: { parameters: { properties: { files: { type: 'array' } } } } });
+    const output = await toolReply(enabled.t, 1, call('present-evidence', 'present', { files: [{ path: 'C:/fixture/evidence.pdf' }] }));
+    expect(output).toMatchObject({ source: 'dsh-native', files: [{ name: 'evidence.pdf', size: 12 }] });
     expect(argsFor('desktop_harness_capability').some(args => (args.request as Record<string, unknown>).projectRevision === 'workspace-revision')).toBe(true);
     await act(async () => { finish(enabled.t, 2, 'Evidence delivered.'); await enabled.done; });
     expect(persisted(enabled.t.conversationId).flatMap(m => m.toolCalls).flatMap(getGeneratedFilesFromToolCall)).toEqual([
@@ -1430,27 +2454,32 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('uses the real A result to write B, then displays the native final text and a readable file card', async () => {
+    await renderRuntime('chat');
     const turn = await start('List the workflow and save its description as a text file.');
     const { t } = turn;
-    expect(t.request.tools.map(tool => (tool.function as { name: string }).name)).toEqual(expect.arrayContaining(['list_workflows', 'create_file']));
+    expect(t.request.tools.map(tool => (tool.function as { name: string }).name)).toEqual(expect.arrayContaining(['list_workflows', 'write', 'present']));
+    expect(t.request.tools.map(tool => (tool.function as { name: string }).name)).not.toContain('create_file');
     const a = await toolReply(t, 1, call('A', 'list_workflows', { query: 'cutover' })) as { workflows: { description: string }[] };
     expect(a.workflows).toEqual([{ id: workflow.id, name: workflow.label, description: workflow.hint }]);
     const content = `Result A: ${a.workflows[0].description}\n已写入。\n`;
-    const b = await toolReply(t, 2, call('B', 'create_file', txt('receipt.txt', content))) as { files: { id: string; name: string }[] };
+    const mutation = await toolReply(t, 2, call('B', 'write', txt('receipt.txt', content))) as { path: string; after: string };
+    expect(mutation.after).toBe(content); expect(await readFile(mutation.path, 'utf8')).toBe(content);
+    const b = await toolReply(t, 3, call('publish', 'present', { files: [{ path: 'receipt.txt' }] })) as { files: { id: string; name: string }[] };
     expect(b.files).toHaveLength(1);
     const answer = `Native final: ${b.files[0].name} (${b.files[0].id})`;
-    const assistant = await complete(turn, 3, answer);
+    const assistant = await complete(turn, 4, answer);
     expect(hook.messages.find(m => m.id === assistant.id)?.content).toBe(answer);
-    expect(assistant.toolCalls.map(c => [c.toolName, c.status])).toEqual([['list_workflows', 'completed'], ['create_file', 'completed']]);
+    expect(assistant.toolCalls.map(c => [c.toolName, c.status])).toEqual([['list_workflows', 'completed'], ['write', 'completed'], ['present', 'completed']]);
     const cards = assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall);
     expect(cards).toHaveLength(1); const [card] = cards;
-    expect(await fileNames()).toEqual([`${b.files[0].id}-receipt.txt`]);
-    expect(card).toMatchObject({ id: b.files[0].id, name: 'receipt.txt', format: 'txt', path: join(directory, `${b.files[0].id}-receipt.txt`), size: new TextEncoder().encode(content).length });
+    expect(await fileNames()).toEqual([`${t.conversationId}-receipt.txt`]);
+    expect(card).toMatchObject({ id: b.files[0].id, name: 'receipt.txt', format: 'txt', path: mutation.path, size: new TextEncoder().encode(content).length });
     expect(await readFile(card.path, 'utf8')).toBe(content);
-    expect(execute.mock.calls.map(([name]) => name)).toEqual(['list_workflows', 'create_file']);
-    expect(ackIds()).toEqual([1, 2, 3].map(n => providerId(t, n)));
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(['list_workflows']);
+    expect(nativeCalls('write')).toHaveLength(1); expect(nativeCalls('present')).toHaveLength(1);
+    expect(ackIds()).toEqual([1, 2, 3, 4].map(n => providerId(t, n)));
     expect(ipc.mock.calls.map(([cmd]) => cmd).filter(cmd => ['desktop_dsh_turn','agent_ack_wallet_task','desktop_dsh_tool_result','chat_create_file'].includes(cmd))).toEqual([
-      'desktop_dsh_turn','agent_ack_wallet_task','desktop_dsh_tool_result','agent_ack_wallet_task','chat_create_file','desktop_dsh_tool_result','agent_ack_wallet_task',
+      'desktop_dsh_turn','agent_ack_wallet_task','desktop_dsh_tool_result','agent_ack_wallet_task','desktop_dsh_tool_result','agent_ack_wallet_task','desktop_dsh_tool_result','agent_ack_wallet_task',
     ]);
   });
 
@@ -1558,6 +2587,19 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.messages.find(message => message.id === failed.id)).toEqual(failed);
   });
 
+  it('handles alpha.4 query arrays and follows a public link through web_fetch', async () => {
+    const turn = await start('Review the public project documentation.');
+    expect(turn.t.request.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'web_fetch' }) }));
+    const queries = Array.from({ length: 10 }, (_, i) => 'reference ' + i);
+    searchResponses.push(...Array.from({ length: 11 }, () => ({ results: [] })));
+    await toolReply(turn.t, 1, call('search-many', 'web_search', { queries }));
+    await toolReply(turn.t, 2, call('search-more', 'web_search', { queries: ['reference 0', 'follow up', 'follow up'] }));
+    expect(argsFor('chat_web_search')).toEqual([...queries, 'follow up'].map(query => ({ query, limit: 10 })));
+    const page = await toolReply(turn.t, 3, call('fetch-link', 'web_fetch', { url: 'https://example.org/doc' }));
+    expect(page).toMatchObject({ statusCode: 200, text: 'Fetched example content' });
+    await complete(turn, 4, 'Checked the documentation.');
+  });
+
   it('dispatches structured source domains to native search and dedupes per domain within the turn', async () => {
     const turn = await start('Compare published economic outlooks.');
     const query = 'economic outlook';
@@ -1565,7 +2607,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const secondDomain = 'research.example.net';
     searchResponses.push(...Array.from({ length: 4 }, () => ({ results: [] })));
     const schema = turn.t.request.tools.find(tool => (tool.function as { name: string }).name === 'web_search');
-    expect(schema).toMatchObject({ function: { parameters: { properties: { queries: { maxItems: 4 } }, required: ['queries'] } } });
+    expect(schema).toMatchObject({ function: { parameters: { properties: { queries: { maxItems: 10 } }, required: ['queries'] } } });
 
     const run = (round: number, args: Record<string, unknown>, isError = false) =>
       toolReply(turn.t, round, call(`search-${round}`, 'web_search', { query, ...args }), isError);
@@ -1587,14 +2629,14 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     ]);
   });
 
-  it('rejects five queries per batch and reaches exactly 256 before asking for synthesis', async () => {
+  it('rejects eleven queries per batch and reaches exactly 256 before asking for synthesis', async () => {
     const turn = await start('Find primary sources for all 256 fixture topics.');
     const batch = (offset: number, count: number) =>
       ({ queries: Array.from({ length: count }, (_, index) => ({ query: `fixture topic ${offset + index}`, limit: 1 })) });
     const search = (round: number, args: Record<string, unknown>, isError = false) =>
       toolReply(turn.t, round, call(`batch-${round}`, 'web_search', args), isError);
     searchResponses.push(...Array.from({ length: 256 }, () => ({ results: [] })));
-    await expect(search(1, batch(0, 5), true)).resolves.toMatchObject({ error: expect.stringContaining('1 至 4') });
+    await expect(search(1, batch(0, 11), true)).resolves.toMatchObject({ error: expect.stringContaining('1 至 10') });
     for (let index = 0; index < 64; index += 1) {
       const offset = index * 4;
       await expect(search(index + 2, batch(offset, 4))).resolves.toMatchObject({
@@ -1615,10 +2657,13 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const receipt = await toolReply(turn.t, 1, call('search-batch', 'web_search', args));
     expect(receipt).toMatchObject({
       results: [result], groups: [{ error: expect.stringContaining('HTTP 202') }, { resultOffset: 0, resultCount: 1 }],
-      searchBudget: { used: 2, remaining: 254 }, nextStep: expect.stringContaining('直接回答'),
+      searchBudget: { used: 1, remaining: 255 }, nextStep: expect.stringContaining('继续完成用户任务'),
     });
-    await complete(turn, 2, 'The official publication date is 25 November.');
-    expect(argsFor('chat_web_search')).toHaveLength(2);
+    searchResponses.push({ results: [result] });
+    await toolReply(turn.t, 2, call('retry-missing', 'web_search', args));
+    await complete(turn, 3, 'The official publication date is 25 November.');
+    expect(argsFor('chat_web_search')).toHaveLength(3);
+    expect(argsFor('chat_web_search')[2]).toMatchObject({ query: 'publication date' });
   });
 
   it('discovers the attachment reader, reads four native pages to EOF, then searches through the product executor', async () => {
@@ -1637,21 +2682,22 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('chat_web_search')).toEqual([{ query: 'cobalt', limit: 6, sourceDomain: 'example.org' }]);
   });
 
-  it.each(['host-disabled', 'offline', 'planning-offline'])('keeps %s search out of merged catalogs, lookup results and mixed dispatch', async mode => {
+  it.each(['host-disabled', 'planning-host-disabled'])('keeps %s search out of merged catalogs, lookup results and mixed dispatch', async mode => {
     workspacePath = directory;
-    webSearchAvailable = mode !== 'host-disabled';
+    webSearchAvailable = false;
     await renderRuntime('chat');
-    if (mode === 'planning-offline') saveWorkspacePreferences(hook.activeConversationId!, { ...defaultWorkspacePreferences, planning: true });
+    if (mode === 'planning-host-disabled') saveWorkspacePreferences(hook.activeConversationId!, { ...defaultWorkspacePreferences, planning: true });
     const extra = vi.spyOn(workspaceTools, 'discoverDshOfficeTools').mockResolvedValue({
-      projectRevision: 'fixture', tools: [{ type: 'function', function: { name: 'web_search', description: 'extra catalog',
+      accountId: 'a'.repeat(64), projectRevision: 'fixture', tools: [{ type: 'function', function: { name: 'web_search', description: 'extra catalog',
         parameters: { type: 'object' } } }],
     });
     try {
-      const turn = await start(mode === 'host-disabled' ? '核对公开来源。' : '分析这份记录。请不要联网。');
-      if (mode !== 'planning-offline') expect(extra).toHaveBeenCalled();
+      const turn = await start('核对公开来源。');
+      if (mode === 'host-disabled') expect(extra).toHaveBeenCalled();
       const names = turn.t.request.tools.map(tool => (tool.function as { name: string }).name);
       expect(names).not.toContain('web_search');
-      if (mode === 'planning-offline') expect(names).not.toContain('create_file');
+      expect(names).not.toContain('collect_web_images');
+      if (mode === 'planning-host-disabled') expect(names).not.toContain('create_file');
       const found = await toolReply(turn.t, 1, call('find-search', 'search_tools', { query: 'web_search' }));
       expect(found).not.toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'web_search' })]) });
       const valid = call('lookup', 'list_workflows', {});
@@ -1689,7 +2735,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const attachment: PendingChatAttachment = { id: 'research-reference', type: 'image', path: 'reference.png', mimeType: 'image/png' };
     const hasAttachment = variant === 'image attachment';
     const first = await start(prompt, hasAttachment ? [attachment] : []);
-    expect(first.t.request.tools.map(tool => (tool.function as { name: string }).name)).toContain('create_file');
+    expect(first.t.request.tools.map(tool => (tool.function as { name: string }).name)).not.toContain('create_file');
 
     const failure = await toolReply(first.t, 1, call('search', 'web_search', { query: firstQuery, limit: 4 }), true);
     expect(failure).toMatchObject({ error: expect.stringContaining('HTTP 202') });
@@ -1756,13 +2802,15 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('requires explicit confirmation before regenerating a reply with a completed file write', async () => {
+    await renderRuntime('chat');
     const turn = await start('Save this note to a TXT file.');
     const content = 'The original write must stay intact.';
-    await toolReply(turn.t, 1, call('write-note', 'create_file', txt('note.txt', content)));
-    const assistant = await complete(turn, 2, 'The note was saved.');
+    await toolReply(turn.t, 1, call('write-note', 'write', txt('note.txt', content)));
+    await toolReply(turn.t, 2, call('present-note', 'present', { files: [{ path: 'note.txt' }] }));
+    const assistant = await complete(turn, 3, 'The note was saved.');
     const [write] = assistant.toolCalls;
-    expect(write).toMatchObject({ toolName: 'create_file', status: 'completed' });
-    const [file] = getGeneratedFilesFromToolCall(write);
+    expect(write).toMatchObject({ toolName: 'write', status: 'completed' });
+    const [file] = assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall);
     const originalRows = structuredClone([...messages.values()]);
     const originalTools = structuredClone([...toolRows.values()]);
     const originalFiles = await fileNames();
@@ -1776,11 +2824,11 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect([...messages.values()]).toEqual(originalRows);
     expect([...toolRows.values()]).toEqual(originalTools);
     expect(hook.messages.map(message => message.id)).toEqual(originalVisibleIds);
-    expect(execute.mock.calls.map(([name]) => name)).toEqual(['create_file']);
-    expect(argsFor('chat_create_file')).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(nativeCalls('write')).toHaveLength(1); expect(argsFor('chat_create_file')).toHaveLength(0);
     expect(await fileNames()).toEqual(originalFiles);
     expect(await readFile(file.path, 'utf8')).toBe(content);
-    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2)]);
+    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2), providerId(turn.t, 3)]);
     let pending!: Promise<boolean>;
     await act(async () => {
       pending = hook.retryLast(assistant.id, async () => true);
@@ -1789,24 +2837,14 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await act(async () => { finish(turns[1], 1, 'A new response.'); expect(await pending).toBe(true); });
     expect(messages.get(assistant.id)).toEqual(assistant);
     expect(toolRows.get(write.id)).toEqual(write);
-    expect(argsFor('chat_create_file')).toHaveLength(1);
+    expect(nativeCalls('write')).toHaveLength(1);
   });
 
-  it('loads built-in workbench guidance on demand without adding it to a normal prompt or installing a Skill', async () => {
+  it('does not inject legacy design profiles or expose an unavailable website reader', async () => {
     const { t, done } = await start('给标注工具理一下工具栏，空的时候先让我上传素材。');
-    const prompt = t.request.messages.find(message => message.role === 'system')?.content;
-    expect(prompt).toContain('按整段需求的语义判断');
-    expect(prompt).toContain('结合用户最新的话、正在讨论的界面和参考图');
-    expect(prompt).toContain('用户只要点评时给点评');
-    expect(prompt).not.toContain('画布纹理、分割线和面板颜色');
-    const guide = call('design-guide', 'read_ui_design_guidance', { profile: 'workbench' });
-    await toolReply(t, 1, guide);
-    expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({
-      callId: 'design-guide', isError: false,
-      output: { profile: 'workbench', guidance: expect.arrayContaining([expect.stringContaining('主操作保持一个视觉重点')]) },
-    });
+    expect(JSON.stringify(t.request)).not.toMatch(/read_ui_design_guidance|inspect_ui_reference|画布纹理、分割线和面板颜色|按整段需求的语义判断/);
     expect(argsFor('github_skills_request').every(args => (args.request as { operation: string }).operation === 'list')).toBe(true);
-    await act(async () => { finish(t, 2, '把上传放在空状态的主要位置。'); await done; });
+    await act(async () => { finish(t, 1, '把上传放在空状态的主要位置。'); await done; });
   });
 
   it('passes rendered layout to the model for a website-only design reference', async () => {
@@ -1815,7 +2853,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const unregister = hook.registerUiReferenceReader(read);
     try {
       const { t, done } = await start('参考 cmfpin.com 的网页做一个灵感抽屉的标注插件。');
-      const guide = call('inspect-layout', 'read_ui_design_guidance', { profile: 'workbench', referenceUrl: 'https://cmfpin.com/' });
+      expect(JSON.stringify(t.request)).not.toContain('read_ui_design_guidance');
+      const guide = call('inspect-layout', 'inspect_ui_reference', { referenceUrl: 'https://cmfpin.com/' });
       await toolReply(t, 1, guide);
       expect(read).toHaveBeenCalledWith('https://cmfpin.com/', t.conversationId, expect.any(AbortSignal));
       expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({
@@ -1829,9 +2868,10 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('persists a live supplement only when the native round picks it up', async () => {
+    await renderRuntime('chat');
     const { t, done } = await start('Write a text file.');
     expect(hook.canInsertIntoActiveTurn).toBe(true);
-    await toolReply(t, 1, call('file', 'create_file', txt('existing.txt', 'written once')));
+    await toolReply(t, 1, call('file', 'write', txt('existing.txt', 'written once')));
     const applied = vi.fn();
     const text = '接下来只总结，不生成第二个文件。';
     expect(await hook.insertIntoActiveTurn(t.conversationId, 'supplement', text, applied)).toBe(true);
@@ -1844,7 +2884,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('desktop_dsh_steer')[1]).toMatchObject({
       ...scope(t), messageId: 'with-image', parts: expect.arrayContaining([
         { type: 'text', text: '以这张图为准。' },
-        { type: 'image_url', image_url: { url: png, detail: 'low' } },
+        { type: 'image_url', image_url: { url: png, detail: 'auto' } },
       ]),
     });
     await act(async () => {
@@ -1857,58 +2897,158 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.messages.find(message => message.id === 'chat-user-steering-with-image')?.attachments).toMatchObject([image]);
     expect(messages.get('chat-user-steering-supplement')).toMatchObject({ conversationId: t.conversationId, content: text, role: 'user' });
     expect(hook.messages.filter(message => message.content === text)).toHaveLength(1);
-    expect(argsFor('chat_create_file')).toHaveLength(1);
+    expect(nativeCalls('write')).toHaveLength(1); expect(argsFor('chat_create_file')).toHaveLength(0);
     expect(turns).toHaveLength(1);
     expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
   });
 
-  it('shows the wallet-priced proposal in auto mode; declining does not submit or execute it', async () => {
-    const { t, done } = await start('Prepare a layer split proposal.', [{ id: 'source', type: 'image', path: 'fixture.png' }]);
+  it('prepares the actual PSD quote and executes without a separate fee approval in auto mode', async () => {
+    execute.mockResolvedValueOnce({ chargedCredits: '6', files: [] });
+    const { t, done } = await start('Split the foreground into a PSD.', [{ id: 'source', type: 'image', path: 'fixture.png' }]);
     const proposal = call('offer', 'create_layered_psd', { sourceId: 'source', prompt: 'Separate foreground.', fileName: 'fixture.psd' });
-    await act(async () => { toolRound(t, 1, proposal); await vi.waitFor(() => expect([...toolRows.values()].some(c => c.status === 'awaiting-approval')).toBe(true)); });
-    const pending = hook.pendingToolApproval!;
-    expect(pending).toMatchObject({ toolName: 'create_layered_psd', status: 'awaiting-approval' });
-    expect(JSON.parse(pending.resultJson!)).toMatchObject({ proposal: { sourceId: 'source', offer: { creditsPerRequest: '12' } } });
+    await toolReply(t, 1, proposal);
+    expect(execute).toHaveBeenCalledExactlyOnceWith(proposal.name, JSON.parse(proposal.arguments), expect.objectContaining({
+      approvedLayeredPsd: expect.objectContaining({ sourceId: 'source', offer: expect.objectContaining({ creditsPerRequest: '12' }) }),
+    }));
+    expect(hook.pendingToolApproval).toBeNull();
+    expect([...toolRows.values()].some(c => c.status === 'awaiting-approval')).toBe(false);
+    await act(async () => { finish(t, 2, '未返回可下载的PSD文件。'); await done; });
+    expect(ackIds()).toEqual([t.request.requestId, providerId(t, 2)]); expect(turns).toHaveLength(1);
+  });
+
+  it.each([
+    ['subagent', { prompt: 'Check the supplied evidence', description: 'Independent review', name: 'reviewer' }],
+    ['fork_subagent', { prompt: 'Check the conversation evidence', description: 'Independent review' }],
+    ['send_message', { agent: 'reviewer', message: 'Review the latest evidence' }],
+    ['delegate_team', { tasks: [{ name: 'reviewer', prompt: 'Check evidence' }, { name: 'planner', prompt: 'Plan verification' }] }],
+  ] as const)('grants requested %s without fee approval and persists the real child settlement', async (name, input) => {
+    const { t, done } = await start('独立分析证据并完成复核。');
+    const task = call('delegate', name, input);
+    await act(async () => emitStream(providerId(t, 1), { kind: 'usage', usage: { input_tokens: 40, output_tokens: 6 } }));
+    expect(await toolReply(t, 1, task)).toEqual({ dshLocalGrant: true });
+    expect(hook.pendingToolApproval).toBeNull();
     expect(execute).not.toHaveBeenCalled();
-    await act(async () => { await hook.resolveToolApproval(pending.id, false); await done; toolRound(t, 1, proposal); finish(t, 2, 'late'); });
-    expect(toolRows.get(pending.id)?.status).toBe('declined');
-    expect(persisted(t.conversationId)).toMatchObject([{ status: 'cancelled', toolCalls: [{ status: 'declined' }] }]);
-    expect(hook.pendingToolApproval).toBeNull(); expect(execute).not.toHaveBeenCalled();
-    expect(argsFor('submit_cloud_canvas_layer')).toHaveLength(0); expect(argsFor('chat_save_layered_psd')).toHaveLength(0);
-    expect(argsFor('desktop_dsh_cancel')).toEqual([scope(t)]); expect(argsFor('desktop_dsh_tool_result')).toHaveLength(0);
-    expect(ackIds()).toEqual([t.request.requestId]); expect(turns).toHaveLength(1);
+    const childId = `${t.request.requestId}.dsh-r-${name === 'delegate_team' ? 'team-1-1' : 'child-1'}`;
+    await act(async () => {
+      t.events.onmessage({ type: 'child_round', ...scope(t), round: 1, callId: task.id, childName: 'reviewer',
+        result: { requestId: childId, content: 'Evidence reviewed.', toolCalls: [],
+          usage: { input_tokens: 15, output_tokens: 4, walletCharge: { requestId: 'child-ledger', credits: '0.25' } } } });
+      t.events.onmessage({ type: 'local_tool', ...scope(t), round: 1, callId: task.id, output: 'Evidence reviewed.', isError: false });
+      await vi.waitFor(() => expect([...toolRows.values()].find(c => c.toolName === name)?.status).toBe('completed'));
+      finish(t, 2, '证据复核已返回。'); await done;
+    });
+    expect(ackIds()).toEqual([t.request.requestId, childId, providerId(t, 2)]);
+    const saved = persisted(t.conversationId)[0].usage;
+    expect(saved).toMatchObject({ inputTokens: 55, outputTokens: 10, settledCredits: '0.25',
+      tokensByRequest: { [childId]: { inputTokens: 15, outputTokens: 4 }, [providerId(t, 2)]: {} } });
+    expect([...toolRows.values()].some(c => c.status === 'awaiting-approval')).toBe(false);
   });
 
   it('does not replay a committed file when stopped with its native tool reply still outstanding', async () => {
+    await renderRuntime('chat');
     const { t, done } = await start('Write a text file.');
-    const effect = call('once', 'create_file', txt('once.txt', 'one write'));
+    const effect = call('once', 'write', txt('once.txt', 'one write'));
     replyGate = deferred<void>(); await toolReply(t, 1, effect);
-    await act(async () => { await hook.stop(); await done; replyGate!.resolve(); toolRound(t, 1, effect); toolRound(t, 2, call('late', 'create_file', txt('late.txt', 'not allowed'))); finish(t, 3, 'late final'); });
+    await act(async () => { await hook.stop(); await done; replyGate!.resolve(); toolRound(t, 1, effect); toolRound(t, 2, call('late', 'write', txt('late.txt', 'not allowed'))); finish(t, 3, 'late final'); });
     const [m] = persisted(t.conversationId); expect(m.status).toBe('cancelled'); expect(m.content).not.toContain('late final');
-    const cards = m.toolCalls.flatMap(getGeneratedFilesFromToolCall); expect(cards).toHaveLength(1);
-    const names = await fileNames(); expect(names).toHaveLength(1); expect(cards[0].path).toBe(join(directory, names[0]));
-    expect(await readFile(cards[0].path, 'utf8')).toBe('one write');
-    expect(execute).toHaveBeenCalledTimes(1); expect(argsFor('chat_create_file')).toHaveLength(1); expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1);
+    const writes = m.toolCalls.filter(c => c.toolName === 'write'); expect(writes).toHaveLength(1);
+    const names = await fileNames(); expect(names).toHaveLength(1);
+    const path = JSON.parse(writes[0].resultJson!).path; expect(path).toBe(join(directory, names[0]));
+    expect(await readFile(path, 'utf8')).toBe('one write');
+    expect(execute).not.toHaveBeenCalled(); expect(nativeCalls('write')).toHaveLength(1); expect(argsFor('chat_create_file')).toHaveLength(0); expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1);
     expect(argsFor('desktop_dsh_cancel')).toEqual([scope(t)]); expect(ackIds()).toEqual([t.request.requestId]); expect(turns).toHaveLength(1);
   });
 
+  it('keeps the latest selection when switching back before a pending history read completes', async () => {
+    const first = hook.activeConversationId;
+    await act(async () => { await hook.newConversation('Second'); });
+    const second = hook.activeConversationId;
+    await act(async () => {
+      const loading = hook.selectConversation(first);
+      await hook.selectConversation(second);
+      await loading;
+    });
+    expect(hook.activeConversationId).toBe(second);
+    expect(hook.loading).toBe(false);
+  });
+
+  it('keeps a new conversation in the list without stealing focus after a newer selection', async () => {
+    const first = hook.activeConversationId;
+    await act(async () => {
+      const creating = hook.newConversation('Later');
+      await hook.selectConversation(first);
+      await creating;
+    });
+    expect(hook.conversations.some(row => row.title === 'Later')).toBe(true);
+    expect(hook.activeConversationId).toBe(first);
+  });
+
+  it('does not activate a conversation archived while its history was loading', async () => {
+    const first = hook.activeConversationId;
+    await act(async () => { await hook.newConversation('Second'); });
+    const second = hook.activeConversationId;
+    await act(async () => {
+      await Promise.all([hook.selectConversation(first), hook.archiveConversation(first)]);
+    });
+    expect(hook.conversations.some(row => row.id === first)).toBe(false);
+    expect(hook.activeConversationId).toBe(second);
+    expect(hook.loading).toBe(false);
+  });
+
+  it.each([false, true])('preserves the pending assistant and its final answer when revisiting a chat before SQLite accepts it (slow read %s)', async slowRead => {
+    await renderRuntime('chat');
+    const id = hook.activeConversationId;
+    storageGate = { matches: row => row.role === 'assistant' && row.status === 'streaming', entered: false, wait: deferred<void>() };
+    let done!: Promise<boolean>;
+    await act(async () => {
+      done = hook.sendMessage('What is happening?');
+      await vi.waitFor(() => expect(storageGate!.entered).toBe(true));
+    });
+    await act(async () => { await hook.newConversation('Second'); });
+    const snapshot = deferred<void>();
+    const original = ipc.getMockImplementation()!;
+    ipc.mockImplementationOnce(async (command, args) => {
+      expect(command).toBe('chat_list_messages');
+      const response = await original(command, args);
+      if (slowRead) await snapshot.promise;
+      return response;
+    });
+    let loading!: Promise<void>;
+    await act(async () => { loading = hook.selectConversation(id); if (!slowRead) await loading; });
+    const before = hook.messages.map(m => m.role);
+    await act(async () => {
+      storageGate!.wait.resolve();
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+      finish(turns[0], 1, 'The answer survived.');
+      await done;
+      snapshot.resolve();
+      await loading;
+    });
+    if (!slowRead) expect(before).toEqual(['user', 'assistant']);
+    expect(hook.messages.map(m => m.content)).toEqual(['What is happening?', 'The answer survived.']);
+    expect(hook.messages.every(m => m.conversationId === id)).toBe(true);
+  });
+
   it('keeps interleaved turns, file cards and final answers scoped across a real conversation switch', async () => {
+    await renderRuntime('chat');
     const a = await start('Keep the first file in this conversation.');
     await act(async () => { await hook.newConversation('Second conversation'); });
     const b = await start('Keep the second file here.'); expect(a.t.conversationId).not.toBe(b.t.conversationId);
-    const write = (name: string) => call('same-provider-call-id', 'create_file', txt(`${name}.txt`, name));
+    const write = (name: string) => call('same-provider-call-id', 'write', txt(`${name}.txt`, name));
     await toolReply(b.t, 1, write('second')); await toolReply(a.t, 1, write('first'));
-    const first = await complete(a, 2, 'First final.');
+    await toolReply(a.t, 2, call('same-present-id', 'present', { files: [{ path: 'first.txt' }] }));
+    await toolReply(b.t, 2, call('same-present-id', 'present', { files: [{ path: 'second.txt' }] }));
+    const first = await complete(a, 3, 'First final.');
     expect(hook.activeConversationId).toBe(b.t.conversationId); expect(hook.messages.every(m => m.conversationId === b.t.conversationId)).toBe(true);
-    const second = await complete(b, 2, 'Second final.'); expect(hook.messages.map(m => m.content)).toContain(second.content);
+    const second = await complete(b, 3, 'Second final.'); expect(hook.messages.map(m => m.content)).toContain(second.content);
     for (const [m, name] of [[first, 'first'], [second, 'second']] as const) {
       const cards = m.toolCalls.flatMap(getGeneratedFilesFromToolCall); expect(cards.map(c => c.name)).toEqual([`${name}.txt`]);
-      expect(cards[0].path).toBe(join(directory, `${cards[0].id}-${name}.txt`)); expect(await readFile(cards[0].path, 'utf8')).toBe(name);
+      expect(cards[0].path).toBe(join(directory, `${m.conversationId}-${name}.txt`)); expect(await readFile(cards[0].path, 'utf8')).toBe(name);
     }
     await act(async () => { await hook.selectConversation(a.t.conversationId); });
     expect(hook.messages.filter(m => m.role === 'assistant').map(m => m.content)).toEqual(['First final.']);
-    expect(argsFor('chat_create_file').map(a => (a.request as { conversationId: string }).conversationId)).toEqual([b.t.conversationId, a.t.conversationId]);
-    expect(ackIds()).toEqual([providerId(b.t,1), providerId(a.t,1), providerId(a.t,2), providerId(b.t,2)]);
+    expect(nativeCalls('write').map(a => a.conversationId)).toEqual([b.t.conversationId, a.t.conversationId]);
+    expect(ackIds()).toEqual([providerId(b.t,1), providerId(a.t,1), providerId(a.t,2), providerId(b.t,2), providerId(a.t,3), providerId(b.t,3)]);
     expect(turns).toHaveLength(2);
   });
 

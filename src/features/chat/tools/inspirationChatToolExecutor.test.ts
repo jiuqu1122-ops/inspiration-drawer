@@ -46,7 +46,7 @@ describe('inspiration Chat tool executor', () => {
       createFile: vi.fn(),
     });
     await executor('web_search', { query: '今天的 AI 新闻', limit: 99 }, context);
-    expect(searchWeb).toHaveBeenCalledWith('今天的 AI 新闻', 8);
+    expect(searchWeb).toHaveBeenCalledWith('今天的 AI 新闻', 10);
     await executor('web_search', { query: '新闻', sourceDomain: null }, context);
     expect(searchWeb).toHaveBeenLastCalledWith('新闻', 6);
     await executor('web_search', { query: '  annual outlook  ', limit: 4, sourceDomain: 'Research.Example.ORG.' }, context);

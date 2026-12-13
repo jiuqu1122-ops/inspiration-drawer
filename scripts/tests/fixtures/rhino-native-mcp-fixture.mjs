@@ -1,0 +1,82 @@
+// Offline stdio MCP fixture. No Rhino, model provider, user document or credentials.
+import { createInterface } from 'node:readline';
+import { appendFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+const config = JSON.parse(process.env.DRAWER_RHINO_FIXTURE);
+let count = config.count ?? 0, documentId = config.documentId ?? 7, snapshotCount = 0;
+const slot = { slotId: 'fixture-draft', pid: config.pid ?? process.pid, port: config.port ?? 20000 + parseInt(createHash('sha256').update(config.directory).digest('hex').slice(0, 6), 16) % 40000, version: config.version ?? '9', adopted: config.mode === 'live' };
+const processToken = config.processToken ?? String(638000000000000000n + BigInt(slot.pid));
+let spawned = config.mode === 'live' || config.alreadySpawned === true;
+const tools = [
+  { name: 'list_slots', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+  { name: 'spawn_slot', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+  { name: 'close_slot', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+  { name: 'save_doc', inputSchema: { type: 'object', properties: { path: {}, slot: {} } }, annotations: { readOnlyHint: false } },
+  { name: 'get_context', inputSchema: { type: 'object', properties: { slot: {} } }, annotations: config.missingReadHint ? undefined : { readOnlyHint: true } },
+  { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' }, slot: {} }, required: ['script'] }, annotations: { readOnlyHint: config.scriptReadOnly === true } },
+  { name: 'make_surface', inputSchema: { type: 'object', properties: { detail: { $ref: '#/$defs/detail' }, slot: {} }, $defs: { detail: { type: 'string' } } }, annotations: { readOnlyHint: config.surfaceReadHint === true } },
+];
+const rpc = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+const raw = payload => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
+const scriptResult = stdout => raw({ stdout: config.escapedStdout ? JSON.stringify(stdout).slice(1, -1).replaceAll('\\"', '\\u0022') : stdout, stderr: '' });
+const object = () => ({ id: '11111111-1111-4111-8111-111111111111', type: 'Surface', geometryType: 'Rhino.Geometry.NurbsSurface', valid: true, isSolid: false, min: [0, 0, 0], max: [10, 10, 0], volume: null, fingerprint: 'surface-fixture' });
+createInterface({ input: process.stdin }).on('line', async line => {
+  let frame;
+  try { frame = JSON.parse(line); } catch { return; }
+  if (frame.id == null) return;
+  if (frame.method === 'initialize') return rpc(frame.id, { protocolVersion: frame.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'rhino-mcp-router', version: 'fixture' } });
+  if (frame.method === 'tools/list') return rpc(frame.id, { tools });
+  if (frame.method !== 'tools/call') return rpc(frame.id, {});
+  const { name, arguments: args } = frame.params;
+  let kind = name;
+  if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
+  await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
+  if (name === 'list_slots') {
+    const listed = config.adoptAfterSpawn ? { ...slot, adopted: true } : slot;
+    return rpc(frame.id, raw(spawned ? [listed] : []));
+  }
+  if (name === 'spawn_slot') {
+    if (config.notInstalled) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ error: { code: 'rhino_not_installed', message: 'Fixture installation absent before launch' } }) }] });
+    spawned = true; return rpc(frame.id, raw(slot));
+  }
+  if (name === 'close_slot') {
+    if (config.adoptDuringClose) return rpc(frame.id, raw({ error: { code: 'cannot_close_adopted', message: 'Adopted during close' } }));
+    if (config.unconfirmedClose) return rpc(frame.id, raw({ closed: false }));
+    spawned = false;
+    return rpc(frame.id, raw({ closed: true }));
+  }
+  if (kind === 'identity') return rpc(frame.id, scriptResult('DRAWER_RHINO_IDENTITY_V1 ' + JSON.stringify({
+    pid: slot.pid, processToken, processStartTimeUtcTicks: processToken, documentId, objectCount: count,
+    documentName: 'Fixture', documentPath: config.documentPath ?? '',
+    documentModified: args.script.includes('__rhino_doc__.Modified') && !config.missingModified && (!config.legacyProbe || snapshotCount >= 2)
+      ? config.dirty === true || (snapshotCount > 0 && config.dirtyAfter === true) : undefined,
+  })));
+  if (kind === 'snapshot') {
+    snapshotCount++;
+    const objects = count ? [object()] : [];
+    const bad = config.badSnapshot === snapshotCount;
+    const tolerance = snapshotCount > 1 && config.changeTolerance ? 0.02 : 0.01;
+    return rpc(frame.id, scriptResult('INSPIRATION_DOCUMENT_GEOMETRY_V1:' + JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: 'Millimeters', tolerance, readOnly: true, documentChanged: false })));
+  }
+  if (kind === 'checkpoint') {
+    if (config.dropCheckpoint) return;
+    if (config.failCheckpoint) return rpc(frame.id, { isError: true, content: [{ type: 'text', text: 'Checkpoint fixture failure' }] });
+    const path = join(config.directory, 'working.3dm'), bytes = Buffer.from('Offline fixture only; not a real 3DM');
+    await writeFile(path, bytes);
+    const sourceState = { pid: slot.pid, processToken, documentId: config.badCheckpointIdentity ? documentId + 1 : documentId };
+    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path, name: 'working.3dm', size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, objectCount: count ? 1 : 0, units: 'Millimeters', objects: count ? [{ ...object(), closed: false, volumeUnavailableReason: 'not_closed_brep' }] : [] } })));
+  }
+  if (name === 'make_surface' || kind === 'user-script') {
+    if (config.writeDelayMs) await new Promise(resolve => setTimeout(resolve, config.writeDelayMs));
+    const inspectEmpty = kind === 'user-script' && config.emptyScript === true;
+    if (!inspectEmpty) count = 1;
+    if (config.drift) documentId++;
+    if (config.dropWrite) return;
+    if (config.bigWrite) return rpc(frame.id, { content: [{ type: 'text', text: 'x'.repeat(17 * 1024 * 1024) }] });
+    if (config.geometryFailure) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message: 'cavity result count 0' } }) }] });
+    if (inspectEmpty && !config.toolError) return rpc(frame.id, scriptResult('Fixture API response'));
+    return rpc(frame.id, { isError: config.toolError === true, content: [{ type: 'text', text: config.toolError ? 'Known script failure with partial geometry' : 'Native surface created' }] });
+  }
+  return rpc(frame.id, raw({ count }));
+});

@@ -102,10 +102,21 @@ export function useCanvasAgentRuntime(options: RuntimeOptions) {
     });
   }, [refreshSettings]);
 
+  const historyStorageFailure = useRef<'write' | 'clear' | null>(null);
   useEffect(() => {
     if (settingsLoading) return;
-    if (settings.retainHistory) writeAgentConversations(conversations);
-    else clearStoredAgentConversations();
+    const operation = settings.retainHistory ? 'write' : 'clear';
+    try {
+      if (settings.retainHistory) writeAgentConversations(conversations);
+      else clearStoredAgentConversations();
+      historyStorageFailure.current = null;
+    } catch {
+      if (historyStorageFailure.current === operation) return;
+      historyStorageFailure.current = operation;
+      optionsRef.current.onNotice?.(settings.retainHistory
+        ? '画布工作流历史暂时无法保存，本次进度仍在当前窗口中。'
+        : '本机存储暂时不可用，之前保存的画布工作流历史未能清除。');
+    }
   }, [conversations, settings.retainHistory, settingsLoading]);
 
   const appendWorkflowResult = useCallback((result: WorkflowResultCardData) => {
