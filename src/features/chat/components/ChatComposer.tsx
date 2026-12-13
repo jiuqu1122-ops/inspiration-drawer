@@ -9,6 +9,8 @@ import type { ChatImageModelOption, PendingChatAttachment } from '../model/chatT
 import { createDrawerChatAttachments, createPendingChatAttachments, drawerAttachmentSource } from '../attachments/chatLocalFileAttachments';
 import { getChatClipboardPaste } from '../attachments/chatClipboardAttachments';
 import { isAutomaticChatModel } from '../runtime/chatModelSelection';
+import { clearReasoningPreference } from '../runtime/chatReasoning';
+import { ChatReasoningSelect, useChatReasoning } from './ChatReasoningPicker';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatImageSettings, type ChatImagePickerName } from './ChatImageSettings';
 
@@ -16,7 +18,9 @@ const compactModelLabel = (value: string) => (
   isAutomaticChatModel(value)
     ? '选择模型'
     : value
-      .replace(/^gpt-/i, 'gpt ')
+      .replace(/^gpt-(\d+)[.-](\d+)(?=-|$)/i, 'GPT-$1.$2')
+      .replace(/^gpt-(?=\d)/i, 'GPT-')
+      .replace(/-astra$/i, ' Astra')
       .replace(/-codex-spark$/i, ' Spark')
       .replace(/-mini$/i, ' Mini')
       .replace(/-sol$/i, ' Sol')
@@ -67,6 +71,7 @@ export function ChatComposer({
   stoppable,
   canAppendToActiveTurn = false,
   model,
+  reasoningConversationId,
   modelOptions,
   modelOptionsLoading = false,
   onRefreshModelOptions,
@@ -111,6 +116,7 @@ export function ChatComposer({
   stoppable: boolean;
   canAppendToActiveTurn?: boolean;
   model: string;
+  reasoningConversationId?: string;
   modelOptions: string[];
   modelOptionsLoading?: boolean;
   onRefreshModelOptions?: () => void | Promise<unknown>;
@@ -152,8 +158,10 @@ export function ChatComposer({
   useEffect(() => clearPasteFallback, [clearPasteFallback]);
   useAutosizeChatInput(textareaRef, value);
   const modelPickerRef = useRef<HTMLDivElement>(null);
-  const [openPicker, setOpenPicker] = useState<ChatImagePickerName | 'llm' | null>(null);
-  const modelOpen = openPicker === 'llm';
+  const [openPicker, setOpenPicker] = useState<ChatImagePickerName | 'llm' | 'effort' | null>(null);
+  const modelOpen = openPicker === 'llm' || openPicker === 'effort';
+  const reasoning = useChatReasoning(reasoningConversationId, isAutomaticChatModel(model) ? '' : model, modelOpen);
+  const modelLabel = model ? compactModelLabel(model) : modelOptionsLoading ? '正在加载模型…' : '选择模型';
   const setModelOpen = useCallback((next: boolean) => setOpenPicker(next ? 'llm' : null), []);
   const [imageSettingsOpen, setImageSettingsOpen] = useState(false);
   const imageSettingsId = useId();
@@ -178,7 +186,10 @@ export function ChatComposer({
       if (!modelPickerRef.current?.contains(target)) setModelOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setModelOpen(false);
+      if (event.key === 'Escape') {
+        setModelOpen(false);
+        modelPickerRef.current?.querySelector<HTMLButtonElement>('.chat-model-trigger')?.focus();
+      }
     };
     window.addEventListener('pointerdown', close);
     window.addEventListener('keydown', onKeyDown);
@@ -270,7 +281,7 @@ export function ChatComposer({
       {workbench && <h2>图像生成</h2>}
       <ChatImageSettings
         compactModelList={workbench || canvas}
-        openPicker={openPicker === 'llm' ? null : openPicker}
+        openPicker={modelOpen ? null : openPicker}
         onOpenPickerChange={setImagePickerOpen}
         model={imageModel}
         modelOptions={imageModelOptions}
@@ -384,23 +395,26 @@ export function ChatComposer({
             </button>
             {workbench && imageSettingsOpen && imageSettingsPanel}
           </div>
-          <div className="chat-model-picker" ref={modelPickerRef}>
+          <div className="chat-model-picker" ref={modelPickerRef} data-has-effort={!!reasoning}>
             <button
               type="button"
               className="chat-model-trigger"
               onClick={() => {
                 if (!modelOpen) void onRefreshModelOptions?.();
                 setAttachmentMenuOpen(false);
-                setModelOpen(!modelOpen);
+                setOpenPicker(modelOpen ? null : 'effort');
               }}
-              aria-haspopup="menu"
+              aria-haspopup={reasoning && openPicker !== 'llm' ? 'dialog' : 'menu'}
               aria-expanded={modelOpen}
-              title={model && !isAutomaticChatModel(model) ? model : '选择模型'}
+              title={reasoning ? `${model} · 推理强度 · ${reasoning.value ?? '自动'}` : model && !isAutomaticChatModel(model) ? model : '选择模型'}
             >
-              <span>{model ? compactModelLabel(model) : modelOptionsLoading ? '正在加载模型…' : '选择模型'}</span>
-              <ChevronDown size={12} className={modelOpen ? 'is-open' : ''} />
+              <span>{modelLabel}</span>
+              {reasoning ? <span className="chat-model-trigger__effort">{reasoning.label}</span>
+                : <ChevronDown size={12} className={modelOpen ? 'is-open' : ''} />}
             </button>
-            {modelOpen && (
+            {openPicker === 'effort' && reasoning ? (
+              <ChatReasoningSelect {...reasoning} modelLabel={modelLabel} onChooseModel={() => setModelOpen(true)} />
+            ) : modelOpen && (
               <div className="chat-model-menu" role="menu" aria-label="选择模型">
                 {modelOptionsLoading && (
                   <div className="chat-model-menu__status">
@@ -416,6 +430,7 @@ export function ChatComposer({
                     className={option === model ? 'is-selected' : ''}
                     key={option}
                     onClick={() => {
+                      if (option !== model && reasoningConversationId) clearReasoningPreference(reasoningConversationId);
                       onModelChange(option);
                       setModelOpen(false);
                     }}

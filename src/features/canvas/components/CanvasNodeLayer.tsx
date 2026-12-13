@@ -4,6 +4,7 @@ import { bindCanvasOverviewInteractions } from '../canvasOverviewInteractions';
 import { CanvasNodeRenderGate } from '../../../components/CanvasNodeRenderGate';
 import { createCanvasNodeRenderScope, getCanvasNodeRenderDependencies, isStandaloneCanvasImage } from '../canvasNodeRenderDependencies';
 import { CanvasNode } from './CanvasNode';
+import { CanvasNodeBoundary } from './CanvasNodeBoundary';
 import { CanvasStandaloneImageNode } from './CanvasStandaloneImageNode';
 import { CanvasSnapshotTile } from './CanvasSnapshotLayer';
 import type { CanvasImageItem, CanvasItemBox } from '../../canvasModel';
@@ -343,7 +344,9 @@ export function CanvasNodeLayer({ scope, canvasItemsRef }: { scope: CanvasNodeLa
           enter: () => enter(item.id), leave: () => leave(item.id), begin: () => begin(item.id),
         }} />} />);
     } else nodes.push(<CanvasNodeRenderGate key={item.id} dependencies={getCanvasNodeRenderDependencies(scope, item)}
-      render={() => <CanvasNode scope={renderScope} canvasItem={item} canvasItemsRef={canvasItemsRef} />} />);
+      render={() => <CanvasNodeBoundary item={item}>
+        <CanvasNode scope={renderScope} canvasItem={item} canvasItemsRef={canvasItemsRef} />
+      </CanvasNodeBoundary>} />);
   }
   return <><div ref={host} data-canvas-snapshot-host="true" data-snapshot-enabled={enabled ? 'true' : 'false'} data-canvas-overview-active={overview ? 'true' : 'false'} data-snapshot-static-count={rasterIds.size}
     data-snapshot-max-edge={maxEdge} data-snapshot-source-count={residency.uniqueCount}

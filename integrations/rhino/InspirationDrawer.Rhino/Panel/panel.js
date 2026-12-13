@@ -6,16 +6,33 @@ const byId = id => document.getElementById(id);
 let state = {}, connected = false, submitting = false, lastMessages = '', uncertain, lastParts = '', lastPartsAt = 0, partsBusy = false;
 let deleteTarget = '', deletingConversation = '';
 let pendingConversation;
+let bridgeInstanceId = '', transientNotice, pollSequence = 0;
 const pendingSettings = new Map();
 const settingFields = { model:'model', 'image-model':'imageModel', 'image-resolution':'imageResolution', 'image-aspect-ratio':'imageAspectRatio', 'image-quality':'imageQuality' };
 const labels = { rhino_get_context:'\u8bfb\u53d6 Rhino \u4e0a\u4e0b\u6587',rhino_read_modeling_skill_resource:'\u8bfb\u53d6\u5185\u7f6e\u5efa\u6a21 Skill \u8d44\u6599',rhino_review_viewport:'\u5bf9\u7167 Rhino \u89c6\u53e3\u4e0e\u53c2\u8003\u56fe',rhino_list_objects:'\u67e5\u8be2 Rhino \u5bf9\u8c61',rhino_list_layers:'\u67e5\u8be2 Rhino \u56fe\u5c42',rhino_list_parts:'\u8bfb\u53d6\u5bf9\u8c61\u5206\u4ef6\u4e0e\u6750\u8d28',generate_image:'\u751f\u6210\u56fe\u7247',edit_image:'\u7f16\u8f91\u56fe\u7247',get_canvas_selection:'\u8bfb\u53d6\u753b\u5e03',generate_image_variants:'\u751f\u6210\u65b9\u6848' };
 const statuses = { completed:'\u5df2\u5b8c\u6210',running:'\u6267\u884c\u4e2d',pending:'\u7b49\u5f85\u6267\u884c','awaiting-approval':'\u7b49\u5f85\u786e\u8ba4',error:'\u5931\u8d25',failed:'\u5931\u8d25',cancelled:'\u5df2\u505c\u6b62',declined:'\u5df2\u62d2\u7edd',accepted:'\u5df2\u63a5\u6536' };
-function notice(text) { byId('notice').textContent = text || ''; byId('notice').hidden = !text; }
+function notice(text, scope) { transientNotice = scope && text ? { ...scope, text } : undefined; byId('notice').textContent = text || ''; byId('notice').hidden = !text; }
+class PanelRequestError extends Error {
+  constructor(message, status) { super(message); this.name = 'PanelRequestError'; this.status = status; }
+}
 async function request(path, body) {
   const response = await fetch(path, { method:body ? 'POST':'GET',headers:{ Authorization:`Bearer ${token}`,...(body ? {'Content-Type':'application/json'}:{}) },body:body ? JSON.stringify(body):undefined,cache:'no-store',redirect:'error',signal:AbortSignal.timeout(25_000) });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || `连接失败 (${response.status})`);
+  if (!response.ok) throw new PanelRequestError(result.error || `连接失败 (${response.status})`, response.status);
   return result;
+}
+function reconcileTransientNotice(result, observation) {
+  const current = transientNotice;
+  if (!current || current.kind !== 'document-busy' || observation <= current.afterPoll || submitting || !result.connected
+    || !current.instanceId || result.instanceId !== current.instanceId
+    || result.state?.documentId !== current.documentId || result.state?.busy !== false
+    || result.activeCommandCount !== 0
+    || !Array.isArray(result.commands)) return;
+  // The eight displayed receipts can omit older active commands. Only the host's
+  // full-document count proves idle; visible receipts also guard inconsistent snapshots.
+  const active = result.commands.some(item => ['pending', 'accepted', 'running'].includes(item.status)
+    && (item.request?.documentId == null || item.request.documentId === current.documentId));
+  if (!active && byId('notice').textContent === current.text) notice('');
 }
 function choices(id, options, value) {
   const select = byId(id);
@@ -52,7 +69,8 @@ function reconcileConversation(commands) {
     ? id === pendingConversation.targetId : id !== pendingConversation.previousId;
   // Queue acceptance and even completion can precede the next desktop state
   // snapshot. Keep the draft and wait for the actual new ID before enabling send.
-  if (receipt?.status === 'completed' && published && matches) pendingConversation = undefined;
+  if (receipt?.status === 'completed') pendingConversation.completed = true;
+  if (pendingConversation.completed && published && matches) pendingConversation = undefined;
 }
 function updateButtons() {
   const synchronizing = Boolean(pendingConversation);
@@ -205,9 +223,18 @@ function renderMessages(messages) {
   if (follow) container.scrollTop = container.scrollHeight;
 }
 async function poll() {
+  const observation = ++pollSequence;
   try {
     const result = await request(`/panel/state?documentId=${documentId}`);
-    state = result.state || {}; connected = result.connected;
+    state = result.state || {}; connected = result.connected; bridgeInstanceId = result.instanceId || '';
+    const recovering = uncertain && uncertain.instanceId === bridgeInstanceId && state.documentId === documentId;
+    if (recovering && !(result.commands || []).some(item => item.id === uncertain.id)) {
+      // Resolve the original ID only. The host will reject late delivery if it
+      // never received the command. No prompt or attachment is resubmitted.
+      const receipt = await request('/panel/resolve-command', {id: uncertain.id, documentId, instanceId: bridgeInstanceId});
+      if (receipt.id !== uncertain.id || receipt.request?.documentId !== documentId) throw new Error('请求回执与当前文档不匹配');
+      result.commands = [...(result.commands || []), receipt];
+    }
     reconcileConversation(result.commands || []);
     reconcileSettings(result.commands || []);
     window.rhinoImagePreview.sync(state.conversationId || '');
@@ -215,10 +242,13 @@ async function poll() {
     if (deletingConversation && (result.commands || []).some(item => item.request?.kind === 'delete' && item.request?.conversationId === deletingConversation && ['completed','failed'].includes(item.status))) deletingConversation = '';
     byId('mask').checked = state.imageMaskEnabled === true;
     const draftTarget = byId('draft-target');
-    if (state.isIsolatedDraft) draftTarget.checked = true;
-    else if (draftTarget.dataset.pinned === 'true') draftTarget.checked = false;
-    draftTarget.dataset.pinned = String(Boolean(state.isIsolatedDraft));
-    draftTarget.disabled = Boolean(state.isIsolatedDraft || state.busy || pendingConversation || submitting);
+    const targetConversation = `${documentId}:${state.conversationId || ''}`;
+    const isolated = String(Boolean(state.isIsolatedDraft));
+    if (draftTarget.dataset.conversation !== targetConversation || draftTarget.dataset.isolated !== isolated)
+      draftTarget.checked = state.isIsolatedDraft === true;
+    draftTarget.dataset.conversation = targetConversation;
+    draftTarget.dataset.isolated = isolated;
+    draftTarget.disabled = Boolean(state.busy || pendingConversation || submitting);
     byId('draft-target-hint').hidden = !draftTarget.checked;
     byId('draft-target-label').hidden = !state.supportsIsolatedDraft && !byId('draft-target').checked;
     byId('dot').classList.toggle('online',connected);
@@ -241,11 +271,23 @@ async function poll() {
       void request(`/panel/parts?documentId=${documentId}`).then(renderParts).catch(() => {}).finally(() => { partsBusy = false; });
     }
     const failed = (result.commands || []).filter(command=>command.status==='failed').at(-1);
-    if(failed && byId('notice').dataset.error!==failed.id) { notice(failed.error || '操作失败，请检查抽屉设置');byId('notice').dataset.error=failed.id; }
-    if (uncertain) {
-      const found = (result.commands || []).find(command=>command.id===uncertain.id);
-      if (found) { if(uncertain.kind==='send')clearComposerDraft();uncertain=undefined;submitting=false;notice('请求已收到，请等待结果。'); }
+    if(failed && (byId('notice').dataset.error!==failed.id || transientNotice)) { notice(failed.error || '操作失败，请检查抽屉设置');byId('notice').dataset.error=failed.id; }
+    if (recovering) {
+      const found = (result.commands || []).find(command => command.id === uncertain.id);
+      if (found) {
+        if (found.status === 'failed') {
+          if (uncertain.kind === 'delete') deletingConversation = '';
+          notice(found.error || '操作失败，请检查抽屉设置');
+          byId('notice').dataset.error = found.id;
+        } else {
+          if (uncertain.kind === 'send') clearComposerDraft(uncertain);
+          notice('');
+        }
+        uncertain = undefined;
+        submitting = false;
+      }
     }
+    reconcileTransientNotice(result, observation);
     updateButtons();
   } catch(error) { connected=false;syncReferenceCards();byId('dot').classList.remove('online');byId('connection').textContent='连接中断，请检查 Rhino 文档是否仍然打开';updateButtons(); }
   finally { setTimeout(poll,1000); }
@@ -253,17 +295,24 @@ async function poll() {
 async function command(kind,extra={}) {
   if(submitting || !connected || (pendingConversation && kind !== 'stop'))return false;
   const payload={id:crypto.randomUUID(),kind,documentId,conversationId:state.conversationId || '',...extra};
+  const commandInstanceId = bridgeInstanceId;
   const setting = settingFields[kind] && { id:payload.id, value:extra.value, at:Date.now(), conversationId:state.conversationId || '' };
   if (setting) pendingSettings.set(kind, setting);
   if (kind === 'new' || kind === 'select') pendingConversation = { id:payload.id, kind, previousId:state.conversationId || '', targetId:extra.value || '' };
   submitting=true;updateButtons();
-  try { await request('/panel/command',payload);if(kind==='send')clearComposerDraft();notice('');return true; }
+  try { await request('/panel/command',payload);if(kind==='send')clearComposerDraft(payload);notice('');return true; }
   catch(error) {
     // Do not automatically submit a new request after an ambiguous transport failure.
-    if(error.name==='TimeoutError' || error instanceof TypeError) { uncertain=payload;notice('连接中断，正在确认请求状态。请勿重复发送；可在桌面 Chat 查看是否已经执行。');return false; }
+    if (['TimeoutError', 'AbortError', 'SyntaxError', 'TypeError'].includes(error.name)) {
+      uncertain = {...payload, instanceId:commandInstanceId};
+      notice('连接中断，正在确认请求状态。请勿重复发送；可在桌面 Chat 查看是否已经执行。');
+      return false;
+    }
     if (setting && pendingSettings.get(kind)?.id === payload.id) pendingSettings.delete(kind);
     if (pendingConversation?.id === payload.id) pendingConversation = undefined;
-    notice(error.message);return false;
+    const busyConflict = error instanceof PanelRequestError && error.status === 409
+      && error.message === "Another command for this Rhino document is active; wait or stop that document's task";
+    notice(error.message, busyConflict ? { kind:'document-busy', instanceId:commandInstanceId, documentId:payload.documentId, conversationId:payload.conversationId, commandId:payload.id, afterPoll:pollSequence } : undefined);return false;
   }
   finally { if(!uncertain)submitting=false;updateButtons(); }
 }
@@ -342,7 +391,11 @@ function renderLocalImages() {
 }
 byId('canvas').addEventListener('change', syncReferenceCards);
 byId('draft-target').addEventListener('change', () => { byId('draft-target-hint').hidden = !byId('draft-target').checked; });
-function clearComposerDraft() { byId('input').value = ''; localImages = []; excludedRefs.clear(); renderLocalImages(); resizeComposerInput(); }
+function clearComposerDraft(sent) {
+  // Input remains editable while the bridge is acknowledging the previous message.
+  if (byId('input').value.trim() !== sent.content) return;
+  byId('input').value = ''; localImages = []; excludedRefs.clear(); renderLocalImages(); resizeComposerInput();
+}
 async function prepareLocalImage(file) {
   if (!/image\/(?:png|jpeg|webp|bmp)$/i.test(file.type) || file.size > 20 * 1024 * 1024) throw new Error('请选择 20MB 以内的 PNG、JPG、WebP 或 BMP 图片');
   // Match the host's img-src data: policy. blob: object URLs are deliberately
@@ -430,7 +483,8 @@ byId('composer').addEventListener('submit', event => {
   }
   const draft = byId('draft-target').checked;
   if (draft && !state.supportsIsolatedDraft) { notice('配套桌面端不支持独立草稿；未发送到当前文档。'); return; }
-  void command('send', { content: byId('input').value.trim(), ...(draft ? { modelingTarget: 'draft' } : {}), includeViewport: !draft && byId('viewport').checked,
+  if (!draft && state.isIsolatedDraft && !state.supportsModelingTargets) { notice('配套桌面端不支持安全切换建模目标；请升级后重试，原草稿已保留。'); return; }
+  void command('send', { content: byId('input').value.trim(), ...(draft ? { modelingTarget: 'draft' } : state.supportsModelingTargets ? { modelingTarget: 'current' } : {}), includeViewport: !draft && byId('viewport').checked,
     includeCanvasSelection: byId('canvas').checked, canvasReferenceIds, localImages: localImages.map(image => ({ ...image })) });
 });
 // A narrow native focus signal; no text or keystrokes leave the page through this bridge.

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createSafetyChannel } from '../runtime/testSupport/dshSafetyChannel';
+import { syntheticVerificationFixture } from '../runtime/testSupport/syntheticVerificationFixture';
 import type { ChatMessage } from '../model/chatTypes';
 import type { ChatQuestion } from './chatInteraction';
 import { useChatRuntime } from '../runtime/useChatRuntime';
@@ -48,6 +49,7 @@ beforeEach(() => {
     ? { content: '', usage: { total_tokens: 31 }, toolCalls: [ask] }
     : { content: '模型后续回复', toolCalls: [] });
   f.ipc.mockImplementation(createSafetyChannel({ forward: f.model, fallback: async (cmd, data) => {
+    const verification = syntheticVerificationFixture(cmd, data); if (verification) return verification;
     if (cmd === 'desktop_harness_permission') return permission;
     if (cmd === 'desktop_harness_computer_available') return true;
     if (cmd === 'cloud_canvas_layer_catalog') return { split: [{ creditsPerRequest: '12', creditsPerOutputImage: '3' }] };
@@ -107,6 +109,17 @@ describe('desktop clarification follows the live card choice', () => {
     expect(commands('agent_ack_wallet_task').map(args => args.requestId)).toEqual(f.model.mock.calls.map(([request]) => request.requestId));
     expect(explicitTurns[1][0].messages.filter((m: { role: string }) => m.role === 'tool')).toContainEqual(expect.objectContaining({ role: 'tool', tool_call_id: card.callId, content: JSON.stringify({ answers }) }));
   });
+  it('skips a live question once, without submitting an answer or granting an approval', async () => {
+    const chat = runtime();
+    const sending = chat.sendMessage('梳理需求');
+    const card = await waitForCard();
+    chat.skipQuestion(card);
+    await chat.answerQuestion(card, answers, true);
+    await sending;
+    expect(commands('desktop_dsh_tool_result')).toMatchObject([{ callId: ask.id, output: { skipped: true }, isError: false }]);
+    expect(f.model.mock.calls.map(([, round]) => round)).toEqual([1, 2]);
+    expect(f.executor).not.toHaveBeenCalled();
+  });
   it('回答并继续 forwards the verified answers once and continues the same native turn', async () => {
     const chat = runtime();
     const sending = chat.sendMessage('梳理需求');
@@ -160,10 +173,10 @@ describe('desktop clarification follows the live card choice', () => {
   });
   it('an answer never settles a real pending sensitive approval, even with the exact same provider call id', async () => {
     permission = 'workspace'; const chat = runtime(); const a = await chat.newConversation();
-    f.model.mockResolvedValueOnce({ content: '', toolCalls: [{ id: ask.id, name: 'create_layered_psd',
-      arguments: JSON.stringify({ sourceId: 'source', prompt: '拆分前景' }) }] });
-    const sendingA = chat.sendMessage('帮我把这张图拆分成 PSD', [{ id: 'source', type: 'image', path: 'fixture.png' }]);
-    const pending = () => chat.messagesForConversation(a.id).flatMap(m => m.toolCalls).find(call => call.toolName === 'create_layered_psd');
+    f.model.mockResolvedValueOnce({ content: '', toolCalls: [{ id: ask.id, name: 'create_agent',
+      arguments: JSON.stringify({ name: 'Maintenance', description: 'Review maintenance manuals', triggers: ['maintenance'], instructions: 'Read the supplied manual.', knowledgeAttachmentIds: ['source'] }) }] });
+    const sendingA = chat.sendMessage('帮我创建一个维护智能体', [{ id: 'source', type: 'file', path: 'C:/fixture/manual.pdf' }]);
+    const pending = () => chat.messagesForConversation(a.id).flatMap(m => m.toolCalls).find(call => call.toolName === 'create_agent');
     await vi.waitFor(() => expect(pending()?.status).toBe('awaiting-approval'), { interval: 5 });
     await chat.newConversation(); const sendingB = chat.sendMessage('梳理需求');
     const card = await waitForCard(); expect(card.callId).not.toBe(ask.id);

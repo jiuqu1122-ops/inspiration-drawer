@@ -1,10 +1,18 @@
-import type { ChatMessage } from '../chat/model/chatTypes';
+import type { ChatMessage, ChatToolCall } from '../chat/model/chatTypes';
 import { parseChatToolResult } from '../chat/model/chatTypes';
 import { forbidsRhinoExport, keepsRhinoGeometryUnchanged, requestsRhino3dmExport, requestsSavedRhinoFile, requiresRhinoContinuationWrite, resumesRhinoTask, selectsOpenRhinoDocument } from './rhinoRequestIntent';
 
 // An invitation to open a file is a delivery claim even if another sentence admits the path is unknown.
 export const claimsRhinoFileDelivery = (text: string) => text.split(/[。！？!?\n]/).some(sentence =>
   /\b3dm\b/i.test(sentence) && /附带|随附|附件|下载|点击|已(?:经)?(?:导出|保存|另存|生成|交付)|请(?:打开|查看)|\b(?:attached|download|exported|saved|delivered)\b/i.test(sentence));
+
+// Native export runs after the assistant reply. Keep the design notes but leave
+// file links and delivery status to the verified export receipt.
+export function rhinoBeforeExport(text: string) {
+  return text.split(/(?<=[。！？!?；;\n])|(?<=\.)\s+/u).filter(sentence =>
+    !claimsRhinoFileDelivery(sentence) && !/\.3dm\b|见附件|下方下载|下载链接|\b(?:attached file|download link)\b/i.test(sentence)
+  ).join('').trim();
+}
 
 type Receipt = {
   objects?: Array<{ id?: string }>;
@@ -14,6 +22,30 @@ type Receipt = {
   readback?: { verified?: boolean; objects?: Array<{ id?: string }> };
   files?: Array<{ format?: string; path?: string }>;
 };
+
+// An official MCP checkpoint is internal. Only a verified geometry change can
+// trigger the host's separate, user-facing copy and readback.
+export function hasOfficialRhinoBuild(calls: readonly ChatToolCall[]) {
+  for (let index = calls.length - 1; index >= 0; index--) {
+    const call = calls[index];
+    if (!call.toolName.startsWith('rhino_native_')) continue;
+    const r = parseChatToolResult(call.resultJson) as {
+      officialMcp?: boolean; officialTarget?: { transport?: string; documentId?: number };
+      source?: string; documentId?: number; reusedCompletedReceipt?: boolean;
+      checkpoint?: { outcome?: string; readback?: { verified?: boolean; objectCount?: number } };
+      geometryVerification?: { documentId?: number; documentChanged?: boolean; status?: string; writeFailed?: boolean; afterObjectCount?: number };
+    } | undefined;
+    if (!r?.officialMcp || r.reusedCompletedReceipt) continue;
+    const proof = r.geometryVerification;
+    if (!proof?.documentChanged) continue;
+    return call.status === 'completed' && r.source === 'rhino' && r.officialTarget?.transport === 'official-mcp'
+      && Number.isSafeInteger(r.documentId) && r.documentId === r.officialTarget.documentId && proof.documentId === r.documentId
+      && proof.status === 'passed' && !proof.writeFailed && Number(proof.afterObjectCount) > 0
+      && r.checkpoint?.outcome === 'completed' && r.checkpoint.readback?.verified === true
+      && Number(r.checkpoint.readback.objectCount) > 0;
+  }
+  return false;
+}
 
 export function rhinoInventoryIds(receipt: unknown) {
   const objects = (receipt as Receipt | null)?.objects;

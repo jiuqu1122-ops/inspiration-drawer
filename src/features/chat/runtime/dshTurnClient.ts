@@ -4,6 +4,9 @@ import { acknowledgeChatCompletion, friendlyChatRequestError } from './chatStrea
 import type { ChatProviderResult } from './chatStream';
 import { dshDelegationUsesWallet, isDshDelegationTool, isDshLocalToolGrant } from '../tools/dshDelegation';
 import { blenderReviewTool } from '../tools/chatBlender';
+import { isParallelDshRead, maxParallelDshReads } from '../tools/dshToolPolicy';
+import { isMcpObservationTool, nativeFileImageLimit } from '../tools/dshObservationLimits';
+import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
 
 export type DshTurnRequest = {
   requestId: string;
@@ -25,12 +28,21 @@ export type DshToolResult = {
   isError: boolean;
   /** Fresh, transient images from the trusted product callback, separate from stored tool output. */
   observationImages?: string[];
+  /** Host-detected timeout/ambiguous execution; never copied from tool output. */
+  outcome?: 'unknown';
+  /** Settle a known, unexecuted Native command receipt before stopping the run. */
+  stopAfterReceipt?: 'sandbox_environment';
 };
 export type DshTurnResult = ChatProviderResult & { completionSource?: 'product' };
 export type DshTurnOptions = {
   conversationId: string;
   request: DshTurnRequest;
   expectedWalletAccount?: string;
+  /** Native sha256(subject) from budget admission; distinct from the automation raw subject. */
+  expectedContextAccountKey?: string;
+  planning?: { active: boolean; goal: string };
+  /** Source provenance stays outside the wallet request and never grants permissions. */
+  contextManifest?: RuntimeContextManifest;
   /** Only for canvas references already prepared by the product. The wire byte limit still applies. */
   preservePreparedMessages?: boolean;
   /** Abort on unmount. A tool that has already started must observe this signal itself. */
@@ -38,16 +50,20 @@ export type DshTurnOptions = {
   /** Resolve only after accepting/persisting this receipt; reject if unmounted before doing so.
    * Only the bridge acks it, including a successful write that crossed cancellation. */
   onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
+  /** Native has durably closed an unknown attempt; update UI scope without a model receipt or wallet ACK. */
+  onProviderRetry?: (round: number, nextProviderRequestId: string) => Promise<void> | void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
   /** A live host restriction (e.g. an offline supplement) may narrow the original offer. */
   isToolEnabled?: (name: string) => boolean;
   onChildRound?: (call: DshToolCall, childName: string, result: ChatProviderResult) => Promise<void>;
   onLocalToolReceipt?: (call: DshToolCall, output: string, isError: boolean) => Promise<void>;
+  onSkippedTool?: (call: DshToolCall, reason: 'prior_unknown' | 'resource_blocked') => Promise<void>;
 };
 
 const MiB = 1024 * 1024;
 const MAX_REQUEST_BYTES = 32 * MiB;
+const MAX_CONTEXT_MANIFEST_BYTES = 2 * MiB;
 // Native DSH limits (dsh_turn.rs); the Channel envelope is outside the measured receipt.
 const MAX_FRAME_BYTES = 4 * MiB;
 const MAX_RECEIPT_BYTES = MAX_FRAME_BYTES - 512;
@@ -59,6 +75,8 @@ const MAX_OBSERVATION_URI_BYTES = 3_300_000;
 const MAX_TURN_OBSERVATION_BYTES = 8_000_000;
 // Initial model plus fifteen refinements, with two possible captures of two views per revision.
 const MAX_RHINO_VIEWPORT_IMAGES = 16 * 2 * 2;
+const MAX_DOCUMENT_IMAGES = 64;
+const MAX_DOCUMENT_IMAGE_BYTES = 24 * 1024 * 1024;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
 const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
 const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
@@ -90,19 +108,28 @@ function finishSummary(value: unknown): value is { summary: string } {
     && /[^\p{White_Space}\u200B-\u200D\u2060\uFEFF]/u.test(value.summary) && encoder.encode(value.summary).length <= MAX_FINISH_SUMMARY_BYTES;
 }
 
+const observationOperations = new Map([['document_render', 'render'], ['inspect_cad', 'cad_inspect'], ['read_media', 'media_read'], ['read_image', 'image_view'], ['view_image', 'image_view']]);
 export function observationImages(value: unknown, toolName: string, isError: boolean, output: unknown, args?: Record<string, unknown>) {
   if (value === undefined) return;
-  if (!Array.isArray(value) || value.length > 2) throw protocolError('invalid observation images');
+  const document = observationOperations.has(toolName);
+  const mcp = isMcpObservationTool(toolName);
+  const sourceInput = toolName === 'read_image' ? args?.file_path : args?.input;
+  if (!Array.isArray(value) || value.length > (mcp ? 20 : document ? nativeFileImageLimit(toolName) : 2)) throw protocolError('invalid observation images');
   if (!value.length) return;
   const desktop = toolName === 'desktop_control';
   const blender = isBlenderReview(toolName);
   const forma = toolName === 'create_forma_model';
-  if (isError || (!desktop && !blender && !forma && !viewportTools.has(toolName))) {
-    throw protocolError('observation images require a successful Rhino, Blender, Forma or desktop observation');
+  if (isError || (!desktop && !blender && !forma && !document && !mcp && !viewportTools.has(toolName))) {
+    throw protocolError('observation images require a successful host observation');
   }
   const matches = record(output) && output.cancelled !== true && (desktop
     ? output.source === 'desktop' && typeof output.appId === 'string' && typeof output.windowId === 'string'
       && output.screenshotCount === 1 && value.length === 1 && !('screenshotImage' in output)
+    : mcp ? output.source === 'mcp' && output.nativeTool === toolName && output.imageCount === value.length
+      && output.isError !== true && output.reusedCompletedReceipt !== true && !('transientMcpImages' in output)
+    : document ? output.source === 'dsh-native' && output.nativeTool === toolName
+      && output.operation === observationOperations.get(toolName) && (output.operation !== 'image_view' || value.length === 1)
+      && output.imageCount === value.length && typeof sourceInput === 'string' && output.sourceInput === sourceInput
     : forma ? output.source === 'forma-model' && output.operation === 'build' && output.reusedCompletedReceipt !== true
       && id(output.modelId) && args?.operation === 'build' && (args.modelId === undefined
         ? args.expectedRevision === undefined && output.revision === 1
@@ -115,6 +142,8 @@ export function observationImages(value: unknown, toolName: string, isError: boo
       && output.documentId >= 0 && output.viewportImageCount === value.length
       && output.reusedCompletedReceipt !== true && !('transientRhinoImages' in output));
   if (!matches) throw protocolError(desktop ? 'observation images do not match a fresh screenshot receipt'
+    : mcp ? 'observation images do not match a fresh MCP receipt'
+    : document ? 'observation images do not match the native document render receipt'
     : forma ? 'observation image does not match a Forma build receipt'
     : blender ? 'observation images do not match a Blender render receipt' : 'observation images do not match a fresh viewport receipt');
   const images: string[] = [];
@@ -122,7 +151,7 @@ export function observationImages(value: unknown, toolName: string, isError: boo
     const uri: unknown = value[i];
     if (typeof uri !== 'string' || uri.length > MAX_OBSERVATION_URI_BYTES) throw protocolError('invalid observation image size');
     const header = /^data:image\/(png|jpeg|webp);base64,/.exec(uri);
-    if (!header || (forma && header[1] !== 'png')) throw protocolError('invalid observation image type');
+    if (!header || ((forma || mcp) && header[1] !== 'png')) throw protocolError('invalid observation image type');
     const base64 = uri.slice(header[0].length);
     if (!base64.length || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
       throw protocolError('invalid observation image base64');
@@ -137,6 +166,22 @@ export function observationImages(value: unknown, toolName: string, isError: boo
   return images;
 }
 
+// Pixels travel only on the transient observation channel. Keep the textual receipt
+// usable even if a model lacks vision or this turn's image budget has been reached.
+export function splitMcpObservation(name: string, raw: unknown, budget: { supported: boolean; count: number; bytes: number }) {
+  if (!isMcpObservationTool(name) || !record(raw) || !('transientMcpImages' in raw)) return;
+  const { transientMcpImages, ...receipt } = raw;
+  const images = observationImages(transientMcpImages, name, false, receipt);
+  const bytes = images?.reduce((sum, uri) => sum + uri.length, 0) ?? 0;
+  if (!images?.length || !budget.supported || budget.count + images.length > MAX_DOCUMENT_IMAGES || budget.bytes + bytes > MAX_DOCUMENT_IMAGE_BYTES) {
+    return { receipt: { ...receipt, imageCount: 0, imageNotice: !budget.supported
+      ? '当前模型不支持图像输入，仅返回文字。' : '当前图像为空或超出本轮图像预算，仅返回文字。' }, images: undefined };
+  }
+  budget.count += images.length;
+  budget.bytes += bytes;
+  return { receipt, images };
+}
+
 /** Measure the actual UTF-8 JSON, not the number of JS characters. Keep the measured snapshot for transport. */
 function wireJson(value: unknown, limit: number, label: string) {
   const text = JSON.stringify(value);
@@ -145,6 +190,111 @@ function wireJson(value: unknown, limit: number, label: string) {
   const bytes = text.length > limit ? text.length : encoder.encode(text).length;
   if (bytes > limit) throw protocolError(`${label} exceeds the IPC limit`);
   return { text, bytes };
+}
+
+// Incremental SHA-256 keeps typed provenance hashing from duplicating every image into a
+// second concatenated byte stream. Native uses the same typed-json-v1 encoding below.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const rotate = (value: number, bits: number) => value >>> bits | value << 32 - bits;
+class ContextSha256 {
+  private readonly state = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  private readonly buffer = new Uint8Array(64);
+  private readonly words = new Uint32Array(64);
+  private used = 0;
+  private bytes = 0;
+  private block(input: Uint8Array) {
+    const w = this.words, view = new DataView(input.buffer, input.byteOffset, 64);
+    for (let n = 0; n < 16; n++) w[n] = view.getUint32(n * 4, false);
+    for (let n = 16; n < 64; n++) {
+      const a = w[n - 15], b = w[n - 2];
+      w[n] = (w[n - 16] + (rotate(a, 7) ^ rotate(a, 18) ^ a >>> 3) + w[n - 7] + (rotate(b, 17) ^ rotate(b, 19) ^ b >>> 10)) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = this.state;
+    for (let n = 0; n < 64; n++) {
+      const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + (e & f ^ ~e & g) + SHA256_K[n] + w[n]) >>> 0;
+      const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + (a & b ^ a & c ^ b & c)) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    const next = [a, b, c, d, e, f, g, h];
+    for (let n = 0; n < 8; n++) this.state[n] = (this.state[n] + next[n]) >>> 0;
+  }
+  update(input: Uint8Array) {
+    this.bytes += input.length;
+    let offset = 0;
+    if (this.used) {
+      const size = Math.min(64 - this.used, input.length);
+      this.buffer.set(input.subarray(0, size), this.used); this.used += size; offset = size;
+      if (this.used === 64) { this.block(this.buffer); this.used = 0; }
+    }
+    for (; offset + 64 <= input.length; offset += 64) this.block(input.subarray(offset, offset + 64));
+    if (offset < input.length) { this.buffer.set(input.subarray(offset), 0); this.used = input.length - offset; }
+  }
+  finish() {
+    const padding = new Uint8Array(this.used < 56 ? 64 - this.used : 128 - this.used);
+    padding[0] = 0x80;
+    const view = new DataView(padding.buffer);
+    view.setUint32(padding.length - 8, Math.floor(this.bytes / 0x20000000), false);
+    view.setUint32(padding.length - 4, this.bytes * 8 >>> 0, false);
+    this.update(padding);
+    return [...this.state].map(value => value.toString(16).padStart(8, '0')).join('');
+  }
+}
+
+/** Stable across JS and Rust: JSON semantics, UTF-8 key order, tagged f64/count/string bytes. */
+export function hashDshContextValue(input: unknown) {
+  let value: unknown;
+  try { value = JSON.parse(JSON.stringify(input)); } catch { throw protocolError('invalid context hash input'); }
+  const digest = new ContextSha256();
+  let nodes = 0;
+  const prefix = (tag: string, count?: number) => {
+    const bytes = new Uint8Array(count === undefined ? 1 : 5); bytes[0] = tag.charCodeAt(0);
+    if (count !== undefined) {
+      if (count > 0xffffffff) throw protocolError('context hash count exceeds its bound');
+      new DataView(bytes.buffer).setUint32(1, count, false);
+    }
+    digest.update(bytes);
+  };
+  const string = (bytes: Uint8Array) => { prefix('s', bytes.length); digest.update(bytes); };
+  const walk = (item: unknown, depth: number) => {
+    if (++nodes > 1_000_000 || depth > 64) throw protocolError('context hash structure exceeds its bound');
+    if (item === null) prefix('n');
+    else if (typeof item === 'boolean') prefix(item ? 't' : 'f');
+    else if (typeof item === 'number') {
+      const bytes = new Uint8Array(9); bytes[0] = 100;
+      new DataView(bytes.buffer).setFloat64(1, item === 0 ? 0 : item, false); digest.update(bytes);
+    } else if (typeof item === 'string') string(encoder.encode(item));
+    else if (Array.isArray(item)) { prefix('a', item.length); for (const child of item) walk(child, depth + 1); }
+    else if (record(item)) {
+      const keys = Object.keys(item).map(key => ({ key, bytes: encoder.encode(key) })).sort((a, b) => {
+        for (let n = 0; n < Math.min(a.bytes.length, b.bytes.length); n++) if (a.bytes[n] !== b.bytes[n]) return a.bytes[n] - b.bytes[n];
+        return a.bytes.length - b.bytes.length;
+      });
+      prefix('o', keys.length);
+      for (const key of keys) { string(key.bytes); walk(item[key.key], depth + 1); }
+    } else throw protocolError('invalid context hash value');
+  };
+  walk(value, 0);
+  return digest.finish();
+}
+
+function contextProvenance(initial: RuntimeContextManifest, original: unknown, protectedMessages: unknown, imagesRemoved: boolean) {
+  const copy: unknown = JSON.parse(wireJson(initial, MAX_CONTEXT_MANIFEST_BYTES, 'context manifest').text);
+  if (!record(copy) || copy.version !== 1 || typeof copy.revision !== 'string' || !/^[a-f0-9]{64}$/.test(copy.revision)
+    || !record(copy.budget) || !Array.isArray(copy.sources) || !record(copy.compression)) throw protocolError('invalid context manifest');
+  const initialMessagesHash = hashDshContextValue(original), protectedMessagesHash = hashDshContextValue(protectedMessages);
+  const changed = initialMessagesHash !== protectedMessagesHash;
+  if (changed && !imagesRemoved) throw protocolError('context changed without image protection');
+  return JSON.parse(wireJson({ version: 1, hashAlgorithm: 'typed-json-v1', initial: copy, initialMessagesHash, protectedMessagesHash,
+    protection: changed ? 'inline-image-protection' : 'unchanged' }, MAX_CONTEXT_MANIFEST_BYTES, 'context manifest').text) as Record<string, unknown>;
 }
 
 // Neither kind of control command may be retried after losing its IPC response.
@@ -187,9 +337,24 @@ function providerResult(value: unknown, stage: string): ChatProviderResult {
   };
 }
 
+/** Same bounded identity derivation as Native provider_id, including long roots. */
+function nativeProviderId(root: string, round: number) {
+  if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(root) || root.includes('.dsh-r')) throw protocolError('invalid provider retry root');
+  if (round === 1) return root;
+  return scopedProviderId(root, `.dsh-r${round}`);
+}
+
+function scopedProviderId(root: string, suffix: string) {
+  if (root.length + suffix.length <= 128) return root + suffix;
+  const digest = new ContextSha256(); digest.update(encoder.encode(root));
+  const hash = digest.finish();
+  return `${root.slice(0, 128 - 1 - hash.length - suffix.length)}~${hash}${suffix}`;
+}
+
 /** Only a native round receipt can authorize a product tool. Worker requests and the invoke return cannot. */
 class RoundReceipts {
-  private readonly rounds: ChatProviderResult[] = [];
+  // An explicit empty slot is a durable Native unknown closeout, never a model receipt.
+  private readonly rounds: Array<ChatProviderResult | undefined> = [];
   private readonly providerIds = new Set<string>();
   private readonly calls = new Map<string, DshToolCall>();
   private readonly claimed = new Set<string>();
@@ -198,6 +363,8 @@ class RoundReceipts {
   private localDone = false;
   private readonly continuedRounds = new Set<number>();
   private appliedSteeringRound = 0;
+  private providerRetries = 0;
+  private readonly retryTaskIds = new Set<string>();
 
   noteSteering(round: number) {
     if (round === this.appliedSteeringRound) throw protocolError('duplicate steering receipt');
@@ -221,6 +388,34 @@ class RoundReceipts {
 
   get nextRound() { return this.rounds.length + 1; }
 
+  checkProviderRetryBoundary() {
+    const previous = this.rounds[this.rounds.length - 1];
+    if (this.finishReply || this.terminal || previous?.toolCalls.some(call => !this.sent.has(call.id))) {
+      throw protocolError('invalid provider retry before prior settlement');
+    }
+  }
+
+  checkProviderRetry(round: unknown, retry: unknown) {
+    this.checkProviderRetryBoundary();
+    if (round !== this.nextRound || !record(retry)
+      || Object.keys(retry).length !== 6
+      || !['source', 'code', 'providerRequestId', 'taskId', 'queries', 'retry'].every(key => Object.prototype.hasOwnProperty.call(retry, key))
+      || retry.source !== 'dsh-native' || retry.code !== 'UPSTREAM_RESULT_UNKNOWN'
+      || retry.providerRequestId !== nativeProviderId(this.requestId, this.nextRound)
+      || !id(retry.taskId) || encoder.encode(retry.taskId).length > 256 || this.retryTaskIds.has(retry.taskId)
+      || retry.queries !== 6 || retry.retry !== this.providerRetries + 1 || this.providerRetries >= 5) {
+      throw protocolError('invalid provider retry');
+    }
+  }
+
+  acceptProviderRetry(round: number, retry: unknown) {
+    this.checkProviderRetry(round, retry);
+    this.providerIds.add(nativeProviderId(this.requestId, round));
+    this.retryTaskIds.add((retry as Record<string, unknown>).taskId as string);
+    this.providerRetries++;
+    this.rounds.push(undefined);
+  }
+
   accept(round: number, value: unknown, continuing: boolean) {
     const result = providerResult(value, `第 ${round} 轮模型回执`);
     const existing = this.rounds[round - 1];
@@ -242,6 +437,8 @@ class RoundReceipts {
     }
     this.rounds.push(result);
     this.providerIds.add(result.requestId);
+    this.providerRetries = 0;
+    this.retryTaskIds.clear();
     return result;
   }
 
@@ -273,7 +470,7 @@ class RoundReceipts {
     if (this.claimed.has(call.callId)) return; // Never replay an effect or retry a possibly accepted reply.
     if (round !== this.rounds.length) throw protocolError('stale tool round');
     if (this.isToolEnabled && !this.isToolEnabled(call.name)) throw protocolError('会话权限已更改，工具调用已停止。');
-    if (call.name === 'finish_task' && this.rounds[round - 1].toolCalls.some(c => c.id !== call.callId && !this.sent.has(c.id))) {
+    if (call.name === 'finish_task' && this.rounds[round - 1]?.toolCalls.some(c => c.id !== call.callId && !this.sent.has(c.id))) {
       throw protocolError('finish_task before preceding tool replies');
     }
     this.claimed.add(call.callId);
@@ -281,8 +478,10 @@ class RoundReceipts {
   }
 
   dispatch(round: number, callId: string, output: unknown, isError: boolean) {
+    const result = this.rounds[round - 1];
+    if (!result) throw protocolError('tool dispatch has no accepted round');
     this.sent.add(callId);
-    const { requestId, toolCalls } = this.rounds[round - 1];
+    const { requestId, toolCalls } = result;
     const last = toolCalls[toolCalls.length - 1];
     if (last.name === 'finish_task' && last.id === callId && !isError) {
       if (!finishSummary(output)) throw protocolError('invalid finish_task output');
@@ -310,8 +509,9 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, preservePreparedMessages, signal, onRound, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, expectedContextAccountKey, planning, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
   if (signal?.aborted) throw abortError();
+  if (expectedContextAccountKey !== undefined && !/^[a-f0-9]{64}$/.test(expectedContextAccountKey)) throw protocolError('invalid context account binding');
   const { requestId, model, tools, usageContext, toolChoice, reasoningEffort } = request;
   const toolFree = usageContext === 'canvas_text_agent' || usageContext === 'prompt_optimization';
   if (!id(conversationId) || !id(requestId) || (!toolFree && usageContext !== 'chat' && usageContext !== 'system_internal')) throw protocolError('invalid turn scope');
@@ -324,10 +524,13 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
     throw protocolError('invalid tool count：' + (toolFree ? '此请求需要使用无工具模式。' : '单次请求最多可提交 100 项工具定义。'));
   }
   if (activeRequests.has(requestId)) throw protocolError('request is already active');
-  const messages = usageContext === 'canvas_text_agent' && preservePreparedMessages === true
-    ? request.messages : protectChatProviderRequest(request).messages;
+  const protectedRequest = usageContext === 'canvas_text_agent' && preservePreparedMessages === true
+    ? { messages: request.messages, stats: { removedInlineImages: 0 } } : protectChatProviderRequest(request);
+  const messages = protectedRequest.messages;
   const payload: DshTurnRequest = JSON.parse(wireJson({ requestId, model, messages, tools, usageContext,
     stream: request.stream !== false, toolChoice, reasoningEffort }, MAX_REQUEST_BYTES, 'request').text);
+  const provenance = contextManifest === undefined ? undefined
+    : contextProvenance(contextManifest, request.messages, payload.messages, protectedRequest.stats.removedInlineImages > 0);
   const offered = new Set<string>();
   for (const tool of payload.tools) {
     if (!record(tool) || tool.type !== 'function' || !record(tool.function) || !id(tool.function.name)
@@ -349,6 +552,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
   const receipts = new RoundReceipts(requestId, offered, isToolEnabled);
   const grantedLocalCalls = new Map<string, DshToolCall>();
   const childCallIds = new Set<string>();
+  const childSteps = new Map<string, { name: string; step: number; continuing: boolean }>();
   const childProviderIds = new Set<string>();
   const events = new Channel<unknown>();
   let nativeTurn: Promise<unknown> | undefined;
@@ -358,6 +562,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       let closed = false, submitted = false, draining = false;
       let receivedBytes = 0, outputBytes = 0;
       let imageCount = 0, imageBytes = 0;
+      let documentImageCount = 0, documentImageBytes = 0;
+      let mcpImageCount = 0, mcpImageBytes = 0;
       let rhinoImageCount = 0;
       let accepting = false;
       let returned: DshTurnResult | undefined;
@@ -366,6 +572,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       const toolsStopped = new Promise<void>(done => { stopTools = done; });
       let grace: ReturnType<typeof setTimeout> | undefined;
       const queue: unknown[] = [];
+      const inFlightTools = new Map<string, Promise<void>>();
+      let activeToolCallbacks = 0;
       const abort = () => fail(abortError());
       const deadline = setTimeout(() => fail(new Error('本轮已达到 60 分钟运行上限。')), TURN_TIMEOUT_MS);
       function close() {
@@ -385,7 +593,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         if (cancel && submitted && !nativeFailure) void invoke('desktop_dsh_cancel', scope).catch(noop);
       }
       function finish() {
-        if (closed || draining) return;
+        if (closed || draining || inFlightTools.size) return;
         const terminal = receipts.terminal;
         if (nativeFailure) {
           if (terminal) fail(nativeFailure, false);
@@ -405,13 +613,79 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           resolve(terminal);
         }
       }
+      async function executeTool(call: DshToolCall, round: number) {
+          activeToolCallbacks++;
+          try {
+          const { callId, name, arguments: originalArgs } = call;
+          const reply = await Promise.race([onTool(structuredClone(call)), toolsStopped]);
+          if (closed || nativeFailure) return;
+          if (returned) throw protocolError('native completed before tool reply');
+          if (!record(reply)) throw protocolError('invalid tool reply');
+          const { output, isError, outcome, stopAfterReceipt } = reply;
+          if (outcome !== undefined && (outcome !== 'unknown' || !isError)) throw protocolError('invalid tool outcome');
+          if (typeof isError !== 'boolean') throw protocolError('invalid tool reply');
+          if (stopAfterReceipt !== undefined && (stopAfterReceipt !== 'sandbox_environment'
+            || name !== 'run_command' || !isError || outcome !== undefined)) throw protocolError('invalid stop-after-receipt');
+          const json = wireJson(output, Math.min(MAX_OUTPUT_BYTES, MAX_TURN_OUTPUT_BYTES - outputBytes), 'tool output');
+          const wireOutput: unknown = JSON.parse(json.text);
+          if (isDshDelegationTool(name) && !isError) {
+            if (!onLocalToolReceipt || !isDshLocalToolGrant(wireOutput) || reply.observationImages
+              || (dshDelegationUsesWallet(name) && !onChildRound)) throw protocolError('invalid local tool grant');
+            grantedLocalCalls.set(callId, call);
+          }
+          const images = observationImages(reply.observationImages, name, isError, wireOutput,
+            name === 'create_forma_model' || observationOperations.has(name) ? JSON.parse(originalArgs) : undefined);
+          if (images) {
+            if (viewportTools.has(name) && offered.has('rhino_assess_reference_view')) {
+              rhinoImageCount += images.length;
+              if (rhinoImageCount > MAX_RHINO_VIEWPORT_IMAGES) throw protocolError('turn exceeds observation image budget');
+            } else if (isMcpObservationTool(name)) {
+              mcpImageCount += images.length;
+              mcpImageBytes += images.reduce((size, uri) => size + uri.length, 0);
+              if (mcpImageCount > MAX_DOCUMENT_IMAGES || mcpImageBytes > MAX_DOCUMENT_IMAGE_BYTES) {
+                throw protocolError('turn exceeds MCP observation image budget');
+              }
+            } else if (observationOperations.has(name)) {
+              documentImageCount += images.length;
+              documentImageBytes += images.reduce((size, uri) => size + uri.length, 0);
+              if (documentImageCount > MAX_DOCUMENT_IMAGES || documentImageBytes > MAX_DOCUMENT_IMAGE_BYTES) {
+                throw protocolError('turn exceeds document observation image budget');
+              }
+            } else {
+              imageCount += images.length;
+              imageBytes += images.reduce((size, uri) => size + uri.length, 0);
+              const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
+              if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
+            }
+          }
+          if (closed) return;
+          outputBytes += json.bytes;
+          receipts.dispatch(round, callId, wireOutput, isError);
+          const handoff = invoke('desktop_dsh_tool_result', { ...scope, round, callId, output: wireOutput, isError,
+            ...(images && { observationImages: images }), ...(outcome && { outcome }), ...(stopAfterReceipt && { stopAfterReceipt }) });
+          if (await waitForLocalIpc(Promise.race([handoff, toolsStopped])) === timedOut) {
+            throw protocolError('tool reply timed out; outcome unknown, not retried');
+          }
+          } finally { activeToolCallbacks--; }
+      }
+      function checkProviderRetry(frame: Record<string, unknown>) {
+        if (Object.keys(frame).some(key => !['type', 'requestId', 'conversationId', 'round', 'retry'].includes(key))
+          || activeToolCallbacks || inFlightTools.size || grantedLocalCalls.size) throw protocolError('invalid provider retry during tool execution');
+        receipts.checkProviderRetryBoundary();
+      }
       async function receive(frame: unknown) {
         if (!record(frame) || 'observationImages' in frame || frame.requestId !== requestId || ('conversationId' in frame && frame.conversationId !== conversationId)
           || typeof frame.round !== 'number' || !Number.isSafeInteger(frame.round) || frame.round < 1) {
           throw protocolError('invalid event scope or round');
         }
         const round = frame.round;
-        if (frame.type === 'round') {
+        if (frame.type === 'provider_retry') {
+          checkProviderRetry(frame);
+          receipts.acceptProviderRetry(round, frame.retry);
+          await onProviderRetry?.(round, nativeProviderId(requestId, round + 1));
+        } else if (frame.type === 'round') {
+          if (inFlightTools.size) await Promise.all(inFlightTools.values());
+          if (closed) return;
           if (grantedLocalCalls.size) throw protocolError('round arrived before local tool settlement');
           const continuing = frame.continueWithSteering === true;
           if ('continueWithSteering' in frame && (!continuing || !onSteering)) throw protocolError('invalid steering continuation');
@@ -447,13 +721,19 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           if (!call || call.round !== round) throw protocolError('ungranted local tool receipt');
           if (frame.type === 'child_round') {
             const team = call.name === 'delegate_team';
-            if (!onChildRound || !dshDelegationUsesWallet(call.name) || (!team && childCallIds.has(call.callId))
+            if (!onChildRound || !dshDelegationUsesWallet(call.name)
               || typeof frame.childName !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(frame.childName)) throw protocolError('invalid child round');
             const result = providerResult(frame.result, `第 ${round} 轮子任务回执`);
-            const suffix = team ? /\.dsh-r-team-[1-9][0-9]*-[1-6]$/ : /\.dsh-r-child-[1-9][0-9]*$/;
-            if (childProviderIds.has(result.requestId) || result.requestId === requestId || !suffix.test(result.requestId)) {
+            const suffix = result.requestId.match(team ? /\.dsh-r-team-[1-9][0-9]*-[1-6](?:-s([2-5]))?$/ : /\.dsh-r-child-(?:[1-9]|[12][0-9]|3[0-2])$/);
+            const key = JSON.stringify([call.callId, team ? frame.childName : '']);
+            const previous = childSteps.get(key);
+            const step = (previous?.step ?? 0) + 1;
+            if (!suffix || childProviderIds.has(result.requestId) || scopedProviderId(requestId, suffix[0]) !== result.requestId
+              || (previous && (!previous.continuing || previous.name !== frame.childName)) || step > 5
+              || (team && Number(suffix[1] ?? '1') !== step)) {
               throw protocolError('unexpected or reused child provider receipt ID');
             }
+            childSteps.set(key, { name: frame.childName, step, continuing: result.toolCalls.length > 0 });
             childCallIds.add(call.callId);
             childProviderIds.add(result.requestId);
             accepting = true;
@@ -473,45 +753,32 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         } else if (frame.type === 'local_done') {
           if (Object.keys(frame).some(k => !['type', 'requestId', 'conversationId', 'round', 'summary'].includes(k))) throw protocolError('invalid local_done');
           receipts.confirmLocalDone(round, frame.summary);
+        } else if (frame.type === 'tool_skipped') {
+          if (frame.reason !== 'prior_unknown' && frame.reason !== 'resource_blocked') throw protocolError('invalid skipped tool');
+          const call = receipts.claim(round, frame);
+          if (!call) return;
+          const output = { notDispatched: true, reason: frame.reason };
+          await onSkippedTool?.(structuredClone(call), frame.reason);
+          receipts.dispatch(round, call.callId, output, true);
         } else if (frame.type === 'tool') {
           if (nativeFailure) return; // Only already-settled receipts can be drained after native failure.
           const call = receipts.claim(round, frame);
           if (!call) return;
           if (returned) throw protocolError('tool request after native completion');
-          const { callId, name, arguments: originalArgs } = call;
-          const reply = await Promise.race([onTool(call), toolsStopped]);
-          if (closed || nativeFailure) return;
-          if (returned) throw protocolError('native completed before tool reply');
-          if (!record(reply)) throw protocolError('invalid tool reply');
-          const { output, isError } = reply;
-          if (typeof isError !== 'boolean') throw protocolError('invalid tool reply');
-          const json = wireJson(output, Math.min(MAX_OUTPUT_BYTES, MAX_TURN_OUTPUT_BYTES - outputBytes), 'tool output');
-          const wireOutput: unknown = JSON.parse(json.text);
-          if (isDshDelegationTool(name) && !isError) {
-            if (!onLocalToolReceipt || !isDshLocalToolGrant(wireOutput) || reply.observationImages
-              || (dshDelegationUsesWallet(name) && !onChildRound)) throw protocolError('invalid local tool grant');
-            grantedLocalCalls.set(callId, call);
-          }
-          const images = observationImages(reply.observationImages, name, isError, wireOutput,
-            name === 'create_forma_model' ? JSON.parse(originalArgs) : undefined);
-          if (images) {
-            if (viewportTools.has(name) && offered.has('rhino_assess_reference_view')) {
-              rhinoImageCount += images.length;
-              if (rhinoImageCount > MAX_RHINO_VIEWPORT_IMAGES) throw protocolError('turn exceeds observation image budget');
-            } else {
-              imageCount += images.length;
-              imageBytes += images.reduce((size, uri) => size + uri.length, 0);
-              const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
-              if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
-            }
-          }
-          if (closed) return;
-          outputBytes += json.bytes;
-          receipts.dispatch(round, callId, wireOutput, isError);
-          const handoff = invoke('desktop_dsh_tool_result', { ...scope, round, callId, output: wireOutput, isError,
-            ...(images && { observationImages: images }) });
-          if (await waitForLocalIpc(Promise.race([handoff, toolsStopped])) === timedOut) {
-            throw protocolError('tool reply timed out; outcome unknown, not retried');
+          if ('parallel' in frame && typeof frame.parallel !== 'boolean') throw protocolError('invalid tool concurrency');
+          if (frame.parallel === true) {
+            if (!isParallelDshRead(call.name)) throw protocolError('unapproved concurrent tool');
+            // Native can receive a reply and grant the next read before that reply IPC's
+            // promise resolves here. Wait for capacity instead of rejecting a valid grant.
+            if (inFlightTools.size >= maxParallelDshReads) await Promise.race(inFlightTools.values());
+            if (closed) return;
+            const running = executeTool(call, round).catch(error => fail(error)).finally(() => {
+              inFlightTools.delete(call.callId); finish();
+            });
+            inFlightTools.set(call.callId, running);
+          } else {
+            if (inFlightTools.size) await Promise.all(inFlightTools.values());
+            if (!closed) await executeTool(call, round);
           }
         } else throw protocolError('unknown event type');
       }
@@ -539,6 +806,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           const packet: unknown = JSON.parse(frame.text);
           // A forged early marker must not become valid while waiting behind an async tool callback.
           if (record(packet) && packet.type === 'local_done') receipts.checkLocalDone(packet.round, packet.summary);
+          if (record(packet) && packet.type === 'provider_retry') checkProviderRetry(packet);
           queue.push(packet);
           if (!draining) void drain();
         } catch (error) { fail(error); }
@@ -547,7 +815,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       if (typeof window !== 'undefined') window.addEventListener('pagehide', abort, { once: true });
       if (signal?.aborted) return abort();
       submitted = true;
-      nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }) });
+      nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }),
+        ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(provenance && { contextManifest: provenance }) });
       void nativeTurn.then(value => {
         if (closed) return;
         returned = receipts.readReturn(JSON.parse(wireJson(value, MAX_RECEIPT_BYTES, 'final result').text));

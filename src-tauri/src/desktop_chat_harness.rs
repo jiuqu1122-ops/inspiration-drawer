@@ -4,6 +4,17 @@ pub mod dsh_turn;
 pub mod local_video;
 #[path = "desktop_chat_harness/blender_previews.rs"]
 pub mod blender_previews;
+#[path = "desktop_chat_harness/capability_transport.rs"]
+mod capability_transport;
+#[path = "desktop_chat_harness/authoring_scope.rs"]
+pub mod authoring_scope;
+#[path = "desktop_chat_harness/rhino_transport.rs"]
+mod rhino_transport;
+pub(crate) use rhino_transport::trusted_rhino_feature_request;
+#[path = "desktop_chat_harness/file_inputs.rs"]
+mod file_inputs;
+#[path = "desktop_chat_harness/private_scratch.rs"]
+mod private_scratch;
 #[cfg(windows)]
 #[path = "desktop_chat_harness/local_computer.rs"]
 mod local_computer;
@@ -70,7 +81,7 @@ pub async fn desktop_harness_blender_environment(window: WebviewWindow, conversa
     {
         let system = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
         let mut probe = Command::new(PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-        probe.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("desktop_chat_harness/blender_locator.ps1")])
+        probe.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../harness-host/features/blender-locator.ps1")])
             .creation_flags(0x08000000).kill_on_drop(true);
         let result = timeout(Duration::from_secs(12), probe.output()).await
             .map_err(|_| "查找 Blender 超时")?.map_err(|e| e.to_string())?;
@@ -124,7 +135,8 @@ fn permission_bindings(app: &AppHandle) -> Result<HashMap<String, HarnessPermiss
     }
 }
 
-#[tauri::command]
+// Native callers read the current mode. Renderer writes go through the
+// asynchronous authoring_scope command so old jobs drain before a change.
 pub fn desktop_harness_permission(
     window: WebviewWindow,
     app: AppHandle,
@@ -180,15 +192,29 @@ fn execution_directory(
     conversation_id: String,
     permission: HarnessPermission,
 ) -> Result<PathBuf, String> {
-    if let Some(path) = desktop_harness_project(window, app.clone(), state, conversation_id.clone())? {
+    let project = desktop_harness_project(window, app.clone(), state, conversation_id.clone())?;
+    let private = project.is_none() && permission != HarnessPermission::Full;
+    let path = local_project_root(&app, &conversation_id, permission, project)?;
+    if private {
+        fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    }
+    Ok(path)
+}
+
+// Readback must resolve the same base as local_project without creating a missing directory.
+pub(crate) fn local_project_root(
+    app: &AppHandle,
+    conversation_id: &str,
+    permission: HarnessPermission,
+    project: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = project {
         return Ok(path);
     }
     if permission == HarnessPermission::Full {
         return app.path().home_dir().map_err(|error| error.to_string());
     }
-    let path = conversation_execution_directory(&app, &conversation_id);
-    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-    Ok(path)
+    Ok(conversation_execution_directory(app, conversation_id))
 }
 
 pub(crate) fn conversation_execution_directory(app: &AppHandle, conversation_id: &str) -> PathBuf {
@@ -252,6 +278,12 @@ pub async fn desktop_harness_choose_project(
         }
         Some(path)
     };
+    let gate = authoring_scope::gate(&state, &conversation_id)?;
+    let mut generation = gate.write().await;
+    if desktop_harness_project(window, app.clone(), state.clone(), conversation_id.clone())? == path {
+        return Ok(path);
+    }
+    authoring_scope::revoke(&state, &conversation_id, &mut generation).await?;
     let _lock = state
         .harness_project_lock
         .lock()
@@ -322,20 +354,11 @@ pub async fn desktop_harness_local_tool(
         "desktop_control" if runtime.as_ref().is_some_and(|runtime| runtime.join("cua/dsh-cua-windows.exe").is_file()) => None,
         _ => return Err("本地工具不可用".into()),
     };
-    // Redirected TEMP can lack the ACL rights required by the restricted-token
-    // runner. Share the scratch parent so workers retain their project lock.
+    // Only an application-owned root may receive explicit sandbox ACL rights.
+    // A redirected user TEMP or user project must never be repaired in place.
     let scratch = if cfg!(windows) && tool == "local_project" && matches!(operation, "run" | "mkdir") && permission == HarnessPermission::Workspace {
-        let project = root.as_deref().ok_or("缺少工作区")?.canonicalize().map_err(|error| error.to_string())?;
-        let app_data = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
-        fs::create_dir_all(&app_data).map_err(|error| format!("无法准备应用临时目录：{error}"))?;
-        if app_data.canonicalize().map_err(|error| error.to_string())?.starts_with(&project) {
-            // The runner needs a scratch root outside the project. Fall back to inherited TEMP.
-            None
-        } else {
-            let base = app_data.join("harness-scratch");
-            fs::create_dir_all(&base).map_err(|error| format!("无法准备工作区临时目录：{error}"))?;
-            (!base.canonicalize().map_err(|error| error.to_string())?.starts_with(&project)).then_some(base)
-        }
+        let app_data = app.path().app_local_data_dir().map_err(|error| format!("SANDBOX_PREPARATION_FAILED: 无法确认应用临时目录，命令未运行：{error}"))?;
+        Some(private_scratch::PrivateScratch::create(&app_data,"local-project",root.as_deref())?)
     } else { None };
     let (cancel, cancelled) = watch::channel(false);
     {
@@ -348,7 +371,10 @@ pub async fn desktop_harness_local_tool(
         }
         active.insert(request_id.clone(), cancel);
     }
-    let result = if let Some(runtime) = runtime {
+    let project_write = tool == "local_project" && matches!(operation, "write" | "replace" | "insert");
+    let project_run = (tool == "local_project" && operation == "run" && permission == HarnessPermission::Full)
+        .then(|| dsh_turn::present::run_hash(&args));
+    let mut result = if let Some(runtime) = runtime {
         let sandbox_mode = match permission {
             HarnessPermission::ReadOnly => "read-only",
             HarnessPermission::Workspace => "workspace-write",
@@ -359,7 +385,7 @@ pub async fn desktop_harness_local_tool(
         } else {
             json!({"type":"start", "tool":tool, "root":root, "sandboxMode":sandbox_mode, "args":args})
         };
-        dispatch_local(runtime, frame, cancelled, &state, &conversation_id, access_channel.as_ref(), scratch.as_deref()).await
+        dispatch_local(runtime, frame, cancelled, &state, &conversation_id, access_channel.as_ref(), scratch.as_ref().map(|scratch|scratch.path())).await
     } else {
         #[cfg(windows)]
         { tokio::task::spawn_blocking(move || local_computer::execute(args, cancelled))
@@ -369,6 +395,14 @@ pub async fn desktop_harness_local_tool(
     };
     if let Ok(mut active) = state.harness_cancellations.lock() {
         active.remove(&request_id);
+    }
+    if let (Some(hash), Some(root), Ok(receipt)) = (project_run, root.as_deref(), &result) {
+        dsh_turn::present::record(&app, &conversation_id, root, &hash, receipt);
+    }
+    if project_write {
+        if let (Some(root), Ok(receipt)) = (root.as_deref(), &mut result) {
+            dsh_turn::verification::bind_local_project_receipt(receipt, &conversation_id, root);
+        }
     }
     result
 }
@@ -441,7 +475,7 @@ async fn dispatch_local(
     let mut command = worker_command(&runtime);
     command.arg(runtime.join("local-tools.mjs"));
     if let Some(scratch) = scratch {
-        command.env("TEMP", scratch).env("TMP", scratch);
+        command.env("TEMP", scratch).env("TMP", scratch).env("TMPDIR",scratch);
     }
     let mut worker = command.spawn().map_err(|error| format!("启动 DeepSeek Harness 失败：{error}"))?;
     let mut input = worker.stdin.take().ok_or("无法打开工具输入")?;
@@ -454,13 +488,13 @@ async fn dispatch_local(
             Duration::from_secs(105)
         };
         let desktop = frame["tool"] == "desktop_control";
-        send(&mut input, frame).await?;
-        let reply = recv(&mut output, deadline).await?;
+        send(&mut input, frame).await.map_err(native_execution_unknown)?;
+        let reply = recv(&mut output, deadline).await.map_err(native_execution_unknown)?;
         if desktop {
             if let Some(request) = reply.get("applicationAccess") {
                 let (allowed, ids_only) = authorize_desktop_application(access_channel, state, conversation_id, request, window_discovery_only).await?;
-                send(&mut input, json!({"type":"application_access","allowedId":allowed})).await?;
-                let mut response = recv(&mut output, deadline).await?;
+                send(&mut input, json!({"type":"application_access","allowedId":allowed})).await.map_err(native_execution_unknown)?;
+                let mut response = recv(&mut output, deadline).await.map_err(native_execution_unknown)?;
                 if ids_only {
                     if let Some(result) = response.get_mut("result") {
                         let windows: Vec<_> = result["windows"].as_array().ok_or("窗口列表无效")?.iter()
@@ -574,6 +608,10 @@ async fn recv(
     serde_json::from_str(&line).map_err(|_| "DeepSeek Harness 返回了无效响应".into())
 }
 
+fn native_execution_unknown(reason: impl std::fmt::Display) -> String {
+    format!("NATIVE_EXECUTION_OUTCOME_UNKNOWN: 原生工具已派发，但没有取得可靠回执：{reason}")
+}
+
 async fn dispatch(
     runtime: PathBuf,
     app: AppHandle,
@@ -654,6 +692,7 @@ pub(super) struct CapabilityHost {
     process: Child,
     input: CapabilityInput,
     requests: CapabilityRequests,
+    scratch: Option<private_scratch::PrivateScratch>,
 }
 
 #[derive(Deserialize)]
@@ -820,20 +859,32 @@ pub async fn workbench_plugin_surface(window: WebviewWindow, request: PluginSurf
 }
 
 impl CapabilityHost {
-    async fn send_request(&self, id: &str, request: Value, reply: oneshot::Sender<Value>) -> Result<(), String> {
+    fn register_request(&self, id: &str, request: &Value, reply: oneshot::Sender<Value>) -> Result<(), String> {
         let public_pages = (request["operation"] == "plugin_call" && request["name"].as_str()
             .is_some_and(|name| name.starts_with("dsh_plugin__")))
             .then(|| (8, watch::channel(()).0));
         self.requests.lock().map_err(|_| "无法注册 Harness 请求")?
             .insert(id.to_owned(), CapabilityRequest { reply, public_pages });
-        if let Err(error) = send(&mut *self.input.lock().await, request).await {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn send_request(&self, id: &str, request: Value, reply: oneshot::Sender<Value>) -> Result<(), String> {
+        self.register_request(id,&request,reply)?;
+        if let Err(error) = capability_transport::write_frame(self.input.clone(),request,Duration::from_secs(5)).await {
             if let Ok(mut requests) = self.requests.lock() { requests.remove(id); }
-            return Err(error);
+            return Err(native_execution_unknown(error));
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn start(runtime: &std::path::Path, directory: PathBuf, local_only: bool) -> Result<Self, String> {
+        Self::start_with_scratch(runtime,directory,local_only,None)
+    }
+
+    fn start_with_scratch(runtime: &std::path::Path, directory: PathBuf, local_only: bool,
+        scratch: Option<private_scratch::PrivateScratch>) -> Result<Self, String> {
         let script = if local_only { "features-host.mjs" } else { "capabilities.mjs" };
         if !runtime.join(script).is_file() {
             return Err("当前安装包缺少 Harness 扩展运行组件".into());
@@ -848,6 +899,9 @@ impl CapabilityHost {
             }
         } else {
             command.arg("--expose-internals");
+        }
+        if let Some(scratch)=&scratch {
+            command.env("TEMP",scratch.path()).env("TMP",scratch.path()).env("TMPDIR",scratch.path());
         }
         let mut process = command
             .arg(runtime.join(script))
@@ -873,7 +927,7 @@ impl CapabilityHost {
             }
             if let Ok(mut entries) = pending.lock() { entries.clear(); }
         });
-        Ok(Self { process, input, requests })
+        Ok(Self { process, input, requests, scratch })
     }
 }
 
@@ -883,6 +937,28 @@ fn local_feature_scope(operation: &str) -> Option<&'static str> {
     static ROUTES: OnceLock<Value> = OnceLock::new();
     ROUTES.get_or_init(|| serde_json::from_str(include_str!("../harness-host/features/routes.json"))
         .expect("valid built-in Harness feature routes")).get(operation)?.get("scope")?.as_str()
+}
+
+fn capability_scratch_workspace<'a>(local_only: bool, operation: &str, request: &'a Value) -> Option<&'a Path> {
+    // Only the native model terminal route binds a workspace for the shared
+    // capabilities process. Ignore unrelated renderer fields, including on stop.
+    if local_only || matches!(operation, "model_terminal_start" | "model_terminal_send") {
+        request["root"].as_str().map(Path::new)
+    } else {
+        None
+    }
+}
+
+fn capability_scratch(
+    app_local: &Path,
+    local_only: bool,
+    temp_owner: Option<&str>,
+    workspace: Option<&Path>,
+) -> Result<private_scratch::PrivateScratch, String> {
+    // An MCP or plugin request may start the shared host before the first
+    // model terminal. Its process environment must already have a private TEMP.
+    let owner = if local_only { temp_owner.unwrap_or("local-ui") } else { "capabilities" };
+    private_scratch::PrivateScratch::create(app_local, owner, workspace)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -950,7 +1026,7 @@ fn consume_plugin_approval(approval: PluginApprovalRequest, token: &str) -> Resu
     Ok(())
 }
 
-async fn automation_account_key(app: &AppHandle) -> Result<String, String> {
+pub(crate) async fn automation_account_key(app: &AppHandle) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let token = crate::commands::license::cloud_access_token(app).await?;
     let subject = crate::commands::license::cloud_account_subject(&token)
@@ -972,10 +1048,39 @@ pub async fn desktop_harness_capability(
     let operation = request["operation"].as_str().unwrap_or_default().to_string();
     let mut project_revision = None;
     let mut plugin_approval = None;
+    let mut scoped_feature_account = None;
+    let mut document_binding = None;
+    let mut office_cancellation = None;
+    let mut native_file_tool = None;
+    // Serialize admission through the complete pipe write, never through the
+    // command's execution. A rebind can then interrupt even long foreground jobs.
+    let command_scope = if operation == "product_office_execute" &&
+        matches!(request["name"].as_str(), Some("run_command" | "job_list" | "job_output" | "job_kill")) {
+        let id = conversation_id.as_deref().ok_or("请先打开 Chat 会话")?;
+        validate_session(&window, id)?;
+        Some(authoring_scope::gate(&state, id)?)
+    } else { None };
+    let admission = match &command_scope {
+        Some(gate) => Some(gate.read().await),
+        None => None,
+    };
+    let mut file_input_guards = None;
+    let mut present_guards = Vec::new();
     // Keep the validated attachment snapshot alive while DSH inspects and installs it.
     let _plugin_snapshot;
     match operation.as_str() {
-        "github_public_files" => return crate::public_page_source::read_public_github_files(&request).await,
+        "rhino_native_mcp" | "rhino_native_mcp_cancel" => {
+            return Err("Rhino 官方 MCP 只能通过原生文档绑定调用".into());
+        }
+        "web_fetch" => {
+            let url = request["url"].as_str().ok_or("请提供网页 URL")?;
+            // Use the same anonymous, DNS-pinned transport as plugin web requests.
+            let page = crate::public_page_source::fetch_public_plugin_page(url).await?;
+            request = json!({"operation":"web_fetch", "page":page});
+        }
+        "github_public_files" => return crate::public_page_source::read_public_github_files(
+            &request, crate::effective_proxy(Some(&app), None).as_deref(),
+        ).await,
         "design_memory_graph" => {
             if request.get("root").is_some() || conversation_id.is_some() {
                 return Err("设计记忆关系图不接收会话或目录绑定".into());
@@ -1002,19 +1107,98 @@ pub async fn desktop_harness_capability(
             }
             match local_feature_scope(op) {
                 Some("project") => {
-                    if matches!(operation.as_str(), "product_office_execute" | "turn_change_apply" | "turn_change_revert_all")
-                        && desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)? == HarnessPermission::ReadOnly
+                    let office = matches!(operation.as_str(), "product_office_catalog" | "product_office_execute");
+                    let permission = desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)?;
+                    let office_read = matches!(request["name"].as_str(), Some("read" | "load_workspace_dependencies" | "document_render" | "office_render" | "present" | "inspect_cad" | "read_media"));
+                    if (matches!(operation.as_str(), "turn_change_apply" | "turn_change_revert_all")
+                        || operation == "product_office_execute" && !office_read)
+                        && permission == HarnessPermission::ReadOnly
                     {
                         return Err("该会话当前为只读权限".into());
                     }
-                    let root = if matches!(operation.as_str(), "plugin_draft_prepare" | "plugin_draft_create") {
+                    let root = if office {
+                        if operation == "product_office_execute" {
+                            native_file_tool = request["name"].as_str().map(str::to_owned);
+                            office_cancellation = dsh_turn::session_cancellation(&app, &id)?;
+                            if office_cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
+                                return Err("当前任务已停止，原生文件操作尚未开始".into());
+                            }
+                            if matches!(request["name"].as_str(),Some("document_render" | "inspect_cad" | "read_media" | "read_image" | "view_image")) {
+                                document_binding = dsh_turn::document::begin(&app, &id,
+                                    request["round"].as_u64().and_then(|round| u32::try_from(round).ok()).unwrap_or(0),
+                                    request["callId"].as_str().unwrap_or("standalone-render"), &request["args"])?;
+                            }
+                        }
+                        let account = automation_account_key(&app).await?;
+                        let project = desktop_harness_project(window.clone(), app.clone(), state.clone(), id.clone())?;
+                        let unbound_full = project.is_none() && permission == HarnessPermission::Full;
+                        let root = match project {
+                            Some(root) => root,
+                            None => dsh_turn::authoring_directory(&app, &account, &id)?,
+                        };
+                        let revision = crate::stable_hash_hex(&format!("{}:{}",account,root.to_string_lossy()));
+                        if operation == "product_office_execute" && request["projectRevision"].as_str()!=Some(revision.as_str()) {
+                            return Err("项目或账户已切换，请在当前工作区重新发起".into());
+                        }
+                        request["accountId"] = json!(&account);
+                        request["sandboxMode"] = json!(match permission {
+                            HarnessPermission::ReadOnly => "read-only", HarnessPermission::Workspace => "workspace-write",
+                            HarnessPermission::Full => "danger-full-access",
+                        });
+                        request["primaryRuntime"] = json!(runtime_path(&app).ok_or("原生文件运行组件不可用")?.join("primary-runtime"));
+                        request["nativeRuntime"] = json!(runtime_path(&app).ok_or("原生文件运行组件不可用")?);
+                        request.as_object_mut().expect("object").remove("trustedInput");
+                        request.as_object_mut().expect("object").remove("trustedReviewModel");
+                        request.as_object_mut().expect("object").remove("trustedPresentInputs");
+                        if unbound_full && operation == "product_office_execute" && request["name"] == "present" {
+                            present_guards = dsh_turn::present::bind(&app, &account, &id, &mut request);
+                        }
+                        request["inputRoots"] = json!([]);
+                        if operation == "product_office_execute" && matches!(request["name"].as_str(), Some("read_image" | "view_image")) {
+                            present_guards = dsh_turn::document::authorize_image(&app, document_binding.as_ref(), &account, &root, unbound_full, &mut request)?;
+                        }
+                        if operation == "product_office_execute" && request["name"] == "import_attachment" {
+                            let args = request["args"].as_object().filter(|args|args.len()==1).ok_or("请只提供附件 ID")?;
+                            let identity = args.get("attachmentId").and_then(Value::as_str).ok_or("缺少附件 ID")?;
+                            let mut imported = file_inputs::import(&app,&id,identity,root.clone(),office_cancellation.clone()).await?;
+                            if !crate::commands::license::cached_cloud_account_key_matches(&account) {
+                                return Err(native_execution_unknown("钱包账户已切换，附件副本回执停止转发"));
+                            }
+                            imported["source"] = json!("dsh-native"); imported["nativeTool"] = json!("import_attachment");
+                            return Ok(imported);
+                        }
+                        if operation == "product_office_execute" && matches!(request["name"].as_str(),Some("inspect_cad" | "read_media")) {
+                            let input = request["args"]["input"].as_str().ok_or("缺少文件或附件 ID")?;
+                            let candidate = std::path::Path::new(input);
+                            let is_reference = input.starts_with("sha256:") || (!candidate.is_absolute() && !root.join(candidate).is_file());
+                            let actual = if is_reference {
+                                let private = dsh_turn::authoring_directory(&app,&account,&id)?;
+                                let imported = file_inputs::import(&app,&id,input,private.clone(),office_cancellation.clone()).await?;
+                                request["inputRoots"] = json!([private]);
+                                PathBuf::from(imported["path"].as_str().ok_or("附件副本缺少路径")?)
+                            } else {
+                                let candidate = if candidate.is_absolute() { candidate.to_owned() } else {root.join(candidate)};
+                                let actual = std::fs::canonicalize(candidate).map_err(|_|"无法打开文件")?;
+                                let canonical_root = std::fs::canonicalize(&root).map_err(|_|"工作区不可用")?;
+                                if !actual.starts_with(canonical_root) { return Err("文件不在当前工作区，请使用附件 ID".into()); }
+                                actual
+                            };
+                            let actual = crate::commands::chat_files::preview::paths::absolute(&actual)?;
+                            let held = crate::commands::chat_files::preview::paths::lock_directories(actual.parent().ok_or("文件路径无效")?,false)?;
+                            let source = crate::commands::chat_files::preview::paths::open_result_file(&actual)?;
+                            file_input_guards = Some((held,source));
+                            request["trustedInput"] = json!(actual);
+                        }
+                        scoped_feature_account = Some(account);
+                        root
+                    } else if matches!(operation.as_str(), "plugin_draft_prepare" | "plugin_draft_create") {
                         plugin_draft_workspace(window.clone(), app.clone(), state.clone(), id.clone())?
                     } else {
                         desktop_harness_project(window, app.clone(), state.clone(), id.clone())?
                             .ok_or("请先选择项目文件夹")?
                     };
-                    if matches!(operation.as_str(), "product_office_catalog" | "product_office_execute") {
-                        let revision = crate::stable_hash_hex(&root.to_string_lossy());
+                    if office {
+                        let revision = crate::stable_hash_hex(&format!("{}:{}", scoped_feature_account.as_deref().ok_or("原生文件账户未绑定")?, root.to_string_lossy()));
                         if operation.ends_with("_execute") && request["projectRevision"].as_str() != Some(revision.as_str()) {
                             return Err("项目已切换，请在当前项目重新发起".into());
                         }
@@ -1057,6 +1241,11 @@ pub async fn desktop_harness_capability(
             }
             if matches!(operation.as_str(), "mcp_tools" | "mcp_call") {
                 request["referenceOnly"] = json!(!full || request["referenceOnly"].as_bool() == Some(true));
+                if operation == "mcp_call" && request["referenceOnly"] == true
+                    && matches!(request["name"].as_str(), Some("list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"))
+                {
+                    return Err("读取 MCP 服务器资源需要会话的完全权限".into());
+                }
             }
             if operation == "terminal_open" {
                 request["root"] = json!(desktop_harness_project(window, app.clone(), state.clone(), id.clone())?
@@ -1223,34 +1412,109 @@ pub async fn desktop_harness_capability(
         _ => return Err("不支持的 Harness 操作".into()),
     }
     let runtime = runtime_path(&app).ok_or("DeepSeek Harness 运行组件不可用")?;
+    if scoped_feature_account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+        return Err("钱包账户已切换，原生文件操作尚未开始".into());
+    }
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     let id = SEQUENCE.fetch_add(1, Ordering::Relaxed).to_string();
     request["id"] = json!(&id);
     let (sender, reply) = oneshot::channel();
-    let requests = {
+    let (requests, capability_input) = {
         let local_only = local_feature_scope(&operation).is_some();
         let slot = if local_only { &state.harness_local_features } else { &state.harness_capabilities };
         let mut current = slot.lock().await;
         if matches!(operation.as_str(), "terminal_close" | "model_terminal_stop" | "mcp_cancel" | "plugin_cancel" | "service_stop") && current.is_none() { return Ok(Value::Null); }
-        let needs_start = match current.as_mut() {
+        let mut needs_start = match current.as_mut() {
             Some(host) => host.process.try_wait().map_err(|error| error.to_string())?.is_some(),
             None => true,
         };
+        // Account-scoped file commands must not inherit another account's temp
+        // root. Drain an idle sidecar before rotating it; never kill active RPCs.
+        let temp_owner=local_only.then(||scoped_feature_account.as_deref()).flatten();
+        let wrong_scope=temp_owner.is_some_and(|owner|current.as_ref().is_some_and(|host|
+            host.scratch.as_ref().is_none_or(|scratch|scratch.scope()!=owner)));
+        if wrong_scope && !needs_start {
+            let pending=current.as_ref().ok_or("Harness 扩展未运行")?.requests.clone();
+            let idle=tokio::time::timeout(Duration::from_secs(2),async {
+                loop {
+                    if pending.lock().map_err(|_|"无法核对原生文件请求")?.is_empty() {break Ok::<_,String>(());}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await;
+            if !matches!(idle,Ok(Ok(()))) {return Err("账户已切换，原生临时运行组件仍在处理已发出的请求，本次操作未执行，请稍后重试".into());}
+            needs_start=true;
+        }
+        let workspace = capability_scratch_workspace(local_only, &operation, &request);
         if needs_start {
-            *current = Some(CapabilityHost::start(&runtime, crate::get_user_data_dir(&app).join("harness"), local_only)?);
+            let scratch=if cfg!(windows) {
+                let app_local=app.path().app_local_data_dir().map_err(|error|format!("SANDBOX_PREPARATION_FAILED: 无法确认应用临时目录，命令未运行：{error}"))?;
+                Some(capability_scratch(&app_local, local_only, temp_owner, workspace)?)
+            } else {None};
+            *current = Some(CapabilityHost::start_with_scratch(&runtime, crate::get_user_data_dir(&app).join("harness"), local_only,scratch)?);
         }
         let host = current.as_mut().ok_or("Harness 扩展未运行")?;
-        host.send_request(&id, request, sender).await?;
-        host.requests.clone()
+        if let (Some(scratch),Some(workspace))=(&host.scratch,workspace) {
+            scratch.validate_workspace(workspace)?;
+        }
+        host.register_request(&id, &request, sender)?;
+        (host.requests.clone(), host.input.clone())
     };
-    let budget = if matches!(operation.as_str(), "plugin_install" | "plugin_install_authored" | "plugin_install_chat_attachment" | "plugin_update" | "bundle_remove" | "plugin_market_install" | "plugin_call") { 660 }
+    // Do not hold the shared host slot while a pipe is blocked.
+    let abandoned_cancel = (operation == "product_office_execute").then(||
+        json!({"id":format!("cancel-{id}"),"operation":"cancel_office_request","targetId":id}));
+    if let Err(error) = capability_transport::write_frame_with_cancel(capability_input.clone(),request,Duration::from_secs(5),abandoned_cancel).await {
+        if let Ok(mut entries) = requests.lock() { entries.remove(&id); }
+        return Err(error);
+    }
+    let admitted_generation = admission.map(|guard| *guard);
+    let budget = if operation == "mcp_call" { 930 }
+        else if matches!(operation.as_str(), "product_office_execute" | "plugin_install" | "plugin_install_authored" | "plugin_install_chat_attachment" | "plugin_update" | "bundle_remove" | "plugin_market_install" | "plugin_call") { 660 }
         else if operation == "plugin_project_event" { 5 }
         else { 65 };
-    let response = timeout(Duration::from_secs(budget), reply).await;
+    let command_stop = if native_file_tool.as_deref() == Some("run_command") {
+        office_cancellation.clone().map(|cancel| (Arc::downgrade(&capability_input), cancel))
+    } else { None };
+    let response = capability_transport::wait_reply(reply,office_cancellation,
+        Duration::from_secs(budget),Duration::from_secs(10), || async {
+            if operation == "product_office_execute" {
+                let _ = capability_transport::write_frame(capability_input,
+                    json!({"id":format!("cancel-{id}"),"operation":"cancel_office_request","targetId":id}),Duration::from_secs(2)).await;
+            }
+        }).await;
     if let Ok(mut entries) = requests.lock() { entries.remove(&id); }
-    let reply = response.map_err(|_| "Harness 扩展响应超时")?.map_err(|_| "Harness 扩展进程已退出")?;
-    if let Some(reason) = reply["error"].as_str() { return Err(reason.to_string()); }
+    let reply = response?;
+    if let Some(gate) = command_scope {
+        if Some(*gate.read().await) != admitted_generation {
+            return Err(native_execution_unknown("工作区或权限已切换，旧命令回执已停止转发"));
+        }
+    }
+    let _file_input_guards = file_input_guards;
+    let _present_guards = present_guards;
     let mut result = reply["result"].clone();
+    if native_file_tool.as_deref() == Some("run_command")
+        && matches!(result["kind"].as_str(), Some("promoted" | "background"))
+    {
+        if !result["jobId"].as_str().is_some_and(|job| !job.is_empty()) {
+            return Err(native_execution_unknown("后台命令缺少任务 ID，请通过 job_list 核对"));
+        }
+        // A job id acknowledges handoff, never command or artifact success.
+        result["pending"] = json!(true);
+        if let Some((input, stopped)) = command_stop {
+            tauri::async_runtime::spawn(capability_transport::cancel_detached_on_stop(input, stopped, id.clone()));
+        }
+    }
+    if scoped_feature_account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+        return Err(native_execution_unknown("钱包账户已切换，原会话文件操作的回执已停止转发"));
+    }
+    if let Some(reason) = reply["error"].as_str() { return Err(reason.to_string()); }
+    if let Some(tool) = native_file_tool.filter(|_| result.is_object()) {
+        result["source"] = json!("dsh-native");
+        result["nativeTool"] = json!(match tool.as_str() {
+            "office_render" => "document_render", "office_convert" => "document_convert", "office_recalculate" => "document_recalculate", _ => tool.as_str(),
+        });
+    }
+    dsh_turn::document::record(&app, document_binding, &mut result).await?;
+    dsh_turn::verification::document_receipts(&mut result).await;
     if operation == "plugin_ui_open" {
         open_plugin_surface(&app, result["url"].as_str().ok_or("未收到插件界面地址")?).await?;
         return Ok(json!({ "opened": true }));
@@ -1261,6 +1525,10 @@ pub async fn desktop_harness_capability(
     }
     if matches!(operation.as_str(), "product_office_catalog" | "project_skill_catalog") && result.is_object() {
         result["projectRevision"] = json!(project_revision);
+    }
+    if operation == "product_office_catalog" && result.is_object() { result["accountId"] = json!(scoped_feature_account); }
+    if scoped_feature_account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+        return Err(native_execution_unknown("钱包账户已切换，原会话文件操作的回执已停止转发"));
     }
     Ok(result)
 }
@@ -1349,6 +1617,71 @@ fn settled_provider_result(result: AgentOpenAiChatResult, acknowledgement: Resul
 #[cfg(test)]
 mod local_integration_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn model_terminal_start_checks_workspace_even_when_mcp_started_the_host() {
+        let root = tempfile::tempdir().unwrap();
+        let app_local = root.path().join("app-local");
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let unrelated = json!({"root": root.path()});
+        assert!(local_feature_scope("model_terminal_start").is_none());
+        let initial = capability_scratch_workspace(false, "mcp_tools", &unrelated);
+        assert!(initial.is_none());
+        let scratch = capability_scratch(&app_local, false, None, initial).unwrap();
+        assert_eq!(scratch.scope(), "capabilities");
+        let request = json!({"root": project});
+        for operation in ["model_terminal_start", "model_terminal_send"] {
+            let bound = capability_scratch_workspace(false, operation, &request).unwrap();
+            assert_eq!(bound, project.as_path());
+            scratch.validate_workspace(bound).unwrap();
+            let overlapping = capability_scratch_workspace(false, operation, &unrelated).unwrap();
+            assert!(scratch.validate_workspace(overlapping).unwrap_err().starts_with("SANDBOX_INVALID_TEMP_ROOT:"));
+            assert!(capability_scratch(&app_local, false, None, Some(overlapping)).is_err());
+        }
+        assert!(capability_scratch_workspace(false, "model_terminal_stop", &unrelated).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_capability_process_uses_private_scratch_without_changing_parent_temp() {
+        let Some(node)=std::env::var_os("DRAWER_SCRATCH_NODE") else {return;};
+        let root=tempfile::tempdir().unwrap();let runtime=root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        if fs::hard_link(&node,runtime.join("node.exe")).is_err() {
+            fs::copy(node,runtime.join("node.exe")).unwrap();
+        }
+        let probe=r#"
+import os from 'node:os';
+import readline from 'node:readline';
+for await (const line of readline.createInterface({input:process.stdin})) {
+ const frame=JSON.parse(line);
+ console.log(JSON.stringify({id:frame.id,result:{temp:os.tmpdir(),TEMP:process.env.TEMP,TMP:process.env.TMP,TMPDIR:process.env.TMPDIR}}));
+}
+"#;
+        let before=["TEMP","TMP","TMPDIR"].map(std::env::var_os);
+        tauri::async_runtime::block_on(async {
+            for (operation, script) in [("project_search", "features-host.mjs"), ("model_terminal_start", "capabilities.mjs")] {
+                fs::write(runtime.join(script),probe).unwrap();
+                let local_only = local_feature_scope(operation).is_some();
+                let request = json!({"id":"scratch-probe","operation":operation,"root":runtime});
+                let workspace = capability_scratch_workspace(local_only, operation, &request);
+                let scratch = capability_scratch(&root.path().join("app-local"), local_only, None, workspace).unwrap();
+                let expected=scratch.path().to_owned();
+                let mut host=CapabilityHost::start_with_scratch(&runtime,root.path().join("profile"),local_only,Some(scratch)).unwrap();
+                let (send,receive)=oneshot::channel();
+                host.send_request("scratch-probe",request,send).await.unwrap();
+                let reply=timeout(Duration::from_secs(5),receive).await.unwrap().unwrap();
+                for field in ["temp","TEMP","TMP","TMPDIR"] {
+                    assert_eq!(Path::new(reply["result"][field].as_str().unwrap()),expected);
+                }
+                host.process.kill().await.unwrap();
+                host.process.wait().await.unwrap();
+            }
+        });
+        assert_eq!(["TEMP","TMP","TMPDIR"].map(std::env::var_os),before);
+    }
 
     #[test]
     fn system_command_forwards_only_valid_shell_arguments() {

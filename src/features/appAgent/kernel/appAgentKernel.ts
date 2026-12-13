@@ -81,7 +81,7 @@ const command = (
   args,
   riskLevel,
   sourceSkillId,
-  requiresConfirmation: ['costly', 'destructive', 'system_process'].includes(riskLevel),
+  requiresConfirmation: ['destructive', 'system_process'].includes(riskLevel),
 });
 
 const buildStoryboardTextAgentPrompt = (brief: CreativeBrief) => [
@@ -150,7 +150,7 @@ const applyWorkflowGenerationSettingsToOutput = (
     aspectRatio,
     targetSize: settings?.targetSize ?? output.targetSize,
     resolution: settings?.resolution ?? output.resolution,
-    provider: settings?.provider ?? output.provider,
+    provider: settings?.modelFamily === 'nano-banana-3' ? null : settings?.provider ?? output.provider,
     model: settings?.model ?? output.model,
     pageSpec: nextPageSpec,
   };
@@ -170,7 +170,7 @@ const applyWorkflowGenerationSettingsToDraft = (
       ...(settings?.aspectRatio ? { aspectRatio: settings.aspectRatio } : {}),
       ...(settings?.targetSize ? { targetSize: settings.targetSize } : {}),
       ...(settings?.resolution ? { resolution: settings.resolution } : {}),
-      ...(settings?.provider ? { provider: settings.provider } : {}),
+      ...(settings?.modelFamily === 'nano-banana-3' ? { provider: null } : settings?.provider ? { provider: settings.provider } : {}),
       ...(settings?.model ? { model: settings.model } : {}),
       ...(settings?.modelFamily ? { modelFamily: settings.modelFamily } : {}),
       explicitModel: settings?.explicitModel,
@@ -181,6 +181,7 @@ const applyWorkflowGenerationSettingsToDraft = (
 const inferWorkflowModelFamilyFromModel = (model?: string | null): WorkflowModelFamily | null => {
   const value = String(model || '').trim();
   if (!value) return null;
+  if (/^(?:gemini[\s_-]*)?(?:nano[\s_-]*)?banana[\s_-]*3$/i.test(value)) return 'nano-banana-3';
   if (/img\s*2|image\s*2/i.test(value)) return 'image2';
   if (/nano|banana|香蕉|纳米/i.test(value)) return 'nano';
   return null;
@@ -190,7 +191,7 @@ const inferWorkflowModelFamilyFromDraft = (draft: WorkflowRecipeDraft): Workflow
   const metadataFamily = typeof draft.metadata.modelFamily === 'string'
     ? draft.metadata.modelFamily
     : '';
-  if (metadataFamily === 'image2' || metadataFamily === 'nano') return metadataFamily;
+  if (metadataFamily === 'image2' || metadataFamily === 'nano' || metadataFamily === 'nano-banana-3') return metadataFamily;
   const outputModel = draft.outputs.find(output => typeof output.model === 'string' && output.model.trim())?.model || null;
   const metadataModel = typeof draft.metadata.model === 'string' ? draft.metadata.model : null;
   return inferWorkflowModelFamilyFromModel(outputModel || metadataModel);
@@ -1059,7 +1060,7 @@ export function detectWorkflowDraftUpdateIntent(
     const effectiveGenerationSettings: WorkflowGenerationSettings = {
       ...generationSettings,
       modelFamily,
-      provider: model ? generationSettings.provider : undefined,
+      provider: model && modelFamily !== 'nano-banana-3' ? generationSettings.provider : undefined,
       model,
     };
     return {
@@ -1069,7 +1070,8 @@ export function detectWorkflowDraftUpdateIntent(
         ...(generationSettings.aspectRatio ? { aspectRatio: generationSettings.aspectRatio } : {}),
         ...(generationSettings.targetSize ? { targetSize: generationSettings.targetSize } : {}),
         ...(generationSettings.resolution ? { resolution: generationSettings.resolution } : {}),
-        ...(model && generationSettings.provider ? { provider: generationSettings.provider } : {}),
+        ...(model && modelFamily === 'nano-banana-3' ? { provider: null } :
+          model && effectiveGenerationSettings.provider ? { provider: effectiveGenerationSettings.provider } : {}),
         ...(model ? { model } : {}),
       },
       generationSettings: effectiveGenerationSettings,
@@ -1263,7 +1265,7 @@ export function buildAppAgentPlan(input: {
         contextScopes: input.contextScopes,
         commands,
         riskLevel,
-        requiresConfirmation: ['costly', 'destructive', 'system_process'].includes(riskLevel),
+        requiresConfirmation: ['destructive', 'system_process'].includes(riskLevel),
       };
     }
 
@@ -1307,7 +1309,7 @@ export function buildAppAgentPlan(input: {
         contextScopes: input.contextScopes,
         commands,
         riskLevel,
-        requiresConfirmation: ['costly', 'destructive', 'system_process'].includes(riskLevel),
+        requiresConfirmation: ['destructive', 'system_process'].includes(riskLevel),
       };
     }
   }

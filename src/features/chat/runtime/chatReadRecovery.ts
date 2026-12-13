@@ -19,9 +19,16 @@ export function collectReadRecovery(calls: ChatToolCall[], searchDispatched?: bo
   const documents = new Map<string, ReadDocument>();
   const sources = new Map<string, ChatSearchResultItem>();
   for (const call of calls) {
-    if (call.status !== 'completed' || !['read_chat_attachment', 'web_search'].includes(call.toolName)) continue;
+    if (call.status !== 'completed' || !['read_chat_attachment', 'web_search', 'web_fetch'].includes(call.toolName)) continue;
     const data = parseChatToolResult(call.resultJson);
     if (!record(data) || data.error) continue;
+    if (call.toolName === 'web_fetch') {
+      if (typeof data.statusCode === 'number' && data.statusCode >= 200 && data.statusCode < 300) {
+        const item = readChatSearchResultItem({ title: data.url, url: data.url, content: data.text, readStatus: 'read' });
+        if (item?.content) sources.set(item.url, item);
+      }
+      continue;
+    }
     if (call.toolName === 'web_search') {
       for (const result of Array.isArray(data.results) ? data.results : []) {
         const item = readChatSearchResultItem(result);

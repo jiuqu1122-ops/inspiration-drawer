@@ -1,0 +1,20 @@
+.chat-media-read { margin: 2px 0 8px 21px; min-width: 0; font-size: var(--workbench-meta, 11px); line-height: 1.55; }
+.chat-media-read dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1px 9px; margin: 0; }
+.chat-media-read dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.chat-media-read__times, .chat-media-read__unavailable { margin: 3px 0 0; overflow-wrap: anywhere; }
+.chat-media-read__unavailable { color: var(--chat-text-soft); }
+.chat-media-read__gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 144px), 1fr)); gap: 6px; max-width: 640px; margin-top: 5px; }
+.chat-media-read__thumb { position: relative; min-width: 0; padding: 0; overflow: hidden; color: inherit; background: var(--chat-soft); border: 1px solid var(--chat-border); border-radius: 5px; cursor: zoom-in; }
+.chat-media-read__thumb img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: contain; }
+.chat-media-read__thumb span { display: block; padding: 3px 5px; font: inherit; line-height: 1.4; text-align: left; overflow-wrap: anywhere; }
+.chat-media-read__thumb svg { position: absolute; top: 5px; right: 5px; color: var(--chat-text); background: var(--chat-raised); border-radius: 3px; padding: 2px; box-sizing: content-box; }
+.chat-media-read__transcript { margin-top: 4px; }
+.chat-media-read__transcript summary { cursor: pointer; }
+.chat-media-read__transcript p { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.chat-media-read__dialog { position: fixed; inset: 0; width: min(94vw, 1280px); max-height: 94vh; padding: 0; margin: auto; color: var(--chat-text); background: var(--chat-raised); border: 1px solid var(--chat-border-strong); border-radius: 7px; }
+.chat-media-read__dialog::backdrop { background: rgb(12 14 16 / 72%); }
+.chat-media-read__dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 8px 5px 12px; }
+.chat-media-read__dialog header span { overflow-wrap: anywhere; }
+.chat-media-read__dialog button { display: grid; place-items: center; width: 32px; height: 32px; flex: none; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.chat-media-read__dialog img { display: block; width: 100%; max-height: calc(94vh - 50px); object-fit: contain; background: var(--chat-bg); }
+.chat-media-read :is(button, summary):focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 1px; }

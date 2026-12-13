@@ -10,6 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const mode = process.env.DRAWER_READ_FIXTURE;
+let capabilityChecks = 0;
 const record = (name, params = {}) => process.stderr.write(`WIRE ${JSON.stringify([name, params])}\n`);
 const windowId = '9007199254740993', sibling = '9007199254740992';
 const selected = { windowId, appName: 'Fixture', title: 'Fixture A', isOnScreen: true, onCurrentSpace: null,
@@ -25,10 +26,14 @@ export class NativeClient {
   async request(method, params) {
     record(method, params);
     switch (method) {
-      case 'getCapabilities': return { permissions: { accessibility: mode !== 'denied', screenRecording: true },
-        sessionLocked: mode === 'lock-unknown' ? null : mode === 'locked', activateWindowVersion: 1, diagnostics: 'PRIVATE' };
-      case 'listApps': return mode === 'large' ? Array.from({ length: 110 }, (_, i) => ({ id: `app-${i}`, name: 'A'.repeat(300), isRunning: true })) : [{ id: 'fixture', name: 'Fixture', isRunning: true, pid: 4 },
-        { id: 'stopped', name: 'Stopped', isRunning: false }, { name: 'No exact ID', isRunning: true, pid: 42 }];
+      case 'getCapabilities': {
+        capabilityChecks++;
+        return { permissions: { accessibility: mode !== 'denied' && !(mode === 'denied-after-check' && capabilityChecks > 1), screenRecording: true },
+          sessionLocked: mode === 'lock-unknown' ? null : mode === 'locked' || (mode === 'locked-after-check' && capabilityChecks > 1),
+          activateWindowVersion: 1, diagnostics: 'PRIVATE' };
+      }
+      case 'listApps': return mode === 'large' ? Array.from({ length: 110 }, (_, i) => ({ id: `app-${i}`, identity: null, name: 'A'.repeat(300), isRunning: true })) : [{ id: 'fixture', identity: 'private-identity', name: 'Fixture', isRunning: true, pid: 4 },
+        { id: 'stopped', identity: null, name: 'Stopped', isRunning: false }, { name: 'No exact ID', identity: null, isRunning: true, pid: 42 }];
       case 'getApp': return { appHandle: 'private-handle', name: 'Fixture', running: mode !== 'stopped', authorization: { id: 'a'.repeat(64), name: 'Fixture', executablePath: 'fixture.exe' } };
       case 'listWindows': return mode === 'large' ? Array.from({ length: 110 }, (_, i) => ({ ...selected, windowId: String(i + 1), title: 'B'.repeat(300) })) : windows;
       case 'getState':

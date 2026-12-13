@@ -318,6 +318,8 @@ internal sealed class NativeRhinoMcpClient
     private static JsonObject? ExtractContext(JsonObject response)
     {
         var result = Get(response, "result") as JsonObject;
+        // Error content can itself be valid JSON. It is not proof of the target document.
+        if (Get(result, "isError")?.GetValue<bool>() == true) return null;
         foreach (var item in Get(result, "content")?.AsArray() ?? [])
         {
             var text = Get(item as JsonObject, "text")?.GetValue<string>();
@@ -340,7 +342,16 @@ internal sealed class NativeRhinoMcpClient
         using var response = await Http.PostAsync($"http://127.0.0.1:{port}/", content, cancellation);
         var text = await response.Content.ReadAsStringAsync(cancellation);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Rhino 原生 MCP 返回 HTTP {(int)response.StatusCode}");
-        return JsonNode.Parse(text)?.AsObject() ?? throw new InvalidOperationException("Rhino 原生 MCP 返回了无效 JSON");
+        var reply = JsonNode.Parse(text)?.AsObject() ?? throw new InvalidOperationException("Rhino 原生 MCP 返回了无效 JSON");
+        // A stale response cannot bind a document or confirm a write. Reject it here
+        // so Call's existing unconfirmed-write guard covers malformed replies too.
+        if (reply["id"] is not JsonValue id || !id.TryGetValue<string>(out var actual) || actual != body["id"]!.GetValue<string>())
+            throw new InvalidOperationException("Rhino 原生 MCP 回执与请求 ID 不匹配");
+        if ((reply["result"] == null) == (reply["error"] == null) ||
+            (reply["result"] is JsonObject result && result.TryGetPropertyValue("isError", out var flag) &&
+             (flag is not JsonValue value || !value.TryGetValue<bool>(out _))))
+            throw new InvalidOperationException("Rhino 原生 MCP 回执状态无效");
+        return reply;
     }
 
     private static IEnumerable<Listener> ReadListeners()

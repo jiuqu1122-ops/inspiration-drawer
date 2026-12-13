@@ -2,11 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { designMemory, type DesignMemorySnapshot } from '../../designMemory/storage';
 import { DESIGN_MEMORY_CONTEXT_RULE } from '../../designMemory/context';
 import type { ChatMessage } from '../model/chatTypes';
-import { CHAT_PRESENTATION_SYSTEM_RULES } from '../presentations/chatPresentation';
-import { buildChatContext, buildSummaryRequestMessages, chatToolGuidance, GENERAL_CHAT_SYSTEM_PROMPT } from './chatContextBuilder';
+import { CREATE_SVG_TOOL } from '../tools/chatSvgTool';
+import { withDesktopToolUsage } from '../runtime/desktopChatInstructions';
+import { buildChatContext, buildSummaryRequestMessages, GENERAL_CHAT_SYSTEM_PROMPT } from './chatContextBuilder';
 import { isChatSummaryTurn } from './chatSearchArchive';
-import { selectRecentMessagesForBudget } from './chatContextBudget';
+import { resolveRecentMessagesBudget, selectRecentMessagesForBudget } from './chatContextBudget';
 import { readRhinoModelingSkillResource } from '../../rhino/rhinoProductModelingKnowledge';
+import type { RuntimeTaskState } from './runtimeContextEngine';
+import type { ChatSkill } from '../skills/chatSkills';
 
 const message = (
   id: string,
@@ -26,43 +29,70 @@ const message = (
 });
 
 describe('Chat context builder', () => {
-  it.each([true, false])('includes layout instructions in conversation image edits with deferred tool guidance %s', async deferToolGuidance => {
+  it('composes the actual chat prompt with versioned five-layer sources and a final total budget', async () => {
+    const latest = message('message-5', 'user', '继续修正并验证');
+    const taskState: RuntimeTaskState = { goals: ['保存可编辑文档'], decisions: ['保持原尺寸'], completed: ['基座已保存'],
+      failures: [{ step: '上盖回读', reason: '几何不闭合' }], unfinished: ['验证上盖'], nextSteps: ['读取最新 revision'] };
+    const skill: ChatSkill = { id: 'selected', name: '设计资料', description: 'body', instructions: '本轮固定技能全文',
+      source: 'created', updatedAt: 17, triggers: [], conversionNotes: [] };
+    const onContextManifest = vi.fn();
+    const context = await buildChatContext({ messages: [message('message-1', 'assistant', '历史讨论'), latest], latestUserMessage: latest,
+      skills: [skill], compactMemoryContext: true, budget: { maxContextTokens: 8_000 }, onContextManifest,
+      runtimeContext: { taskState, taskSource: { id: 'task-A', revision: 'journal-r7', kind: 'task-journal', trust: 'data' }, reservedTokens: 1_000,
+        projectEntries: [{ id: 'project-file', layer: 'project', source: { id: '/project/requirements.md', revision: 'sha-pinned', kind: 'project-file', trust: 'data' },
+          messages: [{ role: 'user', content: '按需读取的项目要求：上盖可拆卸' }] }] } });
+    expect(context[context.length - 1]).toEqual({ role: 'user', content: latest.content });
+    expect(onContextManifest).toHaveBeenCalledTimes(1);
+    const manifest = onContextManifest.mock.calls[0][0];
+    expect(manifest.budget.estimatedTokens).toBeLessThanOrEqual(7_000);
+    expect(new Set(manifest.sources.map((source: { layer: string }) => source.layer))).toEqual(new Set(['system', 'conversation', 'project', 'skill', 'task']));
+    expect(manifest.sources).toContainEqual(expect.objectContaining({ layer: 'skill', source: expect.objectContaining({ id: 'selected', revision: '17' }) }));
+    for (const text of [taskState.goals[0], taskState.decisions[0], taskState.failures[0].reason, taskState.unfinished[0], taskState.nextSteps[0]]) expect(JSON.stringify(context)).toContain(text);
+  });
+
+  it('fails before sending when required Runtime facts exceed the model budget', async () => {
+    const latest = message('message-1', 'user', '继续');
+    await expect(buildChatContext({ messages: [latest], latestUserMessage: latest, budget: { maxContextTokens: 30 },
+      runtimeContext: { taskSource: { id: 'task', revision: 'r1', kind: 'task-journal', trust: 'data' },
+        taskState: { goals: ['目标'], decisions: [], completed: [], failures: [], unfinished: ['待办'], nextSteps: ['下一步'] } } })).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
+  });
+
+  it.each([true, false])('preserves image edit context with compact memory %s', async compactMemoryContext => {
     const previous = message('message-1', 'user', '给展会做一张竖版邀请图');
     const latest = message('message-2', 'user', '日期要第一眼看到，左边留给我后期加字');
-    const context = await buildChatContext({ messages: [previous, latest], latestUserMessage: latest, deferToolGuidance });
+    const context = await buildChatContext({ messages: [previous, latest], latestUserMessage: latest, compactMemoryContext });
     const instructions = String(context[0].content);
-    expect(instructions).toContain('提交给生图或改图工具的 prompt');
-    expect(instructions).toContain('组间留白大于组内间距');
-    expect(instructions).toContain('后期加字时只留干净空间');
+    expect(instructions).not.toMatch(/提交给生图或改图工具的 prompt|组间留白大于组内间距|后期加字时只留干净空间/);
     expect(context[context.length - 1]).toMatchObject({ role: 'user', content: latest.content });
   });
 
-  it('injects built-in aesthetic guidance only for an active presentation brief', async () => {
-    const latest = message('message-1', 'user', '制作一份 PPT，沿用品牌色，不用 AI 生图');
-    const context = await buildChatContext({
-      messages: [latest], latestUserMessage: latest, deferToolGuidance: true,
-    });
-    const guidance = context.find(item => item.role === 'system'
-      && String(item.content).includes('内部自动路由的演示文稿设计 skill'));
-    expect(guidance?.content).toContain('每页先选出首要焦点');
-    expect(guidance?.content).toContain('用户的模板、品牌和风格要求优先');
-    expect(guidance?.content).toContain('图注紧贴对应照片');
-    expect(guidance?.content).toContain('交付前只读标题');
-
-    const question = message('message-2', 'user', '怎么选 PPT 封面的标题字号？');
-    const advice = await buildChatContext({
-      messages: [question], latestUserMessage: question, deferToolGuidance: true,
-    });
-    expect(advice.some(item => String(item.content).includes('内部自动路由的演示文稿设计 skill'))).toBe(false);
+  it.each([
+    '制作一份产品调研 PPT，沿用品牌色，不用 AI 生图',
+    '做一份季度经营汇报 PPT，5 页',
+    '制作一份技术架构 PPT',
+  ])('keeps the selected skill without routing a presentation brief to a hidden system template: %s', async brief => {
+    const skill: ChatSkill = { id: 'selected', name: '品牌规范', description: '', instructions: '沿用本季度的品牌规范',
+      source: 'created', updatedAt: 17, triggers: [], conversionNotes: [] };
+    const build = (text: string) => {
+      const latest = message('message-1', 'user', text);
+      return buildChatContext({ messages: [latest], latestUserMessage: latest, skills: [skill], compactMemoryContext: true });
+    };
+    const context = await build(brief);
+    const baseline = await build('概括品牌要求');
+    expect(context.filter(item => item.role === 'system')).toEqual(baseline.filter(item => item.role === 'system'));
+    expect(context).toContainEqual({ role: 'user', content: expect.stringContaining(skill.instructions) });
+    expect(context[context.length - 1]).toEqual({ role: 'user', content: brief });
   });
 
-  it('projects guidance from the final tools and deck delivery scope', () => {
-    expect(chatToolGuidance(new Set())).toBe('');
-    const restricted = chatToolGuidance(new Set(['enhance_video', 'web_search']));
-    expect(restricted).toContain('enhance_video');
-    expect(restricted).not.toMatch(/enhance_image|fuse_images|create_file|create_agent/);
-    expect(chatToolGuidance(new Set(['create_file']), false)).not.toContain('先做逐页分镜');
-    expect(chatToolGuidance(new Set(['create_file']), true)).toContain('先做逐页分镜');
+  it('adds only the requested contract to each schema without changing search metadata or unrelated tools', () => {
+    const read = { type: 'function' as const, function: { name: 'read_media', description: 'Native reader', parameters: {} } };
+    const mcp = { ...read, function: { ...read.function, name: 'mcp__third_party__read_media' } };
+    const enriched = withDesktopToolUsage(read);
+    expect(enriched.function.description).toContain('coverage.nextStartSeconds');
+    expect(enriched.function.description).not.toMatch(/create_agent|PPTX|Blender/);
+    expect(enriched.function.parameters).toBe(read.function.parameters);
+    expect(read.function.description).toBe('Native reader');
+    expect(withDesktopToolUsage(mcp)).toBe(mcp);
   });
 
   it.each(['error', 'cancelled'] as const)('resumes a %s search with only its completed reads, including after compaction', async status => {
@@ -339,6 +369,50 @@ describe('Chat context builder', () => {
     expect(selected.map(item => item.id)).toEqual(['message-3']);
   });
 
+  it('bounds the candidate history by usable model capacity and preserves small-window defaults', () => {
+    expect(resolveRecentMessagesBudget(24_000)).toBe(16_000);
+    expect(resolveRecentMessagesBudget(128_000, 12_000)).toBe(29_000);
+    expect(resolveRecentMessagesBudget(128_000, 100_000)).toBe(16_000);
+    expect(resolveRecentMessagesBudget(1_000_000)).toBe(48_000);
+    expect(resolveRecentMessagesBudget(Number.NaN)).toBe(16_000);
+  });
+
+  it('retains original requirements on long turns without widening scope or overriding explicit history limits', async () => {
+    const archived = message('m1', 'user', 'archived-original');
+    const criteria = message('m2', 'user', 'preserve-original-criteria');
+    const other = message('m3', 'assistant', 'other-conversation', { conversationId: 'conversation-2' });
+    const report = message('m4', 'assistant', 'a'.repeat(56_000));
+    const latest = message('m5', 'user', '继续核对');
+    const build = (maxContextTokens: number, reservedTokens: number, recentMessagesBudget?: number) => buildChatContext({
+      messages: [archived, criteria, other, report, latest], latestUserMessage: latest,
+      summary: { conversationId: latest.conversationId, throughMessageId: archived.id, summary: 'prior-summary', updatedAt: 2 },
+      budget: { maxContextTokens, ...(recentMessagesBudget !== undefined && { recentMessagesBudget }) },
+      runtimeContext: { taskSource: { id: 'task', revision: 'r1', kind: 'task-journal', trust: 'data' }, reservedTokens,
+        taskState: { goals: ['核对'], decisions: [], completed: [], failures: [], unfinished: [], nextSteps: [] } },
+    });
+    const large = await build(128_000, 12_000);
+    expect(large.map(row => row.content)).toContain(criteria.content);
+    expect(large.map(row => row.content)).toContain(report.content);
+    expect(JSON.stringify(large)).toContain('prior-summary');
+    expect(JSON.stringify(large)).not.toMatch(/archived-original|other-conversation/);
+    for (const context of [await build(24_000, 1_000), await build(128_000, 100_000), await build(128_000, 12_000, 16_000)]) {
+      expect(context.map(row => row.content)).not.toContain(criteria.content);
+      expect(context[context.length - 1].content).toBe(latest.content);
+    }
+  });
+
+  it.each(['low', 'high', 'auto'] as const)('honors explicit %s image detail without exposing a local path', async visionDetail => {
+    const latest = message('m1', 'user', '转成 SVG', { attachments: [
+      { id: 'image', messageId: 'm1', type: 'image', path: 'C:/private/image.png', createdAt: 1 },
+    ] });
+    const context = await buildChatContext({ messages: [latest], latestUserMessage: latest, visionDetail,
+      resolveAttachmentUrl: async () => 'data:image/png;base64,abc' });
+    expect(context[context.length - 1].content).toContainEqual({
+      type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: visionDetail },
+    });
+    expect(JSON.stringify(context)).not.toContain('C:/private');
+  });
+
   it('sends image attachments to the multimodal LLM input', async () => {
     const latest = message('message-1', 'user', '这张图有哪些优点？', {
       attachments: [{
@@ -360,7 +434,7 @@ describe('Chat context builder', () => {
       content: [
         { type: 'text', text: '这张图有哪些优点？' },
         { type: 'text', text: '图片附件 1\nattachmentId: attachment-1' },
-        { type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'low' } },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'auto' } },
       ],
     });
   });
@@ -387,7 +461,7 @@ describe('Chat context builder', () => {
       content: [
         { type: 'text', text: '分析这张图' },
         { type: 'text', text: '图片附件 1\nattachmentId: attachment-cos' },
-        { type: 'image_url', image_url: { url: objectKey, detail: 'low' } },
+        { type: 'image_url', image_url: { url: objectKey, detail: 'auto' } },
       ],
     });
   });
@@ -442,7 +516,7 @@ describe('Chat context builder', () => {
         { type: 'text', text: '历史图片附件 1\nattachmentId: attachment-history' },
         {
           type: 'image_url',
-          image_url: { url: 'https://vision.example.test/history.jpg', detail: 'low' },
+          image_url: { url: 'https://vision.example.test/history.jpg', detail: 'auto' },
         },
       ],
     });
@@ -482,48 +556,20 @@ describe('Chat context builder', () => {
   });
 });
 describe('Chat PPTX storyboard and composition context', () => {
-  it('provides a narrative-first, concise, evidence-safe editable-deck brief', async () => {
+  it('keeps legacy file and storyboard constraints out of the default context', async () => {
     const latest = message('message-pptx', 'user', '生成一份PPT');
     const context = await buildChatContext({ messages: [latest], latestUserMessage: latest });
     expect(context[0]).toEqual({ role: 'system', content: GENERAL_CHAT_SYSTEM_PROMPT });
     expect(context[context.length - 1]).toEqual({ role: 'user', content: latest.content });
-    const combinedContextText = [CHAT_PRESENTATION_SYSTEM_RULES, ...context.map(message => String(message.content))].join('\n');
-    for (const rule of [
-      'create_file', 'format="pptx"', 'fileName 以 .pptx 结尾', 'presentation',
-      '真实、可编辑', '不要只给大纲', '伪造下载链接', '不能把整页做成图片',
-      '简洁自然的中文', '图文均衡', 'bullets', '[] 而非 null',
-      '最多请求 40 张', '最终最多 60 页', '原生可编辑内容',
-      '先做逐页分镜', '默认 8–12 页', '不要把少量内容拆成 24 页',
-      'statement', 'insight', 'metrics', 'process', 'comparison', 'grid',
-      'comparison 的 items 恰好 2 项', 'process 使用 3–5 项', 'grid 使用 3–6 项',
-      '避免连续 3 页 content', '不要全篇 two-column', '封面 cover 需要强标题层级', '不是固定模板', '每份演示都必须重新做视觉决策', 'canvas',
-      'elements 添加原生可编辑的示意图', '不是每页必加的装饰',
-      '禁止传入任意 SVG 字符串、原始 HTML、脚本或外部 URL',
-      '用户禁用图片、附件已足够', '不得虚构产品、照片或数据',
-      '不得编造事实、数据、引用', '现有文件卡片',
-    ]) expect(combinedContextText).toContain(rule);
+    expect(context.filter(row => row.role === 'system')).toHaveLength(1);
+    expect(context[0].content).not.toMatch(/create_file|format=.pptx|默认 8–12 页|页分镜|HTML|Markdown|插件|Rhino|建模/);
   });
 
-  it('uses semantic model judgment for image requests instead of a keyword gate', () => {
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain('semantic reading of the latest user request');
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain('Do not require fixed trigger words');
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain('the user genuinely wants a new visual result');
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain('Do not call image tools for analysis, advice, discussion');
-  });
-
-  it('allows model-selected illustrations without deck-wide limits and labels concept art safely', () => {
-    for (const rule of [
-      '不必每份都生图', '优先复用用户附件',
-      '自行决定是否调用 generate_image 或 generate_image_variants',
-      '不设置整份演示文稿的生图总量或调用次数上限', '每次调用仍须遵守工具的数量限制',
-      '不用 AI 生图、只要纯文字或只用附件时不得生图',
-      '生图完成后继续调用 create_file', '不要仅交付图片',
-      '已完成工具结果明确提供的图片 ID',
-      '不得把事实数据、图表或整页幻灯片交给生图伪造',
-      'AI 生成插图只能标作概念/示意，不是竞品证据',
-      '真实参考须来自用户资料或已核实且可用的工具结果',
-    ]) expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain(rule);
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).not.toContain('除非用户明确另外要求生成图片，否则不要调用');
+  it.each(['只分析这张图，不要生图。', '用附件做插图，别用 AI 生图。'])('retains the user’s image constraints without a hidden tool request: %s', async text => {
+    const latest = message('request', 'user', text);
+    const context = await buildChatContext({ messages: [latest], latestUserMessage: latest });
+    expect(context).toContainEqual({ role: 'user', content: text });
+    expect(context[0].content).not.toMatch(/generate_image|create_file|generate_image_variants/);
   });
 
   it('keeps provided and generated image binding IDs available without exposing local paths', async () => {
@@ -536,9 +582,7 @@ describe('Chat PPTX storyboard and composition context', () => {
     });
     expect(JSON.stringify(context)).toContain('attachmentId: pptx-image-1');
     expect(JSON.stringify(context)).not.toContain('C:/private');
-    for (const rule of ['imageAttachmentId', '绝不填写本地路径、URL、Base64 或编造的 ID', '当前会话工具结果中明确提供的图片 ID']) {
-      expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain(rule);
-    }
+    expect(GENERAL_CHAT_SYSTEM_PROMPT).not.toContain('imageAttachmentId');
   });
 
   it('preserves historical image IDs and never claims to have seen a failed reference image', async () => {
@@ -575,7 +619,7 @@ describe('Chat PPTX tool-history compatibility', () => {
     const toolResult = context.find(item => item.role === 'tool');
     expect(JSON.parse(String(toolResult?.content))).toEqual(imageResult);
     expect(context[context.length - 1]).toEqual({ role: 'user', content: latest.content });
-    expect(GENERAL_CHAT_SYSTEM_PROMPT).toContain('imageAttachmentId 使用已完成工具结果明确提供的图片 ID');
+    expect(String(toolResult?.content)).toContain('generated-pptx-illustration');
   });
 
   it.each(['pptx', 'txt', 'md', 'csv', 'json', 'docx', 'xlsx', 'pdf'])(
@@ -672,9 +716,9 @@ describe('reference image to editable SVG, not free-form image generation', () =
     const context=await buildChatContext({messages:[latest],latestUserMessage:latest,resolveAttachmentUrl:async()=> 'data:image/png;base64,fixture'});
     expect(context[context.length - 1]).toMatchObject({role:'user',content:expect.arrayContaining([{type:'image_url',image_url:{url:'data:image/png;base64,fixture',detail:'high'}},{type:'text',text:'图片附件 1\nattachmentId: logo-image'}])});
     expect(JSON.stringify(context)).not.toContain('C:/private');
-    for(const rule of ['参考图转 SVG 是矢量重绘','不得擅自重新设计','paint-order','禁止将参考位图嵌入 SVG']) {
-      expect(GENERAL_CHAT_SYSTEM_PROMPT + JSON.stringify(context)).toContain(rule);
-    }
+    expect(GENERAL_CHAT_SYSTEM_PROMPT).not.toContain('SVG');
+    expect(CREATE_SVG_TOOL.function.description).toContain('不把位图嵌入 SVG');
+    expect(JSON.stringify(CREATE_SVG_TOOL.function.parameters)).toContain('paint-order');
   });
   it('does not pretend to have seen the image when resolution fails',async()=>{
     const latest=message('svg-unavailable','user','把这个转成SVG',{attachments:[{id:'logo-missing',messageId:'svg-unavailable',type:'image',path:'C:/private/missing.png',createdAt:1}]});

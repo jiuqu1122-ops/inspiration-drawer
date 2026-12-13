@@ -1,9 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { beginWorkflowDiagnostic, diagnosticErrorName, recordCanvasZoomDiagnostic, shouldPromoteCanvasZoomLayer } from './rendererDiagnostics';
+import { beginWorkflowDiagnostic, diagnosticErrorName, installRendererDiagnostics, recordReactRenderError, recordCanvasZoomDiagnostic, shouldPromoteCanvasZoomLayer } from './rendererDiagnostics';
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: vi.fn(() => Promise.resolve()) }));
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => { throw new Error('missing window metadata'); } }));
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
+
+it('keeps startup and the render fallback available even when diagnostic IPC throws synchronously', () => {
+  vi.stubGlobal('document', { visibilityState: 'visible' });
+  expect(installRendererDiagnostics).not.toThrow();
+  vi.mocked(invoke).mockImplementationOnce(() => { throw new Error('lost bridge'); });
+  expect(() => recordReactRenderError(new TypeError('render'))).not.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
 
 it('records safe context and permits reverting canvas layer promotion without logging payloads', () => {
   vi.stubGlobal('document', { visibilityState: 'visible' });

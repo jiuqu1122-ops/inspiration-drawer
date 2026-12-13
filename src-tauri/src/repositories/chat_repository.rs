@@ -528,6 +528,14 @@ impl ChatRepository {
             .map_err(|error| error.to_string())
     }
 
+    pub fn find_user_media_attachment(&self, conversation_id: &str, attachment_id: &str) -> Result<Option<(String,Option<String>)>,String> {
+        self.conn.query_row("SELECT a.path,a.metadata_json FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id
+            WHERE m.conversation_id=?2 AND m.role='user' AND a.type IN ('file','video','audio','image')
+            AND (a.id=?1 OR (?1 GLOB 'sha256:*' AND json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END,'$.dshFile.attachmentId')=?1))
+            ORDER BY (a.id=?1) DESC,m.created_at DESC,a.created_at DESC,a.id DESC LIMIT 1",
+            params![attachment_id,conversation_id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|error|error.to_string())
+    }
+
     pub fn upsert_tool_call(&self, call: ChatToolCallRecord) -> Result<ChatToolCallRecord, String> {
         self.conn.execute(
             r#"

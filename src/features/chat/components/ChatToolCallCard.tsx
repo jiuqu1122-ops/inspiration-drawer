@@ -1,4 +1,4 @@
-import { toolFailureReason } from '../model/chatFailureReason';
+import { presentPathRejected, toolFailureReason } from '../model/chatFailureReason';
 import { CREATE_DSH_PLUGIN } from '../tools/chatPluginDraft';
 import { Ban, Check, ChevronDown, Clock3, LoaderCircle, Minus, Pause, Square, SquareTerminal } from 'lucide-react';
 import { useId, useState } from 'react';
@@ -6,6 +6,8 @@ import type { ChatToolCall } from '../model/chatTypes';
 import { amount, asFields, exitCode, readFields, readToolAction, receiptFailed, shortText, text, type ReceiptFields } from './chatToolActivity';
 import { ChatRhinoStepPreview, isRhinoViewportTool } from './ChatRhinoStepPreview';
 import './chatToolReceipt.css';
+import { ChatMediaReadPreview } from './ChatMediaReadPreview';
+import { mediaReadReceipt } from './mediaReadReceipt';
 
 export { getToolActivityLabel, isToolActivityFailure } from './chatToolActivity';
 
@@ -126,6 +128,29 @@ function attachmentSummary(call: ChatToolCall, result: ReceiptFields) {
   return [source, extent, result.nextCursor === null && '已到正文末尾'].filter(Boolean).join(' · ');
 }
 
+function reviewSummary(call: ChatToolCall) {
+  if (['read_image', 'view_image'].includes(call.toolName) && call.status === 'completed') {
+    const receipt = readFields(call.resultJson);
+    if (receipt.nativeTool === call.toolName && receipt.operation === 'image_view' && receipt.imageCount === 1
+      && Number.isSafeInteger(receipt.width) && Number.isSafeInteger(receipt.height)) {
+      return `${receipt.width} × ${receipt.height}`;
+    }
+  }
+  if (!['delegate_team', 'subagent', 'fork_subagent', 'send_message'].includes(call.toolName) || !['running', 'completed'].includes(call.status)) return '';
+  const children = readFields(call.resultJson).children;
+  if (!Array.isArray(children) || !children.length) return '';
+  if (call.toolName !== 'delegate_team') return children.length > 1 ? `${children.length} 轮` : '';
+  const tasks = readFields(call.argumentsJson).tasks;
+  if (!Array.isArray(tasks) || !tasks.length) return '';
+  const returned = new Set(children.filter(item => {
+    const receipt = asFields(asFields(item).childReceipt);
+    return text(receipt.requestId) && !Array.isArray(receipt.toolCalls);
+  })
+    .map(item => text(asFields(item).childName)).filter(Boolean));
+  const count = tasks.filter(task => returned.has(text(asFields(task).name))).length;
+  return count ? `已返回 ${count}/${tasks.length}` : '';
+}
+
 function psdSummary(call: ChatToolCall, result: ReceiptFields) {
   if (call.toolName !== 'create_layered_psd' || !['completed', 'running'].includes(call.status)) return '';
   const credits = amount(result.chargedCredits), layers = amount(result.layerCount);
@@ -153,12 +178,17 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   // Ordinary successful calls may contain entire files or media. Only decode a
   // result when there is a known receipt to interpret; raw details stay lazy.
   const knowledgeSearch = call.toolName === 'search_agent_knowledge';
-  const result = command || call.status === 'error' || knowledgeSearch || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment'].includes(call.toolName)
+  const result = command || call.status === 'error' || knowledgeSearch || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment', 'read_media', 'present'].includes(call.toolName)
     ? readFields(displayedResult) : {};
   const attempted = call.status === 'error' || receiptFailed(call, result);
   const search = attempted ? null : searchReceipt(call, result);
   const batch = attempted ? null : batchReceipt(call, result);
   const psd = psdSummary(call, result);
+  const mediaRead = attempted ? undefined : mediaReadReceipt(call, result);
+  const failure = attempted ? toolFailureReason(call) : '';
+  const pathRejected = call.toolName === 'present' && presentPathRejected(failure);
+  const supplement = call.toolName === 'present' && !attempted && call.status === 'completed' && result.deliveryOrigin === 'local-supplement';
+  const actionLabel = supplement ? '补交文件' : call.toolName === 'read_media' ? mediaRead?.kind === 'video' ? '读取视频' : mediaRead?.kind === 'audio' ? '读取音频' : '读取媒体' : action.label;
   const sources = knowledgeSearch && Array.isArray(result.matches) ? result.matches.map(asFields) : [];
   const unavailable = knowledgeSearch && Array.isArray(result.unavailableFiles) ? result.unavailableFiles.map(text).filter(Boolean) : [];
   const knowledgeSummary = knowledgeSearch && call.status === 'completed'
@@ -166,12 +196,12 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
     : '';
   const state = attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
   const summary = attempted ? ''
-    : search?.label || batch?.summary || psd || knowledgeSummary || attachmentSummary(call, result) || (state === 'completed' ? '' : STATUS[call.status]);
+    : search?.label || batch?.summary || psd || mediaRead?.summary || knowledgeSummary || attachmentSummary(call, result) || reviewSummary(call) || (state === 'completed' ? '' : STATUS[call.status]);
   const code = command && !attempted ? exitCode(result) : undefined;
   const ssh = attempted ? {} : asFields(result.ssh);
   const sshRoute = ssh.route === 'alternate' ? '已尝试备用线路' : '';
   const note = summary || (code === 0 && sshRoute ? '备用线路成功' : '');
-  const description = attempted ? action.label : `${action.label}，${summary || STATUS[call.status]}`;
+  const description = attempted ? actionLabel : `${actionLabel}，${summary || STATUS[call.status]}`;
   const Icon = state === 'attempted' || state === 'notice' ? Minus : state === 'pending' ? Clock3
     : state === 'running' ? LoaderCircle : state === 'awaiting-approval' ? Pause : state === 'cancelled' ? Square
     : state === 'declined' ? Ban : command ? SquareTerminal : Check;
@@ -181,12 +211,13 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
       aria-expanded={expanded} aria-controls={detailsId} aria-label={description} title={description}
       onClick={() => setExpanded(value => !value)}>
       <Icon size={14} strokeWidth={1.5} aria-hidden="true" className="chat-tool-receipt__icon" />
-      <span className="chat-tool-receipt__label">{action.command?.trim() || action.label}</span>
+      <span className="chat-tool-receipt__label">{action.command?.trim() || actionLabel}</span>
       {note && <span className="chat-tool-receipt__note" aria-live={batch || psd ? 'polite' : undefined}>{note}</span>}
       <ChevronDown size={12} strokeWidth={1.5} aria-hidden="true" className="chat-tool-receipt__chevron" />
     </button>
-    {attempted && <p className="chat-tool-receipt__reason">{toolFailureReason(call)}</p>}
+    {attempted && <p className="chat-tool-receipt__reason">{pathRejected ? '未能核实文件的保存位置，这次尝试未添加附件。' : failure}</p>}
     {viewport && <ChatRhinoStepPreview call={call} />}
+    {mediaRead && <ChatMediaReadPreview call={call} receipt={mediaRead} />}
     {call.status === 'awaiting-approval' && call.toolName.startsWith('rhino_native_') && (
       <div className="chat-tool__approval">
         <span>将通过 RhinoAI 原生 MCP 操作当前绑定文档。请核对工具名称和参数后确认。</span>
@@ -210,6 +241,7 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
           {ssh.failurePhase === 'before_authentication' && <><dt>连接阶段</dt><dd>在身份认证前断开</dd></>}
           {psd && <><dt>PSD 回执</dt><dd>{psd}</dd></>}
           <dt>工具</dt><dd>{call.toolName}</dd>
+          {pathRejected && <><dt>文件交付诊断</dt><dd>{failure}</dd></>}
           {call.toolName !== CREATE_DSH_PLUGIN && <><dt>原始参数</dt><dd><pre>{viewport ? viewportJsonForDisplay(call.argumentsJson) : call.argumentsJson}</pre></dd></>}
           {!attempted && !batch && displayedResult && <><dt>原始结果</dt><dd><pre>{displayedResult}</pre></dd></>}
         </dl>

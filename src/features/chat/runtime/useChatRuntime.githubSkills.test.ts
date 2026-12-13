@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
 import type { ChatMessage } from '../model/chatTypes';
 import { makeInstalledSkillFixture, makeSkillInspectionFixture, SKILL_FIXTURE_ID as id, SKILL_FIXTURE_COMMIT as commit, SKILL_FIXTURE_TEXT as text } from '../skills/githubSkillFixture';
@@ -33,6 +34,7 @@ beforeEach(() => {
       return h.replies.shift();
     },
     async fallback(command, args) {
+      const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       if (command === 'desktop_harness_permission') return workspacePermission;
       if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
       if (command === 'chat_upsert_message') {
@@ -104,8 +106,10 @@ describe('real useChatRuntime Skills continuation (synthetic local IPC; no billa
     const guidance = h.requests[0].messages.find((message: { role: string; content: unknown }) =>
       message.role === 'system' && String(message.content).includes('桌面 GitHub Skills'),
     );
-    expect(guidance?.content).toContain('只想查找、推荐或比较时使用 search_github_skills');
-    expect(guidance?.content).toContain('如果检查遭遇 403/429，仍应返回搜索已找到的候选');
+    expect(guidance).toBeUndefined();
+    expect(h.requests[0].tools).toContainEqual(expect.objectContaining({
+      function: expect.objectContaining({ name: 'search_github_skills', description: expect.stringContaining('直接返回有来源的候选') }),
+    }));
     const result = h.requests[1].messages.find((message: { tool_call_id?: string }) => message.tool_call_id === 'skill-search-only');
     expect(JSON.parse(result.content).search.results[0].url).toBe('https://github.com/fixture/skills');
     expect(lastAssistant().toolCalls.map(call => call.toolName)).toEqual(['search_github_skills']);
@@ -140,7 +144,8 @@ describe('real useChatRuntime Skills continuation (synthetic local IPC; no billa
     const runtime=setup();h.replies.push(reply('inspect_github_skill',{url:'https://github.com/fixture/skills'},'inspect-wire'),{content:'Checked this real fixture snapshot.',toolCalls:[]});
     await runtime.sendMessage('Find and inspect an open source skill.');
     const first=h.requests[0];expect(first.tools.some((t: any)=>t.function.name==='inspect_github_skill')).toBe(true);
-    expect(first.messages.some((m: any)=>String(m.content).includes('GitHub Skills'))).toBe(true);
+    expect(first.messages.some((m: any)=>/桌面 GitHub Skills|第三方技能目录元数据/.test(String(m.content)))).toBe(false);
+    expect(first.messages).toContainEqual({ role: 'user', content: 'Find and inspect an open source skill.' });
     expect(h.requests[1].messages.some((m: any)=>m.role==='tool'&&m.tool_call_id==='inspect-wire'&&JSON.parse(m.content).commit===commit)).toBe(true);
     expect(first.toolChoice).toBeUndefined();expect(confirmations).toBe(0);
   });

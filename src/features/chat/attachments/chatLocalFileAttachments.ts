@@ -1,6 +1,7 @@
 import type { BufferItem } from '../../../types';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
+import { nativeFileKind } from './nativeFileKinds';
 
 export const SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS = [
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif',
@@ -12,9 +13,11 @@ export const SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS = [
 ] as const;
 
 export const MAX_CHAT_LOCAL_FILE_BYTES = 30 * 1024 * 1024;
+export const MAX_CHAT_MEDIA_FILE_BYTES = 512 * 1024 * 1024;
+export const MAX_CHAT_CAD_FILE_BYTES = 128 * 1024 * 1024;
 export const MAX_CHAT_ATTACHMENTS = 6;
 export const CHAT_LOCAL_PATH_DROP_EVENT = 'inspiration-chat-local-path-drop';
-export type ChatLocalAttachmentType = 'image' | 'workflow' | 'file';
+export type ChatLocalAttachmentType = 'image' | 'workflow' | 'file' | 'video' | 'audio';
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   svg: 'image/svg+xml',
@@ -28,6 +31,8 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
 };
 
 const FILE_MIME_TYPES: Record<string, string> = {
+  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg',
   txt: 'text/plain',
   md: 'text/markdown',
   markdown: 'text/markdown',
@@ -86,6 +91,8 @@ export function routeChatAttachmentDrop(point: ChatDropPoint, detail: ChatAttach
 }
 
 export const getChatAttachmentType = (path: string): ChatLocalAttachmentType => {
+  const native = nativeFileKind(path);
+  if (native === 'video' || native === 'audio') return native;
   const extension = getExtension(path);
   if (extension in IMAGE_MIME_TYPES) return 'image';
   if (extension === 'workflow' || extension === 'canvas') return 'workflow';
@@ -113,7 +120,9 @@ export const chatLocalAttachmentName = (attachment: Pick<PendingChatAttachment, 
 };
 
 export const assertChatLocalFileSize = (size: number, name: string) => {
-  if (size > MAX_CHAT_LOCAL_FILE_BYTES) throw new Error(`“${name}”超过 30 MB，请拆分后再添加。`);
+  const kind = nativeFileKind(name);
+  const limit = kind === 'video' || kind === 'audio' ? MAX_CHAT_MEDIA_FILE_BYTES : kind === 'cad' ? MAX_CHAT_CAD_FILE_BYTES : MAX_CHAT_LOCAL_FILE_BYTES;
+  if (size > limit) throw new Error(`“${name}”超过 ${limit / 1024 / 1024} MB，请拆分后再添加。`);
 };
 
 export const createDroppedChatAttachment = (file: File): PendingChatAttachment => {

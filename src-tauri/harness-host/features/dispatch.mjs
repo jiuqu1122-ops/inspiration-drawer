@@ -16,16 +16,19 @@ const handlers = Object.freeze({
   instructions: async () => (await import('./instructions.mjs')).handleInstructions,
   project: async () => (await import('./project-search.mjs')).handleProjectSearch,
   'change-selection': async () => (await import('./change-selection.mjs')).handleChangeSelection,
-  office: async () => (await import('../dsh-office-product.mjs')).handleOfficeProduct,
+  office: async () => (await import('../dsh-file-product.mjs')).handleFileProduct,
   skill: async () => (await import('../dsh-skill-product.mjs')).handleProductSkill,
   'plugin-panel-replay': async () => (await import('./plugin-panel-replay.mjs')).replayPluginPanel,
   'plugin-draft': async () => (await import('./plugin-draft.mjs')).handlePluginDraft,
+  'rhino-native-mcp': async () => (await import('./rhino-native-mcp.mjs')).handleRhinoNativeMcp,
 });
 export const hasLocalFeature = op => typeof op === 'string' && Object.hasOwn(routes, op);
 
 export async function dispatchLocalFeature(request, dataDir, signal) {
-  if (!hasLocalFeature(request.operation)) throw new Error('未注册的本地 Harness 操作');
-  const {feature, scope} = routes[request.operation];
+  // Private Native pipe only: deliberately absent from routes/hasLocalFeature.
+  const privateRhino = request.operation === 'rhino_native_mcp';
+  if (!privateRhino && !hasLocalFeature(request.operation)) throw new Error('未注册的本地 Harness 操作');
+  const {feature, scope} = privateRhino ? { feature: 'rhino-native-mcp', scope: 'conversation' } : routes[request.operation];
   const id = request.conversationId;
   if (typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 160 || /[\u0000-\u001f\u007f]/u.test(id)) throw new Error('本地操作缺少有效会话');
   const hasRoot = Object.hasOwn(request, 'root');
@@ -57,6 +60,6 @@ export async function dispatchLocalFeature(request, dataDir, signal) {
     const { recordPluginDraftApproval } = await import('./plugin-draft.mjs');
     if (!recordPluginDraftApproval(request, value) && value.outcome === 'allowed-once') throw new Error('这份插件草稿已过期，请重新发起。');
   }
-  if (Buffer.byteLength(JSON.stringify(value ?? null)) > 2 * 1024 * 1024) throw new Error('本地操作结果超出大小限制');
+  if (Buffer.byteLength(JSON.stringify(value ?? null)) > (privateRhino ? 16 : 2) * 1024 * 1024) throw new Error('本地操作结果超出大小限制');
   return value;
 }

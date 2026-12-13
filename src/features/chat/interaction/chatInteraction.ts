@@ -14,7 +14,7 @@ export type Question = z.infer<typeof question>;
 export type Answers = z.infer<typeof result>['answers'];
 type Owner = { conversationId: string; messageId: string; callId: string };
 export type ChatQuestion = Owner & { questions: Question[] };
-export type QuestionOutcome = { status: 'completed'; answers: Answers; continueTurn: boolean } | { status: 'cancelled' | 'error'; reason: string };
+export type QuestionOutcome = { status: 'completed'; answers: Answers; continueTurn: boolean; skipped?: true } | { status: 'cancelled' | 'error'; reason: string };
 type Finish = (outcome: QuestionOutcome, card?: ChatQuestion) => void;
 type Scope = { conversationId: string };
 type Live = { lifetime: AbortController; owner: Owner; finish: Finish; timer?: ReturnType<typeof setTimeout>; ticket?: string; card?: ChatQuestion; submitting?: boolean };
@@ -113,6 +113,12 @@ export class ChatInteractions {
     } catch {
       this.abandon(row, '未收到澄清回答回执。'); // Never retry an uncertain submission.
     }
+  }
+  skip(card: ChatQuestion) {
+    const row = this.live;
+    if (!row || row.card !== card || row.submitting) return;
+    this.closeHost(row);
+    this.settle(row, { status: 'completed', skipped: true, answers: [], continueTurn: true });
   }
   cancel(card: ChatQuestion) {
     if (this.live && this.live.card === card && !this.live.submitting) this.abandon(this.live, '已取消澄清。');

@@ -343,6 +343,83 @@ describe('typed zero-write repair with original profile plans', () => {
   });
 });
 
+describe('official MCP reference review', () => {
+  const viewport = 'rhino_native_get_viewport_image';
+  const modes = ['draft', 'live'] as const;
+  const options = (mode: typeof modes[number]) => ({ conversationId: 'official-' + mode, hasReferenceImage: true,
+    canRefine: true, officialDocumentId: 12 });
+  beforeAll(() => {
+    for (const targetMode of modes) registerRhinoNativeTools(options(targetMode).conversationId,
+      [python, viewport].map(name => ({ name, transport: 'official-mcp', targetMode, description: name,
+        inputSchema: {}, readOnly: name === viewport, destructive: false })));
+  });
+  afterAll(() => {
+    for (const mode of modes) registerRhinoNativeTools(options(mode).conversationId, []);
+  });
+  const captured = (documentId = 12) => call(viewport, {}, 'completed', { source: 'rhino', documentId, viewportImageCount: 1 });
+  const built = (part: string, owned = true) => call(python, { script: part }, 'completed',
+    { source: 'rhino', documentId: 12, officialMcp: true, officialTarget: { owned, documentId: 12 }, geometryVerification });
+  const edit = () => call(python, { script: 'add_detail()' });
+  const assess = (prior: ChatToolCall[], image: ChatToolCall, flags: Partial<DshRhinoTurn>, refine = false) => {
+    const candidate = call(DSH_RHINO_VISUAL_REVIEW_TOOL, refine
+      ? { status: 'needs_improvement', issues: ['Missing grip'], correctionPlan: 'Add grip' }
+      : { status: 'complete', issues: [] });
+    const bound = turn([...prior, candidate], flags);
+    return acceptDshRhinoVisualReview(bound, candidate, { round: 3, roundCallIds: [candidate.id],
+      delivery: { conversationId: bound.conversationId, messageId, providerRound: 3, viewportRound: 2,
+        viewportCallId: image.id, referenceImagesDelivered: true, viewportImagesDelivered: 1 } });
+  };
+  it.each(modes)('reviews the actual bound document after reopening %s', mode => {
+    const flags = { ...options(mode), resumedRevisionId: 'reopened' };
+    expect(guard([], edit(), flags).allow).toBe(false);
+    for (const wrong of [captured(0), captured(13)]) {
+      expect(assess([wrong], wrong, flags).accepted).toBe(false);
+      expect(getDshRhinoReceiptAdvice(turn([wrong], flags), wrong)?.nextTools).toEqual([viewport]);
+    }
+    const image = captured();
+    const review = assess([image], image, flags, true);
+    if (!review.accepted) throw Error(review.reason);
+    expect(review.referenceReview.writeId).toBe('reopened');
+    const checked = { ...flags, referenceReview: review.referenceReview };
+    expect(guard([image,review.call], edit(), checked).allow).toBe(true);
+    expect(guard([image,review.call], edit(), { ...checked, userText: '仅复核，不要修改模型' }).allow).toBe(false);
+    expect(final([image,review.call,built('add_detail()', mode === 'draft')], checked).canClaimCompleted).toBe(false);
+  });
+  it('allows a staged draft with intermediate views and requires reviewing the last write', () => {
+    const flags = options('draft');
+    const first = built('base()'), view = captured(), second = built('grip()');
+    expect(getDshRhinoReceiptAdvice(turn([first], flags), first)?.nextTools).toEqual([python, viewport]);
+    expect(getDshRhinoReceiptAdvice(turn([first,view], flags), view)?.nextTools).toContain(python);
+    expect(guard([first,view], edit(), flags).allow).toBe(true);
+    expect(guard([first,view], call(python, { script: 'base()' }), flags).allow).toBe(false);
+    const stages = [first,view,second];
+    expect(final(stages, flags).canClaimCompleted).toBe(false);
+    expect(assess(stages, view, flags).accepted).toBe(false);
+    const latest = captured();
+    const review = assess([...stages,latest], latest, flags);
+    if (!review.accepted) throw Error(review.reason);
+    const checked = { ...flags, referenceReview: review.referenceReview };
+    expect(review.referenceReview.writeId).toBe(second.id);
+    expect(final([...stages,latest,review.call], checked).canClaimCompleted).toBe(true);
+    expect(guard([...stages,latest,review.call], edit(), checked).allow).toBe(false);
+    const improve = assess([...stages,latest], latest, flags, true);
+    if (!improve.accepted) throw Error(improve.reason);
+    expect(guard([...stages,latest,improve.call,built('fix()')], edit(),
+      { ...flags, referenceReview: improve.referenceReview }).allow).toBe(false);
+  });
+  it('keeps the initial assembly exception scoped to verified new editable drafts', () => {
+    const flags = options('draft'), first = built('base()');
+    expect(guard([built('base()', false)], edit(), options('live')).allow).toBe(false);
+    expect(guard([built('base()', false)], edit(), flags).allow).toBe(false);
+    expect(guard([first], edit(), { ...flags, officialDocumentId: 13 }).allow).toBe(false);
+    expect(guard([first], edit(), { ...flags, canRefine: false }).allow).toBe(false);
+    expect(guard([first], edit(), { ...flags, userText: '只复核，不修改模型' }).allow).toBe(false);
+    expect(guard([first], edit(), { ...flags, resumedRevisionId: 'saved' }).allow).toBe(false);
+    const unknown = call(python, { script: 'change()' }, 'error', { error: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: unknown' });
+    expect(guard([first,unknown], edit(), flags).allow).toBe(false);
+  });
+});
+
 describe('native GH and reference acceptance', () => {
   it('requires the selected GH2 outputs after the last write and invalidates an older pass', () => {
     const built = builtGraph();

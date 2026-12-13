@@ -63,7 +63,9 @@ export const normalizeWebSearchQuery = (argumentsJson: string): string | null =>
 };
 
 export function reserveWebSearchBatch(args: Record<string, unknown>, accepted: Set<string>, submittedThisRound: number) {
-  const keys = readWebSearchBatch(args).map(webSearchQueryKey);
+  // Keep useful new queries even when the model includes an earlier reference.
+  const unique = new Map(readWebSearchBatch(args).map(query => [webSearchQueryKey(query), query]));
+  const keys = [...unique.keys()].filter(key => !accepted.has(key));
   const remaining = MAX_WEB_SEARCH_QUERIES_PER_TURN - accepted.size;
   if (keys.length > remaining) {
     throw new Error(remaining === 0
@@ -73,11 +75,12 @@ export function reserveWebSearchBatch(args: Record<string, unknown>, accepted: S
   if (submittedThisRound + keys.length > MAX_WEB_SEARCH_QUERIES_PER_BATCH) {
     throw new Error(`每次最多提交 ${MAX_WEB_SEARCH_QUERIES_PER_BATCH} 组搜索，请先查看这次的结果。`);
   }
-  if (new Set(keys).size !== keys.length || keys.some(key => accepted.has(key))) {
+  if (!keys.length) {
     throw new Error('发现相同关键词和来源域名，请使用已有回执，仅提交新的搜索组。');
   }
   keys.forEach(key => accepted.add(key));
-  return keys.length;
+  const queries = keys.map(key => unique.get(key)!);
+  return { keys, args: Array.isArray(args.queries) ? { queries } : args };
 }
 
 export const canAcceptWebSearchQuery = (

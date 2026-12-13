@@ -155,7 +155,8 @@ internal sealed class BetaServer : IDisposable
                     var context = await getContext(documentId);
                     lock (gate)
                     {
-                        var documentCommands = commands.Values.Where(value => value["request"]?["documentId"]?.GetValue<uint>() == documentId).TakeLast(8);
+                        var documentCommands = commands.Values.Where(value => value["request"]?["documentId"]?.GetValue<uint>() == documentId).ToArray();
+                        var activeCommandCount = documentCommands.Count(value => value["status"]?.GetValue<string>() is "pending" or "accepted");
                         var hasDocumentSnapshot = documentSnapshots.TryGetValue(documentId, out var savedSnapshot);
                         var documentSnapshot = hasDocumentSnapshot
                             ? savedSnapshot!.DeepClone() as JsonObject ?? new JsonObject()
@@ -201,7 +202,8 @@ internal sealed class BetaServer : IDisposable
                             ["processId"] = Environment.ProcessId,
                             ["state"] = documentSnapshot,
                             ["context"] = context,
-                            ["commands"] = new JsonArray(documentCommands.Select(CommandReceipt).ToArray()),
+                            ["activeCommandCount"] = activeCommandCount,
+                            ["commands"] = new JsonArray(documentCommands.TakeLast(8).Select(CommandReceipt).ToArray()),
                         };
                     }
                 }
@@ -213,6 +215,7 @@ internal sealed class BetaServer : IDisposable
                     "/drawer/heartbeat" => Heartbeat(body),
                     "/drawer/ack" => Ack(body),
                     "/panel/command" => Enqueue(body),
+                    "/panel/resolve-command" => ResolveCommand(body),
                     "/panel/image" => PreviewImage(body),
                     "/mcp" => await Mcp(body),
                     _ => throw new ApiError(404, "接口不存在"),
@@ -278,11 +281,45 @@ internal sealed class BetaServer : IDisposable
         }
     }
 
-    private JsonNode Enqueue(JsonObject body)
+    private static string CommandId(JsonObject body)
     {
         var id = body["id"]?.GetValue<string>() ?? "";
-        var kind = body["kind"]?.GetValue<string>() ?? "";
         if (id.Length is < 8 or > 100 || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')) throw new ApiError(400, "Invalid command id");
+        return id;
+    }
+
+    private JsonNode ResolveCommand(JsonObject body)
+    {
+        var id = CommandId(body);
+        var documentId = body["documentId"]?.GetValue<uint>() ?? 0;
+        if (documentId == 0 || body["instanceId"]?.GetValue<string>() != InstanceId)
+            throw new ApiError(409, "Rhino instance or document changed");
+        lock (gate)
+        {
+            if (commands.TryGetValue(id, out var known))
+            {
+                if (known["request"]?["documentId"]?.GetValue<uint>() != documentId)
+                    throw new ApiError(409, "Command belongs to another Rhino document");
+                return CommandReceipt(known);
+            }
+            // Enqueue uses this same lock and rejects a reused ID with different
+            // content. Keep a terminal receipt so a delayed POST cannot run after
+            // the panel unlocks. Never infer non-delivery from the last eight rows.
+            if (commands.Count >= 300) throw new ApiError(409, "Beta command history is full; restart the plugin after tasks finish");
+            var failed = new JsonObject
+            {
+                ["id"] = id, ["status"] = "failed", ["request"] = new JsonObject { ["documentId"] = documentId },
+                ["error"] = "请求未送达，原请求已作废。请检查连接后重试。",
+            };
+            commands.Add(id, failed);
+            return CommandReceipt(failed);
+        }
+    }
+
+    private JsonNode Enqueue(JsonObject body)
+    {
+        var id = CommandId(body);
+        var kind = body["kind"]?.GetValue<string>() ?? "";
         if (kind is not ("send" or "stop" or "new" or "select" or "delete" or "model" or "image-model" or "image-aspect-ratio" or "image-resolution" or "image-quality" or "mask-mode" or "approve-tool" or "preview-image" or "open-model" or "save-model")) throw new ApiError(400, "Invalid command kind");
         var documentId = body["documentId"]?.GetValue<uint>() ?? 0;
         if (documentId == 0) throw new ApiError(400, "Missing target document");
@@ -313,8 +350,8 @@ internal sealed class BetaServer : IDisposable
                 ? saved
                 : snapshot;
             if (body.TryGetPropertyValue("modelingTarget", out var target) &&
-                (kind != "send" || target is not JsonValue v || !v.TryGetValue<string>(out var mode) || mode != "draft" ||
-                 snapshot["supportsIsolatedDraft"]?.GetValue<bool>() != true))
+                (kind != "send" || target is not JsonValue v || !v.TryGetValue<string>(out var mode) || mode is not ("draft" or "current") ||
+                 mode == "draft" && snapshot["supportsIsolatedDraft"]?.GetValue<bool>() != true))
                 throw new ApiError(409, "Independent 3DM drafts require a compatible desktop. Nothing was queued.");
             var snapshotDocumentId = documentSnapshot["documentId"]?.GetValue<uint>() ?? 0;
             var sameDocumentSnapshot = snapshotDocumentId == documentId;
@@ -449,9 +486,13 @@ internal sealed class BetaServer : IDisposable
     private void PruneImagePreviews()
     {
         foreach (var key in imagePreviews.Where(pair => (DateTime.UtcNow - pair.Value.At).TotalSeconds > 60).Select(pair => pair.Key).ToArray()) imagePreviews.Remove(key);
-        // Image reads do not exhaust modeling command history.
-        foreach (var key in commands.Where(pair => pair.Value["request"]?["kind"]?.GetValue<string>() == "preview-image" && pair.Value["status"]?.GetValue<string>() is "completed" or "failed").Take(Math.Max(0, commands.Count - 16)).Select(pair => pair.Key).ToArray())
-        { commands.Remove(key); imagePreviews.Remove(key); }
+        // Only preview receipts count toward this retention limit. Ordinary chat
+        // history must never evict a new image before the panel can retrieve it.
+        foreach (var key in commands.Where(pair => !imagePreviews.ContainsKey(pair.Key)
+            && pair.Value["request"]?["kind"]?.GetValue<string>() == "preview-image"
+            && pair.Value["status"]?.GetValue<string>() is "completed" or "failed")
+            .SkipLast(8).Select(pair => pair.Key).ToArray())
+            commands.Remove(key);
     }
 
     private JsonNode PreviewImage(JsonObject body)

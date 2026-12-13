@@ -4,10 +4,11 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { SessionCommandController } from './session-commands.mjs';
 
@@ -59,10 +60,11 @@ async function run(frame) {
     : '';
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(SessionStore);
+  await ctx.plugin(PersistedSessionData);
   await ctx.plugin(SessionProjection);
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: system });
   await ctx.plugin(ToolRuntime);
-  await ctx.plugin(NativeToolExecutor);
+  await ctx.plugin(NativeToolRegistry);
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(AgentLoop, { agents: [] });
   const registered = new Set();
@@ -80,7 +82,8 @@ async function run(frame) {
   ctx.llm.registerAdapter(['drawer'], new DrawerModelAdapter());
   controller = new SessionCommandController(ctx, null, process.cwd());
   const sessionId = createHash('sha256').update(frame.sessionId).digest('hex');
-  agent = await ctx.agentLoop.create(sessionId, { provider: 'drawer', model: frame.model || 'default' });
+  const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'drawer', model: frame.model || 'default' } });
+  agent = handle.agent;
   if (cancelled) return;
   const idle = Promise.withResolvers();
   const dispose = ctx.on('agent/status', event => {

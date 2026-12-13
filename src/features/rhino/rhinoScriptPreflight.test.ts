@@ -197,6 +197,24 @@ describe('structured settled error detection (inspection only)',()=>{
   expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError('TimeoutException: '+traceback))).toBe(false);
   expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError('Rhino is busy or showing a dialog'))).toBe(false);
  });
+ it.each(['KeyError','ImportError','ModuleNotFoundError','UnboundLocalError','OverflowError',
+  'System.InvalidOperationException','System.ArgumentException','System.ArithmeticException'])(
+ 'allows only inspection for a trusted terminal %s traceback',type=>{
+  const traceback='Traceback:\n  File "<python>", line 7, in build_part\n'+type+': 未保存自由文本。';
+  expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(traceback))).toBe(true);
+  expect(isConfirmedRhinoScriptFailure(new Error(traceback))).toBe(false);
+ });
+ it.each(['Failed','KeyError: missing','Traceback:\nFailed: no result',
+  'Traceback:\nKeyError: missing\nexecution still pending','Traceback (quoted):\nKeyError: missing',
+  'RHINO_NATIVE_OUTCOME_UNCONFIRMED: no receipt','IPC_RESPONSE_LOST: disconnected',
+  'NATIVE_EXECUTION_OUTCOME_UNKNOWN: no receipt','RPC_CONNECTION_LOST: disconnected',
+  'TimeoutException: expired','TaskCanceledException: stopped'])(
+ 'does not infer settled execution from %s, even beside a traceback',message=>{
+  const traceback='Traceback:\n  File "<python>", line 7\nKeyError: 未保存自由文本。';
+  const text=message.startsWith('Traceback')||message==='Failed'||message==='KeyError: missing'
+   ?message:message+'\n'+traceback;
+  expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(text))).toBe(false);
+ });
 });
 
 

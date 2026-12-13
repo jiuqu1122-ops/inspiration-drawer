@@ -19,6 +19,25 @@ const make = () => {
 afterEach(() => vi.useRealTimers());
 
 describe('live clarification ownership', () => {
+  it('only opens a standalone Rhino question while its original conversation scope is live', async () => {
+    const h = make();
+    const question = { id: 'q', name: 'ask_user_question', arguments: JSON.stringify(args) };
+    const input = { executionSource: 'rhino' as const, calls: [question], conversationId: owner.conversationId,
+      messageId: owner.messageId, productCallId: owner.callId, scope: h.c.scopeFor(owner.conversationId),
+      offered: true, interactions: h.c, executor: vi.fn(), finish: h.finish };
+    await openChatQuestionTurn({ ...input, calls: [question, { id: 'write', name: 'rhino_native_run_python', arguments: '{}' }] });
+    expect(h.finish).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'error' }));
+    expect(h.rpc).not.toHaveBeenCalled();
+    h.rpc.mockResolvedValueOnce(view()).mockResolvedValueOnce({ answers });
+    await openChatQuestionTurn(input);
+    await h.c.answer(h.card(), answers, true);
+    expect(h.finish).toHaveBeenLastCalledWith({ status: 'completed', answers, continueTurn: true }, expect.objectContaining({ id: owner.callId }));
+    h.c.select('two');
+    await openChatQuestionTurn(input);
+    expect(h.finish).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'cancelled' }));
+    expect(h.rpc).toHaveBeenCalledTimes(2);
+    expect(input.executor).not.toHaveBeenCalled();
+  });
   it.each([['仅保存回答', undefined], ['回答并继续', true]] as const)('%s binds the first choice to the live product card and verified answers', async (_label, choice) => {
     const h = make();
     h.rpc.mockResolvedValueOnce(view());

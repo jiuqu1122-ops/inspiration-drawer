@@ -34,6 +34,7 @@ const fileMessage = (version: string): ChatMessage => ({ ...msg('', 'm2'), conte
  resultJson: JSON.stringify({ files: [{ id: 'f', name: '交互原型.html', format: 'html', path: 'synthetic-only.html' }] }),
 }] });
 const initial = msg(sample('A'));
+const previewToggle = 'button[aria-label="成果预览"]';
 let changeMessages: (messages: ChatMessage[]) => void;
 let changeConversation: (id: string) => void;
 const click = (selector:string) => { const element=document.querySelector<HTMLButtonElement>(selector); if(!element)throw Error('Missing control '+selector);element.click(); };
@@ -43,6 +44,7 @@ function Fixture(){
  changeMessages=setMessages;changeConversation=setConversation;
  const conversation={id:conversationId,title:'制作一个可点击的产品页',model:'default',createdAt:1,updatedAt:1,archived:false};
  const runtime={messages:conversationId==='probe-a'?messages:[],activeConversationId:conversationId,activeConversation:conversation,conversations:[conversation],loading:false,loadingOlder:false,hasMoreMessages:false,busy:false,stoppable:false,webSearchEnabled:false,
+  getConversationState:()=>({activeConversationId:conversationId,conversations:[conversation]}),
   newConversation:async()=>setConversation('probe-b'),selectConversation:setConversation,deleteConversations:async()=>[],loadOlderMessages:async()=>{},resolveToolApproval:async()=>{},retryLast:async()=>{},stop:async()=>{},setWebSearchEnabled:()=>{},setConversationModel:async()=>true,sendMessage:async()=>{setNotice('Probe: model requests are disabled');return false;}} as unknown as ChatViewProps['runtime'];
  useEffect(()=>{if(new URLSearchParams(location.search).has('autorun'))void runProbe().catch(error=>finish({pass:false,error:String(error),reports}));},[]);
  return <><div style={{padding:18,fontSize:12,display:'flex',gap:12,alignItems:'center'}}><b>HTML Canvas · isolated UI fixture</b><button onClick={()=>setMessages([msg(sample('B'))])}>更新原型 B</button><button onClick={()=>setConversation(conversationId==='probe-a'?'probe-b':'probe-a')}>切换对话</button><span>{notice}</span></div><pre id="probe-results" style={{position:'fixed',left:16,bottom:12,fontSize:10,maxHeight:180,overflow:'auto',maxWidth:500}} />
@@ -57,27 +59,36 @@ async function checkComposerPickers() {
  const properties = ['fontSize','fontFamily','fontWeight','height','borderRadius','lineHeight'] as const;
  const visual = (element: Element) => Object.fromEntries(properties.map(key => [key, getComputedStyle(element)[key]]));
  const base = visual(llm);
- for (const trigger of images) if(JSON.stringify(visual(trigger))!==JSON.stringify(base))throw Error('Picker styles differ '+JSON.stringify({base,image:visual(trigger)}));
+ // Canvas uses a compact workbench footer and a separate, taller image settings popover.
+ if(images.length!==3)throw Error('Expected image model, ratio and resolution controls');
+ const imageBase=visual(images[0]);
+ if(imageBase.fontFamily!==base.fontFamily||imageBase.fontWeight!==base.fontWeight||parseFloat(base.height)<27||parseFloat(imageBase.height)<29)throw Error('Unexpected picker metrics '+JSON.stringify({base,imageBase}));
+ for (const trigger of images) if(JSON.stringify(visual(trigger))!==JSON.stringify(imageBase))throw Error('Image picker styles differ '+JSON.stringify({imageBase,image:visual(trigger)}));
  const value = images[0].querySelector('.chat-image-setting-trigger__value')!;
- if(getComputedStyle(value).fontSize!==base.fontSize||getComputedStyle(value).fontWeight!==base.fontWeight)throw Error('Image model label overrides compact type');
+ if(getComputedStyle(value).fontSize!==imageBase.fontSize||getComputedStyle(value).fontWeight!==imageBase.fontWeight)throw Error('Image model label overrides compact type');
  images[0].click(); await pause(100);
  const imageOption = document.querySelector<HTMLButtonElement>('.chat-image-setting-menu button')!;
  const imageOptionStyle = getComputedStyle(imageOption);
  const optionType = { fontSize:imageOptionStyle.fontSize,fontWeight:imageOptionStyle.fontWeight,minHeight:imageOptionStyle.minHeight };
- llm.click(); await pause(100);
- if(document.querySelector('.chat-image-setting-menu'))throw Error('Image menu remained open after LLM menu opened');
+ const row=images[0].getBoundingClientRect();
+ llm.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));llm.click(); await pause(100);
+ if(document.querySelector('.chat-image-setting-trigger, .chat-image-setting-menu'))throw Error('Image menu remained open after LLM menu opened');
  const menu = document.querySelector<HTMLElement>('.chat-model-menu')!;
  const option = menu.querySelector('button')!;
  const style = getComputedStyle(option);
- if(JSON.stringify(optionType)!==JSON.stringify({fontSize:style.fontSize,fontWeight:style.fontWeight,minHeight:style.minHeight}))throw Error('Image and LLM options use different type/row scales');
- const rect=menu.getBoundingClientRect(), row=images[0].getBoundingClientRect();
+ if(optionType.fontSize!==style.fontSize||optionType.fontWeight!==style.fontWeight||parseFloat(optionType.minHeight)<27||parseFloat(style.minHeight)<28)throw Error('Unexpected image or LLM menu type/row scales');
+ const rect=menu.getBoundingClientRect();
  const x=Math.min(rect.right-8,Math.max(rect.left+8,row.left+12));
  const y=Math.min(rect.bottom-4,Math.max(rect.top+4,row.top+row.height/2));
  if(y<row.top||y>row.bottom)throw Error('Layer check did not overlap image-setting row');
  const hit=document.elementFromPoint(x,y);
  if(!hit||!menu.contains(hit))throw Error('LLM menu is behind image settings at overlap '+JSON.stringify({x,y,hit:hit?.className}));
  if(rect.left<0||rect.right>innerWidth+1||rect.top<0)throw Error('LLM picker escaped the viewport');
- for (const trigger of images) {
+ const imageToggle=document.querySelector<HTMLButtonElement>('.chat-image-settings-toggle')!;
+ imageToggle.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));imageToggle.click();await pause(100);
+ const reopened=Array.from(document.querySelectorAll<HTMLButtonElement>('.chat-image-setting-trigger'));
+ if(reopened.length!==images.length)throw Error('Image settings did not reopen');
+ for (const trigger of reopened) {
    trigger.click(); await pause(70);
    if(document.querySelector('.chat-model-menu'))throw Error('LLM menu remained open after image picker opened');
    const dropdown=document.querySelector<HTMLElement>('.chat-image-setting-menu')!;
@@ -87,7 +98,8 @@ async function checkComposerPickers() {
  window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'})); await pause(70);
  if(document.querySelector('.chat-image-setting-menu'))throw Error('Escape did not close picker');
  document.documentElement.classList.add('dark');
- for(const trigger of images)if(JSON.stringify(visual(trigger))!==JSON.stringify(visual(llm)))throw Error('Dark theme changed picker metrics');
+ if(JSON.stringify(visual(llm))!==JSON.stringify(base))throw Error('Dark theme changed model picker metrics');
+ for(const trigger of reopened)if(JSON.stringify(visual(trigger))!==JSON.stringify(imageBase))throw Error('Dark theme changed image picker metrics');
  document.documentElement.classList.remove('dark');
  // Pointer events (rather than .click only) cover capture/outside-close ordering.
  llm.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); llm.click(); await pause(70);
@@ -95,12 +107,12 @@ async function checkComposerPickers() {
  if(!menuToDismiss)throw Error('LLM menu did not reopen');
  document.querySelector('textarea')!.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); await pause(70);
  if(document.querySelector('.chat-model-menu'))throw Error('Outside pointer did not dismiss LLM menu');
- click('.chat-image-settings-toggle'); await pause(70);
- return {base,optionType,layerHitTestPassed:true,mutualExclusionPassed:true,escapeAndOutsideClosePassed:true};
+ if(imageToggle.getAttribute('aria-expanded')!=='false')throw Error('Image settings remained open after outside pointer');
+ return {base,imageBase,optionType,layerHitTestPassed:true,mutualExclusionPassed:true,escapeAndOutsideClosePassed:true};
 }
 async function runProbe(){
  if(isTauri())await invoke('chat_create_file'); // trusted top-frame control must work once
- await waitFor(()=>Boolean(document.querySelector('[aria-label="打开 Canvas 预览"]')),'chat header');
+ await waitFor(()=>Boolean(document.querySelector(previewToggle)),'chat header');
  const composer=document.querySelector<HTMLTextAreaElement>('[data-chat-composer-input="true"]')!;
  const setValue=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!;
  const setDraft=async(text:string)=>{setValue.call(composer,text);composer.dispatchEvent(new Event('input',{bubbles:true}));await pause(120);};
@@ -139,9 +151,9 @@ async function runProbe(){
  changeMessages([msg(sample('C')),fileMessage('D'),msg(sample('E'),'m3')]);await pause(1250);
  if(reports.some(r=>r.version==='E'))throw Error('Pinned version unexpectedly followed latest');
  changeConversation('probe-b');await waitFor(()=>!document.querySelector('[aria-label="Canvas HTML 预览"]'),'conversation isolation');
- click('[aria-label="打开 Canvas 预览"]');await pause(100);
+ click(previewToggle);await pause(100);
  if(document.querySelector('iframe'))throw Error('Previous conversation HTML leaked');
- click('[aria-label="关闭预览"]');changeConversation('probe-a');await pause(100);click('[aria-label="打开 Canvas 预览"]');await waitFor(()=>reports.some(r=>r.version==='E'),'reopen latest');
+ click('[aria-label="关闭预览"]');changeConversation('probe-a');await pause(100);click(previewToggle);await waitFor(()=>reports.some(r=>r.version==='E'),'reopen latest');
  const panel=document.querySelector<HTMLElement>('.chat-html-preview')!;const rect=panel.getBoundingClientRect();
  const layout={width:innerWidth,height:innerHeight,panelWidth:rect.width,panelRight:rect.right,overflow:panel.scrollWidth>panel.clientWidth+1};
  if(layout.overflow||rect.right>innerWidth+1||rect.left<0)throw Error('Layout overflow '+JSON.stringify(layout));
@@ -149,6 +161,6 @@ async function runProbe(){
  click('.chat-image-settings-toggle'); await pause(80);
  if(innerWidth<600) { click('[aria-label="关闭预览"]'); await pause(80); click('.chat-image-setting-trigger'); } else click('.chat-model-trigger');
  await pause(80);
- await finish({pass:true,composerLayout,pickerLayout,checks:['unified picker fonts/weights/heights','LLM menu above image settings (pixel hit test)','exclusive dropdowns and dismissal','light/dark picker metrics','composer grows for multiline/pasted text','composer caps with scrollbar','composer shrinks after clearing','inline JS interaction','parent DOM isolated','storage isolated','native IPC unavailable to sandbox (backend count)' ,'network blocked','streaming throttled','stable interaction','pause/manual refresh','follow-up revision','real file card preview','pin version','conversation isolation','responsive layout'],streamingRuns,layout,reports});
+ await finish({pass:true,composerLayout,pickerLayout,checks:['footer and image popover fonts/weights/heights','LLM menu replaces image popover (pixel hit test)','exclusive dropdowns and dismissal','light/dark picker metrics','composer grows for multiline/pasted text','composer caps with scrollbar','composer shrinks after clearing','inline JS interaction','parent DOM isolated','storage isolated','native IPC unavailable to sandbox (backend count)' ,'network blocked','streaming throttled','stable interaction','pause/manual refresh','follow-up revision','real file card preview','pin version','conversation isolation','responsive layout'],streamingRuns,layout,reports});
 }
 createRoot(document.getElementById('root')!).render(<Fixture/>);

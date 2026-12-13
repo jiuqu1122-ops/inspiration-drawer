@@ -33,12 +33,12 @@ export const findCanvasImageModelChoice = (
     publicModel?: string | null;
   },
 ) => {
-  const canonicalModelId = String(identity.canonicalModelId || '').trim();
   const model = String(identity.model || '').trim();
+  const canonicalModelId = String(identity.canonicalModelId || model).trim();
   const providerChannelId = String(identity.providerChannelId || '').trim();
   const canonicalMatch = canonicalModelId
     ? choices.find(choice => (
-      choice.model === canonicalModelId
+      (identity.canonicalModelId && choice.model === canonicalModelId)
       || choice.providerCandidates?.some(candidate => candidate.canonicalModelId === canonicalModelId)
     ))
     : undefined;
@@ -57,6 +57,7 @@ export const findCanvasImageModelChoice = (
     ))
     : undefined;
   if (routeMatch) return routeMatch;
+  if (model === 'nano-banana-3') return undefined;
 
   const publicModel = String(identity.publicModel || '').trim();
   return publicModel
@@ -79,6 +80,10 @@ export const resolveCanvasImageRequestSettings = (options: {
   providerCandidates?: readonly CanvasAiModelCandidate[];
   legacyModelCapabilities?: readonly string[] | null;
 }) => {
+  if (options.resolution?.trim().toLowerCase() === '8k'
+    && (options.capabilities.source !== 'server' || !options.capabilities.resolutions.some(size => size.toLowerCase() === '8k'))) {
+    throw new Error('当前模型线路尚未配置 8K 清晰度，请刷新模型列表或选择已启用 8K 的线路。');
+  }
   const candidateResolutionValues = getCanvasAiImageResolutionValuesForCandidates(
     options.providerCandidates,
   );

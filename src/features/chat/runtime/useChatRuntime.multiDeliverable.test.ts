@@ -15,8 +15,8 @@ import { createDshTestTransport, type DshTestModelResult } from './testSupport/d
 import { useChatRuntime } from './useChatRuntime';
 
 // Real sendMessage, tool selection, routing, executor, message serialization and file-card selector.
-// Only the provider/IPC, hook lifecycle and memory are synthetic. The chat_create_file stand-in
-// writes plain UTF-8 TXT / BOM-prefixed CSV. This does not exercise Rust, Office renderers, UI or billing.
+// Only the provider/IPC, hook lifecycle and memory are synthetic. The Native write/present stand-ins
+// write exact UTF-8 TXT/CSV content. This does not exercise Rust, Office renderers, UI or billing.
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', async () => ({
   invoke: ipc.invoke, Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel,
@@ -48,8 +48,8 @@ vi.mock('../../designMemory/sources', () => ({
 
 type TextFile = { fileName: string; format: 'txt' | 'csv'; content: string };
 const file = (fileName: string, format: TextFile['format'], content: string): TextFile => ({ fileName, format, content });
-const create = (id: string, item: TextFile, deliveryPlan?: string[]): ChatProviderToolCall => ({
-  id, name: 'create_file', arguments: JSON.stringify({ ...item, deliveryPlan }),
+const create = (id: string, item: TextFile, _deliveryPlan?: string[]): ChatProviderToolCall => ({
+  id, name: 'write', arguments: JSON.stringify({ file_path: item.fileName, content: item.content }),
 });
 const finish = (summary: string): ChatProviderToolCall => ({
   id: 'finish-delivery', name: 'finish_task', arguments: JSON.stringify({ summary }),
@@ -65,24 +65,30 @@ const provider = vi.fn<(_request: DshTurnRequest) => DshTestModelResult | undefi
 const otherTool = vi.fn(async () => { throw new Error('Unexpected non-file tool'); });
 const falseClaim = '所有文件均已交付，请直接下载。';
 let directory: string;
+let verificationMode: 'available' | 'unavailable' | 'failed';
+let verificationAccount: string;
+let budgetMode: 'available' | 'unavailable' | 'wrong-account';
+let admittedContextTokens: number;
 const namesOnDisk = (): Promise<string[]> => readdir(directory);
 
-// Deliberately no deduplication, quota or deliveryPlan interpretation in this fake. Like native,
-// each successful invocation gets its own physical path even if the display names are identical.
+// Actual SDK write overwrites its exact path; present reads that file independently.
 async function writeTextReceipt({ fileName, format, content }: TextFile) {
   if (basename(fileName) !== fileName || !['txt', 'csv'].includes(format) || typeof content !== 'string') {
     throw new Error('Expected a plain TXT/CSV file request');
   }
-  const id = globalThis.crypto.randomUUID();
-  const path = join(directory, `${id}-${fileName}`);
-  const bytes = new TextEncoder().encode((format === 'csv' ? '\uFEFF' : '') + content);
-  await writeFile(path, bytes, { flag: 'wx' });
-  return { files: [{ id, name: fileName, path, format, size: bytes.length }] };
+  const path = join(directory, fileName);
+  let before: string | null = null;
+  try { before = await readFile(path, 'utf8'); } catch { /* A new SDK path has no previous text. */ }
+  const bytes = new TextEncoder().encode(content);
+  await writeFile(path, bytes);
+  return { path, operation: before === null ? 'create' : 'update', before, after: content };
 }
-const nativeCreate = vi.fn(writeTextReceipt);
+const nativeCreate = vi.fn<(request: TextFile) => Promise<Awaited<ReturnType<typeof writeTextReceipt>> | { files: never[] }>>(writeTextReceipt);
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'drawer-multi-delivery-'));
+  verificationMode = 'available'; verificationAccount = 'a'.repeat(64);
+  budgetMode = 'available'; admittedContextTokens = 128_000;
   messages.clear();
   nativeCreate.mockReset();
   otherTool.mockClear();
@@ -95,8 +101,42 @@ beforeEach(async () => {
     forward: provider,
     async fallback(command, args) {
       switch (command) {
+        case 'desktop_runtime_verification_scope': return { accountId: verificationAccount, conversationId: args.conversationId };
+        case 'desktop_runtime_context_budget': {
+          if (budgetMode === 'unavailable') throw new Error('401 budget authorization failed');
+          return { accountId: budgetMode === 'wrong-account' ? 'b'.repeat(64) : verificationAccount, model: args.model, canonicalModelId: args.model,
+            maxContextTokens: admittedContextTokens, effectiveOutputReserveTokens: 4_096, capacitySource: 'canonical-route-min', capacityRevision: 'fixture-v1' };
+        }
+        case 'desktop_runtime_verify_artifact': {
+          if (verificationMode === 'unavailable') throw new Error('Native readback unavailable');
+          // Independent re-open of the actual TXT/CSV fixture; never echo expectedRevision.
+          try {
+            const bytes = new Uint8Array(await readFile(String(args.reference)));
+            const observedRevision = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+            new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+            return { reference: args.reference, observedRevision, exists: true, readable: verificationMode !== 'failed', format: args.format, parsed: true };
+          } catch { return { reference: args.reference, exists: false, readable: false }; }
+        }
         case 'desktop_harness_permission': return 'workspace';
-        case 'chat_create_file': return nativeCreate(args.request as TextFile);
+        case 'chat_create_file': throw new Error('Desktop legacy file path must not run');
+        case 'desktop_harness_capability': {
+          const request = args.request;
+          if (request.operation === 'product_office_catalog') return { accountId: verificationAccount, projectRevision: 'native-files',
+            tools: ['write', 'read', 'present', 'run_command'].map(name => ({ name, description: `Native ${name}`, provider: 'dsh-native',
+              requiredLevel: ['read','present'].includes(name) ? 'read' : 'write', parameters: { type: 'object', additionalProperties: false,
+                properties: name === 'write' ? { file_path: { type: 'string' }, content: { type: 'string' } }
+                  : { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } },
+                required: name === 'write' ? ['file_path','content'] : ['files'] } })) };
+          if (request.operation === 'product_office_execute' && request.name === 'write') {
+            const { file_path, content } = request.args;
+            return nativeCreate({ fileName: file_path, content, format: file_path.endsWith('.csv') ? 'csv' : 'txt' });
+          }
+          if (request.operation === 'product_office_execute' && request.name === 'present') return { files: await Promise.all(request.args.files.map(async ({ path: name }: { path: string }) => {
+            const path = join(directory, name); const bytes = await readFile(path);
+            return { path, name, bytes: bytes.length };
+          })) };
+          return null;
+        }
         case 'chat_upsert_message': {
           const snapshot = structuredClone(args.message as ChatMessage);
           messages.set(snapshot.id, snapshot);
@@ -119,19 +159,20 @@ afterEach(async () => {
 });
 
 async function send(userText: string, calls: ChatProviderToolCall[], content = '', followUps?: DshTestModelResult[]) {
-  provider.mockReturnValueOnce({ content, toolCalls: calls });
+  provider.mockReturnValueOnce({ content, toolCalls: presentWrittenFiles(calls) });
   // Without a declaration the model must continue; declared budgets have no spare model reply.
   const closing = { content: content || 'The requested file operation has finished.', toolCalls: [] };
   for (const next of followUps ?? (calls.length && !calls.some(c => c.name === 'finish_task') ? [closing] : [])) {
-    provider.mockReturnValueOnce(next);
+    provider.mockReturnValueOnce({ ...next, toolCalls: presentWrittenFiles(next.toolCalls) });
   }
   const executeTool = createInspirationChatToolExecutor({
     createFile: request => invoke('chat_create_file', { request }),
     executeExistingTool: otherTool, generateMedia: otherTool, searchWeb: otherTool, listWorkflowDescriptors: () => [],
   });
-  const runtime = useChatRuntime({ model: 'default', approvalMode: 'auto', executeTool });
+  const runtime = useChatRuntime({ model: 'default', approvalMode: 'auto', productProfile: 'chat', executeTool });
   expect(await runtime.sendMessage(userText)).toBe(true);
-  expect(offeredFunctions(provider.mock.calls[0][0]).map(tool => tool.name)).toContain('create_file');
+  expect(offeredFunctions(provider.mock.calls[0][0]).map(tool => tool.name)).toContain('write');
+  expect(offeredFunctions(provider.mock.calls[0][0]).map(tool => tool.name)).not.toContain('create_file');
   expect(otherTool).not.toHaveBeenCalled();
   // ACKs are journal receipts, never extra forwards. A real model receipt gets exactly one.
   const acknowledged = ipc.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task');
@@ -148,6 +189,106 @@ async function send(userText: string, calls: ChatProviderToolCall[], content = '
 }
 
 const attemptedNames = () => nativeCreate.mock.calls.map(([request]) => request.fileName);
+const verificationRuntime = () => useChatRuntime({ model: 'default', approvalMode: 'auto', productProfile: 'chat', executeTool: createInspirationChatToolExecutor({
+  createFile: request => invoke('chat_create_file', { request }), executeExistingTool: otherTool, generateMedia: otherTool,
+  searchWeb: otherTool, listWorkflowDescriptors: () => [],
+}) });
+
+// These explicit provider fixtures use ordinary SDK calls: write each source,
+// present each independent path, then finish. No legacy writer is dispatched.
+function presentWrittenFiles(calls: ChatProviderToolCall[]) {
+  const alreadyPresented = new Set(calls.filter(c => c.name === 'present').flatMap(c => JSON.parse(c.arguments).files.map((file: { path: string }) => file.path)));
+  const files = [...new Set(calls.filter(c => c.name === 'write').map(c => JSON.parse(c.arguments).file_path as string))].filter(path => !alreadyPresented.has(path));
+  const present = files.map(path => ({ id: `${calls.find(c => c.name === 'write' && JSON.parse(c.arguments).file_path === path)!.id}-present`,
+    name: 'present', arguments: JSON.stringify({ files: [{ path }] }) }));
+  return [...calls.filter(c => c.name !== 'finish_task'), ...present, ...calls.filter(c => c.name === 'finish_task')];
+}
+
+describe('actual main Runtime verification gate', () => {
+  it('snapshots the Native canonical budget and sends the actual composed manifest', async () => {
+    admittedContextTokens = 96_000;
+    provider.mockReturnValueOnce({ content: '普通回复', toolCalls: [] });
+    await verificationRuntime().sendMessage('解释保存步骤。');
+    const start = ipc.invoke.mock.calls.find(([command]) => command === 'desktop_dsh_turn')![1];
+    expect(start.contextManifest.initial.budget.maxTokens).toBe(96_000);
+    expect(start.expectedContextAccountKey).toBe('a'.repeat(64));
+    expect(start.contextManifest.initial.budget.reservedTokens).toBeGreaterThanOrEqual(12_096);
+    expect(start.contextManifest.initial.sources.some((source: { layer: string }) => source.layer === 'task')).toBe(true);
+    expect(provider).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['unavailable', 'wrong-account'] as const)('fails closed before a paid provider when Native budget is %s', async mode => {
+    budgetMode = mode;
+    await verificationRuntime().sendMessage('请生成 report.txt。');
+    expect(provider).not.toHaveBeenCalled(); expect(nativeCreate).not.toHaveBeenCalled();
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error');
+  });
+
+  it('keeps the ordinary file and agent response when the independent desktop probe is unavailable', async () => {
+    verificationMode = 'unavailable';
+    const target = file('report.txt', 'txt', 'Actual bytes survive');
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', target)]) })
+      .mockReturnValueOnce({ content: 'report.txt 已保存。', toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 report.txt。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant).toMatchObject({ status: 'completed', content: 'report.txt 已保存。' });
+    expect(assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'desktop_runtime_verify_artifact')).toHaveLength(0);
+    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks a specialized output after an unavailable probe without resubmitting the settled file operation', async () => {
+    verificationMode = 'unavailable';
+    const target = file('report.svg', 'txt', '<svg><text>Actual bytes survive</text></svg>');
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', target)]) })
+      .mockReturnValueOnce({ content: falseClaim, toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('先查询原文件');
+    expect(assistant.content).not.toContain(falseClaim);
+    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expect(await namesOnDisk()).toHaveLength(1);
+  });
+
+  it('rejects finish_task on missing readback and preserves the actual settled file receipt', async () => {
+    verificationMode = 'unavailable';
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>')), finish(falseClaim)]) });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('查询原文件');
+    expect(assistant.toolCalls.find(c => c.toolName === 'finish_task')).toMatchObject({ status: 'error', resultJson: expect.stringContaining('runtime_verification') });
+    expect(assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    expect(provider).toHaveBeenCalledTimes(1); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns known host failures to the model with the original goal and bounds repair attempts', async () => {
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>'))]) })
+      .mockImplementationOnce(() => { verificationMode = 'failed'; return { content: falseClaim, toolCalls: [] }; })
+      .mockImplementationOnce(request => {
+        expect(JSON.stringify(request.messages)).toContain('readable');
+        expect(JSON.stringify(request.messages)).toContain('请生成 report.svg');
+        expect(JSON.stringify(request.messages)).toContain('更新任务计划');
+        return { content: falseClaim, toolCalls: [] };
+      }).mockReturnValueOnce({ content: falseClaim, toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
+    expect(provider).toHaveBeenCalledTimes(4); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps account A admission when account B appears after the actual file write', async () => {
+    nativeCreate.mockImplementationOnce(async request => { const result = await writeTextReceipt(request); verificationAccount = 'account-B'; return result; });
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.txt', 'txt', 'A receipt'))]) })
+      .mockReturnValueOnce({ content: falseClaim, toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 report.txt。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('查询原文件');
+    expect(nativeCreate).toHaveBeenCalledTimes(1); expect(provider).toHaveBeenCalledTimes(2);
+    expect(await namesOnDisk()).toHaveLength(1);
+  });
+});
+
 async function expectVisibleFiles(assistant: ChatMessage, expected: TextFile[]) {
   // Use the same selector as ChatMessage, not the provider arguments or the fake's return values.
   const cards = assistant.toolCalls.flatMap(getGeneratedFilesFromToolCall);
@@ -158,7 +299,7 @@ async function expectVisibleFiles(assistant: ChatMessage, expected: TextFile[]) 
     expect(card.format).toBe(item.format);
     const bytes = new Uint8Array(await readFile(card.path));
     expect(card.size).toBe(bytes.byteLength);
-    expect(bytes).toEqual(new TextEncoder().encode((item.format === 'csv' ? '\uFEFF' : '') + item.content));
+    expect(bytes).toEqual(new TextEncoder().encode(item.content));
   }
 }
 function expectPartial(assistant: ChatMessage, missingNames: string[]) {
@@ -171,15 +312,14 @@ function expectPartial(assistant: ChatMessage, missingNames: string[]) {
   expect(assistant.content).not.toMatch(/^\s*(?:\*\*)?(?:生成完成|全部完成|全部交付完成)(?:\*\*)?[！!。\s]*$/m);
 }
 
-describe('independent create_file deliveries through the chat runtime', () => {
-  it('advertises deliveryPlan as optional string[] alongside ordinary required fileName/format', async () => {
+describe('independent Native write/present deliveries through the chat runtime', () => {
+  it('preserves the official Native write schema without adding legacy template or deliveryPlan fields', async () => {
     await send('请为骑行活动生成可下载的文件。', [], '需要做路线表还是补给说明？');
-    const schema = offeredFunctions(provider.mock.calls[0][0]).find(t => t.name === 'create_file')!.parameters;
-    expect(schema.required).toEqual(expect.arrayContaining(['fileName', 'format']));
+    const schema = offeredFunctions(provider.mock.calls[0][0]).find(t => t.name === 'write')!.parameters;
+    expect(schema.required).toEqual(['file_path', 'content']);
     expect(schema.required).not.toContain('deliveryPlan');
-    const plan = schema.properties.deliveryPlan;
-    expect([plan?.type].flat()).toContain('array');
-    expect(plan.items).toMatchObject({ type: 'string' });
+    expect(schema.properties).not.toHaveProperty('deliveryPlan');
+    expect(schema.properties).not.toHaveProperty('presentation');
   });
 
   it('delivers both formats when the response is the reverse of the declared plan', async () => {
@@ -190,7 +330,7 @@ describe('independent create_file deliveries through the chat runtime', () => {
     ]);
     expect(attemptedNames().sort()).toEqual([guide.fileName, slots.fileName].sort());
     await expectVisibleFiles(assistant, [guide, slots]);
-    expect(assistant.status).toBe('completed');
+    expect(assistant.status, assistant.content).toBe('completed');
     expect(provider).toHaveBeenCalledTimes(1);
   });
 
@@ -209,7 +349,7 @@ describe('independent create_file deliveries through the chat runtime', () => {
   it('identifies the unsubmitted plan entry when the user asks for two independent files', async () => {
     const note = file('晚班交接.txt', 'txt', '闭馆前归还钥匙至前台。');
     const missing = '分架盘点.csv';
-    const assistant = await send('图书馆明天盘点旧刊。请分别生成馆员交接说明 TXT 和逐架盘点清单 CSV，我要把两个文件发给不同的人。', [
+    const assistant = await send(`图书馆明天盘点旧刊。请分别生成 ${note.fileName} 和 ${missing}，我要把两个文件发给不同的人。`, [
       create('handover-only', note, [missing, note.fileName]), finish(falseClaim),
     ]);
     expect(attemptedNames()).toEqual([note.fileName]);
@@ -229,7 +369,7 @@ describe('independent create_file deliveries through the chat runtime', () => {
     const assistant = await send('印厂今天要打样，请把打样备注和校色记录分别保存为 TXT 文件和 CSV 文件。',
       [...(position === 'first' ? calls.reverse() : calls), finish(falseClaim)]);
     expect(attemptedNames().sort()).toEqual([good.fileName, bad.fileName].sort());
-    const failed = assistant.toolCalls.find(call => call.toolName === 'create_file' && JSON.parse(call.argumentsJson).fileName === bad.fileName);
+    const failed = assistant.toolCalls.find(call => call.toolName === 'write' && JSON.parse(call.argumentsJson).file_path === bad.fileName);
     expect(failed).toMatchObject({ status: 'error', resultJson: expect.stringContaining('模拟磁盘写入失败') });
     await expectVisibleFiles(assistant, [good]);
     expectPartial(assistant, [bad.fileName]);
@@ -250,19 +390,19 @@ describe('independent create_file deliveries through the chat runtime', () => {
     expect(provider).toHaveBeenCalledTimes(1);
   });
 
-  it('does not charge another model round or write twice for a replay with a fresh call ID', async () => {
+  it('keeps same-path writes as ordinary SDK overwrites without inventing another deliverable or model round', async () => {
     const label = file('捐书标签.txt', 'txt', '捐赠柜 03：儿童绘本');
     const index = file('捐赠索引.csv', 'csv', '柜号,分类\n03,绘本');
     const assistant = await send('为捐书日生成两个独立文件：一个 TXT 标签和一个 CSV 索引，每个只要一份。', [
       create('label-original', label, [label.fileName, index.fileName]), create('label-replayed', label), create('index', index), finish('两份文件已交付。'),
     ]);
-    expect(attemptedNames().sort()).toEqual([label.fileName, index.fileName].sort());
+    expect(attemptedNames().sort()).toEqual([label.fileName, label.fileName, index.fileName].sort());
     await expectVisibleFiles(assistant, [label, index]);
     expect(assistant.status).toBe('completed');
     expect(provider).toHaveBeenCalledTimes(1);
   });
 
-  it.each([0, 1])('respects the local write limit with limit + %i distinct submissions', async overflow => {
+  it.each([0, 1])('uses ordinary Native paths for %i additional files without adding a legacy writer quota', async overflow => {
     // Use the configured budget only to choose boundary inputs. Neither the writer nor the oracle
     // calls the admission/ledger logic, or assumes which particular file is skipped.
     const count = MAX_LOCAL_FILE_OUTPUTS + overflow;
@@ -270,18 +410,12 @@ describe('independent create_file deliveries through the chat runtime', () => {
     const assistant = await send(`给苗圃的 ${count} 块样方各生成一个独立的 TXT 记录文件，不能合并。`,
       [...reports.map((item, i) => create(`plot-${i}`, item)), finish(falseClaim)]);
     const attempted = attemptedNames();
-    expect(attempted).toHaveLength(MAX_LOCAL_FILE_OUTPUTS);
+    expect(attempted).toHaveLength(count);
     const retained = reports.filter(item => attempted.includes(item.fileName));
     expect(attempted.sort()).toEqual(retained.map(item => item.fileName).sort());
     await expectVisibleFiles(assistant, retained);
     expect(provider).toHaveBeenCalledTimes(1);
-    if (overflow) {
-      const missing = reports.filter(item => !attempted.includes(item.fileName)).map(item => item.fileName);
-      expect(missing).toHaveLength(overflow);
-      expectPartial(assistant, missing);
-    } else {
-      expect(assistant.status).toBe('completed');
-    }
+    expect(assistant.status).toBe('completed');
   });
 
   it.each(['请输出 `场次表.csv` 和 `票种说明.txt`。', 'Please generate "场次表.csv" and "票种说明.txt".'])(
@@ -316,7 +450,7 @@ describe('independent create_file deliveries through the chat runtime', () => {
     const labels = file('labels.txt', 'txt', 'Warehouse');
     nativeCreate.mockRejectedValue(new Error('磁盘只读'));
     const assistant = await send('请生成一个可下载的标签文件。', [create('first', labels)], '', [
-      { content: '', toolCalls: [create('try-again', labels), finish(falseClaim)] },
+      { content: '', toolCalls: presentWrittenFiles([create('try-again', labels), finish(falseClaim)]) },
     ]);
     await expectVisibleFiles(assistant, []);
     expect(assistant.status).toBe('error');
@@ -331,7 +465,7 @@ describe('independent create_file deliveries through the chat runtime', () => {
     const corrected = file('report.txt', 'txt', 'Corrected and verified');
     nativeCreate.mockRejectedValueOnce(new Error('Draft rejected'));
     const assistant = await send('Generate report.txt.', [create('first-attempt', original)], '', [
-      { content: '', toolCalls: [create('correction', corrected), finish('The corrected report is ready.')] },
+      { content: '', toolCalls: presentWrittenFiles([create('correction', corrected), finish('The corrected report is ready.')]) },
     ]);
     expect(nativeCreate).toHaveBeenCalledTimes(2);
     expect(provider).toHaveBeenCalledTimes(2);
@@ -367,13 +501,13 @@ describe('independent create_file deliveries through the chat runtime', () => {
     const list = file('list.csv', 'csv', 'item\n1');
     const answer = 'Both files have now been delivered.';
     const assistant = await send('Generate note.txt and list.csv as separate files.', [create('note', note)], '', [
-      { content: '', toolCalls: [create('list', list)] },
+      { content: '', toolCalls: presentWrittenFiles([create('list', list)]) },
       { content: answer, toolCalls: [] },
     ]);
     expect(provider).toHaveBeenCalledTimes(3);
-    const transcripts = provider.mock.calls.map(([request]) =>
-      request.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, JSON.parse(String(m.content)).files[0].name]));
-    expect(transcripts).toEqual([[], [['note', note.fileName]], [['note', note.fileName], ['list', list.fileName]]]);
+    const transcripts = provider.mock.calls.map(([request]) => request.messages.filter(m => m.role === 'tool')
+      .map(m => JSON.parse(String(m.content))).filter(result => Array.isArray(result.files)).map(result => result.files[0].name));
+    expect(transcripts).toEqual([[], [note.fileName], [note.fileName, list.fileName]]);
     expect(assistant.status).toBe('completed');
     expect(assistant.content).toBe(answer);
     await expectVisibleFiles(assistant, [note, list]);

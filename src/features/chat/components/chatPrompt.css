@@ -1,0 +1,76 @@
+
+:is(.chat-question, .chat-approval) {
+  --prompt-line: color-mix(in srgb, var(--chat-text) 12%, transparent);
+  --prompt-hover: color-mix(in srgb, var(--chat-text) 6%, transparent);
+  --prompt-subtle: color-mix(in srgb, var(--chat-text) 68%, var(--chat-raised));
+  container: chat-prompt / inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: var(--chat-thread-max, 680px);
+  max-height: min(46dvh, 450px);
+  margin: 0 auto 8px;
+  padding: 13px 16px 14px;
+  border-radius: 20px;
+  border: 1px solid var(--prompt-line);
+  color: var(--chat-text);
+  background: var(--chat-raised);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.dark :is(.chat-question, .chat-approval) {
+  background: color-mix(in srgb, var(--chat-text) 5%, var(--chat-raised));
+}
+.chat-prompt__header, .chat-prompt__header > span,
+.chat-question__actions, .chat-approval__actions {
+  display: flex; align-items: center; gap: 8px;
+}
+.chat-prompt__header {
+  justify-content: space-between;
+  color: var(--prompt-subtle);
+  font-weight: 500;
+  margin: 0 0 12px 1px;
+}
+:is(.chat-question, .chat-approval) button {
+  box-sizing: border-box;
+  cursor: pointer;
+  background: var(--prompt-hover);
+  border: 1px solid var(--prompt-line);
+  color: inherit;
+  border-radius: 999px;
+  min-height: 29px;
+  padding: 4px 10px;
+  font: inherit;
+  font-weight: 550;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background-color .15s, opacity .15s;
+}
+:is(.chat-question, .chat-approval) .chat-prompt__close {
+  display: grid; place-items: center;
+  margin-right: -5px;
+  width: 26px; height: 26px; min-height: 26px;
+  background: transparent; border: 0;
+  padding: 0;
+}
+.chat-approval__actions, .chat-question__actions { justify-content: flex-end; flex-wrap: wrap; }
+.chat-approval button.chat-approval__allow, .chat-question button[type=submit] {
+  background: var(--chat-text); border-color: transparent; color: var(--chat-raised);
+}
+:is(.chat-question, .chat-approval) button:not(:disabled):hover {
+  background: color-mix(in srgb, var(--chat-text) 11%, transparent);
+}
+:is(.chat-question, .chat-approval) :is(button.chat-approval__allow,button[type=submit]):not(:disabled):hover {
+  background: var(--chat-text); opacity: .85;
+}
+:is(.chat-question, .chat-approval) button:disabled { opacity: .42; cursor: default; }
+:is(.chat-question, .chat-approval) :is(button, summary):focus-visible {
+  outline: 2px solid var(--chat-text); outline-offset: 2px;
+}
+@container chat-prompt (max-width: 390px) {
+  :is(.chat-approval__actions,.chat-question__actions) { gap: 5px; }
+  :is(.chat-question, .chat-approval) .chat-prompt__header { margin-bottom: 7px; }
+}

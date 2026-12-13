@@ -40,6 +40,23 @@ fn owned_source(path: &Path, roots: &[PathBuf], office: &Path, session: &str) ->
             *owner == scope && model.starts_with("model-") && rev.starts_with("rev-")
         }
         [owner, file] => *owner == session && generated_name(file),
+        // Official MCP exports go directly under the bound workspace. Only
+        // the published, random 3DM filename is a delivery, never working.3dm.
+        [owner, "rhino-official", workspace, file] => {
+            let valid_component = |value: &str| {
+                !value.is_empty()
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            };
+            *owner == session
+                && relative.components().count() == 4
+                && valid_component(owner)
+                && workspace.len() <= 128
+                && valid_component(workspace)
+                && file.strip_suffix(".3dm").is_some_and(|stem| {
+                    stem.len() == 32
+                        && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        }
         [owner, "rhino", _, tail @ ..] if *owner == session => {
             matches!(tail, [_] | [_, _])
                 && path
@@ -65,6 +82,14 @@ fn historical_receipt(app: &tauri::AppHandle, session: &str, path: &Path) -> Res
     ).map_err(|e| e.to_string())
 }
 
+fn local_spelling(path: PathBuf) -> Result<PathBuf,String> {
+    #[cfg(windows)]
+    { super::preview::paths::absolute(&path) }
+    #[cfg(not(windows))]
+    { Ok(path) }
+}
+
+#[cfg(test)]
 fn copy_for_session(
     roots: &[PathBuf],
     office: &Path,
@@ -73,17 +98,31 @@ fn copy_for_session(
     destination: &Path,
     has_receipt: impl FnOnce() -> Result<bool, String>,
 ) -> Result<(), String> {
-    let source = fs::canonicalize(source_path).map_err(|e| format!("生成文件不存在：{e}"))?;
+    copy_for_session_with_native(roots,office,session,source_path,destination,has_receipt,None,||true)
+}
+
+fn copy_for_session_with_native(
+    roots: &[PathBuf], office: &Path, session: &str, source_path: &Path, destination: &Path,
+    has_receipt: impl FnOnce() -> Result<bool,String>, native_source: Option<&Path>,
+    account_current: impl Fn() -> bool,
+) -> Result<(),String> {
+    #[cfg(windows)]
+    let held = super::preview::paths::lock_directories(source_path.parent().ok_or("生成文件路径无效")?,false)?;
+    #[cfg(not(windows))]
+    let held: Vec<std::fs::File> = Vec::new();
+    let source = local_spelling(fs::canonicalize(source_path).map_err(|e| format!("生成文件不存在：{e}"))?)?;
     let existing: Vec<_> = roots
         .iter()
         .filter_map(|root| {
             #[cfg(windows)]
             let _parents = super::preview::paths::lock_directories(root, false).ok()?;
-            fs::canonicalize(root).ok()
+            fs::canonicalize(root).ok().and_then(|root|local_spelling(root).ok())
         })
         .collect();
-    let office = fs::canonicalize(office).unwrap_or_else(|_| office.to_owned());
-    if !owned_source(&source, &existing, &office, session) {
+    let office = local_spelling(fs::canonicalize(office).unwrap_or_else(|_| office.to_owned()))?;
+    let native = native_source.and_then(|expected| fs::canonicalize(expected).ok())
+        .and_then(|expected| local_spelling(expected).ok()).is_some_and(|expected| expected == source);
+    if !native && !owned_source(&source, &existing, &office, session) {
         // Pre-scope releases truncated or sanitized some session directory names.
         // Recover only a directly stored file also named in this session's completed receipt.
         let legacy = [
@@ -99,9 +138,16 @@ fn copy_for_session(
             return Err("只能另存当前对话生成的文件。".into());
         }
     }
-    let mut input = super::preview::paths::open_result_file(&source)?;
+    // Open the original spelling as well: canonicalizing must never turn a
+    // symlink into an otherwise authorized legacy target and bypass link checks.
+    let mut input = super::preview::paths::open_result_file(source_path)?;
+    // The ordinary source file is now pinned without write/delete sharing.
+    // Release ancestor directory locks before an explicitly selected Save As
+    // target is published in a shared ancestor (Windows otherwise denies rename).
+    drop(held);
+    if !account_current() { return Err("钱包账户已切换，文件另存已停止".into()); }
     let target = crate::commands::chat_forma_model::save_as::save_path(roots, destination)?;
-    if fs::canonicalize(&target).ok().as_ref() == Some(&source) {
+    if fs::canonicalize(&target).ok().and_then(|path|local_spelling(path).ok()).as_ref() == Some(&source) {
         return Ok(());
     }
     let mut output = tempfile::NamedTempFile::new_in(target.parent().ok_or("另存位置无效")?)
@@ -109,6 +155,7 @@ fn copy_for_session(
     io::copy(&mut input, output.as_file_mut())
         .and_then(|_| output.as_file().sync_all())
         .map_err(|e| format!("另存文件失败：{e}"))?;
+    if !account_current() { return Err("钱包账户已切换，文件另存已停止".into()); }
     output
         .persist(target)
         .map_err(|e| format!("另存文件失败：{e}"))?;
@@ -127,26 +174,101 @@ pub async fn chat_copy_generated_file(
     if !window.fs_scope().is_allowed(&destination_path) {
         return Err("请通过另存为对话框选择保存位置。".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    // Legacy result files can still be saved offline. New native scopes require
+    // a currently authenticated account and its exact completed receipt.
+    let account = crate::agent::desktop_harness::automation_account_key(&app_handle).await.ok();
+    let admitted_account = account.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let roots = crate::result_storage::chat_roots(&app_handle)?;
         let office = crate::get_user_data_dir(&app_handle).join("harness/local-features/office");
-        copy_for_session(
+        let native = account.as_ref().map(|account|super::native_delivery::authorized(
+            &app_handle,&source_path,account,&conversation_id,&roots,&office)).transpose()?.flatten();
+        copy_for_session_with_native(
             &roots,
             &office,
             &conversation_id,
             &source_path,
             &destination_path,
             || historical_receipt(&app_handle, &conversation_id, &source_path),
+            native.as_deref(),
+            || account.as_deref().is_none_or(crate::commands::license::cached_cloud_account_key_matches),
         )?;
         Ok(destination_path)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if admitted_account.as_deref().is_some_and(|account|!crate::commands::license::cached_cloud_account_key_matches(account)) {
+        return Err("钱包账户已切换，请在原账户核对另存结果".into());
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn account_bound_native_snapshots_copy_exactly_but_wrong_scope_links_and_account_changes_fail() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("results")];
+        let office = temp.path().join("private-office");
+        let account = "a".repeat(64);
+        let scope = super::super::native_delivery::scope(&account,"chat-a").unwrap();
+        let source = roots[0].join("office").join(scope).join("artifact-Ab3tY0/0ec8e906-aeba-4e1f-9cf3-81ea095d3342/result.vendor");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source,b"actual binary \0bytes").unwrap();
+        let owned = super::super::native_delivery::candidate(&source,&account,"chat-a",&roots,&office).unwrap().unwrap();
+        let target = temp.path().join("selected.bin");
+        copy_for_session_with_native(&roots,&office,"chat-a",&source,&target,||Ok(false),Some(&owned),||true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(),fs::read(&source).unwrap());
+        let alias = source.with_file_name("RESULT.VENDOR");
+        copy_for_session_with_native(&roots,&office,"chat-a",&alias,&target,||Ok(false),Some(&alias),||true).unwrap();
+        assert!(copy_for_session_with_native(&roots,&office,"chat-a",&source,&target,||Ok(false),None,||true).is_err());
+        fs::write(&target,b"existing selected destination").unwrap();
+        let checks = Cell::new(0);
+        assert!(copy_for_session_with_native(&roots,&office,"chat-a",&source,&target,||Ok(false),Some(&owned),||{
+            let value = checks.get(); checks.set(value+1); value == 0
+        }).is_err());
+        assert_eq!(fs::read(&target).unwrap(),b"existing selected destination");
+        copy_for_session_with_native(&roots,&office,"chat-a",&source,&source,||Ok(false),Some(&owned),||true).unwrap();
+        fs::hard_link(&source,temp.path().join("linked.bin")).unwrap();
+        assert!(copy_for_session_with_native(&roots,&office,"chat-a",&source,&target,||Ok(false),Some(&owned),||true).is_err());
+    }
+
+    #[test]
+    fn official_rhino_copy_accepts_only_the_sessions_published_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("chat")];
+        let office = temp.path().join("office");
+        let destination = temp.path().join("selected.3dm");
+        let owner = "chat-1";
+        let folder = roots[0].join(owner).join("rhino-official");
+        let id = "0123456789abcdef0123456789abcdef";
+        let source = folder.join(format!("draft_A-1/{id}.3dm"));
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"published model").unwrap();
+        copy_for_session(&roots, &office, owner, &source, &destination, || Ok(false)).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"published model");
+        assert!(copy_for_session(&roots, &office, "chat-2", &source, &destination, || Ok(true)).is_err());
+        for path in [
+            format!("{id}.3dm"),
+            format!("draft/extra/{id}.3dm"),
+            format!("draft.invalid/{id}.3dm"),
+            format!("draft/{id}.png"),
+            format!("draft/{id}.3dm.exe"),
+            format!("draft/{id}0.3dm"),
+            "draft/0123456789abcdef0123456789abcdeg.3dm".into(),
+            "draft/working.3dm".into(),
+        ] {
+            let invalid = folder.join(path);
+            fs::create_dir_all(invalid.parent().unwrap()).unwrap();
+            fs::write(&invalid, b"not a published model").unwrap();
+            assert!(copy_for_session(&roots, &office, owner, &invalid, &destination, || Ok(true)).is_err());
+        }
+        assert_eq!(fs::read(destination).unwrap(), b"published model");
+    }
 
     #[test]
     fn current_and_historical_files_copy_only_with_matching_session() {

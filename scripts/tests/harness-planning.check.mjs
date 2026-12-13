@@ -33,13 +33,13 @@ async function noModelOrFetch(t) {
 }
 
 test('locked native executor writes a real todo/write event and the receipt reads the official todos projection', async t => {
-  for (const name of ['dsh-tool-todo', 'dsh-tool-executor-native', 'dsh-tools', 'dsh-session-projection']) {
-    assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.2');
+  for (const name of ['dsh-tool-todo', 'dsh-tool-registry-native', 'dsh-tools', 'dsh-session-store', 'dsh-session-data-persisted', 'dsh-session-projection']) {
+    assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4');
   }
   const verifyNoCalls = await noModelOrFetch(t);
-  const { NativeToolExecutor } = await official('dsh-tool-executor-native');
+  const { default: Tools } = await official('dsh-tools');
   const { default: Projections } = await official('dsh-session-projection');
-  const native = t.mock.method(NativeToolExecutor.prototype, 'execute');
+  const native = t.mock.method(Tools.prototype, 'execute');
   const snapshots = t.mock.method(Projections.prototype, 'snapshot');
   const conv = 'native';
   const { type, function: tool } = await run('planning_todo_schema', { conversationId: conv });
@@ -59,7 +59,7 @@ test('locked native executor writes a real todo/write event and the receipt read
   assert.equal(agent.ctx.agents.get(agent.id), agent);
   assert.equal(log, undefined); // no invented model step
   assert.deepEqual(calls.map(({ id, name }) => [id, name]), [['one', 'todo_write']]);
-  assert.deepEqual(agent.ctx.tools.schemas(agent).map(def => def.name), ['todo_write']);
+  assert.deepEqual(agent.ctx.tools.getAll(agent).map(def => def.name), ['todo_write']);
   assert.deepEqual(agent.session.snapshotEvents().map(e => [e.type, e.data]), [['todo/write', { todos: expected }]]);
   assert(snapshots.mock.calls.some(c => c.arguments[0] === agent.session && c.arguments[1]?.includes('todos')));
   assert.deepEqual(await read(conv, 'm'), { todos: expected });
@@ -109,7 +109,7 @@ test('directory, conversation and message IDs are distinct namespaces; history r
 });
 
 test('real PlanMode and GoalService project user preferences, edit and clear locally without waking an agent', async t => {
-  for (const name of ['dsh-plan-mode', 'dsh-goal']) assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.2');
+  for (const name of ['dsh-plan-mode', 'dsh-goal']) assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4');
   const verifyNoCalls = await noModelOrFetch(t);
   const { default: PlanMode } = await official('dsh-plan-mode');
   const { default: Goals } = await official('dsh-goal');
@@ -120,7 +120,7 @@ test('real PlanMode and GoalService project user preferences, edit and clear loc
   const [agent] = select.mock.calls[0].arguments;
   const initial = disarm.mock.calls[0].result;
   assert.equal(initial.activation, 'disarmed'); assert.equal(initial.roundsStarted, 0);
-  assert.deepEqual(agent.ctx.tools.schemas(agent), []);
+  assert.deepEqual(agent.ctx.tools.getAll(agent), []);
   const seq = agent.session.seq;
   await sync('pref-a', true, 'target'); assert.equal(agent.session.seq, seq);
   assert.deepEqual(await sync('pref-b', false, ''), { planning: false, goal: '' });

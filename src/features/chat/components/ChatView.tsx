@@ -13,6 +13,7 @@ import { ChatPermissionPicker, ChatWorkspaceControls } from './ChatWorkspaceCont
 import { ChatBrowserStartPage, ChatWorkspaceHome } from './ChatWorkspaceHome';
 import { ChatFloatingBrowserWindow } from './ChatFloatingBrowserWindow';
 import { publicPageFollowupAnchor } from '../runtime/chatPublicPageSource';
+import { latestChatUsageMessage, tokenUsageScope } from '../runtime/walletChargeUsage';
 import { matchesVisibleUiReference, prepareEmbeddedBrowserHandoff, resolveEmbeddedBrowserIntent, standaloneBrowserDraft } from '../browser/chatEmbeddedBrowserIntent';
 import { useChatBrowserPreview } from '../browser/useChatBrowserPreview';
 import { ChatProjectDialog } from './ChatProjectDialog';
@@ -20,7 +21,7 @@ import { goalPrompt } from '../tools/dshGoalProgress';
 import { ChatProjectGit } from './ChatProjectGit';
 import { addChatProject, assignChatProject, readChatHistoryPreferences, updateChatHistoryPreferences, useChatHistoryPreferences } from '../storage/chatWorkbenchHistoryPreferences';
 import { conversationDisplayTitle } from '../model/chatConversationTitle';
-import { Activity, Bot, Check, Database, FolderOpen, Gauge, MessageSquarePlus, PanelLeft, PanelRight, Sparkles, Trash2, Upload, Workflow, X } from 'lucide-react';
+import { Activity, Bot, Check, Database, FolderOpen, Gauge, KeyRound, MessageSquarePlus, PanelLeft, PanelRight, Sparkles, Trash2, Upload, Workflow, X } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
@@ -50,7 +51,7 @@ import {
 import { clearChatWorkflowDraft, loadChatWorkflowDraft, saveChatWorkflowDraft } from '../attachments/chatWorkflowDraftStore';
 import { setCanvasChatSidebarWidth } from '../runtime/canvasChatVisibility';
 import { CHAT_SKILLS_CHANGED_EVENT, getSelectedChatSkill, loadChatSkills, selectChatSkill, suggestChatSkill, type ChatSkill } from '../skills/chatSkills';
-import { normalizeSupportedChatModel, readLastChatModel, rememberChatModel, resolveAvailableChatModels, subscribeLastChatModel } from '../runtime/chatModelSelection';
+import { isAutomaticChatModel, normalizeSupportedChatModel, readLastChatModel, rememberChatModel, resolveAvailableChatModels, subscribeLastChatModel } from '../runtime/chatModelSelection';
 import type { useChatRuntime } from '../runtime/useChatRuntime';
 import type { ChatWorkbenchModule } from '../tools/chatWorkbenchActions';
 import { ChatComposer, type WorkspaceCommand } from './ChatComposer';
@@ -461,12 +462,18 @@ export const ChatView = memo(function ChatView({
     if (!inCanvas || loadedAttachmentOwner !== runtime.activeConversationId) return;
     saveChatWorkflowDraft(runtime.activeConversationId, attachments);
   }, [attachments, inCanvas, loadedAttachmentOwner, runtime.activeConversationId]);
-  const [nextModel, setNextModel] = useState<{ id: string; value: string }>();
+  const [pendingModels, setPendingModels] = useState(() => new Map<string, string>());
+  const pendingModel = pendingModels.get(sessionId);
   const [queuedTurns, setQueuedTurns] = useState<{ id: string; conversationId: string; text: string; draft?: string; sourceAnchor?: string;
-    attachments: PendingChatAttachment[]; model: string; createdAt: number; inserting?: boolean }[]>([]);
-  const drainingTurn = useRef(false);
+    attachments: PendingChatAttachment[]; model: string; createdAt: number; inserting?: 'submitting' | 'native'; paused?: boolean }[]>([]);
+  const drainingTurns = useRef(new Set<string>());
+  const pauseQueue = useCallback((conversationId: string) => {
+    setQueuedTurns(current => current.map(turn => turn.conversationId === conversationId ? { ...turn, paused: true } : turn));
+  }, []);
   const lastModel = useSyncExternalStore(subscribeLastChatModel, readLastChatModel, () => '');
-  const model = lastModel || (!modelOptions.length ? runtime.activeConversation?.model : '') || '';
+  const savedModel = normalizeSupportedChatModel(activeConversation?.model);
+  const pinnedModel = pendingModel || (!inCanvas && !isAutomaticChatModel(savedModel) ? savedModel : '');
+  const model = pinnedModel || lastModel || (!modelOptions.length ? savedModel : '');
   const chatModelOptions = useMemo(
     () => resolveAvailableChatModels(modelOptions, model),
     [model, modelOptions],
@@ -474,7 +481,24 @@ export const ChatView = memo(function ChatView({
   const normalizedModel = normalizeSupportedChatModel(model);
   const effectiveModel = chatModelOptions.find(option => (
     option.toLowerCase() === normalizedModel.toLowerCase()
-  )) || chatModelOptions[0] || '';
+  )) || pinnedModel || chatModelOptions[0] || '';
+
+  // Changing the model cannot alter a live request. Apply the selection to its
+  // own conversation when its turn ends, including while another chat is open.
+  const { setConversationModel, busy, canInsertIntoActiveTurn } = runtime;
+  useEffect(() => {
+    if (!pendingModels.size || loading) return;
+    const ready = [...pendingModels].filter(([id]) =>
+      !activityById?.has(id) && !(id === sessionId && (busy || canInsertIntoActiveTurn))
+      && !queuedTurns.some(turn => turn.conversationId === id && !turn.paused));
+    if (!ready.length) return;
+    for (const [id, value] of ready) void setConversationModel(value, id);
+    setPendingModels(previous => {
+      const next = new Map(previous);
+      for (const [id, value] of ready) if (next.get(id) === value) next.delete(id);
+      return next;
+    });
+  }, [pendingModels, loading, activityById, sessionId, busy, canInsertIntoActiveTurn, queuedTurns, setConversationModel]);
   const selectionAttachments = useMemo(() => selectionToChatAttachments(selectedItems), [selectedItems]);
   const selectionAttachmentIds = useMemo(
     () => new Set(selectionAttachments.map(item => item.id)),
@@ -587,7 +611,18 @@ export const ChatView = memo(function ChatView({
     if (variant !== 'canvas') return;
     setCanvasChatSidebarWidth(canvasRenderedWidth + CANVAS_CHAT_EDGE_GAP);
   }, [canvasRenderedWidth, variant]);
-  const activeQueue = queuedTurns.filter(turn => turn.conversationId === runtime.activeConversationId);
+  const conversationQueue = queuedTurns.filter(turn => turn.conversationId === sessionId);
+  const activeQueue = conversationQueue.filter(turn => !turn.paused);
+  const pausedDrafts = conversationQueue.filter(turn => turn.paused && !turn.inserting);
+  const recoveringCount = conversationQueue.filter(turn => turn.paused && turn.inserting === 'native').length;
+  const takeBackDraft = () => {
+    const draft = pausedDrafts[0];
+    if (!draft || activeConversationIdRef.current !== draft.conversationId) return;
+    const text = draft.draft ?? draft.text;
+    setInput(current => [text, current].filter(Boolean).join('\n\n'));
+    setAttachments(current => [...current, ...draft.attachments.filter(item => !current.some(other => other.path === item.path))]);
+    setQueuedTurns(current => current.filter(item => item.id !== draft.id));
+  };
   const queuedCount = activeQueue.length;
   const insertingCount = activeQueue.filter(turn => turn.inserting).length;
   const visibleMessages = useMemo(() => {
@@ -622,36 +657,45 @@ export const ChatView = memo(function ChatView({
     return ordered;
   }, [queuedTurns, runtime.activeConversationId, runtime.messages]);
   useEffect(() => {
-    if (runtime.busy || runtime.canInsertIntoActiveTurn || runtime.loading || drainingTurn.current) return;
-    const turn = queuedTurns.find(item => item.conversationId === runtime.activeConversationId);
-    if (!turn) return;
-    drainingTurn.current = true;
+    if (runtime.busy || runtime.canInsertIntoActiveTurn || runtime.loading || drainingTurns.current.has(sessionId)) return;
+    const pending = queuedTurns.filter(item => item.conversationId === sessionId && !item.paused);
+    const turn = pending[0];
+    if (!turn || pending.some(item => item.inserting === 'submitting')) return;
+    const reply = [...runtime.messages].reverse().find(item => item.conversationId === sessionId && item.role === 'assistant');
+    // A native acceptance is durable even if the round ended before the applied receipt.
+    // The next user-initiated request reconciles that journal. Never send it a second time here.
+    if (pending.some(item => item.inserting === 'native') || reply?.status === 'cancelled' || reply?.status === 'error') {
+      pauseQueue(sessionId);
+      return;
+    }
+    drainingTurns.current.add(sessionId);
     const removeFromQueue = () => setQueuedTurns(current => current.filter(item => item.id !== turn.id));
     const dispatch = async () => {
+      let accepted = false;
+      const onAccepted = () => { accepted = true; removeFromQueue(); };
       try {
         const lostSource = turn.sourceAnchor && publicPageFollowupAnchor(turn.text, turn.conversationId, runtime.messages) !== turn.sourceAnchor;
-        if (lostSource || !await runtime.sendMessage(turn.text, turn.attachments, turn.model, removeFromQueue, undefined, 'desktop', turn.conversationId)) {
-          if (activeConversationIdRef.current === turn.conversationId) {
-            setInput(current => current || turn.draft || turn.text);
-            setAttachments(current => current.length ? current : turn.attachments);
-          }
-          setWorkspaceError(lostSource ? '排队期间网页上下文已改变。请确认目标页面后重新发送追问。' : '追加消息发送失败，请重新发送。');
-        }
+        const sent = !lostSource && await runtime.sendMessage(turn.text, turn.attachments, turn.model, onAccepted, undefined, 'desktop', turn.conversationId);
+        if (sent) accepted = true;
+        if (!accepted && activeConversationIdRef.current === sessionId) setWorkspaceError(lostSource
+          ? '排队期间网页上下文已改变。请确认目标页面后重新发送追问。' : '追加消息发送失败，已暂停发送。');
       } finally {
-        drainingTurn.current = false;
-        removeFromQueue();
+        drainingTurns.current.delete(sessionId);
+        if (accepted) removeFromQueue();
+        else pauseQueue(sessionId);
       }
     };
-    void dispatch().catch(error => setWorkspaceError(String(error)));
-  }, [queuedTurns, runtime.activeConversationId, runtime.busy, runtime.canInsertIntoActiveTurn, runtime.loading, runtime.messages, runtime.sendMessage, setInput]);
+    void dispatch().catch(error => { if (activeConversationIdRef.current === sessionId) setWorkspaceError(String(error)); });
+  }, [queuedTurns, sessionId, runtime.busy, runtime.canInsertIntoActiveTurn, runtime.loading, runtime.messages, runtime.sendMessage, pauseQueue]);
   const standaloneDraft = useMemo(() => input.trim() ? standaloneBrowserDraft(input, sessionId, runtime.messages) : null,
     [input, sessionId, runtime.messages]);
   const sourceAnchor = !inCanvas && !composerAttachments.length && (!standaloneDraft || standaloneDraft.kind === 'clarify')
     ? publicPageFollowupAnchor(input, sessionId, runtime.messages) : undefined;
   const canSteerDraft = runtime.canAppendToActiveTurn && !sourceAnchor && !standaloneDraft && !queuedCount && !composerAttachments.length
-    && nextModel?.id !== runtime.activeConversationId;
+    && !pendingModel;
   const canInsertDraft = runtime.canInsertIntoActiveTurn && !sourceAnchor && !standaloneDraft
-    && nextModel?.id !== runtime.activeConversationId && new TextEncoder().encode(input.trim()).length <= 12_000;
+    && activeQueue.every(turn => turn.inserting === 'native')
+    && !pendingModel && new TextEncoder().encode(input.trim()).length <= 12_000;
   const send = async (skipSuggestion = false, targetConversationId?: string) => {
     if (attachmentImports.has(sessionId)) return;
     let sourceConversationId = targetConversationId || sessionId;
@@ -692,7 +736,7 @@ export const ChatView = memo(function ChatView({
       setWorkspaceNotice('');
       content = handoff.content;
     }
-    if (runtime.busy || runtime.canInsertIntoActiveTurn || queuedCount || drainingTurn.current) {
+    if (runtime.busy || runtime.canInsertIntoActiveTurn || queuedCount || drainingTurns.current.has(sessionId)) {
       const nextRequirement = input.trim();
       if (!nextRequirement && !composerAttachments.length) return;
       const conversationId = runtime.activeConversationId;
@@ -709,14 +753,16 @@ export const ChatView = memo(function ChatView({
       const id = crypto.randomUUID();
       const inserting = Boolean(canInsertDraft && browser.kind === 'none');
       setQueuedTurns(current => [...current, { id, conversationId, sourceAnchor, text: content.trim(), draft: content !== input ? input : undefined,
-        attachments: composerAttachments, model: effectiveModel, createdAt: Date.now(), inserting }]);
+        attachments: composerAttachments, model: effectiveModel, createdAt: Date.now(), inserting: inserting ? 'submitting' : undefined }]);
       if (inserting) {
         const applied = () => setQueuedTurns(current => current.filter(turn => turn.id !== id));
         const submission = composerAttachments.length
           ? runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied, composerAttachments)
           : runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied);
         void submission.then(accepted => {
-          if (!accepted) setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: false } : turn));
+          setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: accepted ? 'native' : undefined } : turn));
+        }).catch(() => {
+          setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: undefined, paused: true } : turn));
         });
       }
       if (activeConversationIdRef.current === conversationId) {
@@ -750,11 +796,16 @@ export const ChatView = memo(function ChatView({
     setWorkflowCandidateBaselineKey('');
     setWorkflowPickerOpen(false);
     clearChatWorkflowDraft(sourceConversationId);
+    let accepted = false;
     const sent = await runtime.sendMessage(
       content,
       pendingAttachments,
       effectiveModel,
-      () => {
+      receipt => {
+        accepted = true;
+        if (recoveringCount && receipt.conversationId === sessionId) {
+          setQueuedTurns(current => current.filter(item => !(item.conversationId === sessionId && item.paused && item.inserting === 'native')));
+        }
         if (sentSelectionAttachmentIds.length === 0) return;
         setIgnoredSelectionAttachmentIds(current => Array.from(new Set([
           ...current,
@@ -764,7 +815,7 @@ export const ChatView = memo(function ChatView({
       },
       undefined, undefined, browser.kind === 'open' || targetConversationId ? sourceConversationId : undefined,
     );
-    if (!sent && activeConversationIdRef.current === sourceConversationId) {
+    if (!sent && !accepted && activeConversationIdRef.current === sourceConversationId) {
       setInput(current => current || pendingInput);
       setAttachments(current => current.length > 0
         ? current
@@ -852,8 +903,9 @@ export const ChatView = memo(function ChatView({
     : undefined;
   const assistants = runtime.messages.filter(message => message.conversationId === sessionId && message.role === 'assistant');
   const latestAssistant = assistants[assistants.length - 1];
-  const usageMessage = assistants.reverse().find(message => message.usage?.inputTokens != null || message.usage?.outputTokens != null || message.usage?.settledCredits != null);
+  const usageMessage = latestChatUsageMessage(assistants, sessionId);
   const lastUsage = usageMessage?.usage;
+  const usageScope = lastUsage && tokenUsageScope(lastUsage);
   const elapsed = (usageMessage?.generationCompletedAt || 0) - (usageMessage?.generationStartedAt || 0);
   const tokensPerSecond = lastUsage?.outputTokens && elapsed >= 100 && !usageMessage?.toolCalls.length
     ? Math.round(1000 * lastUsage.outputTokens / elapsed) : undefined;
@@ -995,10 +1047,9 @@ export const ChatView = memo(function ChatView({
       }
     } catch (error) { setWorkspaceError(String(error)); }
   }
-  const pauseGoal = () => {
-    const run = activeGoals.current.get(sessionId);
-    if (!run) return;
-    run.abort();
+  const stopCurrentTurn = () => {
+    activeGoals.current.get(sessionId)?.abort();
+    pauseQueue(sessionId);
     void runtime.stop(sessionId);
   };
   const choosePermission = async (value: WorkspacePermission) => {
@@ -1367,7 +1418,7 @@ export const ChatView = memo(function ChatView({
             </form>}
           </div>}
           {goalStatus && <div className="chat-composer-queue chat-goal-status" role="status">
-            <span>{goalStatus.detail}</span>{goalStatus.running && <button type="button" onClick={pauseGoal}>暂停</button>}
+            <span>{goalStatus.detail}</span>{goalStatus.running && <button type="button" onClick={stopCurrentTurn}>暂停</button>}
           </div>}
           {suggestedSkill && <div className="chat-agent-suggestion" role="status">
             <span>这条消息可能适合 <strong>{suggestedSkill.name}</strong>。是否{selectedSkill ? '切换' : '启用'}？</span>
@@ -1390,8 +1441,15 @@ export const ChatView = memo(function ChatView({
             insertingCount > 0 && `${insertingCount} 条追加需求将在下一步插入`,
             queuedCount > insertingCount && `${queuedCount - insertingCount} 条追加消息等待发送`,
           ].filter(Boolean).join(' · ')}</p>}
+          {recoveringCount > 0 && <p className="chat-composer-queue" role="status">
+            {recoveringCount} 条追加需求已由本地会话接收，下次发送时会自动核对，无需重发。
+          </p>}
+          {pausedDrafts.length > 0 && <div className="chat-composer-queue chat-goal-status" role="status">
+            <span>{pausedDrafts.length} 条追加消息已暂停发送</span>
+            <button type="button" onClick={takeBackDraft} title="将最早一条追加消息放到当前草稿前面">取回草稿</button>
+          </div>}
           {!runtime.loading && !runtime.pendingToolApproval && runtime.pendingQuestion?.conversationId === sessionId && <ChatQuestionPanel
-            key={runtime.pendingQuestion.callId} card={runtime.pendingQuestion} onAnswer={runtime.answerQuestion} onCancel={runtime.cancelQuestion}
+            key={runtime.pendingQuestion.callId} card={runtime.pendingQuestion} onAnswer={runtime.answerQuestion} onCancel={runtime.cancelQuestion} onSkip={runtime.skipQuestion}
           />}
           {canContinueAnswer && <button className="chat-continue-answer" type="button" onClick={() => void continueAnswer()}>按刚才的回答继续任务 →</button>}
           {!runtime.loading && runtime.pendingToolApproval && <ChatToolApproval
@@ -1403,6 +1461,11 @@ export const ChatView = memo(function ChatView({
             {composerPluginActions.map(action => <button type="button" key={action.id} title={action.plugin} onClick={action.run}>{action.label}</button>)}
           </div>}
           {permissionCard?.conversationId === sessionId && <section className="chat-approval" aria-label="会话权限确认">
+            <div className="chat-prompt__header">
+              <span><KeyRound size={14} aria-hidden="true" />会话权限</span>
+              <button type="button" className="chat-prompt__close" aria-label="关闭并取消"
+                onClick={() => permissionCard.resolve(false)}><X size={16} aria-hidden="true" /></button>
+            </div>
             <div className="chat-approval__copy">
               <h2>这项操作需要完全权限</h2>
               <p>{permissionCard.reason}</p>
@@ -1440,18 +1503,26 @@ export const ChatView = memo(function ChatView({
               setAttachments(next.filter(item => !selectionAttachmentIds.has(item.id)));
             }}
             onSend={() => void send()}
-            onStop={() => void runtime.stop()}
+            onStop={stopCurrentTurn}
             busy={runtime.busy || runtime.canInsertIntoActiveTurn}
             canAppendToActiveTurn={canSteerDraft || canInsertDraft}
             stoppable={runtime.stoppable}
             model={effectiveModel}
+            reasoningConversationId={desktopChatHost && visible && !inCanvas ? sessionId : undefined}
             modelOptions={chatModelOptions}
             modelOptionsLoading={modelOptionsLoading}
             onRefreshModelOptions={onRefreshModelOptions}
             onModelChange={value => {
               rememberChatModel(value);
-              if (runtime.busy && runtime.activeConversationId) setNextModel({ id: runtime.activeConversationId, value });
-              else { setNextModel(undefined); void runtime.setConversationModel(value); }
+              if (!sessionId) return;
+              const running = busy || canInsertIntoActiveTurn || activityById?.has(sessionId);
+              if (running || pendingModel) setPendingModels(previous => {
+                const next = new Map(previous);
+                if (running && value !== savedModel) next.set(sessionId, value);
+                else next.delete(sessionId);
+                return next;
+              });
+              if (!running) void setConversationModel(value, sessionId);
             }}
             imageModel={imageModel}
             imageModelOptions={imageModelOptions}
@@ -1483,8 +1554,11 @@ export const ChatView = memo(function ChatView({
             {lastUsage ? <>
               {usageMessage !== latestAssistant && <span>上次记录</span>}
               {lastUsage.settledCredits != null && <span title="这条回复的模型调用已结算积分，按服务端实际价格逐轮更新">已结算 {lastUsage.settledCredits} 积分</span>}
+              {usageScope && <span title={lastUsage.tokensByRequest
+                ? '按请求去重汇总本条回复和实际发生的子任务。输入含各次重复上下文，缺失的用量不估算。'
+                : '旧版仅保留最后一次返回的 Token 数，不能据此推算整条回复用量。'}>{usageScope}</span>}
               {Boolean(tokensPerSecond) && <span title="已记录的平均输出速度"><Gauge size={13} />{tokensPerSecond} tok/s</span>}
-              {lastUsage.cachedTokens != null && !!lastUsage.inputTokens && <span title="上游返回的缓存命中率"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens)}%</span>}
+              {lastUsage.cachedTokens != null && !!lastUsage.inputTokens && <span title="已命中缓存的输入 Token 占比"><Database size={13} />缓存命中 {Math.round(100 * lastUsage.cachedTokens / lastUsage.inputTokens)}%</span>}
               {lastUsage.inputTokens != null && <span><Activity size={13} />{lastUsage.inputTokens.toLocaleString()} 输入 Token</span>}
               {lastUsage.outputTokens != null && <span>{lastUsage.outputTokens.toLocaleString()} 输出 Token</span>}
             </> : <span>{runtime.busy ? '等待 Token 用量' : '暂无 Token 用量'}</span>}

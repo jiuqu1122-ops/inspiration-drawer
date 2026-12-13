@@ -18,8 +18,30 @@ const previousWork = /刚才|之前|上次|上一轮|上一步|先前|未完成|
 const cadWork = /建模|模型|工作件|几何|零件|部件|对象|实体|后台草稿|布尔|曲面|曲线|圆角|倒角|壁厚|\.3dm\b|\b(?:model|part|geometry|brep|subd|solid|surface|mesh)\b/i;
 const nonCadModel = /(?:训练|统计|财务|数据|预测|语言|数学|业务|机器学习|风险|需求|概念|AI)\s*(?:建模|模型)|\b(?:data|statistical|language|financial|machine learning)\s+model\b/i;
 
+// Remove the declined engine only. A switch such as “不要调用 Blender 改用 Rhino9”
+// can name the desired target in the same clause, without any punctuation.
+const declinedModelEngine = /(?:不要|不用|无需|不需要|先不|暂不|停止|取消|禁止|勿|(?<!分)别|\b(?:do not|don't|never|without|avoid|stop|no)\b)\s*(?:再\s*)?(?:使用|用|调用|打开|启动|切换到|连接|操作|通过|在|use|using|invoke|start|open|in|with)?\s*(?:(?:本地|本机|当前)的?\s*)?(犀牛(?:\s*[89])?|\brhino(?:ceros)?(?:\s*[89])?\b|\brhin\s*[89]\b|\bgrasshopper\b|\bblender\b|\bforma\b)/gi;
+const declinedFormat = /(?:不要|不用|无需|不需要|先不|暂不|勿|(?<!分)别|\b(?:do not|don't|never|without|avoid|no)\b)\s*(?:导出为?|保存为?|另存为?|交付|export(?: as)?|save(?: as)?)?\s*\.(?:blend|3dm)\b/gi;
+
+export function modelingTargets(text: string) {
+  const declined = new Set<'blender' | 'rhino' | 'forma'>();
+  const declinedMajors = new Set<string>();
+  const positive = rhinoUserRequest(text).replace(declinedFormat, ' ').replace(declinedModelEngine, (_, name: string) => {
+    if (/[89]$/.test(name)) declinedMajors.add(name.slice(-1));
+    else declined.add(/blender/i.test(name) ? 'blender' : /forma/i.test(name) ? 'forma' : 'rhino');
+    return ' ';
+  });
+  if (declinedMajors.size) {
+    // “别用 Rhino 8，换用 Rhino 9” restricts a version, not both installations.
+    const choice = /(?:用|在|切换到|换成|\b(?:use|in|switch to))\s*(?:rhino?(?:ceros)?|犀牛)\s*([89])\b/i.exec(positive.replace(negatedRhinoClause, ' '));
+    if (!choice || declinedMajors.has(choice[1])) declined.add('rhino');
+  }
+  return { positive, declined };
+}
+
 function blocksRhinoModeling(request: string) {
-  return leaveRhino.test(request) || switchesSoftware.test(request.replace(negatedRhinoClause, ' ')) || explanationOnly.test(request);
+  const { positive, declined } = modelingTargets(request);
+  return declined.has('rhino') || leaveRhino.test(positive) || switchesSoftware.test(positive.replace(negatedRhinoClause, ' ')) || explanationOnly.test(request);
 }
 
 /** A different user topic ends the segment. Assistant text cannot establish a Rhino target. */
@@ -92,10 +114,31 @@ export function isRhinoModelingContinuation(text: string) {
     || /^(?:请\s*)?(?:只|仅)?\s*(?:复评|复核|导出|另存为|review|reassess|export|save as).{0,32}\.3dm\b/i.test(positive);
 }
 
+const documentExclusion = /(?:不要|不用|无需|不需要|先别|先不|(?<!分)别|勿|禁止|不能|不允许|\b(?:don't|do not|never)\b)[^，。；;,.！!\n]*/gi;
+const positiveTarget = (text: string) => rhinoUserRequest(text).replace(documentExclusion, ' ');
+
+export function requestsIndependentRhinoDraft(text: string) {
+  const request = rhinoUserRequest(text);
+  const separate = /(?:独立|单独|隔离)(?:的)?\s*(?:(?:Rhino|犀牛|3DM)\s*)?草稿|无界面|后台|\b(?:headless|in (?:the )?background|(?:independent|separate|isolated|background)\s+(?:Rhino\s+)?draft)\b/i;
+  return separate.test(positiveTarget(request)) || (request.match(documentExclusion) ?? []).some(clause =>
+    /(?:修改|写入|动|使用|操作|在|改).{0,12}(?:当前|已打开|现有).{0,12}(?:文档|文件)|\b(?:modify|edit|write to|use|touch)\s+(?:the\s+)?(?:current|active|open)\s+(?:Rhino\s+)?(?:document|file)\b/i.test(clause));
+}
+
 export function selectsOpenRhinoDocument(text: string) {
+  const request = positiveTarget(text);
+  if (namedDocumentSelection.test(request)) return Boolean(selectedRhinoDocumentName(text));
   return /(?:在|写入|修改|使用|用|选|对).{0,10}(?:当前|已打开).{0,10}(?:Rhino|犀牛)?.{0,4}(?:文档|文件)|(?:Rhino|犀牛).{0,6}(?:当前|已打开).{0,4}(?:文档|文件)|\b(?:current|open|active) Rhino(?:\s*[89])? (?:document|file)\b/i.test(
-    rhinoUserRequest(text).replace(negatedRhinoClause, ' '),
+    request,
   );
+}
+
+const namedDocumentSelection = /(?:在|使用|用|修改|编辑|切换到|选择)\s*(?:已打开的?\s*)?(?:名为|名称为)\s*["“「]([^"”」\r\n]{1,120})["”」]\s*(?:的\s*)?(?:Rhino|犀牛)?\s*(?:文档|文件)|\b(?:in|use|edit|select)\s+(?:the\s+)?(?:open\s+)?Rhino(?:\s*[89])?\s+(?:document|file)\s+(?:named|called)\s+"([^"\r\n]{1,120})"/i;
+/** A quoted document name selects an already open document; it never authorizes opening a path. */
+export function selectedRhinoDocumentName(text: string): string | undefined {
+  const request = positiveTarget(text);
+  const match = namedDocumentSelection.exec(request);
+  const name = (match?.[1] || match?.[2])?.trim();
+  return name && !/[\\/]/.test(name) && [...name].every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127) ? name : undefined;
 }
 
 export const requestsRhino3dmExport = (text: string) =>
@@ -149,17 +192,19 @@ export function headlessDeliveryIntent(text: string) {
 }
 
 export function requestedRhinoMajor(text: string): 8 | 9 | undefined {
-  const request = rhinoUserRequest(text).replace(
-    /(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi, '',
-  );
-  const versions = new Set(Array.from(request.matchAll(/(?:\brhino?\s*|犀牛\s*)([89])(?!\d)/gi), match => match[1]));
+  const { positive, declined } = modelingTargets(text);
+  if (declined.has('rhino')) return undefined;
+  const request = positive.replace(negatedRhinoClause, ' ');
+  const versions = new Set(Array.from(request.matchAll(/(?:\brhino?(?:ceros)?\s*|犀牛\s*)([89])(?!\d)/gi), match => match[1]));
   if (versions.size !== 1) return undefined;
   return versions.has('9') ? 9 : 8;
 }
 
 /** Canvas Chat needs a write intent and a CAD target before connecting to Rhino. */
 export function namesRhinoTarget(text: string) {
-  const request = rhinoUserRequest(text).replace(/(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi, '');
+  const { positive, declined } = modelingTargets(text);
+  if (declined.has('rhino')) return false;
+  const request = positive.replace(negatedRhinoClause, ' ');
   return /\brhino(?:ceros)?(?:\s*[89])?\b|\brhin\s*[89]\b|犀牛|\bgrasshopper\b/i.test(request);
 }
 
@@ -176,8 +221,9 @@ export function requestsRhinoReferenceInspection(text: string) {
 const directRhinoBuild = /(?:用|在|调用)\s*(?:本地|本机)?\s*(?:rhino(?:ceros)?|犀牛)\s*[89]?\s*(?:后台|里|中)?\s*(?:帮我)?建(?:一)?(?:个|件|块|套|根|座)/i;
 
 export function isCanvasRhinoModelingRequest(text: string, followsModeling = false) {
-  if (blocksRhinoModeling(rhinoUserRequest(text))) return false;
-  const request = rhinoUserRequest(text).replace(
+  const raw = rhinoUserRequest(text);
+  if (blocksRhinoModeling(raw)) return false;
+  const request = (namesRhinoTarget(raw) ? modelingTargets(raw).positive : raw).replace(
     /(?:不要|不用|无需|不需要|先别|先不|\bdon't\b|\bdo not\b)\s*[^，。；;\n]*/gi,
     '',
   ).trim();

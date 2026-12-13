@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { ShieldCheck, X } from 'lucide-react';
 import type { ChatToolCall } from '../model/chatTypes';
 import { getChatToolLabel } from '../tools/chatToolLabels';
 import './chatToolApproval.css';
@@ -113,7 +113,7 @@ function approvalCopy(call: ChatToolCall) {
       info: [text(proposal.pluginBundle), text(proposal.pluginTool) || call.toolName.slice('dsh_plugin__'.length + 17)].filter(Boolean).join(' · '),
     };
   }
-  return { title: `允许${label}吗？`, info: `${call.toolName} · 此操作可能产生费用或修改内容。` };
+  return { title: `允许${label}吗？`, info: `${call.toolName} · 此操作需要授权。` };
 }
 
 export function ChatToolApproval({ call, onResolve }: { call: ChatToolCall; onResolve: (id: string, approved: boolean, installPluginDraft?: boolean, allowPluginForTurn?: boolean) => Promise<void> }) {
@@ -143,8 +143,12 @@ export function ChatToolApproval({ call, onResolve }: { call: ChatToolCall; onRe
     finally { inFlight.current = false; setSubmitting(false); }
   };
   return <section className="chat-approval" aria-labelledby={heading}>
+    <div className="chat-prompt__header">
+      <span><ShieldCheck size={14} aria-hidden="true" />操作确认</span>
+      <button type="button" className="chat-prompt__close" aria-label="关闭并取消" disabled={submitting || uncertain}
+        onClick={() => void decide(false)}><X size={16} aria-hidden="true" /></button>
+    </div>
     <div className="chat-approval__copy">
-      <div className="chat-approval__eyebrow"><ShieldCheck size={14} aria-hidden="true" />操作确认</div>
       <h2 id={heading} aria-live="polite">{theme ? `应用「${theme.name}」主题？` : copy.title}</h2>
       {theme ? <>
         <p>{theme.targets.map(target => themeTargets[target]).join('、')} · 可在「设置 → 外观」切换</p>
@@ -164,6 +168,7 @@ export function ChatToolApproval({ call, onResolve }: { call: ChatToolCall; onRe
       {reviewError && <p role="alert">{reviewError}</p>}
       {uncertain && <p role="alert">未收到确认结果，请先查看工具记录。不会自动重试。</p>}
     </div>
+    <details className="chat-approval__details"><summary>操作详情</summary><code>{call.toolName}</code><pre>{call.argumentsJson || '{}'}</pre></details>
     <div className="chat-approval__actions">
       <button type="button" disabled={submitting || uncertain} onClick={() => void decide(false)}>{psd ? '不用' : '拒绝'}</button>
       {draft && <button type="button" disabled={submitting || uncertain || copy.invalid} onClick={() => void decide(true)}>仅保存</button>}
@@ -172,6 +177,5 @@ export function ChatToolApproval({ call, onResolve }: { call: ChatToolCall; onRe
       <button type="button" className="chat-approval__allow" disabled={submitting || uncertain || invalid}
         onClick={() => void decide(true, draft || undefined)}>{theme ? '保存并应用' : draft ? '保存并安装' : psd ? '使用图层拆分' : '允许一次'}</button>
     </div>
-    <details className="chat-approval__details"><summary>操作详情</summary><code>{call.toolName}</code><pre>{call.argumentsJson || '{}'}</pre></details>
   </section>;
 }

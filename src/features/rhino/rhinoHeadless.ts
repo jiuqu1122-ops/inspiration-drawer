@@ -114,6 +114,7 @@ type Target = { canvasId: string; workspaceId: string };
 const geometryOptions = { roundedRectangleSections: 'roundedRectangleSections', transparency: 'objectTransparency', cutterExtension: 'cutterExtension', profileCurve: 'smoothLoftProfiles', removedMaterialPoints: 'removedMaterialPoints', preserveIds: 'preserveIds', perforations: 'planarPerforations' } as const;
 type Capability = typeof geometryOptions[keyof typeof geometryOptions];
 type ActiveTarget = Target & {
+  legacyReadOnly?: boolean;
   capabilities: ReadonlySet<Capability>; protectRemove: boolean; forbidRemove: boolean; removableSoleId?: string;
   committedIds?: string[]; inventoryChanged?: boolean; needsCommitForExport: boolean;
   preview?: { id: string; revision?: string; sameRevisionIds?: string[] };
@@ -172,6 +173,11 @@ const call = (conversationId: string, target: Target, tool: string, args: Record
   });
 
 export const hasHeadlessRhinoTurn = (conversationId: string) => active.has(conversationId);
+export function hasHeadlessRhinoWorkspace(conversationId: string, canvasId: string): boolean {
+  if (active.get(conversationId)?.canvasId === canvasId) return true;
+  try { return uuid.test(localStorage.getItem(`rhino-headless-workspace:${conversationId}:${canvasId}`) || ''); }
+  catch { return false; }
+}
 
 const stalePreview = '后台 Rhino 工作件或视口已变化，请重新获取四视图并验收。';
 const nativeRevision = /^(?:plugin|standalone):[89]:[a-f0-9]{64}$/;
@@ -208,19 +214,22 @@ export async function verifyHeadlessReviewRevision(conversationId: string, viewp
   }
 }
 
-export function getHeadlessRhinoTools() {
+export const LEGACY_RHINO_READ_ONLY_NOTICE = '旧 Rhino 草稿现以只读方式保留，可检查、预览或导出；要继续建模请新建对话，原草稿和对象记录不会自动迁移或重建。';
+export function getHeadlessRhinoTools(conversationId?: string) {
+  const legacyReadOnly = conversationId ? active.get(conversationId)?.legacyReadOnly === true : false;
   return [
     ...rhinoToolDefinitions.filter(tool => [RHINO_REFERENCE_REVIEW_TOOL, RHINO_MODELING_SKILL_RESOURCE_TOOL].some(name => name === tool.function.name)),
-    ...backgroundTools.map(tool => ({ type: 'function' as const, function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } })),
+    ...backgroundTools.filter(tool => !legacyReadOnly || tool.readOnly).map(tool => ({ type: 'function' as const, function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } })),
   ];
 }
 
-export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '', useExistingWorkspace = false) {
+export async function prepareBackgroundRhinoTurn(conversationId: string, canvasId: string, requestedMajor?: 8 | 9, request = '', useExistingWorkspace = false, options: {legacyReadOnly?: boolean} = {}) {
   const { key, workspaceId, reused } = workspaceFor(conversationId, canvasId, useExistingWorkspace);
   const workspace = { canvasId, workspaceId };
   const unlock = lockRhinoCanvas(`rhino-headless:${conversationId}:${crypto.randomUUID()}`);
   try {
     const context = await call(conversationId, workspace, 'context', {}, requestedMajor);
+    const legacyReadOnly = options.legacyReadOnly === true || context.legacyReadOnly === true;
     const { protectRemove, allowEmptyResult, allowSoleRemoval } = headlessDeliveryIntent(request);
     const removableSoleId = allowSoleRemoval && Array.isArray(context.objects) && context.objects.length === 1
       ? inventoryIds(context.objects)[0] : undefined;
@@ -229,12 +238,12 @@ export async function prepareBackgroundRhinoTurn(conversationId: string, canvasI
       ? inventoryIds(context.objects) : undefined;
     const existingObjects = ids && new Set(ids).size === ids.length ? ids : undefined;
     const continuing = useExistingWorkspace || !!existingObjects;
-    const target: ActiveTarget = { ...workspace, protectRemove: protectRemove || (continuing && !allowEmptyResult),
+    const target: ActiveTarget = { ...workspace, legacyReadOnly, protectRemove: protectRemove || (continuing && !allowEmptyResult),
       forbidRemove: continuing && (forbidsRhinoRemoval(request) || (!requestsRhinoRemoval(request) && !requiresRhinoContinuationWrite(request))), removableSoleId,
       capabilities: geometryCapabilities(context.capabilities), committedIds: existingObjects,
-      needsCommitForExport: !!existingObjects && requiresRhinoContinuationWrite(request) };
+      needsCommitForExport: !legacyReadOnly && !!existingObjects && requiresRhinoContinuationWrite(request) };
     active.set(conversationId, target);
-    registerRhinoNativeTools(conversationId, backgroundTools);
+    registerRhinoNativeTools(conversationId, backgroundTools.filter(tool => !target.legacyReadOnly || tool.readOnly));
     if (!reused) {
       try { localStorage.setItem(key, workspaceId); } catch { /* Keep the bound workspace for this turn only. */ }
     }
@@ -244,6 +253,7 @@ export async function prepareBackgroundRhinoTurn(conversationId: string, canvasI
       allowEmptyResult: allowEmptyResult && (!allowSoleRemoval || !!removableSoleId),
       documentName: typeof context.rhinoVersion === 'string' ? `本机后台 Rhino ${context.rhinoVersion}` : '本机后台 Rhino',
       modelingInstruction: 'This turn uses local headless Rhino. The background build tool can create and edit native Rhino SubD in the same working document. For SubD or 细分建模 requests, use operation subd with an explicit control cage, then inspect its native control points and edges with subdId and refine with edit_subd. Plan matching openings and mating surfaces into the cage topology. Before difference, inspect target and cutter bounds along the cut axis. For a blind cavity, extend the cutter through the entry face while leaving the specified material thickness at the bottom; for a through-hole, extend it beyond both boundary faces. For a solid with an open cross-section, form a closed material outline from the two wall boundaries and their end connections; leave the specified opening clear. For exact rounded-rectangle outlines, use operation loft with roundedRectangleSections when advertised. Specify measured center, width, depth and corner radius at each height; describe target and tool solids independently. Reserve smooth point interpolation for freeform outlines. On supported hosts, difference.cutterExtension corrects the reach of a prismatic cutter in the same step. Material witnesses only verify a cut. For transparent parts on hosts advertising objectTransparency, assign numeric transparency on the actual part and verify its assigned material in inspect and the exported 3DM readback. The four-view sheet shows opaque shaded geometry for silhouette and assembly inspection; use the 3DM material in Rendered mode to inspect transparency. Model separate parts separately as required by the assembly. Preserve native SubD through the exported 3DM. The host saves each validated step and automatically exports a 3DM and a preview. Verify geometry type, bounds, closure where required, fit and silhouette with inspection and fresh previews. Interactive Rhino and Grasshopper commands are unavailable in this mode.',
+      ...(target.legacyReadOnly ? {modelingInstruction: LEGACY_RHINO_READ_ONLY_NOTICE + ' Use only read-only inspect, reference preview, revision and verified export. No fixed builder, script execution, spawning a replacement kernel or changing the original document is available.'} : {}),
       exportModel: async (mode?: 'draft') => {
         if (mode !== 'draft') return exportCommittedModel(conversationId, target);
         // A lost build receipt can leave either revision on disk. Export the
@@ -271,6 +281,8 @@ export async function executeHeadlessRhinoTool(conversationId: string, canvasId:
   const target = active.get(conversationId);
   if (!target || target.canvasId !== canvasId) throw new Error('后台 Rhino 任务的画布或会话已切换。');
   assertCurrentTarget(conversationId, target);
+  if (target.legacyReadOnly && ![RHINO_MODELING_SKILL_RESOURCE_TOOL, RHINO_HEADLESS_INSPECT_TOOL, RHINO_REFERENCE_REVIEW_TOOL].some(tool => tool === name))
+    throw new Error(LEGACY_RHINO_READ_ONLY_NOTICE);
   switch (name) {
     case RHINO_MODELING_SKILL_RESOURCE_TOOL: return readRhinoModelingSkillResource(args.resourcePath);
     case RHINO_HEADLESS_INSPECT_TOOL: {

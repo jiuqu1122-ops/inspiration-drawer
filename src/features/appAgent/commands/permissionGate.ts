@@ -1,6 +1,5 @@
 import type { RiskLevel } from '../skills/types';
 import type { LegacyAgentAction } from './commandTypes';
-import { isDirectCreativeExecutionRequest } from '../skills/creativeProductDesignSkill';
 
 export interface PermissionDecision {
   riskLevel: RiskLevel;
@@ -46,14 +45,10 @@ export function evaluateLegacyActionPermission(
     || riskLevel === 'system_process'
     || action.tool === 'drawer_apply_organization'
     || action.tool === 'app_ui_interact';
-  const costlyNeedsConfirmation = riskLevel === 'costly'
-    && !isDirectCreativeExecutionRequest(options.userText || '');
   const requiresConfirmation = riskLevel === 'read'
     ? false
     : alwaysConfirm
-      || costlyNeedsConfirmation
       || (riskLevel === 'external_network' && options.approvalMode !== 'auto');
   if (alwaysConfirm) reasons.push('always-confirm');
-  if (costlyNeedsConfirmation) reasons.push('costly-without-direct-run-request');
   return { riskLevel, requiresConfirmation, reasons };
 }

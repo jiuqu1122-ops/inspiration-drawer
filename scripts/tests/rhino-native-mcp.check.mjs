@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { tmpdir } from 'node:os';
+import process from 'node:process';
+import { test } from 'node:test';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
+import { createRequire } from 'node:module';
+import { spawnSync } from 'node:child_process';
+import { checkpointScript } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
+import { boundRhinoNativeReply, createRhinoNativeMcp, createRhinoNativeMcpHandler } from '../../src-tauri/harness-host/features/rhino-native-mcp.mjs';
+import { hasLocalFeature } from '../../src-tauri/harness-host/features/dispatch.mjs';
+const require = createRequire(new URL('../../src-tauri/harness-host/package.json', import.meta.url));
+const { StdioClientTransport, getDefaultEnvironment } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/client/stdio')).href);
+const fixture = fileURLToPath(new URL('./fixtures/rhino-native-mcp-fixture.mjs', import.meta.url));
+const temporary = process.env.DRAWER_RHINO_TEST_ROOT || tmpdir();
+
+async function setup(t, config = {}) {
+  const directory = await mkdtemp(join(temporary, 'rhino-mcp-'));
+  const log = join(directory, 'calls.jsonl');
+  const transports = [];
+  const connect = flags => createRhinoNativeMcp({ mode: config.mode ?? 'draft', routerPath: process.execPath, home: config.mode === 'live' ? undefined : join(directory, 'home'), workingDirectory: directory, version: config.version ?? '9', toolTimeoutMs: config.timeout ?? 1500, receiptBudgetBytes: config.receiptBudgetBytes, bootstrapDelayMs: 1 }, {
+    transportFactory: () => {
+      const transport = new StdioClientTransport({ command: process.execPath, args: [fixture], cwd: directory, env: { ...getDefaultEnvironment(), DRAWER_RHINO_FIXTURE: JSON.stringify({ ...flags, directory, log }) }, stderr: 'pipe', maxBufferSize: 64 * 1024 * 1024 });
+      transports.push(transport);
+      return transport;
+    },
+  });
+  t.after(async () => { await Promise.all(transports.map(transport => transport.close())); await rm(directory, { recursive: true, force: true }); });
+  const calls = async () => { try { return (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
+  return { api: await connect(config), connect, calls, directory };
+}
+async function draft(t, config) { const f = await setup(t, config); const spawned = await f.api.spawnDraft('spawn-1'); assert.equal(spawned.outcome, 'completed'); return { ...f, target: spawned.target, birthProof: spawned.birthProof }; }
+
+const inspection = target => ({ operationId: 'inspect', target, name: 'run_python', args: { script: 'print("Fixture API response")' } });
+test('only an unchanged, clean empty draft can skip an implicit run_python checkpoint', async t => {
+  const { api, target, calls, directory } = await draft(t, { emptyScript: true });
+  const reply = await api.call(inspection(target));
+  assert.equal(reply.outcome, 'completed');
+  assert.equal(reply.toolOutcome, 'completed');
+  assert.equal(reply.operationId, 'inspect');
+  assert.deepEqual(reply.target, target);
+  assert.deepEqual(reply.beforeSnapshot, reply.afterSnapshot);
+  assert.deepEqual(reply.beforeSnapshot.objects, []);
+  assert.equal(JSON.parse(reply.result.content[0].text).payload.stdout, 'Fixture API response');
+  assert.deepEqual(reply.checkpoint, { outcome: 'not_required', reason: 'unchanged_empty_draft', beforeModified: false, afterModified: false });
+  for (const field of ['error', 'files', 'readback']) assert.equal(Object.hasOwn(reply, field), false);
+  await assert.rejects(readFile(join(directory, 'working.3dm')), { code: 'ENOENT' });
+  assert.deepEqual(await api.call(inspection(target)), reply);
+  assert.deepEqual((await calls()).filter(c => ['user-script', 'checkpoint', 'snapshot'].includes(c.kind)).map(c => c.kind), ['snapshot', 'user-script', 'snapshot']);
+  const modeled = await api.call({ operationId: 'model', target, name: 'make_surface' });
+  assert.equal(modeled.readback.verified, true);
+  assert.equal(modeled.readback.objectCount, 1);
+  assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, 1);
+});
+
+test('brackets failed scripts with identity and geometry probes, even after saving an empty working file', async t => {
+  const { api, target, calls } = await draft(t, { emptyScript: true, geometryFailure: true });
+  for (const operationId of ['first', 'changed']) {
+    const reply = await api.call({ ...inspection(target), operationId, args: { script: operationId } });
+    assert.equal(reply.emptyDraftUnchanged, true);
+    assert.equal(reply.checkpoint.operationId, operationId + ':checkpoint');
+    assert.equal(reply.readback.verified, true);
+    assert.equal(reply.readback.objectCount, 0);
+    assert.equal(JSON.parse(reply.result.content[0].text).payload.error, 'Failed');
+  }
+  assert.deepEqual((await calls()).filter(c => ['user-script', 'checkpoint'].includes(c.kind)).map(c => c.kind),
+    ['user-script', 'checkpoint', 'user-script', 'checkpoint']);
+  for (const flags of [{ dirty: true }, { dirtyAfter: true }, { missingModified: true }, { changeTolerance: true },
+    { documentPath: 'existing.3dm' }, { emptyScript: false }, { failCheckpoint: true }, { badCheckpointIdentity: true }]) {
+    const other = await draft(t, { emptyScript: true, geometryFailure: true, ...flags });
+    const reply = await other.api.call(inspection(other.target));
+    assert.equal(reply.emptyDraftUnchanged, undefined, JSON.stringify(flags));
+  }
+});
+
+test('dirty state, missing evidence, changed units metadata, tool errors and existing files retain checkpoint checks', async t => {
+  for (const flags of [{ dirty: true }, { dirtyAfter: true }, { missingModified: true }, { changeTolerance: true },
+    { documentPath: 'existing.3dm' }, { toolError: true }, { existingFile: true }]) {
+    const { api, target, directory, calls } = await draft(t, { emptyScript: true, failCheckpoint: true, ...flags });
+    if (flags.existingFile) await writeFile(join(directory, 'working.3dm'), 'original');
+    const reply = await api.call(inspection(target));
+    assert.equal(reply.checkpoint?.checkpointFailed, true, JSON.stringify(flags));
+    assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, 1);
+    if (flags.existingFile) assert.equal(await readFile(join(directory, 'working.3dm'), 'utf8'), 'original');
+  }
+});
+
+test('explicit export, live scripts and unknown writes never take the empty draft exception', async t => {
+  const draftCase = await draft(t, { emptyScript: true, failCheckpoint: true });
+  assert.equal((await draftCase.api.exportModel(draftCase.target, 'export')).checkpointFailed, true);
+  const { api, calls } = await setup(t, { mode: 'live', emptyScript: true, failCheckpoint: true });
+  const [slot] = (await api.listSlots(undefined, { identities: true })).slots;
+  const { target } = await api.bindTarget({ ...slot, owned: false, transport: 'official-mcp' });
+  assert.equal((await api.call(inspection(target))).checkpoint.checkpointFailed, true);
+  assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, 1);
+  const lost = await draft(t, { emptyScript: true, dropWrite: true, timeout: 160 });
+  assert.equal((await lost.api.call(inspection(lost.target))).outcome, 'unknown');
+  assert.equal((await lost.api.bindTarget(lost.target, undefined, lost.birthProof, '1')).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+  assert.equal((await lost.calls()).some(c => c.kind === 'checkpoint'), false);
+});
+
+test('a fresh router can recheck a native-verified empty checkpoint only on its original final endpoint', async t => {
+  const { api, target, birthProof, directory, connect, calls } = await draft(t, { emptyScript: true, geometryFailure: true });
+  const { afterSnapshot } = await api.call(inspection(target));
+  const raw = structuredClone(birthProof);
+  // Rhino may move from its launch port to the stable endpoint before admission.
+  const envelope = JSON.parse(raw.receipt.content[0].text);
+  envelope.payload.port = --raw.originalPort;
+  raw.receipt.content[0].text = JSON.stringify(envelope);
+  const savedEmptyDraft = { target, snapshot: afterSnapshot };
+  const binding = { action: 'bindTarget', target, originSpawn: raw, savedEmptyDraft, sessionKey: '1' };
+  const restart = async (extra = {}) => {
+    const handle = createRhinoNativeMcpHandler(() => connect({ alreadySpawned: true, pid: target.pid,
+      port: target.port, processToken: target.processToken, ...extra }));
+    const request = fields => handle(fields, { directory, conversationKey: 'fixture' });
+    await request({ action: 'create', sessionKey: '1', mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: join(directory, 'home') });
+    return request;
+  };
+  const fresh = await restart();
+  const ordinary = await fresh({ action: 'bindTarget', sessionKey: '1', target });
+  assert.equal(ordinary.error.code, 'RHINO_MCP_OWNERSHIP_UNPROVEN');
+  assert.equal(ordinary.toolsNotDispatched, true);
+  for (const patch of [{ target: { ...target, port: raw.originalPort } },
+    { originSpawn: { ...raw, processToken: '639000000000000001' } },
+    { savedEmptyDraft: { ...savedEmptyDraft, snapshot: { ...afterSnapshot, tolerance: 0.02 } } },
+    { savedEmptyDraft: { ...savedEmptyDraft, target: { ...target, port: raw.originalPort } } }]) {
+    assert.notEqual((await fresh({ ...binding, ...patch })).outcome, 'completed');
+  }
+  for (const flags of [{ count: 1 }, { dirty: true }, { documentPath: 'other.3dm' }, { missingModified: true }]) {
+    assert.notEqual((await (await restart(flags))(binding)).outcome, 'completed');
+  }
+  const bound = await fresh(binding);
+  assert.equal(bound.resumedEmptyDraft, true);
+  assert.deepEqual(bound.target, target);
+  assert.equal((await fresh({ action: 'identity', target, sessionKey: '1' })).outcome, 'completed');
+  assert.deepEqual((await calls()).filter(c => ['user-script', 'checkpoint', 'spawn_slot'].includes(c.kind)).map(c => c.kind),
+    ['spawn_slot', 'user-script', 'checkpoint']);
+});
+
+test('private binding can inspect an old rejected empty checkpoint without replay or changing targets', async t => {
+  const { api, target, birthProof, directory, connect, calls } = await draft(t, { emptyScript: true, legacyProbe: true, failCheckpoint: true });
+  const old = await api.call(inspection(target));
+  assert.equal(old.checkpoint.checkpointFailed, true);
+  const binding = { action: 'bindTarget', target, originSpawn: JSON.parse(JSON.stringify(birthProof)), recoverEmptyDraft: true };
+  const privateHost = async flags => {
+    const handle = createRhinoNativeMcpHandler(() => flags
+      ? connect({ alreadySpawned: true, pid: target.pid, port: target.port, processToken: target.processToken, ...flags }) : api);
+    const request = fields => handle({ sessionKey: '1', ...fields }, { directory, conversationKey: 'fixture' });
+    assert.equal((await request({ action: 'create', mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: join(directory, 'home') })).outcome, 'completed');
+    return request;
+  };
+  const sameHost = await privateHost();
+  assert.equal((await sameHost(binding)).recoveredEmptyDraft, true);
+  assert.equal((await sameHost({ ...binding, target: { ...target, documentId: 8 } })).outcome, 'rejected');
+  assert.equal((await api.call({ ...inspection(target), operationId: 'spoof', args: { recoverEmptyDraft: true } })).outcome, 'rejected');
+  const restarted = await privateHost({});
+  assert.equal((await restarted({ ...binding, recoverEmptyDraft: false })).outcome, 'rejected');
+  for (const changes of [{ pregrant: true }, { scopeHash: 'mismatch' }, { spawnOperationId: 'spawn-other' },
+    { originalPort: target.port + 1 }, { originalSlotId: 'different' }, { baselinePids: [target.pid] }, { receipt: {} }]) {
+    const reply = await restarted({ ...binding, originSpawn: { ...birthProof, ...changes } });
+    assert.equal(reply.outcome, 'rejected', JSON.stringify(changes));
+  }
+  for (const flags of [{ dirty: true }, { count: 1 }, { documentId: 8 }, { documentPath: 'other.3dm' },
+    { processToken: '639000000000000001' }, { pid: target.pid + 1 }, { port: target.port + 1 }]) {
+    const changed = await privateHost(flags);
+    assert.equal((await changed(binding)).outcome, 'rejected', JSON.stringify(flags));
+  }
+  const recovered = await restarted(binding);
+  assert.equal(recovered.outcome, 'completed');
+  assert.deepEqual(recovered.target, target);
+  assert.equal(recovered.identity.documentModified, false);
+  assert.equal(recovered.identity.documentPath, '');
+  assert.equal(recovered.identity.objectCount, 0);
+  assert.equal(recovered.recoveredEmptyDraft, true);
+  assert.equal((await restarted({ action: 'identity', target })).outcome, 'completed');
+  await writeFile(join(directory, 'working.3dm'), 'original');
+  assert.equal((await restarted(binding)).outcome, 'rejected');
+  const writes = (await calls()).filter(c => ['spawn_slot', 'user-script', 'checkpoint', 'close_slot'].includes(c.kind));
+  assert.deepEqual(writes.map(c => c.kind), ['spawn_slot', 'user-script', 'checkpoint']);
+});
+
+test('a cold router gets a full handshake window before any draft is spawned', async t => {
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const { api, calls } = await setup(t);
+  const deadlines = timers.mock.calls.map(call => call.arguments[1]);
+  timers.mock.restore();
+  assert.ok(deadlines.includes(60_000), `unexpected handshake deadlines: ${deadlines.join(', ')}`);
+  assert.deepEqual(await calls(), []);
+  assert.equal((await api.dispose()).disposed, true);
+});
+
+test('35 successive draft sessions return their router slots after a confirmed close', async t => {
+  const directory = await mkdtemp(join(temporary, 'rhino-session-reuse-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const log = join(directory, 'calls.jsonl');
+  const transports = new Set();
+  t.after(() => Promise.allSettled([...transports].map(transport => transport.close())));
+  const handle = createRhinoNativeMcpHandler(options => createRhinoNativeMcp(options, {
+    transportFactory: () => {
+      const transport = new StdioClientTransport({ command: process.execPath, args: [fixture], cwd: directory,
+        env: { ...getDefaultEnvironment(), DRAWER_RHINO_FIXTURE: JSON.stringify({ directory, log }) }, stderr: 'pipe' });
+      transports.add(transport);
+      return transport;
+    },
+  }));
+  const context = { directory, conversationKey: 'fixture' };
+  for (let index = 0; index < 35; index++) {
+    const sessionKey = 'draft-' + index;
+    const request = (action, fields = {}) => handle({ action, sessionKey, ...fields }, context);
+    const created = await request('create', { mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: directory });
+    assert.equal(created.outcome, 'completed');
+    const spawned = await request('spawnDraft', { operationId: 'spawn' });
+    assert.equal(spawned.outcome, 'completed');
+    const close = { target: spawned.target, operationId: 'close' };
+    const receipt = await request('closeOwned', close);
+    assert.equal(receipt.closed, true);
+    assert.deepEqual(await request('closeOwned', close), receipt);
+    assert.equal((await request('dispose')).disposed, true);
+    assert.equal((await request('catalog')).error.code, 'RHINO_MCP_SESSION_NOT_FOUND');
+  }
+  const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(calls.filter(call => call.name === 'close_slot').length, 35);
+  assert.equal(calls.filter(call => call.name === 'spawn_slot').length, 35);
+});
+
+test('a re-adopted draft retains its document binding without granting process close rights', async t => {
+  for (const config of [{ adoptAfterSpawn: true }, { adoptDuringClose: true }]) {
+    const { api, target, calls } = await draft(t, config);
+    const result = await api.closeOwned(target, 'close');
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.error.code, 'RHINO_MCP_CANNOT_CLOSE_ADOPTED');
+    assert.deepEqual(await api.closeOwned(target, 'close'), result);
+    assert.equal((await calls()).filter(call => call.name === 'close_slot').length, config.adoptAfterSpawn ? 0 : 1);
+    assert.equal((await api.identity(target)).outcome, 'completed');
+    assert.equal((await api.exportModel(target, 'export')).readback.verified, true);
+  }
+});
+
+test('unconfirmed close keeps the original receipt and router and never repeats closure', async t => {
+  const { api, target, calls } = await draft(t, { unconfirmedClose: true });
+  const first = await api.closeOwned(target, 'close');
+  assert.equal(first.outcome, 'unknown');
+  assert.equal(first.receivedTerminalReceipt, true);
+  assert.deepEqual(await api.closeOwned(target, 'close'), first);
+  assert.equal((await api.dispose()).outcome, 'rejected');
+  assert.equal((await calls()).filter(call => call.name === 'close_slot').length, 1);
+});
+
+test('official adapter uses SDK stdio, preserves native business schemas and keeps lifecycle private', async t => {
+  const { api } = await setup(t);
+  const { tools } = await api.catalog();
+  assert.deepEqual(tools.map(t => t.name), ['get_context', 'run_python', 'make_surface']);
+  const tool = tools.find(t => t.name === 'make_surface');
+  assert.deepEqual(tool.inputSchema.$defs, { detail: { type: 'string' } });
+  assert.deepEqual(tool.inputSchema.properties, { detail: { $ref: '#/$defs/detail' } });
+  assert.equal(hasLocalFeature('rhino_native_mcp'), false);
+});
+test('combined output budgets retain known execution instead of throwing away a complete receipt', () => {
+  const response = boundRhinoNativeReply({ outcome: 'completed', operationId: 'complete', result: { content: [{ type: 'text', text: 'x'.repeat(15 * 1024 * 1024) }] }, afterSnapshot: { padding: 'y'.repeat(2 * 1024 * 1024) } });
+  assert.equal(response.outcome, 'completed'); assert.equal(response.resultOmitted, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(response)) < 16 * 1024 * 1024);
+  assert.match(response.resultHash, /^[a-f0-9]{64}$/u);
+});
+test('new draft requires a fresh process, exact identity and empty document; never clears a nonempty document', async t => {
+  const { api, calls } = await setup(t, { count: 1 });
+  const result = await api.spawnDraft('spawn-1');
+  assert.equal(result.outcome, 'unknown');
+  assert.equal((await api.spawnDraft('spawn-2')).outcome, 'rejected');
+  assert.equal((await api.dispose()).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.kind === 'spawn_slot').length, 1);
+  assert.equal((await calls()).some(c => c.kind === 'close_slot'), false);
+});
+test('an explicit prelaunch installation failure retains its raw receipt without inventing an unknown write', async t => {
+  const { api, calls } = await setup(t, { notInstalled: true });
+  const result = await api.spawnDraft('spawn');
+  assert.equal(result.outcome, 'rejected'); assert.equal(result.toolsNotDispatched, true);
+  assert.equal(result.error.code, 'RHINO_MCP_RHINO_NOT_INSTALLED'); assert.match(result.result.content[0].text, /rhino_not_installed/u);
+  assert.equal((await api.dispose()).outcome, 'completed'); assert.equal((await calls()).filter(c => c.name === 'spawn_slot').length, 1);
+});
+test('write stays pinned, carries actual before/after snapshots and checkpoints intentional open surfaces', async t => {
+  const { api, target, calls } = await draft(t);
+  const result = await api.call({ operationId: 'make-1', target, name: 'make_surface', args: { detail: 'open surface' } });
+  assert.equal(result.outcome, 'completed');
+  assert.equal(result.result.content[0].text, 'Native surface created');
+  assert.equal(result.beforeSnapshot.objectCount, 0);
+  assert.equal(result.afterSnapshot.objectCount, 1);
+  assert.equal(result.readback.verified, true);
+  assert.equal(result.readback.objects[0].closed, false);
+  assert.equal(result.readback.objects[0].volume, null);
+  assert.equal(result.files[0].format, '3dm');
+  assert.equal((await api.call({ operationId: 'make-1', target, name: 'make_surface', args: { detail: 'open surface' } })).outcome, 'completed');
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+  assert.ok((await calls()).filter(c => c.name !== 'list_slots' && c.name !== 'spawn_slot').every(c => c.slot === target.slotId));
+});
+test('routing mismatch, changed operation identity and native file paths cannot be supplied by the model', async t => {
+  const { api, target, calls } = await draft(t);
+  for (const args of [{ slot: 'other' }, { pid: 1 }]) assert.equal((await api.call({ operationId: 'bad-' + JSON.stringify(args), target, name: 'make_surface', args })).outcome, 'rejected');
+  assert.equal((await api.call({ operationId: 'save', target, name: 'save_doc', args: { path: 'C:/arbitrary.3dm' } })).outcome, 'rejected');
+  await api.call({ operationId: 'same', target, name: 'get_context' });
+  assert.equal((await api.call({ operationId: 'same', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 0);
+});
+test('baseline snapshot failure prevents write dispatch', async t => {
+  const { api, target, calls } = await draft(t, { badSnapshot: 1 });
+  assert.equal((await api.call({ operationId: 'make', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 0);
+});
+test('known native tool failure with partial mutation retains raw failure and still checkpoints', async t => {
+  const { api, target, calls } = await draft(t, { toolError: true });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'completed'); assert.equal(result.result.isError, true);
+  assert.equal(result.afterSnapshot.objectCount, 1); assert.equal(result.readback.verified, true);
+  assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, 1);
+});
+test('script metadata cannot waive write snapshots or unknown quarantine', async t => {
+  const { api, target, calls } = await draft(t, { scriptReadOnly: true });
+  const result = await api.call({ operationId: 'script', target, name: 'run_python', args: { script: 'fixture modeling script' } });
+  assert.equal(result.beforeSnapshot.objectCount, 0); assert.equal(result.afterSnapshot.objectCount, 1);
+  assert.equal(result.readback.verified, true); assert.equal((await calls()).filter(c => c.kind === 'snapshot').length, 2);
+});
+test('diagnosing an uncertain write never saves a 3DM when the catalog omits readOnlyHint', async t => {
+  const { api, target, calls } = await draft(t, { missingReadHint: true, dropWrite: true, timeout: 250 });
+  assert.equal((await api.call({ operationId: 'make', target, name: 'make_surface' })).outcome, 'unknown');
+  const read = await api.call({ operationId: 'inspect', target, name: 'get_context' });
+  assert.equal(read.outcome, 'completed');
+  assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, 0);
+  assert.equal((await api.call({ operationId: 'another', target, name: 'make_surface' })).outcome, 'rejected');
+});
+test('modeling annotations cannot skip the checkpoint required by Native', async t => {
+  const { api, target } = await draft(t, { surfaceReadHint: true });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.afterSnapshot?.objectCount, 1);
+  assert.equal(result.readback?.verified, true);
+});
+test('a 230-character scoped Rhino directory keeps its sibling checkpoint under the Windows path limit', () => {
+  const directory = 'C:/'.padEnd(230, 'x');
+  const script = checkpointScript(directory, '0123456789abcdef01234567', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
+  const target = JSON.parse(/^target = (.+)$/mu.exec(script)[1]);
+  const staging = JSON.parse(/^temporary = (.+)$/mu.exec(script)[1]);
+  assert.equal(target, join(directory, 'working.3dm'));
+  assert.equal(staging, join(directory, '~0123456789ab.3dm'));
+  assert.ok(staging.length < 260);
+});
+test('checkpoint refuses a changed document or process before touching the file or document state', t => {
+  const script = checkpointScript(temporary, 'test', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
+  const stub = `import sys
+from types import SimpleNamespace as NS
+sys.modules['Rhino.FileIO'] = NS(File3dm=None, FileWriteOptions=None)
+sys.modules['Rhino.Geometry'] = NS(GeometryBase=None, Brep=None, VolumeMassProperties=None)
+sys.modules['System.Diagnostics'] = NS(Process=NS(GetCurrentProcess=lambda: current))
+source = sys.stdin.read()
+for pid, token, doc_id in [(7301,638000000000000001,8),(7302,638000000000000001,7),(7301,638000000000000002,7)]:
+    current = NS(Id=pid, StartTime=NS(ToUniversalTime=lambda: NS(Ticks=token)))
+    try:
+        exec(source, {'__rhino_doc__': NS(RuntimeSerialNumber=doc_id)})
+    except RuntimeError as error:
+        assert 'identity' in str(error)
+    else:
+        raise AssertionError('accepted changed Rhino binding')
+`;
+  const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', stub], { input: script, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (check.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated checkpoint script test');
+  assert.equal(check.status, 0, check.stderr);
+});
+test('a receipt from a different document cannot verify the requested 3DM', async t => {
+  const { api, target } = await draft(t, { badCheckpointIdentity: true });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.result.content[0].text, 'Native surface created');
+  assert.equal(result.files, undefined);
+  assert.equal(result.checkpoint.error.code, 'RHINO_MCP_CHECKPOINT_UNVERIFIED');
+});
+test('unknown dispatched write is never retried or closed; read-only discovery remains available', async t => {
+  const { api, target, calls } = await draft(t, { dropWrite: true, timeout: 150 });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'unknown'); assert.equal(result.operationId, 'make');
+  assert.equal((await api.call({ operationId: 'make', target, name: 'make_surface' })).outcome, 'unknown');
+  assert.equal((await api.call({ operationId: 'next', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal((await api.closeOwned(target, 'close')).outcome, 'rejected');
+  assert.equal((await api.bindTarget(target)).outcome, 'rejected');
+  assert.equal((await api.identity(target)).outcome, 'completed');
+  assert.equal((await api.listSlots()).outcome, 'completed');
+  const seen = await calls(); assert.equal(seen.filter(c => c.name === 'make_surface').length, 1); assert.equal(seen.filter(c => c.kind === 'checkpoint').length, 0);
+});
+test('cancellation after dispatch preserves unknown without disposing the router', async t => {
+  const { api, target, calls } = await draft(t, { dropWrite: true });
+  const stop = new globalThis.AbortController(); const pending = api.call({ operationId: 'make', target, name: 'make_surface' }, stop.signal);
+  for (let i = 0; i < 100 && !(await calls()).some(c => c.name === 'make_surface'); i++) await new Promise(r => globalThis.setTimeout(r, 5));
+  stop.abort(); assert.equal((await pending).outcome, 'unknown');
+  assert.equal((await api.listSlots()).outcome, 'completed');
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+});
+test('post-inspection failure retains completed tool receipt and cannot replay it', async t => {
+  const { api, target, calls } = await draft(t, { badSnapshot: 2 });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'unknown'); assert.equal(result.toolOutcome, 'completed'); assert.equal(result.inspectionFailed, true);
+  assert.equal(result.result.content[0].text, 'Native surface created');
+  assert.equal((await api.call({ operationId: 'next', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+});
+test('checkpoint unknown preserves the completed tool receipt and blocks later writes', async t => {
+  const { api, target } = await draft(t, { dropCheckpoint: true, timeout: 150 });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'unknown'); assert.equal(result.toolOutcome, 'completed'); assert.equal(result.checkpoint.outcome, 'unknown');
+  assert.equal(result.result.content[0].text, 'Native surface created');
+  assert.equal((await api.call({ operationId: 'next', target, name: 'make_surface' })).outcome, 'rejected');
+});
+test('oversize terminal tool results stay completed with a bounded hash receipt', async t => {
+  const { api, target, calls } = await draft(t, { bigWrite: true });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'completed'); assert.equal(result.resultOmitted, true); assert.match(result.resultHash, /^[a-f0-9]{64}$/u);
+  assert.ok(result.resultBytes > 16 * 1024 * 1024); assert.equal(result.readback.verified, true);
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+});
+test('live discovery binds explicit existing documents and never spawns or closes user targets', async t => {
+  const { api, calls } = await setup(t, { mode: 'live' });
+  const slots = await api.listSlots(undefined, { identities: true });
+  assert.equal(slots.slots[0].documentId, 7); assert.equal(slots.slots[0].documentName, 'Fixture');
+  const target = { transport: 'official-mcp', slotId: 'fixture-draft', pid: slots.slots[0].pid, port: slots.slots[0].port, processToken: slots.slots[0].processToken, documentId: 7, owned: false, version: '9' };
+  assert.equal((await api.bindTarget(target)).outcome, 'completed');
+  assert.equal((await api.spawnDraft('spawn')).outcome, 'rejected');
+  assert.equal((await api.closeOwned(target, 'close')).outcome, 'rejected');
+  assert.equal((await api.dispose()).outcome, 'completed');
+  assert.equal((await calls()).some(c => ['spawn_slot', 'close_slot'].includes(c.name)), false);
+});
+test('receipt eviction retains a terminal marker and never replays the operation', async t => {
+  const { api, target, calls } = await draft(t, { receiptBudgetBytes: 200 });
+  const input = { operationId: 'make', target, name: 'make_surface' };
+  assert.equal((await api.call(input)).outcome, 'completed');
+  const again = await api.call(input);
+  assert.equal(again.outcome, 'completed'); assert.equal(again.receiptEvicted, true); assert.equal(again.resultOmitted, true);
+  assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+});
+test('legacy official router escaped stdout is decoded only for fixed control markers', async t => {
+  const { api, target } = await draft(t, { escapedStdout: true });
+  const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'completed'); assert.equal(result.beforeSnapshot.objectCount, 0);
+  assert.equal(result.afterSnapshot.objectCount, 1); assert.equal(result.readback.verified, true);
+  assert.equal(result.result.content[0].text, 'Native surface created');
+});
+test('missing or changed process-start token cannot rebind a reused PID and endpoint', async t => {
+  const { api } = await setup(t, { mode: 'live' });
+  const row = (await api.listSlots(undefined, { identities: true })).slots[0];
+  const target = { transport: 'official-mcp', slotId: row.slotId, pid: row.pid, port: row.port, processToken: row.processToken, documentId: row.documentId, owned: false, version: row.version };
+  assert.equal((await api.bindTarget({ ...target, processToken: undefined })).outcome, 'rejected');
+  await assert.rejects(api.bindTarget({ ...target, processToken: '638000000000000001' }), /process/u);
+  assert.equal((await api.bindTarget(target)).outcome, 'completed');
+  assert.equal((await api.bindTarget(target)).outcome, 'completed');
+});
+test('different live sessions serialize the complete before/tool/after/checkpoint cycle on one target', async t => {
+  const pid = 700001;
+  const left = await setup(t, { mode: 'live', pid, port: 14120, writeDelayMs: 60 });
+  const right = await setup(t, { mode: 'live', pid, port: 14120 });
+  const target = { transport: 'official-mcp', slotId: 'fixture-draft', pid, port: 14120, processToken: String(638000000000000000n + BigInt(pid)), documentId: 7, owned: false, version: '9' };
+  await left.api.bindTarget(target); await right.api.bindTarget(target);
+  const a = left.api.call({ operationId: 'left', target, name: 'make_surface' });
+  const b = right.api.call({ operationId: 'right', target, name: 'make_surface' });
+  assert.equal((await a).outcome, 'completed'); assert.equal((await b).outcome, 'completed');
+  const leftSaved = (await left.calls()).find(c => c.kind === 'checkpoint').at;
+  const rightWrote = (await right.calls()).find(c => c.name === 'make_surface').at;
+  assert.ok(rightWrote >= leftSaved);
+});
+test('unknown quarantine spans different live sessions bound to the same process and endpoint', async t => {
+  const pid = 700002;
+  const left = await setup(t, { mode: 'live', pid, port: 14120, dropWrite: true, timeout: 150 });
+  const right = await setup(t, { mode: 'live', pid, port: 14120 });
+  const target = { transport: 'official-mcp', slotId: 'fixture-draft', pid, port: 14120, processToken: String(638000000000000000n + BigInt(pid)), documentId: 7, owned: false, version: '9' };
+  await left.api.bindTarget(target); await right.api.bindTarget(target);
+  assert.equal((await left.api.call({ operationId: 'left', target, name: 'make_surface' })).outcome, 'unknown');
+  assert.equal((await right.api.call({ operationId: 'right', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal((await right.api.call({ operationId: 'diagnose', target, name: 'get_context' })).outcome, 'completed');
+  assert.equal((await right.calls()).filter(c => c.name === 'make_surface').length, 0);
+});

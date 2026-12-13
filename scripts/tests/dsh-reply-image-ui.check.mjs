@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import process from 'node:process';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
+import { build } from 'vite';
+
+// Run with Edge and playwright-core (or point DRAWER_HARNESS_RUNTIME at h/).
+// The only native boundary is mocked. No session, network, or local image is needed.
+const repo = fileURLToPath(new URL('../../', import.meta.url));
+const origin = 'https://reply-image.test';
+const conversationId = 'conversation-123';
+const file = 'D:\\项目 A\\效果图 (深色) #2 & 中文.png';
+const encoded = 'C:/导出/完成度 80% [版本] + 选择.png';
+const preview = (messageId, path) => ['chat_preview_reply_image', { conversationId, messageId, path }];
+
+async function assets() {
+  const entry = join(repo, '__reply_image_ui__.js').replaceAll('\\', '/');
+  const bundle = await build({
+    root: repo, configFile: false, logLevel: 'error', esbuild: { jsx: 'automatic' },
+    define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+    plugins: [{
+      name: 'reply-image-ui',
+      resolveId(id) { if (id.replaceAll('\\', '/') === entry) return entry; },
+      load(id) {
+        if (id !== entry) return;
+        return [
+          "import { createElement as h, useState, useCallback } from 'react';",
+          "import { createRoot } from 'react-dom/client';",
+          "import { ChatMessage } from '/src/features/chat/components/ChatMessage.tsx';",
+          "import { ChatImageGallery } from '/src/features/chat/components/ChatImageGallery.tsx';",
+          "import { ChatMarkdown } from '/src/features/chat/components/ChatMarkdown.tsx';",
+          "import '/src/features/chat/components/chat.css';",
+          "const root = createRoot(document.getElementById('root'));",
+          'function Fixture({ message }) {',
+          '  const [gallery, setGallery] = useState();',
+          '  const onPreviewMedia = useCallback((media, related) => setGallery({ selectedId: media.id, images: related }), []);',
+          "  if (message.role === 'document') return h(ChatMarkdown, { content: message.content,",
+          '    messageId: message.id, conversationId: message.conversationId, localDocument: true });',
+          '  return [h(ChatMessage, { key: 1, message, onPreviewMedia }),',
+          '    gallery && h(ChatImageGallery, { key: 2, ...gallery, onClose: () => setGallery(null) })];',
+          '}',
+          'window.renderMessage = message => root.render(h(Fixture, { message }));',
+        ].join('\n');
+      },
+    }],
+    build: { write: false, minify: false, lib: { entry, formats: ['es'] },
+      rollupOptions: { output: { inlineDynamicImports: true } } },
+  });
+  const output = (Array.isArray(bundle) ? bundle[0] : bundle).output;
+  return {
+    '/': ['text/html', '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/chat.css"><div id="root"></div><script type="module" src="/chat.js"></script>'],
+    '/chat.js': ['application/javascript', output.find(o => o.type === 'chunk' && o.isEntry).code],
+    '/chat.css': ['text/css', output.find(o => o.type === 'asset' && o.fileName.endsWith('.css')).source],
+  };
+}
+
+test('Edge renders local Markdown images only from a completed assistant reply and a native snapshot', {
+  skip: process.platform !== 'win32', timeout: 90_000,
+}, async t => {
+  const runtime = process.env.DRAWER_HARNESS_RUNTIME;
+  const core = process.env.PLAYWRIGHT_CORE_PATH || (runtime && join(runtime, 'node_modules/playwright-core/index.mjs'));
+  const { chromium } = await import(core ? pathToFileURL(core).href : 'playwright-core');
+  const files = await assets();
+  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block', offline: true });
+  page.setDefaultTimeout(8_000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    const asset = url.origin === origin && files[url.pathname];
+    return asset ? route.fulfill({ contentType: asset[0], body: asset[1] }) : route.abort();
+  });
+  await page.addInitScript(() => {
+    globalThis.setSnapshot = ([width, height]) => {
+      const canvas = globalThis.document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext('2d').fillRect(0, 0, width, height);
+      globalThis.snapshot = canvas.toDataURL('image/png');
+    };
+    globalThis.setSnapshot([320, 160]);
+    globalThis.calls = [];
+    globalThis.__TAURI_INTERNALS__ = {
+      async invoke(command, args) {
+        globalThis.calls.push([command, args]);
+        if (command === 'chat_reveal_reply_path') return;
+        if (command !== 'chat_preview_reply_image') throw new Error('Unexpected command');
+        if (args.messageId === 'denied') throw new Error('No matching receipt');
+        if (args.messageId === 'corrupt') return 'data:image/png;base64,AA==';
+        if (args.messageId === 'untrusted') return 'file:///C:/unexpected.png';
+        return globalThis.snapshot;
+      },
+    };
+  });
+  await page.goto(origin);
+  const calls = () => page.evaluate(() => globalThis.calls);
+  const render = async (id, content, status = 'completed', role = 'assistant') => {
+    await page.evaluate(message => globalThis.renderMessage(message), {
+      id, content, role, status, conversationId, createdAt: 1, attachments: [], toolCalls: [],
+    });
+  };
+  const local = page.locator('.chat-reply-image');
+  const image = local.locator('img');
+  const expected = [];
+
+  await t.test('streaming, failed, user, document, external and invalid paths never invoke the reader', async () => {
+    for (const [role, status] of [['assistant', 'error'], ['user', 'completed'], ['document', 'completed'], ['assistant', 'streaming']]) {
+      const id = role + status;
+      await render(id, '信息-' + id + '\n\n![截图](<' + file + '>)', status, role);
+      await page.getByText('信息-' + id, { exact: false }).waitFor();
+      assert.equal(await local.count(), 0);
+      assert.equal(await page.locator('img').count(), 0);
+    }
+    await render('external', '[普通链接](https://example.test/page)\n\n![外链](https://example.test/a.png)\n\n' +
+      '![共享](file://host/share/img.png) ![越界](C:/../img.png) ![设备](C:/CON.png)');
+    await page.getByRole('link', { name: '普通链接' }).waitFor();
+    assert.equal(await page.locator('img').count(), 1);
+    assert.equal(await page.locator('img').getAttribute('src'), 'https://example.test/a.png');
+    assert.equal(await local.count(), 0);
+    assert.deepEqual(await calls(), []);
+  });
+
+  await t.test('completion loads the scoped PNG, opens the real gallery, zooms and closes', async () => {
+    const content = '![运行效果](<' + file + '>)';
+    await render('complete', content, 'streaming');
+    await page.getByText('运行效果', { exact: true }).waitFor();
+    assert.deepEqual(await calls(), []);
+    await render('complete', content);
+    await image.waitFor();
+    const snapshot = await page.evaluate(() => globalThis.snapshot);
+    assert.equal(await image.getAttribute('src'), snapshot);
+    assert.deepEqual(await image.evaluate(i => [i.naturalWidth, i.naturalHeight]), [320, 160]);
+    await local.getByRole('button', { name: '放大查看 · 运行效果' }).click();
+    const gallery = page.getByRole('dialog');
+    await gallery.getByRole('img', { name: '运行效果' }).waitFor();
+    assert.equal(await gallery.locator('img').getAttribute('src'), snapshot);
+    await gallery.getByLabel('缩放比例').selectOption('200');
+    await page.waitForFunction(() => globalThis.document.querySelector('dialog img')?.getBoundingClientRect().width === 640);
+    await gallery.getByRole('button', { name: '关闭预览' }).click();
+    await gallery.waitFor({ state: 'hidden' });
+    expected.push(preview('complete', file));
+    assert.deepEqual(await calls(), expected);
+  });
+
+  await t.test('URL-encoded Unicode, percent, brackets and plus survive a file URI', async () => {
+    await render('encoded', '![](file:///' + encodeURI(encoded) + ')');
+    await local.getByRole('img', { name: encoded.split('/').pop() }).waitFor();
+    expected.push(preview('encoded', encoded));
+    assert.deepEqual(await calls(), expected);
+  });
+
+  await t.test('denied, corrupt and non-data responses fall back to reveal-only links', async () => {
+    for (const id of ['denied', 'corrupt', 'untrusted']) {
+      await render(id, '![' + id + '](<' + file + '>)');
+      const link = local.getByRole('link', { name: id });
+      await link.waitFor();
+      await local.getByText('预览不可用，可定位原文件').waitFor();
+      assert.equal(await image.count(), 0);
+      assert.equal(await local.getByRole('button').count(), 0);
+      await link.click();
+      expected.push(preview(id, file), ['chat_reveal_reply_path', { conversationId, path: file }]);
+      assert.deepEqual(await calls(), expected);
+    }
+  });
+  await t.test('local thumbnails fit 240 × 160 and the available message width without stretching', async () => {
+    const sizes = [[380, 330], [1680, 720], [360, 1800], [48, 36]];
+    for (const [width, height] of sizes) {
+      const id = 'thumbnail-' + width + 'x' + height;
+      await page.evaluate(size => globalThis.setSnapshot(size), [width, height]);
+      await render(id, '![' + id + '](<' + file + '>)');
+      const thumbnail = local.getByRole('img', { name: id });
+      await thumbnail.waitFor();
+      for (const viewport of [1024, 186]) {
+        await page.setViewportSize({ width: viewport, height: 720 });
+        const bounds = await thumbnail.evaluate(async img => {
+          await img.decode();
+          const box = img.getBoundingClientRect();
+          const message = img.closest('.chat-markdown').getBoundingClientRect();
+          const page = img.ownerDocument.documentElement;
+          return {
+            natural: [img.naturalWidth, img.naturalHeight], width: box.width, height: box.height,
+            available: message.width, overflows: box.left < message.left - 1 || box.right > message.right + 1
+              || page.scrollWidth > page.clientWidth,
+          };
+        });
+        const label = id + ' in ' + viewport + 'px ' + JSON.stringify(bounds);
+        assert.deepEqual(bounds.natural, [width, height], label);
+        assert.equal(bounds.overflows, false, label);
+        assert.ok(bounds.width <= 240 && bounds.height <= 160, label);
+        const scale = Math.min(1, 240 / width, 160 / height, bounds.available / width);
+        assert.ok(Math.abs(bounds.width - width * scale) <= 1 && Math.abs(bounds.height - height * scale) <= 1, label);
+      }
+      expected.push(preview(id, file));
+    }
+    assert.deepEqual(await calls(), expected);
+  });
+  assert.deepEqual(errors, []);
+});

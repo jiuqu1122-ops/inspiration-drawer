@@ -401,7 +401,8 @@ export const normalizeWorkflowResultCardData = (value: unknown): WorkflowResultC
   );
   const completedSteps = Math.min(
     totalSteps,
-    Math.max(0, Math.round(Number(record.completedSteps) || totalSteps)),
+    Math.max(0, Math.round(record.completedSteps != null && Number.isFinite(Number(record.completedSteps))
+      ? Number(record.completedSteps) : totalSteps)),
   );
   const workflowName = cleanText(record.workflowName, 160)
     || cleanText(record.title, 160)

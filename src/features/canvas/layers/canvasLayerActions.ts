@@ -4,6 +4,7 @@ import { getCanvasAiOutputDisplaySource, getCanvasAiSuccessfulOutputs, getCanvas
 import { cacheLayerComposite, cacheLayerResult, layerAssetUrl, normalizeLayerInput } from './canvasLayerAssets';
 import { prepareLayerRequestImage } from './canvasLayerApi';
 import { followLayerJob } from './canvasLayerJobs';
+import { alignCanvasLayers, isLocalLayerSource } from './canvasLayerAlignment';
 import type { CanvasLayerGroup, CanvasLayerOperation, LayerMode, LayerReceipt } from './canvasLayerTypes';
 
 export function canvasLayerInputSource(item?: CanvasImageItem) {
@@ -21,6 +22,17 @@ export function layerSourceKey(source: string) {
   let hash = 2166136261;
   for (let i = 0; i < source.length; i++) hash = Math.imul(hash ^ source.charCodeAt(i), 16777619);
   return `inline:${source.length}:${hash >>> 0}`;
+}
+
+// Never align a previous result to a newly connected or regenerated input.
+// Older groups have no source key. Offer their connected image for explicit
+// comparison, but do not run background alignment on those groups.
+export function canvasLayerOriginalSource(item: CanvasImageItem, items: CanvasImageItem[] | Map<string, CanvasImageItem>) {
+  const find = (id?: string) => id ? Array.isArray(items) ? items.find(node => node.id === id) : items.get(id) : undefined;
+  const input = item.layerResult?.splitInput;
+  const operation = find(item.inputs?.[0]);
+  const src = canvasLayerInputSource(find(input?.id ?? operation?.inputs?.[0]));
+  return isLocalLayerSource(src) && (!input || input.key === layerSourceKey(src)) ? src : '';
 }
 
 export type CanvasLayerContext = {
@@ -71,12 +83,13 @@ export function startCanvasLayerRun(
   const result: CanvasImageItem = {
     id, x: node.x + node.width + 75, y: offset, width: 300, height: 260, inputs: [node.id],
     item: { id, type: 'image', name: mode === 'split' ? '图层组' : '交互编辑结果', content: '', createdAt: Date.now() },
-    layerResult: { requestId, mode, status: 'processing', sourceLayer: mode === 'edit' ? source.layerLink : undefined },
+    layerResult: { requestId, mode, status: 'processing', sourceLayer: mode === 'edit' ? source.layerLink : undefined,
+      ...(mode === 'split' && { splitInput: { id: source.id, key: isLocalLayerSource(src) ? layerSourceKey(src) : '' } }) },
   };
   if (!ctx.append([result], '运行' + result.item.name, false)) return;
   patchLayerOperation(ctx, nodeId, { outputs: { ...operation.outputs, [mode]: id } });
   observeCanvasLayerRun(ctx, canvasId, result, async () => {
-    const image = await normalizeLayerInput(await ctx.read(src, false));
+    const image = await normalizeLayerInput(await ctx.read(src, false), referenceUpload);
     return {
       operation: mode, clientRequestId: requestId, prompt, expectedCredits,
       ...(expectedCreditsPerOutputImage !== undefined ? { expectedCreditsPerOutputImage } : {}),
@@ -104,6 +117,11 @@ export function observeCanvasLayerRun(ctx: CanvasLayerContext, canvasId: string,
     }
     if (receipt.result.operation !== mode) throw new Error('结果操作类型不一致');
     const replacement = await cacheLayerResult(receipt.result, requestId, ctx.cacheImage);
+    if (replacement.group && node.layerResult?.splitInput && ctx.canvasId() === canvasId) {
+      // Optional, local postprocessing must never invalidate a paid receipt.
+      const source = canvasLayerOriginalSource(node, ctx.getItems());
+      if (source) replacement.group = await alignCanvasLayers(replacement.group, source).catch(() => replacement.group!);
+    }
     const group = replacement.group;
     const asset = replacement.asset;
     if (!group && !asset) throw new Error('图层结果缺少素材');
@@ -151,9 +169,11 @@ export function canvasLayerReplacement(ctx: CanvasLayerContext, result: CanvasIm
   if (!source || !asset) return Promise.resolve(false);
   return updateCanvasLayerGroup(ctx, source.groupId, group => {
     const original = group.layers.find(layer => layer.id === source.layerId && layer.path === source.path);
-    if (!original || asset.width !== original.width || asset.height !== original.height
+    const native = original?.original ?? original;
+    if (!original || asset.width !== native?.width || asset.height !== native.height
       || !asset.alpha || original.transparent && !asset.transparent) return group;
-    return { ...group, layers: group.layers.map(layer => layer === original ? { ...original, ...asset } : layer) };
+    return { ...group, layers: group.layers.map(layer => layer === original
+      ? { ...original, ...asset, width: original.width, height: original.height } : layer) };
   }, '替换原图层');
 }
 

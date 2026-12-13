@@ -111,20 +111,24 @@ pub async fn rhino_beta_request(instance_id: String, path: String, body: Value) 
     let client = reqwest::Client::builder().no_proxy()
         .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(if path == "/mcp" { 125 } else { 5 }))
         .build().map_err(|e| e.to_string())?;
+    let uncertain = |reason: &str| -> String {
+        if path == "/mcp" { format!("NATIVE_EXECUTION_OUTCOME_UNKNOWN: Rhino 请求已派发，但没有取得可靠回执：{reason}") }
+        else { reason.into() }
+    };
     let response = client.post(format!("{}{}", connection["url"].as_str().unwrap().trim_end_matches('/'), path))
         .bearer_auth(connection["token"].as_str().unwrap()).header("Content-Type", "application/json")
-        .body(data).send().await.map_err(|_| "Rhino 本机连接中断或正忙，请检查面板和文档")?;
+        .body(data).send().await.map_err(|_| uncertain("Rhino 本机连接中断或正忙，请检查面板和文档"))?;
     let status = response.status();
     if response.content_length().is_some_and(|length| length > 32 * 1024 * 1024) {
-        return Err("Rhino 响应过大".into());
+        return Err(uncertain("Rhino 响应过大"));
     }
     let mut response = response;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len() + chunk.len() > 32 * 1024 * 1024 { return Err("Rhino 响应过大".into()); }
+    while let Some(chunk) = response.chunk().await.map_err(|_| uncertain("Rhino 响应读取中断"))? {
+        if bytes.len() + chunk.len() > 32 * 1024 * 1024 { return Err(uncertain("Rhino 响应过大")); }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Rhino 没有返回有效 JSON")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| uncertain("Rhino 没有返回有效 JSON"))?;
     if !status.is_success() { return Err(value["error"].as_str().unwrap_or("Rhino 请求失败").into()); }
     Ok(value)
 }

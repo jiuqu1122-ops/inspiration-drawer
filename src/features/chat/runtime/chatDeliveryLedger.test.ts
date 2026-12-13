@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatToolCall } from '../model/chatTypes';
 import {
-  admitLocalFile, assessFileDelivery, deliverySchema, FileOutputConflict, isLocalFileWriter,
+  admitLocalFile, assessFileDelivery, deliverySchema, fileHasReceipt, FileOutputConflict, isLocalFileWriter, presentDeliveryState,
 } from './chatDeliveryLedger';
 
 const writer = 'create_file';
@@ -31,7 +31,7 @@ const definition = (name: string) => ({ function: { name, description: 'fixture'
   type: 'object', properties: { fileName: { type: 'string' } }, required: ['fileName'],
 } } });
 
-// Only the price lookup used by the PSD approval guard is stubbed. No hook, model, IPC or billing.
+// Only the PSD quote lookup is stubbed. No hook, model, IPC or billing.
 vi.mock('../../canvas/layers/canvasLayerApi', () => ({
   getLayerCatalog: async () => ({ split: [{ creditsPerRequest: '7' }], edit: [] }),
 }));
@@ -123,8 +123,100 @@ describe('what was actually delivered', () => {
   });
 });
 
+describe('receipt-backed delivery', () => {
+  const rejected = '请求未完成：Office requires a regular file inside the bound project or this conversation’s deliverables.';
+  function present(id: string, paths: string[], result: Args, status: ChatToolCall['status'] = 'completed'): ChatToolCall {
+    return { ...written(id, { files: paths.map(path => ({ path })) }, 'unused', 'present'), status,
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present', ...result }) };
+  }
+  const scene = { sourcePath: 'C:\\Project\\Models\\Scene.blend', name: 'Scene.blend', path: '/saved/scene.blend' };
+  const image = { sourcePath: 'C:/Project/View.png', name: 'View.png', path: '/saved/view.png' };
+
+  it('checks the eighth file and clears the missing receipt only after its own retry', () => {
+    const paths = Array.from({ length: 8 }, (_, index) => 'file-' + (index + 1) + '.pdf');
+    const files = paths.map(name => ({ name, sourcePath: name, path: '/saved/' + name }));
+    const partial = present('partial', paths, { partial: true, unavailableInputs: [paths[7]], files: files.slice(0, 7) });
+    expect(assessFileDelivery([partial])).toMatchObject({ count: 7, missing: [paths[7]] });
+    expect(presentDeliveryState([partial]).repairInputs).toEqual([paths[7]]);
+    const retry = present('last', [paths[7]], { files: [files[7]] });
+    expect(assessFileDelivery([partial, retry])).toMatchObject({ count: 8, missing: [] });
+    expect(assessFileDelivery([present('all', paths, { files })])).toMatchObject({ count: 8, missing: [] });
+  });
+
+  it('clears only matching failed paths through later confirmed batches', () => {
+    const calls = [present('first', ['./Models/Scene.blend', image.sourcePath], { error: rejected }, 'error')];
+    calls.push(present('unrelated', ['Other/Scene.blend'], { files: [{ ...scene, sourcePath: 'C:/Other/Scene.blend', path: '/other/scene.blend' }] }));
+    expect(assessFileDelivery(calls).missing).toEqual(['Scene.blend', 'View.png']);
+    calls.push(present('retry', ['models\\./scene.BLEND'], { files: [scene] }));
+    const state = presentDeliveryState(calls);
+    expect(state.repairInputs).toEqual([image.sourcePath]);
+    expect(state.repaired('first')).toBe(false);
+    calls.push(present('last', ['c:\\PROJECT\\View.png'], { files: [image] }));
+    expect(assessFileDelivery(calls)).toMatchObject({ missing: [], count: 3 });
+    expect(presentDeliveryState(calls).repaired('first')).toBe(true);
+    expect(presentDeliveryState(calls).repaired('retry')).toBe(false);
+  });
+
+  it('repairs only the omitted inputs of a confirmed partial delivery, even for duplicate basenames', () => {
+    const paths = ['Models/Scene.blend', 'Other/Scene.blend'];
+    const partial = present('part', paths, { partial: true, unavailableInputs: [paths[1], 'undeclared.png'], files: [scene] });
+    expect(assessFileDelivery([partial])).toMatchObject({ count: 1, missing: ['Scene.blend'] });
+    expect(presentDeliveryState([partial]).repairInputs).toEqual([paths[1]]);
+    const later = present('last', [paths[1]], { files: [{ name: scene.name, path: '/saved/other/scene.blend' }] });
+    expect(presentDeliveryState([partial, later]).repaired('part')).toBe(true);
+    expect(assessFileDelivery([partial, later], '交付两份独立文件')).toMatchObject({ count: 2, shortfall: 0, missing: [] });
+  });
+
+  it('never counts multiple snapshots of one source or a shared snapshot as two deliveries', () => {
+    const saved = present('first', [scene.sourcePath], { files: [scene] });
+    const duplicate = present('duplicate', ['Models/Scene.blend'], { files: [{ ...scene, path: '/copy/scene.blend' }] });
+    expect(assessFileDelivery([saved, duplicate], '交付两份独立文件')).toMatchObject({ count: 1, shortfall: 1, missing: [] });
+    const legacy = { files: [{ name: scene.name, path: scene.path }] };
+    const first = present('a', ['a/Scene.blend'], legacy);
+    const replay = present('b', ['b/Scene.blend'], legacy);
+    expect(assessFileDelivery([first, replay])).toMatchObject({ count: 1, missing: [scene.name] });
+  });
+
+  it('does not repair or certify an ambiguous, mismatched, foreign or uncertain receipt', () => {
+    const paths = [scene.sourcePath];
+    const failed = present('failed', paths, { error: rejected }, 'error');
+    for (const receipt of [
+      present('wrong', paths, { files: [{ ...scene, sourcePath: 'C:/Other/Scene.blend' }] }),
+      present('name', paths, { files: [{ ...scene, name: 'wrong.blend' }] }),
+      present('foreign', paths, { files: [scene], source: 'external' }),
+      present('ambiguous', [...paths, 'Other/Scene.blend'], { files: [{ name: scene.name, path: scene.path }] }),
+      present('link', paths, { files: [{ ...scene, path: 'https://example.org/scene.blend' }] }),
+      present('unknown', paths, { files: [scene], outcomeUnknown: true }),
+      present('cancel', paths, { error: rejected }, 'cancelled'),
+      present('unexecuted', paths, { error: rejected, dispatched: false }, 'error'),
+      present('timeout', paths, { error: rejected, timedOut: true }, 'error'),
+      present('other', paths, { error: 'permission denied' }, 'error'),
+    ]) {
+      expect(presentDeliveryState([receipt]).repairInputs).toEqual([]);
+      expect(presentDeliveryState([failed, receipt]).repaired('failed')).toBe(false);
+      expect(assessFileDelivery([failed, receipt]).count).toBe(0);
+    }
+  });
+
+  it('counts published video, Office files and verified Rhino exports, excluding previews and failed writes', () => {
+    const video = { ...written('vid', { operation: 'publish', path: 'out.mp4' }, 'out.mp4', 'local_video'),
+      resultJson: JSON.stringify({ source: 'local-render', media: [{ type: 'video', path: 'C:\\out.mp4' }] }) };
+    const office = ['document_convert', 'document_recalculate', 'office_convert', 'office_recalculate', 'office_render', 'document_render']
+      .map(tool => written(tool, {}, tool + '.pdf', tool));
+    expect(assessFileDelivery([{ ...office[0], status: 'error' }, office[0]])).toMatchObject({ count: 1, missing: [] });
+    const live = written('rhino', { fileName: 'part.3dm' }, 'part.3dm', 'rhino_live_document_export');
+    const verified = { ...live, resultJson: JSON.stringify({ ...JSON.parse(live.resultJson!), readback: { verified: true } }) };
+    expect(fileHasReceipt(live)).toBe(false);
+    expect(assessFileDelivery([video, ...office, live])).toMatchObject({ count: 5, missing: ['part.3dm'] });
+    expect(assessFileDelivery([video, ...office, verified])).toMatchObject({ count: 6, missing: [] });
+    for (const failure of [{ success: false }, { outcomeUnknown: true }, { aborted: true }, { exitCode: 1 }]) {
+      expect(fileHasReceipt({ ...verified, resultJson: JSON.stringify({ ...JSON.parse(verified.resultJson), ...failure }) })).toBe(false);
+    }
+  });
+});
+
 describe('paid PSD is accounted for, never authorized by the ledger', () => {
-  it('leaves the PSD missing until a real receipt exists and still requires approval for a replay', async () => {
+  it('leaves the PSD missing until a real receipt exists and never treats an old receipt as a new execution', async () => {
     const { routeChatToolCall } = await import('../tools/chatToolRouter');
     const paidArgs = { fileName: '候鸟海报.psd', sourceId: 'poster', prompt: '把候鸟与背景分为两层。' };
     const note = { fileName: '印刷备注.txt', format: 'txt', content: '保留出血。' };
@@ -141,14 +233,16 @@ describe('paid PSD is accounted for, never authorized by the ledger', () => {
     expect(admitLocalFile(psd, replay, history)).toBeUndefined(); // No local reuse; undefined is not approval.
     const execute = vi.fn();
     const userText = '请拆分候鸟海报，另交一份印刷备注。';
-    const outcome = await routeChatToolCall({ name: psd, args: replay, approvalMode: 'auto', executor: execute, context: {
+    const outcome = await routeChatToolCall({ name: psd, args: replay, workspacePermission: 'workspace', approvalMode: 'auto', executor: execute, context: {
       userText, executionSource: 'desktop', conversationId: 'press', messageId: 'retry', toolCallId: 'new-split', recentMessages: [
         { id: 'user', role: 'user', content: userText, conversationId: 'press', status: 'completed', createdAt: 0, toolCalls: [],
           attachments: [{ id: 'poster', messageId: 'user', type: 'image', path: '/fixture/poster.png', createdAt: 0 }] },
         { id: 'reply', role: 'assistant', content: '', conversationId: 'press', status: 'completed', createdAt: 1, attachments: [], toolCalls: history },
       ],
     } });
-    expect(outcome.requiresApproval).toBe(true);
-    expect(execute).not.toHaveBeenCalled();
+    expect(outcome.requiresApproval).toBe(false);
+    expect(execute).toHaveBeenCalledExactlyOnceWith(psd, replay, expect.objectContaining({
+      approvedLayeredPsd: expect.objectContaining({ sourceId: 'poster', offer: { creditsPerRequest: '7' } }),
+    }));
   });
 });

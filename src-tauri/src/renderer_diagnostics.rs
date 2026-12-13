@@ -15,6 +15,7 @@ pub struct DiagnosticState(Mutex<RendererHealth>);
 #[derive(Default)]
 struct RendererHealth {
     last_seen: Option<Instant>,
+    first_signal_overdue: bool,
     last_logged: Option<Instant>,
     run_ids: Vec<String>,
     last_run_id: Option<String>,
@@ -34,6 +35,23 @@ struct ProcessFailure {
     observed_at: Instant,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MainExit { Browser, Renderer }
+
+fn exited_process(health: &RendererHealth) -> Option<MainExit> {
+    match health.last_process_failure.as_ref()?.kind {
+        Some(0) => Some(MainExit::Browser),
+        Some(1) => Some(MainExit::Renderer),
+        _ => None,
+    }
+}
+
+pub fn main_exit(app: &AppHandle) -> Option<MainExit> {
+    let state = app.try_state::<DiagnosticState>()?;
+    let health = state.0.lock().ok()?;
+    exited_process(&health)
+}
+
 fn renderer_status(health: &RendererHealth) -> &'static str {
     if let Some(failure) = &health.last_process_failure {
         match failure.kind {
@@ -51,7 +69,7 @@ fn renderer_status(health: &RendererHealth) -> &'static str {
 #[serde(rename_all = "snake_case")]
 pub enum RendererEvent {
     RendererReady, Heartbeat, Zoom, WorkflowStart, WorkflowEnd, Visibility,
-    Pagehide, FrontendError, UnhandledRejection, LongtaskUnsupported,
+    Pagehide, FrontendError, ReactRenderError, UnhandledRejection, LongtaskUnsupported,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +167,7 @@ pub fn record_renderer_diagnostic(app: AppHandle, window: WebviewWindow, sample:
         RendererEvent::Zoom => "zoom", RendererEvent::WorkflowStart => "workflow_start",
         RendererEvent::WorkflowEnd => "workflow_end", RendererEvent::Visibility => "page_visibility",
         RendererEvent::Pagehide => "pagehide", RendererEvent::FrontendError => "frontend_error",
+        RendererEvent::ReactRenderError => "react_render_error",
         RendererEvent::UnhandledRejection => "unhandled_rejection", RendererEvent::LongtaskUnsupported => "longtask_unsupported",
     };
     let error_name = sample.error_name.as_deref().filter(|name| matches!(*name,
@@ -258,6 +277,11 @@ fn heartbeat_is_overdue(health: &RendererHealth) -> bool {
         && health.last_seen.map(|t| t.elapsed() >= HEARTBEAT_GAP).unwrap_or(false)
 }
 
+fn first_signal_overdue(health: &RendererHealth) -> bool {
+    health.last_seen.is_none() && health.native_status == Some((true, false))
+        && health.visible_since.is_some_and(|since| since.elapsed() >= HEARTBEAT_GAP)
+}
+
 pub fn init(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         attach_process_failed(&main);
@@ -283,6 +307,7 @@ pub fn init(app: &AppHandle) {
         let state = app.state::<DiagnosticState>();
         let mut changed = false;
         let mut gap_ms = None;
+        let mut missing_first_signal = false;
         if let Ok(mut health) = state.0.lock() {
             if health.native_status != Some(status) {
                 changed = true;
@@ -293,6 +318,13 @@ pub fn init(app: &AppHandle) {
                 health.gap_reported = true;
                 gap_ms = health.last_seen.map(|t| t.elapsed().as_millis() as u64);
             }
+            if !health.first_signal_overdue && first_signal_overdue(&health) {
+                health.first_signal_overdue = true;
+                missing_first_signal = true;
+            }
+        }
+        if missing_first_signal {
+            record(&app, "main", "renderer_startup_silent", json!({"visibleSecondsAtLeast": HEARTBEAT_GAP.as_secs()}));
         }
         if changed { record(&app, "main", "native_visibility", json!({"visible": status.0, "minimized": status.1, "reason": "observed_native_state"})); }
         if let Some(gap_ms) = gap_ms {
@@ -359,6 +391,31 @@ pub fn attach_process_failed(_window: &WebviewWindow) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_signal_timeout_requires_a_visible_window_and_no_prior_signal() {
+        let mut health = RendererHealth {
+            visible_since: Some(Instant::now() - Duration::from_secs(60)), ..Default::default()
+        };
+        for status in [(false, false), (true, true)] {
+            health.native_status = Some(status);
+            assert!(!first_signal_overdue(&health));
+        }
+        health.native_status = Some((true, false));
+        assert!(first_signal_overdue(&health));
+        health.last_seen = Some(Instant::now());
+        assert!(!first_signal_overdue(&health));
+    }
+    #[test]
+    fn only_confirmed_browser_and_main_renderer_exits_qualify_for_reopen_guidance() {
+        let mut health = RendererHealth { gap_reported: true, ..Default::default() };
+        assert_eq!(exited_process(&health), None);
+        for (kind, expected) in [(0, Some(MainExit::Browser)), (1, Some(MainExit::Renderer)), (2, None), (3, None), (6, None)] {
+            health.last_process_failure = Some(ProcessFailure {
+                kind: Some(kind), reason: None, exit_code: None, observed_at: Instant::now(),
+            });
+            assert_eq!(exited_process(&health), expected);
+        }
+    }
     #[test]
     fn reports_exited_renderer_even_if_delayed_heartbeat_arrives() {
         let mut health = RendererHealth { last_seen: Some(Instant::now()), ..Default::default() };

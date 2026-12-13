@@ -18,6 +18,8 @@ pub struct ChatTextAttachmentPreview {
 #[serde(rename_all = "camelCase")]
 pub struct ChatFileAttachmentMetadata {
     file_version: AttachmentFileVersion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_image: Option<chat_service::FileImage>,
 }
 
 #[derive(Serialize)]
@@ -31,13 +33,22 @@ pub struct ChatAttachmentPdf {
 pub async fn chat_file_attachment_metadata(
     window: tauri::WebviewWindow,
     path: String,
+    detect_image: Option<bool>,
+    expected_version: Option<AttachmentFileVersion>,
 ) -> Result<ChatFileAttachmentMetadata, String> {
     if window.label() != "main" {
         return Err("当前窗口不能读取对话附件".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let path = std::path::Path::new(&path);
-        chat_service::file_attachment_version(path).map(|file_version| ChatFileAttachmentMetadata { file_version })
+        let file_version = chat_service::file_attachment_version(path)?;
+        if expected_version.as_ref().is_some_and(|expected| expected != &file_version) {
+            return Err("附件文件已更改，请重新上传".into());
+        }
+        let file_image = if detect_image == Some(true) {
+            chat_service::detect_file_image(path, &file_version)
+        } else { None };
+        Ok(ChatFileAttachmentMetadata { file_version, file_image })
     }).await.map_err(|error| error.to_string())?
 }
 

@@ -17,6 +17,18 @@ import {
 } from './canvasGenerationCredits';
 
 describe('canvas generation credits', () => {
+  it('quotes explicit Banana3 8K pricing and refuses to substitute the 2K price', () => {
+    const ai = { model: 'banana3', resolution: '8k', count: 1, serverDriven: true,
+      supportedResolutions: ['2k', '8k'], billingMode: 'per_image' as const };
+    const pricing = { agentRequestCredits: '1', inspirationAnalysisCredits: '1', imageDefaultCredits: '1',
+      videoDefaultCredits: '1', videoModels: [], imageModels: [{ model: 'banana3', billingType: 'image_resolution' as const,
+        creditsByResolution: { '2k': '10', '8k': '50' } }] };
+    expect(estimateCanvasImageGenerationCredits(ai, pricing)).toMatchObject({ available: true, resolution: '8k', totalCredits: 50 });
+    pricing.imageModels[0]!.creditsByResolution = { '2k': '10' } as typeof pricing.imageModels[0]['creditsByResolution'];
+    expect(estimateCanvasImageGenerationCredits(ai, pricing)).toMatchObject({ available: false, reason: 'pricing_unavailable' });
+    expect(estimateCanvasImageGenerationCredits({ ...ai, billingMode: undefined, serverDriven: false }, pricing))
+      .toMatchObject({ available: false, reason: 'pricing_unavailable' });
+  });
   it('only displays estimates for wallet credits', () => {
     expect(shouldShowCanvasGenerationCredits('wallet')).toBe(true);
     expect(shouldShowCanvasGenerationCredits('local')).toBe(false);

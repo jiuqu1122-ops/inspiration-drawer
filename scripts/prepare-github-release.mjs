@@ -8,7 +8,7 @@ const bundleRoot = path.join(repoRoot, 'src-tauri', 'target', 'release', 'bundle
 const outputDir = path.join(repoRoot, 'dist-updater');
 
 const version = process.argv[2] || process.env.UPDATE_VERSION;
-if (!version) {
+if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) {
   console.error('Usage: node scripts/prepare-github-release.mjs <version>');
   process.exit(1);
 }
@@ -46,23 +46,16 @@ const walk = (dir) => {
   });
 };
 
-const files = walk(bundleRoot);
-const signatureFiles = files
-  .filter(file => file.endsWith('.sig'))
-  .sort((left, right) => {
-    const score = (file) => {
-      const normalized = file.replaceAll('\\', '/').toLowerCase();
-      const versionScore = path.basename(normalized).includes(version.toLowerCase()) ? 0 : 100;
-      if (normalized.includes('/nsis/') && normalized.includes('.nsis.zip.sig')) return versionScore + 0;
-      if (normalized.includes('/nsis/')) return versionScore + 1;
-      if (normalized.includes('/msi/')) return versionScore + 2;
-      return versionScore + 3;
-    };
-    return score(left) - score(right) || left.localeCompare(right);
-  });
-
-if (signatureFiles.length === 0) {
-  console.error(`No updater signature files found under ${bundleRoot}. Run a signed Tauri build first.`);
+const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+if (config.version !== version || pkg.version !== version) {
+  throw new Error(`Requested release ${version} differs from the project version`);
+}
+const expected = `${config.productName}_${version}_x64-setup.exe.sig`;
+const signatureFiles = walk(path.join(bundleRoot, 'nsis'))
+  .filter(file => path.basename(file) === expected);
+if (signatureFiles.length !== 1) {
+  console.error(`Expected exactly one ${expected}, found ${signatureFiles.length}. Run a signed Tauri build first.`);
   process.exit(1);
 }
 
@@ -77,9 +70,11 @@ const artifactName = path.basename(artifactPath);
 const githubAssetName = artifactName.replace(/\s+/g, '.');
 const artifactUrlName = encodeURIComponent(githubAssetName);
 const signature = fs.readFileSync(signaturePath, 'utf8').trim();
-const artifactBytes = fs.readFileSync(artifactPath);
-const sha256 = crypto.createHash('sha256').update(artifactBytes).digest('hex').toUpperCase();
-const size = artifactBytes.length;
+const size = fs.statSync(artifactPath).size;
+if (!size || !signature) throw new Error('Empty installer or signature');
+const digest = crypto.createHash('sha256');
+for await (const chunk of fs.createReadStream(artifactPath)) digest.update(chunk);
+const sha256 = digest.digest('hex').toUpperCase();
 const urls = [
   ...(giteeBaseUrl
     ? [{

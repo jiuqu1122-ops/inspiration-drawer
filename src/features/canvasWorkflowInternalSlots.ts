@@ -1,4 +1,5 @@
 import type { BufferItem } from '../types';
+import { restoreCanvasAiLists } from './canvas/canvasStoredData';
 import type {
   CanvasImageItem,
   CanvasWorkflowRuntime,
@@ -199,10 +200,11 @@ const normalizeRuntimeSnapshots = (
     const record = asRecord(candidate);
     const templateId = cleanString(record?.templateId || key, 160);
     if (!record || !templateId) return;
+    const ai = asRecord(record.ai) as CanvasWorkflowRuntimeNodeSnapshot['ai'];
     snapshots[templateId] = {
       templateId,
       item: asRecord(record.item) as Partial<BufferItem> | undefined,
-      ai: asRecord(record.ai) as CanvasWorkflowRuntimeNodeSnapshot['ai'],
+      ai: ai && restoreCanvasAiLists(ai),
     };
   };
   if (Array.isArray(value)) {

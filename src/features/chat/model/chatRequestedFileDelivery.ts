@@ -2,6 +2,12 @@ export const MAX_DELIVERY_PLAN_NAMES = 32;
 export const isPlainFilename = (n: unknown): n is string => typeof n === 'string' && !!n.trim() && n === n.trim()
   && n.length <= 160 && !/[\\/]/.test(n) && !/\p{Cc}/u.test(n);
 
+// CAD and archive formats can start with a digit (3dm, 3mf, 7z). A
+// decimal measurement like 12.50 is not a filename.
+const extension = /\.(?=\d*[a-z])[a-z0-9]{1,12}$/i;
+export const isDeliveryFilename = (name: string) =>
+  isPlainFilename(name) && /^[\p{L}\p{N}_()（） .-]+$/u.test(name) && name.search(extension) > 0;
+
 // A model-authored plan is not always available. Use only direct output
 // instructions as lower bounds: a brief may also describe inputs, quote
 // examples or explain what a different person/system previously generated.
@@ -9,7 +15,7 @@ function outputClauses(text: string) {
   const clauses = text.replace(/```[\s\S]*?(?:```|$)/g, ' ')
     .replace(/`([^`\n]*)`|“([^”]*)”|"([^"\n]*)"|「([^」]*)」/g, (span, ...parts: unknown[]) => {
       const quoted = parts.slice(0, 4).find(v => typeof v === 'string');
-      return isPlainFilename(quoted) && !/[。；;!?！？\n，,]/.test(quoted) && /\.[a-z][a-z0-9]{0,11}$/i.test(quoted) ? span : '…';
+      return isPlainFilename(quoted) && !/[。；;!?！？\n，,]/.test(quoted) && extension.test(quoted) ? span : '…';
     }).split(/[。；;!?！？\n，,]/);
   return clauses.flatMap(clause => {
     const match = clause.trim().match(/^(?:(?:请|麻烦|帮我|给我|你需要|我需要你|最后|然后|分别|并且|并|再|仅|只)\s*)*(?:交付|生成|制作|提供|输出|导出|保存|给我)\s*(.*)$/i)
@@ -32,9 +38,9 @@ function listedOutputs(tail: string): string[] {
   let rest = tail.replace(/^(?:以下(?:文件)?\s*[:：]|the following files\s*:|as\s+|为\s*)/i, '').trim().replace(/[.]$/, '');
   const entries: string[] = [];
   while (rest && entries.length < MAX_DELIVERY_PLAN_NAMES) {
-    const match = rest.match(/^(?:`([^`\n]+)`|"([^"\n]+)"|“([^”\n]+)”|([\p{L}\p{N}_()（）-]+(?:\.[\p{L}\p{N}_-]+)*?\.[a-z][a-z0-9]{0,11}))(?=\s*(?:$|、|和|与|及|&|\band\b))/iu);
-    const name = match && (match[1] || match[2] || match[3] || match[4]);
-    if (!match || !isPlainFilename(name) || !/\.[a-z][a-z0-9]{0,11}$/i.test(name)) return [];
+    const match = rest.match(/^(?:`([^`\n]+)`|"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」|([\p{L}\p{N}_()（）-]+(?:\.[\p{L}\p{N}_-]+)*?\.[a-z0-9]{1,12}))(?=\s*(?:$|、|和|与|及|&|\band\b))/iu);
+    const name = match && match.slice(1).find(Boolean);
+    if (!match || !isPlainFilename(name) || !extension.test(name)) return [];
     entries.push(name);
     rest = rest.slice(match[0].length).trimStart();
     if (!rest) return entries.length > 1 ? entries : [];

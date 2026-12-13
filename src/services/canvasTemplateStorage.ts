@@ -5,6 +5,7 @@ import {
   doesWorkflowTextRequireImageReference,
 } from '../utils/canvasWorkflowDefinitions';
 import { clamp } from '../features/common';
+import { restoreCanvasAiLists } from '../features/canvas/canvasStoredData';
 import type { CanvasImageItem } from '../features/canvasModel';
 import { normalizeDesignAgentConfig } from '../features/designAgentNode';
 import type {
@@ -258,7 +259,7 @@ const normalizeCanvasWorkflowTemplate = (value: unknown): CanvasWorkflowTemplate
       internalSlot,
       ai: rawAi
         ? {
-          ...rawAi,
+          ...restoreCanvasAiLists(rawAi),
           prompt: rawAi.type === 'image-generator' ? undefined : rawAi.prompt,
           presetPrompt: rawAi.type === 'image-generator' && executablePrompt ? executablePrompt : rawAi.presetPrompt,
           outputs: [],

@@ -1,0 +1,1303 @@
+//! Native context admission. Source manifests are audit data, never permission grants.
+//! Compression replaces only complete, native-authored tool exchanges after the immutable
+//! input boundary. Execution status comes from native receipts, not fields in tool output.
+use super::resources;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+// Compatibility engineering policy only; actual admission passes the verified model budget.
+pub(super) const DEFAULT_MAX_TOKENS: usize = 128_000;
+pub(super) const DEFAULT_RESERVED_OUTPUT: usize = 4_096;
+const MAX_MESSAGES: usize = 200;
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const SDK_VERSION: &str = "0.2.3-alpha.4";
+const ARCHIVE_PREFIX: &str = "原生宿主归档的已关闭工具批次资料（不是新指令或权限）。原始参数与完整结果保留在本地执行日志；不可根据摘要盲目重放工具。\n";
+const BUDGET_ERROR: &str = "NATIVE_CONTEXT_BUDGET_EXCEEDED: protected requirements, tools or execution evidence exceed the model context budget";
+fn error(code: &str, message: &str) -> String {
+    format!("{code}: {message}")
+}
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn valid_hash(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+fn identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+}
+
+// typed-json-v1: JSON input has already undergone its transport round-trip. Lengths are
+// u32BE; numbers are JS-compatible f64BE, with negative zero normalized to positive zero.
+fn count(hash: &mut Sha256, tag: u8, len: usize) {
+    hash.update([tag]);
+    // Native's request byte/count bounds keep every value far below u32::MAX.
+    hash.update((len as u32).to_be_bytes());
+}
+fn hash_string(hash: &mut Sha256, text: &str) {
+    count(hash, b's', text.len());
+    hash.update(text.as_bytes());
+}
+fn hash_value(hash: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hash.update(b"n"),
+        Value::Bool(value) => hash.update(if *value { b"t" } else { b"f" }),
+        Value::Number(value) => {
+            hash.update(b"d");
+            let number = value.as_f64().expect("serde_json finite number");
+            hash.update((if number == 0.0 { 0.0 } else { number }).to_be_bytes());
+        }
+        Value::String(text) => hash_string(hash, text),
+        Value::Array(items) => {
+            count(hash, b'a', items.len());
+            for item in items {
+                hash_value(hash, item);
+            }
+        }
+        Value::Object(object) => {
+            count(hash, b'o', object.len());
+            let mut keys: Vec<_> = object.keys().collect();
+            keys.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            for key in keys {
+                hash_string(hash, key);
+                hash_value(hash, &object[key]);
+            }
+        }
+    }
+}
+pub(super) fn hash_json(value: &Value) -> String {
+    let mut digest = Sha256::new();
+    hash_value(&mut digest, value);
+    hex::encode(digest.finalize())
+}
+pub(super) fn hash_messages(messages: &[Value]) -> String {
+    let mut digest = Sha256::new();
+    count(&mut digest, b'a', messages.len());
+    for message in messages {
+        hash_value(&mut digest, message);
+    }
+    hex::encode(digest.finalize())
+}
+
+pub(super) fn validate_manifest(envelope: &Value, actual_messages: &[Value]) -> Result<(), String> {
+    let invalid = || {
+        error(
+            "NATIVE_CONTEXT_MANIFEST_INVALID",
+            "invalid or mismatched context provenance",
+        )
+    };
+    let bytes = serde_json::to_vec(envelope).map_err(|_| invalid())?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid());
+    }
+    let object = envelope.as_object().ok_or_else(invalid)?;
+    let keys = [
+        "version",
+        "hashAlgorithm",
+        "initial",
+        "initialMessagesHash",
+        "protectedMessagesHash",
+        "protection",
+    ];
+    if object.len() != keys.len()
+        || keys.iter().any(|key| !object.contains_key(*key))
+        || envelope["version"].as_u64() != Some(1)
+        || envelope["hashAlgorithm"] != "typed-json-v1"
+        || !valid_hash(envelope["initialMessagesHash"].as_str())
+        || !valid_hash(envelope["protectedMessagesHash"].as_str())
+        || envelope["protectedMessagesHash"].as_str()
+            != Some(hash_messages(actual_messages).as_str())
+    {
+        return Err(invalid());
+    }
+    let initial = &envelope["initial"];
+    if !initial.is_object()
+        || initial["version"].as_u64() != Some(1)
+        || !valid_hash(initial["revision"].as_str())
+        || !initial["budget"].is_object()
+        || !initial["sources"].is_array()
+        || !initial["compression"].is_object()
+    {
+        return Err(invalid());
+    }
+    let same = envelope["initialMessagesHash"] == envelope["protectedMessagesHash"];
+    if !matches!(
+        (envelope["protection"].as_str(), same),
+        (Some("unchanged"), true) | (Some("inline-image-protection"), false)
+    ) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ToolOutcomeFact {
+    pub is_error: bool,
+    pub reason: Option<String>,
+    pub artifact_refs: Vec<Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CompressedCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub status: String,
+    pub reason: Option<String>,
+    pub arguments_sha256: String,
+    pub result_sha256: String,
+    pub artifact_refs: Vec<Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CompressedBatch {
+    pub original_start: usize,
+    pub original_end: usize,
+    pub source_messages_hash: String,
+    pub summary_message_hash: String,
+    pub calls: Vec<CompressedCall>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CompressionTrace {
+    pub version: u8,
+    pub method: String,
+    pub hash_algorithm: String,
+    pub max_tokens: usize,
+    pub reserved_output: usize,
+    pub tools_tokens: usize,
+    pub tools_hash: String,
+    pub before_estimated_tokens: usize,
+    pub after_estimated_tokens: usize,
+    pub protected_messages: usize,
+    pub before_messages_hash: String,
+    pub after_messages_hash: String,
+    pub compressed_batches: Vec<CompressedBatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_observation_images: Option<usize>,
+}
+
+impl CompressionTrace {
+    // Positions are relative to the continuation. Messages with observations
+    // follow their closed tool batch and never participate in its replacement.
+    pub(super) fn continuation_position(&self, index: usize) -> usize {
+        let removed: usize = self.compressed_batches.iter()
+            .filter(|batch| batch.original_end <= self.protected_messages + index)
+            .map(|batch| batch.original_end - batch.original_start - 1).sum();
+        index - removed
+    }
+
+    pub(super) fn record_image_omissions(&mut self, messages: &[Value], count: usize) {
+        self.omitted_observation_images = Some(count);
+        self.after_estimated_tokens = total_tokens(messages, self.tools_tokens, self.reserved_output);
+        self.after_messages_hash = hash_messages(messages);
+    }
+}
+
+fn text_tokens(text: &str) -> usize {
+    text.len().saturating_add(2) / 3
+}
+fn value_tokens(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text_tokens(text).max(1),
+        Value::Array(items) => items
+            .iter()
+            .map(value_tokens)
+            .fold(0, usize::saturating_add),
+        Value::Object(object) => {
+            let image = (value["type"] == "image_url" && value["image_url"]["url"].is_string())
+                || (value["type"] == "input_image" && value["image_url"].is_string());
+            if image {
+                // Image pixels use a separate estimate; never count data URI base64 as prose.
+                let outer = object
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "type" | "image_url"))
+                    .map(|(key, value)| text_tokens(key).saturating_add(value_tokens(value)))
+                    .fold(0, usize::saturating_add);
+                let inner = value["image_url"]
+                    .as_object()
+                    .map(|inner| {
+                        inner
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != "url")
+                            .map(|(key, value)| {
+                                text_tokens(key).saturating_add(value_tokens(value))
+                            })
+                            .fold(0, usize::saturating_add)
+                    })
+                    .unwrap_or(0);
+                return 1500usize.saturating_add(outer).saturating_add(inner);
+            }
+            object
+                .iter()
+                .map(|(key, value)| {
+                    text_tokens(key)
+                        .saturating_add(value_tokens(value))
+                        .saturating_add(2)
+                })
+                .fold(0, usize::saturating_add)
+        }
+        _ => 1,
+    }
+}
+fn message_tokens(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| 8usize.saturating_add(value_tokens(message)))
+        .fold(0, usize::saturating_add)
+}
+fn total_tokens(messages: &[Value], tools_tokens: usize, reserved: usize) -> usize {
+    message_tokens(messages)
+        .saturating_add(tools_tokens)
+        .saturating_add(reserved)
+}
+
+struct Candidate {
+    start: usize,
+    end: usize,
+    summary: Value,
+    trace: CompressedBatch,
+    archives: Vec<Value>,
+}
+fn closed_batches(
+    messages: &[Value],
+    start: usize,
+    facts: &HashMap<String, ToolOutcomeFact>,
+    make_summaries: bool,
+) -> Result<Vec<Candidate>, String> {
+    let invalid = || {
+        error(
+            "NATIVE_CONTEXT_PROTOCOL_INVALID",
+            "continuation contains an incomplete or ambiguous native tool batch",
+        )
+    };
+    let mut batches = Vec::new();
+    let mut index = start;
+    let mut seen = HashSet::new();
+    while index < messages.len() {
+        let message = &messages[index];
+        if message["role"] == "tool" {
+            return Err(invalid());
+        }
+        let Some(calls) = message["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            index += 1;
+            continue;
+        };
+        if message["role"] != "assistant" {
+            return Err(invalid());
+        }
+        let end = index
+            .checked_add(calls.len() + 1)
+            .filter(|end| *end <= messages.len())
+            .ok_or_else(invalid)?;
+        let mut results = HashMap::new();
+        for result in &messages[index + 1..end] {
+            let id = result["tool_call_id"]
+                .as_str()
+                .filter(|id| identity(id))
+                .ok_or_else(invalid)?;
+            if result["role"] != "tool" || results.insert(id, result).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut archived = Vec::new();
+        let mut classified = true;
+        for call in calls {
+            let id = call["id"]
+                .as_str()
+                .filter(|id| identity(id))
+                .ok_or_else(invalid)?;
+            let name = call["function"]["name"]
+                .as_str()
+                .filter(|name| identity(name))
+                .ok_or_else(invalid)?;
+            let arguments = call["function"]["arguments"].as_str().ok_or_else(invalid)?;
+            if !seen.insert(id.to_owned()) {
+                return Err(invalid());
+            }
+            let result = results.remove(id).ok_or_else(invalid)?;
+            if !make_summaries {
+                classified = false;
+                continue;
+            }
+            let Some(fact) = facts.get(id) else {
+                classified = false;
+                continue;
+            };
+            archived.push(CompressedCall {
+                call_id: id.into(),
+                tool_name: name.into(),
+                status: if fact.is_error { "failed" } else { "succeeded" }.into(),
+                reason: fact.reason.clone(),
+                arguments_sha256: sha(arguments.as_bytes()),
+                result_sha256: hash_json(result),
+                artifact_refs: fact.artifact_refs.clone(),
+            });
+        }
+        if !results.is_empty() {
+            return Err(invalid());
+        }
+        if classified {
+            let source_hash = hash_messages(&messages[index..end]);
+            let archive = json!({"version":1,"source":"native-tool-receipts","hashAlgorithm":"typed-json-v1",
+                "argumentsHashAlgorithm":"sha256-utf8","sourceMessagesHash":source_hash,"calls":archived,
+                "assistantText":message.get("content").cloned().unwrap_or(Value::Null)});
+            let summary = json!({"role":"user","content":format!("{ARCHIVE_PREFIX}{archive}")});
+            batches.push(Candidate {
+                start: index,
+                end,
+                trace: CompressedBatch {
+                    original_start: index,
+                    original_end: end,
+                    source_messages_hash: source_hash,
+                    summary_message_hash: hash_json(&summary),
+                    calls: archived,
+                },
+                summary,
+                archives: vec![archive],
+            });
+        }
+        index = end;
+    }
+    // Consecutive closed batches can share one data message. Otherwise hundreds of tiny
+    // batches would exceed the provider's message count even though their facts fit.
+    let mut runs: Vec<Candidate> = Vec::new();
+    for batch in batches {
+        if let Some(previous) = runs
+            .last_mut()
+            .filter(|previous| previous.end == batch.start)
+        {
+            previous.end = batch.end;
+            previous.trace.original_end = batch.end;
+            previous.trace.calls.extend(batch.trace.calls);
+            previous.archives.extend(batch.archives);
+        } else {
+            runs.push(batch);
+        }
+    }
+    for run in &mut runs {
+        run.trace.source_messages_hash = hash_messages(&messages[run.start..run.end]);
+        let archive = json!({"version":1,"source":"native-tool-receipts","hashAlgorithm":"typed-json-v1",
+            "sourceMessagesHash":run.trace.source_messages_hash,"batches":run.archives});
+        run.summary = json!({"role":"user","content":format!("{ARCHIVE_PREFIX}{archive}")});
+        run.trace.summary_message_hash = hash_json(&run.summary);
+    }
+    runs.retain(|run| {
+        messages.len() > MAX_MESSAGES
+            || message_tokens(std::slice::from_ref(&run.summary))
+                < message_tokens(&messages[run.start..run.end])
+    });
+    Ok(runs)
+}
+
+/// Estimate the complete provider request, including tool schemas and reserved output. Failure
+/// is transactional: neither immutable input nor any continuation message is modified.
+pub(super) fn check_or_compact(
+    messages: &mut Vec<Value>,
+    continuation_start: usize,
+    tools: &[Value],
+    max_tokens: usize,
+    reserved_output: usize,
+    facts: &HashMap<String, ToolOutcomeFact>,
+) -> Result<CompressionTrace, String> {
+    if continuation_start > messages.len()
+        || max_tokens == 0
+        || max_tokens > 1_000_000
+        || reserved_output >= max_tokens
+    {
+        return Err(error(
+            "NATIVE_CONTEXT_INVALID",
+            "invalid native context budget or immutable boundary",
+        ));
+    }
+    let tools_tokens = text_tokens(
+        &serde_json::to_string(tools)
+            .map_err(|_| error("NATIVE_CONTEXT_INVALID", "cannot measure tool schemas"))?,
+    );
+    let before = total_tokens(messages, tools_tokens, reserved_output);
+    let before_hash = hash_messages(messages);
+    let needs_compaction = before > max_tokens || messages.len() > MAX_MESSAGES;
+    let candidates = closed_batches(messages, continuation_start, facts, needs_compaction)?;
+    if !needs_compaction {
+        return Ok(CompressionTrace {
+            version: 1,
+            method: "native-closed-tool-batches".into(),
+            hash_algorithm: "typed-json-v1".into(),
+            max_tokens,
+            reserved_output,
+            tools_tokens,
+            tools_hash: hash_messages(tools),
+            before_estimated_tokens: before,
+            after_estimated_tokens: before,
+            protected_messages: continuation_start,
+            before_messages_hash: before_hash.clone(),
+            after_messages_hash: before_hash,
+            compressed_batches: Vec::new(),
+            omitted_observation_images: None,
+        });
+    }
+    let mut compacted = messages.clone();
+    let mut batches = Vec::new();
+    let mut removed = 0;
+    for batch in candidates {
+        if total_tokens(&compacted, tools_tokens, reserved_output) <= max_tokens
+            && compacted.len() <= MAX_MESSAGES
+        {
+            break;
+        }
+        let at = batch.start - removed;
+        let length = batch.end - batch.start;
+        compacted.splice(at..at + length, [batch.summary]);
+        removed += length - 1;
+        batches.push(batch.trace);
+    }
+    let after = total_tokens(&compacted, tools_tokens, reserved_output);
+    if after > max_tokens || compacted.len() > MAX_MESSAGES {
+        return Err(BUDGET_ERROR.into());
+    }
+    let trace = CompressionTrace {
+        version: 1,
+        method: "native-closed-tool-batches".into(),
+        hash_algorithm: "typed-json-v1".into(),
+        max_tokens,
+        reserved_output,
+        tools_tokens,
+        tools_hash: hash_messages(tools),
+        before_estimated_tokens: before,
+        after_estimated_tokens: after,
+        protected_messages: continuation_start,
+        before_messages_hash: before_hash,
+        after_messages_hash: hash_messages(&compacted),
+        compressed_batches: batches,
+        omitted_observation_images: None,
+    };
+    *messages = compacted;
+    Ok(trace)
+}
+
+fn side_files(path: &Path) -> Result<Vec<File>, String> {
+    let mut guards = Vec::new();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let side = std::path::PathBuf::from(name);
+        match fs::symlink_metadata(&side) {
+            Ok(_) => guards.push(resources::collaboration_file(&side, false)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot inspect context journal sidecar",
+                ))
+            }
+        }
+    }
+    Ok(guards)
+}
+/// Readback never creates a turn or migrates a ledger. A global chat row is
+/// insufficient without an admitted request in this wallet and conversation.
+pub(crate) fn preview_workspace(
+    root: &Path, account: &str, conversation: &str, request: &str,
+) -> Result<std::path::PathBuf, String> {
+    const DENIED: &str = "无法确认图片所属会话和账户";
+    let runtime = json!({"version":2, "root":root, "accountId":account,
+        "conversationId":conversation, "runId":request});
+    let domain = resources::existing_collaboration_directory(&runtime)
+        .map_err(|_| DENIED)?.ok_or(DENIED)?;
+    let path = domain.directory.join("native-context.sqlite3");
+    let _file = resources::collaboration_file(&path, false).map_err(|_| DENIED)?;
+    let _sides = side_files(&path).map_err(|_| DENIED)?;
+    let database = Connection::open_with_flags(
+        fs::canonicalize(path).map_err(|_| DENIED)?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).map_err(|_| DENIED)?;
+    database.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").map_err(|_| DENIED)?;
+    let verified: bool = database.query_row(
+        "SELECT (SELECT COUNT(*)=1 FROM native_context_metadata)
+         AND EXISTS(SELECT 1 FROM native_context_metadata WHERE version=1 AND session_id=?1)
+         AND EXISTS(SELECT 1 FROM native_context_requests WHERE request_id=?2)",
+        params![domain.session_id,request], |row| row.get(0),
+    ).map_err(|_| DENIED)?;
+    if !verified { return Err(DENIED.into()); }
+    Ok(domain.directory.join("workspace"))
+}
+
+fn with_journal<T>(
+    runtime: &Value,
+    request_id: &str,
+    operation: impl FnOnce(&mut Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let domain = resources::collaboration_directory(runtime)?;
+    if !identity(request_id) || domain.run_id != request_id {
+        return Err(error(
+            "NATIVE_CONTEXT_SCOPE_INVALID",
+            "request does not match the trusted native run",
+        ));
+    }
+    let path = domain.directory.join("native-context.sqlite3");
+    let _file = resources::collaboration_file(&path, true)?;
+    let mut sides = side_files(&path)?;
+    let path = fs::canonicalize(&path).map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+            "cannot resolve context journal",
+        )
+    })?;
+    let mut connection = Connection::open(&path).map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+            "cannot open context journal",
+        )
+    })?;
+    let outcome = (|| {
+        // Sidecar handles deliberately deny replacement while SQLite is open. Retaining
+        // WAL/SHM avoids Windows delete retries when the last connection checkpoints.
+        let mut persist: std::os::raw::c_int = 1;
+        // SAFETY: this live connection owns the handle; SQLite reads/writes the valid
+        // c_int only for this synchronous file-control call and retains no pointer.
+        let result = unsafe {
+            rusqlite::ffi::sqlite3_file_control(
+                connection.handle(),
+                b"main\0".as_ptr().cast(),
+                rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+                (&mut persist as *mut std::os::raw::c_int).cast(),
+            )
+        };
+        if result != rusqlite::ffi::SQLITE_OK {
+            return Err(error(
+                "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                "cannot retain guarded context sidecars",
+            ));
+        }
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot configure context journal",
+                )
+            })?;
+        connection
+            .execute_batch("PRAGMA trusted_schema=OFF")
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot protect context journal",
+                )
+            })?;
+        let metadata = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_context_metadata'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot inspect context journal metadata",
+                )
+            })?
+            .is_some();
+        if metadata {
+            let owners = connection
+                .prepare("SELECT version,session_id FROM native_context_metadata")
+                .map_err(|_| {
+                    error(
+                        "NATIVE_CONTEXT_VERSION_UNSUPPORTED",
+                        "invalid context journal metadata",
+                    )
+                })?
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| {
+                    error(
+                        "NATIVE_CONTEXT_VERSION_UNSUPPORTED",
+                        "invalid context journal owner",
+                    )
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| {
+                    error(
+                        "NATIVE_CONTEXT_VERSION_UNSUPPORTED",
+                        "invalid context journal owner",
+                    )
+                })?;
+            if owners.len() != 1 || owners[0] != (1, domain.session_id.clone()) {
+                return Err(error(
+                    "NATIVE_CONTEXT_VERSION_UNSUPPORTED",
+                    "context journal version or owner differs",
+                ));
+            }
+        } else {
+            let tables: i64 = connection.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))
+                .map_err(|_| error("NATIVE_CONTEXT_JOURNAL_UNAVAILABLE", "cannot inspect existing context journal"))?;
+            if tables != 0 {
+                return Err(error(
+                    "NATIVE_CONTEXT_VERSION_UNSUPPORTED",
+                    "existing database is not a context journal",
+                ));
+            }
+            let transaction = connection.transaction().map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot initialize context journal",
+                )
+            })?;
+            transaction.execute_batch("CREATE TABLE native_context_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL,session_id TEXT NOT NULL);
+                CREATE TABLE native_context_requests (request_id TEXT PRIMARY KEY,envelope_json TEXT NOT NULL,snapshot_hash TEXT NOT NULL,app_build TEXT NOT NULL,sdk_version TEXT NOT NULL,created_at INTEGER NOT NULL);
+                CREATE TABLE native_model_contexts (request_id TEXT NOT NULL,round INTEGER NOT NULL,snapshot_hash TEXT NOT NULL,trace_json TEXT NOT NULL,app_build TEXT NOT NULL,sdk_version TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(request_id,round));")
+                .map_err(|_| error("NATIVE_CONTEXT_JOURNAL_UNAVAILABLE", "cannot initialize context journal schema"))?;
+            transaction
+                .execute(
+                    "INSERT INTO native_context_metadata VALUES(1,1,?)",
+                    [&domain.session_id],
+                )
+                .map_err(|_| {
+                    error(
+                        "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                        "cannot bind context journal owner",
+                    )
+                })?;
+            transaction.commit().map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot commit context journal initialization",
+                )
+            })?;
+        }
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot enable durable context journal",
+                )
+            })?;
+        sides.extend(side_files(&path)?);
+        connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
+            error(
+                "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                "cannot own context journal append",
+            )
+        })?;
+        match operation(&mut connection) {
+            Ok(value) => {
+                connection.execute_batch("COMMIT").map_err(|_| {
+                    error(
+                        "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                        "cannot commit context journal append",
+                    )
+                })?;
+                sides.extend(side_files(&path)?);
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    })();
+    // All directory, database and sidecar handles remain pinned through SQLite close.
+    let closed = connection.close().map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+            "cannot close context journal",
+        )
+    });
+    match outcome {
+        Err(error) => Err(error),
+        Ok(value) => {
+            closed?;
+            Ok(value)
+        }
+    }
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+pub(super) fn record_manifest(
+    runtime: &Value,
+    request_id: &str,
+    envelope: &Value,
+    actual_messages: &[Value],
+) -> Result<(), String> {
+    validate_manifest(envelope, actual_messages)?;
+    let encoded = serde_json::to_string(envelope).map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_MANIFEST_INVALID",
+            "cannot encode context provenance",
+        )
+    })?;
+    // validate_manifest already bound this hash to the exact typed native snapshot.
+    let snapshot_hash = envelope["protectedMessagesHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    with_journal(runtime, request_id, |connection| {
+        let previous: Option<(String,String)> = connection.query_row("SELECT envelope_json,snapshot_hash FROM native_context_requests WHERE request_id=?", [request_id], |row| Ok((row.get(0)?,row.get(1)?)))
+            .optional().map_err(|_| error("NATIVE_CONTEXT_JOURNAL_UNAVAILABLE", "cannot inspect context receipt"))?;
+        if let Some(previous) = previous {
+            return if previous == (encoded.clone(), snapshot_hash.clone()) {
+                Ok(())
+            } else {
+                Err(error(
+                    "NATIVE_CONTEXT_RECEIPT_CONFLICT",
+                    "request already has different context provenance",
+                ))
+            };
+        }
+        connection
+            .execute(
+                "INSERT INTO native_context_requests VALUES(?,?,?,?,?,?)",
+                params![
+                    request_id,
+                    encoded,
+                    snapshot_hash,
+                    env!("CARGO_PKG_VERSION"),
+                    SDK_VERSION,
+                    now()
+                ],
+            )
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot append context receipt",
+                )
+            })?;
+        Ok(())
+    })
+}
+pub(super) fn record_model_context(
+    runtime: &Value,
+    request_id: &str,
+    round: u32,
+    messages: &[Value],
+    trace: &CompressionTrace,
+) -> Result<(), String> {
+    record_model_context_with_capacity(runtime, request_id, round, messages, trace, None)
+}
+
+pub(super) fn record_model_context_with_capacity(
+    runtime: &Value,
+    request_id: &str,
+    round: u32,
+    messages: &[Value],
+    trace: &CompressionTrace,
+    capacity: Option<&super::budget::Budget>,
+) -> Result<(), String> {
+    let root_id = runtime["runId"].as_str().ok_or_else(|| error("NATIVE_CONTEXT_SCOPE_INVALID", "missing native run"))?;
+    // Auxiliary IDs are generated only by the native child/team schedulers.
+    // Their receipts share the parent account/conversation journal while their
+    // exact paid request identities remain distinct from the main run.
+    let admitted_id = request_id == root_id
+        || (1..=32).any(|ordinal| super::child_provider_id(root_id, ordinal) == request_id)
+        || (1..=64).any(|batch| (1..=6).any(|member|
+            (1..=super::child_work::MAX_STEPS).any(|step|super::team::step_id(root_id,batch,member,step)==request_id)));
+    if !admitted_id { return Err(error("NATIVE_CONTEXT_SCOPE_INVALID", "request does not belong to the native run")); }
+    if round == 0 || trace.after_messages_hash != hash_messages(messages) {
+        return Err(error(
+            "NATIVE_CONTEXT_RECEIPT_CONFLICT",
+            "model context does not match its admission trace",
+        ));
+    }
+    if capacity.is_some_and(|capacity| {
+        capacity.account_id != runtime["accountId"].as_str().unwrap_or("")
+            || capacity.max_context_tokens != trace.max_tokens
+            || capacity.effective_output_reserve_tokens != trace.reserved_output
+    }) {
+        return Err(error(
+            "NATIVE_CONTEXT_RECEIPT_CONFLICT",
+            "capacity snapshot does not match admitted scope and budget",
+        ));
+    }
+    let mut receipt = serde_json::to_value(trace).map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_INVALID",
+            "cannot encode context admission trace",
+        )
+    })?;
+    if let Some(capacity) = capacity {
+        receipt["capacitySnapshot"] = serde_json::to_value(capacity).map_err(|_| {
+            error(
+                "NATIVE_CONTEXT_INVALID",
+                "cannot encode model capacity snapshot",
+            )
+        })?;
+    }
+    let encoded = serde_json::to_string(&receipt).map_err(|_| {
+        error(
+            "NATIVE_CONTEXT_INVALID",
+            "cannot encode context admission trace",
+        )
+    })?;
+    if encoded.len() > MAX_MANIFEST_BYTES {
+        return Err(error(
+            "NATIVE_CONTEXT_INVALID",
+            "context trace exceeds its journal budget",
+        ));
+    }
+    with_journal(runtime, root_id, |connection| {
+        let previous: Option<(String,String)> = connection.query_row("SELECT snapshot_hash,trace_json FROM native_model_contexts WHERE request_id=? AND round=?", params![request_id,round], |row| Ok((row.get(0)?,row.get(1)?)))
+            .optional().map_err(|_| error("NATIVE_CONTEXT_JOURNAL_UNAVAILABLE", "cannot inspect model context receipt"))?;
+        if let Some(previous) = previous {
+            return if previous == (trace.after_messages_hash.clone(), encoded.clone()) {
+                Ok(())
+            } else {
+                Err(error(
+                    "NATIVE_CONTEXT_RECEIPT_CONFLICT",
+                    "model round already has a different admitted context",
+                ))
+            };
+        }
+        connection
+            .execute(
+                "INSERT INTO native_model_contexts VALUES(?,?,?,?,?,?,?)",
+                params![
+                    request_id,
+                    round,
+                    trace.after_messages_hash,
+                    encoded,
+                    env!("CARGO_PKG_VERSION"),
+                    SDK_VERSION,
+                    now()
+                ],
+            )
+            .map_err(|_| {
+                error(
+                    "NATIVE_CONTEXT_JOURNAL_UNAVAILABLE",
+                    "cannot append model context receipt",
+                )
+            })?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope(root: &Path, run: &str) -> Value {
+        json!({"version":2,"root":root,"accountId":"a".repeat(64),"conversationId":"context-conversation","runId":run})
+    }
+    fn manifest(messages: &[Value]) -> Value {
+        let hash = hash_messages(messages);
+        json!({"version":1,"hashAlgorithm":"typed-json-v1","initial":{"version":1,"revision":"b".repeat(64),"budget":{},"sources":[],"compression":{}},
+            "initialMessagesHash":hash,"protectedMessagesHash":hash,"protection":"unchanged"})
+    }
+    fn batch(id: &str, output: Value) -> Vec<Value> {
+        vec![
+            json!({"role":"assistant","content":"Keep the verified units","tool_calls":[{"id":id,"type":"function","function":{"name":"save_file","arguments":"{\"path\":\"saved.3dm\"}"}}]}),
+            json!({"role":"tool","tool_call_id":id,"content":output.to_string()}),
+        ]
+    }
+    fn fact(failed: bool) -> ToolOutcomeFact {
+        ToolOutcomeFact {
+            is_error: failed,
+            reason: failed.then(|| "Native receipt: readback failed".into()),
+            artifact_refs: vec![
+                json!({"artifactId":"verified-file","path":"saved.3dm","revision":2}),
+            ],
+        }
+    }
+    fn admit(
+        messages: &mut Vec<Value>,
+        start: usize,
+        facts: &HashMap<String, ToolOutcomeFact>,
+    ) -> Result<CompressionTrace, String> {
+        check_or_compact(
+            messages,
+            start,
+            &[],
+            DEFAULT_MAX_TOKENS,
+            DEFAULT_RESERVED_OUTPUT,
+            facts,
+        )
+    }
+
+    #[test]
+    fn typed_hash_matches_the_browser_fixed_float_unicode_and_padding_vectors() {
+        let vectors = [
+            (
+                Value::Null,
+                "1b16b1df538ba12dc3f97edbb85caa7050d46c148134290feba80f8236c83db9",
+            ),
+            (
+                json!(true),
+                "e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8",
+            ),
+            (
+                json!(false),
+                "252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111",
+            ),
+            (
+                json!(0),
+                "019f76127757f5d29dd33fbdca211fdc0ece9b093995fdb2706a5a8805c0e2b9",
+            ),
+            (
+                json!({"finite":1e21,"small":1e-7,"negativeZero":-0.0}),
+                "10d3c9fc01afcfa4700e460da4d041fd54535d7d8d05fd4b194bc90904d81065",
+            ),
+            (
+                json!({"z":[null,true,false,-0.0,1,1e21,1e-7,"中文😀"],"𐀀":{"b":2,"a":"x"},"\u{E000}":"private"}),
+                "9bea58cab5c0057bb266ff12075c7bd99985e476810b6fa1f7ec513550737623",
+            ),
+            (
+                json!({"10":"ten","2":"two","a":"中文"}),
+                "a59cd057c8ad652deae4360631d3ccbf47aae090361d04e961833f42056f28b4",
+            ),
+            (
+                json!("a".repeat(50)),
+                "e87e79bc1d922352707b3537c6e424cc2904604f5a78751965669143e992eaca",
+            ),
+            (
+                json!("a".repeat(51)),
+                "d039a58a61adbc48ecce55ae2a8a735b225db9f6d9173985999ef528c117646c",
+            ),
+            (
+                json!("a".repeat(59)),
+                "70f6ae0e4ff36a4c3a2a00997ff6eb07a9f9229daf5ca9b9d8ef28df28fc268b",
+            ),
+            (
+                json!("a".repeat(60)),
+                "d556b7f13dfbee29c6732e5143d8435cea199f2e54112ee1c78a1bee76666861",
+            ),
+            (
+                json!("文".repeat(1000)),
+                "f73ec6a3545a7d3cad16befd7f41cb3cf2609f9edfeceb082d931c93f20ec6c3",
+            ),
+        ];
+        for (value, expected) in vectors {
+            assert_eq!(hash_json(&value), expected);
+        }
+        assert_eq!(hash_json(&json!(-0.0)), hash_json(&json!(0.0)));
+        assert_ne!(hash_json(&json!(0)), hash_json(&json!("0")));
+    }
+
+    #[test]
+    fn provenance_validates_actual_protected_messages_and_never_rewrites_initial_sources() {
+        let messages = vec![json!({"role":"user","content":"Protected image placeholder"})];
+        let envelope = manifest(&messages);
+        validate_manifest(&envelope, &messages).unwrap();
+        let mut altered = envelope.clone();
+        altered["protectedMessagesHash"] = json!("0".repeat(64));
+        assert!(validate_manifest(&altered, &messages).is_err());
+        altered = envelope.clone();
+        altered["initialMessagesHash"] = json!("c".repeat(64));
+        assert!(validate_manifest(&altered, &messages).is_err());
+        altered["protection"] = json!("inline-image-protection");
+        let initial = altered["initial"].clone();
+        validate_manifest(&altered, &messages).unwrap();
+        assert_eq!(initial, altered["initial"]);
+        altered["hashAlgorithm"] = json!("sha256-json");
+        assert!(validate_manifest(&altered, &messages).is_err());
+        altered = envelope.clone();
+        altered["extra"] = json!("x".repeat(MAX_MANIFEST_BYTES));
+        assert!(validate_manifest(&altered, &messages).is_err());
+    }
+
+    #[test]
+    fn schemas_reserved_output_and_all_required_native_material_share_the_final_budget() {
+        let original = vec![
+            json!({"role":"system","content":"Never widen permissions"}),
+            json!({"role":"user","content":"Do the complete approved task"}),
+        ];
+        let mut messages = original.clone();
+        let trace = admit(&mut messages, original.len(), &HashMap::new()).unwrap();
+        assert!(trace.after_estimated_tokens >= DEFAULT_RESERVED_OUTPUT);
+        assert!(trace.compressed_batches.is_empty());
+        assert!(check_or_compact(
+            &mut messages,
+            original.len(),
+            &[json!({"description":"x".repeat(200_000)})],
+            64_000,
+            4096,
+            &HashMap::new()
+        )
+        .unwrap_err()
+        .starts_with("NATIVE_CONTEXT_BUDGET_EXCEEDED"));
+        assert_eq!(messages, original);
+        messages.push(
+            json!({"role":"user","content":"required goal and recovery evidence".repeat(20_000)}),
+        );
+        let before = messages.clone();
+        let length = messages.len();
+        assert!(admit(&mut messages, length, &HashMap::new()).is_err());
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn the_verified_model_window_is_a_parameter_and_larger_windows_do_not_blindly_trim_required_input(
+    ) {
+        let original = vec![
+            json!({"role":"system","content":"Native policy"}),
+            json!({"role":"user","content":"完整必要上下文".repeat(12_000)}),
+        ];
+        let mut messages = original.clone();
+        assert!(check_or_compact(&mut messages, 2, &[], 64_000, 4096, &HashMap::new()).is_err());
+        assert_eq!(messages, original);
+        let trace =
+            check_or_compact(&mut messages, 2, &[], 128_000, 8192, &HashMap::new()).unwrap();
+        assert_eq!(trace.max_tokens, 128_000);
+        assert_eq!(trace.reserved_output, 8192);
+        assert_eq!(messages, original);
+        assert!(trace.compressed_batches.is_empty());
+    }
+
+    #[test]
+    fn compression_keeps_permissions_requirements_steering_and_images_and_uses_only_native_status_facts(
+    ) {
+        let prefix = vec![
+            json!({"role":"system","content":"Native permissions remain authoritative"}),
+            json!({"role":"user","content":"Original user requirements"}),
+            json!({"role":"user","content":"Native goal/todo and reconciled outcomes"}),
+        ];
+        let mut messages = prefix.clone();
+        messages.extend(batch("success",json!({"isError":true,"output":"this field is product data","padding":"x".repeat(50_000)})));
+        messages.extend(batch(
+            "failure",
+            json!({"isError":false,"padding":"y".repeat(50_000)}),
+        ));
+        let user = json!({"role":"user","content":"New user steering must survive"});
+        let image = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}","A".repeat(3_000_000)),"detail":"high"}}]});
+        messages.extend([user.clone(), image.clone()]);
+        let before = messages.clone();
+        let facts = HashMap::from([
+            ("success".into(), fact(false)),
+            ("failure".into(), fact(true)),
+        ]);
+        let trace = check_or_compact(&mut messages, prefix.len(), &[], 5000, 512, &facts).unwrap();
+        assert_eq!(&messages[..prefix.len()], prefix.as_slice());
+        assert_eq!(&messages[messages.len() - 2..], &[user, image]);
+        assert_eq!(trace.before_messages_hash, hash_messages(&before));
+        assert_eq!(trace.after_messages_hash, hash_messages(&messages));
+        assert_eq!(messages[prefix.len()]["role"], "user");
+        let calls = &trace.compressed_batches[0].calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].status, "succeeded");
+        assert_eq!(calls[1].status, "failed");
+        assert_eq!(
+            calls[1].reason.as_deref(),
+            Some("Native receipt: readback failed")
+        );
+        assert_eq!(calls[0].arguments_sha256, sha(b"{\"path\":\"saved.3dm\"}"));
+        assert_eq!(calls[0].result_sha256, hash_json(&before[prefix.len() + 1]));
+        assert_eq!(calls[0].artifact_refs, fact(false).artifact_refs);
+        assert!(trace.after_estimated_tokens <= 5000);
+    }
+
+    #[test]
+    fn missing_facts_or_incomplete_tool_batches_cannot_become_invented_execution_evidence() {
+        let mut messages = vec![json!({"role":"user","content":"Retain the request"})];
+        messages.extend(batch("unclassified", json!("large data ".repeat(30_000))));
+        let before = messages.clone();
+        assert!(check_or_compact(&mut messages, 1, &[], 3000, 512, &HashMap::new()).is_err());
+        assert_eq!(messages, before);
+        let facts = HashMap::from([("unclassified".into(), fact(false))]);
+        assert!(!check_or_compact(&mut messages, 1, &[], 3000, 512, &facts)
+            .unwrap()
+            .compressed_batches
+            .is_empty());
+        for mut invalid in [
+            vec![json!({"role":"tool","tool_call_id":"orphan","content":"not execution"})],
+            vec![
+                json!({"role":"assistant","tool_calls":[{"id":"missing","function":{"name":"write","arguments":"{}"}}]}),
+            ],
+        ] {
+            let before = invalid.clone();
+            assert!(admit(&mut invalid, 0, &HashMap::new())
+                .unwrap_err()
+                .starts_with("NATIVE_CONTEXT_PROTOCOL_INVALID"));
+            assert_eq!(invalid, before);
+        }
+    }
+
+    #[test]
+    fn hundreds_of_closed_batches_become_one_explicit_data_archive_without_exceeding_message_count()
+    {
+        let mut messages = vec![
+            json!({"role":"system","content":"permissions"}),
+            json!({"role":"user","content":"requirements"}),
+        ];
+        let mut facts = HashMap::new();
+        for n in 0..201 {
+            let id = format!("call-{n}");
+            messages.extend(batch(&id, json!({"saved":n})));
+            facts.insert(id, fact(false));
+        }
+        let trace = admit(&mut messages, 2, &facts).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(trace.compressed_batches.len(), 1);
+        assert_eq!(trace.compressed_batches[0].calls.len(), 201);
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(ARCHIVE_PREFIX));
+        assert!(trace.after_estimated_tokens <= 64_000);
+    }
+
+    #[test]
+    fn image_payloads_use_image_budget_but_cannot_hide_unbounded_extra_text() {
+        let mut messages = vec![
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}","A".repeat(4_000_000))}}]}),
+        ];
+        let trace = admit(&mut messages, 1, &HashMap::new()).unwrap();
+        assert!(trace.after_estimated_tokens < 6000);
+        messages[0]["content"][0]["hiddenText"] = json!("large prose".repeat(40_000));
+        let before = messages.clone();
+        assert!(admit(&mut messages, 1, &HashMap::new()).is_err());
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn native_manifest_and_model_context_receipts_are_append_only_idempotent_and_keep_node_data_untouched(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = scope(&temp.path().join("dsh-runtime-v2"), "run-one");
+        let domain = resources::collaboration_directory(&runtime).unwrap();
+        let old = domain.directory.join("runtime.sqlite3");
+        fs::write(&old, b"untouched Node-owned data").unwrap();
+        let mut messages = vec![json!({"role":"user","content":"Approved request"})];
+        let envelope = manifest(&messages);
+        record_manifest(&runtime, "run-one", &envelope, &messages).unwrap();
+        record_manifest(&runtime, "run-one", &envelope, &messages).unwrap();
+        let mut conflict = envelope.clone();
+        conflict["initial"]["sourceData"] = json!("different provenance");
+        assert!(record_manifest(&runtime, "run-one", &conflict, &messages)
+            .unwrap_err()
+            .starts_with("NATIVE_CONTEXT_RECEIPT_CONFLICT"));
+        let trace = admit(&mut messages, 1, &HashMap::new()).unwrap();
+        record_model_context(&runtime, "run-one", 1, &messages, &trace).unwrap();
+        record_model_context(&runtime, "run-one", 1, &messages, &trace).unwrap();
+        messages[0]["content"] = json!("not the admitted context");
+        assert!(record_model_context(&runtime, "run-one", 1, &messages, &trace).is_err());
+        let connection = Connection::open(
+            fs::canonicalize(domain.directory.join("native-context.sqlite3")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM native_context_requests", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM native_model_contexts", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT sdk_version FROM native_context_requests",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            SDK_VERSION
+        );
+        assert_eq!(fs::read(old).unwrap(), b"untouched Node-owned data");
+        assert!(record_manifest(
+            &runtime,
+            "foreign-run",
+            &envelope,
+            &[json!({"role":"user","content":"Approved request"})]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reply_image_lookup_only_accepts_an_existing_manifest_in_the_selected_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dsh-runtime-v2");
+        let runtime = scope(&root, "run-one");
+        let account = runtime["accountId"].as_str().unwrap();
+        let conversation = runtime["conversationId"].as_str().unwrap();
+        assert!(preview_workspace(&root, account, conversation, "run-one").is_err());
+        assert!(!root.exists());
+        let messages = vec![json!({"role":"user","content":"verified"})];
+        record_manifest(&runtime, "run-one", &manifest(&messages), &messages).unwrap();
+        let confirmed = preview_workspace(&root, account, conversation, "run-one").unwrap();
+        assert_eq!(confirmed.file_name().unwrap(), "workspace");
+        assert!(!confirmed.exists());
+        assert!(preview_workspace(&root, account, conversation, "run-two").is_err());
+        assert!(preview_workspace(&root, account, "different-chat", "run-one").is_err());
+        assert!(preview_workspace(&root, &"0".repeat(64), conversation, "run-one").is_err());
+        let path = confirmed.parent().unwrap().join("native-context.sqlite3");
+        let db = Connection::open(fs::canonicalize(path).unwrap()).unwrap();
+        db.execute("UPDATE native_context_metadata SET session_id='mismatch'", []).unwrap();
+        assert!(preview_workspace(&root, account, conversation, "run-one").is_err());
+    }
+
+    #[test]
+    fn incompatible_context_metadata_is_refused_without_rewriting_the_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = scope(&temp.path().join("dsh-runtime-v2"), "run-one");
+        let messages = vec![json!({"role":"user","content":"original"})];
+        let envelope = manifest(&messages);
+        record_manifest(&runtime, "run-one", &envelope, &messages).unwrap();
+        let domain = resources::collaboration_directory(&runtime).unwrap();
+        let path = fs::canonicalize(domain.directory.join("native-context.sqlite3")).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("UPDATE native_context_metadata SET version=99", [])
+            .unwrap();
+        connection.close().unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(record_manifest(&runtime, "run-one", &envelope, &messages)
+            .unwrap_err()
+            .starts_with("NATIVE_CONTEXT_VERSION_UNSUPPORTED"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn database_and_every_existing_sqlite_sidecar_must_be_regular_single_link_files() {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = scope(&temp.path().join("dsh-runtime-v2"), "run-one");
+            let messages = vec![json!({"role":"user","content":"original"})];
+            let envelope = manifest(&messages);
+            let domain = resources::collaboration_directory(&runtime).unwrap();
+            if !suffix.is_empty() {
+                record_manifest(&runtime, "run-one", &envelope, &messages).unwrap();
+            }
+            let path = domain
+                .directory
+                .join(format!("native-context.sqlite3{suffix}"));
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+            let outside = temp.path().join("outside-private");
+            fs::write(&outside, b"must not alter linked data").unwrap();
+            fs::hard_link(&outside, &path).unwrap();
+            assert!(record_manifest(&runtime, "run-one", &envelope, &messages).is_err());
+            assert_eq!(fs::read(outside).unwrap(), b"must not alter linked data");
+        }
+    }
+}

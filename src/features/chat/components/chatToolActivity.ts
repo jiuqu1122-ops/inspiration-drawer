@@ -63,10 +63,27 @@ export function readToolAction(call: ChatToolCall): { label: string; command?: s
     }
     const verbs: Record<string, string> = {
       list: '列出目录', read: '读取文件', mkdir: '创建目录', write: '写入文件', volumes: '查看磁盘空间',
+      replace: '修改文件', insert: '插入内容',
       inspect: '统计文件大小', read_text: '读取文件', create_directory: '创建目录', create_text: '新建文件', copy_file: '复制文件',
     };
     const verb = verbs[text(args.operation)];
     if (typeof verb === 'string') return { label: [verb, oneLine(text(args.path))].filter(Boolean).join(' ') };
+  }
+  if (call.toolName === 'search_tools' || call.toolName === 'skill' || ['read_image', 'view_image'].includes(call.toolName)) {
+    const args = readFields(call.argumentsJson);
+    const detail = call.toolName === 'search_tools' ? text(args.query) : call.toolName === 'skill' ? text(args.name)
+      : text(call.toolName === 'read_image' ? args.file_path : args.input).split(/[\\/]/).pop() || '';
+    return { label: [getChatToolLabel(call.toolName), shortText(detail)].filter(Boolean).join(' · ') };
+  }
+  if (call.toolName === 'subagent' || call.toolName === 'fork_subagent' || call.toolName === 'send_message') {
+    const args = readFields(call.argumentsJson);
+    const topic = call.toolName === 'send_message' ? text(args.agent) : text(args.description) || text(args.name);
+    return { label: [getChatToolLabel(call.toolName), shortText(topic)].filter(Boolean).join(' · ') };
+  }
+  if (call.toolName === 'delegate_team') {
+    const tasks = readFields(call.argumentsJson).tasks;
+    const names = Array.isArray(tasks) ? tasks.slice(0, 6).map(item => shortText(text(asFields(item).name), 32)).filter(Boolean) : [];
+    return { label: [getChatToolLabel(call.toolName), names.join('、')].filter(Boolean).join(' · ') };
   }
   if (call.toolName === 'web_search') {
     const args = readFields(call.argumentsJson);

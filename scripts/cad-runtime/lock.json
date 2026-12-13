@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "platform": "win32",
+  "arch": "x64",
+  "python": "3.12.14",
+  "kernel": "OCCT 7.9.3",
+  "packages": {
+    "cadquery-ocp-novtk": "7.9.3.1.1",
+    "cadquery-ocp-proxy": "7.9.3.1.1"
+  },
+  "licenses": [
+    {"path":"OCP-LICENSE.txt","sha256":"a13caea71627202ad33cc4cafafdd18e667e16716488f8d9c568127121fb89fd","source":"https://raw.githubusercontent.com/CadQuery/OCP/5a9d672a59ed4914d38da04c3f50d06efb082cae/LICENSE"},
+    {"path":"OCCT-LICENSE_LGPL_21.txt","sha256":"e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c","source":"https://raw.githubusercontent.com/Open-Cascade-SAS/OCCT/a016080bf6738d6aeae020badee4e888ad1540a5/LICENSE_LGPL_21.txt"},
+    {"path":"OCCT-EXCEPTION.txt","sha256":"04580a884ea6cea294402649ff7b5cbb167d47462d1340a4ed33e550db10a81b","source":"https://raw.githubusercontent.com/Open-Cascade-SAS/OCCT/a016080bf6738d6aeae020badee4e888ad1540a5/OCCT_LGPL_EXCEPTION.txt"}
+  ],
+  "wheels": [
+    {
+      "url": "https://files.pythonhosted.org/packages/b5/03/3cc50b5a68dbe16456eccbd2c5128bcef62783c9a809d36cf11f4d1120ed/cadquery_ocp_novtk-7.9.3.1.1-cp312-cp312-win_amd64.whl",
+      "sha256": "5d22339cdaac64c396f0658de8728915acfac9b868406f0078e52f50a3c25c65"
+    },
+    {
+      "url": "https://files.pythonhosted.org/packages/30/c0/04e9363a99fee892de2776820e3dcf04f8825b6edc9580efe3416c9465a7/cadquery_ocp_proxy-7.9.3.1.1-py3-none-any.whl",
+      "sha256": "ca4164ec4b54956d9fc3e68c67d555b5486cb963c2f71e18df005ba16b921c91"
+    }
+  ],
+  "sources": [
+    "https://pypi.org/project/cadquery-ocp-novtk/7.9.3.1.1/",
+    "https://github.com/CadQuery/OCP",
+    "https://github.com/CadQuery/ocp-build-system"
+  ]
+}

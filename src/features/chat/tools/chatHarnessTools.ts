@@ -1,8 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { isMcpObservationTool } from './dshObservationLimits';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { cancelChatCompletion } from '../runtime/chatStream';
 import type { ChatToolExecutionContext } from '../model/chatTypes';
-import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
+import { isMcpResourceTool, workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { isDshInstalledPluginTool } from './dshInstalledPlugins';
 
 const LOCAL_PROJECT = 'local_project';
@@ -26,19 +27,45 @@ const DESKTOP_READS = ['get_capabilities', 'list_apps', 'list_windows', 'observe
 const DESKTOP_OPERATIONS = [...DESKTOP_READS, 'focus', 'click', 'type', 'press_key'];
 const WINDOW_ID = /^[1-9][0-9]{0,18}$/;
 const ELEMENT_ID = /^-?\d{1,10}(?:\/-?\d{1,10}){0,15}$/;
-export const isHarnessMcpTool = (name: string) => /^mcp__[a-zA-Z0-9_-]{1,59}$/.test(name);
+export const isHarnessMcpTool = (name: string) => isMcpObservationTool(name) || isMcpResourceTool(name);
 
 export const isHarnessLocalTool = (name: string) => name === LOCAL_PROJECT || name === DESKTOP_CONTROL || name === LOCAL_COMPUTER
   || isHarnessMcpTool(name) || isDshInstalledPluginTool(name);
 export const canUseHarnessLocalTools = (executionSource?: string) => executionSource === 'desktop';
 
+type McpDiscovery = { tools: Array<{ name: string; description?: string; parameters: Record<string, unknown> }>;
+  servers?: Array<{ name: string; diagnostic?: { code?: string; message?: string }; status: { state: string; lastError?: string } }>;
+  restrictedToolCount?: number };
+const mcpDiscoveryDiagnostics = new Map<string, string[]>();
+export const getHarnessMcpDiscoveryDiagnostics = (conversationId: string) => [...(mcpDiscoveryDiagnostics.get(conversationId) ?? [])];
+const rememberMcpDiagnostics = (conversationId: string, diagnostics: string[]) => {
+  mcpDiscoveryDiagnostics.delete(conversationId);
+  mcpDiscoveryDiagnostics.set(conversationId, diagnostics);
+  if (mcpDiscoveryDiagnostics.size > 64) mcpDiscoveryDiagnostics.delete(mcpDiscoveryDiagnostics.keys().next().value!);
+};
+
 export async function getHarnessLocalTools(conversationId: string, permission: WorkspacePermission = 'workspace') {
   const [projectPath, computerAvailable, mcp, systemAvailable, projectRuntime] = await Promise.all([
     invoke<string | null>('desktop_harness_project', { conversationId }).catch(() => null),
     invoke<boolean>('desktop_harness_computer_available').catch(() => false),
-    invoke<Array<{ name: string; description?: string; parameters: Record<string, unknown> }>>('desktop_harness_capability', {
-      conversationId, request: { operation: 'mcp_tools', referenceOnly: permission !== 'full' },
-    }).catch(() => []),
+    invoke<McpDiscovery | McpDiscovery['tools']>('desktop_harness_capability', {
+      conversationId, request: { operation: 'mcp_tools', referenceOnly: permission !== 'full', includeDiagnostics: true },
+    }).then(result => {
+      // Older hosts return only the array; never invent a connection failure.
+      if (Array.isArray(result)) { rememberMcpDiagnostics(conversationId, []); return result; }
+      const diagnostics = (result.servers ?? []).flatMap(server => {
+        if (server.status.state === 'disabled') return [];
+        if (server.diagnostic) return [`MCP ${server.name}：${server.diagnostic.code ?? '启动检查失败'} · ${server.diagnostic.message ?? '请检查服务器配置。'}`];
+        if (server.status.lastError) return [`MCP ${server.name}（${server.status.state}）：${server.status.lastError}`];
+        return ['connected', 'ready'].includes(server.status.state) ? [] : [`MCP ${server.name} 当前状态：${server.status.state}，工具尚未就绪。`];
+      });
+      if (result.restrictedToolCount) diagnostics.push(`已连接的 ${result.restrictedToolCount} 个 MCP 工具受会话权限限制，本轮未提供；当前仅允许 ColorKit、CMF 查询工具。需要使用其他 MCP 时通过现有流程申请完全权限。`);
+      rememberMcpDiagnostics(conversationId, diagnostics.map(text => text.slice(0, 4_000)));
+      return result.tools;
+    }).catch(error => {
+      rememberMcpDiagnostics(conversationId, [`MCP 工具发现失败：${String(error instanceof Error ? error.message : error).slice(0, 4_000)}。未取得工具列表，不能据此判断服务器未安装。`]);
+      return [];
+    }),
     permission === 'full' && conversationId.startsWith('chat-conversation-')
       ? invoke<boolean>('desktop_harness_system_available').catch(() => false) : false,
     invoke<boolean>('desktop_harness_project_available').catch(() => false),
@@ -57,7 +84,7 @@ export async function getHarnessLocalTools(conversationId: string, permission: W
           offset: { type: 'integer', minimum: 0, description: 'Use nextOffset from the prior result to read the next file or directory page.' },
           timeoutMs: { type: 'integer', minimum: 1, maximum: 600000, description: 'Optional PowerShell timeout in milliseconds; defaults to 120000.' },
           content: { type: 'string', description: 'Complete UTF-8 file content for write.' },
-          version: { type: 'string', description: 'Use the version returned by read for changes to an existing file.' },
+          version: { type: 'string', description: 'Required for replace and insert. Use the exact version returned by read for changes to an existing file.' },
           oldText: { type: 'string', description: 'Unique literal text to replace.' },
           newText: { type: 'string', description: 'Replacement or inserted text. Use an empty string to remove a match.' },
           afterLine: { type: 'integer', minimum: 0, description: 'Insert after this line, 0 to insert at the start.' },

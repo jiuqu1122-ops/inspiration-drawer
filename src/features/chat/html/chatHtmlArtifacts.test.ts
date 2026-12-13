@@ -44,6 +44,20 @@ describe('HTML artifacts', () => {
     const source = '```html\n<p>one</p>\n```';
     expect(collectChatHtmlArtifacts([message(source), message(source, { id: 'other', conversationId: 'other' })], 'c').map(artifact => artifact.messageId)).toEqual(['m']);
   });
+  it('previews only the bounded complete HTML returned with a trusted Native presented file', () => {
+    const source = '<!doctype html><html><button>actual delivered copy</button></html>';
+    const file = { id: 'native-html', name: 'page.html', format: 'html', path: 'C:/delivery/page.html', htmlSource: source };
+    const call: ChatToolCall = { id: 'present', messageId: 'm', toolName: 'present', createdAt: 0, status: 'completed',
+      argumentsJson: JSON.stringify({ files: [{ path: 'C:/model-fake.html' }], content: '<html>model argument</html>' }),
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present', files: [file] }) };
+    expect(getMessageHtmlArtifacts(message('', { toolCalls: [call] }))[0]).toMatchObject({ source, file: { path: file.path } });
+    const changed = (result: unknown, toolName = 'present') => getMessageHtmlArtifacts(message('', { toolCalls: [{ ...call, toolName, resultJson: JSON.stringify(result) }] }));
+    expect(changed({ files: [file] })).toEqual([]);
+    expect(changed({ source: 'dsh-native', nativeTool: 'write', files: [file] }, 'write')).toEqual([]);
+    expect(changed({ source: 'dsh-native', nativeTool: 'present', files: [{ ...file, htmlSource: undefined }] })).toEqual([]);
+    expect(changed({ source: 'dsh-native', nativeTool: 'present', files: [{ ...file, htmlSource: '中'.repeat(52_000) }] })).toEqual([]);
+    expect(getMessageHtmlArtifacts(message('', { toolCalls: [{ ...call, status: 'error' }] }))).toEqual([]);
+  });
 });
 describe('isolated interactive HTML document', () => {
   it('puts restrictive policy before any model content and keeps scripts isolated', () => {

@@ -19,6 +19,8 @@ const safeType = (v: unknown): v is string => typeof v === 'string' && v.length 
 const omittedDetail = '未保存自由文本。';
 const stageTrace = 'Traceback (DrawerGeometryStage):';
 const fallbackFailure = 'Rhino 原生 run_python 执行失败；未收到可安全显示的异常详情。请先检查文档，不能自动重放。';
+const unconfirmedFailure = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 原生 MCP 未确认写入结果。已暂停后续原生写入；请检查并保存 Rhino/GH 文档，然后重新启动该 Rhino 实例。';
+const uncertainDiagnostic = /(?:timed?\s*out|TimeoutException|TaskCanceledException|OperationCanceledException)|^(?:RHINO_NATIVE_OUTCOME_UNCONFIRMED|NATIVE_EXECUTION_OUTCOME_UNKNOWN|TOOL_OUTCOME_UNKNOWN|RHINO_OUTCOME_UNKNOWN|IPC_RESPONSE_LOST|RPC_CONNECTION_LOST):/im;
 
 /** Only a complete, bounded protocol line is evidence; ordinary stdout is never a diagnostic. */
 function stageFailure(stream: string): string | undefined {
@@ -58,9 +60,52 @@ function terminalException(text: string) {
     if (managed && !/^\s/.test(line) && safeType(managed[1])) return {type: managed[1], detail: line, line};
   }
 }
+
+/** A terminal diagnostic permits inspection only; callers must also require a trusted native receipt. */
+export function hasTerminalRhinoScriptDiagnostic(text: string): boolean {
+  if (text.length > 20000 || uncertainDiagnostic.test(text)
+    || !/^Traceback(?: \(most recent call last\)| \(DrawerGeometryStage\))?:\r?$/m.test(text)) return false;
+  const exception = terminalException(text);
+  return Boolean(exception && /(?:Error|Exception)$/.test(exception.type)
+    && exception.line === text.trimEnd().split('\n').pop()?.trimEnd());
+}
+
 function exceptionSummary(e: NonNullable<ReturnType<typeof terminalException>>) {
   const detail = safeMessage(e.detail) ? e.detail : e.type === 'AssertionError' ? '断言未通过。' + (e.detail ? omittedDetail : '') : omittedDetail;
   return `${e.type}: ${detail}`;
+}
+
+// These labels are operation names, never free-form part names or script output.
+const geometryOperations = new Map([
+  ['cavity', '内腔'], ['boolean', '布尔运算'], ['difference', '差集'], ['union', '并集'], ['intersection', '交集'],
+  ['boolean difference', '布尔差集'], ['boolean union', '布尔并集'], ['boolean intersection', '布尔交集'],
+  ['split', '分割'], ['trim', '修剪'], ['join', '连接'], ['offset', '偏移'], ['fillet', '圆角'],
+  ['extrusion', '拉伸'], ['loft', '放样'], ['sweep', '扫掠'], ['solid', '实体'], ['brep', 'Brep'], ['mesh', '网格'],
+]);
+function geometryResultCount(message: unknown) {
+  if (typeof message !== 'string' || message.length > 64 || UNSAFE_DIAGNOSTIC_LABEL.test(message)) return;
+  const match = /^([a-z]+(?:[ _-][a-z]+)?) result count(?: ?[:=] ?| )(\d{1,9})$/i.exec(message);
+  if (!match) return;
+  const operation = match[1].toLowerCase().replace(/^boolean[ _-]?(?=[a-z])/, 'boolean ');
+  const label = geometryOperations.get(operation);
+  if (label) return { operation, label, count: Number(match[2]) };
+}
+
+/** Only the original, isolated official MCP failure block qualifies. The diagnostic
+ * alone cannot certify a completed script, the state of the document or a safe retry. */
+export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: string; text?: string }>): string | undefined {
+  const block = content[0];
+  if (content.length !== 1 || block?.type !== 'text' || typeof block.text !== 'string' || block.text.length > 1024
+      || Object.keys(block).length !== 2) return;
+  // Reject duplicate fields too. JSON.parse would silently discard the earlier value.
+  if (block.text.match(/"\s*:/g)?.length !== 3) return;
+  try {
+    const envelope = JSON.parse(block.text);
+    const payload = envelope?.payload;
+    if (payload?.error !== 'Failed' || Object.keys(envelope).length !== 1 || Object.keys(payload).length !== 2) return;
+    const result = geometryResultCount(payload.message);
+    if (result) return `${result.operation} result count ${result.count}`;
+  } catch { /* A malformed envelope provides no trusted diagnostic. */ }
 }
 
 /** The C# bridge can join native text blocks with LF before setting isError again.
@@ -69,19 +114,18 @@ export function nativePythonFailure(content: ReadonlyArray<{type: string; text?:
   let staged: string | undefined, hostMessage: string | undefined, unconfirmed: string | undefined;
   let exception: ReturnType<typeof terminalException>;
   let location: ReturnType<typeof diagnosticLocation> = {};
-  let flagged = isError, hasTrace = false, uncertain = false;
+  let flagged = isError, hasTrace = false;
   function inspect(text: string, stream: 'text' | 'stderr' | 'stdout') {
     staged ??= stageFailure(text);
     if (stream === 'stdout' || (stream === 'text' && !flagged)) return;
-    if (text.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED:')) {
-      unconfirmed = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 原生 MCP 未确认写入结果。已暂停后续原生写入；请检查并保存 Rhino/GH 文档，然后重新启动该 Rhino 实例。';
+    if (uncertainDiagnostic.test(text)) {
+      unconfirmed = unconfirmedFailure;
       return;
     }
     const tail = text.slice(-32000).replace(/\r\n/g, '\n');
     const frame = diagnosticLocation(tail);
     if (frame.line) location = frame;
     hasTrace ||= /^Traceback \(most recent call last\):/m.test(tail);
-    uncertain ||= /(?:timed?\s*out|TimeoutException|TaskCanceledException|OperationCanceledException)/i.test(tail);
     const found = terminalException(tail);
     if (found && (flagged || hasTrace || frame.line || tail.trim() === found.line)) {
       // Some hosts repeat a managed cause as a less informative "Exception:" in stderr.
@@ -113,7 +157,7 @@ export function nativePythonFailure(content: ReadonlyArray<{type: string; text?:
   }
   if (unconfirmed || staged) return unconfirmed || staged;
   if (!flagged && !exception) return undefined;
-  const header = exception && hasTrace && !uncertain ? 'Traceback:\n' : '';
+  const header = exception && hasTrace ? 'Traceback:\n' : '';
   const frame = location.line ? `  File "<python>", line ${location.line}${location.fn ? ', in ' + location.fn : ''}\n` : '';
   if (exception && !safeMessage(exception.detail) && safeMessage(hostMessage)) exception.detail = hostMessage!;
   const message = exception ? exceptionSummary(exception) : hostMessage || fallbackFailure;
@@ -172,6 +216,8 @@ export function readableRhinoMcpFailure(error: unknown): string {
   const lines = text.split('\n');
   const unconfirmed = lines.find(line => line.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED:'));
   if (unconfirmed) return unconfirmed.slice('RHINO_NATIVE_OUTCOME_UNCONFIRMED:'.length).trim();
+  const result = geometryResultCount(text);
+  if (result) return `脚本报告${result.label}结果有 ${result.count} 项，未通过数量检查。`;
   const staged = lines.includes(stageTrace);
   const typed = terminalException(text);
   const exception = staged ? lines[lines.length - 1] : typed && exceptionSummary(typed);
@@ -194,6 +240,8 @@ export function rhinoGeometryFailureExplanation(error: unknown): string | undefi
 
 function geometryConstraintHint(text: string, line?: string): string | undefined {
   const location = line ? `（脚本第 ${line} 行）` : '';
+  if (geometryResultCount(text)) return readableRhinoMcpFailure(text)
+    + '请先检查当前文档，再核对输入几何、容差和预期数量，不能原样重放脚本。';
   const meshPart = rhinoOutwardMeshFailurePart(text);
   if (meshPart) return `${meshPart} 未通过朝外实体网格检查${location}。需要检查网格是否有效、闭合且面朝向一致，才能区分整体朝内和拓扑缺陷。`;
   const kind = text.match(/(?:Expected Brep\/surface geometry for|Geometry type\/intent mismatch for|Unsupported bake geometry type:)\s*([^\r\n;]+)/i);

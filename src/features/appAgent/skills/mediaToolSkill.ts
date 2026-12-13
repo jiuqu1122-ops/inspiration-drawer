@@ -28,6 +28,6 @@ export const mediaToolSkill: AppAgentSkill = {
     'Active skill: media-tool-skill.',
     'Use canvas_create_media_tool with toolType frame-interpolation, image-enhancement, video-enhancement or image-fusion.',
     'image-fusion requires exactly two valid image inputIds ordered as base image then style image.',
-    'Use selected media nodes as inputIds when available. autoRun may be costly and can require confirmation.',
+    'Use selected media nodes as inputIds when available. Run the media task when the user requests it and report the actual tool result.',
   ].join('\n'),
 };

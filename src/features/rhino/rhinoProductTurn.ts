@@ -17,6 +17,17 @@ export function requiresSampledRecess(text: string) {
   return rhinoUserRequest(text).split(/[，。；,;.!?\n]/).some(s => !/不要|不必|无需|不用|如何|为什么|怎么|是否|instead of|do not|don't|without/i.test(s) && /(?:真实|实际|布尔(?:差集|减)|切出|切入|挖出|减料).{0,18}(?:凹槽|凹纹|压纹|凹座)|(?:凹槽|凹纹|凹座).{0,12}(?:必须|需要|用).{0,6}(?:切入|切除|减料|布尔差)|(?:cut|subtract|boolean difference).{0,22}\b(?:recess|groove)\b/i.test(s));
 }
 export const PRODUCT_REPAIR_MARKER='Rhino product feature checks incomplete:';
+// The official catalog runs RhinoCommon directly. The panel staging helpers and
+// the headless operation DSL do not exist in its Python environment.
+export const OFFICIAL_PRODUCT_RULES = 'Try uncertain constructions on private geometry first. Inspect measured results and change approach when needed. Preserve independent parts. Check requested cuts on the actual body and verify any claimed surface continuity at the joins.';
+
+/** Missing reference material alone need not block an editable draft. */
+export function rhinoWorkOnHold(answer: string) {
+  return /[?？]|请(?:先)?(?:确认|选择|补充|提供)|无法|不能|做不到|不支持|受阻|需要你|等待你|(?:缺少|没有|未获|需要|等待).{0,6}(?:权限|授权|许可|确认)|\b(?:blocked|cannot|can['’]t|unable|please (?:clarify|confirm|specify|provide)|(?:need|awaiting|without) (?:your )?(?:permission|approval|confirmation))\b/iu.test(answer);
+}
+export function promisesRhinoWork(answer: string) {
+  return /(?:我(?:会|将|准备|打算)|马上|准备|现在|接下来|下一步|这就|继续).{0,48}(?:建模|创建|构建|生成|建出|制作|画出|写入|修正|调整|改用|修复|重建|切除|试算)|\b(?:i(?:['’]ll| will| am going to)|next[, ]+i|now i)\b.{0,48}\b(?:model|create|build|make|construct|write|fix|correct|adjust|revise|rebuild|try)\b/iu.test(answer);
+}
 export const PRODUCT_RULES = 'For product CAD, state the host and intended feature relation (cut, split, blended skin, independent insert, or applied decoration). Do not union separate moving parts or turn a requested physical recess into floating trim. For staged Python build on private copies; use stage.require_groove(part_name, samples, source_id=existing_body_id) for a replacement, or baseline=original_uncut_private_brep for a new part. Each sample: point on the uncut skin, inward and across directions, flankDistance, minDepth, maxDepth in document units. Use stage.require_preserved(existing_button_id) when an existing separate insert must remain untouched. Run stage.preview() before commit; the commit repeats the checks. These samples prove local removal, not global fit. In an isolated 3DM draft use difference.removedMaterialPoints at specified material locations; use preserveIds for existing independent inserts and never consume them as cutters. First validate primary silhouettes, then seams and detail. Never claim G1/G2 without measuring the requested joins; intentional sharp edges and panel gaps are not defects.';
 
 // Only correlate a real commit marker in native stdout with a changed part of this actual document.

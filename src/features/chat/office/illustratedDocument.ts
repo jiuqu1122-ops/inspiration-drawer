@@ -95,7 +95,7 @@ export function prepareIllustratedDocument(args:Args,context:ChatToolExecutionCo
 }
 export function illustratedFileWasWritten(calls:ChatToolCall[],goal:DocumentGoal){
   const delivered=new Set<string>();
-  for(const c of calls){if(c.toolName!=='create_file'||c.status!=='completed')continue;
+  for(const c of calls){if(!['create_file','present','document_convert'].includes(c.toolName)||c.status!=='completed')continue;
     try{const r=JSON.parse(c.resultJson||'{}'); for(const f of getGeneratedFilesFromToolCall(c))if(isDocument(f.format)&&(Number(r.embeddedImageCount)>0 || r.embeddedImageIds?.length>0 || r.files?.some((x:Args)=>x.id===f.id&&Number(x.embeddedImageCount)>0))) delivered.add(f.format);}catch{/* malformed receipt */}}
   return goal.requireBoth ? delivered.has('pdf') && delivered.has('docx') : delivered.has(goal.format);
 }

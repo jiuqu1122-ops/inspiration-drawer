@@ -8,13 +8,13 @@
   position: fixed;
   inset: 0;
   margin: auto;
-  width: min(500px, calc(100% - 32px));
+  width: min(620px, calc(100% - 32px));
   height: fit-content;
   padding: 0;
   border: 0;
-  border-radius: var(--ui-radius-dialog, 12px);
+  border-radius: 20px;
   background: transparent;
 }
 .app-confirmation::backdrop { background: rgb(0 0 0 / .18); }
-.app-confirmation .chat-approval { margin: 0; }
-.app-confirmation .chat-approval p { white-space: pre-wrap; max-height: 20vh; }
+.app-confirmation .chat-approval { margin: 0; max-height: min(78dvh, 640px); }
+.app-confirmation .chat-approval p { white-space: pre-wrap; }

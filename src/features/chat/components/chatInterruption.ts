@@ -1,3 +1,5 @@
+import { presentPathRejected } from '../model/chatFailureReason';
+
 // Only fold known terminal diagnostics. Other failure text can contain the
 // user's next step, billing information, or a description of a missing file.
 const modelInterruptions = new Set([
@@ -25,6 +27,14 @@ export function readChatInterruption(content: string) {
   const footer = /(?:^|\r?\n)([^\r\n]+)(?:\r?\n(最后完成的步骤是“[^”\r\n]+”。|停在“[^”\r\n]+”。[^\r\n]*))?$/u.exec(content.trimEnd());
   if (!footer) return;
   const reason = footer[1].replace(/^请求未完成[：:]\s*/u, '');
+  if (/^present[：:]/iu.test(reason) && presentPathRejected(reason.replace(/^present[：:]/iu, ''))) {
+    return {
+      body: [content.slice(0, footer.index).trimEnd(), '客户端未能核实文件的保存位置，暂时无法提供交付链接。', footer[2]].filter(Boolean).join('\n\n'),
+      summary: '文件交付诊断',
+      detail: footer[1],
+      rejectedBatch: false,
+    };
+  }
   if (/^提交后台任务失败[：:].*peer closed connection.*；按原请求号查询时，后台尚无任务记录[。.]?$/iu.test(reason)) {
     return {
       body: [content.slice(0, footer.index).trimEnd(), '提交时连接中断，查询时后台尚无任务记录。', footer[2]].filter(Boolean).join('\n\n'),

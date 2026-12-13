@@ -29,16 +29,24 @@ export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
   useEffect(() => {
     if (!isTauri()) return;
     let live = true;
+    // A timeout is only a UI deadline. The real native open still owns the
+    // lifecycle barrier until it settles, so a late reply cannot orphan a window.
+    const deadline = window.setTimeout(() => {
+      if (!live) return;
+      setError('插件界面启动超时，请重试。');
+    }, 30_000);
     const start = () => {
       surfaceLifetime = surfaceLifetime.then(async () => {
         if (!live) return;
         await capability('plugin_ui_open');
-        if (live) setOpenedRevision(revision);
-      }).catch(reason => { if (live) setError(String(reason)); });
+        window.clearTimeout(deadline);
+        if (live) { setError(''); setOpenedRevision(revision); }
+      }).catch(reason => { window.clearTimeout(deadline); if (live) setError(String(reason)); });
     };
     const idle = window.requestIdleCallback(start, { timeout: 1000 });
     return () => {
       live = false;
+      window.clearTimeout(deadline);
       window.cancelIdleCallback(idle);
       surfaceLifetime = surfaceLifetime.then(() => surface({ operation: 'close' })).catch(() => {});
     };
@@ -48,31 +56,45 @@ export function useWorkbenchPluginCatalog(active: boolean, dark: boolean) {
     if (openedRevision !== revision) return;
     let live = true;
     let timer: number | undefined;
+    let readTimer: number | undefined;
     let reported: string | undefined;
     const deadline = Date.now() + 30_000;
+    let found = false;
+    let expired = false;
+    const deadlineTimer = window.setTimeout(() => {
+      if (!live || found) return;
+      expired = true;
+      window.clearTimeout(timer);
+      setError('插件列表加载超时，请重试。');
+    }, 30_000);
     const poll = async () => {
       if (!live) return;
+      readTimer = window.setTimeout(() => { if (live) setError('插件列表读取超时，请重试。'); }, 10_000);
       try {
         const next = await capability<Catalog | null>('plugin_ui_catalog');
         if (!live) return;
+        if (next) { found = true; window.clearTimeout(deadlineTimer); }
         const signature = JSON.stringify(next);
         if (reported !== signature) {
           reported = signature;
           setCatalog(previous => JSON.stringify(previous) === signature ? previous : next);
           if (next) syncWorkbenchPluginThemes(next.themes);
-          setError('');
         }
-        if (!next && Date.now() >= deadline) {
+        if (!next && (expired || Date.now() >= deadline)) {
           setError('插件列表加载超时。');
           return;
         }
+        setError('');
         timer = window.setTimeout(() => void poll(), next ? (active ? 450 : 2000) : 220);
       } catch (reason) { if (live) setError(String(reason)); }
+      finally { window.clearTimeout(readTimer); }
     };
     void poll();
     return () => {
       live = false;
       window.clearTimeout(timer);
+      window.clearTimeout(readTimer);
+      window.clearTimeout(deadlineTimer);
     };
   }, [active, openedRevision, revision]);
 

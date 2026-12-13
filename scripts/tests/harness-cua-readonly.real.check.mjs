@@ -12,6 +12,7 @@ import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runCuaWorker } from './fixtures/harness-cua-worker.mjs';
+import { readCuaPayload } from '../harness-cua-package.mjs';
 
 const { AbortSignal } = globalThis;
 const runtime = process.env.DRAWER_CUA_SMOKE_RUNTIME ? resolve(process.env.DRAWER_CUA_SMOKE_RUNTIME)
@@ -34,14 +35,19 @@ test('real Windows: worker observes an exact background window and describes its
   const temp = await realpath(tmpdir()), stage = await mkdtemp(join(temp, 'drawer-c08-read-'));
   const appId = join(stage, 'C08ReadFixture.exe'), worker = join(stage, 'local-tools.mjs');
   const modules = join(stage, 'node_modules'), features = join(stage, 'features'), cuaDir = join(stage, 'cua');
-  const nativeBundle = join(stage, 'windows-native-runtime.mjs'), exe = join(cuaDir, 'dsh-cua-windows.exe');
-  let fixture, exit;
+  const nativeBundle = join(stage, 'windows-native-runtime.mjs');
+  let fixture, exit, cuaFiles = [];
   try {
     await mkdir(cuaDir);
     await symlink(join(runtime, 'node_modules'), modules, 'junction');
     await symlink(join(runtime, 'features'), features, 'junction');
+    cuaFiles = readCuaPayload(join(runtime, 'cua')).files;
     await Promise.all([copyFile(source, worker), copyFile(join(runtime, 'windows-native-runtime.mjs'), nativeBundle),
-      copyFile(join(runtime, 'cua/dsh-cua-windows.exe'), exe)]);
+      ...cuaFiles.map(async name => {
+        const destination = join(cuaDir, name);
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(join(runtime, 'cua', name), destination);
+      })]);
     const csc = join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
     const built = spawnSync(csc, ['/nologo', '/target:exe', `/out:${appId}`, '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', fixtureSource], { windowsHide: true, encoding: 'utf8' });
     assert.ifError(built.error); assert.equal(built.status, 0, built.stdout);
@@ -88,7 +94,10 @@ test('real Windows: worker observes an exact background window and describes its
     if (exit) await exit;
     assert.equal(dirname(await realpath(stage)), temp);
     // Unlink the junction itself; never recurse into packaged resources or delete any unowned path.
-    for (const file of [modules, features, appId, worker, nativeBundle, exe, join(cuaDir, 'dsh-cua-windows.log')]) await removeOwnedFile(file);
+    for (const file of [modules, features, appId, worker, nativeBundle, ...cuaFiles.map(name => join(cuaDir, name)), join(cuaDir, 'dsh-cua-windows.log')]) await removeOwnedFile(file);
+    const dependencyDirectories = [...new Set(cuaFiles.map(name => dirname(join(cuaDir, name))))]
+      .filter(directory => directory !== cuaDir).sort((a, b) => b.length - a.length);
+    for (const directory of dependencyDirectories) await rmdir(directory);
     await rmdir(cuaDir); await rmdir(stage);
   }
 });

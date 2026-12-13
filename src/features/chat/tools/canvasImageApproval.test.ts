@@ -34,28 +34,35 @@ describe('desktop canvas Chat image authorization', () => {
   });
 
   it.each([
-    ['generate_video', '生成视频'], ['create_canvas_generator', '创建一个生图节点'],
+    ['generate_video', '生成视频'],
     ['enhance_image', '增强图片'], ['fuse_images', '融合图片'], ['run_workflow', '执行画布工作流'],
-  ])('retains approval for %s on “%s”', async (name, text) => {
+  ])('runs requested %s on “%s” without cost approval', async (name, text) => {
     const { result, executor } = route(name, text, { currentUserAttachments: [reference] });
+    await expect(result).resolves.toMatchObject({ requiresApproval: false });
+    expect(executor).toHaveBeenCalledOnce();
+  });
+
+  it('retains workspace approval for creating a canvas node', async () => {
+    const { result, executor } = route('create_canvas_generator', '创建一个生图节点');
     await expect(result).resolves.toMatchObject({ requiresApproval: true });
     expect(executor).not.toHaveBeenCalled();
   });
 
-  it.each(['generate_image', 'edit_image', 'generate_image_variants', 'batch_image_operation'])('limits the workspace exception for %s to the desktop canvas host', async name => {
+  it.each(['generate_image', 'edit_image', 'generate_image_variants', 'batch_image_operation'])('runs requested %s from main chat while retaining read-only denial', async name => {
     expect(isCanvasChatImageCall(name, { ...context, executionSource: 'rhino' })).toBe(false);
     const main = route(name, '可以帮我画一只猫吗？', { productProfile: 'chat' });
-    await expect(main.result).resolves.toMatchObject({ requiresApproval: true });
+    await expect(main.result).resolves.toMatchObject({ requiresApproval: false });
     const readonly = route(name, '可以帮我画一只猫吗？', {}, 'read_only');
     await expect(readonly.result).rejects.toThrow('仅允许查看');
-    expect(main.executor).not.toHaveBeenCalled();
+    expect(main.executor).toHaveBeenCalledOnce();
     expect(readonly.executor).not.toHaveBeenCalled();
   });
 
-  it('requires a host-bound canvas', async () => {
+  it('does not infer a bound canvas from a profile when executing a requested image', async () => {
+    expect(isCanvasChatImageCall('generate_image', { ...context, canvasId: undefined })).toBe(false);
     const { result, executor } = route('generate_image', '生成一张图', { canvasId: undefined });
-    await expect(result).resolves.toMatchObject({ requiresApproval: true });
-    expect(executor).not.toHaveBeenCalled();
+    await expect(result).resolves.toMatchObject({ requiresApproval: false });
+    expect(executor).toHaveBeenCalledOnce();
   });
 
   it.each(['先别出图', '先只给我建议', '写一段生图提示词'])('respects text-only or deferred requests even if a tool is proposed: %s', async text => {

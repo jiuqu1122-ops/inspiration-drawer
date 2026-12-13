@@ -1,4 +1,4 @@
-import { rhinoDiagnosticText } from './rhinoErrorDiagnostic';
+import { hasTerminalRhinoScriptDiagnostic, rhinoDiagnosticText } from './rhinoErrorDiagnostic';
 import { inspectRhinoGh2Sdk } from './rhinoGh2Preflight';
 import { RhinoNativeScriptPreflightError, type RhinoScriptIssue } from './rhinoArgumentRecovery';
 
@@ -414,8 +414,7 @@ export class RhinoNativeMcpToolError extends Error {
 
 /** Allows inspection only, NEVER retries. Timeouts/disconnects stay uncertain. */
 export const isConfirmedRhinoScriptFailure = (error: unknown): boolean => error instanceof RhinoNativeMcpToolError
-  && /Traceback[\s\S]{0,20000}\b(?:TypeError|SyntaxError|ValueError|AttributeError|NameError|IndexError|RuntimeError|Exception|AssertionError|ZeroDivisionError|NotImplementedError)\s*:/.test(error.message)
-  && !/(?:timed?\s*out|TimeoutException|TaskCanceledException|OperationCanceledException)/i.test(error.message);
+  && hasTerminalRhinoScriptDiagnostic(error.message);
 
 /** Reuse the conservative lexical mask for document-write evidence, never evaluate code. */
 export const rhinoExecutableScriptCode = (name: string, source: string) => maskNonCode(source, name.endsWith('run_csharp'));

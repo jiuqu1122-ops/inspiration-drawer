@@ -1,8 +1,21 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ChatMarkdown } from './ChatMarkdown';
+import { replyPathFromLink } from './chatModelFileLinks';
 
 describe('ChatMarkdown', () => {
+  it('routes Windows inline screenshots through scoped file receipts only for completed replies', () => {
+    const content = '![运行效果](<C:\\Users\\Me\\项目 A\\preview.png>)';
+    const html = renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" content={content} />);
+    expect(html).toContain('chat-reply-image');
+    expect(html).toContain('#reveal-file=');
+    expect(html).not.toContain('<img');
+    for (const other of [
+      <ChatMarkdown key="1" content={content} messageId="m" />,
+      <ChatMarkdown key="2" content={content} messageId="m" conversationId="c" localDocument />,
+      <ChatMarkdown key="3" content="![界面](file://host/share/file.png)" messageId="m" conversationId="c" />,
+    ]) expect(renderToStaticMarkup(other)).not.toMatch(/chat-reply-image|<img/);
+  });
   it('renders common GFM content instead of exposing Markdown markers', () => {
     const html = renderToStaticMarkup(
       <ChatMarkdown content={'## 标题\n\n1. **AI 应用**\n2. ~~旧内容~~\n\n`inline`\n\n```js\nconst ok = true;\n```'} />,
@@ -26,6 +39,39 @@ describe('ChatMarkdown', () => {
     expect(html).toContain('Hand Demo.blend</a>');
     expect(html).toContain('Hand.step</a>');
     expect(renderToStaticMarkup(<ChatMarkdown content={content} localDocument />)).not.toContain('href="#reveal-model=');
+  });
+
+  it('turns historical file and folder paths into scoped reveal links without relying on a present receipt', () => {
+    const paths = ['C:\\Users\\Me\\Desktop\\矢量绘图.exe', 'C:\\Users\\Me\\Sketch Studio\\Editor.cs',
+      '%LOCALAPPDATA%\\Sketch Studio', './src/report.ts'];
+    const named = ['[导出报告](/C:/Work/报告%20v1.pdf)', '[源码](<D:/Sketch Studio>)', '[文档](file:///C:/Work/readme.txt)'];
+    const content = [...paths.map(path => '\x60' + path + '\x60'), ...named,
+      '图表在 D:/My Work/年报.png。请看 E:\\Reports\\chart.csv 和 C:/Work/lib.ts:28:4。'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" content={content} />);
+    const links = Array.from(html.matchAll(/href="([^"]+)"/g), m => replyPathFromLink(m[1])?.path);
+    expect(links).toEqual([...paths, 'C:/Work/报告 v1.pdf', 'D:/Sketch Studio', 'C:/Work/readme.txt',
+      'D:/My Work/年报.png', 'E:\\Reports\\chart.csv', 'C:/Work/lib.ts']);
+    expect(html).toContain('导出报告</a>');
+    expect(html).toContain('矢量绘图.exe</a>');
+    expect(html.match(/class="chat-reply-file-link"/g)).toHaveLength(links.length);
+    expect(html).toContain('在文件夹中定位 · %LOCALAPPDATA%\\Sketch Studio');
+    expect(renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" localDocument content={content} />))
+      .not.toContain('#reveal-');
+    expect(renderToStaticMarkup(<ChatMarkdown messageId="m" content={content} />)).not.toContain('#reveal-file=');
+  });
+
+  it('leaves samples, unsupported paths and external links outside the file action', () => {
+    const samples = ['C:/tmp/../outside.txt', 'D:/tmp/AUX.txt', 'C:/tmp/draft.txt:stream',
+      '\\\\server\\public\\test.exe', '\\\\?\\C:\\temp\\foo', '%SECRET%\\x', 'dotnet C:/app.dll', 'Ctrl + A'];
+    const content = [...samples.map(value => '\x60' + value + '\x60'), '~~~ps1\nD:/test.ps1\n~~~',
+      '[外部](https://example.org/C:/tool.exe)', '[危险](javascript:alert(1))',
+      '[跳转](file://server/share/test.txt)', '[越界](/C:/Users/%2E%2E/other.txt)',
+      '[不可伪造](#reveal-model=C%3A%2Ftool.exe)', '[非法](#reveal-file=%2F%2Fserver%2Ffoo.txt)'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" content={content} />);
+    expect(html).not.toContain('href="#reveal-');
+    expect(html).toContain('href="https://example.org/C:/tool.exe"');
+    expect(html).toContain('D:/test.ps1');
+    expect(html).toContain('Ctrl + A');
   });
 
   it('keeps comparison tables keyboard scrollable with semantic headers and numeric alignment', () => {

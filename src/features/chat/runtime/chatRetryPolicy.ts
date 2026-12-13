@@ -5,8 +5,8 @@ import { isChatImageCreationTool } from '../tools/canvasImageApproval';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { CREATE_DSH_PLUGIN, isInternalPluginRepair, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
 
-export const readOnlyRetryTools = new Set([READ_CHAT_ATTACHMENT, SEARCH_CHAT_AGENT_KNOWLEDGE, 'web_search', 'search_github_skills', 'inspect_github_skill', 'list_workflows', 'canvas_get_context', 'app_get_context']);
-const pluginReadSteps = new Set(['search_tools', 'inspect_drawer_plugin_host', 'read_ui_design_guidance']);
+export const readOnlyRetryTools = new Set([READ_CHAT_ATTACHMENT, SEARCH_CHAT_AGENT_KNOWLEDGE, 'web_search', 'web_fetch', 'search_github_skills', 'inspect_github_skill', 'list_workflows', 'canvas_get_context', 'app_get_context']);
+const pluginReadSteps = new Set(['search_tools', 'inspect_drawer_plugin_host', 'inspect_ui_reference', 'read_ui_design_guidance']);
 const retryBookkeeping = new Set(['todo_write', 'finish_task']);
 const terminalRead = (call: ChatToolCall) => (readOnlyRetryTools.has(call.toolName) || retryBookkeeping.has(call.toolName))
   && ['completed', 'error', 'cancelled'].includes(call.status);
@@ -26,9 +26,6 @@ function canRetryPluginDraft(call: ChatToolCall) {
 
 export function getChatRetryAction(message: ChatMessage, desktop: boolean, pluginAuthoring = desktop): RetryAction | undefined {
   if (message.role !== 'assistant' || message.status === 'streaming') return;
-  if (message.status === 'error' && /\bUPSTREAM_RESULT_UNKNOWN\b/.test(message.content)) {
-    return { kind: 'regenerate', confirmation: 'upstream' };
-  }
   const calls = message.toolCalls;
   if (pluginAuthoring && (message.status === 'completed' || message.status === 'error')
     && calls.some(canRetryPluginDraft) && calls.every(call => terminalRead(call) || canRetryPluginDraft(call)
@@ -49,10 +46,21 @@ export function getChatRetryAction(message: ChatMessage, desktop: boolean, plugi
         && prior.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase())) return { kind: 'agent-creation', name, draft };
     }
   }
-  return calls.every(terminalRead) ? { kind: 'regenerate' } : { kind: 'regenerate', confirmation: 'tool-effects' };
+  // A delivered, billable operation can outlive a failed reply (e.g. cloud
+  // processing succeeded, but saving its output failed). Keep that cost warning
+  // separate from an unconfirmed model request.
+  const paidOutput = calls.some(call => {
+    if (!call.resultJson || terminalRead(call)) return false;
+    const receipt = parseChatToolResult(call.resultJson) as Record<string, unknown> | null;
+    return Number(receipt?.chargedCredits) > 0
+      || ((isChatImageCreationTool(call.toolName) || call.toolName === 'generate_video') && getGeneratedMediaFromToolCall(call).length > 0)
+      || (call.toolName === 'create_layered_psd' && /实扣\s*[\d.]+\s*积分/.test(call.resultJson));
+  });
+  return (message.status !== 'completed' && !paidOutput) || calls.every(terminalRead)
+    ? { kind: 'regenerate' } : { kind: 'regenerate', confirmation: 'tool-effects' };
 }
 
-const imageRetryReads = new Set(['search_tools', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'read_ui_design_guidance']);
+const imageRetryReads = new Set(['search_tools', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets', 'inspect_ui_reference', 'read_ui_design_guidance']);
 export const canvasImageRetryAllowsTool = (name: string) => isChatImageCreationTool(name) || readOnlyRetryTools.has(name) || imageRetryReads.has(name);
 
 function fullyDeliveredImageCall(call: ChatToolCall) {
@@ -98,7 +106,12 @@ export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessa
   }
   const requestedAgent = isLatest && (action.kind === 'agent-creation' || action.kind === 'read-only')
     && (isChatAgentCreationRequest(user.content) || isChatAgentCreationFollowup(preceding, user.content));
-  if (action.kind === 'agent-creation' && !requestedAgent) action = { kind: 'regenerate', confirmation: 'tool-effects' };
-  const replaceFailedReply = action.kind !== 'canvas-image' && (assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT);
+  if (action.kind === 'agent-creation' && !requestedAgent) action = { kind: 'regenerate' };
+  // Replacing a reply deletes its tool rows. Keep the receipts and file links
+  // when an earlier attempt may already have changed something.
+  const preserveAttempt = action.kind === 'regenerate' && assistant.toolCalls.some(call =>
+    !terminalRead(call) && !pluginReadSteps.has(call.toolName));
+  const replaceFailedReply = action.kind !== 'canvas-image' && !preserveAttempt
+    && (assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT);
   return { action, user, requestedAgent, replaceFailedReply, isLatest };
 }

@@ -351,7 +351,17 @@ async fn anonymous_get_accept(url: Url, accept: &'static str) -> PageResult<Resp
             recover_public_addresses(url.domain().ok_or(NOT_PUBLIC)?, &local).await?
         }
     };
-    let client = Client::builder()
+    let client = anonymous_client()
+        .dns_resolver(Arc::new(NoFallbackDns))
+        .resolve_to_addrs(url.host_str().ok_or("网页缺少主机")?, &addresses)
+        .build()
+        .map_err(|e| network_error("初始化网页读取失败", e))?;
+    anonymous_request(&client, url, accept)
+        .send().await.map_err(|e| network_error("网页 GET 失败", e))
+}
+
+fn anonymous_client() -> reqwest::ClientBuilder {
+    Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .referer(false)
@@ -359,24 +369,18 @@ async fn anonymous_get_accept(url: Url, accept: &'static str) -> PageResult<Resp
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
         .http1_only()
-        .dns_resolver(Arc::new(NoFallbackDns))
-        .resolve_to_addrs(url.host_str().ok_or("网页缺少主机")?, &addresses)
         .no_gzip()
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .build()
-        .map_err(|e| network_error("初始化网页读取失败", e))?;
-    // Keep the original hostname for Host/SNI and certificate verification. No shared
-    // app client, proxy, cookies, Referer, Authorization or caller-supplied headers.
+}
+
+fn anonymous_request(client: &Client, url: Url, accept: &'static str) -> reqwest::RequestBuilder {
     client
         .get(url)
         .header(header::USER_AGENT, concat!("InspirationDrawer/", env!("CARGO_PKG_VERSION"), " (+https://unmind.art)"))
         .header(header::ACCEPT, accept)
         .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(|e| network_error("网页 GET 失败", e))
 }
 
 async fn anonymous_get(url: Url) -> PageResult<Response> {
@@ -438,7 +442,7 @@ where
     let mut url = page_url(input, None)?;
     let mut redirects = 0;
     loop {
-        // Fresh client + fresh all-address validation/pin on *every* hop, even same host.
+        // The transport must validate every hop, including same-host redirects.
         let response = get(url.clone()).await?;
         let status = response.status();
         if status.is_redirection() {
@@ -459,6 +463,31 @@ where
         }
         return Ok((url, response));
     }
+}
+
+/// Only code-selected HTTPS services may delegate DNS to the user's proxy.
+/// Arbitrary input URLs and links found in pages still require pinned public addresses.
+pub(crate) async fn fixed_service_response(
+    url: &Url,
+    host: &'static str,
+    accept: &'static str,
+    proxy: Option<&str>,
+) -> PageResult<(Url, Response)> {
+    final_response(url.as_str(), |target| async move {
+        if target.scheme() != "https" || target.domain() != Some(host) || target.port().is_some() {
+            return Err("请求超出服务来源范围".into());
+        }
+        if let Some(endpoint) = proxy {
+            let route = reqwest::Proxy::https(endpoint).map_err(|_| "代理配置无效")?;
+            let client = anonymous_client().proxy(route).build().map_err(|_| "无法初始化服务连接")?;
+            match anonymous_request(&client, target.clone(), accept).send().await {
+                Ok(response) => return Ok(response),
+                Err(error) if error.is_connect() => {} // Same direct fallback as the desktop client.
+                Err(error) => return Err(crate::describe_reqwest_error(&error)),
+            }
+        }
+        anonymous_get_accept(target, accept).await
+    }).await
 }
 
 /// Anonymous, address-pinned hops for search evidence, including public DNS
@@ -517,7 +546,7 @@ where
     let (bytes, truncated) = read_prefix(&mut response, MAX_HTML_BYTES).await?;
     #[cfg(test)]
     let entity_bytes = bytes.len();
-    let (html, truncated) = decode_text_prefix(&bytes, truncated);
+    let (html, truncated) = decode_text_prefix(&bytes, identity_content_type(response.headers())?, truncated);
     Ok(PublicPageSource {
         url: url.into(),
         status: status.as_u16(),
@@ -530,8 +559,27 @@ where
     })
 }
 
-fn decode_text_prefix(bytes: &[u8], mut truncated: bool) -> (String, bool) {
-    let mut text = String::from_utf8_lossy(bytes).into_owned();
+fn decode_text_prefix(bytes: &[u8], content_type: &str, mut truncated: bool) -> (String, bool) {
+    use encoding_rs::Encoding;
+    // Prefer the byte-order mark, then the HTTP charset. Inspect only the
+    // start of HTML for a legacy charset when no transport label was given.
+    let label = |value: &str| {
+        let (_, tail) = value.split_once("charset")?;
+        let tail = tail.trim_start().strip_prefix('=')?.trim_start().trim_start_matches(['\'', '"']);
+        let name = tail.split([';', ' ', '\t', '\r', '\n', '\'', '"', '/', '>']).next()?;
+        Encoding::for_label_no_replacement(name.as_bytes())
+    };
+    let encoding = label(&content_type.to_ascii_lowercase()).or_else(|| {
+        if plugin_page_kind(content_type) != Some("html") {
+            return None;
+        }
+        String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])
+            .to_ascii_lowercase()
+            .split("<meta").skip(1)
+            .filter_map(|tag| tag.split_once('>'))
+            .find_map(|(attributes, _)| label(attributes))
+    }).unwrap_or(encoding_rs::UTF_8);
+    let mut text = encoding.decode(bytes).0.into_owned();
     if text.len() > MAX_HTML_BYTES {
         text.truncate(text.floor_char_boundary(MAX_HTML_BYTES));
         truncated = true;
@@ -556,7 +604,7 @@ pub(crate) async fn fetch_public_plugin_page(url: &str) -> PageResult<serde_json
         let kind = plugin_page_kind(identity_content_type(response.headers())?)
             .ok_or_else(|| format!("不支持的网页内容类型（HTTP {status}）"))?;
         let (bytes, truncated) = read_prefix(&mut response, MAX_HTML_BYTES).await?;
-        let (content, truncated) = decode_text_prefix(&bytes, truncated);
+        let (content, truncated) = decode_text_prefix(&bytes, identity_content_type(response.headers())?, truncated);
         Ok(serde_json::json!({
             "url": url.as_str(), "statusCode": status,
             "body": { "kind": kind, "content": content }, "truncated": truncated,
@@ -564,7 +612,7 @@ pub(crate) async fn fetch_public_plugin_page(url: &str) -> PageResult<serde_json
     }).await
 }
 
-pub(crate) async fn read_public_github_files(request: &serde_json::Value) -> PageResult<serde_json::Value> {
+pub(crate) async fn read_public_github_files(request: &serde_json::Value, proxy: Option<&str>) -> PageResult<serde_json::Value> {
     use futures_util::{stream, StreamExt};
     use serde_json::json;
     let names = request["files"].as_array().filter(|rows| (1..=8).contains(&rows.len()))
@@ -591,8 +639,7 @@ pub(crate) async fn read_public_github_files(request: &serde_json::Value) -> Pag
     }
     let result: Vec<_> = stream::iter(files).map(|(repository, reference, path, url)| async move {
         let fetch = within_deadline(TOTAL_TIMEOUT, async {
-            let (source, mut response) = public_scoped_response(url.as_str(), PLUGIN_TEXT_TYPES,
-                |candidate| candidate.scheme() == "https" && candidate.host_str() == Some("raw.githubusercontent.com") && candidate.port().is_none()).await?;
+            let (source, mut response) = fixed_service_response(&url, "raw.githubusercontent.com", PLUGIN_TEXT_TYPES, proxy).await?;
             let status = response.status().as_u16();
             if !response.status().is_success() {
                 let message = if status == 404 { "文件或版本未公开，或路径不存在。" } else { "GitHub 暂未返回此文件。" };
@@ -672,7 +719,23 @@ mod tests {
     #[test]
     fn public_github_reader_rejects_path_traversal_before_network() {
         let request = serde_json::json!({ "files": [{ "repository": "owner/repo", "path": "src/../README.md" }] });
-        assert_eq!(tauri::async_runtime::block_on(super::read_public_github_files(&request)).unwrap_err(), "仓库文件路径无效。");
+        assert_eq!(tauri::async_runtime::block_on(super::read_public_github_files(&request, None)).unwrap_err(), "仓库文件路径无效。");
+    }
+
+    #[test]
+    fn fixed_services_check_the_origin_before_contacting_a_proxy() {
+        for (input, expected) in [
+            ("http://example.org/", "请求超出服务来源范围"),
+            ("https://example.org:8443/", "只允许无凭据的 HTTP/HTTPS 网页及其标准端口"),
+            ("https://example.org.other.com/", "请求超出服务来源范围"),
+            ("https://user@example.org/", "网页 URL 不得包含用户凭据或空主机"),
+        ] {
+            let url = url::Url::parse(input).unwrap();
+            let result = tauri::async_runtime::block_on(super::fixed_service_response(
+                &url, "example.org", "text/plain", Some("invalid://proxy"),
+            ));
+            assert_eq!(result.unwrap_err(), expected);
+        }
     }
 
     #[test]
@@ -681,7 +744,7 @@ mod tests {
         let files: Vec<_> = ["inspiration-drawer", "inspiration-wallet-server", "unmind-website"].into_iter()
             .map(|repo| serde_json::json!({ "repository": format!("jiuqu1122-ops/{repo}"), "path": "package.json" }))
             .collect();
-        let result = tauri::async_runtime::block_on(super::read_public_github_files(&serde_json::json!({ "files": files }))).unwrap();
+        let result = tauri::async_runtime::block_on(super::read_public_github_files(&serde_json::json!({ "files": files }), crate::effective_proxy(None, None).as_deref())).unwrap();
         let received = result["files"].as_array().unwrap();
         assert_eq!(received.len(), 3);
         for file in received {
@@ -755,6 +818,20 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn web_fetch_honors_http_and_html_encoding_labels_and_utf8_budget() {
+        let html = "<meta charset=gb2312><p>灯具</p>";
+        let (bytes, _, errors) = encoding_rs::GBK.encode(html);
+        assert!(!errors);
+        assert_eq!(decode_text_prefix(&bytes, "text/html", false), (html.to_owned(), false));
+        assert_eq!(decode_text_prefix(&bytes, "text/plain; Charset=\"gbk\"", false).0, html);
+        assert_eq!(decode_text_prefix(html.as_bytes(), "text/html; charset=UTF-8", false).0, html);
+        assert_eq!(decode_text_prefix(b"\xef\xbb\xbfhello", "text/plain; charset=gbk", false).0, "hello");
+        let (text, truncated) = decode_text_prefix(&vec![0xa9; MAX_HTML_BYTES], "text/plain; charset=windows-1252", false);
+        assert!(truncated);
+        assert!(text.len() <= MAX_HTML_BYTES);
+    }
 
     #[test]
     fn plugin_reader_treats_javascript_and_css_as_plain_text() {
@@ -1091,6 +1168,49 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("超时"));
+    }
+
+    #[test]
+    #[ignore = "opt-in: reads a public example page and runs the desktop web_fetch formatter in a temporary profile"]
+    fn web_fetch_live_html() -> PageResult<()> {
+        use std::{path::PathBuf, process::Stdio};
+        use tokio::io::AsyncWriteExt;
+
+        let page = block_on(fetch_public_plugin_page("https://www.iana.org/help/example-domains"))?;
+        assert_eq!(page["statusCode"], 200);
+        assert_eq!(page["body"]["kind"], "html");
+        let runtime = std::env::var_os("DRAWER_WEB_FETCH_RUNTIME").map(PathBuf::from);
+        let node = runtime.as_ref().map(|root| root.join("node.exe")).unwrap_or_else(|| "node".into());
+        let host = runtime.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("harness-host"));
+        let profile = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(node);
+        command.arg("--expose-internals").arg(host.join("capabilities.mjs")).arg(profile.path())
+            .env_remove("NODE_OPTIONS").env("DSH_HOME", profile.path()).current_dir(profile.path())
+            .kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let request = serde_json::json!({"id":"1","operation":"web_fetch","page":page});
+        let output = block_on(async {
+            tokio::time::timeout(Duration::from_secs(25), async {
+                let mut child = command.spawn()?;
+                let mut input = child.stdin.take().unwrap();
+                input.write_all(format!("{request}\n").as_bytes()).await?;
+                drop(input);
+                child.wait_with_output().await
+            }).await.expect("web_fetch host did not exit").expect("web_fetch host failed")
+        });
+        assert!(output.status.success());
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["id"], "1");
+        let result = &reply["result"];
+        assert_eq!(result["url"], page["url"]);
+        assert_eq!(result["statusCode"], 200);
+        assert_eq!(result["truncated"], false);
+        let text = result["text"].as_str().unwrap();
+        assert!(text.contains("Example Domains") && text.contains("]("));
+        assert!(!text.contains("<html") && !text.contains("<style"));
+        println!("web_fetch | HTTP 200 | {} formatted bytes | heading and link verified", text.len());
+        Ok(())
     }
 
     #[test]

@@ -34,6 +34,52 @@ const renderCard = (call = searchCall(), expanded = false, rawOpen = false) => {
 };
 beforeEach(() => { disclosure.initial = []; });
 
+it('distinguishes a rejected present attempt from a later local handoff', () => {
+  const error = '请求未完成：Office requires a regular file inside the bound project or this conversation’s deliverables.';
+  const failed = searchCall({ error }, { toolName: 'present', status: 'error' });
+  expect(renderCard(failed)).toContain('这次尝试未添加附件');
+  expect(renderCard(failed)).not.toContain('Office requires');
+  expect(renderCard(failed, true)).toContain('Office requires');
+  expect(renderCard(searchCall({ deliveryOrigin: 'local-supplement' }, { toolName: 'present' }))).toContain('补交文件');
+});
+
+it('reports only real preview dimensions and distinct returned child requests', () => {
+  const receipt = { childName: 'data', childReceipt: { requestId: 'round-1', content: 'PRIVATE' } };
+  const call = searchCall({ children: [receipt, receipt, { childName: 'test' }] }, {
+    toolName: 'delegate_team', status: 'running', argumentsJson: '{"tasks":[{"name":"data"},{"name":"test"}]}',
+  });
+  expect(buttonText(renderCard(call))).toContain('已返回 1/2');
+  expect(renderCard(call)).not.toContain('PRIVATE');
+  const image = searchCall({ nativeTool: 'view_image', operation: 'image_view', imageCount: 1,
+    width: 1280, height: 720 }, { toolName: 'view_image', argumentsJson: '{"input":"layout.png"}' });
+  expect(buttonText(renderCard(image))).toContain('1280 × 720');
+  expect(renderCard({ ...image, status: 'error' })).not.toContain('1280 × 720');
+});
+
+it('labels actual review, edit and team work without exposing prompts or edited content', () => {
+  for (const [toolName, args, label] of [
+    ['local_project', { operation: 'replace', path: 'src/index.ts', newText: 'PRIVATE' }, '修改文件 src/index.ts'],
+    ['local_project', { operation: 'insert', path: 'report.py', newText: 'PRIVATE' }, '插入内容 report.py'],
+    ['search_tools', { query: '并行审查' }, '检索可用工具 · 并行审查'],
+    ['read_image', { file_path: 'C:/PRIVATE/tablet.png' }, 'tablet.png'],
+    ['view_image', { input: 'C:/PRIVATE/preview.png' }, 'preview.png'],
+    ['subagent', { description: '核对数据', prompt: 'PRIVATE' }, '委派子智能体 · 核对数据'],
+    ['delegate_team', { tasks: [{ name: 'data', prompt: 'PRIVATE' }, { name: 'review' }] }, 'data、review'],
+  ] as const) {
+    const html = renderCard(searchCall({}, { toolName, argumentsJson: JSON.stringify(args) }));
+    expect(buttonText(html)).toContain(label);
+    expect(html).not.toContain('PRIVATE');
+  }
+});
+
+it('shows the actual sampled video section and speech status without claiming continuous viewing or loading receipt paths',()=>{
+  const html=renderCard(searchCall({source:'dsh-native',nativeTool:'read_media',operation:'media_read',metadata:{kind:'video',durationSeconds:12},
+    coverage:{startSeconds:0,durationSeconds:12,complete:true,nextStartSeconds:null},transcription:{status:'not_requested'},
+    frames:[{timestampSeconds:2,path:'E:/cache/frame.png'}],observationFiles:[{path:'E:/cache/frame.png',mediaType:'image/png'}]}, {toolName:'read_media'}));
+  for(const value of ['读取视频','视频 00:12','抽取 1 帧','00:00–00:12','未请求语音转写','不代表连续观看','00:02']) expect(html).toContain(value);
+  expect(html).not.toContain('E:/cache/frame.png');expect(html).not.toContain('<img');expect(html).not.toContain('已看完');
+});
+
 it('shows knowledge file citations as readable sources', () => {
   const call = searchCall({ matches: [{ fileName: '维护手册.pdf', lineStart: 46, lineEnd: 51 }], unavailableFiles: [] }, {
     toolName: 'search_agent_knowledge',

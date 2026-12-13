@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { queueShortcutTransition } from '../../settings/shortcutRecording';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -123,7 +124,7 @@ export const runDrawerCoreEffect03 = (ctx: Pick<drawerCoreEffectContext, 'canvas
           if (blockShortcutWhenLicenseLocked()) return;
           const next = !stateRef.current.isAntiTouchMode;
           stateRef.current = { ...stateRef.current, isAntiTouchMode: next, isOpen: next ? false : stateRef.current.isOpen, isPinned: next ? false : stateRef.current.isPinned };
-          localStorage.setItem('drawer_anti_touch_mode', next ? 'true' : 'false');
+          uiPreferences.setItem('drawer_anti_touch_mode', next ? 'true' : 'false');
           invoke('set_anti_touch_lock', { locked: next }).catch(() => {});
           setIsAntiTouchMode(next);
           if (next) enforceAntiTouchClosed(false);
@@ -242,7 +243,7 @@ export const runDrawerCoreEffect04 = (ctx: Pick<drawerCoreEffectContext, 'drawer
           isOpen: true,
           isPinned: false,
         };
-        localStorage.setItem('drawer_anti_touch_mode', 'false');
+        uiPreferences.setItem('drawer_anti_touch_mode', 'false');
         await invoke('set_anti_touch_lock', { locked: false }).catch(() => {});
         setIsAntiTouchMode(false);
       }

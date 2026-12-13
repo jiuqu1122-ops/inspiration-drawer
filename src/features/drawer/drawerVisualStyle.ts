@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../utils/uiPreferences';
 import { useLayoutEffect, useMemo, useSyncExternalStore, type CSSProperties } from 'react';
 import { ToolInputIssue } from '../toolInputIssue';
 
@@ -147,7 +148,7 @@ function readLibrary(raw: string): ThemeLibrary {
   } catch { return emptyLibrary; }
 }
 
-const read = () => localStorage.getItem(storageKey) ?? '';
+const read = () => uiPreferences.getItem(storageKey) ?? '';
 
 function write(library: ThemeLibrary) {
   localStorage.setItem(storageKey, JSON.stringify({ version: 2, ...library }));

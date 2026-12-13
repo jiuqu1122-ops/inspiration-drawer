@@ -46,9 +46,12 @@ export async function resolveWorkspacePermission(id: string, planning: boolean):
 }
 
 const inspectionTools = new Set([
-  CHAT_TASK_PLAN_TOOL, READ_CHAT_ATTACHMENT, 'web_search', 'list_workflows', 'search_github_skills', 'inspect_github_skill',
+  CHAT_TASK_PLAN_TOOL, READ_CHAT_ATTACHMENT, 'web_search', 'web_fetch', 'list_workflows', 'search_github_skills', 'inspect_github_skill',
   'list_installed_skills', 'search_skill_resources', 'read_skill_resource',
 ]);
+const mcpResourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']);
+export const isMcpResourceTool = (name: string) => mcpResourceTools.has(name);
+
 const referenceMcpTools = new Set([
   'mcp__colorkit__list_libraries', 'mcp__colorkit__nearest_colors', 'mcp__colorkit__nearest_colors_batch',
   'mcp__colorkit__get_color', 'mcp__colorkit__search_colors', 'mcp__colorkit__convert_color',
@@ -60,7 +63,7 @@ export function workspaceAllowsTool(name: string, args: Record<string, unknown> 
   if (permission === 'full') return true;
   if (name === 'local_computer') return false;
   if (name === 'create_forma_model') return !args || args.operation === 'read' || (permission === 'workspace' && args.operation === 'build');
-  if (/^mcp__/.test(name)) return referenceMcpTools.has(name);
+  if (/^mcp__/.test(name) || isMcpResourceTool(name)) return referenceMcpTools.has(name);
   if (isDshInstalledPluginTool(name)) return permission === 'workspace' && !isDshPluginManagementTool(name);
   if (name === 'local_project') return !args || ['list', 'read', ...(permission === 'workspace' ? ['mkdir', 'write', 'replace', 'insert', 'run'] : [])].includes(String(args.operation));
   if (name === 'desktop_control') return !args || ['get_capabilities', 'list_apps', 'list_windows', 'observe', 'list_actions', 'screenshot'].includes(String(args.operation));
@@ -73,6 +76,6 @@ export function workspaceInstructions(preferences: WorkspacePreferences, permiss
     permission === 'read_only' && '本轮仅允许查询和检查。不得修改项目、操控应用、生成付费素材或执行工作流。',
     permission === 'workspace' && '项目 PowerShell 命令使用 DSH 工作区沙盒。收到沙盒拒绝时说明受限路径，继续完成权限内的步骤。',
     preferences.mode === 'creator' && '创造模式。用户要求构建扩展、界面或自动化时，先检查绑定的项目，再实现并验证。可以编写插件源码、可复用的灵感抽屉智能体和工作流。区分本地交付的源码与已加载运行的插件，遵守会话权限。',
-    preferences.goal && `用户为当前会话设置的长期目标\n${preferences.goal}`,
+    // Long-term goals are user data in chatRuntimeTaskState, never system instructions.
   ].filter(Boolean).join('\n');
 }

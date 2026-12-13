@@ -27,12 +27,13 @@ async function registry(t) {
 
 test('runs against the pinned Cordis and official DSH Skill packages', async () => {
   for (const [name, version] of [
-    ['@deepseek-ai/cordis', '4.2.0-alpha.1'],
-    ['@deepseek-ai/dsh-skill', '0.2.3-alpha.2'],
-    ['@deepseek-ai/dsh-skill-filesystem', '0.2.3-alpha.2'],
-    ['@deepseek-ai/dsh-home-paths', '0.2.3-alpha.2'],
-    ['@deepseek-ai/dsh-tool-skill', '0.2.3-alpha.2'],
-    ['@deepseek-ai/dsh-skill-office', '0.2.3-alpha.2'],
+    ['@deepseek-ai/cordis', '4.2.0-alpha.3'],
+    ['@deepseek-ai/dsh-skill', '0.2.3-alpha.4'],
+    ['@deepseek-ai/dsh-skill-filesystem', '0.2.3-alpha.4'],
+    ['@deepseek-ai/dsh-home-paths', '0.2.3-alpha.4'],
+    ['@deepseek-ai/dsh-tool-skill', '0.2.3-alpha.4'],
+    ['@deepseek-ai/dsh-skill-office', '0.2.3-alpha.4'],
+    ['@deepseek-ai/dsh-tool-registry-native', '0.2.3-alpha.4'],
   ]) {
     const path = join(dirname(fromHost.resolve(name)), '..', 'package.json');
     assert.equal(JSON.parse(await readFile(path, 'utf8')).version, version);
@@ -61,7 +62,7 @@ function assertOnlyOffice(result) {
   ]);
 }
 
-test('loads the exact bundled Office skill with user Python in a project without SKILL.md', windowsOnly, async t => {
+test('loads the exact bundled Office skill with bundled workspace Python in a project without SKILL.md', windowsOnly, async t => {
   const { root, catalog, execute } = await projectFixture(t);
   assertOnlyOffice(await handleProductSkill(catalog));
   const result = await handleProductSkill({ ...execute, name: 'office' });
@@ -71,8 +72,8 @@ test('loads the exact bundled Office skill with user Python in a project without
   assert.equal(result.provider, 'dsh-office');
   assert.equal(Object.hasOwn(result, 'resourceBase'), false);
   assert.ok(result.content.startsWith(bundled + '\n\n## Python environment\n\n'));
-  assert.match(result.content, /use the project's or user's existing Python/);
-  assert.doesNotMatch(result.content, /load_workspace_dependencies/);
+  assert.match(result.content, /call `load_workspace_dependencies` and run scripts with its Python executable and bundled libraries/);
+  assert.doesNotMatch(result.content, /use the project's or user's existing Python/);
 
   await writeFile(join(root, 'SKILL.md'), knownSkill('A workspace cannot substitute the bundled skill.').replace('name: fixture-skill', 'name: office'));
   assertOnlyOffice(await handleProductSkill(catalog));

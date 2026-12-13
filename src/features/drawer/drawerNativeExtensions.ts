@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../utils/uiPreferences';
 export const themeSlots = ['intro', 'sidebar', 'composer', 'logo', 'profile', 'avatar', 'idle'] as const;
 export type ThemeSlot = typeof themeSlots[number];
 import type { ModuleSlot } from './workbenchModulePreferences';
@@ -32,11 +33,11 @@ function subscribeChatStatus(listener: () => void) {
 }
 
 export function useDrawerChatStatusPlugin() {
-  return useSyncExternalStore(subscribeChatStatus, () => localStorage.getItem(chatStatusKey) ?? '', () => '');
+  return useSyncExternalStore(subscribeChatStatus, () => uiPreferences.getItem(chatStatusKey) ?? '', () => '');
 }
 
 export function setDrawerChatStatusPlugin(name: string) {
-  localStorage.setItem(chatStatusKey, name);
+  uiPreferences.setItem(chatStatusKey, name);
   window.dispatchEvent(new Event(chatStatusChanged));
 }
 

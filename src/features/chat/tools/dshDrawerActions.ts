@@ -4,7 +4,7 @@ import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissi
 import type { WorkspacePermission } from '../runtime/chatWorkspace';
 
 // Only product commands backed by the desktop bridge. Media generation, analysis and
-// workflow execution keep their existing metered entry points and approval receipts.
+// workflow execution keep their existing metered entry points and execution receipts.
 const names = new Set([
   'app_get_context', 'app_get_ui_snapshot', 'app_navigate', 'drawer_manage',
   'drawer_get_analysis_coverage', 'drawer_plan_organization', 'drawer_apply_organization',
@@ -40,7 +40,7 @@ export const isReadOnlyDrawerAction = (name: string) => ['canvas_list_installabl
 export const dshDrawerActions = CANVAS_AGENT_TOOL_DEFINITIONS.filter(tool => names.has(tool.function.name)).map(tool => {
   if (tool.function.name === 'canvas_run_workflow') {
     return { ...tool, function: { ...tool.function,
-      description: 'Run an existing workflow node already on the active canvas. Read canvas_get_context first for the exact node ID. This may use wallet credits and requires approval.',
+      description: 'Run an existing workflow node already on the active canvas when requested. Read canvas_get_context first for the exact node ID. Existing workspace permissions and wallet billing apply.',
       parameters: { type: 'object', additionalProperties: false, required: ['nodeIds'], properties: {
         nodeIds: { type: 'array', minItems: 1, maxItems: 1, items: { type: 'string' } },
       } },
@@ -99,6 +99,6 @@ export function drawerActionPermission(name: string, args: Record<string, unknow
   const validation = validateLegacyAgentAction(action, undefined, userText);
   if (!validation.valid) throw new Error(validation.errors.join('；'));
   const decision = evaluateLegacyActionPermission(action, { userText, approvalMode });
-  return name.startsWith('canvas_') && !isReadOnlyDrawerAction(name)
-    ? { ...decision, requiresConfirmation: permission !== 'full' } : decision;
+  return name.startsWith('canvas_') && !isReadOnlyDrawerAction(name) && decision.riskLevel !== 'costly'
+    ? { ...decision, requiresConfirmation: decision.requiresConfirmation || permission !== 'full' } : decision;
 }

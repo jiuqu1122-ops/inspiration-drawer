@@ -404,7 +404,7 @@ export const mergeCanvasAiReferenceSourceItems = <T extends { id: string }>(
 };
 
 export type NewApiImageModelFamily = 'nano-banana-pro' | 'nano-banana-2' | 'nano-banana-lite';
-export type CanvasAiImageResolution = '1k' | '2k' | '4k';
+export type CanvasAiImageResolution = '1k' | '2k' | '4k' | '8k';
 export const CANVAS_AI_NANO_BANANA_DUAL_2K_CAPABILITY = 'IMAGE_NANO_BANANA_DUAL_2K';
 export const CANVAS_AI_NANO_BANANA_PRO_FAST_CAPABILITY = 'IMAGE_NANO_BANANA_PRO_FAST';
 export const CANVAS_AI_NANO_BANANA_2_FAST_CAPABILITY = 'IMAGE_NANO_BANANA_2_FAST';
@@ -500,7 +500,8 @@ export const isLikelyNewApiVideoModel = (model?: string | null) => {
 export const normalizeCanvasAiImageResolution = (resolution?: string | null): CanvasAiImageResolution => (
   String(resolution || '').trim().toLowerCase() === '1k'
     ? '1k'
-    : String(resolution || '').trim().toLowerCase() === '4k' ? '4k' : '2k'
+    : String(resolution || '').trim().toLowerCase() === '4k' ? '4k'
+      : String(resolution || '').trim().toLowerCase() === '8k' ? '8k' : '2k'
 );
 
 export const supportsCanvasAiImageResolution = (
@@ -1149,12 +1150,13 @@ export const resolveCloudWalletImageAspectRatio = (
 
 export const gptImage2SizeFromAspectRatio = (aspectRatio?: string, resolution?: string) => {
   const normalizedResolution = normalizeCanvasAiImageResolution(resolution);
+  if (normalizedResolution === '8k') throw new Error('此旧版 Images API 尺寸映射未配置 8K，请使用已开通 8K 的云端模型');
   const requestedSize = String(aspectRatio || '').trim().replace(/×/g, 'x');
   const xaisSizeModel = normalizedResolution === '4k' ? 'Xais Img2_4K' : 'Xais Img2_2K';
   if (normalizedResolution !== '1k' && getXaisImage2RatioOptions(xaisSizeModel).includes(requestedSize)) {
     return requestedSize;
   }
-  const sizes: Record<CanvasAiImageResolution, Record<string, string>> = {
+  const sizes: Record<Exclude<CanvasAiImageResolution, '8k'>, Record<string, string>> = {
     '1k': {
       '9:16': '720x1280',
       '16:9': '1280x720',
@@ -1879,6 +1881,9 @@ export const getCanvasAiImageResolutionValuesForCandidates = (
 ): CanvasAiImageResolution[] => {
   const supported = new Set((candidates || []).flatMap(candidate => (
     (() => {
+      if (candidate.modelCapabilities?.resolutions !== undefined) {
+        return candidate.modelCapabilities.resolutions.map(value => value.trim().toLowerCase());
+      }
       const routeValues = getCanvasAiImageResolutionValues(
         candidate.provider,
         candidate.model,
@@ -1893,7 +1898,7 @@ export const getCanvasAiImageResolutionValuesForCandidates = (
         );
     })()
   )));
-  return (['1k', '2k', '4k'] as const).filter(resolution => supported.has(resolution));
+  return (['1k', '2k', '4k', '8k'] as const).filter(resolution => supported.has(resolution));
 };
 
 /**
@@ -1940,6 +1945,9 @@ export const selectCanvasAiImageCandidatesForResolution = (
   const normalizedResolution = normalizeCanvasAiImageResolution(resolution);
   const visible = candidates.filter(candidate => {
     if (isHiddenCanvasAiImageModel(candidate.provider, candidate.model)) return false;
+    if (candidate.modelCapabilities?.resolutions !== undefined) {
+      return candidate.modelCapabilities.resolutions.some(value => value.trim().toLowerCase() === normalizedResolution);
+    }
     const family = getCanvasAiImageModelFamily(candidate.provider, candidate.model);
     if (!family) return true;
     return getCanvasAiImageResolutionValues(

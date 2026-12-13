@@ -41,10 +41,10 @@ function fixture(t) {
 }
 
 test('pinned real Cordis Store + Projection fold persisted IDs, title, and the ordered public message surface offline', async t => {
-  for (const name of ['dsh-session', 'dsh-session-projection', 'dsh-session-title', 'dsh-session-query']) {
-    assert.equal(modules(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.2');
+  for (const name of ['dsh-session', 'dsh-session-store', 'dsh-session-data', 'dsh-session-projection', 'dsh-session-title', 'dsh-session-query']) {
+    assert.equal(modules(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4');
   }
-  assert.equal(modules('@deepseek-ai/cordis/package.json').version, '4.2.0-alpha.1');
+  assert.equal(modules('@deepseek-ai/cordis/package.json').version, '4.2.0-alpha.3');
   const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected network request'));
   const socket = t.mock.method(Socket.prototype, 'connect', () => assert.fail('unexpected connection'));
   const f = fixture(t);

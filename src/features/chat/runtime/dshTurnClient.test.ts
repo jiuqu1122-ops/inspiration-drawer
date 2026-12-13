@@ -2,8 +2,10 @@ import { Channel } from '@tauri-apps/api/core';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
+import { composeRuntimeContext } from '../context/runtimeContextEngine';
+import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
 import type { ChatProviderResult, ChatProviderToolCall } from './chatStream';
-import { runDshTurn, type DshToolResult, type DshTurnOptions, type DshTurnRequest } from './dshTurnClient';
+import { hashDshContextValue, runDshTurn, splitMcpObservation, type DshToolResult, type DshTurnOptions, type DshTurnRequest } from './dshTurnClient';
 
 const invoke = vi.fn();
 
@@ -69,7 +71,408 @@ beforeEach(() => {
 });
 afterEach(() => { clearMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+describe('typed-json-v1 context provenance', () => {
+  // Fixed values were independently encoded with Buffer.writeDoubleBE and Node createHash.
+  // Keep these vectors identical to the Rust tests, including UTF-8 versus UTF-16 key order.
+  it.each([
+    ['null', null, '1b16b1df538ba12dc3f97edbb85caa7050d46c148134290feba80f8236c83db9'],
+    ['true', true, 'e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8'],
+    ['false', false, '252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111'],
+    ['zero', 0, '019f76127757f5d29dd33fbdca211fdc0ece9b093995fdb2706a5a8805c0e2b9'],
+    ['numbers', { finite: 1e21, small: 1e-7, negativeZero: -0 }, '10d3c9fc01afcfa4700e460da4d041fd54535d7d8d05fd4b194bc90904d81065'],
+    ['unicode', { z: [null, true, false, -0, 1, 1e21, 1e-7, '中文😀'], '𐀀': { b: 2, a: 'x' }, '\uE000': 'private' }, '9bea58cab5c0057bb266ff12075c7bd99985e476810b6fa1f7ec513550737623'],
+    ['numeric keys', { '10': 'ten', '2': 'two', a: '中文' }, 'a59cd057c8ad652deae4360631d3ccbf47aae090361d04e961833f42056f28b4'],
+    ['padding 50', 'a'.repeat(50), 'e87e79bc1d922352707b3537c6e424cc2904604f5a78751965669143e992eaca'],
+    ['padding 51', 'a'.repeat(51), 'd039a58a61adbc48ecce55ae2a8a735b225db9f6d9173985999ef528c117646c'],
+    ['padding 59', 'a'.repeat(59), '70f6ae0e4ff36a4c3a2a00997ff6eb07a9f9229daf5ca9b9d8ef28df28fc268b'],
+    ['padding 60', 'a'.repeat(60), 'd556b7f13dfbee29c6732e5143d8435cea199f2e54112ee1c78a1bee76666861'],
+    ['multiple blocks', '文'.repeat(1000), 'f73ec6a3545a7d3cad16befd7f41cb3cf2609f9edfeceb082d931c93f20ec6c3'],
+  ])('matches the independent typed-tree SHA-256 fixture for %s', (_name, value, hash) => {
+    expect(hashDshContextValue(value)).toBe(hash);
+  });
+
+  it('uses actual JSON semantics before hashing and keeps types and array order distinct', () => {
+    expect(hashDshContextValue([NaN, Infinity, undefined, { omitted: undefined, zero: -0 }]))
+      .toBe(hashDshContextValue([null, null, null, { zero: 0 }]));
+    expect(hashDshContextValue({ b: 2, a: 1 })).toBe(hashDshContextValue({ a: 1, b: 2 }));
+    expect(hashDshContextValue(0)).not.toBe(hashDshContextValue('0'));
+    expect(hashDshContextValue([0, 1])).not.toBe(hashDshContextValue([1, 0]));
+    const cyclic: Record<string, unknown> = { private: 'must not leak' }; cyclic.self = cyclic;
+    expect(() => hashDshContextValue(cyclic)).toThrow(/^DSH turn: invalid context hash input$/);
+  });
+
+  async function prepared(content: unknown = 'Continue the saved task') {
+    const context = await composeRuntimeContext({ entries: [],
+      latestUser: { source: { id: 'user-message', revision: 'r1', kind: 'conversation-log', trust: 'user' }, message: { role: 'user', content } },
+      task: { source: { id: 'task-journal', revision: 'r1', kind: 'task-journal', trust: 'data' },
+        state: { goals: ['Complete the task'], decisions: [], completed: [], failures: [], unfinished: [], nextSteps: [] } },
+      budget: { maxTokens: 8_000 } });
+    return { contextManifest: context.manifest, request: { ...request, messages: context.messages, tools: [] } };
+  }
+
+  it('sends immutable source provenance as a separate Native argument and leaves the wallet request clean', async () => {
+    const options = await prepared(); const ipc = simulatedIpc();
+    const initial = structuredClone(options.contextManifest), messages = structuredClone(options.request.messages);
+    const turn = ipc.start({ ...options, expectedContextAccountKey: 'c'.repeat(64) });
+    const wire = invocations('desktop_dsh_turn')[0];
+    options.contextManifest.sources[0].source.revision = 'consumer mutation';
+    expect(wire.contextManifest).toEqual({ version: 1, hashAlgorithm: 'typed-json-v1', initial,
+      initialMessagesHash: hashDshContextValue(messages), protectedMessagesHash: hashDshContextValue(messages), protection: 'unchanged' });
+    expect(wire.request).not.toHaveProperty('contextManifest'); expect(wire.request).not.toHaveProperty('initial');
+    expect(wire.expectedContextAccountKey).toBe('c'.repeat(64)); expect(wire.request).not.toHaveProperty('expectedContextAccountKey');
+    const final = receipt(requestId); ipc.send(roundFrame(1, final)); ipc.native.resolve(final); await turn;
+  });
+
+  it('rejects a raw or malformed context account binding before Native submission', async () => {
+    const ipc = simulatedIpc();
+    for (const key of ['raw-account-subject', 'A'.repeat(64), 'c'.repeat(63)]) {
+      await expect(ipc.start({ expectedContextAccountKey: key })).rejects.toThrow('invalid context account binding');
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('retains the original source hashes while recording actual image protection (prepared=%s)', async preserve => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const uri = 'data:image/png;base64,' + 'A'.repeat(Math.ceil((MAX_INLINE_VISION_BYTES + 12) / 3) * 4);
+    const options = await prepared([{ type: 'image_url', image_url: { url: uri } }]);
+    const initial = structuredClone(options.contextManifest), original = structuredClone(options.request.messages);
+    const ipc = simulatedIpc();
+    const turn = ipc.start({ ...options, preservePreparedMessages: preserve,
+      request: { ...options.request, usageContext: preserve ? 'canvas_text_agent' : 'chat' } });
+    const wire = invocations('desktop_dsh_turn')[0];
+    expect(wire.contextManifest.initial).toEqual(initial);
+    expect(wire.contextManifest.initialMessagesHash).toBe(hashDshContextValue(original));
+    expect(wire.contextManifest.protectedMessagesHash).toBe(hashDshContextValue(wire.request.messages));
+    expect(wire.contextManifest.protection).toBe(preserve ? 'unchanged' : 'inline-image-protection');
+    expect(wire.request.messages.at(-1).content[0].type).toBe(preserve ? 'image_url' : 'text');
+    if (!preserve) expect(wire.contextManifest.initialMessagesHash).not.toBe(wire.contextManifest.protectedMessagesHash);
+    const final = receipt(requestId); ipc.send(roundFrame(1, final)); ipc.native.resolve(final); await turn;
+  });
+
+  it('rejects malformed or oversized provenance before Native submission without reserving the request ID', async () => {
+    const options = await prepared(), ipc = simulatedIpc();
+    await expect(ipc.start({ ...options, contextManifest: { ...options.contextManifest, version: 2 } as unknown as RuntimeContextManifest }))
+      .rejects.toThrow('invalid context manifest');
+    const large = { ...options.contextManifest, extra: 'x'.repeat(2 * 1024 * 1024) };
+    await expect(ipc.start({ ...options, contextManifest: large })).rejects.toThrow('context manifest exceeds');
+    expect(invocations('desktop_dsh_turn')).toHaveLength(0);
+    const turn = ipc.start(options), final = receipt(requestId);
+    ipc.send(roundFrame(1, final)); ipc.native.resolve(final); await turn;
+  });
+});
+
+describe('DSH trusted read concurrency over the real Channel', () => {
+  const read = (n: number) => ({ id: `read-${n}`, name: 'app_get_context', arguments: JSON.stringify({ section: n }) });
+  const parallel = (call: ChatProviderToolCall) => ({ ...toolFrame(1, call), parallel: true });
+  const withTools = (...calls: ChatProviderToolCall[]): DshTurnRequest => ({ ...request,
+    tools: [...new Set(calls.map(call => call.name))].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } })) });
+
+  it('starts four reads, queues the fifth during reply IPC, retains out-of-order failures and waits before writes and finish', async () => {
+    const ipc = simulatedIpc();
+    const reads = Array.from({ length: 6 }, (_, n) => read(n));
+    const finish = { id: 'finish-concurrent', name: 'finish_task', arguments: '{"summary":"Verified delivery"}' };
+    const pending = reads.map(() => deferred<DshToolResult>());
+    const handoff = deferred();
+    let active = 0, peak = 0;
+    ipc.reply.mockReturnValueOnce(handoff.promise);
+    ipc.onTool.mockImplementation(call => {
+      if (call.name === 'generate_image') return Promise.resolve({ output: { assetId: 'saved' }, isError: false });
+      if (call.name === 'finish_task') return Promise.resolve({ output: { summary: 'Verified delivery' }, isError: false });
+      active++; peak = Math.max(peak, active);
+      return pending[Number(JSON.parse(call.arguments).section)].promise.finally(() => { active--; });
+    });
+    const calls = [...reads, image, finish];
+    const turn = ipc.start({ request: withTools(...calls) });
+    ipc.send(roundFrame(1, receipt(requestId, ...calls)));
+    for (const call of reads) ipc.send(parallel(call));
+    ipc.send(toolFrame(1, image)); ipc.send(toolFrame(1, finish));
+    await flush();
+    expect(ipc.onTool).toHaveBeenCalledTimes(4); expect(peak).toBe(4);
+    pending[3].resolve({ output: 'four', isError: false }); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: reads[3].id, output: 'four', isError: false });
+    expect(ipc.onTool).toHaveBeenCalledTimes(4); // Native may already have granted read five while the handoff is returning.
+    handoff.resolve(); await flush(); expect(ipc.onTool).toHaveBeenCalledTimes(5);
+    pending[1].resolve({ output: 'two', isError: false }); await flush(); expect(ipc.onTool).toHaveBeenCalledTimes(6);
+    for (const n of [5, 2, 4]) pending[n].resolve({ output: `result-${n}`, isError: n === 2 });
+    await flush(); expect(ipc.onTool).toHaveBeenCalledTimes(6);
+    pending[0].resolve({ output: 'one', isError: false }); await flush();
+    expect(peak).toBe(4);
+    expect(ipc.onTool.mock.calls.map(([call]) => call.callId)).toEqual(calls.map(call => call.id));
+    expect(ipc.reply.mock.calls.map(([reply]) => reply.callId)).toEqual([reads[3].id, reads[1].id, reads[5].id, reads[2].id, reads[4].id, reads[0].id, image.id, finish.id]);
+    expect(ipc.reply.mock.calls.find(([reply]) => reply.callId === reads[2].id)?.[0]).toMatchObject({ output: 'result-2', isError: true });
+    const product = { requestId, completionSource: 'product', content: 'Verified delivery', toolCalls: [] };
+    ipc.send({ type: 'local_done', ...scope, round: 1, summary: 'Verified delivery' }); ipc.native.resolve(product);
+    await expect(turn).resolves.toEqual(product);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId }); expect(ipc.cancel).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates active read grants and waits for every handoff before accepting the following round', async () => {
+    const ipc = simulatedIpc(), calls = [read(0), read(1)];
+    const first = deferred<DshToolResult>(), second = deferred<DshToolResult>(), handoff = deferred();
+    ipc.onTool.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    ipc.reply.mockReturnValueOnce(handoff.promise);
+    const turn = ipc.start({ request: withTools(...calls) });
+    ipc.send(roundFrame(1, receipt(requestId, ...calls)));
+    ipc.send(parallel(calls[0])); ipc.send(parallel(calls[0])); ipc.send(parallel(calls[1]));
+    await flush(); expect(ipc.onTool).toHaveBeenCalledTimes(2);
+    second.resolve({ output: 'second', isError: false }); first.resolve({ output: 'first', isError: true }); await flush();
+    const final = receipt(requestId + '.dsh-r2'); ipc.send(roundFrame(2, final)); await flush();
+    expect(ipc.onRound).toHaveBeenCalledTimes(1);
+    handoff.resolve(); await flush(); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onRound).toHaveBeenCalledTimes(2); expect(ipc.reply).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses Channel packet sequencing independently of out-of-order read completion', async () => {
+    const ipc = simulatedIpc(), calls = [read(0), read(1)];
+    const pending = [deferred<DshToolResult>(), deferred<DshToolResult>()];
+    ipc.onTool.mockImplementation(call => pending[Number(JSON.parse(call.arguments).section)].promise);
+    const turn = ipc.start({ request: withTools(...calls) });
+    ipc.packet(2, parallel(calls[1])); ipc.packet(0, roundFrame(1, receipt(requestId, ...calls))); ipc.packet(1, parallel(calls[0]));
+    await flush(); expect(ipc.onTool.mock.calls.map(([call]) => call.callId)).toEqual(calls.map(call => call.id));
+    pending[1].resolve({ output: 'second', isError: false }); pending[0].resolve({ output: 'first', isError: false }); await flush();
+    const final = receipt(requestId + '.dsh-r2'); ipc.packet(3, roundFrame(2, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.reply.mock.calls.map(([reply]) => reply.callId)).toEqual([calls[1].id, calls[0].id]);
+  });
+
+  it('cancels four active callbacks and never starts queued work or sends their late outcomes', async () => {
+    const ipc = simulatedIpc(), c = new AbortController(), calls = Array.from({ length: 5 }, (_, n) => read(n));
+    const pending = calls.map(() => deferred<DshToolResult>());
+    ipc.onTool.mockImplementation(call => pending[Number(JSON.parse(call.arguments).section)].promise);
+    const turn = ipc.start({ request: withTools(...calls), signal: c.signal });
+    ipc.send(roundFrame(1, receipt(requestId, ...calls))); for (const call of calls) ipc.send(parallel(call));
+    await flush(); expect(ipc.onTool).toHaveBeenCalledTimes(4);
+    c.abort(); await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    for (const p of pending) p.resolve({ output: 'late read', isError: false }); await flush();
+    expect(ipc.onTool).toHaveBeenCalledTimes(4); expect(ipc.reply).not.toHaveBeenCalled();
+    expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope);
+  });
+
+  it.each(['generate_image', 'rhino_native_run_python', 'desktop_control', 'local_project', 'subagent', 'finish_task'])(
+    'rejects a forged parallel marker on %s before its handler starts', async name => {
+      const ipc = simulatedIpc(), call = { id: 'unsafe-parallel', name, arguments: name === 'finish_task' ? '{"summary":"done"}' : '{}' };
+      const turn = ipc.start({ request: withTools(call) });
+      ipc.send(roundFrame(1, receipt(requestId, call))); ipc.send(parallel(call));
+      await expect(turn).rejects.toThrow('unapproved concurrent tool');
+      expect(ipc.onTool).not.toHaveBeenCalled(); expect(ipc.reply).not.toHaveBeenCalled();
+      expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope);
+    });
+
+  it.each(['prior_unknown', 'resource_blocked'] as const)('records a native %s skip once without invoking a product handler', async reason => {
+    const ipc = simulatedIpc(), c = new AbortController(), call = { ...image, id: 'native-skipped' };
+    const persisted = deferred();
+    const onSkippedTool = vi.fn<NonNullable<DshTurnOptions['onSkippedTool']>>().mockImplementation(async copy => { copy.callId = 'consumer-mutated'; await persisted.promise; });
+    const turn = ipc.start({ request: withTools(call), onSkippedTool, signal: c.signal });
+    ipc.send(roundFrame(1, receipt(requestId, call)));
+    const skip = { ...toolFrame(1, call), type: 'tool_skipped', reason };
+    ipc.send(skip); ipc.send(skip); await flush();
+    expect(onSkippedTool).toHaveBeenCalledOnce(); expect(ipc.onTool).not.toHaveBeenCalled(); expect(ipc.reply).not.toHaveBeenCalled();
+    persisted.resolve(); await flush(); c.abort(); await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    expect(onSkippedTool).toHaveBeenCalledOnce();
+  });
+
+  it('does not copy an outcome marker from tool output into Native authority', async () => {
+    const ipc = simulatedIpc(), call = read(0);
+    ipc.onTool.mockResolvedValueOnce({ output: { outcome: 'unknown' }, isError: true });
+    const turn = ipc.start({ request: withTools(call) });
+    ipc.send(roundFrame(1, receipt(requestId, call))); ipc.send(parallel(call)); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: call.id, output: { outcome: 'unknown' }, isError: true });
+    const final = receipt(requestId + '.dsh-r2'); ipc.send(roundFrame(2, final)); ipc.native.resolve(final); await turn;
+  });
+});
+
 describe('DSH Channel turn', () => {
+  const command = { id: 'native-command', name: 'run_command', arguments: '{"command":"python build.py","description":"Build document"}' };
+  const commandRequest = (name = command.name): DshTurnRequest => ({ ...request,
+    tools: [{ type: 'function', function: { name, parameters: { type: 'object' } } }] });
+
+  const providerId = (round: number) => round === 1 ? requestId : `${requestId}.dsh-r${round}`;
+  const retryFrame = (round = 1, retry = 1) => ({ type: 'provider_retry', requestId, round, retry: {
+    source: 'dsh-native', code: 'UPSTREAM_RESULT_UNKNOWN', providerRequestId: providerId(round), taskId: `old-task-${round}`, queries: 6, retry,
+  } });
+
+  it('admits only the next round after a durable Native provider retry without synthesizing a receipt or wallet ACK', async () => {
+    const ipc = simulatedIpc(), turn = ipc.start();
+    void turn.catch(() => {});
+    ipc.send(retryFrame()); await flush();
+    expect(ipc.onRound).not.toHaveBeenCalled(); expect(ipc.ack).not.toHaveBeenCalled();
+    expect(ipc.onTool).not.toHaveBeenCalled(); expect(ipc.reply).not.toHaveBeenCalled();
+    const final = receipt(providerId(2)); ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(final, 2);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId: providerId(2) });
+    expect(invocations('desktop_dsh_turn')).toHaveLength(1); expect(ipc.cancel).not.toHaveBeenCalled();
+  });
+
+  it('accepts five consecutive durable provider retries and resets their counter after a successful tool round', async () => {
+    const ipc = simulatedIpc(), turn = ipc.start();
+    void turn.catch(() => {});
+    for (let round = 1; round <= 5; round++) ipc.send(retryFrame(round, round));
+    await flush(); expect(ipc.ack).not.toHaveBeenCalled();
+    ipc.send(roundFrame(6, receipt(providerId(6), search))); ipc.send(toolFrame(6, search)); await flush();
+    expect(ipc.onTool).toHaveBeenCalledExactlyOnceWith({ round: 6, callId: search.id, name: search.name, arguments: search.arguments });
+    ipc.send(retryFrame(7, 1)); await flush();
+    const final = receipt(providerId(8)); ipc.send(roundFrame(8, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(invocations('agent_ack_wallet_task')).toEqual([{ requestId: providerId(6) }, { requestId: providerId(8) }]);
+    expect(ipc.onRound.mock.calls.map(([, round]) => round)).toEqual([6, 8]);
+    expect(invocations('desktop_dsh_turn')).toHaveLength(1);
+  });
+
+  it.each([
+    ['wrong source', { source: 'model' }], ['wrong code', { code: 'UPSTREAM_UNAVAILABLE' }],
+    ['wrong provider identity', { providerRequestId: 'unrelated-request' }], ['missing task identity', { taskId: '' }],
+    ['oversized task identity', { taskId: 'x'.repeat(257) }], ['control character in identity', { taskId: 'task\n' }],
+    ['oversized UTF-8 task identity', { taskId: 'é'.repeat(200) }],
+    ['incomplete old-task checks', { queries: 5 }], ['non-numeric checks', { queries: '6' }],
+    ['skipped retry number', { retry: 2 }], ['non-numeric retry', { retry: '1' }],
+    ['extra authority field', { output: { ok: true } }],
+  ])('rejects a provider retry with %s', async (_label, extra) => {
+    const ipc = simulatedIpc(), turn = ipc.start(), frame = retryFrame();
+    ipc.send({ ...frame, retry: { ...frame.retry, ...extra } });
+    await expect(turn).rejects.toThrow(/invalid provider retry/);
+    expect(ipc.onRound).not.toHaveBeenCalled(); expect(ipc.ack).not.toHaveBeenCalled(); expect(ipc.onTool).not.toHaveBeenCalled();
+  });
+
+  it.each(['duplicate', 'sixth', 'reused task', 'skipped failed round', 'late old receipt', 'uncontrolled round jump', 'unreceipted tool'] as const)('fails closed on a %s provider retry chain', async kind => {
+    const ipc = simulatedIpc(), turn = ipc.start();
+    if (kind === 'uncontrolled round jump') ipc.send(roundFrame(2, receipt(providerId(2))));
+    else if (kind === 'skipped failed round') ipc.send(retryFrame(2, 1));
+    else {
+      ipc.send(retryFrame());
+      if (kind === 'sixth') for (let round = 2; round <= 6; round++) ipc.send(retryFrame(round, round));
+      else if (kind === 'duplicate') ipc.send(retryFrame());
+      else if (kind === 'reused task') { const next = retryFrame(2, 2); next.retry.taskId = retryFrame().retry.taskId; ipc.send(next); }
+      else if (kind === 'late old receipt') ipc.send(roundFrame(1, receipt(requestId)));
+      else if (kind === 'unreceipted tool') ipc.send(toolFrame(1, image));
+    }
+    await expect(turn).rejects.toThrow(/DSH turn/);
+    expect(ipc.onRound).not.toHaveBeenCalled(); expect(ipc.ack).not.toHaveBeenCalled(); expect(ipc.onTool).not.toHaveBeenCalled();
+    expect(invocations('desktop_dsh_turn')).toHaveLength(1);
+  });
+
+  it('rejects an early provider retry while a parallel tool callback is still in flight', async () => {
+    const ipc = simulatedIpc(), pending = deferred<DshToolResult>();
+    const read = { id: 'read-pending', name: 'app_get_context', arguments: '{}' };
+    ipc.onTool.mockReturnValueOnce(pending.promise);
+    const turn = ipc.start({ request: { ...request, tools: [{ type: 'function', function: { name: read.name, parameters: { type: 'object' } } }] } });
+    void turn.catch(() => {});
+    ipc.send(roundFrame(1, receipt(requestId, read))); ipc.send({ ...toolFrame(1, read), parallel: true }); await flush();
+    ipc.send(retryFrame(2, 1));
+    await expect(turn).rejects.toThrow(/provider retry/);
+    pending.resolve({ output: {}, isError: false }); await flush();
+    expect(ipc.reply).not.toHaveBeenCalled(); expect(ipc.onRound).toHaveBeenCalledOnce();
+  });
+
+  it.each(['accepted receipt', 'terminal receipt', 'serial callback'] as const)('does not let a provider retry cross an %s boundary', async kind => {
+    const ipc = simulatedIpc(), turn = ipc.start(), pending = deferred<DshToolResult>();
+    void turn.catch(() => {});
+    if (kind === 'terminal receipt') ipc.send(roundFrame(1, receipt(requestId)));
+    else {
+      ipc.send(roundFrame(1, receipt(requestId, image)));
+      if (kind === 'serial callback') { ipc.onTool.mockReturnValueOnce(pending.promise); ipc.send(toolFrame(1, image)); }
+    }
+    await flush(); ipc.send(retryFrame(kind === 'accepted receipt' ? 1 : 2, 1));
+    await expect(turn).rejects.toThrow(/provider retry/);
+    pending.resolve({ output: {}, isError: false }); await flush();
+    expect(ipc.onRound).toHaveBeenCalledOnce(); expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+    expect(ipc.reply).not.toHaveBeenCalled();
+  });
+
+  it('rejects a provider retry until a granted local tool has settled', async () => {
+    const ipc = simulatedIpc(), child = { id: 'delegation', name: 'subagent', arguments: '{}' };
+    ipc.onTool.mockResolvedValueOnce({ output: { dshLocalGrant: true }, isError: false });
+    const turn = ipc.start({ request: { ...request, tools: [{ type: 'function', function: { name: child.name, parameters: { type: 'object' } } }] },
+      onChildRound: vi.fn(), onLocalToolReceipt: vi.fn() });
+    void turn.catch(() => {});
+    ipc.send(roundFrame(1, receipt(requestId, child))); ipc.send(toolFrame(1, child)); await flush();
+    expect(ipc.reply).toHaveBeenCalledOnce(); ipc.send(retryFrame(2, 1));
+    await expect(turn).rejects.toThrow(/provider retry/);
+    expect(ipc.onRound).toHaveBeenCalledOnce(); expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+  });
+
+  it('uses Native hashed provider identities for consecutive retries of a 128-character root', async () => {
+    const ipc = simulatedIpc(), root = 'chat-' + 'x'.repeat(123);
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(root)))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const derived = (round: number) => {
+      const suffix = `.dsh-r${round}`;
+      return root.slice(0, 128 - 1 - digest.length - suffix.length) + '~' + digest + suffix;
+    };
+    const turn = ipc.start({ request: { ...request, requestId: root } }); void turn.catch(() => {});
+    for (let round = 1; round <= 2; round++) {
+      const frame = retryFrame(round, round);
+      ipc.send({ ...frame, requestId: root, retry: { ...frame.retry, providerRequestId: round === 1 ? root : derived(round) } });
+    }
+    await flush(); expect(ipc.ack).not.toHaveBeenCalled();
+    const final = receipt(derived(3)); ipc.send({ ...roundFrame(3, final), requestId: root }); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(final, 3);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId: derived(3) });
+  });
+
+  it('awaits the host-only provider retry projection callback before accepting the next model receipt', async () => {
+    const ipc = simulatedIpc(), projected = deferred(), onProviderRetry = vi.fn().mockReturnValue(projected.promise);
+    const turn = ipc.start({ onProviderRetry }); void turn.catch(() => {});
+    ipc.send(retryFrame());
+    const final = receipt(providerId(2)); ipc.send(roundFrame(2, final)); await flush();
+    expect(onProviderRetry).toHaveBeenCalledExactlyOnceWith(1, providerId(2));
+    expect(ipc.onRound).not.toHaveBeenCalled(); expect(ipc.ack).not.toHaveBeenCalled();
+    projected.resolve(); ipc.native.resolve(final); await expect(turn).resolves.toEqual(final);
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(final, 2);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId: providerId(2) });
+  });
+
+  it('hands the host-only environment stop to Native after the error receipt and waits for its acknowledgement', async () => {
+    const ipc = simulatedIpc();
+    const output = { source: 'dsh-native', nativeTool: 'run_command', code: 'SANDBOX_PREPARATION_FAILED', dispatched: false };
+    ipc.onTool.mockResolvedValueOnce({ output, isError: true, stopAfterReceipt: 'sandbox_environment' });
+    const turn = ipc.start({ request: commandRequest() });
+    let settled = false; void turn.then(() => { settled = true; }, () => { settled = true; });
+    ipc.send(roundFrame(1, receipt(requestId, command))); ipc.send(toolFrame(1, command)); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: command.id, output,
+      isError: true, stopAfterReceipt: 'sandbox_environment' });
+    expect(settled).toBe(false); expect(ipc.cancel).not.toHaveBeenCalled();
+    ipc.native.reject(new Error('SANDBOX_ENVIRONMENT_BLOCKED: command did not run'));
+    await expect(turn).rejects.toThrow('SANDBOX_ENVIRONMENT_BLOCKED');
+    expect(ipc.cancel).not.toHaveBeenCalled(); expect(ipc.onTool).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { name: 'read', isError: true },
+    { name: 'run_command', isError: false },
+    { name: 'run_command', isError: true, outcome: 'unknown' as const },
+  ])('rejects an environment stop with incompatible tool or outcome %j', async ({ name, ...reply }) => {
+    const ipc = simulatedIpc(), tool = { ...command, name };
+    ipc.onTool.mockResolvedValueOnce({ output: {}, ...reply, stopAfterReceipt: 'sandbox_environment' });
+    const turn = ipc.start({ request: commandRequest(name) });
+    ipc.send(roundFrame(1, receipt(requestId, tool))); ipc.send(toolFrame(1, tool));
+    await expect(turn).rejects.toThrow('invalid stop-after-receipt');
+    expect(ipc.reply).not.toHaveBeenCalled();
+  });
+
+  it('does not promote an environment stop from ordinary tool output', async () => {
+    const ipc = simulatedIpc(), output = { stopAfterReceipt: 'sandbox_environment' };
+    ipc.onTool.mockResolvedValueOnce({ output, isError: true });
+    const turn = ipc.start({ request: commandRequest() });
+    ipc.send(roundFrame(1, receipt(requestId, command))); ipc.send(toolFrame(1, command)); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: command.id, output, isError: true });
+    const final = receipt(requestId + '.dsh-r2'); ipc.send(roundFrame(2, final)); ipc.native.resolve(final); await turn;
+  });
+
+  it('passes product planning preferences to Native without changing the wallet request', async () => {
+    const ipc = simulatedIpc();
+    const planning = { active: true, goal: '核验保存的文件' };
+    const turn = ipc.start({ planning });
+    const envelope = invocations('desktop_dsh_turn')[0];
+    expect(envelope.planning).toEqual(planning);
+    expect(envelope.request).toEqual({ ...request, stream: true });
+    const final = receipt(requestId);
+    ipc.send(roundFrame(1, final));
+    ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onTool).not.toHaveBeenCalled();
+  });
   it('serializes acceptance, real wallet acks and tool effects across rounds; exact duplicates never replay', async () => {
     const ipc = simulatedIpc();
     const persisted = deferred(), acked = deferred(), replied = deferred();
@@ -592,6 +995,86 @@ describe('DSH transient Rhino observation images', () => {
     ipc.send(toolFrame(round, call));
   };
 
+  it.each(['read_mcp_resource', 'mcp__generic__preview'])('requires a fresh matching image receipt from %s', name => {
+    const budget = { supported: true, count: 0, bytes: 0 };
+    const result = { source: 'mcp', nativeTool: name, imageCount: 1, transientMcpImages: [png] };
+    for (const invalid of [{ nativeTool: 'other' }, { imageCount: 2 }, { reusedCompletedReceipt: true }, { isError: true }, { transientMcpImages: [jpeg] }]) {
+      expect(() => splitMcpObservation(name, { ...result, ...invalid }, budget)).toThrow();
+    }
+    expect(splitMcpObservation(name, result, budget)?.images).toEqual([png]);
+    expect(budget.count).toBe(1);
+    expect(splitMcpObservation(name, result, { ...budget, count: 64 })).toMatchObject({ receipt: { imageCount: 0 }, images: undefined });
+  });
+
+  it('forwards twenty native document pages only for the original render input', async () => {
+    const ipc = simulatedIpc();
+    const pages = Array.from({ length: 20 }, (_, i) => i + 1);
+    const observationImages = pages.map(() => png);
+    const call = { id: 'render', name: 'document_render', arguments: JSON.stringify({ input: 'report.pptx', pages }) };
+    const output = { source: 'dsh-native', nativeTool: 'document_render', operation: 'render', sourceInput: 'report.pptx', imageCount: 20 };
+    ipc.onTool.mockResolvedValueOnce({ output, isError: false, observationImages });
+    const turn = start(ipc, call); sendTool(ipc, call); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({ ...scope, round: 1, callId: call.id, output,
+      isError: false, observationImages });
+    const final = receipt('document-next-model');
+    ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    expect(await turn).toEqual(final);
+  });
+
+  it.each([['document_render', 'render', 21], ['read_media','media_read', 5], ['inspect_cad', 'cad_inspect', 5]] as const)(
+    'rejects oversized %s batches without truncation', async (name, operation, imageCount) => {
+      const ipc = simulatedIpc();
+      const call = { id: 'too-many', name, arguments: JSON.stringify({ input: 'input' }) };
+      const output = { source: 'dsh-native', nativeTool: name, operation, sourceInput: 'input', imageCount };
+      ipc.onTool.mockResolvedValueOnce({ output, isError: false, observationImages: Array(imageCount).fill(png) });
+      const turn = start(ipc, call); const rejected = expect(turn).rejects.toThrow();
+      sendTool(ipc, call); await flush(); ipc.native.reject(new Error('stopped'));
+      await rejected; expect(ipc.reply).not.toHaveBeenCalled();
+    });
+
+  it.each(['input', 'source', 'count'])('rejects a mismatched native document %s receipt', async mismatch => {
+    const ipc = simulatedIpc();
+    const call = { id: 'render', name: 'document_render', arguments: JSON.stringify({ input: 'report.pptx' }) };
+    const output = { source: mismatch === 'source' ? 'plugin' : 'dsh-native', nativeTool: 'document_render', operation: 'render',
+      sourceInput: mismatch === 'input' ? 'different.pptx' : 'report.pptx', imageCount: mismatch === 'count' ? 2 : 1 };
+    ipc.onTool.mockResolvedValueOnce({ output, isError: false, observationImages: [png] });
+    const turn = start(ipc, call); const rejected = expect(turn).rejects.toThrow();
+    sendTool(ipc, call); await flush(); ipc.native.reject(new Error('stopped'));
+    await rejected; expect(ipc.reply).not.toHaveBeenCalled();
+  });
+
+  it.each([['read_media','media_read'],['inspect_cad','cad_inspect'],['read_image','image_view'],['view_image','image_view']])('forwards only the bound Native %s observation', async (name, operation) => {
+    const ipc = simulatedIpc();
+    const sourceInput = operation === 'image_view' ? '界面预览/tablet 01.png' : 'sha256:' + 'a'.repeat(64);
+    const call = { id:'native-observation', name, arguments:JSON.stringify({[name === 'read_image' ? 'file_path' : 'input']: sourceInput}) };
+    const output = {source:'dsh-native',nativeTool:name,operation,sourceInput,imageCount:1};
+    ipc.onTool.mockResolvedValueOnce({output,isError:false,observationImages:[png]});
+    const turn = start(ipc,call); sendTool(ipc,call); await flush();
+    expect(ipc.reply).toHaveBeenCalledExactlyOnceWith({...scope,round:1,callId:call.id,output,isError:false,observationImages:[png]});
+    const final=receipt('native-observation-complete'); ipc.send(roundFrame(2,final)); ipc.native.resolve(final);
+    expect(await turn).toEqual(final);
+  });
+
+  it.each([false, true])('uses the separate 64-page document budget across render batches (overflow=%s)', async overflow => {
+    const ipc = simulatedIpc();
+    const makeCall = (round: number) => ({ id: `render-${round}`, name: 'document_render', arguments: JSON.stringify({ input: 'report.pptx', pages: [1, 2, 3, 4] }) });
+    ipc.onTool.mockImplementation(async () => ({ output: { source: 'dsh-native', nativeTool: 'document_render',
+      operation: 'render', sourceInput: 'report.pptx', imageCount: 4 }, isError: false, observationImages: [png, png, png, png] }));
+    const turn = start(ipc, makeCall(1));
+    const failed = overflow ? expect(turn).rejects.toThrow(/document observation image budget/) : undefined;
+    for (let round = 1; round <= 16; round++) {
+      sendTool(ipc, makeCall(round), round); await flush();
+      expect(ipc.reply).toHaveBeenCalledTimes(round);
+    }
+    if (overflow) {
+      sendTool(ipc, makeCall(17), 17); await failed;
+      expect(ipc.reply).toHaveBeenCalledTimes(16);
+    } else {
+      const final = receipt('document-final'); ipc.send(roundFrame(17, final)); ipc.native.resolve(final);
+      expect(await turn).toEqual(final);
+    }
+  });
+
   it.each([
     ['rhino_review_viewport', [png, jpeg]], ['rhino_native_get_viewport_image', [webp]],
   ] as const)('hands off only fresh %s images in a scoped IPC reply and preserves the metadata receipt', async (name, images) => {
@@ -629,7 +1112,7 @@ describe('DSH transient Rhino observation images', () => {
       return { output: metadata, observationImages: [png], isError: name === capture.name };
     });
     const turn = start(ipc, call); sendTool(ipc, call);
-    await expect(turn).rejects.toThrow(/successful Rhino/); expect(ipc.reply).not.toHaveBeenCalled();
+    await expect(turn).rejects.toThrow(/successful host observation/); expect(ipc.reply).not.toHaveBeenCalled();
   });
 
   it('sends an authorized desktop screenshot separately from the persisted metadata', async () => {
@@ -888,6 +1371,40 @@ describe('native DSH child settlement', () => {
     await expect(turn).resolves.toEqual(final);
     expect(onLocalToolReceipt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: child.id }), 'Child reviewed the evidence.', false);
     expect(ipc.ack.mock.calls.flat()).toEqual([{ requestId }, { requestId: answer.requestId }, { requestId: final.requestId }]);
+  });
+
+  it.each(['subagent', 'delegate_team'])('acknowledges each scoped tool turn of %s once, including a final answer', async name => {
+    const ipc=simulatedIpc();
+    const task={...child,name};
+    const actual={...request,tools:[{type:'function',function:{name,parameters:{type:'object'}}}]};
+    const ids=(name==='subagent'?['child-1','child-2']:['team-1-1','team-1-1-s2']).map(id=>requestId+'.dsh-r-'+id);
+    const onChildRound=vi.fn();
+    ipc.onTool.mockResolvedValueOnce({output:{dshLocalGrant:true},isError:false});
+    const turn=ipc.start({request:actual,onChildRound,onLocalToolReceipt:vi.fn()});
+    ipc.send(roundFrame(1,receipt(requestId,task)));
+    ipc.send(toolFrame(1,task));
+    ipc.send({...childFrame,result:receipt(ids[0],{id:'inspect',name:'child_workspace',arguments:'{"operation":"list","path":"."}'})});
+    ipc.send({...childFrame,result:receipt(ids[1])});
+    ipc.send({type:'local_tool',requestId,round:1,callId:child.id,output:'Complete',isError:false});
+    const final=receipt(requestId+'.dsh-r2');
+    ipc.send(roundFrame(2,final));
+    await flush();
+    ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(onChildRound).toHaveBeenCalledTimes(2);
+    expect(ipc.ack.mock.calls.flat()).toEqual([requestId,...ids,final.requestId].map(requestId=>({requestId})));
+  });
+
+  it('rejects a second child request after terminal settlement',async()=>{
+    const ipc=simulatedIpc();
+    ipc.onTool.mockResolvedValueOnce({output:{dshLocalGrant:true},isError:false});
+    const turn=ipc.start({request:delegatedRequest,onChildRound:vi.fn(),onLocalToolReceipt:vi.fn()});
+    ipc.send(roundFrame(1,receipt(requestId,child)));
+    ipc.send(toolFrame(1,child));
+    ipc.send(childFrame);
+    ipc.send({...childFrame,result:receipt(requestId+'.dsh-r-child-2')});
+    await expect(turn).rejects.toThrow('unexpected or reused child');
+    expect(ipc.ack).toHaveBeenCalledTimes(2);
   });
 
   it('does not accept or acknowledge a child receipt without a granted tool', async () => {

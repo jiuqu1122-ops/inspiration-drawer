@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { saveResultAs as save } from '../../settings/saveResultAs';
 import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -15,11 +15,16 @@ import { canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentP
 import './chatFileAttachment.css';
 
 const FORMATS: Record<string, string> = {
+  file: '文件',
+  blend: 'Blender 工程', png: 'PNG 图片',
   exe: 'Windows 应用程序', psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
-  zip: '旧版 ZIP 原型包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
-  csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', glb: 'GLB 3D 模型', tgz: 'Harness 插件包',
+  zip: 'ZIP 压缩包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
+  csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', glb: 'GLB 3D 模型', tgz: 'TAR.GZ 压缩包',
+  step: 'STEP CAD 模型', stp: 'STEP CAD 模型', mp4: 'MP4 视频', webm: 'WebM 视频', mov: 'QuickTime 视频',
+  mp3: 'MP3 音频', wav: 'WAV 音频', flac: 'FLAC 音频', ogg: 'Ogg 媒体', m4a: 'M4A 音频',
 };
 const ICONS: Record<string, typeof FileText> = {
+  blend: Box,
   exe: FileCode2, sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
   csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box, glb: Box,
 };
@@ -45,17 +50,23 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   const [savedPath, setSavedPath] = useState<string>();
   const [installation, setInstallation] = useState<string>();
   const [error, setError] = useState('');
+  const [mediaFailed, setMediaFailed] = useState(false);
   const [svgOpen, setSvgOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [formatsOpen, setFormatsOpen] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
   const notesId = useId();
-  const extension = file.name.match(/\.([^./\\]+)$/)?.[1]?.toLowerCase();
+  const extension = file.name.match(/[^./\\]\.([^./\\]+)$/)?.[1]?.toLowerCase();
   const format = extension === 'sketch' || extension === 'glb' ? extension : file.format?.toLowerCase() || extension || 'file';
   const formaRevision = format === 'glb' ? formaExportRevision(file, conversationId) : undefined;
   const isSketch = format === 'sketch';
   const isPluginDraft = format === 'tgz' && file.id.startsWith('plugin-draft-');
+  const mediaKind = file.mimeType?.startsWith('video/') ? 'video' : file.mimeType?.startsWith('audio/') ? 'audio' : undefined;
+  const mediaSource = useMemo(() => {
+    if (!mediaKind || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path)) return;
+    try { return convertFileSrc(file.path); } catch { return undefined; }
+  }, [file.path, mediaKind]);
   const canInstall = isPluginDraft && isChatPluginArchive(file);
   const installed = installation || file.pluginInstallation;
   const svgUrl = useMemo(() => format === 'svg' ? svgPreviewDataUrl(file.svgSource) : undefined, [format, file.svgSource]);
@@ -66,7 +77,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     ...(isSketch && !warnings.includes(SKETCH_EXPORT_LIMITATIONS) ? [sketchInteractionHint] : []),
     ...warnings,
   ])];
-  const info = [FORMATS[format] ?? format.toUpperCase(), file.revision != null ? `版本 ${file.revision}` : '',
+  const info = [isPluginDraft ? 'Harness 插件包' : FORMATS[format] ?? format.toUpperCase(), file.revision != null ? `版本 ${file.revision}` : '',
     file.slideCount ? `${file.slideCount} 页` : '', formatBytes(file.size)].filter(Boolean).join(' · ');
   const closeMenu = useCallback((restoreFocus = true) => {
     setMenuOpen(false);
@@ -79,6 +90,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     const timer = window.setTimeout(() => setSavedPath(undefined), 2000);
     return () => window.clearTimeout(timer);
   }, [savedPath]);
+  useEffect(() => setMediaFailed(false), [file.path]);
 
   const run = async (action: Action | FormaExportFormat) => {
     if (locked.current) return;
@@ -92,7 +104,8 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
         else setError(outcome.message);
       } else if (action === 'save') {
         if (!conversationId) throw new Error('缺少文件所属会话，请从原对话另存。');
-        const destination = await save({ defaultPath: file.name, filters: [{ name: FORMATS[format] ?? format.toUpperCase(), extensions: [format] }] });
+        const destination = await save({ defaultPath: file.name,
+          ...(extension && { filters: [{ name: FORMATS[format] ?? format.toUpperCase(), extensions: [extension] }] }) });
         if (destination) { await invoke('chat_copy_generated_file', { conversationId, sourcePath: file.path, destinationPath: destination }); setSavedPath(destination); }
       } else { await invoke(action === 'folder' ? 'show_in_folder' : 'open_file', { path: file.path }); }
     } catch (reason) { setError(String(reason || '文件操作失败')); }
@@ -158,6 +171,10 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     {format === '3dm' && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
       path={file.path} previewPath={file.previewPath} conversationId={conversationId} onPreview={onPreviewMedia} />}
     {format === 'glb' && <ChatGlbPreview key={file.path} file={file} />}
+    {mediaSource && !mediaFailed && (mediaKind === 'video'
+      ? <video className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放视频：${file.name}`} onError={() => setMediaFailed(true)} />
+      : <audio className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放音频：${file.name}`} onError={() => setMediaFailed(true)} />)}
+    {mediaSource && mediaFailed && <p className="chat-file-attachment__saved" role="status">此文件暂无法在聊天中播放，可另存后用播放器打开。</p>}
     {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
   </div>;
 }

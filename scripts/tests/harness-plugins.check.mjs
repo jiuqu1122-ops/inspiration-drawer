@@ -145,7 +145,10 @@ export function apply(ctx) {
     },
   });
   ctx.tools.register(definition('echo_fixture'));
-  ctx.tools.register(definition('conditional_fixture'), { when: () => true });
+  let legacyConditionRejected = false;
+  try { ctx.tools.register(definition('conditional_fixture'), { when: () => true }); }
+  catch (error) { legacyConditionRejected = /requires a scoped registry/.test(String(error)); }
+  if (!legacyConditionRejected) throw new Error('An unsupported condition must not become an unconditional tool');
   ctx.tools.register(definition('mcp__fixture__shadow'));
 }`);
   const main = { conversationId: 'chat-conversation-plugin-fixture' };

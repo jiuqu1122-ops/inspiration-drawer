@@ -12,6 +12,14 @@ export const DEFAULT_CHAT_CONTEXT_BUDGET: ChatContextBudget = {
   summaryBudget: 2_500,
 };
 
+// This bounds the candidate history, not the final request. Keep the existing
+// small-window behavior and leave most of the window for the active task.
+export function resolveRecentMessagesBudget(maxContextTokens: number, reservedTokens = 0) {
+  const baseline = DEFAULT_CHAT_CONTEXT_BUDGET.recentMessagesBudget;
+  if (!Number.isSafeInteger(maxContextTokens) || !Number.isSafeInteger(reservedTokens) || reservedTokens < 0) return baseline;
+  return Math.min(48_000, Math.max(baseline, Math.floor((maxContextTokens - reservedTokens) / 4)));
+}
+
 export const estimateChatTokens = (value: string) => Math.max(1, Math.ceil(value.length / 3.2));
 
 export const estimateVisionTransportBytes = (url: string) => {

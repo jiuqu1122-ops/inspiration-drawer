@@ -14,6 +14,23 @@ function retry(toolCalls: ChatToolCall[], imageId: string | undefined, status: C
   return getChatRetryContext([user, reply], reply, true, false, imageId);
 }
 
+describe('interrupted desktop chat', () => {
+  it('distinguishes an already billed operation from a failed model request', () => {
+    const calls = [{ ...call('create_layered_psd', { chargedCredits: 40 }), status: 'error' as const }];
+    expect(retry(calls, undefined, 'error')).toMatchObject({
+      action: { kind: 'regenerate', confirmation: 'tool-effects' }, replaceFailedReply: false,
+    });
+  });
+
+  it.each(['error', 'cancelled'] as const)('allows a fresh turn after %s while retaining previous tool receipts', status => {
+    const calls = [call('write', { path: 'scene.blend' }), { ...call('render', {}), status }];
+    expect(retry(calls, undefined, status)).toMatchObject({
+      action: { kind: 'regenerate' }, replaceFailedReply: false,
+    });
+    expect(retry(calls, undefined, status)?.action).not.toHaveProperty('confirmation');
+  });
+});
+
 describe('canvas image card redraw', () => {
   it('requires the selected card and keeps the ordinary retry for mixed effects', () => {
     const images = [call('search_tools', {}), call('edit_image', { media })];

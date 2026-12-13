@@ -1,3 +1,4 @@
+import { uiPreferences } from '../../../utils/uiPreferences';
 import { useEffect, useRef, useState } from 'react';
 import { Archive, ArrowLeft, ArrowRight, File, Folder as FolderIcon, Maximize2, Search, X } from 'lucide-react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
@@ -15,7 +16,7 @@ const defaultSize = { width: 560, height: 360 };
 
 function readFloatingSize() {
   try {
-    const saved = JSON.parse(localStorage.getItem(sizeKey) || 'null');
+    const saved = JSON.parse(uiPreferences.getItem(sizeKey) || 'null');
     if (Number.isFinite(saved?.width) && Number.isFinite(saved?.height)) {
       return { width: Math.max(320, saved.width), height: Math.max(230, saved.height) };
     }
@@ -42,7 +43,7 @@ export function DrawerAssetWindow({ initialFolder = 'all', onClose, onExpand, on
     });
   };
   useEffect(() => {
-    if (!onPick) localStorage.setItem(sizeKey, JSON.stringify(size));
+    if (!onPick) uiPreferences.setJSON(sizeKey, size);
   }, [onPick, size]);
   const [folders, setFolders] = useState<Folder[]>();
   const [folder, setFolder] = useState(initialFolder);

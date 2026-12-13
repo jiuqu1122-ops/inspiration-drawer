@@ -26,11 +26,6 @@ export function validateGithubSkillTool(name: string, args: Record<string, unkno
 }
 const str = { type: 'string' };
 const definition = (name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) => ({ type: 'function' as const, function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
-export const GITHUB_SKILL_DISCOVERY_INSTRUCTIONS = [
-  '桌面 GitHub Skills：根据用户语义区分查找、核验与安装。只想查找、推荐或比较时使用 search_github_skills，直接给出有来源的候选链接和推荐理由，不自动做安装前检查。',
-  '候选太少或不贴题时，按用户实际要做的工作改写中英文关键词继续检索。用户未限定 GitHub 时，可用 web_search 扩展到公开网页。用户要求继续找时，沿用原主题，换检索方向并去除已经推荐的链接。',
-  '用户要求核验固定版本或安装时才使用 inspect_github_skill；安装必须基于已核验的固定版本调用 install_github_skill。如果检查遭遇 403/429，仍应返回搜索已找到的候选，说明哪些内容未核验，避免重复请求当前受限的接口。',
-].join(' ');
 export const GITHUB_SKILL_TOOL_DEFINITIONS = [
   definition('search_github_skills', "用联网搜索查找公开 GitHub 技能候选。用户只要检索、推荐或比较时，直接返回有来源的候选。只有用户要求核验固定版本或安装时，才继续检查。", { query: str }, ['query']),
   definition('inspect_github_skill', "检查真实公开 GitHub 仓库或技能子目录，将 ref 解析为固定 commit 并列出技能。歧义或含斜杠 ref 请用仓库根 URL 加显式 ref、directory。返回低信任元数据，不是安全审计。", { url: str, ref: str, directory: str }, ['url']),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rmdir } from 'node:fs/promises';
+import { mkdtemp, readdir, rmdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,6 +17,7 @@ const requestId = 'delegation-fixture';
 const setup = { timeout: 15_000 };
 
 function fixture(t, options = {}) {
+  const requestId = options.requestId ?? 'delegation-fixture';
   let input, output, done;
   if (options.stateRoot) {
     const file = fileURLToPath(new URL('../../src-tauri/harness-host/turn-worker.mjs', import.meta.url));
@@ -56,14 +57,20 @@ function fixture(t, options = {}) {
     return frame;
   };
   const original = options.messages ?? [{ role: 'user', content: 'Work on the active canvas' }];
-  const expectRoot = async round => assert.deepEqual(await read('provider'), {
-    type: 'provider', requestId, round, contextSlots: original.map((_, index) => index),
-  });
+  const expectRoot = async (round, repeatThreshold) => {
+    const packet=await read('provider');
+    const {contextSections,contextRevision,...base}=packet;
+    assert.deepEqual(base,{type:'provider',requestId,round,contextSlots:original.map((_,index)=>index),
+      ...(repeatThreshold !== undefined && {repeatThreshold})});
+    if(options.runtime){assert(Array.isArray(contextSections));assert.match(contextRevision,/^[a-f0-9]{64}$/);}
+    else{assert.equal(contextSections,undefined);assert.equal(contextRevision,undefined);}
+  };
   return {
     send, read, expectRoot,
     async start(names, team = false) {
-      send({ type: 'start', sessionId: 'fixture-conversation', model: 'fixture-wallet',
-        delegation: { preset: 'standard', team }, messages: original, tools: names.map(declaration) });
+      send({ type: 'start', sessionId: options.runtime?.conversationId ?? 'fixture-conversation', model: 'fixture-wallet',
+        delegation: { preset: 'standard', team, ...(options.workspace && {workspace:{name:'child_workspace', description:'Test delegated project access'}}) },
+        messages: original, tools: names.map(declaration),...(options.runtime&&{runtime:options.runtime}) });
       await expectRoot(1);
     },
     model: (round, ...calls) => send({ type: 'result', round, result: result('', ...calls) }),
@@ -101,6 +108,46 @@ function fixture(t, options = {}) {
     },
   };
 }
+
+for (const name of ['subagent','fork_subagent']) test(`authorized ${name} consumes scoped tool results before its final answer`,setup,async t=>{
+  const peer=fixture(t,{workspace:true});
+  await peer.start([name,'local_project']);
+  const create=call('task',name,{name:'delegate',description:'Prepare a proposal',prompt:'Check project evidence.',
+    ...(name==='subagent'&&{agent_preset:'implementer'})});
+  peer.model(1,create);
+  await peer.tool(1,create);
+  peer.grant(1,create.id);
+  const {childId}=await peer.read('child_provider');
+  const tool=call('read-1','child_workspace',{operation:'read',path:'src/app.ts'});
+  peer.send({type:'child_result',round:1,callId:create.id,childId,result:{...result('',tool),finishReason:'tool_calls'},
+    toolReceipts:[{id:tool.id,text:'{"content":"example"}'}]});
+  const next=await peer.read('child_provider');
+  assert.equal(next.childId,childId);
+  const proposed=call('draft-1','child_workspace',{operation:'draft',path:'src/app.ts',content:'suggestion'});
+  peer.send({type:'child_result',round:1,callId:create.id,childId,result:result('',proposed),
+    toolReceipts:[{id:proposed.id,text:'{"written":false}'}]});
+  assert.equal((await peer.read('child_provider')).childId,childId);
+  peer.send({type:'child_result',round:1,callId:create.id,childId,result:result('Ready'),drafts:{'src/app.ts':'suggestion'}});
+  assert.match(await peer.settle(1,create.id),/Ready[\s\S]*not written[\s\S]*suggestion/u);
+  await peer.expectRoot(2);
+  await peer.finish(2);
+});
+
+test('native child rejection is settled feedback, never another child request', setup, async t => {
+  const peer=fixture(t,{workspace:true});
+  await peer.start(['subagent','local_project']);
+  const task=call('task','subagent',{name:'reviewer',description:'Review',prompt:'Inspect the project.'});
+  peer.model(1,task);
+  await peer.tool(1,task);
+  peer.grant(1,task.id);
+  const {childId}=await peer.read('child_provider');
+  peer.send({type:'child_result',round:1,callId:task.id,childId,
+    result:{...result('',call('run','run_command',{command:'blocked'})),requestId:'fixture.dsh-r-child-1'},
+    rejection:{source:'dsh-native',toolsNotDispatched:true,code:'MODEL_RESULT_REJECTED',message:'Blocked command'}});
+  assert.match(await peer.settle(1,task.id,true),/Blocked command/u);
+  await peer.expectRoot(2);
+  await peer.finish(2);
+});
 
 test('native spawn, status, team task, continuation, and one host-owned canvas dispatch', setup, async t => {
   const messages = [
@@ -195,7 +242,8 @@ test('host denial opens no child request, then independently approved forks can 
   peer.grant(3, next.id);
   await peer.child(3, next.id, 'agent-2', 'Reviewed independently.');
   await peer.settle(3, next.id);
-  await peer.expectRoot(4);
+  // The denied root invocation still counts. Child work has its own chain.
+  await peer.expectRoot(4, 3);
   await peer.finish(4);
 });
 
@@ -234,4 +282,31 @@ test('a child tool call never reaches the active canvas or starts another exchan
   peer.send({ type: 'child_result', round: 1, callId: create.id, childId,
     result: result('', call('child-write', 'canvas_run_workflow', { nodeIds: ['selected'] })) });
   await peer.fail(/Invalid tool-free child wallet receipt/u);
+});
+
+test('real Node restart restores named children, professional presets, continuation and team board without a spontaneous model call', {timeout:20_000}, async t=>{
+  const root=await mkdtemp(join(tmpdir(),'drawer-collaboration-persist-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const config=runId=>({version:2,root,accountId:'wallet-a',conversationId:'persistent-collaboration',runId});
+  const names=['subagent','send_message','list_agents','team_task_create','team_task_list'];
+  const first=fixture(t,{requestId:'persist-first',runtime:config('persist-first'),stateRoot:await mkdtemp(join(tmpdir(),'drawer-collaboration-work-'))});
+  await first.start(names,true);
+  const create=call('create-reviewer','subagent',{name:'reviewer',description:'Independent review',prompt:'Review supplied facts only.',agent_preset:'reviewer'});
+  first.model(1,create);await first.tool(1,create);first.grant(1,create.id);
+  const childId=await first.child(1,create.id,'reviewer','A verified initial finding.');await first.settle(1,create.id);await first.expectRoot(2);
+  const task=call('create-persisted-task','team_task_create',{subject:'Saved team finding',description:'Retain the verified finding across restart.'});
+  first.model(2,task);await first.tool(2,task);first.grant(2,task.id);await first.settle(2,task.id);await first.expectRoot(3);await first.finish(3);
+  const second=fixture(t,{requestId:'persist-second',runtime:config('persist-second'),stateRoot:await mkdtemp(join(tmpdir(),'drawer-collaboration-work-'))});
+  await second.start(names,true); // First packet is root provider, never an old child request.
+  const list=call('restored-list','list_agents');second.model(1,list);await second.tool(1,list);second.grant(1,list.id);
+  assert.match(await second.settle(1,list.id),/reviewer[\s\S]*inactive/);await second.expectRoot(2);
+  const follow=call('follow-restored','send_message',{agent:'reviewer',message:'Evaluate a new fact using the prior conversation.'});
+  second.model(2,follow);await second.tool(2,follow);second.grant(2,follow.id);
+  await second.child(2,follow.id,'reviewer','An updated verified finding.',childId);await second.settle(2,follow.id);await second.expectRoot(3);
+  const board=call('restored-board','team_task_list');second.model(3,board);await second.tool(3,board);second.grant(3,board.id);
+  assert.match(await second.settle(3,board.id),/Saved team finding/);await second.expectRoot(4);await second.finish(4);
+  const thirdConfig={...config('other-account'),accountId:'wallet-b'};
+  const third=fixture(t,{requestId:'other-account',runtime:thirdConfig,stateRoot:await mkdtemp(join(tmpdir(),'drawer-collaboration-work-'))});
+  await third.start(names,true);const empty=call('different-account-list','list_agents');third.model(1,empty);await third.tool(1,empty);third.grant(1,empty.id);
+  assert.doesNotMatch(await third.settle(1,empty.id),/reviewer/);await third.expectRoot(2);await third.finish(2);
 });

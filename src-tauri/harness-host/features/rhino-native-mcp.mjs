@@ -1,0 +1,583 @@
+// Private Native IPC only. This adapter never reads or writes user MCP settings.
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
+import { CHECKPOINT_PREFIX, checkpointScript } from './rhino-native-checkpoint.mjs';
+
+const MAX_RESULT = 16 * 1024 * 1024;
+const BUSY = 'RHINO_MCP_UNRESOLVED_WRITE';
+const IDENTITY_PREFIX = 'DRAWER_RHINO_IDENTITY_V1 ';
+const IDENTITY_SCRIPT = 'import json\nfrom System.Diagnostics import Process\nprocess_token=str(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks)\nprint("DRAWER_RHINO_IDENTITY_V1 " + json.dumps({"pid": int(Process.GetCurrentProcess().Id), "processStartTimeUtcTicks":process_token, "processToken":process_token, "documentId": int(__rhino_doc__.RuntimeSerialNumber), "objectCount": int(__rhino_doc__.Objects.Count), "documentName": str(__rhino_doc__.Name or ""), "documentPath": str(__rhino_doc__.Path or ""), "documentModified": bool(__rhino_doc__.Modified)}))';
+const PRIVATE_TOOLS = new Set(['list_slots', 'spawn_slot', 'close_slot', 'adopt_slot', 'open_doc', 'import_doc', 'save_doc', 'export_doc', 'close_doc', 'manage_plugin_commands']);
+const ROUTING_FIELDS = new Set(['slot', 'slotId', 'pid', 'port', 'documentId', 'processToken', 'originSpawn', 'recoverEmptyDraft']);
+const UNKNOWN_READ_TOOLS = new Set(['get_context', 'list_objects', 'get_selection']);
+// Keep in sync with geometry_read in rhino_official_draft.rs. Optional MCP
+// hints must neither turn diagnostics into saves nor suppress a write receipt.
+const GEOMETRY_READ_TOOLS = new Set([...UNKNOWN_READ_TOOLS, 'get_commands', 'get_viewport_image',
+  'g1_get_canvas_graph', 'g2_get_canvas_graph', 'g1_search_components', 'g2_search_components',
+  'g1_describe_component', 'g2_describe_component']);
+const targetGates = new Map(), targetQuarantine = new Map();
+const targetKey = target => `${target?.pid}:${target?.port}:${target?.processToken ?? 'ungranted'}`;
+async function serializeTarget(target, work) {
+  const key = targetKey(target), previous = targetGates.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise(resolve => { release = resolve; });
+  targetGates.set(key, current);
+  await previous;
+  try { return await work(); }
+  finally { release(); if (targetGates.get(key) === current) targetGates.delete(key); }
+}
+const SNAPSHOT_PREFIX = 'INSPIRATION_DOCUMENT_GEOMETRY_V1:';
+const snapshotProgram = readFile(new URL('./rhino-document-snapshot.py', import.meta.url), 'utf8');
+const digest = value => createHash('sha256').update(value).digest('hex');
+const failure = (code, message, extra = {}) => ({ outcome: 'rejected', error: { code, message }, toolsNotDispatched: true, ...extra });
+const sameTarget = (a, b) => a && b && ['slotId', 'pid', 'port', 'processToken', 'documentId', 'owned', 'version'].every(key => a[key] === b[key]);
+const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 512
+  && Array.from(value).every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127);
+const integer = value => Number.isSafeInteger(value) && value > 0;
+const validToken = value => typeof value === 'string' && /^[1-9]\d{9,21}$/u.test(value);
+const canonical = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+  ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+
+function jsonBlocks(raw) {
+  const values = [];
+  const visit = (value, depth = 0) => {
+    if (depth > 6 || value == null) return;
+    if (typeof value === 'string') { try { visit(JSON.parse(value), depth + 1); } catch { /* Plain text. */ } return; }
+    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+    if (typeof value !== 'object') return;
+    values.push(value);
+    for (const key of ['payload', 'result', 'content', 'text']) if (Object.hasOwn(value, key)) visit(value[key], depth + 1);
+  };
+  visit(raw);
+  return values;
+}
+function controlLines(stdout) {
+  const variants = [stdout];
+  // Older official routers expose an already JSON-escaped stdout string body.
+  // Decode at most one layer, only for our fixed control programs; raw tool
+  // receipts and user script output are never rewritten.
+  if ([IDENTITY_PREFIX, SNAPSHOT_PREFIX, CHECKPOINT_PREFIX].some(prefix => stdout.startsWith(prefix))) {
+    try {
+      const decoded = JSON.parse('"' + stdout + '"');
+      if (typeof decoded === 'string' && decoded !== stdout) variants.push(decoded);
+    } catch { /* Retain the original control line. */ }
+  }
+  return variants.flatMap(value => value.split(/\r?\n/u));
+}
+function payload(raw) {
+  const envelope = jsonBlocks(raw).find(value => Object.hasOwn(value, 'payload') || Object.hasOwn(value, 'error'));
+  if (envelope?.error) throw new Error('Official Rhino MCP reported an error.');
+  if (envelope) return envelope.payload;
+  throw new Error('Official Rhino MCP returned an invalid result envelope.');
+}
+function identityFrom(raw) {
+  for (const value of jsonBlocks(raw)) {
+    if (typeof value.stdout !== 'string') continue;
+    for (const line of controlLines(value.stdout)) {
+      if (!line.startsWith(IDENTITY_PREFIX)) continue;
+      let identity;
+      try { identity = JSON.parse(line.slice(IDENTITY_PREFIX.length)); } catch { continue; }
+      if (integer(identity.pid) && validToken(identity.processStartTimeUtcTicks) && identity.processToken === identity.processStartTimeUtcTicks
+        && integer(identity.documentId) && Number.isSafeInteger(identity.objectCount) && identity.objectCount >= 0) return identity;
+    }
+  }
+  throw new Error('The fixed Rhino identity probe did not confirm its document.');
+}
+function snapshotFrom(raw, documentId) {
+  for (const value of jsonBlocks(raw)) if (typeof value.stdout === 'string') for (const line of controlLines(value.stdout)) {
+    if (!line.startsWith(SNAPSHOT_PREFIX)) continue;
+    let snapshot;
+    try { snapshot = JSON.parse(line.slice(SNAPSHOT_PREFIX.length)); } catch { continue; }
+    const objects = snapshot?.objects;
+    if (snapshot.version !== 1 || snapshot.documentId !== documentId || snapshot.readOnly !== true || snapshot.documentChanged !== false
+      || !Number.isSafeInteger(snapshot.objectCount) || snapshot.objectCount < 0 || snapshot.objectCount > 5000
+      || !Array.isArray(objects) || objects.length !== snapshot.objectCount
+      || objects.some(item => !validId(item?.id)) || new Set(objects.map(item => item.id)).size !== objects.length) throw new Error('Invalid document-bound geometry snapshot.');
+    return snapshot;
+  }
+  throw new Error('The bound geometry inspection returned no complete snapshot.');
+}
+// snapshot.documentChanged describes the inspection itself. RhinoDoc.Modified
+// additionally detects non-geometry edits such as a layer or material change.
+function cleanEmptyDraft(identity, snapshot) {
+  return identity.documentPath === '' && identity.documentModified === false && identity.objectCount === 0
+    && snapshot.objectCount === 0 && snapshot.documentId === identity.documentId && validId(snapshot.units)
+    && Number.isFinite(snapshot.tolerance) && snapshot.tolerance > 0;
+}
+function boundedResult(result) {
+  const encoded = JSON.stringify(result);
+  const resultBytes = Buffer.byteLength(encoded);
+  if (resultBytes <= MAX_RESULT - 32 * 1024) return { result };
+  // A received terminal receipt stays completed even if its content is too large.
+  return { resultOmitted: true, resultBytes, resultHash: digest(encoded),
+    error: { code: 'RHINO_MCP_RESULT_TOO_LARGE', message: 'The tool returned a complete result exceeding the output limit. It has already run; do not repeat the operation.' } };
+}
+export function boundRhinoNativeReply(value) {
+  const encoded = JSON.stringify(value);
+  if (Buffer.byteLength(encoded) <= MAX_RESULT - 4096) return value;
+  const next = { ...value };
+  if (Object.hasOwn(next, 'result')) {
+    const body = JSON.stringify(next.result);
+    delete next.result;
+    Object.assign(next, { resultOmitted: true, resultHash: digest(body), resultBytes: Buffer.byteLength(body) });
+  }
+  if (next.checkpoint) {
+    next.checkpoint = { ...next.checkpoint };
+    for (const key of ['result', 'receipt']) if (Object.hasOwn(next.checkpoint, key)) {
+      delete next.checkpoint[key]; next.checkpoint.resultOmitted = true;
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(next)) <= MAX_RESULT - 4096) return next;
+  if (value.target) targetQuarantine.set(targetKey(value.target), { operationId: value.operationId, target: value.target });
+  return { sessionKey: value.sessionKey, outcome: value.outcome, operationId: value.operationId, target: value.target,
+    ...(value.toolOutcome ? { toolOutcome: value.toolOutcome } : {}), resultOmitted: true,
+    resultHash: digest(encoded), resultBytes: Buffer.byteLength(encoded), inspectionFailed: true, writeBlocked: true,
+    error: { code: 'RHINO_MCP_RECEIPT_TOO_LARGE', message: 'A complete native receipt was received but exceeds the total output budget. Its execution must not be repeated or reported as geometrically verified.' } };
+}
+function businessTool(tool) {
+  const copy = structuredClone(tool);
+  if (copy.inputSchema?.properties) for (const key of ROUTING_FIELDS) delete copy.inputSchema.properties[key];
+  if (Array.isArray(copy.inputSchema?.required)) copy.inputSchema.required = copy.inputSchema.required.filter(key => !ROUTING_FIELDS.has(key));
+  return copy;
+}
+function checkpointFrom(raw, target) {
+  for (const value of jsonBlocks(raw)) if (typeof value.stdout === 'string') for (const line of controlLines(value.stdout)) {
+    if (!line.startsWith(CHECKPOINT_PREFIX)) continue;
+    let facts;
+    try { facts = JSON.parse(line.slice(CHECKPOINT_PREFIX.length)); } catch { continue; }
+    if (facts?.sourceState?.pid === target.pid && facts.sourceState.processToken === target.processToken
+      && facts.sourceState.documentId === target.documentId
+      && facts.readback?.verified === true && Number.isSafeInteger(facts.readback.objectCount) && Array.isArray(facts.readback.objects)
+      && facts.readback.objects.length === facts.readback.objectCount && Array.isArray(facts.files) && facts.files.length === 1) return facts;
+  }
+  throw new Error('The checkpoint did not return independent readback facts.');
+}
+
+export async function createRhinoNativeMcp(options, dependencies = {}) {
+  options.signal?.throwIfAborted();
+  const { mode, routerPath, home, workingDirectory, rhinoExePath, version = '9' } = options;
+  if (!['draft', 'live'].includes(mode) || !isAbsolute(routerPath || '') || !isAbsolute(workingDirectory || '')
+    || (mode === 'draft' ? !isAbsolute(home || '') : home != null) || !['8', '9', 'WIP', 'BETA'].includes(version)) throw new Error('Invalid trusted Rhino MCP session configuration.');
+  const router = await lstat(routerPath);
+  if (!router.isFile() || router.isSymbolicLink()) throw new Error('The installed official Rhino MCP router is not a regular file.');
+  if (rhinoExePath != null) {
+    if (!isAbsolute(rhinoExePath)) throw new Error('The Native Rhino executable override must be absolute.');
+    const executable = await lstat(rhinoExePath);
+    if (!executable.isFile() || executable.isSymbolicLink()) throw new Error('The Native Rhino executable override must be a regular installed file.');
+  }
+  for (const path of [workingDirectory, ...(home ? [home] : [])]) {
+    await mkdir(path, { recursive: true });
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Invalid trusted Rhino MCP workspace.');
+  }
+  const env = { ...getDefaultEnvironment(), ...(mode === 'draft' ? { RHINO_MCP_HOME: home } : {}) };
+  const launch = { command: routerPath, args: ['--default-version', version, '--startup-timeout', '120', '--tool-timeout', '600', ...(rhinoExePath ? ['--rhino-exe', `${version}=${rhinoExePath}`] : [])], cwd: workingDirectory, env, stderr: 'pipe', maxBufferSize: 64 * 1024 * 1024 };
+  const transport = dependencies.transportFactory ? dependencies.transportFactory(launch) : new StdioClientTransport(launch);
+  // Drain diagnostics without logging scripts, paths, credentials or raw errors.
+  transport.stderr?.on('data', () => {});
+  const client = new Client({ name: 'drawer-rhino-native', version: '1.0.0' }, { capabilities: {}, versionNegotiation: { mode: 'auto' } });
+  // A cold official router can exceed 20 seconds during SDK negotiation.
+  // Keep the caller's AbortSignal and stay within Native's create budget.
+  try { await client.connect(transport, { signal: options.signal, timeout: options.startupTimeoutMs ?? 60_000 }); }
+  catch (error) { await client.close().catch(() => {}); throw error; }
+  const server = client.getServerVersion();
+  if (server?.name !== 'rhino-mcp-router') { await client.close(); throw new Error('The selected process is not the official Rhino MCP router.'); }
+  const bindings = new Map(), operations = new Map(), births = new Map();
+  const normalizedPath = path => path ? (process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path)) : null;
+  const scopeHash = digest(canonical({ mode, home: normalizedPath(home), workingDirectory: normalizedPath(workingDirectory), routerPath: normalizedPath(routerPath), rhinoExePath: normalizedPath(rhinoExePath), version }));
+  let tools = [], unknown, disposed = false, sequence = Promise.resolve(), retainedReceiptBytes = 0, documentWrites = 0, checkpointWrites = 0;
+  const completed = extra => ({ outcome: 'completed', mode, server, routerPid: transport.pid, ...extra });
+  const reject = (code, message, extra) => failure(code, message, { mode, ...extra });
+  const blocked = target => reject(BUSY, 'A prior dispatched operation remains unconfirmed. Only read-only diagnostics are allowed.', { blockedOperationId: (unknown ?? targetQuarantine.get(targetKey(target)))?.operationId });
+  const check = signal => { if (disposed) throw new Error('The Rhino MCP session is disposed.'); signal?.throwIfAborted(); };
+  const invoke = (name, args, signal) => client.callTool({ name, arguments: args }, { signal, timeout: options.toolTimeoutMs ?? 600_000 });
+  const serial = work => {
+    const result = sequence.then(work, work);
+    sequence = result.then(() => {}, () => {});
+    return result;
+  };
+  function markUnknown(operationId, target, receipt) {
+    unknown = { operationId, ...(target ? { target } : {}) };
+    if (target) targetQuarantine.set(targetKey(target), unknown);
+    return { outcome: 'unknown', ...unknown, ...(receipt ? { receivedTerminalReceipt: true, ...boundedResult(receipt) } : {}), error: { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', message: 'The dispatched Rhino operation has no confirmed safe outcome. Do not replay it.' } };
+  }
+  async function catalog(signal) {
+    check(signal);
+    const values = []; let cursor;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : {}, { signal, timeout: 20_000 });
+      values.push(...page.tools); cursor = page.nextCursor;
+      if (values.length > 1024) throw new Error('Official Rhino MCP tool catalog exceeded the limit.');
+    } while (cursor);
+    tools = values;
+    return completed({ tools: tools.filter(tool => !PRIVATE_TOOLS.has(tool.name) && !tool.name.startsWith('_router_')).map(businessTool) });
+  }
+  async function listSlots(signal, { identities = false } = {}) {
+    check(signal);
+    const result = await invoke('list_slots', {}, signal);
+    const slots = payload(result);
+    if (!Array.isArray(slots) || slots.length > 256) throw new Error('Official Rhino MCP returned an invalid slot list.');
+    const visible = [];
+    for (const slot of slots) {
+      if (!identities) { visible.push(slot); continue; }
+      try {
+        const identity = identityFrom(await invoke('run_python', { script: IDENTITY_SCRIPT, slot: slot.slotId }, signal));
+        visible.push(identity.pid === slot.pid ? { ...slot, ...identity, identity } : { ...slot, identityAvailable: false });
+      } catch { visible.push({ ...slot, identityAvailable: false }); }
+    }
+    return completed({ slots: visible, ...boundedResult(result) });
+  }
+  async function readIdentity(target, signal) {
+    check(signal);
+    const listed = await listSlots(signal);
+    const slot = listed.slots.find(item => item.slotId === target.slotId && item.pid === target.pid && item.port === target.port);
+    if (!slot || (target.version != null && slot.version !== target.version)) throw new Error('The pinned Rhino slot, process, version or endpoint changed.');
+    const result = await invoke('run_python', { script: IDENTITY_SCRIPT, slot: target.slotId }, signal);
+    const identity = identityFrom(result);
+    if (identity.pid !== target.pid || (target.processToken != null && identity.processToken !== target.processToken)
+      || (target.documentId != null && identity.documentId !== target.documentId)) throw new Error('The pinned Rhino document or process changed.');
+    return { slot, identity, result };
+  }
+  async function workingFileAbsent() {
+    try { await lstat(resolve(workingDirectory, 'working.3dm')); return false; }
+    catch (error) { if (error?.code !== 'ENOENT') return false; }
+    try { return (await lstat(workingDirectory)).isDirectory(); } catch { return false; }
+  }
+  function originBirth(proof, target, recoveryKey, saved) {
+    const pregrant = recoveryKey === undefined;
+    if (!proof || proof.v !== 1 || proof.pregrant !== pregrant || proof.scopeHash !== scopeHash || !validId(proof.spawnOperationId)
+      || proof.pid !== target.pid || !validToken(proof.processToken) || proof.processToken !== target.processToken
+      || proof.version !== version || target.version !== version || !Array.isArray(proof.baselinePids)
+      || proof.baselinePids.some(pid => !integer(pid)) || proof.baselinePids.includes(target.pid)) return;
+    if (!pregrant) {
+      if (!validId(recoveryKey) || proof.spawnOperationId !== 'spawn-' + recoveryKey
+        || (saved ? !sameTarget(saved.target, target) : proof.originalSlotId !== target.slotId || proof.originalPort !== target.port)
+        || proof.receipt?.isError === true) return;
+    } else if (documentWrites || checkpointWrites || bindings.size) return;
+    let child;
+    try { child = payload(proof.receipt); } catch { return; }
+    if (child?.pid !== proof.pid || child.version !== proof.version || child.adopted !== false
+      || child.slotId !== proof.originalSlotId || child.port !== proof.originalPort) return;
+    return { ...proof };
+  }
+  async function stabilizeBirth(proof, signal, expectedDocumentId) {
+    let previous, documentId = expectedDocumentId, processToken = proof.processToken;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      check(signal);
+      const rows = (await listSlots(signal)).slots.filter(item => item.pid === proof.pid && item.version === proof.version);
+      const candidates = [];
+      for (const row of rows.slice(0, 8)) {
+        try {
+          const checked = await readIdentity({ ...row, ...(documentId ? { documentId } : {}), ...(processToken ? { processToken } : {}) }, signal);
+          if (checked.identity.objectCount === 0) candidates.push({ target: { transport: 'official-mcp', slotId: row.slotId, pid: row.pid, port: row.port, processToken: checked.identity.processToken, documentId: checked.identity.documentId, version: row.version, owned: true }, ...checked });
+        } catch { /* Ignore candidates without a confirmed identity. */ }
+      }
+      if (candidates.length && new Set(candidates.map(item => item.identity.documentId)).size === 1) {
+        const selected = candidates.find(item => item.target.slotId === proof.originalSlotId) ?? candidates[0];
+        documentId ??= selected.identity.documentId;
+        processToken ??= selected.identity.processToken;
+        proof.processToken ??= processToken;
+        const key = canonical(selected.target);
+        if (key === previous) return selected;
+        previous = key;
+      } else previous = undefined;
+      if (attempt < 5) await new Promise(resolve => setTimeout(resolve, options.bootstrapDelayMs ?? 350));
+    }
+    throw new Error('The newly spawned empty document did not reach a stable same-process endpoint.');
+  }
+  // Native either reconciles a rejected empty save, or holds the verified
+  // checkpoint file and supplies the originally granted, stable target.
+  async function recoverEmptyDraft(target, signal, originSpawn, sessionKey, saved) {
+    if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
+    const birth = originBirth(originSpawn, target, sessionKey, saved);
+    const fresh = !bindings.size && !births.size && !documentWrites && !checkpointWrites;
+    if (mode !== 'draft' || !birth || (saved && !fresh) || (!fresh && (!isDeepStrictEqual(bindings.get(target.slotId), target)
+      || !isDeepStrictEqual(births.get(target.pid), birth)))) {
+      return reject('RHINO_MCP_OWNERSHIP_UNPROVEN', 'The original granted draft or its birth receipt does not match.');
+    }
+    const first = await readIdentity(target, signal);
+    const snapshot = snapshotFrom(await invoke('run_python', { script: await snapshotProgram, slot: target.slotId }, signal), target.documentId);
+    const checked = await readIdentity(target, signal);
+    if (!cleanEmptyDraft(first.identity, snapshot) || !isDeepStrictEqual(first.identity, checked.identity)
+      || (saved ? !isDeepStrictEqual(snapshot, saved.snapshot) : !(await workingFileAbsent()))) {
+      return reject('RHINO_MCP_DRAFT_CHANGED', 'The original draft no longer matches the verified empty document.');
+    }
+    check(signal);
+    if (fresh) {
+      births.set(target.pid, birth);
+      bindings.set(target.slotId, { ...target });
+    }
+    return completed({ target, identity: checked.identity, birthProof: birth,
+      ...(saved ? { resumedEmptyDraft: true } : { recoveredEmptyDraft: true }), ...boundedResult(checked.result) });
+  }
+  async function bindTarget(target, signal, originSpawn, recoveryKey, saved) {
+    return serial(async () => {
+      check(signal);
+      if (!target || target.transport !== 'official-mcp' || !validId(target.slotId) || !integer(target.pid) || !integer(target.port) || target.port > 65535 || !validToken(target.processToken) || !integer(target.documentId)
+        || target.owned !== (mode === 'draft')) return reject('RHINO_MCP_INVALID_TARGET', 'A trusted, explicit Rhino slot and document binding is required.');
+      if (recoveryKey !== undefined) return serializeTarget(target, () => recoverEmptyDraft(target, signal, originSpawn, recoveryKey, saved));
+      const existing = bindings.get(target.slotId);
+      let birth = births.get(target.pid);
+      if (mode === 'draft' && !sameTarget(existing, target)) {
+        if (birth?.pregrant === false) return reject('RHINO_MCP_READY_TARGET_CHANGED', 'A granted draft cannot silently change its document or endpoint.');
+        birth ??= originBirth(originSpawn, target);
+        if (!birth) return reject('RHINO_MCP_OWNERSHIP_UNPROVEN', 'The independent draft has no matching Native birth proof or existing binding.');
+        const recovered = await stabilizeBirth(birth, signal, target.documentId);
+        births.set(target.pid, { ...birth, pregrant: false });
+        bindings.set(recovered.target.slotId, recovered.target);
+        // Resolve only an ungranted bootstrap guard, leaving its historical receipt untouched.
+        if (unknown?.operationId === birth.spawnOperationId && !documentWrites && !checkpointWrites) unknown = undefined;
+        return completed({ target: recovered.target, identity: recovered.identity, birthProof: { ...birth, pregrant: false }, recoveredPregrant: true, ...boundedResult(recovered.result) });
+      }
+      if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
+      const checked = await readIdentity(target, signal);
+      const bound = { transport: 'official-mcp', slotId: target.slotId, pid: target.pid, port: target.port, processToken: target.processToken, documentId: target.documentId, owned: mode === 'draft', version: checked.slot.version };
+      bindings.set(bound.slotId, bound);
+      return completed({ target: bound, identity: checked.identity, ...(birth ? { birthProof: birth } : {}), ...boundedResult(checked.result) });
+    });
+  }
+  async function once(operationId, descriptor, work) {
+    if (!validId(operationId)) return reject('RHINO_MCP_INVALID_OPERATION_ID', 'The Native operation identity is required.');
+    const fingerprint = digest(canonical(descriptor));
+    const existing = operations.get(operationId);
+    if (existing) return existing.fingerprint === fingerprint ? existing.result : reject('RHINO_MCP_OPERATION_ID_CONFLICT', 'A Rhino operation identity cannot be reused with different arguments.');
+    if (operations.size >= 2048) return reject('RHINO_MCP_OPERATION_LIMIT', 'Save the draft and start a new session before submitting more operations.');
+    const result = serial(work);
+    const entry = { fingerprint, result, bytes: 0, terminal: false };
+    operations.set(operationId, entry);
+    void result.then(value => {
+      const encoded = JSON.stringify(value);
+      entry.terminal = true; entry.bytes = Buffer.byteLength(encoded); retainedReceiptBytes += entry.bytes;
+      entry.marker = { outcome: value.outcome, operationId, ...(value.target ? { target: value.target } : {}),
+        ...(value.toolOutcome ? { toolOutcome: value.toolOutcome } : {}), ...(value.checkpoint?.outcome === 'unknown' ? { checkpoint: value.checkpoint } : {}),
+        receiptEvicted: true, resultOmitted: true, resultHash: digest(encoded), resultBytes: entry.bytes,
+        error: value.error ?? { code: 'RHINO_MCP_TERMINAL_RECEIPT_EVICTED', message: 'This operation already completed. Its large receipt is held by Native; it must not be replayed.' } };
+      for (const cached of operations.values()) {
+        if (retainedReceiptBytes <= (options.receiptBudgetBytes ?? 8 * 1024 * 1024)) break;
+        if (!cached.terminal || cached.bytes === 0) continue;
+        retainedReceiptBytes -= cached.bytes; cached.bytes = 0;
+        cached.result = Promise.resolve(cached.marker);
+      }
+    }, () => {});
+    return result;
+  }
+  async function spawnDraft(operationId, signal) {
+    return once(operationId, { action: 'spawnDraft', version }, async () => {
+      check(signal);
+      if (mode !== 'draft') return reject('RHINO_MCP_LIVE_SPAWN_FORBIDDEN', 'Live sessions never create an implicit Rhino target.');
+      if (unknown) return blocked();
+      const before = (await listSlots(signal)).slots;
+      signal?.throwIfAborted();
+      let target, result, birthProof;
+      try {
+        result = await invoke('spawn_slot', { version }, signal);
+        const prelaunch = jsonBlocks(result).find(value => value.error?.code === 'rhino_not_installed')?.error;
+        if (prelaunch) return reject('RHINO_MCP_RHINO_NOT_INSTALLED', String(prelaunch.message || 'The requested Rhino installation could not be located.').slice(0, 4000), { operationId, ...boundedResult(result) });
+        const child = payload(result);
+        if (!child || !validId(child.slotId) || !integer(child.pid) || !integer(child.port) || child.port > 65535 || child.adopted !== false || child.version !== version
+          || before.some(item => item.pid === child.pid)) return markUnknown(operationId, undefined, result);
+        target = { transport: 'official-mcp', slotId: child.slotId, pid: child.pid, port: child.port, owned: true, version: child.version };
+        birthProof = { v: 1, scopeHash, spawnOperationId: operationId, pid: child.pid, version: child.version, originalSlotId: child.slotId, originalPort: child.port, baselinePids: before.map(item => item.pid).filter(integer), pregrant: true, receipt: result };
+        births.set(child.pid, birthProof);
+        // A fresh PID is not proof of an empty document (templates/startup scripts exist).
+        const checked = await stabilizeBirth(birthProof, signal);
+        target = checked.target;
+        births.set(target.pid, { ...birthProof, pregrant: false });
+        bindings.set(target.slotId, target);
+        return completed({ operationId, target, identity: checked.identity, birthProof: { ...birthProof, pregrant: false }, ...boundedResult(result) });
+      } catch { return { ...markUnknown(operationId, target, result), ...(birthProof ? { birthProof } : {}) }; }
+    });
+  }
+  async function call({ operationId, target, name, args = {} }, signal) {
+    return once(operationId, { action: 'call', target, name, args }, () => serializeTarget(target, async () => {
+      check(signal);
+      if (!sameTarget(bindings.get(target?.slotId), target)) return reject('RHINO_MCP_INVALID_TARGET', 'The call does not match this session’s trusted Rhino binding.');
+      if (!args || typeof args !== 'object' || Array.isArray(args) || (Object.hasOwn(args, 'slot') && args.slot !== target.slotId)) return reject('RHINO_MCP_INVALID_ARGUMENTS', 'The native tool arguments cannot change the pinned Rhino slot.');
+      if (!tools.length) await catalog(signal);
+      const definition = tools.find(item => item.name === name);
+      if (!definition || ['spawn_slot', 'close_slot', 'list_slots'].includes(name)) return reject('RHINO_MCP_TOOL_UNAVAILABLE', 'Use an available native document tool on the trusted target.');
+      if (PRIVATE_TOOLS.has(name)) return reject('RHINO_MCP_TOOL_UNAVAILABLE', 'Document lifecycle and file paths belong to Native, not model tools.');
+      if ([...ROUTING_FIELDS].some(key => key !== 'slot' && Object.hasOwn(args, key))) return reject('RHINO_MCP_INVALID_ARGUMENTS', 'Native routing identities are not model arguments.');
+      // Script/command metadata can never waive write inspection. Viewport capture
+      // can change view settings, but needs no geometry snapshot or 3DM checkpoint.
+      const readOnly = GEOMETRY_READ_TOOLS.has(name);
+      if ((unknown || targetQuarantine.has(targetKey(target))) && !UNKNOWN_READ_TOOLS.has(name)) return blocked(target);
+      let beforeSnapshot, beforeIdentity, emptyCandidate = false, noWorkingFile = false;
+      try {
+        beforeIdentity = (await readIdentity(target, signal)).identity;
+        if (!readOnly) beforeSnapshot = snapshotFrom(await invoke('run_python', { script: await snapshotProgram, slot: target.slotId }, signal), target.documentId);
+        emptyCandidate = mode === 'draft' && name === 'run_python' && target.owned === true
+          && cleanEmptyDraft(beforeIdentity, beforeSnapshot);
+        noWorkingFile = emptyCandidate && await workingFileAbsent();
+        signal?.throwIfAborted();
+      } catch { return reject('RHINO_MCP_BASELINE_INSPECTION_FAILED', 'The target identity or baseline geometry inspection was not confirmed. The requested tool was not dispatched.', { operationId, target }); }
+      let result;
+      try {
+        if (!readOnly) documentWrites++;
+        result = await invoke(name, { ...args, slot: target.slotId }, signal);
+      } catch {
+        return readOnly ? reject('RHINO_MCP_READ_FAILED', 'The read-only Rhino tool did not return a terminal result.', { operationId, target }) : markUnknown(operationId, target);
+      }
+      let afterSnapshot, afterIdentity;
+      try {
+        afterIdentity = (await readIdentity(target, signal)).identity;
+        if (!readOnly) afterSnapshot = snapshotFrom(await invoke('run_python', { script: await snapshotProgram, slot: target.slotId }, signal), target.documentId);
+      } catch {
+        if (!readOnly) markUnknown(operationId, target);
+        return { ...completed({ operationId, target, toolOutcome: 'completed', inspectionFailed: true, writeBlocked: !readOnly,
+          ...(beforeSnapshot ? { beforeSnapshot } : {}), ...boundedResult(result),
+          error: { code: 'RHINO_MCP_INSPECTION_FAILED', message: 'The tool returned a terminal receipt, but the post-operation inspection did not complete. Do not replay it or claim geometry verification.' } }), ...(!readOnly ? { outcome: 'unknown' } : {}) };
+      }
+      const snapshots = beforeSnapshot ? { beforeSnapshot, afterSnapshot } : {};
+      if (readOnly) return completed({ operationId, target, ...boundedResult(result) });
+      // The fixed identity probes bracket the script. A checkpoint's sourceState
+      // only brackets the save itself and cannot rule out an earlier layer edit.
+      const emptyDraftUnchanged = emptyCandidate && !signal?.aborted && isDeepStrictEqual(beforeIdentity, afterIdentity)
+        && isDeepStrictEqual(beforeSnapshot, afterSnapshot) && isDeepStrictEqual(bindings.get(target.slotId), target);
+      if (emptyDraftUnchanged && noWorkingFile
+        && !result.isError && Array.isArray(result.content) && result.content.length && !jsonBlocks(result).some(item => item.error)
+        && await workingFileAbsent() && !signal?.aborted) {
+        const terminal = boundedResult(result);
+        if (!terminal.resultOmitted) return completed({ operationId, target, toolOutcome: 'completed', ...snapshots, ...terminal,
+          checkpoint: { outcome: 'not_required', reason: 'unchanged_empty_draft',
+            beforeModified: beforeIdentity.documentModified, afterModified: afterIdentity.documentModified } });
+      }
+      // A failing script may have made partial changes too; preserve those facts and checkpoint them.
+      if (signal?.aborted) return completed({ operationId, target, toolOutcome: 'completed', ...snapshots, ...boundedResult(result), checkpoint: { outcome: 'not_dispatched' } });
+      const saved = await saveCheckpoint(target, operationId + ':checkpoint', signal);
+      if (saved.outcome === 'unknown') return { ...saved, operationId, toolOutcome: 'completed', ...snapshots, ...boundedResult(result), checkpoint: { outcome: 'unknown', operationId: operationId + ':checkpoint' } };
+      return completed({ operationId, target, toolOutcome: 'completed', ...snapshots, ...boundedResult(result), checkpoint: saved,
+        ...(emptyDraftUnchanged && !signal?.aborted && saved.readback?.verified === true && saved.readback.objectCount === 0
+          && saved.readback.units === beforeSnapshot.units ? { emptyDraftUnchanged: true } : {}),
+        ...(saved.files ? { files: saved.files, readback: saved.readback } : {}) });
+    }));
+  }
+  async function saveCheckpoint(target, operationId, signal) {
+    let dispatched = false;
+    try {
+      check(signal);
+      const script = checkpointScript(workingDirectory, digest(operationId).slice(0, 24), target);
+      dispatched = true;
+      checkpointWrites++;
+      const result = await invoke('run_python', { script, slot: target.slotId }, signal);
+      if (result.isError === true || jsonBlocks(result).some(value => value.error)) return completed({ operationId, target, toolOutcome: 'completed', checkpointFailed: true, error: { code: 'RHINO_MCP_CHECKPOINT_FAILED', message: 'The native tool completed but its checkpoint was not verified. The prior saved file was preserved; do not replay the tool.' }, receipt: result, ...boundedResult(result) });
+      let facts;
+      try { facts = checkpointFrom(result, target); }
+      catch { return completed({ operationId, target, toolOutcome: 'completed', checkpointFailed: true, error: { code: 'RHINO_MCP_CHECKPOINT_UNVERIFIED', message: 'The checkpoint returned no complete independent readback proof. Do not claim it was saved or replay the preceding tool.' }, receipt: result, ...boundedResult(result) }); }
+      return completed({ operationId, target, ...facts, ...boundedResult(result) });
+    } catch { return dispatched ? markUnknown(operationId, target) : completed({ operationId, target, checkpointFailed: true, checkpointNotDispatched: true, error: { code: 'RHINO_MCP_CHECKPOINT_NOT_DISPATCHED', message: 'The completed tool was not checkpointed after cancellation. Do not replay it or claim a saved file.' } }); }
+  }
+  async function checkpoint(target, operationId, signal) {
+    return once(operationId, { action: 'checkpoint', target }, () => serializeTarget(target, async () => {
+      check(signal);
+      if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
+      if (!sameTarget(bindings.get(target?.slotId), target)) return reject('RHINO_MCP_INVALID_TARGET', 'Checkpoint requires the trusted Rhino target.');
+      await readIdentity(target, signal);
+      signal?.throwIfAborted();
+      return saveCheckpoint(target, operationId, signal);
+    }));
+  }
+  async function closeOwned(target, operationId, signal) {
+    return once(operationId, { action: 'closeOwned', target }, () => serializeTarget(target, async () => {
+      check(signal);
+      if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
+      if (mode !== 'draft' || !target?.owned || !sameTarget(bindings.get(target.slotId), target)) return reject('RHINO_MCP_CLOSE_FORBIDDEN', 'Only this independent draft may be closed.');
+      const { slot } = await readIdentity(target, signal);
+      signal?.throwIfAborted();
+      // Birth proof identifies our workpiece. The router can subsequently adopt
+      // its endpoint without transferring permission to close the Rhino process.
+      if (slot.adopted !== false) return reject(
+        slot.adopted === true ? 'RHINO_MCP_CANNOT_CLOSE_ADOPTED' : 'RHINO_MCP_CLOSE_FORBIDDEN',
+        '当前连接没有关闭 Rhino 实例的权限。文档保持打开，可继续编辑或导出。', { operationId, target },
+      );
+      let closeReceipt;
+      try {
+        const result = closeReceipt = await invoke('close_slot', { slot: target.slotId }, signal);
+        const closeError = jsonBlocks(result).find(value => value.error?.code === 'cannot_close_adopted')?.error;
+        if (closeError) return reject('RHINO_MCP_CANNOT_CLOSE_ADOPTED', String(closeError.message).slice(0, 4000), { operationId, target, ...boundedResult(result) });
+        if (result?.isError === true || payload(result)?.closed !== true) return markUnknown(operationId, target, result);
+        bindings.delete(target.slotId);
+        return completed({ operationId, target, closed: true, ...boundedResult(result) });
+      } catch { return markUnknown(operationId, target, closeReceipt); }
+    }));
+  }
+  async function identity(target, signal) {
+    if (!sameTarget(bindings.get(target?.slotId), target) && !sameTarget(unknown?.target, target)) return reject('RHINO_MCP_INVALID_TARGET', 'The identity probe requires a trusted session target.');
+    const checked = await readIdentity(target, signal);
+    return completed({ target, identity: checked.identity, ...boundedResult(checked.result) });
+  }
+  async function dispose(signal) {
+    return serial(async () => {
+      check(signal);
+      if (unknown) return blocked();
+      if ([...bindings.values()].some(target => target.owned)) return reject('RHINO_MCP_OWNED_SLOT_OPEN', 'Save and explicitly close the owned draft before disposing its router.');
+      await client.close();
+      disposed = true;
+      return completed({ disposed: true });
+    });
+  }
+  return { info: () => completed({ scopeHash }), catalog, listSlots, spawnDraft, bindTarget, call, checkpoint, exportModel: checkpoint, closeOwned, identity, dispose };
+}
+
+// Called only through Native's dedicated, account-keyed features-host pipe.
+export function createRhinoNativeMcpHandler(create = createRhinoNativeMcp) {
+  const sessions = new Map();
+  return (request, context) => dispatchRhinoNativeMcp(sessions, create, request, context);
+}
+export const handleRhinoNativeMcp = createRhinoNativeMcpHandler();
+
+async function dispatchRhinoNativeMcp(sessions, create, request, context) {
+  const { sessionKey, action } = request;
+  if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
+  const key = `${context.directory}\0${context.conversationKey}\0${sessionKey}`;
+  let entry = sessions.get(key);
+  const reply = value => boundRhinoNativeReply({ sessionKey, ...value });
+  try {
+    if (action === 'create') {
+      const config = { mode: request.mode, routerPath: request.routerPath, rhinoExePath: request.rhinoExePath, home: request.home, workingDirectory: request.workingDirectory, version: request.version ?? '9' };
+      const fingerprint = digest(canonical(config));
+      if (entry && entry.fingerprint !== fingerprint) return reply(failure('RHINO_MCP_SESSION_ID_CONFLICT', 'A Rhino session cannot silently change its router or scope.'));
+      if (!entry) {
+        if (sessions.size >= 32) return reply(failure('RHINO_MCP_SESSION_LIMIT', 'Too many native Rhino sessions are open.'));
+        entry = { fingerprint, pending: create({ ...config, signal: context.signal }), active: new Set() };
+        sessions.set(key, entry);
+        try { entry.api = await entry.pending; } catch (error) { sessions.delete(key); throw error; }
+      }
+      const api = await entry.pending;
+      if (entry.closing) return reply(failure('RHINO_MCP_SESSION_CLOSING', 'The Rhino router is closing.'));
+      return reply(api.info());
+    }
+    if (!entry) return reply(failure('RHINO_MCP_SESSION_NOT_FOUND', 'The trusted Rhino session has not been created.'));
+    const api = await entry.pending;
+    if (entry.closing) {
+      if (action === 'dispose') return reply(await entry.closing);
+      return reply(failure('RHINO_MCP_SESSION_CLOSING', 'The Rhino router is closing.'));
+    }
+    if (action === 'dispose') {
+      entry.closing = (async () => {
+        await Promise.allSettled([...entry.active]);
+        const result = await api.dispose(context.signal);
+        if (result.outcome === 'completed' && sessions.get(key) === entry) sessions.delete(key);
+        return result;
+      })();
+      try { return reply(await entry.closing); } finally { entry.closing = undefined; }
+    }
+    const args = action === 'call' ? [{ operationId: request.operationId, target: request.target, name: request.name, args: request.args }, context.signal]
+      : action === 'spawnDraft' ? [request.operationId, context.signal]
+      : ['closeOwned', 'checkpoint', 'exportModel'].includes(action) ? [request.target, request.operationId, context.signal]
+      : action === 'listSlots' ? [context.signal, { identities: true }]
+      : action === 'bindTarget' ? [request.target, context.signal, request.originSpawn,
+        request.recoverEmptyDraft === true || request.savedEmptyDraft ? sessionKey : undefined, request.savedEmptyDraft]
+      : action === 'identity' ? [request.target, context.signal] : [context.signal];
+    const work = api[action](...args);
+    entry.active.add(work);
+    try { return reply(await work); } finally { entry.active.delete(work); }
+  } catch {
+    // No raw exception/argv/environment/script content crosses the pipe.
+    return reply(failure('RHINO_MCP_OPERATION_REJECTED', 'The Rhino operation could not pass connection, identity or cancellation checks. No target tool was dispatched.'));
+  }
+}

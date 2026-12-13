@@ -213,7 +213,7 @@ export function ChatHomeShortcuts({ onOpenModule, plugins, moduleOrder }: {
         onOpen={() => openLink(rhinoPatterns.url)} onRemove={() => websites.toggle(rhinoPatterns.id)} />}
       <button ref={trigger} type="button" className="chat-home-shortcut-add" popoverTarget={id} aria-haspopup="dialog"
         aria-expanded={open} aria-label="添加或管理快捷入口" title="添加或管理快捷入口">
-        <Plus size={19} aria-hidden="true" />
+        <Plus size={18} aria-hidden="true" />
       </button>
     </nav>
     <div ref={picker} id={id} className="chat-home-plugin-picker" popover="auto" role="dialog" aria-label="添加快捷入口"

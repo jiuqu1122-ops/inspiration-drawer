@@ -5,8 +5,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { prepareChatImageAttachment } from '../attachments/prepareChatImageAttachment';
 import type { AgentCanvasSelectionItem } from '../../agentModel';
 import type { PendingChatAttachment } from '../model/chatTypes';
-import { isInlineChatAttachmentText, readableChatAttachmentName } from '../attachments/chatAttachmentPages';
 import { getChatLocalFileExtension } from '../attachments/chatLocalFileAttachments';
+import { prepareFileAttachment } from '../attachments/chatFileImage';
 import { createChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
 import { useCanvasChatVisibility } from '../runtime/canvasChatVisibility';
 import {
@@ -22,7 +22,7 @@ import { useAutomationConversation, useDrawerAutomationRunner } from '../../draw
 import { getWorkflowChatBinding, saveWorkflowChatBinding } from '../storage/workflowChatStorage';
 import type { WorkflowResultCardData } from '../../agentModel';
 import { createCanvasWorkflowSnapshot, workflowSnapshotHash } from '../attachments/chatWorkflowAttachments';
-import { assertRhinoResultTarget, getRhinoTools, prepareCanvasRhinoTurn, useRhinoBridge, withRhinoTools } from '../../rhino/useRhinoBridge';
+import { assertRhinoResultTarget, getRhinoTools, prepareCanvasRhinoTurn, shouldForkRhinoTarget, useRhinoBridge, withRhinoTools } from '../../rhino/useRhinoBridge';
 
 export type ChatHostProps = Omit<ChatViewProps, 'runtime'> & {
   visible: boolean;
@@ -46,23 +46,9 @@ export type ChatHostProps = Omit<ChatViewProps, 'runtime'> & {
   resolveRhinoSelectedItems?: () => AgentCanvasSelectionItem[];
 };
 
-async function prepareFileAttachment(attachment: PendingChatAttachment): Promise<PendingChatAttachment> {
-  if (!readableChatAttachmentName(attachment)) return attachment;
-  const stored = await invoke<{ path: string; reference: { attachmentId: string; name: string; bytes: number } } | null>(
-    'desktop_harness_store_chat_attachment', { path: attachment.path },
-  );
-  const path = stored?.path ?? attachment.path;
-  const fileMetadata = () => invoke<Record<string, unknown>>('chat_file_attachment_metadata', { path });
-  const metadata = isInlineChatAttachmentText(path)
-    ? await invoke<Record<string, unknown>>('chat_read_text_attachment', { path }).catch(fileMetadata)
-    : await fileMetadata();
-  const prior = attachment.metadataJson ? JSON.parse(attachment.metadataJson) as Record<string, unknown> : {};
-  return { ...attachment, path, metadataJson: JSON.stringify({ ...prior, ...metadata, ...(stored && { dshFile: stored.reference }) }) };
-}
-
 const prepareChatAttachment = async (attachment: PendingChatAttachment) => {
   const jsonFile = attachment.type === 'file' && getChatLocalFileExtension(attachment.path) === 'json';
-  if (attachment.type === 'file' && !jsonFile) return prepareFileAttachment(attachment);
+  if (['file', 'video', 'audio'].includes(attachment.type) && !jsonFile) return prepareFileAttachment(attachment);
   if (attachment.type === 'workflow' || jsonFile) {
     const source = attachment.path.trim();
     if (!source || /^workflow:\/\//i.test(source)) return attachment;
@@ -182,6 +168,7 @@ export function ChatHost({
     conversationScope: inCanvas ? 'canvas' : 'desktop',
     getActiveCanvasId,
     prepareCanvasRhinoTurn: (conversationId, text, continuation) => prepareCanvasRhinoTurn(conversationId, canvasId, text, continuation),
+    shouldForkRhinoTarget: (conversationId, text) => shouldForkRhinoTarget(conversationId, canvasId, text),
   });
   useDrawerAutomationRunner(!inCanvas && !runtime.loading && model.trim() && account ? account.email || 'wallet' : null, runtime.executeAutomationRun);
   const automationSelection = useAutomationConversation();

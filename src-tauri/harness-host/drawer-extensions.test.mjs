@@ -19,8 +19,8 @@ test('installed extension exposes only declared draft slots and grants callbacks
   const registry = createDrawerExtensions(profile);
   assert.equal((await registry.installed(ctx))[0].callbackEnabled, false);
   assert.deepEqual(summarizeDrawerExtension(parseDrawerExtension(drawer), true).nativeEntries.map(row => row.location), ['工作区右栏', '聊天输入区', '添加与命令菜单']);
-  assert.throws(() => parseDrawerExtension({ ...drawer, entries: [{ ...drawer.entries[0], code: 'script' }] }), /只接受/);
-  assert.throws(() => parseDrawerExtension({ ...drawer, entries: [drawer.entries[0], drawer.entries[0]] }), /只接受/);
+  assert.throws(() => parseDrawerExtension({ ...drawer, entries: [{ ...drawer.entries[0], code: 'script' }] }), /原生界面入口/);
+  assert.throws(() => parseDrawerExtension({ ...drawer, entries: [drawer.entries[0], drawer.entries[0]] }), /原生界面入口/);
   for (const file of ['../outside.gif', 'assets/../../outside.gif', 'C:/outside.gif', 'https://outside.test/idle.gif', '/idle.gif', 'asset.svg']) {
     assert.throws(() => parseDrawerExtension({ version: 1, desktopPet: { label: '桌宠', idle: { file } } }), /桌宠/);
   }

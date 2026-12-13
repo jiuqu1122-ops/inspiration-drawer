@@ -1,7 +1,24 @@
-import { acceptsCurrentRhinoResult, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection } from './rhinoRequestIntent';
+import { acceptsCurrentRhinoResult, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection, selectedRhinoDocumentName, selectsOpenRhinoDocument } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
+
+it.each(['用Rhino建模一个壳','继续修改这个模型','不要修改当前 Rhino 文档，在独立草稿里做','别修改当前 Rhino 文档','别使用名为“原模型”的 Rhino 文档',
+  '根据图片建模\n\n[Rhino 只读上下文]\n在当前 Rhino 文档建模'])('keeps ordinary or negated requests independent: %s',text=>{
+  expect(selectsOpenRhinoDocument(text)).toBe(false);
+});
+it.each([
+  ['在已打开的名为“鼠标.3dm”的 Rhino 文档中建模','鼠标.3dm'],
+  ['Use the open Rhino document named "Housing" to build a cover','Housing'],
+])('extracts only an explicitly selected quoted document name: %s',(text,name)=>{
+  expect(selectedRhinoDocumentName(text)).toBe(name);expect(selectsOpenRhinoDocument(text)).toBe(true);
+});
+it('does not turn an export path or a negated named target into live document selection',()=>{
+  expect(selectedRhinoDocumentName('导出文件到 "D:/results/Housing.3dm"')).toBeUndefined();
+  expect(selectedRhinoDocumentName('不要使用名为“旧模型”的 Rhino 文档')).toBeUndefined();
+  expect(selectedRhinoDocumentName('使用名为“D:/models/Housing.3dm”的 Rhino 文档')).toBeUndefined();
+  expect(selectsOpenRhinoDocument('使用已打开名为“D:/a”的Rhino文档')).toBe(false);
+});
 
 it('routes an explicit local Rhino build or reference inspection according to the requested action', () => {
   const build = '请用本机 Rhino 9 后台建一个毫米单位的工装定位座。';

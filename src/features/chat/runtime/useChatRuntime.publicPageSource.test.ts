@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
 import { getChatRetryAction } from './chatRetryPolicy';
 import { createDshTestTransport } from './testSupport/dshTestTransport';
+import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { useChatRuntime, type UseChatRuntimeOptions } from './useChatRuntime';
 
 const ipc = vi.hoisted(() => vi.fn());
@@ -37,6 +38,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
   vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
   const transport = createDshTestTransport({ forward: request => (request.requestId.startsWith('chat-intent-') ? route : model)(request), fallback: async (command, args) => {
+    const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
     if (command === 'chat_read_public_page_source') return read(args);
     if (command === 'chat_upsert_message') { const row = structuredClone(args.message); messages.set(row.id, row); return row; }
     if (command === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
@@ -64,7 +66,8 @@ describe('desktop public page source: real send path with offline IPC', () => {
     expect(read).not.toHaveBeenCalled();
     expect(route).not.toHaveBeenCalled();
     expect(model).toHaveBeenCalledOnce();
-    expect(model.mock.calls[0][0].messages[0].content).toContain('先在内部结合用户当前整条消息');
+    expect(model.mock.calls[0][0].messages[0].content).not.toContain('先在内部结合用户当前整条消息');
+    expect(JSON.stringify(model.mock.calls[0][0].messages)).toContain('dsh-theme-holo 1.0.10');
     expect(model.mock.calls[0][0].tools).toEqual(expect.arrayContaining([
       expect.objectContaining({ function: expect.objectContaining({ name: 'web_search' }) }),
       expect.objectContaining({ function: expect.objectContaining({ name: 'create_dsh_plugin' }) }),
@@ -121,16 +124,19 @@ describe('desktop public page source: real send path with offline IPC', () => {
     expect(chat.getConversationState().conversations[0].id).toBe(first.id);
   });
 
-  it('preserves an unconfirmed channel result until a new request is explicitly approved', async () => {
+  it('waits for the user to regenerate an unconfirmed channel result and sends only once without another prompt', async () => {
     const chat = setup();
     model.mockRejectedValueOnce(Error('UPSTREAM_RESULT_UNKNOWN: 渠道可能已受理本次请求'));
     await chat.sendMessage('看一下配色');
     expect(assistant()).toMatchObject({ status: 'error', content: expect.stringContaining('渠道可能已接单') });
-    expect(getChatRetryAction(assistant(), true)).toEqual({ kind: 'regenerate', confirmation: 'upstream' });
-    const rejectRetry = vi.fn(async () => false);
-    expect(await chat.retryLast(assistant().id, rejectRetry)).toBe(false);
-    expect(rejectRetry).toHaveBeenCalledWith('upstream');
+    expect(assistant().content).toContain('本次模型请求未结算积分；此前已完成请求的费用见下方');
+    expect(assistant().content).not.toContain('本次未扣积分');
     expect(model).toHaveBeenCalledOnce();
+    expect(getChatRetryAction(assistant(), true)).toEqual({ kind: 'regenerate' });
+    const prompt = vi.fn(async () => false);
+    expect(await chat.retryLast(assistant().id, prompt)).toBe(true);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(model).toHaveBeenCalledTimes(2);
   });
 
   it('URL → 内嵌研究 → 查源码: only the latter two read; old control failure stays on its own message', async () => {

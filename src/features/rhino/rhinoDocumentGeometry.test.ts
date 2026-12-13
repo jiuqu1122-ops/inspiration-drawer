@@ -1,4 +1,5 @@
 import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError } from './rhinoScriptPreflight';
+import { nativePythonFailure, STAGE_FAILURE_MARK } from './rhinoErrorDiagnostic';
 import {describe,expect,it,vi} from 'vitest';
 import {compareDocumentGeometrySnapshots,hasExplicitRhinoGeometryMutation,RhinoDocumentGeometryWriteError,isRhinoDocumentGeometryWrite,parseDocumentGeometrySnapshot,runWithDocumentGeometryVerification,type DocumentGeometrySnapshot,SNAPSHOT_DOCUMENT_GEOMETRY_TOOL} from './rhinoDocumentGeometry';
 const object=(id:string,overrides:Record<string,unknown>={})=>({id,type:'Brep',valid:true,isValid:true,isBrep:true,isSolid:true,solidOrientation:'Outward',faceCount:6,loopCount:6,edgeCount:12,min:[0,0,0],max:[10,10,10],volume:600,fingerprint:'box-10',...overrides});
@@ -50,6 +51,36 @@ describe('ordinary Rhino document geometry inspection',()=>{
 
 
 describe('failed geometry write inspection, never replay', () => {
+ it.each(['KeyError','ImportError','ModuleNotFoundError','System.InvalidOperationException','System.ArgumentException','System.ArithmeticException'])(
+ 'inspects a completed native %s once, preserving both earlier and partial writes',async type=>{
+  for(const changed of [false,true]){
+   const earlier=object('earlier-success');
+   const snapshots=vi.fn().mockResolvedValueOnce(snapshot([earlier])).mockResolvedValueOnce(snapshot(changed?[earlier,object('partial')]:[earlier]));
+   const diagnostic=nativePythonFailure([{type:'text',text:JSON.stringify({stdout:'private script output',
+    stderr:'Traceback (most recent call last):\n  File "<drawer-user-script>", line 7, in build_part\n'+type+': private detail'})}],true)!;
+   const failure=new RhinoNativeMcpToolError(diagnostic),write=vi.fn(async()=>{throw failure});
+   const error=await runWithDocumentGeometryVerification({snapshot:snapshots,write,inspectFailure:isConfirmedRhinoScriptFailure}).catch(error=>error);
+   expect(error).toBeInstanceOf(RhinoDocumentGeometryWriteError);
+   expect(error.originalError).toBe(failure);
+   expect(error.geometryVerification).toMatchObject({writeFailed:true,documentWriteWasDispatched:true,documentChanged:changed,
+    status:changed?'passed':'no_geometry_change',deletedCount:0,unchangedCount:1,addedCount:changed?1:0});
+   expect(error.geometryVerification.instruction).toContain('not proof of zero side effects');
+   expect(error.geometryVerification.instruction).toContain('never automatically replay');
+   expect(diagnostic).not.toMatch(/private script output|private detail/);
+   expect(write).toHaveBeenCalledOnce();expect(snapshots).toHaveBeenCalledTimes(2);
+  }
+ });
+ it.each(['{"error":"Failed","message":""}','TimeoutException: expired','IPC_RESPONSE_LOST: disconnected',
+  'RHINO_NATIVE_OUTCOME_UNCONFIRMED: no receipt'])(
+ 'does not read back or replay an uncertain native write: %s',async message=>{
+  const marker=STAGE_FAILURE_MARK+JSON.stringify({type:'KeyError',line:7});
+  const content=message.startsWith('{')?[{type:'text',text:message}]
+   :[{type:'text',text:JSON.stringify({stdout:marker,stderr:message})}];
+  const failure=new RhinoNativeMcpToolError(nativePythonFailure(content,true)!);
+  const snapshots=vi.fn(async()=>snapshot([object('earlier-success')])),write=vi.fn(async()=>{throw failure});
+  await expect(runWithDocumentGeometryVerification({snapshot:snapshots,write,inspectFailure:isConfirmedRhinoScriptFailure})).rejects.toBe(failure);
+  expect(write).toHaveBeenCalledOnce();expect(snapshots).toHaveBeenCalledOnce();
+ });
  it.each([true,false])('records whether a settled script failure changed geometry: %s', async changed => {
   const snapshots=vi.fn().mockResolvedValueOnce(snapshot([])).mockResolvedValueOnce(snapshot(changed?[object('partial')]:[]));
   const write=vi.fn(async()=>{throw new Error('confirmed synthetic TypeError')});

@@ -12,7 +12,7 @@ const modes = ['files', 'text', 'read', 'list'];
 class ProjectError extends Error {}
 const unsafe = () => new ProjectError('仅允许绑定项目内的普通文件或目录；不跟随链接、重解析点或设备路径。');
 const unavailable = () => new ProjectError('无法安全读取该项目项（不存在、无权限、文件已变化或不是普通文件）。');
-const missingSearchEngine = () => new ProjectError('请核对搜索运行组件：@deepseek-ai/dsh-tool-fs-search@0.2.3-alpha.2、@deepseek-ai/dsh-util-ripgrep@0.2.3-alpha.2、@vscode/ripgrep@1.18.0 及 @vscode/ripgrep-win32-x64@1.18.0。');
+const missingSearchEngine = () => new ProjectError('请核对搜索运行组件：@deepseek-ai/dsh-tool-fs-search@0.2.3-alpha.4、@deepseek-ai/dsh-util-ripgrep@0.2.3-alpha.4、@vscode/ripgrep@1.18.0 及 @vscode/ripgrep-win32-x64@1.18.0。');
 const ignored = part => part.startsWith('.') || excluded.has(part.toLowerCase());
 const validPart = part => part && part.length <= 255 && part.isWellFormed() && !/[\\/:*?"<>|\x00-\x1f\x7f]/u.test(part)
   && !/[. ]$/u.test(part) && !reserved.test(part);

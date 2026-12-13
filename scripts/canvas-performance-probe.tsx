@@ -32,6 +32,9 @@ const renderDurations: number[] = [];
 const frameDurations: number[] = [];
 const actionCalls: number[] = [];
 const base = {
+  // This benchmark checks HTMLImageElement identity across 240 DOM nodes.
+  // The separate canvas-snapshot-probe exercises rasterized tiles.
+  canvasSnapshotMode: false,
   canvasAgent: { settings: { apiProvider: 'openai-compatible', apiCredentialSource: 'local' } },
   canvasAiCloudImageModels: null, canvasAiCredentialSource: 'local', canvasAiProvider: 'openai-compatible',
   canvasAiExpandedOutputNodeIds: new Set(), canvasAiPromptEditingId: null,
@@ -179,4 +182,6 @@ function Probe() {
       </div>
     </div></>;
 }
-createRoot(document.getElementById('root')!).render(<Probe/>);
+createRoot(document.getElementById('root')!, {
+  onCaughtError: error => { if (errors.length < 3) errors.push(String(error)); },
+}).render(<Probe/>);

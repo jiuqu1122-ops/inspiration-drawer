@@ -160,14 +160,23 @@ internal static partial class BackgroundRhinoModel
                     throw new InvalidOperationException("The parts did not join into one solid. Check the mating surfaces.");
                 if (op is not ("union" or "difference") && targets.Length > 1)
                     throw new ArgumentException("A new construction may replace only one existing part.");
+                var candidateIndex = 0;
                 foreach (var shape in shapes)
                 {
+                    candidateIndex++;
                     if (shape == null || !shape.IsValid || !shape.IsSolid)
                         throw new InvalidOperationException("The operation did not produce a valid closed solid. Correct its profiles or intersections.");
+                    var originalOrientation = shape.SolidOrientation;
                     if (shape.SolidOrientation == BrepSolidOrientation.Inward) shape.Flip();
                     using var mass = VolumeMassProperties.Compute(shape);
                     if (shape.SolidOrientation != BrepSolidOrientation.Outward || mass == null || !double.IsFinite(mass.Volume) || mass.Volume <= Tolerance * Tolerance * Tolerance)
-                        throw new InvalidOperationException("The solid has invalid orientation or volume.");
+                    {
+                        var reason = shape.SolidOrientation != BrepSolidOrientation.Outward ? "orientation_not_outward"
+                            : mass == null ? "volume_unavailable" : !double.IsFinite(mass.Volume) ? "volume_not_finite" : "volume_below_minimum";
+                        var volume = mass == null ? "unavailable" : mass.Volume.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+                        throw new InvalidOperationException(FormattableString.Invariant(
+                            $"The solid has invalid orientation or volume. Operation={op}; candidate={candidateIndex}/{shapes.Length}; reason={reason}; originalOrientation={originalOrientation}; orientation={shape.SolidOrientation}; volumeMm3={volume}; minimumVolumeMm3={Tolerance * Tolerance * Tolerance:G17}; toleranceMm={Tolerance:G17}; Rhino={RhinoApp.Version}. The failed candidate was not saved; the previous checkpoint is preserved."));
+                    }
                 }
                 if (op == "difference")
                 {

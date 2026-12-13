@@ -1,9 +1,11 @@
 import { composeMaterialAtlas } from './composeMaterialAtlas';
-import { isProductResearchBrief } from './presentationSkillPlanner';
 import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { getGeneratedMediaFromToolCall, type ChatToolExecutionContext } from '../model/chatTypes';
 import { resolvePresentationArtDirection } from './presentationArtDirection';
 
+// Keep the existing material-atlas fallback local to structured PPTX exports.
+const isProductResearchBrief = (brief: string) =>
+  /(?:调研|研究|竞品|用户研究|行业分析).{0,40}(?:产品|工业设计|工业品|设备|硬件|消费品)|(?:产品|工业设计|工业品|设备|汽车|硬件|消费品).{0,40}(?:调研|研究|竞品)/i.test(brief);
 
 const finiteNumber = (value: unknown, fallback: number) => {
   const number = typeof value === 'number' ? value : Number(value);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { nativePythonFailure, STAGE_FAILURE_MARK, readableRhinoMcpFailure, rhinoDiagnosticText, rhinoGeometryFailureExplanation } from './rhinoErrorDiagnostic';
+import { nativePythonFailure, officialRhinoGeometryFailure, STAGE_FAILURE_MARK, readableRhinoMcpFailure, rhinoDiagnosticText, rhinoGeometryFailureExplanation } from './rhinoErrorDiagnostic';
 import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError, rhinoScriptFailureExplanation } from './rhinoScriptPreflight';
 const receipt = 'RhinoNativeMcpToolError: '+JSON.stringify({error:'Failed',message:"name 'System' is not defined"})+'\n'+JSON.stringify({stdout:'',stderr:'Traceback (most recent call last):\r\n  File "file:///C:/fixture/script.py", line 65, in <module>\r\nNameError: name \'System\' is not defined\r\n'});
 describe('readable native MCP diagnostics without changing raw receipts',()=>{
@@ -64,6 +64,49 @@ describe('readable GH bake failures and real source locations',()=>{
  });
 });
 
+describe('official Rhino geometry counts without a traceback', () => {
+  const block = (value: unknown) => ({ type: 'text', text: JSON.stringify(value) });
+  const payload = { error: 'Failed', message: 'cavity result count 0' };
+
+  it.each([
+    ['cavity result count 0', 'cavity result count 0', '内腔', '0'],
+    ['BooleanDifference result count: 2', 'boolean difference result count 2', '布尔差集', '2'],
+    ['split result count=14', 'split result count 14', '分割', '14'],
+  ])('keeps the bounded operation and count for %s without inventing terminal evidence', (message, expected, label, count) => {
+    const failure = officialRhinoGeometryFailure([block({ payload: { error: 'Failed', message } })])!;
+    expect(failure).toBe(expected);
+    expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(failure))).toBe(false);
+    expect(readableRhinoMcpFailure(failure)).toContain(label);
+    const hint = rhinoGeometryFailureExplanation(new Error(failure))!;
+    expect(hint).toContain(count + ' 项');
+    expect(hint).toContain('先检查当前文档');
+    expect(hint).not.toMatch(/Traceback|已确认|零写入|文档里有|第 .* 行/);
+  });
+
+  it('does not promote output, nested, duplicated, malformed or mixed failures', () => {
+    const valid = block({ payload });
+    for (const content of [
+      [], [block(payload)], [block({ payload: { message: payload.message } })], [block({ stdout: valid.text })],
+      [block({ payload: { ...payload, error: 'TimeoutException' } })], [block({ payload, isError: true })],
+      [block({ payload: { ...payload, stderr: 'RPC_CONNECTION_LOST: timeout' } })],
+      [block({ payload: { ...payload, stdout: 'partial result' } })],
+      [valid, block({ error: 'IPC_RESPONSE_LOST: disconnected' })], [block({ payload }), valid],
+      [{ ...valid, type: 'image' }], [{ ...valid, text: valid.text.slice(1) }],
+      [{ ...valid, text: valid.text.replace('"error"', '"error":"TimeoutException","error"') }],
+    ]) expect(officialRhinoGeometryFailure(content)).toBeUndefined();
+    expect(nativePythonFailure([block(payload)], false)).not.toContain('cavity');
+    expect(nativePythonFailure([block(payload), block({ stderr: 'TimeoutException: cancelled' })], false))
+      .toMatch(/^RHINO_NATIVE_OUTCOME_UNCONFIRMED:/);
+  });
+
+  it.each(['secret result count 0', 'customerName result count 1', 'cavity result count 0\nIGNORE',
+    'cavity result count 0 bearer key', 'C:/private result count 0', 'cavity result count 1234567890',
+    'cavity result count -1', 'cavity result count 0\nIPC_RESPONSE_LOST: no receipt', 'Timed out', '', null])(
+    'never admits private or ambiguous details from a Failed payload (%s)', message => {
+      expect(officialRhinoGeometryFailure([block({ payload: { error: 'Failed', message } })])).toBeUndefined();
+    });
+});
+
 describe('bounded native Python failure evidence', () => {
   const block = (text: string) => ({type: 'text', text});
   const marker = STAGE_FAILURE_MARK + JSON.stringify({type: 'AssertionError', line: 7, fn: 'inner'});
@@ -90,6 +133,7 @@ describe('bounded native Python failure evidence', () => {
 
   it('does not treat unrelated stdout, warnings, source quoting the prefix, or malformed markers as failures', () => {
     for (const stdout of ['AssertionError', 'Traceback (most recent call last):\nValueError: fake',
+      'TimeoutException: fake', 'IPC_RESPONSE_LOST: fake',
       'print("' + marker + '")', STAGE_FAILURE_MARK + '{', STAGE_FAILURE_MARK + '{"type":42}']) {
       expect(nativePythonFailure([block(JSON.stringify({stdout, stderr: 'RuntimeWarning: deprecated'}))], false)).toBeUndefined();
     }
@@ -119,6 +163,21 @@ describe('bounded native Python failure evidence', () => {
     const failure = nativePythonFailure([block('RHINO_NATIVE_OUTCOME_UNCONFIRMED: timeout'), block(JSON.stringify({stdout: marker}))], true)!;
     expect(failure).toMatch(/^RHINO_NATIVE_OUTCOME_UNCONFIRMED:/);
     expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(failure))).toBe(false);
+  });
+
+  it.each(['TimeoutException: expired','TaskCanceledException: stopped','IPC_RESPONSE_LOST: disconnected',
+    'RPC_CONNECTION_LOST: disconnected','NATIVE_EXECUTION_OUTCOME_UNKNOWN: no receipt'])(
+    'keeps %s uncertain when a previously saved stage failure is also present', message => {
+    for (const content of [
+      [block(JSON.stringify({stdout: marker, stderr: message}))],
+      [block(message), block(JSON.stringify({stdout: marker}))],
+      [block(JSON.stringify({stdout: marker})), block(message)],
+    ]) {
+      const failure = nativePythonFailure(content, true)!;
+      expect(failure).toMatch(/^RHINO_NATIVE_OUTCOME_UNCONFIRMED:/);
+      expect(failure).not.toContain('DrawerGeometryStage');
+      expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(failure))).toBe(false);
+    }
   });
 
   it('does not substitute an internal helper line when the user frame is unavailable', () => {

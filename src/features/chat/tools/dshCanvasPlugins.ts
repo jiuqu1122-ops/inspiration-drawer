@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 
 const bundledPlugins = [
-  { id: 'dsh-office', name: 'DeepSeek Office', version: '0.2.3-alpha.2', needsProjectFolder: true },
+  { id: 'dsh-office', name: 'DeepSeek Office', version: '0.2.3-alpha.4', needsProjectFolder: true },
 ] as const;
 
 const key = (canvasId: string) => `drawer_canvas_dsh_plugins_v1:${canvasId}`;

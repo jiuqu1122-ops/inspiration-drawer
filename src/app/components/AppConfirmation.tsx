@@ -1,4 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { CircleHelp, X } from 'lucide-react';
 import '../../features/chat/components/chatToolApproval.css';
 import './appConfirmation.css';
 
@@ -35,9 +36,11 @@ export function confirm(message: string, options: Options = {}): Promise<boolean
 
 function Confirmation({ request }: { request: Request }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
+    cancel.current?.focus();
     return () => dialog?.close();
   }, [request]);
   const settle = (accepted: boolean) => {
@@ -50,12 +53,17 @@ function Confirmation({ request }: { request: Request }) {
   return <dialog className="app-confirmation" ref={ref} aria-labelledby="app-confirm-title" aria-describedby="app-confirm-message"
     onCancel={event => { event.preventDefault(); settle(false); }}>
     <section className="chat-approval">
+      <div className="chat-prompt__header">
+        <span><CircleHelp size={14} aria-hidden="true" />确认</span>
+        <button type="button" className="chat-prompt__close" aria-label="关闭并取消"
+          onClick={() => settle(false)}><X size={16} aria-hidden="true" /></button>
+      </div>
       <div className="chat-approval__copy">
         <h2 id="app-confirm-title">{options.title || '确认操作'}</h2>
         <p id="app-confirm-message">{message}</p>
       </div>
       <div className="chat-approval__actions">
-        <button type="button" autoFocus onClick={() => settle(false)}>{options.cancelLabel || '取消'}</button>
+        <button ref={cancel} type="button" autoFocus onClick={() => settle(false)}>{options.cancelLabel || '取消'}</button>
         <button type="button" className="chat-approval__allow" onClick={() => settle(true)}>{options.okLabel || '确认'}</button>
       </div>
     </section>
