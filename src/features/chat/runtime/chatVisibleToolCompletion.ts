@@ -30,6 +30,8 @@ export type ChatDeliveryContext = {
   documentGoal?: DocumentGoal;
   /** Each format needs a current file receipt, e.g. ['pdf', 'docx']. */
   requiredFileFormats?: readonly string[];
+  /** An existing source is an input, not a second output. */
+  convertingExisting?: boolean;
 };
 
 const exampleRequest = /(?:给我|提供|展示).{0,24}(?:的示例|的例子|的教程)[。！？!?\s]*$|^(?:show|give) me an example of\b/i;
@@ -180,10 +182,10 @@ export const summarizeCompletedVisibleToolCalls = (
   let missingDocument = false;
   let missingFile = false;
   if (terminal && (request || (!userText.trim() && hasGoal)) && checkRequest) {
-    const goal = context.documentGoal ?? resolveDocumentGoal(request, [], '', '');
+    const goal = context.convertingExisting ? undefined : context.documentGoal ?? resolveDocumentGoal(request, [], '', '');
     missingDocument = !!goal && !illustratedFileWasWritten(receiptedCalls, goal);
     const required = new Set(context.requiredFileFormats?.map(f => f.trim().toLowerCase().replace(/^\./, '')).filter(Boolean));
-    if (context.presentationText || isChatPresentationRequest(request)) required.add('pptx');
+    if (!context.convertingExisting && (context.presentationText || isChatPresentationRequest(request))) required.add('pptx');
     const prototype = resolvePrototypeDelivery(request);
     if (prototype) required.add(prototype.format);
     const operands = outputOperands(request);

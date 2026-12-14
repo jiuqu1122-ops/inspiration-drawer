@@ -72,16 +72,90 @@ body,
   visibility: hidden !important;
 }
 
-.canvas-selection-outline { border: 1px solid color-mix(in srgb, var(--foreground, #353538) 56%, transparent); }
-.canvas-selection-grip {
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border: 1px solid color-mix(in srgb, var(--foreground, #353538) 70%, transparent);
-  border-radius: 50%;
-  background: var(--surface, #fff);
+/* Selection geometry stays in canvas space. Only the visible controls compensate for zoom. */
+[data-canvas-surface] {
+  --canvas-selection: #477fec;
+  --canvas-output: #0798a8;
+  --canvas-handle-face: #fff;
 }
-[data-resize-corner]:hover .canvas-selection-grip { background: var(--foreground, #353538); }
+.dark [data-canvas-surface] {
+  --canvas-selection: #83afff;
+  --canvas-output: #53d6dc;
+  --canvas-handle-face: #23252b;
+}
+.canvas-selection-outline {
+  --frame-stroke: calc(1.25 * var(--selection-unit));
+  --frame-inset: calc(var(--selection-padding) - var(--frame-gap));
+  --frame-radius: calc(var(--selection-radius) + var(--frame-gap));
+}
+/* Keep the outline below active ports without trapping its grips in the same stacking context. */
+.canvas-selection-outline::before {
+  content: '';
+  position: absolute;
+  z-index: 3;
+  inset: calc(var(--frame-inset) + var(--frame-stroke) / 2);
+  border-radius: calc(var(--frame-radius) - var(--frame-stroke) / 2);
+  box-shadow: 0 0 0 var(--frame-stroke) var(--canvas-selection);
+}
+.canvas-selection-outline [data-resize-corner] {
+  /* Keep the 32px target mostly outside the card, with its grip on the 45° arc. */
+  --outward: 10;
+  z-index: 60;
+  margin: calc(var(--frame-inset) + 0.2929 * var(--frame-radius) - var(--outward) * var(--selection-unit));
+}
+.canvas-selection-outline [data-resize-corner^="n"] { padding-top: calc(2px * var(--outward)); }
+.canvas-selection-outline [data-resize-corner^="s"] { padding-bottom: calc(2px * var(--outward)); }
+.canvas-selection-outline [data-resize-corner$="w"] { padding-left: calc(2px * var(--outward)); }
+.canvas-selection-outline [data-resize-corner$="e"] { padding-right: calc(2px * var(--outward)); }
+.canvas-selection-grip {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 2.5px;
+  background: var(--canvas-handle-face);
+  box-shadow: 0 0 0 1.5px var(--canvas-selection), 0 1px 4px rgb(15 23 42 / 16%);
+  transition: scale 120ms, background-color 120ms;
+}
+[data-resize-corner]:is(:hover, :active, :focus-visible) .canvas-selection-grip {
+  scale: 1.15;
+  background: var(--canvas-selection);
+}
+
+/* Passive ports yield to selected cards (2). A drop target must win over the source while wiring. */
+.canvas-port {
+  --port-color: var(--canvas-selection);
+  z-index: 1;
+  cursor: crosshair;
+}
+.canvas-port[data-port-selected] { z-index: 4; }
+.canvas-port[data-drop-ready] { z-index: 61; } /* Above resize grips only while dragging a link. */
+.canvas-port[data-canvas-connection-handle-side="source"] { --port-color: var(--canvas-output); }
+.canvas-port__socket {
+  display: grid;
+  place-items: center;
+  flex: none;
+  pointer-events: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--canvas-handle-face);
+  box-shadow: inset 0 0 0 2px var(--port-color), 0 0 0 1.5px var(--canvas-handle-face), 0 2px 5px rgb(15 23 42 / 16%);
+  transition: scale 120ms;
+}
+.canvas-port__socket::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--port-color);
+  scale: 0;
+  transition: scale 120ms;
+}
+.canvas-port:is([data-connected], :hover, :focus-within) .canvas-port__socket::after { scale: 1; }
+.canvas-port:is([data-drop-ready], :hover, :focus-within) .canvas-port__socket {
+  scale: 1.15;
+  outline: 4px solid color-mix(in srgb, var(--port-color) 16%, transparent);
+}
 [data-canvas-selection-pending="true"] [data-canvas-selection-frame="true"] {
   visibility: hidden !important;
 }

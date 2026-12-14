@@ -39,6 +39,16 @@ pub async fn desktop_harness_permission(
     super::desktop_harness_permission(window, app, state, conversation_id, Some(next))
 }
 
+fn check_revoke_ack(ack: &Value) -> Result<(), String> {
+    if ack["result"]["revoked"] == true && ack.get("error").is_none() {
+        return Ok(());
+    }
+    if ack["error"] == "未注册的本地 Harness 操作" {
+        return Err("本地运行组件版本不匹配，工作区和权限未更改。请退出应用后安装完整的最新版本。".into());
+    }
+    Err("无法确认旧命令已停止，工作区和权限未更改。请检查后台任务后重试。".into())
+}
+
 pub(super) async fn revoke(
     state: &AgentRuntimeState,
     conversation: &str,
@@ -69,9 +79,7 @@ pub(super) async fn revoke(
         let ack = timeout(Duration::from_secs(12), reply).await
             .map_err(|_| "等待旧命令停止超时，未切换工作区或权限")?
             .map_err(|_| "无法确认旧命令已停止，未切换工作区或权限")?;
-        if ack["result"]["revoked"] != true || ack.get("error").is_some() {
-            return Err("旧命令停止失败，未切换工作区或权限".to_owned());
-        }
+        check_revoke_ack(&ack)?;
         if !crate::commands::license::cached_cloud_account_key_matches(&account) {
             return Err("钱包账户已切换，未更改工作区或权限".to_owned());
         }
@@ -84,6 +92,21 @@ pub(super) async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_clean_revocation_allows_switching() {
+        assert!(check_revoke_ack(&json!({"result":{"revoked":true}})).is_ok());
+        let incompatible = json!({"error":"未注册的本地 Harness 操作"});
+        assert!(check_revoke_ack(&incompatible).unwrap_err().contains("版本不匹配"));
+        for ack in [
+            json!({}), json!({"result":{"revoked":false}}), json!({"result":{"revoked":"true"}}),
+            json!({"result":{"revoked":true},"error":"private details"}),
+        ] {
+            let error = check_revoke_ack(&ack).unwrap_err();
+            assert!(error.contains("未更改"));
+            assert!(!error.contains("private details"));
+        }
+    }
 
     #[test]
     fn commands_admit_before_revocation_and_reject_stale_replies() {

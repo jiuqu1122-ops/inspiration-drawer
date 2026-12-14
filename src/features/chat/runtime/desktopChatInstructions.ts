@@ -42,7 +42,7 @@ export function withDesktopToolUsage(tool: DshProductToolDefinition): DshProduct
 
 // Keep the small first-round schema useful even when the rest of the catalog is
 // deferred. Use only known names in the scoped catalog, never external descriptions.
-export function desktopTurnTools(tools: readonly DshProductToolDefinition[]) {
+export function desktopTurnTools(tools: readonly DshProductToolDefinition[], includeIndex = true) {
   const names = new Set(tools.map(tool => tool.function.name));
   const discovery = [
     names.has('desktop_control') && 'desktop_control 观察获授权的窗口',
@@ -64,7 +64,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[]) {
     if (name === 'collect_web_images' && names.has('import_attachment')) {
       hints.push('使用 import_attachment 将所选 images 中的 id 作为 attachmentId 导入，按返回的 path 核对图中对象。使用时保留 pageUrl 并注明出处，交付前核对实际展示效果。');
     }
-    if (name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
+    if (includeIndex && name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
     const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'local_project' && Array.isArray(operation) && operation.includes('run')) {
       hints.push('制作成品时按用户要求的范围验证实际使用流程，覆盖关键状态和容易失败的边界。能安全修复的已知问题，修复后复测。构建成功只说明构建通过。');

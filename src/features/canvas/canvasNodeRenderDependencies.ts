@@ -33,6 +33,9 @@ export const getCanvasNodeRenderDependencies = (scope: Scope, item: CanvasImageI
     ...(item.layerResult?.group ? [scope.canvasSelectedIdsSet.size === 1 && scope.canvasSelectedIdsSet.has(item.id)] : []),
     scope.canvasPromptOptimizingId === item.id,
     scope.canvasInputMenuForId === item.id,
+    // Only the source and hovered thumbnail affect the card. Pointer coordinates belong to the overlay.
+    scope.canvasReferenceDragState?.targetId === item.id ? scope.canvasReferenceDragState.inputId : null,
+    scope.canvasReferenceDragState?.targetId === item.id ? scope.canvasReferenceDragState.overInputId : null,
     scope.canvasInputPickTargetId === item.id,
     Boolean(scope.canvasConnectionDraft),
     scope.canvasAiExpandedOutputNodeIds.has(item.id),

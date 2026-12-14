@@ -1,6 +1,9 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { startCanvasReferenceLongPressImpl } from '../controllers/canvasGenerationActions';
+import { getCanvasAgentVisualReferencesForNodeInputsImpl, getCanvasAgentVisualReferencesImpl } from '../../appAgent/inspirationAgentActions';
+import { buildCanvasTextAgentUserContentImpl } from '../../chat/runtime/chatCanvasActions';
 import { CanvasGeneratorControls } from '../../../components/CanvasGeneratorControls';
 import { canvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { CanvasNode } from './CanvasNode';
@@ -168,5 +171,88 @@ describe('image reference capability controls', () => {
     findButton(state.element(), '移除参考图 1')!.props.onClick(event);
     expect(state.scope.disconnectCanvasInput).toHaveBeenCalledExactlyOnceWith('generator', 'reference');
     expect(state.target.inputs).toEqual(['reference', 'text-input']);
+  });
+});
+
+describe('text agent reference order', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function textScenario() {
+    const { scope, target } = scenario({}, { history: true });
+    delete target.ai;
+    target.item.type = 'text';
+    const first = scope.canvasItems[1];
+    const second = { ...first, id: 'second', item: { ...first.item, id: 'second-asset', url: 'https://images.example.test/second.png' } };
+    scope.canvasItems.push(second);
+    scope.canvasItemsById.set(second.id, second);
+    target.inputs = [first.id, 'text-input', second.id];
+    const ref = scope.canvasItemsRef;
+    const current = () => ref.current[0];
+    const button = (index: number) => findButton(CanvasNode({ scope, canvasItem: current(), canvasItemsRef: ref }), `上游产物 ${index}`)!;
+    const undo = vi.fn();
+    const ctx: Parameters<typeof startCanvasReferenceLongPressImpl>[0] = {
+      canReplaceCanvasImageReferenceForTarget: () => false,
+      canvasItemsRef: ref, canvasReferenceLongPressRef: { current: null },
+      canvasReferenceSuppressClickRef: scope.canvasReferenceSuppressClickRef, pushCanvasUndoSnapshot: undo,
+      setCanvasInputMenuForId: vi.fn(), setCanvasReferenceDragState: vi.fn(), setCanvasReferenceReplacement: vi.fn(), showToast: vi.fn(),
+      updateCanvasItemsImmediate: update => (ref.current = update(ref.current)),
+    };
+    scope.startCanvasReferenceLongPress.mockImplementation((event, id, inputId, src, index, rotation) => (
+      startCanvasReferenceLongPressImpl(ctx, event, id, inputId, src, index, rotation)
+    ));
+    vi.useFakeTimers();
+    vi.stubGlobal('window', globalThis);
+    const listeners = new Map<string, (event: unknown) => void>();
+    const over = button(2).props;
+    vi.stubGlobal('document', {
+      body: { style: { cursor: '' } },
+      addEventListener: (key: string, handler: (event: unknown) => void) => listeners.set(key, handler),
+      removeEventListener: (key: string) => listeners.delete(key),
+      elementFromPoint: () => ({ closest: () => ({ dataset: {
+        canvasReferenceTargetId: over['data-canvas-reference-target-id'],
+        canvasReferenceInputId: over['data-canvas-reference-input-id'],
+      } }) }),
+    });
+    const pointer = { button: 0, pointerId: 1, clientX: 5, clientY: 5, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    function drag(delay: number, end = 'pointerup') {
+      button(1).props.onPointerDown(pointer);
+      vi.advanceTimersByTime(delay);
+      listeners.get('pointermove')!({ ...pointer, clientX: 65 });
+      listeners.get(end)!({ ...pointer, type: end });
+      expect(listeners.size).toBe(0);
+    }
+    return { current, ref, undo, drag, button, pointer, scope };
+  }
+
+  it('reorders connections, previews and outgoing images together without replacing or disconnecting a source', () => {
+    const { current, ref, undo, drag, button, pointer, scope } = textScenario();
+    drag(300);
+    expect(current().inputs).toEqual(['text-input', 'second', 'reference']);
+    expect(undo).toHaveBeenCalledExactlyOnceWith('调整参考图顺序');
+    expect(button(1).props['data-canvas-reference-input-id']).toBe('second');
+    const references = getCanvasAgentVisualReferencesForNodeInputsImpl({
+      getCanvasInputItemsForNode: node => (node.inputs || []).map(id => scope.canvasItemsById.get(id)!),
+      getCanvasAgentVisualReferences: node => getCanvasAgentVisualReferencesImpl({}, node),
+    }, current(), ref.current);
+    const content = buildCanvasTextAgentUserContentImpl({}, 'compare', references);
+    expect(Array.isArray(content) && content.flatMap(part => 'image_url' in part ? [part.image_url.url] : []))
+      .toEqual(['https://images.example.test/second.png', 'https://images.example.test/reference.png']);
+    button(1).props.onDoubleClick(pointer);
+    expect(scope.disconnectCanvasInput).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(500);
+    button(1).props.onDoubleClick(pointer);
+    expect(scope.disconnectCanvasInput).toHaveBeenCalledExactlyOnceWith(current().id, 'second');
+    expect(scope.openCanvasReferenceReplaceMenu).not.toHaveBeenCalled();
+  });
+
+  it('ignores a short drag and a cancelled long press', () => {
+    const { current, undo, drag } = textScenario();
+    drag(100);
+    drag(300, 'pointercancel');
+    expect(current().inputs).toEqual(['reference', 'text-input', 'second']);
+    expect(undo).not.toHaveBeenCalled();
   });
 });

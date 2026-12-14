@@ -225,6 +225,23 @@ test('official present rejects wholly unavailable batches and never downgrades c
   assert.deepEqual(partial.files.map(file => file.name), [valid.path]);
 });
 
+test('a later conversion reads the delivered presentation even after the working copy changes', options, async t => {
+  const { root, execute } = await setup(t);
+  const input = 'review.pptx';
+  const original = slides(2);
+  await writeFile(join(root, input), original);
+  const delivery = await execute('present', { files: [{ path: input }] });
+  const source = delivery.files[0].path;
+  await writeFile(join(root, input), 'changed working copy');
+  const result = await execute('document_convert', { input: source, format: 'pdf' }, { round: 1, callId: 'later-conversion' });
+  assert.equal(result.files.length, 1);
+  const pdf = await readFile(result.files[0].path);
+  assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+  assert.equal(createHash('sha256').update(await readFile(source)).digest('hex'),
+    createHash('sha256').update(original).digest('hex'));
+  assert.equal(await readFile(join(root, input), 'utf8'), 'changed working copy');
+});
+
 test('twenty PowerPoint pages are rendered and all eight mixed deliverables are verified', options, async t => {
   const { root, execute } = await setup(t);
   const input = 'review.pptx';
