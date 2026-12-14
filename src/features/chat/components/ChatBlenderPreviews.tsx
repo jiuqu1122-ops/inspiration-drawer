@@ -1,6 +1,7 @@
 import { ChevronRight, Images, ImageOff } from 'lucide-react';
 import { useState } from 'react';
-import type { ChatGeneratedMedia, ChatMessage } from '../model/chatTypes';
+import { isModelFileName } from './chatModelFileLinks';
+import type { ChatGeneratedFile, ChatGeneratedMedia, ChatMessage } from '../model/chatTypes';
 import { publicStageProgress } from '../runtime/chatStageProgress';
 import { generatedMediaSource } from './ChatGeneratedImageCard';
 
@@ -30,6 +31,18 @@ function renderBatches(media: BlenderPreview[]) {
     else batches.set(key, [image]);
   }
   return Array.from(batches.values());
+}
+
+// A verified render log is not proof that a model was delivered. Legacy turns
+// linked a local .blend instead of issuing a file card. Never open that text path.
+export function splitBlenderPreviews(message: ChatMessage, files: ChatGeneratedFile[], media: BlenderPreview[]) {
+  const showModel = media.length > 0 && message.status === 'completed' && (
+    files.some(file => isModelFileName(file.name)) ||
+    (!files.length && /[a-z]:[\\/][^\r\n]*?\.blend\b/i.test(message.content))
+  );
+  if (!showModel) return { model: [], checks: media };
+  const [model, ...older] = renderBatches(media);
+  return { model, checks: older.flat() };
 }
 
 function stageNote(message: ChatMessage) {
@@ -72,19 +85,21 @@ function RenderStrip({ batch, onPreview }: { batch: BlenderPreview[]; onPreview?
   </div>;
 }
 
-export function ChatBlenderPreviews({ message, media, onPreview }: {
+export function ChatBlenderPreviews({ message, media, onPreview, inspection }: {
   message: ChatMessage;
+  inspection?: boolean;
   media: BlenderPreview[];
   onPreview?: PreviewHandler;
 }) {
   const [latest, ...older] = renderBatches(media);
   if (!latest) return null;
-  const note = stageNote(message);
-  return <section className="chat-blender-previews" aria-label="Blender 渲染预览">
+  const note = inspection ? '' : stageNote(message);
+  const title = inspection ? 'Blender 渲染检查' : 'Blender 渲染预览';
+  return <section className="chat-blender-previews" aria-label={title}>
     {note && <p className="chat-blender-previews__note">{note}</p>}
     <div className="chat-blender-previews__heading">
       <Images size={14} aria-hidden="true" />
-      <strong>Blender 渲染预览</strong>
+      <strong>{title}</strong>
       <span>{older.length > 0 && '最新一组 · '}{latest.length} 张</span>
     </div>
     <RenderStrip key={latest[0].id} batch={latest} onPreview={onPreview} />

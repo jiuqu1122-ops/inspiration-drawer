@@ -3,8 +3,7 @@
 /** Disposable media observations. Only genuine Native PNG observations may be saved; no paths or URLs are read. */
 type InputImage = { mimeType: string; data: string };
 // Native observations that use the common gallery. Audio/video have a separate timeline.
-export const isNativeImageReview = (name: string) =>
-  ['read_image', 'view_image', 'document_render', 'inspect_cad'].includes(name);
+export { isNativeImageReview } from '../tools/dshObservationLimits';
 type Entry = { key: string; conversationId?: string; bytes: number };
 export type MediaReadPreviewMarker = { version: 1; indices: number[] };
 export type MediaReadPreview = { index: number; blob: Blob };

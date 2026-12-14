@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
-import { ChatBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
+import { ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
 import { readChatInterruption } from './chatInterruption';
 
@@ -20,6 +20,21 @@ const render = (media = latest, fields: Partial<ChatMessage> = {}) => renderToSt
 const commentary = { id: 'public', type: 'progress', status: 'completed', title: '进展', detail: '我会检查**边缘轮廓**。' } as const;
 
 describe('Blender render previews', () => {
+  it('keeps only the latest model batch outside the trace, including projects from older local links', () => {
+    const completed = { ...message, status: 'completed' as const };
+    const renders = [...latest, ...previous];
+    const blend = { name: 'model.blend', path: 'C:/made/model.blend', format: 'blend', id: 'project' };
+    const expected = { model: latest, checks: previous };
+    expect(splitBlenderPreviews(completed, [blend], renders)).toEqual(expected);
+    expect(splitBlenderPreviews({ ...completed, content: '[工程](C:/out/model.blend)' }, [], renders)).toEqual(expected);
+    const checksOnly = { model: [], checks: renders };
+    expect(splitBlenderPreviews(completed, [], renders)).toEqual(checksOnly);
+    expect(splitBlenderPreviews(completed, [{ ...blend, name: 'clip.mp4', format: 'mp4' }], renders)).toEqual(checksOnly);
+    for (const status of ['error', 'cancelled', 'streaming'] as const) {
+      expect(splitBlenderPreviews({ ...message, status }, [blend], renders)).toEqual(checksOnly);
+    }
+  });
+
   it('separates the latest views from older batches without inventing camera labels', () => {
     const [visible, older] = render([...latest, ...previous]).split('<details>');
     expect(visible).toContain('最新一组 · 5 张');
@@ -67,12 +82,13 @@ describe('Blender render previews', () => {
 
   it('keeps a readable collapsed trace without hiding a request for approval', () => {
     const trace = (status: 'completed' | 'awaiting-approval') => renderToStaticMarkup(
-      <ChatThinkingPanel hasRenderPreviews message={{ ...message, reasoning: '**Inspecting model geometry****Reviewing hero render**',
+      <ChatThinkingPanel renderChecks={<span>过程渲染</span>} message={{ ...message, reasoning: '**Inspecting model geometry****Reviewing hero render**',
         toolCalls: [{ id: 'render', messageId: 'reply', toolName: 'blender_review_render', argumentsJson: '{}', createdAt: 1, status }] }} />,
     );
     expect(trace('completed')).toContain('正在分析 Blender 渲染图');
-    expect(trace('completed')).not.toMatch(/Inspecting|Reviewing/);
+    expect(trace('completed')).not.toMatch(/Inspecting|Reviewing|过程渲染/);
     expect(trace('awaiting-approval')).toContain('aria-expanded="true"');
+    expect(trace('awaiting-approval')).toContain('过程渲染');
   });
 
   it('explains a rejected file path while keeping the original diagnostic available', () => {

@@ -1,9 +1,10 @@
 import { Check, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
-import { parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, isDocumentPreview, parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
 import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
 import { isInternalPluginRepair, latestRejectedPluginDraft } from '../tools/chatPluginDraft';
 import { isPluginAdaptationPreflight } from '../tools/chatDrawerAdaptation';
 import { isProjectPluginReview } from '../tools/chatProjectPluginEvents';
+import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import { ChatToolCallCard } from './ChatToolCallCard';
 import { ChatImageCheckGroup, checkedImages, type CheckedImages } from './ChatImageCheckGroup';
 import { ChatMarkdown } from './ChatMarkdown';
@@ -47,7 +48,17 @@ export function ChatToolCallList({ message }: { message: ChatMessage }) {
         return commentary ? [{ key: `step:${step.id}`, time: step.startedAt ?? message.createdAt, phase: true,
           element: <div className="chat-trace__phase" aria-label="模型进展说明"><ChatMarkdown content={commentary} /></div> }] : [];
       }),
-    ...calls.map(call => ({ key: `call:${call.id}`, time: call.createdAt, phase: false, images: checkedImages(call), element: <ChatToolCallCard call={call} /> })),
+    ...calls.map(call => {
+      const images = checkedImages(call);
+      // Older renders may have file receipts but no native preview metadata.
+      const legacyPages = !images && isDocumentPreview(call.toolName) ? getGeneratedFilesFromToolCall(call) : [];
+      return { key: `call:${call.id}`, time: call.createdAt, phase: false, images, element: <>
+        <ChatToolCallCard call={call} />
+        {legacyPages.length > 0 && <details><summary>查看渲染页（{legacyPages.length}）</summary>
+          {legacyPages.map(file => <ChatGeneratedFileCard key={file.id} file={file} conversationId={message.conversationId} />)}
+        </details>}
+      </> };
+    }),
   ].sort((a, b) => a.time - b.time || Number(b.phase) - Number(a.phase));
   if (!events.length) return null;
   // Group only adjacent observations. Keep every intervening command or progress note in place.

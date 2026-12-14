@@ -1,3 +1,5 @@
+import { isInspectionMedia } from '../tools/dshObservationLimits';
+
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 export type ChatMessageStatus = 'streaming' | 'completed' | 'error' | 'cancelled';
 export type ChatToolCallStatus = 'pending' | 'awaiting-approval' | 'running' | 'completed' | 'cancelled' | 'declined' | 'error';
@@ -194,7 +196,15 @@ export const parseChatToolResult = (value?: string | null): unknown => {
   try { return JSON.parse(value); } catch (_) { return value; }
 };
 
+export { isDocumentPreview } from '../tools/dshObservationLimits';
+
+export const fileCardKey = (file: ChatGeneratedFile) =>
+  JSON.stringify([file.id, file.path, file.modelId, file.revision]);
+
 export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGeneratedMedia[] => {
+  // Check the purpose before reading any historical media/outputs/results mirrors.
+  // Model posters still travel on the file receipt through previewPath.
+  if (isInspectionMedia(call.toolName)) return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!parsed || typeof parsed !== 'object') return [];
   const record = parsed as Record<string, unknown>;

@@ -202,10 +202,13 @@ describe('checking the actual output rather than a preview or a reference', () =
   });
 
   it.each(['office_render', 'document_render'])('retains %s previews on history cards without certifying the requested file', tool => {
-    const rendered = call(tool, { files: [file('page.png')], source: 'dsh-native', nativeTool: 'document_render' });
+    const rendered = call(tool, { files: [file('page.png')], media: [{ type: 'image', path: '/fixture/page.png' }],
+      source: 'dsh-native', nativeTool: 'document_render' });
     expect(getGeneratedFilesFromToolCall(rendered)).toMatchObject([{ name: 'page.png' }]);
     expect(finish('请导出一个文件', [rendered])).toMatchObject({ incomplete: true, fileCount: 0 });
-    expect(finish('请导出一个文件', [rendered, present('report.pdf')])?.incomplete).toBeUndefined();
+    const done = finish('请导出一个文件', [rendered, image, present('report.pdf')]);
+    expect(done).toMatchObject({ mediaCount: 1, fileCount: 1 });
+    expect(done?.incomplete).toBeUndefined();
   });
 
   it('uses the same validated file entries when showing cards and when checking completion', () => {

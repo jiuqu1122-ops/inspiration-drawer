@@ -1,6 +1,7 @@
 import type { Link, PhrasingContent, Root, RootContent } from 'mdast';
 
 const extension = /\.(?:blend|3dm|step|stp|iges|igs|obj|fbx|stl|3mf|glb|gltf|c4d|skp|fcstd|usd[acz]?)$/i;
+export const isModelFileName = (name: string) => extension.test(name);
 const drive = /^[a-z]:[\\/]/i;
 const modelMarker = '#reveal-model=';
 const fileMarker = '#reveal-file=';

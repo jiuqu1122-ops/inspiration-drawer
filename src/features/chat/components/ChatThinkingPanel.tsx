@@ -1,5 +1,5 @@
 import { ChevronDown, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
-import { createContext, memo, useContext, useEffect, useId, useState } from 'react';
+import { createContext, memo, type ReactNode, useContext, useEffect, useId, useState } from 'react';
 import type { ChatMessage, ChatToolCall } from '../model/chatTypes';
 import { publicStageProgress } from '../runtime/chatStageProgress';
 import { formatChatDuration } from '../runtime/chatThinkingRuntime';
@@ -48,10 +48,10 @@ function resultStatus(last?: ChatToolCall) {
   }
 }
 
-export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, hasRenderPreviews }: {
+export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, renderChecks }: {
   message: ChatMessage;
   reconnectLabel?: string;
-  hasRenderPreviews?: boolean;
+  renderChecks?: ReactNode;
 }) {
   const [choice, setChoice] = useState<{ scope: string; open: boolean }>();
   const [now, setNow] = useState(Date.now);
@@ -69,7 +69,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
   // A live toggle must not pin the execution log open on the finished answer.
   const scope = JSON.stringify([message.id, message.generationStartedAt, live]);
   const expanded = choice?.scope === scope ? choice.open
-    : live && calls.length > 0 && (!hasRenderPreviews || active?.status === 'awaiting-approval');
+    : live && calls.length > 0 && (!renderChecks || active?.status === 'awaiting-approval');
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
@@ -99,7 +99,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
       {duration && <span className="chat-trace__time">{duration}</span>}
       <ChevronDown size={13} className="chat-trace__chevron" aria-hidden="true" />
     </button>
-    <div id={panelId} hidden={!expanded}>{expanded && <ChatThinkingDetails message={message} />}</div>
+    <div id={panelId} hidden={!expanded}>{expanded && <><ChatThinkingDetails message={message} />{renderChecks}</>}</div>
   </section>;
 });
 

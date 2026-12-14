@@ -31,7 +31,8 @@ import { chatModuleApiScopes, useDrawerChatStatusPlugin, useDrawerNativeExtensio
 import { useNativeChatPluginApi } from '../runtime/nativePluginApi';
 import { createPortal } from 'react-dom';
 import type { AgentCanvasSelectionItem, WorkflowResultCardData } from '../../agentModel';
-import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatImageModelOption, type ChatMessage, type PendingChatAttachment } from '../model/chatTypes';
+import { deliveredFiles } from '../runtime/chatDeliveryLedger';
+import { fileCardKey, getGeneratedMediaFromToolCall, type ChatGeneratedMedia, type ChatImageModelOption, type ChatMessage, type PendingChatAttachment } from '../model/chatTypes';
 import { getVisibleSelectionChatAttachments, selectionToChatAttachments } from '../attachments/chatSelectionAttachments';
 import { getAssetById } from '../../../services/assetsApi';
 import type { BufferItem } from '../../../types';
@@ -866,14 +867,14 @@ export const ChatView = memo(function ChatView({
   const showDocumentPreview = visible && previewMode === 'document' && Boolean(activeDocument);
   const showPreview = showHtmlPreview || showDocumentPreview;
   const previewResults = useMemo(() => {
-    const calls = runtime.messages.flatMap(message => message.toolCalls);
-    const media = calls.flatMap(getGeneratedMediaFromToolCall);
-    const files = showPreview ? runtime.messages.filter(message => message.conversationId === sessionId)
-      .flatMap(message => message.toolCalls.flatMap(getGeneratedFilesFromToolCall))
+    const messages = runtime.messages.filter(message => message.conversationId === sessionId);
+    const media = messages.flatMap(message => message.toolCalls.flatMap(getGeneratedMediaFromToolCall));
+    const files = showPreview ? messages
+      .flatMap(message => deliveredFiles(message.toolCalls))
       .filter(file => !['html', 'htm'].includes(file.format)) : [];
     return {
       media: [...new Map(media.map(item => [item.id, item])).values()],
-      files: [...new Map(files.map(item => [item.id, item])).values()],
+      files: [...new Map(files.map(item => [fileCardKey(item), item])).values()],
     };
   }, [runtime.messages, sessionId, showPreview]);
   const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string; related?: ChatGeneratedMedia[] }>();
