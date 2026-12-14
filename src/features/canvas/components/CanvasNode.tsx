@@ -203,6 +203,29 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                               ? getCanvasAiOutputThumbnailSource(generatorOutput)
                               : '';
                           };
+                          const getReferenceDragProps = (input: CanvasInputPreviewItem, index: number, preview: string, enabled: boolean) => {
+                            const canSortReference = enabled && !input.bufferItem && isCanvasImageReferencePreviewItem(input);
+                            const drag = canvasReferenceDragState?.targetId === canvasItem.id ? canvasReferenceDragState : null;
+                            const dragging = drag?.inputId === input.disconnectId;
+                            const dropTarget = drag?.overInputId === input.disconnectId;
+                            return {
+                              canSortReference,
+                              dropProps: enabled ? {
+                                'data-canvas-reference-target-id': canvasItem.id,
+                                'data-canvas-reference-input-id': input.disconnectId,
+                              } : {},
+                              dragClassName: dragging ? 'z-20 scale-[0.94] opacity-25' : `hover:z-10 hover:scale-[1.03] ${
+                                dropTarget ? 'ring-2 ring-blue-500/75 ring-offset-1 ring-offset-white dark:ring-blue-300/75 dark:ring-offset-stone-900' : ''
+                              }`,
+                              onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+                                if (!canSortReference) {
+                                  event.stopPropagation();
+                                  return;
+                                }
+                                startCanvasReferenceLongPress(event, canvasItem.id, input.disconnectId, preview, index, input.node.rotation || 0);
+                              },
+                            };
+                          };
                           const expandedCanvasInputPreviewItems = rawCanvasInputPreviewItems.flatMap(getCanvasExpandedInputPreviewItems);
                           const canvasAllowsAudioReferences = canvasAiResolvedVideoCapabilities.source === 'server'
                             ? canvasAiResolvedVideoCapabilities.supportsAudioReference
@@ -595,19 +618,14 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 const inputSourceNode = inputItem.node;
                                                 const actualInputIndex = Math.max(0, (canvasItem.inputs || []).indexOf(inputItem.disconnectId));
                                                 const isImageReference = isCanvasImageReferencePreviewItem(inputItem);
-                                                const canSortReference = canvasImageReferencesAllowed && isImageReference && !inputItem.bufferItem;
-                                                const isDraggingReference = canvasReferenceDragState?.targetId === canvasItem.id
-                                                  && canvasReferenceDragState.inputId === inputItem.disconnectId;
-                                                const isReferenceDropTarget = canvasReferenceDragState?.targetId === canvasItem.id
-                                                  && canvasReferenceDragState.overInputId === inputItem.disconnectId;
+                                                const { canSortReference, dropProps, dragClassName, onPointerDown } = getReferenceDragProps(
+                                                  inputItem, inputIndex, inputPreviewSource, canvasImageReferencesAllowed,
+                                                );
                                                 return (
                                                   <span
                                                     key={inputItem.id}
-                                                    data-canvas-reference-target-id={canvasImageReferencesAllowed ? canvasItem.id : undefined}
-                                                    data-canvas-reference-input-id={canvasImageReferencesAllowed ? inputItem.disconnectId : undefined}
-                                                    className={`group/reference-thumbnail relative flex h-[49px] w-[49px] shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] text-stone-400 transition-[transform,opacity,box-shadow] dark:text-white/60 ${
-                                                      isDraggingReference ? 'z-20 scale-[0.94] opacity-25' : 'hover:z-10 hover:scale-[1.03]'
-                                                    } ${isReferenceDropTarget && !isDraggingReference ? 'ring-2 ring-blue-500/75 ring-offset-1 ring-offset-white dark:ring-blue-300/75 dark:ring-offset-stone-900' : ''}`}
+                                                    {...dropProps}
+                                                    className={`group/reference-thumbnail relative flex h-[49px] w-[49px] shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] text-stone-400 transition-[transform,opacity,box-shadow] dark:text-white/60 ${dragClassName}`}
                                                   >
                                                     <button
                                                       data-no-drag="true"
@@ -618,20 +636,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                       }`}
                                                       aria-label={isImageReference ? `${canvasImageReferencesAllowed ? '替换参考图' : '已连接参考图'} ${inputIndex + 1}` : `管理输入 ${inputIndex + 1}`}
                                                       title={!canvasImageReferencesAllowed ? '当前模型不支持参考图，可移除已有输入' : canSortReference ? '点击替换图片；长按后拖动调整顺序' : isImageReference ? '点击替换图片' : '点击管理输入'}
-                                                      onPointerDown={(event) => {
-                                                        if (!canSortReference) {
-                                                          event.stopPropagation();
-                                                          return;
-                                                        }
-                                                        startCanvasReferenceLongPress(
-                                                          event,
-                                                          canvasItem.id,
-                                                          inputItem.disconnectId,
-                                                          inputPreviewSource,
-                                                          inputIndex,
-                                                          inputSourceNode.rotation || 0,
-                                                        );
-                                                      }}
+                                                      onPointerDown={onPointerDown}
                                                       onClick={(event) => {
                                                         event.preventDefault();
                                                         event.stopPropagation();
@@ -2112,21 +2117,29 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                           {canvasTextMediaInputItems.length}
                                         </span>
                                       </div>
-                                      <div className="flex max-w-full items-center gap-1.5 overflow-x-auto pb-0.5">
-                                        {canvasTextMediaInputItems.slice(0, 6).map(inputItem => {
+                                      <CanvasHorizontalRail className="max-w-full">
+                                        {canvasTextMediaInputItems.map((inputItem, inputIndex) => {
                                           const previewSource = getCanvasReferencePreviewSource(inputItem);
                                           const isVideoReference = isCanvasVideoReferencePreviewItem(inputItem);
+                                          const { canSortReference, dropProps, dragClassName, onPointerDown } = getReferenceDragProps(
+                                            inputItem, inputIndex, previewSource, canvasTextMediaInputItems.length > 1,
+                                          );
                                           return (
                                             <button
                                               key={inputItem.id}
                                               data-no-drag="true"
                                               type="button"
-                                              className="group/text-ref relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-panel)] border border-stone-200/70 bg-white/72 text-stone-400 shadow-sm transition-transform hover:scale-[1.03] dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/52"
-                                              title="双击移除这个上游产物"
-                                              onPointerDown={(event) => event.stopPropagation()}
+                                              {...dropProps}
+                                              className={`group/text-ref relative flex h-[49px] w-[49px] shrink-0 items-center justify-center overflow-hidden rounded-[var(--ui-radius-panel)] border border-stone-200/70 bg-white/72 text-stone-400 shadow-sm transition-[transform,opacity,box-shadow] dark:border-white/[0.08] dark:bg-white/[0.045] dark:text-white/52 ${dragClassName} ${
+                                                canSortReference ? 'touch-none cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                                              }`}
+                                              aria-label={`上游产物 ${inputIndex + 1}`}
+                                              title={canSortReference ? '长按后拖动调整顺序；双击移除这个上游产物' : '双击移除这个上游产物'}
+                                              onPointerDown={onPointerDown}
                                               onDoubleClick={(event) => {
                                                 event.preventDefault();
                                                 event.stopPropagation();
+                                                if (canvasReferenceSuppressClickRef.current?.targetId === canvasItem.id) return;
                                                 disconnectCanvasInput(canvasItem.id, inputItem.disconnectId);
                                               }}
                                             >
@@ -2145,6 +2158,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                               ) : (
                                                 <Sparkles className="h-4 w-4" />
                                               )}
+                                              <span className="pointer-events-none absolute left-1 top-1 flex h-4 min-w-4 items-center justify-center rounded bg-black/68 px-1 text-[9px] font-black leading-none text-white">
+                                                {inputIndex + 1}
+                                              </span>
                                               {isVideoReference && (
                                                 <span className="absolute bottom-1 right-1 rounded-full bg-black/62 p-1 text-white shadow-sm">
                                                   <Film className="h-2.5 w-2.5" />
@@ -2153,12 +2169,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                             </button>
                                           );
                                         })}
-                                        {canvasTextMediaInputItems.length > 6 && (
-                                          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[var(--ui-radius-panel)] bg-stone-950/[0.045] text-[11px] font-black text-stone-500 dark:bg-white/[0.06] dark:text-white/60">
-                                            +{canvasTextMediaInputItems.length - 6}
-                                          </span>
-                                        )}
-                                      </div>
+                                      </CanvasHorizontalRail>
                                     </div>
                                   )}
                                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-gradient-to-br from-slate-50/82 via-white/42 to-white/12 dark:from-white/[0.045] dark:via-white/[0.025] dark:to-transparent">

@@ -14,7 +14,7 @@ import { getAssetById as getDesignMemorySourceAsset } from './services/assetsApi
 import { createCanvasAiPromptEditorState, disposeCanvasAiPromptEditorState, getCanvasAiPromptEditingBox, type CanvasAiPromptEditorSessions } from './features/canvas/canvasAiPromptResize';
 import { startCanvasAiPromptResizeImpl } from './features/canvas/controllers/canvasWorkflowEditorActions';
 import { cancelDrawerResize, isDrawerResizeActive } from './features/snip/windowSnipActions';
-import { applyCanvasContentTransform, applyCanvasMediaSourceToNode } from './features/canvas/canvasImagePresentation';
+import { applyCanvasContentTransform, applyCanvasMediaSourceToNode, getCanvasConnectionHandleOutset } from './features/canvas/canvasImagePresentation';
 import { syncCanvasWebviewBackground } from './features/canvas/canvasWebviewBackground';
 // MODEL_CATALOG_STABILITY_PATCH_V1
 // src/App.tsx
@@ -581,7 +581,6 @@ const PREVIEW_ORIGINAL_CACHE_LIMIT = 5;
 const CANVAS_NAV_PANEL_TOP_MARGIN = 12;
 const CANVAS_PASTE_OFFSET = 54;
 const GENERATION_DISCLAIMER_KEY = 'drawer_cloudflared_disclaimer_accepted';
-const CANVAS_CONNECTION_HANDLE_OUTSET = 0;
 const CANVAS_SELECTION_RADIUS = 'var(--ui-radius-dialog)';
 const CANVAS_NODE_RADIUS = 'var(--ui-radius-panel)';
 const CANVAS_VIEWPORT_OVERSCAN_PX = 480;
@@ -785,6 +784,8 @@ function MainApp() {
   const threeSceneHistoryGestureRef = useRef<string | null>(null);
   const [canvasWorkingTimerTick, setCanvasWorkingTimerTick] = useState(() => Date.now());
   const [canvasScale, setCanvasScale] = useState(1);
+  const canvasRenderScale = clamp(canvasScale || 1, CANVAS_MIN_SCALE, CANVAS_MAX_SCALE);
+  const CANVAS_CONNECTION_HANDLE_OUTSET = getCanvasConnectionHandleOutset(canvasRenderScale);
   const [canvasSize, setCanvasSize] = useState({ width: CANVAS_BASE_WIDTH, height: CANVAS_BASE_HEIGHT });
   const [isCanvasChromeHidden, setIsCanvasChromeHidden] = useState(false);
   const [isCanvasNavigatorVisible, setIsCanvasNavigatorVisible] = useState(() => uiPreferences.getItem('drawer_canvas_navigator_visible') !== 'false');
@@ -6078,7 +6079,6 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
   ), [canvasSingleSelectedItemForRender, canvasAiPromptEditingId, canvasAiPromptEditorSessions]);
   const canvasScaledSelectionRadius = CANVAS_SELECTION_RADIUS;
   const canvasScaledNodeRadius = CANVAS_NODE_RADIUS;
-  const canvasRenderScale = clamp(canvasScale || 1, CANVAS_MIN_SCALE, CANVAS_MAX_SCALE);
   const canvasItemsById = useMemo(() => new Map(canvasItems.map(item => [item.id, item])), [canvasItems]);
   const canvasRenderViewport = useMemo<CanvasItemBox | null>(() => {
     if (!canvasViewport) return null;

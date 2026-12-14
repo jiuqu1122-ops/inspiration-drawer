@@ -21,6 +21,21 @@ const scope = () => ({
 });
 
 describe('canvas render dependencies', () => {
+  it('updates only the active reference rail on pickup, target change or release', () => {
+    const base = scope();
+    const target = item({ id: 'agent', inputs: ['one', 'two'] });
+    const deps = (targetId: string, overInputId: string, clientX = 0) => getCanvasNodeRenderDependencies({
+      ...base, canvasReferenceDragState: { targetId, inputId: 'one', overInputId, clientX },
+    }, target);
+    const idle = getCanvasNodeRenderDependencies(base, target);
+    const active = deps('agent', 'one');
+    expect(areCanvasRenderDependenciesEqual(idle, deps('other', 'one'))).toBe(true);
+    expect(areCanvasRenderDependenciesEqual(idle, active)).toBe(false);
+    expect(areCanvasRenderDependenciesEqual(active, deps('agent', 'one', 10))).toBe(true);
+    expect(areCanvasRenderDependenciesEqual(active, deps('agent', 'two'))).toBe(false);
+    expect(areCanvasRenderDependenciesEqual(deps('agent', 'two'), idle)).toBe(false);
+  });
+
   it('does not rerender 240 unchanged standalone images for zoom/settings, but does for actual image changes', () => {
     const before = scope();
     const after = { ...before, canvasRenderScale: .35, canvasWorkingTimerTick: 1000,

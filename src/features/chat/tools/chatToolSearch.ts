@@ -11,7 +11,7 @@ export const searchToolsDefinition: DshProductToolDefinition = { type: 'function
   } },
 } };
 
-// Lookup vocabulary only. These labels never route a request or grant a tool.
+// Local vocabulary for ranking and optional preloading. A match never grants a tool.
 const searchTerms = new Map([
   ['web_fetch', '读取网页 打开链接 获取正文 阅读原文 网络资料 URL fetch read page'],
   ['list_mcp_resources', 'MCP 资源目录 列出资源 文件 列表 server resources list'],
@@ -33,6 +33,19 @@ const searchTerms = new Map([
   ['present', '交付文件 成果 文件链接'],
 ]);
 
+// Only trusted local labels or identifiers can suggest a preloaded schema.
+// Unknown tools, including newly installed plugins, are still searchable.
+export function mentionedTools(text: string, available: ReadonlySet<string>) {
+  const words = new Set(text.toLowerCase().match(/[\w.:-]+/g));
+  return [...available].filter(name => {
+    if (words.has(name.toLowerCase()) && /[_.:-]/.test(name)) return true;
+    if (/^(mcp|dsh_plugin)__/.test(name)) return false;
+    const label = getChatToolLabel(name);
+    if (label && label !== '执行工具' && label.length >= 3 && text.includes(label)) return true;
+    return searchTerms.get(name)?.split(' ').some(term => /[\u4e00-\u9fff]/.test(term) && term.length >= 3 && text.includes(term));
+  });
+}
+
 export function searchChatTools(tools: DshProductToolDefinition[], input: Record<string, unknown>) {
   if (typeof input.query !== 'string' || !input.query.trim() || Object.keys(input).some(key => !['query', 'offset'].includes(key))
     || (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || Number(input.offset) < 0))) {
@@ -41,9 +54,11 @@ export function searchChatTools(tools: DshProductToolDefinition[], input: Record
   const query = input.query.trim().toLowerCase();
   // Keep full identifiers intact before tokenizing for fuzzy matches. Explicit
   // names take precedence even when many other tools share their components.
-  const requested = new Map([...new Set(query.match(/[\w-]+/g))].map((word, i) => [word, i]));
+  const requested = new Map([...new Set(query.match(/[\w.:-]+/g))].map((word, i) => [word, i]));
   const words = [...new Set(query.split(/[\s_./,:;、，：；-]+/u).filter(Boolean))];
-  const catalog = new Map(tools.filter(t => t.function.name !== SEARCH_TOOLS && /^[\w-]{1,64}$/.test(t.function.name))
+  // Match dshTurnClient, turn-worker and Rust. An accepted name must not
+  // disappear just because it was deferred (notably namespaced MCP tools).
+  const catalog = new Map(tools.filter(t => t.function.name !== SEARCH_TOOLS && /^[\w.:-]{1,128}$/.test(t.function.name))
     .map(t => [t.function.name, t.function]));
   const matches = [...catalog.values()].map(fn => {
     const name = fn.name.toLowerCase();
@@ -59,7 +74,11 @@ export function searchChatTools(tools: DshProductToolDefinition[], input: Record
   }).filter(row => row.index !== undefined || row.score > 0)
     .sort((a, b) => (a.index ?? requested.size) - (b.index ?? requested.size) || b.score - a.score);
   const start = Number(input.offset ?? 0);
-  const pageSize = Math.max(6, Math.min(24, matches.filter(row => row.index !== undefined).length));
+  // A request containing only exact identifiers should not activate near
+  // matches as well. Keep those matches reachable on the next page.
+  const exact = matches.filter(row => row.index !== undefined).length;
+  const namesOnly = exact && exact === requested.size && /^[\w.:\s,、，-]+$/.test(query);
+  const pageSize = namesOnly && start === 0 ? Math.min(24, exact) : Math.max(6, Math.min(24, exact));
   const rows = matches.slice(start, start + pageSize).map(({ name, description }) => ({ name, description }));
   return { tools: rows, total: matches.length, nextOffset: start + rows.length < matches.length ? start + rows.length : null,
     // The host activates only tools[]. Keep suggestions separate on a miss.

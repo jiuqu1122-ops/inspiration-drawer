@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppFontSizeProvider } from '../../preferences/AppFontSizeContext';
 import { collectModuleProviders, moduleStorageKey, resolveModuleSelection, readModuleLayout } from '../workbenchModulePreferences';
 import { DrawerShell } from './DrawerShell';
+import { railPopoverPosition } from './WorkbenchAccountMenu';
 import { pluginUsageExcerpt } from './WorkbenchPluginDiscover';
-import { removableBundleForPanel, WorkbenchPluginList } from './WorkbenchPluginWorkspace';
+import { removableBundleForPanel, visiblePluginBounds, WorkbenchPluginList } from './WorkbenchPluginWorkspace';
 
 vi.mock('./DrawerInteractionOverlays', () => ({ DrawerInteractionOverlays: () => null }));
 
@@ -41,6 +42,42 @@ function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
     </AppFontSizeProvider>,
   );
 }
+
+describe('rail menus over the native plugin window', () => {
+  const trigger = { right: 49.5, top: 682, bottom: 718 };
+  const menu = { offsetWidth: 210, offsetHeight: 170 };
+
+  it('fits the full quota menu above the button in the default docked sidebar', () => {
+    const { left, top } = railPopoverPosition(trigger, menu, 1024, 232);
+    expect(left).toBeGreaterThanOrEqual(8);
+    expect(left + menu.offsetWidth).toBeLessThan(232);
+    expect(top + menu.offsetHeight).toBeLessThan(trigger.top);
+  });
+
+  it('keeps the regular placement in wide sidebars and outside plugin pages', () => {
+    const regular = { left: 56.5, top: 548 };
+    expect(railPopoverPosition(trigger, menu, 1024)).toEqual(regular);
+    expect(railPopoverPosition(trigger, menu, 1024, 344)).toEqual(regular);
+  });
+
+  it('keeps a collapsed-rail guest visible beside a corner popover and restores its width on close', () => {
+    const { left, top } = railPopoverPosition(trigger, menu, 1024, 64);
+    const popup = { left, top, right: left + menu.offsetWidth, bottom: top + menu.offsetHeight };
+    let open = true;
+    const surface = {
+      ownerDocument: { elementFromPoint: () => surface },
+      contains: (target: unknown) => target === surface,
+      closest: () => ({ querySelector: () => open ? { getBoundingClientRect: () => popup } : null }),
+      getBoundingClientRect: () => ({ left: 64, right: 1024, y: 36, top: 36, bottom: 768, height: 732 }),
+    };
+    const bounds = () => visiblePluginBounds(surface as unknown as HTMLDivElement);
+    const beside = bounds()!;
+    expect(beside.x).toBeGreaterThan(popup.right);
+    expect(beside.x + beside.width).toBe(1024);
+    open = false;
+    expect(bounds()).toEqual({ x: 64, y: 36, width: 960, height: 732 });
+  });
+});
 
 describe('plugin workspace navigation', () => {
   it('puts CMF directly after Drawer and keeps the other sidebar items in order', () => {

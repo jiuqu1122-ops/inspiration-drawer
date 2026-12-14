@@ -233,9 +233,18 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect,
   </>;
 }
 
-function visibleBounds(el: HTMLDivElement): Bounds | null {
-  if (document.hidden) return null;
-  const { x, y, width, height } = el.getBoundingClientRect();
+export function visiblePluginBounds(el: HTMLDivElement): Bounds | null {
+  const doc = el.ownerDocument;
+  if (doc.hidden) return null;
+  const rect = el.getBoundingClientRect();
+  // A collapsed rail cannot contain the footer menu. Reserve only its overlap
+  // with the native WebView, which can miss all five hit-test points below.
+  const menu = el.closest('[data-drawer-shell]')?.querySelector('.workbench-rail__footer .workbench-account-menu:popover-open')
+    ?.getBoundingClientRect();
+  const x = menu && menu.bottom > rect.top && menu.top < rect.bottom && menu.right > rect.left
+    ? menu.right + 8 : rect.left;
+  const width = rect.right - x;
+  const { y, height } = rect;
   if (width < 1 || height < 1) return null;
   const insetX = Math.min(8, width / 2);
   const insetY = Math.min(8, height / 2);
@@ -244,7 +253,7 @@ function visibleBounds(el: HTMLDivElement): Bounds | null {
   // Use the panel interior and edge midpoints, away from window corner chrome.
   const samples = [[middleX, middleY], [middleX, y + insetY], [middleX, y + height - insetY],
     [x + insetX, middleY], [x + width - insetX, middleY]];
-  return samples.every(([left, top]) => el.contains(document.elementFromPoint(left, top)))
+  return samples.every(([left, top]) => el.contains(doc.elementFromPoint(left, top)))
     ? { x, y, width, height } : null;
 }
 
@@ -262,7 +271,7 @@ function WorkbenchPluginSurface({ visible }: { visible: boolean }) {
     const sync = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        const bounds = visibleBounds(el);
+        const bounds = visiblePluginBounds(el);
         const signature = JSON.stringify(bounds);
         if (signature === last) return;
         last = signature;
@@ -279,6 +288,8 @@ function WorkbenchPluginSurface({ visible }: { visible: boolean }) {
     overlays.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'hidden', 'data-browser-obscured'] });
     window.addEventListener('resize', sync);
     document.addEventListener('visibilitychange', sync);
+    // Native popovers change :popover-open without updating an open attribute.
+    document.addEventListener('toggle', sync, true);
     sync();
     return () => {
       live = false;
@@ -287,6 +298,7 @@ function WorkbenchPluginSurface({ visible }: { visible: boolean }) {
       overlays.disconnect();
       window.removeEventListener('resize', sync);
       document.removeEventListener('visibilitychange', sync);
+      document.removeEventListener('toggle', sync, true);
       void surface({ operation: 'hide' }).catch(() => {});
     };
   }, [visible, revision]);

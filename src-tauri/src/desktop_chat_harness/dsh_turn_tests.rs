@@ -379,10 +379,28 @@ where
     F: Future<Output = Result<AgentOpenAiChatResult, String>>,
     S: Future<Output = ()>,
 {
+    scenario_with_hint(book, None, request, provider, stop, emit, script).await
+}
+
+async fn scenario_with_hint<P, F, S>(
+    book: &Turns,
+    hint: Option<HashSet<String>>,
+    request: AgentOpenAiChatRequest,
+    provider: P,
+    stop: impl FnMut(&str),
+    emit: impl FnMut(Value) -> Result<(), String>,
+    script: impl FnOnce(Peer) -> S,
+) -> Result<Value, String>
+where
+    P: FnMut(AgentOpenAiChatRequest) -> F,
+    F: Future<Output = Result<AgentOpenAiChatResult, String>>,
+    S: Future<Output = ()>,
+{
     let (host, child) = duplex(64 * 1024);
     let (stdout, mut stdin) = split(host);
     let (reader, output) = split(child);
     let mut turn = book.begin(SESSION, ROOT).unwrap();
+    turn.initial_tools = hint;
     let driver = async move {
         drive(
             &mut turn,
@@ -3275,5 +3293,143 @@ fn packaged_worker_delegates_through_the_native_wallet_boundary_and_team_board()
                 provider_id(ROOT, 4)
             ]
         );
+    });
+}
+
+#[test]
+fn per_turn_hint_only_projects_authorized_catalog_and_can_restore_core_tools() {
+    let catalog: Vec<_> = [SEARCH_TOOLS, "read", "write", "web_fetch", "present", "inspect"]
+        .into_iter().map(|name| json!({"type":"function","function":{"name":name}})).collect();
+    let mut active = initial_definitions(&catalog, Some(&HashSet::from(["inspect".into(), "unknown".into()])), &HashSet::new());
+    assert_eq!(active, [catalog[0].clone(), catalog[5].clone()]);
+    let mut result = receipt("turn", &["find"]);
+    result.tool_calls[0].name = SEARCH_TOOLS.into();
+    for name in ["read", "web_fetch"] {
+        let output = json!({"tools":[{"name":name},{"name":"not_authorized"}]});
+        let messages = [json!({"role":"tool","tool_call_id":"find","content":output.to_string()})];
+        select_search_results(&catalog, &result, &messages, &mut active);
+    }
+    assert_eq!(active.iter().filter_map(tool_name).collect::<Vec<_>>(), [SEARCH_TOOLS, "read", "web_fetch", "inspect"]);
+}
+
+#[test]
+fn text_turn_has_no_provider_tools_despite_local_catalog() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let mut request = initial();
+        request.tool_choice = None;
+        for name in [SEARCH_TOOLS, "write", "web_fetch", "skill"] {
+            request.tools.push(json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}));
+        }
+        let mut calls = 0;
+        scenario_with_hint(&book, Some(HashSet::new()), request, |request| {
+            calls += 1;
+            assert!(request.tools.is_empty());
+            assert!(request.tool_choice.is_none());
+            assert_eq!(request.messages, initial().messages);
+            ready(Ok(receipt(&request.request_id, &[])))
+        }, |_| panic!(), |_| Ok(()), |mut peer| async move {
+            assert_eq!(peer.recv("start").await["tools"].as_array().unwrap().len(), 5);
+            peer.model(1).await;
+            peer.send(packet("done", 1)).await;
+        }).await.unwrap();
+        assert_eq!(calls, 1);
+    });
+}
+
+#[test]
+fn steering_can_leave_text_only_projection_without_replaying_a_tool() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let mut request = initial();
+        request.tool_choice = None;
+        request.tools.push(json!({"type":"function","function":{"name":SEARCH_TOOLS,"parameters":{"type":"object"}}}));
+        let mut calls = 0;
+        scenario_with_hint(&book, Some(HashSet::new()), request, |request| {
+            calls += 1;
+            if calls == 1 {
+                assert!(request.tools.is_empty());
+                book.steer(SESSION, ROOT, "next".into(), "inspect".into(), None).unwrap();
+            } else {
+                assert_eq!(request.tools.iter().filter_map(tool_name).collect::<Vec<_>>(), [SEARCH_TOOLS]);
+                assert_eq!(request.messages.last().unwrap()["content"], "inspect");
+            }
+            ready(Ok(receipt(&request.request_id, &[])))
+        }, |_| panic!(), |_| Ok(()), |mut peer| async move {
+            peer.recv("start").await;
+            assert_eq!(peer.model(1).await["continueWithSteering"], true);
+            peer.model(2).await;
+            peer.send(packet("done", 2)).await;
+        }).await.unwrap();
+        assert_eq!(calls, 2);
+    });
+}
+
+// Optional bridge for the synthetic TS replay. Only positions are returned,
+// never arguments, conversation text, file contents, credentials or schemas.
+#[test]
+#[ignore = "reads the synthetic fixture from the turn payload probe on stdin"]
+fn synthetic_provider_projection() {
+    let fixture: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+    let mut projections = Vec::new();
+    for turn in fixture.as_array().unwrap() {
+        let catalog = turn["tools"].as_array().unwrap();
+        let hint = serde_json::from_value::<Option<HashSet<String>>>(turn["initial"].clone()).unwrap();
+        let mut active = initial_definitions(catalog, hint.as_ref(), &selected_skill_tools(&turn["manifest"]));
+        let mut rounds = Vec::new();
+        for step in turn["steps"].as_array().unwrap() {
+            let offered: HashSet<_> = active.iter().filter_map(tool_name).collect();
+            let calls = step["calls"].as_array().unwrap();
+            assert!(calls.iter().all(|c| offered.contains(c["name"].as_str().unwrap())));
+            rounds.push(active.iter().map(|t| catalog.iter().position(|row| row == t).unwrap()).collect::<Vec<_>>());
+            let mut result = receipt("probe", &[]);
+            result.tool_calls = serde_json::from_value(step["calls"].clone()).unwrap();
+            select_search_results(catalog, &result, step["results"].as_array().unwrap(), &mut active);
+        }
+        projections.push(rounds);
+    }
+    println!("PROJECTION={}", serde_json::to_string(&projections).unwrap());
+}
+
+#[test]
+fn worker_state_is_verified_and_only_active_work_restores_discovery() {
+    tauri::async_runtime::block_on(async {
+        for pending in [false, true] {
+            let book = Turns::default();
+            let (host, child) = duplex(64 * 1024);
+            let (stdout, mut stdin) = split(host);
+            let (reader, output) = split(child);
+            let mut turn = book.begin(SESSION, ROOT).unwrap();
+            let profile = TestProfile::create();
+            turn.runtime = Some(json!({"version":2,"root":profile.0.join("dsh-runtime-v2"),
+                "accountId":"a".repeat(64),"conversationId":SESSION,"runId":ROOT}));
+            turn.initial_tools = Some(HashSet::new());
+            let mut request = initial();
+            request.tool_choice = None;
+            request.tools.push(json!({"type":"function","function":{"name":SEARCH_TOOLS,"parameters":{"type":"object"}}}));
+            let driver = drive(&mut turn, request, worker_frames(stdout), &mut stdin, |request| {
+                assert_eq!(request.tools.iter().any(|t| tool_name(t) == Some(SEARCH_TOOLS)), pending);
+                assert_eq!(request.messages.len(), if pending { 3 } else { 2 });
+                ready(Ok(receipt(&request.request_id, &[])))
+            }, |_| panic!(), |_| Ok(()));
+            let worker = async move {
+                let mut peer = Peer { input: BufReader::new(reader).lines(), output };
+                peer.recv("start").await;
+                let sections = vec![
+                    RuntimeContextSection::Plan { active: false },
+                    RuntimeContextSection::Goal { objective: String::new() },
+                    RuntimeContextSection::Todo { items: if pending {
+                        vec![RuntimeTodoItem { content: "check".into(), status: "in_progress".into() }]
+                    } else { vec![] } },
+                ];
+                let mut frame = packet("provider", 1);
+                frame["contextRevision"] = json!(hex::encode(Sha256::digest(serde_json::to_vec(&sections).unwrap())));
+                frame["contextSections"] = json!(sections);
+                peer.send(frame).await;
+                peer.recv("result").await;
+                peer.send(packet("done", 1)).await;
+            };
+            timeout(Duration::from_secs(5), join(driver, worker)).await.expect("runtime state deadlock").0.unwrap();
+        }
     });
 }

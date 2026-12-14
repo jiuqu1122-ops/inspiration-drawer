@@ -13,11 +13,19 @@ export function CanvasItemResizeHandles({ itemId, scale, onResize }: {
   scale: number;
   onResize: (event: PointerEvent<HTMLButtonElement>, id: string, corner: CanvasResizeCorner) => void;
 }) {
+  return <CanvasResizeHandles scale={scale} title="拖动缩放" onResize={(event, corner) => onResize(event, itemId, corner)} />;
+}
+
+export function CanvasResizeHandles({ scale, title, onResize }: {
+  scale: number;
+  title: string;
+  onResize: (event: PointerEvent<HTMLButtonElement>, corner: CanvasResizeCorner) => void;
+}) {
   return (['nw', 'ne', 'sw', 'se'] as const).map(corner => (
-    <button key={corner} type="button" tabIndex={-1} data-no-drag="true" data-resize-corner={corner} title="拖动缩放"
+    <button key={corner} type="button" tabIndex={-1} data-no-drag="true" data-resize-corner={corner} title={title}
       className={`pointer-events-auto absolute z-10 flex h-8 w-8 items-center justify-center ${cornerClasses[corner]}`}
       style={{ transform: `scale(${1 / Math.max(0.25, scale)})` }}
-      onPointerDown={event => onResize(event, itemId, corner)}>
+      onPointerDown={event => onResize(event, corner)}>
       <span className="canvas-selection-grip" />
     </button>
   ));

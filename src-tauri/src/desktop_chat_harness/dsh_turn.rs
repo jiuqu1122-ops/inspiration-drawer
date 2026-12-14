@@ -280,6 +280,7 @@ struct Turn<'a> {
     context_tokens: usize,
     output_reserve: usize,
     context_capacity: Option<budget::Budget>,
+    initial_tools: Option<HashSet<String>>,
     selected_skill_tools: HashSet<&'static str>,
     recovered_steering: Vec<native_steering::ReceivedSteering>,
     book: &'a Turns,
@@ -393,6 +394,7 @@ impl Turns {
             context_tokens: context::DEFAULT_MAX_TOKENS,
             output_reserve: context::DEFAULT_RESERVED_OUTPUT,
             context_capacity: None,
+            initial_tools: None,
             selected_skill_tools: HashSet::new(),
             recovered_steering: Vec::new(),
             book: self,
@@ -1167,7 +1169,8 @@ fn activated_skill_tools(args: &str, receipt: &Value) -> &'static [&'static str]
 
 fn skill_tools(provider: &str, name: &str) -> &'static [&'static str] {
     match (provider, name) {
-        ("dsh-office", "office") => &["document_render", "document_convert", "document_recalculate", "load_workspace_dependencies"],
+        ("dsh-office", "office") => &["document_render", "document_convert", "document_recalculate", "load_workspace_dependencies",
+            "read", "write", "edit", "run_command", "import_attachment", "present", "read_image", "job_list", "job_output", "job_kill"],
         _ => &[],
     }
 }
@@ -1181,10 +1184,36 @@ fn selected_skill_tools(manifest: &Value) -> HashSet<&'static str> {
         .flat_map(|(provider, name)| skill_tools(provider, name).iter().copied()).collect()
 }
 
+// Never accept definitions from a hint or a tool result. An omitted hint keeps
+// the legacy path for other hosts. An explicit empty set means a text-only turn.
+fn initial_definitions(catalog: &[Value], names: Option<&HashSet<String>>, skills: &HashSet<&str>) -> Vec<Value> {
+    let mut definitions: Vec<_> = catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name| {
+        names.map_or_else(|| baseline_tool(name), |set| set.contains(name) || (!set.is_empty() && name == SEARCH_TOOLS))
+            || skills.contains(name)
+    })).cloned().collect();
+    if definitions.len() > MAX_WALLET_TOOLS {
+        definitions.sort_by_key(|tool| !tool_name(tool).is_some_and(|name| name == SEARCH_TOOLS || skills.contains(name)));
+        definitions.truncate(MAX_WALLET_TOOLS);
+    }
+    definitions
+}
+
+fn enable_followup_tools(catalog: &[Value], tools: &mut Vec<Value>) {
+    for tool in catalog {
+        let Some(name) = tool_name(tool) else { continue };
+        if matches!(name, SEARCH_TOOLS | "skill" | "read_chat_attachment" | "ask_user_question" | FINISH_TASK)
+            && tools.len() < MAX_WALLET_TOOLS && !tools.iter().any(|t| tool_name(t) == Some(name)) {
+            tools.push(tool.clone());
+        }
+    }
+}
+
 // Only successful tool receipts can select definitions from the trusted local catalog.
 fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, messages: &[Value], active: &mut Vec<Value>) {
-    let limit = MAX_WALLET_TOOLS.saturating_sub(catalog.iter()
-        .filter(|tool| tool_name(tool).is_some_and(baseline_tool)).count());
+    // Pin only previously active core definitions. Other core tools must also
+    // be discoverable, without reintroducing the entire default set.
+    let pinned: HashSet<_> = active.iter().filter_map(tool_name).filter(|name| baseline_tool(name)).collect();
+    let limit = MAX_WALLET_TOOLS.saturating_sub(pinned.len());
     let available: HashSet<_> = catalog.iter().filter_map(tool_name).collect();
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
@@ -1198,7 +1227,7 @@ fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, mess
             output["tools"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).collect()
         };
         for name in names {
-            if !baseline_tool(name) && available.contains(name) && seen.insert(name.to_owned()) {
+            if !pinned.contains(name) && available.contains(name) && seen.insert(name.to_owned()) {
                 selected.push(name.to_owned());
             }
         }
@@ -1209,11 +1238,11 @@ fn select_search_results(catalog: &[Value], result: &AgentOpenAiChatResult, mess
     // Keep recent discoveries so looking up how to inspect or save doesn't remove the build step.
     // Active tool order records recency. When full, the newest search results take precedence.
     for name in active.iter().filter_map(tool_name) {
-        if !baseline_tool(name) && available.contains(name) && seen.insert(name.to_owned()) {
+        if !pinned.contains(name) && available.contains(name) && seen.insert(name.to_owned()) {
             selected.push(name.to_owned());
         }
     }
-    *active = catalog.iter().filter(|tool| tool_name(tool).is_some_and(baseline_tool)).cloned()
+    *active = catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name| pinned.contains(name))).cloned()
         .chain(selected.iter().take(limit).filter_map(|name|
             catalog.iter().find(|tool| tool_name(tool) == Some(name.as_str())).cloned()))
         .collect();
@@ -1982,10 +2011,19 @@ async fn provider_slots(
             if context_slots.iter().copied().eq(0..count)
                 && (repeat_threshold.is_none() || (round > 1 && matches!(repeat_threshold, Some(3 | 5 | 8)))) =>
         {
+            let idle = turn.initial_tools.is_some() && context_sections.as_ref().is_some_and(|sections|
+                sections.iter().all(|section| match section {
+                    RuntimeContextSection::Plan { active } => !active,
+                    RuntimeContextSection::Goal { objective } => objective.trim().is_empty(),
+                    RuntimeContextSection::Todo { items } => items.is_empty() || (turn.initial_tools.as_ref().is_some_and(HashSet::is_empty)
+                        && items.iter().all(|item| item.status == "completed")),
+                }));
+            // Always validate the state revision, even if there is nothing to inject.
+            let context = runtime_context_message(turn.runtime.is_some(), context_sections, context_revision)?;
             Ok(ProviderInput {
                 slots: context_slots,
                 repeat_threshold,
-                context: runtime_context_message(turn.runtime.is_some(), context_sections, context_revision)?,
+                context: if idle { None } else { context },
             })
         }
         _ => Err(BAD_FRAME.into()),
@@ -2169,8 +2207,7 @@ where
     // The worker registers the local catalog for native dispatch. Only the active subset goes to the wallet.
     let catalog = if has_search_catalog(&request) {
         let catalog = std::mem::take(&mut request.tools);
-        request.tools.extend(catalog.iter().filter(|tool| tool_name(tool).is_some_and(|name|
-            baseline_tool(name) || turn.selected_skill_tools.contains(name))).cloned());
+        request.tools = initial_definitions(&catalog, turn.initial_tools.as_ref(), &turn.selected_skill_tools);
         catalog
     } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);
@@ -2187,6 +2224,9 @@ where
         // No worker frame is legal while a provider handoff is outstanding.
         // Poll stop/EOF first; if the native future was ever polled, signal the
         // real per-round ID and *drain that same future* for wallet settlement.
+        if request.tools.is_empty() && (approved.context.is_some() || !turn.recovered_steering.is_empty()) {
+            enable_followup_tools(&catalog, &mut request.tools);
+        }
         let mut next_request = request.clone();
         let mut messages: Vec<_> = approved.slots
             .into_iter()
@@ -2221,6 +2261,9 @@ where
         if request.usage_context.as_deref() == Some("chat") {
             let pending = turn.book.scoped(&turn.session, &turn.id, |live| Ok(std::mem::take(&mut live.steering)))?;
             if !pending.is_empty() {
+                // A later instruction may turn an initially text-only exchange into work.
+                enable_followup_tools(&catalog, &mut request.tools);
+                next_request.tools.clone_from(&request.tools);
                 let steering: Vec<_> = pending.iter().map(|(_, text)| json!({"role":"user", "content": text})).collect();
                 next_request.messages.extend(steering.iter().cloned());
                 request.messages.extend(steering);
@@ -2489,6 +2532,7 @@ pub async fn desktop_dsh_turn(
     expected_wallet_account: Option<String>,
     planning: Option<RuntimePlanning>,
     context_manifest: Option<Value>,
+    initial_tools: Option<Vec<String>>,
     expected_context_account_key: Option<String>,
 ) -> Result<Value, String> {
     validate_session(&window, &conversation_id)?;
@@ -2581,6 +2625,9 @@ pub async fn desktop_dsh_turn(
     }
     let registry = turns(&app);
     let mut turn = registry.begin_with_runtime(&conversation_id, &request.request_id, runtime_config)?;
+    if has_search_catalog(&request) {
+        turn.initial_tools = initial_tools.map(|names| names.into_iter().collect());
+    }
     if let Some(manifest) = &context_manifest {
         turn.selected_skill_tools = selected_skill_tools(manifest);
     }

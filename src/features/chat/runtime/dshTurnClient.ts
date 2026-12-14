@@ -42,6 +42,8 @@ export type DshTurnOptions = {
   expectedContextAccountKey?: string;
   planning?: { active: boolean; goal: string };
   /** Source provenance stays outside the wallet request and never grants permissions. */
+  /** Activation hint only. The full, permission-filtered catalog stays in the local worker. */
+  initialTools?: string[];
   contextManifest?: RuntimeContextManifest;
   /** Only for canvas references already prepared by the product. The wire byte limit still applies. */
   preservePreparedMessages?: boolean;
@@ -509,7 +511,7 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, expectedContextAccountKey, planning, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
   if (signal?.aborted) throw abortError();
   if (expectedContextAccountKey !== undefined && !/^[a-f0-9]{64}$/.test(expectedContextAccountKey)) throw protocolError('invalid context account binding');
   const { requestId, model, tools, usageContext, toolChoice, reasoningEffort } = request;
@@ -816,7 +818,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       if (signal?.aborted) return abort();
       submitted = true;
       nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }),
-        ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(provenance && { contextManifest: provenance }) });
+        ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(initialTools !== undefined && { initialTools }), ...(provenance && { contextManifest: provenance }) });
       void nativeTurn.then(value => {
         if (closed) return;
         returned = receipts.readReturn(JSON.parse(wireJson(value, MAX_RECEIPT_BYTES, 'final result').text));

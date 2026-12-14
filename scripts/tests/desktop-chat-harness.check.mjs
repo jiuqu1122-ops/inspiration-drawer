@@ -11,6 +11,29 @@ import { test } from 'node:test';
 const runtime = process.env.DRAWER_HARNESS_RUNTIME ? pathToFileURL(join(process.env.DRAWER_HARNESS_RUNTIME, '/')) : new URL('../../src-tauri/resources/chat-harness/runtime/', import.meta.url);
 const supported = process.platform === 'win32' && process.arch === 'x64';
 
+// Exercise the packaged local host, not the source tree. An older sidecar can
+// start successfully but reject the private frame even in an empty session.
+test('release profile accepts idle workspace and permission changes only for valid owners',
+  { skip: !supported, timeout: 25_000 }, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'harness-rebind-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const frame = { operation: 'revoke_authoring_jobs', accountId: 'a'.repeat(64), conversationId: 'idle' };
+    const input = [{ ...frame, id: 'initial' }, { ...frame, id: 'invalid', accountId: '' },
+      { ...frame, id: 'repeat' }].map(value => JSON.stringify(value) + '\n').join('');
+    const output = execFileSync(fileURLToPath(new URL('node.exe', runtime)),
+      [fileURLToPath(new URL('features-host.mjs', runtime)), home],
+      { cwd: home, input, encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+    const replies = output.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(replies.length, 3);
+    const byId = new Map(replies.map(reply => [reply.id, reply]));
+    for (const id of ['initial', 'repeat']) {
+      assert.equal(byId.get(id)?.result?.revoked, true, 'Packaged host cannot revoke the previous command scope');
+      assert.equal(Object.hasOwn(byId.get(id), 'error'), false);
+    }
+    assert.ok(byId.get('invalid')?.error);
+    assert.notEqual(byId.get('invalid')?.result?.revoked, true);
+  });
+
 function launch(requestId, context, sessionId) {
   const executable = fileURLToPath(new URL('node.exe', runtime));
   const script = fileURLToPath(new URL('worker.mjs', runtime));

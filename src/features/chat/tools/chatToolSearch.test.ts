@@ -15,6 +15,22 @@ describe('scoped tool discovery', () => {
     expect(result.nextOffset).toBe(6);
   });
 
+  it('does not activate unrelated fuzzy matches for an exact identifier, but still pages through them', () => {
+    const catalog = [tool('read'), tool('read_image'), tool('read_chat_attachment')];
+    const result = searchChatTools(catalog, { query: 'read' });
+    expect(result.tools.map(t => t.name)).toEqual(['read']);
+    expect(result.nextOffset).toBe(1);
+    expect(searchChatTools(catalog, { query: 'read', offset: result.nextOffset }).tools).toHaveLength(2);
+  });
+
+  it('finds scoped names up to the native 128-character limit, with dots and colons', () => {
+    const name = 'mcp__project.v2:read_'.padEnd(128, 'x');
+    const catalog = [tool(name), tool(name + 'x'), tool('invalid/name')];
+    for (const query of [name, '*']) {
+      expect(searchChatTools(catalog, { query }).tools.map(t => t.name)).toEqual([name]);
+    }
+  });
+
   it('groups explicit names even beyond the normal page size and deduplicates them', () => {
     const names = many.slice(-9).map(t => t.function.name).reverse();
     const found = searchChatTools([...many, many[34]], { query: names.join(', ') });

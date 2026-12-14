@@ -1,4 +1,4 @@
-import { CANVAS_CONTENT_TRANSFORM } from '../canvasImagePresentation';
+import { CANVAS_CONTENT_TRANSFORM, getCanvasPortScale } from '../canvasImagePresentation';
 import { File as FileIcon,Film,Image as ImageIcon,Link,Music,Upload } from 'lucide-react';
 import { CanvasNodeRenderGate } from '../../../components/CanvasNodeRenderGate';
 import { canUseCanvasItemAsAiInput,canUseCanvasItemAsAiTarget,getCanvasInputTargetLabel,getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
@@ -6,8 +6,8 @@ import { isSeedanceLikeVideoModel } from '../../canvasAiImage';
 import { normalizeCanvasWorkflowUserInput } from '../../canvasWorkflowUserInput';
 import { shouldExitThreeSceneInteraction } from '../../three/model/threeSceneInteraction';
 import { CanvasNodeLayer } from './CanvasNodeLayer';
-import { CanvasItemResizeHandles } from './CanvasItemResizeHandles';
-import type { CanvasImageItem,CanvasItemBox,CanvasResizeCorner } from '../../canvasModel';
+import { CanvasItemResizeHandles, CanvasResizeHandles } from './CanvasItemResizeHandles';
+import type { CanvasImageItem,CanvasItemBox } from '../../canvasModel';
 
 type CanvasRenderConnection = { source: CanvasImageItem; target: CanvasImageItem };
 type CanvasRenderGroup = { id: string; name: string; itemIds: string[]; bounds: CanvasItemBox };
@@ -17,6 +17,11 @@ export type CanvasWorkbenchScope = Record<string, any>;
 
 export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbenchScope; canvasItemsRef: { current: any[] } }) {
   const { activeThreeSceneId, activeThreeSceneIdRef, analyzeCanvasThreeSceneNode, assignSelectedImagesToCanvasWorkflowSlot, autoScrollCanvasNearEdge, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiExpandedOutputNodeIds, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasPanRef, canvasPromptOptimizingId, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasSelectedBounds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasUploadInputRef, canvasWorkflowFileInputRef, canvasWorkflowSingleEditGroupIds, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, commitCanvasAiPromptDraft, commitCanvasTextDraft, commitCanvasTextOutputDraft, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasTextOutput, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, downloadBufferItems, enableCanvasWorkflowSingleEditForItem, endThreeSceneInteraction, exitThreeSceneInteraction, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemRenderedBox, getStableCanvasImageSource, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, isCanvasChromeHidden, isCanvasMode, isCanvasPointerInsideRef, isCanvasSpacePressedRef, isDark, lastCanvasDragClientRef, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, removeCanvasConnection, removeCanvasItemsByIds, renameCanvasGroup, replaceCanvasWorkflowSlotAssets, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, rotateCanvasImageClockwise, runCanvasTextAgentNode, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, setCanvasAiPromptEditingId, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasReferenceReplacement, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowOutputMode, showToast, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startPickCanvasImageForGenerator, startPreviewWindowDrag, threeSceneAnalyzingIds, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, WORKFLOW_SLOT_ASSET_DRAG_MIME } = scope;
+  const portScale = getCanvasPortScale(canvasRenderScale);
+  // A zoomed-in 36-unit button otherwise intercepts controls well inside the card.
+  const portHitScale = 1 / Math.max(1, canvasRenderScale);
+  const portStyle = { transform: `scale(${portScale / portHitScale})` };
+  const selectionUnit = `${1 / Math.max(0.25, canvasRenderScale)}px`;
   return (
 <>
 {isCanvasMode && (
@@ -169,6 +174,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               canvasSize.width,
                               canvasSize.height,
                               isDark,
+                              CANVAS_CONNECTION_HANDLE_OUTSET,
                               ...canvasConnectionsForRender.flatMap(({ source, target }: CanvasRenderConnection) => [source, target]),
                             ]}
                             render={() => (
@@ -205,7 +211,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                     className="pointer-events-none"
                                     d={d}
                                     stroke={isDark ? 'rgba(125,211,252,0.32)' : 'rgba(255,255,255,0.92)'}
-                                    strokeWidth={isDark ? 7 : 6}
+                                    strokeWidth={(isDark ? 7 : 6) * portScale}
                                     fill="none"
                                     strokeLinecap="round"
                                     opacity={isDark ? 0.72 : 0.3}
@@ -214,7 +220,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                     className="pointer-events-none transition-opacity group-hover/canvas-link:opacity-100"
                                     d={d}
                                     stroke="url(#canvasAiLinkGradient)"
-                                    strokeWidth={isDark ? 3.25 : 2.75}
+                                    strokeWidth={(isDark ? 3.25 : 2.75) * portScale}
                                     fill="none"
                                     strokeLinecap="round"
                                     opacity={isDark ? 0.96 : 0.86}
@@ -233,8 +239,8 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                       if (removeCanvasConnection(target.id, source.id)) showToast('已删除连接线');
                                     }}
                                   />
-                                  <circle className="pointer-events-none" cx={sourceX} cy={sourceY} r="5" fill="#22d3ee" opacity="0.88" />
-                                  <circle className="pointer-events-none" cx={targetX} cy={targetY} r="5" fill="#3b82f6" opacity="0.9" />
+                                  <circle className="pointer-events-none" cx={sourceX} cy={sourceY} r={4 * portScale} fill="#22d3ee" opacity="0.88" />
+                                  <circle className="pointer-events-none" cx={targetX} cy={targetY} r={4 * portScale} fill="#3b82f6" opacity="0.9" />
                                 </g>
                               );
                             })}
@@ -249,22 +255,10 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                             height={canvasSize.height}
                             viewBox={`0 0 ${canvasSize.width} ${canvasSize.height}`}
                           >
-                            <path d={canvasConnectionDraftPath} stroke="rgba(8,145,178,0.22)" strokeWidth="8" fill="none" strokeLinecap="round" />
-                            <path d={canvasConnectionDraftPath} stroke="#22d3ee" strokeWidth="2.5" fill="none" strokeLinecap="round" strokeDasharray="8 7" />
-                            <circle cx={canvasConnectionDraft.fromX} cy={canvasConnectionDraft.fromY} r="5" fill="#22d3ee" />
-                            <circle cx={canvasConnectionDraft.toX} cy={canvasConnectionDraft.toY} r="5" fill="#3b82f6" />
-                            {canvasRenderableItems.filter((item: CanvasImageItem) => canUseCanvasItemAsAiTarget(item)).map((item: CanvasImageItem) => {
-                              const itemBox = getCanvasItemRenderedBox(item);
-                              const cx = itemBox.x - CANVAS_CONNECTION_HANDLE_OUTSET;
-                              const cy = itemBox.y + itemBox.height / 2;
-                              return (
-                                <g key={`canvas-ai-drop-${item.id}`} transform={`translate(${cx} ${cy})`}>
-                                  <circle r="12" fill="#3b82f6" opacity="0.95" />
-                                  <circle r="8" fill="#93c5fd" opacity="0.92" />
-                                  <circle r="3.5" fill="#ffffff" opacity="0.96" />
-                                </g>
-                              );
-                            })}
+                            <path d={canvasConnectionDraftPath} stroke="rgba(8,145,178,0.22)" strokeWidth={8 * portScale} fill="none" strokeLinecap="round" />
+                            <path d={canvasConnectionDraftPath} stroke="#22d3ee" strokeWidth={2.5 * portScale} fill="none" strokeLinecap="round" strokeDasharray="8 7" />
+                            <circle cx={canvasConnectionDraft.fromX} cy={canvasConnectionDraft.fromY} r={4 * portScale} fill="#22d3ee" />
+                            <circle cx={canvasConnectionDraft.toX} cy={canvasConnectionDraft.toY} r={4 * portScale} fill="#3b82f6" />
                             {canvasConnectionDraft.sourceIds.length > 1 && (
                               <g transform={`translate(${canvasConnectionDraft.toX + 12} ${canvasConnectionDraft.toY - 10})`}>
                                 <rect width="54" height="20" rx="10" fill="rgba(15,23,42,0.82)" />
@@ -282,10 +276,10 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                             height={canvasSize.height}
                             viewBox={`0 0 ${canvasSize.width} ${canvasSize.height}`}
                           >
-                            <path d={canvasInputActionDraftPath} stroke="rgba(59,130,246,0.18)" strokeWidth="8" fill="none" strokeLinecap="round" />
-                            <path d={canvasInputActionDraftPath} stroke="#3b82f6" strokeWidth="2.5" fill="none" strokeLinecap="round" strokeDasharray="8 7" />
-                            <circle cx={canvasInputActionDraft.fromX} cy={canvasInputActionDraft.fromY} r="5" fill="#3b82f6" />
-                            <circle cx={canvasInputActionDraft.toX} cy={canvasInputActionDraft.toY} r="5" fill="#22d3ee" />
+                            <path d={canvasInputActionDraftPath} stroke="rgba(59,130,246,0.18)" strokeWidth={8 * portScale} fill="none" strokeLinecap="round" />
+                            <path d={canvasInputActionDraftPath} stroke="#3b82f6" strokeWidth={2.5 * portScale} fill="none" strokeLinecap="round" strokeDasharray="8 7" />
+                            <circle cx={canvasInputActionDraft.fromX} cy={canvasInputActionDraft.fromY} r={4 * portScale} fill="#3b82f6" />
+                            <circle cx={canvasInputActionDraft.toX} cy={canvasInputActionDraft.toY} r={4 * portScale} fill="#22d3ee" />
                           </svg>
                         )}
                         {canvasGroupOutlinesForRender.map((group: CanvasRenderGroup) => {
@@ -370,17 +364,18 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               data-canvas-connection-handle-id={canvasItem.id}
                               data-canvas-connection-handle-side="source"
                               type="button"
-                              className="absolute z-[3] flex h-9 w-9 items-center justify-center rounded-full text-cyan-500 transition-all hover:scale-105"
+                              data-connected={isConnectedSource || undefined}
+                              data-port-selected={isSelected || undefined}
+                              className="canvas-port absolute flex h-9 w-9 items-center justify-center rounded-full"
                               style={{
+                                scale: portHitScale,
                                 left: centerX - 18,
                                 top: centerY - 18,
                               }}
                               onPointerDown={(event) => startCanvasConnectionDrag(event, canvasItem.id)}
                               title="拖出连接线到生图/视频、工作流或文字节点"
                             >
-                              <span className="flex h-5 w-5 items-center justify-center rounded-full border border-white/95 bg-cyan-500/95 text-white shadow-[0_5px_13px_rgba(8,145,178,0.28)] ring-2 ring-cyan-200/25 backdrop-blur-sm dark:border-white/20 dark:bg-cyan-400 dark:ring-cyan-900/30">
-                                <span className="h-1.5 w-1.5 rounded-full bg-white shadow-sm dark:bg-stone-950" />
-                              </span>
+                              <span className="canvas-port__socket" style={portStyle} />
                             </button>
                           );
                         })}
@@ -401,8 +396,12 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               data-canvas-connection-handle-id={canvasItem.id}
                               data-canvas-connection-handle-side="target"
                               data-canvas-ai-input-id={canvasItem.id}
-                              className="absolute z-[3] flex h-9 w-9 items-center justify-center rounded-full text-white"
+                              data-connected={isConnectedTarget || undefined}
+                              data-drop-ready={canvasConnectionDraft ? true : undefined}
+                              data-port-selected={isSelected || undefined}
+                              className="canvas-port absolute flex h-9 w-9 items-center justify-center rounded-full"
                               style={{
+                                scale: portHitScale,
                                 left: centerX - 18,
                                 top: centerY - 18,
                               }}
@@ -419,9 +418,9 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                                 type="button"
                                 data-canvas-ai-input-id={canvasItem.id}
                                 title={'连接到此 ' + getCanvasInputTargetLabel(canvasItem)}
-                                className="flex h-5 w-5 items-center justify-center rounded-full border border-white/95 bg-blue-500 text-white shadow-[0_5px_13px_rgba(59,130,246,0.28)] ring-2 ring-blue-300/45 transition-all hover:scale-105 hover:bg-blue-400 dark:border-white/20 dark:bg-blue-400 dark:text-stone-950"
+                                className="flex h-5 w-5 items-center justify-center rounded-full"
                               >
-                                <span className="h-1.5 w-1.5 rounded-full bg-white shadow-sm dark:bg-stone-950" />
+                                <span className="canvas-port__socket" style={portStyle} />
                               </button>
                             </div>
                           );
@@ -578,14 +577,17 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                         {canvasSingleSelectedBoxForRender && canvasSingleSelectedItemForRender && !canvasSingleSelectedItemForRender.layerResult?.group && (
                           <div
                             data-canvas-selection-frame="true"
-                            className="canvas-selection-outline pointer-events-none absolute z-[60]"
+                            className="canvas-selection-outline pointer-events-none absolute"
                             style={{
                               left: canvasSingleSelectedBoxForRender.x - 12,
                               top: canvasSingleSelectedBoxForRender.y - 12,
                               width: canvasSingleSelectedBoxForRender.width + 24,
                               height: canvasSingleSelectedBoxForRender.height + 24,
-                              borderRadius: `calc(${canvasScaledNodeRadius} + 12px)`,
-                            }}
+                              '--selection-unit': selectionUnit,
+                              '--frame-gap': `${CANVAS_CONNECTION_HANDLE_OUTSET}px`,
+                              '--selection-padding': '12px',
+                              '--selection-radius': canvasScaledNodeRadius,
+                            } as React.CSSProperties}
                           >
                             {!canvasAiPromptEditorSessions?.[canvasSingleSelectedItemForRender.id] && <CanvasItemResizeHandles
                               itemId={canvasSingleSelectedItemForRender.id} scale={canvasRenderScale} onResize={startCanvasItemResize} />}
@@ -594,37 +596,19 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                         {canvasSelectedBounds && (
                           <div
                             data-canvas-selection-frame="true"
-                            className="canvas-selection-outline pointer-events-none absolute z-[60]"
+                            className="canvas-selection-outline pointer-events-none absolute"
                             style={{
                               left: canvasSelectedBounds.x,
                               top: canvasSelectedBounds.y,
                               width: canvasSelectedBounds.width,
                               height: canvasSelectedBounds.height,
-                              borderRadius: canvasScaledSelectionRadius,
-                            }}
+                              '--selection-unit': selectionUnit,
+                              '--frame-gap': `${CANVAS_CONNECTION_HANDLE_OUTSET}px`,
+                              '--selection-padding': '0px',
+                              '--selection-radius': canvasScaledSelectionRadius,
+                            } as React.CSSProperties}
                           >
-                            {(['nw', 'ne', 'sw', 'se'] as CanvasResizeCorner[]).map(corner => (
-                              <button
-                                key={corner}
-                                data-no-drag="true"
-                                type="button"
-                                tabIndex={-1}
-                                className={`pointer-events-auto absolute flex h-8 w-8 items-center justify-center ${
-                                  corner === 'nw' ? '-left-4 -top-4 cursor-nwse-resize' :
-                                  corner === 'ne' ? '-right-4 -top-4 cursor-nesw-resize' :
-                                  corner === 'sw' ? '-left-4 -bottom-4 cursor-nesw-resize' :
-                                  '-right-4 -bottom-4 cursor-nwse-resize'
-                                }`}
-                                style={{
-                                  transform: `scale(${1 / Math.max(0.25, canvasRenderScale)})`,
-                                  transformOrigin: 'center',
-                                }}
-                                onPointerDown={(event) => startCanvasGroupResize(event, corner)}
-                                title="整体缩放"
-                              >
-                                <span className="canvas-selection-grip" />
-                              </button>
-                            ))}
+                            <CanvasResizeHandles scale={canvasRenderScale} onResize={startCanvasGroupResize} title="整体缩放" />
                           </div>
                         )}
                         <div

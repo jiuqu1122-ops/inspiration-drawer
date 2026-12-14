@@ -22,6 +22,22 @@ export type WorkbenchAccountMenuOptions = {
   actions: AccountAction[];
 };
 
+export function railPopoverPosition(
+  anchor: Pick<DOMRect, 'right' | 'top' | 'bottom'>,
+  menu: Pick<HTMLElement, 'offsetWidth' | 'offsetHeight'>,
+  viewportWidth: number,
+  pluginLeft?: number,
+) {
+  const edge = 8;
+  const gap = 7;
+  // The native plugin window paints above DOM popovers. Use the sidebar when it fits.
+  const fits = pluginLeft !== undefined && pluginLeft >= menu.offsetWidth + 2 * edge;
+  const right = fits ? Math.min(viewportWidth, pluginLeft) : viewportWidth;
+  const left = Math.max(edge, Math.min(anchor.right + gap, right - menu.offsetWidth - edge));
+  const bottom = fits && left < anchor.right ? anchor.top - gap : anchor.bottom;
+  return { left, top: Math.max(edge, bottom - menu.offsetHeight) };
+}
+
 function WorkbenchRailPopover({ label, title, trigger, children, onOpen, profile }: {
   label: string;
   title: string;
@@ -35,21 +51,23 @@ function WorkbenchRailPopover({ label, title, trigger, children, onOpen, profile
   const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
 
+  const pluginSurface = () => triggerRef.current?.closest('[data-drawer-shell]')?.querySelector('.workbench-plugin-workspace__surface');
   const placeMenu = () => {
     const menu = menuRef.current;
     const trigger = triggerRef.current;
     if (!menu || !trigger) return;
-    const anchor = trigger.getBoundingClientRect();
-    const edge = 8;
-    const maxLeft = window.innerWidth - menu.offsetWidth - edge;
+    const { left, top } = railPopoverPosition(trigger.getBoundingClientRect(), menu, window.innerWidth,
+      pluginSurface()?.getBoundingClientRect().left);
     menu.style.bottom = 'auto';
-    menu.style.left = Math.max(edge, Math.min(anchor.right + 7, maxLeft)) + 'px';
-    menu.style.top = Math.max(edge, anchor.bottom - menu.offsetHeight) + 'px';
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
   };
   useEffect(() => {
     if (!open || !menuRef.current) return;
     const observer = new ResizeObserver(placeMenu);
     observer.observe(menuRef.current);
+    const plugin = pluginSurface();
+    if (plugin) observer.observe(plugin);
     window.addEventListener('resize', placeMenu);
     return () => {
       observer.disconnect();

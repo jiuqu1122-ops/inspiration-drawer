@@ -1,3 +1,8 @@
+// The visible frame and both connection anchors share one gap in canvas coordinates.
+// Cap the gap when zoomed far out so small adjacent nodes keep their own ports.
+export const getCanvasPortScale = (scale: number) => 1 / Math.max(0.6, scale);
+export const getCanvasConnectionHandleOutset = (scale: number) => 12 * getCanvasPortScale(scale);
+
 /** Keep one transform shape throughout a wheel burst and its settle phase.
  * Live CSS variables are not overwritten by an unrelated React commit.
  * Deliberately use 2D translate: a huge 3D canvas can exhaust GPU tile memory.
