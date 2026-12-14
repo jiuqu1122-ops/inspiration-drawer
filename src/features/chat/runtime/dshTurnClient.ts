@@ -5,7 +5,7 @@ import type { ChatProviderResult } from './chatStream';
 import { dshDelegationUsesWallet, isDshDelegationTool, isDshLocalToolGrant } from '../tools/dshDelegation';
 import { blenderReviewTool } from '../tools/chatBlender';
 import { isParallelDshRead, maxParallelDshReads } from '../tools/dshToolPolicy';
-import { isMcpObservationTool, nativeFileImageLimit } from '../tools/dshObservationLimits';
+import { isMcpObservationTool, isRhinoViewportTool, nativeFileImageLimit, observationOperations } from '../tools/dshObservationLimits';
 import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
 
 export type DshTurnRequest = {
@@ -80,7 +80,6 @@ const MAX_RHINO_VIEWPORT_IMAGES = 16 * 2 * 2;
 const MAX_DOCUMENT_IMAGES = 64;
 const MAX_DOCUMENT_IMAGE_BYTES = 24 * 1024 * 1024;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
-const viewportTools = new Set(['rhino_review_viewport', 'rhino_native_get_viewport_image']);
 const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
 const MAX_RECEIVED_BYTES = 64 * MiB;
 const TURN_TIMEOUT_MS = 60 * 60_000;
@@ -110,7 +109,6 @@ function finishSummary(value: unknown): value is { summary: string } {
     && /[^\p{White_Space}\u200B-\u200D\u2060\uFEFF]/u.test(value.summary) && encoder.encode(value.summary).length <= MAX_FINISH_SUMMARY_BYTES;
 }
 
-const observationOperations = new Map([['document_render', 'render'], ['inspect_cad', 'cad_inspect'], ['read_media', 'media_read'], ['read_image', 'image_view'], ['view_image', 'image_view']]);
 export function observationImages(value: unknown, toolName: string, isError: boolean, output: unknown, args?: Record<string, unknown>) {
   if (value === undefined) return;
   const document = observationOperations.has(toolName);
@@ -121,7 +119,7 @@ export function observationImages(value: unknown, toolName: string, isError: boo
   const desktop = toolName === 'desktop_control';
   const blender = isBlenderReview(toolName);
   const forma = toolName === 'create_forma_model';
-  if (isError || (!desktop && !blender && !forma && !document && !mcp && !viewportTools.has(toolName))) {
+  if (isError || (!desktop && !blender && !forma && !document && !mcp && !isRhinoViewportTool(toolName))) {
     throw protocolError('observation images require a successful host observation');
   }
   const matches = record(output) && output.cancelled !== true && (desktop
@@ -638,7 +636,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           const images = observationImages(reply.observationImages, name, isError, wireOutput,
             name === 'create_forma_model' || observationOperations.has(name) ? JSON.parse(originalArgs) : undefined);
           if (images) {
-            if (viewportTools.has(name) && offered.has('rhino_assess_reference_view')) {
+            if (isRhinoViewportTool(name) && offered.has('rhino_assess_reference_view')) {
               rhinoImageCount += images.length;
               if (rhinoImageCount > MAX_RHINO_VIEWPORT_IMAGES) throw protocolError('turn exceeds observation image budget');
             } else if (isMcpObservationTool(name)) {
@@ -656,7 +654,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
             } else {
               imageCount += images.length;
               imageBytes += images.reduce((size, uri) => size + uri.length, 0);
-              const limit = viewportTools.has(name) || isBlenderReview(name) ? 8 : 4;
+              const limit = isRhinoViewportTool(name) || isBlenderReview(name) ? 8 : 4;
               if (imageCount > limit || imageBytes > MAX_TURN_OBSERVATION_BYTES) throw protocolError('turn exceeds observation image budget');
             }
           }

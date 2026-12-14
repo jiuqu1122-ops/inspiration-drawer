@@ -5,14 +5,14 @@ import { isDeliveryFilename } from '../model/chatRequestedFileDelivery';
 import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
 import { resolvePrototypeDelivery } from '../prototypes/prototypeDeliveryPolicy';
 import {
-  getGeneratedFilesFromToolCall,
+  isDocumentPreview,
   getGeneratedMediaFromToolCall,
   getPublishedVideoFiles,
   parseChatToolResult,
   type ChatMessage,
   type ChatToolCall,
 } from '../model/chatTypes';
-import { assessFileDelivery, deliveryTarget, isLocalFileWriter } from './chatDeliveryLedger';
+import { assessFileDelivery, deliveredFiles, deliveryTarget, isLocalFileWriter } from './chatDeliveryLedger';
 import { finalizeChatMessageState } from './chatThinkingRuntime';
 import { presentationInterruptedMessage, shouldContinuePresentationAfterMedia } from '../presentations/presentationTurn';
 
@@ -166,11 +166,8 @@ export const summarizeCompletedVisibleToolCalls = (
   );
   // Office page captures remain visible as previews. They cannot replace the
   // requested document or count towards a minimum number of deliverables.
-  const receiptedCalls = completedCalls.filter(call => !['document_render', 'office_render'].includes(call.toolName));
-  const files = uniqueByIdentity(
-    receiptedCalls.flatMap(getGeneratedFilesFromToolCall),
-    value => value.path || value.name || '',
-  );
+  const receiptedCalls = completedCalls.filter(call => !isDocumentPreview(call.toolName));
+  const files = deliveredFiles(receiptedCalls);
   const delivered = [...files, ...completedCalls.flatMap(getPublishedVideoFiles)];
   const request = deliveryRequestText(userText);
   const hasGoal = !!(context.documentGoal || context.presentationText || context.requiredFileFormats?.length);

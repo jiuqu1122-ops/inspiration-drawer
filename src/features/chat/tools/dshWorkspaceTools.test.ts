@@ -111,10 +111,11 @@ describe('alpha.4 Native file tool contract', () => {
     vi.mocked(invoke).mockResolvedValue(raw);
     const result = await execute('document_render');
     expect(result).toMatchObject({ sourceInput: raw.sourceInput, images: raw.images });
-    expect(getGeneratedMediaFromToolCall(receipt('document_render', result))).toMatchObject([{ type: 'image', path: raw.files[0].path }]);
+    expect(result).toMatchObject({ media: [{ type: 'image', path: raw.files[0].path }] });
+    expect(getGeneratedMediaFromToolCall(receipt('document_render', result))).toEqual([]);
     expect(getGeneratedFilesFromToolCall(receipt('document_render', result))).toMatchObject([{ path: raw.files[0].path, size: 512 }]);
     const candidates = chatRuntimeDeliveryCandidates([receipt('document_render', result)]);
-    expect(candidates.some(c => c.kind === 'image')).toBe(true);
+    expect(candidates).toEqual([]);
   });
   it('sends only the admitted call ID to Native while keeping scoped UI artifact IDs across reused provider IDs', async () => {
     vi.mocked(invoke).mockResolvedValue({ files: [{ path:'C:/delivery/report.txt',name:'report.txt',bytes:12 }] });

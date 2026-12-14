@@ -1,6 +1,7 @@
 import { explicitFileDelivery, isPlainFilename, MAX_DELIVERY_PLAN_NAMES as MAX_MANIFEST } from '../model/chatRequestedFileDelivery';
 import { presentPathRejected } from '../model/chatFailureReason';
-import { getPublishedVideoFiles, isStoredFilePath, isSuccessfulFileResult, receiptName, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getPublishedVideoFiles, isDocumentPreview, isStoredFilePath,
+  isSuccessfulFileResult, receiptName, type ChatGeneratedFile, type ChatToolCall } from '../model/chatTypes';
 
 // The identity of a local delivery is its output, not the name of its writer.
 // Paid tools are accounted for, but never made eligible for automatic execution here.
@@ -38,9 +39,9 @@ export function deliverySchema<T extends {function: {name: string; description: 
 function readPlan(args: Args): string[] {
   return Array.isArray(args.deliveryPlan) ? args.deliveryPlan.slice(0, MAX_MANIFEST).filter(isPlainFilename) : [];
 }
-type ReceiptFile = { id?: string; name?: string; path: string; sourcePath?: string };
+type ReceiptFile = { id?: string; name?: string; path: string; sourcePath?: string; bytes?: number; size?: number; sha256?: string };
 function filesOf(call: DeliveryCall, result = parse(call.resultJson)): ReceiptFile[] {
-  if (call.status !== 'completed') return [];
+  if (call.status !== 'completed' || isDocumentPreview(call.toolName)) return [];
   if (call.toolName === 'local_video') return getPublishedVideoFiles(call);
   if (!isSuccessfulFileResult(result) || !Array.isArray(result.files)) return [];
   if (call.toolName === 'rhino_live_document_export' && (result.readback as Args)?.verified !== true) return [];
@@ -165,11 +166,58 @@ export function admitLocalFile(name: string, args: Args, previous: DeliveryCall[
 const officeWriters = new Set(['document_convert', 'document_recalculate', 'office_convert', 'office_recalculate']);
 const outputTools = new Set(['create_layered_psd', 'rhino_headless_export', 'rhino_live_document_export', 'local_video', ...officeWriters]);
 
+// A conversion can be delivered directly or copied to the workspace and then
+// published with its source. Native snapshots get new paths and call-scoped IDs.
+function presentedConversions(calls: readonly DeliveryCall[], presented: Map<string, ReceiptFile>) {
+  const replaced = new Set<string>();
+  if (!presented.size) return replaced;
+  const bySource = new Map([...presented.values()].map(f => [f.sourcePath, f]));
+  for (const call of calls) {
+    if (!officeWriters.has(call.toolName)) continue;
+    const result = parse(call.resultJson);
+    const input = isStoredFilePath(result.path) ? pathKey(result.path) : '';
+    for (const file of filesOf(call, result)) {
+      const stored = pathKey(file.path);
+      if (presented.has(stored) || bySource.has(stored)) {
+        replaced.add(stored);
+        continue;
+      }
+      // Older receipts lack a digest. Only pair a sibling output when the
+      // original input was also published and the native byte counts match.
+      if (result.source !== 'dsh-native' || !input.includes('/') || !bySource.has(input)) continue;
+      const sibling = input.slice(0, input.lastIndexOf('/') + 1) + key(receiptName(file));
+      const copy = bySource.get(sibling);
+      const bytes = file.bytes ?? file.size;
+      if (sibling === input || !copy || !bytes || bytes !== (copy.bytes ?? copy.size)) continue;
+      if (file.sha256 && copy.sha256 && file.sha256 !== copy.sha256) continue;
+      replaced.add(stored);
+    }
+  }
+  return replaced;
+}
+
+/** One assistant message at a time. Keep original calls intact for trace previews and file access. */
+export function deliveredFiles(calls: readonly ChatToolCall[]): ChatGeneratedFile[] {
+  const replaced = calls.some(c => officeWriters.has(c.toolName))
+    ? presentedConversions(calls, scanPresent(calls).files) : undefined;
+  const outputs = new Map<string, ChatGeneratedFile>();
+  for (const call of calls) {
+    if (isDocumentPreview(call.toolName)) continue;
+    for (const file of getGeneratedFilesFromToolCall(call)) {
+      if (officeWriters.has(call.toolName) && replaced?.has(pathKey(file.path))) continue;
+      const path = /^(?:[a-z]:[\\/]|\\\\)/i.test(file.path) ? pathKey(file.path) : file.path;
+      outputs.set(JSON.stringify([path, file.modelId, file.revision]), file);
+    }
+  }
+  return [...outputs.values()];
+}
+
 export function assessFileDelivery(calls: DeliveryCall[], text = '') {
   const requested = explicitFileDelivery(text);
   const expected = new Map<string, string>();
   for (const name of requested.names) expected.set(key(name), name);
   const { files: paths, state } = scanPresent(calls);
+  const replaced = presentedConversions(calls, paths);
   let conflicts = false;
   for (const c of calls) {
     if (!isLocalFileWriter(c.toolName) && !outputTools.has(c.toolName) && c.toolName !== 'create_forma_model') continue;
@@ -190,7 +238,7 @@ export function assessFileDelivery(calls: DeliveryCall[], text = '') {
     }
     for (const f of files) {
       const path = pathKey(f.path);
-      if (!paths.has(path)) paths.set(path, f);
+      if (!paths.has(path) && !(officeWriters.has(c.toolName) && replaced.has(path))) paths.set(path, f);
     }
   }
   const done = new Set([...paths.values()].map(f => key(receiptName(f))));

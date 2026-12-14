@@ -1,4 +1,5 @@
-import { getGeneratedFilesFromToolCall, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import type { ChatGeneratedFile, ChatMessage, ChatToolCall } from '../model/chatTypes';
+import { deliveredFiles } from './chatDeliveryLedger';
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { SEARCH_TOOLS, mentionedTools } from '../tools/chatToolSearch';
 
@@ -77,7 +78,7 @@ export function priorWork(history: readonly ChatMessage[], conversationId: strin
   const names = new Set<string>();
   if (!followup.test(userText)) return { names };
   const { source, target } = conversionGoal(userText) ?? {};
-  const files = new Map<string, ReturnType<typeof getGeneratedFilesFromToolCall>[number]>();
+  const files = new Map<string, ChatGeneratedFile>();
   let reachedAssistant = false;
   for (let i = history.length - 1; i >= 0; i--) {
     const message = history[i];
@@ -86,15 +87,15 @@ export function priorWork(history: readonly ChatMessage[], conversationId: strin
     if (message.role !== 'assistant' || message.status === 'streaming') continue;
     if (!message.toolCalls.length && !reachedAssistant) continue;
     reachedAssistant = true;
-    const needSource = !files.size;
-    for (const call of message.toolCalls) {
-      addDiscoveries(names, call);
-      if (!needSource || !['present','document_convert','document_recalculate'].includes(call.toolName)) continue;
+    for (const call of message.toolCalls) addDiscoveries(names, call);
+    if (files.size) continue;
+    const nativeOutputs = message.toolCalls.filter(call => {
+      if (!['present', 'document_convert', 'document_recalculate'].includes(call.toolName)) return false;
       const result = receipt(call);
-      if (result.source !== 'dsh-native' || result.nativeTool !== call.toolName) continue;
-      for (const file of getGeneratedFilesFromToolCall(call)) {
-        if (!source || formatOf(file.format) === source) files.set(file.path, file);
-      }
+      return result.source === 'dsh-native' && result.nativeTool === call.toolName;
+    });
+    for (const file of deliveredFiles(nativeOutputs)) {
+      if (!source || formatOf(file.format) === source) files.set(file.path, file);
     }
   }
   if (files.size !== 1) return { names };

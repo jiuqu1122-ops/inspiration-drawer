@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, parseChatToolResult, type ChatToolCall, type ChatToolExecutor } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isDocumentPreview, parseChatToolResult, type ChatToolCall, type ChatToolExecutor } from '../model/chatTypes';
 import { RuntimeVerificationSession, type RuntimeVerificationTarget, type VerificationScope } from './runtimeVerification';
 
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -39,7 +39,7 @@ export const isSpecializedFile = (path: string) => specialized.has(fileFormat(pa
 export function chatRuntimeDeliveryCandidates(calls: readonly ChatToolCall[], canvasId?: string): Candidate[] {
   const candidates: Candidate[] = [];
   for (const call of calls) {
-    if (call.status !== 'completed') continue;
+    if (call.status !== 'completed' || isDocumentPreview(call.toolName)) continue;
     const raw = parseChatToolResult(call.resultJson);
     const result = record(raw) ? raw : {};
     const args = parseChatToolResult(call.argumentsJson);
@@ -95,7 +95,7 @@ export function chatRuntimeDeliveryCandidates(calls: readonly ChatToolCall[], ca
 export function isAgentWorkspaceDelivery(calls: readonly ChatToolCall[]) {
   const writes = calls.filter(call => ['write', 'edit', 'local_project'].includes(call.toolName));
   if (!writes.length || calls.some(call => ['present', 'document_convert', 'document_recalculate'].includes(call.toolName)
-    || getGeneratedFilesFromToolCall(call).length || getGeneratedMediaFromToolCall(call).length)) return false;
+    || (!isDocumentPreview(call.toolName) && getGeneratedFilesFromToolCall(call).length) || getGeneratedMediaFromToolCall(call).length)) return false;
   const files = chatRuntimeDeliveryCandidates(writes);
   return files.length > 0 && files.every(file => file.agentFile);
 }

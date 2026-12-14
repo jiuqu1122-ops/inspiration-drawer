@@ -1,6 +1,6 @@
 import { Braces, FileImage, FileText, Globe2, Maximize2, Minimize2, PanelRightClose, Plus, X } from 'lucide-react';
 import { useCallback, useImperativeHandle, useLayoutEffect, useReducer, useRef, useState, type ReactNode, type Ref } from 'react';
-import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
+import { fileCardKey, type ChatGeneratedFile, type ChatGeneratedMedia } from '../model/chatTypes';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
 import { ChatDocumentPreview, type ChatDocumentSource } from './ChatDocumentPreview';
@@ -129,7 +129,7 @@ export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onExpan
       {mode === 'media' && <div className="chat-workbench-preview__media">
         {!media.length && !files.length && <p>当前会话还没有图片或文件。</p>}
         {media.map(item => <ChatGeneratedImageCard key={item.id} media={item} onAddToCanvas={onAddToCanvas} onEdit={onEdit} onPreview={onPreviewMedia} />)}
-        {files.map(item => <ChatGeneratedFileCard key={item.id} file={item} onPreviewDocument={documents?.onOpen}
+        {files.map(item => <ChatGeneratedFileCard key={fileCardKey(item)} file={item} onPreviewDocument={documents?.onOpen}
           conversationId={documents?.conversationId} onPreviewMedia={onPreviewMedia} />)}
       </div>}
     </div>

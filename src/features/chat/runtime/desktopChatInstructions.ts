@@ -57,6 +57,9 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    if (name === 'document_render' && names.has('present')) {
+      hints.push('渲染页只在执行记录里预览。用 present 交付用户需要的成品，仅在用户要求导出页图时交付相应图片。');
+    }
     if (name === 'web_search' && names.has('web_fetch')) hints.push('需要查看原文或跟进链接时可直接使用 web_fetch。');
     if (name === 'web_search' && names.has('collect_web_images')) {
       hints.push('搜索结果提供文字和网页链接。按用户要求选用素材，展示真实对象时优先从对应来源页取实图，将网址传入 collect_web_images 的 sourceUrls。缺合适图片时可换来源或明确标注示意图，继续完成任务。');

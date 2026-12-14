@@ -1,11 +1,11 @@
 import { X, ZoomIn } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { isRhinoViewportTool } from '../tools/dshObservationLimits';
 import type { ChatToolCall } from '../model/chatTypes';
 import { loadRhinoStepPreviews } from '../storage/rhinoStepPreviews';
 import './chatRhinoStepPreview.css';
 
-export const isRhinoViewportTool = (name: string) =>
-  name === 'rhino_review_viewport' || name === 'rhino_native_get_viewport_image';
+export { isRhinoViewportTool } from '../tools/dshObservationLimits';
 
 export const RhinoPreviewsInMessageBody = createContext(false);
 
