@@ -1230,7 +1230,7 @@ export const instantiateCanvasWorkflowTemplateItemsImpl = (ctx: Pick<canvasInput
 
 };
 
-export const buildCanvasWorkflowModuleNodeImpl = (ctx: Pick<canvasInputsActionContext, 'canvasAiProvider' | 'canvasItemsRef' | 'createAssetId' | 'makeCanvasNodeId'>, workflow: CanvasWorkflowTemplate, pos: { x: number; y: number }, inputIds: string[] = []): CanvasImageItem | null => {
+export const buildCanvasWorkflowModuleNodeImpl = (ctx: Pick<canvasInputsActionContext, 'canvasAiProvider' | 'canvasItemsRef' | 'createAssetId' | 'makeCanvasNodeId'>, workflow: CanvasWorkflowTemplate, pos: { x: number; y: number }, inputIds: string[] = [], outputMode: 'all' | 'final' = 'all'): CanvasImageItem | null => {
   const { canvasAiProvider, canvasItemsRef, createAssetId, makeCanvasNodeId } = ctx;
     const cleanWorkflow = normalizeCanvasWorkflowTemplate(workflow);
     if (!cleanWorkflow) return null;
@@ -1249,7 +1249,7 @@ export const buildCanvasWorkflowModuleNodeImpl = (ctx: Pick<canvasInputsActionCo
         cleanWorkflow.userInput,
       )
     ));
-    const outputSlots = getCanvasWorkflowOutputSlotTemplates(cleanWorkflow, 'all');
+    const outputSlots = getCanvasWorkflowOutputSlotTemplates(cleanWorkflow, outputMode);
     const outputSlotCount = Math.max(1, outputSlots.length);
     const firstOutputAspectRatio = outputSlots[0]?.node.ai?.aspectRatio || CANVAS_AI_DEFAULT_ASPECT_RATIO;
     const nodeSize = getCanvasAiNodeAutoSize({
@@ -1285,7 +1285,7 @@ export const buildCanvasWorkflowModuleNodeImpl = (ctx: Pick<canvasInputsActionCo
         status: 'idle',
         outputs: [],
         workflow: cleanWorkflow,
-        workflowOutputMode: 'all',
+        workflowOutputMode: outputMode,
       },
     };
 

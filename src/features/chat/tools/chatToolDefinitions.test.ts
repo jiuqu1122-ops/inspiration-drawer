@@ -78,6 +78,22 @@ describe('Chat tool exposure', () => {
     expect(resolveDirectVisualTool('帮我创建一套商品图片工作流')).toBeNull();
   });
 
+  it('exposes partial workflow input edits and original step selectors without a run flag', () => {
+    const schema = CHAT_TOOL_DEFINITIONS.find(tool => tool.function.name === 'derive_workflow')?.function.parameters;
+    expect(schema).toMatchObject({
+      required: ['sourceId', 'label'], additionalProperties: false,
+      properties: {
+        userInput: { required: [], additionalProperties: false, properties: {
+          required: { type: 'boolean' }, label: { type: 'string' }, enabled: { type: 'boolean' },
+        } },
+        changes: { items: { additionalProperties: false, oneOf: [{ required: ['id'] }, { required: ['targetLabel'] }],
+          properties: { id: { type: 'string' }, targetLabel: { type: 'string' }, label: { type: 'string' }, name: { type: 'string' } },
+        } },
+      },
+    });
+    expect(schema?.properties).not.toHaveProperty('autoRun');
+  });
+
   it('exposes agent creation for a natural language request without confusing usage or how-to questions', () => {
     expect(isChatAgentCreationRequest('帮我创建一个专门做产品外观设计的智能体')).toBe(true);
     expect(isChatAgentCreationRequest('新增一个写营销文案的 skill')).toBe(true);

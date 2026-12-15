@@ -382,6 +382,7 @@ export type AgentCanvasContext = {
 export type AgentToolExecutionContext = {
   snapshot?: AgentCanvasContext;
   userRequest?: string;
+  workflowDraftScope?: string;
   verifyCanvasTarget?: () => void;
 };
 

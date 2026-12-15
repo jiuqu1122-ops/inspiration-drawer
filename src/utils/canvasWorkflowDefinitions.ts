@@ -772,8 +772,11 @@ const validateCanvasWorkflowTemplate = (workflow: CanvasWorkflowTemplate): Canva
   });
   duplicateIds.forEach(id => errors.push(`Duplicate workflow node id "${id}".`));
   workflow.nodes.forEach(node => {
+    const inputs = new Set<string>();
     (node.inputs || []).forEach(inputId => {
       if (!nodesById.has(inputId)) errors.push(`Node "${node.id}" references missing input "${inputId}".`);
+      if (inputs.has(inputId)) errors.push(`Node "${node.id}" repeats input "${inputId}".`);
+      inputs.add(inputId);
     });
   });
 

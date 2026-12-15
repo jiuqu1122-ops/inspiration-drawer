@@ -1,11 +1,14 @@
 // node --test scripts/tests/dsh-turn-worker.check.mjs
+/* global structuredClone, setTimeout */
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { mkdtemp, writeFile, readFile, rm, mkdir } from 'node:fs/promises';
@@ -64,19 +67,13 @@ const retryProof = (root, round, retry = 1, taskId = `failed-task-${round}`) => 
   providerRequestId:round === 1 ? root : `${root}.dsh-r${round}`,taskId,queries:6,retry });
 
 test('native authorized retries use the real SDK failed step and never replay a completed tool or mix partial text', opts, async t => {
-  const { default: Agents } = await official('dsh-agent');
+  const events = await observeSession(t);
   const { default: Llm } = await official('dsh-llm');
   const register=Llm.prototype.registerAdapter,attempts=[];
   t.mock.method(Llm.prototype,'registerAdapter',function(routes,adapter) {
     const stream=adapter.stream.bind(adapter);
     adapter.stream=async function*(request) { attempts.push(structuredClone(request.messages)); yield* stream(request); };
     return register.call(this,routes,adapter);
-  });
-  const create = Agents.prototype.create, events = [];
-  t.mock.method(Agents.prototype, 'create', async function(options) {
-    const handle = await create.call(this, options);
-    handle.agent.ctx.on('session/event',(session,event)=> { if(session === handle.agent.session) events.push(event); });
-    return handle;
   });
   const root='native-retry-turn', p=peer(t,{id:root}),c=call('already-saved','save');
   await p.start(); p.send(result(1,batch(c))); await p.expect(tool(1,c)); p.send(receipt(1,c.id,'saved once'));
@@ -212,7 +209,7 @@ function peer(t, { id = 'turn-1', limits, cli = false } = {}) {
     assert.equal(await done, ok, stderr);
     assert.equal((await lines.next()).done, true, 'more than one terminal frame');
   };
-  return { input, line, send, expect, frames, async start(fields) { count = fields?.messages?.length ?? 1; send(begin(fields)); await expect(provider(1)); },
+  return { input, line, send, expect, read, frames, async start(fields) { count = fields?.messages?.length ?? 1; send(begin(fields)); await expect(provider(1)); },
     async success(round) { await expect({ type: 'done', round }); await finish(true); },
     async error(pattern = /./, requestId = id) {
       const frame = await read();
@@ -475,7 +472,37 @@ test('registers a large local catalog and dispatches a searched tool by its nati
   p.send(result(3, answer())); await p.success(3);
 });
 
-test('continues the same DSH worker when a supplement arrives before the provider finishes', opts, async t => {
+async function observeSession(t) {
+  const { default: Agents } = await official('dsh-agent');
+  const create = Agents.prototype.create, events = [];
+  t.mock.method(Agents.prototype, 'create', async function (options) {
+    const handle = await create.call(this, options);
+    handle.agent.ctx.on('session/event', (session, event) => {
+      if (session === handle.agent.session) events.push(event);
+    });
+    return handle;
+  });
+  return events;
+}
+
+function assertSteeredSteps(events, steps, steeredAfter) {
+  const ofType = type => events.filter(event => event.type === type);
+  assert.equal(ofType('turn/start').length, 1);
+  assert.equal(ofType('turn/end').length, 1);
+  const turn = ofType('turn/start')[0].data.turn;
+  assert.deepEqual(ofType('step/start').map(({ data }) => [data.turn, data.step]),
+    Array.from({ length: steps }, (_, i) => [turn, i + 1]));
+  const markers = ofType('agent/inbox/spliced').filter(({ data }) =>
+    data.inserted.some(message => message.source.kind === 'drawer-steering-continuation'));
+  assert.equal(markers.length, steeredAfter.length);
+  for (const [i, step] of steeredAfter.entries()) {
+    assert.equal(markers[i].data.target, 'next-step');
+    assert(ofType('step/start')[step - 1].seq < markers[i].seq && markers[i].seq < ofType('step/end')[step - 1].seq);
+  }
+}
+
+test('continues the same DSH turn when a supplement arrives before the provider finishes', opts, async t => {
+  const events = await observeSession(t);
   const p = peer(t);
   await p.start();
   p.send({ ...result(1, answer('The first reply.')), continueWithSteering: true });
@@ -484,6 +511,111 @@ test('continues the same DSH worker when a supplement arrives before the provide
   p.send(result(2, batch(lookup))); await p.expect(tool(2, lookup));
   p.send(receipt(2, lookup.id, 'found')); await p.expect(provider(3));
   p.send(result(3, answer('Included the supplement.'))); await p.success(3);
+  assertSteeredSteps(events, 3, [1]);
+});
+
+test('alpha.4 commits a rejected finish before blocking the next step without another provider', opts, async t => {
+  const events = await observeSession(t);
+  const root = await mkdtemp(join(tmpdir(), 'drawer-verification-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runtime = { version: 2, root, accountId: 'account-a', conversationId: 'chat-a', runId: 'verification-run' };
+  const p = peer(t, { id: runtime.runId });
+  p.send(begin({ sessionId: runtime.conversationId, runtime, tools: [definition('finish_task')] }));
+  assert.equal((await p.read()).type, 'provider');
+  const c = call('finish', 'finish_task', '{"summary":"proposal"}');
+  p.send(result(1, batch(c)));
+  await p.expect(tool(1, c));
+  const output = { kind: 'runtime_verification', nextAction: 'reconcile', error: 'canvas revision changed' };
+  p.send(receipt(1, c.id, output, true));
+  await p.error(/^RUNTIME_VERIFICATION_BLOCKED:/);
+  const rejected = events.find(e => e.type === 'tool/result');
+  const end = events.find(e => e.type === 'turn/end');
+  assert.equal(rejected.data.message.isError, true);
+  assert.equal(end.data.reason.kind, 'blocked');
+  assert(rejected.seq < end.seq);
+  assert.equal(events.filter(e => e.type === 'step/start').length, 1);
+  assert.equal(p.frames.filter(f => f.type === 'provider').length, 1);
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  const sessionId = hash(JSON.stringify(['drawer-runtime-v2', runtime.accountId, runtime.conversationId]));
+  const db = new DatabaseSync(join(root, hash(runtime.accountId), sessionId, 'runtime.sqlite3'), { readOnly: true });
+  try {
+    const row = db.prepare('SELECT state, receipt_json FROM tool_executions WHERE call_id = ?').get(c.id);
+    assert.equal(row.state, 'settled');
+    assert.deepEqual(JSON.parse(row.receipt_json), { isError: true, output });
+    assert.deepEqual(db.prepare('SELECT state FROM model_calls').all().map(row => row.state), ['settled']);
+  } finally { db.close(); }
+});
+
+test('ordinary tool failures and repairable finish feedback keep their next step', opts, async t => {
+  for (const [name, nextAction] of [['lookup', 'reconcile'], ['finish_task', 'update_plan_then_repair']]) {
+    const p = peer(t), c = call('ordinary', name, name === 'finish_task' ? '{"summary":"proposal"}' : '{}');
+    await p.start({ tools: [definition(name)] });
+    p.send(result(1, batch(c)));
+    await p.expect(tool(1, c));
+    p.send(receipt(1, c.id, { kind: 'runtime_verification', nextAction }, true));
+    await p.expect(provider(2));
+    p.send(result(2, answer()));
+    await p.success(2);
+  }
+});
+
+test('runtime keeps consecutive supplements in one turn across native retry and tool settlement', opts, async t => {
+  const events = await observeSession(t);
+  const root = await mkdtemp(join(tmpdir(), 'drawer-steer-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runtime = { version: 2, root, accountId: 'account-a', conversationId: 'chat-a', runId: 'steered-run' };
+  const p = peer(t, { id: runtime.runId });
+  p.send(begin({ sessionId: runtime.conversationId, runtime }));
+  const { contextSections, contextRevision, ...first } = await p.read();
+  assert.deepEqual(first, { requestId: runtime.runId, ...provider(1) });
+  assert(Array.isArray(contextSections) && contextRevision);
+  const next = round => p.expect({ ...provider(round), contextSections, contextRevision });
+  const a = { id: 'supplement-1', content: 'native-only first' };
+  const b = { id: 'supplement-2', content: 'native-only second' };
+  const emit = (sequence, type, payload) => p.send({ type: 'provider_event', round: 1,
+    event: { v: 2, taskId: 'task-1', attemptId: 'attempt-1', sequence, type, payload } });
+  emit('1', 'block.start', { blockIndex: 0, kind: 'text', choiceIndex: 0 });
+  emit('2', 'text.delta', { blockIndex: 0, text: 'Initial' });
+  p.send({ ...result(1, answer('Initial response')), continueWithSteering: true });
+  await next(2);
+  p.send({ ...result(2, answer('Revised response')), steering: [a], continueWithSteering: true });
+  await next(3);
+  const retry = retryProof(runtime.runId, 3);
+  p.send({ type: 'provider_retry', round: 3, retry, steering: [b] });
+  await p.expect({ type: 'provider_retry_ready', round: 3, providerRequestId: retry.providerRequestId, taskId: retry.taskId, retry: 1 });
+  await next(4);
+  const save = call('saved-once', 'save');
+  p.send(result(4, batch(save))); await p.expect(tool(4, save));
+  p.send(receipt(4, save.id, 'saved')); await next(5);
+  p.send(result(5, answer())); await p.success(5);
+  assertSteeredSteps(events, 4, [1, 2]);
+  assert.deepEqual(events.find(e => e.type === 'assistant/message').data.message.content, [{ type: 'text', text: 'Initial response' }]);
+  assert.deepEqual(events.filter(e => e.type === 'tool/call').map(e => e.data.step), [3]);
+  assert(!JSON.stringify([events, p.frames]).includes('native-only'), 'only Rust supplies supplement content to the provider');
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  const sessionId = hash(JSON.stringify(['drawer-runtime-v2', runtime.accountId, runtime.conversationId]));
+  const db = new DatabaseSync(join(root, hash(runtime.accountId), sessionId, 'runtime.sqlite3'), { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare("SELECT message_id FROM steering_events WHERE state = 'applied' ORDER BY rowid").all()
+      .map(row => row.message_id), [a.id, b.id]);
+  } finally { db.close(); }
+});
+
+test('a steering flag cannot bypass the native tool dispatch boundary', opts, async t => {
+  const p = peer(t); await p.start();
+  p.send({ ...result(1, batch(call('forbidden'))), continueWithSteering: true });
+  await p.error(/Invalid steering continuation/);
+  assert.equal(p.frames.length, 2);
+});
+
+test('cancelling the steered step never starts a new turn or emits a false done', opts, async t => {
+  const events = await observeSession(t);
+  const p = peer(t); await p.start();
+  p.send({ ...result(1, answer()), continueWithSteering: true });
+  await p.expect(provider(2));
+  p.send({ type: 'cancel' }); await p.error(/cancel/i);
+  assert.equal(events.filter(e => e.type === 'turn/start').length, 1);
+  assert.deepEqual(p.frames.map(f => f.type), ['provider', 'provider', 'error']);
 });
 
 for (const git of [false, true]) {
@@ -720,9 +852,14 @@ test('resource ceilings reject the entire inadmissible batch, without a last unf
     p.send(result(1, batch(...calls))); await p.expect(tool(1, calls[0])); p.send(receipt(1, 'first', true));
     await p.expect(tool(1, calls[1])); p.send(receipt(1, 'second', 'long')); await p.error(/output byte budget/i);
   });
-  await t.test('a silent peer cannot hold a provider exchange indefinitely', async t => {
+  await t.test('a long project can finish after two hours without replaying the first tool', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const p = peer(t, { limits: { timeoutMs: 1000 } }); await p.start(); t.mock.timers.tick(1001); await p.error(/time budget/i);
+    const p = peer(t); await p.start();
+    const c = call('saved-once');
+    p.send(result(1, batch(c))); await p.expect(tool(1, c));
+    t.mock.timers.tick(2 * 60 * 60_000);
+    p.send(receipt(1, c.id, true)); await p.expect(provider(2));
+    p.send(result(2, answer())); await p.success(2);
   });
 });
 

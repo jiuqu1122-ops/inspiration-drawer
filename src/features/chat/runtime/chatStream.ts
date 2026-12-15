@@ -136,6 +136,10 @@ export const isChatModelBusyError = (error: unknown) => {
 // Translate recorded transport facts without exposing the provider's private routing details.
 export function publicModelFailure(error: unknown) {
   const raw = String(error instanceof Error ? error.message : error || '');
+  // Wallet may wrap a parameter refusal in its own HTTP error. Only surface
+  // the confirmed parameter category and status, never the route or raw body.
+  const rejection = /\bHTTP\s+(400|422|502)\[REASONING_EFFORT_REJECTED\]/i.exec(raw);
+  if (rejection) return '模型服务拒绝了所选的推理强度（HTTP ' + rejection[1] + '）。未自动降档，可尝试其他档位。';
   const code = /\bHTTP(?:\/[\d.]+)?[\s:]+([45]\d{2})\b/i.exec(raw)?.[1];
   if (code === '413') return '模型服务拒绝了过大的请求（HTTP 413）。';
   if (code === '429') return '模型服务限制了请求频率或额度（HTTP 429）。';

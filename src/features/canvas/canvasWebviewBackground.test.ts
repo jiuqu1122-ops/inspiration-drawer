@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { getCanvasWebviewBackgroundColor, syncCanvasWebviewBackground } from './canvasWebviewBackground';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => {}) }));
 
 describe('canvas WebView compositor backplate', () => {
   it('uses opaque canvas-matched colors and restores transparent drawer mode', () => {
@@ -8,10 +11,11 @@ describe('canvas WebView compositor backplate', () => {
     expect(getCanvasWebviewBackgroundColor(false, false)).toEqual([0, 0, 0, 0]);
     expect(getCanvasWebviewBackgroundColor(false, true)).toEqual([0, 0, 0, 0]);
   });
-  it('forwards the transition to the active WebView', async () => {
-    const setBackgroundColor = vi.fn(async () => {});
-    await syncCanvasWebviewBackground({ setBackgroundColor }, true, true);
-    expect(setBackgroundColor).toHaveBeenCalledOnce();
-    expect(setBackgroundColor).toHaveBeenCalledWith([36, 36, 36, 255]);
+  it('switches native clipping and the WebView background in the same command', async () => {
+    await syncCanvasWebviewBackground(true, true);
+    await syncCanvasWebviewBackground(false, true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenNthCalledWith(1, 'set_main_webview_background', { color: [36, 36, 36, 255] });
+    expect(invoke).toHaveBeenNthCalledWith(2, 'set_main_webview_background', { color: [0, 0, 0, 0] });
   });
 });

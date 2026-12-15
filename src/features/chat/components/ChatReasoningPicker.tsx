@@ -1,7 +1,7 @@
 import { ChevronRight } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import type { ChatRuntimeContextBudget } from '../context/chatRuntimeContext';
-import { readChatModelBudget, reasoningOptions, reasoningPreference, saveReasoningPreference } from '../runtime/chatReasoning';
+import { onReasoningRevoked, readChatModelBudget, reasoningOptions, reasoningPreference, saveReasoningPreference } from '../runtime/chatReasoning';
 
 type Level = ReturnType<typeof reasoningOptions>[number];
 const labels: Record<Level, string> = {
@@ -21,6 +21,11 @@ export function useChatReasoning(conversationId: string | undefined, model: stri
   const current = selection && selection.conversationId === conversationId && selection.model === model
     ? selection : undefined;
   const lookup = open ? 'refresh' : current ? null : 'cached';
+  useEffect(() => onReasoningRevoked((id, budget) => {
+    if (id === conversationId && budget.model === model) {
+      setSelection({ conversationId: id, model, budget });
+    }
+  }), [conversationId, model]);
   useEffect(() => {
     if (!lookup || !conversationId || !model) return;
     let active = true;

@@ -499,6 +499,47 @@ fn sandbox_environment_failure_drains_the_known_receipt_without_another_provider
 }
 
 #[test]
+fn rejected_finish_settles_before_stopping_without_another_provider_call() {
+    tauri::async_runtime::block_on(async {
+        for (cancel, acknowledge) in [(false, true), (true, true), (false, false)] {
+            let book = Turns::default();
+            let mut calls = 0;
+            let result = scenario(
+                &book,
+                finish_request(),
+                |request| {
+                    calls += 1;
+                    ready(Ok(finishing_receipt(&request.request_id, &["end"])))
+                },
+                |_| panic!("no provider in flight"),
+                |event| {
+                    if event["type"] == "tool" {
+                        let output = json!({"kind":"runtime_verification","nextAction":"reconcile"});
+                        book.deliver(SESSION, ROOT, reply("end", output, true))?;
+                        if cancel { book.stop(SESSION, ROOT)?; }
+                    }
+                    assert_ne!(event["type"], "local_done");
+                    Ok(())
+                },
+                |mut peer| async move {
+                    peer.recv("start").await;
+                    peer.model(1).await;
+                    peer.send(finish_frame("end")).await;
+                    let receipt = peer.recv("tool_result").await;
+                    assert_eq!(receipt["isError"], true);
+                    assert_eq!(receipt["output"]["nextAction"], "reconcile");
+                    let error = if acknowledge { RUNTIME_VERIFICATION_BLOCKED } else { SANDBOX_ENVIRONMENT_BLOCKED };
+                    peer.send(json!({"type":"error","requestId":ROOT,"error":error})).await;
+                },
+            ).await.unwrap_err();
+            if acknowledge { assert_eq!(result, RUNTIME_VERIFICATION_BLOCKED); }
+            else { assert!(result.contains("收口尚未确认")); }
+            assert_eq!(calls, 1);
+        }
+    });
+}
+
+#[test]
 fn native_verified_six_query_proof_and_ack_are_required_before_a_new_model_request() {
     tauri::async_runtime::block_on(async {
       for case in ["success","wrong-account","five-queries","wrong-ack","cancelled","cancel-after-ack","limit"] {
@@ -1388,14 +1429,13 @@ fn wallet_ids_are_bounded_unique_stable_and_cannot_be_claimed_as_roots() {
 }
 
 #[test]
-fn worker_deadline_errors_are_scoped_and_other_details_stay_private() {
+fn worker_errors_are_scoped_and_other_details_stay_private() {
     tauri::async_runtime::block_on(async {
         for (id, error, expected) in [
-            (ROOT, "Turn time budget exceeded", "本轮已达到 60 分钟运行上限。"),
             (ROOT, "Missing desktop runtime module", "桌面对话组件缺少依赖文件，请修复安装或更新客户端。"),
             (ROOT, "Invalid tool arguments JSON", "模型返回的工具参数格式有误，工具调用已停止。"),
             (ROOT, "private diagnostic", "DSH 进程报告失败；不会重试"),
-            ("another-turn", "Turn time budget exceeded", BAD_FRAME),
+            ("another-turn", "Missing desktop runtime module", BAD_FRAME),
         ] {
             let frame = json!({ "type":"error", "requestId":id, "error":error });
             let line = format!("{frame}\n");
@@ -1753,10 +1793,65 @@ fn cancel_can_win_before_independently_scheduled_start_but_not_in_another_scope(
     assert!(book.begin(SESSION, ROOT).is_err());
     assert!(book.begin(SESSION, ROOT).is_err());
     let turn = book.begin("different-session", ROOT).unwrap();
+    assert!(book.scoped("different-session", ROOT, |_| Ok(())).is_ok());
+    assert!(book.scoped(SESSION, ROOT, |_| Ok(())).is_err());
     assert!(book.stop(SESSION, ROOT).is_err());
     assert!(!*turn.cancel.borrow());
     book.stop("different-session", ROOT).unwrap();
+    assert!(book.scoped("different-session", ROOT, |_| Ok(())).is_err());
     assert!(*turn.cancel.borrow());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the staged alpha.4 Node/DSH bundle"]
+fn packaged_steering_keeps_one_driver_and_never_replays_a_dispatched_tool() {
+    tauri::async_runtime::block_on(async {
+        let profile = TestProfile::create();
+        let config = json!({"version":2,"root":profile.0.join("dsh-runtime-v2"),"accountId":"a".repeat(64),
+            "conversationId":SESSION,"runId":ROOT});
+        let book = Turns::default();
+        let mut turn = book.begin_with_runtime(SESSION, ROOT, Some(config)).unwrap();
+        let mut child = turn.start_worker(profile.0.clone(), &test_runtime()).await.unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let frames = worker_frames(child.stdout.take().unwrap());
+        let mut calls = 0;
+        let mut dispatched = 0;
+        let mut applied = Vec::new();
+        let result = timeout(Duration::from_secs(30), drive(&mut turn, initial(), frames, &mut input,
+            |request| {
+                calls += 1;
+                assert_eq!(request.request_id, provider_id(ROOT, calls));
+                let tail = request.messages.last().unwrap();
+                match calls {
+                    1 => book.steer(SESSION, ROOT, "first".into(), "inspect once".into(), None).unwrap(),
+                    2 => assert_eq!(tail, &json!({"role":"user","content":"inspect once"})),
+                    3 => {
+                        assert_eq!(tail, &json!({"role":"user","content":"summarize only"}));
+                        assert_eq!(request.messages.iter().filter(|m| m["role"] == "tool").count(), 1);
+                        assert_eq!(request.messages.iter().filter(|m| m["content"] == "inspect once").count(), 1);
+                    }
+                    _ => panic!("unexpected extra provider call"),
+                }
+                ready(Ok(receipt(&request.request_id, if calls == 2 { &["one"] } else { &[] })))
+            }, |_| panic!("steering must not cancel a provider"), |event| {
+                if event["type"] == "steering" { applied.push(event["ids"].clone()); }
+                if event["type"] == "tool" {
+                    dispatched += 1;
+                    book.steer(SESSION, ROOT, "second".into(), "summarize only".into(), None)?;
+                    assert_eq!(event["round"], 2);
+                    let mut response = reply("one", json!({"verified":true}), false);
+                    response.round = 2;
+                    book.deliver(SESSION, ROOT, response)?;
+                }
+                Ok(())
+            })).await.expect("steered turn timeout").expect("steered turn");
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(result["content"], "real final");
+        assert_eq!((calls, dispatched), (3, 1));
+        assert_eq!(applied, [json!(["first"]), json!(["second"])]);
+    });
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

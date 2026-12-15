@@ -24,6 +24,10 @@ const receipt = (providerId: string, ...toolCalls: ChatProviderToolCall[]): Chat
   finishReason: toolCalls.length ? 'tool_calls' : 'stop', usage: { input_tokens: 12, output_tokens: 8 },
 });
 const roundFrame = (round: number, result: ChatProviderResult) => ({ type: 'round', requestId, round, result });
+const providerId = (round: number) => round === 1 ? requestId : `${requestId}.dsh-r${round}`;
+const retryFrame = (round = 1, retry = 1) => ({ type: 'provider_retry', requestId, round, retry: {
+  source: 'dsh-native', code: 'UPSTREAM_RESULT_UNKNOWN', providerRequestId: providerId(round), taskId: `old-task-${round}`, queries: 6, retry,
+} });
 const toolFrame = (round: number, call: ChatProviderToolCall) => ({
   type: 'tool', requestId, round, callId: call.id, name: call.name, arguments: call.arguments,
 });
@@ -40,6 +44,7 @@ function simulatedIpc() {
   const ack = vi.fn().mockResolvedValue(undefined);
   const reply = vi.fn().mockResolvedValue(undefined);
   const cancel = vi.fn().mockResolvedValue(undefined);
+  const active = vi.fn().mockResolvedValue(true);
   const onRound = vi.fn<DshTurnOptions['onRound']>();
   const onTool = vi.fn<DshTurnOptions['onTool']>().mockResolvedValue({ output: { ok: true }, isError: false });
   let channel!: Channel<unknown>, index = 0;
@@ -53,12 +58,13 @@ function simulatedIpc() {
       case 'desktop_dsh_turn': channel = args.events; return native.promise;
       case 'desktop_dsh_tool_result': return reply(args);
       case 'desktop_dsh_cancel': return cancel(args);
+      case 'desktop_dsh_turn_active': return active(args);
       case 'agent_ack_wallet_task': return ack(args);
       default: throw new Error(`unexpected IPC: ${cmd}`);
     }
   });
   return {
-    native, ack, reply, cancel, onRound, onTool,
+    native, ack, reply, cancel, active, onRound, onTool,
     start: (overrides: Partial<DshTurnOptions> = {}) => runDshTurn({ conversationId, request, onRound, onTool, ...overrides }),
     packet, send: (frame: unknown) => packet(index++, frame),
   };
@@ -286,11 +292,6 @@ describe('DSH Channel turn', () => {
   const command = { id: 'native-command', name: 'run_command', arguments: '{"command":"python build.py","description":"Build document"}' };
   const commandRequest = (name = command.name): DshTurnRequest => ({ ...request,
     tools: [{ type: 'function', function: { name, parameters: { type: 'object' } } }] });
-
-  const providerId = (round: number) => round === 1 ? requestId : `${requestId}.dsh-r${round}`;
-  const retryFrame = (round = 1, retry = 1) => ({ type: 'provider_retry', requestId, round, retry: {
-    source: 'dsh-native', code: 'UPSTREAM_RESULT_UNKNOWN', providerRequestId: providerId(round), taskId: `old-task-${round}`, queries: 6, retry,
-  } });
 
   it('admits only the next round after a durable Native provider retry without synthesizing a receipt or wallet ACK', async () => {
     const ipc = simulatedIpc(), turn = ipc.start();
@@ -812,10 +813,11 @@ describe('DSH free product completion', () => {
   const productRequest = { ...request, tools: [...request.tools, { type: 'function', function: { name: 'finish_task' } }] };
   const marker = (round = 1) => ({ type: 'local_done', ...scope, round, summary });
   const product = (id = requestId) => ({ completionSource: 'product', requestId: id, toolCalls: [], content: summary });
-  const setup = () => {
+  const steering = { type: 'steering', ...scope, round: 2, ids: ['addendum'] };
+  const setup = (onSteering?: DshTurnOptions['onSteering']) => {
     const ipc = simulatedIpc();
     ipc.onTool.mockResolvedValue({ isError: false, output: { summary } });
-    const start = (signal?: AbortSignal) => ipc.start({ request: productRequest, signal });
+    const start = (signal?: AbortSignal) => ipc.start({ request: productRequest, signal, onSteering });
     const round = (n = 1, id = requestId, calls = [finishCall]) => {
       ipc.send(roundFrame(n, receipt(id, ...calls)));
       for (const call of calls) ipc.send(toolFrame(n, call));
@@ -934,6 +936,74 @@ describe('DSH free product completion', () => {
     const ipc = setup(); const turn = ipc.start(); ipc.round(); await flush();
     ipc.send(roundFrame(2, receipt('fictitious-final-id')));
     await expect(turn).rejects.toThrow(); expect(ipc.onRound).toHaveBeenCalledOnce(); expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+  });
+
+  it('settles each real round once when native steering overtakes the finish_task handoff', async () => {
+    const onSteering = vi.fn(), ipc = setup(onSteering), handoff = deferred();
+    ipc.reply.mockReturnValue(handoff.promise);
+    const turn = ipc.start(); ipc.round(); await flush();
+    const final = receipt(providerId(2));
+    ipc.send(steering);
+    ipc.native.resolve(final); await flush();
+    ipc.send(roundFrame(2, final)); ipc.send(roundFrame(2, final));
+    handoff.resolve();
+    expect(await turn).toEqual(final);
+    expect(onSteering).toHaveBeenCalledExactlyOnceWith(steering.ids, 2);
+    expect(ipc.onTool).toHaveBeenCalledOnce();
+    expect(ipc.onRound).toHaveBeenCalledTimes(2);
+    expect(invocations('agent_ack_wallet_task')).toEqual([{ requestId }, { requestId: final.requestId }]);
+  });
+
+  it('can finish again on the steered round, using its own receipt and local_done', async () => {
+    const ipc = setup(vi.fn()), turn = ipc.start();
+    ipc.round(); await flush(); ipc.send(steering);
+    const next = providerId(2);
+    void turn.catch(() => {});
+    ipc.round(2, next, [{ ...finishCall, id: 'new-finish' }]); await flush();
+    ipc.send(marker(2)); ipc.native.resolve(product(next));
+    expect(await turn).toEqual(product(next));
+    expect(ipc.onTool).toHaveBeenCalledTimes(2);
+    expect(invocations('agent_ack_wallet_task')).toEqual([{ requestId }, { requestId: next }]);
+  });
+
+  it('accepts a durable provider retry after steering without an ACK for the unknown outcome', async () => {
+    const ipc = setup(vi.fn()), turn = ipc.start();
+    ipc.round(); await flush(); ipc.send(steering);
+    ipc.send(retryFrame(2));
+    const final = receipt(providerId(3));
+    ipc.send(roundFrame(3, final)); ipc.native.resolve(final);
+    expect(await turn).toEqual(final);
+    expect(ipc.onTool).toHaveBeenCalledOnce();
+    expect(invocations('agent_ack_wallet_task')).toEqual([{ requestId }, { requestId: final.requestId }]);
+  });
+
+  it('cannot continue or acknowledge a new round when the host rejects steering IDs', async () => {
+    const ipc = setup(vi.fn().mockRejectedValue(new Error('unknown addendum'))), turn = ipc.start();
+    ipc.round(); await flush(); ipc.send(steering);
+    ipc.send(roundFrame(2, receipt(providerId(2), image))); ipc.send(toolFrame(2, image));
+    await expect(turn).rejects.toThrow('unknown addendum');
+    expect(ipc.onTool).toHaveBeenCalledOnce();
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+  });
+
+  it.each(['before dispatch', 'after local_done', 'after product return'])('rejects steering %s', async timing => {
+    const onSteering = vi.fn(), ipc = setup(onSteering), tool = deferred<DshToolResult>();
+    if (timing === 'before dispatch') ipc.onTool.mockReturnValue(tool.promise);
+    const turn = ipc.start(); ipc.round(); await flush();
+    if (timing === 'after local_done') ipc.send(marker());
+    if (timing === 'after product return') { ipc.native.resolve(product()); await flush(); }
+    ipc.send(steering); ipc.send(roundFrame(2, receipt('unexpected')));
+    tool.resolve({ isError: false, output: { summary } });
+    await expect(turn).rejects.toThrow(/steering/);
+    expect(onSteering).not.toHaveBeenCalled();
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
+  });
+
+  it('rejects the old local_done after native steering withdrew the provisional finish', async () => {
+    const ipc = setup(vi.fn()), turn = ipc.start(); ipc.round(); await flush();
+    ipc.send(steering); ipc.send(marker()); ipc.native.resolve(product());
+    await expect(turn).rejects.toThrow(/local_done|product completion/);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId });
   });
 
   it('revokes a verified marker when interrupted before the final command response', async () => {
@@ -1334,9 +1404,31 @@ describe('DSH cancellation and transport failures', () => {
     expect(ipc.onTool).toHaveBeenCalledOnce(); expect(ipc.reply).toHaveBeenCalledOnce(); expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope);
   });
 
-  it('settles on a hung native transport even without an AbortSignal', async () => {
+  it('accepts a long project across hours with a single dispatch and no repeated tool or settlement', async () => {
     vi.useFakeTimers(); const ipc = simulatedIpc(); const turn = ipc.start();
-    const failed = expect(turn).rejects.toThrow(/60 分钟运行上限/);
+    ipc.send(roundFrame(1, receipt(requestId, image))); ipc.send(toolFrame(1, image));
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+    expect(ipc.active).toHaveBeenCalledWith(scope);
+    const final = receipt(providerId(2)); ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(ipc.onTool).toHaveBeenCalledOnce(); expect(ipc.ack).toHaveBeenCalledTimes(2);
+    expect(ipc.cancel).not.toHaveBeenCalled(); expect(invocations('desktop_dsh_turn')).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('allows a manual stop after an hour', async () => {
+    vi.useFakeTimers(); const ipc = simulatedIpc(); const controller = new AbortController();
+    const turn = ipc.start({ signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(65 * 60_000);
+    controller.abort();
+    await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('settles on a lost native owner even without an AbortSignal', async () => {
+    vi.useFakeTimers(); const ipc = simulatedIpc(); ipc.active.mockResolvedValueOnce(false); const turn = ipc.start();
+    const failed = expect(turn).rejects.toThrow(/执行进程/);
     await vi.runAllTimersAsync(); await failed;
     expect(ipc.cancel).toHaveBeenCalledExactlyOnceWith(scope); expect(invocations('desktop_dsh_turn')).toHaveLength(1);
   });

@@ -1,6 +1,5 @@
-//! The canvas WebView keeps an opaque compositor backplate to prevent desktop
-//! bleed-through. CSS clipping cannot clip that native backplate: clip only the
-//! main HWND to the same 16 logical px outline as DrawerShell, not its contents.
+//! WebView2 composites the shell's antialiased corners on transparent pages.
+//! Only the canvas needs an opaque native backplate, which CSS cannot clip.
 
 pub const MAIN_WINDOW_CORNER_RADIUS_LOGICAL: f64 = 16.0;
 
@@ -33,17 +32,25 @@ fn rounded_window_geometry(width: u32, height: u32, scale: f64) -> Option<Rounde
 mod windows {
     use super::{rounded_window_geometry, RoundedWindowGeometry};
     use std::sync::{Arc, Mutex};
+    use tauri::Manager;
     use winapi::shared::windef::{HWND, RECT};
     use winapi::um::wingdi::{CreateRoundRectRgn, DeleteObject};
     use winapi::um::winuser::{GetDpiForWindow, GetWindowRect, SetWindowRgn};
+
+    #[derive(Default)]
+    struct ClipState {
+        opaque: bool,
+        applied: Option<RoundedWindowGeometry>,
+    }
 
     fn apply(hwnd: HWND, geometry: RoundedWindowGeometry) -> Result<(), String> {
         unsafe {
             let region = CreateRoundRectRgn(
                 0,
                 0,
-                geometry.width,
-                geometry.height,
+                // GDI excludes the final column and row of a round-rect region.
+                geometry.width.saturating_add(1),
+                geometry.height.saturating_add(1),
                 geometry.diameter,
                 geometry.diameter,
             );
@@ -69,8 +76,11 @@ mod windows {
     fn refresh(
         handle: usize,
         scale_override: Option<f64>,
-        committed: &Mutex<Option<RoundedWindowGeometry>>,
+        state: &Mutex<ClipState>,
     ) -> Result<(), String> {
+        if !state.lock().map_err(|e| e.to_string())?.opaque {
+            return Ok(());
+        }
         let hwnd = handle as HWND;
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
@@ -101,18 +111,64 @@ mod windows {
             return Ok(());
         };
         {
-            let mut previous = committed.lock().map_err(|e| e.to_string())?;
-            if *previous == Some(geometry) {
+            let mut previous = state.lock().map_err(|e| e.to_string())?;
+            if !previous.opaque || previous.applied == Some(geometry) {
                 return Ok(());
             }
             // SetWindowRgn can synchronously send window-position messages.
             // Publish and unlock first so a reentrant resize is both harmless
             // and unable to deadlock the native window event loop.
-            *previous = Some(geometry);
+            previous.applied = Some(geometry);
         }
         if let Err(error) = apply(hwnd, geometry) {
-            *committed.lock().map_err(|e| e.to_string())? = None;
+            state.lock().map_err(|e| e.to_string())?.applied = None;
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn set_opaque(handle: usize, state: &Mutex<ClipState>, opaque: bool) -> Result<(), String> {
+        let previous = {
+            let mut clip = state.lock().map_err(|e| e.to_string())?;
+            clip.opaque = opaque;
+            clip.applied
+        };
+        if opaque {
+            return refresh(handle, None, state);
+        }
+        if previous.is_some() {
+            // A binary HWND region cuts off partially covered edge pixels.
+            // Disable resize re-entry before releasing it back to WebView2.
+            if unsafe { SetWindowRgn(handle as HWND, std::ptr::null_mut(), 1) } == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            state.lock().map_err(|e| e.to_string())?.applied = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_background(
+        webview: &tauri::Webview,
+        color: tauri::webview::Color,
+    ) -> Result<(), String> {
+        let window = webview.window();
+        if window.label() != "main" || webview.label() != "main" {
+            return Err("仅主窗口允许更改画布底色".into());
+        }
+        let handle = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
+        let state = window
+            .try_state::<Arc<Mutex<ClipState>>>()
+            .ok_or("窗口未初始化")?;
+        // Clip before adding the opaque surface; remove it only after restoring alpha.
+        let opaque = color.3 != 0;
+        if opaque {
+            set_opaque(handle, &state, true)?;
+        }
+        webview
+            .set_background_color(Some(color))
+            .map_err(|e| e.to_string())?;
+        if !opaque {
+            set_opaque(handle, &state, false)?;
         }
         Ok(())
     }
@@ -122,10 +178,8 @@ mod windows {
             return Ok(());
         }
         let handle = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-        let committed = Arc::new(Mutex::new(None));
-        let events = Arc::clone(&committed);
-        // No timer, DOM traversal, per-wheel callbacks, or changes to WebView
-        // transparency. This runs only on native bounds/DPI changes.
+        let events = Arc::new(Mutex::new(ClipState::default()));
+        window.manage(Arc::clone(&events));
         window.on_window_event(move |event| {
             let scale = match event {
                 tauri::WindowEvent::Resized(_) => None,
@@ -136,7 +190,7 @@ mod windows {
                 eprintln!("main window corner update failed: {error}");
             }
         });
-        refresh(handle, None, &committed)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -205,8 +259,8 @@ mod windows {
                         (width / 2, 0),
                         (0, height / 2),
                         (width / 2, height / 2),
-                        (width - 2, height / 2),
-                        (width / 2, height - 2),
+                        (width - 1, height / 2),
+                        (width / 2, height - 1),
                     ] {
                         assert_ne!(
                             PtInRegion(region, x, y),
@@ -243,17 +297,41 @@ mod windows {
                     std::ptr::null_mut(),
                 );
                 assert!(!hwnd.is_null());
-                let state = Mutex::new(None);
+                let state = Mutex::new(ClipState::default());
+                let region = CreateRectRgn(0, 0, 0, 0);
+                assert!(!region.is_null());
                 refresh(hwnd as usize, Some(1.5), &state).unwrap();
-                assert_eq!(state.lock().unwrap().unwrap().diameter, 48);
+                assert_eq!(GetWindowRgn(hwnd, region), 0);
+                set_opaque(hwnd as usize, &state, true).unwrap();
                 refresh(hwnd as usize, Some(1.5), &state).unwrap();
-                assert_eq!(state.lock().unwrap().unwrap().diameter, 48);
+                assert_eq!(state.lock().unwrap().applied.unwrap().diameter, 48);
+                refresh(hwnd as usize, Some(1.5), &state).unwrap();
+                assert_eq!(state.lock().unwrap().applied.unwrap().diameter, 48);
                 refresh(hwnd as usize, Some(1.0), &state).unwrap();
-                assert_eq!(state.lock().unwrap().unwrap().diameter, 32);
+                assert_eq!(state.lock().unwrap().applied.unwrap().diameter, 32);
+                assert!(GetWindowRgn(hwnd, region) > 0);
+                set_opaque(hwnd as usize, &state, false).unwrap();
+                refresh(hwnd as usize, Some(2.0), &state).unwrap();
+                assert_eq!(GetWindowRgn(hwnd, region), 0);
+                set_opaque(hwnd as usize, &state, true).unwrap();
+                assert!(GetWindowRgn(hwnd, region) > 0);
+                assert_ne!(DeleteObject(region as _), 0);
                 assert_ne!(DestroyWindow(hwnd), 0);
             }
         }
     }
+}
+
+#[tauri::command]
+pub fn set_main_webview_background(webview: tauri::Webview, color: [u8; 4]) -> Result<(), String> {
+    let [r, g, b, a] = color;
+    let color = tauri::webview::Color(r, g, b, a);
+    #[cfg(target_os = "windows")]
+    return windows::set_background(&webview, color);
+    #[cfg(not(target_os = "windows"))]
+    webview
+        .set_background_color(Some(color))
+        .map_err(|e| e.to_string())
 }
 
 pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {

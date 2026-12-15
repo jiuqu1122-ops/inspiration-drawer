@@ -638,22 +638,16 @@ export const ChatView = memo(function ChatView({
         attachments: turn.attachments.map(attachment => ({ ...attachment, messageId: id, createdAt: turn.createdAt })),
       });
     }
-    const timeline = [...runtime.messages, ...additions];
-    const ordered: ChatMessage[] = [];
-    let finishedReply: ChatMessage | undefined;
-    for (const [index, message] of timeline.entries()) {
-      const supplement = message.role === 'user' && message.id.startsWith('chat-user-steering-');
-      const next = timeline[index + 1];
-      if (message.role === 'assistant' && message.status !== 'streaming'
-        && next?.role === 'user' && next.id.startsWith('chat-user-steering-')) {
-        finishedReply = message;
-        continue;
-      }
-      ordered.push(message);
-      if (supplement && finishedReply && !(next?.role === 'user' && next.id.startsWith('chat-user-steering-'))) {
-        ordered.push(finishedReply);
-        finishedReply = undefined;
-      }
+    // Retry and pagination depend on the original history order. In this display
+    // copy the reply moves past each consecutive supplement, even while streaming.
+    const ordered = [...runtime.messages, ...additions];
+    for (let index = 1; index < ordered.length; index++) {
+      const message = ordered[index];
+      const reply = ordered[index - 1];
+      if (message.role !== 'user' || !message.id.startsWith('chat-user-steering-')
+        || reply.role !== 'assistant' || reply.conversationId !== message.conversationId) continue;
+      ordered[index - 1] = message;
+      ordered[index] = reply;
     }
     return ordered;
   }, [queuedTurns, runtime.activeConversationId, runtime.messages]);
@@ -1142,7 +1136,8 @@ export const ChatView = memo(function ChatView({
     onSelect={id => setHtmlPreview(current => current && { ...current, selectedId: id, followLatest: false })}
     onFollowLatest={followLatest => setHtmlPreview(current => current && { ...current, followLatest })}
   />;
-  const desktopChatHost = variant === 'drawer' && Boolean(workbench) && isTauri();
+  const nativeChat = (inCanvas || Boolean(workbench)) && isTauri();
+  const desktopChatHost = variant === 'drawer' && nativeChat;
   const nativeExtensions = useDrawerNativeExtensions(desktopChatHost);
   useNativeChatPluginApi(desktopChatHost && !runtime.loading && nativeExtensions.some(plugin =>
     chatModuleApiScopes.some(scope => plugin.moduleGrants?.includes(scope))), {
@@ -1509,7 +1504,7 @@ export const ChatView = memo(function ChatView({
             canAppendToActiveTurn={canSteerDraft || canInsertDraft}
             stoppable={runtime.stoppable}
             model={effectiveModel}
-            reasoningConversationId={desktopChatHost && visible && !inCanvas ? sessionId : undefined}
+            reasoningConversationId={nativeChat && visible ? sessionId : undefined}
             modelOptions={chatModelOptions}
             modelOptionsLoading={modelOptionsLoading}
             onRefreshModelOptions={onRefreshModelOptions}

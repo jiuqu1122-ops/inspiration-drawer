@@ -10,7 +10,7 @@ export const isLocalFileWriter = (name: string) => localWriters.has(name);
 export const MAX_LOCAL_FILE_OUTPUTS = 12;
 export const MAX_FILE_ATTEMPTS_PER_TARGET = 2;
 type Args = Record<string, unknown>;
-export type DeliveryCall = Pick<ChatToolCall, 'id' | 'toolName' | 'argumentsJson' | 'status' | 'resultJson'>;
+export type DeliveryCall = Pick<ChatToolCall, 'id' | 'toolName' | 'argumentsJson' | 'status' | 'resultJson'> & { messageId?: string };
 
 function parse(raw?: string | null): Args {
   try {
@@ -39,7 +39,7 @@ export function deliverySchema<T extends {function: {name: string; description: 
 function readPlan(args: Args): string[] {
   return Array.isArray(args.deliveryPlan) ? args.deliveryPlan.slice(0, MAX_MANIFEST).filter(isPlainFilename) : [];
 }
-type ReceiptFile = { id?: string; name?: string; path: string; sourcePath?: string; bytes?: number; size?: number; sha256?: string };
+type ReceiptFile = { id?: string; replacesFileId?: string; name?: string; path: string; sourcePath?: string; bytes?: number; size?: number; sha256?: string };
 function filesOf(call: DeliveryCall, result = parse(call.resultJson)): ReceiptFile[] {
   if (call.status !== 'completed' || isDocumentPreview(call.toolName)) return [];
   if (call.toolName === 'local_video') return getPublishedVideoFiles(call);
@@ -52,7 +52,7 @@ const pathKey = (path: string) => key(path.trim().replace(/\\/g, '/').replace(/(
 
 // Only the host can attest to the source of a delivered snapshot. An older
 // receipt without sourcePath can identify an unambiguous input in its own call.
-function scanPresent(calls: readonly DeliveryCall[]) {
+function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<string, DeliveryCall>) {
   const pending = new Map<string, { path: string; repair: boolean }>();
   const failures = new Map<string, string[]>();
   const files = new Map<string, ReceiptFile>();
@@ -83,7 +83,8 @@ function scanPresent(calls: readonly DeliveryCall[]) {
       const stored = pathKey(file.path);
       const identity = source || input || stored;
       if (files.has(stored) && files.get(stored)?.sourcePath !== identity) continue;
-      files.set(stored, { ...file, sourcePath: identity });
+      // A superseded snapshot still proves that its original input was delivered.
+      if (!file.id || superseded?.get(file.id) !== call) files.set(stored, { ...file, sourcePath: identity });
       if (input) confirmed.add(input);
       if (source) confirmed.add(source);
     }
@@ -166,6 +167,30 @@ export function admitLocalFile(name: string, args: Args, previous: DeliveryCall[
 const officeWriters = new Set(['document_convert', 'document_recalculate', 'office_convert', 'office_recalculate']);
 const outputTools = new Set(['create_layered_psd', 'rhino_headless_export', 'rhino_live_document_export', 'local_video', ...officeWriters]);
 
+// Native repairs publish a new snapshot. Only a successful receipt can retire
+// a specific earlier file in the same message, even when output names change.
+const repairWriters = new Set(['present', 'document_convert', 'document_recalculate']);
+function supersededNativeFiles(calls: readonly DeliveryCall[]) {
+  const retired = new Map<string, DeliveryCall>();
+  if (!calls.some(c => repairWriters.has(c.toolName) && c.resultJson?.includes('"replacesFileId"'))) return retired;
+  const prior = new Map<string, DeliveryCall>();
+  for (const call of calls) {
+    if (call.status !== 'completed' || !repairWriters.has(call.toolName)) continue;
+    const result = parse(call.resultJson);
+    if (result.source !== 'dsh-native' || result.nativeTool !== call.toolName || result.cancelled || result.notDispatched
+      || result.dispatched === false || result.code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN') continue;
+    const files = call.toolName === 'present' ? scanPresent([call]).files.values() : filesOf(call, result);
+    for (const file of files) {
+      if (typeof file.id !== 'string' || !file.id || prior.has(file.id)) continue;
+      const id = file.replacesFileId;
+      const old = id && prior.get(id);
+      if (id && old && old.id !== call.id && old.messageId === call.messageId && old.toolName === call.toolName) retired.set(id, old);
+      prior.set(file.id, call);
+    }
+  }
+  return retired;
+}
+
 // A conversion can be delivered directly or copied to the workspace and then
 // published with its source. Native snapshots get new paths and call-scoped IDs.
 function presentedConversions(calls: readonly DeliveryCall[], presented: Map<string, ReceiptFile>) {
@@ -198,12 +223,14 @@ function presentedConversions(calls: readonly DeliveryCall[], presented: Map<str
 
 /** One assistant message at a time. Keep original calls intact for trace previews and file access. */
 export function deliveredFiles(calls: readonly ChatToolCall[]): ChatGeneratedFile[] {
+  const superseded = supersededNativeFiles(calls);
   const replaced = calls.some(c => officeWriters.has(c.toolName))
-    ? presentedConversions(calls, scanPresent(calls).files) : undefined;
+    ? presentedConversions(calls, scanPresent(calls, superseded).files) : undefined;
   const outputs = new Map<string, ChatGeneratedFile>();
   for (const call of calls) {
     if (isDocumentPreview(call.toolName)) continue;
     for (const file of getGeneratedFilesFromToolCall(call)) {
+      if (superseded.get(file.id) === call) continue;
       if (officeWriters.has(call.toolName) && replaced?.has(pathKey(file.path))) continue;
       const path = /^(?:[a-z]:[\\/]|\\\\)/i.test(file.path) ? pathKey(file.path) : file.path;
       outputs.set(JSON.stringify([path, file.modelId, file.revision]), file);
@@ -216,7 +243,8 @@ export function assessFileDelivery(calls: DeliveryCall[], text = '') {
   const requested = explicitFileDelivery(text);
   const expected = new Map<string, string>();
   for (const name of requested.names) expected.set(key(name), name);
-  const { files: paths, state } = scanPresent(calls);
+  const superseded = supersededNativeFiles(calls);
+  const { files: paths, state } = scanPresent(calls, superseded);
   const replaced = presentedConversions(calls, paths);
   let conflicts = false;
   for (const c of calls) {
@@ -237,6 +265,7 @@ export function assessFileDelivery(calls: DeliveryCall[], text = '') {
       if (n) expected.set(key(n), n);
     }
     for (const f of files) {
+      if (f.id && superseded.get(f.id) === c) continue;
       const path = pathKey(f.path);
       if (!paths.has(path) && !(officeWriters.has(c.toolName) && replaced.has(path))) paths.set(path, f);
     }

@@ -1,7 +1,6 @@
+import { invoke } from '@tauri-apps/api/core';
+
 export type CanvasWebviewBackgroundColor = [number, number, number, number];
-export interface CanvasWebviewBackgroundTarget {
-  setBackgroundColor(color: CanvasWebviewBackgroundColor): Promise<void>;
-}
 
 export const getCanvasWebviewBackgroundColor = (canvasMode: boolean, dark: boolean): CanvasWebviewBackgroundColor => {
   if (!canvasMode) return [0, 0, 0, 0];
@@ -10,8 +9,5 @@ export const getCanvasWebviewBackgroundColor = (canvasMode: boolean, dark: boole
 
 /** Keep the OS-visible desktop from bleeding through a transparent canvas WebView
  * when low-memory Windows compositors temporarily drop a large scroll surface. */
-export const syncCanvasWebviewBackground = (
-  webview: CanvasWebviewBackgroundTarget,
-  canvasMode: boolean,
-  dark: boolean,
-) => webview.setBackgroundColor(getCanvasWebviewBackgroundColor(canvasMode, dark));
+export const syncCanvasWebviewBackground = (canvasMode: boolean, dark: boolean) =>
+  invoke<void>('set_main_webview_background', { color: getCanvasWebviewBackgroundColor(canvasMode, dark) });

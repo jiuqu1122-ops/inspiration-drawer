@@ -86,17 +86,27 @@ export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
   { type: 'function', function: { name: 'create_canvas_generator', description: '在画布上创建但不自动运行一个图片或视频生成节点。', parameters: objectSchema({ mediaType: { type: 'string', enum: ['image', 'video'] }, prompt: { type: ['string', 'null'] }, model: { type: ['string', 'null'] }, aspectRatio: { type: ['string', 'null'] }, resolution: { type: ['string', 'null'] } }, ['mediaType']) } },
   { type: 'function', function: { name: 'create_workflow', description: '用户明确要求在灵感抽屉里创建可复用工作流时调用。规划有顺序的文字分析或生图步骤，创建工作流模块并保存到工作流列表；不会自动运行或产生费用。至少包含一个生图步骤。不要只返回文字方案来冒充已创建。', parameters: objectSchema({ label: { type: 'string', description: '工作流名称，最多 32 字。' }, hint: { type: ['string', 'null'], description: '简短说明工作流用途。' }, steps: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string', description: '步骤唯一英文 ID，供后续步骤引用。' }, type: { type: 'string', enum: ['text', 'image-generator'] }, label: { type: 'string' }, prompt: { type: 'string', description: '该步骤可直接执行的完整指令。' }, inputStepIds: { type: 'array', items: { type: 'string' }, description: '依赖的前序步骤 ID；留空时自动连接上一可连接步骤。' }, aspectRatio: { type: ['string', 'null'], description: '仅生图步骤使用，默认采用客户端设置。' }, count: { type: ['number', 'null'], minimum: 1, maximum: 4, description: '仅生图步骤使用。' } }, required: ['id', 'type', 'label', 'prompt'] } }, inputIds: { type: 'array', items: { type: 'string' }, description: '用户明确指定的现有画布输入节点 ID。' } }, ['label', 'steps']) } },
   { type: 'function', function: { name: 'collect_web_images', description: '从公开来源页收集真实图片并保存到抽屉，返回 images 中每张图的 id、原图链接和来源页。产品或品牌优先将具体产品页网址传入 sourceUrls。只传关键词时搜索 Wikimedia Commons。', parameters: objectSchema({ query: { type: 'string' }, sourceUrls: { type: 'array', maxItems: 12, items: { type: 'string' } }, count: { type: 'integer', minimum: 1, maximum: 30 } }, ['query', 'count']) } },
-  { type: 'function', function: { name: 'derive_workflow', description: '根据已有模板、画布工作流节点或工作流 JSON 另存新版。先读 list_workflows 详情，sourceId 使用其返回的 workflowId。保存新版模板和画布节点，不运行，也不覆盖原 JSON。', parameters: objectSchema({
+  { type: 'function', function: { name: 'derive_workflow', description: '在已有模板、画布工作流或工作流 JSON 上局部修改并另存新版。先读 list_workflows 详情，sourceId 使用其返回的 workflowId。只提供要修改的字段，保留其余节点、连线和参数。不会覆盖来源或运行工作流。', parameters: objectSchema({
     sourceId: { type: 'string' },
-    label: { type: 'string' },
+    label: { type: 'string', description: '新版工作流的名称。修改内部节点名称用 changes。' },
+    userInput: { ...objectSchema({
+      enabled: { type: 'boolean' }, type: { type: 'string', enum: ['text'] },
+      label: { type: 'string', minLength: 1, maxLength: 80 }, placeholder: { type: 'string', minLength: 1, maxLength: 240 },
+      required: { type: 'boolean' }, acceptImages: { type: 'boolean' }, acceptFiles: { type: 'boolean' },
+    }), minProperties: 1, description: '工作流的用户输入配置。只传修改项。将需求改为选填时传 required=false，保留输入框。' },
     keepImageOutputs: { type: 'array', minItems: 1, items: { type: 'string' }, description: '保留的生图输出，使用 imageOutputs 中的 ordinal（如 01、04）或 nodeId，自动保留必要的上游步骤。与 removeNodeIds 二选一。' },
     imageModel: { type: 'string', description: '替换所有保留生图步骤使用的模型。使用 availableImageModels 中的名称、当前目录模型 ID 或用户明确给出的型号。匹配不到时会返回可选型号。' },
     removeNodeIds: { type: 'array', items: { type: 'string' }, description: '要移除的真实步骤 ID，来自 list_workflows 的 nodes。' },
-    changes: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id'], properties: {
-      id: { type: 'string' }, prompt: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 4 }, inputs: { type: 'array', items: { type: 'string' } },
+    changes: { type: 'array', description: '每个节点只修改一次，用原始 id 或唯一的原始 targetLabel 定位。改名时只需提供新 label，无需重写提示词。', items: {
+      type: 'object', additionalProperties: false, minProperties: 2, oneOf: [{ required: ['id'] }, { required: ['targetLabel'] }], properties: {
+      id: { type: 'string', minLength: 1, description: 'list_workflows 返回的 nodes[].id。' },
+      targetLabel: { type: 'string', minLength: 1, description: '完整匹配原工作流中唯一的 nodes[].label。重名时使用 id。' },
+      label: { type: 'string', minLength: 1, maxLength: 80, description: '节点的新显示名称。' },
+      name: { type: 'string', minLength: 1, maxLength: 80, description: 'label 的别名，二选一。' },
+      prompt: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 4 }, inputs: { type: 'array', items: { type: 'string' } },
     } } },
   }, ['sourceId','label']) } },
-  { type: 'function', function: { name: 'list_workflows', description: '列出工作流。传 workflowId 读取模板、当前画布节点或 JSON 附件的实际步骤、依赖、提示词、预览输出序号和可用图片模型。节点详情可用 offset 分页。', parameters: objectSchema({ workflowId: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, query: { type: ['string', 'null'] }, limit: { type: ['number', 'null'], minimum: 1, maximum: 20 } }) } },
+  { type: 'function', function: { name: 'list_workflows', description: '列出工作流。传 workflowId 读取模板、当前画布节点或 JSON 附件的 userInput 配置、节点 ID 和名称、依赖、提示词、预览输出序号和可用图片模型。节点详情可用 offset 分页。', parameters: objectSchema({ workflowId: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, query: { type: ['string', 'null'] }, limit: { type: ['number', 'null'], minimum: 1, maximum: 20 } }) } },
   { type: 'function', function: { name: 'run_workflow', description: '按用户要求运行指定工作流，沿用现有工作区权限与钱包计费。', parameters: objectSchema({ workflowId: { type: 'string' }, inputIds: { type: 'array', items: { type: 'string' } }, projectBrief: { type: ['string', 'null'] } }, ['workflowId']) } },
   ...GITHUB_SKILL_TOOL_DEFINITIONS,
   ...PROTOTYPE_AUXILIARY_TOOLS,

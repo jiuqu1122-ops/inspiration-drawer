@@ -112,6 +112,184 @@ it('reads actual bound Canvas IDs and rejects partial snapshots instead of guess
   dependencies.canvas = async () => ({ canvasId: 'canvas-A', nodeCount: 2, nodes: [{ id: 'other-node' }] });
   expect((await verifier.verifyForFinish([created], 'canvas-A', signal())).blockers[0].status).toBe('unverified');
 });
+it('keeps editable drafts separate from the saved template and its canvas module', async () => {
+  const dependencies = deps();
+  const nodeId = 'module', workflowId = 'template', draftId = 'draft';
+  const draft = { draftId, workflowDraft: { id: draftId, metadata: { workflowId, nodeId }, outputs: [] } };
+  const create = call('canvas_create_workflow_draft', draft);
+  const update = { ...call('canvas_update_workflow_draft', { ...draft, workflowId, nodeId }), id: 'edit',
+    argumentsJson: JSON.stringify({ action: 'set_language' }) };
+  expect(chatRuntimeDeliveryCandidates([create, update], 'canvas-A')).toEqual([]);
+  const save = { ...call('canvas_update_workflow_draft', { draftId, workflowId, nodeId }), id: 'save',
+    argumentsJson: JSON.stringify({ action: 'save_draft_as_workflow' }) };
+  dependencies.canvas = async () => ({ canvasId: 'canvas-A', nodes: [{ id: nodeId, inputs: [] }] });
+  dependencies.workflow = async id => id === workflowId ? { workflowId, nodes: [{ id: 'step', inputs: [] }] } : null;
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const check = () => verifier.verifyForFinish([create, update, save], 'canvas-A', signal());
+  expect((await check()).reports).toMatchObject([
+    { targetId: 'save:canvas', status: 'passed' }, { targetId: 'save:workflow', status: 'passed' },
+  ]);
+  dependencies.workflow = async () => null;
+  expect((await check()).blockers).toMatchObject([{ targetId: 'save:workflow', status: 'unverified' }]);
+});
+
+const canvasCall = (id: string, name: string, receipt: Record<string, unknown>) => ({
+  ...call(name, receipt), id, argumentsJson: JSON.stringify({ action: receipt.action }),
+});
+const saveModule = canvasCall('save', 'canvas_update_workflow_draft', {
+  action: 'save_draft_as_workflow', workflowId: 'template', nodeId: 'module',
+});
+
+async function canvasHarness() {
+  const nodes = new Map<string, Record<string, unknown>>([
+    ['source', { id: 'source', name: '图片' }],
+    ['module', { id: 'module', name: '工作流', inputs: [] }],
+  ]);
+  const dependencies = deps();
+  dependencies.canvas = async (canvasId, _signal, requested) => ({
+    canvasId, nodes: [...nodes.values()].filter(node => requested.includes(String(node.id))),
+  });
+  dependencies.workflow = async workflowId => ({ workflowId, nodes: [{ id: 'step', inputs: [] }] });
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const history: ChatToolCall[] = [];
+  const write = async (receipt: ChatToolCall) => {
+    history.push(receipt);
+    await verifier.record([receipt], 'canvas-A', signal());
+  };
+  const finish = () => verifier.verifyForFinish(history, 'canvas-A', signal());
+  return { nodes, write, finish, dependencies };
+}
+
+it('follows confirmed connection, rename, disconnect and undo receipts without resetting unrelated node versions', async () => {
+  const { nodes, write, finish } = await canvasHarness();
+  const module = nodes.get('module')!;
+  await write(canvasCall('source', 'canvas_add_text', { nodeId: 'source' }));
+  await write(saveModule);
+  module.inputs = ['source'];
+  const edge = { sourceId: 'source', targetId: 'module' };
+  await write(canvasCall('connect', 'canvas_connect_nodes', edge));
+  expect((await finish()).canClaimCompleted).toBe(true);
+  module.name = '改名';
+  await write(canvasCall('rename', 'canvas_manage', { action: 'update_node', updatedNodeIds: ['module'] }));
+  expect((await finish()).canClaimCompleted).toBe(true);
+  module.inputs = [];
+  await write(canvasCall('disconnect', 'canvas_manage', { action: 'disconnect_nodes', ...edge }));
+  expect((await finish()).canClaimCompleted).toBe(true);
+  nodes.get('source')!.name = '外部编辑';
+  module.inputs = ['source'];
+  await write(canvasCall('undo', 'canvas_manage', { action: 'undo', updatedNodeIds: ['module'] }));
+  expect((await finish()).blockers).toMatchObject([{ targetId: 'undo:canvas', checks: [{ name: 'current_revision' }] }]);
+});
+
+it.each(['delete_nodes', 'clear_canvas', 'undo'])('requires actual disappearance after %s and checks restored IDs', async action => {
+  const { nodes, write, finish } = await canvasHarness();
+  const module = nodes.get('module')!;
+  await write(saveModule);
+  nodes.delete('module');
+  expect((await finish()).canClaimCompleted).toBe(false);
+  await write(canvasCall('count', 'canvas_manage', { action, removed: 1 }));
+  expect((await finish()).canClaimCompleted).toBe(false);
+  await write(canvasCall('delete', 'canvas_manage', { action, removedIds: ['module'] }));
+  expect((await finish()).canClaimCompleted).toBe(true);
+  nodes.set('module', module);
+  expect((await finish()).blockers[0].checks).toContainEqual(expect.objectContaining({ name: 'nodes_removed' }));
+  await write(canvasCall('restore', 'canvas_manage', { action: 'undo', createdNodeIds: ['module'] }));
+  expect((await finish()).canClaimCompleted).toBe(true);
+  nodes.delete('module');
+  expect((await finish()).canClaimCompleted).toBe(false);
+});
+
+it('retries an initially missing node without repinning nodes already observed', async () => {
+  const { nodes, write, finish } = await canvasHarness();
+  const module = nodes.get('module')!;
+  nodes.delete('module');
+  await write(canvasCall('source', 'canvas_add_text', { nodeId: 'source' }));
+  await write(saveModule);
+  expect((await finish()).canClaimCompleted).toBe(false);
+  nodes.get('source')!.name = '外部编辑';
+  nodes.set('module', module);
+  expect((await finish()).canClaimCompleted).toBe(false);
+  nodes.get('source')!.name = '图片';
+  expect((await finish()).canClaimCompleted).toBe(true);
+  module.name = '外部改名';
+  expect((await finish()).canClaimCompleted).toBe(false);
+});
+
+it('ignores runtime and serialization changes but verifies the saved definition and ordered inputs', async () => {
+  const { nodes, write, finish, dependencies } = await canvasHarness();
+  const step = { id: 'render', inputs: ['text'], ai: { prompt: '完整提示词', status: 'idle', outputs: [] } };
+  const text = { id: 'text', inputs: [] };
+  const workflow = { id: 'template', label: '产品图', userInput: { required: true }, nodes: [text, step] };
+  dependencies.workflow = async workflowId => ({ workflowId, nodes: workflow.nodes });
+  nodes.set('module', { id: 'module', inputs: ['a', 'b'], status: 'idle', workflow });
+  await write(canvasCall('batch', 'canvas_create_design_pipeline', { createdNodeIds: ['module', 'source'] }));
+  await write(saveModule);
+  nodes.delete('module');
+  const reloaded = { ai: { outputs: [{ url: 'result' }], status: 'success', prompt: '完整提示词' }, inputs: ['text'], id: 'render' };
+  const latest = { ...workflow, nodes: [text, reloaded] };
+  dependencies.workflow = async workflowId => ({ workflowId, nodes: latest.nodes });
+  nodes.set('module', { status: 'working', workflow: latest, inputs: ['a', 'b'], id: 'module' });
+  expect((await finish()).canClaimCompleted).toBe(true);
+  for (const changed of [
+    { inputs: ['b', 'a'] }, { workflow: { ...latest, userInput: { required: false } } },
+    { workflow: { ...latest, label: '已改名' } }, { workflow: { ...latest, nodes: [reloaded, text] } },
+    { workflow: { ...latest, nodes: [text, { ...reloaded, inputs: [] }] } },
+  ]) {
+    nodes.set('module', { id: 'module', workflow: latest, inputs: ['a', 'b'], ...changed });
+    expect((await finish()).blockers).toMatchObject([{ targetId: 'save:canvas', checks: [{ name: 'current_revision' }] }]);
+  }
+  reloaded.ai.prompt = '另一个提示词';
+  expect((await finish()).blockers).toMatchObject([{ targetId: 'save:canvas' }, { targetId: 'save:workflow' }]);
+});
+
+it.each([{ draftId: 'draft' }, { nodeId: 'node' }, { workflowId: 'template' }])('requires both identities on a completed draft save (%o)', async receipt => {
+  const save = { ...call('canvas_update_workflow_draft', receipt), argumentsJson: '{"action":"save_draft_as_workflow"}' };
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', {
+    ...deps(), canvas: async () => ({ canvasId: 'canvas-A', nodes: [{ id: 'node' }] }),
+    workflow: async () => ({ workflowId: 'template', nodes: [{ id: 'step', inputs: [] }] }),
+  });
+  expect((await verifier.verifyForFinish([save], 'canvas-A', signal())).blockers)
+    .toMatchObject([{ targetId: save.id, status: 'unverified', nextAction: 'reconcile' }]);
+});
+it('checks a catalog-only save in main chat even when no canvas is open', async () => {
+  const dependencies = deps();
+  let prompt = 'original';
+  dependencies.workflow = async workflowId => ({ workflowId, nodes: [{ id: 'a', inputs: [], prompt }] });
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const saved = call('derive_workflow', { workflowId: 'workflow-A' });
+  expect((await verifier.verifyForFinish([saved], undefined, signal())).reports).toMatchObject([{ kind: 'workflow', status: 'passed' }]);
+  prompt = 'changed';
+  expect((await verifier.verifyForFinish([saved], undefined, signal())).blockers).toMatchObject([{ checks: [{ name: 'current_revision' }] }]);
+});
+
+it('follows a confirmed selection replacement and rewired consumers without dropping unrelated nodes', async () => {
+  const dependencies = deps();
+  let nodes = [{ id: 'inner' }, { id: 'consumer', inputs: ['inner'] }, { id: 'other' }];
+  dependencies.canvas = async canvasId => ({ canvasId, nodes });
+  dependencies.workflow = async workflowId => ({ workflowId, nodes: [{ id: 'a', inputs: [] }] });
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const create = call('canvas_create_text_agent', { createdNodeIds: nodes.map(n => n.id) });
+  await verifier.record([create], 'canvas-A', signal());
+  nodes = [{ id: 'wrapper' }, { id: 'consumer', inputs: ['wrapper'] }, { id: 'other' }];
+  const seal = { ...call('canvas_create_workflow', { nodeId: 'wrapper', workflowId: 'template', sealedSelectedNodes: 1,
+    removedIds: ['inner'], updatedNodeIds: ['consumer'] }), id: 'seal' };
+  const check = () => verifier.verifyForFinish([create, seal], 'canvas-A', signal());
+  expect((await check()).canClaimCompleted).toBe(true);
+  nodes.pop();
+  expect((await check()).blockers[0].checks.map(c => c.name)).toContain('nodes_created');
+  nodes.push({ id: 'other' }, { id: 'inner' });
+  expect((await check()).blockers[0].checks.map(c => c.name)).toContain('nodes_removed');
+});
+
+it('counts active deliverables rather than charging each revision against the target limit', async () => {
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', deps());
+  const edits = Array.from({ length: 300 }, (_, i) => ({
+    ...call('write', { source: 'dsh-native', nativeTool: 'write', path: 'C:/project/report.svg' }), id: 'r' + i,
+  }));
+  const result = await verifier.verifyForFinish(edits, undefined, signal());
+  expect(result.reports).toMatchObject([{ targetId: 'r299:native-file', status: 'passed' }]);
+});
+
 it('reads actual Workflow graph structure and rejects cycles', async () => {
   const dependencies = deps(); let cycle = false;
   dependencies.workflow = async () => ({ workflowId: 'workflow-A', nodes: [{ id: 'a', inputs: cycle ? ['b'] : [] }, { id: 'b', inputs: ['a'] }] });
@@ -120,6 +298,54 @@ it('reads actual Workflow graph structure and rejects cycles', async () => {
   expect((await verifier.verifyForFinish([saved], 'canvas-A', signal())).canClaimCompleted).toBe(true);
   cycle = true;
   expect((await verifier.verifyForFinish([saved], 'canvas-A', signal())).blockers[0].status).toBe('failed');
+});
+it('verifies the saved catalog label and input requirements independently of an unchanged graph', async () => {
+  const original = { label: '产品图', userInput: { enabled: true, required: true } };
+  let metadata = original;
+  const native = nativeChatRuntimeVerification({
+    conversationId: 'conversation', runId: 'run', recentMessages: () => [],
+    executeTool: async () => ({ ...metadata, workflowId: 'template', totalNodes: 1, nodes: [{ id: 'step', inputs: [] }] }),
+  });
+  native.scope = deps().scope;
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', native);
+  const saved = call('derive_workflow', { workflowId: 'template' });
+  const verify = () => verifier.verifyForFinish([saved], 'canvas-A', signal());
+  await verifier.record([saved], 'canvas-A', signal());
+  metadata = { ...original, userInput: { required: true, enabled: true } };
+  expect((await verify()).canClaimCompleted).toBe(true);
+  for (const changed of [{ ...original, label: '已改名' }, { ...original, userInput: { enabled: true, required: false } }]) {
+    metadata = changed;
+    expect((await verify()).blockers).toMatchObject([
+      { targetId: 'host-call:workflow', status: 'failed', checks: [{ name: 'current_revision' }] },
+    ]);
+  }
+});
+it('verifies every workflow page and rejects a missing, mismatched or repeated page', async () => {
+  const workflowId = 'saved-copy';
+  const nodes = Array.from({ length: 21 }, (_, i) => ({ id: 'step-' + i, inputs: i ? ['step-' + (i - 1)] : [] }));
+  let last = { workflowId, offset: 20, nodes: nodes.slice(20), totalNodes: 21 };
+  const native = nativeChatRuntimeVerification({
+    conversationId: 'conversation', runId: 'run', recentMessages: () => [],
+    executeTool: async (_name, args) => args.offset === 0 ? { workflowId, offset: 0, totalNodes: 21, nodes: nodes.slice(0, 20) } : last,
+  });
+  native.scope = deps().scope;
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', native);
+  const verify = () => verifier.verifyForFinish([call('create_workflow', { workflowId })], 'canvas-A', signal());
+  expect((await verify()).canClaimCompleted).toBe(true);
+  const complete = last;
+  for (const mismatch of [{ workflowId: 'source' }, { offset: 0 }, { nodes: [] }, { totalNodes: 20 },
+    { label: 'changed during readback' }, { userInput: { required: true } }]) {
+    last = { ...complete, ...mismatch };
+    expect((await verify()).blockers).toMatchObject([{ status: 'unverified', nextAction: 'reconcile' }]);
+  }
+});
+it('does not claim an unknown workflow write based on a matching catalog entry', async () => {
+  const dependencies = deps();
+  dependencies.workflow = async () => ({ workflowId: 'saved-copy', nodes: [{ id: 'n', inputs: [] }] });
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const unknown = call('derive_workflow', { workflowId: 'saved-copy', outcomeUnknown: true });
+  expect((await verifier.verifyForFinish([unknown], 'canvas-A', signal())).blockers)
+    .toMatchObject([{ status: 'unverified', nextAction: 'reconcile', checks: [{ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }] }]);
 });
 it('verifies structured Native project writes and refreshes the pinned revision after a real repair write', async () => {
   const dependencies = deps(); let revision = 'actual-file-v1'; let parsed = false;

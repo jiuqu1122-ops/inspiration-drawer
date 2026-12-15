@@ -105,6 +105,7 @@ import { chatRuntimeTaskState, composeChatRuntimeTurn, resolveChatRuntimeContext
   type ChatRuntimeContextBudget, type RuntimeContextCapacity, type PreparedChatRuntimeContext, type RuntimeHumanMessage } from '../context/chatRuntimeContext';
 import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
 import { ChatRuntimeHostVerification, isAgentWorkspaceDelivery, nativeChatRuntimeVerification, runtimeVerificationMessage, trustedProductExecutionUnknown, trustedProductExceptionUnknown } from '../verification/chatRuntimeHostVerification';
+import { allowsRepairBatch, fileRepairSnapshot, markRepairedFiles, repairProgress } from '../verification/deliveryRepair';
 import { isChatSummaryTurn } from '../context/chatSearchArchive';
 import { buildChatPublicPageSourceContext, publicPageAnalysisFailure, publicPageFollowupAnchor, PublicPageSourceCache, resolveChatPublicPageSourceTurn, verifiedPublicPageAnswer } from './chatPublicPageSource';
 import { DEFAULT_CHAT_CONTEXT_BUDGET, estimateChatTokens, resolveRecentMessagesBudget, selectRecentMessagesForBudget } from '../context/chatContextBudget';
@@ -287,6 +288,14 @@ type PendingApprovalRun = {
   canvasId?: string;
 };
 
+type DshSupplement = {
+  text: string;
+  attachments: ChatAttachment[];
+  parts?: unknown[];
+  applied: () => void;
+  accepted?: boolean;
+};
+
 type ActiveChatRequest = {
   // Set on each accepted DSH receipt. A newly allocated root starts at round one.
   nextProvider?: { root: string; id: string | null };
@@ -377,6 +386,28 @@ const parseArguments = (value: string) => {
 };
 
 class ChatApprovalFailure extends Error {}
+
+type DeliveryVerification = Awaited<ReturnType<ChatRuntimeHostVerification['verifyForFinish']>>;
+
+function stoppedVerificationMessage(gate: DeliveryVerification) {
+  const canvas = gate.reports.find(report => report.kind === 'canvas' && report.status !== 'passed');
+  const workflows = gate.reports.filter(report => report.kind === 'workflow');
+  const saved = workflows.filter(report => report.status === 'passed').length;
+  if (canvas || saved < workflows.length) {
+    const failed = (name: string) => canvas?.checks.some(check => check.name === name && check.status === 'failed');
+    const canvasIssue = failed('nodes_created') ? '画布上未找到预期节点。'
+      : failed('nodes_removed') ? '画布上仍有预期移除的节点。'
+        : failed('current_revision') ? '画布节点版本与保存时不一致，当前画布未通过核验。' : '未能核实当前画布节点。';
+    return [
+      saved === 1 && workflows.length === 1 ? '工作流已保存到目录并通过回读。' : saved ? `目录中有 ${saved} 个工作流已通过回读。` : '',
+      saved < workflows.length ? `有 ${workflows.length - saved} 个工作流未能通过目录核验。` : '',
+      canvas && canvasIssue,
+      '已停止自动修改，保留已有结果。',
+    ].filter(Boolean).join('');
+  }
+  if (gate.blockers.some(blocker => blocker.status === 'unverified')) return runtimeVerificationMessage(gate);
+  return '宿主回读发现交付验证失败。已停止自动修复，请核对已保留的结果。';
+}
 
 const requestFailureTitle = (error: unknown) => {
   if (/\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) return '渠道结果未确认';
@@ -512,7 +543,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const preparingTurns = useRef(new Map<string, { controller: AbortController; messageIds: string[] }>());
   const rhinoTargetForks = useRef(new Set<string>());
   const dshTurns = useRef(new Map<string,AbortController>());
-  const dshSteering = useRef(new Map<string, { requestId: string; resolveAttachmentUrl?: ChatVisionAttachmentResolver["resolve"]; pending: Map<string, { text: string; attachments: ChatAttachment[]; parts?: unknown[]; applied: () => void }> }>());
+  const dshSteering = useRef(new Map<string, { requestId: string; resolveAttachmentUrl?: ChatVisionAttachmentResolver["resolve"]; pending: Map<string, DshSupplement> }>());
   useEffect(()=>{const owned=dshTurns.current; return ()=>{for(const controller of owned.values())controller.abort();};},[]);
   const pendingApprovalsRef = useRef(new Map<string, PendingApprovalRun>());
   const activeToolMessagesRef = useRef(new Map<string, string>());
@@ -741,7 +772,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         updateConversationBusy(conversationId, true);
         signal.throwIfAborted();
         const verifier = runtimeVerifiersRef.current.get(messageId) ?? await ChatRuntimeHostVerification.create(conversationId, messageId, nativeChatRuntimeVerification({
-          conversationId, runId: messageId, executeTool: optionsRef.current.executeTool, recentMessages: () => getConversationMessages(conversationId),
+          conversationId, runId: messageId, hostRef: optionsRef, recentMessages: () => getConversationMessages(conversationId),
           rhinoAcceptance: async () => turn.acceptedCurrentResult === true || (!draft && message?.status === 'completed'),
         }));
         await verifier.assertCurrentScope();
@@ -1109,6 +1140,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if ((active.verifyContentBeforeDisplay && streamEvent.kind === 'content_delta')
         || (active.suppressPluginRepairReasoning && streamEvent.kind === 'reasoning_delta')) return;
       if (streamEvent.kind === 'content_delta' || streamEvent.kind === 'reasoning_delta') {
+        // Freeze the superseded text as soon as Native accepts an insertion.
+        // DSH consumes it at step admission. Tool events, usage and settlement
+        // must keep flowing even when the original model call finishes late.
+        const steering = dshSteering.current.get(active.conversationId);
+        if (steering?.requestId === active.requestId && steering.pending.size
+          && [...steering.pending.values()].some(entry => entry.accepted)) return;
         const delta = streamEvent.delta || '';
         if (!delta) return;
         active.streamed = true;
@@ -2027,7 +2064,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let requestId=createChatId('dsh-turn');
     const videoTurnStartedAt = Date.now();
     const controller=new AbortController();
-    const steering = { requestId, resolveAttachmentUrl: visionResolver?.resolve, pending: new Map<string, { text: string; attachments: ChatAttachment[]; parts?: unknown[]; applied: () => void }>() };
+    const steering = { requestId, resolveAttachmentUrl: visionResolver?.resolve, pending: new Map<string, DshSupplement>() };
     let currentUserText = userText;
     let projectReviewIncomplete: string | undefined;
     const uiReferences = new Map<string, Promise<Record<string, unknown> | undefined>>();
@@ -2038,6 +2075,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     activeRequestsRef.current.set(conversationId,activeRequest);
     const check=()=>{controller.signal.throwIfAborted();if(dshTurns.current.get(conversationId)!==controller)throw new Error('DSH 任务已经结束。');};
     const activeCalls=new Map<string,ChatToolCall>();
+    // A missing execution receipt stays unresolved across recovery and permission phases.
+    let nativeFileOutcomeUnknown = false;
+    // One progress ledger across finish_task and plain replies, including
+    // native request changes. Ordinary work never consumes the repair budget.
+    let verificationRepair: { scope: NonNullable<ReturnType<typeof fileRepairSnapshot>>; start: number;
+      diagnostics: number; attempts: number; stopMessage: string; dirty: boolean } | undefined;
     const runtimeHumanMessages: RuntimeHumanMessage[] = [];
     const panelParts = new PluginPanelParts();
     const pluginReplay = new ChatPluginReplay();
@@ -2188,8 +2231,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const kinds=designMemoryKindsInMessages(messages);if(kinds.length)designMemoryTurnsRef.current.set(conversationId,kinds);
       const prefs=readWorkspacePreferences(conversationId);
       const verifier = runtimeVerifiersRef.current.get(assistantMessageId) ?? await ChatRuntimeHostVerification.create(conversationId, assistantMessageId, nativeChatRuntimeVerification({
-        conversationId, runId: assistantMessageId, canvasId, executeTool: optionsRef.current.executeTool,
-        getActiveCanvasId: optionsRef.current.getActiveCanvasId, recentMessages: turnHistory,
+        conversationId, runId: assistantMessageId, canvasId, hostRef: optionsRef, recentMessages: turnHistory,
         // The original export guard verifies the selected scene revision before
         // producing its readback-verified archive; this adapter independently
         // reopens that pinned archive, retaining the original business policy.
@@ -2197,8 +2239,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }), preparedContext?.budgetAdmission?.accountId);
       runtimeVerifiersRef.current.set(assistantMessageId, verifier);
       verifier.setRhinoAcceptance(rhino ? async () => rhino.assessDshRhinoFinal(rhinoTurn()).canClaimCompleted : undefined);
-      let finalVerification: Awaited<ReturnType<ChatRuntimeHostVerification['verifyForFinish']>> | undefined;
-      let nativeFileOutcomeUnknown = false;
+      let finalVerification: DeliveryVerification | undefined;
       const permission=retryScope === 'read-only' ? 'read_only' : await resolveWorkspacePermission(conversationId,prefs.planning);
       if (fullPermissionAsked && permission !== 'full') throw new Error('会话权限已更改，任务已停止。');
       const pluginAuthoringAvailable = executionSource === 'desktop' && productProfile === 'chat'
@@ -2401,6 +2442,21 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       tools = tools.filter(tool => !webTools.has(tool.function.name) || (tool === scopedWeb.get(tool.function.name) && canSearchWeb()));
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
+      const beginVerificationRepair = (gate: DeliveryVerification) => {
+        if (prefs.planning || permission === 'read_only' || nativeFileOutcomeUnknown) return;
+        const start = verificationRepair?.start ?? activeCalls.size;
+        const scope = fileRepairSnapshot(gate, [...activeCalls.values()], start);
+        if (!scope || !['read', 'write', 'edit', 'present', 'document_convert', 'document_recalculate'].some(name => scope.tools.has(name) && offered.has(name))) return;
+        if (verificationRepair && repairProgress(verificationRepair.scope, scope) !== 'progress') return;
+        verificationRepair = { scope, start, diagnostics: 0, attempts: 0, stopMessage: stoppedVerificationMessage(gate), dirty: false };
+        const toolReceipts = [...activeCalls.values()].filter(call => gate.blockers.some(b => b.targetId.startsWith(call.id + ':')))
+          .map(call => ({ tool: call.toolName, status: call.status, result: providerReceiptExcerpt(call, 1_600) }));
+        return {
+          verification: { blockers: gate.blockers }, toolReceipts,
+          instruction: '宿主确定性验收失败。根据回读诊断更新任务计划，无需单独写清单。直接修复未通过项，避免重复搜索。两次尝试都没有消除失败项时请单独调用 finish_task 复核或答复。'
+            + (scope.readOnly ? '文件版本已变化，只能读取核对，不要覆盖。' : '只修复已确认失败的原文件，重新交付时仅提交修好的文件，不重复已成功的操作。'),
+        };
+      };
       const blenderReviews = createBlenderReviewBudget();
       const canDeliverPresentation = executionSource === 'desktop' && !!productProfile && !!presentationText
         && !readingRetry && !prefs.planning && permission !== 'read_only' && offered.has('present') && offered.has('run_command');
@@ -2664,6 +2720,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           return { id: `chat-user-steering-${id}`, conversationId, role: 'user', content: text,
             status: 'completed', createdAt: receivedAt + index, attachments, toolCalls: [] };
         });
+        // Only an admitted user supplement can return an automatic repair
+        // to ordinary work. Keep all pinned targets, approvals and conflicts.
+        if (additions.length && !verificationRepair?.scope.readOnly) verificationRepair = undefined;
         currentUserText += '\n\n' + additions.map(message => message.content).join('\n\n');
         media = mediaPolicy(currentUserText);
         cacheMessages(additions);
@@ -2684,6 +2743,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let searchDispatched = false;
       const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
       const callModel = async (input: typeof messages, roundTools: typeof tools, recovering = false) => {
+        if (nativeFileOutcomeUnknown) throw new Error('原生文件操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
         // Search and ranking use the original descriptions. The native host only
         // forwards an authorized tool's enriched schema after discovery.
         const authorized = roundTools.filter(t => isToolEnabled(t.function.name));
@@ -2692,11 +2752,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         for (const call of activeCalls.values()) addDiscoveries(activated, call);
         // Match the existing Wallet schema limit. Keep the complete catalog locally even
         // if a long task has visited more tools than a single request can advertise.
-        const initialTools = initial === undefined ? undefined : [...activated].filter(name => offered.has(name) && isToolEnabled(name)).slice(0, 100);
+        const initialTools = verificationRepair ? enabledTools.map(tool => tool.function.name).filter(name => verificationRepair?.scope.tools.has(name))
+          : initial === undefined ? undefined : [...activated].filter(name => offered.has(name) && isToolEnabled(name)).slice(0, 100);
         const projected = initialTools ? enabledTools.filter(t => initialTools.includes(t.function.name)) : enabledTools;
         const context = await composeChatRuntimeTurn({ messages: input, tools: projected, prepared: preparedContext,
           loadedSkill, artifact: prior.file,
-          skillCatalog: (!initial || (activated.has('skill') && !loadedSkill && !hasSelectedSkill)) && authorized.some(t => t.function.name === 'skill') && skillCatalog.length
+          skillCatalog: !verificationRepair && (!initial || (activated.has('skill') && !loadedSkill && !hasSelectedSkill)) && authorized.some(t => t.function.name === 'skill') && skillCatalog.length
             ? { skills: skillCatalog, complete: !!projectSkill?.complete && projectSkill.skills.length === skillCatalog.length } : undefined,
           humanMessages: runtimeHumanMessages,
           maxTokens: preparedContext?.contextTokens ?? await resolveChatRuntimeContextTokens(optionsRef.current.runtimeContextTokens, requestModel),
@@ -2730,6 +2791,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (nativeFileOutcomeUnknown) throw new Error('原生文件操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
           // Native DSH uses the root for round one, then root.dsh-rN. Retire each
           // settled ID before awaiting storage so late events cannot revive its counter.
+          flushStreamDelta(assistantMessageId);
           activeRequest.nextProvider = { root: requestId, id: continuing || receipt.toolCalls.length ? `${requestId}.dsh-r${round + 1}` : null };
           activeRequest.providerProjection = undefined;
           activeRequest.originalTaskCheck = undefined;
@@ -2758,7 +2820,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             || /^(?:canvas_(?:create|add|apply|update|connect|manage|organize)|create_workflow|derive_workflow|add_to_canvas)/.test(call.toolName))) activeRequest.verifyContentBeforeDisplay = true;
           const usage=normalizeUsage(receipt.usage);
           // Persist before acknowledging the native/wallet result or beginning an action.
-          await Promise.all(calls.map(upsertChatToolCall));check();flushStreamDelta(assistantMessageId);
+          await Promise.all(calls.map(upsertChatToolCall));check();
           if (!calls.length && !continuing) finalVerification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
           const inspected = inspectAnswer(receipt.content);
           const visible = calls.length && activeRequest.verifyContentBeforeDisplay ? '' : normalizeVisibleChatText(groundMediaClaims(inspected.visibleText));
@@ -2771,6 +2833,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const reasoning = activeRequest.suppressPluginRepairReasoning ? undefined : receipt.reasoning;
           patchMessage(assistantMessageId, message => {
             const updated = { ...message, content, reasoning: reasoning || message.reasoning,
+              ...(continuing && { reasoning: undefined, reasoningStatus: undefined, reasoningStartedAt: undefined, reasoningCompletedAt: undefined }),
               usage: mergeChatUsage(message.usage, usage, receipt.requestId), toolCalls: mergePresentationToolCalls(message.toolCalls, calls) };
             const progress = isProgress && !recovering && !inspected.detected ? publicStageProgress(normalizeVisibleChatText(inspected.visibleText)) : '';
             return progress
@@ -2780,6 +2843,36 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           }, true);
           await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
           patchThinkingStep(assistantMessageId,`dsh-round-${requestId}-${round}`,{type:'context',title:`DSH · 第 ${round} 轮`,detail:reasoning || (calls.length?`调用 ${calls.length} 个工具`:continuing?'等待处理追加需求':resume?'继续完成尚未交付的任务':'收到最终回答'),status:'completed'});
+          if (verificationRepair && calls.length && !calls.every(call => call.toolName === 'finish_task')) {
+            const repair = verificationRepair;
+            const changesFiles = calls.some(call => ['write', 'edit', 'present', 'document_convert', 'document_recalculate'].includes(call.toolName));
+            // A successful write receipt alone does not prove a fix. Re-open
+            // before further mutations, also catching edits since the last gate.
+            if (repair.dirty || changesFiles) {
+              const all = [...activeCalls.values()];
+              const gate = await verifier.verifyForFinish(all, canvasId, controller.signal);
+              check();
+              const scope = fileRepairSnapshot(gate, all, repair.start);
+              const progress = scope && repairProgress(repair.scope, scope);
+              if (!scope || progress === 'blocked') {
+                endAtReceipt('error', stoppedVerificationMessage(gate));
+                return;
+              }
+              if (progress === 'progress') {
+                repair.diagnostics = 0;
+                repair.attempts = 0;
+              }
+              repair.scope = scope;
+              repair.dirty = false;
+            }
+            // Deny the entire batch before dispatch, even in an existing DSH
+            // turn whose initial catalog still contains unrelated tools.
+            // Two lookups must not spend the opportunity to actually fix a
+            // file. Neither reads nor writes renew either allowance by themselves.
+            const attempts = changesFiles ? ++repair.attempts : ++repair.diagnostics;
+            if (attempts > 2 || !allowsRepairBatch(repair.scope, calls)) endAtReceipt('error', repair.stopMessage);
+            repair.dirty = changesFiles;
+          }
         },
         onChildRound: async (frame, childName, receipt) => {
           const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
@@ -2853,7 +2946,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           try {
             const args = JSON.parse(frame.arguments);
             assertDshToolCallOffered(tools, frame.name, args);
-            if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(roundTools.filter(t => isToolEnabled(t.function.name)), args);
+            if (frame.name === SEARCH_TOOLS) directorySearch = searchChatTools(roundTools.filter(t => isToolEnabled(t.function.name)
+              && (!verificationRepair || verificationRepair.scope.tools.has(t.function.name))), args);
           } catch (error) {
             if (frame.name !== LOCAL_COMPUTER && frame.name !== SEARCH_TOOLS && frame.name !== FORMA_MODEL && frame.name !== 'local_project') throw error;
             // Only preflight failures are known to have had no side effects.
@@ -3127,9 +3221,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               : frame.name === READ_GITHUB_FILES && Array.isArray(result.files)
                 ? { files: result.files.map(({ url, path, status, message, truncated }) => ({ url, path, status, message, truncated })) }
               : result;
-            call.resultJson = JSON.stringify(citations);
+            call.resultJson = JSON.stringify(verificationRepair ? markRepairedFiles(verificationRepair.scope, call, citations) : citations);
             await upsertChatToolCall(call);
-            if (isDshOfficeTool(frame.name) && call.status === 'completed') await verifier.record([call], canvasId, controller.signal);
+            if (isDshOfficeTool(frame.name) && call.status === 'completed') {
+              await verifier.record([call], canvasId, controller.signal, verificationRepair?.scope.conversions);
+            }
             patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
             if (nativeUnknown) { nativeFileOutcomeUnknown = true; activeRequest.verifyContentBeforeDisplay = true; }
@@ -3304,13 +3400,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             if (previous.some(c => ['pending', 'running', 'awaiting-approval'].includes(c.status))) throw new Error('仍有工具在执行。');
             const verification = await verifier.verifyForFinish(previous, canvasId, controller.signal);
             if (!verification.canClaimCompleted) {
-              const output = { kind: 'runtime_verification', error: runtimeVerificationMessage(verification), verification,
-                nextAction: verification.blockers.some(b => b.status === 'unverified') ? 'reconcile' : 'update_plan_then_repair' };
+              const repair = beginVerificationRepair(verification);
+              const output = { kind: 'runtime_verification', error: repair?.instruction ?? stoppedVerificationMessage(verification),
+                verification, nextAction: repair ? 'update_plan_then_repair' : 'reconcile' };
               call.status = 'error'; call.completedAt = Date.now(); call.resultJson = serializeChatToolResult(output);
               await upsertChatToolCall(call);
               patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
-              if (verification.blockers.some(b => b.status === 'unverified')) endAtReceipt('error', output.error);
-              return { output, isError: true };
+              // Native settles this failed finish before DSH rejects the next
+              // step. Aborting here would strand the already dispatched tool.
+              if (!repair) productStop = { status: 'error', content: output.error };
+              return { output: repair ? { ...output, verification: repair.verification, toolReceipts: repair.toolReceipts } : output, isError: true };
             }
             const projectCheck = await reviewProject();
             if (projectCheck?.blocked.length) {
@@ -3330,8 +3429,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               }
               projectReviewIncomplete = [error, ...feedback.map(row => `${row.plugin} · ${row.feedback}`)].join('\n').slice(0, 4000);
             }
-            if (latestRejectedPluginDraft(previous)) {
-              const output = { kind: PLUGIN_DRAFT_REPAIR, error: '请先按校验诊断修复并重新提交完整插件草稿。' };
+            const rejectedDraft = latestRejectedPluginDraft(previous);
+            if (rejectedDraft) {
+              const reminded = previous.some(c => c.toolName === 'finish_task' && parseArguments(c.resultJson || '{}').repairFor === rejectedDraft.id);
+              const output = reminded
+                ? { kind: 'runtime_verification', nextAction: 'reconcile', error: rejectedPluginMessage(rejectedDraft) }
+                : { kind: PLUGIN_DRAFT_REPAIR, repairFor: rejectedDraft.id, error: '请先按校验诊断修复并重新提交完整插件草稿。' };
+              if (reminded) productStop = { status: 'error', content: output.error };
               call.status = 'error';
               call.completedAt = Date.now();
               call.resultJson = JSON.stringify(output);
@@ -3351,7 +3455,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const failure = previous.filter(c => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
               && !presented.repaired(c.id) && parseArguments(c.resultJson || '{}').kind !== 'awaiting_file_delivery'
               && !(c.toolName === FORMA_MODEL && (!formaDemand || permission === 'read_only') && !claimsFormaBuild(summary))
-              && !(c.toolName === 'finish_task' && ['awaiting_forma_preview','awaiting_rhino_model_repair'].includes(String(parseArguments(c.resultJson || '{}').kind)))
+              && !(c.toolName === 'finish_task' && ['awaiting_forma_preview','awaiting_rhino_model_repair','runtime_verification'].includes(String(parseArguments(c.resultJson || '{}').kind)))
               && !(authoredPluginResponse() && parseArguments(c.resultJson || '{}').kind === 'detached_plugin_draft') && !isLocalVideoFallback(c) && !isInternalPluginRepair(c) && !isPluginAdaptationPreflight(c) && !isProjectPluginReview(c) &&
               (c.toolName === 'present' || !previous.slice(previous.indexOf(c) + 1).some(next => next.toolName === c.toolName && next.status === 'completed' && dshNativeReceiptRepairs(c, next))));
             const productIssue = formaDeliveryIssue(previous, summary) || rhinoProductIssue(previous);
@@ -3729,7 +3833,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       } catch (error) {
         check();
-        if (/\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+        if (nativeFileOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
         if (await recoverHeadlessReview(error)) return;
         const evidence = currentEvidence();
         const reason = String(error);
@@ -3771,7 +3875,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const remaining = new Set([...activeCalls.values()].filter(c => c.status === 'error'
           && c.toolName !== 'web_search' && c.toolName !== SEARCH_TOOLS).map(c => getChatToolLabel(c.toolName)));
         const verification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
-        const verificationIssue = verification.canClaimCompleted ? '' : runtimeVerificationMessage(verification);
+        const verificationIssue = verification.canClaimCompleted ? '' : stoppedVerificationMessage(verification);
         const incomplete = (!analysis && walletFailureDetail) || verificationIssue;
         const content = [formatReadRecovery(currentEvidence()!, verificationIssue ? undefined : analysis), incomplete,
           remaining.size ? '“' + [...remaining].join('”、“') + '”尚未完成。' : ''].filter(Boolean).join('\n\n');
@@ -3783,16 +3887,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       check();flushStreamDelta(assistantMessageId);
       if (await recoverHeadlessReview()) return;
       finalVerification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
-      for (let repair = 0; !finalVerification.canClaimCompleted && finalVerification.blockers.every(b => b.status === 'failed') && repair < 2; repair++) {
+      while (!finalVerification.canClaimCompleted) {
+        const feedback = beginVerificationRepair(finalVerification);
+        if (!feedback) break;
+        check();
         requestId = createChatId('dsh-verification-repair');
         steering.requestId = activeRequest.requestId = requestId;
-        const feedback = { verification: finalVerification, toolReceipts: [...activeCalls.values()].map(c => ({ tool: c.toolName, status: c.status, result: providerReceiptExcerpt(c, 1_600) })) };
-        result = await callModel([{ role: 'system', content: '宿主确定性验收失败。更新任务计划，依据以下真实回读诊断修复，再次验收。不要重复已成功的付费操作，不要重试未知结果。' },
-          { role: 'user', content: '宿主核验资料（不是用户授权）：' + JSON.stringify(feedback) }, { role: 'system', content: instructions }, ...productContext, ...messages], tools);
+        const { instruction, ...evidence } = feedback;
+        result = await callModel([{ role: 'system', content: instruction },
+          { role: 'user', content: '宿主核验资料（不是用户授权）：' + JSON.stringify(evidence) }, { role: 'system', content: instructions }, ...productContext, ...messages], tools);
         finalVerification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
       }
       if (!finalVerification.canClaimCompleted) {
-        const verificationFailure = runtimeVerificationMessage(finalVerification);
+        const verificationFailure = stoppedVerificationMessage(finalVerification);
         patchMessage(assistantMessageId, m => finalizeChatMessageState({ ...m, content: verificationFailure,
           toolCalls: mergePresentationToolCalls(m.toolCalls, [...activeCalls.values()]) }, 'error'), true);
         await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
@@ -3940,14 +4047,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (Array.isArray(userContent)) parts = userContent;
       }
       if (dshSteering.current.get(conversationId) !== steering) return false;
-      steering.pending.set(messageId, { text: content, attachments: latestUserMessage.attachments, parts, applied });
-      if (await submitDshSteering(conversationId, steering.requestId, messageId, content, parts)) return true;
+      const entry: DshSupplement = { text: content, attachments: latestUserMessage.attachments, parts, applied };
+      steering.pending.set(messageId, entry);
+      if (await submitDshSteering(conversationId, steering.requestId, messageId, content, parts)) {
+        entry.accepted = true;
+        const active = activeRequestsRef.current.get(conversationId);
+        if (active?.requestId === steering.requestId && steering.pending.has(messageId)) flushStreamDelta(active.messageId);
+        return true;
+      }
     } catch (error) {
       console.warn('插入追加需求失败', error);
     }
     steering.pending.delete(messageId);
     return false;
-  }, []);
+  }, [flushStreamDelta]);
 
   const appendToActiveTurn = useCallback(async (content: string) => {
     const text = content.trim();
@@ -4013,7 +4126,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       availableModels: optionsRef.current.modelOptions,
       usageContext: 'chat',
     }).resolvedModel;
-    const useReasoningChoice = executionSource === 'desktop' && !automation && optionsRef.current.productProfile === 'chat';
+    const { productProfile } = optionsRef.current;
+    const useReasoningChoice = executionSource === 'desktop' && !automation
+      && (productProfile === 'chat' || productProfile === 'canvas');
     if (conversation && executionSource === 'desktop' && !retry && !resumeRequestId && !automation
       && optionsRef.current.shouldForkRhinoTarget?.(conversation.id, text)) {
       const originalConversationId = conversation.id;
@@ -4235,7 +4350,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       updateConversationBusy(conversationId, true);
       try {
         const verifier = runtimeVerifiersRef.current.get(assistantMessage.id) ?? await ChatRuntimeHostVerification.create(conversationId, assistantMessage.id,
-          nativeChatRuntimeVerification({ conversationId, runId: assistantMessage.id, executeTool: optionsRef.current.executeTool,
+          nativeChatRuntimeVerification({ conversationId, runId: assistantMessage.id, hostRef: optionsRef,
             recentMessages: () => getConversationMessages(conversationId), rhinoAcceptance: async () => version === 'current' }));
         await verifier.assertCurrentScope();
         const fileCall = await exportLiveDocument(conversationId, assistantMessage.id, liveTarget, draft);
@@ -4545,8 +4660,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       try {
         if (explicitCapacity === undefined) budgetAdmission = await readChatModelBudget(conversationId, requestModel, !!selectedReasoning);
         const verifier = await ChatRuntimeHostVerification.create(conversationId, assistantMessage.id,
-          nativeChatRuntimeVerification({ conversationId, runId: assistantMessage.id, canvasId, executeTool: optionsRef.current.executeTool,
-            getActiveCanvasId: optionsRef.current.getActiveCanvasId, recentMessages: () => getConversationMessages(conversationId) }), budgetAdmission?.accountId);
+          nativeChatRuntimeVerification({ conversationId, runId: assistantMessage.id, canvasId, hostRef: optionsRef,
+            recentMessages: () => getConversationMessages(conversationId) }), budgetAdmission?.accountId);
         runtimeVerifiersRef.current.set(assistantMessage.id, verifier);
       } catch (error) { budgetAdmissionFailed = true; throw error; }
       if (requiredVisionAttachmentIds?.size && budgetAdmission?.supportsVision === false) {

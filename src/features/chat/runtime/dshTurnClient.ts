@@ -82,7 +82,7 @@ const MAX_DOCUMENT_IMAGE_BYTES = 24 * 1024 * 1024;
 // Match the Rust viewport_tool capabilities at the IPC boundary (the MCP capture alias is internal).
 const isBlenderReview = (name: string) => name === blenderReviewTool.function.name;
 const MAX_RECEIVED_BYTES = 64 * MiB;
-const TURN_TIMEOUT_MS = 60 * 60_000;
+const NATIVE_SILENCE_CHECK_MS = 5 * 60_000;
 const FINAL_RECEIPT_GRACE_MS = 10_000;
 const ERROR_RECEIPT_GRACE_MS = 1_000;
 const LOCAL_IPC_TIMEOUT_MS = 15_000;
@@ -360,14 +360,29 @@ class RoundReceipts {
   private readonly claimed = new Set<string>();
   private readonly sent = new Set<string>();
   private finishReply?: DshTurnResult;
+  private steeringAfterFinish?: object;
   private localDone = false;
   private readonly continuedRounds = new Set<number>();
   private appliedSteeringRound = 0;
   private providerRetries = 0;
   private readonly retryTaskIds = new Set<string>();
 
-  noteSteering(round: number) {
+  observeSteering(frame: object) {
+    // Arrival order matters: a frame queued before dispatch cannot revoke a later reply.
+    if (this.finishReply) this.steeringAfterFinish ??= frame;
+  }
+
+  noteSteering(round: number, frame: object) {
     if (round === this.appliedSteeringRound) throw protocolError('duplicate steering receipt');
+    if (this.finishReply) {
+      // Native can replace a dispatched finish_task with pending_steering before
+      // local_done. Retire only that provisional reply, keeping all paid receipts.
+      if (this.steeringAfterFinish !== frame || this.localDone || round !== this.nextRound) {
+        throw protocolError('invalid steering after finish_task');
+      }
+      this.finishReply = undefined;
+      this.steeringAfterFinish = undefined;
+    }
     this.appliedSteeringRound = round;
   }
 
@@ -575,11 +590,24 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       const inFlightTools = new Map<string, Promise<void>>();
       let activeToolCallbacks = 0;
       const abort = () => fail(abortError());
-      const deadline = setTimeout(() => fail(new Error('本轮已达到 60 分钟运行上限。')), TURN_TIMEOUT_MS);
+      // A quiet provider, a tool or a pending approval can outlive a long turn.
+      // Check the local owner only after silence. A probe must never start a model call.
+      let ownerTimer: ReturnType<typeof setTimeout> | undefined;
+      function watchOwner() {
+        clearTimeout(ownerTimer);
+        if (closed || returned || nativeFailure) return;
+        const timer = ownerTimer = setTimeout(async () => {
+          if (closed || returned || nativeFailure) return;
+          const active = await waitForLocalIpc(invoke<boolean>('desktop_dsh_turn_active', scope)).catch(() => false);
+          if (ownerTimer !== timer || closed || returned || nativeFailure) return;
+          if (active === true) watchOwner();
+          else fail(new Error('无法确认本轮执行进程仍在运行。请先检查任务记录，避免重复提交。'));
+        }, NATIVE_SILENCE_CHECK_MS);
+      }
       function close() {
         closed = true;
         stopTools();
-        clearTimeout(deadline);
+        clearTimeout(ownerTimer);
         clearTimeout(grace);
         queue.length = 0;
         events.onmessage = noop; // Tauri unregisters its Channel callback on native channel drop.
@@ -709,11 +737,11 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           receipts.authorizeCalls(round, result);
         } else if (frame.type === 'steering') {
           const ids = frame.ids;
-          if (!onSteering || round !== receipts.nextRound || receipts.terminal || !Array.isArray(ids)
+          if (!onSteering || round !== receipts.nextRound || receipts.terminal || returned?.completionSource === 'product' || !Array.isArray(ids)
             || !ids.length || ids.length > 12 || !ids.every(id) || new Set(ids).size !== ids.length) {
             throw protocolError('invalid steering receipt');
           }
-          receipts.noteSteering(round);
+          receipts.noteSteering(round, frame);
           await onSteering(ids, round);
         } else if (frame.type === 'child_round' || frame.type === 'local_tool') {
           if (typeof frame.callId !== 'string') throw protocolError('invalid local tool receipt ID');
@@ -807,6 +835,8 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           // A forged early marker must not become valid while waiting behind an async tool callback.
           if (record(packet) && packet.type === 'local_done') receipts.checkLocalDone(packet.round, packet.summary);
           if (record(packet) && packet.type === 'provider_retry') checkProviderRetry(packet);
+          if (record(packet) && packet.type === 'steering') receipts.observeSteering(packet);
+          watchOwner();
           queue.push(packet);
           if (!draining) void drain();
         } catch (error) { fail(error); }
@@ -815,6 +845,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       if (typeof window !== 'undefined') window.addEventListener('pagehide', abort, { once: true });
       if (signal?.aborted) return abort();
       submitted = true;
+      watchOwner();
       nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }),
         ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(initialTools !== undefined && { initialTools }), ...(provenance && { contextManifest: provenance }) });
       void nativeTurn.then(value => {
@@ -827,7 +858,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         if (closed) return;
         // A worker/validation failure can race a real, already-settled Channel receipt.
         // Stop all effects now. Allow a bounded delivery window; a receipt already being
-        // persisted finishes under the turn deadline. Without a receipt there is no ACK.
+        // persisted must finish first. Without a receipt there is no ACK.
         nativeFailure = friendlyChatRequestError(error);
         stopTools();
         clearTimeout(grace);

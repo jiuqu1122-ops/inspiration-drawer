@@ -1,4 +1,5 @@
 // node --test scripts/tests/harness-planning.check.mjs
+/* global AbortSignal */
 // Set DRAWER_PLANNING_RUNTIME to a packaged runtime dir to test the shipped files instead.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -8,8 +9,9 @@ import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import process from 'node:process';
 import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import test from 'node:test';
 
 const host = process.env.DRAWER_PLANNING_RUNTIME || fileURLToPath(new URL('../../src-tauri/harness-host/', import.meta.url));
@@ -90,8 +92,19 @@ test('only bounded JSON enters the isolated session, including native duplicate 
   await assert.rejects(run('planning_todo_schema', { conversationId: 'bounds' }, 'not-absolute'));
   await assert.rejects(handlePlanning({ operation: 'planning_todo_write', ...ids, args: { todos: [] } }, { directory: tmpdir(), signal: AbortSignal.abort(new Error('closed')) }), /closed/);
   assert.deepEqual(await read('bounds', 'm'), { todos: full });
-  for (let i = 1; i < 8; i++) await write('bounds', 'm', String(i), []);
-  await assert.rejects(write('bounds', 'm', 'ninth', []), /8/);
+});
+
+test('long projects can update progress without replaying earlier writes or paying for another turn', async t => {
+  const verifyNoCalls = await noModelOrFetch(t);
+  const first = await write('long', 'm', 'first', [item('first')]);
+  for (let i = 1; i <= 64; i++) {
+    const todos = [item('step ' + i)];
+    assert.deepEqual((await write('long', 'm', String(i), todos)).todos, todos);
+  }
+  assert.deepEqual(await write('long', 'm', 'first', [item('first')]), first);
+  await assert.rejects(write('long', 'm', 'first', [item('changed')]), /同一任务调用标识/);
+  assert.deepEqual(await read('long', 'm'), { todos: [item('step 64')] });
+  verifyNoCalls();
 });
 
 test('directory, conversation and message IDs are distinct namespaces; history reads do not create sessions', async t => {

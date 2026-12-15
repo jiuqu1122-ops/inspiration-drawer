@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
+import { useChatReasoning } from '../components/ChatReasoningPicker';
 import { hasReasoningPreference, readChatModelBudget, reasoningPreference, saveReasoningPreference } from './chatReasoning';
 import { rememberChatModel } from './chatModelSelection';
 import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
@@ -105,7 +106,7 @@ let documentObservationAvailable: boolean;
 let routeVision: boolean | undefined;
 let webSearchAvailable: boolean;
 const confirmFullPermission = vi.fn<(reason: string) => Promise<boolean>>();
-let renderRuntime: (profile?: 'chat' | 'canvas') => Promise<void>;
+let renderRuntime: (profile?: 'chat' | 'canvas', observePicker?: (state: ReturnType<typeof useChatReasoning>) => void) => Promise<void>;
 const searchResponses: Array<Error | { results: Record<string, string>[] }> = [];
 const summaries = new Map<string, ChatSummary>();
 let storageGate: { matches: (message: ChatMessage) => boolean; entered: boolean; wait: ReturnType<typeof deferred<void>> } | undefined;
@@ -492,16 +493,20 @@ beforeEach(async () => {
   Object.assign(win, { document: doc });
   vi.stubGlobal('window', win); vi.stubGlobal('document', doc); vi.stubGlobal('localStorage', local); vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
-  function Probe({ profile }: { profile: 'chat' | 'canvas' }) {
+  function Probe({ profile, observePicker }: { profile: 'chat' | 'canvas'; observePicker?: Parameters<typeof renderRuntime>[1] }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
       prepareCanvasRhinoTurn: withRhinoBridge ? prepareRhino : undefined,
       productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
         const nodeId = await insertImage(media, origin); if (nodeId) actualCanvasNodes.set(nodeId, { id: nodeId, inputs: [] }); return nodeId;
       }, confirmFullPermission });
+    const picker = useChatReasoning(observePicker ? hook.activeConversationId : undefined, 'fixture', false);
+    observePicker?.(picker);
     return null;
   }
   root = createRoot(container as unknown as HTMLElement);
-  renderRuntime = async (profile = 'canvas') => { await act(async () => { root!.render(createElement(Probe, { profile })); }); };
+  renderRuntime = async (profile = 'canvas', observePicker) => {
+    await act(async () => { root!.render(createElement(Probe, { profile, observePicker })); });
+  };
   await renderRuntime();
   expect(hook.loading).toBe(false); expect(hook.activeConversationId).toBeTruthy();
 });
@@ -592,6 +597,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     });
     const id = hook.activeConversationId!;
     saveReasoningPreference(id, await readChatModelBudget(id, 'fixture', true), effort);
+    let picker: ReturnType<typeof useChatReasoning>;
+    await renderRuntime('chat', state => { picker = state; });
+    expect(picker?.value).toBe(effort);
     const selected = await start('用一句话介绍这项功能。');
     expect(selected.t.request.reasoningEffort).toBe(effort);
     await complete(selected, 1, '功能介绍。');
@@ -599,10 +607,32 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const revoked = await start('用一句话再说明一下。');
     expect(revoked.t.request).not.toHaveProperty('reasoningEffort');
     expect(hasReasoningPreference(id)).toBe(false);
+    expect(picker?.label).toBe('自动');
+    expect(picker?.budget.supportedReasoningEfforts).toEqual(['high']);
     expect(argsFor('desktop_runtime_context_budget').slice(-2)).toEqual([
       { conversationId: id, model: 'fixture', refresh: true }, { conversationId: id, model: 'fixture', refresh: true },
     ]);
     await act(async () => { finish(revoked.t, 1, '已说明。'); await revoked.done; });
+  });
+
+  it('sends the canvas chat picker choice to DSH and omits it again on automatic', async () => {
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const result = await previous(cmd, args);
+      return cmd === 'desktop_runtime_context_budget' ? { ...result as object, supportedReasoningEfforts: ['high', 'ultra'] } : result;
+    });
+    let picker: ReturnType<typeof useChatReasoning>;
+    await renderRuntime('canvas', state => { picker = state; });
+    expect(picker?.label).toBe('自动');
+    await act(async () => { picker!.onChange('ultra'); });
+    const selected = await start('请解释一下画布上的内容。');
+    expect(selected.t.request).toMatchObject({ usageContext: 'chat', model: 'fixture', reasoningEffort: 'ultra' });
+    await complete(selected, 1, '已说明。');
+    await act(async () => { picker!.onChange(''); });
+    const automatic = await start('继续说明。');
+    expect(automatic.t.request).not.toHaveProperty('reasoningEffort');
+    await act(async () => { finish(automatic.t, 1, '已补充。'); await automatic.done; });
+    expect(persisted(automatic.t.conversationId)[1]).toMatchObject({ content: '已补充。', status: 'completed' });
   });
 
   it.each(['saved', 'storage-failed', 'audio'] as const)('keeps optional Native media preview %s separate from the model receipt', async mode => {
@@ -947,6 +977,21 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(ackIds()).toEqual([turn.t.request.requestId]);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
     expect(await fileNames()).toHaveLength(0);
+  });
+
+  it('does not open a paid synthesis turn after a search followed by an unknown native execution', async () => {
+    nativePermission = 'full';
+    searchResponses.push({ results: [{ title: 'fixture', url: 'https://example.com/fixture', content: '可读取的资料。' }] });
+    await renderRuntime('canvas');
+    canvasTarget = 'unknown-after-read'; enableDshCanvasPlugin(canvasTarget, 'dsh-office');
+    nativeCommandResult = new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: Native reply lost');
+    const turn = await start('查找公开资料，运行文档脚本。');
+    await toolReply(turn.t, 1, call('read-source', 'web_search', { query: 'fixture' }));
+    await toolReply(turn.t, 2, call('uncertain', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
+    await act(async () => { turn.t.native.reject(new Error('操作的结果尚未确认')); await turn.done; });
+    expect(turns).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
   it('retains a known nonzero Native command result for repair without marking it unknown', async () => {
@@ -1740,6 +1785,24 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     });
   });
 
+  it.each([400, 422, 502])('shows a confirmed effort rejection (HTTP %i) without leaking the route or replaying the request', async status => {
+    await renderRuntime('chat');
+    const turn = await start('请继续回答');
+    const raw = 'UPSTREAM_UNAVAILABLE: Agent 渠道请求失败：private-channel-42: HTTP ' + status
+      + '[REASONING_EFFORT_REJECTED]：模型服务拒绝了所选的推理强度。';
+    await act(async () => {
+      turn.t.native.reject(new Error(raw));
+      await turn.done;
+    });
+    const [message] = persisted(turn.t.conversationId);
+    const content = '模型服务拒绝了所选的推理强度（HTTP ' + status + '）。未自动降档，可尝试其他档位。';
+    expect(message).toMatchObject({ status: 'error', content });
+    expect(turns).toHaveLength(1);
+    expect(JSON.stringify(message)).not.toContain('private-channel-42');
+    messages.set(message.id, { ...message, content: '请求未完成：' + raw });
+    expect((await listChatMessages(turn.t.conversationId)).messages.find(row => row.id === message.id)?.content).toBe(content);
+  });
+
   it('shows and persists a generic busy message for an upstream model failure', async () => {
     await renderRuntime('chat');
     const turn = await start('请继续回答');
@@ -2012,6 +2075,21 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(assistant.status, assistant.content).toBe('completed');
     expect(assistant.content).toContain('已保存插件包');
     expect(visibleTraceCalls(assistant.toolCalls).map(row => row.status)).toEqual(['completed']);
+    expect(turns).toHaveLength(1);
+  });
+
+  it('does not keep accepting finish retries against the same rejected plugin draft', async () => {
+    await renderRuntime('chat');
+    const turn = await start('请为灵感抽屉创建一个标注插件。');
+    const draft = { name: '', description: 'An annotation plugin', panel: { title: '测试', source: 'function Panel() { return null; }' } };
+    await toolReply(turn.t, 1, call('missing-name', 'create_dsh_plugin', draft), true);
+    expect(await toolReply(turn.t, 2, call('early', 'finish_task', { summary: '完成' }), true))
+      .toMatchObject({ kind: PLUGIN_DRAFT_REPAIR });
+    expect(await toolReply(turn.t, 3, call('again', 'finish_task', { summary: '确认完成' }), true))
+      .toMatchObject({ kind: 'runtime_verification', nextAction: 'reconcile' });
+    await act(async () => { turn.t.native.reject(new Error('RUNTIME_VERIFICATION_BLOCKED')); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('插件包未生成') });
+    expect(execute).not.toHaveBeenCalled();
     expect(turns).toHaveLength(1);
   });
 
@@ -2460,7 +2538,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(t.request.tools.map(tool => (tool.function as { name: string }).name)).toEqual(expect.arrayContaining(['list_workflows', 'write', 'present']));
     expect(t.request.tools.map(tool => (tool.function as { name: string }).name)).not.toContain('create_file');
     const a = await toolReply(t, 1, call('A', 'list_workflows', { query: 'cutover' })) as { workflows: { description: string }[] };
-    expect(a.workflows).toEqual([{ id: workflow.id, name: workflow.label, description: workflow.hint }]);
+    expect(a.workflows).toEqual([{ id: workflow.id, name: workflow.label, description: workflow.hint,
+      sourceKind: 'catalog', templateId: workflow.id }]);
     const content = `Result A: ${a.workflows[0].description}\n已写入。\n`;
     const mutation = await toolReply(t, 2, call('B', 'write', txt('receipt.txt', content))) as { path: string; after: string };
     expect(mutation.after).toBe(content); expect(await readFile(mutation.path, 'utf8')).toBe(content);
@@ -2865,6 +2944,78 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     } finally {
       unregister();
     }
+  });
+
+  it.each(['chat', 'canvas'] as const)('interrupts stale text immediately and accepts the next DSH step once in %s', async profile => {
+    await renderRuntime(profile);
+    const turn = await start('请用文字介绍设计。');
+    const { t } = turn;
+    const first = providerId(t, 1);
+    const second = providerId(t, 2);
+    const applied = vi.fn();
+    const answer = () => hook.messages.find(row => row.role === 'assistant')!;
+    await act(async () => {
+      emitStream(first, { kind: 'content_delta', delta: '旧开头' });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    });
+    expect(answer().content).toContain('旧开头');
+    await act(async () => {
+      expect(await hook.insertIntoActiveTurn(t.conversationId, 'extra', '只说结论。', applied)).toBe(true);
+      emitStream(first, { kind: 'content_delta', delta: '旧文字尾部' });
+      emitStream(first, { kind: 'reasoning_delta', delta: '旧推理尾部' });
+      emitStream(first, { kind: 'usage', usage: { input_tokens: 30, output_tokens: 4 } });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    });
+    expect(answer().content).not.toContain('旧文字尾部');
+    expect(answer().reasoning || '').not.toContain('旧推理尾部');
+    expect(hook.usage).toMatchObject({ inputTokens: 30, outputTokens: 4 });
+    expect(applied).not.toHaveBeenCalled();
+    await act(async () => {
+      t.events.onmessage({ type: 'round', ...scope(t), round: 1, continueWithSteering: true,
+        result: { requestId: first, content: '旧开头旧文字尾部', reasoning: '旧推理尾部',
+          toolCalls: [], finishReason: 'stop', usage: { input_tokens: 30, output_tokens: 4 } } });
+      t.events.onmessage({ type: 'steering', ...scope(t), round: 2, ids: ['extra'] });
+      await vi.waitFor(() => expect(applied).toHaveBeenCalledOnce());
+      emitStream(first, { kind: 'content_delta', delta: '迟到片段' });
+      emitStream(second, { kind: 'content_delta', delta: '新结论' });
+      await new Promise(resolve => setTimeout(resolve, 90));
+    });
+    expect(answer().content).toBe('新结论');
+    expect(answer().reasoning || '').not.toContain('旧推理尾部');
+    await complete(turn, 2, '新结论。');
+    expect(turns).toHaveLength(1);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(ackIds()).toEqual([first, second]);
+    expect(hook.messages.filter(row => row.content === '只说结论。')).toHaveLength(1);
+  });
+
+  it.each(['chat', 'canvas'] as const)('keeps a dispatched image alive across text steering in %s', async profile => {
+    await renderRuntime(profile);
+    canvasTarget = 'image-board';
+    const turn = await start('请生成一张橙色圆形图案。');
+    const { t } = turn;
+    const applied = vi.fn();
+    const accepted: boolean[] = [];
+    generateImage.mockImplementationOnce(async () => {
+      accepted.push(await hook.insertIntoActiveTurn(t.conversationId, 'caption', '再补一句图注。', applied));
+      return { media: [{ id: 'generated', path: 'C:/fixture/generated.png', type: 'image' }] };
+    });
+    if (profile === 'canvas') insertImage.mockResolvedValueOnce('canvas-node');
+    const output = await toolReply(t, 1, call('image', 'generate_image', { prompt: '橙色圆形' }));
+    expect(accepted).toEqual([true]);
+    expect(applied).not.toHaveBeenCalled();
+    expect(output).toMatchObject({ media: [{ id: 'generated' }] });
+    await act(async () => {
+      t.events.onmessage({ type: 'steering', ...scope(t), round: 2, ids: ['caption'] });
+      finish(t, 2, '橙色圆形。');
+      await turn.done;
+    });
+    expect(applied).toHaveBeenCalledOnce();
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(insertImage).toHaveBeenCalledTimes(profile === 'canvas' ? 1 : 0);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
+    expect(turns).toHaveLength(1);
   });
 
   it('persists a live supplement only when the native round picks it up', async () => {

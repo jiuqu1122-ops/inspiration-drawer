@@ -16,7 +16,7 @@ import Tools, { projectToolSchema } from '@deepseek-ai/dsh-tools';
 
 const requireHost = createRequire(import.meta.url);
 const TODO = 'todo_write';
-const MAX_ITEMS = 32, MAX_CONTENT = 240, MAX_WRITES = 8;
+const MAX_ITEMS = 32, MAX_CONTENT = 240;
 const MAX_SCOPES = 64, MAX_PENDING = 32, MAX_WORKSPACE_EVENTS = 256;
 const contexts = new Map();
 const scopes = new Map();
@@ -141,7 +141,8 @@ async function writeTodo(ctx, entry, { callId, args }, signal) {
     if (previous.digest !== digest) throw new Error('同一任务调用标识不可用于不同的参数');
     return structuredClone(previous.receipt); // even a delayed replay must not roll the latest projection back
   }
-  if (entry.receipts.size >= MAX_WRITES) throw new Error('单条消息最多更新任务清单 8 次');
+  // The official tool replaces the projection. Receipt count is not a task
+  // budget: long projects legitimately report many distinct progress updates.
   const timeout = AbortSignal.timeout(5000);
   const { results } = await ctx.tools.execute({
     agent, signal: signal ? AbortSignal.any([signal, timeout]) : timeout, maxParallelToolCalls: 1,
