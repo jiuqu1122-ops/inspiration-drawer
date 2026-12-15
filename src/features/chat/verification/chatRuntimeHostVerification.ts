@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { isRecoverableRead } from '../runtime/chatToolRecovery';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isDocumentPreview, parseChatToolResult, type ChatToolCall, type ChatToolExecutor } from '../model/chatTypes';
 import { RuntimeVerificationSession, type RuntimeVerificationTarget, type VerificationScope } from './runtimeVerification';
 
@@ -165,6 +166,8 @@ export function trustedProductExecutionUnknown(name: string, args: Record<string
   if (name === 'run_command' && output.source === 'dsh-native' && output.nativeTool === name
     && output.kind === 'foreground' && typeof output.cwd === 'string') return output.outcomeUnknown === true || output.timedOut === true || output.aborted === true;
   if (name === 'local_project' && ['run', 'ssh'].includes(String(args.operation))) {
+    if (args.operation === 'run' && output.executionConfirmedStopped === true && Number.isInteger(output.exitCode)
+      && output.aborted !== true && output.outcomeUnknown !== true) return false;
     return output.outcomeUnknown === true || (output.timedOut === true
       && ('exitCode' in output || typeof output.stdout === 'string' || typeof output.stderr === 'string'));
   }
@@ -180,7 +183,7 @@ export function trustedProductExceptionUnknown(name: string, args: Record<string
   if (!dispatched || confirmedNoWrite || record(error) && (error.dispatched === false || error.scriptExecuted === false || error.executionConfirmedStopped === true)) return false;
   const code = record(error) && typeof error.code === 'string' ? error.code : '';
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  if (code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' || /^NATIVE_EXECUTION_OUTCOME_UNKNOWN:/.test(message)) return true;
+  if (code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' || /^NATIVE_EXECUTION_OUTCOME_UNKNOWN:/.test(message)) return !isRecoverableRead(name, args);
   const mutating = name === 'local_project' && ['run', 'ssh', 'write', 'replace', 'insert', 'mkdir'].includes(String(args.operation))
     || name.startsWith('rhino_native_');
   if (!mutating) return false;

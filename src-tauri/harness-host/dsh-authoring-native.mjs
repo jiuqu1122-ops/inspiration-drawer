@@ -95,6 +95,16 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
     await ctx.plugin(ToolJobs, { completionDelivery: 'quiet' });
     await ctx.plugin(ToolPwsh, { enableRunInBackground: true, promoteOnTimeout: true });
     await ctx.plugin(Dependencies, { source: primaryRuntime });
+    // Use the official per-shell environment. Leave the user's PATH, project
+    // environments and commands unchanged. Only resolve the payload for jobs.
+    let shellRuntime;
+    function prepareShellRuntime() {
+      return Dependencies.resolvePrimaryRuntime(primaryRuntime).then(({ python }) => ctx.shellEnv.register({
+        name: 'workspace-dependencies',
+        variables: { DSH_PYTHON_EXECUTABLE: { description: 'Absolute path to the bundled Python interpreter.' } },
+        resolve: () => ({ DSH_PYTHON_EXECUTABLE: python }),
+      }), () => undefined); // A missing optional runtime must not disable ordinary shell work.
+    }
     const selected = new Map();
     for (const name of authoringNames) {
       const actual = definitions.get(name === 'run_command' ? 'pwsh' : name);
@@ -113,7 +123,11 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
           throw new Error('Native permissions cannot be overridden by tool arguments.');
         }
         if (commandNames.includes(name) && sandboxMode === 'read-only') throw new Error('Native file policy is read-only.');
-        if (name === 'run_command' && args.workdir !== undefined) args = { ...args, workdir: await checkedPath(workspace, args.workdir) };
+        if (name === 'run_command') {
+          if (args.workdir !== undefined) args = { ...args, workdir: await checkedPath(workspace, args.workdir) };
+          shellRuntime ??= prepareShellRuntime();
+          await shellRuntime;
+        }
         execution.signal.throwIfAborted();
         const result = await selected.get(name).execute(args, { ...execution, agent: undefined });
         // Rust adds the native receipt binding to object results only.

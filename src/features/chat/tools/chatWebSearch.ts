@@ -4,6 +4,8 @@ export const MAX_WEB_SEARCH_QUERIES_PER_BATCH = 10;
 export const MAX_WEB_SEARCH_RESULTS = 10;
 export const MAX_WEB_SEARCH_QUERIES_PER_TURN = 256;
 
+export const isPublicWebRead = (name: string) => name === 'web_fetch' || name === 'web_search';
+
 const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 export function readWebSearchSourceDomain(args: Record<string, unknown>): string | undefined {

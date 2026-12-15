@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createInterface } from 'node:readline';
+import { readJsonLines } from './features/json-lines.mjs';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
@@ -12,7 +12,7 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { SessionCommandController } from './session-commands.mjs';
 
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const input = readJsonLines(process.stdin);
 const send = frame => process.stdout.write(`${JSON.stringify(frame)}\n`);
 const ctx = new Context();
 const provider = Promise.withResolvers();

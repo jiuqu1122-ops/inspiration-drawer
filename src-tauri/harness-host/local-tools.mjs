@@ -8,7 +8,7 @@ import SubprocessLocal from '@deepseek-ai/dsh-subprocess-local';
 import { createCuaApi } from '@deepseek-ai/dsh-cua/api';
 import { NativeClient } from '@deepseek-ai/dsh-cua/native-client';
 import { NativeScreenshotResult } from '@deepseek-ai/dsh-cua/protocol';
-import { createInterface } from 'node:readline';
+import { readJsonLines } from './features/json-lines.mjs';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ import { runProjectSsh } from './features/project-ssh.mjs';
 
 const runtime = fileURLToPath(new URL('.', import.meta.url));
 const ctx = new Context();
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const input = readJsonLines(process.stdin);
 const cancellation = new AbortController();
 const signal = cancellation.signal;
 
@@ -48,8 +48,14 @@ async function project({ root, sandboxMode, args }) {
     const execute = async (command, timeoutMs) => {
       const execution = await ctx.shell.execute(ctx.shell.resolve({ command, workdir, timeoutMs, onExpiry: 'kill', signal }));
       const result = await execution.result();
+      // The SDK resolves result() after proc.done. A killed local process
+      // with a real exit receipt can be inspected, but its writes may remain.
+      // Stopping an SSH client says nothing about the remote command.
+      const stopped = operation === 'run' && result.timedOut && !signal.aborted && !result.aborted
+        && execution.status === 'killed' && Number.isInteger(result.exitCode) && result.sandbox?.denied === false;
       return {
         exitCode: result.exitCode, timedOut: result.timedOut,
+        ...(stopped && { executionConfirmedStopped: true, timeoutMs: result.timeoutMs }),
         stdout: result.stdout?.text, stderr: result.stderr?.text, sandbox: result.sandbox,
       };
     };

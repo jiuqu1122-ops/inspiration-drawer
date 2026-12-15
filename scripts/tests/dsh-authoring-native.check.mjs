@@ -90,6 +90,19 @@ test('official file definitions execute real writes/reads/edits and reject scope
   await assert.rejects(execute('read', { file_path: 'draft.html' }, { accountId: undefined }), /account binding/);
 });
 
+test('authoring jobs can invoke bundled interpreters independently of system PATH', { skip: !win }, async t => {
+  const { execute } = await setup(t);
+  const { disposeAuthoringJobs } = await import(pathToFileURL(join(runtime, 'features/authoring-jobs.mjs')));
+  const before = process.env.PATH;
+  try {
+    const shell = await execute('run_command', { description: 'Inspect bundled interpreters',
+      command: '$env:PATH = ""; & $env:DSH_PYTHON_EXECUTABLE -I -B -c "import PIL; print(12345)"; & $env:DSH_NODE_EXECUTABLE -p "100+23"' });
+    assert.equal(shell.exitCode, 0, JSON.stringify(shell));
+    assert.deepEqual(shell.stdout.text.trim().split(/\r?\n/), ['12345', '123']);
+    assert.equal(process.env.PATH, before);
+  } finally { await disposeAuthoringJobs(); }
+});
+
 test('alpha.4 shell jobs survive handoff, promote on timeout without replay, and remain private to one binding',
   { skip: !win, timeout: 50_000 }, async t => {
     const { root, base, context, execute } = await setup(t);

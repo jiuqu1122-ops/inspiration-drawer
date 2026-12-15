@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createInterface } from 'node:readline';
+import { readJsonLines } from './features/json-lines.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -120,7 +120,7 @@ const terminals = new Map();
 const calls = new Map();
 const pluginWebScope = new AsyncLocalStorage();
 const pageReplies = new Map();
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const input = readJsonLines(process.stdin);
 const reply = (id, payload) => process.stdout.write(`${JSON.stringify({ id, ...payload })}\n`);
 // Plug-in diagnostics and child output must never be parsed as RPC frames.
 console.log = (...args) => console.error(...args);

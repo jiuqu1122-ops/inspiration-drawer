@@ -146,7 +146,8 @@ needsReceiptForReply,
 summarizeCompletedVisibleToolCalls,
 } from './chatVisibleToolCompletion';
 import { appendRhinoVisibleProgress, reserveWebSearchBatch } from './chatTurnPolicy';
-import { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
+import { isPublicWebRead, MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
+import { failedIntermediateStep, readTransportFailure } from './chatToolRecovery';
 import { buildChatRequestIntentMessages, type ChatSpecialRoute } from './chatRequestIntent';
 import { addDiscoveries, initialToolNames, priorWork, standaloneGreeting, usesOffice } from './turnToolLoading';
 import { desktopTurnTools, officialDesktopPolicy } from './desktopChatInstructions';
@@ -1872,7 +1873,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           hostOutcomeUnknown = trustedProductExecutionUnknown(call.toolName, args, resultRecord, run.dsh.dispatched);
           call.status = resultRecord.cancelled === true ? 'cancelled' : 'completed';
           if (hostOutcomeUnknown || (call.status === 'completed' && call.toolName === 'local_project'
-            && args.operation === 'run' && typeof resultRecord.exitCode === 'number' && resultRecord.exitCode !== 0)) call.status = 'error';
+            && args.operation === 'run' && (resultRecord.timedOut === true || typeof resultRecord.exitCode === 'number' && resultRecord.exitCode !== 0))) call.status = 'error';
           if (run.executionSource === 'rhino' && isStructuredGhSolveFailure(call)) call.status = 'error';
           if (call.toolName === 'collect_web_images' && call.status === 'completed' && Array.isArray(resultRecord.images)) {
             const attachments: ChatAttachment[] = resultRecord.images.flatMap(image => {
@@ -1952,8 +1953,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             || error instanceof RhinoDocumentGeometryWriteError && error.geometryVerification.documentChanged === false;
           hostOutcomeUnknown ||= trustedProductExceptionUnknown(call.toolName, args, error,
             run.dsh.dispatched && (!native || nativeDispatched && native.readOnly === false), confirmedNoWrite);
+          const readFailure = run.dsh.dispatched && readTransportFailure(call.toolName, args, error);
           call.resultJson = serializeChatToolResult(batchController?.signal.aborted
             ? { cancelled: true, error: '已停止执行此工具。' }
+            : readFailure ? readFailure
             : isChatModelBusyError(error) ? { error: publicModelFailure(error) }
             : call.toolName === 'generate_video' && error instanceof ChatCloudVideoFailed
               && videoExecutionPreference(run.userText) !== 'cloud'
@@ -1990,6 +1993,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const last=toolMessages[toolMessages.length-1];
           let output:unknown;
           try { output=JSON.parse(String(last?.content || call.resultJson || '{}')); } catch { output=String(last?.content || ''); }
+          if (call.toolName === 'local_project' && args.operation === 'run' && !hostOutcomeUnknown && call.status === 'error'
+            && output && typeof output === 'object' && 'executionConfirmedStopped' in output && output.executionConfirmedStopped === true) {
+            output = { ...output, code: 'TOOL_TIMEOUT',
+              hint: '本地进程超时后已停止，可能留下部分文件或外部变更。先只读核对已有结果，不要重放原命令。能确认安全时换用可用依赖或其他方式继续，无法确认的操作请向用户说明。' };
+          }
           run.dsh.settle({output,isError:call.status!=='completed', ...(hostOutcomeUnknown ? { outcome: 'unknown' as const } : {}), ...(observationImages?.length && call.status === 'completed' ? { observationImages } : {})});
           return;
         }
@@ -2076,7 +2084,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const check=()=>{controller.signal.throwIfAborted();if(dshTurns.current.get(conversationId)!==controller)throw new Error('DSH 任务已经结束。');};
     const activeCalls=new Map<string,ChatToolCall>();
     // A missing execution receipt stays unresolved across recovery and permission phases.
-    let nativeFileOutcomeUnknown = false;
+    let nativeOutcomeUnknown = false;
     // One progress ledger across finish_task and plain replies, including
     // native request changes. Ordinary work never consumes the repair budget.
     let verificationRepair: { scope: NonNullable<ReturnType<typeof fileRepairSnapshot>>; start: number;
@@ -2111,7 +2119,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       controller.abort();
     };
     const turnHistory = () => withEarlierImageSources(conversationId, retryHistory ?? getConversationMessages(conversationId));
-    const settledEffects = new Map<string, DshToolResult>();
+    const settledEffects = new Set<string>();
     let fullPermissionAsked = false;
     let retriedPresentation = false;
     let retriedRhino = false;
@@ -2443,7 +2451,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
       const beginVerificationRepair = (gate: DeliveryVerification) => {
-        if (prefs.planning || permission === 'read_only' || nativeFileOutcomeUnknown) return;
+        if (prefs.planning || permission === 'read_only' || nativeOutcomeUnknown) return;
         const start = verificationRepair?.start ?? activeCalls.size;
         const scope = fileRepairSnapshot(gate, [...activeCalls.values()], start);
         if (!scope || !['read', 'write', 'edit', 'present', 'document_convert', 'document_recalculate'].some(name => scope.tools.has(name) && offered.has(name))) return;
@@ -2743,7 +2751,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let searchDispatched = false;
       const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
       const callModel = async (input: typeof messages, roundTools: typeof tools, recovering = false) => {
-        if (nativeFileOutcomeUnknown) throw new Error('原生文件操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
+        if (nativeOutcomeUnknown) throw new Error('原生操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
         // Search and ranking use the original descriptions. The native host only
         // forwards an authorized tool's enriched schema after discovery.
         const authorized = roundTools.filter(t => isToolEnabled(t.function.name));
@@ -2788,7 +2796,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         isToolEnabled,
         onRound:async (receipt,round,continuing = false)=>{
           const receivedAt = Date.now();
-          if (nativeFileOutcomeUnknown) throw new Error('原生文件操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
+          if (nativeOutcomeUnknown) throw new Error('原生操作结果尚未确认，请先核对原操作，不得继续调用模型或重试。');
           // Native DSH uses the root for round one, then root.dsh-rN. Retire each
           // settled ID before awaiting storage so late events cannot revive its counter.
           flushStreamDelta(assistantMessageId);
@@ -2914,7 +2922,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
         },
         onTool:async (frame)=>{
-          if (nativeFileOutcomeUnknown) throw new Error('原生文件操作结果尚未确认，已阻止后续工具执行。');
+          if (nativeOutcomeUnknown) throw new Error('原生操作结果尚未确认，已阻止后续工具执行。');
           check();const call=activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if(!call||call.toolName!==frame.name||!offered.has(frame.name)||call.status!=='pending'
             || (recovering && !roundTools.some(t => t.function.name === frame.name)))throw new Error('DSH 工具未注册或回执已消费');
@@ -3035,7 +3043,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             }
             return { isError: false, output: directorySearch };
           }
-          const isProjectCommand = frame.name === 'local_project' && parseArguments(frame.arguments).operation === 'run';
+          const projectArgs = frame.name === 'local_project' ? parseArguments(frame.arguments) : undefined;
+          const isProjectCommand = projectArgs?.operation === 'run';
           if (frame.name === permissionTool) {
             const { reason } = parseArguments(frame.arguments);
             const approved = typeof reason === 'string' && reason.trim() && reason.length <= 240
@@ -3186,7 +3195,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             } catch (error) {
               nativeUnknown = isDshOfficeTool(frame.name) && trustedProductExceptionUnknown(frame.name, args, error, nativeDispatched);
               if (nativeDispatched && !nativeUnknown) sandboxPreparationFailure = dshNativeSandboxPreparationFailure(frame.name, error, true);
-              result = { ...result, ...(nativeDispatched && { source: 'dsh-native', nativeTool: frame.name }), error: visibleChatRequestError(error), ...(nativeUnknown && { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true }) };
+              const readFailure = nativeDispatched && readTransportFailure(frame.name, args, error);
+              result = { ...result, ...(nativeDispatched && { source: 'dsh-native', nativeTool: frame.name }),
+                ...(readFailure || { error: visibleChatRequestError(error) }), ...(nativeUnknown && { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true }) };
               call.status = 'error';
             }
             if (sandboxPreparationFailure) result = { ...result, code: sandboxPreparationFailure, dispatched: false, environmentBlocked: true };
@@ -3228,7 +3239,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             }
             patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
             await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
-            if (nativeUnknown) { nativeFileOutcomeUnknown = true; activeRequest.verifyContentBeforeDisplay = true; }
+            if (nativeUnknown) { nativeOutcomeUnknown = true; activeRequest.verifyContentBeforeDisplay = true; }
             // The host must settle this known receipt and acknowledge the stop atomically.
             // Aborting here would discard the receipt or race the next provider request.
             if (sandboxPreparationFailure) productStop = { status: 'error', content: '本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试。' };
@@ -3452,7 +3463,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const rhinoState = rhinoTurn();
             const assessment = rhino?.assessDshRhinoFinal(rhinoState);
             const videoIssue = videoDeliveryIssue(previous);
-            const failure = previous.filter(c => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
+            const partialWebRead = previous.some(c => c.status === 'error' && isPublicWebRead(c.toolName))
+              && collectReadRecovery(previous)?.previews.some(page => page.preview);
+            const deliveredAt = presented.missing.length ? -1 : previous.reduce((last, c, index) =>
+              c.toolName === 'present' && fileHasReceipt(c) ? index : last, -1);
+            const failure = previous.filter((c, index) => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
+              && !(index < deliveredAt && failedIntermediateStep(c))
+              && !(partialWebRead && c.status === 'error' && isPublicWebRead(c.toolName))
               && !presented.repaired(c.id) && parseArguments(c.resultJson || '{}').kind !== 'awaiting_file_delivery'
               && !(c.toolName === FORMA_MODEL && (!formaDemand || permission === 'read_only') && !claimsFormaBuild(summary))
               && !(c.toolName === 'finish_task' && ['awaiting_forma_preview','awaiting_rhino_model_repair','runtime_verification'].includes(String(parseArguments(c.resultJson || '{}').kind)))
@@ -3566,11 +3583,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               return { isError: true, output };
             }
           }
-          // A new provider id does not make repeating the same paid product action safe.
+          // A new provider id or timeout cannot undo partial effects of a stopped command.
           const expensive = paidActions.has(frame.name);
-          const effectKey=expensive?frame.name+':'+canonicalToolArguments(call.argumentsJson):'';
-          const prior=effectKey?settledEffects.get(effectKey):undefined;
-          if(prior){call.status='error';call.completedAt=Date.now();call.resultJson=JSON.stringify({error:'本轮相同付费操作已处理；不重复提交，请使用上一次结果。'});await upsertChatToolCall(call);patchMessage(assistantMessageId,m=>({...m,toolCalls:mergePresentationToolCalls(m.toolCalls,[call])}),true);return {isError:true,output:JSON.parse(call.resultJson)};}
+          const effectKey = expensive ? frame.name + ':' + canonicalToolArguments(call.argumentsJson)
+            : isProjectCommand ? JSON.stringify([frame.name, projectArgs.path ?? '.', String(projectArgs.command).trim()]) : '';
+          if (effectKey && settledEffects.has(effectKey)) {
+            const output = { dispatched: false, error: expensive ? '本轮相同付费操作已处理；不重复提交，请使用上一次结果。'
+              : '相同命令已超时停止，本次未重复执行。请只读检查已有结果，确认安全后换用其他方案。' };
+            call.status = 'error';
+            call.completedAt = Date.now();
+            call.resultJson = JSON.stringify(output);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+            return { isError: true, output };
+          }
           return new Promise<DshToolResult>((resolve,reject)=>{
             const abort=()=>reject(new Error('DSH 工具调用已停止'));controller.signal.addEventListener('abort',abort,{once:true});
             const settle=(receipt:DshToolResult)=>{
@@ -3657,8 +3683,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                     instruction: 'Correct the complete draft for the same requested plugin using the diagnostic and call create_dsh_plugin again. Nothing was saved or executed. Keep this repair internal.' } };
                 }
               }
-              if(effectKey) settledEffects.set(effectKey,receipt);
-              if (receipt.outcome === 'unknown') activeRequest.verifyContentBeforeDisplay = true;
+              if (effectKey && (expensive || receipt.isError && receipt.output && typeof receipt.output === 'object'
+                && 'executionConfirmedStopped' in receipt.output && receipt.output.executionConfirmedStopped === true)) {
+                settledEffects.add(effectKey);
+              }
+              if (receipt.outcome === 'unknown') {
+                nativeOutcomeUnknown = true;
+                activeRequest.verifyContentBeforeDisplay = true;
+              }
               const videoFallback = frame.name === 'generate_video' && receipt.isError && receipt.output
                 && typeof receipt.output === 'object' && 'kind' in receipt.output && receipt.output.kind === LOCAL_VIDEO_FALLBACK;
               if (videoFallback) {
@@ -3833,7 +3865,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       } catch (error) {
         check();
-        if (nativeFileOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+        if (nativeOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
         if (await recoverHeadlessReview(error)) return;
         const evidence = currentEvidence();
         const reason = String(error);
@@ -3873,7 +3905,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         check();
         const remaining = new Set([...activeCalls.values()].filter(c => c.status === 'error'
-          && c.toolName !== 'web_search' && c.toolName !== SEARCH_TOOLS).map(c => getChatToolLabel(c.toolName)));
+          && !isPublicWebRead(c.toolName) && c.toolName !== SEARCH_TOOLS).map(c => getChatToolLabel(c.toolName)));
         const verification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
         const verificationIssue = verification.canClaimCompleted ? '' : stoppedVerificationMessage(verification);
         const incomplete = (!analysis && walletFailureDetail) || verificationIssue;
