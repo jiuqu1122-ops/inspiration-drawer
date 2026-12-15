@@ -100,6 +100,18 @@ function localTool(tool, args, root, sandboxMode = 'danger-full-access') {
   });
 }
 
+test('a local deadline with a terminal DSH exit receipt preserves output and reports a stopped process', { skip: !supported }, async context => {
+  const root = await mkdtemp(join(tmpdir(), 'harness-timeout-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const { result } = await localTool('local_project', {
+    operation: 'run', command: "Write-Output 'started'; Start-Sleep -Seconds 12", timeoutMs: 3000,
+  }, root);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.executionConfirmedStopped, true);
+  assert(Number.isInteger(result.exitCode));
+  assert.match(result.stdout, /started/);
+});
+
 test('Harness creates a local project folder, writes and reads code and executes a local command', { skip: !supported, timeout: 35_000 }, async context => {
   const root = await mkdtemp(join(tmpdir(), 'inspiration-harness-test-'));
   context.after(() => rm(root, { recursive: true, force: true }));

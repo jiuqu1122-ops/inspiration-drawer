@@ -1,4 +1,4 @@
-import { createInterface } from 'node:readline';
+import { readJsonLines } from './features/json-lines.mjs';
 import { resolve } from 'node:path';
 import { dispatchLocalFeature } from './features/dispatch.mjs';
 import { cancelAuthoringJob, commandNames, commandOwner, disposeAuthoringJobs, revokeAuthoringJobs } from './features/authoring-jobs.mjs';
@@ -7,7 +7,7 @@ import { cancelAuthoringJob, commandNames, commandOwner, disposeAuthoringJobs, r
 // interactive terminal, MCP server, wallet credential or plugin manager in this process.
 console.log = (...args) => console.error(...args);
 const directory = resolve(process.argv[2]);
-const incoming = createInterface({input: process.stdin, crlfDelay: Infinity});
+const incoming = readJsonLines(process.stdin);
 const lifetime = new AbortController();
 const active = new Map();
 const revocations = new Map();

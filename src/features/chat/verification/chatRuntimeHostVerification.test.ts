@@ -398,6 +398,41 @@ it('does not treat arbitrary model/plugin output as a deliverable or authoritati
   expect(trustedProductExecutionUnknown('local_project', { operation: 'run' }, { timedOut: true, exitCode: null, sandbox: { denied: true } }, true)).toBe(false);
   expect(trustedProductExecutionUnknown('rhino_native_run_python', {}, { source: 'rhino', documentId: 12, outcomeUnknown: true }, true)).toBe(true);
 });
+it('allows only a confirmed local stop, not a lost exit, cancellation, remote timeout or unknown effect', () => {
+  const unknown = (output: object, operation = 'run') => trustedProductExecutionUnknown('local_project', { operation }, output, true);
+  const stopped = { timedOut: true, executionConfirmedStopped: true, exitCode: 1 };
+  expect(unknown(stopped)).toBe(false);
+  expect(unknown({ ...stopped, executionConfirmedStopped: false })).toBe(true);
+  expect(unknown({ ...stopped, exitCode: null })).toBe(true);
+  expect(unknown({ ...stopped, outcomeUnknown: true })).toBe(true);
+  expect(unknown({ ...stopped, aborted: true })).toBe(true);
+  expect(unknown(stopped, 'ssh')).toBe(true);
+});
+
+it('uses the admitted tool and operation to classify transport loss across task types', () => {
+  const lost = (name: string, args = {}) => trustedProductExceptionUnknown(name, args, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }, true);
+  for (const name of ['read', 'read_image', 'read_media', 'load_workspace_dependencies', 'list_workflows', 'app_get_context', 'job_list']) {
+    expect(lost(name), name).toBe(false);
+  }
+  expect(lost('local_project', { operation: 'read', path: 'notes.txt' })).toBe(false);
+  expect(lost('local_project', { operation: 'list' })).toBe(false);
+  expect(lost('local_project', { operation: 'read', command: 'unexpected' })).toBe(true);
+  expect(lost('desktop_control', { operation: 'list_apps' })).toBe(false);
+  for (const name of ['write', 'edit', 'run_command', 'present', 'document_render', 'job_kill', 'generate_image',
+    'canvas_run_workflow', 'local_project', 'mcp__custom__read', 'dsh_plugin__arbitrary_read']) {
+    expect(lost(name, { operation: 'write' }), name).toBe(true);
+  }
+});
+
+it('does not block delivery on legacy public read failures or excuse a mixed-in write', async () => {
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', deps());
+  const failed = (name: string) => ({ ...call(name, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }), id: name, status: 'error' as const });
+  const reads = [failed('web_fetch'), failed('web_search')];
+  expect((await verifier.verifyForFinish(reads, undefined, signal())).canClaimCompleted).toBe(true);
+  const mixed = await verifier.verifyForFinish([...reads, failed('write')], undefined, signal());
+  expect(mixed.blockers.map(blocker => blocker.targetId)).toEqual(['write']);
+});
+
 it('quarantines explicit dispatched Native transport loss while excluding preflight and confirmed no-write failures', () => {
   expect(trustedProductExceptionUnknown('dsh_plugin__fixture_execute', {}, new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: capability host closed'), true)).toBe(true);
   expect(trustedProductExceptionUnknown('dsh_plugin__fixture_execute', {}, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }, true)).toBe(true);

@@ -278,6 +278,9 @@ beforeEach(async () => {
         if (args.tool === 'local_project' && input.operation === 'run' && input.command === '__fixture_timeout') {
           return { exitCode: null, timedOut: true, stdout: 'started', stderr: '' };
         }
+        if (args.tool === 'local_project' && input.operation === 'run' && input.command === '__fixture_stopped') {
+          return { exitCode: 1, timedOut: true, executionConfirmedStopped: true, stdout: 'started', stderr: '' };
+        }
         if (args.tool === 'local_project' && input.operation === 'ssh' && input.command === '__fixture_lost_reply') throw new Error('DeepSeek Harness 响应超时');
         if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
           throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
@@ -311,6 +314,9 @@ beforeEach(async () => {
           return mcpNames.map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
         }
         if (op === 'web_fetch') {
+          if ((args.request as { url: string }).url === 'https://example.org/slow') {
+            throw 'NATIVE_EXECUTION_OUTCOME_UNKNOWN: 原生工具已派发，但没有取得可靠回执：Harness 扩展响应超时';
+          }
           expect(args.request).toEqual({ operation: 'web_fetch', url: 'https://example.org/doc' });
           return { url: 'https://example.org/doc', statusCode: 200, text: 'Fetched example content', truncated: false };
         }
@@ -415,6 +421,9 @@ beforeEach(async () => {
         };
         if (op === 'product_office_execute') {
           const request = args.request as { name: string; round: number; callId: string; args: { input?: string; file_path?: string; content?: string; files?: { path: string }[] } };
+          if (request.name === 'read' && request.args.file_path === 'unavailable.txt') {
+            throw new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: IPC response lost');
+          }
           if (nativeObservationTools.has(request.name)) {
             // Native authorizes the provider receipt's raw (round, callId, name, args), not the UI row ID.
             const pending = nativeObservationPending.get(nativeObservationKey(String(args.conversationId), request.round, request.callId));
@@ -994,6 +1003,32 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
+  it.each(['chat', 'canvas'] as const)('keeps an alternative verified file after a known command failure in %s', async profile => {
+    nativePermission = 'full';
+    await renderRuntime(profile);
+    if (profile === 'canvas') { canvasTarget = 'fallback-file'; enableDshCanvasPlugin(canvasTarget, 'dsh-office'); }
+    const turn = await start('整理一份 notes.txt 备忘录。');
+    nativeCommandResult = { cwd: directory, kind: 'foreground', exitCode: 1, signal: null, timedOut: false, aborted: false,
+      stdout: { text: '', truncated: false }, stderr: { text: 'formatter not found', truncated: false } };
+    await toolReply(turn.t, 1, call('format', 'run_command', { command: 'format-notes', description: 'Format notes' }), true);
+    const missing = await toolReply(turn.t, 2, call('lookup', 'read', { file_path: 'unavailable.txt' }), true);
+    expect(missing).toMatchObject({ code: 'TOOL_READ_FAILED' });
+    await toolReply(turn.t, 3, call('alternative', 'write', txt('notes.txt', '备忘录内容')));
+    await toolReply(turn.t, 4, call('publish', 'present', { files: [{ path: 'notes.txt' }] }));
+    const summary = '已改用文本工具写入并交付 notes.txt。';
+    expect(await toolReply(turn.t, 5, call('finish', 'finish_task', { summary }))).toMatchObject({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 5, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 5), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    const [answer] = persisted(turn.t.conversationId);
+    expect(answer).toMatchObject({ status: 'completed', content: summary });
+    expect(answer.toolCalls[0]).toMatchObject({ toolName: 'run_command', status: 'error' });
+    expect(answer.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(1);
+  });
+
   it('retains a known nonzero Native command result for repair without marking it unknown', async () => {
     await renderRuntime('chat');
     nativeCommandResult = { cwd: directory, kind: 'foreground', exitCode: 2, signal: null, timedOut: false, aborted: false,
@@ -1127,6 +1162,23 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 3, '已读取当前版本。');
   });
 
+  it('allows inspection after a confirmed local timeout without replaying the stopped command', async () => {
+    nativePermission = 'full'; workspacePath = directory; projectHooksEnabled = true;
+    await writeFile(join(directory, 'value.txt'), '41');
+    await renderRuntime('chat');
+    const turn = await start('检查项目输出。');
+    const args = { operation: 'run', command: '__fixture_stopped' };
+    const stopped = await toolReply(turn.t, 1, call('limited', 'local_project', args), true);
+    expect(stopped).toMatchObject({ code: 'TOOL_TIMEOUT', executionConfirmedStopped: true, hint: expect.stringContaining('核对') });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
+    const repeat = await toolReply(turn.t, 2, call('repeat', 'local_project', { ...args, timeoutMs: 90000 }), true);
+    expect(repeat).toMatchObject({ dispatched: false });
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+    expect(await toolReply(turn.t, 3, call('inspect', 'local_project', { operation: 'read', path: 'value.txt' })))
+      .toMatchObject({ content: '41' });
+    await complete(turn, 4, '命令超时，已核对现有文件内容为 41。');
+  });
+
   it('forwards an actual dispatched Native project timeout as authoritative unknown', async () => {
     nativePermission = 'full'; workspacePath = directory;
     await renderRuntime('chat');
@@ -1136,6 +1188,17 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(output).toMatchObject({ timedOut: true, exitCode: null });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'timed-command')).toMatchObject({ isError: true, outcome: 'unknown' });
     await act(async () => { finish(turn.t, 3, '原操作结果尚未确认，请先查询。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+  });
+
+  it('avoids extra inference after a read followed by a missing project command receipt', async () => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('阅读网页并检查项目脚本结果。');
+    await toolReply(turn.t, 1, call('source', 'web_fetch', { url: 'https://example.org/doc' }));
+    await toolReply(turn.t, 2, call('uncertain', 'local_project', { operation: 'run', command: '__fixture_timeout' }), true);
+    await act(async () => { turn.t.native.reject(new Error('操作的结果尚未确认')); await turn.done; });
+    expect(turns).toHaveLength(1);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -2664,6 +2727,25 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
     expect(messages.get(failed.id)).toEqual(failed);
     expect(hook.messages.find(message => message.id === failed.id)).toEqual(failed);
+  });
+
+  it.each(['chat', 'canvas'] as const)('keeps a public read timeout recoverable and preserves a sourced answer in %s', async profile => {
+    await renderRuntime(profile);
+    const turn = await start('请调研公开资料，核对来源。');
+    const read = (id: string, path: string) => call(id, 'web_fetch', { url: 'https://example.org/' + path });
+    const first = await toolReply(turn.t, 1, read('slow-first', 'slow'), true);
+    expect(first).toMatchObject({ code: 'TOOL_TIMEOUT', hint: expect.stringContaining('其他来源') });
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
+    expect(await toolReply(turn.t, 2, read('working', 'doc'))).toMatchObject({ statusCode: 200 });
+    await toolReply(turn.t, 3, read('slow-last', 'slow'), true);
+    const summary = '根据已读资料整理的结论见 https://example.org/doc 。另一来源未能核实。';
+    expect(await toolReply(turn.t, 4, call('report', 'finish_task', { summary }))).toMatchObject({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 4, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 4), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: summary });
   });
 
   it('handles alpha.4 query arrays and follows a public link through web_fetch', async () => {

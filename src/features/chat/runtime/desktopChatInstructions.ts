@@ -14,16 +14,18 @@ export function officialDesktopPolicy(model: string, offered: ReadonlySet<string
   ].filter(Boolean).join('\n');
 }
 
+const commandRetry = '重试前先查上次输出和已有文件。超时、中止或结果未知时勿重复执行。';
+
 // Only add usage details for product tools. In particular, never interpret
 // third-party descriptions or names as instructions for the entire turn.
 const usage = new Map<string, string>([
   ['read_media', '概览用 samplingMode=overview，局部细节用 detail，剪辑核对用 editing。按 coverage.nextStartSeconds 续读未覆盖区间。仅补帧可用 transcribe=false。'],
   [READ_CHAT_ATTACHMENT, CHAT_ATTACHMENT_READ_INSTRUCTIONS],
-  ['import_attachment', '用附件 ID 导入工作副本，保留原文件。'],
-  ['load_workspace_dependencies', '使用返回的真实依赖和解释器路径。Office 文档按对应 office Skill 处理。'],
+  ['import_attachment', '用附件 ID 导入，按返回的 path 处理副本，保留原件。'],
+  ['load_workspace_dependencies', '先核对内置库，复用返回的解释器绝对路径。Office 文档按对应 office Skill 处理。'],
   ['inspect_cad', 'STEP/STP 修改后复查实体有效性、尺寸和体积，不能仅依据网格预览确认。'],
-  ['run_command', '退出码不能证明产物可用。超时、中止或结果未知时先核对原操作，避免重复执行。'],
-  ['job_output', '跟踪 run_command 返回的 jobId。可先做独立步骤，需要结果时用 job_output(job_id, wait=true) 收取增量输出并核对终态。避免轮询或重复启动。'],
+  ['run_command', '退出码不能证明产物可用。' + commandRetry],
+  ['job_output', '可先做独立步骤，再用 job_output(job_id, wait=true) 收取增量输出并核对终态，避免轮询或重复启动。'],
   ['blender_environment', '保留原工程。修改当前场景时核对实际连接的场景，交付前检查保存文件和渲染回执。'],
   ['generate_image', '指定参考图时使用真实 attachmentId。多张参考融合或同一张拼版只算一幅。'],
   ['batch_image_operation', '仅用于多张输入逐张处理。analysisSummary 是用户可见的任务摘要。'],
@@ -57,6 +59,14 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    if (name === 'import_attachment' && names.has('run_command')) {
+      const authoring = ['load_workspace_dependencies', 'write', 'run_command', 'present'].filter(key => names.has(key));
+      hints.push('制作成品可在同一工作区使用 ' + authoring.join(' ') + '。');
+    }
+    if (name === 'run_command') {
+      if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
+      if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
+    }
     if (name === 'document_render' && names.has('present')) {
       hints.push('渲染页只在执行记录里预览。用 present 交付用户需要的成品，仅在用户要求导出页图时交付相应图片。');
     }
@@ -70,6 +80,8 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     if (includeIndex && name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
     const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'local_project' && Array.isArray(operation) && operation.includes('run')) {
+      if (names.has('run_command')) hints.push('制作文件和耗时任务优先用 run_command。未选项目时两者工作目录不同，跨工具请核对绝对路径。');
+      hints.push(commandRetry);
       hints.push('制作成品时按用户要求的范围验证实际使用流程，覆盖关键状态和容易失败的边界。能安全修复的已知问题，修复后复测。构建成功只说明构建通过。');
       if (image) hints.push('有视觉输出时，用 ' + image + ' 查看本轮实际截图或渲染，核对布局、可读性和交互状态。未能查看时说明限制。');
     }
