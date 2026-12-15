@@ -28,6 +28,12 @@ import type { resolveWorkflowImageModel } from './workflowImageModelResolver';
 
 type WorkflowDescriptor = Pick<CanvasWorkflowTemplate, 'id' | 'label'> & Partial<CanvasWorkflowTemplate>;
 
+function moduleTemplateId(item: CanvasImageItem) {
+  const snapshot = item.ai?.workflow;
+  return snapshot && typeof snapshot === 'object' && 'id' in snapshot && typeof snapshot.id === 'string'
+    ? snapshot.id : item.ai?.presetId;
+}
+
 type ChatCanvasMediaToolType = 'frame-interpolation' | 'image-enhancement' | 'video-enhancement' | 'image-fusion';
 
 const uniqueIds = (values: string[]) => [...new Set(values.map(value => value.trim()).filter(Boolean))];
@@ -103,7 +109,7 @@ export const createInspirationChatToolExecutor = (input: {
   executeExistingTool: (
     name: string,
     args: Record<string, unknown>,
-    execution: { userRequest: string; verifyCanvasTarget?: () => void },
+    execution: { userRequest: string; verifyCanvasTarget?: () => void; workflowDraftScope?: string },
   ) => Promise<unknown>;
   generateMedia: (
     name: 'generate_image' | 'edit_image' | 'generate_video',
@@ -113,7 +119,7 @@ export const createInspirationChatToolExecutor = (input: {
   listWorkflowDescriptors: () => WorkflowDescriptor[];
   resolveWorkflowImageModel?: (model: string) => ReturnType<typeof resolveWorkflowImageModel>;
   listWorkflowImageModels?: () => string[];
-  saveDerivedWorkflow?: (workflow: CanvasWorkflowTemplate) => string | undefined;
+  saveDerivedWorkflow?: (workflow: CanvasWorkflowTemplate, mode: ChatWorkflowSource['outputMode']) => string | undefined;
   collectWebImages?: (query: string, count: number, signal?: AbortSignal, sourceUrls?: string[]) => Promise<unknown>;
   searchWeb: typeof searchChatWeb;
   createPrototype?: typeof createPrototypePackage;
@@ -186,7 +192,8 @@ export const createInspirationChatToolExecutor = (input: {
     return input.getActiveCanvasId
       ? { canvasId, context: result,
         workflows: (input.getCanvasItems?.() || []).filter(item => item.ai?.type === 'workflow')
-          .slice(0, 60).map(item => ({ nodeId: item.id, name: item.item.name, status: item.ai?.status })) }
+          .slice(0, 60).map(item => ({ nodeId: item.id, workflowId: moduleTemplateId(item),
+            name: item.item.name, status: item.ai?.status })) }
       : result;
   }
   if (name === 'canvas_run_workflow') {
@@ -209,7 +216,27 @@ export const createInspirationChatToolExecutor = (input: {
   }
   if (isDshDrawerAction(name)) {
     if (context.executionSource !== 'desktop') throw new Error('此软件操作需要桌面聊天会话。');
+    // The context shown to a model is a bounded sample. For host verification
+    // look up exactly the receipt IDs, including nodes beyond that sample.
+    if (name === 'app_get_context' && context.hostReadback && 'nodeIds' in context.hostReadback && input.getCanvasItems) {
+      assertCanvas();
+      const requested = new Set(context.hostReadback.nodeIds);
+      const nodes = input.getCanvasItems().filter(item => requested.has(item.id)).map(item => ({
+        id: item.id, type: item.ai?.type || item.item.type, name: item.item.name,
+        inputs: item.inputs || [], status: item.ai?.status, workflow: item.ai?.workflow, outputMode: item.ai?.workflowOutputMode,
+      }));
+      return { canvas: { nodes, nodeCount: nodes.length } };
+    }
     if (input.getActiveCanvasId && name.startsWith('canvas_')) assertCanvas();
+    if (name === 'canvas_create_workflow_draft' || name === 'canvas_update_workflow_draft') {
+      return input.executeExistingTool(name, args, {
+        ...execution, workflowDraftScope: JSON.stringify([context.conversationId, context.canvasId]),
+        verifyCanvasTarget: () => {
+          context.signal?.throwIfAborted();
+          if (input.getActiveCanvasId) assertCanvas();
+        },
+      });
+    }
     if (name === 'canvas_create_text_agent' && input.getActiveCanvasId) {
       const canvasId = assertCanvas();
       const receipt = await input.executeExistingTool(name, { ...args, autoRun: false }, execution);
@@ -421,6 +448,18 @@ export const createInspirationChatToolExecutor = (input: {
     return input.collectWebImages(query, count, context.signal);
   }
   if (name === 'list_workflows' || name === 'derive_workflow') {
+    if (name === 'list_workflows' && context.hostReadback && 'workflowId' in context.hostReadback) {
+      // A saved workflow must still exist in the host catalog. Neither an
+      // attachment nor an instance snapshot proves the template was saved.
+      const { workflowId } = context.hostReadback;
+      if (context.executionSource !== 'desktop' || workflowId !== args.workflowId) throw new Error('工作流核验目标不一致。');
+      if (context.canvasId) assertCanvas();
+      const saved = input.listWorkflowDescriptors().find(item => item.id === workflowId);
+      if (!saved?.nodes?.length) throw new Error('工作流尚未出现在宿主目录中。');
+      const offset = Number(args.offset);
+      return { workflowId, label: saved.label, userInput: saved.userInput, totalNodes: saved.nodes.length, offset,
+        nodes: saved.nodes.slice(offset, offset + Number(args.limit)).map(node => ({ ...node, inputs: node.inputs ?? [] })) };
+    }
     const currentCanvas = context.canvasId && context.canvasId === input.getActiveCanvasId?.() ? input.getCanvasItems?.() ?? [] : [];
     const resolveCanvasWorkflow = (id: string): ChatWorkflowSource | undefined => {
       const module = currentCanvas.find(item => item.id === id);
@@ -428,14 +467,21 @@ export const createInspirationChatToolExecutor = (input: {
       return template ? { template, outputMode: module?.ai?.workflowOutputMode === 'final' ? 'final' : 'all' } : undefined;
     };
     const files = readAttachedWorkflows(context, resolveCanvasWorkflow);
-    const id = String(args.workflowId || args.sourceId || '');
+    if (args.sourceId && args.workflowId && args.sourceId !== args.workflowId) throw new Error('工作流来源 ID 冲突，请只指定一个明确来源。');
+    const id = String((name === 'derive_workflow' ? args.sourceId : args.workflowId || args.sourceId) || '').trim();
     if (id) {
-      const source = files.find(file => file.id === id) || resolveCanvasWorkflow(id);
-      const workflow = source?.template ?? input.listWorkflowDescriptors().find(item => item.id === id);
-      if (!workflow?.nodes?.length) throw new Error('未找到完整工作流。请从当前画布选择一个工作流节点，或附上完整工作流 JSON。');
+      const attachment = files.find(file => file.id === id);
+      const module = resolveCanvasWorkflow(id);
+      const saved = input.listWorkflowDescriptors().find(item => item.id === id);
+      if ([attachment, module, saved].filter(Boolean).length > 1) throw new Error('此 ID 对应多个工作流来源，请核对附件、画布节点和模板的 ID。');
+      const source = attachment ?? module;
+      const workflow = source?.template ?? saved;
+      if (!workflow?.nodes?.length) throw new Error('未找到完整工作流。请核对已返回的附件 ID、节点 ID 或模板 ID。已移除的节点不能再读取，可用保存回执的 workflowId 读取模板。');
       const template = { ...workflow, hint: workflow.hint || '', nodes: workflow.nodes };
       const outputMode = source?.outputMode ?? 'all';
-      if (name === 'list_workflows') return { workflowId: id, ...workflowDetails(template, args, outputMode),
+      const sourceKind = attachment ? 'attachment' : module ? 'canvas' : 'catalog';
+      if (name === 'list_workflows') return { workflowId: id, sourceKind, templateId: template.id,
+        ...(module && { nodeId: id }), ...workflowDetails(template, args, outputMode),
         availableImageModels: input.listWorkflowImageModels?.() ?? [] };
       if (!input.saveDerivedWorkflow) throw new Error('当前宿主无法保存工作流。');
       if (context.canvasId) assertCanvas();
@@ -449,22 +495,23 @@ export const createInspirationChatToolExecutor = (input: {
           : '当前没有可核对的图片模型，请先在画布的生图节点里确认可用模型。');
       }
       const { variant, selectedOutputNodeIds, imageNodeIds } = deriveWorkflow(template, args, { outputMode, imageModel: imageModel?.ok ? imageModel.patch : undefined });
-      const nodeId = input.saveDerivedWorkflow(variant);
-      return { workflowId: variant.id, nodeId, label: variant.label, steps: variant.nodes.length, selectedOutputNodeIds, imageNodeIds,
+      const nodeId = input.saveDerivedWorkflow(variant, outputMode);
+      return { sourceId: id, sourceKind, workflowId: variant.id, nodeId, label: variant.label, steps: variant.nodes.length, selectedOutputNodeIds, imageNodeIds,
         ...(imageModel?.ok && { imageModel: imageModel.label }), executed: false };
     }
     if (name === 'derive_workflow') throw new Error('请指定来源工作流 ID。');
     const modules = currentCanvas.filter(item => item.ai?.type === 'workflow').map(item => ({
         id: item.id, label: item.ai?.presetLabel || item.item.name || '画布工作流',
-        hint: '当前画布节点',
+        hint: '当前画布节点', sourceKind: 'canvas', templateId: moduleTemplateId(item),
       }));
     const query = String(args.query || '').trim().toLowerCase();
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 12));
     return {
-      workflows: [...files.map(({ id, template }) => ({ ...template, id })), ...modules, ...input.listWorkflowDescriptors()]
+      workflows: [...files.map(({ id, template }) => ({ id, label: template.label, hint: template.hint, sourceKind: 'attachment', templateId: template.id })),
+        ...modules, ...input.listWorkflowDescriptors().map(item => ({ ...item, sourceKind: 'catalog', templateId: item.id }))]
         .filter(workflow => !query || `${workflow.label} ${workflow.hint || ''}`.toLowerCase().includes(query))
         .slice(0, limit)
-        .map(workflow => ({ id: workflow.id, name: workflow.label, description: workflow.hint })),
+        .map(({ id, label, hint, sourceKind, templateId }) => ({ id, name: label, description: hint, sourceKind, templateId })),
     };
   }
   if (name === 'run_workflow') {

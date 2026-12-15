@@ -86,6 +86,14 @@ function approvalCopy(call: ChatToolCall) {
       info: [text(args.name), ...files.map(text)].filter(Boolean).join(' · '),
     };
   }
+  if (call.toolName === 'canvas_create_workflow_draft') return {
+    title: '创建工作流草稿？', info: text(record(args.workflowDraft).name),
+  };
+  if (call.toolName === 'canvas_update_workflow_draft') {
+    return args.action === 'save_draft_as_workflow'
+      ? { title: '保存工作流并添加到画布？', info: '保存后不会自动运行。' }
+      : { title: '更新工作流草稿？', info: text(record(args.outputSpec).title) };
+  }
   if (call.toolName === 'canvas_enable_plugin') return {
     title: args.enabled === false ? '在目标画布停用这个插件？' : '在目标画布启用这个插件？',
     info: [text(parse(call.resultJson).canvasId), text(args.pluginId)].filter(Boolean).join(' · '),

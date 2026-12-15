@@ -276,7 +276,9 @@
   pointer-events: none;
 }
 
-[data-canvas-selected-state="true"] > .canvas-layer-group__card::after { border-color: var(--layer-focus); }
+[data-canvas-selected-state="true"] > .canvas-layer-group__card::after {
+  border-color: var(--canvas-selection, var(--layer-focus));
+}
 
 .canvas-layer-group__title {
   display: flex;

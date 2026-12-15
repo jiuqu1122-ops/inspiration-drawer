@@ -83,7 +83,7 @@ function render(busy: boolean, messages: ChatMessage[] = [], id = 'A', variant: 
     activeConversation: h.savedModels.has(id) ? { id, model: h.savedModels.get(id) } : rail ? { id, title: rail.title } : undefined,
     loading: rail?.loading, newConversation: h.newConversation } as unknown as ChatViewProps['runtime'];
   return renderToStaticMarkup(<ChatView runtime={runtime} modelOptions={h.savedModels.size ? ['first', 'second'] : []}
-    permissionCard={permissionCard} variant={variant} workbench={{ active: rail?.active ?? variant === 'drawer', historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
+    permissionCard={permissionCard} variant={variant} workbench={variant === 'canvas' ? undefined : { active: rail?.active ?? true, historyTarget: null, onHistorySelect: () => {}, onOpenModule: () => {},
     ...(rail ? { newConversationRequested: true, onNewConversationHandled: h.onNewConversationHandled } : {}),
     homePlugins: { entries: [{ id: 'ui-design', title: 'UI 设计' }], error: '', onOpen: () => {}, onRetry: () => {}, onPickerChange: () => {} } }}
     selectedItems={[]} onClose={() => {}} imageModel="" onImageModelChange={() => {}} imageAspectRatio="" onImageAspectRatioChange={() => {}}
@@ -101,6 +101,15 @@ beforeEach(() => {
   h.running.clear();
   h.savedModels.clear();
   h.setModel.mockImplementation((value: string, id: string) => { h.savedModels.set(id, value); return Promise.resolve(true); });
+});
+
+it('binds the reasoning picker to each visible canvas conversation and compact drawer', () => {
+  render(false, [], 'A', 'canvas');
+  expect(h.composer!.reasoningConversationId).toBe('A');
+  render(false, [], 'B', 'canvas');
+  expect(h.composer!.reasoningConversationId).toBe('B');
+  render(false, [], 'C', 'drawer', { active: false, title: 'Chat' });
+  expect(h.composer!.reasoningConversationId).toBe('C');
 });
 
 it('returns to the saved model and submits it even when the catalog has another model first', async () => {
@@ -295,6 +304,51 @@ it('adds Explorer clipboard paths as removable Chat attachments and sends the or
 });
 
 describe('real ChatView.send + ChatComposer busy routing', () => {
+  it('places successive supplements above live progress immediately and keeps that order across receipts and reload', async () => {
+    h.nativeInsertion = true;
+    h.insert.mockResolvedValue(true);
+    const original = user('整理需求');
+    const progress: ChatMessage = { ...user('任务进度'), role: 'assistant', status: 'streaming' };
+    const history = [original, progress];
+    const supplements: ChatMessage[] = [];
+    for (const text of ['修改颜色', '保留尺寸']) {
+      type(text, history);
+      h.composer!.onSend();
+      const [, id] = h.insert.mock.calls[supplements.length];
+      supplements.push({ ...user(text), id: `chat-user-steering-${id}` });
+      render(true, history);
+      expect(h.messages!.messages.map(row => row.id)).toEqual([original, ...supplements, progress].map(row => row.id));
+      await Promise.resolve();
+    }
+    const applied = [...history, ...supplements];
+    render(true, applied);
+    expect(h.messages!.messages).toEqual([original, ...supplements, progress]);
+    for (const call of h.insert.mock.calls) call[3]();
+    render(true, applied);
+    expect(h.messages!.messages).toEqual([original, ...supplements, progress]);
+    const done: ChatMessage = { ...progress, status: 'completed', content: '完成' };
+    h.state.clear();
+    render(false, [original, done, ...supplements]);
+    expect(h.messages!.messages).toEqual([original, ...supplements, done]);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['streaming', 'error', 'cancelled'] as const)('groups paged supplements only with their own %s assistant', status => {
+    const reply: ChatMessage = { ...user('reply'), role: 'assistant', status,
+      toolCalls: [{ id: 'tool', messageId: 'reply', toolName: 'exec', argumentsJson: '{}', status: 'awaiting-approval', createdAt: 1 }] };
+    const supplement = user('chat-user-steering-1');
+    const later = Array.from({ length: 100 }, (_, index) => [user('next' + index), { ...user('answer' + index), role: 'assistant' as const }]).flat();
+    render(false, [supplement, ...later]);
+    expect(h.messages!.messages).toEqual([supplement, ...later]);
+    const history = [reply, supplement, ...later];
+    render(false, history);
+    expect(h.messages!.messages).toEqual([supplement, reply, ...later]);
+    expect(history[0]).toBe(reply);
+    const other = { ...supplement, conversationId: 'B' };
+    render(false, [reply, other]);
+    expect(h.messages!.messages).toEqual([reply, other]);
+  });
+
   it.each([true, false])('never resends an accepted native supplement, including before its next round (%s)', async applied => {
     h.nativeInsertion = true;
     const text = '把按钮改成蓝色';

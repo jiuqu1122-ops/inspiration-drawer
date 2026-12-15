@@ -15,6 +15,16 @@ type CanvasRenderGroup = { id: string; name: string; itemIds: string[]; bounds: 
 
 export type CanvasWorkbenchScope = Record<string, any>;
 
+// The frame follows live DOM size changes during resize. Draw its centerline
+// independently of the grips so it stays behind the connection ports.
+function CanvasSelectionStroke() {
+  return (
+    <svg className="canvas-selection-stroke" aria-hidden="true" focusable="false">
+      <rect width="100%" height="100%" fill="none" />
+    </svg>
+  );
+}
+
 export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbenchScope; canvasItemsRef: { current: any[] } }) {
   const { activeThreeSceneId, activeThreeSceneIdRef, analyzeCanvasThreeSceneNode, assignSelectedImagesToCanvasWorkflowSlot, autoScrollCanvasNearEdge, beginThreeSceneInteraction, blockInternalCanvasNativeDrag, cancelCanvasEnhancementEstimate, CANVAS_CONNECTION_HANDLE_OUTSET, CANVAS_TEXT_CONTEXT_ROUTING_OPTIONS, canvasAgent, canvasAiCloudImageModels, canvasAiCredentialSource, canvasAiExpandedOutputNodeIds, canvasAiPromptEditingId, canvasAiPromptEditorSessions, startCanvasAiPromptResize, canvasAiPromptTextAreaRefs, canvasAiProvider, canvasAiUnifiedImageModelOptions, canvasConnectedSourceIds, canvasConnectedTargetIds, canvasConnectionDraft, canvasConnectionDraftPath, canvasConnectionsForRender, canvasContentRef, canvasGroupOutlinesForRender, canvasHoveredItemIdRef, canvasInputActionDraft, canvasInputActionDraftPath, canvasInputMenuForId, canvasInputPickTargetId, canvasInputPickTargetIdRef, canvasInteractionSurfaceRectRef, canvasItems, canvasItemsById, canvasPanRef, canvasPromptOptimizingId, canvasReferenceDragState, canvasReferenceReplaceTarget, canvasReferenceSuppressClickRef, canvasRenderableItems, canvasRenderScale, canvasScaledNodeRadius, canvasScaledSelectionRadius, canvasSelectedBounds, canvasSelectedIdsRef, canvasSelectedIdsSet, canvasSelectionOverlayRef, canvasSingleSelectedBoxForRender, canvasSingleSelectedItemForRender, canvasSize, canvasSizerRef, canvasSurfaceRef, canvasTextAgentRunningIds, canvasTextAreaRefs, canvasTextOutputAreaRefs, canvasUploadInputRef, canvasWorkflowFileInputRef, canvasWorkflowSingleEditGroupIds, canvasWorkflowTemplates, canvasWorkingTimerTick, captureThreeSceneView, chooseLocalAudiosForCanvasGenerator, chooseLocalFilesForCanvasWorkflow, chooseLocalImagesForCanvasGenerator, chooseLocalImagesForCanvasWorkflowSlot, chooseLocalVideosForCanvasGenerator, commitCanvasAiPromptDraft, commitCanvasTextDraft, commitCanvasTextOutputDraft, connectSelectedCanvasItemsToGenerator, copyCanvasAiOutputToCanvas, copyCanvasImageToSystemClipboard, copyCanvasTextOutput, DESIGN_AGENT_ARTIFACT_OPTIONS, DESIGN_AGENT_ROLE_OPTIONS, DESIGN_AGENT_THINKING_MODE_OPTIONS, disconnectCanvasInput, downloadBufferItems, enableCanvasWorkflowSingleEditForItem, endThreeSceneInteraction, exitThreeSceneInteraction, getCanvasAiErrorSummary, getCanvasAiNodeDesignSizeForItem, getCanvasAiResolvedModel, getCanvasAiUnifiedImageModelValue, getCanvasImageInputBufferItemsForNode, getCanvasItemRenderedBox, getStableCanvasImageSource, handleCanvasAiRunClick, handleCanvasAiRunPointerDown, handleCanvasDrop, handleCanvasGeneratorUpload, handleCanvasWorkflowFileUpload, handleCanvasWorkflowSlotDrop, isCanvasChromeHidden, isCanvasMode, isCanvasPointerInsideRef, isCanvasSpacePressedRef, isDark, lastCanvasDragClientRef, openCanvasBrushEditor, openCanvasBrushEditorFromSource, openCanvasContextMenu, openCanvasCreateMenu, openCanvasReferenceAddMenu, openCanvasReferenceReplaceMenu, openSelectedImagePreview, openSelectedVideoPreview, optimizeCanvasPrompt, pendingCanvasFusionRoleRef, preventCanvasNativeDrag, removeCanvasConnection, removeCanvasItemsByIds, renameCanvasGroup, replaceCanvasWorkflowSlotAssets, resizeCanvasAiPromptEditor, retryCanvasWorkflowOutput, rotateCanvasImageClockwise, runCanvasTextAgentNode, scheduleCanvasAiPromptDraftCommit, scheduleCanvasTextDraftCommit, scheduleCanvasTextOutputDraftCommit, setCanvasAiPromptEditingId, setCanvasContextMenu, setCanvasDesignAgentConfig, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasReferenceReplacement, setCanvasSpacePressed, setCanvasTextContextRouting, setCanvasTextNodeMode, setCanvasWorkflowOutputMode, showToast, startCanvasConnectionDrag, startCanvasGroupResize, startCanvasInputActionDrag, startCanvasItemDrag, startCanvasItemResize, startCanvasPan, startCanvasReferenceLongPress, startCanvasSelection, startPickCanvasImageForGenerator, startPreviewWindowDrag, threeSceneAnalyzingIds, toggleCanvasAiOutputsExpanded, toggleCanvasImageRule, toggleCanvasImageRulePanel, updateCanvasAiGeneratorData, updateCanvasSelection, updateCollapsedCanvasWorkflowSlot, updateThreeScenePreview, updateThreeSceneReferenceOverlay, updateThreeSceneSpec, WORKFLOW_SLOT_ASSET_DRAG_MIME } = scope;
   const portScale = getCanvasPortScale(canvasRenderScale);
@@ -589,6 +599,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               '--selection-radius': canvasScaledNodeRadius,
                             } as React.CSSProperties}
                           >
+                            <CanvasSelectionStroke />
                             {!canvasAiPromptEditorSessions?.[canvasSingleSelectedItemForRender.id] && <CanvasItemResizeHandles
                               itemId={canvasSingleSelectedItemForRender.id} scale={canvasRenderScale} onResize={startCanvasItemResize} />}
                           </div>
@@ -608,6 +619,7 @@ export function CanvasWorkbench({ scope, canvasItemsRef }: { scope: CanvasWorkbe
                               '--selection-radius': canvasScaledSelectionRadius,
                             } as React.CSSProperties}
                           >
+                            <CanvasSelectionStroke />
                             <CanvasResizeHandles scale={canvasRenderScale} onResize={startCanvasGroupResize} title="整体缩放" />
                           </div>
                         )}

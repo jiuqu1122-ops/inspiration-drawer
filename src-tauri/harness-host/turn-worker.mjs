@@ -26,7 +26,7 @@ const LIMITS = Object.freeze({
   argumentBytes: MiB / 2, outputBytes: MiB, turnOutputBytes: 8 * MiB,
   childBytes: 32 * 1024,
   frameBytes: 32 * MiB, totalBytes: 128 * MiB,
-  timeoutMs: 60 * 60_000, flushMs: 4000,
+  flushMs: 4000,
 });
 const ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 class TurnError extends Error {}
@@ -49,15 +49,12 @@ class Port {
   controller = new AbortController();
   pending = new Map();
   get signal() { return this.controller.signal; }
-  constructor(output, timeoutMs) {
+  constructor(output) {
     this.output = output;
-    this.expires = performance.now() + timeoutMs;
   }
 
   checkLive() {
     this.signal.throwIfAborted();
-    // Processing a large frame can delay the timer callback past its deadline.
-    check(performance.now() < this.expires, 'Turn time budget exceeded');
   }
 
   fail(error) {
@@ -365,8 +362,7 @@ function bindApprovedContext(agent, projection, rows, delegation, runtime, conte
   const followup = admit(last, rows.length);
   rows.length = 0; // release the parsed input; only the current DSH context owns this view.
   return { followup, continuation() {
-    // Only Rust owns the real supplemental user content. This local followup
-    // advances the DSH agent after a response that would otherwise go idle.
+    // Rust owns the supplement. This marker only wakes the next SDK step.
     const message = createUserMessage({ source: { kind: 'drawer-steering-continuation' },
       content: [{ type:'text', text:'Continue with the pending user supplement.' }] });
     continuationIds.add(message.id);
@@ -506,15 +502,15 @@ class WalletAdapter extends LlmAdapter {
   }
 
   agentRoundOffset = 0;
+  steeringPending = false;
 
   async *providerRound(signal, contextSlots) {
     const { port, limits } = this;
     check(!this.batchBlocked, 'RUNTIME_RECONCILIATION_REQUIRED: A tool outcome or native resource admission requires reconciliation before continuing');
-    const steered = this.resumeSteering === true;
+    const steered = this.steeringPending;
     const retrying = this.retryResume === true;
     this.retryResume = false;
-    this.resumeSteering = false;
-    if (steered) this.agentRoundOffset = this.round;
+    this.steeringPending = false;
     check(this.round === 0 || steered || retrying || (this.calls.length > 0 && this.committed === this.calls.length && this.activeByDsh.size === 0), 'Missing native tool receipts');
     const lastSummary = this.finishSummary;
     this.finishSummary = undefined;
@@ -616,14 +612,20 @@ class WalletAdapter extends LlmAdapter {
     const usage = dshUsage(result.usage);
     // Validate the entire batch before DSH can commit an assistant message or dispatch a tool.
     this.calls = calls; this.committed = 0; this.started = 0;
-    if (frame.continueWithSteering === true) {
-      check(!calls.length, 'Invalid steering continuation');
-      this.resumeSteering = true;
-    }
+    const steer = frame.continueWithSteering === true;
+    check(!steer || !calls.length, 'Invalid steering continuation');
     await this.runtime?.steering(frame.steering);
     this.runtime?.modelSettled(round, result);
     this.retryCount = 0;
-    if (projection.seal(result)) {
+    const streamed = projection.seal(result);
+    if (steer) {
+      // Queue before the finish chunk so AgentLoop claims it in this turn.
+      // Only failed-attempt retries reuse a step and change agentRoundOffset.
+      port.checkLive(); signal.throwIfAborted();
+      this.agent.steer(this.continuation());
+      this.steeringPending = true;
+    }
+    if (streamed) {
       yield* projection.tailChunks;
       if (usage) yield { type: 'usage', usage };
       yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : 'stop' }, ...(result.replayState && { replayState: result.replayState }) };
@@ -711,6 +713,12 @@ class WalletAdapter extends LlmAdapter {
       ...(frame.outcome !== undefined && { outcome: frame.outcome }),
       ...(environmentBlocked && { stopAfterReceipt: 'sandbox_environment' }) });
     if (environmentBlocked) throw new TurnError('SANDBOX_ENVIRONMENT_BLOCKED: 本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试。');
+    // Only the native finish receipt can close a failed verification. Let DSH
+    // commit its tool/result before rejecting the next step, never fake success.
+    if (name === 'finish_task' && frame.isError && frame.outcome === undefined
+      && frame.output?.kind === 'runtime_verification' && frame.output.nextAction === 'reconcile') {
+      this.verificationBlocked = true;
+    }
     if (this.runtime && name === 'todo_write' && !frame.isError) {
       const todos = frame.output?.todos;
       check(Array.isArray(todos) && todos.length <= 32 && todos.every(item => record(item) && typeof item.content === 'string'
@@ -752,6 +760,8 @@ class WalletAdapter extends LlmAdapter {
   }
 
   installTools(scope) {
+    scope.on('agent/pre-step', async ({ agent }, next) =>
+      this.verificationBlocked && agent === this.agent ? { kind: 'reject' } : next());
     scope.on('agent/request-error', async (payload, next) => {
       const armed = this.retryArmed;
       if (!armed || payload.agent?.id !== this.rootId || payload.provider !== 'drawer'
@@ -890,6 +900,7 @@ async function drive(start, port, limits, stateRoot) {
     const projection = await ctx.sessionProjections.register(runtime ? runtimeHistoryProjection : historyProjection);
     const approved = bindApprovedContext(agent, projection, start.messages, adapter.delegation, runtime, contextHash, adapter);
     adapter.contextSlots = approved.slots;
+    adapter.continuation = approved.continuation;
     ctx.on('session/event', (session, event) => {
       if (session !== agent.session || port.signal.aborted) return;
       try { adapter.observe(event); } catch (e) { port.fail(e); }
@@ -900,13 +911,16 @@ async function drive(start, port, limits, stateRoot) {
       port.signal.throwIfAborted();
       agent.followup(approved.followup);
       delete approved.followup;
-      while (true) {
-        await agent.whenIdle();
-        port.signal.throwIfAborted();
-        check(adapter.end === 'completed' && adapter.finalCommitted && adapter.activeByDsh.size === 0, 'DSH did not commit a successful final response');
-        if (!adapter.resumeSteering) break;
-        agent.followup(approved.continuation());
+      await agent.whenIdle();
+      port.signal.throwIfAborted();
+      if (adapter.verificationBlocked) {
+        check(adapter.end === 'blocked' && adapter.committed === adapter.calls.length && adapter.activeByDsh.size === 0,
+          'DSH did not commit the failed verification');
+        await adapter.flushSession();
+        throw new TurnError('RUNTIME_VERIFICATION_BLOCKED: 交付核验未通过，已停止自动修复。');
       }
+      check(adapter.end === 'completed' && adapter.finalCommitted && !adapter.steeringPending
+        && adapter.activeByDsh.size === 0, 'DSH did not commit a successful final response');
       await adapter.changes?.save(agent.session.id, port.signal).catch(() => {});
       await adapter.flushSession();
       runtime?.complete();
@@ -925,17 +939,17 @@ async function drive(start, port, limits, stateRoot) {
   }
 }
 
-// The optional host-only limits let tests exercise deadlines/limits without expensive calls.
+// Rust supervises individual exchanges and closes the pipe on cancellation.
+// Healthy multi-step projects have no aggregate wall-clock deadline.
 // No limits, wallet inputs, tool implementations, or policies are read from environment variables.
 export async function runTurnWorker(input, output, overrides, stateRoot) {
   const limits = { ...LIMITS, ...overrides };
-  const port = new Port(output, limits.timeoutMs);
+  const port = new Port(output);
   const start = port.wait('start');
   const reader = readFrames(input, port, limits);
   const outputClosed = () => port.fail(new TurnError('Turn output closed'));
   output.on('error', outputClosed).on('close', outputClosed);
   if (output.destroyed || output.writableEnded) outputClosed();
-  const deadline = setTimeout(() => port.fail(new TurnError('Turn time budget exceeded')), limits.timeoutMs);
   let terminal;
   try {
     const frame = await start;
@@ -950,7 +964,6 @@ export async function runTurnWorker(input, output, overrides, stateRoot) {
     terminal = { type: 'error', requestId: port.requestId ?? '', error: port.signal.reason.message };
   } finally {
     reader.stop();
-    clearTimeout(deadline);
   }
 
   // If the peer stopped draining its pipe, even the terminal error can be stuck behind

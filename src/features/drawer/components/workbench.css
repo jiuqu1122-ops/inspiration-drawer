@@ -164,8 +164,8 @@
   clip-path: inset(0 round var(--ui-radius-window));
 }
 
-/* The shell's existing border reserves a pixel on all sides. Paint inside it
-   above the chrome so the HWND clip and content cannot eat parts of the frame. */
+/* Reserve a pixel on all sides and draw the outline inside the shell's
+   antialiased edge, above the chrome and clear of the canvas backplate clip. */
 [data-drawer-shell="true"]::after {
   content: '';
   position: absolute;

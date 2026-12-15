@@ -60,6 +60,8 @@ describe('canvas selection and ports', () => {
     };
     const html = renderToStaticMarkup(<CanvasWorkbench scope={scope} canvasItemsRef={scope.canvasItemsRef} />);
     expect(html).toContain(`--frame-gap:${gap}px`);
+    expect(html).toContain(`--selection-unit:${1 / scale}px`);
+    expect(html).toContain('<svg class="canvas-selection-stroke" aria-hidden="true" focusable="false"><rect width="100%" height="100%" fill="none">');
     expect(html.match(/data-resize-corner=/g)).toHaveLength(4);
     for (const x of [left, right]) {
       expect(html).toContain(`left:${x - 18}px;top:207px`);

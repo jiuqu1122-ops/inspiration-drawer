@@ -24,6 +24,17 @@ const buttonLabels = (html: string) => {
 };
 
 describe('ChatToolApproval', () => {
+  it('distinguishes editing a draft from saving it in the existing approval card', () => {
+    const create = renderApproval(awaitingCall('canvas_create_workflow_draft', { workflowDraft: { name: '产品摄影' } }));
+    expect(text(create.replace(detailsSection, ''))).toContain('创建工作流草稿？产品摄影');
+    const edit = renderApproval(awaitingCall('canvas_update_workflow_draft', { action: 'set_language' }));
+    expect(edit).toContain('更新工作流草稿？');
+    const save = renderApproval(awaitingCall('canvas_update_workflow_draft', { action: 'save_draft_as_workflow' }));
+    expect(save).toContain('保存工作流并添加到画布？');
+    expect(save).toContain('保存后不会自动运行。');
+    expect(buttonLabels(save).sort()).toEqual(['允许一次', '拒绝'].sort());
+  });
+
   it('keeps cancellation in the header, then the full proposal, details and decision buttons', () => {
     const html = renderApproval(desktop);
     expect(html).toMatch(/chat-prompt__header.*操作确认.*<button type="button" class="chat-prompt__close" aria-label="关闭并取消".*chat-approval__copy.*<details.*操作详情.*chat-approval__actions/s);

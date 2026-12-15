@@ -766,6 +766,17 @@ fn valid_viewport_image(url: &str) -> bool {
 }
 
 #[tauri::command]
+pub fn desktop_dsh_turn_active(
+    window: WebviewWindow,
+    app: AppHandle,
+    conversation_id: String,
+    request_id: String,
+) -> Result<bool, String> {
+    validate_session(&window, &conversation_id)?;
+    Ok(turns(&app).scoped(&conversation_id, &request_id, |_| Ok(())).is_ok())
+}
+
+#[tauri::command]
 pub fn desktop_dsh_cancel(
     window: WebviewWindow,
     app: AppHandle,
@@ -1000,7 +1011,6 @@ async fn next_frame(frames: &mut Frames<'_>, id: &str, round: u32) -> Result<Wor
                 return Err(BAD_FRAME.into());
             }
             return Err(match error.as_str() {
-                "Turn time budget exceeded" => "本轮已达到 60 分钟运行上限。",
                 "Missing desktop runtime module" => "桌面对话组件缺少依赖文件，请修复安装或更新客户端。",
                 "Invalid tool arguments JSON" => "模型返回的工具参数格式有误，工具调用已停止。",
                 _ => "DSH 进程报告失败；不会重试",
@@ -1121,21 +1131,26 @@ async fn authorize_provider_retry<W: AsyncWrite + Unpin>(
 }
 
 const SANDBOX_ENVIRONMENT_BLOCKED: &str = "SANDBOX_ENVIRONMENT_BLOCKED: 本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试。";
+const RUNTIME_VERIFICATION_BLOCKED: &str = "RUNTIME_VERIFICATION_BLOCKED: 交付核验未通过，已停止自动修复。";
 
-// The product has a definitive not-executed receipt. Drain its bookkeeping even
+// The product has a definitive failure receipt. Drain its bookkeeping even
 // if the UI closes, without admitting another model request or tool operation.
 async fn stop_after_tool_receipt<W: AsyncWrite + Unpin>(
-    turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, frame: Value,
+    turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, frame: Value, expected: &str,
 ) -> Result<(), String> {
     let (_hold, mut closeout) = watch::channel(false);
-    const UNCONFIRMED: &str = "命令未运行，但本地失败回执收口尚未确认；没有发起新的模型请求";
-    write_frame(input, &mut closeout, frame).await.map_err(|_| UNCONFIRMED.to_owned())?;
+    let unconfirmed = if expected == RUNTIME_VERIFICATION_BLOCKED {
+        "交付核验未通过，本地失败回执收口尚未确认；没有发起新的模型请求"
+    } else {
+        "命令未运行，但本地失败回执收口尚未确认；没有发起新的模型请求"
+    };
+    write_frame(input, &mut closeout, frame).await.map_err(|_| unconfirmed.to_owned())?;
     let terminal = wait(&mut closeout, START_TIMEOUT, async {
         frames.next().await.ok_or_else(|| "DSH 收口连接已关闭".to_owned())?
-    }).await.map_err(|_| UNCONFIRMED.to_owned())?;
+    }).await.map_err(|_| unconfirmed.to_owned())?;
     match terminal {
-        WorkerFrame::Error { request_id, error } if request_id == turn.id && error == SANDBOX_ENVIRONMENT_BLOCKED => Ok(()),
-        _ => Err(UNCONFIRMED.into()),
+        WorkerFrame::Error { request_id, error } if request_id == turn.id && error == expected => Ok(()),
+        _ => Err(unconfirmed.into()),
     }
 }
 
@@ -1623,6 +1638,10 @@ where
     let mut child_steps = HashMap::<String,(ChildIdentity,child_work::Work)>::new();
     let calls: HashMap<_, _> = result.tool_calls.iter().map(|call| (call.id.as_str(), call)).collect();
     let finish = result.tool_calls.last().filter(|c| c.name == FINISH_TASK);
+    let verification_blocked = |reply: &ToolReply| {
+        finish.is_some_and(|call| call.id == reply.call_id) && reply.is_error && reply.outcome.is_none()
+            && reply.output["kind"] == "runtime_verification" && reply.output["nextAction"] == "reconcile"
+    };
     let scope = resource_scope(turn)?;
     let independent_turn = turn.runtime.as_ref().is_some_and(|runtime| runtime["independentTurn"] == true);
     let cancellation = CancelResourceWaits(Arc::new(AtomicBool::new(false)));
@@ -1659,13 +1678,13 @@ where
             Ok(event) => event,
             Err(error) => {
                 // A renderer may cancel immediately after Native accepted a
-                // definitive not-executed receipt. Drain only that control;
+                // definitive failure receipt. Drain only that control;
                 // cancellation must not turn its known failure into an unknown
                 // write, and cannot authorize another operation or provider.
                 let mut known_stop = None;
                 if error == STOPPED && *turn.cancel.borrow() {
                     while let Ok(reply) = turn.replies.try_recv() {
-                        if reply.outcome.as_deref() == Some("sandbox_environment") {
+                        if reply.outcome.as_deref() == Some("sandbox_environment") || verification_blocked(&reply) {
                             known_stop = Some(Event::Reply(reply));
                             break;
                         }
@@ -1822,11 +1841,16 @@ where
                 let mut frame = json!({"type":"tool_result", "requestId":turn.id, "round":round,
                     "callId":reply.call_id, "output":reply.output, "isError":reply.is_error});
                 if uncertain { frame["outcome"] = json!("unknown"); }
-                if environment_blocked {
-                    frame["stopAfterReceipt"] = json!("sandbox_environment");
+                if environment_blocked || verification_blocked(&reply) {
+                    let reason = if environment_blocked {
+                        frame["stopAfterReceipt"] = json!("sandbox_environment");
+                        SANDBOX_ENVIRONMENT_BLOCKED
+                    } else {
+                        RUNTIME_VERIFICATION_BLOCKED
+                    };
                     if let Some(guard) = guards.remove(&reply.call_id) { guard.settle()?; }
-                    stop_after_tool_receipt(turn, frames, input, frame).await?;
-                    return Err(SANDBOX_ENVIRONMENT_BLOCKED.into());
+                    stop_after_tool_receipt(turn, frames, input, frame, reason).await?;
+                    return Err(reason.into());
                 }
                 write_frame(input, &mut turn.cancel, frame)
                 .await?;

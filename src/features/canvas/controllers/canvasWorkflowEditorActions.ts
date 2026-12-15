@@ -329,6 +329,8 @@ export const updateCanvasWorkflowModuleNodesForTemplateImpl = (ctx: Pick<canvasW
   const { updateCanvasItemsImmediate } = ctx;
     updateCanvasItemsImmediate(prev => prev.map(item => {
       if (item.ai?.type !== 'workflow' || item.ai.presetId !== workflow.id) return item;
+      // Renaming a template must not discard edits made to an instance.
+      const instance = resetOutputs ? null : getCanvasWorkflowTemplateFromNode(item);
       return {
         ...item,
         item: {
@@ -340,7 +342,7 @@ export const updateCanvasWorkflowModuleNodesForTemplateImpl = (ctx: Pick<canvasW
           ...item.ai,
           presetLabel: workflow.label,
           presetPrompt: workflow.hint,
-          workflow,
+          workflow: instance ? { ...workflow, nodes: instance.nodes } : workflow,
           outputs: resetOutputs ? [] : item.ai.outputs,
           workflowRuntime: resetOutputs ? undefined : item.ai.workflowRuntime,
           status: resetOutputs ? 'idle' as const : item.ai.status,
@@ -888,6 +890,7 @@ export const applyCanvasAiGeneratorDataPatchImpl = (ctx: Pick<canvasWorkflowEdit
       || item.ai?.type === 'workflow';
     const shouldResizeAiNode = isResizableAiNode && (
       patch.aspectRatio !== undefined
+      || patch.workflow !== undefined
       || patch.imageControlsWidth !== undefined
       || patch.count !== undefined
       || content !== undefined

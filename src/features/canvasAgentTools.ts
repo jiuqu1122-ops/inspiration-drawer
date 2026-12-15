@@ -22,6 +22,26 @@ const objectSchema = (
   additionalProperties: false,
 });
 
+// A draft is an editable graph. Keep extension fields for workflow recipes.
+const WORKFLOW_DRAFT_ARGUMENTS = objectSchema({
+  selectedReferenceImageNodeIds: { type: 'array', items: { type: 'string' }, description: '仅在需要绑定画布参考图时填写明确的节点 ID。保存时不会自动读取新的选中项。' },
+  workflowDraft: {
+    type: 'object', additionalProperties: true, required: ['outputs'],
+    properties: {
+      name: { type: 'string' },
+      outputs: { type: 'array', items: {
+        type: 'object', additionalProperties: true,
+        properties: {
+          id: { type: 'string' }, title: { type: 'string' }, prompt: { type: 'string' },
+          type: { type: 'string', enum: ['image_generator', 'text_agent', 'video_generator'] },
+          aspectRatio: { type: ['string', 'null'] }, inputRoles: { type: 'array', items: { type: 'string' } },
+        },
+      } },
+    },
+  },
+  languagePolicy: { type: 'object', additionalProperties: true },
+}, ['workflowDraft']);
+
 const APP_NAVIGATION_ACTIONS = [
   'open_drawer',
   'close_drawer',
@@ -612,19 +632,18 @@ export const CANVAS_AGENT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'canvas_create_workflow_draft',
-      description: '创建可编辑工作流草稿，展示给用户确认后再保存为正式工作流。',
-      parameters: objectSchema({
-        workflowDraft: { type: 'object', additionalProperties: true },
-        languagePolicy: { type: 'object', additionalProperties: true },
-      }),
+      description: '创建可在对话中继续修改的工作流草稿。仅需草稿时在对话中说明内容。需要正式交付时用 canvas_update_workflow_draft 的 save_draft_as_workflow 保存。',
+      parameters: WORKFLOW_DRAFT_ARGUMENTS,
     },
   },
   {
     type: 'function',
     function: {
       name: 'canvas_update_workflow_draft',
-      description: '更新当前工作流草稿的输出节点、语言策略或strategy 开关。',
+      description: '编辑当前工作流草稿的输出节点、语言或设计策略。save_draft_as_workflow 将草稿保存为工作流并添加到画布，返回 workflowId 和 nodeId，不运行工作流。',
       parameters: objectSchema({
+        draftId: { type: 'string', description: '使用创建回执中的 draftId，避免操作另一份草稿。' },
+        expectedDraftVersion: { type: 'integer', minimum: 1 },
         action: { type: 'string', enum: ['add_output', 'remove_output', 'update_output_prompt', 'set_language', 'toggle_strategy', 'save_draft_as_workflow'] },
         outputId: { type: ['string', 'null'] },
         outputSpec: { type: 'object', additionalProperties: true },
@@ -983,10 +1002,7 @@ export const CANVAS_AGENT_ACTION_SCHEMA = {
             type: 'object',
             properties: {
               tool: { type: 'string', enum: ['canvas_create_workflow_draft'] },
-              arguments: objectSchema({
-                workflowDraft: { type: 'object', additionalProperties: true },
-                languagePolicy: { type: 'object', additionalProperties: true },
-              }),
+              arguments: WORKFLOW_DRAFT_ARGUMENTS,
             },
             required: ['tool', 'arguments'],
             additionalProperties: false,

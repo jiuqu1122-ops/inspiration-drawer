@@ -14,11 +14,52 @@ import { normalizeDesignAgentConfig } from '../../designAgentNode';
 import { INDUSTRIAL_DESIGN_FULL_PROCESS_WORKFLOW_ID } from '../../workflows/industrialDesignFullProcessWorkflow';
 import { convertWorkflowDraftToDefinition } from '../kernel/appAgentKernel';
 import type { WorkflowOutputSpec,WorkflowRecipeDraft,WorkflowTextPolicy } from '../workflows/workflowRecipeTypes';
+import { normalizeToolWorkflowDraft } from '../workflows/workflowToolDraft';
+import { canvasChanges } from './canvasCreationToolActions';
 
-type canvasWorkflowToolContext = { activeWorkflowDraftId: string | null; activeWorkflowDraftRef: React.RefObject<WorkflowRecipeDraft | null>; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; attachAgentWorkflowInputsToModule: (nodeId: string) => Promise<{ inputIds: string[]; resolution: WorkflowInputResolution; createdNodeIds: string[]; } | null>; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; buildCanvasWorkflowSaveDraftFromSelection: (defaultName: string) => CanvasWorkflowSaveDraft | null; canvasAiProvider: CanvasAiProvider; canvasItemsRef: React.RefObject<CanvasImageItem[]>; canvasSelectedIdsRef: React.RefObject<string[]>; canvasTextAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; collectAgentBoundNodeIds: (value: unknown) => string[]; connectCanvasItems: (sourceId: string, targetId: string) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; createdNodeIds: string[]; enterCanvasMode: () => void; executionUserRequest: string; generateCanvasWorkflowModuleNode: (targetId: string, onResult?: (result: WorkflowResultCardData) => void) => Promise<void>; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; getCanvasItemsBounds: (ids: string[]) => CanvasItemBox | null; getExistingCanvasIds: (ids: string[]) => string[]; getSelectedCanvasAiInputIds: () => string[]; hasSelectionSnapshot: boolean; inputIds: string[]; isCanvasModeRef: React.RefObject<boolean>; makeCanvasNodeId: (seed: string, kind?: string) => string; organizeCanvasItems: (ids?: string[]) => number; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; resolution: WorkflowInputResolution; resolveAgentWorkflowInputIds: (workflow: CanvasWorkflowTemplate, requestedInputIds?: string[], options?: { allowMissingRequired?: boolean; useImplicitInputs?: boolean; allowRecentCanvasFallback?: boolean; }) => Promise<{ inputIds: string[]; resolution: WorkflowInputResolution; createdNodeIds: string[]; }>; runCanvasTextAgentNode: (targetId: string) => Promise<void>; runSelectedCanvasWorkflowModules: (seedIds?: string[]) => Promise<void>; setActiveDraftForDisplay: React.Dispatch<React.SetStateAction<WorkflowRecipeDraft | null>>; setActiveWorkflowDraftId: React.Dispatch<React.SetStateAction<string | null>>; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; setShowWorkflowDraftPanel: React.Dispatch<React.SetStateAction<boolean>>; showToast: (message: string) => void; snapshotSelectedIds: string[]; snapshotSurface: "canvas" | "drawer"; uniqueAgentIds: (ids: string[]) => string[]; updateCanvasAiGeneratorData: (nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; updateCanvasSelection: (ids: string[]) => void; updateCanvasTextItem: (canvasId: string, content: string) => void; };
+function assertSavableWorkflow(workflow: CanvasWorkflowTemplate, declaredSteps?: unknown) {
+  const { errors } = validateCanvasWorkflowTemplate(workflow);
+  // Template compilation supplies default bridges. It must not silently drop
+  // an explicit dependency that was absent or incompatible with the step.
+  if (Array.isArray(declaredSteps)) {
+    const steps = new Map(workflow.nodes.map(node => [node.id, node]));
+    for (const step of declaredSteps) {
+      if (!step || typeof step.id !== 'string') continue;
+      const node = steps.get(step.id);
+      if (!node) continue;
+      for (const key of ['inputStepIds', 'visualInputStepIds', 'textInputStepIds']) {
+        if (step[key] == null) continue;
+        if (!Array.isArray(step[key])) errors.push(`步骤「${step.id}」的 ${key} 必须是 ID 数组。`);
+        else for (const id of step[key]) {
+          if (!node.inputs?.includes(id)) errors.push(`步骤「${step.id}」的依赖「${id}」不存在或类型不匹配。`);
+        }
+      }
+    }
+  }
+  if (errors.length) throw new Error('工作流尚未写入，请修正后再保存。\n' + errors.join('\n'));
+}
 
-export const executeCanvasWorkflowTool = async (ctx: Pick<canvasWorkflowToolContext, 'activeWorkflowDraftId' | 'activeWorkflowDraftRef' | 'appendCanvasItems' | 'attachAgentWorkflowInputsToModule' | 'buildCanvasWorkflowModuleNode' | 'buildCanvasWorkflowSaveDraftFromSelection' | 'canvasAiProvider' | 'canvasItemsRef' | 'canvasSelectedIdsRef' | 'canvasTextAreaRefs' | 'canvasWorkflowTemplates' | 'collectAgentBoundNodeIds' | 'connectCanvasItems' | 'createAssetId' | 'enterCanvasMode' | 'executionUserRequest' | 'generateCanvasWorkflowModuleNode' | 'getCanvasDropPosition' | 'getCanvasItemsBounds' | 'getExistingCanvasIds' | 'getSelectedCanvasAiInputIds' | 'hasSelectionSnapshot' | 'isCanvasModeRef' | 'makeCanvasNodeId' | 'organizeCanvasItems' | 'pushCanvasUndoSnapshot' | 'resolveAgentWorkflowInputIds' | 'runCanvasTextAgentNode' | 'runSelectedCanvasWorkflowModules' | 'setActiveDraftForDisplay' | 'setActiveWorkflowDraftId' | 'setCustomCanvasWorkflows' | 'setShowWorkflowDraftPanel' | 'showToast' | 'snapshotSelectedIds' | 'snapshotSurface' | 'uniqueAgentIds' | 'updateCanvasAiGeneratorData' | 'updateCanvasItemsImmediate' | 'updateCanvasSelection' | 'updateCanvasTextItem'>, name: string, args: Record<string, unknown>, _execution: AgentToolExecutionContext | undefined) => {
-  const { activeWorkflowDraftId, activeWorkflowDraftRef, appendCanvasItems, attachAgentWorkflowInputsToModule, buildCanvasWorkflowModuleNode, buildCanvasWorkflowSaveDraftFromSelection, canvasAiProvider, canvasItemsRef, canvasSelectedIdsRef, canvasTextAreaRefs, canvasWorkflowTemplates, collectAgentBoundNodeIds, connectCanvasItems, createAssetId, enterCanvasMode, executionUserRequest, generateCanvasWorkflowModuleNode, getCanvasDropPosition, getCanvasItemsBounds, getExistingCanvasIds, getSelectedCanvasAiInputIds, hasSelectionSnapshot, isCanvasModeRef, makeCanvasNodeId, organizeCanvasItems, pushCanvasUndoSnapshot, resolveAgentWorkflowInputIds, runCanvasTextAgentNode, runSelectedCanvasWorkflowModules, setActiveDraftForDisplay, setActiveWorkflowDraftId, setCustomCanvasWorkflows, setShowWorkflowDraftPanel, showToast, snapshotSelectedIds, snapshotSurface, uniqueAgentIds, updateCanvasAiGeneratorData, updateCanvasItemsImmediate, updateCanvasSelection, updateCanvasTextItem } = ctx;
+// The recipe compiler falls back to the reference bridge for absent roles.
+// Validate explicit links before compilation, while the original draft is editable.
+function assertDraftDependencies(draft: WorkflowRecipeDraft) {
+  const enabled = draft.outputs.filter(output => output.enabled);
+  const roles = new Set(['product_reference_image', ...draft.inputs.map(input => input.id), ...enabled.map(output => output.id)]);
+  if (draft.strategy?.enabled) {
+    roles.add('strategy');
+    roles.add('industrial_design_review_strategy');
+  }
+  for (const output of enabled) {
+    for (const role of output.inputRoles) {
+      if (role !== output.id && roles.has(role)) continue;
+      throw new Error(`步骤「${output.id}」的 inputRoles 引用了自身或不可用的输入「${role}」。草稿已保留，请用 update_output_prompt 修正依赖后再保存。`);
+    }
+  }
+}
+
+type canvasWorkflowToolContext = { activeWorkflowDraftRef: React.RefObject<WorkflowRecipeDraft | null>; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; attachAgentWorkflowInputsToModule: (nodeId: string) => Promise<{ inputIds: string[]; resolution: WorkflowInputResolution; createdNodeIds: string[]; } | null>; buildCanvasWorkflowModuleNode: (workflow: CanvasWorkflowTemplate, pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem | null; buildCanvasWorkflowSaveDraftFromSelection: (defaultName: string) => CanvasWorkflowSaveDraft | null; canvasAiProvider: CanvasAiProvider; canvasItemsRef: React.RefObject<CanvasImageItem[]>; canvasSelectedIdsRef: React.RefObject<string[]>; canvasTextAreaRefs: React.RefObject<Record<string, HTMLTextAreaElement | null>>; canvasWorkflowTemplates: CanvasWorkflowTemplate[]; collectAgentBoundNodeIds: (value: unknown) => string[]; connectCanvasItems: (sourceId: string, targetId: string) => boolean; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; createdNodeIds: string[]; enterCanvasMode: () => void; executionUserRequest: string; generateCanvasWorkflowModuleNode: (targetId: string, onResult?: (result: WorkflowResultCardData) => void) => Promise<void>; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; getCanvasItemsBounds: (ids: string[]) => CanvasItemBox | null; getExistingCanvasIds: (ids: string[]) => string[]; getSelectedCanvasAiInputIds: () => string[]; hasSelectionSnapshot: boolean; inputIds: string[]; isCanvasModeRef: React.RefObject<boolean>; makeCanvasNodeId: (seed: string, kind?: string) => string; organizeCanvasItems: (ids?: string[]) => number; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; resolution: WorkflowInputResolution; resolveAgentWorkflowInputIds: (workflow: CanvasWorkflowTemplate, requestedInputIds?: string[], options?: { allowMissingRequired?: boolean; useImplicitInputs?: boolean; allowRecentCanvasFallback?: boolean; }) => Promise<{ inputIds: string[]; resolution: WorkflowInputResolution; createdNodeIds: string[]; }>; runCanvasTextAgentNode: (targetId: string) => Promise<void>; runSelectedCanvasWorkflowModules: (seedIds?: string[]) => Promise<void>; setCustomCanvasWorkflows: React.Dispatch<React.SetStateAction<CanvasWorkflowTemplate[]>>; showToast: (message: string) => void; snapshotSelectedIds: string[]; snapshotSurface: "canvas" | "drawer"; uniqueAgentIds: (ids: string[]) => string[]; updateCanvasAiGeneratorData: (nodeId: string, patch: Partial<NonNullable<CanvasImageItem["ai"]>>, content?: string) => CanvasImageItem | undefined; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; updateCanvasSelection: (ids: string[]) => void; updateCanvasTextItem: (canvasId: string, content: string) => void; };
+
+export const executeCanvasWorkflowTool = async (ctx: Pick<canvasWorkflowToolContext, 'activeWorkflowDraftRef' | 'appendCanvasItems' | 'attachAgentWorkflowInputsToModule' | 'buildCanvasWorkflowModuleNode' | 'buildCanvasWorkflowSaveDraftFromSelection' | 'canvasAiProvider' | 'canvasItemsRef' | 'canvasSelectedIdsRef' | 'canvasTextAreaRefs' | 'canvasWorkflowTemplates' | 'collectAgentBoundNodeIds' | 'connectCanvasItems' | 'createAssetId' | 'enterCanvasMode' | 'executionUserRequest' | 'generateCanvasWorkflowModuleNode' | 'getCanvasDropPosition' | 'getCanvasItemsBounds' | 'getExistingCanvasIds' | 'getSelectedCanvasAiInputIds' | 'hasSelectionSnapshot' | 'isCanvasModeRef' | 'makeCanvasNodeId' | 'organizeCanvasItems' | 'pushCanvasUndoSnapshot' | 'resolveAgentWorkflowInputIds' | 'runCanvasTextAgentNode' | 'runSelectedCanvasWorkflowModules' | 'setCustomCanvasWorkflows' | 'showToast' | 'snapshotSelectedIds' | 'snapshotSurface' | 'uniqueAgentIds' | 'updateCanvasAiGeneratorData' | 'updateCanvasItemsImmediate' | 'updateCanvasSelection' | 'updateCanvasTextItem'>, name: string, args: Record<string, unknown>, _execution: AgentToolExecutionContext | undefined) => {
+  const { activeWorkflowDraftRef, appendCanvasItems, attachAgentWorkflowInputsToModule, buildCanvasWorkflowModuleNode, buildCanvasWorkflowSaveDraftFromSelection, canvasAiProvider, canvasItemsRef, canvasSelectedIdsRef, canvasTextAreaRefs, canvasWorkflowTemplates, collectAgentBoundNodeIds, connectCanvasItems, createAssetId, enterCanvasMode, executionUserRequest, generateCanvasWorkflowModuleNode, getCanvasDropPosition, getCanvasItemsBounds, getExistingCanvasIds, getSelectedCanvasAiInputIds, hasSelectionSnapshot, isCanvasModeRef, makeCanvasNodeId, organizeCanvasItems, pushCanvasUndoSnapshot, resolveAgentWorkflowInputIds, runCanvasTextAgentNode, runSelectedCanvasWorkflowModules, setCustomCanvasWorkflows, showToast, snapshotSelectedIds, snapshotSurface, uniqueAgentIds, updateCanvasAiGeneratorData, updateCanvasItemsImmediate, updateCanvasSelection, updateCanvasTextItem } = ctx;
 if (name === 'canvas_create_text_agent') {
         const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
         if (!prompt) throw new Error('文字 Agent 节点需要需求 prompt');
@@ -136,34 +177,28 @@ if (name === 'canvas_create_text_agent') {
       }
 
       if (name === 'canvas_create_workflow_draft') {
-        const workflowDraftArg = args.workflowDraft && typeof args.workflowDraft === 'object' && !Array.isArray(args.workflowDraft)
-          ? args.workflowDraft as WorkflowRecipeDraft
-          : null;
-        if (!workflowDraftArg) throw new Error('canvas_create_workflow_draft requires workflowDraft argument');
         const draftId = 'draft-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
+        const draft = normalizeToolWorkflowDraft(args.workflowDraft, draftId, executionUserRequest, args.languagePolicy);
         const inputBindingsArg = args.inputBindings && typeof args.inputBindings === 'object' && !Array.isArray(args.inputBindings)
           ? args.inputBindings as Record<string, unknown>
           : {};
-        const selectedReferenceImageNodeIds = getExistingCanvasIds([
+        const binding = inputBindingsArg.product_reference_image;
+        const unbound = binding && typeof binding === 'object' && 'kind' in binding && binding.kind === 'unbound';
+        const explicit = Array.isArray(args.selectedReferenceImageNodeIds) || binding !== undefined;
+        const requested = unbound ? [] : explicit ? uniqueAgentIds([
           ...(Array.isArray(args.selectedReferenceImageNodeIds) ? args.selectedReferenceImageNodeIds.map(String) : []),
-          ...collectAgentBoundNodeIds(inputBindingsArg.product_reference_image),
-        ]).filter(id => canUseCanvasItemAsReferenceBridgeInput(canvasItemsRef.current.find(item => item.id === id)));
-        const draft: WorkflowRecipeDraft = {
-          ...workflowDraftArg,
-          id: draftId,
-          metadata: {
-            ...workflowDraftArg.metadata,
-            ...(selectedReferenceImageNodeIds.length > 0 ? { selectedReferenceImageNodeIds } : {}),
-            draftVersion: 1,
-          },
+          ...collectAgentBoundNodeIds(binding),
+        ]) : hasSelectionSnapshot && snapshotSurface === 'canvas' ? snapshotSelectedIds
+          : _execution?.workflowDraftScope ? [] : getSelectedCanvasAiInputIds();
+        const selectedReferenceImageNodeIds = getExistingCanvasIds(requested)
+          .filter(id => canUseCanvasItemAsReferenceBridgeInput(canvasItemsRef.current.find(item => item.id === id)));
+        if (explicit && requested.length !== selectedReferenceImageNodeIds.length) throw new Error('指定的工作流参考图不可用，请核对节点 ID。');
+        draft.metadata = {
+          ...draft.metadata,
+          selectedReferenceImageNodeIds,
+          draftVersion: 1,
         };
-        if (args.languagePolicy && typeof args.languagePolicy === 'object') {
-          draft.languagePolicy = { ...draft.languagePolicy, ...(args.languagePolicy as WorkflowTextPolicy) };
-        }
         activeWorkflowDraftRef.current = draft;
-        setActiveWorkflowDraftId(draftId);
-        setActiveDraftForDisplay(draft);
-        setShowWorkflowDraftPanel(true);
         return {
           draftId,
           workflowDraft: draft,
@@ -177,15 +212,17 @@ if (name === 'canvas_create_text_agent') {
         const action = typeof args.action === 'string' ? args.action : '';
         const currentDraft = activeWorkflowDraftRef.current;
         if (!currentDraft) throw new Error('没有激活的工作流草稿，请先创建草稿 (canvas_create_workflow_draft)');
-        if (activeWorkflowDraftId !== currentDraft.id) {
-          setActiveWorkflowDraftId(currentDraft.id);
-        }
+        if (args.draftId != null && args.draftId !== currentDraft.id) throw new Error('工作流草稿已切换，未修改当前草稿。');
         const expectedDraftVersion = Number(args.expectedDraftVersion);
         const currentDraftVersion = Number(currentDraft.metadata?.draftVersion || 1);
         if (Number.isFinite(expectedDraftVersion) && expectedDraftVersion !== currentDraftVersion) {
           throw new Error(`workflow draft version conflict: expected ${expectedDraftVersion}, current ${currentDraftVersion}`);
         }
         let updatedDraft: WorkflowRecipeDraft = { ...currentDraft, outputs: [...currentDraft.outputs] };
+        if ((action === 'remove_output' || action === 'update_output_prompt')
+          && !currentDraft.outputs.some(output => output.id === args.outputId)) {
+          throw new Error(`没有找到草稿节点「${String(args.outputId || '')}」。请按原始 outputId 修改，草稿未变更。`);
+        }
 
         if (action === 'add_output') {
           const outputSpec = args.outputSpec && typeof args.outputSpec === 'object' && !Array.isArray(args.outputSpec)
@@ -338,13 +375,14 @@ if (name === 'canvas_create_text_agent') {
             ? { ...updatedDraft.strategy, enabled: strategyEnabled, mode: strategyEnabled ? 'enabled' as const : 'disabled' as const }
             : { enabled: strategyEnabled, mode: strategyEnabled ? 'enabled' as const : 'disabled' as const, title: '', prompt: '' };
         } else if (action === 'save_draft_as_workflow') {
+          assertDraftDependencies(updatedDraft);
           const draftReferenceNodeIds = Array.isArray(updatedDraft.metadata.selectedReferenceImageNodeIds)
             ? updatedDraft.metadata.selectedReferenceImageNodeIds.map(String)
             : [];
-          const selectedImageNodeIds = uniqueAgentIds([
-            ...getSelectedCanvasAiInputIds(),
-            ...draftReferenceNodeIds,
-          ]).filter(id => canUseCanvasItemAsReferenceBridgeInput(canvasItemsRef.current.find(item => item.id === id)));
+          // Approval can take minutes. Never bind whatever happens to be selected at that point.
+          const selectedImageNodeIds = draftReferenceNodeIds.filter(id =>
+            canUseCanvasItemAsReferenceBridgeInput(canvasItemsRef.current.find(item => item.id === id)));
+          if (selectedImageNodeIds.length !== draftReferenceNodeIds.length) throw new Error('工作流草稿引用的参考图已不可用，未另选素材。');
           const originalRequest = updatedDraft.metadata.originalRequest || '';
           const workflowDefinitionArg = convertWorkflowDraftToDefinition(
             updatedDraft,
@@ -359,12 +397,14 @@ if (name === 'canvas_create_text_agent') {
             model: referenceWorkflowAi.model,
           }));
           if (!workflow) throw new Error('工作流草稿转换失败');
-          const validation = validateCanvasWorkflowTemplate(workflow);
-          if (validation.errors.length > 0) throw new Error('Workflow校验失败：' + validation.errors[0]);
+          assertSavableWorkflow(workflow, workflowDefinitionArg.steps);
           const preflight = await resolveAgentWorkflowInputIds(workflow, selectedImageNodeIds, {
             allowMissingRequired: true,
             useImplicitInputs: false,
+            allowRecentCanvasFallback: false,
           });
+          _execution?.verifyCanvasTarget?.();
+          if (activeWorkflowDraftRef.current !== currentDraft) throw new Error('草稿已更新，未保存旧版本。');
           if (!isCanvasModeRef.current) enterCanvasMode();
           const inputBounds = preflight.inputIds.length > 0 ? getCanvasItemsBounds(preflight.inputIds) : null;
           const base = inputBounds
@@ -372,28 +412,28 @@ if (name === 'canvas_create_text_agent') {
             : getCanvasDropPosition(0);
           const moduleNode = buildCanvasWorkflowModuleNode(workflow, base, preflight.inputIds);
           if (!moduleNode) throw new Error('工作流模块创建失败');
-          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           if (appendCanvasItems([moduleNode], 'Agent保存工作流草稿') <= 0) throw new Error('添加工作流模块失败');
-          updateCanvasSelection([moduleNode.id]);
+          // The module now exists. A later presentation error must not permit replay.
           activeWorkflowDraftRef.current = null;
-          setActiveWorkflowDraftId(null);
-          setActiveDraftForDisplay(null);
+          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
+          updateCanvasSelection([moduleNode.id]);
           showToast('工作流已保存：' + workflow.label);
           return {
             workflowId: workflow.id,
             nodeId: moduleNode.id,
             templateId: workflowDefinitionArg.templateId,
             draftId: currentDraft.id,
+            label: workflow.label,
+            executed: false,
             stepCount: workflow.nodes.length,
             inputs: preflight.inputIds,
           };
         }
 
+        updatedDraft = normalizeToolWorkflowDraft(updatedDraft, currentDraft.id, executionUserRequest);
         updatedDraft.metadata = { ...updatedDraft.metadata, draftVersion: currentDraftVersion + 1 };
         activeWorkflowDraftRef.current = updatedDraft;
-        setActiveDraftForDisplay(updatedDraft);
         showToast('工作流草稿已更新');
-        setShowWorkflowDraftPanel(true);
         return {
           draftId: currentDraft.id,
           workflowDraft: updatedDraft,
@@ -436,6 +476,7 @@ if (name === 'canvas_create_text_agent') {
         const requestedInputs = Array.from(new Set(requestedInputCandidates))
           .filter(id => canvasItemsRef.current.some(item => item.id === id));
         const selectedInputIds = requestedInputs;
+        if (args.steps != null && !Array.isArray(args.steps)) throw new Error('工作流 steps 必须是步骤数组，画布未变更。');
         const rawSteps = Array.isArray(args.steps) ? args.steps : [];
         const workflowDefinitionArg = args.workflowDefinition && typeof args.workflowDefinition === 'object' && !Array.isArray(args.workflowDefinition)
           ? args.workflowDefinition as Record<string, unknown>
@@ -453,9 +494,7 @@ if (name === 'canvas_create_text_agent') {
             model: referenceWorkflowAi.model,
           }));
           if (!workflow) throw new Error('工作流编译失败');
-          const validation = validateCanvasWorkflowTemplate(workflow);
-          if (validation.errors.length > 0) throw new Error(`Workflow 校验失败：${validation.errors[0]}`);
-          if (validation.warnings.length > 0) console.warn('Industrial review workflow validation warnings:', validation.warnings, workflow);
+          assertSavableWorkflow(workflow, workflowDefinitionArg.steps);
           const preflight = await resolveAgentWorkflowInputIds(workflow, selectedInputIds, {
             allowMissingRequired: args.autoRun !== true,
             useImplicitInputs: false,
@@ -467,23 +506,10 @@ if (name === 'canvas_create_text_agent') {
             : getCanvasDropPosition(0);
           const moduleNode = buildCanvasWorkflowModuleNode(workflow, base, preflight.inputIds);
           if (!moduleNode) throw new Error('workflow 模块创建失败');
-          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           if (appendCanvasItems([moduleNode], 'Agent 创建 workflow') <= 0) throw new Error('添加 workflow 模块失败');
+          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           updateCanvasSelection([moduleNode.id]);
           if (args.autoRun === true) await generateCanvasWorkflowModuleNode(moduleNode.id);
-          // ── 保存 workflowDraft ref 供后续对话 update，不自动弹出面板 ──────
-          const meta = workflowDefinitionArg.metadata;
-          const embeddedDraft = meta && typeof meta === 'object' && !Array.isArray(meta)
-            ? (meta as Record<string, unknown>).workflowDraft
-            : null;
-          if (embeddedDraft && typeof embeddedDraft === 'object' && !Array.isArray(embeddedDraft)) {
-            const d = embeddedDraft as WorkflowRecipeDraft;
-            activeWorkflowDraftRef.current = d;
-            setActiveWorkflowDraftId(d.id);
-            setActiveDraftForDisplay(d);
-            setShowWorkflowDraftPanel(true);
-          }
-          // ─────────────────────────────────────────────────────────────────
           return {
             workflowId: workflow.id,
             nodeId: moduleNode.id,
@@ -534,9 +560,7 @@ if (name === 'canvas_create_text_agent') {
             includeStrategy,
           }));
           if (!workflow) throw new Error('详情页五图 workflow 编译失败');
-          const validation = validateCanvasWorkflowTemplate(workflow);
-          if (validation.errors.length > 0) throw new Error(`Workflow 校验失败：${validation.errors[0]}`);
-          if (validation.warnings.length > 0) console.warn('Product details workflow validation warnings:', validation.warnings, workflow);
+          assertSavableWorkflow(workflow);
           const preflight = await resolveAgentWorkflowInputIds(workflow, selectedInputIds, {
             allowMissingRequired: args.autoRun !== true,
             useImplicitInputs: false,
@@ -548,8 +572,8 @@ if (name === 'canvas_create_text_agent') {
             : getCanvasDropPosition(0);
           const moduleNode = buildCanvasWorkflowModuleNode(workflow, base, preflight.inputIds);
           if (!moduleNode) throw new Error('详情页五图 workflow 模块创建失败');
-          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           if (appendCanvasItems([moduleNode], 'Agent 创建详情页五图 workflow') <= 0) throw new Error('添加详情页五图 workflow 模块失败');
+          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           updateCanvasSelection([moduleNode.id]);
           if (args.autoRun === true) await generateCanvasWorkflowModuleNode(moduleNode.id);
           return {
@@ -575,11 +599,12 @@ if (name === 'canvas_create_text_agent') {
             nodes: draft.nodes,
             createdAt: Date.now(),
           };
+          assertSavableWorkflow(workflow);
           const moduleNode = buildCanvasWorkflowModuleNode(workflow, { x: draft.bounds.x, y: draft.bounds.y }, draft.externalInputIds);
           if (!moduleNode) throw new Error('工作流封装失败');
-          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
+          const before = canvasItemsRef.current;
           pushCanvasUndoSnapshot('Agent 封装工作流');
-          updateCanvasItemsImmediate(prev => {
+          const after = updateCanvasItemsImmediate(prev => {
             const selectedSet = new Set(draft.selectedItemIds);
             const nextItems = prev
               .filter(item => !selectedSet.has(item.id))
@@ -593,6 +618,8 @@ if (name === 'canvas_create_text_agent') {
               });
             return [...nextItems, moduleNode];
           });
+          const changes = canvasChanges(before, after);
+          setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
           updateCanvasSelection([moduleNode.id]);
           if (args.autoRun === true) {
             await generateCanvasWorkflowModuleNode(moduleNode.id);
@@ -601,7 +628,8 @@ if (name === 'canvas_create_text_agent') {
           return {
             workflowId: workflow.id,
             nodeId: moduleNode.id,
-            sealedSelectedNodes: draft.selectedItemIds.length,
+            sealedSelectedNodes: changes.removedIds.length,
+            ...changes,
             autoRun: args.autoRun === true,
           };
         }
@@ -619,23 +647,37 @@ if (name === 'canvas_create_text_agent') {
           return id;
         };
 
+        // Resolve against the complete set of original IDs before normalizing links.
+        // Dropping an unknown input would silently wire a different predecessor.
+        const declaredIds = new Map<string, string>();
+        const steps = rawSteps.map((stepValue, index) => {
+          if (!stepValue || typeof stepValue !== 'object' || Array.isArray(stepValue)) {
+            throw new Error(`工作流 steps[${index}] 必须是步骤对象，尚未写入。`);
+          }
+          const step = stepValue as Record<string, unknown>;
+          const sourceId = String(step.id ?? '').trim();
+          if (sourceId && declaredIds.has(sourceId)) throw new Error(`工作流步骤 ID「${sourceId}」重复，尚未写入。`);
+          const stepId = makeStepId(step.id, index);
+          if (sourceId) declaredIds.set(sourceId, stepId);
+          return { step, stepId };
+        });
         const workflowNodes: CanvasWorkflowNodeTemplate[] = [];
         let previousConnectableId = '';
-        rawSteps.forEach((stepValue, index) => {
-          const step = stepValue && typeof stepValue === 'object' ? stepValue as Record<string, unknown> : {};
+        steps.forEach(({ step, stepId }, index) => {
           const rawStepType = String(step.type || step.kind || '').toLowerCase();
           const kind = rawStepType === 'text' || rawStepType === 'text_agent' || rawStepType === 'text-agent'
             ? 'text'
             : 'image-generator';
-          const stepId = makeStepId(step.id, index);
           const stepLabel = (typeof step.label === 'string' && step.label.trim() ? step.label.trim() : '步骤 ' + (index + 1)).slice(0, 32);
           const prompt = typeof step.prompt === 'string' && step.prompt.trim()
             ? step.prompt.trim()
             : stepLabel;
           const y = index * 260;
-          const inputStepIds = Array.isArray(step.inputStepIds)
-            ? step.inputStepIds.map(String).filter(id => usedStepIds.has(id) && id !== stepId)
-            : [];
+          const requested = step.inputStepIds ?? [];
+          if (!Array.isArray(requested) || requested.some(id => typeof id !== 'string' || !id.trim())) {
+            throw new Error(`步骤「${stepId}」的 inputStepIds 必须是有效的 ID 数组，尚未写入。`);
+          }
+          const inputStepIds = requested.map(id => declaredIds.get(id.trim()) ?? id.trim());
           const inputs = inputStepIds.length > 0
             ? inputStepIds
             : (previousConnectableId ? [previousConnectableId] : []);
@@ -777,9 +819,7 @@ if (name === 'canvas_create_text_agent') {
           createdAt: Date.now(),
         });
         if (!workflow) throw new Error('Workflow 编译失败');
-        const validation = validateCanvasWorkflowTemplate(workflow);
-        if (validation.errors.length > 0) throw new Error(`Workflow 校验失败：${validation.errors[0]}`);
-        if (validation.warnings.length > 0) console.warn('Agent workflow validation warnings:', validation.warnings, workflow);
+        assertSavableWorkflow(workflow);
         const preflight = await resolveAgentWorkflowInputIds(workflow, selectedInputIds, {
           allowMissingRequired: args.autoRun !== true,
         });
@@ -790,8 +830,8 @@ if (name === 'canvas_create_text_agent') {
           : getCanvasDropPosition(0);
         const moduleNode = buildCanvasWorkflowModuleNode(workflow, base, preflight.inputIds);
         if (!moduleNode) throw new Error('工作流模块创建失败');
-        setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
         if (appendCanvasItems([moduleNode], 'Agent 创建工作流') <= 0) throw new Error('添加工作流模块失败');
+        setCustomCanvasWorkflows(prev => [workflow, ...prev].slice(0, 24));
         updateCanvasSelection([moduleNode.id]);
         if (args.autoRun === true) {
           await generateCanvasWorkflowModuleNode(moduleNode.id);

@@ -1,5 +1,7 @@
 import { hasHistoricalLocalMediaRoute } from '../../canvasModel';
 import { CanvasStandaloneImageNode } from './CanvasStandaloneImageNode';
+import { CanvasWorkflowImageSettings } from './CanvasWorkflowImageSettings';
+import { workflowOutputRatioLabel } from '../canvasWorkflowImageSettings';
 import { isStandaloneCanvasImage } from '../canvasNodeRenderDependencies';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { Brush,ChevronLeft,Clock,Copy,Download,File as FileIcon,Film,Image as ImageIcon,Link,Music,Play,Plus,RefreshCw,RotateCw,Sparkles,Type,Upload,X } from 'lucide-react';
@@ -330,6 +332,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                               : isCanvasEnhancementItem
                                 ? '增强中'
                                 : '生成中';
+                          const nodeRadius = typeof canvasScaledNodeRadius === 'number'
+                            ? `${canvasScaledNodeRadius}px`
+                            : canvasScaledNodeRadius;
                           const canvasAiWorkingStatusText = canvasAiWorkingElapsedText
                             ? `${canvasAiWorkingVerb} ${canvasAiWorkingElapsedText}`
                             : canvasAiWorkingVerb;
@@ -418,16 +423,15 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                              : undefined
                                    }
                                    className="relative h-full w-full overflow-hidden"
-                                  style={{ borderRadius: canvasScaledNodeRadius }}
                                 >
                                   <div
-                                    className={`flex flex-col overflow-hidden border bg-gradient-to-br from-white/88 via-white/76 to-stone-100/72 text-stone-800 shadow-[0_8px_22px_rgba(15,23,42,0.08)] backdrop-blur-2xl transition-[box-shadow,border-color] hover:shadow-[0_12px_30px_rgba(15,23,42,0.10)] dark:from-[#272727]/96 dark:via-[#222222]/96 dark:to-[#1d1d1d]/96 dark:text-white dark:shadow-[0_10px_26px_rgba(0,0,0,0.20)] dark:hover:shadow-[0_14px_34px_rgba(0,0,0,0.24)] ${
-                                      'border-white/80 dark:border-white/[0.08]'
-                                    }`}
+                                    className="flex flex-col overflow-hidden border border-white/80 bg-gradient-to-br from-white/88 via-white/76 to-stone-100/72 text-stone-800 transition-[border-color] dark:border-white/[0.08] dark:from-[#272727]/96 dark:via-[#222222]/96 dark:to-[#1d1d1d]/96 dark:text-white"
                                     style={{
                                       width: canvasAiNodeDesignSize?.width || canvasItem.width,
                                       height: canvasAiNodeDesignSize?.height || canvasItem.height,
-                                      borderRadius: canvasScaledNodeRadius,
+                                      // Round only this surface. Cancel its design scale, keeping the
+                                      // canvas zoom and the selection frame's radius in the same space.
+                                      borderRadius: `calc(${nodeRadius} / ${canvasAiNodeScale || 1})`,
                                       transform: `scale(${canvasAiNodeScale || 1})`,
                                       transformOrigin: 'left top',
                                     }}
@@ -1148,7 +1152,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                   {isCanvasAiOutputsExpanded ? '收起' : `展开全部 +${canvasAiHiddenOutputCount}`}
                                                 </button>
                                               )}
-                                              <span>{canvasItem.ai?.aspectRatio || CANVAS_AI_DEFAULT_ASPECT_RATIO}</span>
+                                              <span>{canvasWorkflow
+                                                ? workflowOutputRatioLabel(canvasWorkflow, !isCanvasWorkflowAllOutputMode)
+                                                : canvasItem.ai?.aspectRatio || CANVAS_AI_DEFAULT_ASPECT_RATIO}</span>
                                             </div>
                                           </div>
                                           <div
@@ -1619,6 +1625,17 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                       }}
                                       className={`flex h-[52px] shrink-0 items-center ${canvasAiMediaType === 'video' ? 'gap-1.5 px-3' : 'gap-2 px-4'} border-t border-stone-950/[0.045] pb-3 pt-2 text-stone-600 dark:border-white/[0.055] dark:text-white/70`}
                                     >
+                                      {isCanvasWorkflowItem && canvasWorkflow && (
+                                        <CanvasWorkflowImageSettings
+                                          workflow={canvasWorkflow}
+                                          modelOptions={canvasAiUnifiedImageModelOptions}
+                                          disabled={canvasItem.ai?.status === 'working' || canvasItem.ai?.status === 'recovery'}
+                                          getItem={getLatestCanvasItem}
+                                          onChange={workflow => updateCanvasAiGeneratorData(
+                                            canvasItem.id, { workflow }, undefined, '修改工作流图片设置',
+                                          )}
+                                        />
+                                      )}
                                       {!isCanvasWorkflowItem && (
                                         <>
                                           {isCanvasFrameInterpolationItem || isCanvasEnhancementItem ? (

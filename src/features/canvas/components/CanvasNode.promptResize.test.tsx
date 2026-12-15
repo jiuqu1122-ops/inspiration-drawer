@@ -62,6 +62,17 @@ const prompt = (element: ReactElement) => find(element, props => props['data-can
 const handle = (element: ReactElement) => find(element, props => props['data-canvas-ai-prompt-resize'] === 'generator');
 
 describe('editing-only node prompt UI', () => {
+  it.each([0.6, 1, 1.5])('rounds the card just once at design scale %s', scale => {
+    const { target, element, design } = scenario(false);
+    target.width = design.width * scale;
+    target.height = design.height * scale;
+    const wrapper = find(element(), props => 'data-canvas-tool-node-surface' in props)!;
+    expect(wrapper.props.style?.borderRadius).toBeUndefined();
+    const card = find(wrapper, props => props.style?.transformOrigin === 'left top')!;
+    expect(card.props.style.borderRadius).toBe(`calc(14px / ${scale})`);
+    expect(card.props.style.transform).toBe(`scale(${scale})`);
+  });
+
   it('renders an editing-only bottom-center handle that does not steal focus', () => {
     const h = scenario();
     const control = handle(h.element())!;

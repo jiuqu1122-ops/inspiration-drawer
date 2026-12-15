@@ -168,6 +168,8 @@ export type ChatToolExecutionContext = {
   executionSource?: ChatExecutionSource;
   productProfile?: 'chat' | 'canvas';
   canvasId?: string;
+  /** Set only by the desktop verifier, never from model tool arguments. */
+  hostReadback?: { nodeIds: readonly string[] } | { workflowId: string };
   conversationId: string;
   messageId: string;
   toolCallId?: string;

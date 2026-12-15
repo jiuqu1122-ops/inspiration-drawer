@@ -14,6 +14,20 @@ import { getDrawerFolderPathName } from '../../folderModel';
 import { buildProductDesignPipelineAnalysisPrompt,buildProductDesignPipelineGeneratorPrompt,expandProductStyleSearchTerms,extractExplicitProductStyleTerms,filterExplicitStyleReferences,mapInspirationRoleToGeneratorRole,selectProductDesignReferencesByAxis,type ProductDesignSelectedReference } from '../../productDesignPipeline';
 import { searchDrawerInspirations,type DrawerSearchInspirationsInput,type InspirationCandidate,type InspirationProfile } from '../inspirationMemory';
 
+// These mutations replace the canvas snapshot synchronously. A deletion may
+// keep protected slots and disconnect other nodes. Undo restores cloned items.
+export function canvasChanges(before: CanvasImageItem[], after: CanvasImageItem[]) {
+  const previous = new Map(before.map(item => [item.id, item]));
+  const createdNodeIds: string[] = [], updatedNodeIds: string[] = [];
+  for (const item of after) {
+    const old = previous.get(item.id);
+    if (!old) createdNodeIds.push(item.id);
+    else if (old !== item && JSON.stringify(old) !== JSON.stringify(item)) updatedNodeIds.push(item.id);
+    previous.delete(item.id);
+  }
+  return { createdNodeIds, updatedNodeIds, removedIds: [...previous.keys()] };
+}
+
 type canvasCreationToolContext = { AUTO_INSPIRATION_ANALYSIS_ENABLED: true; addDrawerMediaItemToCanvas: (itemId: string, client?: { x: number; y: number; }) => Promise<boolean>; analyzeDrawerInspirationWithLlm: (input: { itemId: string; imageSource?: string; existingProfile?: InspirationProfile; userTags?: string[]; userNotes?: string[]; forceRefresh?: boolean; }) => Promise<InspirationProfile>; appendCanvasItems: (nextItems: CanvasImageItem[], label: string, select?: boolean) => number; buildCanvasAiGeneratorNode: (pos: { x: number; y: number; }, preset?: CanvasAiPromptPreset, inputIds?: string[], mediaType?: "image" | "video") => CanvasImageItem; buildCanvasEnhancementNode: (pos: { x: number; y: number; }, mediaType: "image" | "video", inputIds?: string[]) => CanvasImageItem; buildCanvasFrameInterpolationNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; buildCanvasImageFusionNode: (pos: { x: number; y: number; }, inputIds?: string[]) => CanvasImageItem; canvasAiPromptPresets: CanvasAiPromptPreset[]; canvasItemsRef: React.RefObject<CanvasImageItem[]>; canvasScaleRef: React.RefObject<number>; canvasSelectedIdsRef: React.RefObject<string[]>; canvasSurfaceRef: React.RefObject<HTMLDivElement | null>; collectAgentBoundNodeIds: (value: unknown) => string[]; createAssetId: () => `${string}-${string}-${string}-${string}-${string}`; createCanvasTextItemFromContent: (content: string, index?: number, client?: { x: number; y: number; }) => CanvasImageItem | null; createDrawerMediaCanvasNode: (itemId: string, client?: { x: number; y: number; }, options?: { reuseExisting?: boolean; select?: boolean; toast?: boolean; label?: string; dropIndex?: number; }) => Promise<string>; duplicateCanvasItems: (ids?: string[], client?: { x: number; y: number; }) => number; enterCanvasMode: () => void; executionUserRequest: string; fitCanvasViewToItems: (ids?: string[]) => boolean; foldersRef: React.RefObject<Folder[]>; generateCanvasAiGeneratorNode: (targetId: string) => Promise<void>; generateCanvasWorkflowModuleNode: (targetId: string) => Promise<void>; getCanvasDropPosition: (index?: number, client?: { x: number; y: number; }) => { x: number; y: number; }; getCanvasItemsBounds: (ids: string[]) => CanvasItemBox | null; getSelectedCanvasAiInputIds: () => string[]; getSelectedCanvasImageFusionInputIds: () => string[]; getSelectedEnhancementInputIds: (mediaType: "image" | "video") => string[]; getSelectedFrameInterpolationInputIds: () => string[]; hasSelectionSnapshot: boolean; isCanvasModeRef: React.RefObject<boolean>; itemsRef: React.RefObject<BufferItem[]>; makeCanvasNodeId: (seed: string, kind?: string) => string; pushCanvasUndoSnapshot: (label: string, options?: { layoutOnly?: boolean; shareImmutableItems?: boolean; }) => void; removeCanvasConnection: (targetId: string, sourceId: string, label?: string) => boolean; removeCanvasItemsByIds: (ids: string[], label?: string) => number; retrieveDrawerInspirationCandidates: (input: DrawerSearchInspirationsInput) => Promise<InspirationCandidate[]>; runCanvasTextAgentNode: (targetId: string) => Promise<void>; scheduleCanvasFocusItemById: (id?: string | null) => void; setCustomCanvasAiPromptPresets: React.Dispatch<React.SetStateAction<CanvasAiPromptPreset[]>>; showToast: (message: string) => void; snapshotSelectedIds: string[]; snapshotSurface: "canvas" | "drawer"; undoLastCanvasChange: () => boolean; updateCanvasItemsImmediate: (updater: (prev: CanvasImageItem[]) => CanvasImageItem[]) => CanvasImageItem[]; updateCanvasNodesForPreset: (preset: CanvasAiPromptPreset) => void; updateCanvasSelection: (ids: string[]) => void; zoomCanvasAt: (clientX: number, clientY: number, deltaY: number) => void; };
 
 export const executeCanvasCreationTool = async (ctx: Pick<canvasCreationToolContext, 'AUTO_INSPIRATION_ANALYSIS_ENABLED' | 'addDrawerMediaItemToCanvas' | 'analyzeDrawerInspirationWithLlm' | 'appendCanvasItems' | 'buildCanvasAiGeneratorNode' | 'buildCanvasEnhancementNode' | 'buildCanvasFrameInterpolationNode' | 'buildCanvasImageFusionNode' | 'canvasAiPromptPresets' | 'canvasItemsRef' | 'canvasScaleRef' | 'canvasSelectedIdsRef' | 'canvasSurfaceRef' | 'collectAgentBoundNodeIds' | 'createAssetId' | 'createCanvasTextItemFromContent' | 'createDrawerMediaCanvasNode' | 'duplicateCanvasItems' | 'enterCanvasMode' | 'executionUserRequest' | 'fitCanvasViewToItems' | 'foldersRef' | 'generateCanvasAiGeneratorNode' | 'generateCanvasWorkflowModuleNode' | 'getCanvasDropPosition' | 'getCanvasItemsBounds' | 'getSelectedCanvasAiInputIds' | 'getSelectedCanvasImageFusionInputIds' | 'getSelectedEnhancementInputIds' | 'getSelectedFrameInterpolationInputIds' | 'hasSelectionSnapshot' | 'isCanvasModeRef' | 'itemsRef' | 'makeCanvasNodeId' | 'pushCanvasUndoSnapshot' | 'removeCanvasConnection' | 'removeCanvasItemsByIds' | 'retrieveDrawerInspirationCandidates' | 'runCanvasTextAgentNode' | 'scheduleCanvasFocusItemById' | 'setCustomCanvasAiPromptPresets' | 'showToast' | 'snapshotSelectedIds' | 'snapshotSurface' | 'undoLastCanvasChange' | 'updateCanvasItemsImmediate' | 'updateCanvasNodesForPreset' | 'updateCanvasSelection' | 'zoomCanvasAt'>, name: string, args: Record<string, unknown>, _execution: AgentToolExecutionContext | undefined) => {
@@ -40,11 +54,15 @@ if (name === 'canvas_manage') {
         if (action === 'delete_nodes' || action === 'clear_canvas') {
           const ids = action === 'clear_canvas' ? canvasItemsRef.current.map(item => item.id) : validIds;
           if (ids.length === 0) throw new Error('没有找到要删除的画布节点');
-          return { action, removed: removeCanvasItemsByIds(ids, action === 'clear_canvas' ? 'Agent 清空画布' : 'Agent 删除节点') };
+          const before = canvasItemsRef.current;
+          const removed = removeCanvasItemsByIds(ids, action === 'clear_canvas' ? 'Agent 清空画布' : 'Agent 删除节点');
+          return { action, removed, ...canvasChanges(before, canvasItemsRef.current) };
         }
         if (action === 'duplicate_nodes') {
           if (validIds.length === 0) throw new Error('没有找到要复制的画布节点');
-          return { action, duplicated: duplicateCanvasItems(validIds) };
+          const before = canvasItemsRef.current;
+          const duplicated = duplicateCanvasItems(validIds);
+          return { action, duplicated, ...canvasChanges(before, canvasItemsRef.current) };
         }
         if (action === 'move_nodes') {
           if (validIds.length === 0) throw new Error('没有找到要移动的画布节点');
@@ -102,8 +120,9 @@ if (name === 'canvas_manage') {
           return { action, scale: nextScale };
         }
         if (action === 'undo') {
+          const before = canvasItemsRef.current;
           if (!undoLastCanvasChange()) throw new Error('没有可撤回的画布操作');
-          return { action };
+          return { action, ...canvasChanges(before, canvasItemsRef.current) };
         }
         if (action === 'add_drawer_items') {
           const drawerIds = [...new Set(requestedIds.map(String).filter(Boolean))];
@@ -116,8 +135,10 @@ if (name === 'canvas_manage') {
           return { action, added };
         }
         if (action === 'update_node') {
-          const ids = validIds.length > 0 ? validIds : [String(args.targetId || '')].filter(Boolean);
+          const ids = !requestedIds.length && args.targetId
+            ? [String(args.targetId)].filter(id => existingIds.has(id)) : validIds;
           if (ids.length === 0) throw new Error('没有找到要修改的节点');
+          const before = canvasItemsRef.current;
           const idSet = new Set(ids);
           const nextName = String(args.name || '').trim();
           const nextModel = String(args.model || '').trim();
@@ -141,7 +162,8 @@ if (name === 'canvas_manage') {
               } : item.ai,
             };
           }));
-          return { action, updated: ids.length };
+          const changes = canvasChanges(before, canvasItemsRef.current);
+          return { action, updated: changes.updatedNodeIds.length, ...changes };
         }
         if (action === 'run_nodes') {
           if (validIds.length === 0) throw new Error('没有找到要运行的节点');

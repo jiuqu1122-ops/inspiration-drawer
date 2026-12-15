@@ -102,6 +102,10 @@ export function createDshTestTransport(options: {
             content: typeof output === 'string' ? output : JSON.stringify(output) });
           // The last tool's actual product reply may replace an optimistic summary with verified
           // missing/failed outputs. The model arguments, file receipts alone and ACKs cannot close a turn.
+          if (call.name === 'finish_task' && reply.isError && isObject(reply.output)
+            && reply.output.kind === 'runtime_verification' && reply.output.nextAction === 'reconcile') {
+            throw error('RUNTIME_VERIFICATION_BLOCKED');
+          }
           if (call.name === 'finish_task' && !reply.isError) {
             const summary = finishSummary(reply.output);
             events.onmessage({ type: 'local_done', requestId, round, summary });

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatToolCall } from '../model/chatTypes';
 import {
-  admitLocalFile, assessFileDelivery, deliverySchema, fileHasReceipt, FileOutputConflict, isLocalFileWriter, presentDeliveryState,
+  admitLocalFile, assessFileDelivery, deliveredFiles, deliverySchema, fileHasReceipt, FileOutputConflict, isLocalFileWriter, presentDeliveryState,
 } from './chatDeliveryLedger';
 
 const writer = 'create_file';
@@ -212,6 +212,47 @@ describe('receipt-backed delivery', () => {
     for (const failure of [{ success: false }, { outcomeUnknown: true }, { aborted: true }, { exitCode: 1 }]) {
       expect(fileHasReceipt({ ...verified, resultJson: JSON.stringify({ ...JSON.parse(verified.resultJson), ...failure }) })).toBe(false);
     }
+  });
+});
+
+describe('native verification repairs', () => {
+  const snapshot = (id: string, name = 'report.pdf', replacesFileId?: string) =>
+    ({ id, name, path: '/saved/' + id + '/' + name, sourcePath: '/project/' + id + '/' + name, replacesFileId });
+  const receipt = (toolName: string, id: string, files: ReturnType<typeof snapshot>[], extra: Args = {}): ChatToolCall =>
+    ({ ...written(id, { files: files.map(f => ({ path: f.sourcePath })) }, 'unused', toolName),
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: toolName, files, ...extra }) });
+
+  it.each(['present', 'document_convert', 'document_recalculate'])('retires only explicitly repaired %s snapshots', tool => {
+    const calls = [
+      receipt(tool, 'start', [snapshot('first'), snapshot('sibling', 'notes.txt')]),
+      receipt(tool, 'version', [snapshot('unrelated')]),
+      receipt(tool, 'repair', [snapshot('second', 'revised.pdf', 'first')]),
+      receipt(tool, 'verified', [snapshot('third', 'final.pdf', 'second')]),
+    ];
+    const before = structuredClone(calls);
+    expect(deliveredFiles(calls).map(f => f.id)).toEqual(['sibling', 'unrelated', 'third']);
+    expect(assessFileDelivery(calls, '交付四份独立文件')).toMatchObject({ count: 3, missing: [], shortfall: 1 });
+    expect(calls).toEqual(before);
+    expect(deliveredFiles([calls[0]]).map(f => f.id)).toEqual(['first', 'sibling']);
+  });
+
+  it('ignores unconfirmed replacements and unrelated tools, messages or IDs', () => {
+    const original = receipt('document_convert', 'initial', [snapshot('old')]);
+    const files = [snapshot('new', 'revised.pdf', 'old')];
+    const repair = receipt('document_convert', 'repair', files);
+    for (const other of [
+      receipt('document_convert', 'unknown', files, { outcomeUnknown: true }),
+      receipt('document_convert', 'foreign', files, { source: 'plugin' }),
+      receipt('document_convert', 'mismatch', files, { nativeTool: 'present' }),
+      receipt('document_convert', 'wrong', [snapshot('new', 'revised.pdf', 'not-old')]),
+      receipt('present', 'different', files),
+      { ...repair, status: 'error' as const }, { ...repair, messageId: 'another' },
+    ]) {
+      const calls = [original, other];
+      expect(deliveredFiles(calls).map(f => f.id)).toContain('old');
+      expect(assessFileDelivery(calls).count).toBe(1 + assessFileDelivery([other]).count);
+    }
+    expect(deliveredFiles([repair, original]).map(f => f.id)).toEqual(['new', 'old']);
   });
 });
 

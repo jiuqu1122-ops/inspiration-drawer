@@ -5,6 +5,15 @@ const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ult
 type ReasoningEffort = typeof levels[number];
 const key = (conversationId: string) => `drawer_chat_reasoning_v1:${conversationId}`;
 
+// A send can discover a revocation while the model picker is closed. Reuse
+// that validated budget instead of issuing a second metadata request.
+type RevocationListener = (conversationId: string, budget: ChatRuntimeContextBudget) => void;
+const revocationListeners = new Set<RevocationListener>();
+export function onReasoningRevoked(listener: RevocationListener) {
+  revocationListeners.add(listener);
+  return () => { revocationListeners.delete(listener); };
+}
+
 export function reasoningOptions(budget: ChatRuntimeContextBudget) {
   const enabled = budget.supportedReasoningEfforts;
   return budget.canonicalModelId && Array.isArray(enabled) ? levels.filter(level => enabled.includes(level)) : [];
@@ -41,7 +50,10 @@ export function captureReasoningPreference(conversationId: string, model?: strin
         if (effort) return effort;
       }
       try {
-        if (localStorage.getItem(key(conversationId)) === raw) clearReasoningPreference(conversationId);
+        if (localStorage.getItem(key(conversationId)) === raw) {
+          clearReasoningPreference(conversationId);
+          for (const listener of revocationListeners) listener(conversationId, budget);
+        }
       } catch { /* Storage can be disabled while a request is in flight. */ }
     };
   } catch { /* Invalid or unavailable preferences never enable reasoning. */ }

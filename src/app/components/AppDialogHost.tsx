@@ -8,7 +8,6 @@ import QRCode from 'react-qr-code';
 import { DoodleBrushCursor } from '../../components/DoodleBrushCursor';
 import { DesktopReleaseNotes } from './DesktopReleaseNotes';
 import { APP_DISPLAY_NAME } from '../appBrand';
-import { WorkflowDraftPanel } from '../../features/appAgent/components/WorkflowDraftPanel';
 import { getCanvasDrawerMediaPreviewSource } from '../../features/canvasDrawerMedia';
 import type { CanvasWorkflowImageNodeModeDraft } from '../../features/canvasTemplates';
 import { getCanvasChatOffsetRight } from '../../features/chat/runtime/canvasChatVisibility';
@@ -44,7 +43,7 @@ const confirmActionClass = {
 
 export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
   const layerPreview = scope.layerPreview as LayerPreviewSelection | undefined;
-  const { acceptUpdateLogAndClose, activateCanvasBrushTool, activateDoodleShortcutScope, activeDraftForDisplay, activeWorkflowDraftRef, addFolderMediaPickerItemToCanvas, applyCanvasBrushCrop, appVersion, CANVAS_BRUSH_COLORS, CANVAS_FOLDER_PICKER_SCROLL_EDGE, CANVAS_FOLDER_PICKER_VISIBLE_STEP, canvasAgent, canvasBrushBaseCanvasRef, canvasBrushCanvasRef, canvasBrushColor, canvasBrushCropRect, canvasBrushCursor, canvasBrushEditor, canvasBrushHistory, canvasBrushMode, canvasBrushOpacity, canvasBrushSize, canvasFolderImportPrompt, canvasFolderPickerError, canvasFolderPickerHasMore, canvasFolderPickerItems, canvasFolderPickerTotal, canvasFolderPickerVisibleCount, canvasShortcut, canvasToolbarTop, canvasWorkflowSaveDraft, checkAndInstallAppUpdate, chooseWebImageCacheDir, clearCanvasBrushCrop, clearCanvasBrushMarks, closeCanvasFolderMediaPicker, closeCanvasWorkflowSaveDialog, closeConfirmDialog, closeSelectedImagePreview, closeSelectedVideoPreview, closeTextInputDialog, closeUpdateLog, creditUsageAvailable, confirmAddFolderMediaToCanvas, confirmDialog, confirmSaveCanvasWorkflow, copySelectedImagePreviewToClipboard, creditUsageError, creditUsageItems, doodleRootRef, finishCanvasBrushStroke, flashSelectedImageZoom, handleCanvasBrushPointerDown, handleCanvasBrushPointerMove, handleDoodleKeyDown, handleFloatingLayerPointerLeave, hideCanvasBrushCursor, isCanvasBrushShapeMode, isCanvasFolderPickerLoading, isCheckingAppUpdate, isGenerationDisclaimerAccepted, isCreditUsageLoading, keepDrawerOpenByPointer, loadCanvasFolderMediaPage, loadCloudCreditUsage, localIP, mobilePairUrl, resetWebImageCacheDir, saveCanvasBrushEditedImage, selectedImage, selectedImageGallery, selectedImagePan, selectedImagePanRef, selectedImageZoom, selectedVideo, setActiveDraftForDisplay, setActiveShortcutScope, setCanvasBrushColor, setCanvasBrushEditor, setCanvasBrushOpacity, setCanvasBrushSize, setCanvasFolderPickerVisibleCount, setCanvasWorkflowSaveDraft, setSelectedImagePan, setSelectedImageZoom, setShowAboutSoftware, setShowContact, setShowCreditUsage, setShowHelp, setShowQR, setShowStoragePath, setShowUpdateLog, setShowWorkflowDraftPanel, setTextInputDialog, showAboutSoftware, showContact, showCreditUsage, showHelp, showQR, showSelectedImageZoom, showStoragePath, showToast, showUpdateLog, showWorkflowDraftPanel, startPreviewWindowDrag, startResizingCorner, startResizingHeight, startResizingRightCorner, startResizingWidth, startSelectedImagePanDrag, stepSelectedImageGallery, textInputDialog, textInputDialogCanConfirm, TextInputDialogIcon, textInputDialogInputRef, undoCanvasBrushStroke, updateCanvasBrushCursorFromEvent, visibleCanvasFolderPickerItems, webImageCacheDir } = scope;
+  const { acceptUpdateLogAndClose, activateCanvasBrushTool, activateDoodleShortcutScope, addFolderMediaPickerItemToCanvas, applyCanvasBrushCrop, appVersion, CANVAS_BRUSH_COLORS, CANVAS_FOLDER_PICKER_SCROLL_EDGE, CANVAS_FOLDER_PICKER_VISIBLE_STEP, canvasBrushBaseCanvasRef, canvasBrushCanvasRef, canvasBrushColor, canvasBrushCropRect, canvasBrushCursor, canvasBrushEditor, canvasBrushHistory, canvasBrushMode, canvasBrushOpacity, canvasBrushSize, canvasFolderImportPrompt, canvasFolderPickerError, canvasFolderPickerHasMore, canvasFolderPickerItems, canvasFolderPickerTotal, canvasFolderPickerVisibleCount, canvasShortcut, canvasToolbarTop, canvasWorkflowSaveDraft, checkAndInstallAppUpdate, chooseWebImageCacheDir, clearCanvasBrushCrop, clearCanvasBrushMarks, closeCanvasFolderMediaPicker, closeCanvasWorkflowSaveDialog, closeConfirmDialog, closeSelectedImagePreview, closeSelectedVideoPreview, closeTextInputDialog, closeUpdateLog, creditUsageAvailable, confirmAddFolderMediaToCanvas, confirmDialog, confirmSaveCanvasWorkflow, copySelectedImagePreviewToClipboard, creditUsageError, creditUsageItems, doodleRootRef, finishCanvasBrushStroke, flashSelectedImageZoom, handleCanvasBrushPointerDown, handleCanvasBrushPointerMove, handleDoodleKeyDown, handleFloatingLayerPointerLeave, hideCanvasBrushCursor, isCanvasBrushShapeMode, isCanvasFolderPickerLoading, isCheckingAppUpdate, isGenerationDisclaimerAccepted, isCreditUsageLoading, keepDrawerOpenByPointer, loadCanvasFolderMediaPage, loadCloudCreditUsage, localIP, mobilePairUrl, resetWebImageCacheDir, saveCanvasBrushEditedImage, selectedImage, selectedImageGallery, selectedImagePan, selectedImagePanRef, selectedImageZoom, selectedVideo, setActiveShortcutScope, setCanvasBrushColor, setCanvasBrushEditor, setCanvasBrushOpacity, setCanvasBrushSize, setCanvasFolderPickerVisibleCount, setCanvasWorkflowSaveDraft, setSelectedImagePan, setSelectedImageZoom, setShowAboutSoftware, setShowContact, setShowCreditUsage, setShowHelp, setShowQR, setShowStoragePath, setShowUpdateLog, setTextInputDialog, showAboutSoftware, showContact, showCreditUsage, showHelp, showQR, showSelectedImageZoom, showStoragePath, showToast, showUpdateLog, startPreviewWindowDrag, startResizingCorner, startResizingHeight, startResizingRightCorner, startResizingWidth, startSelectedImagePanDrag, stepSelectedImageGallery, textInputDialog, textInputDialogCanConfirm, TextInputDialogIcon, textInputDialogInputRef, undoCanvasBrushStroke, updateCanvasBrushCursorFromEvent, visibleCanvasFolderPickerItems, webImageCacheDir } = scope;
   return (
 <>
 <AnimatePresence>
@@ -825,35 +824,6 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
           </motion.div>
         )}
       </AnimatePresence>
-
-      {/* Workflow Draft Panel */}
-      {showWorkflowDraftPanel && (activeDraftForDisplay ?? activeWorkflowDraftRef.current) && (
-        <WorkflowDraftPanel
-          draft={(activeDraftForDisplay ?? activeWorkflowDraftRef.current)!}
-          onUpdate={(patch) => {
-            if (!activeWorkflowDraftRef.current) return;
-            const updated = { ...activeWorkflowDraftRef.current, ...patch };
-            activeWorkflowDraftRef.current = updated;
-            setActiveDraftForDisplay(updated);  // 触发 re-render，panel 立即响应
-          }}
-          onSave={async () => {
-            try {
-              await canvasAgent.executeExternalTool(
-                'canvas_update_workflow_draft',
-                { action: 'save_draft_as_workflow' },
-                { userRequest: '保存这个工作流' },
-              );
-              setShowWorkflowDraftPanel(false);
-            } catch (error) {
-              console.warn('保存工作流草稿失败:', error);
-              showToast(`工作流保存失败：${String(error)}`);
-            }
-          }}
-          onDiscard={() => {
-            setShowWorkflowDraftPanel(false);
-          }}
-        />
-      )}
 
       <AnimatePresence>
         {canvasWorkflowSaveDraft && (

@@ -61,11 +61,11 @@ type ToolSchema = {
 type OfferedFunction = { name: string; parameters: ToolSchema };
 const offeredFunctions = (request: DshTurnRequest) => request.tools.map(tool => tool.function as OfferedFunction);
 const messages = new Map<string, ChatMessage>();
-const provider = vi.fn<(_request: DshTurnRequest) => DshTestModelResult | undefined>();
+const provider = vi.fn<(_request: DshTurnRequest) => DshTestModelResult | Promise<DshTestModelResult> | undefined>();
 const otherTool = vi.fn(async () => { throw new Error('Unexpected non-file tool'); });
 const falseClaim = '所有文件均已交付，请直接下载。';
 let directory: string;
-let verificationMode: 'available' | 'unavailable' | 'failed';
+let verificationMode: 'available' | 'unavailable' | 'failed' | 'by-content';
 let verificationAccount: string;
 let budgetMode: 'available' | 'unavailable' | 'wrong-account';
 let admittedContextTokens: number;
@@ -114,7 +114,8 @@ beforeEach(async () => {
             const bytes = new Uint8Array(await readFile(String(args.reference)));
             const observedRevision = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
             new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-            return { reference: args.reference, observedRevision, exists: true, readable: verificationMode !== 'failed', format: args.format, parsed: true };
+            return { reference: args.reference, observedRevision, exists: true, readable: verificationMode !== 'failed', format: args.format,
+              parsed: verificationMode !== 'by-content' || new TextDecoder().decode(bytes).endsWith('</svg>') };
           } catch { return { reference: args.reference, exists: false, readable: false }; }
         }
         case 'desktop_harness_permission': return 'workspace';
@@ -262,7 +263,133 @@ describe('actual main Runtime verification gate', () => {
     expect(provider).toHaveBeenCalledTimes(1); expect(nativeCreate).toHaveBeenCalledTimes(1);
   });
 
-  it('returns known host failures to the model with the original goal and bounds repair attempts', async () => {
+  it.each([
+    ['finish_task', 'changed', '画布节点版本'], ['reply', 'changed', '画布节点版本'],
+    ['finish_task', 'missing', '未找到预期节点'], ['reply', 'missing', '未找到预期节点'],
+  ])('stops after %s on a %s node while reporting only the verified template', async (ending, conflict, reason) => {
+    let canvasReads = 0, saves = 0;
+    const runtime = useChatRuntime({ model: 'default', productProfile: 'chat', approvalMode: 'auto', getActiveCanvasId: () => 'canvas-A',
+      executeTool: async (name, _args, context) => {
+        if (name === 'create_workflow') {
+          saves++;
+          return { nodeId: 'module', workflowId: 'template' };
+        }
+        if (name === 'app_get_context' && context.hostReadback) {
+          if (canvasReads && conflict === 'missing') return { canvas: { nodeCount: 0, nodes: [] } };
+          const inputs = ++canvasReads === 1 ? ['source'] : ['changed-by-another-editor'];
+          return { canvas: { nodeCount: 1, nodes: [{ id: 'module', inputs }] } };
+        }
+        if (name === 'list_workflows' && context.hostReadback) {
+          return { workflowId: 'template', totalNodes: 1, offset: 0, nodes: [{ id: 'image', inputs: [] }] };
+        }
+        throw new Error('Unexpected tool ' + name);
+      } });
+    provider.mockReturnValueOnce({ content: '', toolCalls: [{ id: 'save', name: 'create_workflow',
+      arguments: JSON.stringify({ label: '示例', steps: [{ id: 'image', type: 'image-generator', label: '生成', prompt: '森林' }] }) }] })
+      .mockReturnValueOnce(ending === 'finish_task' ? { content: '', toolCalls: [finish(falseClaim)] } : { content: falseClaim, toolCalls: [] });
+    const sent = runtime.sendMessage('创建工作流，只要一个生成森林图片的步骤。');
+    const pending = () => [...messages.values()].flatMap(message => message.toolCalls).find(call => call.status === 'awaiting-approval');
+    await vi.waitFor(() => expect(pending()?.toolName).toBe('create_workflow'));
+    await runtime.resolveToolApproval(pending()!.id, true);
+    await sent;
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error');
+    expect(assistant.content).toContain('工作流已保存到目录并通过回读');
+    expect(assistant.content).toContain(reason);
+    expect(assistant.content).not.toContain(falseClaim);
+    expect(saves).toBe(1);
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'desktop_dsh_turn')).toHaveLength(1);
+    if (ending === 'finish_task') {
+      expect(ipc.invoke.mock.calls.find(([command, args]) => command === 'desktop_dsh_tool_result' && args.callId === 'finish-delivery')?.[1])
+        .toMatchObject({ isError: true, output: { kind: 'runtime_verification', nextAction: 'reconcile' } });
+    }
+  });
+
+  it('does not apply a verification repair budget during ordinary work', async () => {
+    for (const query of ['read', 'present', 'write', 'edit']) provider.mockReturnValueOnce({ content: '', toolCalls: [
+      { id: 'search-' + query, name: 'search_tools', arguments: JSON.stringify({ query }) },
+    ] });
+    provider.mockReturnValueOnce({ content: '已核对工具。', toolCalls: [] });
+    await verificationRuntime().sendMessage('检查一下可用工具。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('completed');
+    expect(assistant.toolCalls.filter(c => c.toolName === 'search_tools' && c.status === 'completed')).toHaveLength(4);
+    expect(provider).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(['finish_task', 'reply', 'continuous'])('keeps correcting different failed files while fresh checks progress (%s)', async ending => {
+    verificationMode = 'by-content';
+    const names = ['first.svg', 'second.svg', 'third.svg', 'fourth.svg'];
+    const close = (i: number) => ending === 'finish_task'
+      ? { content: '', toolCalls: [{ ...finish('文件已完成。'), id: 'close-' + i }] }
+      : { content: '文件已完成。', toolCalls: [] };
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles(names.map((name, i) => create('start-' + i, file(name, 'txt', '<svg>')))) })
+      .mockReturnValueOnce(close(0));
+    names.forEach((name, i) => {
+      provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('fix-' + i, file(name, 'txt', '<svg>fixed</svg>'))]) });
+      if (ending !== 'continuous' || i === names.length - 1) provider.mockReturnValueOnce(close(i + 1));
+    });
+    await verificationRuntime().sendMessage('请生成四个 SVG 文件。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status, assistant.content).toBe('completed');
+    expect(attemptedNames()).toEqual([...names, ...names]);
+    expect(provider).toHaveBeenCalledTimes(ending === 'continuous' ? 7 : 10);
+    for (const name of names) expect(await readFile(join(directory, name), 'utf8')).toBe('<svg>fixed</svg>');
+  });
+
+  it('allows diagnosis, then an actual correction, and presents repaired sources in separate batches', async () => {
+    verificationMode = 'by-content';
+    const write = (name: string, valid = false) => create((valid ? 'fix-' : 'make-') + name, file(name, 'txt', valid ? '<svg>fixed</svg>' : '<svg>'));
+    const first = write('one.svg', true), second = write('two.svg', true);
+    const step = (...toolCalls: ChatProviderToolCall[]) => provider.mockReturnValueOnce({ content: '', toolCalls });
+    step(...presentWrittenFiles([write('one.svg'), write('two.svg')]));
+    step(finish(falseClaim));
+    for (const query of ['write', 'present']) step({ id: 'search-' + query, name: 'search_tools', arguments: JSON.stringify({ query }) });
+    step(first);
+    step(presentWrittenFiles([first])[1]);
+    step(second);
+    step(presentWrittenFiles([second])[1]);
+    provider.mockReturnValueOnce({ content: '两个文件已修正。', toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 one.svg 和 two.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status, assistant.content).toBe('completed');
+    expect(attemptedNames()).toEqual(['one.svg', 'two.svg', 'one.svg', 'two.svg']);
+    expect(assistant.toolCalls.filter(c => c.toolName === 'present' && c.status === 'completed')).toHaveLength(4);
+    expect(provider).toHaveBeenCalledTimes(9);
+  });
+
+  it('does not reset a failed check for a new call ID and changed bytes', async () => {
+    verificationMode = 'by-content';
+    const write = (id: string) => ({ content: '', toolCalls: presentWrittenFiles([create(id, file('one.svg', 'txt', '<svg>' + id))]) });
+    provider.mockReturnValueOnce(write('start')).mockReturnValueOnce({ content: falseClaim, toolCalls: [] })
+      .mockReturnValueOnce(write('different')).mockReturnValueOnce({ content: falseClaim, toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 one.svg。');
+    expect([...messages.values()].filter(m => m.role === 'assistant').pop()?.status).toBe('error');
+    expect(provider).toHaveBeenCalledTimes(4);
+    expect(attemptedNames()).toEqual(['one.svg', 'one.svg']);
+  });
+
+  it.each(['unrelated', 'passed', 'external'])('rejects unsafe repair of a %s file before the first sibling can write', async mode => {
+    verificationMode = 'by-content';
+    const write = (id: string, name: string, data: string) => create(id, file(name, 'txt', data));
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([
+      write('bad', 'bad.svg', '<svg>'), write('good', 'good.svg', '<svg>original</svg>'),
+    ]) }).mockReturnValueOnce({ content: '', toolCalls: [finish(falseClaim)] })
+      .mockImplementationOnce(async () => {
+        if (mode === 'external') await writeFile(join(directory, 'bad.svg'), 'user edit');
+        return { content: '', toolCalls: [write('fix', 'bad.svg', '<svg>fixed</svg>'),
+          ...(mode === 'external' ? [] : [write('stray', mode === 'passed' ? 'good.svg' : 'other.svg', '<svg>bad</svg>')])] };
+      });
+    await verificationRuntime().sendMessage('请生成 bad.svg 和 good.svg。');
+    expect(attemptedNames()).toEqual(['bad.svg', 'good.svg']);
+    expect(await readFile(join(directory, 'bad.svg'), 'utf8')).toBe(mode === 'external' ? 'user edit' : '<svg>');
+    expect(await readFile(join(directory, 'good.svg'), 'utf8')).toBe('<svg>original</svg>');
+    expect(provider).toHaveBeenCalledTimes(3);
+    expect([...messages.values()].filter(m => m.role === 'assistant').pop()?.status).toBe('error');
+  });
+
+  it('returns only one automatic repair request for an unchanged host failure with the original goal', async () => {
     provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>'))]) })
       .mockImplementationOnce(() => { verificationMode = 'failed'; return { content: falseClaim, toolCalls: [] }; })
       .mockImplementationOnce(request => {
@@ -270,11 +397,66 @@ describe('actual main Runtime verification gate', () => {
         expect(JSON.stringify(request.messages)).toContain('请生成 report.svg');
         expect(JSON.stringify(request.messages)).toContain('更新任务计划');
         return { content: falseClaim, toolCalls: [] };
-      }).mockReturnValueOnce({ content: falseClaim, toolCalls: [] });
+      });
     await verificationRuntime().sendMessage('请生成 report.svg。');
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
-    expect(provider).toHaveBeenCalledTimes(4); expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expect(provider).toHaveBeenCalledTimes(3); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['finish_task', 'reply'])('shares a single repair across rejected finish_task and %s', async ending => {
+    verificationMode = 'failed';
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>')), finish(falseClaim)]) })
+      .mockReturnValueOnce(ending === 'finish_task' ? { content: '', toolCalls: [{ ...finish('不同的结束摘要'), id: 'finish-again' }] }
+        : { content: falseClaim, toolCalls: [] });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
+    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the failed verification receipt without treating it as an outstanding error after a successful recheck', async () => {
+    verificationMode = 'failed';
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>')), finish(falseClaim)]) })
+      .mockImplementationOnce(() => {
+        verificationMode = 'available';
+        return { content: '', toolCalls: [{ ...finish('report.svg 已通过核验。'), id: 'finish-verified' }] };
+      });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant).toMatchObject({ status: 'completed', content: 'report.svg 已通过核验。' });
+    expect(assistant.toolCalls.filter(c => c.toolName === 'finish_task').map(c => c.status)).toEqual(['error', 'completed']);
+    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['finish_task', 'reply'])('bounds search batches after a rejected %s, before the next tool dispatch', async ending => {
+    verificationMode = 'failed';
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>'))]) })
+      .mockReturnValueOnce(ending === 'finish_task' ? { content: '', toolCalls: [finish(falseClaim)] } : { content: falseClaim, toolCalls: [] });
+    for (const query of ['read', 'present', 'write']) provider.mockReturnValueOnce({ content: '', toolCalls: [
+      { id: 'search-' + query, name: 'search_tools', arguments: JSON.stringify({ query }) },
+    ] });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
+    expect(assistant.toolCalls.filter(c => c.toolName === 'search_tools' && c.status === 'completed')).toHaveLength(2);
+    expect(provider).toHaveBeenCalledTimes(5); expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task')).toHaveLength(5);
+  });
+
+  it('rejects the whole repair batch before dispatching a write alongside an unrelated command', async () => {
+    verificationMode = 'failed';
+    const original = file('report.svg', 'txt', '<svg/>');
+    provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', original), finish(falseClaim)]) })
+      .mockReturnValueOnce({ content: '', toolCalls: [create('rewrite', { ...original, content: '<svg>changed</svg>' }),
+        { id: 'command', name: 'run_command', arguments: JSON.stringify({ command: 'echo unrelated' }) }] });
+    await verificationRuntime().sendMessage('请生成 report.svg。');
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
+    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(directory, original.fileName), 'utf8')).toBe(original.content);
+    expect(ipc.invoke.mock.calls.some(([command, args]) => command === 'desktop_harness_capability'
+      && args.request.operation === 'product_office_execute' && args.request.name === 'run_command')).toBe(false);
   });
 
   it('keeps account A admission when account B appears after the actual file write', async () => {

@@ -74,12 +74,12 @@ body,
 
 /* Selection geometry stays in canvas space. Only the visible controls compensate for zoom. */
 [data-canvas-surface] {
-  --canvas-selection: #477fec;
+  --canvas-selection: #858585;
   --canvas-output: #0798a8;
   --canvas-handle-face: #fff;
 }
 .dark [data-canvas-surface] {
-  --canvas-selection: #83afff;
+  --canvas-selection: #fff;
   --canvas-output: #53d6dc;
   --canvas-handle-face: #23252b;
 }
@@ -88,14 +88,23 @@ body,
   --frame-inset: calc(var(--selection-padding) - var(--frame-gap));
   --frame-radius: calc(var(--selection-radius) + var(--frame-gap));
 }
-/* Keep the outline below active ports without trapping its grips in the same stacking context. */
-.canvas-selection-outline::before {
-  content: '';
+.canvas-selection-stroke {
   position: absolute;
   z-index: 3;
-  inset: calc(var(--frame-inset) + var(--frame-stroke) / 2);
-  border-radius: calc(var(--frame-radius) - var(--frame-stroke) / 2);
-  box-shadow: 0 0 0 var(--frame-stroke) var(--canvas-selection);
+  pointer-events: none;
+  overflow: visible;
+  top: var(--frame-inset);
+  left: var(--frame-inset);
+  width: calc(100% - 2 * var(--frame-inset));
+  height: calc(100% - 2 * var(--frame-inset));
+}
+.canvas-selection-stroke > rect {
+  rx: var(--frame-radius);
+  ry: var(--frame-radius);
+  stroke: var(--canvas-selection);
+  /* Zoom is a CSS transform outside the SVG viewport. */
+  stroke-width: var(--frame-stroke);
+  shape-rendering: geometricPrecision;
 }
 .canvas-selection-outline [data-resize-corner] {
   /* Keep the 32px target mostly outside the card, with its grip on the 45° arc. */
@@ -108,15 +117,18 @@ body,
 .canvas-selection-outline [data-resize-corner$="w"] { padding-left: calc(2px * var(--outward)); }
 .canvas-selection-outline [data-resize-corner$="e"] { padding-right: calc(2px * var(--outward)); }
 .canvas-selection-grip {
+  /* Keep the whole corner button available for hover and pointer capture. */
+  opacity: 0;
   width: 9px;
   height: 9px;
   flex: none;
   border-radius: 2.5px;
   background: var(--canvas-handle-face);
   box-shadow: 0 0 0 1.5px var(--canvas-selection), 0 1px 4px rgb(15 23 42 / 16%);
-  transition: scale 120ms, background-color 120ms;
+  transition: opacity 100ms, scale 120ms, background-color 120ms;
 }
 [data-resize-corner]:is(:hover, :active, :focus-visible) .canvas-selection-grip {
+  opacity: 1;
   scale: 1.15;
   background: var(--canvas-selection);
 }
@@ -129,7 +141,9 @@ body,
 }
 .canvas-port[data-port-selected] { z-index: 4; }
 .canvas-port[data-drop-ready] { z-index: 61; } /* Above resize grips only while dragging a link. */
-.canvas-port[data-canvas-connection-handle-side="source"] { --port-color: var(--canvas-output); }
+.canvas-port[data-canvas-connection-handle-side="source"]:is(:not([data-port-selected]), :hover, :focus-within) {
+  --port-color: var(--canvas-output);
+}
 .canvas-port__socket {
   display: grid;
   place-items: center;
@@ -2174,7 +2188,6 @@ body:has(.drawer-theme) [data-canvas-floating-layer="true"]:not([data-canvas-acc
   background: var(--canvas-surface) !important;
   background-image: none !important;
   border-color: var(--canvas-line) !important;
-  box-shadow: var(--canvas-shadow) !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }

@@ -121,7 +121,7 @@ const asWorkflowLanguage = (value: unknown, fallback: WorkflowLanguage): Workflo
   return fallback;
 };
 
-const normalizeLanguagePolicy = (
+export const normalizeLanguagePolicy = (
   value: unknown,
   fallback: WorkflowTextPolicy,
 ): WorkflowTextPolicy => {
