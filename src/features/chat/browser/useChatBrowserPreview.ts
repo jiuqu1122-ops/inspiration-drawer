@@ -40,7 +40,8 @@ export function useChatBrowserPreview(conversationId: string, visible: boolean, 
     getVisibleUrl: () => visible && !switched ? front()?.getVisibleUrl() : undefined,
     readVisibleStructure: async (url: string) => visible && !switched ? front()?.readVisibleStructure(url) : undefined,
     openDock(url: string, id: string, showDock: () => void) {
-      if (id !== conversationId || !visible || switched) return false;
+      // A switch commits in the layout effect above and need not cause another render.
+      if (id !== conversationId || !visible || lastSession.current !== conversationId) return false;
       window?.onClose();
       if (dock.current) dock.current.openUrl(url);
       else nextDock.current = { conversationId: id, url };

@@ -86,6 +86,16 @@ async function buildHost() {
     await copyFile(join(host, name), join(runtime, name));
   }
   await cp(join(host, 'features'), join(runtime, 'features'), { recursive: true });
+  // Replace the source-only TS loader with the official DSH projection and continuation text.
+  await build({
+    entryPoints: [join(modules, '@deepseek-ai/dsh-session-auto-resume/src/domain.ts')],
+    outfile: join(runtime, 'features', 'session-auto-resume.mjs'),
+    bundle: true,
+    packages: 'external',
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+  });
   await copyFile(join(host, 'package.json'), join(runtime, 'package.json'));
   const cua = join(root, 'src-tauri', 'target', 'harness-cua');
   if (await access(join(cua, 'dsh-cua-windows.exe')).then(() => true, () => false)) {

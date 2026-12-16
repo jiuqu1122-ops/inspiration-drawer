@@ -49,7 +49,7 @@ pub(super) async fn legacy_fallback<'a,T,F,Fut>(
     status: reqwest::StatusCode, recovery: PollingRecovery<'a>, poll: F,
 ) -> Result<Option<T>,WalletTaskPollError>
 where F: FnOnce(PollingRecovery<'a>) -> Fut, Fut: Future<Output=Result<T,WalletTaskPollError>> {
-    if matches!(status,reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::METHOD_NOT_ALLOWED|reqwest::StatusCode::CONFLICT) {
+    if matches!(status,reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::METHOD_NOT_ALLOWED|reqwest::StatusCode::CONFLICT|reqwest::StatusCode::GONE) {
         poll(recovery).await.map(Some)
     } else {Ok(None)}
 }
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn real_legacy_events_statuses_keep_the_same_recovery_budget_and_write_exhausted_proof() {
-        for status in [404,405,409] {
+        for status in [404,405,409,410] {
             let mut responses=vec![
                 ("POST /tasks HTTP/1.1".into(),202,json!({"taskId":"original","status":"running"}).to_string()),
                 ("GET /tasks/original/events HTTP/1.1".into(),status,json!({"error":"legacy_events_unavailable"}).to_string()),

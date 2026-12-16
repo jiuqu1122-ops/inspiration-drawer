@@ -17,7 +17,7 @@ import { hasReasoningPreference, readChatModelBudget, reasoningPreference, saveR
 import { rememberChatModel } from './chatModelSelection';
 import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
-import { listChatMessages } from '../storage/chatStorage';
+import { listChatMessages, writeActiveChatConversationId } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { searchChatWeb } from '../tools/chatWebSearch';
@@ -28,10 +28,11 @@ import type { ChatProviderResult, ChatProviderToolCall } from './chatStream';
 import type { DshTurnRequest } from './dshTurnClient';
 import { sendDesktopPluginMessage } from './desktopPluginChat';
 import { useChatRuntime } from './useChatRuntime';
+import { readResumeBinding, saveResumeBinding } from './chatAutoResume';
 import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { reviewChatApproval } from './chatHarnessApproval';
 import { defaultWorkspacePreferences, saveWorkspacePreferences } from './chatWorkspace';
-import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../tools/chatDrawerAdaptation';
+import { DRAWER_PLUGIN_ADAPTATION_REQUEST, isDrawerPluginAdaptation } from '../tools/chatDrawerAdaptation';
 import { drawerThemeCovers, drawerThemeVariables, parseDrawerTheme, setDrawerVisualStyle, syncWorkbenchPluginThemes } from '../../drawer/drawerVisualStyle';
 
 // No mocks of React, the hook, the DSH client, the registry, approval, router or product executor.
@@ -421,6 +422,9 @@ beforeEach(async () => {
         };
         if (op === 'product_office_execute') {
           const request = args.request as { name: string; round: number; callId: string; args: { input?: string; file_path?: string; content?: string; files?: { path: string }[] } };
+          if (request.name === 'read' && request.args.file_path === 'output.log') {
+            throw new Error(request.round === 1 ? 'cannot read "output.log": not found' : 'cannot read "output.log": invalid UTF-8 text');
+          }
           if (request.name === 'read' && request.args.file_path === 'unavailable.txt') {
             throw new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: IPC response lost');
           }
@@ -505,7 +509,7 @@ beforeEach(async () => {
   function Probe({ profile, observePicker }: { profile: 'chat' | 'canvas'; observePicker?: Parameters<typeof renderRuntime>[1] }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
       prepareCanvasRhinoTurn: withRhinoBridge ? prepareRhino : undefined,
-      productProfile: profile, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
+      productProfile: profile, resumeVisible: true, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
         const nodeId = await insertImage(media, origin); if (nodeId) actualCanvasNodes.set(nodeId, { id: nodeId, inputs: [] }); return nodeId;
       }, confirmFullPermission });
     const picker = useChatReasoning(observePicker ? hook.activeConversationId : undefined, 'fixture', false);
@@ -716,6 +720,70 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('desktop_runtime_verify_artifact')).toHaveLength(0);
     expect(nativeCalls('write')).toHaveLength(1);
     expect(await fileNames()).toEqual([expect.stringMatching(/-notes\.pyw$/)]);
+  });
+
+  it.each([false, true])('accepts desktop 3DM + PNG snapshots independently of the earlier preview attempt (rejected %s)', async rejected => {
+    routeVision = true;
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const request = args?.request as { name?: string } | undefined;
+      if (cmd === 'desktop_harness_capability' && request?.name === 'read_image') throw new Error('只可查看本轮生成的工作区图片。');
+      return previous(cmd, args);
+    });
+    await renderRuntime('chat');
+    const turn = await start(rejected ? '帮我再核对刚才的模型文件。' : '用犀牛复刻模型，交付 NURBS 曲面和预览图。');
+    const files = [{ path: 'C:/workspace/NURBS_Panel.3dm' }, { path: 'C:/workspace/preview.png' }];
+    let round = 1;
+    if (rejected) await toolReply(turn.t, round++, call('inspect-previous', 'read_image', { file_path: files[1].path }), true);
+    await toolReply(turn.t, round++, call('publish', 'present', { files }));
+    const message = await complete(turn, round, '模型和预览文件已交付。');
+    if (rejected) expect(message.toolCalls.find(item => item.toolName === 'read_image')?.status).toBe('error');
+    expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall).map(file => file.format)).toEqual(['3dm', 'png']);
+    for (const file of files) {
+      const probes = argsFor('desktop_runtime_verify_artifact').filter(row => row.reference === file.path);
+      expect(probes.length).toBeGreaterThanOrEqual(2);
+      expect(probes[probes.length - 1]).toMatchObject({ kind: 'file', expectedRevision: expect.any(String) });
+    }
+  });
+
+  it('lets a verified renamed media copy close the plan and finish without retrying the cache path or paid generation', async () => {
+    const original = 'C:/cache/1797412970092528200_chat-image-sample.jpg';
+    const copy = 'C:/workspace/控制台三视图.jpg';
+    const todos = [{ content: '交付三视图图片附件', status: 'completed' }];
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const request = args?.request as { operation?: string; name?: string; args?: { files?: { path: string }[] } } | undefined;
+      if (cmd === 'desktop_harness_capability') {
+        if (request?.operation === 'planning_todo_schema') return { type: 'function',
+          function: { name: 'todo_write', description: 'Update tasks', parameters: { type: 'object', properties: { todos: { type: 'array' } } } } };
+        if (request?.operation === 'planning_todo_write') return { todos, counts: { completed: 1, pending: 0, inProgress: 0 } };
+        if (request?.name === 'present' && request.args?.files?.[0]?.path === original) {
+          throw new Error('Office requires a regular file inside the bound project or this conversation’s deliverables.');
+        }
+      }
+      if (cmd === 'desktop_runtime_verify_artifact' && args?.reference === copy) {
+        const probe = await syntheticVerificationFixture(cmd, { ...args, reference: original });
+        return { ...probe, reference: copy };
+      }
+      return previous(cmd, args);
+    });
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'generated', path: original, type: 'image' }] });
+    await renderRuntime('chat');
+    const turn = await start('帮我生成三视图');
+    await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: '控制台三视图' }));
+    await toolReply(turn.t, 2, call('cache', 'present', { files: [{ path: original }] }), true);
+    await toolReply(turn.t, 3, call('attachment', 'present', { files: [{ path: copy }] }));
+    expect(await toolReply(turn.t, 4, call('done', 'todo_write', { todos }))).toMatchObject({ todos });
+    const summary = '已生成三视图，并附上图片。';
+    expect(await toolReply(turn.t, 5, call('finish', 'finish_task', { summary }))).toEqual({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 5, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 5), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: summary });
+    expect(generateImage).toHaveBeenCalledOnce();
+    expect(nativeCalls('present')).toHaveLength(2);
   });
 
   it('requests just one same-turn correction for a rejected present before finish without replaying the build', async () => {
@@ -1214,6 +1282,98 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
+  async function interruptedSession(profile: 'chat' | 'canvas', ask = false) {
+    canvasTarget = profile === 'canvas' ? 'original-canvas' : undefined;
+    await renderRuntime(profile);
+    const id = hook.activeConversationId;
+    await act(async () => { await hook.newConversation(); });
+    const row = { conversationId: id, status: 'streaming', createdAt: Date.now() } as const;
+    messages.set('prior-user', { ...row, attachments: [], toolCalls: [], id: 'prior-user', role: 'user', status: 'completed', content: 'Explain the color blue.' });
+    messages.set('prior-assistant', { ...row, attachments: [], toolCalls: [], id: 'prior-assistant', role: 'assistant', content: '', dshTurnId: 'original',
+      thinkingSteps: [{ id: 'processing', type: 'context', title: '处理任务', status: 'running' }] });
+    const binding = { runId: 'original', userId: 'prior-user', assistantId: 'prior-assistant',
+      accountId: 'a'.repeat(64), model: 'fixture', profile, canvasId: canvasTarget, permission: 'workspace',
+      approval: 'auto', preferences: defaultWorkspacePreferences, projectRevision: 'fixture-project', ask: false } as const;
+    saveResumeBinding(id, binding);
+    const candidate = { runId: 'original', accountId: binding.accountId, startedAt: Date.now(), ask, continuation: 'Official continuation text.' };
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => cmd === 'desktop_dsh_resume_candidate' ? candidate : previous(cmd, args));
+    return { id, candidate };
+  }
+
+  it.each(['chat', 'canvas'] as const)('continues an interrupted %s from history once, with a new run and a pinned account', async profile => {
+    const { id, candidate } = await interruptedSession(profile, profile === 'canvas');
+    if (profile === 'chat') {
+      await act(async () => { root!.render(null); });
+      writeActiveChatConversationId(id);
+      await renderRuntime(profile);
+    } else await act(async () => { await hook.selectConversation(id); });
+    if (candidate.ask) {
+      expect(turns).toHaveLength(0);
+      expect(readResumeBinding(id, 'original')?.ask).toBe(true);
+      const approve = hook.resumePrompt!;
+      await act(async () => { approve(true); approve(true); });
+    }
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const [turn] = turns;
+    expect(turn.request.requestId).not.toBe('original');
+    expect(argsFor('desktop_dsh_turn')[0]).toMatchObject({ autoResumeRunId: 'original', expectedWalletAccount: candidate.accountId,
+      expectedContextAccountKey: candidate.accountId });
+    const context = JSON.stringify(turn.request.messages);
+    expect(context).toContain('Explain the color blue.');
+    expect(context).toContain(candidate.continuation);
+    expect(hook.canInsertIntoActiveTurn).toBe(true);
+    expect(readResumeBinding(id, turn.request.requestId)).toMatchObject({ ask: true, profile, model: 'fixture' });
+    await act(async () => { finish(turn, 1, 'Blue is a color.'); });
+    expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: 'error' }, { status: 'completed' }]);
+    expect(readResumeBinding(id, turn.request.requestId)).toBeUndefined();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['text', 'prior-tool', 'delivery', 'wrong-user', 'wrong-account'] as const)(
+    'only restores a verified plain-text receipt in place without dispatching a new turn (%s)', async mode => {
+      const { id, candidate } = await interruptedSession('chat');
+      const previous = ipc.getMockImplementation()!;
+      const completedText = mode === 'delivery' ? '已保存报告.pdf。' : 'Blue is a color.';
+      ipc.mockImplementation(async (cmd, args) => cmd === 'desktop_dsh_resume_candidate'
+        ? { runId: candidate.runId, accountId: mode === 'wrong-account' ? 'b'.repeat(64) : candidate.accountId, completedText }
+        : previous(cmd, args));
+      if (mode === 'delivery') messages.get('prior-user')!.content = '帮我生成报告.pdf';
+      if (mode === 'wrong-user') messages.get('prior-user')!.id = 'other-user';
+      if (mode === 'prior-tool') messages.get('prior-assistant')!.toolCalls.push({ id: 'tool', status: 'completed',
+        toolName: 'read', argumentsJson: '{}', messageId: 'prior-assistant', createdAt: Date.now() });
+      await act(async () => { await hook.selectConversation(id); });
+      expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', dshTurnId: 'original',
+        status: mode === 'text' ? 'completed' : 'error', ...(mode === 'text' && { content: completedText }) }]);
+      if (mode === 'text') expect(persisted(id)[0].thinkingSteps?.every(step => step.status === 'completed')).toBe(true);
+      expect(argsFor('desktop_dsh_turn')).toHaveLength(0);
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+  it.each(['account', 'canvas', 'permission', 'cancelled', 'unknown', 'later-message', 'decline', 'late-message'] as const)(
+    'does not auto-resume an ineligible session (%s)', async mode => {
+      const { id, candidate } = await interruptedSession('canvas', mode === 'decline' || mode === 'late-message');
+      const reply = messages.get('prior-assistant')!;
+      if (mode === 'account') candidate.accountId = 'b'.repeat(64);
+      if (mode === 'canvas') canvasTarget = 'different-canvas';
+      if (mode === 'permission') nativePermission = 'full';
+      if (mode === 'cancelled') reply.status = 'cancelled';
+      if (mode === 'unknown') reply.toolCalls.push({ id: 'pending-write', messageId: reply.id, toolName: 'write',
+        argumentsJson: '{}', createdAt: Date.now(), status: 'running' });
+      if (mode === 'later-message') messages.set('later', { ...reply, id: 'later', status: 'completed', dshTurnId: undefined });
+      await act(async () => { await hook.selectConversation(id); });
+      if (mode === 'decline') {
+        await act(async () => { hook.resumePrompt!(false); });
+        expect(readResumeBinding(id, 'original')).toBeUndefined();
+      }
+      if (mode === 'late-message') {
+        messages.set('other', { ...reply, id: 'other', status: 'completed', dshTurnId: undefined });
+        await act(async () => { hook.resumePrompt!(true); });
+      }
+      expect(hook.resumePrompt).toBeNull();
+      expect(turns).toHaveLength(0);
+    });
+
   it.each(['chat', 'canvas'] as const)('reattaches scoped live reconnect counts and clears them on progress or cancellation in %s', async profile => {
     await renderRuntime(profile);
     const first = await start('Hello');
@@ -1237,7 +1397,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.messages.some(message => message.id === firstId)).toBe(true);
     await act(async () => { emitStream(providerId(first.t, 1), { kind: 'status', stage: 'queued' }); });
     expect(hook.reconnectLabels.has(firstId)).toBe(false);
-    await act(async () => { reconnect(providerId(first.t, 1), 7); });
+    await act(async () => { reconnect(providerId(first.t, 1), 7, 0); });
     expect(hook.reconnectLabels.get(firstId)).toBe('正在重新连接 · 第 7 次');
     await toolReply(first.t, 1, call('discover', 'search_tools', { query: 'local_project' }));
     expect(hook.reconnectLabels.has(firstId)).toBe(false);
@@ -2033,6 +2193,49 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     saved = JSON.parse(localStorage.getItem(key)!);
     expect(saved).toMatchObject({ activeId: nativeId, themes: [{ id: nativeId }], pluginThemes: [] });
   });
+
+  it('shows a recovery hint for missing and non-UTF8 command logs without restarting the command', async () => {
+    await renderRuntime('chat');
+    const turn = await start('检查日志。');
+    const missing = await toolReply(turn.t, 1, call('missing-log', 'read', { file_path: 'output.log' }), true);
+    expect(missing).toMatchObject({ error: expect.stringContaining('not found'), hint: expect.stringContaining('工作目录') });
+    const encoded = await toolReply(turn.t, 2, call('encoded-log', 'read', { file_path: 'output.log' }), true);
+    expect(encoded).toMatchObject({ error: expect.stringContaining('invalid UTF-8'), hint: expect.stringContaining('stderr') });
+    expect(nativeCalls('run_command')).toHaveLength(0);
+    await act(async () => { await hook.stop(); await turn.done; });
+  });
+
+  it('recognizes a direct plugin migration without mistaking installation or questions for authoring', () => {
+    expect(isDrawerPluginAdaptation('可以帮我把这个插件改成灵感harness里的插件吗')).toBe(true);
+    expect(isDrawerPluginAdaptation('把这个扩展迁移到灵感抽屉')).toBe(true);
+    expect(isDrawerPluginAdaptation('Port this plugin to DSH')).toBe(true);
+    for (const text of ['如何适配灵感harness里的插件？', '帮我安装灵感抽屉插件', '只分析这个插件能否改成 DSH 插件', '把插件改成新配色']) {
+      expect(isDrawerPluginAdaptation(text)).toBe(false);
+    }
+  });
+
+  it.each(['把这个插件改成灵感harness里的插件', '查一下参考资料并修复工作区程序'])(
+    'keeps candidate files and the last checkpoint after interrupted project work without paying for a reading-only retry - %s', async text => {
+      nativePermission = 'full';
+      await renderRuntime('chat');
+      const file: PendingChatAttachment = { id: 'research-notes', type: 'file', path: 'C:/fixture/notes.txt', mimeType: 'text/plain' };
+      const turn = await start(text, [file]);
+      await toolReply(turn.t, 1, call('read-notes', 'read_chat_attachment', { attachmentId: file.id }));
+      await toolReply(turn.t, 2, call('write-candidate', 'write', txt('candidate.svg', '<svg/>')));
+      await toolReply(turn.t, 3, call('present-candidate', 'present', { files: [{ path: 'candidate.svg' }] }));
+      nativeCommandResult = { cwd: directory, kind: 'foreground', exitCode: 2, signal: null, timedOut: false, aborted: false,
+        stdout: { text: '', truncated: false }, stderr: { text: 'Test failure', truncated: false } };
+      await toolReply(turn.t, 4, call('test', 'run_command', { command: 'python check.py', description: 'Check entry' }), true, '正在验证工作台入口。');
+      await act(async () => { turn.t.native.reject(new Error('未提供的工具：invalid-fixture-tool')); await turn.done; });
+      const message = persisted(turn.t.conversationId)[0];
+      expect(turns).toHaveLength(1);
+      expect(message.status).toBe('error');
+      expect(message.content).toContain('candidate.svg');
+      expect(message.content).toContain('验证工作台入口');
+      expect(message.content).toContain('退出码');
+      expect(message.content).not.toMatch(/已保留以下资料|顺序读到末尾/);
+      expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    });
 
   it('requires a host capability check and saves a reviewed theme against the requested native surfaces', async () => {
     await renderRuntime('chat');

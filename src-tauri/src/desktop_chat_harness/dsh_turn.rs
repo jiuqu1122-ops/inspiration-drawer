@@ -51,6 +51,8 @@ mod native_steering;
 mod resources;
 #[path = "dsh_turn_context.rs"]
 mod context;
+#[path = "dsh_turn_progress.rs"]
+mod progress;
 pub(crate) use context::preview_workspace;
 #[path = "dsh_turn_budget.rs"]
 pub(crate) mod budget;
@@ -64,6 +66,8 @@ pub(crate) mod verification;
 mod pdf;
 #[path = "dsh_turn_recovery.rs"]
 pub(crate) mod recovery;
+#[path = "dsh_turn_resume.rs"]
+pub(crate) mod resume;
 
 const MAX_TRACKED_TURNS: usize = 65_536;
 const MIB: usize = 1 << 20;
@@ -2236,6 +2240,7 @@ where
     } else { Vec::new() };
     let original = std::mem::take(&mut request.messages);
     let mut outcome_facts = HashMap::new();
+    let mut progress = progress::Progress::default();
     let mut rhino_captures = VecDeque::new();
     let mut observations = Vec::<usize>::new();
     let mut round = 0u32;
@@ -2272,7 +2277,7 @@ where
             messages.insert(0, json!({"role":"system","content":format!(
                 "The same tool was called {count} consecutive times with identical arguments. {advice}")}));
         }
-        let continuation_start = messages.len();
+        let mut continuation_start = messages.len();
         messages.append(&mut next_request.messages);
         next_request.messages = messages;
         let mut steering_ids = Vec::new();
@@ -2294,6 +2299,12 @@ where
                 applied_steering.extend(pending.iter().map(|(id, content)| json!({"id":id,"content":content})));
                 steering_ids.extend(pending.into_iter().map(|(id, _)| id));
             }
+        }
+        if !steering_ids.is_empty() {
+            progress = progress::Progress::default();
+        } else if let Some(advice) = progress.advice() {
+            next_request.messages.insert(0, json!({"role":"system","content":advice}));
+            continuation_start += 1;
         }
         let mut provider_observations = observations.clone();
         let trace = if turn.runtime.is_some() {
@@ -2426,6 +2437,7 @@ where
         .await?
         {
             ToolBatch::Continue { messages, has_observation, rhino_capture, facts } => {
+                progress.observe(&result, &messages, &facts);
                 outcome_facts.extend(facts);
                 if turn.runtime.is_some() && file_references.is_none() && offered.contains("present")
                     && request.usage_context.as_deref() == Some("chat")
@@ -2558,6 +2570,7 @@ pub async fn desktop_dsh_turn(
     context_manifest: Option<Value>,
     initial_tools: Option<Vec<String>>,
     expected_context_account_key: Option<String>,
+    auto_resume_run_id: Option<String>,
 ) -> Result<Value, String> {
     validate_session(&window, &conversation_id)?;
     if let Some(expected) = expected_wallet_account.as_deref() {
@@ -2566,6 +2579,13 @@ pub async fn desktop_dsh_turn(
         }
     }
     validate_usage(&request)?;
+    if let Some(previous) = auto_resume_run_id.as_deref() {
+        if request.usage_context.as_deref() != Some("chat") || previous == request.request_id
+            || expected_wallet_account.is_none() || expected_wallet_account != expected_context_account_key
+            || !resume::can_inspect(&turns(&app), &conversation_id, previous) {
+            return Err(resume::STALE.into());
+        }
+    }
     check_request_bounds(&request, !has_search_catalog(&request))?;
     validate_chat_request_size(&request)?;
     if let Some(manifest) = &context_manifest { context::validate_manifest(manifest, &request.messages)?; }
@@ -2608,6 +2628,9 @@ pub async fn desktop_dsh_turn(
             let lock_account = config["accountId"].as_str().ok_or(BAD_FRAME)?.to_owned();
             let blockers = tauri::async_runtime::spawn_blocking(move || resources::inspect_blockers(&lock_root, &lock_account))
                 .await.map_err(|_| "无法核对本地资源状态")??;
+            if auto_resume_run_id.is_some() && blockers["activeCount"] != 0 {
+                return Err(resume::STALE.into());
+            }
             if blockers["activeCount"] == 0 && (blockers["foreignCount"].as_u64().unwrap_or(0) > 0
                 || blockers["own"].as_array().is_some_and(|records| !records.is_empty())) {
                 return Err("此前操作的结果尚未确认，已暂停自动执行。".into());
@@ -2626,7 +2649,13 @@ pub async fn desktop_dsh_turn(
             let recovery_state = recovery::bridge(&app, json!({"operation":"inspect","start":{
                 "requestId":request.request_id,"sessionId":conversation_id,"runtime":config,
             }})).await?;
-            if let Some(message) = recovery_context_message(&recovery_state)? {
+            if let Some(previous) = auto_resume_run_id.as_deref() {
+                let candidate = resume::candidate(&recovery_state, previous).ok_or(resume::STALE)?;
+                if let Some(data) = resume::read_context(candidate) {
+                    request.messages.push(data);
+                }
+                config["autoResumeRunId"] = json!(previous);
+            } else if let Some(message) = recovery_context_message(&recovery_state)? {
                 request.messages.push(message);
             }
         }
@@ -2634,6 +2663,7 @@ pub async fn desktop_dsh_turn(
         recovered = tauri::async_runtime::spawn_blocking(move || native_steering::pending(&pending_scope))
             .await.map_err(|_| "无法读取待恢复的追加需求".to_owned())??;
         if !recovered.is_empty() {
+            if auto_resume_run_id.is_some() { return Err(resume::STALE.into()); }
             for entry in &recovered {
                 request.messages.push(json!({"role":"user","content":entry.content}));
             }
@@ -2684,6 +2714,9 @@ pub async fn desktop_dsh_turn(
         } else if super::desktop_harness_permission(window.clone(), app.clone(), state.clone(), conversation_id.clone(), None)? != super::HarnessPermission::Full {
             turn.child_root = Some(super::conversation_execution_directory(&app, &conversation_id));
         }
+    }
+    if auto_resume_run_id.is_some() {
+        resume::arm_settle(&directory).map_err(|_| resume::STALE)?;
     }
     let mut child = turn.start_worker(directory, &runtime).await?;
     let mut input = child.stdin.take().ok_or("无法打开 DSH 输入")?;

@@ -9,6 +9,7 @@ import SessionStore from '@deepseek-ai/dsh-session-store';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import { z } from 'zod';
 import { ensureSessionHead } from './runtime-session-head.mjs';
+import toolPolicies from '../tool-policies.json' with { type: 'json' };
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const json = value => JSON.stringify(value);
@@ -17,6 +18,14 @@ const plain = value => value && typeof value === 'object' && !Array.isArray(valu
 const identity = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/\p{Cc}/u.test(value);
 const MAX_CONTEXT_BYTES = 25 * 1024 ** 2;
 const standingTodos = new WeakMap();
+// Audited parallel readers plus serial native readers. Never infer safety from
+// a model's tool description or accept a new plugin/command by default.
+const resumableReads = new Set([
+  ...toolPolicies.tools.filter(tool => tool.readOnly && tool.concurrencySafe).map(tool => tool.name),
+  'search_tools', 'web_search', 'web_fetch', 'read_chat_attachment', 'search_agent_knowledge',
+  'list_workflows', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets',
+  'search_github_skills', 'inspect_github_skill', 'inspect_ui_reference', 'read_ui_design_guidance',
+]);
 
 // Same private round namespace as Native provider_id; a model cannot choose it.
 export function nativeProviderRequestId(root, round) {
@@ -87,8 +96,9 @@ async function privateDirectory(path) {
 /** Native-only configuration. Never merge this object with model/tool arguments. */
 export function validateRuntime(start) {
   const value = start.runtime;
-  if (!plain(value) || Object.keys(value).some(key => !['version', 'root', 'accountId', 'conversationId', 'runId', 'planning', 'recoveredSteeringIds', 'independentTurn'].includes(key))
+  if (!plain(value) || Object.keys(value).some(key => !['version', 'root', 'accountId', 'conversationId', 'runId', 'planning', 'recoveredSteeringIds', 'independentTurn', 'autoResumeRunId'].includes(key))
     || (value.independentTurn !== undefined && value.independentTurn !== true)
+    || (value.autoResumeRunId !== undefined && (!identity(value.autoResumeRunId) || value.autoResumeRunId === value.runId || value.independentTurn))
     || value.version !== 2 || typeof value.root !== 'string' || !isAbsolute(value.root)
     || ![value.accountId, value.conversationId, value.runId].every(identity)
     || value.conversationId !== start.sessionId || value.runId !== start.requestId) {
@@ -141,6 +151,138 @@ function pendingSteering(db, entries) {
     return !applied;
   });
 }
+
+// Only bounded, untrusted result previews cross the native recovery channel.
+// Never forward the original invocation, local path fields, or credential fields.
+function readPreviews(reads) {
+  if (!reads.length) return [];
+  const latest = reads.slice(-8);
+  const budget = Math.floor((8192 - 2) / latest.length) - 1;
+  return latest.map(({ name, text }) => {
+    let content = text;
+    try {
+      content = JSON.stringify(JSON.parse(text), (key, value) =>
+        /^(?:api[_-]?key|password|authorization|token|secret|cookie|args|arguments|(?:file|local)?path)$/i.test(key)
+          ? '[redacted]' : value);
+    } catch { /* Plain text is also a valid result. */ }
+    content = content.replace(/\b(api[_-]?key|password|authorization|token|secret|cookie)\s*[:=]\s*(?:bearer\s+)?\S+/gi, '$1: [redacted]');
+    const item = { name, content: content.slice(0, budget), untrusted: true, truncated: false };
+    while (Buffer.byteLength(json(item)) > budget) item.content = item.content.slice(0, Math.floor(item.content.length * 0.9));
+    item.content = item.content.toWellFormed();
+    item.truncated = item.content.length < content.length;
+    return item;
+  });
+}
+
+// Look up a single, already-issued request only. Neither result shape grants
+// permission to start another run, even if the original wallet task is missing.
+function answerReadback(db, run, models) {
+  const runId = run.run_id, model = models[0];
+  if (models.length !== 1 || model.round !== 1 || !['requested', 'reconciled'].includes(model.state)
+    || model.has_receipt || db.prepare('SELECT 1 FROM tool_executions WHERE run_id = ? LIMIT 1').get(runId)) return;
+  const taskId = model.identity_json === null ? undefined : JSON.parse(model.identity_json)?.taskId;
+  if (model.identity_json !== null && !identity(taskId)) return;
+  const evidence = db.prepare('SELECT kind, key_value, proof_hash, proof_json FROM runtime_reconciliations WHERE run_id = ? LIMIT 2').all(runId);
+  if (model.state === 'requested') {
+    if (run.error_code === null && model.receipt_hash === null && !evidence.length) {
+      return { pendingAnswer: { runId, round: 1, ...(taskId && { taskId }) } };
+    }
+    return;
+  }
+  // The UI could have disappeared after reconciliation, before displaying the
+  // answer. Recover only the exact original wallet proof, never a proposal.
+  const row = evidence[0];
+  if (run.status !== 'interrupted' || run.error_code !== 'RECONCILED' || evidence.length !== 1
+    || row.kind !== 'model' || row.key_value !== '1' || row.proof_hash !== model.receipt_hash || hash(row.proof_json) !== row.proof_hash) return;
+  const proof = JSON.parse(row.proof_json), result = proof.result;
+  if (proof.kind !== 'model' || proof.source !== 'wallet-task' || proof.round !== 1 || proof.runId !== runId
+    || proof.requestId !== runId || !identity(proof.taskId) || (taskId && taskId !== proof.taskId)
+    || proof.terminalStatus !== 'succeeded' || !plain(result) || Object.keys(result).length !== 3
+    || result.finishReason !== 'stop' || !Array.isArray(result.toolCalls) || result.toolCalls.length
+    || typeof result.content !== 'string' || !result.content.trim() || Buffer.byteLength(json(result.content)) > 256 * 1024) return;
+  return { completedAnswer: { runId, round: 1, taskId: proof.taskId, completedText: result.content } };
+}
+
+// A DSH interruption alone can't authorize a paid native request. Only the gap
+// before first dispatch or after confirmed reads/plan updates may continue.
+function autoResumeReceipts(db, run, models) {
+  if (run.error_code !== null
+    || db.prepare("SELECT 1 FROM model_calls WHERE state NOT IN ('settled', 'reconciled') LIMIT 1").get()
+    || db.prepare("SELECT 1 FROM tool_executions WHERE state NOT IN ('settled', 'reconciled', 'not_dispatched') LIMIT 1").get()) return;
+  if (models.some((row, index) => row.round !== index + 1 || row.state !== 'settled' || !row.receipt_hash)) return;
+  const receipts = new Map();
+  for (const row of db.prepare('SELECT dsh_call_id, name, state, round, receipt_json FROM tool_executions WHERE run_id = ?').iterate(run.run_id)) {
+    if (row.state !== 'settled' || (!resumableReads.has(row.name) && row.name !== 'todo_write') || receipts.has(row.dsh_call_id)) return;
+    const receipt = JSON.parse(row.receipt_json);
+    if (receipt?.isError !== false || receipt.outcome || receipt.stopAfterReceipt) return;
+    const text = typeof receipt.output === 'string' ? receipt.output : json(receipt.output);
+    // The standing task list is native metadata. Match the committed DSH
+    // projection and never replay the write or copy it into read previews.
+    const todos = row.name === 'todo_write' ? json(receipt.output.todos.map(({ content, status }) => ({ content, status }))) : undefined;
+    receipts.set(row.dsh_call_id, { name: row.name, round: row.round, hash: hash(text), todos });
+  }
+  if (!!models.length !== !!receipts.size) return;
+  return receipts;
+}
+
+async function interruptedRecovery(db, directory, sessionId, view) {
+  const run = db.prepare('SELECT run_id, context_hash, status, started_at, error_code FROM agent_runs ORDER BY rowid DESC LIMIT 1').get();
+  if (!run || !['running', 'interrupted'].includes(run.status)) return;
+  const models = db.prepare('SELECT round, state, receipt_hash, identity_json, receipt_json IS NOT NULL AS has_receipt FROM model_calls WHERE run_id = ? ORDER BY round').all(run.run_id);
+  const answer = !view && answerReadback(db, run, models);
+  const receipts = !answer && autoResumeReceipts(db, run, models);
+  if (!answer && !receipts) return;
+  const { turnProjection, wasInterrupted, CONTINUATION_TEXT } = await import('./session-auto-resume.mjs');
+  const ctx = view ? undefined : new Context();
+  try {
+    if (ctx) {
+      await ctx.plugin(SessionStore); await ctx.plugin(SessionData);
+      await ctx.plugin(JsonlPersistence, { root: join(directory, 'sessions'), compression: 'none' });
+      // Read mode validates the log and projects crash closers in memory only.
+      view = await ctx.sessionData.open(sessionId, { mode: 'read' });
+    }
+    if (view.header.origin === 'subagent' || !wasInterrupted(view.evaluateState(turnProjection))) return;
+    const events = await view.readEvents();
+    const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
+    const source = turn.findLast(event => event.type === 'user/message' && event.data.source?.kind === 'drawer-approved-context')?.data.source;
+    if (source?.runId !== run.run_id || source.contextHash !== run.context_hash) return;
+    if (answer) {
+      if (turn.some(({ type, data }) => type === 'tool/call' || type === 'tool/result' || type === 'todo/write'
+        || (type === 'step/start' && data.step !== 1)
+        || (type === 'assistant/message' && (!data.interrupted || data.message.content.some(part => part.type === 'tool-call'))))) return;
+      return answer;
+    }
+    // Match the durable DSH surface to the native receipts. A crash between
+    // settlement and logging, including a final answer, must not replay work.
+    const reads = [];
+    let responses = 0, pendingTodos;
+    for (const { type, data } of turn) {
+      if (type === 'assistant/message') {
+        if (data.interrupted || !data.message.content.some(part => part.type === 'tool-call')) return;
+        responses++;
+      } else if (type === 'tool/call') {
+        const receipt = receipts.get(data.callId);
+        if (pendingTodos || receipt?.name !== data.name || receipt.round !== data.step) return;
+        pendingTodos = receipt.todos;
+        receipt.called = true;
+      } else if (type === 'todo/write') {
+        if (pendingTodos !== json(data.todos)) return;
+        pendingTodos = undefined;
+      } else if (type === 'tool/result') {
+        const { toolCallId, isError, content } = data.message;
+        const receipt = receipts.get(toolCallId);
+        if (pendingTodos || data.error || isError || !receipt?.called || content.length !== 1
+          || content[0].type !== 'text' || receipt.hash !== hash(content[0].text)) return;
+        if (!receipt.todos) reads.push({ name: receipt.name, text: content[0].text });
+        receipts.delete(toolCallId);
+      }
+    }
+    if (responses !== models.length || receipts.size) return;
+    return { autoResume: { runId: run.run_id, continuation: CONTINUATION_TEXT, startedAt: run.started_at, reads: readPreviews(reads) } };
+  } finally { await ctx?.fiber.dispose(); }
+}
+
+const staleResume = () => refuse('RUNTIME_AUTO_RESUME_STALE', 'The interrupted Session is no longer eligible to continue');
 
 /** One account/conversation domain. Official JSONL write ownership supplies the cross-process Session lock. */
 export async function openRuntimeSession(start) {
@@ -209,11 +351,17 @@ export async function openRuntimeSession(start) {
     },
     async resumeOrCreate(ctx, options) {
       const stored = await ctx.sessionPersistence.stat(sessionId);
+      if (!stored && config.autoResumeRunId !== undefined) staleResume();
       await ensureSessionHead(ctx, directory, sessionId, stored, options.signal);
       return stored ? ctx.agents.resume({ ...options, resumeSessionId: sessionId })
         : ctx.agents.create({ ...options, sessionId });
     },
     async begin(agent, messages) {
+      // Recheck under DSH's exclusive Session lease before admitting this run.
+      if (config.autoResumeRunId !== undefined) {
+        const candidate = await interruptedRecovery(db, directory, sessionId, agent.session.readonlyView());
+        if (candidate?.autoResume?.runId !== config.autoResumeRunId) staleResume();
+      }
       // Resume repairs interrupted official logs before any new model/tool is admitted.
       db.prepare("UPDATE agent_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(Date.now());
       // A user send is a new run. Do not replay, acknowledge or settle an earlier request.
@@ -230,6 +378,7 @@ export async function openRuntimeSession(start) {
       }
       const recovered = new Set(config.recoveredSteeringIds ?? []);
       const pending = pendingSteering(db, await receivedSteering(directory, sessionId));
+      if (config.autoResumeRunId !== undefined && pending.length) staleResume();
       if (pending.some(entry => entry.runId !== runId && !recovered.has(entry.messageId))) refuse('RUNTIME_STEERING_RECOVERY_REQUIRED', 'Earlier accepted user supplements must be restored into the native approved request');
       const snapshot = json(messages);
       if (Buffer.byteLength(snapshot) > MAX_CONTEXT_BYTES) refuse('RUNTIME_CONTEXT_TOO_LARGE', 'Approved context exceeds the local snapshot budget');
@@ -425,8 +574,12 @@ export async function inspectRuntimeSession(start) {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
     const metadata = db.prepare('SELECT version, session_id FROM runtime_metadata').get();
     if (metadata?.version !== 2 || metadata.session_id !== sessionId) refuse('RUNTIME_VERSION_UNSUPPORTED', 'Runtime journal owner or version does not match');
+    const pending = pendingSteering(db, await receivedSteering(directory, sessionId));
+    // An unavailable/corrupt DSH log must not hide native reconciliation data.
+    const recovery = pending.length ? undefined : await interruptedRecovery(db, directory, sessionId).catch(() => undefined);
     return {
       version: 2, sessionId,
+      ...recovery,
       runs: db.prepare('SELECT run_id, context_hash, status, started_at, ended_at, error_code FROM agent_runs ORDER BY started_at DESC LIMIT 100').all().map(row => ({ ...row })),
       models: db.prepare("SELECT run_id, round, state, identity_json FROM model_calls WHERE state IN ('requested', 'acknowledged_unknown') LIMIT 100").all().map(row => ({
         runId: row.run_id, round: row.round, state: row.state, blocking: row.state === 'requested',
@@ -434,7 +587,7 @@ export async function inspectRuntimeSession(start) {
       tools: db.prepare("SELECT run_id, call_id, dsh_call_id, name, state, arguments_summary FROM tool_executions WHERE state = 'dispatched' LIMIT 100").all().map(row => ({
         runId: row.run_id, callId: row.call_id, dshCallId: row.dsh_call_id, name: row.name, state: row.state,
         arguments: row.arguments_summary ? JSON.parse(row.arguments_summary) : {} })),
-      pendingSteering: pendingSteering(db, await receivedSteering(directory, sessionId)).map(({ messageId, runId, receivedAt }) => ({ messageId, runId, receivedAt })),
+      pendingSteering: pending.map(({ messageId, runId, receivedAt }) => ({ messageId, runId, receivedAt })),
       recoveries: boundedRecoveries(db.prepare(`SELECT r.*, t.name, t.arguments_summary FROM runtime_reconciliations r
         LEFT JOIN tool_executions t ON r.kind = 'tool' AND r.run_id = t.run_id AND r.key_value = t.call_id ORDER BY r.observed_at DESC LIMIT 50`).all()),
     };

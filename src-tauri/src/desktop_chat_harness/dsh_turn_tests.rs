@@ -2414,6 +2414,56 @@ fn viewport_reply(id: &str, images: Vec<String>) -> ToolReply {
 }
 
 #[test]
+fn interleaved_checks_reach_the_provider_as_a_single_fixed_notice_without_replaying_tools() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let mut request = initial();
+        let names = ["inspect_drawer_plugin_host", "load_workspace_dependencies"];
+        for name in names {
+            request.tools.push(json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}));
+        }
+        let mut billed = 0;
+        let mut executed = 0;
+        scenario(&book, request, |r| {
+            billed += 1;
+            let notices = r.messages.iter().filter(|m| m["role"] == "system" &&
+                m["content"].as_str().unwrap().contains("interleaved checks")).count();
+            assert_eq!(notices, usize::from(billed == 7));
+            assert!(!r.messages.iter().any(|m| m["role"] == "system" &&
+                m["content"].as_str().unwrap().contains("untrusted")));
+            if billed == 8 {
+                return ready(Ok(receipt(&r.request_id, &[])));
+            }
+            let mut result = receipt(&r.request_id, &[&format!("mix{billed}")]);
+            result.tool_calls[0].name = names[(billed - 1) % 2].into();
+            ready(Ok(result))
+        }, |_| panic!(), |event| {
+            if event["type"] == "tool" {
+                executed += 1;
+                book.deliver(SESSION, ROOT, ToolReply {
+                    round: event["round"].as_u64().unwrap() as u32,
+                    ..reply(event["callId"].as_str().unwrap(), json!("untrusted output"), false)
+                })?;
+            }
+            Ok(())
+        }, |mut peer| async move {
+            peer.recv("start").await;
+            for n in 1..=7 {
+                peer.model(n).await;
+                let mut action = tool(&format!("mix{n}"));
+                action["round"] = json!(n);
+                action["name"] = json!(names[(n as usize - 1) % 2]);
+                peer.send(action).await;
+                peer.recv("tool_result").await;
+            }
+            peer.model(8).await;
+            peer.send(packet("done", 8)).await;
+        }).await.unwrap();
+        assert_eq!((billed, executed), (8, 7));
+    });
+}
+
+#[test]
 fn mcp_images_reach_provider_but_not_the_worker_and_repeat_notices_are_advisory() {
     tauri::async_runtime::block_on(async {
         for name in ["mcp__sample__preview", "read_mcp_resource"] {

@@ -1,4 +1,6 @@
-import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
+import { getChatToolLabel } from '../tools/chatToolLabels';
+import { getGeneratedFilesFromToolCall, parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { validateHarnessLocalTool } from '../tools/chatHarnessTools';
 import { isReadOnlyDrawerAction } from '../tools/dshDrawerActions';
 import { isReadOnlyDshOfficeTool } from '../tools/dshWorkspaceTools';
@@ -43,4 +45,34 @@ export function failedIntermediateStep(call: ChatToolCall) {
   if (call.toolName === 'run_command') return result.source === 'dsh-native' && result.nativeTool === call.toolName
     && result.kind === 'foreground' && typeof result.cwd === 'string' && !result.timedOut;
   return call.toolName === 'local_project' && args.operation === 'run' && (!result.timedOut || result.executionConfirmedStopped === true);
+}
+
+// A read-only synthesis would discard the execution transcript. Never treat
+// an interrupted project as a research request merely because it read sources.
+export function hasProjectExecution(calls: readonly ChatToolCall[]) {
+  return calls.some(call => {
+    if (['run_command', 'create_dsh_plugin', 'test_plugin_panel', 'stage_plugin_panel'].includes(call.toolName)) return true;
+    if (call.toolName !== 'local_project') return false;
+    const args = parseChatToolResult(call.argumentsJson);
+    return record(args) && ['write', 'replace', 'insert', 'run'].includes(String(args.operation));
+  });
+}
+
+export function projectInterruption(calls: readonly ChatToolCall[], progress: string) {
+  if (!hasProjectExecution(calls)) return '';
+  // Files retain their original cards. Do not infer a delivery from stdout,
+  // a model progress message or a candidate path in an unverified archive.
+  const names = new Set(calls.flatMap(getGeneratedFilesFromToolCall).map(f => publicFailureDetail(f.name)).filter(Boolean));
+  const recent = calls.slice(-12);
+  const failure = [...recent].reverse().find(call => call.status === 'error' && call.toolName !== 'finish_task'
+    && !recent.slice(recent.indexOf(call) + 1).some(next => next.status === 'completed'
+      && next.toolName === call.toolName && next.argumentsJson === call.argumentsJson));
+  const diagnostic = failure && failure !== calls[calls.length - 1]
+    ? '近期执行记录中“' + getChatToolLabel(failure.toolName) + '”曾报错。' + toolFailureReason(failure) : '';
+  const note = publicFailureDetail(progress);
+  return [
+    names.size ? '已记录的文件有 ' + [...names].slice(-5).join('、') + '。最终验收未完成。' : '',
+    note ? '中断前的进度说明（未核实）\n' + note : '',
+    diagnostic,
+  ].filter(Boolean).join('\n\n');
 }

@@ -6,6 +6,7 @@ import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../present
 import { resolvePrototypeDelivery } from '../prototypes/prototypeDeliveryPolicy';
 import {
   isDocumentPreview,
+  isGeneratedMediaTool,
   getGeneratedMediaFromToolCall,
   getPublishedVideoFiles,
   parseChatToolResult,
@@ -26,6 +27,7 @@ export type ChatVisibleToolCompletion = {
 /** Goals resolved for this turn only. History may establish a requirement, never supply its receipt. */
 export type ChatDeliveryContext = {
   finalText?: string;
+  mediaCopies?: ReadonlyMap<string, string>;
   presentationText?: string | null;
   documentGoal?: DocumentGoal;
   /** Each format needs a current file receipt, e.g. ['pdf', 'docx']. */
@@ -85,15 +87,7 @@ function explicitFormat(operand: string) {
   return format === 'word' ? 'docx' : format === 'excel' ? 'xlsx' : format === 'markdown' ? 'md' : format;
 }
 
-const MEDIA_RESULT_TOOL_NAMES = new Set([
-  'generate_image',
-  'generate_image_variants',
-  'edit_image',
-  'generate_video',
-  'batch_image_operation',
-]);
-
-export const isChatGeneratedImageTool = (name: string) => name !== 'generate_video' && MEDIA_RESULT_TOOL_NAMES.has(name);
+export const isChatGeneratedImageTool = (name: string) => name !== 'generate_video' && isGeneratedMediaTool(name);
 
 const canvasInsertionClaim = /(?:已(?:经)?[^，。；\n]{0,14}|自动)(?:加入|添加到?|发送到?|放(?:入|到)|插入)[^，。；\n]{0,8}画布|\b(?:automatically )?(?:added|inserted|placed|sent) (?:them |the images? )?(?:to|into|on) (?:the |your )?canvas\b/i;
 const unconfirmedPlacement = /(?:未能|尚未|未自动|没有|不会|无法|可以|可手动)[^。；\n]{0,16}(?:加入|添加|发送|放入|插入)|\b(?:not|never|can|could)\b[^.\n]{0,24}\b(?:added?|insert(?:ed)?)\b/i;
@@ -129,7 +123,7 @@ export function groundGeneratedImageCanvasClaim(text: string, calls: ChatToolCal
 
 export const completedMediaToolIsMissingVisibleResult = (call: ChatToolCall) => (
   call.status === 'completed'
-  && (MEDIA_RESULT_TOOL_NAMES.has(call.toolName) || ['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'].includes(call.toolName))
+  && (isGeneratedMediaTool(call.toolName) || ['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'].includes(call.toolName))
   && getGeneratedMediaFromToolCall(call).length === 0
 );
 
@@ -173,7 +167,7 @@ export const summarizeCompletedVisibleToolCalls = (
   const hasGoal = !!(context.documentGoal || context.presentationText || context.requiredFileFormats?.length);
   const checkRequest = !terminal || files.length > 0 || media.length > 0 || calls.some(c => isLocalFileWriter(c.toolName))
     || (context.finalText !== undefined ? needsReceiptForReply(context.finalText) : hasGoal);
-  const delivery = assessFileDelivery(calls, checkRequest ? request : '');
+  const delivery = assessFileDelivery(calls, checkRequest ? request : '', context.mediaCopies);
   const missing = new Set(delivery.missing);
   const formats = new Set<string>();
   let missingDocument = false;
@@ -296,6 +290,8 @@ export const normalizeCompletedRhinoNativeMessage = (message: ChatMessage): Chat
   return content === message.content ? message : { ...message, content };
 };
 
+export const DSH_MISSING_END_RECEIPT = '未收到 DSH 结束回执';
+
 export const finalizeOrphanedStreamingChatMessage = (
   message: ChatMessage,
   now = Date.now(),
@@ -336,7 +332,7 @@ export const finalizeOrphanedStreamingChatMessage = (
     const interrupted = mappedCalls.find((call, index) => call !== message.toolCalls[index]);
     const stage = interrupted ? '中断步骤为“' + getChatToolLabel(interrupted.toolName) + '”。' : '';
     return finalizeChatMessageState({ ...recovered, content: [notice, detail, stage].filter(Boolean).join('\n\n') },
-      'error', now, '未收到 DSH 结束回执');
+      'error', now, DSH_MISSING_END_RECEIPT);
   }
 
   if (shouldContinuePresentationAfterMedia(presentationText, interruptedCalls)) return finalizeChatMessageState({

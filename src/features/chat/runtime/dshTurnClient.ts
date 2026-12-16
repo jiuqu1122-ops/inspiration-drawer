@@ -38,6 +38,8 @@ export type DshTurnOptions = {
   conversationId: string;
   request: DshTurnRequest;
   expectedWalletAccount?: string;
+  /** The interrupted native run to check and continue, never a request ID to resend. */
+  autoResumeRunId?: string;
   /** Native sha256(subject) from budget admission; distinct from the automation raw subject. */
   expectedContextAccountKey?: string;
   planning?: { active: boolean; goal: string };
@@ -524,7 +526,10 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, autoResumeRunId, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
+  if (autoResumeRunId && (!expectedWalletAccount || expectedWalletAccount !== expectedContextAccountKey || autoResumeRunId === request.requestId)) {
+    throw new Error('无法确认中断任务的账户或请求编号，本次未继续。');
+  }
   if (signal?.aborted) throw abortError();
   if (expectedContextAccountKey !== undefined && !/^[a-f0-9]{64}$/.test(expectedContextAccountKey)) throw protocolError('invalid context account binding');
   const { requestId, model, tools, usageContext, toolChoice, reasoningEffort } = request;
@@ -847,6 +852,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       submitted = true;
       watchOwner();
       nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }),
+        ...(autoResumeRunId && { autoResumeRunId }),
         ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(initialTools !== undefined && { initialTools }), ...(provenance && { contextManifest: provenance }) });
       void nativeTurn.then(value => {
         if (closed) return;

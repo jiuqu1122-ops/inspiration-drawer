@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isRecoverableRead } from '../runtime/chatToolRecovery';
-import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isDocumentPreview, parseChatToolResult, type ChatToolCall, type ChatToolExecutor } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isDocumentPreview, isGeneratedMediaTool, parseChatToolResult, type ChatToolCall, type ChatToolExecutor } from '../model/chatTypes';
 import { RuntimeVerificationSession, type RuntimeVerificationTarget, type VerificationScope } from './runtimeVerification';
 
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -38,7 +38,7 @@ function canvasNodeDefinition(node: Record<string, unknown>) {
 }
 type CanvasTarget = Extract<RuntimeVerificationTarget, { kind: 'canvas' }>;
 type Candidate = { id: string; reference: string; kind: RuntimeVerificationTarget['kind']; format?: string; purpose?: 'draft' | 'final'; sourceReference?: string;
-  agentFile?: boolean; conversionKey?: string; fileId?: string;
+  agentFile?: boolean; conversionKey?: string; fileId?: string; generatedMedia?: boolean;
   localProjectRevision?: string; canvasId?: string; nodeIds?: string[]; absentNodeIds?: string[]; workflowId?: string; edgeIds?: string[] };
 type Gate = ReturnType<RuntimeVerificationSession['assessFinish']>;
 export type ChatRuntimeVerificationDependencies = {
@@ -101,19 +101,24 @@ export function chatRuntimeDeliveryCandidates(calls: readonly ChatToolCall[], ca
       const conversionKey = result.source === 'dsh-native' && result.nativeTool === call.toolName
         && Array.isArray(result.files) && result.files.length === 1 && record(args) && args.format === file.format
         ? documentConversionKey(call.toolName, args) : undefined;
+      const nativePresent = call.toolName === 'present' && result.source === 'dsh-native' && result.nativeTool === 'present';
       const rawFile=Array.isArray(result.files)?result.files.find(value=>record(value)&&value.path===file.path):undefined;
-      const sourceReference=call.toolName==='present' && result.source==='dsh-native' && result.nativeTool==='present'
+      const sourceReference=nativePresent
         && record(rawFile) && typeof rawFile.sourcePath==='string' && /^[a-z]:[\\/]/i.test(rawFile.sourcePath)
         ? rawFile.sourcePath.replace(/\\/g,'/').toLowerCase() : undefined;
+      // A desktop present is a file snapshot, not an export of a bound Rhino
+      // scene. Both need a geometry readback, only the latter has scene state.
+      const sceneExport = file.format === '3dm' && !nativePresent;
       candidates.push({ id: `${call.id}:${file.id}`, reference: file.path, fileId: file.id,
-        kind: file.format === '3dm' ? 'rhino' : 'file', format: file.format, ...(sourceReference&&{sourceReference}), ...(conversionKey && { conversionKey }),
-        agentFile: call.toolName === 'present' && result.source === 'dsh-native' && result.nativeTool === 'present'
+        kind: sceneExport ? 'rhino' : 'file', format: file.format, ...(sourceReference&&{sourceReference}), ...(conversionKey && { conversionKey }),
+        agentFile: nativePresent
           && !specialized.has(file.format.toLowerCase()) && !specialized.has(fileFormat(file.path)),
-        ...(file.format === '3dm' && { purpose: result.draft === true ? 'draft' as const : 'final' as const }) });
+        ...(sceneExport && { purpose: result.draft === true ? 'draft' as const : 'final' as const }) });
     }
     for (const media of getGeneratedMediaFromToolCall(call)) {
       const reference = media.path || media.url;
-      if (reference) candidates.push({ id: `${call.id}:${media.id}`, reference, kind: media.type });
+      if (reference) candidates.push({ id: `${call.id}:${media.id}`, reference, kind: media.type,
+        generatedMedia: !!media.path && isGeneratedMediaTool(call.toolName) });
     }
     const insertion = record(result.canvasInsertion) ? result.canvasInsertion : undefined;
     if (canvasId && insertion?.canvasId === canvasId && Array.isArray(insertion.nodes)) {
@@ -249,7 +254,7 @@ export function nativeChatRuntimeVerification(input: { conversationId: string; c
  */
 export class ChatRuntimeHostVerification {
   private session?: RuntimeVerificationSession;
-  private readonly targets = new Map<string, RuntimeVerificationTarget>();
+  private readonly targets = new Map<string, RuntimeVerificationTarget & Pick<Candidate, 'generatedMedia'>>();
   private readonly canvasPins = new Map<string, Map<string, string>>();
   private readonly nativeSourceTargets = new Map<string,string>();
   private readonly seen = new Set<string>();
@@ -276,6 +281,25 @@ export class ChatRuntimeHostVerification {
 
   async assertCurrentScope() { await this.assertScope(); }
   setRhinoAcceptance(probe: ChatRuntimeVerificationDependencies['rhinoAcceptance']) { this.deps.rhinoAcceptance = probe; }
+
+  /** Pair a stored file with a single, byte-identical generated media source.
+   * Only this run's independently pinned host digests are eligible. The normal
+   * finish gate must still re-open and verify both targets before success. */
+  presentedMediaCopies(): ReadonlyMap<string, string> {
+    const sources = new Map<string, string | null>();
+    const copies = new Map<string, string>();
+    for (const target of this.targets.values()) {
+      if (!target.generatedMedia || !/^[a-f0-9]{64}$/.test(target.revision)
+        || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(target.reference)) continue;
+      sources.set(target.revision, sources.has(target.revision) ? null : target.reference);
+    }
+    if (sources.size) for (const target of this.targets.values()) {
+      if (target.kind !== 'file') continue;
+      const source = sources.get(target.revision);
+      if (source && fileFormat(source) === target.format) copies.set(target.reference, source);
+    }
+    return copies;
+  }
 
   private async probe(candidate: Candidate & { revision?: string }, signal: AbortSignal) {
     signal.throwIfAborted(); await this.assertScope();
@@ -373,6 +397,11 @@ export class ChatRuntimeHostVerification {
   async record(calls: readonly ChatToolCall[], canvasId: string | undefined, signal: AbortSignal, failedConversions?: ReadonlyMap<string, string>) {
     for (const candidate of chatRuntimeDeliveryCandidates(calls, canvasId)) {
       if (this.seen.has(candidate.id)) continue;
+      // A bound modeling turn cannot sidestep scene acceptance via present.
+      if (candidate.kind === 'file' && candidate.format === '3dm' && candidate.fileId && this.deps.rhinoAcceptance) {
+        candidate.kind = 'rhino';
+        candidate.purpose = 'final';
+      }
       if (candidate.agentFile) {
         this.seen.add(candidate.id);
         this.agentFileId = candidate.id;

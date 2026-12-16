@@ -52,7 +52,7 @@ const pathKey = (path: string) => key(path.trim().replace(/\\/g, '/').replace(/(
 
 // Only the host can attest to the source of a delivered snapshot. An older
 // receipt without sourcePath can identify an unambiguous input in its own call.
-function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<string, DeliveryCall>) {
+function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<string, DeliveryCall>, mediaCopies?: ReadonlyMap<string, string>) {
   const pending = new Map<string, { path: string; repair: boolean }>();
   const failures = new Map<string, string[]>();
   const files = new Map<string, ReceiptFile>();
@@ -87,6 +87,11 @@ function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<st
       if (!file.id || superseded?.get(file.id) !== call) files.set(stored, { ...file, sourcePath: identity });
       if (input) confirmed.add(input);
       if (source) confirmed.add(source);
+      // A refused cache path may have been copied into the authorized workspace
+      // under a display name. Match only an earlier, safe-to-repair attempt.
+      // Explicitly requested names and counts remain separate obligations.
+      const original = mediaCopies?.get(file.path);
+      if (original && pending.get(pathKey(original))?.repair) confirmed.add(pathKey(original));
     }
     for (const path of confirmed) pending.delete(path);
     const failed: string[] = [];
@@ -107,8 +112,8 @@ function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<st
   } };
 }
 
-export function presentDeliveryState(calls: readonly DeliveryCall[]) {
-  return scanPresent(calls).state;
+export function presentDeliveryState(calls: readonly DeliveryCall[], mediaCopies?: ReadonlyMap<string, string>) {
+  return scanPresent(calls, undefined, mediaCopies).state;
 }
 function requiresNamedReceipt(name: string) { return name === 'create_file' || name === 'create_svg'; }
 export const fileHasReceipt = (call: DeliveryCall) => call.toolName === 'present'
@@ -239,12 +244,12 @@ export function deliveredFiles(calls: readonly ChatToolCall[]): ChatGeneratedFil
   return [...outputs.values()];
 }
 
-export function assessFileDelivery(calls: DeliveryCall[], text = '') {
+export function assessFileDelivery(calls: DeliveryCall[], text = '', mediaCopies?: ReadonlyMap<string, string>) {
   const requested = explicitFileDelivery(text);
   const expected = new Map<string, string>();
   for (const name of requested.names) expected.set(key(name), name);
   const superseded = supersededNativeFiles(calls);
-  const { files: paths, state } = scanPresent(calls, superseded);
+  const { files: paths, state } = scanPresent(calls, superseded, mediaCopies);
   const replaced = presentedConversions(calls, paths);
   let conflicts = false;
   for (const c of calls) {
@@ -271,7 +276,10 @@ export function assessFileDelivery(calls: DeliveryCall[], text = '') {
     }
   }
   const done = new Set([...paths.values()].map(f => key(receiptName(f))));
-  const count = new Set([...paths].map(([path, f]) => isStoredFilePath(f.sourcePath) ? pathKey(f.sourcePath) : path)).size;
+  const count = new Set([...paths].map(([path, f]) => {
+    const source = mediaCopies?.get(f.path) ?? f.sourcePath;
+    return isStoredFilePath(source) ? pathKey(source) : path;
+  })).size;
   const missing = new Map([...expected].filter(([k]) => !done.has(k)));
   for (const name of state.missing) missing.set(key(name), name);
   return {

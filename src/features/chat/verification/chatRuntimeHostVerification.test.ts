@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { ChatRuntimeHostVerification, chatRuntimeDeliveryCandidates, nativeChatRuntimeVerification, trustedProductExecutionUnknown, trustedProductExceptionUnknown, type ChatRuntimeVerificationDependencies } from './chatRuntimeHostVerification';
 import type { ChatToolCall } from '../model/chatTypes';
+import { presentDeliveryState } from '../runtime/chatDeliveryLedger';
+import { summarizeCompletedVisibleToolCalls } from '../runtime/chatVisibleToolCompletion';
 const ipc = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: ipc }));
 const call = (toolName = 'create_file', result: unknown = { files: [{ path: 'C:/output/report.pdf', format: 'pdf', id: 'file' }] }): ChatToolCall => ({
@@ -95,12 +97,102 @@ it('requires a real probe and same admitted account rather than a cached success
   expect((await verifier.verifyForFinish([call()], undefined, signal())).blockers[0].nextAction).toBe('reconcile');
   expect((await verifier.verifyForFinish([], undefined, signal())).canClaimCompleted).toBe(false);
 });
+const archiveReceipt = call('present', { source: 'dsh-native', nativeTool: 'present', files: [
+  { path: 'C:/out/model.3dm', sourcePath: 'C:/work/model.3dm', name: 'model.3dm' },
+  { path: 'C:/out/check.png', sourcePath: 'C:/work/check.png', name: 'check.png' },
+] });
+
+it.each(['identical', 'different', 'ambiguous', 'unknown', 'changed', 'missing', 'foreign'])(
+  'reconciles a rejected generation cache path only with an unambiguous verified copy (%s)', async scenario => {
+    const source = 'C:/cache/output.png', copy = 'C:/out/海报.png';
+    const generated = call(scenario === 'foreign' ? 'arbitrary_plugin' : 'generate_image', { media: [{ path: source, type: 'image' },
+      ...(scenario === 'ambiguous' ? [{ path: 'C:/cache/other.png', type: 'image' }] : [])] });
+    const present = (id: string, path: string, result: object, status: ChatToolCall['status']): ChatToolCall => ({
+      ...call('present', { source: 'dsh-native', nativeTool: 'present', ...result }), id, status,
+      argumentsJson: JSON.stringify({ files: [{ path }] }),
+    });
+    const rejected = present('cache', source, {
+      error: 'Office requires a regular file inside the bound project or this conversation’s deliverables.',
+      ...(scenario === 'unknown' && { outcomeUnknown: true }),
+    }, 'error');
+    const published = present('copy', 'C:/workspace/海报.png', { files: [
+      { path: copy, sourcePath: 'C:/workspace/海报.png', name: '海报.png', sha256: 'a'.repeat(64) },
+    ] }, 'completed');
+    const calls = [generated, rejected, published];
+    const dependencies = deps();
+    dependencies.artifact = async (target, pinned) => {
+      const different = scenario === 'different' || (scenario === 'changed' && pinned);
+      return { reference: target.reference, observedRevision: (target.reference === copy && different ? 'b' : 'a').repeat(64),
+        exists: true, readable: true, parsed: true, decodable: true, format: target.format };
+    };
+    const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+    const gate = await verifier.verifyForFinish(calls, undefined, signal());
+    const mediaCopies = verifier.presentedMediaCopies();
+    const state = presentDeliveryState(calls, mediaCopies);
+    if (scenario === 'changed') {
+      expect(gate.canClaimCompleted).toBe(false);
+      expect(gate.blockers[0].checks[0].name).toBe('current_revision');
+    } else if (scenario === 'identical') {
+      expect(gate.canClaimCompleted).toBe(true);
+      expect(state.repaired(rejected.id)).toBe(true);
+      expect(state.missing).toEqual([]);
+      const summary = (text: string) => summarizeCompletedVisibleToolCalls(calls, text, true, { mediaCopies });
+      expect(summary('生成一张海报')?.incomplete).toBeFalsy();
+      expect(summary('交付两份独立文件')?.incomplete).toBe(true);
+      expect(summary('交付指定文件.png')?.incomplete).toBe(true);
+    } else if (scenario === 'missing') {
+      expect(presentDeliveryState([generated, rejected], mediaCopies).missing).toEqual(['output.png']);
+    } else {
+      expect(state.repaired(rejected.id)).toBe(false);
+      expect(state.missing).toEqual(['output.png']);
+    }
+  });
+
+it('checks a standalone 3DM and its preview twice without requiring a nonexistent bound scene', async () => {
+  const dependencies = deps();
+  const read = vi.fn(async (target: Parameters<typeof dependencies.artifact>[0]) => ({
+    reference: target.reference, observedRevision: 'sha', exists: true, readable: true, format: target.format,
+    parsed: true, readbackVerified: true, readbackRevision: 'sha', geometryValid: true,
+  }));
+  dependencies.artifact = read;
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  await verifier.record([archiveReceipt], undefined, signal());
+  const gate = await verifier.verifyForFinish([archiveReceipt], undefined, signal());
+  expect(gate.canClaimCompleted).toBe(true);
+  expect(read.mock.calls.map(([file]) => file.format)).toEqual(['3dm', 'png', '3dm', 'png']);
+  expect(gate.reports[0].checks.map(c => c.name)).toEqual(expect.arrayContaining(['3dm_readback', 'readback_revision', 'geometry_valid']));
+});
+
+it.each([
+  ['3dm', { geometryValid: false }, 'geometry_valid'],
+  ['3dm', { readbackVerified: false }, '3dm_readback'],
+  ['3dm', { readbackRevision: 'other' }, 'readback_revision'],
+  ['3dm', { parsed: false }, 'format_parsed'],
+  ['3dm', { observedRevision: 'other' }, 'current_revision'],
+  ['png', { parsed: false }, 'format_parsed'],
+  ['png', { readable: false }, 'readable'],
+] as const)('does not accept invalid %s evidence %j alongside a good second file', async (format, defect, check) => {
+  const dependencies = deps();
+  dependencies.artifact = async (target, pinned) => ({
+    reference: target.reference, observedRevision: 'sha', exists: true, readable: true, format: target.format,
+    parsed: true, readbackVerified: true, readbackRevision: 'sha', geometryValid: true,
+    ...(pinned && target.format === format && defect),
+  });
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const gate = await verifier.verifyForFinish([archiveReceipt], undefined, signal());
+  expect(gate.canClaimCompleted).toBe(false);
+  expect(gate.blockers[0].checks).toContainEqual(expect.objectContaining({ name: check, status: 'failed' }));
+});
+
 it('requires native 3dm parsing and the existing Rhino business acceptance for final, retaining draft policy', async () => {
   const dependencies = deps(); dependencies.artifact = async target => ({ reference: target.reference, observedRevision: 'file-sha', exists: true, readable: true,
     readbackVerified: true, readbackRevision: 'file-sha', geometryValid: true });
   dependencies.rhinoAcceptance = async () => false;
   const final = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
   expect((await final.verifyForFinish([call('rhino_headless_export', { readback: { verified: true }, files: [{ path: 'C:/out.3dm', format: '3dm' }] })], undefined, signal())).canClaimCompleted).toBe(false);
+  const bound = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const gate = await bound.verifyForFinish([archiveReceipt], undefined, signal());
+  expect(gate.blockers[0].checks).toContainEqual(expect.objectContaining({ name: 'business_acceptance', status: 'failed' }));
   const draft = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
   expect((await draft.verifyForFinish([call('rhino_headless_export', { draft: true, readback: { verified: true }, files: [{ path: 'C:/out.3dm', format: '3dm' }] })], undefined, signal())).canClaimCompleted).toBe(true);
 });
