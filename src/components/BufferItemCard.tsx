@@ -859,7 +859,11 @@ return (
               type="button"
               onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
               onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-              onClick={(e) => { e.preventDefault(); e.stopPropagation(); onCreateFloatingNote(item); }}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onCreateFloatingNote(item, item.type === 'image' ? { topmost: true } : undefined);
+              }}
               title="固定为桌面便签"
               className={`${btnClass} hover:text-amber-600`}
             ><StickyNote className={iconClass} />固定为便签</button>

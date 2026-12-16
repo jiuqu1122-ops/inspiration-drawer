@@ -15580,6 +15580,9 @@ fn sync_drawer_bounds(app_handle: tauri::AppHandle, width: f64, height: f64) -> 
 
 const MAX_FLOATING_NOTE_WINDOWS: u32 = 8;
 const MAX_PREWARMED_NOTE_WINDOWS: u32 = 2;
+// Slot zero is the legacy "note" label. A re-open cancels only its own pending close.
+static NOTE_WINDOW_REVISIONS: [AtomicU64; MAX_FLOATING_NOTE_WINDOWS as usize + 1] =
+    [const { AtomicU64::new(0) }; MAX_FLOATING_NOTE_WINDOWS as usize + 1];
 
 fn note_window_index(label: &str) -> Result<Option<u32>, String> {
     if label == "note" {
@@ -15596,7 +15599,7 @@ fn note_window_index(label: &str) -> Result<Option<u32>, String> {
         .map_err(|_| format!("invalid note window label: {}", label))
 }
 
-fn validate_note_window_label(label: &str) -> Result<(), String> {
+fn validate_note_window_label(label: &str) -> Result<u32, String> {
     if let Some(index) = note_window_index(label)? {
         if !(1..=MAX_FLOATING_NOTE_WINDOWS).contains(&index) {
             return Err(format!(
@@ -15604,9 +15607,9 @@ fn validate_note_window_label(label: &str) -> Result<(), String> {
                 MAX_FLOATING_NOTE_WINDOWS
             ));
         }
+        return Ok(index);
     }
-
-    Ok(())
+    Ok(0)
 }
 
 fn can_prewarm_note_window(label: &str) -> Result<bool, String> {
@@ -15677,8 +15680,43 @@ fn prewarm_note_window(app_handle: tauri::AppHandle, label: Option<String>) -> R
     Ok(())
 }
 
+fn note_window_bounds(
+    (origin, area, scale): LogicalWorkArea,
+    size: LogicalSize<f64>,
+    requested: Option<(f64, f64)>,
+    index: u32,
+) -> tauri::PhysicalRect<i32, u32> {
+    let offset = f64::from(index.saturating_sub(1));
+    let (x, y) = requested.unwrap_or((
+        origin.x + (area.width - size.width) / 2.0 + offset * 28.0,
+        origin.y + (area.height - size.height) / 2.0 + offset * 24.0,
+    ));
+    let position = LogicalPosition::new(
+        x.clamp(origin.x, origin.x + (area.width - size.width).max(0.0)),
+        y.clamp(origin.y, origin.y + (area.height - size.height).max(0.0)),
+    );
+    // A prewarmed window may still have the DPI of a different monitor.
+    tauri::PhysicalRect {
+        position: position.to_physical(scale),
+        size: size.to_physical(scale),
+    }
+}
+
+fn note_intersects_work_area(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    area: &tauri::PhysicalRect<i32, u32>,
+) -> bool {
+    let dx = i64::from(position.x) - i64::from(area.position.x);
+    let dy = i64::from(position.y) - i64::from(area.position.y);
+    dx < i64::from(area.size.width)
+        && dx > -i64::from(size.width)
+        && dy < i64::from(area.size.height)
+        && dy > -i64::from(size.height)
+}
+
 #[tauri::command]
-fn show_note_window(
+async fn show_note_window(
     app_handle: tauri::AppHandle,
     label: Option<String>,
     width: Option<f64>,
@@ -15688,76 +15726,92 @@ fn show_note_window(
     topmost: Option<bool>,
 ) -> Result<(), String> {
     let label = label.unwrap_or_else(|| "note_1".to_string());
-    validate_note_window_label(&label)?;
-    enforce_note_window_limit(&app_handle, &label)?;
-    thread::spawn(move || {
-        if let Err(err) = show_note_window_impl(app_handle, label, width, height, x, y, topmost) {
-            eprintln!("show note window failed: {err}");
-        }
-    });
-    Ok(())
+    let index = validate_note_window_label(&label)?;
+    NOTE_WINDOW_REVISIONS[index as usize].fetch_add(1, Ordering::SeqCst);
+    let size = LogicalSize::new(
+        width.unwrap_or(360.0).max(48.0),
+        height.unwrap_or(320.0).max(48.0),
+    );
+    let topmost = topmost.unwrap_or(false);
+    // WebView2 creation must stay off the UI thread. Await the actual result so
+    // the drawer can roll back its reserved slot if the window fails to open.
+    tauri::async_runtime::spawn_blocking(move || {
+        enforce_note_window_limit(&app_handle, &label)?;
+        show_note_window_impl(app_handle, label, index, size, x.zip(y), topmost)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn show_note_window_impl(
     app_handle: tauri::AppHandle,
     label: String,
-    width: Option<f64>,
-    height: Option<f64>,
-    x: Option<f64>,
-    y: Option<f64>,
-    topmost: Option<bool>,
+    index: u32,
+    size: LogicalSize<f64>,
+    requested: Option<(f64, f64)>,
+    topmost: bool,
 ) -> Result<(), String> {
     let note = if let Some(note) = app_handle.get_webview_window(&label) {
         note
     } else {
-        build_hidden_note_window(&app_handle, label.clone())?
+        build_hidden_note_window(&app_handle, label)?
     };
 
-    note.set_min_size(Some(LogicalSize::new(48.0, 48.0))).ok();
-
-    let w = width.unwrap_or(360.0).max(48.0);
-    let h = height.unwrap_or(320.0).max(48.0);
-
-    let _ = note.set_size(LogicalSize::new(w, h));
-    let _ = note.set_always_on_top(topmost.unwrap_or(false));
-
-    if let (Some(x), Some(y)) = (x, y) {
-        if let Some((work_pos, work_size, _)) = preferred_note_work_area(&app_handle, &note) {
-            let max_x = work_pos.x + work_size.width - w;
-            let max_y = work_pos.y + work_size.height - h;
-            let _ = note.set_position(LogicalPosition::new(
-                x.max(work_pos.x).min(max_x.max(work_pos.x)),
-                y.max(work_pos.y).min(max_y.max(work_pos.y)),
-            ));
-        } else {
-            let _ = note.set_position(LogicalPosition::new(x, y));
+    if note.is_minimized().map_err(|e| e.to_string())? {
+        window_action(&note, WindowAction::Unminimize, "show_note_window_impl")
+            .map_err(|e| e.to_string())?;
+    }
+    note.set_min_size(Some(LogicalSize::new(48.0, 48.0)))
+        .map_err(|e| e.to_string())?;
+    let keep_position = if requested.is_none() && note.is_visible().map_err(|e| e.to_string())? {
+        let position = note.outer_position().map_err(|e| e.to_string())?;
+        let current = note.outer_size().map_err(|e| e.to_string())?;
+        let monitors = note.available_monitors().map_err(|e| e.to_string())?;
+        monitors.is_empty()
+            || monitors
+                .iter()
+                .any(|m| note_intersects_work_area(position, current, m.work_area()))
+    } else {
+        false
+    };
+    if keep_position {
+        note.set_size(size).map_err(|e| e.to_string())?;
+    } else if let Some(area) = preferred_note_work_area(&app_handle, &note) {
+        let bounds = note_window_bounds(area, size, requested, index);
+        note.set_position(bounds.position)
+            .map_err(|e| e.to_string())?;
+        note.set_size(bounds.size).map_err(|e| e.to_string())?;
+    } else {
+        if let Some((x, y)) = requested {
+            note.set_position(LogicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
         }
-    } else if !note.is_visible().unwrap_or(false) {
-        if let Some((work_pos, work_size, _)) = preferred_note_work_area(&app_handle, &note) {
-            let offset = label
-                .trim_start_matches("note_")
-                .parse::<f64>()
-                .unwrap_or(1.0)
-                .max(1.0);
-            let x = work_pos.x + (work_size.width - w) / 2.0 + ((offset - 1.0) * 28.0);
-            let y = work_pos.y + (work_size.height - h) / 2.0 + ((offset - 1.0) * 24.0);
-            let max_x = work_pos.x + work_size.width - w;
-            let max_y = work_pos.y + work_size.height - h;
-            let _ = note.set_position(LogicalPosition::new(
-                x.max(work_pos.x).min(max_x.max(work_pos.x)),
-                y.max(work_pos.y).min(max_y.max(work_pos.y)),
-            ));
-        }
+        note.set_size(size).map_err(|e| e.to_string())?;
     }
 
+    note.set_always_on_top(topmost).map_err(|e| e.to_string())?;
     window_action(&note, WindowAction::Show, "show_note_window_impl").map_err(|e| e.to_string())?;
+    if !note.is_visible().map_err(|e| e.to_string())? {
+        return Err("桌面便签窗口未能显示".into());
+    }
+    if note.is_always_on_top().map_err(|e| e.to_string())? != topmost {
+        return Err("桌面便签置顶状态更新失败".into());
+    }
+    // Windows can refuse foreground activation even after a successful show.
+    // Keep a visible note when the user has already focused another application.
     let _ = note.set_focus();
     Ok(())
 }
 
+fn should_close_hidden_note(revision: &AtomicU64, hidden_at: u64, visible: Option<bool>) -> bool {
+    visible == Some(false) && revision.load(Ordering::SeqCst) == hidden_at
+}
+
 #[tauri::command]
 fn hide_note_window(app_handle: tauri::AppHandle, label: String) -> Result<(), String> {
-    validate_note_window_label(&label)?;
+    let index = validate_note_window_label(&label)?;
+    let revision = &NOTE_WINDOW_REVISIONS[index as usize];
+    let hidden_at = revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
 
     let Some(note) = app_handle.get_webview_window(&label) else {
         return Ok(());
@@ -15769,9 +15823,77 @@ fn hide_note_window(app_handle: tauri::AppHandle, label: String) -> Result<(), S
     }
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(160));
-        let _ = window_action(&note, WindowAction::Close, "hide_note_window");
+        if should_close_hidden_note(revision, hidden_at, note.is_visible().ok()) {
+            let _ = window_action(&note, WindowAction::Close, "hide_note_window");
+        }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod note_window_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_inline_note_image_reuses_the_same_readable_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let uploads = temp.path().join("便签 图片");
+        let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let save = || save_data_url_in(&uploads, "note-image.png", data).unwrap();
+        let first = save();
+        assert_eq!(fs::canonicalize(&first).unwrap(), fs::canonicalize(save()).unwrap());
+        let image = screenshots::image::load_from_memory(&fs::read(first).unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 1));
+        assert_eq!(fs::read_dir(uploads).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn centers_on_target_monitor_and_scales_the_cascade_offset() {
+        let area = (
+            LogicalPosition::new(2560.0, 0.0),
+            LogicalSize::new(1280.0, 720.0),
+            1.5,
+        );
+        let bounds = note_window_bounds(area, LogicalSize::new(360.0, 320.0), None, 2);
+        assert_eq!(bounds.position, PhysicalPosition::new(4572, 336));
+        assert_eq!(bounds.size, PhysicalSize::new(540, 480));
+    }
+
+    #[test]
+    fn clamps_requested_position_on_a_negative_origin_monitor() {
+        let area = (
+            LogicalPosition::new(-1600.0, -80.0),
+            LogicalSize::new(1600.0, 900.0),
+            1.25,
+        );
+        let size = LogicalSize::new(400.0, 300.0);
+        let bounds = note_window_bounds(area, size, Some((100.0, -200.0)), 8);
+        assert_eq!(bounds.position, PhysicalPosition::new(-500, -100));
+        assert_eq!(bounds.size, PhysicalSize::new(500, 375));
+    }
+
+    #[test]
+    fn preserves_partly_visible_positions_but_recovers_disconnected_screens() {
+        let area = tauri::PhysicalRect {
+            position: PhysicalPosition::new(-1920, 0),
+            size: PhysicalSize::new(1920, 1040),
+        };
+        let size = PhysicalSize::new(360, 320);
+        let visible = |x, y| note_intersects_work_area(PhysicalPosition::new(x, y), size, &area);
+        assert!(visible(-1, 50));
+        assert!(!visible(0, 50));
+        assert!(!visible(-400, -320));
+    }
+
+    #[test]
+    fn delayed_close_requires_the_same_hide_and_confirmed_invisibility() {
+        let revision = AtomicU64::new(1);
+        assert!(should_close_hidden_note(&revision, 1, Some(false)));
+        assert!(!should_close_hidden_note(&revision, 1, Some(true)));
+        assert!(!should_close_hidden_note(&revision, 1, None));
+        revision.fetch_add(1, Ordering::SeqCst);
+        assert!(!should_close_hidden_note(&revision, 1, Some(false)));
+    }
 }
 
 const NOTE_SNAP_THRESHOLD_LOGICAL: f64 = 7.0;

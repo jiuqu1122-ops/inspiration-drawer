@@ -580,7 +580,8 @@ export const confirmSnipImpl = async (ctx: Pick<windowSnipActionContext, 'active
 
     const updateSnipNote = async (target: { noteLabel: string; snapshot: FloatingNoteSnapshot } | null | undefined, item: BufferItem) => {
       if (!target) return;
-      const latestSnapshot = readFloatingNoteSnapshot(target.noteLabel) || target.snapshot;
+      const latestSnapshot = readFloatingNoteSnapshot(target.noteLabel);
+      if (latestSnapshot?.id !== target.snapshot.id) return;
       const next: FloatingNoteSnapshot = {
         ...latestSnapshot,
         name: item.name,
@@ -677,14 +678,15 @@ export const confirmSnipImpl = async (ctx: Pick<windowSnipActionContext, 'active
       } : item));
       const target = snipNoteTarget || (snipNotePromise ? await snipNotePromise : await openSnipNoteOnce(finalItem));
       await updateSnipNote(target, finalItem);
+      const pinned = !!target && readFloatingNoteSnapshot(target.noteLabel)?.id === target.snapshot.id;
       await revealDrawerAfterSnipCopy();
 
       const clipboardResult = await clipboardResultPromise;
       if (clipboardResult.copied) {
-        showToast(shouldAutoPinNote ? '截图成功，已复制并置顶为便签' : '截图成功，已复制并保存到抽屉');
+        showToast(pinned ? '截图成功，已复制并置顶为便签' : '截图成功，已复制并保存到抽屉');
       } else {
         console.warn('截图复制失败详情:', clipboardResult.error);
-        showToast(shouldAutoPinNote ? '截图成功，已置顶为便签，自动复制失败' : '截图成功，已保存到抽屉，自动复制失败');
+        showToast(pinned ? '截图成功，已置顶为便签，自动复制失败' : '截图成功，已保存到抽屉，自动复制失败');
       }
     } catch (err) {
       if (captureTimeout !== null) window.clearTimeout(captureTimeout);
@@ -699,7 +701,7 @@ export const confirmSnipImpl = async (ctx: Pick<windowSnipActionContext, 'active
         }
       }
       const targetLabel = (target as any)?.noteLabel as string | undefined;
-      if (targetLabel) {
+      if (targetLabel && readFloatingNoteSnapshot(targetLabel)?.itemId === placeholderId) {
         deleteFloatingNoteSnapshot(targetLabel);
         forgetOpenFloatingNoteLabel(targetLabel);
         await invoke('hide_note_window', { label: targetLabel }).catch(() => {});
@@ -829,32 +831,33 @@ export const handleSnipWindowCapturedImpl = async (ctx: Pick<windowSnipActionCon
     setItems(prev => [finalItem, ...prev]);
     enqueueAutoAiTaggingForItems([finalItem]);
     const shouldAutoPinNote = screenshotAutoPinNoteRef.current;
+    let pinned = false;
     if (capturedInCanvasMode) {
       const canvasItem = await createCanvasImageItemFromPath(savedPath, 0);
       if (canvasItem) addCanvasImageItems([canvasItem]);
     } else if (shouldAutoPinNote) {
-      await createFloatingNote(finalItem, {
+      pinned = !!(await createFloatingNote(finalItem, {
         topmost: true,
         x: Math.round(Number(payload?.noteX) || Number(payload?.x) || 0),
         y: Math.round(Number(payload?.noteY) || Number(payload?.y) || 0),
         width: Math.round(width),
         height: Math.round(height),
         silent: true,
-      });
+      }));
     }
 
     const clipboardResult = await clipboardPromise;
     if (clipboardResult.copied) {
       showToast(capturedInCanvasMode
         ? '截图成功，已复制并加入画布'
-        : shouldAutoPinNote
+        : pinned
           ? '截图成功，已复制并置顶为便签'
           : '截图成功，已复制并保存到抽屉');
     } else {
       console.warn('截图复制失败详情:', clipboardResult.error);
       showToast(capturedInCanvasMode
         ? '截图成功，已加入画布，自动复制失败'
-        : shouldAutoPinNote
+        : pinned
           ? '截图成功，已置顶为便签，自动复制失败'
           : '截图成功，已保存到抽屉，自动复制失败');
     }

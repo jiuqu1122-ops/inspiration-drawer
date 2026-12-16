@@ -13,6 +13,7 @@ import { clearCachedCloudAccount,createSingleFlight,writeCachedCloudAccount } fr
 import { formatCreditAmount } from '../../features/cloudCreditUsage';
 import { clamp } from '../../features/common';
 import { FLOATING_NOTE_LABELS,MAX_FLOATING_NOTE_COUNT,TEXT_FLOATING_NOTE_SIZES,deleteFloatingNoteSnapshot,fitImageFloatingNoteSize,floatingNoteStorageKey,makeFloatingNoteSnapshot,readFloatingNoteSnapshot,readFloatingNoteViewState,readImageAspect,readOpenFloatingNoteLabels,rememberOpenFloatingNoteLabel,writeOpenFloatingNoteLabels } from '../../features/floatingNotes';
+import { NoteImageSaveError, prepareFloatingNoteImage } from '../../features/floatingNoteImages';
 import { acquireTimedLocalLock,localLockKeyPart,releaseTimedLocalLock } from '../../features/localLock';
 import { BufferItem,FloatingNoteSnapshot,Folder } from '../../types';
 import type { ConfirmDialogState } from '../../types/dialogs';
@@ -264,31 +265,72 @@ export const applyFloatingNoteDestroyImpl = (ctx: Pick<appLifecycleActionContext
 
 };
 
-export const focusFloatingNoteImpl = async (ctx: Pick<appLifecycleActionContext, 'emitFloatingNoteUpdated' | 'refreshNoteManager' | 'showToast'>, label: string, snapshot?: FloatingNoteSnapshot | null) => {
-  const { emitFloatingNoteUpdated, refreshNoteManager, showToast } = ctx;
+const isStorageFull = (err: unknown) => err instanceof Error && err.name === 'QuotaExceededError';
+
+const noteErrorMessage = (err: unknown, fallback: string) => {
+  if (err instanceof NoteImageSaveError) return err.message;
+  if (isStorageFull(err)) return '便签存储空间不足，请在抽屉侧栏删除不需要的便签后重试。';
+  if (typeof err === 'string' && err.startsWith('桌面便签')) return err;
+  return fallback;
+};
+
+// Older versions persisted the full image in each snapshot. Reclaim that space
+// on demand without deleting saved notes or overwriting concurrent edits.
+const compactSavedImageNotes = async () => {
+  for (const label of readOpenFloatingNoteLabels()) {
+    const key = floatingNoteStorageKey(label);
+    const raw = localStorage.getItem(key);
+    const note = readFloatingNoteSnapshot(label);
+    if (!raw || note?.type !== 'image') continue;
     try {
-      const note = snapshot || readFloatingNoteSnapshot(label);
-      if (!note) {
-        showToast('这个便签内容已丢失');
-        refreshNoteManager();
-        return;
+      const next = await prepareFloatingNoteImage(note);
+      if (next !== note && localStorage.getItem(key) === raw) {
+        localStorage.setItem(key, JSON.stringify(next));
       }
+    } catch { /* A failed migration must leave the original intact. */ }
+  }
+};
 
-      const view = readFloatingNoteViewState(note.itemId);
-      rememberOpenFloatingNoteLabel(label);
-      await invoke('show_note_window', {
-        label,
-        width: Number((note as any).width ?? view.width ?? (note.type === 'text' ? TEXT_FLOATING_NOTE_SIZES.large.width : 360)),
-        height: Number((note as any).height ?? view.height ?? (note.type === 'text' ? TEXT_FLOATING_NOTE_SIZES.large.height : 340)),
-        topmost: !!note.topmost,
-      });
-      await emitFloatingNoteUpdated(label, note).catch(() => {});
-      refreshNoteManager();
-    } catch (err) {
-      console.error('显示便签失败:', err);
-      showToast('显示便签失败');
+type NoteWindowContext = Pick<appLifecycleActionContext, 'emitFloatingNoteUpdated' | 'refreshNoteManager' | 'showToast'>;
+
+const showSavedNote = async (ctx: NoteWindowContext, label: string, note: FloatingNoteSnapshot) => {
+  const view = readFloatingNoteViewState(note.itemId);
+  const key = floatingNoteStorageKey(label);
+  const previous = localStorage.getItem(key);
+  const prepared = await prepareFloatingNoteImage(note);
+  if (localStorage.getItem(key) !== previous) return null;
+  const serialized = JSON.stringify(prepared);
+  if (previous !== serialized) localStorage.setItem(key, serialized);
+  try {
+    rememberOpenFloatingNoteLabel(label);
+    await invoke('show_note_window', {
+      label,
+      width: Number(prepared.width ?? view.width ?? (note.type === 'text' ? TEXT_FLOATING_NOTE_SIZES.large.width : 360)),
+      height: Number(prepared.height ?? view.height ?? (note.type === 'text' ? TEXT_FLOATING_NOTE_SIZES.large.height : 340)),
+      topmost: !!prepared.topmost,
+    });
+  } catch (error) {
+    if (previous && previous !== serialized && localStorage.getItem(key) === serialized) localStorage.setItem(key, previous);
+    throw error;
+  }
+  await ctx.emitFloatingNoteUpdated(label, prepared).catch(() => {});
+  ctx.refreshNoteManager();
+  return { noteLabel: label, snapshot: prepared };
+};
+
+export const focusFloatingNoteImpl = async (ctx: NoteWindowContext, label: string, snapshot?: FloatingNoteSnapshot | null) => {
+  try {
+    const note = readFloatingNoteSnapshot(label) || snapshot;
+    if (!note) {
+      ctx.showToast('这个便签内容已丢失');
+      ctx.refreshNoteManager();
+      return;
     }
-
+    await showSavedNote(ctx, label, note);
+  } catch (err) {
+    console.error('显示便签失败:', err);
+    ctx.showToast(noteErrorMessage(err, '显示便签失败'));
+  }
 };
 
 export const closeFloatingNoteByLabelImpl = async (ctx: Pick<appLifecycleActionContext, 'pushDrawerUndoSnapshot' | 'refreshNoteManager' | 'showToast'>, label: string) => {
@@ -308,71 +350,93 @@ export const closeFloatingNoteByLabelImpl = async (ctx: Pick<appLifecycleActionC
 
 export const createFloatingNoteImpl = async (ctx: Pick<appLifecycleActionContext, 'FLOATING_NOTE_CREATE_LOCK_STORAGE_PREFIX' | 'emitFloatingNoteUpdated' | 'focusFloatingNote' | 'refreshNoteManager' | 'showToast'>, item: BufferItem, options: { topmost?: boolean; x?: number; y?: number; width?: number; height?: number; silent?: boolean } = {}) => {
   const { FLOATING_NOTE_CREATE_LOCK_STORAGE_PREFIX, emitFloatingNoteUpdated, focusFloatingNote, refreshNoteManager, showToast } = ctx;
-    let pendingNoteLabel = '';
+    let pending: { label: string; id: string } | undefined;
     const lockKey = `${FLOATING_NOTE_CREATE_LOCK_STORAGE_PREFIX}${localLockKeyPart(item.id || item.path || item.url || item.name || 'unknown')}`;
     const lockOwner = acquireTimedLocalLock(lockKey, 1600);
     if (!lockOwner) return null;
     try {
-      const existingEntry = readOpenFloatingNoteLabels()
+      const findSaved = () => readOpenFloatingNoteLabels()
         .map(label => ({ label, snapshot: readFloatingNoteSnapshot(label) }))
         .find(entry => entry.snapshot?.itemId === item.id);
-      if (existingEntry?.snapshot) {
-        await focusFloatingNote(existingEntry.label, existingEntry.snapshot);
-        return { noteLabel: existingEntry.label, snapshot: existingEntry.snapshot };
+      const existing = findSaved();
+      if (existing?.snapshot) {
+        if (item.type !== 'image') {
+          await focusFloatingNote(existing.label, existing.snapshot);
+          return { noteLabel: existing.label, snapshot: existing.snapshot };
+        }
+        const saved = existing.snapshot;
+        const source = item.path || item.url ? { path: item.path, url: item.url } : {};
+        return await showSavedNote(ctx, existing.label, {
+          ...saved, ...source, thumbnail: item.thumbnail || saved.thumbnail,
+          topmost: options.topmost ?? saved.topmost,
+        });
       }
 
-      const openLabels = readOpenFloatingNoteLabels();
-      const noteLabel = FLOATING_NOTE_LABELS.find(label => !openLabels.includes(label));
-      if (!noteLabel) {
-        showToast(`最多同时保存 ${MAX_FLOATING_NOTE_COUNT} 个桌面便签，请先在抽屉侧栏删除一个`);
-        return;
-      }
-      pendingNoteLabel = noteLabel;
-      const view = readFloatingNoteViewState(item.id);
-      const imageSize = item.type === 'image'
-        ? (options.width && options.height
-          ? { width: options.width, height: options.height }
-          : fitImageFloatingNoteSize(await readImageAspect(item)))
-        : null;
-      const defaultWidth = item.type === 'text'
-        ? TEXT_FLOATING_NOTE_SIZES.large.width
-        : (imageSize?.width || 360);
-      const defaultHeight = item.type === 'text'
-        ? TEXT_FLOATING_NOTE_SIZES.large.height
-        : (imageSize?.height || 340);
-      const snapshot = {
-        ...makeFloatingNoteSnapshot(item),
-        id: `${noteLabel}_${item.id}_${Date.now()}`,
-        zoom: item.type === 'image' ? 1 : Number(view.zoom ?? 1),
-        width: Number(options.width ?? (item.type === 'image' ? (view.width ?? defaultWidth) : (view.width ?? defaultWidth))),
-        height: Number(options.height ?? (item.type === 'image' ? (view.height ?? defaultHeight) : (view.height ?? defaultHeight))),
-        topmost: !!options.topmost,
+      const nextLabel = () => {
+        const labels = readOpenFloatingNoteLabels();
+        return FLOATING_NOTE_LABELS.find(label => !labels.includes(label));
       };
+      const atLimit = () => showToast(`最多同时保存 ${MAX_FLOATING_NOTE_COUNT} 个桌面便签，请先在抽屉侧栏删除一个`);
+      if (!nextLabel()) { atLimit(); return null; }
 
-      localStorage.setItem(floatingNoteStorageKey(noteLabel), JSON.stringify(snapshot));
-      rememberOpenFloatingNoteLabel(noteLabel);
+      const base = await prepareFloatingNoteImage(makeFloatingNoteSnapshot(item), 'new');
+      const view = readFloatingNoteViewState(item.id);
+      const size = item.type === 'image' && !(options.width && options.height)
+        ? fitImageFloatingNoteSize(await readImageAspect({ ...base, width: item.width, height: item.height }))
+        : item.type === 'text' ? TEXT_FLOATING_NOTE_SIZES.large : { width: 360, height: 340 };
 
-      void emitFloatingNoteUpdated(noteLabel, snapshot).catch(() => {});
+      // Allocate after all async work so parallel pins cannot overwrite a slot.
+      const reserve = () => {
+        if (findSaved()) return null;
+        const label = nextLabel();
+        if (!label) { atLimit(); return null; }
+        const snapshot = {
+          ...base,
+          id: [label, item.id, Date.now()].join('_'),
+          zoom: item.type === 'image' ? 1 : Number(view.zoom ?? 1),
+          width: Number(options.width ?? view.width ?? size.width),
+          height: Number(options.height ?? view.height ?? size.height),
+          topmost: !!options.topmost,
+        };
+        const key = floatingNoteStorageKey(label);
+        localStorage.setItem(key, JSON.stringify(snapshot));
+        try {
+          rememberOpenFloatingNoteLabel(label);
+        } catch (error) {
+          localStorage.removeItem(key);
+          throw error;
+        }
+        return { label, snapshot };
+      };
+      let reserved;
+      try {
+        reserved = reserve();
+      } catch (error) {
+        if (!isStorageFull(error)) throw error;
+        await compactSavedImageNotes();
+        reserved = reserve();
+      }
+      if (!reserved) return null;
+      const { label: noteLabel, snapshot } = reserved;
+      pending = { label: noteLabel, id: snapshot.id };
       await invoke('show_note_window', {
-        label: noteLabel,
-        width: snapshot.width,
-        height: snapshot.height,
-        x: options.x,
-        y: options.y,
-        topmost: options.topmost,
+        label: noteLabel, width: snapshot.width, height: snapshot.height,
+        x: options.x, y: options.y, topmost: snapshot.topmost,
       });
+      if (readFloatingNoteSnapshot(noteLabel)?.id !== snapshot.id) return null;
+      pending = undefined;
       await emitFloatingNoteUpdated(noteLabel, snapshot).catch(() => {});
       refreshNoteManager();
       if (!options.silent) showToast('已打开桌面便签');
-      return { noteLabel, snapshot: snapshot as FloatingNoteSnapshot };
+      return { noteLabel, snapshot };
     } catch (err) {
       console.error('打开桌面便签失败:', err);
-      if (pendingNoteLabel) {
-        deleteFloatingNoteSnapshot(pendingNoteLabel);
-        await invoke('hide_note_window', { label: pendingNoteLabel }).catch(() => {});
+      if (pending && readFloatingNoteSnapshot(pending.label)?.id === pending.id) {
+        deleteFloatingNoteSnapshot(pending.label);
+        await invoke('hide_note_window', { label: pending.label }).catch(() => {});
       }
       refreshNoteManager();
-      showToast('打开桌面便签失败');
+      showToast(noteErrorMessage(err, '打开桌面便签失败'));
       return null;
     } finally {
       window.setTimeout(() => {

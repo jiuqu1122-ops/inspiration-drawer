@@ -7,7 +7,6 @@ import {
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
-import { convertFileSrc } from '@tauri-apps/api/core';
 import { listen, emitTo } from '@tauri-apps/api/event';
 
 import { Folder, FloatingNoteSnapshot, FloatingNoteScheduleItem } from '../types';
@@ -45,7 +44,7 @@ import {
   readCachedFolders,
   readFloatingNoteSnapshot,
   readFloatingNoteViewState,
-  rememberOpenFloatingNoteLabel,
+  getImageNoteSources,
   resolveTextFloatingNoteSizeMode,
   writeFloatingNoteViewState,
   type TextFloatingNoteColorId,
@@ -66,7 +65,15 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
   const initialNote = readFloatingNoteSnapshot(noteLabel);
   const [note, setNote] = useState<FloatingNoteSnapshot | null>(() => initialNote);
   const [text, setText] = useState(() => initialNote?.content || '');
-  const [topmost, setTopmost] = useState(() => !!initialNote?.topmost);
+  const topmost = !!note?.topmost;
+  const [pinError, setPinError] = useState('');
+  const [failedImageSources, setFailedImageSources] = useState<string[]>([]);
+  useEffect(() => { setFailedImageSources([]); }, [note?.id, note?.path, note?.url, note?.thumbnail]);
+  useEffect(() => {
+    if (!pinError) return;
+    const timer = setTimeout(() => setPinError(''), 3500);
+    return () => clearTimeout(timer);
+  }, [pinError]);
   const [zoom, setZoom] = useState(() => {
     const view = readFloatingNoteViewState(initialNote?.itemId);
     return clamp(Number((initialNote as any)?.zoom ?? view.zoom ?? 1), 0.45, 3);
@@ -183,7 +190,7 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
     setIsEditingNoteTitle(false);
     setShowTextNoteColorPicker(false);
     setNoteTitleDraft(note?.name || '');
-    setTopmost(!!note?.topmost);
+    setPinError('');
     setScheduleTagDraft(getFolderTagIds(note?.folderId, note?.tagIds)[0] || '');
     setScheduleDatePicker(null);
     setIsScheduleComposerActive(false);
@@ -258,17 +265,14 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
     listen('floating-note-updated', (event: any) => {
       const payload = event.payload as FloatingNoteSnapshot;
       if ((payload as any)?.targetLabel && (payload as any).targetLabel !== noteLabel) return;
-      if (payload && payload.itemId) {
-        const isSameSource = noteRef.current?.itemId === payload.itemId;
-        setNote(payload);
-        setText(payload.content || '');
-        setNoteTitleDraft(payload.name || '');
-        if (!isSameSource) setZoom(1);
-        localStorage.setItem(noteStorageKey, JSON.stringify(payload));
-        rememberOpenFloatingNoteLabel(noteLabel);
-      } else {
-        syncFromStorage();
-      }
+      // The drawer commits the snapshot before sending this notification.
+      // A late event must not recreate a deleted note or overwrite a reused slot.
+      const saved = readFloatingNoteSnapshot(noteLabel);
+      if (payload?.id && saved?.id !== payload.id) return;
+      if (saved?.itemId !== noteRef.current?.itemId) setZoom(1);
+      setNote(saved);
+      setText(saved?.content || '');
+      setNoteTitleDraft(saved?.name || '');
     }).then((fn) => { unlistenNote = fn; }).catch(() => {});
 
     listen('floating-note-source-updated', (event: any) => {
@@ -333,10 +337,21 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
   };
 
   const toggleTopmost = async () => {
+    const id = noteRef.current?.id;
     const next = !topmost;
-    setTopmost(next);
-    persistFloatingNotePatch({ topmost: next });
-    await invoke('set_topmost', { topmost: next }).catch(() => {});
+    try {
+      await invoke('set_topmost', { topmost: next });
+    } catch {
+      if (id === noteRef.current?.id) setPinError('窗口置顶状态更新失败，请重试');
+      return;
+    }
+    if (id !== noteRef.current?.id) return;
+    try {
+      persistFloatingNotePatch({ topmost: next });
+      setPinError('');
+    } catch {
+      setPinError('窗口已更新，未能保存置顶设置');
+    }
   };
 
   const openDrawerFromNote = async () => {
@@ -1213,7 +1228,9 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
     if (usePointerEvents) window.addEventListener('pointercancel', handleUp, true);
   };
 
-  const imageSrc = note?.url || (note?.path ? convertFileSrc(note.path) : '');
+  const imageSrc = note?.type === 'image'
+    ? getImageNoteSources(note).find(src => !failedImageSources.includes(src))
+    : undefined;
   const displayName = note?.name || note?.content || '桌面便签';
   const zoomTitle = note?.type === 'image'
     ? '滚轮缩放便签'
@@ -1362,6 +1379,9 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
       title={zoomTitle}
     >
       <div className="relative h-full w-full overflow-hidden rounded-[inherit]">
+        {pinError && (
+          <div role="status" className="pointer-events-none absolute inset-x-2 bottom-2 z-50 rounded bg-black/80 p-2 text-center text-xs text-white">{pinError}</div>
+        )}
         {note && !isTextNoteMedium && (
           <div className="absolute right-3 top-3 z-40 flex gap-1.5">
             {note?.type === 'text' && (
@@ -1483,15 +1503,20 @@ export function FloatingNoteHost({ getStoredDrawerSize }: FloatingNoteHostProps)
           <div className="flex h-full w-full items-center justify-center overflow-hidden bg-stone-950">
             {imageSrc ? (
               <img
+                key={imageSrc}
                 src={imageSrc}
-                loading="lazy"
+                onError={() => setFailedImageSources(previous => [...previous, imageSrc])}
+                loading="eager"
                 decoding="async"
                 className="h-full w-full object-contain pointer-events-none select-none"
                 draggable={false}
                 alt={displayName}
               />
             ) : (
-              <ImageIcon className="h-10 w-10 text-stone-600" />
+              <div role="status" className="flex flex-col items-center gap-2 px-3 text-center text-xs text-stone-300">
+                <ImageIcon className="h-8 w-8 text-stone-400" />
+                图片无法加载，请检查原文件或网络
+              </div>
             )}
           </div>
         ) : note.type === 'text' ? (

@@ -172,9 +172,15 @@ const makeFloatingNoteSnapshot = (item: BufferItem): FloatingNoteSnapshot => ({
   updatedAt: Date.now(),
 } as FloatingNoteSnapshot);
 
-const getImageNoteSource = (item: Pick<BufferItem, 'url' | 'thumbnail' | 'path'>) => (
-  item.url || item.thumbnail || (item.path ? convertFileSrc(item.path) : '')
-);
+type NoteImage = Pick<BufferItem, 'url' | 'path' | 'thumbnail'>;
+
+const getImageNoteSources = (item: NoteImage) => {
+  const path = item.path?.trim();
+  const local = !path ? '' : /^(?:data:|https?:|blob:|asset:)/i.test(path) ? path : convertFileSrc(path);
+  return [...new Set([local, item.url?.trim() || '', item.thumbnail?.trim() || ''].filter(Boolean))];
+};
+
+const getImageNoteSource = (item: NoteImage) => getImageNoteSources(item)[0] || '';
 
 const fitImageFloatingNoteSize = (aspect: number) => {
   const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
@@ -196,26 +202,28 @@ const fitImageFloatingNoteSize = (aspect: number) => {
   };
 };
 
-const readImageAspect = (item: Pick<BufferItem, 'url' | 'thumbnail' | 'path' | 'type'>) => new Promise<number>((resolve) => {
-  if (item.type !== 'image') {
-    resolve(1);
-    return;
-  }
+const readImageAspect = (item: NoteImage & Pick<BufferItem, 'type' | 'width' | 'height'>) => new Promise<number>((resolve) => {
+  if (item.type !== 'image') return resolve(1);
+  if (item.width && item.height && item.width > 0 && item.height > 0) return resolve(item.width / item.height);
+  const sources = getImageNoteSources(item);
+  if (!sources.length) return resolve(1);
 
-  const src = getImageNoteSource(item);
-  if (!src) {
-    resolve(1);
-    return;
-  }
-
+  // Image sizing is optional. A stalled network request must not prevent opening the window.
   const img = new Image();
-  img.onload = () => {
-    const width = img.naturalWidth || img.width || 1;
-    const height = img.naturalHeight || img.height || 1;
-    resolve(width / height);
+  const finish = (aspect: number) => {
+    clearTimeout(timer);
+    img.onload = img.onerror = null;
+    resolve(aspect);
   };
-  img.onerror = () => resolve(1);
-  img.src = src;
+  const timer = setTimeout(() => finish(1), 1200);
+  img.onload = () => finish((img.naturalWidth || img.width || 1) / (img.naturalHeight || img.height || 1));
+  const tryNext = () => {
+    const src = sources.shift();
+    if (src) img.src = src;
+    else finish(1);
+  };
+  img.onerror = tryNext;
+  tryNext();
 });
 
 const readFloatingNoteSnapshot = (label = 'note_1'): FloatingNoteSnapshot | null => {
@@ -256,6 +264,7 @@ export {
   getFolderTagIds,
   makeFloatingNoteSnapshot,
   getImageNoteSource,
+  getImageNoteSources,
   fitImageFloatingNoteSize,
   readImageAspect,
   readFloatingNoteSnapshot,
