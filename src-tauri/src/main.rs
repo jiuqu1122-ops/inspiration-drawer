@@ -16443,6 +16443,7 @@ fn main() {
             agent::agent_openai_chat,
             agent::desktop_harness::desktop_harness_chat,
             agent::desktop_harness::dsh_turn::desktop_dsh_turn,
+            agent::desktop_harness::dsh_turn::resume::desktop_dsh_resume_candidate,
             agent::desktop_harness::dsh_turn::desktop_dsh_steer,
             agent::desktop_harness::dsh_turn::verification::desktop_runtime_verification_scope,
             agent::desktop_harness::dsh_turn::verification::desktop_runtime_verify_artifact,
@@ -16643,6 +16644,9 @@ fn main() {
             let is_rhino_beta = app.config().identifier == "com.inspirationdrawer.rhino.beta";
             renderer_diagnostics::init(app.handle());
             update_cache::cleanup_update_cache_on_startup(app.handle());
+            if !is_rhino_beta {
+                agent::desktop_harness::dsh_turn::resume::initialize(app.handle());
+            }
             POST_INSTALL_LAUNCH_PENDING.store(!is_rhino_beta && take_post_install_launch_marker(), Ordering::Release);
             set_startup_close_lock(16_000);
 

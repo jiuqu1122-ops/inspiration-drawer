@@ -44,6 +44,33 @@ test('fixed Rhino decoder reads actual geometry and reports a content revision w
   assert.equal(rejected.code, 1); assert.equal(rejected.value.readbackVerified, false);
 });
 
+test('3DM readback reopens two bicubic NURBS surfaces from a workspace delivery', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'runtime-nurbs-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rhino = await rhino3dm();
+  const document = new rhino.File3dm();
+  for (const offset of [0, 12]) {
+    const surface = rhino.NurbsSurface.create(3, true, 4, 4, 4, 4);
+    surface.knotsU().createUniformKnots(1);
+    surface.knotsV().createUniformKnots(1);
+    const points = surface.points();
+    for (let u = 0; u < 4; u++) for (let v = 0; v < 4; v++) points.set(u, v, [u, v, offset + u * v * 0.05, 1]);
+    assert.equal(surface.isValid, true);
+    document.objects().addSurface(surface, null);
+    surface.delete();
+  }
+  const bytes = Buffer.from(document.toByteArray());
+  document.destroy();
+  const path = join(directory, '双曲面.3dm');
+  await writeFile(path, bytes);
+  const { code, value } = await probe({ kind: 'rhino', path });
+  assert.equal(code, 0);
+  assert.equal(value.readbackVerified, true);
+  assert.equal(value.geometryValid, true);
+  assert.equal(value.objectCount, 2);
+  assert.equal(value.observedRevision, createHash('sha256').update(bytes).digest('hex'));
+});
+
 test('malformed input never emits file names, secrets or invented successful checks', async () => {
   const result = await probe({ kind: 'rhino', path: 'private-secret-path', authorization: 'private-token' });
   assert.equal(result.code, 1); assert.equal(result.value.ok, false);

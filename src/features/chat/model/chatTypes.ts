@@ -203,6 +203,9 @@ export { isDocumentPreview } from '../tools/dshObservationLimits';
 export const fileCardKey = (file: ChatGeneratedFile) =>
   JSON.stringify([file.id, file.path, file.modelId, file.revision]);
 
+const generatedMediaTools = new Set(['generate_image', 'generate_image_variants', 'edit_image', 'generate_video', 'batch_image_operation']);
+export const isGeneratedMediaTool = (name: string) => generatedMediaTools.has(name);
+
 export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGeneratedMedia[] => {
   // Check the purpose before reading any historical media/outputs/results mirrors.
   // Model posters still travel on the file receipt through previewPath.

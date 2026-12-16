@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, State};
 
@@ -526,8 +525,55 @@ fn wallet_task_payload_without_tool_choice(payload: &Value) -> Option<Value> {
     Some(Value::Object(legacy_payload))
 }
 
-fn wallet_poll_backoff_seconds(consecutive_errors: u32) -> u64 {
-    2_u64.saturating_pow(consecutive_errors.min(5)).min(30)
+fn wallet_reconnect_progress(app: &tauri::AppHandle, request_id: &str, attempt: u32) {
+    let _ = app.emit("agent-openai-stream", json!({
+        "requestId": request_id, "kind": "status", "status": "running",
+        "stage": "reconnecting", "retryAttempt": attempt,
+    }));
+}
+
+async fn wait_for_wallet_reconnect(
+    app: &tauri::AppHandle,
+    request_id: &str,
+    backoff: &mut chat_reconnect::Backoff,
+    offline: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), WalletTaskPollError> {
+    let delay = backoff.next(offline, chat_reconnect::INITIAL_DELAY).ok_or_else(|| {
+        WalletTaskPollError::recoverable("后台任务多次未返回有效响应，已保留原任务供后续接管")
+    })?;
+    wallet_reconnect_progress(app, request_id, backoff.attempt);
+    // The caller re-enters its explicit cancellation branch after interruption.
+    chat_reconnect::until_cancelled(tokio::time::sleep(delay), cancelled).await;
+    Ok(())
+}
+
+// A long outage may outlive the token. Keep the original identity checks on
+// each refreshed credential, and never interpret an auth failure as offline.
+async fn wallet_reconnect_token(
+    app: &tauri::AppHandle,
+    request_id: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<String, String> {
+    use crate::commands::license::{cloud_access_token, CloudTransportErrorCategory as Category};
+    let mut backoff = chat_reconnect::Backoff::default();
+    loop {
+        let result = chat_reconnect::until_cancelled(cloud_access_token(app), cancelled)
+            .await.ok_or("Agent 请求已取消")?;
+        match result {
+            Err(error) if error.starts_with("cloud_unavailable:") => {
+                let offline = [Category::Dns, Category::Connect, Category::Timeout,
+                    Category::ConnectionClosed, Category::ConnectionReset]
+                    .iter().any(|cause| error.contains(cause.label()));
+                let Some(delay) = backoff.next(offline, chat_reconnect::INITIAL_DELAY) else {
+                    return Err(error);
+                };
+                wallet_reconnect_progress(app, request_id, backoff.attempt);
+                chat_reconnect::until_cancelled(tokio::time::sleep(delay), cancelled).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn wallet_task_is_terminal(status: &str) -> bool {
@@ -726,22 +772,22 @@ async fn submit_wallet_task(
         body["protocolVersion"] = json!(2);
     }
     let endpoint = "https://api.unmind.art/v1/ai/tasks";
-    let sent = send_wallet_task_submission(
+    let send = send_wallet_task_submission(
         clients,
         endpoint,
         access_token,
         &body,
         Duration::from_secs(WALLET_TASK_SUBMISSION_TIMEOUT_SECS),
-    )
-    .await;
+    );
+    let sent = if chat {
+        chat_reconnect::until_cancelled(send, &cancelled).await
+            .unwrap_or_else(|| Err("Agent 请求已取消".into()))
+    } else {
+        send.await
+    };
     let client = clients.primary();
     let direct_client = clients.direct();
-    let progress = |attempt| {
-        let _ = app_handle.emit("agent-openai-stream", json!({
-            "requestId": event_request_id, "kind": "status", "status": "running",
-            "stage": "reconnecting", "retryAttempt": attempt, "retryLimit": chat_reconnect::LIMIT,
-        }));
-    };
+    let progress = |attempt| wallet_reconnect_progress(app_handle, event_request_id, attempt);
     let recover = |used_direct| {
         chat_reconnect::recover(
             client,
@@ -749,10 +795,11 @@ async fn submit_wallet_task(
             used_direct,
             endpoint,
             access_token,
+            || wallet_reconnect_token(app_handle, event_request_id, &cancelled),
             &body,
             &cancelled,
             progress,
-            Duration::from_millis(500),
+            chat_reconnect::INITIAL_DELAY,
         )
     };
     let (response, used_direct) = match sent {
@@ -770,7 +817,16 @@ async fn submit_wallet_task(
     if chat && (status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error()) {
         return recover(used_direct).await;
     }
-    let mut value = match response.json::<Value>().await {
+    let read = response.json::<Value>();
+    let content = if chat {
+        match chat_reconnect::until_cancelled(read, &cancelled).await {
+            Some(value) => value,
+            None => return recover(used_direct).await,
+        }
+    } else {
+        read.await
+    };
+    let mut value = match content {
         Ok(value) => value,
         Err(error) => {
             crate::commands::license::observe_cloud_response_failure(
@@ -807,20 +863,19 @@ async fn submit_wallet_task(
             .timeout(Duration::from_secs(WALLET_TASK_SUBMISSION_TIMEOUT_SECS))
             .bearer_auth(access_token)
             .json(&legacy_body)
-            .send()
-            .await;
-        let retry = match retry {
-            Ok(response) => response,
-            Err(_) => return recover(used_direct).await,
+            .send();
+        let retry = match chat_reconnect::until_cancelled(retry, &cancelled).await {
+            Some(Ok(response)) => response,
+            _ => return recover(used_direct).await,
         };
         status = retry.status();
         if status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
             return recover(used_direct).await;
         }
-        value = retry
-            .json::<Value>()
-            .await
-            .map_err(|_| "旧版后台任务响应无法确认；请接管原任务，勿重复提交".to_string())?;
+        value = match chat_reconnect::until_cancelled(retry.json::<Value>(), &cancelled).await {
+            Some(Ok(value)) => value,
+            _ => return recover(used_direct).await,
+        };
     }
     if !clients.native_canvas_text(&body)
         && wallet_task_submission_allows_legacy_tool_choice_retry(
@@ -889,7 +944,7 @@ async fn poll_wallet_task(
     // Non-DSH inspiration analysis has no SDK retry-proof destination. Chat,
     // including legacy SSE fallback, must use the recovery-aware entry below.
     poll_wallet_task_with_recovery(app_handle,client,direct_client,use_direct,access_token,request_id,
-        submission,cancellations,expected_account_key,&mut task_reconcile::Budget::default(),None).await
+        submission,cancellations,expected_account_key,&mut task_reconcile::Budget::default(),None,false).await
 }
 
 fn record_original_task_reconciliation(slot: Option<&OriginalTaskReconciliationSlot>,
@@ -920,137 +975,120 @@ async fn reconcile_original_wallet_task(
         }));},task_reconcile::Policy::default()).await
 }
 
+// A dropped connection never reaches DELETE. A user's explicit stop gets a
+// short chance to receive a late settlement, even during an extended outage.
+async fn cancel_wallet_task(
+    route: &reqwest::Client,
+    task_url: &str,
+    token: &str,
+    task_id: &str,
+    request_id: &str,
+) -> Result<Value, WalletTaskPollError> {
+    let response = route.delete(task_url)
+        .timeout(chat_reconnect::STOP_GRACE)
+        .bearer_auth(token)
+        .send()
+        .await;
+    if let Ok(response) = response {
+        if response.status().is_success() {
+            if let Ok(snapshot) = response.json::<Value>().await {
+                if snapshot["taskId"].as_str() == Some(task_id)
+                    && snapshot["requestId"].as_str() == Some(request_id)
+                {
+                    if snapshot["status"] == "succeeded" {
+                        if let Some(result) = snapshot.get("result").filter(|value| !value.is_null()) {
+                            return Ok(result.clone());
+                        }
+                    } else if wallet_task_is_terminal(snapshot["status"].as_str().unwrap_or("")) {
+                        return Err(WalletTaskPollError::terminal("Agent 请求已取消"));
+                    }
+                }
+            }
+        }
+    }
+    Err(WalletTaskPollError::recoverable("取消结果尚未确认，保留原任务供后续对账"))
+}
+
 async fn poll_wallet_task_with_recovery(
     app_handle: &tauri::AppHandle, client: &reqwest::Client, direct_client: Option<&reqwest::Client>,
     mut use_direct: bool, access_token: &str, request_id: &str, submission: WalletTaskSubmission,
     cancellations: &Arc<Mutex<HashSet<String>>>, expected_account_key: Option<&str>,
     recovery_budget: &mut task_reconcile::Budget, reconciliation: Option<&OriginalTaskReconciliationSlot>,
+    chat: bool,
 ) -> Result<Value, WalletTaskPollError> {
     let started_at = Instant::now();
-    let mut consecutive_errors = 0_u32;
+    let mut backoff = chat_reconnect::Backoff::default();
     let mut poll_count = 0_u32;
     let task_id = submission.task_id;
-    let _ = app_handle.emit(
-        "agent-openai-stream",
-        json!({
-            "requestId": request_id,
-            "kind": "status",
-            "taskId": task_id,
-            "status": submission.status,
-            "stage": "queued",
-            "progress": 0,
-        }),
-    );
+    let task_url = format!("https://api.unmind.art/v1/ai/tasks/{task_id}");
+    let cancelled = || openai_request_cancelled(cancellations, request_id);
+    let mut token = access_token.to_owned();
+    if !chat {
+        let _ = app_handle.emit("agent-openai-stream", json!({
+            "requestId": request_id, "kind": "status", "taskId": task_id,
+            "status": submission.status, "stage": "queued", "progress": 0,
+        }));
+    }
 
     loop {
-        if openai_request_cancelled(cancellations, request_id) {
-            let active_client = if use_direct {
-                direct_client.unwrap_or(client)
-            } else {
-                client
-            };
-            let _ = active_client
-                .delete(format!("https://api.unmind.art/v1/ai/tasks/{task_id}"))
-                .timeout(Duration::from_secs(15))
-                .bearer_auth(access_token)
-                .send()
-                .await;
-            return Err(WalletTaskPollError::terminal("Agent 请求已取消"));
+        let active_client = if use_direct { direct_client.unwrap_or(client) } else { client };
+        if cancelled() {
+            return cancel_wallet_task(active_client, &task_url, &token, &task_id, request_id).await;
         }
-        if started_at.elapsed() > Duration::from_secs(12 * 60) {
+        if !chat && started_at.elapsed() > Duration::from_secs(12 * 60) {
             return Err(WalletTaskPollError::recoverable(
                 "后台任务查询超时，任务可能仍在服务器运行；再次请求会继续接管原任务",
             ));
         }
-
-        tokio_sleep(Duration::from_secs(2)).await;
-        poll_count += 1;
-        // A task may outlive the token used for submission. Resolve the current
-        // token before each existing GET, without replaying the task POST.
-        let poll_access_token = crate::commands::license::cloud_access_token(app_handle)
-            .await
-            .map_err(|error| {
-                WalletTaskPollError::recoverable(format!(
-                    "后台任务登录状态无法更新：{error}；原任务可能仍在运行"
-                ))
-            })?;
-        validate_wallet_token_account_key(&poll_access_token, expected_account_key)
+        // Read a final or resumed chat snapshot immediately. Subsequent reads
+        // follow the regular poll interval unless we already waited for retry.
+        if (!chat || poll_count > 0) && backoff.attempt == 0 {
+            if chat_reconnect::until_cancelled(tokio::time::sleep(Duration::from_secs(2)), &cancelled).await.is_none() {
+                continue;
+            }
+        }
+        poll_count = poll_count.saturating_add(1);
+        let refreshed = if chat {
+            wallet_reconnect_token(app_handle, request_id, &cancelled).await
+        } else {
+            crate::commands::license::cloud_access_token(app_handle).await
+        };
+        if cancelled() {
+            continue;
+        }
+        let refreshed = refreshed.map_err(|error| WalletTaskPollError::recoverable(format!(
+            "后台任务登录状态无法更新：{error}；原任务可能仍在运行"
+        )))?;
+        validate_wallet_token_account_key(&refreshed, expected_account_key)
             .map_err(WalletTaskPollError::recoverable)?;
-        if !crate::commands::license::cloud_tokens_same_account(access_token, &poll_access_token) {
+        if !crate::commands::license::cloud_tokens_same_account(access_token, &refreshed) {
             return Err(WalletTaskPollError::recoverable(
                 "当前账号已切换；原任务仍属于原账号，请切回后接管",
             ));
         }
-        let active_client = if use_direct {
-            direct_client.unwrap_or(client)
-        } else {
-            client
-        };
-        let response = active_client
-            .get(format!("https://api.unmind.art/v1/ai/tasks/{task_id}"))
-            .timeout(Duration::from_secs(15))
-            .bearer_auth(&poll_access_token)
-            .send()
-            .await;
-        let response = match response {
-            Ok(value) => Ok(value),
-            Err(primary_error)
-                if !use_direct && primary_error.is_connect() && direct_client.is_some() =>
-            {
-                let primary_detail = crate::describe_reqwest_error(&primary_error);
-                let direct_client = direct_client.expect("direct client checked above");
-                match direct_client
-                    .get(format!("https://api.unmind.art/v1/ai/tasks/{task_id}"))
-                    .timeout(Duration::from_secs(15))
-                    .bearer_auth(&poll_access_token)
-                    .send()
-                    .await
-                {
-                    Ok(value) => {
-                        use_direct = true;
-                        Ok(value)
-                    }
-                    Err(direct_error) => Err(format!(
-                        "自动代理线路 {primary_detail}；直连重试 {}",
-                        crate::describe_reqwest_error(&direct_error)
-                    )),
+        token = refreshed;
+
+        let request = active_client.get(&task_url)
+            .timeout(chat_reconnect::HANDSHAKE)
+            .bearer_auth(&token)
+            .send();
+        let response = match chat_reconnect::until_cancelled(request, &cancelled).await {
+            None => continue,
+            Some(Ok(response)) => response,
+            Some(Err(error)) => {
+                if !chat_reconnect::disconnected(&error) {
+                    return Err(WalletTaskPollError::recoverable("查询原任务连接失败，请检查连接设置"));
                 }
-            }
-            Err(error) => Err(crate::describe_reqwest_error(&error)),
-        };
-        let response = match response {
-            Ok(value) => value,
-            Err(error_detail) => {
-                consecutive_errors += 1;
-                let delay = wallet_poll_backoff_seconds(consecutive_errors);
-                let _ = app_handle.emit(
-                    "agent-openai-stream",
-                    json!({
-                        "requestId": request_id,
-                        "kind": "status",
-                        "taskId": task_id,
-                        "status": "running",
-                        "stage": "reconnecting",
-                        "retryAttempt": consecutive_errors,
-                        "progress": 0,
-                        "pollCount": poll_count,
-                    }),
-                );
-                if started_at.elapsed() > Duration::from_secs(12 * 60) {
-                    return Err(WalletTaskPollError::recoverable(format!(
-                        "后台任务查询持续失败：{error_detail}；再次请求会继续接管原任务"
-                    )));
+                if direct_client.is_some() {
+                    use_direct = !use_direct;
                 }
-                tokio_sleep(Duration::from_secs(delay)).await;
+                wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, true, &cancelled).await?;
                 continue;
             }
         };
         let http_status = response.status();
         crate::commands::license::observe_cloud_auth_rejection(
-            app_handle,
-            &poll_access_token,
-            http_status,
-            "task_status",
+            app_handle, &token, http_status, "task_status",
         );
         if http_status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(WalletTaskPollError::recoverable(
@@ -1058,106 +1096,53 @@ async fn poll_wallet_task_with_recovery(
             ));
         }
         if wallet_poll_status_is_retryable(http_status) {
-            consecutive_errors += 1;
-            let delay = wallet_poll_backoff_seconds(consecutive_errors);
-            let _ = app_handle.emit(
-                "agent-openai-stream",
-                json!({
-                    "requestId": request_id,
-                    "kind": "status",
-                    "taskId": task_id,
-                    "status": "running",
-                    "stage": "reconnecting",
-                    "retryAttempt": consecutive_errors,
-                    "progress": 0,
-                    "pollCount": poll_count,
-                }),
-            );
-            tokio_sleep(Duration::from_secs(delay)).await;
+            wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
             continue;
         }
-        let value = match response.json::<Value>().await {
-            Ok(value) => value,
-            Err(error) if http_status.is_success() => {
+        let value = match chat_reconnect::until_cancelled(response.json::<Value>(), &cancelled).await {
+            None => continue,
+            Some(Ok(value)) => value,
+            Some(Err(error)) => {
                 crate::commands::license::observe_cloud_response_failure(
-                    app_handle,
-                    http_status,
-                    "task_status",
-                    &error,
+                    app_handle, http_status, "task_status", &error,
                 );
-                consecutive_errors += 1;
-                let delay = wallet_poll_backoff_seconds(consecutive_errors);
-                let _ = app_handle.emit(
-                    "agent-openai-stream",
-                    json!({
-                        "requestId": request_id,
-                        "kind": "status",
-                        "taskId": task_id,
-                        "status": "running",
-                        "stage": "reconnecting",
-                        "retryAttempt": consecutive_errors,
-                        "progress": 0,
-                        "pollCount": poll_count,
-                        "detail": format!("任务状态响应暂时无法解析：{error}"),
-                    }),
-                );
-                tokio_sleep(Duration::from_secs(delay)).await;
-                continue;
-            }
-            Err(error) => {
-                crate::commands::license::observe_cloud_response_failure(
-                    app_handle,
-                    http_status,
-                    "task_status",
-                    &error,
-                );
+                if http_status.is_success() {
+                    wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
+                    continue;
+                }
                 json!({ "message": format!("响应无法解析：{error}") })
             }
         };
         if !http_status.is_success() {
-            return Err(WalletTaskPollError::terminal(format!(
-                "查询后台任务 HTTP {http_status}：{}",
-                wallet_task_error(&value, "服务暂不可用")
-            )));
+            let message = format!("查询后台任务 HTTP {http_status}：{}",
+                wallet_task_error(&value, "服务暂不可用"));
+            return Err(if chat { WalletTaskPollError::recoverable(message) }
+                       else { WalletTaskPollError::terminal(message) });
         }
-        let mut task: WalletTaskStatus = match serde_json::from_value(value) {
-            Ok(task) => task,
-            Err(error) => {
-                consecutive_errors += 1;
-                let delay = wallet_poll_backoff_seconds(consecutive_errors);
-                let _ = app_handle.emit(
-                    "agent-openai-stream",
-                    json!({
-                        "requestId": request_id,
-                        "kind": "status",
-                        "taskId": task_id,
-                        "status": "running",
-                        "stage": "reconnecting",
-                        "retryAttempt": consecutive_errors,
-                        "progress": 0,
-                        "pollCount": poll_count,
-                        "detail": format!("后台任务状态格式暂时无效：{error}"),
-                    }),
-                );
-                tokio_sleep(Duration::from_secs(delay)).await;
+        let mut task = match serde_json::from_value::<WalletTaskStatus>(value) {
+            Ok(task) if wallet_task_is_terminal(&task.status)
+                || matches!(task.status.as_str(), "queued" | "running") => task,
+            _ => {
+                wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
                 continue;
             }
         };
-        if task.task_id != task_id
-            || task
-                .request_id
-                .as_deref()
-                .is_some_and(|actual| actual != request_id)
+        if task.task_id != task_id || (chat && task.request_id.is_none())
+            || task.request_id.as_deref().is_some_and(|actual| actual != request_id)
         {
             return Err(WalletTaskPollError::recoverable(
                 "后台回执与原任务不匹配，已保留原任务供后续接管",
             ));
         }
+        if chat && task.status == "succeeded" && task.result.is_none() {
+            wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
+            continue;
+        }
         if task_reconcile::unknown(&task) {
             task=reconcile_original_wallet_task(app_handle,active_client,access_token,request_id,&task_id,
                 cancellations,expected_account_key,recovery_budget,reconciliation).await?;
         }
-        consecutive_errors = 0;
+        backoff = chat_reconnect::Backoff::default();
         let _ = app_handle.emit(
             "agent-openai-stream",
             json!({
@@ -1212,14 +1197,22 @@ async fn stream_wallet_task(
     let task_id = submission.task_id.clone();
     let task_url = format!("https://api.unmind.art/v1/ai/tasks/{task_id}");
     let mut cursor = task_events::EventCursor::new(&task_id);
-    let started = Instant::now();
-    let mut retries = 0_u32;
-    let mut completion_seen = false;
-    let mut recovery_budget=task_reconcile::Budget::default();
+    let cancelled = || openai_request_cancelled(cancellations, request_id);
+    let mut backoff = chat_reconnect::Backoff::default();
+    let mut recovery_budget = task_reconcile::Budget::default();
+    let mut token = access_token.to_owned();
+    let events_url = format!("{task_url}/events");
     loop {
-        let token = crate::commands::license::cloud_access_token(app_handle)
-            .await
-            .map_err(WalletTaskPollError::recoverable)?;
+        let route = if use_direct { direct_client.unwrap_or(client) } else { client };
+        if cancelled() {
+            return cancel_wallet_task(route, &task_url, &token, &task_id, request_id).await
+                .map(|value| (value, cursor.last_event_id().is_some()));
+        }
+        let refreshed = wallet_reconnect_token(app_handle, request_id, &cancelled).await;
+        if cancelled() {
+            continue;
+        }
+        token = refreshed.map_err(WalletTaskPollError::recoverable)?;
         validate_wallet_token_account_key(&token, expected_account_key)
             .map_err(WalletTaskPollError::recoverable)?;
         if !crate::commands::license::cloud_tokens_same_account(access_token, &token) {
@@ -1227,224 +1220,162 @@ async fn stream_wallet_task(
                 "当前账号已切换，请切回原账号接管任务",
             ));
         }
-        let route = if use_direct {
-            direct_client.unwrap_or(client)
-        } else {
-            client
-        };
-        if openai_request_cancelled(cancellations, request_id) {
-            // Only an explicit cancellation reaches DELETE. A dropped SSE socket never does.
-            let cancelled = route
-                .delete(&task_url)
-                .timeout(Duration::from_secs(15))
-                .bearer_auth(&token)
-                .send()
-                .await;
-            if let Ok(response) = cancelled {
-                if response.status().is_success() {
-                    if let Ok(snapshot) = response.json::<Value>().await {
-                        if snapshot["taskId"].as_str() == Some(&task_id)
-                            && snapshot["requestId"].as_str() == Some(request_id)
-                        {
-                            // Settlement may have won the database lock before DELETE. Preserve its receipt.
-                            if snapshot["status"] == "succeeded" {
-                                if let Some(result) =
-                                    snapshot.get("result").filter(|value| !value.is_null())
-                                {
-                                    return Ok((result.clone(), cursor.last_event_id().is_some()));
-                                }
-                            } else if wallet_task_is_terminal(
-                                snapshot["status"].as_str().unwrap_or(""),
-                            ) {
-                                return Err(WalletTaskPollError::terminal("Agent 请求已取消"));
-                            }
-                        }
-                    }
-                }
-            }
-            return Err(WalletTaskPollError::recoverable(
-                "取消结果尚未确认，保留原任务供后续对账",
-            ));
-        }
-        if started.elapsed() > Duration::from_secs(15 * 60) {
-            return Err(WalletTaskPollError::recoverable(
-                "任务事件连接超时；原任务仍可接管，请勿重复提交",
-            ));
-        }
-        if completion_seen {
-            let response = route
-                .get(&task_url)
-                .timeout(Duration::from_secs(15))
-                .bearer_auth(&token)
-                .send()
-                .await;
-            if let Ok(response) = response {
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+
+        // Timeout only the handshake. Keep the same accepted task and local
+        // cursor through proxy changes and any number of real disconnections.
+        let mut offline = false;
+        let handshake = tokio::time::timeout(chat_reconnect::HANDSHAKE,
+            task_events::connect(route, &events_url, &token, &cursor));
+        match chat_reconnect::until_cancelled(handshake, &cancelled).await {
+            None => continue,
+            Some(Ok(Ok(response))) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    crate::commands::license::observe_cloud_auth_rejection(
+                        app_handle,
+                        &token,
+                        status,
+                        "task_events",
+                    );
                     return Err(WalletTaskPollError::recoverable(
                         "登录凭证失效，请重新登录后接管原任务",
                     ));
                 }
-                if response.status().is_success() {
-                    if let Ok(snapshot) = response.json::<Value>().await {
-                        if snapshot["taskId"].as_str() != Some(&task_id)
-                            || snapshot["requestId"].as_str() != Some(request_id)
-                        {
-                            return Err(WalletTaskPollError::recoverable("最终回执与原任务不匹配"));
+                // Keep the same Native proof slot and six-query budget when
+                // an older backend cannot serve this task's SSE endpoint.
+                let fallback=task_reconcile::legacy_fallback(status,task_reconcile::PollingRecovery{
+                    budget:&mut recovery_budget,reconciliation,
+                },|recovery| {
+                    poll_wallet_task_with_recovery(
+                        app_handle,
+                        client,
+                        direct_client,
+                        use_direct,
+                        access_token,
+                        request_id,
+                        WalletTaskSubmission{task_id:task_id.clone(),status:submission.status.clone()},
+                        cancellations,
+                        expected_account_key,
+                        recovery.budget,
+                        recovery.reconciliation,
+                        true,
+                    )
+                }).await?;
+                if let Some(value)=fallback {
+                    return Ok((value, cursor.last_event_id().is_some()));
+                }
+                if status.is_success()
+                    && response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.starts_with("text/event-stream"))
+                {
+                    let before = cursor.last_event_id();
+                    let connected_at = Instant::now();
+                    let app = app_handle.clone();
+                    let event_request_id = request_id.to_string();
+                    let forward = events.clone();
+                    let end = task_events::consume_response(response, &mut cursor,
+                        || openai_request_cancelled(cancellations, request_id), move |event, preview| {
+                            let app = app.clone();
+                            let event_request_id = event_request_id.clone();
+                            let forward = forward.clone();
+                            async move {
+                                if expected_account_key.is_some_and(|expected|
+                                    !crate::commands::license::cached_cloud_account_key_matches(expected)) {
+                                    return Err("钱包账户已切换，已停止原 Runtime 的事件转发；原请求仍保留供对账".into());
+                                }
+                                // A failed unknown receipt is not a model result. Query its
+                                // original task before allowing the Node projection to fail.
+                                if task_reconcile::unknown_event(&event) {return Ok(());}
+                                if let Some(sender) = forward {
+                                    // A stopped Node reader cannot discard the wallet's late final receipt.
+                                    let _ = sender.send(event.clone()).await;
+                                }
+                                if expected_account_key.is_some_and(|expected|
+                                    !crate::commands::license::cached_cloud_account_key_matches(expected)) {
+                                    return Err("钱包账户已切换，已停止原 Runtime 的事件展示；原请求仍保留供对账".into());
+                                }
+                                if let Some((kind, text)) = preview {
+                                    let _ = app.emit("agent-openai-stream", json!({ "requestId": event_request_id,
+                                        "kind": kind, "delta": text, "timestamp": crate::current_time_millis() }));
+                                }
+                                if event["type"] == "task.status" || event["type"] == "task.accepted" {
+                                    let _ = app.emit("agent-openai-stream", json!({ "requestId": event_request_id,
+                                        "kind":"status", "status":"running", "stage":event["payload"]["stage"],
+                                        "progress":event["payload"]["progress"] }));
+                                }
+                                Ok(())
+                            }
+                        }).await;
+                    match end {
+                        Ok(task_events::StreamEnd::Completed) => {
+                            // The terminal SSE event carries no authoritative result.
+                            // Continue with GET of this exact task, including after outages.
+                            let value = poll_wallet_task_with_recovery(
+                                app_handle, client, direct_client, use_direct, access_token,
+                                request_id, submission, cancellations, expected_account_key,
+                                &mut recovery_budget, reconciliation, true,
+                            ).await?;
+                            return Ok((value, true));
                         }
-                        if snapshot["status"] == "succeeded" {
-                            if let Some(result) =
-                                snapshot.get("result").filter(|value| !value.is_null())
+                        Ok(task_events::StreamEnd::Failed(message)) => {
+                            if message.starts_with("UPSTREAM_RESULT_UNKNOWN:") {
+                                let task=reconcile_original_wallet_task(app_handle,route,access_token,request_id,&task_id,
+                                    cancellations,expected_account_key,&mut recovery_budget,reconciliation).await?;
+                                if task.status=="succeeded" {
+                                    record_original_task_reconciliation(reconciliation,access_token,request_id,&task_id,recovery_budget.queries,"recovered");
+                                    return Ok((task.result.expect("reconciliation requires a complete result"),true));
+                                }
+                                if !wallet_task_is_terminal(&task.status) {
+                                    // Keep the original task identity and the same bounded
+                                    // reconciliation budget; do not restart its failed SSE log.
+                                    let value=poll_wallet_task_with_recovery(app_handle,client,direct_client,use_direct,
+                                        access_token,request_id,WalletTaskSubmission{task_id:task_id.clone(),status:task.status},
+                                        cancellations,expected_account_key,&mut recovery_budget,reconciliation,true).await?;
+                                    return Ok((value,cursor.last_event_id().is_some()));
+                                }
+                                let error=task.error.unwrap_or(WalletTaskError{code:"TASK_FAILED".into(),message:"后台任务未完成".into()});
+                                return Err(WalletTaskPollError::terminal(format!("{}：{}",error.code,error.message)));
+                            }
+                            return Err(WalletTaskPollError::terminal(message))
+                        }
+                        Ok(task_events::StreamEnd::Cancelled) => continue,
+                        Ok(task_events::StreamEnd::Disconnected) => {
+                            // Healthy subscriptions are periodically drained by the server.
+                            // Reset on progress or a stable stream, not an empty proxy reply.
+                            if cursor.last_event_id() != before
+                                || connected_at.elapsed() >= chat_reconnect::HANDSHAKE
                             {
-                                return Ok((result.clone(), true));
+                                backoff = chat_reconnect::Backoff::default();
+                                offline = true;
                             }
                         }
+                        Err(error) => {
+                            return Err(WalletTaskPollError::recoverable(format!(
+                                "原任务事件校验失败：{error}；已保留任务供后续接管"
+                            )))
+                        }
                     }
+                } else if !wallet_poll_status_is_retryable(status) {
+                    return Err(WalletTaskPollError::recoverable(format!(
+                        "读取原任务事件 HTTP {status}，请稍后接管原任务"
+                    )));
                 }
             }
-        } else {
-            match task_events::connect(route, &format!("{task_url}/events"), &token, &cursor).await
-            {
-                Ok(response) => {
-                    let status = response.status();
-                    if status == reqwest::StatusCode::UNAUTHORIZED {
-                        crate::commands::license::observe_cloud_auth_rejection(
-                            app_handle,
-                            &token,
-                            status,
-                            "task_events",
-                        );
-                        return Err(WalletTaskPollError::recoverable(
-                            "登录凭证失效，请重新登录后接管原任务",
-                        ));
-                    }
-                    // Keep the same Native proof slot and six-query budget when
-                    // an older backend cannot serve this task's SSE endpoint.
-                    let fallback=task_reconcile::legacy_fallback(status,task_reconcile::PollingRecovery{
-                        budget:&mut recovery_budget,reconciliation,
-                    },|recovery| {
-                        poll_wallet_task_with_recovery(
-                            app_handle,
-                            client,
-                            direct_client,
-                            use_direct,
-                            access_token,
-                            request_id,
-                            WalletTaskSubmission{task_id:task_id.clone(),status:submission.status.clone()},
-                            cancellations,
-                            expected_account_key,
-                            recovery.budget,
-                            recovery.reconciliation,
-                        )
-                    }).await?;
-                    if let Some(value)=fallback {
-                        return Ok((value, cursor.last_event_id().is_some()));
-                    }
-                    if status.is_success()
-                        && response
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|value| value.to_str().ok())
-                            .is_some_and(|value| value.starts_with("text/event-stream"))
-                    {
-                        let app = app_handle.clone();
-                        let event_request_id = request_id.to_string();
-                        let forward = events.clone();
-                        let end = task_events::consume_response(response, &mut cursor,
-                            || openai_request_cancelled(cancellations, request_id), move |event, preview| {
-                                let app = app.clone();
-                                let event_request_id = event_request_id.clone();
-                                let forward = forward.clone();
-                                async move {
-                                    if expected_account_key.is_some_and(|expected|
-                                        !crate::commands::license::cached_cloud_account_key_matches(expected)) {
-                                        return Err("钱包账户已切换，已停止原 Runtime 的事件转发；原请求仍保留供对账".into());
-                                    }
-                                    // A failed unknown receipt is not a model result. Query its
-                                    // original task before allowing the Node projection to fail.
-                                    if task_reconcile::unknown_event(&event) {return Ok(());}
-                                    if let Some(sender) = forward {
-                                        // A stopped Node reader cannot discard the wallet's late final receipt.
-                                        let _ = sender.send(event.clone()).await;
-                                    }
-                                    if expected_account_key.is_some_and(|expected|
-                                        !crate::commands::license::cached_cloud_account_key_matches(expected)) {
-                                        return Err("钱包账户已切换，已停止原 Runtime 的事件展示；原请求仍保留供对账".into());
-                                    }
-                                    if let Some((kind, text)) = preview {
-                                        let _ = app.emit("agent-openai-stream", json!({ "requestId": event_request_id,
-                                            "kind": kind, "delta": text, "timestamp": crate::current_time_millis() }));
-                                    }
-                                    if event["type"] == "task.status" || event["type"] == "task.accepted" {
-                                        let _ = app.emit("agent-openai-stream", json!({ "requestId": event_request_id,
-                                            "kind":"status", "status":"running", "stage":event["payload"]["stage"],
-                                            "progress":event["payload"]["progress"] }));
-                                    }
-                                    Ok(())
-                                }
-                            }).await;
-                        match end {
-                            Ok(task_events::StreamEnd::Completed) => {
-                                completion_seen = true;
-                                continue;
-                            }
-                            Ok(task_events::StreamEnd::Failed(message)) => {
-                                if message.starts_with("UPSTREAM_RESULT_UNKNOWN:") {
-                                    let task=reconcile_original_wallet_task(app_handle,route,access_token,request_id,&task_id,
-                                        cancellations,expected_account_key,&mut recovery_budget,reconciliation).await?;
-                                    if task.status=="succeeded" {
-                                        record_original_task_reconciliation(reconciliation,access_token,request_id,&task_id,recovery_budget.queries,"recovered");
-                                        return Ok((task.result.expect("reconciliation requires a complete result"),true));
-                                    }
-                                    if !wallet_task_is_terminal(&task.status) {
-                                        // Keep the original task identity and the same bounded
-                                        // reconciliation budget; do not restart its failed SSE log.
-                                        let value=poll_wallet_task_with_recovery(app_handle,client,direct_client,use_direct,
-                                            access_token,request_id,WalletTaskSubmission{task_id:task_id.clone(),status:task.status},
-                                            cancellations,expected_account_key,&mut recovery_budget,reconciliation).await?;
-                                        return Ok((value,cursor.last_event_id().is_some()));
-                                    }
-                                    let error=task.error.unwrap_or(WalletTaskError{code:"TASK_FAILED".into(),message:"后台任务未完成".into()});
-                                    return Err(WalletTaskPollError::terminal(format!("{}：{}",error.code,error.message)));
-                                }
-                                return Err(WalletTaskPollError::terminal(message))
-                            }
-                            Ok(task_events::StreamEnd::Cancelled) => continue,
-                            Ok(task_events::StreamEnd::Disconnected) => {}
-                            Err(error) => {
-                                return Err(WalletTaskPollError::recoverable(format!(
-                                    "原任务事件校验失败：{error}；已保留任务供后续接管"
-                                )))
-                            }
-                        }
-                    } else if !wallet_poll_status_is_retryable(status) {
-                        return Err(WalletTaskPollError::recoverable(format!(
-                            "读取原任务事件 HTTP {status}，请稍后接管原任务"
-                        )));
-                    }
-                }
-                Err(_) => {
-                    if direct_client.is_some() {
-                        use_direct = !use_direct;
-                    }
+            Some(Ok(Err(error))) if !chat_reconnect::disconnected(&error) => {
+                return Err(WalletTaskPollError::recoverable("读取原任务事件失败，请检查连接设置"));
+            }
+            Some(Err(_)) | Some(Ok(Err(_))) => {
+                offline = true;
+                if direct_client.is_some() {
+                    use_direct = !use_direct;
                 }
             }
         }
-        retries += 1;
-        let _ = app_handle.emit(
-            "agent-openai-stream",
-            json!({ "requestId":request_id,"kind":"status",
-            "status":"running","stage":"reconnecting","retryAttempt":retries }),
-        );
-        // Cursor and task ID are retained even when the proxy ends a healthy bounded subscription.
-        tokio_sleep(Duration::from_millis(
-            (250_u64 << retries.min(4)).min(4_000),
-        ))
-        .await;
+        wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, offline, &cancelled).await?;
     }
-}
-
-async fn tokio_sleep(duration: Duration) {
-    let _ = tauri::async_runtime::spawn_blocking(move || thread::sleep(duration)).await;
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2265,18 +2196,16 @@ async fn agent_wallet_chat(
         .model
         .clone()
         .unwrap_or_else(|| "server-selected".to_string());
-    let access_token = crate::commands::license::cloud_access_token(&app_handle).await?;
-    validate_wallet_token_account_key(&access_token, expected_account_key.as_deref())?;
-    if expected_account.is_some_and(|expected| {
-        crate::commands::license::cloud_account_subject(&access_token).as_deref() != Some(expected)
-    }) {
-        return Err("钱包账户已切换，请重新打开 DSH Web。".into());
-    }
-    let (client, direct_client) = crate::build_async_http_clients_with_direct_fallback(
-        Some(&app_handle),
-        None,
-        WALLET_TASK_SUBMISSION_TIMEOUT_SECS,
-    )?;
+    let cancelled = || openai_request_cancelled(&cancellations, &request_id);
+    let load_token = || async {
+        if wants_task_events {
+            wallet_reconnect_token(&app_handle, &request_id, &cancelled).await
+        } else {
+            crate::commands::license::cloud_access_token(&app_handle).await
+        }
+    };
+    // Own the request ID before the first potentially long offline wait.
+    // All exits below release both the poller and the cancellation marker.
     let poller_started = wallet_pollers
         .lock()
         .map(|mut pollers| pollers.insert(request_id.clone()))
@@ -2285,6 +2214,19 @@ async fn agent_wallet_chat(
         return Err("同一个 Agent 后台任务已在查询中".to_string());
     }
     let value = async {
+        let access_token = load_token().await.map_err(WalletTaskPollError::recoverable)?;
+        validate_wallet_token_account_key(&access_token, expected_account_key.as_deref())
+            .map_err(WalletTaskPollError::recoverable)?;
+        if expected_account.is_some_and(|expected| {
+            crate::commands::license::cloud_account_subject(&access_token).as_deref() != Some(expected)
+        }) {
+            return Err(WalletTaskPollError::recoverable("钱包账户已切换，请重新打开 DSH Web。"));
+        }
+        let (client, direct_client) = crate::build_async_http_clients_with_direct_fallback(
+            Some(&app_handle),
+            None,
+            WALLET_TASK_SUBMISSION_TIMEOUT_SECS,
+        ).map_err(WalletTaskPollError::recoverable)?;
         let persisted = wallet_tasks.lock().ok().and_then(|mut tasks| {
             if tasks.is_empty() {
                 tasks.extend(read_pending_wallet_tasks(&app_handle));
@@ -2309,8 +2251,7 @@ async fn agent_wallet_chat(
                 direct_client.as_ref(),
             )
             .map_err(WalletTaskPollError::recoverable)?;
-            let token = crate::commands::license::cloud_access_token(&app_handle)
-                .await
+            let token = load_token().await
                 .map_err(WalletTaskPollError::recoverable)?;
             // Validate the immutable token actually passed to POST after the final refresh.
             validate_wallet_token_account_key(&token, expected_account_key.as_deref())
@@ -2368,6 +2309,7 @@ async fn agent_wallet_chat(
                 expected_account_key.as_deref(),
                 &mut task_reconcile::Budget::default(),
                 reconciliation.as_ref(),
+                false,
             )
             .await
             .map(|value| (value, false))
@@ -3233,10 +3175,15 @@ mod tests {
 
     #[test]
     fn wallet_task_polling_uses_bounded_exponential_backoff() {
-        assert_eq!(wallet_poll_backoff_seconds(1), 2);
-        assert_eq!(wallet_poll_backoff_seconds(2), 4);
-        assert_eq!(wallet_poll_backoff_seconds(4), 16);
-        assert_eq!(wallet_poll_backoff_seconds(20), 30);
+        let mut attempts = chat_reconnect::Backoff::default();
+        for cap in [500, 1000, 2000, 4000, 8000, 10000, 10000, 10000] {
+            let delay = attempts.next(true, chat_reconnect::INITIAL_DELAY).unwrap();
+            assert!((cap / 2..=cap).contains(&delay.as_millis()));
+        }
+        for _ in 0..5 {
+            assert!(attempts.next(false, chat_reconnect::INITIAL_DELAY).is_some());
+        }
+        assert!(attempts.next(false, chat_reconnect::INITIAL_DELAY).is_none());
     }
 
     #[test]
@@ -3505,6 +3452,7 @@ mod wallet_text_submit_transport_tests {
                 false,
                 &url,
                 "fixture-token",
+                || async { Ok("fixture-token".to_string()) },
                 &json!({"type":"agent_chat","requestId":"round-id"}),
                 &|| false,
                 |_| {},
@@ -3528,6 +3476,8 @@ mod wallet_text_submit_transport_tests {
         let receipt = r#"{"requestId":"round-id","type":"agent_chat","taskId":"original","status":"running"}"#;
         for (statuses, cancelled, expected) in [
             (vec![404, 503, 200], false, "original"),
+            (vec![0, 0, 0, 0, 0, 0, 0, 200], false, "original"),
+            (vec![503; 6], false, "暂时无法确认"),
             (vec![404; 6], false, "暂时无法确认"),
             (vec![404], true, "取消"),
             (vec![403], false, "403"),
@@ -3541,6 +3491,10 @@ mod wallet_text_submit_transport_tests {
                     assert!(
                         request.starts_with(b"GET /tasks/by-request/agent_chat/round-id HTTP/1.1")
                     );
+                    if status == 0 {
+                        // Disconnect without returning HTTP headers.
+                        continue;
+                    }
                     let body = if status == 200 { receipt } else { "" };
                     write!(stream, "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 }
@@ -3553,6 +3507,7 @@ mod wallet_text_submit_transport_tests {
                 false,
                 &url,
                 "fixture-token",
+                || async { Ok("fixture-token".to_string()) },
                 &json!({"type":"agent_chat","requestId":"round-id"}),
                 &|| cancelled,
                 |n| attempts.lock().unwrap().push(n),
@@ -3571,6 +3526,47 @@ mod wallet_text_submit_transport_tests {
             });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn chat_reconnect_rejects_account_changes_and_redirected_missing_receipts() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tasks", origin.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            assert!(read_request(&mut stream).starts_with(b"GET /tasks/by-request/agent_chat/"));
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: /proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut stream, _) = origin.accept().unwrap();
+            assert!(read_request(&mut stream).starts_with(b"GET /proxy "));
+            let missing = r#"{"error":"not_found"}"#;
+            write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{missing}", missing.len()).unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (token, message) in [("other-token", "账户已切换"), ("fixture-token", "重定向")] {
+            let result = tauri::async_runtime::block_on(super::chat_reconnect::recover(
+                &client, None, false, &url, "fixture-token",
+                || async { Ok(token.to_owned()) }, &body("chat"),
+                &|| false, |_| {}, Duration::ZERO,
+            ));
+            assert!(matches!(result, Err(error) if error.contains(message)));
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn chat_reconnect_cancel_interrupts_stalled_handshake_without_restarting_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = AtomicBool::new(false);
+        tauri::async_runtime::block_on(async {
+            let stalled = async {
+                assert!(!stopped.swap(true, Ordering::SeqCst));
+                std::future::pending::<()>().await
+            };
+            let cancelled = || stopped.load(Ordering::SeqCst);
+            let wait = super::chat_reconnect::until_cancelled(stalled, &cancelled);
+            let result = tokio::time::timeout(Duration::from_secs(2), wait).await;
+            assert!(matches!(result, Ok(None)));
+        });
     }
 
     #[test]
@@ -3630,6 +3626,7 @@ mod wallet_text_submit_transport_tests {
             false,
             &url,
             "fixture-token",
+            || async { Ok("fixture-token".to_string()) },
             &original,
             &|| false,
             |n| attempts.lock().unwrap().push(n),

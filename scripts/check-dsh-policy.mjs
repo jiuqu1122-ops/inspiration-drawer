@@ -2,6 +2,7 @@
 // Re-run with --write and review the diff when updating the pinned SDK.
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { URL, pathToFileURL, fileURLToPath } from 'node:url';
 import process from 'node:process';
 import console from 'node:console';
@@ -39,7 +40,28 @@ references.apply({ systemPrompt: { getSectionOrder: () => 0, section: section =>
   files = section.text;
 } } });
 assert.ok(files?.includes('present'));
-const policy = { version, identity, persona, plan, files };
+// Read official bundle rows as data, including any disabled !!js expressions.
+// The worker mounts the SDK guard verbatim. Native owns the paid context and
+// uses the same pressure/retention and tool text budgets on its closed batches.
+const { parse } = createRequire(join(root, 'package.json'))('yaml');
+const [{ insert }] = parse(base, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }] });
+const config = name => insert.find(row => row.name === '@deepseek-ai/' + name).config;
+const repeatTool = config('dsh-repeat-tool-reminder');
+assert.deepEqual(repeatTool.thresholds, [3, 5, 8], 'Review the native notice protocol on threshold changes');
+const pruner = 'dsh-compaction-tool-result-pruner';
+await sdk(pruner, 'lib/index.js');
+const { resolveConfig, PRUNE_MARKER } = await import(pathToFileURL(join(root, 'node_modules/@deepseek-ai', pruner, 'lib/index.js')).href);
+const budget = resolveConfig(config(pruner));
+assert.ok(budget.tailChars > 0);
+const basic = await sdk('dsh-compaction-basic', 'lib/index.js');
+const percent = name => {
+  const value = Number(basic.match(new RegExp('const DEFAULT_' + name + '_RATIO = ([0-9.]+);'))?.[1]) * 100;
+  assert.ok(Number.isInteger(value) && value > 0 && value < 100);
+  return value;
+};
+const compaction = { pressurePercent: percent('THRESHOLD'), retainPercent: percent('RETAIN'), ...budget, marker: PRUNE_MARKER };
+assert.ok(compaction.retainPercent < compaction.pressurePercent);
+const policy = { version, identity, persona, plan, files, repeatTool, compaction };
 if (process.argv.includes('--write')) await writeFile(target, JSON.stringify(policy, null, 2) + '\n');
 else assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), policy);
 console.log('DSH policy verified', version);

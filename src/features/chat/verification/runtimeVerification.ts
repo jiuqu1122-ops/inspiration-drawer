@@ -78,13 +78,6 @@ function assessEvidence(target: RuntimeVerificationTarget, evidence: unknown): R
     checks.push(check('image_decodable', evidence.decodable));
   } else if (target.kind === 'video') {
     checks.push(check('video_playable', evidence.playable));
-  } else if (target.kind === 'rhino') {
-    checks.push(check('3dm_readback', evidence.readbackVerified), check('readback_revision', typeof evidence.readbackRevision === 'string'
-      ? evidence.readbackRevision === target.revision : undefined));
-    if (target.purpose === 'final') {
-      checks.push(check('geometry_valid', evidence.geometryValid), check('business_acceptance', evidence.businessAccepted),
-        check('acceptance_revision', typeof evidence.acceptanceRevision === 'string' ? evidence.acceptanceRevision === target.revision : undefined));
-    }
   } else if (target.kind === 'canvas') {
     checks.push(check('same_canvas', typeof evidence.canvasId === 'string' ? evidence.canvasId === target.canvasId : undefined),
       check('nodes_created', nodes ? target.nodeIds.every(node => nodes.includes(node)) : undefined));
@@ -96,6 +89,15 @@ function assessEvidence(target: RuntimeVerificationTarget, evidence: unknown): R
       check('workflow_valid', evidence.valid));
     if (target.absentNodeIds) checks.push(check('nodes_removed', nodes ? target.absentNodeIds.every(node => !nodes.includes(node)) : undefined));
     if (target.absentEdgeIds) checks.push(check('edges_removed', edges ? target.absentEdgeIds.every(edge => !edges.includes(edge)) : undefined));
+  }
+  if (target.kind === 'rhino' || (target.kind === 'file' && target.format.toLowerCase() === '3dm')) {
+    checks.push(check('3dm_readback', evidence.readbackVerified), check('readback_revision', typeof evidence.readbackRevision === 'string'
+      ? evidence.readbackRevision === target.revision : undefined));
+    if (target.kind === 'file' || target.purpose === 'final') checks.push(check('geometry_valid', evidence.geometryValid));
+    if (target.kind === 'rhino' && target.purpose === 'final') {
+      checks.push(check('business_acceptance', evidence.businessAccepted),
+        check('acceptance_revision', typeof evidence.acceptanceRevision === 'string' ? evidence.acceptanceRevision === target.revision : undefined));
+    }
   }
   return checks;
 }

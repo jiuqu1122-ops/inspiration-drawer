@@ -895,6 +895,23 @@ fn video_input_options(command: &mut Command, demuxer: &str) {
     }
 }
 
+// A workspace archive and a live scene export use the same independent decoder.
+// A readable, empty 3DM is not evidence that a model was delivered.
+fn apply_3dm_readback(evidence: &mut Value, readback: &Value) {
+    let verified = readback["ok"] == true
+        && readback["readbackVerified"] == true
+        && readback["parsed"] == true
+        && evidence["observedRevision"].is_string()
+        && readback["observedRevision"] == evidence["observedRevision"];
+    evidence["parsed"] = json!(verified);
+    evidence["readbackVerified"] = json!(verified);
+    if verified {
+        evidence["readbackRevision"] = readback["observedRevision"].clone();
+        evidence["geometryValid"] = json!(readback["geometryValid"] == true
+            && readback["objectCount"].as_u64().is_some_and(|count| count > 0));
+    }
+}
+
 #[tauri::command]
 pub async fn desktop_runtime_verify_artifact(
     window: WebviewWindow,
@@ -980,7 +997,7 @@ pub async fn desktop_runtime_verify_artifact(
     })
     .await
     .map_err(|_| "产物读取失败")??;
-    if kind == "image" {
+    if kind == "image" || (kind == "file" && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")) {
         let mut image_file = _file_guard
             .try_clone()
             .map_err(|_| "无法固定图片验收内容")?;
@@ -1000,17 +1017,10 @@ pub async fn desktop_runtime_verify_artifact(
         })
         .await
         .map_err(|_| "图片验收未完成")?;
-        evidence["decodable"] = json!(decodable);
-    } else if kind == "rhino" {
+        evidence[if kind == "image" { "decodable" } else { "parsed" }] = json!(decodable);
+    } else if kind == "rhino" || (kind == "file" && extension == "3dm") {
         let readback = file_probe(&app, &canonical,"rhino",None).await?;
-        if readback["ok"] == true && readback["observedRevision"] == evidence["observedRevision"] {
-            evidence["parsed"] = readback["parsed"].clone();
-            evidence["geometryValid"] = readback["geometryValid"].clone();
-            evidence["readbackVerified"] = readback["readbackVerified"].clone();
-            evidence["readbackRevision"] = readback["observedRevision"].clone();
-        } else {
-            evidence["readbackVerified"] = json!(false);
-        }
+        apply_3dm_readback(&mut evidence, &readback);
     } else if matches!(extension.as_str(),"step"|"stp") || media_format(&extension) {
         let probe_kind=if matches!(extension.as_str(),"step"|"stp") {"cad"} else {"media"};
         let readback=file_probe(&app,&canonical,probe_kind,evidence["observedRevision"].as_str()).await?;
@@ -1199,6 +1209,26 @@ mod tests {
             br#"<!DOCTYPE root SYSTEM "file:///private.xml"><root/>"#
         ));
         assert!(!xml_valid(b"<root>&unknown;</root>"));
+    }
+    #[test]
+    fn archive_requires_matching_readback_and_nonempty_valid_geometry() {
+        let mut readback = json!({"ok":true,"parsed":true,"observedRevision":"pinned",
+            "readbackVerified":true,"geometryValid":true,"objectCount":2});
+        let check = |probe: &Value| {
+            let mut evidence = json!({"observedRevision":"pinned"});
+            apply_3dm_readback(&mut evidence, probe);
+            evidence
+        };
+        assert_eq!(check(&readback)["geometryValid"], true);
+        assert_eq!(check(&readback)["readbackRevision"], "pinned");
+        readback["objectCount"] = json!(0);
+        assert_eq!(check(&readback)["geometryValid"], false);
+        readback["objectCount"] = json!(2);
+        readback["geometryValid"] = json!(false);
+        assert_eq!(check(&readback)["geometryValid"], false);
+        readback["observedRevision"] = json!("changed");
+        assert_eq!(check(&readback)["readbackVerified"], false);
+        assert_eq!(check(&readback)["parsed"], false);
     }
     #[test]
     fn image_validation_really_decodes_pixels_and_bounds_svg_resources() {

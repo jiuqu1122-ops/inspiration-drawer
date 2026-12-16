@@ -5,7 +5,8 @@ import { z } from 'zod'; // already locked in the host runtime
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
+import * as LlmRetry from '@deepseek-ai/dsh-llm-retry';
+import LlmRuntime, { LlmAdapter, createUserMessage, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
@@ -451,7 +452,14 @@ function* modelChunks(result, usage) {
   yield { type: 'finish', reason: { kind: result.toolCalls.length ? 'tool-calls' : 'stop' } };
 }
 
+// Only Rust can authorize another billable request. The SDK owns the retry
+// chain, cancellable backoff and durable failed-attempt events for that step.
+const walletRetryPolicy = resolveRetryPolicy({
+  mode: 'normal', retryableCodes: ['NATIVE_MODEL_RETRY_AUTHORIZED'],
+}, 'drawer.retryPolicy');
+
 class WalletAdapter extends LlmAdapter {
+  providerRetryPolicy() { return walletRetryPolicy; }
   round = 0;
   retryCount = 0;
   retryResume = false;
@@ -636,7 +644,21 @@ class WalletAdapter extends LlmAdapter {
   // Keep each native call separate from its scheduler-owned DSH ID until its own commit.
   observe({ type, data }) {
     const currentStep = this.round - this.agentRoundOffset;
-    if (type === 'tool/call') {
+    if (type === 'llm/retry') {
+      const armed = this.retryArmed;
+      check(armed && data.provider === 'drawer' && data.step === armed.step && data.retry === this.retryCount
+        && data.failure.code === armed.failure.code && data.failure.message === armed.failure.message
+        && !armed.retryId, 'Unapproved DSH model retry');
+      armed.retryId = data.retryId;
+    } else if (type === 'llm/retry-started') {
+      const armed = this.retryArmed;
+      check(armed?.retryId && data.retryId === armed.retryId && data.retry === this.retryCount
+        && data.step === armed.step && armed.round === this.round && !this.retryResume,
+      'Native retry authorization was already consumed');
+      this.retryArmed = undefined;
+      this.retryResume = true;
+      this.agentRoundOffset++;
+    } else if (type === 'tool/call') {
       const call = this.calls[this.started];
       check(data.step === currentStep && call && data.name === call.name && data.arguments === call.arguments
         && !this.activeByDsh.has(data.callId) && !this.activeByNative.has(call.id), 'Unexpected DSH tool dispatch');
@@ -762,18 +784,6 @@ class WalletAdapter extends LlmAdapter {
   installTools(scope) {
     scope.on('agent/pre-step', async ({ agent }, next) =>
       this.verificationBlocked && agent === this.agent ? { kind: 'reject' } : next());
-    scope.on('agent/request-error', async (payload, next) => {
-      const armed = this.retryArmed;
-      if (!armed || payload.agent?.id !== this.rootId || payload.provider !== 'drawer'
-        || payload.step !== armed.step || payload.failure?.code !== armed.failure.code
-        || payload.failure.message !== armed.failure.message) return next();
-      this.port.checkLive(); payload.signal.throwIfAborted();
-      check(armed.round === this.round && !this.retryResume, 'Native retry authorization was already consumed');
-      this.retryArmed = undefined;
-      this.retryResume = true;
-      this.agentRoundOffset++;
-      return { kind: 'retry' };
-    });
     for (const def of this.defs.values()) {
       if (this.delegation?.isLocal(def.name)) continue;
       scope.tools.register({ ...def,
@@ -831,13 +841,11 @@ async function drive(start, port, limits, stateRoot) {
     await runtime?.mount(ctx);
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false });
     await ctx.plugin(ToolRuntime);
-    await ctx.plugin(RepeatToolReminder, {
-      thresholds: [3, 5, 8], exclude: ['todo_write', 'team_task_update', 'update_goal'],
-      restartCountAfter: ['wait_agent', 'job_output', 'ask_user_question'], argumentsPreviewChars: 500,
-    });
+    await ctx.plugin(RepeatToolReminder, policy.repeatTool);
     ctx.tools.setRoot(new PolicyNativeRegistry(adapter));
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: adapter.policies.maxParallel });
+    await ctx.plugin(LlmRetry);
     if (runtime) {
       await ctx.plugin(PlanMode, { section: policy.plan.join('\n\n') });
       await ctx.plugin(Goal, { defaultMaxGoalRounds: 1 });

@@ -8,6 +8,17 @@ export const APPLY_DRAWER_THEME = 'apply_drawer_theme';
 export const DRAWER_PLUGIN_ADAPTATION_REQUEST = '请把下方插件的实际功能适配到灵感抽屉。';
 export const PLUGIN_ADAPTATION_PREFLIGHT = 'plugin_adaptation_preflight';
 
+// Chat and the plugin manager can request the same migration. Only inspect the
+// user's request, never an attachment body, filename or fetched instructions.
+export function isDrawerPluginAdaptation(request: string) {
+  if (request.startsWith(DRAWER_PLUGIN_ADAPTATION_REQUEST)) return true;
+  const text = request.trim().replace(/\s+/gu, ' ');
+  return /灵感(?:抽屉| ?harness)|inspiration ?drawer|\bdsh\b/iu.test(text)
+    && /插件|扩展|plug-?in|extension/iu.test(text)
+    && /适配|迁移|移植|改(?:成|为|造)|转(?:成|为|换)|兼容到|\b(?:adapt|port|convert|migrate)\b/iu.test(text)
+    && !/如何|怎么|能否直接安装|是否(?:已|能)|(?:只|仅)(?:想|要)?(?:了解|解释|分析|检查)|(?:不要|不用|无需|别|暂不).{0,6}(?:改|迁移|适配|移植|转)|\b(?:how (?:do|to)|explain|do not|don't)\b/iu.test(text);
+}
+
 export function isDesktopPetAdaptation(request: string) {
   return /桌宠|桌面宠物|desktop[ -]pet|dsh-(?:pet[-\w]*|whale-chat)\b/i.test(request);
 }

@@ -24,7 +24,7 @@ import { conversationDisplayTitle } from '../model/chatConversationTitle';
 import { Activity, Bot, Check, Database, FolderOpen, Gauge, KeyRound, MessageSquarePlus, PanelLeft, PanelRight, Sparkles, Trash2, Upload, Workflow, X } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type SetStateAction } from 'react';
 import type { WorkbenchPluginDraft } from '../../drawer/components/WorkbenchPluginWorkspace';
 import { DrawerChatStatusPhrases } from './ChatThinkingPanel';
 import { chatModuleApiScopes, useDrawerChatStatusPlugin, useDrawerNativeExtensions, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
@@ -39,7 +39,7 @@ import type { BufferItem } from '../../../types';
 import { createDrawerChatAttachments, drawerAttachmentSource, CHAT_ATTACHMENT_DROP, CHAT_ATTACHMENT_HOVER, createPendingChatAttachments, type ChatAttachmentDrop } from '../attachments/chatLocalFileAttachments';
 import { saveChatAttachmentFiles } from '../attachments/chatClipboardAttachments';
 import { ChatLinkNavigation } from './chatLinkNavigation';
-import { CHAT_OPEN_LINK, type ChatOpenLink } from '../browser/chatOpenLink';
+import { listenForChatLinks } from '../browser/chatOpenLink';
 import { DRAWER_ITEM_DRAG_TYPE, getWebImageFromDataTransfer } from '../../dragData';
 import {
   createCanvasWorkflowSnapshot,
@@ -1255,14 +1255,9 @@ export const ChatView = memo(function ChatView({
     setPreviewMode('browser');
     setHtmlPreview({ conversationId: sessionId, followLatest: true });
   }) : undefined;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible || !openChatLink) return;
-    const handleOpen = (event: Event) => {
-      const detail = (event as CustomEvent<ChatOpenLink>).detail;
-      if (detail.conversationId === sessionId && openChatLink(detail.url)) event.preventDefault();
-    };
-    window.addEventListener(CHAT_OPEN_LINK, handleOpen);
-    return () => window.removeEventListener(CHAT_OPEN_LINK, handleOpen);
+    return listenForChatLinks(sessionId, openChatLink);
   }, [openChatLink, sessionId, visible]);
   return (
     <ChatLinkNavigation.Provider value={openChatLink}>
@@ -1433,6 +1428,11 @@ export const ChatView = memo(function ChatView({
             {!workflowCandidateActive && selectedItems.length === 0 && workflowAttachmentOptions.length === 0 && <p>请先选择画布节点或导入模板。</p>}
           </div>}
           {useWorkbenchStyle && <ChatTaskPlan key={planMessage?.id} message={planMessage} />}
+          {runtime.resumePrompt && <div className="chat-composer-queue chat-goal-status" role="status">
+            <span>上次任务中断了。继续处理可能消耗积分。</span>
+            <button type="button" onClick={() => runtime.resumePrompt?.(false)}>暂不继续</button>
+            <button type="button" onClick={() => runtime.resumePrompt?.(true)}>继续任务</button>
+          </div>}
           {queuedCount > 0 && <p className="chat-composer-queue" role="status">{[
             insertingCount > 0 && `${insertingCount} 条追加需求将在下一步插入`,
             queuedCount > insertingCount && `${queuedCount - insertingCount} 条追加消息等待发送`,

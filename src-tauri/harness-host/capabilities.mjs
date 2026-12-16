@@ -23,7 +23,7 @@ import { createDesktopChatBridge } from './features/desktop-chat-bridge.mjs';
 import { createWorkbenchModuleApi, moduleServices } from './features/workbench-module-api.mjs';
 import { createProjectServices } from './features/project-services.mjs';
 import { createProjectGit } from './features/project-git.mjs';
-import { normalizePluginInstallSpec } from './features/plugin-install-spec.mjs';
+import { installPluginSpec, localUpgradeResult, normalizePluginInstallSpec } from './features/plugin-install-spec.mjs';
 import { createDrawerExtensions, manifestDrawerExtension, runDrawerCallbacks, summarizeDrawerExtension } from './features/drawer-extensions.mjs';
 import { createMarketReadQueue, marketDefaults, upgradeMarketTimeout } from './features/plugin-market-reads.mjs';
 
@@ -905,7 +905,7 @@ async function operate(request, mcpSignal) {
       requireWalletCompatible(spec);
       const expected = validId(request.name) && validId(request.version) ? { name: request.name, version: request.version } : undefined;
       if (expected) requireWalletCompatible(expected.name);
-      return plugins.installBundle(spec, expected ? { expected } : undefined);
+      return installPluginSpec(plugins, spec, expected);
     }
     case 'plugin_install_chat_attachment': {
       const { path } = request;
@@ -982,9 +982,7 @@ async function operate(request, mcpSignal) {
         if (['failed', 'cancelled'].includes(removed.application)) return removed;
         try {
           const upgrade = await install(file, version, true);
-          // DSH can retain the previous module path in the running Node process after a local archive upgrade.
-          if (upgrade.application === 'applied') return { ...upgrade, application: 'restart-required', restartReason: 'local-package-upgrade' };
-          if (!['failed', 'cancelled'].includes(upgrade.application)) return upgrade;
+          if (!['failed', 'cancelled'].includes(upgrade.application)) return localUpgradeResult(upgrade);
           if (upgrade.stage === 'enable') await plugins.removeBundle(packageName);
           throw new Error(upgrade.error?.diagnostic || upgrade.error?.message || '插件更新未成功。');
         } catch (error) {

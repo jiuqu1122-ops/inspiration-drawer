@@ -99,10 +99,28 @@ test('native authorized retries use the real SDK failed step and never replay a 
   assert.equal(messages.length,3,'two successful proposals and the final response, without the failed partial attempt');
   assert.deepEqual(messages.at(-1).data.message.content,[{type:'text',text:'Verified new answer'}]);
   assert.equal(events.filter(e=>e.type==='assistant/attempt').length,1);
+  const scheduled = events.filter(e=>e.type==='llm/retry');
+  const started = events.filter(e=>e.type==='llm/retry-started');
+  assert.equal(scheduled.length,1);
+  assert.equal(started.length,1);
+  assert.equal(scheduled[0].data.retryId,started[0].data.retryId);
+  assert.equal(scheduled[0].data.mode,'normal');
+  assert.equal(scheduled[0].data.maxRetries,5);
+  assert(scheduled[0].data.delayMs >= 450 && scheduled[0].data.delayMs <= 550);
   assert.equal(events.filter(e=>e.type==='tool/result').length,2);
 });
 
-test('native retry controls bind identities, six lookups and a five-retry chain', opts, async t => {
+test('cancel during DSH retry backoff never sends a replacement provider request', opts, async t => {
+  const root = 'cancel-during-backoff', p = peer(t, { id: root });
+  await p.start();
+  const retry = retryProof(root, 1);
+  p.send({ type: 'provider_retry', round: 1, retry });
+  await p.expect({ type: 'provider_retry_ready', round: 1, providerRequestId: root, taskId: retry.taskId, retry: 1 });
+  p.send({ type: 'cancel' });
+  await p.error(/cancel/i);
+});
+
+test('native retry controls bind identities, six lookups and a five-retry chain', { timeout: 30_000 }, async t => {
   const root='native-retry-limits';
   await t.test('five retries then refuse the sixth without another provider',async t=>{
     const p=peer(t,{id:root}); await p.start();

@@ -6,13 +6,13 @@ import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'no
 import { tmpdir } from 'node:os';
 import { join, toNamespacedPath } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { inspectRuntimeSession, openRuntimeSession, reconcileRuntimeRecord } from '../../src-tauri/harness-host/features/runtime-session.mjs';
-import { handlePlanning } from '../../src-tauri/harness-host/features/planning.mjs';
-
 const harness = process.env.DSH_TEST_RUNTIME || fileURLToPath(new URL('../../src-tauri/harness-host/', import.meta.url));
+const feature = name => import(pathToFileURL(join(harness, 'features', name)).href);
+const { inspectRuntimeSession, openRuntimeSession, reconcileRuntimeRecord } = await feature('runtime-session.mjs');
+const { handlePlanning } = await feature('planning.mjs');
 const worker = join(harness, 'turn-worker.mjs');
 const recoveryScript = join(harness, 'runtime-recovery.mjs');
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -136,6 +136,121 @@ async function recoveryCli(request, raw) {
   assert.equal(code, result.ok ? 0 : 1);
   return { ...result, raw: stdout };
 }
+
+function editFixtureJournal(config, sql) {
+  const db = new DatabaseSync(toNamespacedPath(join(domain(config), 'runtime.sqlite3')));
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+async function interruptAfterReceipt(t, config, name, output = { ok: true }) {
+  const first = peer(t, config, { tools: [declaration(name)] });
+  await first.read('provider');
+  const args = name === 'todo_write' ? JSON.stringify(output) : '{}';
+  first.send({ type: 'result', round: 1, result: { content: '', toolCalls: [{ id: 'first-call', name, arguments: args }] } });
+  await first.read('tool');
+  first.send({ type: 'tool_result', round: 1, callId: 'first-call', isError: false, output });
+  await first.read('provider'); await first.kill();
+  const pending = await inspectRuntimeSession(nativeStart(config));
+  assert.equal(pending.models[0].state, 'requested');
+  assert.equal(pending.pendingAnswer, undefined, 'rounds after tools cannot be treated as a standalone answer');
+  assert.equal(pending.autoResume, undefined, 'a request already in flight cannot be replayed');
+  // The provider frame is the first deterministic barrier after DSH flushed
+  // the receipt. Reconstruct the instant before the second request was issued.
+  editFixtureJournal(config, "DELETE FROM model_calls WHERE round = 2 AND state = 'requested'");
+}
+
+test('DSH auto-resume offers the official continuation once and rechecks the latest run under the session lease', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'interrupted-read');
+  await interruptAfterReceipt(t, config, 'app_get_context');
+  const path = (await files(join(domain(config), 'sessions'))).find(file => file.endsWith('session.v4.jsonl'));
+  const before = await readFile(path);
+  const { result } = await recoveryCli({ operation: 'inspect', start: nativeStart(config) });
+  const { CONTINUATION_TEXT } = await feature('session-auto-resume.mjs');
+  assert.deepEqual(result.autoResume, { runId: config.runId, startedAt: result.runs[0].started_at, continuation: CONTINUATION_TEXT,
+    reads: [{ name: 'app_get_context', content: '{"ok":true}', truncated: false, untrusted: true }] });
+  assert.deepEqual(await readFile(path), before, 'inspection keeps DSH crash closers in memory');
+  const resume = { ...scope(root, 'fresh-read-run'), autoResumeRunId: config.runId };
+  await assert.rejects(openRuntimeSession(nativeStart({ ...resume, independentTurn: true })), { code: 'RUNTIME_SCOPE_INVALID' });
+  const next = peer(t, resume, { messages: [...context, { role: 'user', content: CONTINUATION_TEXT }] });
+  await next.read('provider'); await next.answer();
+  assert.equal((await inspectRuntimeSession(nativeStart(config))).autoResume, undefined);
+  await peer(t, { ...resume, runId: 'stale-candidate' }).refused(/RUNTIME_AUTO_RESUME_STALE/);
+  assert.equal(readJournal(config, 'SELECT * FROM tool_executions').length, 1);
+  assert.equal(readJournal(config, 'SELECT * FROM agent_runs').length, 2);
+});
+
+test('DSH auto-resume recognizes a turn before first dispatch and excludes a normally ended DSH turn', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'before-model');
+  const first = peer(t, config);
+  await first.read('provider'); await first.kill();
+  editFixtureJournal(config, "DELETE FROM model_calls WHERE state = 'requested'");
+  const candidate = (await inspectRuntimeSession(nativeStart(config))).autoResume;
+  assert.equal(candidate?.runId, config.runId);
+  assert.deepEqual(candidate.reads, []);
+  const next = peer(t, { ...scope(root, 'continue-before-model'), autoResumeRunId: config.runId });
+  await next.read('provider'); await next.answer();
+  editFixtureJournal(config, "UPDATE agent_runs SET status = 'interrupted'; DELETE FROM model_calls");
+  assert.equal((await inspectRuntimeSession(nativeStart(config))).autoResume, undefined);
+});
+
+test('DSH auto-resume excludes terminal statuses, stale contexts, unresolved outcomes, pending steering and missing logs', { timeout: 20_000 }, async t => {
+  const config = scope(await fixture(t), 'interrupted-web');
+  await interruptAfterReceipt(t, config, 'web_fetch', {
+    apiKey: 'must-not-echo', info: { filePath: 'must-not-echo', args: 'must-not-echo' }, text: '网页内容🚲'.repeat(2000),
+  });
+  const inspect = () => inspectRuntimeSession(nativeStart(config));
+  const { sessionId, runs, autoResume } = await inspect();
+  assert.doesNotMatch(autoResume.reads[0].content, /must-not-echo/);
+  assert.match(autoResume.reads[0].content, /网页内容/);
+  assert.equal(autoResume.reads[0].truncated, true);
+  assert(Buffer.byteLength(JSON.stringify(autoResume.reads)) <= 8192);
+  for (const status of ['completed', 'cancelled', 'failed', 'blocked']) {
+    editFixtureJournal(config, `UPDATE agent_runs SET status = '${status}'`);
+    assert.equal((await inspect()).autoResume, undefined);
+  }
+  editFixtureJournal(config, "UPDATE agent_runs SET status = 'interrupted'");
+  assert.equal((await inspect()).autoResume?.runId, config.runId);
+  editFixtureJournal(config, "UPDATE agent_runs SET context_hash = 'stale'");
+  assert.equal((await inspect()).autoResume, undefined);
+  editFixtureJournal(config, `UPDATE agent_runs SET context_hash = '${runs[0].context_hash}';
+    INSERT INTO model_calls (run_id, round, state) VALUES ('older', 1, 'acknowledged_unknown')`);
+  assert.equal((await inspect()).autoResume, undefined);
+  editFixtureJournal(config, "DELETE FROM model_calls WHERE run_id = 'older'; UPDATE tool_executions SET state = 'dispatched'");
+  assert.equal((await inspect()).autoResume, undefined);
+  editFixtureJournal(config, "UPDATE tool_executions SET state = 'settled'");
+  const steering = join(domain(config), 'native-steering');
+  await mkdir(steering);
+  await writeFile(join(steering, hash('addition') + '.json'), JSON.stringify({
+    v: 2, sessionId, runId: config.runId, messageId: 'addition', receivedAt: Date.now(), content: 'Please wait',
+  }));
+  assert.equal((await inspect()).autoResume, undefined);
+  await rm(steering, { recursive: true });
+  assert.equal((await inspect()).autoResume?.runId, config.runId);
+  await rm(join(domain(config), 'sessions'), { recursive: true });
+  const result = await inspect();
+  assert.equal(result.autoResume, undefined);
+  assert.equal(result.runs[0].run_id, config.runId);
+});
+
+test('DSH auto-resume never restarts a run with successful write receipts', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'interrupted-write');
+  await interruptAfterReceipt(t, config, 'save');
+  assert.equal((await inspectRuntimeSession(nativeStart(config))).autoResume, undefined);
+  await peer(t, { ...scope(root, 'unsafe-replay'), autoResumeRunId: config.runId }).refused(/RUNTIME_AUTO_RESUME_STALE/);
+  assert.equal(readJournal(config, 'SELECT * FROM agent_runs').length, 1);
+});
+
+test('DSH auto-resume carries a committed task list as typed state without replaying its update', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'interrupted-task-list');
+  const todos = [{ content: 'Inspect the document', status: 'in_progress' }];
+  await interruptAfterReceipt(t, config, 'todo_write', { todos });
+  const { autoResume } = await inspectRuntimeSession(nativeStart(config));
+  assert.deepEqual(autoResume.reads, []);
+  const next = peer(t, { ...scope(root, 'continue-task-list'), autoResumeRunId: config.runId });
+  assert.deepEqual((await next.read('provider')).contextSections[2].items, todos);
+  await next.answer();
+  assert.equal(readJournal(config, 'SELECT * FROM tool_executions').length, 1);
+});
 
 test('Windows long-path journals create, recover and resume across processes without changing a short-path domain', { skip: process.platform !== 'win32', timeout: 30_000 }, async t => {
   const root = await fixture(t);
@@ -394,19 +509,47 @@ test('native status and terminal wallet evidence resolve an unknown model withou
   first.send({ type: 'provider_event', round: 1, event: { v: 2, taskId: 'original-wallet-task', attemptId: 'accepted', sequence: '1', type: 'task.accepted', payload: {} } });
   await new Promise(resolve => setTimeout(resolve, 20));
   const proof = { kind: 'model', source: 'wallet-task', runId: config.runId, round: 1, requestId: config.runId,
-    taskId: 'original-wallet-task', terminalStatus: 'succeeded', observedAt: Date.now(), result: { content: 'Saved response', toolCalls: [] } };
+    taskId: 'original-wallet-task', terminalStatus: 'succeeded', observedAt: Date.now(), result: { content: 'Saved response', finishReason: 'stop', toolCalls: [] } };
   await assert.rejects(reconcileRuntimeRecord(nativeStart(config), proof), /owned|ownership/i, 'cannot reconcile while the original process still owns the Session');
   await first.kill();
   const state = await inspectRuntimeSession(nativeStart(config));
   assert.equal(state.models[0].taskId, 'original-wallet-task');
+  assert.deepEqual(state.pendingAnswer, { runId: config.runId, round: 1, taskId: proof.taskId });
+  assert.equal(state.autoResume, undefined);
   await assert.rejects(reconcileRuntimeRecord(nativeStart(config), { ...proof, terminalStatus: 'unknown' }), /explicit new-request consent/);
   await assert.rejects(reconcileRuntimeRecord(nativeStart(config), { ...proof, taskId: 'foreign-task' }), /does not match/);
   assert.deepEqual(await reconcileRuntimeRecord(nativeStart(config), proof), { reconciled: true, replay: false });
   assert.deepEqual(await reconcileRuntimeRecord(nativeStart(config), proof), { reconciled: true, replay: true });
   assert.deepEqual((await inspectRuntimeSession(nativeStart(config))).models, []);
   assert.equal((await inspectRuntimeSession(nativeStart(config))).recoveries[0].result.content, 'Saved response');
+  const { result } = await recoveryCli({ operation: 'inspect', start: nativeStart(config) });
+  assert.deepEqual(result.completedAnswer, { runId: config.runId, round: 1, taskId: proof.taskId, completedText: 'Saved response' });
+  assert.equal(result.pendingAnswer, undefined);
+  assert.equal(result.autoResume, undefined);
+  await peer(t, { ...scope(root, 'cannot-resend-answer'), autoResumeRunId: config.runId }).refused(/RUNTIME_AUTO_RESUME_STALE/);
   const next = peer(t, scope(root, 'after-model-reconciliation')); await next.read('provider'); await next.answer();
+  assert.equal((await inspectRuntimeSession(nativeStart(config))).completedAnswer, undefined);
   assert.equal(readJournal(config, 'SELECT * FROM runtime_reconciliations').length, 1);
+});
+
+test('DSH readback without a stream identity restores only a verified first-round plain answer and never dispatches', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'pending-before-event');
+  const start = nativeStart(config), first = peer(t, config);
+  await first.read('provider'); await first.kill();
+  const { result: initial } = await recoveryCli({ operation: 'inspect', start });
+  assert.deepEqual(initial.pendingAnswer, { runId: config.runId, round: 1 });
+  assert.equal(initial.autoResume, undefined);
+  await peer(t, { ...scope(root, 'cannot-resend-pending'), autoResumeRunId: config.runId }).refused(/RUNTIME_AUTO_RESUME_STALE/);
+  const proof = { kind: 'model', source: 'wallet-task', runId: config.runId, round: 1, requestId: config.runId,
+    taskId: 'original-task', terminalStatus: 'succeeded', result: { content: '完整答复'.repeat(3000), finishReason: 'stop', toolCalls: [] } };
+  const { result: settled } = await recoveryCli({ operation: 'reconcile', start, proof });
+  assert.equal(settled.completedAnswer.completedText, proof.result.content, 'recover the complete text, not a truncated preview');
+  assert.equal(settled.pendingAnswer, undefined);
+  assert.equal(settled.autoResume, undefined);
+  editFixtureJournal(config, "UPDATE model_calls SET receipt_hash = 'wrong-proof'");
+  assert.equal((await inspectRuntimeSession(start)).completedAnswer, undefined);
+  assert.equal(readJournal(config, 'SELECT * FROM model_calls').length, 1);
+  assert.equal(readJournal(config, 'SELECT * FROM agent_runs').length, 1);
 });
 
 test('an explicit native tool readback or confirmation can unblock a repaired unknown tool without replay', { timeout: 20_000 }, async t => {
@@ -430,12 +573,14 @@ test('the native-only recovery CLI inspects, validates, reconciles idempotently 
   const initial = await recoveryCli({ operation: 'inspect', start });
   assert.equal(initial.ok, true); assert.equal(initial.result.models[0].runId, config.runId);
   const proof = { kind: 'model', source: 'wallet-task', runId: config.runId, round: 1, requestId: config.runId, taskId: 'verified-original-task',
-    terminalStatus: 'succeeded', result: { content: 'Saved answer. token: must-not-echo', toolCalls: [{ id: 'proposal', name: 'save', arguments: '{"path":"model.3dm","apiKey":"must-not-echo"}' }] } };
+    terminalStatus: 'succeeded', result: { content: 'Saved answer. token: must-not-echo', finishReason: 'stop', toolCalls: [{ id: 'proposal', name: 'save', arguments: '{"path":"model.3dm","apiKey":"must-not-echo"}' }] } };
   const invalid = await recoveryCli({ operation: 'reconcile', start, proof: { ...proof, source: 'model' } });
   assert.equal(invalid.ok, false); assert.equal(invalid.error.code, 'RUNTIME_RECONCILIATION_INVALID');
   assert.equal((await recoveryCli({ operation: 'inspect', start })).result.models.length, 1);
   const applied = await recoveryCli({ operation: 'reconcile', start, proof });
   assert.equal(applied.ok, true); assert.deepEqual(applied.result.models, []);
+  assert.equal(applied.result.completedAnswer, undefined);
+  assert.equal(applied.result.pendingAnswer, undefined);
   assert.equal(applied.result.recoveries[0].proposedToolsWereExecuted, false);
   assert.deepEqual(applied.result.recoveries[0].result.toolCalls[0].arguments, { path: 'model.3dm' });
   assert(!applied.raw.includes('must-not-echo'));
@@ -458,6 +603,8 @@ test('explicit unknown-outcome consent remains visible as unknown and does not c
   assert.equal(accepted.ok, true);
   assert.equal(accepted.result.models[0].state, 'acknowledged_unknown');
   assert.equal(accepted.result.models[0].blocking, false);
+  assert.equal(accepted.result.completedAnswer, undefined);
+  assert.equal(accepted.result.pendingAnswer, undefined);
   assert.equal(accepted.result.recoveries[0].disposition, 'acknowledged_unknown');
   const next = peer(t, scope(root, 'explicit-new-request')); await next.read('provider'); await next.answer();
   const settled = await recoveryCli({ operation: 'reconcile', start, proof: { ...proof, runId: 'explicit-new-request', terminalStatus: 'succeeded' } });

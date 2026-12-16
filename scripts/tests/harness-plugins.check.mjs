@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { installPluginSpec } from '../../src-tauri/harness-host/features/plugin-install-spec.mjs';
 
 const host = process.env.DRAWER_TEST_PLUGIN_HOST || fileURLToPath(new URL('../../src-tauri/harness-host/capabilities.mjs', import.meta.url));
 
@@ -111,6 +112,56 @@ test('installs a local chat plugin and preserves it after the attachment snapsho
   const loaded = (await runtime.call('plugin_list')).bundles.find(bundle => bundle.name === name);
   assert.equal(loaded?.version, version);
   assert.equal(loaded?.enabled, true);
+});
+
+test('local upgrades with a new client require restart, and attachments cannot replace an installed version', { timeout: 60_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-local-upgrade-'));
+  const runtime = await launch(directory);
+  t.after(async () => { await runtime.close(); await rm(directory, { recursive: true }); });
+  const fixture = join(directory, 'fixture');
+  const name = 'drawer-local-upgrade-fixture';
+  await mkdir(fixture);
+  await writeFile(join(fixture, 'index.mjs'), 'export function apply() {}');
+  await writeFile(join(fixture, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: name, name }] }]));
+  const pack = async (version, withClient) => {
+    const manifest = { name, version, type: 'module', exports: { '.': './index.mjs' },
+      dsh: { bundle: { patch: './cordis.patch.yml' } } };
+    if (withClient) {
+      manifest.exports['./client'] = './client.js';
+      manifest.dsh.client = { platform: 'web', immediately: true };
+      await writeFile(join(fixture, 'client.js'), `window.__ModuleLoader__.load({ id: "${name}", factory() { return { apply() {} }; } });`);
+    }
+    await writeFile(join(fixture, 'package.json'), JSON.stringify(manifest));
+    const pnpm = join(dirname(host), 'node_modules', 'pnpm', 'bin', 'pnpm.cjs');
+    await promisify(execFile)(process.execPath, [pnpm, 'pack', '--pack-destination', directory], { cwd: fixture });
+    return join(directory, `${name}-${version}.tgz`);
+  };
+  const initial = await pack('1.0.0', false);
+  const update = await pack('1.0.1', true);
+  const first = await runtime.call('plugin_install', { spec: initial });
+  assert.equal(first.application, 'applied');
+  await runtime.call('plugin_install_chat_attachment', { path: update }, /请在插件管理中更新/);
+  const upgraded = await runtime.call('plugin_install', { spec: update, name, version: '1.0.1' });
+  assert.equal(upgraded.application, 'restart-required');
+  assert.ok(upgraded.restartReason);
+  assert.equal((await runtime.call('plugin_list')).bundles.find(bundle => bundle.name === name)?.version, '1.0.1');
+});
+
+test('only a successful local version change overrides a plain applied result', async () => {
+  const current = { name: 'fixture', version: '1.0.0', installed: true };
+  const applied = { application: 'applied', bundle: current.name, version: '1.0.1' };
+  const manager = result => ({ listBundles: async () => [current], installBundle: async () => result });
+  const local = 'link:/fixture';
+  assert.deepEqual(await installPluginSpec(manager(applied), local),
+    { ...applied, application: 'restart-required', restartReason: 'local-package-upgrade' });
+  for (const result of [{ ...applied, version: current.version }, { ...applied, bundle: 'other' },
+    { ...applied, application: 'restart-required', restartReason: 'package-moved' },
+    ...['failed', 'cancelled', 'overridden'].map(application => ({ ...applied, application }))]) {
+    assert.equal(await installPluginSpec(manager(result), local), result);
+  }
+  for (const spec of ['fixture@1.0.1', 'https://example.org/fixture.tgz']) {
+    assert.equal(await installPluginSpec({ installBundle: async () => applied }, spec), applied);
+  }
 });
 
 test('native manager loads a bundle and gates live plugin tools by scope, arguments and one-shot approval', { timeout: 60_000 }, async t => {
