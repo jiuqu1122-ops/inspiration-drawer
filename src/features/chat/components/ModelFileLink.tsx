@@ -7,8 +7,8 @@ import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChatHistoryPopover, type HistoryMenuItem } from './ChatHistoryOverlays';
 
-export function ReplyFileLink({ href, path, children, model, conversationId }: {
-  href: string; path: string; children: ReactNode; model: boolean; conversationId?: string;
+export function ReplyFileLink({ href, path, children, model, conversationId, requestId, onPreviewHtml }: {
+  href: string; path: string; children: ReactNode; model: boolean; conversationId?: string; requestId?: string; onPreviewHtml?: () => void;
 }) {
   const link = useRef<HTMLAnchorElement>(null);
   const [menu, setMenu] = useState<{ point?: { x: number; y: number } }>();
@@ -25,7 +25,7 @@ export function ReplyFileLink({ href, path, children, model, conversationId }: {
     try { await operation(); }
     catch (reason) { setError(String(reason || '文件操作失败')); }
   };
-  const locate = run(() => model ? revealItemInDir(path) : invoke('chat_reveal_reply_path', { conversationId, path }));
+  const locate = run(() => model ? revealItemInDir(path) : invoke('chat_reveal_reply_path', { conversationId, path, ...(requestId && { requestId }) }));
   const open = run(() => invoke('open_file', { path }));
   const name = path.split(/[\\/]/).pop()!;
   const ext = name.split('.').pop()!.toLowerCase();
@@ -50,8 +50,8 @@ export function ReplyFileLink({ href, path, children, model, conversationId }: {
     reveal,
   ] : [reveal, copyPath];
   return <>
-    <a ref={link} className="chat-reply-file-link" href={href} title={'在文件夹中定位 · ' + path} aria-haspopup="menu"
-      onClick={event => { event.preventDefault(); event.stopPropagation(); void locate(); }}
+    <a ref={link} className="chat-reply-file-link" href={href} title={(onPreviewHtml ? '预览 HTML · ' : '在文件夹中定位 · ') + path} aria-haspopup="menu"
+      onClick={event => { event.preventDefault(); event.stopPropagation(); if (onPreviewHtml) onPreviewHtml(); else void locate(); }}
       onContextMenu={event => {
         event.preventDefault();
         event.stopPropagation();

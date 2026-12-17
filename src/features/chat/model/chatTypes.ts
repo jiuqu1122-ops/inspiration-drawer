@@ -67,6 +67,8 @@ export type ChatGeneratedMedia = {
 };
 
 export type ChatGeneratedFile = {
+  /** Native present's source path can be linked to the delivered copy in this reply. */
+  sourcePath?: string;
   id: string;
   name: string;
   path: string;
@@ -193,6 +195,13 @@ export const createChatId = (prefix: string) => (
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 );
 
+// A continuation has its own request key, but keeps the original turn prefix
+// for wallet summaries. Repeated recovery must not grow the key indefinitely.
+export function createDshRequestId(previous?: string) {
+  const root = previous?.match(/^((?:dsh-turn|dsh-verification-repair)-[a-z0-9]{1,12}-[a-z0-9]{1,8})(?:\.step-[a-z0-9]+-[a-z0-9]+)?$/)?.[1];
+  return createChatId(root ? root + '.step' : 'dsh-turn');
+}
+
 export const parseChatToolResult = (value?: string | null): unknown => {
   if (!value) return undefined;
   try { return JSON.parse(value); } catch (_) { return value; }
@@ -251,6 +260,8 @@ export function isSuccessfulFileResult(result: unknown): result is Record<string
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   const data = result as Record<string, unknown>;
   return !data.error && !data.outcomeUnknown && data.ok !== false && data.success !== false
+    && data.dispatched !== false && !data.notDispatched && !data.cancelled && !data.pending
+    && data.code !== 'NATIVE_EXECUTION_OUTCOME_UNKNOWN'
     && !data.timedOut && !data.aborted && !(typeof data.exitCode === 'number' && data.exitCode !== 0);
 }
 
@@ -306,6 +317,8 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
     const revision = forma && (file.revision ?? forma.revision);
     return [{
       id: String(file.id || (call.id + ':file:' + index)),
+      ...(call.toolName === 'present' && parsed.source === 'dsh-native' && parsed.nativeTool === 'present'
+        && isStoredFilePath(file.sourcePath) && { sourcePath: file.sourcePath }),
       name,
       path,
       previewPath: typeof file.previewPath === 'string' && (call.toolName === 'rhino_headless_export'

@@ -12,6 +12,8 @@ export type ChatHtmlArtifact = {
   source: string;
   streaming: boolean;
   file?: ChatGeneratedFile;
+  /** Read the receipt-backed snapshot on selection, never from Markdown or model arguments. */
+  nativeCallId?: string;
   prototype?: PrototypeDocument;
 };
 
@@ -58,9 +60,14 @@ export function getMessageHtmlArtifacts(message: ChatMessage): ChatHtmlArtifact[
         for (const file of getGeneratedFilesFromToolCall(call).filter(value => /^(?:html?|html5)$/i.test(value.format) || /\.html?$/i.test(value.name))) {
           const delivered = result.files.find((raw: { path?: unknown; id?: unknown }) => raw && raw.path === file.path && raw.id === file.id);
           const source: unknown = delivered?.htmlSource;
-          if (typeof source !== 'string' || !source.trim() || new TextEncoder().encode(source).byteLength > 150 * 1024) continue;
-          artifacts.push({ id: `${message.id}:file:${call.id}:${file.id}`, messageId: message.id,
-            name: file.name, source, streaming: false, file });
+          const entry = { id: `${message.id}:file:${call.id}:${file.id}`, messageId: message.id,
+            name: file.name, streaming: false, file };
+          if (typeof source === 'string' && source.trim() && new TextEncoder().encode(source).byteLength <= 150 * 1024) {
+            artifacts.push({ ...entry, source });
+          } else if (source === undefined && Number.isSafeInteger(delivered?.bytes) && delivered.bytes > 0
+            && delivered.bytes <= MAX_CHAT_HTML_LENGTH && /\.html?$/i.test(file.path)) {
+            artifacts.push({ ...entry, source: '', nativeCallId: call.id });
+          }
         }
       } catch { /* Malformed or incomplete Native receipts cannot become previews. */ }
       continue;

@@ -318,4 +318,5 @@ test('HTML previews use complete real UTF-8 snapshots and the encoded IPC budget
   await writeFile(join(root, 'binary.html'), Buffer.from([0xff, 0xfe, 0xff]));
   const omitted = await execute('present', { files: [{ path: 'large.html' }, { path: 'binary.html' }] });
   assert.ok(omitted.files.every(file => !Object.hasOwn(file, 'htmlSource')));
+  assert.equal(omitted.files[0].sha256, createHash('sha256').update(await readFile(omitted.files[0].path)).digest('hex'));
 });

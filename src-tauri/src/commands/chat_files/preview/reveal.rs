@@ -96,6 +96,7 @@ pub async fn chat_reveal_reply_path(
     state: State<'_, AgentRuntimeState>,
     conversation_id: String,
     path: String,
+    request_id: Option<String>,
 ) -> Result<(), String> {
     let permission = desktop_harness::desktop_harness_permission(
         window.clone(),
@@ -119,6 +120,7 @@ pub async fn chat_reveal_reply_path(
     let private = desktop_harness::conversation_execution_directory(&app, &conversation_id);
     let roots = crate::result_storage::chat_roots(&app)?;
     let office = data.join("harness/local-features/office");
+    let runtime = data.join("dsh-runtime-v2");
     let mut directory_only = false;
     if below(&item, &office) || roots.iter().any(|root| below(&item, root)) {
         if !roots
@@ -129,6 +131,24 @@ pub async fn chat_reveal_reply_path(
             if !super::super::is_native_delivered_file(&app, &conversation_id, &account, &item)? {
                 return Err(DENIED.into());
             }
+        }
+    } else if below(&item, &runtime) {
+        // Screenshots and source files can live in the native session workspace
+        // rather than the bound project. The host journal must admit this turn.
+        // Never expose the journal itself, sibling sessions or account folders.
+        let request = request_id.ok_or(DENIED)?;
+        let account = desktop_harness::automation_account_key(&app).await?;
+        let workspace = desktop_harness::dsh_turn::preview_workspace(
+            &runtime,
+            &account,
+            &conversation_id,
+            &request,
+        )
+        .map_err(|_| DENIED)?;
+        if !below(&item, &paths::absolute(&workspace)?)
+            || !crate::commands::license::cached_cloud_account_key_matches(&account)
+        {
+            return Err(DENIED.into());
         }
     } else if !work_item(&item, &work, &private, &data, unbound_full) {
         // Data-directory shortcuts never grant access to application files.
@@ -211,6 +231,21 @@ mod tests {
             &app,
             false
         ));
+    }
+
+    #[test]
+    fn session_workspace_reveal_excludes_the_journal_and_neighboring_accounts() {
+        let runtime = Path::new("C:/Users/Me/AppData/Roaming/Drawer/dsh-runtime-v2");
+        let workspace = runtime.join("account/conversation/workspace");
+        assert!(below(&workspace.join("views/render.png"), &workspace));
+        for denied in [
+            "other/conversation/workspace/render.png",
+            "account/other/workspace/render.png",
+            "account/conversation/workspace-other/render.png",
+            "account/conversation/native-context.sqlite3",
+        ] {
+            assert!(!below(&runtime.join(denied), &workspace));
+        }
     }
 
     #[test]

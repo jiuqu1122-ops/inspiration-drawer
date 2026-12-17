@@ -18,7 +18,7 @@ import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import PlanMode from '@deepseek-ai/dsh-plan-mode';
 import Goal from '@deepseek-ai/dsh-goal';
 import * as Todo from '@deepseek-ai/dsh-tool-todo';
-import { openRuntimeSession, runtimeContext, nativeProviderRequestId } from './features/runtime-session.mjs';
+import { openRuntimeSession, runtimeContext, nativeProviderRequestId, validNativeRetryProof } from './features/runtime-session.mjs';
 import { ModelEventProjection } from './features/model-stream.mjs';
 import auditedToolPolicies from './tool-policies.json' with { type: 'json' };
 
@@ -545,10 +545,9 @@ class WalletAdapter extends LlmAdapter {
     if (frame.type === 'provider_retry') {
       const retry = frame.retry;
       check(lastSummary === undefined && Object.keys(frame).every(key => ['type','requestId','round','retry','steering'].includes(key))
-        && record(retry) && Object.keys(retry).length === 6
-        && retry.source === 'dsh-native' && retry.code === 'UPSTREAM_RESULT_UNKNOWN'
+        && validNativeRetryProof(retry)
         && retry.providerRequestId === nativeProviderRequestId(port.requestId, round)
-        && validCallId(retry.taskId) && retry.queries === 6
+        && validCallId(retry.taskId)
         && Number.isSafeInteger(retry.retry) && retry.retry === this.retryCount + 1 && retry.retry <= 5
         && (projection.taskId === undefined || projection.taskId === retry.taskId)
         && !this.retryArmed && this.activeByDsh.size === 0,
@@ -557,7 +556,9 @@ class WalletAdapter extends LlmAdapter {
       this.runtime?.modelRetryAuthorized(round, retry);
       this.retryCount = retry.retry;
       const failure = { code: 'NATIVE_MODEL_RETRY_AUTHORIZED',
-        message: `Native authorized model retry ${retry.retry} after six original-task queries (${round})` };
+        message: retry.code === 'CHAT_REFERENCE_MISSING'
+          ? `Native confirmed missing reference before inference and authorized retry (${round})`
+          : `Native authorized model retry ${retry.retry} after six original-task queries (${round})` };
       this.retryArmed = { round, step: round - this.agentRoundOffset, failure };
       await this.flushSession?.();
       port.checkLive(); signal.throwIfAborted();

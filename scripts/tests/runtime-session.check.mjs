@@ -53,6 +53,36 @@ test('authorized failed-model retries preserve unknown identities and completed 
   assert.equal(readJournal(config,'SELECT * FROM tool_executions').length,1);
 });
 
+test('missing reference retry reconciles a known pre-inference failure without replaying completed tools', {timeout:20_000}, async t => {
+  const root = await fixture(t), config = scope(root, 'missing-reference-retry');
+  const first = peer(t, config, { tools:[declaration('save')] });
+  await first.read('provider');
+  first.send({type:'result',round:1,result:{content:'',toolCalls:[{id:'save-once',name:'save',arguments:'{}'}]}});
+  await first.read('tool');
+  first.send({type:'tool_result',round:1,callId:'save-once',output:'saved',isError:false});
+  await first.read('provider');
+  const retry = {source:'dsh-native',code:'CHAT_REFERENCE_MISSING',providerRequestId:`${config.runId}.dsh-r2`,taskId:'missing-task',queries:1,retry:1};
+  first.send({type:'provider_retry',round:2,retry});
+  assert.deepEqual(await first.read('provider_retry_ready'),{type:'provider_retry_ready',requestId:config.runId,round:2,
+    providerRequestId:retry.providerRequestId,taskId:retry.taskId,retry:1});
+  const [old] = readJournal(config,'SELECT state,identity_json,receipt_hash,receipt_json FROM model_calls WHERE round=2');
+  assert.equal(old.state,'reconciled');
+  assert.deepEqual(JSON.parse(old.identity_json),{taskId:retry.taskId,requestId:retry.providerRequestId});
+  const [row] = readJournal(config,'SELECT proof_json FROM native_model_retries WHERE round=2');
+  const proof = JSON.parse(row.proof_json);
+  assert.equal(old.receipt_hash,hash(row.proof_json));
+  assert.deepEqual(JSON.parse(old.receipt_json),{retry:proof,resultUnknown:false});
+  assert.equal(proof.terminalStatus,'failed');
+  assert.equal(proof.code,retry.code);
+  assert.equal(proof.queries,1);
+  await first.read('provider'); await first.answer(3);
+  const inspection = await inspectRuntimeSession(nativeStart(config));
+  assert.deepEqual(inspection.models,[]);
+  assert.equal(inspection.recoveries[0].disposition,'failed');
+  const next = peer(t,scope(root,'after-reference-retry')); await next.read('provider'); await next.answer();
+  assert.equal(readJournal(config,'SELECT * FROM tool_executions').length,1);
+});
+
 test('native sandbox environment stop persists a known failed receipt, forbids the next model and resumes without replay', { timeout: 20_000 }, async t => {
   const root = await fixture(t), config = scope(root, 'sandbox-blocked');
   const first = peer(t, config, { tools: [declaration('run_command'), declaration('save')] });

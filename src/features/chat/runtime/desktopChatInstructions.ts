@@ -59,9 +59,14 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'import_attachment' && names.has('run_command')) {
       const authoring = ['load_workspace_dependencies', 'write', 'run_command', 'present'].filter(key => names.has(key));
       hints.push('制作成品可在同一工作区使用 ' + authoring.join(' ') + '。');
+    }
+    if (names.has('present') && (['write', 'edit', 'run_command'].includes(name)
+      || (name === 'local_project' && Array.isArray(operation) && operation.includes('run')))) {
+      hints.push('独立交付的成品用 present 提交并核对文件卡片。正文链接用回执中的绝对路径，含空格时用尖括号包裹。不要编造 sandbox: 下载链接或把源码改动当附件。');
     }
     if (name === 'run_command') {
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
@@ -78,7 +83,6 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       hints.push('使用 import_attachment 将所选 images 中的 id 作为 attachmentId 导入，按返回的 path 核对图中对象。使用时保留 pageUrl 并注明出处，交付前核对实际展示效果。');
     }
     if (includeIndex && name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
-    const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'local_project' && Array.isArray(operation) && operation.includes('run')) {
       if (names.has('run_command')) hints.push('制作文件和耗时任务优先用 run_command。未选项目时两者工作目录不同，跨工具请核对绝对路径。');
       hints.push(commandRetry);

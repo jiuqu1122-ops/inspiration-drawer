@@ -1138,6 +1138,14 @@ async fn poll_wallet_task_with_recovery(
             wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
             continue;
         }
+        // Only an authenticated, ID-matched terminal GET can prove that the
+        // server rejected a reference before dispatching this model call.
+        if chat && task.status == "failed" && task.result.is_none()
+            && task.error.as_ref().is_some_and(|error| error.code == "CHAT_REFERENCE_MISSING")
+            && recovery_budget.queries == 0 && !cancelled()
+        {
+            record_original_task_reconciliation(reconciliation, access_token, request_id, &task_id, 1, "reference_missing");
+        }
         if task_reconcile::unknown(&task) {
             task=reconcile_original_wallet_task(app_handle,active_client,access_token,request_id,&task_id,
                 cancellations,expected_account_key,recovery_budget,reconciliation).await?;
@@ -1288,7 +1296,7 @@ async fn stream_wallet_task(
                                 }
                                 // A failed unknown receipt is not a model result. Query its
                                 // original task before allowing the Node projection to fail.
-                                if task_reconcile::unknown_event(&event) {return Ok(());}
+                                if task_reconcile::unknown_event(&event) || task_events::reference_rejection(&event) {return Ok(());}
                                 if let Some(sender) = forward {
                                     // A stopped Node reader cannot discard the wallet's late final receipt.
                                     let _ = sender.send(event.clone()).await;
@@ -1310,7 +1318,7 @@ async fn stream_wallet_task(
                             }
                         }).await;
                     match end {
-                        Ok(task_events::StreamEnd::Completed) => {
+                        Ok(task_events::StreamEnd::Completed | task_events::StreamEnd::CheckReference) => {
                             // The terminal SSE event carries no authoritative result.
                             // Continue with GET of this exact task, including after outages.
                             let value = poll_wallet_task_with_recovery(
@@ -2046,7 +2054,8 @@ async fn run_model_provider_request_scoped(
     if let Err(error) = &result {
         let delegated_retry=reconciliation.as_ref().and_then(|slot|slot.lock().ok())
             .is_some_and(|proof|proof.as_ref().is_some_and(|proof|proof.request_id==request_id
-                && proof.queries==task_reconcile::LIMIT && proof.outcome=="exhausted"));
+                && ((proof.queries==task_reconcile::LIMIT && proof.outcome=="exhausted")
+                    || (proof.queries==1 && proof.outcome=="reference_missing"))));
         if !delegated_retry {emit_chat_stream_error(&app_handle, &request_id, error);}
     }
     result

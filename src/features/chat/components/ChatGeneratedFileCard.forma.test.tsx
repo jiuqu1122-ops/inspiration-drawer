@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { Children, isValidElement, type ComponentProps, type ReactElement, type ReactNode } from 'react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
@@ -7,6 +8,7 @@ import { ChatHistoryPopover } from './ChatHistoryOverlays';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset:${path}` }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ save: vi.fn() }));
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
 
 // Exercise the card's event handlers in the Node runner. Only the popover anchor needs a DOM ref.
 const hooks = vi.hoisted(() => ({ cursor: 0, slots: [] as unknown[] }));
@@ -48,6 +50,28 @@ function card(props: ComponentProps<typeof ChatGeneratedFileCard>) {
 }
 
 beforeEach(() => { hooks.slots = []; vi.resetAllMocks(); });
+
+it('locates and copies the delivered snapshot directly, not its source or display name', async () => {
+  const bundle = { id: 'bundle', name: '概念模型.zip', format: 'zip', path: 'D:/results/7-bundle.zip', sourcePath: 'D:/work/bundle.zip' };
+  const ui = card({ file: bundle, conversationId: 'owner' });
+  const click = (label: string) => {
+    const control = ui.render().find(node => node.type === 'button' && (node.props as { title?: string }).title === label + ' · ' + bundle.path);
+    (control!.props as { onClick: () => void }).onClick();
+  };
+  vi.mocked(invoke).mockResolvedValueOnce(undefined);
+  click('定位文件');
+  await vi.waitFor(() => expect(ui.more().disabled).toBe(false));
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('show_in_folder', { path: bundle.path });
+  vi.mocked(writeText).mockResolvedValueOnce(undefined);
+  click('复制路径');
+  await vi.waitFor(() => expect(ui.more().disabled).toBe(false));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(bundle.path);
+  expect(ui.popover()).toBeUndefined();
+  vi.mocked(writeText).mockRejectedValueOnce(new Error('clipboard busy'));
+  click('复制路径');
+  await vi.waitFor(() => expect(ui.feedback('alert')).toContain('clipboard busy'));
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
 
 it('opens the format submenu before the native dialog and reports its result on the owning Forma card', async () => {
   const ui = card({ file, conversationId: 'owner' });

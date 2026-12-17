@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { captureHtmlDesign } from '../html/htmlDesignCapture';
 import { SKETCH_EXPORT_NOTICE, SKETCH_EXPORT_LIMITATIONS } from '../prototypes/prototypeSketch';
@@ -22,7 +23,29 @@ export type ChatHtmlPreviewProps = {
 };
 
 export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversationId, onSelect, onFollowLatest, onClose, docked = false }: ChatHtmlPreviewProps) {
-  const artifact = (followLatest ? artifacts[artifacts.length - 1] : artifacts.find(item => item.id === selectedId)) || artifacts[artifacts.length - 1];
+  const selected = (followLatest ? artifacts[artifacts.length - 1] : artifacts.find(item => item.id === selectedId)) || artifacts[artifacts.length - 1];
+  const [reload, setReload] = useState(0);
+  const callId = selected?.nativeCallId;
+  const messageId = selected?.messageId;
+  const path = selected?.file?.path;
+  const key = callId && JSON.stringify([conversationId, messageId, callId, path, reload]);
+  const [loaded, setLoaded] = useState<{ key: string; source: string; error?: string }>();
+  useEffect(() => {
+    setLoaded(undefined);
+    if (!key) return;
+    let active = true;
+    void invoke<string>('chat_preview_reply_html', { conversationId, messageId, callId, path })
+      .then(source => {
+        if (active) setLoaded({ key, source });
+      }).catch(reason => {
+        if (active) setLoaded({ key, source: '', error: String(reason || 'HTML 预览失败') });
+      });
+    return () => { active = false; };
+  }, [key, conversationId, messageId, callId, path]);
+  const native = key && loaded?.key === key ? loaded : undefined;
+  const artifact = useMemo(() => selected && key ? { ...selected, source: native?.source ?? '' } : selected,
+    [selected, key, native]);
+  const unavailable = !artifact || Boolean(key && !native?.source);
   const [mode, setMode] = useState<'preview' | 'code'>('preview');
   const [mobile, setMobile] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -30,7 +53,6 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
   const [snapshot, setSnapshot] = useState({ id: artifact?.id, source: artifact?.source || '' });
   const latestRef = useRef(artifact);
   latestRef.current = artifact;
-  const [reload, setReload] = useState(0);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -74,7 +96,7 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, [docked]);
-  const source = snapshot.id === artifact?.id ? snapshot.source : artifact?.source || '';
+  const source = !key && snapshot.id === artifact?.id ? snapshot.source : artifact?.source || '';
   const tooLarge = source.length > MAX_CHAT_HTML_LENGTH;
   const srcDoc = useMemo(() => source && !tooLarge ? buildChatHtmlPreviewDocument(source) : '', [source, tooLarge]);
   const startDrag = (event: PointerEvent<HTMLElement>) => {
@@ -135,9 +157,9 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
         <div className="chat-html-preview__actions">
           <button type="button" aria-label={mobile ? '切换桌面宽度' : '切换手机宽度'} onClick={() => setMobile(value => !value)}>{mobile ? <Monitor size={14} /> : <Smartphone size={14} />}</button>
           <button type="button" disabled={!artifact} aria-label="刷新预览" onClick={() => { if (artifact) setSnapshot({ id: artifact.id, source: artifact.source }); setReload(value => value + 1); }}><RefreshCw size={13} /></button>
-          <button type="button" disabled={!artifact} aria-label="复制 HTML" onClick={() => { if (artifact) void navigator.clipboard.writeText(artifact.source).catch(() => setError('复制失败，请在代码页手动复制')); }}><Copy size={13} /></button>
-          <button type="button" disabled={!artifact || exporting || artifact.streaming || (!artifact.prototype && (mode !== 'preview' || !live))} onClick={() => void exportFigma()} title={artifact?.prototype ? SKETCH_EXPORT_NOTICE : '导出当前静态页面的可编辑图层；不是无损转换，动画保留在原 HTML'} aria-label="导出 Figma 设计文件"><Download size={13} />{exporting ? '导出中' : exported ? '已导出' : artifact?.prototype ? '导出 Figma' : '导出静态稿'}</button>
-          <button type="button" disabled={!artifact || saving || artifact.streaming} onClick={() => void save()}><Download size={13} />{saving ? '保存中' : saved ? <><Check size={12} />已保存</> : '保存 HTML'}</button>
+          <button type="button" disabled={unavailable} aria-label="复制 HTML" onClick={() => { if (artifact) void navigator.clipboard.writeText(artifact.source).catch(() => setError('复制失败，请在代码页手动复制')); }}><Copy size={13} /></button>
+          <button type="button" disabled={unavailable || exporting || artifact.streaming || (!artifact.prototype && (mode !== 'preview' || !live))} onClick={() => void exportFigma()} title={artifact?.prototype ? SKETCH_EXPORT_NOTICE : '导出当前静态页面的可编辑图层；不是无损转换，动画保留在原 HTML'} aria-label="导出 Figma 设计文件"><Download size={13} />{exporting ? '导出中' : exported ? '已导出' : artifact?.prototype ? '导出 Figma' : '导出静态稿'}</button>
+          <button type="button" disabled={unavailable || saving || artifact.streaming} onClick={() => void save()}><Download size={13} />{saving ? '保存中' : saved ? <><Check size={12} />已保存</> : '保存 HTML'}</button>
         </div>
       </div>
       {artifact && <div className="chat-html-preview__versions">
@@ -149,6 +171,8 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
       </div>}
       <div className={`chat-html-preview__body ${mobile && mode === 'preview' ? 'is-mobile' : ''}`}>
         {!artifact ? <div className="chat-html-preview__empty"><Code2 size={28} /><strong>把想法做成可点击的页面</strong><p>在聊天中描述网页或交互原型。需要可编辑 Figma 设计时，请说明“制作可导入 Figma 的原型”，生成后可在这里预览并导出。</p></div>
+          : native?.error ? <p role="alert" className="chat-html-preview__empty">{native.error}。可从交付卡片定位文件。</p>
+          : key && !native ? <p role="status" className="chat-html-preview__empty">正在读取已交付的 HTML…</p>
           : tooLarge ? <p role="alert" className="chat-html-preview__empty">HTML 超过 2 MB，请精简后再预览。</p>
           : mode === 'code' ? <textarea className="chat-html-preview__source" aria-label="HTML 源代码" value={artifact.source} readOnly spellCheck={false} />
           : <iframe ref={iframeRef} key={`${artifact.id}:${reload}`} title="HTML 交互预览" sandbox={CHAT_HTML_PREVIEW_SANDBOX} srcDoc={srcDoc}
@@ -158,7 +182,7 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
       {artifact?.prototype && <div className="chat-html-preview__prototype-info">{artifact.prototype.screens.length} 个页面 · {artifact.prototype.interactions.length} 个交互 · 预览交互保留 · 导出可编辑图层<span>{SKETCH_EXPORT_NOTICE}<br />{SKETCH_EXPORT_LIMITATIONS}</span></div>}
       {captureNotice && <div className="chat-html-preview__prototype-info" role="status">{captureNotice}</div>}
       {error && <div className="chat-html-preview__error" role="alert">{error}</div>}
-      <footer className="chat-html-preview__footer"><span>{artifact?.streaming ? '生成中 · 每秒更新' : !live ? '自动刷新已暂停' : '可直接点击页面进行交互'}</span><span title="预览脚本与应用隔离，不能访问本地文件、MCP 或联网 API。外部资源可能无法显示。">隔离预览 · 仅内联资源</span></footer>
+      <footer className="chat-html-preview__footer"><span>{key && !native?.source ? 'HTML 预览' : artifact?.streaming ? '生成中 · 每秒更新' : !live ? '自动刷新已暂停' : '可直接点击页面进行交互'}</span><span title="预览脚本与应用隔离，不能访问本地文件、MCP 或联网 API。外部资源可能无法显示。">隔离预览 · 仅内联资源</span></footer>
     </section>
   );
   return docked ? panel : createPortal(panel, document.body);

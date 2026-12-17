@@ -44,6 +44,22 @@ describe('HTML artifacts', () => {
     const source = '```html\n<p>one</p>\n```';
     expect(collectChatHtmlArtifacts([message(source), message(source, { id: 'other', conversationId: 'other' })], 'c').map(artifact => artifact.messageId)).toEqual(['m']);
   });
+  it('defers loading a native HTML copy that did not fit the inline transport budget', () => {
+    const file = { id: 'f', name: 'page.html', path: 'D:/delivery/page.html', sourcePath: 'C:/work/page.html', bytes: 731136 };
+    const read = (patch = {}, outcome = {}) => getMessageHtmlArtifacts(message('', { toolCalls: [{
+      id: 'call', messageId: 'm', createdAt: 0, toolName: 'present', status: 'completed', argumentsJson: '{}',
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present', files: [{ ...file, ...patch }], ...outcome }),
+    }] }));
+    expect(read()).toMatchObject([{ nativeCallId: 'call', source: '', file: { path: file.path, sourcePath: file.sourcePath } }]);
+    expect(read({ bytes: 2_000_001 })).toEqual([]);
+    expect(read({ path: 'D:/delivery/page.txt' })).toEqual([]);
+    expect(read({ bytes: 0 })).toEqual([]);
+    for (const outcome of [{ dispatched: false }, { notDispatched: true }, { cancelled: true },
+      { pending: true }, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }]) {
+      expect(read({}, outcome)).toEqual([]);
+    }
+  });
+
   it('previews only the bounded complete HTML returned with a trusted Native presented file', () => {
     const source = '<!doctype html><html><button>actual delivered copy</button></html>';
     const file = { id: 'native-html', name: 'page.html', format: 'html', path: 'C:/delivery/page.html', htmlSource: source };

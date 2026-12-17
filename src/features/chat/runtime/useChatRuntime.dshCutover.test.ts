@@ -3336,6 +3336,29 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('write')).toHaveLength(1); expect(argsFor('chat_create_file')).toHaveLength(0);
     expect(turns).toHaveLength(1);
     expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
+
+    const followup = await start('这是什么情况？', [{ id: 'screenshot', type: 'image', path: 'C:/fixture/error.png' }]);
+    const rows = followup.t.request.messages;
+    const supplement = rows.findIndex(row => String(row.content).includes(text));
+    const withImage = rows.findIndex(row => String(row.content).includes('以这张图为准。'));
+    const response = rows.findIndex(row => row.content === '这是摘要。');
+    expect(rows.filter(row => String(row.content).includes(text))).toHaveLength(1);
+    expect(supplement).toBeGreaterThan(-1);
+    expect(withImage).toBeGreaterThan(supplement);
+    expect(response).toBeGreaterThan(withImage);
+    expect(argsFor('desktop_dsh_turn')[1]).toMatchObject({ contextManifest: { initial: { sources: expect.arrayContaining([
+      expect.objectContaining({ source: expect.objectContaining({ id: 'chat-user-steering-supplement', trust: 'data' }),
+        included: true, messageIndexes: [supplement] }),
+      expect.objectContaining({ entryId: 'runtime:latest-user', included: true, messageIndexes: [rows.length - 1] }),
+    ]) } } });
+    expect(rows[rows.length - 1]).toMatchObject({ role: 'user', content: expect.arrayContaining([
+      { type: 'text', text: '这是什么情况？' },
+      { type: 'text', text: '图片附件 1\nattachmentId: screenshot' },
+      { type: 'text', text: '历史图片附件 1\nattachmentId: late-image' },
+      { type: 'text', text: expect.stringContaining('本轮新附图片 1 张') },
+    ]) });
+    await act(async () => { finish(followup.t, 1, '已解释截图。'); await followup.done; });
+    expect(nativeCalls('write')).toHaveLength(1);
   });
 
   it('prepares the actual PSD quote and executes without a separate fee approval in auto mode', async () => {

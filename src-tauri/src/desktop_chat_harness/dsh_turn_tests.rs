@@ -540,6 +540,86 @@ fn rejected_finish_settles_before_stopping_without_another_provider_call() {
 }
 
 #[test]
+fn missing_reference_retries_only_the_interrupted_step_after_verified_local_recovery() {
+    tauri::async_runtime::block_on(async {
+        for case in ["success", "changed", "other-account", "untrusted", "second-failure"] {
+            let book = Turns::default();
+            let profile = TestProfile::create();
+            let account = "a".repeat(64);
+            let config = json!({"version":2, "root":profile.0.join("dsh-runtime-v2"), "accountId":account, "conversationId":SESSION, "runId":ROOT});
+            let mut turn = book.begin_with_runtime(SESSION, ROOT, Some(config)).unwrap();
+            let mut request = initial();
+            let key = format!("reference-images/{case}.png");
+            let bytes = b"source";
+            let path = profile.0.join(format!("vision-{}.png", hex::encode(&Sha256::digest(bytes)[..12])));
+            std::fs::write(&path, bytes).unwrap();
+            crate::chat_reference::Source::prepared(&profile.0, &path, "image/png", bytes).unwrap()
+                .remember(if case == "other-account" { "b".repeat(64) } else { account.clone() }, &key);
+            if case == "changed" { std::fs::write(&path, b"edited").unwrap(); }
+            request.messages[1]["content"] = json!([{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":key}}]);
+            let (host, child) = duplex(64 * 1024);
+            let (stdout, mut stdin) = split(host);
+            let (reader, output) = split(child);
+            let mut calls = 0;
+            let mut tools = 0;
+            let (exit_signal, exit_wait) = oneshot::channel();
+            let mut exit_signal = Some(exit_signal);
+            let can_recover = matches!(case, "success" | "second-failure");
+            let driver = drive(&mut turn, request, worker_frames(stdout), &mut stdin, |request| {
+                calls += 1;
+                if calls == 1 { return ready(Ok(receipt(&request.request_id, &["a"]))); }
+                assert!(request.messages.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == "a"));
+                let url = &request.messages[1]["content"][1]["image_url"]["url"];
+                if calls == 3 {
+                    assert_eq!(url, "data:image/png;base64,c291cmNl");
+                    if case == "success" { return ready(Ok(receipt(&request.request_id, &[]))); }
+                } else { assert_eq!(url, key.as_str()); }
+                if case != "untrusted" {
+                    *request.original_task_reconciliation.as_ref().unwrap().lock().unwrap() = Some(OriginalTaskReconciliation {
+                        request_id:request.request_id.clone(), task_id:format!("task-{calls}"),
+                        account_key:Some(account.clone()), queries:1, outcome:"reference_missing",
+                    });
+                }
+                if !can_recover || calls == 3 { let _ = exit_signal.take().unwrap().send(()); }
+                ready(Err("CHAT_REFERENCE_MISSING".into()))
+            }, |_| {}, |event| {
+                if event["type"] == "tool" {
+                    tools += 1;
+                    book.deliver(SESSION, ROOT, reply("a", json!("observed"), false))?;
+                }
+                Ok(())
+            });
+            let script = async {
+                let mut peer = Peer { input:BufReader::new(reader).lines(), output };
+                peer.recv("start").await;
+                peer.model(1).await;
+                peer.send(tool("a")).await;
+                peer.recv("tool_result").await;
+                peer.send(packet("provider", 2)).await;
+                if !can_recover { let _ = exit_wait.await; return; }
+                let retry = peer.recv("provider_retry").await;
+                assert_eq!(retry["retry"]["code"], "CHAT_REFERENCE_MISSING");
+                assert_eq!(retry["retry"]["queries"], 1);
+                peer.send(json!({"type":"provider_retry_ready","requestId":ROOT,"round":2,
+                    "providerRequestId":provider_id(ROOT,2),"taskId":"task-2","retry":1})).await;
+                if case == "second-failure" {
+                    peer.send(packet("provider", 3)).await;
+                    let _ = exit_wait.await;
+                } else {
+                    peer.model(3).await;
+                    peer.send(packet("done", 3)).await;
+                }
+            };
+            let result = timeout(Duration::from_secs(8), join(driver, script)).await.expect("reference repair deadlock").0;
+            if case == "success" { assert_eq!(result.unwrap()["content"], "real final"); }
+            else { assert!(result.is_err()); }
+            assert_eq!(tools, 1);
+            assert_eq!(calls, if can_recover { 3 } else { 2 });
+        }
+    });
+}
+
+#[test]
 fn native_verified_six_query_proof_and_ack_are_required_before_a_new_model_request() {
     tauri::async_runtime::block_on(async {
       for case in ["success","wrong-account","five-queries","wrong-ack","cancelled","cancel-after-ack","limit"] {

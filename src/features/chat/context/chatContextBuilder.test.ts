@@ -29,6 +29,24 @@ const message = (
 });
 
 describe('Chat context builder', () => {
+  it('orders supplements before their reply without moving the summary cursor or losing a split supplement', async () => {
+    const original = message('m1', 'user', '画两张示意图');
+    const reply = message('m2', 'assistant', '两张示意图已画好');
+    const supplement = message('chat-user-steering-3', 'user', '第二张用蓝色');
+    const latest = message('m4', 'user', '这个提示是什么意思？');
+    const history = [original, reply, supplement];
+    const summaryText = buildSummaryRequestMessages(null, history)[1].content;
+    expect(summaryText.indexOf(supplement.content)).toBeGreaterThan(summaryText.indexOf(original.content));
+    expect(summaryText.indexOf(reply.content)).toBeGreaterThan(summaryText.indexOf(supplement.content));
+    expect(history).toEqual([original, reply, supplement]);
+    const context = await buildChatContext({ messages: [...history, latest], latestUserMessage: latest,
+      summary: { conversationId: latest.conversationId, throughMessageId: reply.id, summary: '旧任务已交付。', updatedAt: 5 } });
+    const contents = context.map(row => String(row.content));
+    expect(contents).not.toContain(reply.content);
+    expect(contents.filter(value => value.includes(supplement.content))).toEqual([expect.stringContaining('此前任务中的追加说明')]);
+    expect(contents[contents.length - 1]).toBe(latest.content);
+  });
+
   it('composes the actual chat prompt with versioned five-layer sources and a final total budget', async () => {
     const latest = message('message-5', 'user', '继续修正并验证');
     const taskState: RuntimeTaskState = { goals: ['保存可编辑文档'], decisions: ['保持原尺寸'], completed: ['基座已保存'],

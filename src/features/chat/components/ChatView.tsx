@@ -21,6 +21,7 @@ import { goalPrompt } from '../tools/dshGoalProgress';
 import { ChatProjectGit } from './ChatProjectGit';
 import { addChatProject, assignChatProject, readChatHistoryPreferences, updateChatHistoryPreferences, useChatHistoryPreferences } from '../storage/chatWorkbenchHistoryPreferences';
 import { conversationDisplayTitle } from '../model/chatConversationTitle';
+import { chatTurnOrder } from '../model/chatTurnOrder';
 import { Activity, Bot, Check, Database, FolderOpen, Gauge, KeyRound, MessageSquarePlus, PanelLeft, PanelRight, Sparkles, Trash2, Upload, Workflow, X } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -638,18 +639,7 @@ export const ChatView = memo(function ChatView({
         attachments: turn.attachments.map(attachment => ({ ...attachment, messageId: id, createdAt: turn.createdAt })),
       });
     }
-    // Retry and pagination depend on the original history order. In this display
-    // copy the reply moves past each consecutive supplement, even while streaming.
-    const ordered = [...runtime.messages, ...additions];
-    for (let index = 1; index < ordered.length; index++) {
-      const message = ordered[index];
-      const reply = ordered[index - 1];
-      if (message.role !== 'user' || !message.id.startsWith('chat-user-steering-')
-        || reply.role !== 'assistant' || reply.conversationId !== message.conversationId) continue;
-      ordered[index - 1] = message;
-      ordered[index] = reply;
-    }
-    return ordered;
+    return chatTurnOrder([...runtime.messages, ...additions]);
   }, [queuedTurns, runtime.activeConversationId, runtime.messages]);
   useEffect(() => {
     if (runtime.busy || runtime.canInsertIntoActiveTurn || runtime.loading || drainingTurns.current.has(sessionId)) return;

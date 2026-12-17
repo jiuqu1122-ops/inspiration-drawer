@@ -11,7 +11,9 @@ import { APP_DISPLAY_NAME } from '../appBrand';
 import { getCanvasDrawerMediaPreviewSource } from '../../features/canvasDrawerMedia';
 import type { CanvasWorkflowImageNodeModeDraft } from '../../features/canvasTemplates';
 import { getCanvasChatOffsetRight } from '../../features/chat/runtime/canvasChatVisibility';
-import { formatCreditAmount,formatCreditUsageAmount,formatCreditUsageDate,formatCreditUsageDescription } from '../../features/cloudCreditUsage';
+import { formatCreditAmount } from '../../features/cloudCreditUsage';
+import type { CloudCreditUsageEntry } from '../../types/license';
+import { CloudCreditUsageRow } from './CloudCreditUsageRow';
 import { clamp } from '../../features/common';
 import { CanvasLayerSelection, type LayerPreviewSelection } from '../../features/canvas/layers/CanvasLayerSelection';
 import type { KeyboardEvent } from 'react';
@@ -77,7 +79,7 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   </div>
                   <div className="min-w-0">
                     <div data-drawer-dialog-title="true" className="truncate text-sm font-black text-stone-800 dark:text-stone-100">积分使用明细</div>
-                    <div className="mt-0.5 text-[10px] font-medium text-stone-400 dark:text-stone-500">最近 50 条非零积分消耗记录</div>
+                    <div className="mt-0.5 text-[10px] font-medium text-stone-400 dark:text-stone-500">最近 50 条非零消费，Chat 按每轮对话汇总</div>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -140,37 +142,9 @@ export function AppDialogHost({ scope }: { scope: AppDialogHostScope }) {
                   </div>
                 ) : (
                   <div className="grid gap-1.5">
-                    {creditUsageItems.map((entry: any) => {
-                      const description = formatCreditUsageDescription(entry.description);
-                      return (
-                        <div
-                          key={entry.id}
-                          className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 rounded-[var(--ui-radius-panel)] border border-stone-100 bg-stone-50/65 px-3 py-2.5 transition-colors hover:border-stone-200 hover:bg-stone-50 dark:border-stone-800 dark:bg-stone-950/25 dark:hover:border-stone-700 dark:hover:bg-stone-950/40"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[11px] font-black leading-4 text-stone-700 dark:text-stone-200">
-                              <span className="font-black">{description.title}</span>
-                            </div>
-                            {description.details.length > 0 && (
-                              <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[9px] font-medium leading-4 text-stone-500 dark:text-stone-400">
-                                {description.details.map((detail: string) => (
-                                  <span key={detail} className="whitespace-nowrap tabular-nums">{detail}</span>
-                                ))}
-                              </div>
-                            )}
-                            <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[9px] font-medium text-stone-400 dark:text-stone-500">
-                              <span>{formatCreditUsageDate(entry.createdAt)}</span>
-                              <span className="h-0.5 w-0.5 rounded-full bg-stone-300 dark:bg-stone-600" />
-                              <span className="tabular-nums">结算后可用积分 {formatCreditAmount(entry.balanceAfter)}</span>
-                            </div>
-                          </div>
-                          <div className="shrink-0 text-right">
-                            <div className="text-sm font-black tabular-nums text-stone-800 dark:text-stone-100">{formatCreditUsageAmount(entry.amount)}</div>
-                            <div className="mt-0.5 text-[9px] font-bold text-stone-400 dark:text-stone-500">积分</div>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {creditUsageItems.map((entry: CloudCreditUsageEntry) => (
+                      <CloudCreditUsageRow key={entry.id} entry={entry} />
+                    ))}
                   </div>
                 )}
               </div>

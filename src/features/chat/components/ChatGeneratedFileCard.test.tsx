@@ -64,10 +64,15 @@ describe('生成文件交付行', () => {
     expect(getGeneratedFilesFromToolCall({ toolName: 'create_file', status: 'error', resultJson: '{"files":[{"path":"fake.pptx"}]}' } as ChatToolCall)).toEqual([]);
     expect(getGeneratedFilesFromToolCall({ toolName: 'create_file', status: 'completed', resultJson: '{"content":"outline only"}' } as ChatToolCall)).toEqual([]);
   });
-  it('可预览 HTML 默认只呈现预览和更多，不再铺开四个操作', () => {
+  it('HTML 预览和更多按钮保持紧凑，文件位置操作紧邻文件信息', () => {
     const html = render('html', {}, vi.fn());
     expect(html).toContain('预览 HTML'); expect(html).toContain('HTML 网页');
-    expect(html.match(/<button\b/g)).toHaveLength(2); expect(html).not.toContain('role="menu"');
+    expect(html.split('chat-file-attachment__actions')[1].match(/<button\b/g)).toHaveLength(2);
+    expect(html).toContain('定位文件 · C:/generated/design.html');
+    expect(html).toContain('复制路径 · C:/generated/design.html');
+    expect(html).not.toContain('role="menu"');
+    expect(render('html', { path: 'https://example.com/index.html' })).not.toContain('复制路径');
+    expect(render('html', { path: '//remote/share/index.html' })).not.toContain('复制路径');
   });
   it('Sketch 的导入说明折叠、去重，保留导出限制而非当作错误', () => {
     const html = render('sketch',{warnings:[SKETCH_EXPORT_NOTICE,SKETCH_EXPORT_LIMITATIONS,'请核对字体','请核对字体']},vi.fn());

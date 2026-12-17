@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -245,6 +247,43 @@ async function nativeFixture(t) {
   const signal = new AbortController().signal;
   return { ...fixture, dshHome, agentsHome, custom, run: request => service.execute(request, signal), service };
 }
+
+test('the feature host uses its DSH_HOME even when the OS profile has an old skill catalog', async t => {
+  const { directory, root } = await projectFixture(t);
+  const home = join(directory, 'os-user');
+  const profile = join(directory, 'harness');
+  const shared = join(directory, 'shared');
+  await Promise.all([
+    writeSkill(join(home, '.dsh', 'skills', 'legacy', 'SKILL.md'), 'legacy', 'Old standalone client.'),
+    writeSkill(join(profile, 'skills', 'active.md'), 'active', 'Current profile.'),
+    writeSkill(join(shared, 'skills', 'shared.md'), 'shared', 'Configured agents directory.'),
+    writeSkill(join(root, '.dsh', 'skills', 'project.md'), 'project', 'Project skill.'),
+  ]);
+  const dispatch = new URL('../../src-tauri/harness-host/features/dispatch.mjs', import.meta.url);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { dispatchLocalFeature } from '${dispatch.href}';
+    const lifetime = new AbortController();
+    const run = request => dispatchLocalFeature({ conversationId: 'fixture', ...request }, process.env.DSH_HOME, lifetime.signal);
+    try {
+      for (const scope of [{}, { root: process.argv[1] }]) {
+        const catalog = await run({ operation: 'project_skill_catalog', ...scope });
+        for (const list of [catalog.skills, catalog.userSkills]) {
+          const names = list.map(skill => skill.name);
+          assert(!names.includes('legacy'));
+          assert(names.includes('active') && names.includes('shared'));
+          assert.equal(names.includes('project'), Boolean(scope.root));
+        }
+        await assert.rejects(run({ operation: 'project_skill_execute', ...scope, name: 'legacy' }), /not available/);
+        assert.equal((await run({ operation: 'project_skill_execute', ...scope, name: 'active' })).content, 'Current profile.');
+      }
+    } finally { lifetime.abort(); }
+  `;
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', source, root], {
+    windowsHide: true, timeout: 20000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, DSH_HOME: profile, DSH_AGENTS_HOME: shared },
+  });
+});
 
 test('native Chat and Canvas lookups share project, custom and user roots with official precedence', async t => {
   const { root, run, catalog, execute, dshHome, agentsHome, custom } = await nativeFixture(t);

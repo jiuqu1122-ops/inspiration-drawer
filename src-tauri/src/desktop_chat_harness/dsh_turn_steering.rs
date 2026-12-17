@@ -502,6 +502,71 @@ pub(super) fn pending(runtime: &Value) -> Result<Vec<ReceivedSteering>, String> 
     reconcile(&scope, records, &receipts)
 }
 
+// The UI persists an admitted supplement before the worker commits its applied
+// receipt. Recovery must not turn it into a *newer* instruction than the fresh
+// question. Only the provider view changes; the journal and receipts stay exact.
+pub(super) fn restore_for_followup(
+    messages: &mut Vec<Value>,
+    manifest: Option<&Value>,
+    pending: &[ReceivedSteering],
+) -> Result<(), String> {
+    let sources = manifest
+        .and_then(|value| value.pointer("/initial/sources"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let user_index = |source: &Value| {
+        let index = usize::try_from(source.pointer("/messageIndexes/0")?.as_u64()?).ok()?;
+        (source["included"] == true && messages.get(index)?["role"] == "user").then_some(index)
+    };
+    let current = sources
+        .iter()
+        .find(|source| source["entryId"] == "runtime:latest-user")
+        .and_then(user_index)
+        .or_else(|| {
+            messages
+                .iter()
+                .rposition(|message| message["role"] == "user")
+        })
+        .ok_or_else(|| fail("缺少本轮用户消息"))?;
+    let mut recovered = Vec::new();
+    let label = "此前任务中收到的补充说明，处理状态未确认。以本轮用户消息为准，不要据此自动重做。";
+    for entry in pending {
+        let id = format!("chat-user-steering-{}", entry.message_id);
+        // A text-only supplement can already be present in admitted history.
+        // Never suppress an image, a different message with the same wording,
+        // or a row omitted by the context budget.
+        if let Some(text) = entry.content.as_str() {
+            let suffix = format!("\n{text}");
+            if sources.iter().any(|source| {
+                source["source"]["id"] == id
+                    && source["source"]["kind"] == "conversation-log"
+                    && source["source"]["trust"] == "data"
+                    && user_index(source).is_some_and(|index| {
+                        index < current
+                            && messages[index]["content"]
+                                .as_str()
+                                .is_some_and(|value| value == text || value.ends_with(&suffix))
+                    })
+            }) {
+                continue;
+            }
+        }
+        let content = match &entry.content {
+            Value::String(text) => Value::String(format!("{label}\n{text}")),
+            Value::Array(parts) => {
+                let mut copy = vec![serde_json::json!({"type":"text","text":label})];
+                copy.extend_from_slice(parts);
+                Value::Array(copy)
+            }
+            _ => return Err(fail("无效的补充说明")),
+        };
+        recovered.push(serde_json::json!({"role":"user", "content":content}));
+    }
+    messages.splice(current..current, recovered);
+    Ok(())
+}
+
 pub(super) fn write_received(
     runtime: &Value,
     message_id: &str,
@@ -647,6 +712,53 @@ mod tests {
     fn runtime(root: &Path, account: char, run: &str) -> Value {
         json!({"version":2,"root":root.join("dsh-runtime-v2"),"accountId":account.to_string().repeat(64),
             "conversationId":"conversation-1","runId":run})
+    }
+
+    #[test]
+    fn pending_supplements_precede_the_new_question_without_replaying_admitted_text() {
+        let entry = |id: &str, content: Value| ReceivedSteering {
+            v: 1,
+            session_id: "session".into(),
+            run_id: "interrupted".into(),
+            message_id: id.into(),
+            content,
+            received_at: 1,
+        };
+        let question = json!({"role":"user","content":"Why is the URL blocked?"});
+        let observation = json!({"role":"user","content":"host observation"});
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}});
+        let mut messages = vec![
+            json!({"role":"user","content":"[historical]\nchange color"}),
+            json!({"role":"assistant","content":"updated"}),
+            question.clone(),
+            observation.clone(),
+        ];
+        let manifest = json!({"initial":{"sources":[
+            {"included":true, "source":{"kind":"conversation-log","id":"chat-user-steering-1","trust":"data"}, "messageIndexes":[0]},
+            {"included":true, "entryId":"runtime:latest-user","messageIndexes":[2]}
+        ]}});
+        let pending = [
+            entry("1", json!("change color")),
+            entry("2", json!("add title")),
+            entry("3", json!([image])),
+        ];
+        let original = pending.clone();
+        restore_for_followup(&mut messages, Some(&manifest), &pending).unwrap();
+        assert_eq!(messages.len(), 6);
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("add title"));
+        assert_eq!(messages[3]["content"][1], image);
+        assert_eq!(messages[4], question);
+        assert_eq!(messages[5], observation);
+        assert_eq!(pending, original);
+
+        // A legacy client without provenance must keep both distinct messages.
+        let mut legacy = vec![question.clone()];
+        restore_for_followup(&mut legacy, None, &pending[..1]).unwrap();
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[1], question);
     }
 
     fn database(value: &Value) -> Connection {

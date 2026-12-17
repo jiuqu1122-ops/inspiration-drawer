@@ -27,6 +27,7 @@ mod repositories;
 mod recharge;
 mod workbench_browser;
 mod reference_upload;
+mod chat_reference;
 mod renderer_diagnostics;
 mod rhino_beta;
 mod rhino_headless;
@@ -497,22 +498,30 @@ fn is_main_workbench_active() -> bool {
 fn set_main_taskbar_icon(main: &WebviewWindow) -> Result<(), String> {
     use winapi::shared::windef::HWND;
     use winapi::um::libloaderapi::GetModuleHandleW;
-    use winapi::um::winuser::{LoadIconW, SendMessageW, ICON_BIG, MAKEINTRESOURCEW, WM_SETICON};
+    use winapi::um::winuser::{
+        GetDpiForWindow, GetSystemMetricsForDpi, LoadImageW, PostMessageW,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, MAKEINTRESOURCEW,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
 
-    let hwnd = main.hwnd().map_err(|error| error.to_string())?;
-    // Tauri's normal window icon sets ICON_SMALL. Its build embeds the same
-    // multi-size brand ICO under resource 32512 for the taskbar's large icon.
+    let hwnd = main.hwnd().map_err(|error| error.to_string())?.0 as HWND;
+    // Tauri embeds the branded multi-size ICO as group 32512. Use shared
+    // process-lifetime handles so the queued messages never borrow a temporary icon.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         if module.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let icon = LoadIconW(module, MAKEINTRESOURCEW(32512));
-        if icon.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
+        let dpi = GetDpiForWindow(hwnd);
+        for (kind, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+            let icon = LoadImageW(
+                module, MAKEINTRESOURCEW(32512), IMAGE_ICON,
+                GetSystemMetricsForDpi(cx, dpi), GetSystemMetricsForDpi(cy, dpi), LR_SHARED,
+            );
+            if icon.is_null() || PostMessageW(hwnd, WM_SETICON, kind as usize, icon as isize) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
         }
-        // LoadIconW returns a shared handle that stays valid for the process.
-        SendMessageW(hwnd.0 as HWND, WM_SETICON, ICON_BIG as usize, icon as isize);
     }
     Ok(())
 }
@@ -524,6 +533,13 @@ fn apply_main_workbench_mode(main: &WebviewWindow) {
     }
     let _ = main.set_resizable(active);
     let _ = main.set_skip_taskbar(!active);
+    // The taskbar button may be recreated when switching back from drawer mode.
+    #[cfg(windows)]
+    if active {
+        if let Err(error) = set_main_taskbar_icon(main) {
+            eprintln!("main taskbar icon refresh failed: {error}");
+        }
+    }
     let _ = main.set_always_on_top(!active && !MAIN_LOGIN_GATE_ACTIVE.load(Ordering::Relaxed));
 }
 
@@ -11086,6 +11102,8 @@ async fn prepare_and_upload_wallet_reference(
 ) -> Result<(usize, String), ReferenceUploadFailure> {
     // Bound decoding, compression, memory and network work across ALL nodes.
     let permit = reference_upload::uploads().acquire().await;
+    let vision_source = (!video_media && !preserve_image && source.contains("chat-vision-cache"))
+        .then(|| PathBuf::from(&source));
     let object = tauri::async_runtime::spawn_blocking(move || {
         if video_media {
             prepare_wallet_video_reference(&source)
@@ -11108,10 +11126,19 @@ async fn prepare_and_upload_wallet_reference(
         return Err(ReferenceUploadFailure::new(Some(index), ReferenceUploadOperation::UploadTicket, ReferenceUploadFailureReason::CredentialsUnavailable));
     }
     let key = reference_upload::cache_key(&token, &object.content_type, &object.bytes);
+    let recovery = vision_source.and_then(|path| {
+        let cache = get_user_data_dir(&app_handle).join("chat-vision-cache");
+        let image = chat_reference::Source::prepared(&cache, &path, &object.content_type, &object.bytes)?;
+        let subject = commands::license::cloud_account_subject(&token).filter(|s| !s.is_empty())?;
+        Some((image, hex::encode(Sha256::digest(subject.as_bytes()))))
+    });
     reference_upload::uploads().run(key, || async move {
         let _permit = permit;
         upload_wallet_reference_image(&app_handle, &token, index, object, video_media).await.map(|(_, key)| key)
-    }).await.map(|key| (index, key)).map_err(|mut failure| {
+    }).await.map(|key| {
+        if let Some((image, account)) = recovery { image.remember(account, &key); }
+        (index, key)
+    }).map_err(|mut failure| {
         failure.reference_index = Some(index);
         failure
     })
@@ -16548,6 +16575,7 @@ fn main() {
             commands::chat_files::preview::chat_preview_document,
             commands::chat_files::preview::reveal::chat_reveal_reply_path,
             commands::chat_files::preview::reply_image::chat_preview_reply_image,
+            commands::chat_files::preview::reply_image::chat_preview_reply_html,
             commands::chat_files::preview::rhino::chat_rhino_model_preview,
             browser_extension::browser_extension_get_status,
             browser_extension::browser_extension_begin_install,
@@ -16684,6 +16712,7 @@ fn main() {
             commands::license::generate_cloud_images,
             commands::license::get_cloud_image_generation_by_request,
             commands::license::cloud_canvas_layer_catalog,
+            commands::license::get_cloud_price_list,
             commands::license::submit_cloud_canvas_layer,
             commands::license::get_cloud_canvas_layer,
             commands::license::recover_cloud_image_generation,

@@ -21,9 +21,16 @@ export const formatCreditAmount = (value?: string | null) => {
   return `${sign}${whole.toLocaleString('zh-CN')}.${cents}`;
 };
 
-export const formatCreditUsageAmount = (amount: string) => {
+export const formatCreditUsageAmount = (amount: string, exact = false) => {
   const absolute = amount.trim().replace(/^[+-]/, '') || '0';
-  return `-${formatCreditAmount(absolute)}`;
+  const rounded = formatCreditAmount(absolute);
+  // In an expanded turn, the visible call amounts should add up to the visible total.
+  const [whole, decimals = ''] = absolute.split('.');
+  const fraction = decimals.replace(/0+$/, '');
+  if ((exact || rounded === '0.00') && fraction.length > 2 && /^\d+\.\d+$/.test(absolute)) {
+    return '-' + BigInt(whole).toLocaleString('zh-CN') + '.' + fraction;
+  }
+  return '-' + rounded;
 };
 
 export const formatCreditUsageDate = (value: string) => {

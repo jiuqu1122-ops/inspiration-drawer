@@ -79,6 +79,7 @@ import {
 readCachedCloudAccount
 } from './features/cloudAccountSync';
 import { CloudAccountProvider } from './features/cloudAccountContext';
+import { modelPriceList } from './features/settings/modelPriceList';
 import { CREDIT_RECHARGE_OPEN_EVENT } from './features/recharge/CreditRechargeOverlay';
 import {
 scheduleCloudAccountQuotaRefresh,
@@ -1769,6 +1770,10 @@ function MainApp() {
   }), [cloudAccount, isCloudAccountLoading]);
 
   const openCloudCreditUsage = () => setShowCreditUsage(true);
+  const canLoadPrices = appWindow.label === 'main' && !!cloudAccount;
+  useEffect(() => {
+    if (canLoadPrices) void modelPriceList.start();
+  }, [canLoadPrices]);
 
   const confirmCloudAccountLogout = () => { return confirmCloudAccountLogoutImpl({ canvasAgent, closeConfirmDialog, formatLicenseCommandError, isCloudAccountLoggingOut, setCanvasAiCloudImageModels, setCloudAccount, setConfirmDialog, setCreditRedemptionCode, setCreditRedemptionError, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsCloudAccountLoggingOut, setLicenseStatus, setRegistrationDisplayName, setRegistrationEmail, setShowCreditUsage, showToast }); };
 

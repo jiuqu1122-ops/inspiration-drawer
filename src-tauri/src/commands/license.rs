@@ -429,6 +429,33 @@ pub struct CloudCreditUsageEntry {
     balance_after: String,
     description: Option<String>,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<CloudCreditTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudCreditTurn {
+    count: usize,
+    usage: Option<CloudCreditTokens>,
+    calls: Vec<CloudCreditCall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCreditTokens {
+    input: String,
+    cache_read: String,
+    cache_write: String,
+    output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCreditCall {
+    id: String,
+    amount: String,
+    description: Option<String>,
+    created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2816,7 +2843,7 @@ pub async fn get_cloud_credit_usage(
 ) -> Result<CloudCreditUsageResult, String> {
     let access_token = cloud_access_token(&app_handle).await?;
     let mut usage: CloudCreditUsageResult =
-        get_cloud_with_bearer(&app_handle, "/v1/wallet/usage?limit=50", &access_token).await?;
+        get_cloud_with_bearer(&app_handle, "/v1/wallet/usage?limit=50&groupBy=turn", &access_token).await?;
     if usage.available_credits.is_none() {
         // Older servers only include ledger rows. Use the same account session for the live balance.
         let account: CloudAccountResponse =
@@ -2983,6 +3010,12 @@ pub async fn generate_cloud_images(
         .to_string(),
     );
     result
+}
+
+#[tauri::command]
+pub async fn get_cloud_price_list(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let token = cloud_access_token(&app_handle).await?;
+    get_cloud_with_bearer(&app_handle, "/v1/ai/price-list", &token).await
 }
 
 #[tauri::command]
@@ -3505,12 +3538,35 @@ mod tests {
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].entry_type, "CHARGE");
         assert_eq!(result.items[0].amount, "16");
+        assert!(result.items[0].turn.is_none());
         assert!(result.available_credits.is_none());
         let empty: CloudCreditUsageResult = serde_json::from_value(serde_json::json!({
             "availableCredits": "0.000000", "items": [], "nextCursor": null
         }))
         .unwrap();
         assert_eq!(empty.available_credits.as_deref(), Some("0.000000"));
+    }
+
+    #[test]
+    fn preserves_grouped_chat_usage_through_the_desktop_bridge() {
+        let timestamp = "2026-12-17T08:30:00.000Z";
+        let item = serde_json::json!({
+            "id": "second", "requestId": "request-2", "type": "CHARGE",
+            "amount": "1.000005", "balanceAfter": "80.123456",
+            "description": "Chat 对话汇总", "createdAt": timestamp,
+            "turn": {
+                "count": 2,
+                "usage": { "input": "501", "cacheRead": "300", "cacheWrite": "0", "output": "20" },
+                "calls": [
+                    { "id": "second", "amount": "1.000000", "description": null, "createdAt": timestamp },
+                    { "id": "first", "amount": "0.000005", "description": "Chat 请求结算", "createdAt": timestamp }
+                ]
+            }
+        });
+        let result: CloudCreditUsageResult = serde_json::from_value(
+            serde_json::json!({ "items": [item], "nextCursor": null }),
+        ).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap()["items"][0], item);
     }
 
     #[test]

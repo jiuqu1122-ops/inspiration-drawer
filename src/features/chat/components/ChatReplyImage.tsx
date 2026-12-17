@@ -4,13 +4,13 @@ import type { ChatGeneratedMedia } from '../model/chatTypes';
 import { ReplyFileLink } from './ModelFileLink';
 
 type Props = {
-  path: string; src: string; alt: string; messageId: string; conversationId: string;
+  path: string; src: string; alt: string; messageId: string; conversationId: string; requestId?: string;
   onPreview?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
 };
 
 // Only the native reader may authorize and decode a snapshot. A path in Markdown
 // alone grants neither asset URL access nor permission to open the original.
-export function ChatReplyImage({ path, src, alt, messageId, conversationId, onPreview }: Props) {
+export function ChatReplyImage({ path, src, alt, messageId, conversationId, requestId, onPreview }: Props) {
   const container = useRef<HTMLSpanElement>(null);
   const [snapshot, setSnapshot] = useState<string | null>();
   const title = alt || path.split(/[\\/]/).pop() || '图片';
@@ -39,7 +39,7 @@ export function ChatReplyImage({ path, src, alt, messageId, conversationId, onPr
       const media: ChatGeneratedMedia = { id: messageId + '-' + path, type: 'image', url: snapshot, name: title };
       onPreview(media, [media]);
     }}>{image}</button> : image) : null}
-    <span><ReplyFileLink path={path} href={src} conversationId={conversationId} model={false}>{title}</ReplyFileLink>
+    <span><ReplyFileLink path={path} href={src} conversationId={conversationId} requestId={requestId} model={false}>{title}</ReplyFileLink>
       {snapshot === null && <small>预览不可用，可定位原文件</small>}
     </span>
   </span>;

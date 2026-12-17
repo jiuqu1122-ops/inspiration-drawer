@@ -1,0 +1,82 @@
+.workbench-prices {
+  container-type: inline-size;
+  font-size: var(--workbench-body);
+  line-height: 1.55;
+  color: var(--foreground);
+}
+.workbench-prices__bar,
+.workbench-prices thead div,
+.workbench-prices dl div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+}
+.workbench-prices__bar {
+  margin-bottom: 12px;
+  align-items: center;
+}
+.workbench-prices p,
+.workbench-prices__bar > span,
+.workbench-prices thead th {
+  color: var(--drawer-muted);
+  font-size: var(--workbench-meta);
+  font-weight: normal;
+}
+.workbench-prices p { margin: 0 0 12px; }
+.workbench-prices p[role=alert] { color: var(--foreground); }
+.workbench-prices__search {
+  display: flex;
+  align-items: center;
+  color: var(--drawer-muted);
+  border: 1px solid var(--drawer-border-soft);
+  border-radius: var(--ui-radius-control);
+  gap: 7px;
+  padding: 6px 9px;
+  width: min(100%, 200px);
+}
+.workbench-prices__search:focus-within { border-color: var(--drawer-accent); }
+.workbench-prices__search input {
+  min-width: 0;
+  flex: 1;
+  color: var(--foreground);
+  background: transparent;
+  outline: none;
+}
+.workbench-prices table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.workbench-prices :is(th, td) {
+  vertical-align: top;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-weight: var(--workbench-medium);
+  padding: 13px 0;
+  border-bottom: 1px solid var(--drawer-border-soft);
+}
+.workbench-prices th:first-child { width: 34%; padding-right: 14px; }
+.workbench-prices dl { margin: 0; color: var(--drawer-muted); font-weight: normal; }
+.workbench-prices dl div + div { margin-top: 5px; }
+.workbench-prices dd { margin-left: auto; text-align: right; font-size: var(--workbench-meta); }
+.workbench-prices dd strong {
+  color: var(--foreground);
+  font-weight: var(--workbench-medium);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--workbench-body);
+}
+.workbench-prices__more {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--drawer-accent);
+  font-size: var(--workbench-meta);
+  margin-top: 8px;
+}
+.workbench-prices__more[aria-expanded=true] svg { transform: rotate(180deg); }
+.workbench-prices__empty { text-align: center; padding: 30px 0; }
+@container (max-width: 450px) {
+  .workbench-prices__search { width: 100%; }
+  .workbench-prices thead { display: none; }
+  .workbench-prices :is(table, tbody, th, td, tr) { display: block; width: 100%; }
+  .workbench-prices th:first-child { width: 100%; border: none; padding-bottom: 0; }
+  .workbench-prices dd strong::after { content: " 积分"; }
+}

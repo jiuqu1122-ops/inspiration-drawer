@@ -25,6 +25,15 @@ describe('desktop tool discovery and review', () => {
     expect(descriptions.get('local_project')).toMatch(/run_command.*工作目录不同.*绝对路径/);
     for (const name of ['local_project', 'run_command']) expect(descriptions.get(name)).toMatch(/重试前.*已有文件.*结果未知.*勿重复/);
   });
+  it('points scoped workspace tools at native delivery paths for standalone outputs', () => {
+    const producers = [stub('run_command'), stub('write'), stub('edit'), project(['run'])];
+    for (const tool of desktopTurnTools([...producers, stub('present')]).slice(0, producers.length)) {
+      expect(tool.function.description).toMatch(/独立交付.*present.*回执中的绝对路径/);
+    }
+    expect(JSON.stringify(desktopTurnTools(producers))).not.toContain('present');
+    expect(desktopTurnTools([project(['read']), stub('present')])[0].function.description).toBe('Workspace');
+  });
+
   it('keeps command hints within the current catalog and operation scope', () => {
     const limited = desktopTurnTools([stub('import_attachment'), project(['read']), stub('mcp__vendor__run')], false);
     expect(JSON.stringify(limited)).not.toMatch(/run_command|job_output|load_workspace_dependencies|重试前/);

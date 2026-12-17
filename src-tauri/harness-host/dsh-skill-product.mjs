@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { join, posix, win32 } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
-import { defaultAgentsHome, defaultDshHome, resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths';
+import { resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry, { isModelInvocable, isSkillName, isUserInvocable } from '@deepseek-ai/dsh-skill';
 import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem';
@@ -212,7 +212,7 @@ async function readLegacySkill(cwd, signal) {
 }
 
 export function createProductSkillService({
-  dshHome = defaultDshHome(), agentsHome = defaultAgentsHome(), customSkillDirs = [], watch = true,
+  dshHome, agentsHome, customSkillDirs = [], watch = true,
 } = {}) {
   const ctx = new Context();
   const workspace = new AsyncLocalStorage();
@@ -223,6 +223,8 @@ export function createProductSkillService({
   const ready = (async () => {
     await ctx.plugin(SkillRegistry);
     await ctx.plugin(OfficeSkill, { pythonEnvironment: 'workspace-dependencies' });
+    // Leave omitted roots undefined. The SDK then honors the host's DSH_HOME
+    // before considering the standalone client's ~/.dsh directory.
     const homes = { dshHome: resolveDshHome(dshHome), agentsHome: resolveAgentsHome(agentsHome) };
     const customRoots = customSkillDirs.map(localPath);
     const sharedRoots = [join(homes.dshHome, 'skills'), join(homes.agentsHome, 'skills'), ...customRoots];

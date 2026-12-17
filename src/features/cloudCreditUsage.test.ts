@@ -26,6 +26,10 @@ describe('cloud credit usage helpers', () => {
   it('formats a settled charge as a deduction', () => {
     expect(formatCreditUsageAmount('16')).toBe('-16.00');
     expect(formatCreditUsageAmount('-1.284735')).toBe('-1.28');
+    expect(formatCreditUsageAmount('0.000030')).toBe('-0.00003');
+    expect(formatCreditUsageAmount('2000.130500', true)).toBe('-2,000.1305');
+    expect(formatCreditUsageAmount('16.000000', true)).toBe('-16.00');
+    expect(formatCreditUsageAmount('-1.284735', true)).toBe('-1.284735');
   });
 
   it('rounds balances to two decimals without losing six-decimal backend precision', () => {

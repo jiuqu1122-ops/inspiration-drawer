@@ -6,6 +6,7 @@ import { buildDesignMemoryContextMessage, buildDesignMemoryStatusMessage, DESIGN
 import type { DesignMemorySnapshot } from '../../designMemory/storage';
 import { asksAboutDesignMemory, type DesignMemoryRecallResult } from '../../designMemory/recall';
 import { parseChatToolResult, type ChatAttachment, type ChatMessage, type ChatSummary, type ChatVisionAttachment } from '../model/chatTypes';
+import { chatTurnOrder, isChatSupplement } from '../model/chatTurnOrder';
 import type { ChatVisionAttachmentResolution } from '../attachments/chatVisionAttachmentResolver';
 import { chatDshFileReference, collectChatDocumentAttachments, READ_CHAT_ATTACHMENT, readableChatAttachmentName } from '../attachments/chatAttachmentPages';
 import { compactChatToolResultForProvider, providerReceiptExcerpt, readChatSearchResultItem, serializeChatToolResult } from '../tools/chatToolResult';
@@ -193,6 +194,11 @@ const buildAttachmentContent = async (
     parts.push({ type: 'text', text: '本轮已按上一轮展示的图号定位，请以随后的原图和 attachmentId 为准。' });
   }
   const counts = { '历史生成图': 0, '历史图片附件': 0, '图片附件': 0 };
+  const currentCount = latestMessageId && !reusedFromHistory
+    ? images.filter(image => !image.generated && image.messageId === latestMessageId).length : 0;
+  if (currentCount && currentCount < images.length) {
+    parts.push({ type: 'text', text: `本轮新附图片 ${currentCount} 张。标为“历史”的图片来自之前的对话，仅供回顾，按本轮请求判断是否需要对照。` });
+  }
   for (const [index, attachment] of images.entries()) {
     const resolution = resolved[index];
     const url = typeof resolution === 'string' ? resolution : resolution?.url || '';
@@ -359,15 +365,17 @@ export const buildChatContext = async (input: {
       ...(summary.interruptedSearchSources ?? []),
     ], 1_600) : '';
   // Search receipts provide history for semantic follow-ups. They do not schedule actions.
-  const history = priorMessages.flatMap((message, index) => {
+  // Slice by the durable cursor first. An old summary may end between
+  // a reply and its supplements, so even an orphan needs its history label.
+  const history = chatTurnOrder(priorMessages.slice(summaryBoundary + 1)).flatMap(message => {
     if (!isConversationTurn(message)) return [];
-    if (index <= summaryBoundary) return [];
     if (message.status === 'error' || message.status === 'cancelled') {
       const reads = message.role === 'assistant' ? message.toolCalls.filter(call =>
         call.toolName === 'web_search' && call.status === 'completed' && call.resultJson) : [];
       if (message.status === 'cancelled' && message.content.trim()) return [{ ...message, toolCalls: reads }];
       return reads.length ? [{ ...message, content: '', attachments: [], toolCalls: reads }] : [];
     }
+    if (isChatSupplement(message)) return [{ ...message, content: `[此前任务中的追加说明，仅供回顾，以本轮请求为准]\n${message.content}` }];
     return message.content.trim() || message.attachments.length || (message.status === 'completed' && message.toolCalls.length)
       ? [message] : [];
   });
@@ -456,6 +464,10 @@ export const buildChatContext = async (input: {
       : message;
     const rows: Array<Record<string, unknown>> = [];
     const used = appendMessageForContext(rows, withImageReferences, replayable ? toolBudget : 0);
+    if (isChatSupplement(message) && rows.length) {
+      provenance.set(rows[0], { layer: 'conversation', source: { kind: 'conversation-log',
+        id: message.id, revision: String(message.createdAt), trust: 'data' } });
+    }
     projectedHistory.push(rows);
     toolBudget -= used;
     remaining -= used;
@@ -522,7 +534,7 @@ export const buildSummaryRequestMessages = (
     content: [
       existingSummary?.summary ? `已有摘要：\n${trimTextToTokenBudget(existingSummary.summary, 2_500)}` : '',
       workArchiveText(messages, existingSummary?.conversationId ?? messages[0]?.conversationId, 1_200),
-      ...messages.flatMap(message => {
+      ...chatTurnOrder(messages).flatMap(message => {
         if (message.status !== 'completed') {
           const archive = searchArchiveText(interruptedSearchSources(message), 1_200);
           return archive ? [archive] : [];
@@ -530,7 +542,8 @@ export const buildSummaryRequestMessages = (
         const references = message.attachments.slice(0, 4).map(attachment => attachment.path.slice(0, 240));
         const receipts = message.toolCalls.filter(call => call.status === 'completed' || call.status === 'error')
           .slice(-3).map(call => `${call.toolName}（${call.status}）${providerReceiptExcerpt(call, 360) || ''}`);
-        return [`${message.role}: ${trimTextToTokenBudget(message.content, 2_200)}`, ...references, ...receipts].join('\n');
+        const speaker = isChatSupplement(message) ? 'user（当时任务中的追加说明）' : message.role;
+        return [`${speaker}: ${trimTextToTokenBudget(message.content, 2_200)}`, ...references, ...receipts].join('\n');
       }),
     ].filter(Boolean).join('\n\n'),
   },

@@ -29,15 +29,20 @@ async function assets() {
           "import { createRoot } from 'react-dom/client';",
           "import { ChatMessage } from '/src/features/chat/components/ChatMessage.tsx';",
           "import { ChatImageGallery } from '/src/features/chat/components/ChatImageGallery.tsx';",
+          "import { ChatHtmlPreview } from '/src/features/chat/components/ChatHtmlPreview.tsx';",
+          "import { getMessageHtmlArtifacts } from '/src/features/chat/html/chatHtmlArtifacts.ts';",
           "import { ChatMarkdown } from '/src/features/chat/components/ChatMarkdown.tsx';",
           "import '/src/features/chat/components/chat.css';",
           "const root = createRoot(document.getElementById('root'));",
           'function Fixture({ message }) {',
           '  const [gallery, setGallery] = useState();',
+          '  const [html, setHtml] = useState();',
           '  const onPreviewMedia = useCallback((media, related) => setGallery({ selectedId: media.id, images: related }), []);',
           "  if (message.role === 'document') return h(ChatMarkdown, { content: message.content,",
           '    messageId: message.id, conversationId: message.conversationId, localDocument: true });',
-          '  return [h(ChatMessage, { key: 1, message, onPreviewMedia }),',
+          '  return [h(ChatMessage, { key: 1, message, onPreviewMedia, onPreviewHtml: setHtml }),',
+          '    html && h(ChatHtmlPreview, { key: 3, docked: true, conversationId: message.conversationId,',
+          '      artifacts: getMessageHtmlArtifacts(message), selectedId: html, followLatest: false, onClose: () => setHtml(null) }),',
           '    gallery && h(ChatImageGallery, { key: 2, ...gallery, onClose: () => setGallery(null) })];',
           '}',
           'window.renderMessage = message => root.render(h(Fixture, { message }));',
@@ -86,7 +91,11 @@ test('Edge renders local Markdown images only from a completed assistant reply a
     globalThis.__TAURI_INTERNALS__ = {
       async invoke(command, args) {
         globalThis.calls.push([command, args]);
-        if (command === 'chat_reveal_reply_path') return;
+        if (command === 'chat_reveal_reply_path' || command === 'desktop_turn_changes') return;
+        if (command === 'chat_preview_reply_html') {
+          if (globalThis.denyHtml) throw new Error('文件已更改');
+          return '<button onclick="this.textContent=42">Run</button>' + ' '.repeat(710_000);
+        }
         if (command !== 'chat_preview_reply_image') throw new Error('Unexpected command');
         if (args.messageId === 'denied') throw new Error('No matching receipt');
         if (args.messageId === 'corrupt') return 'data:image/png;base64,AA==';
@@ -196,6 +205,50 @@ test('Edge renders local Markdown images only from a completed assistant reply a
       expected.push(preview(id, file));
     }
     assert.deepEqual(await calls(), expected);
+  });
+  await t.test('passes the original admitted turn to reveal a viewed native workspace screenshot', async () => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    const path = 'C:/private/dsh-runtime-v2/owner/session/workspace/screen.png';
+    const requestId = 'originating-turn';
+    await page.evaluate(message => globalThis.renderMessage(message), {
+      id: 'screen', content: '![截图](' + path + ')', role: 'assistant', status: 'completed', dshTurnId: requestId,
+      conversationId, createdAt: 1, attachments: [], toolCalls: [],
+    });
+    await local.getByRole('img', { name: '截图' }).waitFor();
+    await local.getByRole('link', { name: '截图' }).click();
+    expected.push(['desktop_turn_changes', { conversationId, requestId }], preview('screen', path),
+      ['chat_reveal_reply_path', { conversationId, requestId, path }]);
+    assert.deepEqual(await calls(), expected);
+  });
+  await t.test('a large delivered HTML opens from either Markdown or its card and stays in a sandbox', async () => {
+    await page.setViewportSize({ width: 1200, height: 840 });
+    const path = 'D:/delivery/report.html';
+    const artifact = { id: 'html', name: 'report.html', path, sourcePath: 'C:/project/report.html', bytes: 710_047 };
+    await page.evaluate(message => globalThis.renderMessage(message), {
+      id: 'large', content: '![交互页面](C:/project/report.html)', role: 'assistant', status: 'completed',
+      conversationId, createdAt: 1, attachments: [], toolCalls: [{
+        id: 'present-1', messageId: 'large', status: 'completed', toolName: 'present', createdAt: 2,
+        argumentsJson: '{}', resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present', files: [artifact] }),
+      }],
+    });
+    const link = page.getByRole('link', { name: '交互页面' });
+    await link.waitFor();
+    assert.deepEqual(await calls(), expected);
+    const read = ['chat_preview_reply_html', { conversationId, messageId: 'large', callId: 'present-1', path }];
+    await link.click();
+    const frame = page.frameLocator('iframe[title="HTML 交互预览"]');
+    await frame.getByRole('button', { name: 'Run' }).click();
+    await frame.getByText('42').waitFor();
+    assert.equal(await page.locator('iframe').getAttribute('sandbox'), 'allow-scripts');
+    await page.getByLabel('关闭预览').click();
+    await page.evaluate(() => { globalThis.denyHtml = true; });
+    await page.getByTitle('预览 HTML', { exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: '文件已更改' }).waitFor();
+    assert.equal(await page.locator('iframe').count(), 0);
+    await page.evaluate(() => { globalThis.denyHtml = false; });
+    await page.getByLabel('刷新预览').click();
+    await frame.getByRole('button', { name: 'Run' }).waitFor();
+    assert.deepEqual(await calls(), [...expected, read, read, read]);
   });
   assert.deepEqual(errors, []);
 });

@@ -9,6 +9,7 @@ import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
 import { Check, Copy, RotateCcw, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
 import { memo, useEffect, useMemo, useState } from 'react';
+import { ChatWorkspaceLocation, recordedWorkspaceLocations } from './ChatWorkspaceLocation';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
@@ -142,6 +143,8 @@ export const ChatMessage = memo(function ChatMessage({
   const blenderPreviews = useBlenderPreviews(message);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const generatedFiles = deliveredFiles(message.toolCalls);
+  const workspace = !generatedFiles.length && !generated.length && !rhinoReview
+    ? recordedWorkspaceLocations(message) : undefined;
   const { model, checks } = splitBlenderPreviews(message, generatedFiles, blenderPreviews);
   const renderChecks = checks.length > 0 && <ChatBlenderPreviews inspection media={checks} message={message} onPreview={onPreviewMedia} />;
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
@@ -162,6 +165,7 @@ export const ChatMessage = memo(function ChatMessage({
           : message.role === 'assistant'
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml}
                 conversationId={message.status === 'completed' ? message.conversationId : undefined}
+                requestId={message.dshTurnId} files={workspace?.files ?? generatedFiles} htmlArtifacts={htmlArtifacts}
                 filePaths={generatedFiles.map(file => file.path)} onPreviewMedia={onPreviewMedia} />
             : <ChatMessageText content={message.content} />
         )}
@@ -189,6 +193,7 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
             onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
         })}
+        {workspace && <ChatWorkspaceLocation message={message} locations={workspace} />}
         {rhinoReview?.preview && <ChatRhinoStepPreview call={rhinoReview.preview} />}
         {interruption ? (
           <details className="chat-message__status">

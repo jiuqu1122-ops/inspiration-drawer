@@ -1097,29 +1097,34 @@ async fn reject_settled_provider<W: AsyncWrite + Unpin>(
 const SEARCH_TOOLS: &str = "search_tools";
 const MAX_UNKNOWN_MODEL_RETRIES: u32 = 5;
 
-fn exhausted_original_task(turn: &Turn<'_>, round: u32, proof: Option<OriginalTaskReconciliation>) -> Option<OriginalTaskReconciliation> {
+fn verified_retry_task(turn: &Turn<'_>, round: u32, proof: Option<OriginalTaskReconciliation>) -> Option<OriginalTaskReconciliation> {
     let proof = proof?;
     let account = turn.runtime.as_ref()?["accountId"].as_str()?;
-    (proof.outcome == "exhausted" && proof.queries == 6
+    (matches!((proof.outcome, proof.queries), ("exhausted", 6) | ("reference_missing", 1))
         && proof.request_id == provider_id(&turn.id, round)
         && proof.account_key.as_deref() == Some(account)
         && !proof.task_id.is_empty() && proof.task_id.len() <= 256
         && !proof.task_id.chars().any(char::is_control)).then_some(proof)
 }
 
-// Only a Native-authenticated six-query proof can authorize a fresh wallet task.
-// Preserve the original unknown attempt before the SDK retries the failed step.
+// Unknown outcomes still require six queries. A distinct pre-dispatch failure
+// requires an authenticated terminal GET and verified local image replacement.
 async fn authorize_provider_retry<W: AsyncWrite + Unpin>(
     turn: &Turn<'_>, frames: &mut Frames<'_>, input: &mut W, round: u32,
     proof: &OriginalTaskReconciliation, retry: u32, steering: &[Value],
 ) -> Result<Value, String> {
     if *turn.cancel.borrow() || !(1..=MAX_UNKNOWN_MODEL_RETRIES).contains(&retry) { return Err(STOPPED.into()); }
-    let retry_proof=json!({"source":"dsh-native","code":"UPSTREAM_RESULT_UNKNOWN",
-        "providerRequestId":proof.request_id,"taskId":proof.task_id,"queries":6,"retry":retry});
+    let code = match (proof.outcome, proof.queries) {
+        ("reference_missing", 1) if retry == 1 => "CHAT_REFERENCE_MISSING",
+        ("exhausted", 6) => "UPSTREAM_RESULT_UNKNOWN",
+        _ => return Err(BAD_FRAME.into()),
+    };
+    let retry_proof=json!({"source":"dsh-native","code":code,
+        "providerRequestId":proof.request_id,"taskId":proof.task_id,"queries":proof.queries,"retry":retry});
     let mut frame=json!({"type":"provider_retry","requestId":turn.id,"round":round,"retry":retry_proof});
     if !steering.is_empty() { frame["steering"]=json!(steering); }
     let (_hold,mut closeout)=watch::channel(false);
-    const UNCONFIRMED:&str="原任务结果仍未知，本地重试记录尚未确认；没有提交新任务";
+    const UNCONFIRMED:&str="本地重试记录尚未确认；没有提交新任务";
     write_frame(input,&mut closeout,frame).await.map_err(|_|UNCONFIRMED.to_owned())?;
     let reply=wait(&mut closeout,START_TIMEOUT,async {frames.next().await.ok_or_else(||UNCONFIRMED.to_owned())?})
         .await.map_err(|_|UNCONFIRMED.to_owned())?;
@@ -2244,7 +2249,9 @@ where
     let mut rhino_captures = VecDeque::new();
     let mut observations = Vec::<usize>::new();
     let mut round = 0u32;
-    let mut unknown_model_retries = 0u32;
+    let mut provider_retries = 0u32;
+    let mut restored = HashMap::new();
+    let mut require_replacement = false;
     let mut file_references: Option<Value> = None;
     loop {
         round = round.checked_add(1).ok_or(BAD_FRAME)?;
@@ -2331,6 +2338,18 @@ where
             request.messages = next_request.messages[continuation_start..].to_vec();
             observations = provider_observations;
         }
+        // Recover at the transport boundary only. A replacement must match the
+        // rejected request and fit the normal wallet limits; never drop an image.
+        let reference_keys = crate::chat_reference::keys(&next_request.messages);
+        if !restored.is_empty() {
+            if require_replacement && (reference_keys.len() != restored.len()
+                || !reference_keys.iter().all(|key| restored.contains_key(key))) {
+                return Err("参考图上下文已变化，已暂停恢复。".into());
+            }
+            crate::chat_reference::apply(&mut next_request.messages, &restored)?;
+            check_history(&next_request)?;
+            require_replacement = false;
+        }
         // Bind the whole returned batch to the schemas on this exact provider request.
         // The worker's registered definitions include undiscovered tools.
         let round_offered = offered_tools(&next_request)?;
@@ -2359,10 +2378,20 @@ where
             Ok(value) => value,
             Err(error) => {
                 let proof=reconciliation.lock().ok().and_then(|proof|proof.clone());
-                if !*turn.cancel.borrow() && unknown_model_retries < MAX_UNKNOWN_MODEL_RETRIES {
-                    if let Some(proof)=exhausted_original_task(turn,round,proof) {
-                        unknown_model_retries+=1;
-                        let retry=authorize_provider_retry(turn,&mut frames,input,round,&proof,unknown_model_retries,&applied_steering).await?;
+                if !*turn.cancel.borrow() && provider_retries < MAX_UNKNOWN_MODEL_RETRIES {
+                    if let Some(proof)=verified_retry_task(turn,round,proof) {
+                        if proof.outcome == "reference_missing" {
+                            crate::reference_upload::uploads().invalidate(&reference_keys);
+                            if provider_retries != 0 || !restored.is_empty() { return Err(error); }
+                            let account = proof.account_key.as_deref().ok_or(BAD_FRAME)?;
+                            let Some(images) = crate::chat_reference::recover(account, reference_keys).await else {
+                                return Err(error);
+                            };
+                            restored = images;
+                            require_replacement = true;
+                        }
+                        provider_retries+=1;
+                        let retry=authorize_provider_retry(turn,&mut frames,input,round,&proof,provider_retries,&applied_steering).await?;
                         emit(json!({"type":"provider_retry","requestId":turn.id,"round":round,"retry":retry}))?;
                         continue;
                     }
@@ -2370,7 +2399,7 @@ where
                 return Err(error);
             }
         };
-        unknown_model_retries=0;
+        provider_retries=0;
         // Don't turn an oversized native response into an unbounded IPC copy or
         // a synthetic success. No wallet ACK is sent on this failure either.
         checked_size(&result, MAX_RECEIPT).map_err(|_| {
@@ -2664,9 +2693,7 @@ pub async fn desktop_dsh_turn(
             .await.map_err(|_| "无法读取待恢复的追加需求".to_owned())??;
         if !recovered.is_empty() {
             if auto_resume_run_id.is_some() { return Err(resume::STALE.into()); }
-            for entry in &recovered {
-                request.messages.push(json!({"role":"user","content":entry.content}));
-            }
+            native_steering::restore_for_followup(&mut request.messages, context_manifest.as_ref(), &recovered)?;
             config["recoveredSteeringIds"] = json!(recovered.iter().map(|entry| &entry.message_id).collect::<Vec<_>>());
         }
         check_request_bounds(&request, !has_search_catalog(&request))?;
