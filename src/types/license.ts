@@ -76,6 +76,11 @@ export type CloudCreditUsageEntry = {
   balanceAfter: string;
   description?: string | null;
   createdAt: string;
+  turn?: {
+    count: number;
+    usage: { input: string; cacheRead: string; cacheWrite: string; output: string } | null;
+    calls: Pick<CloudCreditUsageEntry, 'id' | 'amount' | 'description' | 'createdAt'>[];
+  };
 };
 
 export type CloudCreditUsageResult = {

@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { saveResultAs as save } from '../../settings/saveResultAs';
-import { Box, Check, ChevronDown, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
+import { Box, Check, ChevronDown, Copy, Download, Ellipsis, ExternalLink, Eye, FileCode2, FileSpreadsheet, FileText, FolderOpen, Gem, Layers, LoaderCircle, PackagePlus, PenTool, Presentation } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ChatGeneratedFile, ChatGeneratedMedia } from '../model/chatTypes';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
@@ -36,7 +37,7 @@ const formatBytes = (value?: number) => {
 };
 const sketchImport = '将 .sketch 文件拖入 Figma 文件列表即可导入，无需安装插件。';
 const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
-type Action = 'open' | 'save' | 'folder' | 'install';
+type Action = 'open' | 'save' | 'folder' | 'install' | 'copy';
 
 export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia }: {
   file: ChatGeneratedFile;
@@ -47,6 +48,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
 }) {
   const [busy, setBusy] = useState<Action | null>(null);
   const locked = useRef(false);
+  const [copied, setCopied] = useState(false);
   const [savedPath, setSavedPath] = useState<string>();
   const [installation, setInstallation] = useState<string>();
   const [error, setError] = useState('');
@@ -86,18 +88,21 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   }, []);
   const closeSvg = useCallback(() => setSvgOpen(false), []);
   useEffect(() => {
-    if (!savedPath) return;
-    const timer = window.setTimeout(() => setSavedPath(undefined), 2000);
+    if (!savedPath && !copied) return;
+    const timer = window.setTimeout(() => { setSavedPath(undefined); setCopied(false); }, 2000);
     return () => window.clearTimeout(timer);
-  }, [savedPath]);
+  }, [savedPath, copied]);
   useEffect(() => setMediaFailed(false), [file.path]);
 
   const run = async (action: Action | FormaExportFormat) => {
     if (locked.current) return;
-    locked.current = true; setBusy(typeof action === 'string' ? action : 'save'); setSavedPath(undefined); setError('');
+    locked.current = true; setBusy(typeof action === 'string' ? action : 'save'); setSavedPath(undefined); setCopied(false); setError('');
     try {
       if (typeof action !== 'string') {
         if (formaRevision) setSavedPath(await saveFormaModelAs(formaRevision, file.name, action) ?? undefined);
+      } else if (action === 'copy') {
+        await writeText(file.path);
+        setCopied(true);
       } else if (action === 'install') {
         const outcome = await installChatPluginArchive(file);
         if (outcome.installed) setInstallation(outcome.message);
@@ -119,6 +124,7 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     : isSketch || format === 'zip' ? '预览交互原型'
     : onPreview ? '预览 HTML' : '预览文档';
   const installPrimary = canInstall && !installed;
+  const localPath = /^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path) && !/\p{Cc}/u.test(file.path);
   const primaryLabel = installPrimary ? '安装插件' : preview ? '预览' : isSketch ? '另存为' : isPluginDraft ? '定位文件' : '打开';
   const PrimaryIcon = busy ? LoaderCircle : installPrimary ? PackagePlus : preview ? Eye : isSketch ? Download : isPluginDraft ? FolderOpen : ExternalLink;
   const menuAction = (action: () => void) => () => { closeMenu(); action(); };
@@ -142,6 +148,14 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
       <strong title={file.name} dir="auto">{file.name}</strong>
       <div className="chat-file-attachment__meta">
         <span>{info}</span>
+        {localPath && <>
+          {primaryLabel !== '定位文件' && <button type="button" className="chat-file-attachment__location"
+            title={'定位文件 · ' + file.path} disabled={!!busy} onClick={() => void run('folder')}>
+            <FolderOpen size={12} aria-hidden="true" />定位文件</button>}
+          <button type="button" className="chat-file-attachment__location" title={'复制路径 · ' + file.path}
+            disabled={!!busy} onClick={() => void run('copy')} aria-live="polite">
+            {copied ? <><Check size={12} aria-hidden="true" />已复制</> : <><Copy size={12} aria-hidden="true" />复制路径</>}</button>
+        </>}
         {(notes.length > 0) && <button type="button" className="chat-file-attachment__notes-toggle" aria-expanded={notesOpen}
           aria-controls={notesId} onClick={() => setNotesOpen(!notesOpen)}>{isSketch ? '导入说明' : '文件说明'}<ChevronDown size={11} aria-hidden="true" /></button>}
       </div>

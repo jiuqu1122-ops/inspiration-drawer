@@ -52,6 +52,14 @@ impl ReferenceUploads {
             .expect("upload queue stays open")
     }
 
+    // A confirmed missing object must not be returned again on the next turn.
+    pub(crate) fn invalidate(&self, keys: &std::collections::HashSet<String>) {
+        self.flights
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, flight| !matches!(flight.result.get(), Some(Ok(key)) if keys.contains(key)));
+    }
+
     // Callers hold one permit across preparation and upload, including retries.
     // Successful uploads are briefly shared by content and credentials; failed
     // and cancelled flights remain retryable, without changing reference order.
@@ -164,6 +172,21 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 9);
             assert!(peak.load(Ordering::SeqCst) <= CONCURRENCY);
+        });
+    }
+
+    #[test]
+    fn missing_reference_only_invalidates_the_rejected_uploads() {
+        tauri::async_runtime::block_on(async {
+            let uploads = ReferenceUploads::new();
+            for (id, key) in [(1, "missing"), (2, "unrelated")] {
+                uploads.run([id; 32], || async { Ok(key.to_owned()) }).await.unwrap();
+            }
+            uploads.invalidate(&["missing".to_owned()].into());
+            for (id, expected) in [(1, "fresh"), (2, "unrelated")] {
+                let actual = uploads.run([id; 32], || async { Ok("fresh".to_owned()) }).await.unwrap();
+                assert_eq!(actual, expected);
+            }
         });
     }
 

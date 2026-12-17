@@ -523,7 +523,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
         ? await presentedPath(input, request, workspace, readableScopes, signal)
         : scopedPath(input, workspace, readableScopes);
       let deliveredPath = absolute;
-      let data, size, header, imageHash;
+      let data, size, header, previewHash;
       if (name === 'present') {
         const ext = path.extname(absolute).toLowerCase();
         // Probe and copy through the same pinned handle. Large media never
@@ -535,11 +535,12 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
           const large = ext === '.exe' || /^(?:audio|video)\//.test(mediaType);
           const limit = Math.min(remaining, large ? maxPresentedBytes : maxInput);
           if (length > limit) throw new Error('文件超过本次文件卡容量限制。');
-          if (/^image\/(?:png|jpeg|webp|gif)$/.test(mediaType) && length <= 16 * 1024 * 1024) {
-            imageHash = createHash('sha256').update(header);
+          if ((/^image\/(?:png|jpeg|webp|gif)$/.test(mediaType) && length <= 16 * 1024 * 1024)
+            || (['.html', '.htm'].includes(ext) && length <= 2_000_000)) {
+            previewHash = createHash('sha256').update(header);
           }
           if (isArtifact(deliveryScope, absolute)) {
-            if (imageHash && length > header.length) imageHash.update(await os.read(handle, length - header.length));
+            if (previewHash && length > header.length) previewHash.update(await os.read(handle, length - header.length));
             remaining -= length;
           }
           else {
@@ -550,7 +551,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
                 for (let copied = header.length; copied < length;) {
                   signal.throwIfAborted();
                   const chunk = await os.read(handle, Math.min(length - copied, 1024 * 1024));
-                  imageHash?.update(chunk);
+                  previewHash?.update(chunk);
                   await dest.writeFile(chunk);
                   copied += chunk.length;
                 }
@@ -565,7 +566,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
         size = data.length;
       }
       const entry = { displayPath: absolute, deliveredPath, data, mediaType: header && presentedMediaType(absolute, header),
-        sha256: imageHash?.digest('hex'),
+        sha256: previewHash?.digest('hex'),
         info: { type: 'file', size, version: randomUUID() } };
       resolved.set(input, entry);
       return entry;

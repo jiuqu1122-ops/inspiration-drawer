@@ -39,6 +39,16 @@ export function nativeProviderRequestId(root, round) {
     : `${root.slice(0, 128 - 1 - 64 - suffix.length)}~${hash(root)}${suffix}`;
 }
 
+// Native alone can prove a reference was rejected before inference. A single
+// lookup never authorizes a retry for an unknown result, or a second repair.
+export function validNativeRetryProof(retry) {
+  return plain(retry) && Object.keys(retry).length === 6
+    && ['source', 'code', 'providerRequestId', 'taskId', 'queries', 'retry'].every(key => Object.hasOwn(retry, key))
+    && retry.source === 'dsh-native'
+    && ((retry.code === 'UPSTREAM_RESULT_UNKNOWN' && retry.queries === 6)
+      || (retry.code === 'CHAT_REFERENCE_MISSING' && retry.queries === 1 && retry.retry === 1));
+}
+
 export class RuntimeSessionError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
@@ -421,8 +431,7 @@ export async function openRuntimeSession(start) {
       if (updated.changes !== 1) refuse('RUNTIME_RECEIPT_CONFLICT', 'Model receipt does not match a pending local request');
     },
     modelRetryAuthorized(round, retry) {
-      if (!plain(retry) || Object.keys(retry).length !== 6 || retry.source !== 'dsh-native'
-        || retry.code !== 'UPSTREAM_RESULT_UNKNOWN' || retry.queries !== 6
+      if (!validNativeRetryProof(retry)
         || retry.providerRequestId !== nativeProviderRequestId(runId, round) || !identity(retry.taskId)
         || !Number.isSafeInteger(retry.retry) || retry.retry < 1 || retry.retry > 5) {
         refuse('RUNTIME_RECEIPT_CONFLICT', 'Model retry requires exact native original-task evidence');
@@ -436,14 +445,17 @@ export async function openRuntimeSession(start) {
         const lastSettled = db.prepare("SELECT coalesce(max(round),0) round FROM model_calls WHERE run_id=? AND typeof(round)='integer' AND state='settled' AND round<?").get(runId, round).round;
         const used = db.prepare('SELECT count(*) count FROM native_model_retries WHERE run_id=? AND round>?').get(runId,lastSettled).count;
         if (retry.retry !== used + 1 || used >= 5) refuse('RUNTIME_RECEIPT_CONFLICT','Native model retry budget or chain changed');
+        const missing = retry.code === 'CHAT_REFERENCE_MISSING';
         const proof = { kind:'model',source:'dsh-native-policy',runId,round,requestId:retry.providerRequestId,
-          taskId:retry.taskId,terminalStatus:'unknown',allowNewRequest:true,queries:6,retry:retry.retry,
-          policy:'query-original-six-then-new-v1',observedAt:Date.now() };
-        db.prepare('INSERT INTO native_model_retries VALUES (?,?,?,?)').run(runId,round,retry.retry,json(proof));
-        db.prepare("UPDATE model_calls SET state='acknowledged_unknown',identity_json=?,receipt_json=? WHERE run_id=? AND round=? AND state='requested'")
-          .run(json({ taskId:retry.taskId,requestId:retry.providerRequestId }),json({retry:proof,resultUnknown:true}),runId,round);
+          taskId:retry.taskId,terminalStatus:missing ? 'failed' : 'unknown',allowNewRequest:true,queries:retry.queries,retry:retry.retry,
+          ...(missing && { code:retry.code }),policy:missing ? 'restore-missing-reference-v1' : 'query-original-six-then-new-v1',observedAt:Date.now() };
+        const encoded = json(proof), digest = hash(encoded);
+        db.prepare('INSERT INTO native_model_retries VALUES (?,?,?,?)').run(runId,round,retry.retry,encoded);
+        db.prepare("UPDATE model_calls SET state=?,receipt_hash=?,identity_json=?,receipt_json=? WHERE run_id=? AND round=? AND state='requested'")
+          .run(missing ? 'reconciled' : 'acknowledged_unknown',missing ? digest : null,
+            json({ taskId:retry.taskId,requestId:retry.providerRequestId }),json({retry:proof,resultUnknown:!missing}),runId,round);
         db.prepare('INSERT INTO runtime_reconciliations VALUES (?,?,?,?,?,?)')
-          .run(hash(json(proof)),runId,'model',String(round),json(proof),proof.observedAt);
+          .run(digest,runId,'model',String(round),encoded,proof.observedAt);
         db.exec('COMMIT');
         modelIdentities.set(round,retry.taskId);
       } catch (error) { db.exec('ROLLBACK'); throw error; }

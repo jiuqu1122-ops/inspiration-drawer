@@ -68,6 +68,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback,useEffect,useMemo,useRef,useState } from 'react';
 import {
 createChatId,
+createDshRequestId,
 parseChatToolResult,
 getGeneratedFilesFromToolCall,
 getGeneratedMediaFromToolCall,
@@ -432,6 +433,9 @@ const visibleChatRequestError = (error: unknown, originalTaskCheck?: ActiveChatR
   if (/\bUPSTREAM_RESULT_UNKNOWN\b/.test(detail)) {
     const checked = originalTaskCheck ? `已查询原任务 ${originalTaskCheck.attempt} 次，仍未确认结果。` : '';
     return checked + '渠道可能已接单，钱包服务未收到完整结果。本次模型请求未结算积分；此前已完成请求的费用见下方。原请求已保留。（UPSTREAM_RESULT_UNKNOWN）';
+  }
+  if (/^(?:CHAT_REFERENCE_MISSING[：:]|(?:TASK_FAILED[：:]\s*)?Reference image object was not uploaded\b)/iu.test(detail)) {
+    return '云端暂时找不到参考图，本轮已暂停。可以发送“继续”接着处理，若仍提示缺图，请重新附上原图。';
   }
   if (isChatModelBusyError(detail) || /invalid provider receipt/i.test(detail)) return publicModelFailure(detail);
   return '请求未完成：' + (publicFailureDetail(detail) || '服务未返回具体原因。');
@@ -2077,8 +2081,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const agentDraft = typeof retryScope === 'object' ? retryScope : undefined;
     const retryAgentCreation = retryScope === 'agent-creation' || !!agentDraft;
     const retryPluginDraft = retryScope === 'plugin-draft';
-    let requestId=createChatId('dsh-turn');
+    let requestId = createDshRequestId(resume?.runId);
     const firstRequestId = requestId;
+    const nextStepId = () => createDshRequestId(firstRequestId);
     const videoTurnStartedAt = Date.now();
     const controller=new AbortController();
     const steering = { requestId, resolveAttachmentUrl: visionResolver?.resolve, pending: new Map<string, DshSupplement>() };
@@ -2823,9 +2828,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         request:{requestId,messages:context.messages,model:requestModel,tools:enabledTools,usageContext:'chat',stream:!recovering,
           reasoningEffort:preparedContext?.reasoningEffort},
         onSteering: recovering ? undefined : applySteering,
-        onProviderRetry: (_round, nextProviderRequestId) => {
+        onProviderRetry: (_round, nextProviderRequestId, code) => {
           check();
           rollbackProviderProjection(activeRequest);
+          if (code === 'CHAT_REFERENCE_MISSING') setReconnectLabel(assistantMessageId, '正在用本地参考图继续');
           activeRequest.nextProvider = { root: requestId, id: nextProviderRequestId };
           activeRequest.providerProjection = undefined;
         },
@@ -3787,7 +3793,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       const requestEvidenceAnswer = async (canSearch: boolean) => {
         const evidence = currentEvidence()!;
-        requestId = createChatId('dsh-turn');
+        requestId = nextStepId();
         steering.requestId = activeRequest.requestId = requestId;
         activeRequest.verifyContentBeforeDisplay = true;
         dshSteering.current.delete(conversationId);
@@ -3841,7 +3847,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const stepKey = checkpoint.revisionId + ':' + plan.names.join(',');
           if (requestedSteps.has(stepKey)) break;
           requestedSteps.add(stepKey);
-          requestId = createChatId('dsh-turn');
+          requestId = nextStepId();
           steering.requestId = activeRequest.requestId = requestId;
           visualDelivery = plan.delivery;
           followThroughSteps = [...plan.names];
@@ -3971,7 +3977,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const feedback = beginVerificationRepair(finalVerification);
         if (!feedback) break;
         check();
-        requestId = createChatId('dsh-verification-repair');
+        requestId = nextStepId();
         steering.requestId = activeRequest.requestId = requestId;
         const { instruction, ...evidence } = feedback;
         result = await callModel([{ role: 'system', content: instruction },
@@ -4025,7 +4031,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       retriedPresentation = recovery === 'resume-presentation';
       retriedRhino = recovery === 'resume-rhino';
       retriedForma = recovery === 'resume-forma';
-      requestId = createChatId('dsh-turn');
+      requestId = nextStepId();
       steering.requestId = activeRequest.requestId = requestId;
       patchThinkingStep(assistantMessageId,recovery,{type:'context',title:retriedForma ? '继续本地三维建模' : retriedRhino ? '继续执行 Rhino 建模' : replayEdits ? '重新提交插件复测修改' : resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
       await runPermissionPhase();
@@ -4054,7 +4060,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const latest = messages.map(message => message.role).lastIndexOf('user');
         if (latest < 0) throw new Error('找不到需要继续的原请求。');
         messages.splice(latest, 0, { role: 'user', content: resumeNote });
-        requestId = createChatId('dsh-turn');
+        requestId = nextStepId();
         steering.requestId = activeRequest.requestId = requestId;
         check();
         await runUntilSettled();

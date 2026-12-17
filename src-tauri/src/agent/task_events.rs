@@ -211,6 +211,7 @@ impl EventCursor {
 pub(super) enum StreamEnd {
     Disconnected,
     Completed,
+    CheckReference,
     Failed(String),
     Cancelled,
 }
@@ -230,6 +231,11 @@ pub(super) async fn connect(
         request = request.header("Last-Event-ID", id);
     }
     request.send().await
+}
+
+pub(super) fn reference_rejection(event: &Value) -> bool {
+    event["type"] == "task.failed" && event["payload"]["error"]["code"] == "CHAT_REFERENCE_MISSING"
+        && event["payload"]["billingStatus"] == "released" && event["payload"]["upstreamOutcome"] == "failed"
 }
 
 pub(super) async fn consume_response<F, Fut>(
@@ -274,6 +280,7 @@ where
                     }
                     return Ok(StreamEnd::Completed);
                 }
+                Some("task.failed") if reference_rejection(&event) => return Ok(StreamEnd::CheckReference),
                 Some("task.failed" | "task.cancelled") => {
                     let detail = event["payload"]["error"]["message"]
                         .as_str()
@@ -522,6 +529,17 @@ mod tests {
             assert_eq!(*observed.lock().unwrap(), ["1", "2", "3", "4", "5"]);
         });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn reference_recheck_needs_a_released_failure_not_error_text() {
+        let mut event = json!({"type":"task.failed", "payload":{"error":{"code":"TASK_FAILED","message":"CHAT_REFERENCE_MISSING"},
+            "billingStatus":"released","upstreamOutcome":"failed"}});
+        assert!(!reference_rejection(&event));
+        event["payload"]["error"]["code"] = json!("CHAT_REFERENCE_MISSING");
+        assert!(reference_rejection(&event));
+        event["payload"]["billingStatus"] = json!("settled");
+        assert!(!reference_rejection(&event));
     }
 
     #[test]

@@ -321,8 +321,37 @@ describe('DSH Channel turn', () => {
     expect(invocations('desktop_dsh_turn')).toHaveLength(1);
   });
 
+  it('uses the first provider retry for a confirmed missing reference, acknowledging only a successful replacement', async () => {
+    const ipc = simulatedIpc(), onProviderRetry = vi.fn(), turn = ipc.start({ onProviderRetry });
+    const frame = retryFrame();
+    ipc.send({ ...frame, retry: { ...frame.retry, code: 'CHAT_REFERENCE_MISSING', queries: 1 } });
+    ipc.send(retryFrame(2, 2));
+    const final = receipt(providerId(3));
+    ipc.send(roundFrame(3, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(onProviderRetry.mock.calls).toEqual([[1, providerId(2), 'CHAT_REFERENCE_MISSING'], [2, providerId(3)]]);
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(final, 3);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId: providerId(3) });
+    expect(ipc.onTool).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing reference proof after any prior provider retry in this chain', async () => {
+    const ipc = simulatedIpc(), onProviderRetry = vi.fn(), turn = ipc.start({ onProviderRetry });
+    ipc.send(retryFrame());
+    const frame = retryFrame(2, 2);
+    ipc.send({ ...frame, retry: { ...frame.retry, code: 'CHAT_REFERENCE_MISSING', queries: 1 } });
+    await expect(turn).rejects.toThrow(/invalid provider retry/);
+    expect(onProviderRetry).toHaveBeenCalledExactlyOnceWith(1, providerId(2));
+    expect(ipc.ack).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['wrong source', { source: 'model' }], ['wrong code', { code: 'UPSTREAM_UNAVAILABLE' }],
+    ['unknown result after a single lookup', { queries: 1 }],
+    ['missing reference without proof', { code: 'CHAT_REFERENCE_MISSING', queries: 0 }],
+    ['missing reference with six lookups', { code: 'CHAT_REFERENCE_MISSING', queries: 6 }],
+    ['wrong missing-reference source', { code: 'CHAT_REFERENCE_MISSING', queries: 1, source: 'provider' }],
+    ['extra data in missing-reference proof', { code: 'CHAT_REFERENCE_MISSING', queries: 1, image: 'data' }],
     ['wrong provider identity', { providerRequestId: 'unrelated-request' }], ['missing task identity', { taskId: '' }],
     ['oversized task identity', { taskId: 'x'.repeat(257) }], ['control character in identity', { taskId: 'task\n' }],
     ['oversized UTF-8 task identity', { taskId: 'é'.repeat(200) }],

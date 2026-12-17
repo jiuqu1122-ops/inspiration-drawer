@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **10.1.14**
+当前构建版本 **10.1.15**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.14/Inspiration.Drawer_10.1.14_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.14)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.15/Inspiration.Drawer_10.1.15_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.15)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.15 更新
+
+设置中新增模型价格表，Chat 积分消耗按轮汇总。改进 HTML 预览、文件定位、补充消息顺序和参考图恢复。[查看 10.1.15 更新说明](docs/releases/10.1.15.md)
 
 ## 10.1.14 更新
 

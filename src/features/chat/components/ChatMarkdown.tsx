@@ -2,8 +2,8 @@ import { ReplyFileLink } from './ModelFileLink';
 import { ChatReplyImage } from './ChatReplyImage';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { replyPathFromLink, remarkReplyFileLinks } from './chatModelFileLinks';
-import { htmlCodeArtifactId, isHtmlLanguage } from '../html/chatHtmlArtifacts';
+import { replyPathFromLink, remarkReplyFileLinks, type ReplyFile } from './chatModelFileLinks';
+import { htmlCodeArtifactId, isHtmlLanguage, type ChatHtmlArtifact } from '../html/chatHtmlArtifacts';
 import { Check, Copy, PanelsTopLeft } from 'lucide-react';
 import { useChatLinkNavigation } from './chatLinkNavigation';
 import { isValidElement, memo, useCallback, useState, type ComponentProps, type ReactNode } from 'react';
@@ -58,7 +58,8 @@ const isSafeExternalUrl = (value?: string) => {
   }
 };
 
-export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument, conversationId, filePaths = [], onPreviewMedia }: {
+export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument, conversationId, requestId, filePaths = [], files, htmlArtifacts, onPreviewMedia }: {
+  requestId?: string; files?: ReplyFile[]; htmlArtifacts?: ChatHtmlArtifact[];
   content: string; messageId?: string; onPreviewHtml?: (id: string) => void; localDocument?: boolean;
   conversationId?: string; filePaths?: string[]; onPreviewMedia?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
 }) {
@@ -69,21 +70,32 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
       ? <ChatRhinoModelPreview key={conversationId + path} path={path} conversationId={conversationId} onPreview={onPreviewMedia} />
       : <p>{children}</p>;
   }, [conversationId, onPreviewMedia]);
+  const previewFor = useCallback((path: string) => {
+    const artifact = onPreviewHtml && /\.html?$/i.test(path)
+      && htmlArtifacts?.find(item => item.messageId === messageId && item.file?.path === path);
+    return artifact ? () => onPreviewHtml(artifact.id) : undefined;
+  }, [htmlArtifacts, messageId, onPreviewHtml]);
   const image = useCallback(({ src, alt = '' }: ComponentProps<'img'>) => {
     const local = typeof src === 'string' && replyPathFromLink(src);
     if (!localDocument && messageId && conversationId && local && !local.model) {
+      // Some models use image Markdown for an interactive HTML "preview".
+      // Never send HTML to the image decoder or render it in the host document.
+      if (/\.html?$/i.test(local.path)) return <ReplyFileLink path={local.path} href={String(src)}
+        model={false} conversationId={conversationId} requestId={requestId} onPreviewHtml={previewFor(local.path)}>
+        {alt || local.path.split(/[\\/]/).pop()}
+      </ReplyFileLink>;
       return <ChatReplyImage key={JSON.stringify([conversationId, messageId, local.path])}
         src={String(src)} path={local.path} messageId={messageId} conversationId={conversationId}
-        alt={alt} onPreview={onPreviewMedia} />;
+        alt={alt} requestId={requestId} onPreview={onPreviewMedia} />;
     }
     return !localDocument && typeof src === 'string' && isSafeExternalUrl(src)
       ? <img src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />
       : alt ? <span>{alt}</span> : null;
-  }, [localDocument, messageId, conversationId, onPreviewMedia]);
+  }, [localDocument, messageId, conversationId, requestId, onPreviewMedia, previewFor]);
   return (
     <div className="chat-markdown">
       <ReactMarkdown
-        remarkPlugins={messageId && !localDocument ? [remarkGfm, remarkBreaks, [remarkReplyFileLinks, conversationId ? { excludeRhinoPreviews: filePaths } : undefined]] : [remarkGfm, remarkBreaks]}
+        remarkPlugins={messageId && !localDocument ? [remarkGfm, remarkBreaks, [remarkReplyFileLinks, conversationId ? { excludeRhinoPreviews: filePaths, files } : undefined]] : [remarkGfm, remarkBreaks]}
         skipHtml
         components={{
           p: paragraph,
@@ -91,7 +103,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
           a: ({ href, children }) => {
             const local = messageId && !localDocument && replyPathFromLink(href);
             if (local && (local.model || conversationId)) {
-              return <ReplyFileLink href={href!} path={local.path} model={local.model} conversationId={conversationId}>{children}</ReplyFileLink>;
+              return <ReplyFileLink href={href!} path={local.path} model={local.model} conversationId={conversationId}
+                requestId={requestId} onPreviewHtml={previewFor(local.path)}>{children}</ReplyFileLink>;
             }
             return isSafeExternalUrl(href) ? (
             <a

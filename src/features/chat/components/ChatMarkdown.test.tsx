@@ -16,6 +16,29 @@ describe('ChatMarkdown', () => {
       <ChatMarkdown key="3" content="![界面](file://host/share/file.png)" messageId="m" conversationId="c" />,
     ]) expect(renderToStaticMarkup(other)).not.toMatch(/chat-reply-image|<img/);
   });
+  it('opens source, file, relative and image-form HTML links through the delivered artifact', () => {
+    const file = { id: 'f', path: 'D:/delivery/robot A.html', sourcePath: 'C:/private/out/robot A.html', name: 'robot A.html', format: 'html' };
+    const content = ['![交互预览](<C:/private/out/robot A.html>)', '[打开](/D:/delivery/robot%20A.html)',
+      '[相对](./out/robot%20A.html)', '[名称](robot%20A.html)', '[虚拟](sandbox:/mnt/data/robot%20A.html)'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown content={content} messageId="m" conversationId="c"
+      files={[file]} onPreviewHtml={() => {}} htmlArtifacts={[{ id: 'a', messageId: 'm', name: file.name, file,
+        nativeCallId: 'call', source: '', streaming: false }]} />);
+    expect(html.match(/预览 HTML · D:\/delivery\/robot A.html/g)).toHaveLength(5);
+    expect(html).not.toContain('chat-reply-image');
+    expect(html).not.toContain('C:/private');
+  });
+
+  it('links only an unambiguous safe receipt and leaves unrelated absolute names alone', () => {
+    const files = ['A','B'].map(id => ({ id, path: 'D:/delivery/' + id + '/out.zip',
+      sourcePath: 'C:/work/' + id + '/out.zip', name: 'out.zip', format: 'zip' }));
+    const content = ['[A](A/out.zip)', '[B](C:/work/B/out.zip)', '[other](C:/other/out.zip)',
+      '[name](out.zip)', '[sandbox](sandbox:/mnt/data/out.zip)', '[traverse](../A/out.zip)',
+      '[bad](sandbox:/mnt/data/%2e%2e/A/out.zip)', '[network](file://host/A/out.zip)'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" files={files} content={content} />);
+    expect(Array.from(html.matchAll(/href="([^"]+)"/g), m => replyPathFromLink(m[1])?.path))
+      .toEqual([files[0].path, files[1].path, 'C:/other/out.zip']);
+  });
+
   it('renders common GFM content instead of exposing Markdown markers', () => {
     const html = renderToStaticMarkup(
       <ChatMarkdown content={'## 标题\n\n1. **AI 应用**\n2. ~~旧内容~~\n\n`inline`\n\n```js\nconst ok = true;\n```'} />,

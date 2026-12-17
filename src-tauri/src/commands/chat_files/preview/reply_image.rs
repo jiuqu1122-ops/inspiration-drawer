@@ -1,5 +1,5 @@
-//! Read local, receipt-backed image previews only. No renderer-supplied scope,
-//! tool metadata, or image bytes are trusted.
+//! Receipt-backed local image and HTML previews. Never trust renderer-supplied
+//! scope, tool metadata, or file contents.
 use super::{paths, reveal, PREVIEWS};
 use crate::agent::{desktop_harness, AgentRuntimeState};
 use base64::Engine;
@@ -15,14 +15,15 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
-const DENIED: &str = "没有当前账户、会话和消息对应的图片查看回执";
-const CHANGED: &str = "文件可能已移动、被替换或不再可读，无法预览原图";
+const DENIED: &str = "没有当前账户、会话和消息对应的预览回执";
+const CHANGED: &str = "文件可能已移动、被替换或不再可读，无法预览文件";
 const INVALID: &str = "仅支持大小和尺寸在预览范围内的 PNG、JPEG、WebP 或 GIF 图片";
 const LIMIT: u64 = 16 * 1024 * 1024;
 
 struct Receipt {
     turn: String,
     delivered: bool,
+    presented: bool,
     digest: Option<String>,
     size: Option<u64>,
     dimensions: Option<(u64, u64)>,
@@ -133,6 +134,7 @@ fn receipt(
             start: row.get(1).map_err(|_| DENIED)?,
             end: row.get(2).map_err(|_| DENIED)?,
             delivered,
+            presented: tool == "present",
             digest,
             size,
             dimensions,
@@ -141,20 +143,7 @@ fn receipt(
     Err(DENIED.into())
 }
 
-fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
-    let format = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::WebP,
-        "gif" => ImageFormat::Gif,
-        _ => return Err(INVALID.into()),
-    };
+fn verified_bytes(path: &Path, proof: &Receipt, limit: u64) -> Result<Vec<u8>, String> {
     let bytes = {
         let _held =
             paths::lock_directories(path.parent().ok_or(DENIED)?, false).map_err(|_| CHANGED)?;
@@ -171,14 +160,14 @@ fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| CHANGED)?
             .as_millis() as u64;
-        if !(1..=LIMIT).contains(&info.len())
+        if !(1..=limit).contains(&info.len())
             || proof.size.is_some_and(|size| size != info.len())
             || proof.digest.is_none() && !(proof.start..=proof.end).contains(&modified)
         {
             return Err(CHANGED.into());
         }
         let mut bytes = Vec::with_capacity(info.len() as usize);
-        file.take(LIMIT + 1)
+        file.take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| CHANGED)?;
         if bytes.len() as u64 != info.len() {
@@ -193,6 +182,42 @@ fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
     {
         return Err(CHANGED.into());
     }
+    Ok(bytes)
+}
+
+fn preview_html(path: &Path, proof: &Receipt) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !proof.presented || !(ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")) {
+        return Err(DENIED.into());
+    }
+    // Older present receipts have no digest. verified_bytes still checks the
+    // byte count and the original message-to-receipt modification time window.
+    let bytes = verified_bytes(path, proof, 2_000_000)?;
+    let source = String::from_utf8(bytes).map_err(|_| "HTML 预览仅支持 UTF-8 文本")?;
+    if source.trim().is_empty() || source.contains('\0') {
+        return Err("HTML 内容为空或格式无效".into());
+    }
+    Ok(source)
+}
+
+fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
+    let format = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "gif" => ImageFormat::Gif,
+        _ => return Err(INVALID.into()),
+    };
+    let bytes = verified_bytes(path, proof, LIMIT)?;
     if image::guess_format(&bytes).ok() != Some(format) {
         return Err(INVALID.into());
     }
@@ -244,6 +269,52 @@ pub async fn chat_preview_reply_image(
     path: String,
     call_id: Option<String>,
 ) -> Result<String, String> {
+    load_preview(
+        window,
+        app,
+        state,
+        conversation_id,
+        message_id,
+        path,
+        call_id,
+        preview,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn chat_preview_reply_html(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AgentRuntimeState>,
+    conversation_id: String,
+    message_id: String,
+    path: String,
+    call_id: String,
+) -> Result<String, String> {
+    load_preview(
+        window,
+        app,
+        state,
+        conversation_id,
+        message_id,
+        path,
+        Some(call_id),
+        preview_html,
+    )
+    .await
+}
+
+async fn load_preview(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AgentRuntimeState>,
+    conversation_id: String,
+    message_id: String,
+    path: String,
+    call_id: Option<String>,
+    render: fn(&Path, &Receipt) -> Result<String, String>,
+) -> Result<String, String> {
     let permission = desktop_harness::desktop_harness_permission(
         window.clone(),
         app.clone(),
@@ -274,7 +345,7 @@ pub async fn chat_preview_reply_image(
     let account = desktop_harness::automation_account_key(&app).await?;
     let owner = account.clone();
     let permit = PREVIEWS.acquire().await.map_err(|_| CHANGED)?;
-    let image = tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         let db = Connection::open_with_flags(
             data.join("library.db"),
@@ -284,7 +355,13 @@ pub async fn chat_preview_reply_image(
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
             .map_err(|_| DENIED)?;
         // A trace thumbnail must never resolve to a newer render of the same filename.
-        let proof = receipt(&db, &conversation_id, &message_id, &item, call_id.as_deref())?;
+        let proof = receipt(
+            &db,
+            &conversation_id,
+            &message_id,
+            &item,
+            call_id.as_deref(),
+        )?;
         let workspace = dsh_turn::preview_workspace(
             &data.join("dsh-runtime-v2"),
             &owner,
@@ -308,14 +385,14 @@ pub async fn chat_preview_reply_image(
         {
             return Err(DENIED.into());
         }
-        preview(&item, &proof)
+        render(&item, &proof)
     })
     .await
     .map_err(|_| CHANGED)??;
     if !crate::commands::license::cached_cloud_account_key_matches(&account) {
         return Err(DENIED.into());
     }
-    Ok(image)
+    Ok(result)
 }
 
 #[cfg(all(test, windows))]
@@ -335,6 +412,40 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn html_requires_the_exact_present_copy_and_refuses_changed_or_unrelated_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = paths::absolute(&temp.path().join("页面 01.html")).unwrap();
+        let source = format!("<button>1</button><!--{}-->", "a".repeat(715_000));
+        fs::write(&path, &source).unwrap();
+        let digest = hex::encode(Sha256::digest(source.as_bytes()));
+        let result = json!({"source":"dsh-native","nativeTool":"present",
+            "files":[{"path":path,"bytes":source.len(),"sha256":digest}]});
+        let db = fixture("present", json!({}), result);
+        let mut proof = receipt(&db, "chat", "msg", &path, Some("first")).unwrap();
+        assert_eq!(preview_html(&path, &proof).unwrap(), source);
+        assert!(preview(&path, &proof).is_err());
+        assert!(receipt(&db, "chat", "msg", &path, Some("other")).is_err());
+        assert!(receipt(&db, "chat", "different", &path, Some("first")).is_err());
+        assert!(preview_html(&path.with_extension("txt"), &proof).is_err());
+        fs::write(&path, source.replace("1", "2")).unwrap();
+        assert!(preview_html(&path, &proof).is_err());
+        proof.digest = None;
+        fs::write(&path, &source).unwrap();
+        assert_eq!(preview_html(&path, &proof).unwrap(), source);
+        proof.end = 2;
+        assert!(preview_html(&path, &proof).is_err());
+        proof.end = u64::MAX;
+        proof.presented = false;
+        assert!(preview_html(&path, &proof).is_err());
+        proof.presented = true;
+        for bytes in [vec![0xff], vec![0], vec![b'a'; 2_000_001]] {
+            fs::write(&path, &bytes).unwrap();
+            proof.size = Some(bytes.len() as u64);
+            assert!(preview_html(&path, &proof).is_err());
+        }
     }
 
     #[test]
@@ -430,7 +541,8 @@ mod tests {
         .unwrap();
         db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON;")
             .unwrap();
-        let image = paths::absolute(Path::new(&std::env::var_os("IMAGE_TEST_PATH").unwrap())).unwrap();
+        let image =
+            paths::absolute(Path::new(&std::env::var_os("IMAGE_TEST_PATH").unwrap())).unwrap();
         let proof = receipt(
             &db,
             &std::env::var("IMAGE_TEST_CHAT").unwrap(),

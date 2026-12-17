@@ -2,10 +2,11 @@ import { isTauri } from '@tauri-apps/api/core';
 import { setDrawerChatStatusPlugin, useDrawerChatStatusPlugin, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { ThemeViewPicker } from './WorkbenchThemeViews';
 import { APP_DISPLAY_NAME } from '../../../app/appBrand';
-import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, Sun, Wallet, Wifi } from 'lucide-react';
+import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, ReceiptText, Sun, Wallet, Wifi } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import { WorkbenchHarnessSettings } from './WorkbenchHarnessSettings';
+import { WorkbenchPriceList } from './WorkbenchPriceList';
 import { removeDrawerTheme, setDrawerVisualStyle, useDrawerVisualStyle } from '../drawerVisualStyle';
 
 export type WorkbenchTheme = 'light' | 'dark' | 'system';
@@ -14,6 +15,7 @@ export type WorkbenchAppearance = { theme: WorkbenchTheme; onThemeChange: (theme
 const groups = [
   { title: '账户', items: [
     { id: 'license', title: '账户与额度', icon: Wallet, description: '管理登录、授权、积分和使用记录。' },
+    { id: 'prices', title: '模型价格表', icon: ReceiptText, description: '每天首次启动时自动更新。当天如需查看最新价格，请手动刷新。' },
   ] },
   { title: '应用', items: [
     { id: 'appearance', title: '外观', icon: Sun, description: '调整工作台的颜色、字号和抽屉布局。' },
@@ -122,6 +124,7 @@ export function WorkbenchSettings({ active, onChange, onClose, children }: {
             <p>{active.description}</p>
           </header>
           {children}
+          {active.id === 'prices' && <WorkbenchPriceList />}
           {active.id === 'harness-plugins' && <WorkbenchHarnessSettings key={active.id} mode="plugins" />}
           {active.id === 'harness-mcp' && <WorkbenchHarnessSettings key={active.id} mode="mcp" />}
         </div>

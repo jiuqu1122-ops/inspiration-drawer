@@ -1,4 +1,5 @@
 import type { Link, PhrasingContent, Root, RootContent } from 'mdast';
+import type { ChatGeneratedFile } from '../model/chatTypes';
 
 const extension = /\.(?:blend|3dm|step|stp|iges|igs|obj|fbx|stl|3mf|glb|gltf|c4d|skp|fcstd|usd[acz]?)$/i;
 export const isModelFileName = (name: string) => extension.test(name);
@@ -11,7 +12,7 @@ const device = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²
 
 // Only complete local paths can become links. Never turn commands, UNC/device
 // paths or arbitrary environment variables into native operations.
-function localPath(input: string) {
+export function localPath(input: string) {
   const path = input.replace(/(?:#L\d+(?:C\d+)?(?:-L?\d+)?|:\d+(?::\d+)?|[\\/])$/i, '');
   const prefix = path.match(root)?.[0];
   if (!prefix || path.length > 3072) return;
@@ -21,10 +22,34 @@ function localPath(input: string) {
   return path;
 }
 
-function namedPath(url: string) {
+export type ReplyFile = Pick<ChatGeneratedFile, 'path' | 'sourcePath' | 'name'>;
+const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase();
+
+// present copies originals to a protected delivery directory. Only use files
+// attached to this message. Absolute paths require an exact path or sourcePath;
+// a short link must identify one file and cannot navigate out of the workspace.
+function deliveredPath(input: string, files?: ReplyFile[]) {
+  const direct = localPath(input);
+  if (!files?.length) return direct;
+  const key = pathKey(direct ?? input);
+  if (direct && !key.startsWith('./')) {
+    const exact = files.find(file => pathKey(file.path) === key);
+    if (exact) return exact.path;
+    const matches = files.filter(file => file.sourcePath && pathKey(file.sourcePath) === key);
+    return matches.length === 1 ? matches[0].path : direct;
+  }
+  const relative = key.replace(/^(?:(?:sandbox:)?\/mnt\/data\/|\.\/)/, '');
+  if (!relative || relative.startsWith('%') || localPath('./' + relative) !== './' + relative) return direct;
+  const matches = files.filter(file => [file.name, file.path, file.sourcePath].some(candidate =>
+    candidate && ('/' + pathKey(candidate)).endsWith('/' + relative)));
+  return matches.length === 1 ? matches[0].path : direct;
+}
+
+function namedPath(url: string, files?: ReplyFile[]) {
   const value = url.replace(/^(?:file:\/\/\/|\/)(?=[a-z]:[\\/])/i, '');
   try {
-    return localPath(decodeURIComponent(value.replace(/^%(LOCALAPPDATA|USERPROFILE)%/i, '%25$1%25')));
+    const input = decodeURIComponent(value.replace(/^%(LOCALAPPDATA|USERPROFILE)%/i, '%25$1%25'));
+    return deliveredPath(input, files);
   } catch { /* Malformed links stay ordinary text. */ }
 }
 
@@ -44,10 +69,10 @@ const proseEnd = /(?=$|[\s，。；！？、,;!?)\]】）"']|\.(?:\s|$))/;
 const inProse = new RegExp(proseStart.source + '(?:' + fileName.source + '|' + folderName.source + ')' + proseEnd.source, 'gi');
 
 // Work on Markdown nodes so samples in code blocks and external URLs stay intact.
-export function remarkReplyFileLinks(options?: { excludeRhinoPreviews: string[] }) {
-  const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase();
+export function remarkReplyFileLinks(options?: { excludeRhinoPreviews: string[]; files?: ReplyFile[] }) {
   const excluded = new Set(options?.excludeRhinoPreviews.map(pathKey));
   const previews = new Map<string, string>();
+  const files = options?.files?.filter(file => drive.test(file.path) && localPath(file.path) === file.path);
   function fileLink(path: string): Link | undefined {
     const model = drive.test(path) && extension.test(path);
     if (!model && !options) return;
@@ -61,23 +86,23 @@ export function remarkReplyFileLinks(options?: { excludeRhinoPreviews: string[] 
     for (let i = 0; i < node.children.length; i++) {
       const child = node.children[i];
       if (child.type === 'image') {
-        const path = namedPath(child.url);
+        const path = namedPath(child.url, files);
         if (path) child.url = fileMarker + encodeURIComponent(path);
       } else if (child.type === 'link' || child.type === 'definition') {
-        const path = namedPath(child.url);
+        const path = namedPath(child.url, files);
         const link = path && fileLink(path);
         if (link) child.url = link.url;
       } else if (child.type === 'linkReference') {
         continue;
       } else if (child.type === 'inlineCode') {
-        const path = localPath(child.value);
+        const path = deliveredPath(child.value, files);
         const link = path && fileLink(path);
         if (link) node.children.splice(i, 1, link);
       } else if (child.type === 'text') {
         const parts: PhrasingContent[] = [];
         let end = 0;
         for (const match of child.value.matchAll(inProse)) {
-          const path = localPath(match[0]);
+          const path = deliveredPath(match[0], files);
           const link = path && fileLink(path);
           if (!link) continue;
           const start = match.index!;

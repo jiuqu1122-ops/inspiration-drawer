@@ -1,4 +1,4 @@
-/* Generated files belong to the reply: a file glyph, two lines of type and one action. */
+/* Keep path controls next to the metadata, separate from the primary action. */
 .chat-file-attachment {
   display: grid;
   grid-template-columns: 25px minmax(0, 1fr) auto;
@@ -12,14 +12,16 @@
   text-align: start;
 }
 .chat-file-attachment + .chat-file-attachment { border-block-start: 1px solid var(--chat-border); margin-block-start: 4px; padding-block-start: 10px; }
+.chat-workspace-location { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 8px; color: var(--chat-text-soft); }
 .chat-file-attachment__glyph { justify-self: start; color: var(--chat-text-soft); }
 .chat-file-attachment__glyph[data-format="sketch"] { color: #966524; }
 .dark .chat-file-attachment__glyph[data-format="sketch"] { color: #dcb573; }
 .chat-file-attachment__copy { min-width: 0; }
 .chat-file-attachment__copy > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(13px * var(--app-font-scale, 1)); font-weight: 600; line-height: 1.45; }
 .chat-file-attachment__meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 9px; color: var(--chat-text-soft); font-size: calc(11px * var(--app-font-scale, 1)); line-height: 1.55; }
+.chat-file-attachment .chat-file-attachment__location,
 .chat-file-attachment .chat-file-attachment__notes-toggle { display: inline-flex; align-items: center; gap: 2px; padding: 0; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; }
-.chat-file-attachment__notes-toggle:hover { text-decoration: underline; text-underline-offset: 2px; }
+.chat-file-attachment__location:hover:enabled, .chat-file-attachment__notes-toggle:hover { text-decoration: underline; text-underline-offset: 2px; }
 .chat-file-attachment__notes-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .chat-file-attachment__actions { display: flex; align-items: center; gap: 2px; }
 .chat-file-attachment__actions > button { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; border: 0; border-radius: var(--ui-radius-control, 6px); background: transparent; color: var(--chat-text-soft); font: inherit; font-size: calc(12px * var(--app-font-scale, 1)); cursor: pointer; }
@@ -28,7 +30,7 @@
 .chat-file-attachment__actions > button:hover:enabled,
 .chat-file-attachment__actions > button[aria-expanded="true"] { color: var(--chat-text); background: var(--chat-soft); }
 .chat-file-attachment__actions > button:disabled { opacity: .55; cursor: default; }
-.chat-file-attachment__notes-toggle:focus-visible, .chat-file-attachment__actions > button:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
+.chat-file-attachment__location:focus-visible, .chat-file-attachment__notes-toggle:focus-visible, .chat-file-attachment__actions > button:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
 .chat-file-attachment__notes, .chat-file-attachment__saved, .chat-file-attachment__error { grid-column: 2 / -1; overflow-wrap: anywhere; color: var(--chat-text-soft); font-size: calc(11px * var(--app-font-scale, 1)); line-height: 1.55; }
 .chat-file-attachment__notes:not([hidden]) { border-inline-start: 1px solid var(--chat-border); margin-top: 6px; padding-inline-start: 9px; }
 .chat-file-attachment__notes p { margin: 2px 0; }

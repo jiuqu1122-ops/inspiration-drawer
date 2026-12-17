@@ -54,8 +54,8 @@ export type DshTurnOptions = {
   /** Resolve only after accepting/persisting this receipt; reject if unmounted before doing so.
    * Only the bridge acks it, including a successful write that crossed cancellation. */
   onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
-  /** Native has durably closed an unknown attempt; update UI scope without a model receipt or wallet ACK. */
-  onProviderRetry?: (round: number, nextProviderRequestId: string) => Promise<void> | void;
+  /** Native has durably closed a failed or unknown attempt. This does not acknowledge a wallet receipt. */
+  onProviderRetry?: (round: number, nextProviderRequestId: string, code?: 'CHAT_REFERENCE_MISSING') => Promise<void> | void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
   /** A live host restriction (e.g. an offline supplement) may narrow the original offer. */
@@ -417,20 +417,24 @@ class RoundReceipts {
     if (round !== this.nextRound || !record(retry)
       || Object.keys(retry).length !== 6
       || !['source', 'code', 'providerRequestId', 'taskId', 'queries', 'retry'].every(key => Object.prototype.hasOwnProperty.call(retry, key))
-      || retry.source !== 'dsh-native' || retry.code !== 'UPSTREAM_RESULT_UNKNOWN'
+      || retry.source !== 'dsh-native'
+      || !((retry.code === 'UPSTREAM_RESULT_UNKNOWN' && retry.queries === 6)
+        || (retry.code === 'CHAT_REFERENCE_MISSING' && retry.queries === 1 && retry.retry === 1))
       || retry.providerRequestId !== nativeProviderId(this.requestId, this.nextRound)
       || !id(retry.taskId) || encoder.encode(retry.taskId).length > 256 || this.retryTaskIds.has(retry.taskId)
-      || retry.queries !== 6 || retry.retry !== this.providerRetries + 1 || this.providerRetries >= 5) {
+      || retry.retry !== this.providerRetries + 1 || this.providerRetries >= 5) {
       throw protocolError('invalid provider retry');
     }
+    return { taskId: retry.taskId, code: retry.code };
   }
 
   acceptProviderRetry(round: number, retry: unknown) {
-    this.checkProviderRetry(round, retry);
+    const proof = this.checkProviderRetry(round, retry);
     this.providerIds.add(nativeProviderId(this.requestId, round));
-    this.retryTaskIds.add((retry as Record<string, unknown>).taskId as string);
+    this.retryTaskIds.add(proof.taskId);
     this.providerRetries++;
     this.rounds.push(undefined);
+    return proof.code;
   }
 
   accept(round: number, value: unknown, continuing: boolean) {
@@ -714,8 +718,10 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         const round = frame.round;
         if (frame.type === 'provider_retry') {
           checkProviderRetry(frame);
-          receipts.acceptProviderRetry(round, frame.retry);
-          await onProviderRetry?.(round, nativeProviderId(requestId, round + 1));
+          const code = receipts.acceptProviderRetry(round, frame.retry);
+          const nextId = nativeProviderId(requestId, round + 1);
+          if (code === 'CHAT_REFERENCE_MISSING') await onProviderRetry?.(round, nextId, code);
+          else await onProviderRetry?.(round, nextId);
         } else if (frame.type === 'round') {
           if (inFlightTools.size) await Promise.all(inFlightTools.values());
           if (closed) return;

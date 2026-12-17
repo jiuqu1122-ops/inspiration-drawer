@@ -136,11 +136,27 @@ test('native retry controls bind identities, six lookups and a five-retry chain'
   });
   for(const [label,changes] of [
     ['wrong native marker',{source:'model'}],['wrong provider ID',{providerRequestId:'other-request'}],
+    ['wrong missing-reference lookup count',{code:'CHAT_REFERENCE_MISSING',queries:6}],
+    ['unconfirmed missing reference',{code:'CHAT_REFERENCE_MISSING',queries:0}],
+    ['unknown result with a single lookup',{queries:1}],
     ['insufficient lookups',{queries:5}],['wrong ordinal',{retry:2}],['extra model field',{args:{retry:true}}],
   ]) await t.test(label,async t=>{
     const p=peer(t,{id:root}); await p.start();
     p.send({type:'provider_retry',round:1,retry:{...retryProof(root,1),...changes}});
     await p.error(/Invalid Native provider retry/);
+  });
+  await t.test('missing reference consumes the first retry and cannot be used later in the chain',async t=>{
+    const p=peer(t,{id:root}); await p.start();
+    for(const round of [1,2,3]) {
+      const retry=retryProof(root,round,round);
+      if(round!==2) Object.assign(retry,{code:'CHAT_REFERENCE_MISSING',queries:1});
+      p.send({type:'provider_retry',round,retry});
+      if(round===3) break;
+      await p.expect({type:'provider_retry_ready',round,providerRequestId:retry.providerRequestId,taskId:retry.taskId,retry:round});
+      await p.expect(provider(round+1));
+    }
+    await p.error(/Invalid Native provider retry/);
+    assert.equal(p.frames.filter(f=>f.type==='provider').length,3);
   });
   await t.test('different observed task cannot be authorized',async t=>{
     const p=peer(t,{id:root}); await p.start();
