@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
+import { DROWM_SKILL_ID, selectChatSkill } from '../skills/chatSkills';
 import { useChatReasoning } from '../components/ChatReasoningPicker';
 import { hasReasoningPreference, readChatModelBudget, reasoningPreference, saveReasoningPreference } from './chatReasoning';
 import { rememberChatModel } from './chatModelSelection';
@@ -121,6 +122,7 @@ const fixturePlugins = [
 ].map(row => ({ ...row, description: row.bundle, offer: row.name,
   parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'], additionalProperties: false } }));
 let pluginTestEnabled: boolean;
+let figmaManagerEnabled: boolean;
 let projectHooksEnabled: boolean;
 const projectHookTool = 'dsh_plugin__2222222222222222_project_check';
 const preparedPlugins = new Map<string, { name: string; approved: boolean }>();
@@ -170,6 +172,7 @@ beforeEach(async () => {
   webSearchAvailable = true;
   workspaceSandboxUnavailable = false; confirmFullPermission.mockReset().mockResolvedValue(false);
   pluginTestEnabled = false; projectHooksEnabled = false; preparedPlugins.clear();
+  figmaManagerEnabled = false;
   searchResponses.length = 0;
   execute.mockClear(); forbiddenEffect.mockClear(); generateImage.mockClear(); insertImage.mockClear();
   workflow.hint = `receipt-${crypto.randomUUID()}`;
@@ -306,6 +309,7 @@ beforeEach(async () => {
         const { operation: op, planning, goal } = args.request as { operation: string; planning?: boolean; goal?: string };
         if (op === 'planning_workspace_sync') return { planning, goal };
         if (['planning_todo_schema', 'interaction_schema'].includes(op)) return null;
+        if (op === 'mcp_connect') return { name: 'figma', added: true, connected: true, toolCount: 3 };
         if (op === 'mcp_tools' || op === 'mcp_catalog_tools') {
           if (op === 'mcp_tools' && mcpDiscoveryState === 'failed') throw new Error('Native MCP discovery unavailable');
           if (op === 'mcp_tools' && mcpDiscoveryState) return { tools: [],
@@ -322,6 +326,7 @@ beforeEach(async () => {
           return { url: 'https://example.org/doc', statusCode: 200, text: 'Fetched example content', truncated: false };
         }
         if (op === 'mcp_call') {
+          if (figmaManagerEnabled && (args.request as { name: string }).name === 'mcp__figma__whoami') return { connected: true };
           if ((args.request as { name: string }).name === 'mcp__studio__render') return {
             source: 'mcp', nativeTool: 'mcp__studio__render', imageCount: 3, transientMcpImages: [png, png, png], text: 'Three views',
           };
@@ -337,6 +342,18 @@ beforeEach(async () => {
           { name: 'disabled-plugin', version: '2.0.0', installed: true, enabled: false, rows: [] },
           { name: 'marketplace-only', installed: false, enabled: false, rows: [] },
         ] };
+        if (figmaManagerEnabled) {
+          if (op === 'plugin_tools') return [{ name: 'plugin_manager', description: 'Manage DSH plugins', offer: 'manager',
+            parameters: { type: 'object', properties: { action: { type: 'string' }, target: { type: 'string' } }, required: ['action'] } }];
+          if (op === 'plugin_prepare' || op === 'plugin_call') {
+            expect(args.request).toMatchObject({ name: 'plugin_manager', offer: 'manager' });
+            if (op === 'plugin_prepare') return { prepared: true };
+            const { action, target } = (args.request as { args: { action: string; target?: string } }).args;
+            if (action === 'list_bundles') return { bundles: [] };
+            expect([action, target]).toEqual(['install_bundle', 'dsh-figma-mcp@1.0.0']);
+            return { application: 'applied', drawerDiagnostic: '请到 DSH 设置完成 OAuth' };
+          }
+        }
         if (op === 'plugin_tools') return projectHooksEnabled ? [{ name: projectHookTool, bundle: 'project-check-fixture', originalName: 'project_check',
           description: 'Checks project diagnostics', offer: 'hook', parameters: { type: 'object' }, drawerCallback: { observe: true, review: true, enabled: true } }]
           : pluginTestEnabled ? fixturePlugins : [];
@@ -1456,6 +1473,25 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('desktop_dsh_tool_result')).toHaveLength(0);
   });
 
+  it.each([
+    ['INSUFFICIENT_CREDITS', '请充值后再继续'],
+    ['INSUFFICIENT_CREDITS_PENDING：授权钱包余额不足', '请勿重复提交'],
+  ])('finalizes a wallet failure without reconnecting or starting a replacement turn: %s', async (error, notice) => {
+    const turn = await start('Hello');
+    await act(async () => {
+      emitStream(providerId(turn.t, 1), { kind: 'status', stage: 'reconnecting', retryAttempt: 1 });
+      emitStream(providerId(turn.t, 1), { kind: 'error', error });
+      turn.t.native.reject(new Error(error));
+      await turn.done;
+    });
+    const message = persisted(turn.t.conversationId)[0];
+    expect(message).toMatchObject({ status: 'error', content: expect.stringContaining('积分不足') });
+    expect(message.content).toContain(notice);
+    expect(message.content).not.toContain('INSUFFICIENT_CREDITS');
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(turns).toHaveLength(1);
+  });
+
   it('retains the exhausted original-task check count without starting a renderer model request', async () => {
     const turn = await start('Hello');
     await act(async () => {
@@ -1887,6 +1923,42 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 2, 'Scene checked.');
   });
 
+  it('offers the requested Figma plugin manager in Full chat and discovers its MCP only on a new authorized turn', async () => {
+    nativePermission = 'full'; figmaManagerEnabled = true;
+    await renderRuntime('chat');
+    const turn = await start('帮我安装 dsh-figma-mcp@1.0.0');
+    const name = 'plugin_manager';
+    expect(JSON.stringify(turn.t.request.tools)).toContain(name);
+    expect(JSON.stringify(turn.t.request.tools)).not.toContain('connect_mcp_server');
+    expect(await toolReply(turn.t, 1, call('list', name, { action: 'list_bundles' }))).toMatchObject({ bundles: [] });
+    expect(await toolReply(turn.t, 2, call('install', name, { action: 'install_bundle', target: 'dsh-figma-mcp@1.0.0' })))
+      .toMatchObject({ application: 'applied' });
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    await complete(turn, 3, '请到 DSH 设置完成 OAuth。');
+    const who = 'mcp__figma__whoami';
+    mcpNames = [who];
+    const verify = await start('我授权了，请只读验证 Figma 是否已连接。');
+    await toolReply(verify.t, 1, call('find', 'search_tools', { query: who }));
+    expect(await toolReply(verify.t, 2, call('verify', who, {}))).toMatchObject({ connected: true });
+    await act(async () => { finish(verify.t, 3, '已连接。'); await verify.done; });
+  });
+
+  it('adds a requested MCP server directly in Full access and rechecks after a downgrade', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('帮我接一下figma 的mcp');
+    const name = 'connect_mcp_server';
+    const args = { name: 'figma', preset: 'figma' };
+    const found = await toolReply(turn.t, 1, call('find-connect', 'search_tools', { query: name }));
+    expect(found).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name })]) });
+    expect(await toolReply(turn.t, 2, call('add', name, args))).toMatchObject({ connected: true, toolCount: 3 });
+    nativePermission = 'workspace';
+    await toolReply(turn.t, 3, call('add-again', name, args), true);
+    expect(argsFor('desktop_harness_capability').filter(row => (row.request as { operation: string }).operation === 'mcp_connect')).toHaveLength(1);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    await complete(turn, 4, '已连接。');
+  });
+
   it('finds and runs Blender tools when the connected catalog exceeds the wallet limit', async () => {
     nativePermission = 'full';
     mcpNames = Array.from({ length: 120 }, (_, i) => 'mcp__fixture__tool_' + i);
@@ -1894,6 +1966,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     mcpNames.push(name);
     await renderRuntime('chat');
     const turn = await start('请用 Blender MCP 查看场景。');
+    expect(JSON.stringify(turn.t.request.tools)).not.toContain('connect_mcp_server');
     expect(JSON.stringify(turn.t.request.messages)).toContain('启动命令返回后，限时等待并重试只读探测');
     expect(turn.t.request.tools.length).toBeGreaterThan(100); // Local IPC catalog, narrowed by Rust before billing.
     const search = (id: string, round: number, query: string, offset = 0) =>
@@ -2430,6 +2503,74 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     });
     expect(persisted(first.t.conversationId)[0]).toMatchObject({ status: 'error', content: '请求未完成：' + reason });
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['length', 8192, '模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。', '本轮输出达到长度上限'],
+    ['stop', 182, '模型结束了本轮生成，没有提交可显示的答复或工具调用。', '未收到正文或工具调用'],
+  ] as const)('stages a runnable prototype and preserves a settled %s failure without dispatch or silent repurchase', async (finishReason, count, reason, detail) => {
+    await renderRuntime('chat');
+    const { t, done } = await start('帮我做一个摇色子的交互原型，带点物理模拟交互的，有真实掷色子的感觉的');
+    expect(JSON.stringify(t.request.messages)).toContain('用 edit 分轮补齐细节');
+    await act(async () => {
+      const result = { requestId: providerId(t, 1), content: '', toolCalls: [], finishReason,
+        usage: { completion_tokens: count, walletCharge: { requestId: 'test-receipt', credits: '3.500000' } } };
+      t.events.onmessage({ type: 'round', ...scope(t), round: 1, result });
+      await vi.waitFor(() => expect(persisted(t.conversationId)[0]?.usage?.outputTokens).toBe(count));
+      t.native.reject(new Error(reason));
+      await done;
+    });
+    const message = persisted(t.conversationId)[0];
+    expect(message).toMatchObject({ status: 'error', usage: { settledCredits: '3.5' } });
+    expect(message.thinkingSteps).toContainEqual(expect.objectContaining({ detail, status: 'error' }));
+    expect(turns).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['chat', 'canvas'] as const)('retrieves built-in DROWM evidence in %s only while selected', async profile => {
+    await renderRuntime(profile);
+    const id = hook.activeConversationId;
+    const previous = ipc.getMockImplementation()!;
+    const fileId = '8447d5123ccc284f9e6ffba1be649474';
+    ipc.mockImplementation(async (cmd, args) => cmd === 'chat_agent_knowledge_search'
+      ? { matches: [{ fileId, lineStart: 30, lineEnd: 30, excerpt: 'DROWM-CMF-verified' }] } : previous(cmd, args));
+    selectChatSkill(id, DROWM_SKILL_ID);
+    const turn = await start('帮我设计一组产品 CMF 提示词');
+    expect(argsFor('chat_agent_knowledge_search')).toContainEqual(expect.objectContaining({ fileIds: [fileId] }));
+    expect(JSON.stringify(turn.t.request.messages)).toContain('DROWM-CMF-verified');
+    expect(JSON.stringify(turn.t.request.messages)).toContain('DROWM 产品设计提示词助手');
+    expect(JSON.stringify(turn.t.request.tools)).toContain('search_agent_knowledge');
+    await complete(turn, 1, '可使用低光泽表面。');
+    selectChatSkill(id, null);
+    const other = await start('现在切回通用对话。');
+    expect(argsFor('chat_agent_knowledge_search')).toHaveLength(1);
+    expect(JSON.stringify(other.t.request.tools)).not.toContain('search_agent_knowledge');
+    await act(async () => { finish(other.t, 1, '好的。'); await other.done; });
+    expect(persisted(id).slice(-1)[0]).toMatchObject({ status: 'completed', content: '好的。' });
+  });
+
+  it('keeps the project checkpoint and waits for an explicit continue after an output limit', async () => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const first = await start('做一个可以摇色子的交互原型');
+    await toolReply(first.t, 1, call('check', 'run_command', { command: 'Get-Location' }));
+    await act(async () => {
+      first.t.events.onmessage({ type: 'round', ...scope(first.t), round: 2, result: {
+        requestId: providerId(first.t, 2), content: '', toolCalls: [], finishReason: 'length',
+        usage: { completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } },
+      } });
+      await vi.waitFor(() => expect(persisted(first.t.conversationId)[0]?.usage?.outputTokens).toBeGreaterThanOrEqual(8192));
+      first.t.native.reject(new Error('模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。'));
+      await first.done;
+    });
+    expect(turns).toHaveLength(1);
+    const next = await start('继续');
+    expect(next.t.conversationId).toBe(first.t.conversationId);
+    expect(JSON.stringify(next.t.request.messages)).toContain('先只读核对本会话工作区');
+    expect(JSON.stringify(next.t.request.messages)).toContain('做一个可以摇色子的交互原型');
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    await act(async () => { finish(next.t, 1, '已核对。'); await next.done; });
+    expect(persisted(next.t.conversationId).map(row => row.status)).toEqual(['error', 'completed']);
   });
 
   it('allows one new generation after a settled empty plugin response and reports a second output limit', async () => {

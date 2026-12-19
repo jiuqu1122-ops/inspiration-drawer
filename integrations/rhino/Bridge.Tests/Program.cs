@@ -156,6 +156,21 @@ async Task TestNativeMcpRebind()
         () => [port]);
     try
     {
+        foreach (var (marker, argument) in new (string?, string)[]
+                 { ("1", "/nosplash"), (null, "/runscript=_MCPSpawn"), (null, "/RunScript=\"_MCPSpawn\"") })
+        {
+            var draft = new NativeRhinoMcpClient(
+                _ => Task.FromResult((JsonObject)local.DeepClone()),
+                DeferredMcpStartup.LocalRebind(marker, [argument], _ => { rebindCount++; return Task.CompletedTask; }),
+                () => [port]);
+            await draft.Warmup(123);
+            var unmatched = await draft.ListTools(123);
+            Check(rebindCount == 0 && unmatched["available"]?.GetValue<bool>() == false,
+                "official router keeps its listener during idle and unmatched panel discovery: " + argument);
+        }
+        Check(DeferredMcpStartup.LocalRebind("0", ["C:/models/_MCPSpawn.3dm", "/runscript=_MCPStart",
+            "/runscript=_MCPSpawnExtra", "/runscript=_Echo _MCPSpawn"], _ => Task.CompletedTask) != null,
+            "ordinary launches keep MCP warmup, including similar filenames and other scripts");
         var listed = await native.ListTools(123);
         var tools = listed["tools"]?.AsArray() ?? new JsonArray();
         Check(listed["available"]?.GetValue<bool>() == true && tools.Any(tool => tool?["name"]?.GetValue<string>() == "set_layer_material") && rebindCount == 1,

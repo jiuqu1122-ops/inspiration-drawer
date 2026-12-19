@@ -33,7 +33,7 @@ import { normalizeDesignAgentConfig } from '../../designAgentNode';
 import { ThreeSceneNode } from '../../three/components/ThreeSceneNode';
 import { shouldMountThreeSceneRenderer } from '../../three/model/threeSceneInteraction';
 import { buildCanvasNodeViewModel, shouldShowCanvasWalletVideoCapabilityWarning } from '../canvasNodeViewModel';
-import { findAiCatalogModel,getAiCatalogModels,getDefaultAiCatalogModelId,getImageAspectRatioOptionsForResolution,hasServerAiCatalog,normalizeCapabilityOption,normalizeImageAspectRatioOption,normalizeVideoAspectRatioSelection,normalizeVideoDurationSelection,resolveEffectiveVideoResolution,resolveImageModelCapabilities,resolveVideoModelCapabilities } from '../../aiModelCapabilities';
+import { findAiCatalogModel,getAiCatalogModels,getDefaultAiCatalogModelId,getImageAspectRatioOptionsForResolution,hasServerAiCatalog,normalizeCapabilityOption,normalizeImageAspectRatioOption,normalizeVideoAspectRatioSelection,normalizeVideoDurationSelection,resolveEffectiveImageResolution,resolveEffectiveVideoResolution,resolveImageModelCapabilities,resolveVideoModelCapabilities } from '../../aiModelCapabilities';
 import { ImageRuleSwitchPanel } from './ImageRuleSwitchPanel';
 import { CanvasStableImage } from './CanvasStableImage';
 import { CanvasLayerNode } from '../layers/CanvasLayerNode';
@@ -1725,16 +1725,20 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 const modelResolutionValues = getCanvasAiImageResolutionValuesForCandidates(
                                                   modelResolutionCandidates,
                                                 );
-                                                 const resolution = selectedVideoCapabilities?.resolutions.length
+                                                const resolution = selectedVideoCapabilities?.resolutions.length
                                                   ? resolveEffectiveVideoResolution(
                                                     selectedVideoCapabilities,
                                                     latestAi?.resolution,
                                                   )
                                                   : modelResolutionValues.length > 0
-                                                  ? normalizeCanvasAiImageResolutionForCandidates(
-                                                    modelResolutionCandidates,
+                                                  ? resolveEffectiveImageResolution(
+                                                    {
+                                                      resolutions: modelResolutionValues,
+                                                      defaultResolution: selectedImageCandidate?.modelCapabilities?.defaultResolution,
+                                                    },
                                                     latestAi?.resolution,
-                                                  )
+                                                    selectedImageCandidate?.canonicalModelId || model,
+                                                  ) ?? normalizeCanvasAiImageResolutionForCandidates(modelResolutionCandidates, latestAi?.resolution)
                                                   : supportsCanvasAiImageResolution(provider, model, modelCapabilities)
                                                     ? normalizeCanvasAiImageResolutionForModel(provider, model, latestAi?.resolution, modelCapabilities)
                                                   : canvasAiMediaType === 'video' && provider === 'new-api'

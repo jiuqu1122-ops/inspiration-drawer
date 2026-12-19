@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
-import { publicModelFailure, acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion, requestHarnessCompletion } from './chatStream';
+import { publicModelFailure, acknowledgeChatCompletion, isChatRequestIdCurrent, isChatStreamEventForRequest, isRecoverableChatRequestError, isUpstreamUnavailableChatError, normalizeChatStreamEvent, requestChatCompletion, requestHarnessCompletion, walletCreditNotice } from './chatStream';
 import { MAX_INLINE_VISION_BYTES } from '../context/chatRequestSize';
 
 describe('normalized Chat stream events', () => {
@@ -148,6 +148,20 @@ describe('Chat request recovery', () => {
       usageContext: 'chat',
     })).rejects.toThrow('Unknown chat model');
     expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it.each(['INSUFFICIENT_CREDITS', 'insufficient_credits：授权钱包余额不足', '提交后台任务 HTTP 402 Payment Required：INSUFFICIENT_CREDITS',
+    'INSUFFICIENT_CREDITS_PENDING: connection timeout'])('stops without retry or ACK when the wallet rejects the charge: %s', async error => {
+    expect(isRecoverableChatRequestError(error)).toBe(false);
+    invoke.mockRejectedValueOnce(new Error(error));
+    await expect(requestChatCompletion({ requestId: 'unpaid', messages: [], tools: [] })).rejects.toThrow('积分不足');
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(publicModelFailure(error)).toContain('充值');
+  });
+
+  it.each(['HTTP 402', 'UPSTREAM_UNAVAILABLE：HTTP 402 insufficient_credits', 'TASK_FAILED: INSUFFICIENT_CREDITS',
+    'provider quota exceeded', '渠道余额不足', 'PROVIDER_QUOTA_EXCEEDED'])('does not mistake provider errors for wallet debt: %s', error => {
+    expect(walletCreditNotice(error)).toBeUndefined();
   });
 
   it('classifies network and server errors without treating validation failures as recoverable', () => {

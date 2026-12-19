@@ -2,6 +2,7 @@ import type { ChatGeneratedFile, ChatMessage, ChatToolCall } from '../model/chat
 import { deliveredFiles } from './chatDeliveryLedger';
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { SEARCH_TOOLS, mentionedTools } from '../tools/chatToolSearch';
+import { desktopSetupKind } from './desktopChatInstructions';
 
 function receipt(call: ChatToolCall) {
   try { return JSON.parse(call.resultJson || '{}') ?? {}; } catch { return {}; }
@@ -132,7 +133,8 @@ export function initialToolNames(needs: TurnNeeds, available: ReadonlySet<string
   if (/视频|动画|音频|\b(?:video|audio|animation)\b/i.test(text)) add('read_media', 'generate_video', 'local_video');
   if (/浏览器|\bbrowser\b/i.test(text)) add('open_browser');
   if (/技能|\bskills?\b/i.test(text)) add('skill');
-  if (/\bmcp\b/i.test(text)) add('list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource');
+  if (desktopSetupKind(text) === 'figma_plugin') add('plugin_manager', 'request_full_permission');
+  else if (/\bmcp\b/i.test(text)) add('list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource');
   if (needs.rhino) add('rhino_get_context', 'rhino_native_get_context', 'rhino_native_headless_inspect', 'rhino_native_headless_build',
     'rhino_native_run_python', 'rhino_native_drawer_subd_build', 'rhino_review_viewport', 'rhino_native_get_viewport_image', 'rhino_assess_reference_view');
   if (needs.blender) add('blender_environment', 'blender_review_render', 'mcp__blender__get_scene_info', 'mcp__blender__execute_code');

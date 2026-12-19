@@ -103,6 +103,22 @@ beforeEach(() => {
   h.setModel.mockImplementation((value: string, id: string) => { h.savedModels.set(id, value); return Promise.resolve(true); });
 });
 
+it.each(['drawer','canvas'] as const)('keeps mention drafts and command callbacks local to the visible %s conversation', variant => {
+  render(false, [], 'A', variant);
+  h.composer!.onChange('前文 @模型');
+  render(false, [], 'B', variant);
+  expect(h.composer!.value).toBe('');
+  h.composer!.onChange('另一个草稿');
+  render(false, [], 'A', variant);
+  expect(h.composer!.value).toBe('前文 @模型');
+  expect(h.composer!.mentions).toContainEqual(expect.objectContaining({
+    name: 'Rhino 产品建模与验收', description: expect.stringContaining('犀牛'), label: '内置',
+  }));
+  expect(h.composer!.onChooseMention).toBeTypeOf('function');
+  expect(h.composer!.onReference).toBeTypeOf('function');
+  expect(h.composer!.onWorkspaceCommand).toBeTypeOf('function');
+});
+
 it('binds the reasoning picker to each visible canvas conversation and compact drawer', () => {
   render(false, [], 'A', 'canvas');
   expect(h.composer!.reasoningConversationId).toBe('A');

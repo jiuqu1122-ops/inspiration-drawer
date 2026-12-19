@@ -23,7 +23,8 @@ import * as liveBridge from '../../rhino/useRhinoBridge';
 import * as workspacePermission from './chatWorkspace';
 import { DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoVisualReviewTool } from '../../rhino/dshRhinoAcceptance';
 import { registerRhinoNativeTools, rhinoToolDefinitions, RHINO_REFERENCE_REVIEW_TOOL, type RhinoNativeTool } from '../../rhino/rhinoProtocol';
-import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL } from '../../rhino/rhinoProductModelingKnowledge';
+import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL, RHINO_PRODUCT_MODELING_INSTRUCTION } from '../../rhino/rhinoProductModelingKnowledge';
+import { getSelectedChatSkill, RHINO_MODELING_SKILL_ID, selectChatSkill } from '../skills/chatSkills';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_REPAIR_OUTPUTS_TOOL } from '../../rhino/rhinoGh2Model';
 import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from '../../rhino/rhinoDocumentGeometry';
 import { RhinoNativeMcpToolError } from '../../rhino/rhinoScriptPreflight';
@@ -106,6 +107,72 @@ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 
 describe('fresh desktop Rhino target admission',()=>{
+ it.each(['犀牛9', 'rhino9', 'rhin9'])('requests the same official Rhino 9 draft for %s before any model call', async name => {
+  const transport = h.invoke.getMockImplementation()!;
+  h.invoke.mockImplementation(async (command, args) => {
+   if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+   if (args.request.action === 'prepare') throw new Error('RHINO_PREPARATION_REJECTED');
+  });
+  const runtime = setup(undefined, {
+   productProfile: 'chat', conversationScope: 'desktop',
+   prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'spheres', text, continuation),
+  });
+  await runtime.sendMessage(`帮我调用${name}建模一百个随机球体`);
+  const native = h.invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_rhino_official_mcp').map(([, args]) => args);
+  expect(native.map(args => args.request)).toEqual([
+   { action: 'prepare', mode: 'draft', requestedMajor: 9, useExistingWorkspace: false },
+   { action: 'inspect' },
+  ]);
+  expect(native[1].workspaceId).toBe(native[0].workspaceId);
+  expect(h.requests).toHaveLength(0);
+ });
+
+ it.each([
+  ['RHINO_MCP_NUGET_UNAVAILABLE', 'NuGet'],
+  ['RHINO_MCP_BASELINE_INSPECTION_FAILED', '几何状态'],
+  ['RHINO_MCP_ENDPOINT_CHANGED', '原 Rhino 实例'],
+  ['RHINO_MCP_DOCUMENT_CHANGED', '文档已切换'],
+  ['RHINO_MCP_INSPECTION_FAILED', '只读查询已返回'],
+ ])('ends on the original official inspection error without requesting a retry (%s)', async (code, reason) => {
+  const transport = h.invoke.getMockImplementation()!;
+  const target = { transport: 'official-mcp', slotId: 's', pid: 123, port: 10501, documentId: 42,
+   processToken: '638000000000000000', owned: true, version: '9' };
+  const read = code === 'RHINO_MCP_INSPECTION_FAILED';
+  const dispatched: string[] = [];
+  h.invoke.mockImplementation(async (command, args) => {
+   if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+   if (args.request.action === 'prepare') return {
+    accountId: 'a'.repeat(64), mode: 'draft', target, context: { identity: { documentId: 42, objectCount: 0 } },
+    tools: [
+     { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+     { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+    ],
+   };
+   if (args.request.action !== 'call') return;
+   dispatched.push(args.request.name);
+   return read ? { target, outcome: 'completed', inspectionFailed: true, writeBlocked: false,
+    toolOutcome: 'completed', result: { content: [] }, error: { code } }
+    : { target, outcome: 'rejected', toolsNotDispatched: true, error: { code, message: 'raw diagnostic' } };
+  });
+  const runtime = setup(undefined, {
+   productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => 'spheres',
+   prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'spheres', text, continuation),
+   additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'spheres'),
+  });
+  h.replies.push(read ? call('read', {}, 'rhino_native_get_context')
+   : call('build', { script: 'build()' }, 'rhino_native_run_python'),
+   call('retry', {}, 'rhino_native_get_context'));
+  await runtime.sendMessage('帮我调用犀牛9建模一百个随机球体');
+  const result = last();
+  expect(result.status, result.content).toBe('error');
+  expect(result.content).toContain(reason);
+  expect(result.content).not.toMatch(/无法确认.*写入结果|raw diagnostic/);
+  if (!read) expect(result.content).toContain('建模操作未派发');
+  expect(h.requests).toHaveLength(1);
+  expect(dispatched).toEqual([read ? 'get_context' : 'run_python']);
+  expect(JSON.parse(result.toolCalls[0].resultJson!)).toMatchObject({ code, dispatched: read, toolsNotDispatched: !read });
+ });
+
  it('starts a separate desktop conversation for an explicit draft after a live document',async()=>{
   const canvas='isolated-draft-canvas';
   const prepareCanvasRhinoTurn=vi.fn(async()=>({context:'{"documentId":42}', documentName:'独立草稿',release:vi.fn()}));
@@ -117,6 +184,7 @@ describe('fresh desktop Rhino target admission',()=>{
   localStorage.setItem(key,binding);
   h.replies.push({content:'原文档',toolCalls:[]});
   await runtime.sendMessage('LIVE_OBJECT_FIXTURE');
+  selectChatSkill(previous.id, RHINO_MODELING_SKILL_ID);
   h.replies.push(call('ctx', {}, 'rhino_get_context'),{content:'已读取草稿。',toolCalls:[]});
   await runtime.sendMessage('不要修改当前 Rhino 文档，请用 Rhino 在独立草稿中建模一个外壳');
   const next=runtime.getConversationState().activeConversationId;
@@ -124,6 +192,8 @@ describe('fresh desktop Rhino target admission',()=>{
   expect(localStorage.getItem(key)).toBe(binding);
   expect(prepareCanvasRhinoTurn.mock.calls[0]).toEqual(expect.arrayContaining([next]));
   expect(JSON.stringify(h.requests[1].messages)).not.toContain('LIVE_OBJECT_FIXTURE');
+  expect(getSelectedChatSkill(next)?.id).toBe(RHINO_MODELING_SKILL_ID);
+  expect(getSelectedChatSkill((await runtime.newConversation()).id)).toBeUndefined();
  });
  it('forks a persistent draft before storing the new user message and excludes its old history from the model request',async()=>{
   const fork=vi.fn((id:string,text:string)=>liveBridge.shouldForkRhinoTarget(id,'target-canvas',text));
@@ -251,7 +321,7 @@ describe('DSH Rhino receipt handoff in the Chat runtime', () => {
  it('can clarify a variant before modeling, then use the answer in the same Rhino task', async () => {
   const questions = [{ id: 'variant', question: '需要哪个机型的保护壳？', options: [{label:'标准版'}, {label:'加大版'}] }];
   const panel = vi.spyOn(ChatInteractions.prototype, 'open').mockImplementation(async (_scope,owner,_args,finish) => {
-   finish({ status:'completed', answers:[{ id:'variant', selected:['加大版'] }], continueTurn:true }, {...owner,questions});
+   finish({ status:'completed', answers:[{ id:'variant', selected:['加大版'] }], continueTurn:true }, {...owner,questions,expiresAt:Date.now()+60_000});
   });
   executed.mockResolvedValueOnce(writeReceipt);
   h.replies.push(call('clarify',{questions},'ask_user_question'),
@@ -1855,6 +1925,21 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
  });
 });
 describe('bundled Rhino product-modeling Skill resources in the real Chat tool loop',()=>{
+ it.each(['chat', 'canvas'] as const)('loads the selected Rhino skill and reads a local guide without a connected document in %s',async productProfile=>{
+  const runtime = setup(undefined, { productProfile, conversationScope: productProfile === 'chat' ? 'desktop' : 'canvas' });
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+  h.replies.push(
+   call('methods', { resourcePath:'references/modeling-methods.md' }, RHINO_MODELING_SKILL_RESOURCE_TOOL),
+   {content:'已查阅建模方法。',toolCalls:[]},
+  );
+  await runtime.sendMessage('说明曲面接缝的返修方法');
+  expect(last().status, last().content).toBe('completed');
+  expect(h.requests[0].messages).toContainEqual(expect.objectContaining({ content: expect.stringContaining(RHINO_PRODUCT_MODELING_INSTRUCTION) }));
+  expect(JSON.stringify(h.requests[0].messages)).not.toContain('NetworkSrf');
+  expect(JSON.stringify(h.requests[1].messages)).toContain('NetworkSrf');
+  expect(executed).not.toHaveBeenCalled();
+ });
  it('offers a fixed modeling reference on demand without preloading the entire Skill into the first request',async()=>{
   h.replies.push(
    call('load-modeling-methods',{resourcePath:'references/modeling-methods.md'},RHINO_MODELING_SKILL_RESOURCE_TOOL),
@@ -1927,11 +2012,12 @@ describe('official Rhino follow-through after safe investigation', () => {
   { name: read, rawName: 'get_context', transport: 'official-mcp', targetMode: 'draft', readOnly: true, destructive: false,
     description: 'Read bound document state', inputSchema: { type: 'object', properties: {} } },
  ];
- const task = () => setup(undefined, { additionalTools(id, source) {
+ const officialRuntime = () => setup(undefined, { additionalTools(id, source) {
   if (source !== 'rhino') return [];
   registerRhinoNativeTools(id, registry);
   return registry.map(tool => ({ type: 'function' as const, function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } }));
- } }).sendMessage('用 Rhino 9 建模一个壳体', [], undefined, undefined, undefined, 'rhino');
+ } });
+ const task = () => officialRuntime().sendMessage('用 Rhino 9 建模一个壳体', [], undefined, undefined, undefined, 'rhino');
  const context = (count = 0) => ({ source: 'rhino', documentId: 12, officialMcp: true,
     content: JSON.stringify({ payload: { document: { objectCount: count, layerCount: 1 } } }) });
  const probe = { ...unchangedReceipt, officialMcp: true, content: 'probe_brep_signature' };
@@ -1939,6 +2025,21 @@ describe('official Rhino follow-through after safe investigation', () => {
  const build = call('build', { script: 'doc.Objects.AddBrep(part)' }, python);
  const promise = '没找到工程图，接下来我会建模并检查结果。';
  const text = (content: string) => ({ content, toolCalls: [] });
+ it('reads fixed Skill materials locally alongside official tools only after manual selection', async () => {
+  const runtime = officialRuntime();
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+  executed.mockResolvedValueOnce({ ...writeReceipt, officialMcp: true });
+  h.replies.push(call('methods', { resourcePath: 'references/modeling-methods.md' }, RHINO_MODELING_SKILL_RESOURCE_TOOL),
+    build, text('完成。'));
+  await runtime.sendMessage('用 Rhino 9 建模一个壳体', [], undefined, undefined, undefined, 'rhino');
+  expect(last().status, last().content).toBe('completed');
+  expect(JSON.stringify(h.requests[0].messages)).toContain('RHINO_OFFICIAL_AGENT_V1');
+  const messages: DshTurnRequest['messages'] = h.requests[0].messages;
+  expect(messages.filter(m => String(m.content).includes(RHINO_PRODUCT_MODELING_INSTRUCTION))).toHaveLength(1);
+  expect(JSON.stringify(h.requests[1].messages)).toContain('NetworkSrf');
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([python]);
+ });
  it.each(['text', 'finish_task'])('carries safe probe results across premature %s and excludes legacy helpers', async terminal => {
   executed.mockResolvedValueOnce(context()).mockResolvedValueOnce(probe).mockResolvedValueOnce({ ...writeReceipt, officialMcp: true });
   h.replies.push(call('read', {}, read), inspect, terminal === 'text' ? text(promise) : call('finish', { summary: promise }, 'finish_task'),
@@ -1946,6 +2047,8 @@ describe('official Rhino follow-through after safe investigation', () => {
   await task();
   const first = JSON.stringify(h.requests[0].messages);
   expect(first).toContain('RHINO_OFFICIAL_AGENT_V1');
+  expect(first).not.toContain('交付目标与执行边界');
+  expect(h.requests[0].tools.map((t: { function: { name: string } }) => t.function.name)).not.toContain(RHINO_MODELING_SKILL_RESOURCE_TOOL);
   expect(first).not.toMatch(/stage\.require_groove|stage\.preview|difference\.removedMaterialPoints/);
   expect(h.requests).toHaveLength(5);
   expect(JSON.stringify(h.requests[3].messages)).toContain('probe_brep_signature');

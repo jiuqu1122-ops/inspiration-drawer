@@ -111,7 +111,21 @@ export const isChatRequestIdCurrent = (
   expectedRequestId: string,
 ) => Boolean(activeRequestId) && activeRequestId === expectedRequestId;
 
+const creditsDenied = '积分不足，本次对话已停止。请充值后再继续。';
+const creditsUnsettled = '积分不足，本次对话已停止。充值后将自动结算原请求，请勿重复提交。';
+
+// Native returns wallet-owned codes for SSE, a code + detail for polling,
+// and a fixed HTTP envelope on admission. Provider quota text is not proof.
+export function walletCreditNotice(error: unknown) {
+  const text = String(error instanceof Error ? error.message : error || '').trim().replace(/^Error:\s*/i, '');
+  if (text === creditsUnsettled || /^INSUFFICIENT_CREDITS_PENDING(?:[：:]|$)/i.test(text)) return creditsUnsettled;
+  if (text === creditsDenied || /^INSUFFICIENT_CREDITS(?:[：:]|$)/i.test(text)
+    || /^提交后台任务 HTTP 402(?: Payment Required)?[：:]\s*INSUFFICIENT_CREDITS$/i.test(text)) return creditsDenied;
+}
+
 export const friendlyChatRequestError = (error: unknown) => {
+  const credits = walletCreditNotice(error);
+  if (credits) return new Error(credits);
   const text = String(error instanceof Error ? error.message : error || '');
   if (/\b413\b|payload too large|content too large|request entity too large/i.test(text)) {
     console.error('Chat provider rejected an oversized request:', text);
@@ -135,6 +149,8 @@ export const isChatModelBusyError = (error: unknown) => {
 
 // Translate recorded transport facts without exposing the provider's private routing details.
 export function publicModelFailure(error: unknown) {
+  const credits = walletCreditNotice(error);
+  if (credits) return credits;
   const raw = String(error instanceof Error ? error.message : error || '');
   // Wallet may wrap a parameter refusal in its own HTTP error. Only surface
   // the confirmed parameter category and status, never the route or raw body.
@@ -155,7 +171,7 @@ export function publicModelFailure(error: unknown) {
 
 export const isRecoverableChatRequestError = (error: unknown) => {
   const text = String(error instanceof Error ? error.message : error || '');
-  if (submissionReconnectFailure(error)) return false;
+  if (walletCreditNotice(error) || submissionReconnectFailure(error)) return false;
   if (/MODEL_FALLBACK_EXHAUSTED/i.test(text)) return false;
   if (isUpstreamUnavailableChatError(text)) return false;
   if (/\b(?:400|401|403|413)\b|unauthori[sz]ed|forbidden|invalid api|payload too large|content too large|余额|配额|quota/i.test(text)) {

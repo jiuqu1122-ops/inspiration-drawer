@@ -3,6 +3,20 @@ use std::io::Cursor;
 
 struct Fixture(PathBuf);
 
+#[test]
+fn bundled_drowm_search_needs_no_import_or_write_and_is_selection_scoped() {
+    let fixture = Fixture::new();
+    let ids = ["8447d5123ccc284f9e6ffba1be649474".to_owned()];
+    for term in ["产品CMF设计", "一键溶图", "产品分镜生成", "UV替换模板", "漫画画面"] {
+        let result = search::search(&fixture.store(), &ids, term, Some(3)).unwrap();
+        assert!(result.unavailable_file_ids.is_empty());
+        assert!(result.matches.iter().any(|hit| hit.file_id == ids[0]
+            && hit.excerpt.contains(term) && hit.line_start > 0), "{term}");
+    }
+    assert!(search::search(&fixture.store(), &[], "产品CMF设计", None).unwrap().matches.is_empty());
+    assert!(!fixture.store().exists());
+}
+
 impl Fixture {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(

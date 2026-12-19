@@ -52,11 +52,13 @@ import {
 } from '../attachments/chatWorkflowAttachments';
 import { clearChatWorkflowDraft, loadChatWorkflowDraft, saveChatWorkflowDraft } from '../attachments/chatWorkflowDraftStore';
 import { setCanvasChatSidebarWidth } from '../runtime/canvasChatVisibility';
-import { CHAT_SKILLS_CHANGED_EVENT, getSelectedChatSkill, loadChatSkills, selectChatSkill, suggestChatSkill, type ChatSkill } from '../skills/chatSkills';
+import { CHAT_SKILLS_CHANGED_EVENT, getSelectedChatSkill, isChatAutoMatchEnabled, loadSelectableChatSkills, selectChatSkill, suggestChatSkill, type ChatSkill } from '../skills/chatSkills';
 import { isAutomaticChatModel, normalizeSupportedChatModel, readLastChatModel, rememberChatModel, resolveAvailableChatModels, subscribeLastChatModel } from '../runtime/chatModelSelection';
 import type { useChatRuntime } from '../runtime/useChatRuntime';
 import type { ChatWorkbenchModule } from '../tools/chatWorkbenchActions';
 import { ChatComposer, type WorkspaceCommand } from './ChatComposer';
+import { chooseSkillMention, skillMentions, type MentionCatalog, type SkillMention } from './chatComposerMenu';
+import { discoverDshProjectSkill } from '../tools/dshWorkspaceTools';
 import { ChatTaskPlan } from './ChatTaskPlan';
 import { syncChatPlanningWorkspace } from '../tools/chatTaskPlan';
 import { ChatQuestionPanel } from '../interaction/ChatQuestionPanel';
@@ -70,6 +72,7 @@ import { listChatMessages, readChatHistory } from '../storage/chatStorage';
 import { ChatAgentPanel } from './ChatAgentPanel';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { ChatMessageList } from './ChatMessageList';
+import { interruptedPrototypeBrief } from '../prototypes/prototypeDeliveryPolicy';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { open } from '@tauri-apps/plugin-dialog';
 import { selectConversationRange } from '../model/conversationSelection';
@@ -192,6 +195,7 @@ export const ChatView = memo(function ChatView({
   const [projectDialogAnchor, setProjectDialogAnchor] = useState<HTMLElement | null>(null);
   const projects = useChatHistoryPreferences();
   const [referenceQuery, setReferenceQuery] = useState('');
+  const referenceDraft = useRef<{ id: string; value: string; clean: string } | undefined>(undefined);
   const sessionId = runtime.activeConversationId || '';
   const activeConversationIdRef = useRef(runtime.activeConversationId);
   activeConversationIdRef.current = runtime.activeConversationId;
@@ -270,12 +274,12 @@ export const ChatView = memo(function ChatView({
     });
   }, [visible, inWorkbench, loading, newConversationRequested, activeConversation, activeConversationId, activityById, messages,
     newConversation, projects, onNewConversationHandled]);
-  const hasWorkbench = Boolean(workbench);
-  const input = hasWorkbench ? workbenchInputs.get(sessionId) ?? '' : localInput;
+  const perConversationDrafts = Boolean(workbench) || inCanvas;
+  const input = perConversationDrafts ? workbenchInputs.get(sessionId) ?? '' : localInput;
   const latestDraft = useRef(input);
   latestDraft.current = input;
   const setInput = useCallback((update: SetStateAction<string>) => {
-    if (!hasWorkbench) {
+    if (!perConversationDrafts) {
       setLocalInput(update);
       return;
     }
@@ -288,7 +292,7 @@ export const ChatView = memo(function ChatView({
       else drafts.delete(sessionId);
       return drafts;
     });
-  }, [hasWorkbench, sessionId]);
+  }, [perConversationDrafts, sessionId]);
   const [localPage, setLocalPage] = useState<{ conversationId: string; artifact: ChatHtmlArtifact }>();
   const htmlArtifacts = useMemo(() => [
     ...collectChatHtmlArtifacts(runtime.messages, sessionId),
@@ -370,7 +374,7 @@ export const ChatView = memo(function ChatView({
     return deleted;
   };
   useEffect(() => { setSelectedConversationIds(current => current.filter(id => runtime.conversations.some(item => item.id === id))); }, [runtime.conversations]);
-  const [skills, setSkills] = useState<ChatSkill[]>(loadChatSkills);
+  const [skills, setSkills] = useState<ChatSkill[]>(loadSelectableChatSkills);
   useEffect(() => {
     if ((inWorkbench || inCanvas) && visible) void refreshGithubSkills().catch(() => {});
   }, [inCanvas, inWorkbench, visible]);
@@ -391,7 +395,7 @@ export const ChatView = memo(function ChatView({
   const [loadedAttachmentOwner, setLoadedAttachmentOwner] = useState<string>();
   const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
   useEffect(() => {
-    const refresh = () => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); };
+    const refresh = () => { setSkills(loadSelectableChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); };
     window.addEventListener(CHAT_SKILLS_CHANGED_EVENT, refresh);
     window.addEventListener('storage', refresh);
     return () => { window.removeEventListener(CHAT_SKILLS_CHANGED_EVENT, refresh); window.removeEventListener('storage', refresh); };
@@ -402,19 +406,53 @@ export const ChatView = memo(function ChatView({
   );
   const nativeSkill = getSelectedDshSkill(runtime.activeConversationId);
   const activeSkillName = selectedSkill?.name ?? nativeSkill?.name;
+  const [skillCatalog, setSkillCatalog] = useState<{ id: string; path: string; catalog: MentionCatalog }>();
+  const loadCatalog = visible && useWorkbenchStyle && !!sessionId && isTauri();
+  useEffect(() => {
+    if (!loadCatalog) return;
+    let disposed = false;
+    void discoverDshProjectSkill(sessionId).then(catalog => {
+      if (!disposed) setSkillCatalog({ id: sessionId, path: projectPath, catalog });
+    });
+    return () => { disposed = true; };
+  }, [loadCatalog, sessionId, projectPath, skillRevision]);
+  const currentCatalog = skillCatalog?.id === sessionId && skillCatalog.path === projectPath ? skillCatalog : undefined;
+  const mentions = useMemo(() => skillMentions(skills, inCanvas, currentCatalog?.catalog), [skills, inCanvas, currentCatalog]);
   const resolveAgentSession = async () => {
     if (runtime.loading || creatingAgentSession.current) return;
-    const activeId = runtime.getConversationState().activeConversationId;
+    const activeId = runtime.getConversationState().activeConversationId || '';
     if (activeId !== sessionId) return;
     if (activeId) return activeId;
     creatingAgentSession.current = true;
     try {
       const { id } = await runtime.newConversation();
-      if (runtime.getConversationState().activeConversationId === id) return id;
+      if (runtime.getConversationState().activeConversationId === id) {
+        if (perConversationDrafts) setWorkbenchInputs(previous => {
+          const draft = previous.get('');
+          if (!draft || previous.has(id)) return previous;
+          const next = new Map(previous);
+          next.delete('');
+          return next.set(id, draft);
+        });
+        return id;
+      }
     } catch (error) {
       setWorkspaceError(String(error));
     } finally {
       creatingAgentSession.current = false;
+    }
+  };
+  const chooseMention = async (item: SkillMention) => {
+    try {
+      const id = await resolveAgentSession();
+      if (!id) return false;
+      const chosen = await chooseSkillMention(id, item, () =>
+        runtime.getConversationState().activeConversationId === id && latestDraft.current === input);
+      if (chosen) { setSuggestedSkill(null); setAgentPanelOpen(false); setWorkspaceError(''); }
+      return chosen;
+    } catch (error) {
+      if (activeConversationIdRef.current === sessionId) setWorkspaceError(String(error));
+      return false;
     }
   };
   const toggleAgentPanel = async () => {
@@ -763,11 +801,11 @@ export const ChatView = memo(function ChatView({
       }
       return;
     }
-    if (inCanvas && browser.kind === 'none' && !skipSuggestion && input.trim()
+    if (inCanvas && browser.kind === 'none' && !isChatAutoMatchEnabled() && !selectedSkill && !nativeSkill && !skipSuggestion && input.trim()
       && !isChatAgentCreationRequest(input)
       && !isChatAgentCreationFollowup(runtime.messages, input)) {
       const candidate = suggestChatSkill(input, skills);
-      if (candidate && candidate.id !== selectedSkill?.id) { setSuggestedSkill(candidate); return; }
+      if (candidate) { setSuggestedSkill(candidate); return; }
     }
     setSuggestedSkill(null);
     const pendingInput = input;
@@ -809,14 +847,16 @@ export const ChatView = memo(function ChatView({
   };
   // Hosts without in-card continuation can start a new message from the saved answer.
   const answeredMessage = runtime.messages[runtime.messages.length-1];
-  const canContinueAnswer = !runtime.dshQuestionsContinue && !inCanvas && !runtime.busy && !runtime.loading && !input.trim() && !composerAttachments.length && !queuedCount
-    && answeredMessage?.role==='assistant' && answeredMessage.status==='completed' && answeredMessage.conversationId===sessionId
-    && answeredMessage.toolCalls.some(c=>c.toolName==='ask_user_question' && c.status==='completed');
+  const resumePrototype = !!interruptedPrototypeBrief(runtime.messages, answeredMessage);
+  const canContinueAnswer = !inCanvas && !runtime.busy && !runtime.loading && !input.trim() && !composerAttachments.length && !queuedCount
+    && !runtime.resumePrompt && answeredMessage?.role==='assistant' && answeredMessage.conversationId===sessionId
+    && (resumePrototype || (!runtime.dshQuestionsContinue && answeredMessage.status==='completed'
+      && answeredMessage.toolCalls.some(c=>c.toolName==='ask_user_question' && c.status==='completed')));
   const continuingAnswer = useRef('');
   const continueAnswer = async () => {
     if(!canContinueAnswer || !sessionId || continuingAnswer.current===answeredMessage.id || runtime.getConversationState().activeConversationId!==sessionId) return;
     continuingAnswer.current=answeredMessage.id;
-    try { await runtime.sendMessage('按刚才的回答继续完成原任务。', [], effectiveModel, undefined, undefined, 'desktop', sessionId); }
+    try { await runtime.sendMessage(resumePrototype ? '继续' : '按刚才的回答继续完成原任务。', [], effectiveModel, undefined, undefined, 'desktop', sessionId); }
     finally { if(continuingAnswer.current===answeredMessage.id) continuingAnswer.current=''; }
   };
   const loadOlderMessages = useCallback(() => {
@@ -1057,8 +1097,12 @@ export const ChatView = memo(function ChatView({
     setHtmlPreview({ conversationId: sessionId, followLatest: true });
   };
   const applyReference = (reference: string) => {
+    if (activeConversationIdRef.current !== sessionId) return;
     setWorkspaceDialog(null);
-    startDraft((/^@[^\n]*$/.test(input) ? '' : input.trimEnd() + (input.trim() ? '\n\n' : '')) + reference + '\n');
+    const pending = referenceDraft.current;
+    const draft = pending?.id === sessionId && pending.value === latestDraft.current ? pending.clean : latestDraft.current;
+    referenceDraft.current = undefined;
+    startDraft(draft.trimEnd() + (draft.trim() ? '\n\n' : '') + reference + '\n');
   };
   const referenceConversation = async (id: string, title: string) => {
     setWorkspaceJob(true);
@@ -1082,6 +1126,7 @@ export const ChatView = memo(function ChatView({
   const runWorkspaceCommand = async (command: WorkspaceCommand) => {
     setWorkspaceNotice('');
     setWorkspaceError('');
+    if (command === 'agent') { await toggleAgentPanel(); return; }
     if (command === 'permission') { setPermissionOpen(true); return; }
     if (command === 'plan') { await updatePreferences({ planning: !preferences.planning }); return; }
     if (command === 'goal' || command === 'feedback') {
@@ -1351,7 +1396,7 @@ export const ChatView = memo(function ChatView({
             {!inWorkbench && <button type="button" className="chat-icon-button" onClick={onClose} title="关闭聊天"><X size={16} /></button>}
           </div>
         </header>
-        {(inCanvas || inWorkbench) && agentPanelOpen && <ChatAgentPanel key={runtime.activeConversationId} canvas={inCanvas} conversationId={runtime.activeConversationId} skills={skills} selectedSkill={selectedSkill} onClose={() => setAgentPanelOpen(false)} onChange={() => { setSkills(loadChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); }} />}
+        {(inCanvas || inWorkbench) && agentPanelOpen && <ChatAgentPanel key={runtime.activeConversationId} canvas={inCanvas} conversationId={runtime.activeConversationId} skills={skills} selectedSkill={selectedSkill} onClose={() => setAgentPanelOpen(false)} onChange={() => { setSkills(loadSelectableChatSkills()); setSkillRevision(value => value + 1); setSuggestedSkill(null); }} />}
         {welcome ? <h1 className="chat-workbench-welcome">{inCanvas ? '在画布上聊点什么？' : '今天想做什么？'}</h1> : <ChatMessageList
           messages={visibleMessages}
           reconnectLabels={runtime.reconnectLabels}
@@ -1379,7 +1424,7 @@ export const ChatView = memo(function ChatView({
             <header><strong>{workspaceDialog === 'reference' ? '引用文件或会话' : workspaceDialog === 'goal' ? '会话目标' : '记录反馈'}</strong><button type="button" onClick={() => setWorkspaceDialog(null)} aria-label="关闭"><X size={14} /></button></header>
             {workspaceDialog === 'reference' ? <>
               <input autoFocus aria-label="查找会话" placeholder="查找会话" value={workspaceDraft} onChange={event => setWorkspaceDraft(event.target.value)} />
-              <button type="button" onClick={() => { setWorkspaceDialog(null); showWorkspace(workspaceDraft); }}><FolderOpen size={14} />查找项目文件</button>
+              {inWorkbench && <button type="button" onClick={() => { setWorkspaceDialog(null); showWorkspace(workspaceDraft); }}><FolderOpen size={14} />查找项目文件</button>}
               {runtime.conversations.filter(item => item.id !== sessionId && item.title.toLowerCase().includes(workspaceDraft.toLowerCase())).slice(0, 6).map(item =>
                 <button type="button" disabled={workspaceJob} key={item.id} onClick={() => void referenceConversation(item.id, conversationDisplayTitle(item))}>{conversationDisplayTitle(item)}</button>)}
             </> : <form onSubmit={event => {
@@ -1437,7 +1482,9 @@ export const ChatView = memo(function ChatView({
           {!runtime.loading && !runtime.pendingToolApproval && runtime.pendingQuestion?.conversationId === sessionId && <ChatQuestionPanel
             key={runtime.pendingQuestion.callId} card={runtime.pendingQuestion} onAnswer={runtime.answerQuestion} onCancel={runtime.cancelQuestion} onSkip={runtime.skipQuestion}
           />}
-          {canContinueAnswer && <button className="chat-continue-answer" type="button" onClick={() => void continueAnswer()}>按刚才的回答继续任务 →</button>}
+          {canContinueAnswer && <button className="chat-continue-answer" type="button" onClick={() => void continueAnswer()}>
+            {resumePrototype ? '从当前进度继续（新请求将计费） →' : '按刚才的回答继续任务 →'}
+          </button>}
           {!runtime.loading && runtime.pendingToolApproval && <ChatToolApproval
             key={`${sessionId}:${runtime.pendingToolApproval.id}`}
             call={runtime.pendingToolApproval}
@@ -1469,9 +1516,17 @@ export const ChatView = memo(function ChatView({
             workspaceContext={welcome && workspaceControls}
             permissionControl={inWorkbench && <ChatPermissionPicker permission={permission} planning={preferences.planning} disabled={runtime.loading}
               open={permissionOpen} onOpen={setPermissionOpen} onChange={value => void choosePermission(value)} />}
-            onWorkspaceCommand={inWorkbench ? command => void runWorkspaceCommand(command) : undefined}
+            onWorkspaceCommand={useWorkbenchStyle ? command => void runWorkspaceCommand(command) : undefined}
+            mentions={mentions}
+            mentionsLoading={loadCatalog && !currentCatalog}
+            onOpenMentions={!sessionId && useWorkbenchStyle ? () => { void resolveAgentSession(); } : undefined}
+            onChooseMention={useWorkbenchStyle ? chooseMention : undefined}
             nativeMenuActions={nativeActions('menu')}
-            onReference={inWorkbench ? query => { setWorkspaceDraft(query); setWorkspaceDialog('reference'); } : undefined}
+            onReference={useWorkbenchStyle ? (query, clean) => {
+              referenceDraft.current = { id: sessionId, value: input, clean };
+              setWorkspaceDraft(query);
+              setWorkspaceDialog('reference');
+            } : undefined}
             value={input}
             onChange={value => { setInput(value); setSuggestedSkill(null); }}
             attachments={composerAttachments}

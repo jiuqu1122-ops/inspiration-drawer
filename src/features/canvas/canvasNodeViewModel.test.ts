@@ -11,11 +11,13 @@ import canvasLocalMediaControlsSource from '../../components/CanvasLocalMediaCon
 import { getCanvasAiDefaultModel } from '../../utils/canvasAiConfig';
 import type { CanvasAiProvider, CanvasImageItem } from '../canvasModel';
 
-describe('folded workflow wallet price display', () => {
+describe('canvas image node and folded workflow wallet price display', () => {
   const pricing = {
     agentRequestCredits: '7', inspirationAnalysisCredits: '3', canvasTextAgentCredits: '1',
     imageDefaultCredits: '999999', videoDefaultCredits: '500', videoModels: [],
     imageModels: [
+      { model: 'gemini-nano-banana-3', billingType: 'image_resolution' as const,
+        creditsByResolution: { '4k': '16', '2k': '12', '8k': '20' } },
       { model: 'nano-banana-2', billingType: 'image_resolution' as const,
         creditsByResolution: { '2k': '15', '4k': '18' } },
       { model: 'nano-banana-pro', billingType: 'image_resolution' as const,
@@ -25,17 +27,20 @@ describe('folded workflow wallet price display', () => {
     ],
   };
 
-  const getViewModel = (model: string, resolution?: string) => {
+  const getViewModel = (model: string, resolution?: string, standalone = false) => {
+    const image: CanvasImageItem['ai'] = {
+      type: 'image-generator', provider: 'new-api', model, resolution, count: 1,
+      providerCandidates: [{ source: 'wallet', provider: 'new-api', model,
+        providerChannelId: 'legacy-channel' }],
+    };
     const item: CanvasImageItem = {
       id: 'module', x: 0, y: 0, width: 640, height: 500,
-      item: { id: 'module-asset', type: 'text', content: '', createdAt: 0 },
-      ai: { type: 'workflow', status: 'success', workflow: {
+      item: { id: 'module-asset', type: standalone ? 'image' : 'text', content: '', createdAt: 0 },
+      ai: standalone ? image : { type: 'workflow', status: 'success', workflow: {
         id: 'saved-workflow', label: 'Saved workflow', hint: '',
         nodes: [{ id: 'render', x: 0, y: 0, width: 100, height: 100,
           item: { id: 'asset', type: 'image', content: '' },
-          ai: { type: 'image-generator', provider: 'new-api', model, resolution, count: 1,
-            providerCandidates: [{ source: 'wallet', provider: 'new-api', model,
-              providerChannelId: 'legacy-channel' }] } }],
+          ai: image }],
       } },
     };
     const scope = {
@@ -61,6 +66,19 @@ describe('folded workflow wallet price display', () => {
   };
 
   it.each([
+    [undefined, '2k', '12积分'],
+    ['', '2k', '12积分'],
+    ['1K', '2k', '12积分'],
+    ['4K', '4k', '16积分'],
+    ['8K', '8k', '20积分'],
+  ] as const)('uses the same Banana 3 resolution in the selector and quote for %s', (saved, expected, label) => {
+    const viewModel = getViewModel('gemini-nano-banana-3', saved, true);
+    expect(viewModel.canvasAiItemImageResolution).toBe(expected);
+    expect(viewModel.canvasRunCreditLabel).toBe(label);
+  });
+
+  it.each([
+    ['gemini-nano-banana-3', undefined, 12],
     ['gemini-3.1-flash-image-preview', '2k', 15],
     ['gemini-3-flash-image-preview', '4k', 18],
     ['gemini-3-pro-image-preview', '4k', 20],

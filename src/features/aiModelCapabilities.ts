@@ -464,19 +464,35 @@ export const normalizeVideoDurationSelection = (
   return options.length === 1 ? options[0] : undefined;
 };
 
+const resolveEffectiveResolution = (
+  capabilities: Pick<AiModelCapabilities, 'resolutions' | 'defaultResolution'>,
+  requested?: string | null,
+  fallback?: string,
+) => {
+  const resolutions = normalizeStrings(capabilities.resolutions);
+  for (const candidate of [requested, capabilities.defaultResolution, fallback]) {
+    const key = String(candidate || '').trim().toLowerCase();
+    if (!key) continue;
+    const match = resolutions.find(value => value.toLowerCase() === key);
+    if (match) return match;
+  }
+  return resolutions.length === 1 ? resolutions[0] : undefined;
+};
+
+export const resolveEffectiveImageResolution = (
+  capabilities: Pick<AiModelCapabilities, 'resolutions' | 'defaultResolution'>,
+  requested?: string | null,
+  model?: string | null,
+) => {
+  // Banana 3 catalogs can omit the default. Only use 2K when this route offers it.
+  const banana3 = /^(?:gemini[\s_-]*)?(?:nano[\s_-]*)?banana[\s_-]*3$/i.test(model?.trim() || '');
+  return resolveEffectiveResolution(capabilities, requested, banana3 ? '2k' : undefined);
+};
+
 export const resolveEffectiveVideoResolution = (
   capabilities: Pick<AiModelCapabilities, 'resolutions' | 'defaultResolution'>,
   requested?: string | null,
-) => {
-  const resolutions = normalizeStrings(capabilities.resolutions);
-  const selected = String(requested || '').trim();
-  const exact = resolutions.find(value => value.toLowerCase() === selected.toLowerCase());
-  if (exact) return exact;
-  const defaultResolution = String(capabilities.defaultResolution || '').trim();
-  const preferred = resolutions.find(value => value.toLowerCase() === defaultResolution.toLowerCase());
-  if (preferred) return preferred;
-  return resolutions.length === 1 ? resolutions[0] : undefined;
-};
+) => resolveEffectiveResolution(capabilities, requested);
 
 /** @deprecated Prefer resolveEffectiveVideoResolution for new call sites. */
 export const normalizeVideoResolutionSelection = resolveEffectiveVideoResolution;

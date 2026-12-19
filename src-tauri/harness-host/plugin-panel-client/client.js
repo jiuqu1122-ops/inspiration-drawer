@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({
   id: 'drawer-plugin-panel-client',
-  factory: () => ({
+  factory: require => ({
     inject: ['layout', 'slots', 'locale', 'theme'],
     apply(ctx) {
       if (new URLSearchParams(location.search).get('drawerPlugin') !== '1') return;
@@ -207,7 +207,18 @@ window.__ModuleLoader__.load({
         });
       let themes = pluginThemes();
 
+      // The stock alpha.4 settings shell owns this factory. Mount its exact
+      // section contract without also starting onboarding or global settings.
+      if (!ctx.slots.spec('settings.section')) {
+        ctx.slots.registerFactory({
+          name: 'settings.section.view', scope: 'root',
+          children: { 'settings.section': { kind: 'list', scope: 'root' } },
+        }, ({ id, close, renderSlot }) => renderSlot('settings.section', { close }, { only: id }));
+      }
+      const { createElement } = require('react');
+
       let entries = [];
+      const settingsPanels = new Map();
       let active = true;
       let pending = false;
       let lastReport = '';
@@ -222,15 +233,21 @@ window.__ModuleLoader__.load({
           try {
             if (!active) return;
             const mainKeys = new Set(ctx.slots.entries('main').map(entry => entry.options.key));
-            entries = ctx.slots.entries('sidebar.panellist').flatMap(({ options }) => {
-              const { id, label, module } = options;
-              if (!mainKeys.has(id) || !/^[\w@./:-]{1,128}$/u.test(id)) return [];
+            const item = (entry, id, settings = false) => {
+              const { label, order } = entry.options;
               let title;
               try { title = typeof label === 'function' ? label() : label; }
               catch { /* A plugin can register before its translations become available. */ }
-              return [{ id, title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : id,
-                module, order: Number.isFinite(options.order) ? options.order : 0 }];
+              const name = typeof title === 'string' && title.trim() ? title.trim() : entry.options.id;
+              return { id, title: (settings ? name + ' · 设置' : name).slice(0, 120),
+                module: entry.module, order: Number.isFinite(order) ? order : 0 };
+            };
+            entries = ctx.slots.entries('sidebar.panellist').flatMap(entry => {
+              const { id } = entry.options;
+              if (!mainKeys.has(id) || !/^[\w@./:-]{1,128}$/u.test(id)) return [];
+              return [item(entry, id)];
             }).sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))
+              .concat(Array.from(settingsPanels, ([id, panel]) => item(panel.entry, id, true)))
               .slice(0, 64).map(({ id, title, module }) => ({ id, title, module }));
             const report = JSON.stringify({ entries, themes, selected: ctx.layout.panelInfo.getSnapshot().activePanelId });
             if (report !== lastReport) {
@@ -251,6 +268,48 @@ window.__ModuleLoader__.load({
       const select = event => {
         if (entries.some(entry => entry.id === event.detail)) ctx.layout.selectPanel(event.detail);
       };
+      // The layout accepts only live, keyed main entries. Let DSH handle
+      // injection, locale, error boundaries and disposal inside the Factory.
+      ctx.slots.inject('main', () => {
+        const sync = () => {
+          const sections = new Map();
+          for (const entry of ctx.slots.entriesOfSlot('settings.section')) {
+            const section = entry.options.id;
+            if (typeof section === 'string' && /^[\w@./:-]{1,115}$/u.test(section)) {
+              sections.set('dsh-settings:' + section, entry);
+            }
+          }
+          for (const [key, panel] of settingsPanels) {
+            if (sections.get(key) === panel.entry) continue;
+            if (!sections.has(key) && ctx.layout.panelInfo.getSnapshot().activePanelId === key) {
+              ctx.layout.selectPanel(null);
+            }
+            settingsPanels.delete(key);
+            panel.dispose();
+          }
+          const mainKeys = new Set(ctx.slots.entries('main').map(entry => entry.options.key));
+          for (const [key, entry] of sections) {
+            if (mainKeys.has(key)) continue;
+            const id = entry.options.id;
+            const close = () => {
+              if (ctx.layout.panelInfo.getSnapshot().activePanelId === key) ctx.layout.selectPanel(null);
+            };
+            const dispose = ctx.slots.register({ name: 'main', key }, ({ renderFactorySlot }) =>
+              createElement('section', {
+                style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '24px', overflowWrap: 'anywhere' },
+              }, renderFactorySlot('settings.section.view', { id, close })));
+            settingsPanels.set(key, { entry, dispose });
+          }
+          publish();
+        };
+        sync();
+        const unsubscribe = ctx.slots.subscribe('settings.section', sync);
+        return () => {
+          unsubscribe();
+          for (const panel of settingsPanels.values()) panel.dispose();
+          settingsPanels.clear();
+        };
+      });
       // Use the native palettes under client-local names. Setting the built-in
       // preferences directly would write to the separate Harness profile.
       const themeIds = new Map();

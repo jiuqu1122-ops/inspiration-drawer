@@ -7,9 +7,10 @@ import { DRAWER_PLUGIN_ADAPTATION_REQUEST } from '../../chat/tools/chatDrawerAda
 import { drawerBundlesChanged as bundlesChanged, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { workbenchModuleApiLabels, workbenchModuleGrantDetails } from '../workbenchModuleApi';
 import { WorkbenchMcpSettings } from './WorkbenchMcpSettings';
+import { WorkbenchDshSettingsLinks } from './WorkbenchDshSettings';
 
-type Plugin = { entryId: string; moduleName: string; patchId?: string; enabled?: boolean; fiberPhase?: string; protected?: boolean };
-export type Bundle = { rows?: { rowId: string; moduleName: string }[]; name: string; installed: boolean; enabled: boolean; removable: boolean; version?: string; official: boolean; walletCompatible?: boolean; installTarget?: { spec: string }; error?: { message?: string }; update?: 'registry' | 'git' };
+type Plugin = { entryId: string; moduleName: string; patchId?: string; enabled?: boolean; fiberPhase?: string; protected?: boolean; drawerDiagnostic?: string };
+export type Bundle = { rows?: { rowId: string; moduleName: string }[]; name: string; installed: boolean; enabled: boolean; removable: boolean; version?: string; official: boolean; walletCompatible?: boolean; installTarget?: { spec: string }; error?: { message?: string }; update?: 'registry' | 'git'; drawerDiagnostic?: string };
 type Inventory = { plugins: Plugin[]; bundles: Bundle[] };
 type Mutation = { application?: string; error?: { message?: string; diagnostic?: string; code?: string }; warnings?: string[]; restartReason?: string };
 type Inspection = { kind?: string; name?: string; version?: string; description?: string; problem?: string; reason?: string };
@@ -125,6 +126,7 @@ function WorkbenchPluginSettings() {
   };
   return <section className="workbench-harness-settings" aria-busy={busy}>
     <>
+      <WorkbenchDshSettingsLinks />
       <nav className="workbench-plugin-tabs" aria-label="插件视图">
         <button type="button" aria-pressed={pluginView === 'market'} onClick={() => setPluginView('market')}>插件商城</button>
         <button type="button" aria-pressed={pluginView === 'installed'} onClick={() => setPluginView('installed')}>已安装</button>
@@ -155,7 +157,9 @@ function WorkbenchPluginSettings() {
       {inventory?.bundles.filter(bundle => bundle.installed || bundle.enabled).map(bundle => {
         const native = nativeExtensions.find(row => row.name === bundle.name && row.version === bundle.version);
         return <div className="workbench-settings__row" key={bundle.name}>
-        <div><h4>{bundle.name}</h4><p>{bundle.error?.message || bundle.version}</p></div>
+        <div><h4>{bundle.name}</h4><p>{bundle.error?.message || bundle.version}</p>
+          {bundle.drawerDiagnostic && <p role="note">{bundle.drawerDiagnostic}</p>}
+        </div>
         <div className="workbench-harness-settings__form">
           <button type="button" className="workbench-control" disabled={busy || (!bundle.enabled && bundle.walletCompatible === false)} onClick={() => void change('bundle_enable', { name: bundle.name, enabled: !bundle.enabled })}>{bundle.enabled ? '停用' : '启用'}</button>
           {native?.moduleApi?.map(scope => {
@@ -224,7 +228,9 @@ function WorkbenchPluginSettings() {
       <details>
         <summary>运行中的插件</summary>
         {inventory?.plugins.map(plugin => <div className="workbench-settings__row" key={plugin.entryId}>
-          <div><h4>{plugin.patchId || plugin.moduleName}</h4><p>{plugin.fiberPhase === 'active' ? '运行中' : plugin.enabled === false ? '已停用' : '未运行'}</p></div>
+          <div><h4>{plugin.patchId || plugin.moduleName}</h4><p>{plugin.fiberPhase === 'active' ? '运行中' : plugin.enabled === false ? '已停用' : '未运行'}</p>
+            {plugin.drawerDiagnostic && <p role="note">{plugin.drawerDiagnostic}</p>}
+          </div>
           {plugin.patchId && !plugin.protected && <button type="button" className="workbench-control" disabled={busy} onClick={() => void change('plugin_enable', { name: plugin.entryId, enabled: plugin.enabled === false })}>{plugin.enabled === false ? '启用' : '停用'}</button>}
         </div>)}
       </details>

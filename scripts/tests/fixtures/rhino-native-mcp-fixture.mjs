@@ -1,10 +1,13 @@
 // Offline stdio MCP fixture. No Rhino, model provider, user document or credentials.
+import process from 'node:process';
+import { Buffer } from 'node:buffer';
+import { setTimeout } from 'node:timers';
 import { createInterface } from 'node:readline';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 const config = JSON.parse(process.env.DRAWER_RHINO_FIXTURE);
-let count = config.count ?? 0, documentId = config.documentId ?? 7, snapshotCount = 0;
+let count = config.count ?? 0, documentId = config.documentId ?? 7, snapshotCount = 0, identityCount = 0;
 const slot = { slotId: 'fixture-draft', pid: config.pid ?? process.pid, port: config.port ?? 20000 + parseInt(createHash('sha256').update(config.directory).digest('hex').slice(0, 6), 16) % 40000, version: config.version ?? '9', adopted: config.mode === 'live' };
 const processToken = config.processToken ?? String(638000000000000000n + BigInt(slot.pid));
 let spawned = config.mode === 'live' || config.alreadySpawned === true;
@@ -33,10 +36,16 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
   await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
   if (name === 'list_slots') {
+    if (config.invalidSlotList) return rpc(frame.id, raw({ blocked: true }));
+    if (spawned && config.moveAfterIdentity === identityCount) {
+      slot.port = config.movePort;
+      slot.adopted = true;
+    }
     const listed = config.adoptAfterSpawn ? { ...slot, adopted: true } : slot;
     return rpc(frame.id, raw(spawned ? [listed] : []));
   }
   if (name === 'spawn_slot') {
+    if (config.startupTimeout) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ error: { code: 'startup_timeout', message: 'Private router diagnostics' } }) }] });
     if (config.notInstalled) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ error: { code: 'rhino_not_installed', message: 'Fixture installation absent before launch' } }) }] });
     spawned = true; return rpc(frame.id, raw(slot));
   }
@@ -45,6 +54,14 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.unconfirmedClose) return rpc(frame.id, raw({ closed: false }));
     spawned = false;
     return rpc(frame.id, raw({ closed: true }));
+  }
+  if (kind === 'identity' && ++identityCount === 3) {
+    if (config.failInitialBind) return rpc(frame.id, raw({ error: 'Private probe diagnostics' }));
+    if (config.changeDocumentAtBind) documentId++;
+  }
+  if (kind === 'identity' && (config.nugetEveryProbe || config.nugetProbe === identityCount)
+      || kind === 'snapshot' && config.nugetSnapshot) {
+    return rpc(frame.id, raw({ error: 'Failed', message: 'Can not reach NuGet without internet access (private detail)' }));
   }
   if (kind === 'identity') return rpc(frame.id, scriptResult('DRAWER_RHINO_IDENTITY_V1 ' + JSON.stringify({
     pid: slot.pid, processToken, processStartTimeUtcTicks: processToken, documentId, objectCount: count,

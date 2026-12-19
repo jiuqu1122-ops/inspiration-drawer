@@ -3,11 +3,8 @@ import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useRef, useState } from 'react';
 import { mcpProbeSummary, mcpStateDiagnostic, type McpProbeResult, type McpServerState } from './mcpDiagnostics';
 
-type Transport = 'streamable-http' | 'stdio';
-type Entry = Record<string, unknown> & { transport: Transport; enabled?: boolean; command?: string; url?: string; cwd?: string; args?: string[] };
-type Servers = Record<string, Entry>;
+import { editServer, figmaUrl, formEntry, newServer, type Draft, type Entry, type Servers } from './mcpServerForm';
 type ServerState = McpServerState;
-type Draft = { name: string; original?: Entry; entry: Entry; args: string };
 const request = <T,>(operation: string, args?: object) => invoke<T>('desktop_harness_capability', { request: { operation, ...args } });
 const stateLabels: Record<string, string> = { connected: '已连接', ready: '已连接', connecting: '连接中', reconnecting: '重连中',
   disabled: '已停用', failed: '连接失败', disconnected: '已断开', stopped: '已停止', closed: '已关闭',
@@ -17,7 +14,8 @@ const presets = { colorkit: { label: 'ColorKit 色卡', url: 'https://color.samw
 
 function parseMcpConfig(text: string) {
   const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  const input: unknown = JSON.parse(text);
+  let input: unknown;
+  try { input = JSON.parse(text); } catch { throw new Error('JSON 格式有误，请检查引号和逗号，或改用上面的添加服务器。'); }
   if (!isRecord(input)) throw new Error('配置须为以服务器名为键的 JSON 对象。');
   const rows = Object.keys(input).length === 1 && isRecord(input.mcpServers) && !input.mcpServers.transport ? input.mcpServers : input;
   return Object.fromEntries(Object.entries(rows).map(([name, value]) => {
@@ -33,12 +31,9 @@ const formatConnection = (entry?: Entry) => {
   try { return `HTTP · ${new URL(entry.url ?? '').hostname}`; } catch { return 'HTTP · 未设置地址'; }
 };
 
-function requiresApproval(entry: Entry) {
-  return entry.enabled !== false && entry.transport === 'stdio';
-}
-
 export function WorkbenchMcpSettings() {
   const [servers, setServers] = useState<Servers>({});
+  const [hasKeyshot, setHasKeyshot] = useState(false);
   const [states, setStates] = useState<ServerState[]>([]);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft>();
@@ -50,7 +45,9 @@ export function WorkbenchMcpSettings() {
   const locked = useRef(false);
   const refreshStatus = async () => setStates(await request<ServerState[]>('mcp_list'));
   const refresh = async () => {
-    const [config, next] = await Promise.all([request<Servers>('mcp_config'), request<ServerState[]>('mcp_list')]);
+    const [config, next, bundled] = await Promise.all([request<Servers>('mcp_config'), request<ServerState[]>('mcp_list'),
+      request<boolean>('mcp_keyshot_status').catch(() => false)]);
+    setHasKeyshot(bundled === true);
     setServers(config); setStates(next);
   };
   const run = async (key: string, action: () => Promise<void>) => {
@@ -77,20 +74,7 @@ export function WorkbenchMcpSettings() {
     const name = draft.name.trim();
     if (!/^[\w-]{1,32}$/.test(name)) throw new Error('服务器名可包含英文字母、数字、下划线和连字符，最多 32 个字符。');
     if (!draft.original && Object.prototype.hasOwnProperty.call(servers, name)) throw new Error('已存在同名服务器。');
-    const { transport, command, url, cwd, args: _args, ...extras } = draft.entry;
-    let entry: Entry;
-    if (transport === 'stdio') {
-      if (!command?.trim()) throw new Error('请输入本地启动命令。');
-      const args: unknown = JSON.parse(draft.args || '[]');
-      if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw new Error('启动参数须为 JSON 字符串数组。');
-      entry = { ...extras, transport, command: command.trim(), args, ...(cwd?.trim() && { cwd: cwd.trim() }) };
-    } else {
-      let endpoint: URL;
-      try { endpoint = new URL(url?.trim() ?? ''); } catch { throw new Error('请输入有效的 HTTP 地址。'); }
-      if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error('请输入不含账号密码的 HTTP 地址。');
-      entry = { ...extras, transport, url: endpoint.href };
-    }
-    if (requiresApproval(entry) && !await confirm('保存后会在本机启动此服务器。确定继续？', { title: '保存 MCP 服务器' })) return;
+    const entry = formEntry(draft);
     await update(name, entry, draft.original ?? null);
     setDraft(undefined); setNotice(`已保存 ${name} 的配置，是否连接成功请查看状态或测试连接。`);
   };
@@ -98,13 +82,22 @@ export function WorkbenchMcpSettings() {
   const statusByName = new Map(states.map(state => [state.name, state.status]));
   const names = [...new Set([...Object.keys(servers), ...states.map(state => state.name)])].sort((a, b) => a.localeCompare(b));
   const visible = names.filter(name => `${name} ${formatConnection(Object.prototype.hasOwnProperty.call(servers, name) ? servers[name] : undefined)}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const setField = (field: keyof Entry, value: string) => setDraft(current => current && ({ ...current, entry: { ...current.entry, [field]: value } }));
+  const setField = (field: keyof Entry, value: string | string[]) => setDraft(current => current && ({ ...current, entry: { ...current.entry, [field]: value } }));
+  const pickPath = async (directory: boolean) => {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({ multiple: false, directory });
+    if (typeof selected === 'string') setField(directory ? 'cwd' : 'command', selected);
+  };
+  const local = draft?.entry.transport === 'stdio';
+  const args = draft?.entry.args ?? [];
+  const fieldTitle = local ? '环境变量' : '请求头';
+  const willStart = local && draft?.entry.enabled !== false;
   return <div className="workbench-mcp">
     <p>连接测试只检查服务器与工具列表。工作区和只读会话仅提供获准的 ColorKit、CMF 查询工具；其他 MCP 工具需要会话完全权限，连接成功不会自动扩大权限。</p>
     <div className="workbench-harness-settings__form">
       <label className="workbench-field"><input aria-label="搜索 MCP 服务器" placeholder="搜索服务器" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <button type="button" className="workbench-control workbench-control--primary" disabled={Boolean(busy)}
-        onClick={() => setDraft({ name: '', entry: { transport: 'streamable-http' }, args: '[]' })}>添加服务器</button>
+        onClick={() => setDraft(newServer('streamable-http'))}>添加服务器</button>
       <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run('refresh', refresh)}>刷新状态</button>
     </div>
     <div className="workbench-harness-settings__form">
@@ -114,19 +107,66 @@ export function WorkbenchMcpSettings() {
         })}>添加 {preset.label}</button>)}
     </div>
     {draft && <form className="workbench-mcp__editor" onSubmit={event => { event.preventDefault(); void run('save', saveDraft); }}>
-      <label>服务器名<input value={draft.name} disabled={Boolean(draft.original)} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
-      <label>连接方式<select value={draft.entry.transport} disabled={Boolean(draft.original)} onChange={event => setField('transport', event.target.value)}>
-        <option value="streamable-http">Streamable HTTP</option><option value="stdio">本地进程（stdio）</option>
-      </select></label>
-      {draft.entry.transport === 'stdio' ? <>
-        <label>启动命令<input value={draft.entry.command ?? ''} onChange={event => setField('command', event.target.value)} placeholder="例如 python" /></label>
-        <label>工作目录<input value={draft.entry.cwd ?? ''} onChange={event => setField('cwd', event.target.value)} /></label>
-        <label>启动参数<textarea value={draft.args} onChange={event => setDraft({ ...draft, args: event.target.value })} rows={2} spellCheck={false} /></label>
-      </> : <label>服务器地址<input type="url" value={draft.entry.url ?? ''} onChange={event => setField('url', event.target.value)} placeholder="https://example.com/mcp/" /></label>}
-      <div className="workbench-harness-settings__form">
-        <button className="workbench-control workbench-control--primary" disabled={Boolean(busy)}>保存服务器</button>
-        <button type="button" className="workbench-control" onClick={() => setDraft(undefined)}>取消</button>
-      </div>
+      <fieldset disabled={Boolean(busy)}>
+        {!draft.original && <div className="workbench-harness-settings__form">
+          <span>快速填写</span>
+          <button type="button" className="workbench-control" onClick={() => setDraft(newServer('figma'))}>Figma 桌面版</button>
+          {hasKeyshot ? !servers.keyshot && <button type="button" className="workbench-control" onClick={() => void run('keyshot', async () => {
+            await request('mcp_entry', { name: 'keyshot', expected: null, preset: 'keyshot' });
+            await refresh(); setDraft(undefined); setNotice('已恢复预置 KeyShot MCP。');
+          })}>恢复预置 KeyShot</button> : <button type="button" className="workbench-control" onClick={() => setDraft(newServer('keyshot'))}>KeyShot</button>}
+        </div>}
+        <div className="workbench-mcp__pair">
+          <label>名称<input placeholder="例如 blender" value={draft.name} disabled={Boolean(draft.original)} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
+          <label>连接方式<select value={draft.entry.transport} disabled={Boolean(draft.original)}
+            onChange={event => setDraft(newServer(event.target.value === 'stdio' ? 'stdio' : 'streamable-http', draft.name))}>
+            <option value="streamable-http">服务器网址（HTTP）</option><option value="stdio">本机程序（stdio）</option>
+          </select></label>
+        </div>
+        {local ? <>
+          {draft.name === 'keyshot' && !hasKeyshot && <p>先安装 KeyShot MCP，再选择安装环境 Scripts 文件夹中的 keyshot-mcp.exe。打开 KeyShot，在脚本控制台的 Scripts 中运行 MCP start。</p>}
+          <div className="workbench-mcp__line">
+            <label>启动程序<input value={draft.entry.command ?? ''} onChange={event => setField('command', event.target.value)} placeholder="例如 python 或 npx" /></label>
+            <button type="button" className="workbench-control" onClick={() => void run('pick', () => pickPath(false))}>选择程序</button>
+          </div>
+          <div>
+            <div>启动参数（可选）</div>
+            <p>每项填一个参数，路径里有空格也不用加引号。例如先填 -m，再添加一项填 blender_mcp。</p>
+          </div>
+          {args.map((value, i) => <div key={i} className="workbench-mcp__line">
+            <input aria-label={`启动参数 ${i + 1}`} value={value} onChange={event => setField('args', args.map((item, index) => index === i ? event.target.value : item))} />
+            <button type="button" className="workbench-control" aria-label={`移除参数 ${i + 1}`} onClick={() => setField('args', args.filter((_, index) => index !== i))}>移除</button>
+          </div>)}
+          <button type="button" className="workbench-control" onClick={() => setField('args', [...args, ''])}>＋ 添加参数</button>
+          <div className="workbench-mcp__line">
+            <label>工作目录（可选）<input value={draft.entry.cwd ?? ''} onChange={event => setField('cwd', event.target.value)} placeholder="使用默认目录" /></label>
+            <button type="button" className="workbench-control" onClick={() => void run('pick', () => pickPath(true))}>选择文件夹</button>
+          </div>
+        </> : <>
+          <label>服务器地址<input type="url" value={draft.entry.url ?? ''} onChange={event => setField('url', event.target.value)} placeholder="https://example.com/mcp" /></label>
+          {draft.entry.url === figmaUrl && <p>打开 Figma 桌面应用，在设计文件中切换到开发模式，启用桌面 MCP 服务器。需有 Dev 或 Full 席位。</p>}
+        </>}
+        <details>
+          <summary>{fieldTitle}（可选，{draft.fields.length} 项）</summary>
+          <p>仅按服务说明填写。配置保存在本机，请勿填入明文密码或密钥。</p>
+          {draft.fields.map(([key, value], i) => <div key={i} className="workbench-mcp__line">
+            <div className="workbench-mcp__pair">
+              <input aria-label={`${fieldTitle}名称 ${i + 1}`} placeholder="名称" value={key}
+                onChange={event => setDraft({ ...draft, fields: draft.fields.map((pair, index) => i === index ? [event.target.value, value] : pair) })} />
+              <input aria-label={`${fieldTitle}值 ${i + 1}`} placeholder="值" type="password" autoComplete="off" value={value}
+                onChange={event => setDraft({ ...draft, fields: draft.fields.map((pair, index) => i === index ? [key, event.target.value] : pair) })} />
+            </div>
+            <button type="button" className="workbench-control" onClick={() => setDraft({ ...draft, fields: draft.fields.filter((_, index) => index !== i) })}>移除</button>
+          </div>)}
+          <button type="button" className="workbench-control" onClick={() => setDraft({ ...draft, fields: [...draft.fields, ['', '']] })}>＋ 添加{fieldTitle}</button>
+        </details>
+        {willStart && <p>保存会在本机运行以上程序，请核对来源。</p>}
+        {error && <p role="alert">{error}</p>}
+        <div className="workbench-harness-settings__form">
+          <button className="workbench-control workbench-control--primary">{willStart ? '保存并启动' : '保存服务器'}</button>
+          <button type="button" className="workbench-control" onClick={() => { setDraft(undefined); setError(''); }}>取消</button>
+        </div>
+      </fieldset>
     </form>}
     <div className="workbench-mcp__servers" aria-label="MCP 服务器列表">
       {visible.map(name => {
@@ -134,26 +174,34 @@ export function WorkbenchMcpSettings() {
         const runtime = statusByName.get(name);
         const diagnostic = mcpStateDiagnostic(states.find(row => row.name === name));
         const state = entry?.enabled === false ? 'disabled' : runtime?.state ?? 'disconnected';
+        const builtin = name === 'keyshot' && hasKeyshot && entry?.transport === 'stdio'
+          && /[\\/]ks[\\/]launch\.py$/i.test(entry.args?.[3] ?? '');
         return <div key={name} className="workbench-settings__row">
-          <div><h4>{name}</h4><p>{formatConnection(entry)} · {stateLabels[state] ?? state}
+          <div><h4>{builtin ? 'KeyShot MCP · 预置' : name}</h4><p>{builtin ? '1.1.1 · MCP 服务' : formatConnection(entry)} · {stateLabels[state] ?? state}
             {runtime?.toolCount !== undefined ? ` · ${runtime.toolCount} 个工具` : ''}</p>
+            {builtin && <p>首次使用请将连接脚本装入 KeyShot 资源目录的 Scripts 文件夹，再到 KeyShot 的脚本控制台运行 MCP start。服务连接成功只表示工具可用。</p>}
             {diagnostic && <p role="status">{diagnostic}</p>}
             {testResults[name] && <p role="status">{testResults[name]}</p>}</div>
           <div className="workbench-harness-settings__form">
+            {builtin && <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
+              const { open } = await import('@tauri-apps/plugin-dialog');
+              const directory = await open({ directory: true, multiple: false, title: '选择 KeyShot 资源目录下的 Scripts 文件夹' });
+              if (typeof directory !== 'string') return;
+              const { copied } = await request<{ copied: number }>('mcp_keyshot_scripts', { directory });
+              setTestResults(previous => ({ ...previous, [name]: (copied ? '已安装连接脚本。' : '连接脚本已是预置版本。') + '请在 KeyShot 的脚本控制台运行 MCP start。' }));
+            })}>安装连接脚本</button>}
             <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
-              if (entry?.transport === 'stdio' && !await confirm('测试会启动此服务器的本地进程。确定继续？', { title: '测试 MCP 连接' })) return;
               try {
                 const probe = await request<McpProbeResult>('mcp_probe', { name });
                 setTestResults(previous => ({ ...previous, [name]: mcpProbeSummary(probe) }));
               } finally { await refreshStatus(); }
-            })}>测试连接</button>
+            })}>{entry?.transport === 'stdio' && entry.enabled === false ? '启动并测试' : '测试连接'}</button>
             {entry && <>
-              <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => setDraft({ name, original: entry, entry, args: JSON.stringify(entry.args ?? [], null, 2) })}>编辑</button>
+              <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => setDraft(editServer(name, entry))}>编辑</button>
               <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
                 const enabled = entry.enabled === false;
-                if (enabled && entry.transport === 'stdio' && !await confirm('启用后会启动本机进程。确定继续？', { title: '启用 MCP 服务器' })) return;
                 await update(name, { ...entry, enabled });
-              })}>{entry.enabled === false ? '启用' : '停用'}</button>
+              })}>{entry.enabled === false ? (entry.transport === 'stdio' ? '启用并启动' : '启用') : '停用'}</button>
               <button type="button" className="workbench-control" disabled={Boolean(busy) || entry.enabled === false} onClick={() => void run(name, async () => {
                 await request('mcp_restart', { name }); await refreshStatus();
               })}>重连</button>
@@ -167,19 +215,21 @@ export function WorkbenchMcpSettings() {
       {!visible.length && !busy && <p>{names.length ? '没有匹配的服务器。' : '还没有配置 MCP 服务器。'}</p>}
     </div>
     <details onToggle={event => setAdvanced(event.currentTarget.open ? { text: JSON.stringify(servers, null, 2), expected: servers } : undefined)}>
-      <summary>高级 JSON 配置</summary>
+      <summary>高级 JSON 配置（可选）</summary>
       {advanced !== undefined && <form className="workbench-mcp__editor" onSubmit={event => { event.preventDefault(); void run('advanced', async () => {
         const updated = parseMcpConfig(advanced.text);
-        if (!await confirm('应用这份配置？启用的 stdio 服务会在本机启动进程。', { title: '保存 MCP 设置' })) return;
+        const removed = Object.keys(advanced.expected).filter(name => !Object.prototype.hasOwnProperty.call(updated, name));
+        if (!await confirm((removed.length ? `将移除 ${removed.join('、')}。\n` : '') + '应用这份配置？启用的 stdio 服务会在本机启动进程。', { title: '保存 MCP 设置' })) return;
         await request('mcp_save', { servers: updated, expectedServers: advanced.expected });
         await refresh(); setAdvanced({ text: JSON.stringify(updated, null, 2), expected: updated }); setNotice('已应用服务器配置。');
       }); }}>
+        <p>这里会替换整份服务器列表。只添加一台请使用上方表单。</p>
         <textarea aria-label="MCP 服务器高级配置" rows={8} value={advanced.text} spellCheck={false} onChange={event => setAdvanced({ ...advanced, text: event.target.value })} />
         <button className="workbench-control" disabled={Boolean(busy)}>应用 JSON</button>
       </form>}
     </details>
     {busy && <p role="status">正在处理…</p>}
     {notice && <p role="status">{notice}</p>}
-    {error && <p role="alert">{error}</p>}
+    {!draft && error && <p role="alert">{error}</p>}
   </div>;
 }

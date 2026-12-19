@@ -3,6 +3,17 @@ namespace InspirationDrawer.Rhino;
 /// <summary>Coalesces document requests and deduplicates successful/in-flight warmup.</summary>
 internal sealed class DeferredMcpStartup
 {
+    // The official router starts and owns the listener for its draft. Running
+    // MCPStart on idle or during panel discovery can move it to a different port.
+    internal static Func<uint, Task>? LocalRebind(string? draftMarker, IEnumerable<string> arguments, Func<uint, Task> rebind)
+    {
+        // GetCommandLineArgs normally strips the quotes in /runscript="_MCPSpawn".
+        if (draftMarker == "1" || arguments.Any(arg =>
+            arg.Equals("/runscript=_MCPSpawn", StringComparison.OrdinalIgnoreCase) ||
+            arg.Equals("/runscript=\"_MCPSpawn\"", StringComparison.OrdinalIgnoreCase))) return null;
+        return rebind;
+    }
+
     private readonly object gate = new();
     private uint pending, runningDocument, completedDocument;
     private bool stopped;

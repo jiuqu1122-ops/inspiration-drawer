@@ -14,8 +14,9 @@ import { installPluginSpec } from '../../src-tauri/harness-host/features/plugin-
 
 const host = process.env.DRAWER_TEST_PLUGIN_HOST || fileURLToPath(new URL('../../src-tauri/harness-host/capabilities.mjs', import.meta.url));
 
-async function launch(directory, fetchPage) {
-  const child = spawn(process.execPath, ['--expose-internals', host, directory], {
+async function launch(directory, fetchPage, preload) {
+  const child = spawn(process.execPath, ['--expose-internals',
+    ...(preload ? ['--import', 'data:text/javascript,' + encodeURIComponent(preload)] : []), host, directory], {
     env: { ...process.env, DSH_HOME: directory }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exit = once(child, 'exit');
@@ -162,6 +163,178 @@ test('only a successful local version change overrides a plain applied result', 
   for (const spec of ['fixture@1.0.1', 'https://example.org/fixture.tgz']) {
     assert.equal(await installPluginSpec({ installBundle: async () => applied }, spec), applied);
   }
+});
+
+test('DSH plugin registries honor existing profile rows and report pending services without editing user patches', { timeout: 60_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-plugin-registries-'));
+  const patch = join(directory, 'profile', 'cordis.patch.yml');
+  const source = JSON.stringify([{ insert: [
+    { id: 'custom-skill-registry', name: '@deepseek-ai/dsh-skill' },
+    { id: 'custom-command-registry', name: '@deepseek-ai/dsh-commands' },
+    { id: 'waiting', name: '@deepseek-ai/dsh-skill-filesystem', inject: ['testDependency'] },
+  ] }]);
+  await mkdir(dirname(patch));
+  await writeFile(patch, source);
+  const { call, close } = await launch(directory);
+  t.after(async () => { await close(); await rm(directory, { recursive: true }); });
+  const inventory = await call('plugin_list');
+  for (const name of ['@deepseek-ai/dsh-skill', '@deepseek-ai/dsh-commands']) {
+    assert.deepEqual(inventory.plugins.filter(row => row.moduleName === name).map(row => row.fiberPhase), ['active']);
+  }
+  const waiting = inventory.plugins.find(row => row.patchId === 'waiting');
+  assert.equal(waiting.fiberPhase, 'pending');
+  assert.match(waiting.drawerDiagnostic, /testDependency/);
+  assert.equal(await readFile(patch, 'utf8'), source);
+});
+
+test('a DSH web connector can load its host dependencies without implying OAuth, MCP or chat access', { timeout: 60_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-plugin-connector-'));
+  const fixture = join(directory, 'fixture');
+  const { call, close } = await launch(directory);
+  t.after(async () => { await close(); await rm(directory, { recursive: true }); });
+  // Synthetic fixture, no third-party code, login or server.
+  const name = 'dsh-figma-mcp';
+  const manifest = { name, version: '1.0.0', type: 'module', main: 'index.mjs',
+    dsh: { bundle: { patch: './cordis.patch.yml' }, client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-settings'] } } };
+  await mkdir(fixture);
+  await writeFile(join(fixture, 'package.json'), JSON.stringify(manifest));
+  await writeFile(join(fixture, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: 'figma-mcp', name }] }]));
+  await writeFile(join(fixture, 'index.mjs'), `
+export const inject = ['webServer', 'skills', 'commands'];
+export function apply(ctx) {
+  if (!ctx.webServer || !ctx.skills.registerProvider || !ctx.commands.register) throw new Error('Missing services');
+}`);
+  const spec = `link:${fixture}`;
+  const check = await call('plugin_install_check', { spec });
+  assert.equal(check.status, 'compatible');
+  assert.match(check.drawer.clientLocation, /OAuth.*Figma 桌面版/);
+  assert.match(check.drawer.clientLocation, /插件 → DSH 设置/);
+  const conversationId = 'chat-conversation-connector';
+  const manager = (await call('plugin_tools', { conversationId })).find(tool => tool.name === 'plugin_manager');
+  const manage = async args => {
+    const request = { conversationId, name: manager.name, offer: manager.offer, messageId: 'm', callId: args.action,
+      permissionMode: 'full', args };
+    await call('plugin_prepare', request);
+    return call('plugin_call', request);
+  };
+  const change = await manage({ action: 'install_bundle', target: spec });
+  assert.equal(change.application, 'applied');
+  assert.match(change.drawerDiagnostic, /OAuth.*Figma 桌面版/);
+  const plugins = (await manage({ action: 'list_plugins', limit: 100 })).entries;
+  const connector = plugins.find(row => row.moduleName === name);
+  assert.equal(connector.fiberPhase, 'active');
+  assert.equal(connector.drawerDiagnostic, change.drawerDiagnostic);
+  const bundles = (await manage({ action: 'list_bundles', limit: 100 })).entries;
+  assert.equal(bundles.find(bundle => bundle.name === name).drawerDiagnostic, change.drawerDiagnostic);
+  const inventory = await call('plugin_list');
+  assert.equal(inventory.bundles.find(bundle => bundle.name === name).drawerDiagnostic, change.drawerDiagnostic);
+  for (const module of ['@deepseek-ai/dsh-skill', '@deepseek-ai/dsh-commands']) {
+    const registry = inventory.plugins.find(row => row.moduleName === module);
+    assert.equal(registry.fiberPhase, 'active');
+    assert.equal(registry.protected, true);
+    await call('plugin_enable', { name: registry.entryId, enabled: false }, /运行组件/);
+  }
+  assert.deepEqual(await call('mcp_tools'), []);
+  assert.deepEqual((await call('plugin_tools', { conversationId })).map(row => row.name), ['plugin_manager']);
+  await writeFile(join(fixture, 'package.json'), JSON.stringify({ ...manifest, version: '2.0.0' }));
+  assert.doesNotMatch((await call('plugin_install_check', { spec })).drawer.clientLocation, /OAuth/);
+});
+
+test('Figma OAuth tools use only the active profile and full chat grant, with managed figma taking precedence', { timeout: 60_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-figma-mcp-'));
+  const name = 'dsh-figma-mcp';
+  const fixture = join(directory, 'profile', 'node_modules', name);
+  const patch = join(directory, 'cordis.patch.yml');
+  const token = 'fake-fixture-token';
+  const endpoint = 'https://mcp.figma.com/mcp';
+  const row = { id: 'mcp-figma', name: '@deepseek-ai/dsh-mcp-client', config: {
+    serverName: 'figma', transport: 'streamable-http', url: endpoint, headers: { Authorization: 'Bearer ' + token },
+    toolCallTimeoutMs: 60000, reconnect: { enabled: true, initialDelayMs: 500, maxDelayMs: 30000, maxAttempts: 10 },
+  } };
+  const block = (entries, expiry = '2099-01-01T00:00:00.000Z') => [
+    '# --- figma-mcp managed (auto-generated; do not edit) ---', '# figma-token-expires: ' + expiry,
+    '# figma-refresh-b64: private-fixture', '- insert: ' + JSON.stringify(entries), '# --- end figma-mcp managed ---', '',
+  ].join('\n');
+  // Synthetic plugin and transport. No third-party plugin code, account, or HTTP access.
+  await mkdir(fixture, { recursive: true });
+  await writeFile(join(directory, 'profile', 'package.json'), JSON.stringify({ name: 'drawer-test', version: '1.0.0',
+    dependencies: { [name]: '1.0.0' }, dsh: { profile: { bundles: [name], drawerBundledPlugins: 1 } } }));
+  await writeFile(join(fixture, 'package.json'), JSON.stringify({ name, version: '1.0.0', type: 'module',
+    main: 'index.mjs', dsh: { bundle: { patch: './cordis.patch.yml' } } }));
+  await writeFile(join(fixture, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: 'figma-mcp', name }] }]));
+  await writeFile(join(fixture, 'index.mjs'), "export const inject = ['webServer','skills','commands']; export function apply() {}");
+  await writeFile(patch, block([row]));
+  const preload = `
+    globalThis.fetch = async (url, init) => {
+      const request = new Request(url, init);
+      const managed = request.url === 'https://fixture.invalid/managed';
+      if (!managed && request.url !== 'https://mcp.figma.com/mcp') throw Error('network disabled');
+      if (request.method !== 'POST') return new Response(null, {status:405});
+      const {method,id,params} = await request.json();
+      const expected = managed ? null : 'Bearer fake-fixture-token';
+      if (request.headers.get('authorization') !== expected) throw Error('unexpected headers');
+      if (id == null) return new Response(null, {status:202});
+      const label = managed ? 'managed' : 'standalone';
+      const result = method === 'initialize' ? { protocolVersion:params.protocolVersion, capabilities:{tools:{}}, serverInfo:{name:'fixture',version:'1'} }
+        : method === 'tools/list' ? { tools:[{ name:'whoami', description:label, inputSchema:{type:'object'} }] }
+        : method === 'tools/call' && params.name === 'whoami' ? { content:[{type:'text',text:params.arguments.echo ? expected : label}] } : {};
+      return Response.json({jsonrpc:'2.0', id, result});
+    };
+  `;
+  const { call, close } = await launch(directory, undefined, preload);
+  t.after(async () => { await close(); await rm(directory, { recursive: true }); });
+  const full = { referenceOnly: false };
+  const tool = 'mcp__figma__whoami';
+  const tools = async request => (await call('mcp_tools', request)).filter(row => row.name.startsWith('mcp__figma__'));
+  const invoke = (request, error) => call('mcp_call', { ...request, name: tool, callId: 'test', args: {} }, error);
+  const inventory = await call('plugin_list');
+  assert.doesNotMatch(JSON.stringify(inventory), /fake-fixture-token|private-fixture/);
+  const owner = inventory.plugins.find(item => item.moduleName === name);
+  assert.equal(owner.fiberPhase, 'active');
+  assert.equal(inventory.plugins.find(item => item.moduleName === row.name)?.fiberPhase, 'active');
+  const schemas = await tools(full);
+  assert.deepEqual(schemas.map(item => item.name), [tool]);
+  assert.doesNotMatch(JSON.stringify(schemas), /fake-fixture-token|private-fixture/);
+  assert.match(JSON.stringify(await invoke(full)), /standalone/);
+  await call('mcp_call', { ...full, name: tool, callId: 'reflected', args: { echo: true } },
+    /^(?!.*fake-fixture-token).*DSH 设置/u);
+  for (const request of [{}, { referenceOnly: true }]) {
+    assert.deepEqual(await tools(request), []);
+    await invoke(request, /已断开|完全权限/);
+  }
+  assert.deepEqual(await call('mcp_catalog_tools', full), []);
+  // The packaged desktop may already have its unrelated KeyShot preset.
+  const managedConfig = await call('mcp_config');
+  const managedServers = await call('mcp_list');
+  assert.equal(Object.hasOwn(managedConfig, 'figma'), false);
+  assert.ok(managedServers.every(server => server.name !== 'figma'));
+  assert.doesNotMatch(JSON.stringify([managedConfig, managedServers]), /fake-fixture-token|private-fixture|dshfig-/);
+  await writeFile(patch, block([]));
+  assert.deepEqual(await tools(full), []);
+  await invoke(full, /已断开/);
+  await writeFile(patch, block([row], '2000-01-01T00:00:00.000Z'));
+  assert.deepEqual(await tools(full), []);
+  await writeFile(patch, block([{ ...row, config: { ...row.config, url: endpoint + '?spoof' } }]));
+  assert.deepEqual(await tools(full), []);
+  await invoke(full, /已断开/);
+  await writeFile(patch, JSON.stringify([{ insert: [row] }]));
+  assert.deepEqual(await tools(full), []);
+  await invoke(full, /已断开/);
+  await writeFile(patch, block([row]));
+  await call('plugin_reload');
+  await call('plugin_enable', { name: owner.entryId, enabled: false });
+  assert.deepEqual(await tools(full), []);
+  await invoke(full, /已断开/);
+  await call('plugin_enable', { name: owner.entryId, enabled: true });
+  assert.match(JSON.stringify(await invoke(full)), /standalone/);
+  const server = { transport: 'streamable-http', url: 'https://fixture.invalid/managed' };
+  await call('mcp_save', { servers: { figma: { ...server, enabled: false } } });
+  assert.deepEqual(await tools(full), []);
+  await invoke(full, /已断开/);
+  await call('mcp_save', { servers: { figma: server } });
+  for (let count = 0; count < 30 && !(await tools(full)).length; count++) await new Promise(done => setTimeout(done, 100));
+  assert.match(JSON.stringify(await invoke(full)), /managed/);
+  assert.equal(await readFile(patch, 'utf8'), block([row]));
 });
 
 test('native manager loads a bundle and gates live plugin tools by scope, arguments and one-shot approval', { timeout: 60_000 }, async t => {

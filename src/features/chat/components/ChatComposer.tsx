@@ -2,7 +2,7 @@ import { ThemeView } from '../../drawer/components/WorkbenchThemeViews';
 import { DrawerAssetWindow } from '../../drawer/components/DrawerAssetWindow';
 import type { BufferItem } from '../../../types';
 import { useAutosizeChatInput } from './useAutosizeChatInput';
-import { Archive, ArrowUp, Check, ChevronDown, Download, FileJson, ListChecks, LoaderCircle, MessageSquare, Paperclip, Plus, ScanLine, Shield, SlidersHorizontal, Square, Target, Workflow } from 'lucide-react';
+import { Archive, ArrowUp, Bot, Check, ChevronDown, Download, FileJson, ListChecks, LoaderCircle, MessageSquare, Paperclip, Plus, ScanLine, Shield, SlidersHorizontal, Square, Target, Workflow } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { ChatImageModelOption, PendingChatAttachment } from '../model/chatTypes';
@@ -13,6 +13,7 @@ import { clearReasoningPreference } from '../runtime/chatReasoning';
 import { ChatReasoningSelect, useChatReasoning } from './ChatReasoningPicker';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatImageSettings, type ChatImagePickerName } from './ChatImageSettings';
+import { readComposerTrigger, removeComposerTrigger, type SkillMention } from './chatComposerMenu';
 
 const compactModelLabel = (value: string) => (
   isAutomaticChatModel(value)
@@ -31,6 +32,7 @@ const compactModelLabel = (value: string) => (
 const workspaceCommands = [
   { id: 'file', label: '添加文件', icon: Paperclip },
   { id: 'drawer', label: '添加抽屉文件', icon: Archive },
+  { id: 'agent', label: '智能体和技能', icon: Bot },
   { id: 'goal', label: '会话目标', icon: Target },
   { id: 'plan', label: '计划模式', icon: ListChecks },
   { id: 'feedback', label: '记录反馈', icon: MessageSquare },
@@ -43,11 +45,6 @@ const workspaceCommands = [
 
 export type WorkspaceCommand = typeof workspaceCommands[number]['id'];
 
-function commandQuery(value: string) {
-  const trimmed = value.trim();
-  return /^\/[\p{L}-]*$/u.test(trimmed) ? trimmed.slice(1).toLowerCase() : undefined;
-}
-
 export function ChatComposer({
   workbench = false,
   canvas = false,
@@ -57,6 +54,10 @@ export function ChatComposer({
   nativeMenuActions,
   onWorkspaceCommand,
   onReference,
+  mentions,
+  onChooseMention,
+  onOpenMentions,
+  mentionsLoading,
   value,
   onChange,
   attachments,
@@ -101,7 +102,11 @@ export function ChatComposer({
   permissionControl?: ReactNode;
   nativeMenuActions?: import('../../drawer/drawerNativeExtensions').NativePluginAction[];
   onWorkspaceCommand?: (command: WorkspaceCommand) => void;
-  onReference?: (query: string) => void;
+  onReference?: (query: string, cleanDraft: string) => void;
+  mentions?: SkillMention[];
+  onChooseMention?: (mention: SkillMention) => Promise<boolean>;
+  onOpenMentions?: () => void;
+  mentionsLoading?: boolean;
   value: string;
   onChange: (value: string) => void;
   attachments: PendingChatAttachment[];
@@ -170,11 +175,32 @@ export function ChatComposer({
   const attachmentMenuRef = useRef<HTMLDivElement>(null);
   const [dismissedQuery, setDismissedQuery] = useState('');
   const [commandIndex, setCommandIndex] = useState(0);
+  const [cursor, setCursor] = useState<{ text: string; caret: number }>();
+  const cursorPosition = cursor?.text === value ? cursor.caret : value.length;
+  const trigger = workbench && !attachmentMenuOpen && dismissedQuery !== value && cursorPosition >= 0
+    ? readComposerTrigger(value, cursorPosition) : undefined;
+  const slash = trigger?.kind === 'command' ? trigger.query.toLowerCase() : undefined;
+  const mention = trigger?.kind === 'mention' && (onChooseMention || onReference) ? trigger.query.toLowerCase() : undefined;
+  const picking = useRef(false);
+  const menuId = useId();
+  const visibleSkills = mention == null || !onChooseMention ? [] : (mentions ?? []).filter(skill =>
+    !mention || [skill.name, skill.description, skill.label].some(text => text.toLowerCase().includes(mention)));
   const commands = workspaceCommands.filter(item => item.id === 'workflow' ? onChooseWorkflow
+    : canvas && ['permission', 'plan', 'goal'].includes(item.id) ? false
     : item.id === 'file' || item.id === 'drawer' || item.id === 'model' || onWorkspaceCommand);
-  const slash = workbench && dismissedQuery !== value ? commandQuery(value) : undefined;
   const visibleCommands = commands.filter(item => slash == null || item.id.startsWith(slash) || item.label.includes(slash));
-  const commandMenuOpen = (attachmentMenuOpen || slash != null && visibleCommands.length > 0);
+  const commandMenuOpen = attachmentMenuOpen || mention != null || slash != null && visibleCommands.length > 0;
+  const resultCount = mention != null ? visibleSkills.length + Number(!!onReference) : visibleCommands.length;
+  const selectedIndex = commandIndex < resultCount ? commandIndex : 0;
+  const showingMentions = mention != null;
+  const wasShowingMentions = useRef(false);
+  useEffect(() => {
+    if (showingMentions && !wasShowingMentions.current) onOpenMentions?.();
+    wasShowingMentions.current = showingMentions;
+  }, [showingMentions, onOpenMentions]);
+  useEffect(() => {
+    if (commandMenuOpen) attachmentMenuRef.current?.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' });
+  }, [commandMenuOpen, selectedIndex, resultCount]);
   const setImagePickerOpen = useCallback((value: ChatImagePickerName | null) => {
     setOpenPicker(value);
     if (value) setAttachmentMenuOpen(false);
@@ -206,7 +232,7 @@ export function ChatComposer({
         setDismissedQuery(value);
       }
     };
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') { setAttachmentMenuOpen(false); setDismissedQuery(value); } };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) { setAttachmentMenuOpen(false); setDismissedQuery(value); } };
     window.addEventListener('pointerdown', close);
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', onKeyDown); };
@@ -237,33 +263,66 @@ export function ChatComposer({
   };
   const runCommand = (command: WorkspaceCommand) => {
     setAttachmentMenuOpen(false);
-    if (commandQuery(textareaRef.current?.value || value) != null) onChange('');
+    if (trigger?.kind === 'command') onChange(removeComposerTrigger(value, trigger));
     if (command === 'file') void chooseFiles();
     else if (command === 'drawer') setDrawerPicker(true);
     else if (command === 'workflow') onChooseWorkflow?.();
     else if (command === 'model') { void onRefreshModelOptions?.(); setModelOpen(true); }
     else onWorkspaceCommand?.(command);
   };
+  const chooseMention = async (index: number) => {
+    if (trigger?.kind !== 'mention' || picking.current) return;
+    const choice = visibleSkills[index];
+    const cleanDraft = removeComposerTrigger(value, trigger);
+    if (!choice) {
+      if (onReference) {
+        setDismissedQuery(value);
+        onReference(trigger.query, cleanDraft);
+      }
+      return;
+    }
+    if (!onChooseMention) return;
+    picking.current = true;
+    try {
+      if (!await onChooseMention(choice) || textareaRef.current?.value !== value) return;
+      onChange(cleanDraft);
+      setDismissedQuery(cleanDraft);
+      requestAnimationFrame(() => {
+        const area = textareaRef.current;
+        if (area?.value !== cleanDraft) return;
+        area.focus();
+        area.setSelectionRange(trigger.start, trigger.start);
+      });
+    } finally { picking.current = false; }
+  };
   const submit = () => {
     if (importingAttachments) return;
     const draft = textareaRef.current?.value ?? value;
-    if (workbench) {
-      const query = commandQuery(draft);
-      const exact = commands.find(item => item.id === query);
-      const choice = slash != null && commandMenuOpen ? visibleCommands[commandIndex] || visibleCommands[0] : exact;
-      if (choice) { runCommand(choice.id); return; }
-      if (onReference && /^@[^\n]*$/.test(draft)) { onReference(draft.slice(1).trim()); return; }
-    }
+    if (mention != null) { void chooseMention(selectedIndex); return; }
+    if (slash != null && visibleCommands[selectedIndex]) { runCommand(visibleCommands[selectedIndex].id); return; }
     if (draft.trim() || attachments.length) onSend();
   };
   const attachmentPicker = (
-    <div className="chat-attachment-picker" ref={attachmentMenuRef}>
+    <div className={`chat-attachment-picker${trigger && commandMenuOpen ? ' has-query' : ''}`} ref={attachmentMenuRef}>
       <button type="button" onClick={() => { setAttachmentMenuOpen(!commandMenuOpen); setDismissedQuery(value); setOpenPicker(null); }} aria-haspopup="menu" aria-expanded={commandMenuOpen} aria-label={workbench ? '添加与命令' : '添加附件'} title={workbench ? '添加与命令' : '添加附件'}>
         {workbench ? <Plus size={19} /> : <Paperclip size={15} />}
       </button>
-      {commandMenuOpen && workbench && <div className="chat-attachment-menu chat-command-menu" role="menu" aria-label="添加与命令">
+      {mention != null && <div className="chat-attachment-menu chat-command-menu chat-mention-menu" role="menu" id={menuId} aria-label="选择智能体或引用">
+        {visibleSkills.map((skill, index) => <button type="button" role="menuitem" id={menuId + '-' + index}
+          key={skill.kind === 'dsh' ? JSON.stringify([skill.provider, skill.name]) : skill.id}
+          className={index === selectedIndex ? 'is-selected' : ''} onMouseDown={event => event.preventDefault()} onClick={() => void chooseMention(index)}>
+          <Bot size={14} /><span><strong>{skill.name}</strong>{skill.description && <small>{skill.description}</small>}</span><small>{skill.label}</small>
+        </button>)}
+        {mentionsLoading && <small role="status">正在读取 DSH 技能…</small>}
+        {!mentionsLoading && visibleSkills.length === 0 && <small role="status">没有匹配的智能体</small>}
+        {onReference && <button type="button" role="menuitem" id={menuId + '-' + visibleSkills.length}
+          className={selectedIndex === visibleSkills.length ? 'is-selected' : ''} onClick={() => void chooseMention(visibleSkills.length)}>
+          <MessageSquare size={14} /><span>{canvas ? '引用其他会话' : '引用文件或会话'}</span>
+        </button>}
+      </div>}
+      {commandMenuOpen && workbench && mention == null && <div className="chat-attachment-menu chat-command-menu" role="menu" id={menuId} aria-label="添加与命令">
         {visibleCommands.map(({ id, label, icon: Icon }, index) => <button type="button" role="menuitem" key={id}
-          className={slash != null && index === commandIndex ? 'is-selected' : ''} onClick={() => runCommand(id)}>
+          id={menuId + '-' + index} className={slash != null && index === selectedIndex ? 'is-selected' : ''} onClick={() => runCommand(id)}>
           <Icon size={14} /><span>{label}</span><small>/{id}</small>
         </button>)}
         {slash == null && nativeMenuActions?.map(action => <button type="button" role="menuitem" key={action.id} title={action.plugin}
@@ -332,7 +391,16 @@ export function ChatComposer({
         ref={textareaRef}
         data-chat-composer-input="true"
         value={value}
-        onChange={event => { setCommandIndex(0); setDismissedQuery(''); onChange(event.target.value); }}
+        onChange={event => {
+          setCursor({ text: event.target.value, caret: event.target.selectionStart });
+          setAttachmentMenuOpen(false); setOpenPicker(null); setCommandIndex(0); setDismissedQuery(''); onChange(event.target.value);
+        }}
+        onSelect={event => {
+          const { value: text, selectionStart, selectionEnd } = event.currentTarget;
+          setCursor({ text, caret: selectionStart === selectionEnd ? selectionStart : -1 });
+        }}
+        aria-controls={commandMenuOpen && workbench ? menuId : undefined}
+        aria-activedescendant={trigger && commandMenuOpen && resultCount ? menuId + '-' + selectedIndex : undefined}
         onBlur={clearPasteFallback}
         onPaste={event => {
           clearPasteFallback();
@@ -347,19 +415,21 @@ export function ChatComposer({
         }}
         onKeyDown={event => {
           event.stopPropagation();
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (onPasteAttachments && !event.repeat && !event.altKey && !event.nativeEvent.isComposing
             && (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
             // WebView2 may omit the paste event for Explorer's file-list format.
             clearPasteFallback();
             pasteFallback.current = window.setTimeout(() => { void onPasteAttachments([]); }, 80);
           }
-          if (!event.nativeEvent.isComposing && !event.shiftKey && slash != null && visibleCommands.length) {
-            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          if (!event.shiftKey && trigger && commandMenuOpen) {
+            if (resultCount && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
               event.preventDefault();
-              setCommandIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + visibleCommands.length) % visibleCommands.length);
+              setCommandIndex((selectedIndex + (event.key === 'ArrowDown' ? 1 : -1) + resultCount) % resultCount);
               return;
             }
-            if (event.key === 'Escape') { setDismissedQuery(value); return; }
+            if (event.key === 'Escape') { event.preventDefault(); setDismissedQuery(value); return; }
+            if (event.key === 'Tab' && resultCount) { event.preventDefault(); submit(); return; }
           }
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
@@ -367,7 +437,7 @@ export function ChatComposer({
           }
         }}
         rows={2}
-        placeholder={busy ? (canAppendToActiveTurn ? '追加需求，在下一步应用' : '追加消息，等待当前任务完成') : workbench ? `${workbenchWelcome ? '描述你的想法' : '发送消息或创建任务'}，/ 命令${onReference ? '，@ 引用' : ''}` : '发消息，或让 AI 使用灵感抽屉工具'}
+        placeholder={busy ? (canAppendToActiveTurn ? '追加需求，在下一步应用' : '追加消息，等待当前任务完成') : workbench ? `${workbenchWelcome ? '描述你的想法' : '发送消息或创建任务'}，/ 命令${onChooseMention ? '，@ 智能体或引用' : ''}` : '发消息，或让 AI 使用灵感抽屉工具'}
         aria-label="聊天消息"
       />
       {!workbench && imageSettingsOpen && imageSettingsPanel}

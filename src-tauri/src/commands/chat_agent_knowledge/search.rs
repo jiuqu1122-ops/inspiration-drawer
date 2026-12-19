@@ -9,6 +9,9 @@ const MAX_QUERY_CHARS: usize = 256;
 const MAX_EXCERPT_CHARS: usize = 600;
 const FRAGMENT_STEP: usize = MAX_EXCERPT_CHARS - MAX_QUERY_CHARS;
 const MAX_RESULTS: usize = 6;
+// Stable content ID, independent of the random IDs assigned to personal imports.
+const DROWM_ID: &str = "8447d5123ccc284f9e6ffba1be649474";
+const DROWM_TEXT: &str = include_str!("../../../../src/features/chat/skills/builtin/drowm/prompts.md");
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,6 +286,9 @@ pub(super) fn search(
     let mut ranked = Vec::with_capacity(limit);
     for id in ids {
         let source = (|| {
+            if id == DROWM_ID {
+                return Ok(("43套产品设计提示词库(1).md".to_owned(), Cow::Borrowed(DROWM_TEXT)));
+            }
             let (directory, metadata, _) = entry(root, id)?.ok_or(INVALID_STORAGE)?;
             let bytes = read_bounded(
                 open_owned(&directory.join(TEXT), metadata.text_bytes)?,
@@ -296,7 +302,7 @@ pub(super) fn search(
             if text.trim().is_empty() {
                 return Err(INVALID_STORAGE.into());
             }
-            Ok::<_, String>((metadata.name, text))
+            Ok::<_, String>((metadata.name, Cow::Owned(text)))
         })();
         let Ok((name, text)) = source else {
             result.unavailable_file_ids.push(id.to_owned());

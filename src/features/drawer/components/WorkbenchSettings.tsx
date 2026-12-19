@@ -22,14 +22,14 @@ const groups = [
     { id: 'shortcuts', title: '快捷键', icon: Keyboard, description: `从桌面快速打开 ${APP_DISPLAY_NAME}、画布、便签和截图工具。` },
     { id: 'workbench-modules', title: '工作区模块', icon: LayoutList, description: '为当前工作区启停、替换和排列模块入口。' },
     { id: 'desktop-pet', title: '桌宠', icon: PawPrint, description: '显示可拖动的桌宠浮窗。' },
-    { id: 'network', title: '网络代理', icon: Wifi, description: '跟随系统代理或设置应用专用代理。' },
+    { id: 'network', title: '网络代理与修复', icon: Wifi, description: '检测连接、修复失效代理或设置应用专用代理。' },
     { id: 'system', title: '存储与系统', icon: Database, description: '管理本地数据、应用启动和桌面行为。' },
   ] },
   { title: 'AI', items: [
     { id: 'design-memory', title: '设计记忆', icon: History, description: '查看和管理 Chat 可用的设计记忆。' },
   ] },
   { title: '集成', items: [
-    { id: 'harness-plugins', title: 'Harness 插件', icon: Puzzle, description: '安装、启停和重新加载 Harness 插件。' },
+    { id: 'harness-plugins', title: 'Harness 插件', icon: Puzzle, description: '管理已安装的插件，打开插件提供的设置和授权页面。' },
     { id: 'harness-mcp', title: 'MCP 服务器', icon: Plug2, description: '管理 stdio 和 Streamable HTTP 服务器。' },
     { id: 'rhino-plugin', title: 'Rhino 插件', icon: Cable, description: `在 Rhino 中连接 ${APP_DISPLAY_NAME}。` },
     { id: 'browser-extension', title: '浏览器扩展', icon: Laptop, description: '配置网页素材收集。' },

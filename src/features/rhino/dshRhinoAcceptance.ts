@@ -6,6 +6,7 @@ import {
 import { buildRhinoNativeFailureDiagnosisInstruction, isFreshRhinoFailureInspection, isRhinoFailureInspectionTool, rhinoBooleanDifferenceFailureLine,
   isRhinoUnconfirmedWriteFailure, isUnchangedRhinoFailureReplay } from './rhinoFailureRecovery';
 import { readableRhinoMcpFailure, rhinoOutwardMeshFailurePart } from './rhinoErrorDiagnostic';
+import { RHINO_INSPECTION_FAILURE } from './rhinoInspectionFailure';
 import { hasExplicitRhinoGeometryMutation } from './rhinoDocumentGeometry';
 import { assertGeometryCorrection, geometryFailureSummary, MAX_GEOMETRY_PREFLIGHT_CORRECTIONS } from './rhinoGeometryRecovery';
 import { GH2_REPAIR_OUTPUTS_TOOL, GH2_VERIFY_MODEL_TOOL, gh2CompletionState, gh2IssueSummary } from './rhinoGh2Model';
@@ -175,6 +176,12 @@ function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
 }
 
 const uncertain = (call: ChatToolCall) => `无法确认 ${call.toolName} 的写入结果，已保留现有文档。请只读检查当前状态，本回合不再自动写入。`;
+function inspectionIssue(call: ChatToolCall) {
+  if (call.status !== 'error' || !isRhino(call.toolName)) return;
+  const r = receipt(call);
+  if (r.kind === RHINO_INSPECTION_FAILURE && !r.outcomeUnknown && !isRhinoUnconfirmedWriteFailure(call)
+    && typeof r.error === 'string') return r.error;
+}
 const incomplete = (call: ChatToolCall) => `${call.toolName} 尚缺少有效的原生验收回执，无法确认完成。`;
 
 function structuralProof(turn: DshRhinoTurn, call: ChatToolCall) {
@@ -637,7 +644,9 @@ function recovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, cand
 
 export function dshRhinoTerminalRecoveryIssue(turn: DshRhinoTurn) {
   const calls = currentCalls(turn);
-  for (const [index] of calls.entries()) {
+  for (const [index, call] of calls.entries()) {
+    const issue = inspectionIssue(call);
+    if (issue) return issue;
     const state = recovery(turn, calls, index);
     if (state?.terminal) return state.reason;
   }
@@ -685,6 +694,8 @@ export function dshRhinoIsGraphRecoverySolve(turn: DshRhinoTurn, call: ChatToolC
 function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: ChatToolCall): string {
   for (const [index, call] of calls.entries()) {
     const name = call.toolName, r = receipt(call);
+    const issue = inspectionIssue(call);
+    if (issue) return issue;
     if (!isRhino(name) || readOnly(turn, name) || name === internalReview || guardReceipt(call)) continue;
     const post = rhinoPostprocessFailure(calls, call);
     if (post) return post.summary;
@@ -768,6 +779,8 @@ export function guardDshRhinoTool(turn: DshRhinoTurn, call: ChatToolCall) {
   if (isRhino(name) && !isRhinoReadTool(name) && !getRhinoNativeTool(name, turn.conversationId)) return deny('当前会话未绑定这项 Rhino 工具。');
   if (isExplicitGhComponentsRequest(turn.userText) && script(name)) return deny('用户要求使用原生 Grasshopper 组件。');
   const prior = all.slice(0, index);
+  const inspection = prior.map(inspectionIssue).find(Boolean);
+  if (inspection) return deny(inspection);
   if (readOnly(turn, name)) {
     const tool = getRhinoNativeTool(name, turn.conversationId);
     const last = [...prior].reverse().find(c => c.toolName === name && !guardReceipt(c));
@@ -865,6 +878,8 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
     instruction, nextTools:names.filter(name => name === DSH_RHINO_VISUAL_REVIEW_TOOL ? turn.hasReferenceImage
       : isRhinoReadTool(name) || !!getRhinoNativeTool(name,turn.conversationId)),
   });
+  const issue = inspectionIssue(call);
+  if (issue) return advise(issue, []);
   const correction = correctionTool(call);
   if (conflictingPreservation(call)) return advise('The operation changed no geometry. Inspect the current IDs and bounds. Keep the intended visible part outside consumed ids, create a separate cutter if needed, then complete the corrected operation under the original part name. Preserve all other parts.', [inspectHeadless, headless]);
   if (missingHeadlessObject(call)) return advise('该操作没有写入。先读取当前工作件清单，再逐字复制同名零件的完整 ID 修正操作。', [inspectHeadless]);

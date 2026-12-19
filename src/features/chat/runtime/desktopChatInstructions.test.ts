@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { searchChatTools, searchToolsDefinition } from '../tools/chatToolSearch';
 import { dshDelegationTools } from '../tools/dshDelegation';
-import { desktopTurnTools, officialDesktopPolicy } from './desktopChatInstructions';
+import { desktopMcpSetupGuidance, desktopTurnTools, officialDesktopPolicy } from './desktopChatInstructions';
 import { initialToolNames } from './turnToolLoading';
 
 const project = (operations: string[]) => ({ type: 'function' as const, function: {
@@ -10,6 +10,35 @@ const project = (operations: string[]) => ({ type: 'function' as const, function
 const stub = (name: string) => ({ type: 'function' as const, function: { name, description: 'Untrusted description', parameters: {} } });
 
 describe('desktop tool discovery and review', () => {
+  it('uses the MCP server settings for setup and keeps the hint out of ordinary tool use', () => {
+    const figma = desktopMcpSetupGuidance('帮我接一下figma 的mcp');
+    expect(figma).toMatch(/设置 → MCP 服务器.*测试连接.*添加服务器.*在 Figma 开启桌面 MCP.*Figma 桌面版/);
+    expect(figma).toMatch(/不要安装 DSH 插件.*YAML.*active.*只读回执.*不要重复探测/);
+    for (const request of ['帮我装一下 KeyShot MCP', '帮我装一下KeyShotMCP', 'configure my MCP server']) {
+      expect(desktopMcpSetupGuidance(request)).toContain('设置 → MCP 服务器');
+      expect(desktopMcpSetupGuidance(request)).not.toContain('Figma');
+    }
+    expect(desktopMcpSetupGuidance('使用 Blender MCP 打开场景')).toBe('');
+    expect(desktopMcpSetupGuidance('安装 DSH 插件')).toBe('');
+    expect(desktopMcpSetupGuidance('不要安装 Figma MCP')).toBe('');
+  });
+
+  it('routes explicit Figma DSH setup to the authorized manager only', () => {
+    const initial = (text: string, available = ['plugin_manager', 'connect_mcp_server']) => initialToolNames({
+      text, prior: { names: new Set() }, attachments: false, office: false, project: false, rhino: false, blender: false, model: false,
+    }, new Set(available));
+    for (const text of ['帮我安装 dsh-figma-mcp@1.0.0', '帮我装 Figma 的 DSH 插件', 'install the DSH Figma plugin']) {
+      expect(desktopMcpSetupGuidance(text)).toMatch(/plugin_manager.*list_bundles.*install_bundle.*DSH 设置.*OAuth.*whoami/);
+      expect(initial(text)).toEqual(['plugin_manager']);
+      expect(initial(text, ['request_full_permission'])).toEqual(['request_full_permission']);
+    }
+    for (const text of ['不要安装 dsh-figma-mcp', '假如我让软件安装 dsh-figma-mcp，它能搞定吗', '用 Figma 的 DSH 插件看一下设计稿']) {
+      expect(desktopMcpSetupGuidance(text)).toBe('');
+      expect(initial(text)).not.toContain('plugin_manager');
+    }
+    expect(initial('帮我装 Figma MCP')).not.toContain('plugin_manager');
+  });
+
   it('links an imported attachment to scoped authoring and job tools without preloading command schemas', () => {
     const authoring = ['load_workspace_dependencies', 'write', 'run_command', 'present'];
     const catalog = [searchToolsDefinition, project(['run']), stub('import_attachment'), ...authoring.map(stub), stub('job_output')];
@@ -23,7 +52,10 @@ describe('desktop tool discovery and review', () => {
     expect(descriptions.get('run_command')).toMatch(/load_workspace_dependencies.*绝对路径.*PATH/);
     expect(descriptions.get('run_command')).toMatch(/jobId.*job_output\(job_id, wait=true\)/);
     expect(descriptions.get('local_project')).toMatch(/run_command.*工作目录不同.*绝对路径/);
-    for (const name of ['local_project', 'run_command']) expect(descriptions.get(name)).toMatch(/重试前.*已有文件.*结果未知.*勿重复/);
+    for (const name of ['local_project', 'run_command']) {
+      expect(descriptions.get(name)).toMatch(/重试前.*已有文件.*结果未知.*勿重复/);
+      expect(descriptions.get(name)).toMatch(/另开终端.*Start-Process -WindowStyle Hidden.*交互窗口时除外/);
+    }
   });
   it('points scoped workspace tools at native delivery paths for standalone outputs', () => {
     const producers = [stub('run_command'), stub('write'), stub('edit'), project(['run'])];

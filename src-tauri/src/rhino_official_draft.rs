@@ -694,19 +694,104 @@ mod host {
             json!({"outcome":"rejected","operationId":id,"target":target,"toolsNotDispatched":true,"error":{"code":"RHINO_NOT_DISPATCHED","message":error}})
         }
     }
-    fn prepare_failure(existing: bool, reply: &Value) -> String {
-        if existing {
-            "RHINO_TARGET_LOST: 原 Rhino 实例或文档身份已不能确认；旧文件和绑定已保留，不会自动换实例或恢复。".into()
-        } else if reply["outcome"] == "rejected" {
-            format!(
-                "RHINO_PREPARATION_REJECTED: {}",
-                reply["error"]["message"]
-                    .as_str()
-                    .unwrap_or("官方 MCP 明确拒绝本次准备；没有授予建模目标")
-            )
-        } else {
-            UNKNOWN.into()
+    // Previous adapters kept the router's structured spawn receipt without
+    // projecting its code. Read only that code for diagnostics. Never infer
+    // a safe retry, a dead process or a failed licence from router text.
+    fn legacy_spawn_timeout(reply: &Value) -> bool {
+        reply["receivedTerminalReceipt"] == true
+            && reply.pointer("/result/content/0/type").and_then(Value::as_str) == Some("text")
+            && reply.pointer("/result/content/0/text").and_then(Value::as_str)
+                .filter(|text| text.len() <= 16 * 1024)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|body| body["error"]["code"] == "startup_timeout")
+    }
+    fn unconfirmed_spawn(reply: &Value) -> String {
+        if reply["spawnFailure"] == "nuget_unavailable" {
+            return "RHINO_OUTCOME_UNKNOWN: Rhino 已启动，但 Python 初始化时无法连接 NuGet。未派发建模，本会话不会重复启动 Rhino。请检查网络代理和 Rhino 脚本环境，恢复后新建会话。".to_string();
         }
+        let reason = if reply["spawnFailure"] == "startup_timeout"
+            || (reply["spawnFailure"].is_null() && legacy_spawn_timeout(reply)) {
+            "Rhino 启动超时或提前退出，官方路由未能连接到建模服务。"
+        } else if reply["spawnFailure"] == "identity_unconfirmed" {
+            "Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。"
+        } else {
+            "未能确认 Rhino 独立草稿是否已启动。"
+        };
+        format!("RHINO_OUTCOME_UNKNOWN: {reason}本轮未派发建模，当前对话不会重复启动。请手动打开 Rhino，检查许可或更新提示，在目标文档输入 _MCPStatus。确认服务已启动后，新建对话并指定“在当前 Rhino 文档中建模”。")
+    }
+    fn prepare_failure(existing: bool, reply: &Value) -> String {
+        if reply["outcome"] != "rejected" {
+            if !existing && reply["spawnFailure"].is_string() { return unconfirmed_spawn(reply); }
+            return UNKNOWN.into();
+        }
+        let reason = match reply["error"]["code"].as_str() {
+            Some("RHINO_MCP_SLOT_LIST_FAILED") => "启动前无法读取 Rhino 实例列表，请检查官方 MCP 路由是否可用。",
+            Some("RHINO_MCP_PREPARATION_CANCELLED") => "准备 Rhino 时已取消。",
+            Some("RHINO_MCP_RHINO_NOT_INSTALLED") => "未找到所选版本的 Rhino，请检查安装路径。",
+            Some("RHINO_MCP_ENDPOINT_CHANGED") => "原 Rhino 实例已退出或连接地址已变化。请先检查原文件，如需切换目标请新建对话。",
+            Some("RHINO_MCP_DOCUMENT_CHANGED") => "Rhino 进程或当前文档已变化，请回到原文档。",
+            Some("RHINO_MCP_OWNERSHIP_UNPROVEN") => "无法确认原草稿归属，请先检查并保存原文档，如需切换目标请新建对话。",
+            Some("RHINO_MCP_UNRESOLVED_WRITE") => "原 Rhino 操作尚未确认，请保留原文档并检查工作件。",
+            Some("RHINO_MCP_DRAFT_CHANGED" | "RHINO_MCP_READY_TARGET_CHANGED") => "原 Rhino 草稿已发生变化，请检查原文档。",
+            Some("RHINO_NOT_DISPATCHED") => "当前连接、账户或任务状态发生变化，启动请求未发送。",
+            Some("RHINO_MCP_NUGET_UNAVAILABLE") => "Rhino 初始化 Python 时无法连接 NuGet。请检查网络代理和 Rhino 脚本环境，保持原文档打开后重试。",
+            Some("RHINO_MCP_IDENTITY_UNAVAILABLE") => "无法读取原 Rhino 实例和文档身份，请检查窗口提示及 RhinoAI 插件，保持原文档打开后在此会话重试。",
+            _ => "未能核实 Rhino 实例及文档身份。",
+        };
+        if existing {
+            format!("RHINO_TARGET_LOST: {reason}旧文件和绑定已保留，不会自动换实例。")
+        } else {
+            format!("RHINO_PREPARATION_REJECTED: {reason}尚未派发建模操作。")
+        }
+    }
+    // A crash or transient probe failure can leave a completed spawn awaiting
+    // bindTarget. Read its exact receipt, never call spawnDraft again. No other
+    // pending operation may use this path, even if it has a terminal receipt.
+    fn pending_spawn_for_recheck(scope: &Scope, store: &Store) -> Result<Value, String> {
+        let pending = scope.pending.as_ref().ok_or(UNKNOWN)?;
+        let id = format!("spawn-{}", scope.session_key);
+        let digest = hash(&id);
+        if scope.mode != "draft" || scope.closed || scope.target.is_some() || scope.has_checkpoint
+            || pending["action"] != "spawnDraft" || pending["operationId"] != id || pending["digest"] != digest
+        {
+            return Err(UNKNOWN.into());
+        }
+        let reply = match store.receipt(&id, &digest) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => return Err(unconfirmed_spawn(&Value::Null)),
+            Err(error) if error == UNKNOWN => return Err(unconfirmed_spawn(&Value::Null)),
+            Err(error) => return Err(error),
+        };
+        if reply["outcome"] == "unknown" {
+            return Err(unconfirmed_spawn(&reply));
+        }
+        let proof = scope.origin_spawn.as_ref().ok_or(UNKNOWN)?;
+        let target = &reply["target"];
+        if reply["outcome"] != "completed" || reply["operationId"] != id
+            || reply["sessionKey"] != scope.session_key || reply["mode"] != "draft"
+            || !reply["error"].is_null() || reply["writeBlocked"] == true
+            || reply["inspectionFailed"] == true || reply["resultOmitted"] == true
+            || reply["identity"]["documentModified"] != false || reply["identity"]["documentPath"] != ""
+            || reply["identity"]["objectCount"] != 0 || reply["birthProof"] != *proof
+            || proof["v"] != 1 || proof["pregrant"] != false || proof["spawnOperationId"] != id
+            || proof["pid"] != target["pid"] || proof["version"] != target["version"]
+            || proof["processToken"] != target["processToken"]
+            || target_valid(target, Some(&reply["identity"]), "draft", scope.major).is_err()
+        {
+            return Err(UNKNOWN.into());
+        }
+        Ok(reply)
+    }
+    fn confirm_spawn_binding(spawn: &Value, bound: &Value) -> Result<(), String> {
+        if bound["outcome"] != "completed" {
+            return Err(prepare_failure(false, bound));
+        }
+        if bound["target"] != spawn["target"] || bound["birthProof"] != spawn["birthProof"]
+            || bound["identity"]["objectCount"] != 0 || bound["identity"] != spawn["identity"]
+        {
+            return Err("RHINO_TARGET_LOST: 新建的 Rhino 实例或空白文档已变化，未派发建模操作。".into());
+        }
+        Ok(())
     }
     fn matching_name(identity: &Value, wanted: Option<&str>) -> Result<(), String> {
         let Some(wanted) = wanted else { return Ok(()) };
@@ -1183,9 +1268,12 @@ mod host {
             && request["useExistingWorkspace"] == true && scope.mode == "draft"
             && scope.target.is_some() && !scope.has_checkpoint && scope.origin_spawn.is_some()
             && scope.pending.as_ref().is_some_and(|p| p["action"] == "checkpoint");
-        if scope.pending.is_some() && action != "catalog" && !diagnostic && !recover_empty {
-            return Err(UNKNOWN.into());
-        }
+        let recheck_spawn = if scope.pending.is_some() && action != "catalog" && !diagnostic && !recover_empty {
+            if action != "prepare" || request["useExistingWorkspace"] != true {
+                return Err(UNKNOWN.into());
+            }
+            Some(pending_spawn_for_recheck(&scope, &store)?)
+        } else { None };
         client(&app, &runtime, &scope, &directory).await?;
         if action == "prepare" {
             require_keys(
@@ -1229,6 +1317,8 @@ mod host {
                 }
                 prepare_lease = Some(lease);
                 bound
+            } else if let Some(spawn) = recheck_spawn {
+                spawn
             } else if scope.mode == "draft" {
                 let id = format!("spawn-{}", scope.session_key);
                 let digest = hash(&id);
@@ -1294,19 +1384,18 @@ mod host {
             // A cached spawn receipt after a process restart proves historical
             // creation, not that the same process/document is still alive now.
             let reply = if scope.mode == "draft" && scope.target.is_none() {
-                send(
+                let bound = send(
                     &app,
                     &runtime,
                     &scope,
                     json!({"action":"bindTarget","target":reply["target"]}),
                 )
-                .await?
+                .await?;
+                confirm_spawn_binding(&reply, &bound)?;
+                bound
             } else {
                 reply
             };
-            if reply["outcome"] != "completed" {
-                return Err(prepare_failure(scope.target.is_some(), &reply));
-            }
             target_valid(
                 &reply["target"],
                 Some(&reply["identity"]),
@@ -1314,12 +1403,6 @@ mod host {
                 scope.major,
             )?;
             matching_name(&reply["identity"], request["documentName"].as_str())?;
-            if scope.mode == "draft"
-                && scope.target.is_none()
-                && reply["identity"]["objectCount"] != 0
-            {
-                return Err("新独立 Rhino 草稿必须为空，未授权使用既存文档".into());
-            }
             if let Some(previous) = &scope.target {
                 if previous != &reply["target"] {
                     return Err(
@@ -2085,6 +2168,87 @@ mod host {
             );
             assert_eq!(after["outcome"], "unknown");
             assert!(after.get("toolsNotDispatched").is_none());
+        }
+        #[test]
+        fn recheck_only_the_same_completed_spawn_after_a_failed_identity_probe() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("session");
+            let mut owner = scope();
+            owner.target = None;
+            let id = format!("spawn-{}", owner.session_key);
+            let digest = hash(&id);
+            let birth = json!({"v":1,"pregrant":false,"spawnOperationId":id,
+                "pid":123,"version":"9","processToken":target()["processToken"],
+                "scopeHash":"d".repeat(64),"receipt":{"content":[]}});
+            owner.origin_spawn = Some(birth.clone());
+            owner.pending = Some(json!({"operationId":id,"action":"spawnDraft","digest":digest}));
+            let reply = json!({"outcome":"completed","operationId":id,"target":target(),"birthProof":birth,
+                "sessionKey":owner.session_key,"mode":"draft",
+                "identity":{"pid":123,"documentId":42,"processStartTimeUtcTicks":target()["processToken"],
+                    "documentModified":false,"documentPath":"","objectCount":0}});
+            let mut store = Store::open(directory.clone()).unwrap();
+            record_mutation_reply(&mut store, &mut owner, &id, &digest, &reply).unwrap();
+            let failed = json!({"outcome":"rejected","error":{"code":"RHINO_MCP_IDENTITY_UNAVAILABLE"}});
+            let error = confirm_spawn_binding(&reply, &failed).unwrap_err();
+            assert!(error.starts_with("RHINO_PREPARATION_REJECTED:") && error.contains("原文档"));
+            drop(store);
+            let mut store = Store::open(directory).unwrap();
+            let retained = store.load().unwrap().unwrap();
+            let original = pending_spawn_for_recheck(&retained, &store).unwrap();
+            assert_eq!(original, reply);
+            assert!(confirm_spawn_binding(&original, &reply).is_ok());
+            // A router can switch ports during startup. The final endpoint in
+            // the completed receipt must match the new probe, not the launch port.
+            let mut moved = reply.clone();
+            moved["target"]["port"] = json!(9010);
+            assert!(confirm_spawn_binding(&original, &moved).is_err());
+            for (field, changed) in [("/target/documentId", json!(43)), ("/identity/documentModified",json!(true)),
+                ("/identity/documentPath",json!("other.3dm")),
+                ("/target/processToken",json!("638000000000000001")), ("/birthProof/pregrant",json!(true)),
+                ("/identity/objectCount",json!(1)), ("/outcome",json!("unknown"))] {
+                let mut invalid = reply.clone();
+                *invalid.pointer_mut(field).unwrap() = changed;
+                assert!(confirm_spawn_binding(&original, &invalid).is_err(), "{field}");
+                store.save(&owner, Some((&id,&digest,Some(&invalid)))).unwrap();
+                assert!(pending_spawn_for_recheck(&retained, &store).is_err(), "{field}");
+            }
+            store.save(&owner, Some((&id,&digest,Some(&reply)))).unwrap();
+            for action in ["call", "checkpoint", "exportModel", "closeOwned"] {
+                let mut wrong = retained.clone();
+                wrong.pending.as_mut().unwrap()["action"] = json!(action);
+                assert_eq!(pending_spawn_for_recheck(&wrong, &store).unwrap_err(), UNKNOWN);
+            }
+            let mut wrong = retained.clone();
+            wrong.pending.as_mut().unwrap()["digest"] = json!("stale");
+            assert!(pending_spawn_for_recheck(&wrong, &store).is_err());
+            let mut wrong = retained.clone();
+            wrong.target = Some(target());
+            assert!(pending_spawn_for_recheck(&wrong, &store).is_err());
+            let timeout = json!({"outcome":"unknown","spawnFailure":"startup_timeout"});
+            store.save(&owner, Some((&id,&digest,Some(&timeout)))).unwrap();
+            let message = pending_spawn_for_recheck(&retained, &store).unwrap_err();
+            assert!(message.starts_with("RHINO_OUTCOME_UNKNOWN:") && message.contains("许可"));
+            assert!(message.contains("_MCPStatus") && message.contains("新建对话"));
+            let failed = json!({"outcome":"unknown","spawnFailure":"nuget_unavailable"});
+            store.save(&owner, Some((&id,&digest,Some(&failed)))).unwrap();
+            let failure = pending_spawn_for_recheck(&retained, &store).unwrap_err();
+            assert!(failure.contains("NuGet") && failure.contains("未派发建模"));
+            let rejected = json!({"outcome":"rejected","error":{"code":"RHINO_MCP_NUGET_UNAVAILABLE"}});
+            assert!(prepare_failure(false, &rejected).contains("NuGet"));
+            let legacy = json!({"outcome":"unknown", "receivedTerminalReceipt":true,
+                "result":{"content":[{"type":"text","text":json!({"error":{"code":"startup_timeout",
+                    "message":"private path or arbitrary router text"}}).to_string()}]}});
+            store.save(&owner, Some((&id,&digest,Some(&legacy)))).unwrap();
+            let original = store.receipt(&id, &digest).unwrap().unwrap();
+            assert_eq!(pending_spawn_for_recheck(&retained, &store).unwrap_err(), message);
+            assert_eq!(store.receipt(&id, &digest).unwrap().unwrap(), original);
+            let no_code = json!({"receivedTerminalReceipt":true,
+                "result":{"content":[{"type":"text","text":"startup_timeout"}]}});
+            assert!(!legacy_spawn_timeout(&no_code));
+            store.save(&owner, Some((&id,&digest,None))).unwrap();
+            let missing = pending_spawn_for_recheck(&retained, &store).unwrap_err();
+            assert!(missing.contains("当前对话不会重复启动") && missing.contains("新建对话"));
+            assert_eq!(store.load().unwrap().unwrap().pending, owner.pending);
         }
         #[test]
         fn rejected_preparation_and_lost_ready_target_are_not_fictitious_unknown_writes() {

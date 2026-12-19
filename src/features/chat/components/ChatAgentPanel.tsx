@@ -13,12 +13,14 @@ import {
 import {
   createChatSkill,
   importChatSkillMarkdown,
+  isChatAutoMatchEnabled,
   loadChatSkills,
   MAX_CHAT_SKILL_INSTRUCTION_LENGTH,
   MAX_SHARED_SKILL_MARKDOWN_LENGTH,
   removeChatSkill,
   saveChatSkill,
   selectChatSkill,
+  setChatAutoMatchEnabled,
   type ChatSkill,
 } from '../skills/chatSkills';
 import { getSelectedDshSkill, selectDshSkill } from '../skills/dshSelectedSkill';
@@ -311,6 +313,13 @@ export function ChatAgentPanel({
         </section>}
       </div> : <>
         <div className="chat-agent-panel__list">
+          <label className="chat-agent-panel__auto">
+            <input type="checkbox" checked={isChatAutoMatchEnabled()} onChange={event => {
+              try { setChatAutoMatchEnabled(event.currentTarget.checked); onChange(); }
+              catch { setError('无法保存自动匹配设置。'); }
+            }} />
+            <span>自动匹配智能体<small>仅本轮匹配名称或触发词。手动选择优先，带知识库和外部包的智能体需手动选择。</small></span>
+          </label>
           <div className={`chat-agent-panel__item${!selectedSkill && !nativeSelection ? ' is-selected' : ''}`}>
             <button type="button" className="chat-agent-panel__select" aria-pressed={!selectedSkill && !nativeSelection} onClick={() => activate(null)}>
               <Bot size={14} aria-hidden="true" /><span>通用 Chat</span>{!selectedSkill && !nativeSelection && <Check size={13} aria-hidden="true" />}
@@ -337,10 +346,10 @@ export function ChatAgentPanel({
             return <div className={`chat-agent-panel__item${selected ? ' is-selected' : ''}`} key={skill.id}>
               <button type="button" className="chat-agent-panel__select" aria-pressed={selected} disabled={disabled || nativeSelecting} onClick={() => activate(skill.id)}>
                 {installedPackage ? <Github size={14} aria-hidden="true" /> : <Bot size={14} aria-hidden="true" />}
-                <span><strong>{skill.name}</strong>{disabled ? <small>已禁用</small> : description && <small>{description}</small>}</span>
+                <span><strong>{skill.name}</strong>{disabled ? <small>已禁用</small> : description && <small>{skill.source === 'builtin' && '内置 · '}{description}</small>}</span>
                 {selected && <Check size={13} aria-hidden="true" />}
               </button>
-              {!installedPackage && <>
+              {!installedPackage && skill.source !== 'builtin' && <>
                 <button type="button" className="chat-agent-panel__icon" onClick={() => edit(skill)} disabled={!!operation} title="编辑智能体" aria-label={`编辑${skill.name}`}><Pencil size={12} /></button>
                 <button type="button" className="chat-agent-panel__icon" onClick={() => setPendingDelete(skill.id)} disabled={!!operation} title="删除智能体" aria-label={`删除${skill.name}`}><Trash2 size={12} /></button>
               </>}

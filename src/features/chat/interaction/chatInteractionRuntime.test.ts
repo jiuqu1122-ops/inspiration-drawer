@@ -80,7 +80,7 @@ afterEach(() => {
     expect(ackIds).toEqual([...new Set(ackIds)]);
     expect(ackIds.every(id => paidIds.includes(id))).toBe(true);
     expect(commands('submit_cloud_canvas_layer')).toHaveLength(0);
-  } finally { clearMocks(); vi.unstubAllGlobals(); }
+  } finally { clearMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); }
 });
 
 describe('desktop clarification follows the live card choice', () => {
@@ -151,16 +151,23 @@ describe('desktop clarification follows the live card choice', () => {
     expect(f.model).toHaveBeenCalledTimes(1);
     expect(f.executor).not.toHaveBeenCalled();
   });
-  it.each(['cancel', 'stop', 'switch'] as const)('%s ends the question with no new charge or replay', async action => {
+  it.each([
+    ['cancel', '已取消提问'], ['stop', '已手动停止'], ['switch', '切换会话'], ['timeout', '等待回答超时'],
+  ] as const)('%s explains why the question ended with no new charge or replay', async (action, reason) => {
+    if (action === 'timeout') vi.useFakeTimers();
     const chat = runtime(); const { id } = await chat.newConversation(); const sending = chat.sendMessage('梳理需求'); const card = await waitForCard();
     if (action === 'cancel') chat.cancelQuestion(card);
     if (action === 'stop') await chat.stop();
     if (action === 'switch') { await chat.newConversation(); await chat.selectConversation(id); }
+    if (action === 'timeout') await vi.advanceTimersByTimeAsync(60_001);
     await chat.answerQuestion(card, answers); await sending;
     expect(commands('desktop_dsh_tool_result')).toHaveLength(0);
     expect(commands('agent_ack_wallet_task')).toEqual([{ requestId: f.model.mock.calls[0][0].requestId }]);
     expect(chat.isConversationBusy(id)).toBe(false);
     await vi.waitFor(() => expect(last().status).toBe('cancelled'), { interval: 5 });
+    expect(last().content).toContain(reason);
+    expect(last().content).not.toMatch(/执行工具|这一步已取消|DSH|interaction_id/);
+    expect(last().content).not.toContain(ticket);
     expect(f.card).toBeNull();
     expect(rpcOperations()).toContain('interaction_cancel'); expect(rpcOperations()).not.toContain('interaction_answer');
     expect(f.executor).not.toHaveBeenCalled(); expect(f.model).toHaveBeenCalledTimes(1);

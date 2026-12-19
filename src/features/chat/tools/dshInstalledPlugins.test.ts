@@ -1,12 +1,26 @@
 import { invoke } from '@tauri-apps/api/core';
 import { expect, it, vi } from 'vitest';
 import type { ChatToolExecutionContext } from '../model/chatTypes';
+import { readDrawerPluginInventory } from './chatDrawerAdaptation';
 import { discoverDshInstalledPluginTools } from './dshInstalledPlugins';
 import { buildDshProductToolCatalog } from './dshProductRegistry';
 import { routeChatToolCall } from './chatToolRouter';
 import { createInspirationChatToolExecutor } from './inspirationChatToolExecutor';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+
+it('keeps compatibility diagnostics distinct from active host entries without exposing the profile', async () => {
+  const name = 'dsh-figma-mcp';
+  const drawerDiagnostic = '当前插件窗口无法显示此版本的 OAuth 设置卡。';
+  vi.mocked(invoke).mockResolvedValueOnce({
+    plugins: [{ entryId: 'figma', enabled: true, fiberPhase: 'active' }],
+    bundles: [{ name, version: '1.0.0', installed: true, enabled: true, rows: [{ entryId: 'figma' }],
+      drawerDiagnostic, path: 'private-profile-path' }],
+  });
+  const result = await readDrawerPluginInventory(name);
+  expect(result.entries).toEqual([{ name, version: '1.0.0', installed: true, enabled: true,
+    activeHostEntry: true, hasLoadError: false, drawerDiagnostic }]);
+});
 
 it('offers only native-discovered plugin schemas and executes the prepared tool directly at full access', async () => {
   const name = 'dsh_plugin__0123456789abcdef_echo';

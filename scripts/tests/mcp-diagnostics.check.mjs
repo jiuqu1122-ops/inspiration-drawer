@@ -5,6 +5,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { callMcp, mcpError, mcpErrorPayload, preflightMcp, probeMcp } from '../../src-tauri/harness-host/features/mcp-diagnostics.mjs';
 
+test('KeyShot bridge errors explain MCP start without treating an uncertain transport as a refusal', async () => {
+  for (const code of ['MCP_TOOL_ERROR', 'MCP_TIMED_OUT']) {
+    const tool = { name: 'mcp__keyshot__keyshot_status', execute() { throw Object.assign(new Error('Pont KeyShot introuvable'), { code }); } };
+    await assert.rejects(callMcp(tool, {}, new AbortController().signal),
+      code === 'MCP_TOOL_ERROR' ? /未找到 KeyShot 连接.*MCP start/ : /NATIVE_EXECUTION_OUTCOME_UNKNOWN/);
+  }
+});
+
 test('stdio preflight reads cwd and executable candidates without starting the configured program or printing secrets', async t => {
   const root = await mkdtemp(join(tmpdir(), 'mcp-preflight-'));
   t.after(() => rm(root, { recursive: true }));

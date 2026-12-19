@@ -11,6 +11,10 @@
 .chat-trace__toggle[aria-expanded=true] .chat-trace__chevron { transform: none; }
 .chat-trace__steps { list-style: none; display: grid; gap: 2px; margin: 3px 0 2px 8px; padding: 0 0 0 15px; border-inline-start: 1px solid var(--chat-border); }
 .chat-trace__item { display: block; min-width: 0; margin: 0; padding: 0; }
+.chat-trace__group { min-width: 0; }
+.chat-trace__group > details > summary { list-style: none; }
+.chat-trace__group > details > summary::-webkit-details-marker { display: none; }
+.chat-trace__group > details[open] > summary .chat-trace__chevron { transform: none; }
 .chat-trace__phase { padding: 7px 0 9px; color: var(--chat-text); font-size: var(--workbench-body, 14px); line-height: 1.65; overflow-wrap: anywhere; }
 .chat-trace__phase .chat-markdown { font-size: inherit; line-height: inherit; }
 .chat-trace__phase .chat-markdown > :first-child { margin-top: 0; }

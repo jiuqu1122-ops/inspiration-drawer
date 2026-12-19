@@ -114,7 +114,7 @@ export const ChatMessage = memo(function ChatMessage({
     const reply = inspect(storedMessage.content);
     const interrupted = storedMessage.status === 'error';
     const rhinoReview = readRhinoReviewInterruption(storedMessage);
-    const modelInterruption = interrupted && !rhinoReview ? readChatInterruption(reply.visibleText) : undefined;
+    const modelInterruption = interrupted && !rhinoReview ? readChatInterruption(reply.visibleText, storedMessage) : undefined;
     let content = rhinoReview?.summary ?? recoverHistoricalReadError(storedMessage) ?? modelInterruption?.body ?? reply.visibleText;
     if (!rhinoReview && phase === 'final' && (reply.detected || (interrupted && !modelInterruption?.rejectedBatch))
       && !normalizeVisibleChatText(content)) {
@@ -131,6 +131,9 @@ export const ChatMessage = memo(function ChatMessage({
       toolCalls: rhinoReview?.committed ? storedMessage.toolCalls.filter(c => c.messageId === storedMessage.id) : storedMessage.toolCalls,
       reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
       thinkingSteps: storedMessage.thinkingSteps?.map(step => {
+        if (modelInterruption?.roundIssue && step.id.includes(':thinking:dsh-round-') && step.detail === '收到最终回答') {
+          return { ...step, status: 'error' as const, detail: modelInterruption.roundIssue };
+        }
         const modelText = step.type === 'progress' || step.type === 'reasoning' || step.id.includes(':thinking:dsh-round-');
         return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
       }),

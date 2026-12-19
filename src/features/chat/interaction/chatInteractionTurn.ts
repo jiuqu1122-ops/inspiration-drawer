@@ -16,7 +16,7 @@ export async function openChatQuestionTurn({ executionSource = 'desktop', calls,
     finish({ status: 'error', reason: '澄清题必须是本轮已提供的独立调用；未执行这批工具。' }); return;
   }
   if (!scope || interactions.scopeFor(conversationId) !== scope) {
-    finish({ status: 'cancelled', reason: '会话已切换，未打开之前的澄清题。' }); return;
+    finish({ status: 'cancelled', reason: '切换会话后，本轮已停止，问题卡未打开。' }); return;
   }
   const createdAt = Date.now();
   // Provider-controlled ids must not collide with / overwrite a product approval receipt in storage.

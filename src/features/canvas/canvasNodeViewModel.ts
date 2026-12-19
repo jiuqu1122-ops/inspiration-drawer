@@ -12,7 +12,7 @@ import type { BufferItem } from '../../types';
 import { getCanvasWorkflowInternalSlotNodes,isReplaceableInternalImageSlot } from '../canvasWorkflowInternalSlots';
 import { normalizeCanvasWorkflowUserInput } from '../canvasWorkflowUserInput';
 import { normalizeDesignAgentConfig } from '../designAgentNode';
-import { findAiCatalogModel,getAiCatalogModels,getChannelModelCapabilities,getImageAspectRatioOptionsForResolution,getVideoAspectRatioOptions,hasServerAiCatalog,normalizeCapabilityOption,normalizeVideoDurationSelection,resolveEffectiveVideoResolution,resolveImageModelCapabilities,resolveVideoModelCapabilities } from '../aiModelCapabilities';
+import { findAiCatalogModel,getAiCatalogModels,getChannelModelCapabilities,getImageAspectRatioOptionsForResolution,getVideoAspectRatioOptions,hasServerAiCatalog,normalizeCapabilityOption,normalizeVideoDurationSelection,resolveEffectiveImageResolution,resolveEffectiveVideoResolution,resolveImageModelCapabilities,resolveVideoModelCapabilities } from '../aiModelCapabilities';
 import { resolveCanvasWalletVideoModelContext } from '../canvasWalletVideoModelContext';
 import { canvasImageReferencesDisabled } from '../canvasImageReferencePolicy';
 import { getCanvasAiPromptEditorLayout } from './canvasAiPromptResize';
@@ -205,20 +205,11 @@ const isSelected = canvasSelectedIdsSet.has(canvasItem.id);
                             label: value.toUpperCase(),
                           }));
                           const canvasAiItemImageResolution = canvasAiResolvedImageCapabilities.source === 'server'
-                            ? (() => {
-                              const requested = String(canvasItem.ai?.resolution || '').trim();
-                              const requestedMatch = canvasAiImageResolutionValues.find(value => (
-                                value.toLowerCase() === requested.toLowerCase()
-                              ));
-                              if (requestedMatch) return requestedMatch;
-                              const preferred = String(canvasAiResolvedImageCapabilities.defaultResolution || '').trim();
-                              const preferredMatch = canvasAiImageResolutionValues.find(value => (
-                                value.toLowerCase() === preferred.toLowerCase()
-                              ));
-                              return preferredMatch
-                                || (canvasAiImageResolutionValues.length === 1 ? canvasAiImageResolutionValues[0] : '')
-                                || '';
-                            })()
+                            ? resolveEffectiveImageResolution(
+                              canvasAiResolvedImageCapabilities,
+                              canvasItem.ai?.resolution,
+                              canvasAiCatalogModel?.id || canvasAiSelectedCandidate?.canonicalModelId || canvasAiItemModel,
+                            ) || ''
                             : canvasAiCandidateImageResolutionValues.length > 0
                             ? normalizeCanvasAiImageResolutionForCandidates(
                               canvasAiItemProviderCandidates,

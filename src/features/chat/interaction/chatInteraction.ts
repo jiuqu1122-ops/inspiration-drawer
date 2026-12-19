@@ -13,7 +13,7 @@ const result = z.strictObject({ answers: z.array(z.strictObject({ id: text(80), 
 export type Question = z.infer<typeof question>;
 export type Answers = z.infer<typeof result>['answers'];
 type Owner = { conversationId: string; messageId: string; callId: string };
-export type ChatQuestion = Owner & { questions: Question[] };
+export type ChatQuestion = Owner & { questions: Question[]; expiresAt: number };
 export type QuestionOutcome = { status: 'completed'; answers: Answers; continueTurn: boolean; skipped?: true } | { status: 'cancelled' | 'error'; reason: string };
 type Finish = (outcome: QuestionOutcome, card?: ChatQuestion) => void;
 type Scope = { conversationId: string };
@@ -58,19 +58,19 @@ export class ChatInteractions {
   select(conversationId?: string) {
     if (this.scope?.conversationId === conversationId) return;
     this.scope = conversationId ? { conversationId } : undefined;
-    if (this.live) this.abandon(this.live, '已离开会话，澄清已取消。');
+    if (this.live) this.abandon(this.live, '切换会话后，等待回答的任务已停止。');
   }
   scopeFor(id: string) { return this.scope?.conversationId === id ? this.scope : undefined; }
   has(id: string, messageId?: string) { return this.live?.owner.conversationId === id && (!messageId || this.live.owner.messageId === messageId); }
 
   async open(scope: Scope, owner: Owner, args: Record<string, unknown>, finish: Finish) {
     if (this.scope !== scope || scope.conversationId !== owner.conversationId) {
-      finish({ status: 'cancelled', reason: '会话已切换，不再打开之前的澄清题。' }); return;
+      finish({ status: 'cancelled', reason: '切换会话后，本轮已停止，问题卡未打开。' }); return;
     }
     if (this.live) throw new Error('已有待回答的澄清题');
     const row: Live = { owner, finish, lifetime: new AbortController() };
     this.live = row;
-    row.timer = setTimeout(() => this.abandon(row, '澄清面板未能及时打开。'), 15_000);
+    row.timer = setTimeout(() => this.abandon(row, '问题卡打开超时，本轮已停止。'), 15_000);
     await untilClosed(row, this.receiveOpen(row, args));
   }
 
@@ -82,10 +82,11 @@ export class ChatInteractions {
       row.ticket = reply.interactionId;
       if (this.live !== row) { this.closeHost(row); return; } // Late open after navigation or stop.
       clearTimeout(row.timer);
-      const remaining = Math.min(maxWait, reply.expiresAt - Date.now());
-      if (remaining <= 0) { this.abandon(row, '澄清已过期。'); return; }
-      row.timer = setTimeout(() => this.abandon(row, '澄清已过期，未执行后续操作。'), remaining);
-      row.card = { ...owner, questions: reply.questions };
+      const now = Date.now();
+      const expiresAt = Math.min(now + maxWait, reply.expiresAt);
+      if (expiresAt <= now) { this.abandon(row, '问题卡打开时已过期，本轮已停止。'); return; }
+      row.timer = setTimeout(() => this.abandon(row, '等待回答超时，本轮已停止。你可以在这里回复或发送「继续」。'), expiresAt - now);
+      row.card = { ...owner, questions: reply.questions, expiresAt };
       this.publish(row.card);
     } catch {
       this.settle(row, { status: 'error', reason: '无法打开官方澄清题：请检查题目格式及本地 Harness 是否可用。' });
@@ -121,11 +122,12 @@ export class ChatInteractions {
     this.settle(row, { status: 'completed', skipped: true, answers: [], continueTurn: true });
   }
   cancel(card: ChatQuestion) {
-    if (this.live && this.live.card === card && !this.live.submitting) this.abandon(this.live, '已取消澄清。');
+    if (this.live && this.live.card === card && !this.live.submitting) this.abandon(this.live, '已取消提问，本轮已停止。');
   }
-  stop(id: string) {
+  stop(id: string, source: 'manual' | 'memory' = 'manual') {
     if (!this.live || this.live.owner.conversationId !== id) return false;
-    this.abandon(this.live, '已停止澄清。'); return true;
+    this.abandon(this.live, source === 'memory' ? '设计记忆已关闭或更新，本轮已停止。' : '已手动停止本轮，未提交回答。');
+    return true;
   }
   private send(row: Live, operation: 'interaction_answer' | 'interaction_cancel', data = {}) {
     const { conversationId, messageId, callId } = row.owner;

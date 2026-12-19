@@ -4,6 +4,7 @@ import { rhinoNativeFunctionName } from './rhinoClient';
 import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { nativePythonFailure, officialRhinoGeometryFailure } from './rhinoErrorDiagnostic';
 import { rhinoToolObservation } from './rhinoGhSafety';
+import { RhinoInspectionFailure } from './rhinoInspectionFailure';
 import { buildOfficialRhinoAgentInstruction } from './rhinoOfficialAgent';
 import { lockRhinoCanvas, registerRhinoNativeTools, type RhinoNativeTool } from './rhinoProtocol';
 import { isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, selectedRhinoDocumentName } from './rhinoRequestIntent';
@@ -228,6 +229,10 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   if (reply.outcome === 'unknown') {
     if (!tool.readOnly) session.unknown = true;
     throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: ' + errorMessage(reply.error, 'Rhino 已接收操作，但结果尚未确认。'));
+  }
+  if (!session.unknown && reply.target) {
+    const inspection = RhinoInspectionFailure.fromReply(reply, data(reply.error).code, tool.readOnly);
+    if (inspection) throw inspection;
   }
   if (reply.outcome === 'rejected') throw new RhinoNativeMcpToolError(errorMessage(reply.error, '官方 Rhino MCP 拒绝了操作。'));
   if (!reply.target) {

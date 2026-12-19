@@ -1,15 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readJsonLines } from './features/json-lines.mjs';
+import { installKeyshotScripts, keyshotEntry, seedKeyshot } from './features/keyshot.mjs';
+import { newMcpConnection } from './features/mcp-connect.mjs';
+import { createFigmaConnector } from './features/figma-connector.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { isSeq, parseDocument } from 'yaml';
-import { assertBundlePlatform, boot, createRuntimeResolution, evaluatePluginCompatibility, loadProfileDirectory, PluginPackages, readProfilePatches } from '@deepseek-ai/dsh-app-boot';
+import { assertBundlePlatform, boot, composeEntries, createRuntimeResolution, evaluatePluginCompatibility, loadProfileDirectory, PluginPackages, readProfilePatches } from '@deepseek-ai/dsh-app-boot';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
 import { Config as McpClientConfig } from '@deepseek-ai/dsh-mcp-client';
 import { callMcp, mcpError, mcpErrorPayload, mcpStatus, probeMcp } from './features/mcp-diagnostics.mjs';
@@ -44,6 +47,12 @@ const canvasLinksFile = join(profileDir, 'drawer-canvas-plugins.json');
 const anchor = join(runtime, 'package.json');
 const imagePlugin = '@kadaliao/dsh-images';
 const bundledPlugins = [imagePlugin, '@philomelcc/dsh-ui-design'];
+// DSH base registries for plugin-owned skills and slash commands. Deliberately
+// do not mount a filesystem provider or publish a second model-facing skill tool.
+const pluginRegistries = [
+  { id: 'drawer-plugin-skill', name: '@deepseek-ai/dsh-skill' },
+  { id: 'drawer-plugin-commands', name: '@deepseek-ai/dsh-commands' },
+];
 const core = [
   pluginWebServer,
   { id: 'session-store', name: '@deepseek-ai/dsh-session-store' },
@@ -77,6 +86,7 @@ const marketRows = [
 ];
 const protectedEntries = new Set([...core.map(row => row.id), ...marketRows.map(row => row.id), ...pluginPanelEntryIds]);
 const registrations = new WeakMap();
+const figmaConnector = createFigmaConnector(directory, registrations, pluginInventory);
 const pendingPlugins = new Map();
 const executingPlugins = new Map();
 const nativeApprovalOwners = new WeakMap();
@@ -178,8 +188,8 @@ async function start() {
     await writeFileAtomic(packageJson, JSON.stringify(manifest, null, 2) + '\n', privateFile);
   }
   await writeFileAtomic(configFile, '[]', privateFile);
-  await writeFileAtomic(coreOverlay, JSON.stringify([{ insert: core }]), privateFile);
   await createIfAbsent(mcpOverlay, []);
+  await seedKeyshot(runtime, profileDir, mcpOverlay).catch(() => console.warn('KeyShot MCP 预置失败，保留已有配置。'));
   await createIfAbsent(marketOverlay, []);
   // A previous process's loopback port and admission tickets are never restored.
   await writeFileAtomic(pluginPanelsOverlay, '[]', privateFile);
@@ -195,11 +205,19 @@ async function start() {
       env: { npm_config_ignore_scripts: 'true' },
     },
   };
+  // Older profiles may already have a manual service row with a different ID.
+  // Use the same bundle + profile + home composition as the Loader. Do not
+  // overwrite the user's patches or count the previous generated overlay.
+  const existing = composeEntries([readProfilePatches('灵感抽屉', { ...profileContext, overlayPaths: [] }, profile)]);
+  const registries = pluginRegistries.filter(row => !existing.some(entry => entry.name === row.name));
+  for (const row of registries) protectedEntries.add(row.id);
+  await writeFileAtomic(coreOverlay, JSON.stringify([{ insert: [...core, ...registries] }]), privateFile);
   const readiness = new Set();
   let appReady = false;
   const resolution = await createRuntimeResolution({ installAnchor: anchor, profile });
   const ctx = await boot('灵感抽屉', configFile, readProfilePatches('灵感抽屉', profileContext, profile), async host => {
     pluginPanels.register(host);
+    figmaConnector.register(host);
     desktopChatHost = host;
     host.provide('drawerDesktopChat', { send: desktopChat.send, getContext: desktopChat.getContext });
     for (const [scope, service] of Object.entries(moduleServices)) host.provide(service, workbenchApi.service(scope));
@@ -323,6 +341,12 @@ function compatibilityReasons(compatibility) {
     `${dependency} 要求 ${/^[\w. <>^~*+|=-]{1,120}$/u.test(String(range)) ? range : '有效的版本范围'}，当前 Harness 为 ${compatibility.runtimeVersion}`);
 }
 
+function bundleLimitation(bundle) {
+  if (bundle.name === 'dsh-figma-mcp' && bundle.version === '1.0.0') {
+    return '插件 active 仅表示已启动。请到「插件 → DSH 设置」完成 Figma OAuth 授权，在完全权限会话中检查可用工具。MCP 服务器中已有同名 figma 时优先使用该配置，包括 Figma 桌面版。';
+  }
+}
+
 async function checkPluginInstall(ctx, { spec, registry, name, version }, listedCompatibility) {
   if (typeof spec !== 'string' || spec.length > 2048 || hasAsciiControl(spec) || !spec.trim()) {
     throw new Error('无效的插件安装来源。');
@@ -359,8 +383,11 @@ async function checkPluginInstall(ctx, { spec, registry, name, version }, listed
         && !visibleModules.has(dependency)) reasons.push(`当前插件窗口缺少 ${dependency}。`);
     }
   }
+  const summary = summarizeDrawerExtension(drawer, client);
+  const limitation = bundleLimitation(manifest);
+  if (limitation) summary.clientLocation = limitation;
   return { status: reasons.length ? 'adapt' : 'compatible', reasons: [...new Set(reasons)], name: manifest.name, version: manifest.version,
-    drawer: summarizeDrawerExtension(drawer, client) };
+    drawer: summary };
 }
 
 function pluginSchema(tool) {
@@ -369,7 +396,7 @@ function pluginSchema(tool) {
     description: `Installed plugin ${tool.bundle} · ${tool.definition.name}. ${schema.description}` };
   if (tool.name !== 'plugin_manager') return schema;
   const native = schema.parameters.properties;
-  return { ...schema, description: 'List or manage plugins in the local Drawer profile. The native session scope controls authorization. Profile changes persist across sessions and installed plugins can run local code.',
+  return { ...schema, description: 'List or manage plugins in the local Drawer profile. The native session scope controls authorization. Profile changes persist across sessions and installed plugins can run local code. For ordinary Figma MCP use the Figma desktop server in MCP settings. Only install dsh-figma-mcp if the user explicitly requests the third-party DSH plugin. For an installed Figma connector use 插件 → DSH 设置 for OAuth. An active plugin does not verify OAuth or chat tools. Report drawerDiagnostic without reinstalling or patching the profile.',
     parameters: { ...schema.parameters, additionalProperties: false, properties: {
       action: { ...native.action, enum: modelManagerActions },
       target: native.target, enabled: native.enabled, registry: native.registry, offset: native.offset, limit: native.limit,
@@ -380,6 +407,59 @@ function pluginSchema(tool) {
 async function pluginInventory(ctx) {
   const [plugins, bundles] = await Promise.all([ctx.pluginManager.listPlugins(), ctx.pluginManager.listBundles()]);
   return { plugins, bundles };
+}
+
+function diagnoseInventory(ctx, { plugins, bundles }) {
+  const fibers = new Map(Array.from(ctx.loader.entries(), entry => [entry.id, entry.fiber]));
+  const issues = new Map();
+  for (const plugin of plugins) {
+    if (!plugin.enabled || plugin.fiberPhase !== 'pending') continue;
+    // Match dsh-app-boot's pending diagnostic. Report service identifiers
+    // only, never the values injected into a third-party plugin.
+    const fiber = fibers.get(plugin.entryId);
+    const missing = Object.keys(fiber?.inject ?? {}).filter(name =>
+      /^[\w.:-]{1,64}$/u.test(name) && fiber.ctx.get(name) === undefined).slice(0, 8);
+    issues.set(plugin.entryId, missing.length
+      ? `插件正在等待宿主服务（${missing.join('、')}），相关功能尚不可用。`
+      : '插件仍在等待宿主加载，相关功能尚不可用。');
+  }
+  const rows = bundles.map(bundle => {
+    const limitation = bundleLimitation(bundle);
+    const warnings = new Set();
+    for (const row of bundle.rows ?? []) {
+      if (issues.has(row.entryId)) warnings.add(issues.get(row.entryId));
+      else if (row.entryId && limitation) issues.set(row.entryId, limitation);
+    }
+    if (limitation) warnings.add(limitation);
+    return warnings.size ? { ...bundle, drawerDiagnostic: [...warnings].join(' ') } : bundle;
+  });
+  return { bundles: rows, plugins: plugins.map(row => issues.has(row.entryId)
+    ? { ...row, drawerDiagnostic: issues.get(row.entryId) } : row) };
+}
+
+async function managerReply(ctx, args, result) {
+  if (args.action === 'list_plugins' || args.action === 'list_bundles') {
+    // Only annotate the requested page. Keep DSH's field redactions intact.
+    const listing = args.action === 'list_plugins';
+    const { plugins, bundles } = diagnoseInventory(ctx, {
+      plugins: listing ? result.entries : await ctx.pluginManager.listPlugins(),
+      bundles: listing ? await ctx.pluginManager.listBundles() : result.entries,
+    });
+    return { ...result, entries: listing ? plugins : bundles };
+  }
+  if (result.application !== 'applied' || args.enabled === false || args.action === 'remove_bundle') return result;
+  // Do not turn a completed mutation into a retryable failure if a follow-up
+  // inventory read fails. "applied" describes the profile change only.
+  try {
+    const { plugins, bundles } = diagnoseInventory(ctx, await pluginInventory(ctx));
+    const changed = args.action === 'set_plugin' ? plugins.find(row => row.entryId === args.target)
+      : bundles.find(bundle => bundle.name === (result.bundle ?? args.target));
+    if (changed?.drawerDiagnostic) return { ...result, drawerDiagnostic: changed.drawerDiagnostic,
+      nextStep: '仅插件配置已应用。请说明当前限制，不要重装插件或修改用户配置文件。' };
+  } catch {
+    return { ...result, nextStep: '插件配置已应用，暂时无法核实运行状态。请先查看插件列表，无需重装。' };
+  }
+  return result;
 }
 
 function registeredPluginTools(ctx, { plugins, bundles }, { includeShippedImages = false } = {}) {
@@ -538,7 +618,8 @@ async function bridgePlugins(ctx, request) {
   executingPlugins.set(key, cancel);
   try {
     if (name === 'plugin_manager') await guardManager(ctx, args);
-    return await executePlugin(ctx, candidate, request.callId, serialized, cancel.signal, request.id);
+    const result = await executePlugin(ctx, candidate, request.callId, serialized, cancel.signal, request.id);
+    return name === 'plugin_manager' ? await managerReply(ctx, args, result) : result;
   } finally { executingPlugins.delete(key); }
 }
 
@@ -894,10 +975,13 @@ async function operate(request, mcpSignal) {
     case 'plugin_ui_open': return pluginPanels.open(ctx);
     case 'plugin_ui_catalog': return pluginPanels.catalog();
     case 'plugin_ui_draft_ack': return pluginPanels.acknowledgeDraft(request.draftId);
-    case 'plugin_list': return {
-      plugins: (await plugins.listPlugins()).map(plugin => ({ ...plugin, protected: protectedEntries.has(plugin.patchId) })),
-      bundles: (await plugins.listBundles()).map(bundle => ({ ...bundle, walletCompatible: walletCompatible(bundle.name) })),
-    };
+    case 'plugin_list': {
+      const inventory = diagnoseInventory(ctx, await pluginInventory(ctx));
+      return {
+        plugins: inventory.plugins.map(plugin => ({ ...plugin, protected: protectedEntries.has(plugin.patchId) })),
+        bundles: inventory.bundles.map(bundle => ({ ...bundle, walletCompatible: walletCompatible(bundle.name) })),
+      };
+    }
     case 'plugin_inspect': return plugins.inspect(normalizePluginInstallSpec(request.spec));
     case 'plugin_install_check': return checkPluginInstall(ctx, { spec: normalizePluginInstallSpec(request.spec) });
     case 'plugin_install': {
@@ -1014,21 +1098,30 @@ async function operate(request, mcpSignal) {
     case 'bundle_remove': return plugins.removeBundle(request.name);
     case 'plugin_reload': return ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
     case 'mcp_list': return mcpStatus(mcp);
+    case 'mcp_keyshot_status': return Boolean(await keyshotEntry(runtime));
+    case 'mcp_keyshot_scripts': return installKeyshotScripts(runtime, request.directory);
     case 'mcp_config': return JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers || {};
-    case 'mcp_save': case 'mcp_entry': {
-      return ctx.hmr.runExclusive(async () => {
+    case 'mcp_save': case 'mcp_entry': case 'mcp_connect': {
+      const connect = request.operation === 'mcp_connect';
+      const result = await ctx.hmr.runExclusive(async () => {
         const previous = await readFile(mcpOverlay, 'utf8');
         const current = JSON.parse(previous)[0]?.config?.servers || {};
         let servers = request.servers;
-        if (request.operation === 'mcp_entry') {
-          const { name, expected, entry } = request;
+        if (request.operation !== 'mcp_save') {
+          const { name, expected } = connect ? { name: request.args?.name, expected: null } : request;
+          if (connect && typeof name === 'string' && /^[\w-]{1,32}$/.test(name) && Object.hasOwn(current, name)) {
+            if (current[name].enabled === false) throw new Error('此服务已停用，请在 MCP 设置中启用。');
+            return 'existing';
+          }
+          const entry = connect ? await newMcpConnection(request.args, runtime)
+            : request.preset === 'keyshot' && name === 'keyshot' ? await keyshotEntry(runtime) : request.entry;
           if (typeof name !== 'string' || !/^[\w-]{1,32}$/.test(name) || (!isRecord(entry) && entry !== null)) throw new Error('无效的 MCP 服务器。');
           const existing = Object.hasOwn(current, name) ? current[name] : null;
-          if (JSON.stringify(existing) !== JSON.stringify(expected)) throw new Error('这台服务器的配置已修改，请刷新后重试。');
+          if (!isDeepStrictEqual(existing, expected)) throw new Error('这台服务器的配置已修改，请刷新后重试。');
           servers = { ...current };
           if (entry === null) delete servers[name];
           else Object.defineProperty(servers, name, { value: entry, configurable: true, enumerable: true });
-        } else if (request.expectedServers !== undefined && JSON.stringify(request.expectedServers) !== JSON.stringify(current)) {
+        } else if (request.expectedServers !== undefined && !isDeepStrictEqual(request.expectedServers, current)) {
           throw new Error('服务器配置已修改，请刷新后重试。');
         }
         if (!isRecord(servers) || Object.keys(servers).length > 32) throw new Error('请输入有效的 MCP 服务器配置');
@@ -1045,6 +1138,15 @@ async function operate(request, mcpSignal) {
           throw error;
         }
       });
+      if (!connect) return result;
+      const name = request.args.name;
+      const probe = await probeMcp({ getManager: () => ctx.mcpManager,
+        settled: () => ctx.hmr.runExclusive(async () => {}), name, entry: ctx.mcpManager.config.servers.get()[name] });
+      const cleanupPending = !!probe.cleanupError || probe.closeConfirmed === false;
+      return { name, added: result !== 'existing', connected: probe.ok === true, toolCount: probe.toolNames?.length ?? 0,
+        stage: probe.stage, code: probe.code, cleanupPending,
+        message: cleanupPending ? '测试连接尚未确认关闭，请查看服务器状态，勿重复启动。'
+          : probe.ok ? '工具列表已读取，尚未验证业务操作。新增工具会在下一轮对话加载。' : '连接未通过，请在 MCP 服务器页核对状态。' };
     }
     case 'mcp_probe': return probeMcp({ getManager: () => ctx.mcpManager,
       settled: () => ctx.hmr.runExclusive(async () => {}), name: request.name,
@@ -1085,6 +1187,7 @@ async function operate(request, mcpSignal) {
     }
     case 'mcp_catalog_tools':
     case 'mcp_tools': {
+      const figma = await figmaConnector.tools(ctx, request);
       const servers = resourceServers(ctx);
       const all = ctx.tools.getAll().filter(tool => configuredMcpTool(ctx, tool.name) === tool
         && (!resourceTools.has(tool.name) || servers.length > 0));
@@ -1096,6 +1199,7 @@ async function operate(request, mcpSignal) {
         return { ...schema, parameters: { ...parameters, properties: { ...parameters.properties,
           server: { ...parameters.properties.server, enum: servers } } } };
       });
+      tools.push(...figma.map(item => item.schema));
       return request.includeDiagnostics === true
         ? { tools, servers: (await mcpStatus(ctx.mcpManager)).map(({ name, status, diagnostic }) => ({ name, status, ...(diagnostic && { diagnostic }) })),
           restrictedToolCount: all.length - selected.length }
@@ -1103,9 +1207,13 @@ async function operate(request, mcpSignal) {
     }
     case 'mcp_call': {
       const resource = resourceTools.has(request.name);
-      if (!resource && !/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name)) throw new Error('无效的 MCP 工具名称');
+      if (typeof request.name !== 'string' || (!resource && !/^mcp__[a-zA-Z0-9_-]{1,59}$/.test(request.name))) throw new Error('无效的 MCP 工具名称');
       if (request.referenceOnly === true && !referenceMcpAllowed(ctx, request.name)) throw new Error('此工具需要会话的完全权限。');
       const tool = configuredMcpTool(ctx, request.name);
+      if (!tool && request.name.startsWith('mcp__figma__')) {
+        const figma = (await figmaConnector.tools(ctx, request)).find(item => item.schema.name === request.name);
+        if (figma) return figma.call(request.args || {}, mcpSignal);
+      }
       if (!tool) throw mcpError(Object.assign(new Error('MCP 工具已断开，尚未派发；请检查连接状态。'), { code: 'MCP_SERVER_UNAVAILABLE' }));
       if (resource) {
         const args = request.args;

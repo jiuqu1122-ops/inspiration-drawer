@@ -1,11 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { Image, Pin, PinOff, Puzzle, Settings2, Trash2 } from 'lucide-react';
+import { ArrowLeft, Image, Pin, PinOff, Puzzle, Settings2, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { syncWorkbenchPluginThemes, useDrawerVisualStyle } from '../drawerVisualStyle';
 import { requestWorkbenchBundleRemoval, WorkbenchHarnessSettings, type Bundle } from './WorkbenchHarnessSettings';
+import { isDshSettingsPanel } from './WorkbenchDshSettings';
 
 export type WorkbenchPluginEntry = { id: string; title: string; module?: string };
-export const workbenchPluginIcon = (id: string) => id === 'images' ? Image : Puzzle;
+export const workbenchPluginIcon = (id: string) => id === 'images' ? Image : isDshSettingsPanel(id) ? Settings2 : Puzzle;
 export type WorkbenchPluginDraft = { id: string; prompt: string; autoSend?: boolean };
 type Catalog = { entries: WorkbenchPluginEntry[]; selected: string | null; draft?: WorkbenchPluginDraft; themes?: unknown };
 type Bounds = { x: number; y: number; width: number; height: number };
@@ -190,6 +191,16 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect,
     }
   };
 
+  const settings = catalog?.entries.filter(entry => isDshSettingsPanel(entry.id));
+  const renderEntry = (entry: WorkbenchPluginEntry) => {
+    const { id, title } = entry;
+    const Icon = workbenchPluginIcon(id);
+    return <button type="button" key={id} title={title} className="workbench-panel__item workbench-plugin-list__item"
+      aria-current={id === selected ? 'page' : undefined} onClick={() => onSelect(id)}
+      onContextMenu={event => void openMenu(event, entry)}>
+      <Icon className="workbench-panel__item-icon" aria-hidden="true" /><span>{title}</span>
+    </button>;
+  };
   return <>
     <div className="workbench-panel__header">
       <h2>插件</h2>
@@ -197,15 +208,11 @@ export function WorkbenchPluginList({ catalog, error, retry, selected, onSelect,
         onClick={() => onSelect(null)}><Settings2 aria-hidden="true" /></button>
     </div>
     <div className="workbench-panel__list workbench-plugin-list">
-      {catalog?.entries.map(entry => {
-        const { id, title } = entry;
-        const Icon = workbenchPluginIcon(id);
-        return <button type="button" key={id} title={title} className="workbench-panel__item workbench-plugin-list__item"
-          aria-current={id === selected ? 'page' : undefined} onClick={() => onSelect(id)}
-          onContextMenu={event => void openMenu(event, entry)}>
-          <Icon className="workbench-panel__item-icon" aria-hidden="true" /><span>{title}</span>
-        </button>;
-      })}
+      {catalog?.entries.filter(entry => !isDshSettingsPanel(entry.id)).map(renderEntry)}
+      {!!settings?.length && <section className="workbench-plugin-list__settings" aria-label="DSH 设置">
+        <h3>DSH 设置</h3>
+        {settings.map(renderEntry)}
+      </section>}
       {error ? <div className="workbench-panel__detail">
         <p role="alert">{error}</p>
         <button type="button" className="workbench-control" onClick={retry}>重试</button>
@@ -310,16 +317,19 @@ function WorkbenchPluginSurface({ visible }: { visible: boolean }) {
   </div>;
 }
 
-export function WorkbenchPluginWorkspace({ entry, activeId, obscured }: {
-  entry: WorkbenchPluginEntry | undefined;
-  activeId: string | null | undefined;
-  obscured: boolean;
-}) {
+export function usePluginSurfaceSelection(id: string | undefined, activeId: string | null | undefined, onCloseSettings: () => void) {
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
-  const id = entry?.id;
+  const confirmedSettings = useRef<string | undefined>(undefined);
   const ready = id !== undefined && id === activeId;
   useEffect(() => {
+    // A settings.section can dismiss itself. A null selection before the
+    // matching panel opened is only the guest's initial catalog.
+    if (id && activeId === null && confirmedSettings.current === id) {
+      onCloseSettings();
+      return;
+    }
+    confirmedSettings.current = ready && isDshSettingsPanel(id) ? id : undefined;
     if (!id || ready) return;
     let live = true;
     setError('');
@@ -331,12 +341,26 @@ export function WorkbenchPluginWorkspace({ entry, activeId, obscured }: {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [id, ready, revision]);
+  }, [id, activeId, ready, revision, onCloseSettings]);
+  return { ready, error, retry: () => setRevision(value => value + 1) };
+}
+
+export function WorkbenchPluginWorkspace({ entry, activeId, obscured, onCloseSettings }: {
+  entry: WorkbenchPluginEntry | undefined;
+  activeId: string | null | undefined;
+  obscured: boolean;
+  onCloseSettings: () => void;
+}) {
+  const { ready, error, retry } = usePluginSurfaceSelection(entry?.id, activeId, onCloseSettings);
   return <section className="workbench-plugin-workspace" aria-label={entry?.title ?? '插件管理'} inert={obscured}>
     {entry ? <>
+      {isDshSettingsPanel(entry.id) && <header className="workbench-page-header workbench-plugin-workspace__settings" data-drawer-header="true">
+        <button type="button" className="workbench-control" onClick={onCloseSettings}><ArrowLeft aria-hidden="true" />插件管理</button>
+        <h2 className="workbench-page-title" title={entry.title}>{entry.title}</h2>
+      </header>}
       {!ready && (error
         ? <div className="workbench-plugin-workspace__status"><p role="alert">{error}</p>
-          <button type="button" className="workbench-control" onClick={() => setRevision(value => value + 1)}>重试</button></div>
+          <button type="button" className="workbench-control" onClick={retry}>重试</button></div>
         : <p className="workbench-plugin-workspace__status" role="status">正在打开{entry.title}…</p>)}
       <WorkbenchPluginSurface visible={ready && !obscured} />
     </> : <>

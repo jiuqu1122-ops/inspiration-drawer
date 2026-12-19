@@ -1411,6 +1411,7 @@ fn check_receipt(
     match finish {
         Some("length" | "max_tokens" | "max_output_tokens") => return Err("模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。".into()),
         Some("content_filter") => return Err("模型服务过滤了这次回复，本批工具没有执行。".into()),
+        Some("refusal") => return Err("模型服务拒绝了本轮请求，本批工具没有执行。".into()),
         _ => {}
     }
     if result.tool_calls.is_empty() {

@@ -4,7 +4,8 @@ import { routeChatToolCall } from '../tools/chatToolRouter';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import {
   clearChatSkillSelections, createChatSkill, getCanvasInstalledChatSkill, getCanvasInstalledChatSkills,
-  getSelectedChatSkill, removeChatSkill, saveChatSkill, selectChatSkill, setCanvasInstalledChatSkill, setGithubChatSkills,
+  loadChatSkills, loadSelectableChatSkills, RHINO_MODELING_SKILL_ID, suggestChatSkill,
+  getSelectedChatSkill, removeChatSkill, saveChatSkill, selectChatSkill, setCanvasInstalledChatSkill, setChatAutoMatchEnabled, setGithubChatSkills,
 } from './chatSkills';
 import { resolveChatTurnSkills } from './dshTurnSkills';
 
@@ -34,6 +35,70 @@ function localSkill(name: string, instructions: string) {
   saveChatSkill(skill);
   return skill;
 }
+
+it('only matches by opt-in on a single turn and keeps manual conversation and canvas selections first', async () => {
+  const agent = createChatSkill('产品设计师', '负责工业设计和产品外观', '先分析需求', ['产品外观']);
+  const manual = localSkill('手动智能体', '手动优先');
+  saveChatSkill(agent);
+  const options = { conversationId: 'a', allowGithub: true, automaticMessage: '请优化产品外观' };
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  setChatAutoMatchEnabled(true);
+  expect(await resolveChatTurnSkills(options)).toEqual([agent]);
+  expect(getSelectedChatSkill('a')).toBeUndefined();
+  expect(await resolveChatTurnSkills({ ...options, automaticMessage: '请帮忙做工业设计' })).toEqual([]);
+  expect(await resolveChatTurnSkills({ ...options, automaticMessage: '你好' })).toEqual([]);
+  setCanvasInstalledChatSkill('c', manual.id);
+  expect(await resolveChatTurnSkills({ ...options, canvasId: 'c' })).toEqual([manual]);
+  selectChatSkill('a', manual.id);
+  expect(await resolveChatTurnSkills(options)).toEqual([manual]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('keeps the built-in Rhino skill manual even with auto matching and a matching name', async () => {
+  setChatAutoMatchEnabled(true);
+  const options = { conversationId: 'a', canvasId: 'c', allowGithub: false, automaticMessage: '用 Rhino 产品建模与验收' };
+  const builtin = loadSelectableChatSkills().find(item => item.id === RHINO_MODELING_SKILL_ID)!;
+  expect(suggestChatSkill(options.automaticMessage, [builtin])).toBeUndefined();
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  expect(() => setCanvasInstalledChatSkill('c', builtin.id)).toThrow();
+  expect(() => saveChatSkill({ ...builtin, source: 'created' })).toThrow('内置');
+  selectChatSkill('a', builtin.id);
+  expect(await resolveChatTurnSkills(options)).toEqual([builtin]);
+  expect(await resolveChatTurnSkills({ ...options, useDshBridge: true })).toEqual([builtin]);
+  expect(loadChatSkills()).toEqual([]);
+  selectChatSkill('a', null);
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('leaves DROWM unselected even when automatic matching is enabled and protects its stored reference', async () => {
+  setChatAutoMatchEnabled(true);
+  const assistant = loadSelectableChatSkills().find(item => item.name.startsWith('DROWM'))!;
+  const options = { conversationId: 'a', allowGithub: false, automaticMessage: assistant.name, useDshBridge: true };
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  expect(() => saveChatSkill({ ...assistant, source: 'created' })).toThrow('内置');
+  selectChatSkill('a', assistant.id);
+  expect(await resolveChatTurnSkills(options)).toEqual([assistant]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('does not auto-load ambiguous, disabled, project, knowledge or GitHub skills', async () => {
+  const skill = createChatSkill('材料核验', '', '识别材料', ['材料模型']);
+  const options = { conversationId: 'a', allowGithub: true, automaticMessage: '请核对材料模型' };
+  setChatAutoMatchEnabled(true);
+  for (const extra of [{ disabled: true }, { sourceFile: 'project:SKILL.md' },
+    { knowledgeFiles: [{ id: 'a'.repeat(32), name: '资料.md', sizeBytes: 3, textBytes: 3 }] }]) {
+    saveChatSkill({ ...skill, ...extra });
+    expect(await resolveChatTurnSkills(options)).toEqual([]);
+  }
+  removeChatSkill(skill.id);
+  setGithubChatSkills([{ ...skill, source: 'github', github: { enabled: true, repository: 'owner/test', directory: 'a', version } }]);
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  setGithubChatSkills([]);
+  saveChatSkill(skill); saveChatSkill({ ...skill, id: 'other' });
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
+  expect(invoke).not.toHaveBeenCalled();
+});
 
 it('migrates the former single canvas attachment, appends uniquely, and leaves conversation selection independent', () => {
   const original = localSkill('原技能', 'Original instructions.');

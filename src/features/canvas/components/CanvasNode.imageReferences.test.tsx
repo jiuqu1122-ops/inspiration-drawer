@@ -5,7 +5,7 @@ import { startCanvasReferenceLongPressImpl } from '../controllers/canvasGenerati
 import { getCanvasAgentVisualReferencesForNodeInputsImpl, getCanvasAgentVisualReferencesImpl } from '../../appAgent/inspirationAgentActions';
 import { buildCanvasTextAgentUserContentImpl } from '../../chat/runtime/chatCanvasActions';
 import { CanvasGeneratorControls } from '../../../components/CanvasGeneratorControls';
-import { canvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
+import { canvasAiGroupedModelChoiceValue, canvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { CanvasNode } from './CanvasNode';
 import { buildCanvasNodeViewModel } from '../canvasNodeViewModel';
 import type { CanvasImageItem } from '../../canvasModel';
@@ -60,6 +60,31 @@ function findElement(element: ReactElement, matches: (element: ReactElement) => 
 const findButton = (element: ReactElement, label: string) => findElement(element, child => (
   child.type === 'button' && (child.props as Record<string, unknown>)['aria-label'] === label
 ));
+
+describe('image resolution controls', () => {
+  it.each([
+    ['1k', undefined, '2k'],
+    ['1k', '4k', '4k'],
+    ['8k', '4k', '8k'],
+  ] as const)('switches to Banana 3 from %s with default %s and persists %s', (saved, defaultResolution, resolution) => {
+    const state = scenario({ resolutions: ['1k', '8k'] });
+    state.target.ai!.resolution = saved;
+    const candidate = {
+      source: 'wallet' as const, provider: 'new-api' as const, model: 'vendor-model',
+      canonicalModelId: 'gemini-nano-banana-3',
+      modelCapabilities: { resolutions: ['4k', '2k', '8k'], defaultResolution },
+    };
+    const choice = canvasAiGroupedModelChoiceValue('wallet', candidate, [candidate]);
+    const persist = vi.fn();
+    Object.assign(state.scope, {
+      canvasAiUnifiedImageModelOptions: [{ value: choice, label: 'Nano Banana3' }],
+      updateCanvasAiGeneratorData: persist,
+    });
+    const controls = findElement(state.element(), child => child.type === CanvasGeneratorControls);
+    controls!.props.onModelChange(choice);
+    expect(persist).toHaveBeenCalledWith(state.target.id, expect.objectContaining({ resolution }));
+  });
+});
 
 describe('image output format controls', () => {
   it('offers GIF only for a public model that lists it and preserves an existing GIF selection', () => {
