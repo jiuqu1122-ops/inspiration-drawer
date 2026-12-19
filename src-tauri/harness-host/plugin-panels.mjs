@@ -32,6 +32,9 @@ const launchPath = '/drawer-plugin-launch';
 const catalogPath = '/drawer-plugin-catalog';
 const draftPath = '/drawer-plugin-chat-draft';
 const virtualImagesWorkspace = 'drawer-chat-image-recipes';
+// The settings card uses POST, but the connector's handlers in 1.0.0
+// would also mutate its profile on navigation or a subresource GET.
+const figmaWritePaths = new Set(['/api/figma/login/start', '/api/figma/refresh', '/api/figma/disconnect']);
 const ticketLifetime = 60_000;
 const randomToken = () => randomBytes(32).toString('base64url');
 const clientRows = clientPackages.map(name => ({ id: 'drawer-plugin-' + name, name: '@deepseek-ai/dsh-' + name }));
@@ -121,6 +124,12 @@ export function createPluginPanels(overlay) {
       if (!authenticated(request.headers)) {
         response.writeHead(401).end();
         return;
+      }
+      if (figmaWritePaths.has(url.pathname) || (url.pathname === '/api/figma/config' && request.method !== 'GET')) {
+        if (request.method !== 'POST' || request.headers.origin !== origin) {
+          response.writeHead(403).end();
+          return;
+        }
       }
       const cadAsset = cadAssets.get(url.pathname);
       if (cadAsset && request.method === 'GET') {

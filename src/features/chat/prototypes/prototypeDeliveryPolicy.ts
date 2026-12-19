@@ -1,3 +1,5 @@
+import type { ChatMessage } from '../model/chatTypes';
+
 export const PROTOTYPE_DELIVERY_RECOVERY = 'Prototype delivery continuation issued.';
 
 const htmlDelivery = { toolName: 'present', format: 'html' } as const;
@@ -24,8 +26,13 @@ function withoutFormatReferences(text: string) {
 }
 
 export function resolvePrototypeDelivery(text: string) {
-  const output = withoutFormatReferences(text);
+  const output = withoutFormatReferences(text).replace(/(?:figma|sketch)\s*(?:的\s*)?(?:(?:桌面版?|远程|本地|desktop|remote)\s*)?mcp\b/gi, 'MCP');
   if (discussionOnly.test(output) || nativeFigOnly.test(text)) return null;
+  // In “帮我接一下 Figma 的 MCP” Figma identifies the server. Do not
+  // demand a Sketch receipt or start a file-generation recovery turn.
+  if (/mcp/i.test(output) && /figma|sketch/i.test(output)
+    && !/设计稿|设计文件|原型|源文件|导出|\.sketch\b|\.fig\b|\b(?:prototype|export|design file|mockup)\b/i.test(output)
+    && !editableDesign.test(output) && !htmlOutput.test(output)) return null;
   const concise = output.trim().replace(/[。.!！]$/, '');
   if (!creation.test(output) && !/^(?:(?:交互式?|互动|UI|HTML)\s*原型|(?:interactive|clickable|ui|html) prototype)$/i.test(concise)) return null;
   const namesEditor = editor.test(output) && !/\b(?:pencil sketch|sketch (?:me |an? |of ))/i.test(output);
@@ -40,6 +47,28 @@ export function resolvePrototypeDelivery(text: string) {
 // retry. Never return true here for ordinary interactive HTML.
 export const requestsPrototypeArtifact = (text: string) => resolvePrototypeDelivery(text)?.format === 'sketch';
 export const requestsInteractivePrototype = (text: string) => interactiveBrief.test(text) && !/(?:不要|不需要|无需|没有)\s*交互|\b(?:static only|no interactions?)\b/i.test(text);
+
+export function requestsPrototypeImplementation(text: string) {
+  return creation.test(text) && requestsInteractivePrototype(text) && !discussionOnly.test(text)
+    && !/(?:先别|暂不|不要|不用|无需|只讲|仅分析|只讨论|不写).{0,12}(?:做|实现|编写|代码|文件|原型)|\b(?:don't|do not|no code|discussion only)\b/i.test(text)
+    && !editor.test(withoutFormatReferences(text));
+}
+
+// The user must explicitly continue an interrupted build. Reuse the original
+// conversation's workspace and brief, never reconstruct or replay tool arguments.
+export function interruptedPrototypeBrief(history: readonly ChatMessage[], last?: ChatMessage) {
+  if (last?.role !== 'assistant' || last.status !== 'error'
+    || !/^请求未完成[：:]\s*模型(?:达到了单轮输出长度上限|结束了本轮生成，没有提交可显示的答复或工具调用)/u.test(last.content)) return;
+  const end = history.findIndex(row => row.id === last.id);
+  for (let i = end - 1; i >= 0; i--) {
+    const row = history[i];
+    if (row.conversationId !== last.conversationId) return;
+    if (row.role === 'user' && row.content.trim() !== '继续') {
+      return requestsPrototypeImplementation(row.content) ? row.content : undefined;
+    }
+    if (row.role === 'assistant' && row.status !== 'error') return;
+  }
+}
 
 export const prototypeCapabilityInstruction = (toolNames: string[]) => {
   const rules: string[] = [];

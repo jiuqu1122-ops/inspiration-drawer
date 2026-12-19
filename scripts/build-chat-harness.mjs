@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { readCuaPayload } from './harness-cua-package.mjs';
 import { prepareHarnessPrimaryRuntime } from './build-harness-primary-runtime.mjs';
+import { buildKeyShotRuntime } from './build-keyshot-runtime.mjs';
 import { prepareHarnessCadRuntime } from './build-harness-cad-runtime.mjs';
 import { prepareHarnessMediaRuntime } from './build-harness-media-runtime.mjs';
 
@@ -135,6 +136,7 @@ async function buildHost() {
   await prepareHarnessPrimaryRuntime({ output: primaryOutput,
     cache: process.env.DSH_PRIMARY_RUNTIME_CACHE ?? join(target, 'primary-runtime-downloads') });
   await cp(join(primaryOutput, 'primary-runtime'), join(runtime, 'primary-runtime'), { recursive: true });
+  await buildKeyShotRuntime(runtime, process.env.DSH_PRIMARY_RUNTIME_CACHE ?? join(target, 'primary-runtime-downloads'));
   // A Python smoke test alone misses metadata rejected by the packaged DSH loader.
   execFileSync(join(runtime, 'node.exe'), ['--input-type=module', '-e',
     "import {resolvePrimaryRuntime} from '@deepseek-ai/dsh-tool-workspace-dependencies'; await resolvePrimaryRuntime(process.argv[1])",

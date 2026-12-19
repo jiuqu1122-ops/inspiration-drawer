@@ -29,6 +29,19 @@ const resolve = (resolution: string, aspectRatio: string) => resolveCanvasImageR
 });
 
 describe('canvas image request settings', () => {
+  it.each([
+    ['gemini-nano-banana-3', undefined, undefined, '2K'],
+    ['nano-banana-3', '1k', undefined, '2K'],
+    ['Nano Banana3', '', '1K', '2K'],
+    ['banana3', undefined, '4k', '4K'],
+    ['nano-banana-3', '8k', '4k', '8K'],
+  ] as const)('submits %s with saved %s and catalog default %s as %s', (model, resolution, defaultResolution, expected) => {
+    expect(resolveCanvasImageRequestSettings({
+      provider: 'new-api', model, resolution, aspectRatio: '16:9',
+      capabilities: { ...image2Capabilities, resolutions: ['4K', '2K', '8K'], defaultResolution },
+    }).resolution).toBe(expected);
+  });
+
   it('preserves explicit 8K only when the configured route offers it', () => {
     expect(() => resolve('8K', '16:9')).toThrow(/8K/);
     expect(resolveCanvasImageRequestSettings({

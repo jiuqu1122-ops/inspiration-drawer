@@ -45,6 +45,7 @@ test('refused, unconfirmed or uncertain focus never falls back or replays input'
   for (const mode of ['WINDOW_CHANGED', 'FOREGROUND_DENIED', 'FOREGROUND_REQUIRED', 'NATIVE_TIMEOUT', 'wrong-sibling', 'no-dispatch']) {
     const { reply, calls } = await run({ windowId, key: 'Enter' }, mode);
     assert.match(reply.error, new RegExp(['wrong-sibling', 'no-dispatch'].includes(mode) ? 'FOCUS_UNCONFIRMED' : mode));
+    if (mode === 'FOREGROUND_DENIED') assert.match(reply.error, /请勿重复抢占焦点.*手动切换/);
     assert.deepEqual(calls, [capabilities, getApp, focus]);
   }
 });

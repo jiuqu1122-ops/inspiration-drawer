@@ -1,3 +1,4 @@
+import { resolveEffectiveImageResolution } from './aiModelCapabilities';
 import type { CanvasAiCredentialSource, CanvasImageItem } from './canvasModel';
 import type { CanvasWorkflowTemplate } from './canvasTemplates';
 
@@ -346,8 +347,11 @@ const resolveServerImageResolution = (ai?: CanvasImageCreditInput | null) => {
     .map(normalizedResolution)
     .filter(Boolean)));
   const preferred = normalizedResolution(ai?.defaultResolution);
-  if (preferred && (supported.length === 0 || supported.includes(preferred))) return preferred;
-  if (supported.length === 1) return supported[0]!;
+  if (preferred && supported.length === 0) return preferred;
+  const effective = resolveEffectiveImageResolution({
+    resolutions: supported, defaultResolution: preferred,
+  }, requested, ai?.model);
+  if (effective) return effective;
   // Older workflow snapshots encode the selected resolution in the provider
   // model id (for example `Xais Nano Pro_2K`) and omit `ai.resolution`.
   // Recover only that explicit suffix; do not invent a default for an

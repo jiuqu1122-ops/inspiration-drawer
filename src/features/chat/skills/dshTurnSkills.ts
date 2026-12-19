@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { getCanvasInstalledChatSkills, getSelectedChatSkill, type ChatSkill } from './chatSkills';
+import { autoMatchChatSkill, getCanvasInstalledChatSkills, getSelectedChatSkill, isChatAutoMatchEnabled, loadChatSkills, type ChatSkill } from './chatSkills';
 import { hydrateGithubSkill } from './githubSkillClient';
 import { resolveSelectedDshSkill } from './dshSelectedSkill';
 
@@ -8,6 +8,7 @@ type TurnSkillOptions = {
   canvasId?: string;
   allowGithub: boolean;
   useDshBridge?: boolean;
+  automaticMessage?: string;
   signal?: AbortSignal;
 };
 
@@ -27,18 +28,22 @@ async function bridgeSkill(conversationId: string, skill: ChatSkill, number: num
     : skill;
 }
 
-export async function resolveChatTurnSkills({ conversationId, canvasId, allowGithub, useDshBridge, signal }: TurnSkillOptions) {
+export async function resolveChatTurnSkills({ conversationId, canvasId, allowGithub, useDshBridge, automaticMessage, signal }: TurnSkillOptions) {
   signal?.throwIfAborted();
   const selected = getSelectedChatSkill(conversationId);
   const native = !selected && useDshBridge ? await resolveSelectedDshSkill(conversationId) : undefined;
   signal?.throwIfAborted();
   if (native) return [native];
   const skills = selected ? [selected] : canvasId ? getCanvasInstalledChatSkills(canvasId) : [];
+  if (!skills.length && automaticMessage && isChatAutoMatchEnabled()) {
+    const automatic = autoMatchChatSkill(automaticMessage, loadChatSkills());
+    if (automatic) skills.push(automatic);
+  }
   const available = skills.filter(skill => allowGithub || skill.source !== 'github');
   return Promise.all(available.map(async (skill, index) => {
     const loaded = await hydrateGithubSkill(skill, signal);
     signal?.throwIfAborted();
-    if (!useDshBridge || loaded.sourceFile === 'project:SKILL.md') return loaded;
+    if (!useDshBridge || loaded.source === 'builtin' || loaded.sourceFile === 'project:SKILL.md') return loaded;
     return bridgeSkill(conversationId, loaded, index + 1, signal);
   }));
 }

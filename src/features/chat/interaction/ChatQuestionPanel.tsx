@@ -60,6 +60,7 @@ export function ChatQuestionPanel({ card, onAnswer, onCancel, onSkip }: Props) {
   }}>
     <div className="chat-prompt__header">
       <span id={id}><MessageCircleQuestion size={15} aria-hidden="true" />问题</span>
+      <small>请在 {new Date(card.expiresAt).toLocaleTimeString('zh-CN', { hour12: false })} 前回答，超时或切换会话会停止本轮。</small>
       <button className="chat-prompt__close" type="button" aria-label="关闭并取消" disabled={sending} onClick={cancel}><X size={16} /></button>
     </div>
     <div className="chat-question__body">

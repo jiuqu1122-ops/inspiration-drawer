@@ -2,6 +2,7 @@ import {
   getImageAspectRatioOptionsForResolution,
   normalizeCapabilityOption,
   normalizeImageAspectRatioOption,
+  resolveEffectiveImageResolution,
   type ResolvedImageModelCapabilities,
 } from '../aiModelCapabilities';
 import {
@@ -88,11 +89,12 @@ export const resolveCanvasImageRequestSettings = (options: {
     options.providerCandidates,
   );
   const resolution = options.capabilities.source === 'server'
-    ? normalizeCapabilityOption(
-      options.capabilities.resolutions,
-      options.resolution,
-      CANVAS_AI_DEFAULT_IMAGE_RESOLUTION,
-    )
+    ? resolveEffectiveImageResolution(options.capabilities, options.resolution, options.model)
+      ?? normalizeCapabilityOption(
+        options.capabilities.resolutions,
+        options.resolution,
+        CANVAS_AI_DEFAULT_IMAGE_RESOLUTION,
+      )
     : candidateResolutionValues.length > 0
       ? normalizeCanvasAiImageResolutionForCandidates(
         options.providerCandidates || [],

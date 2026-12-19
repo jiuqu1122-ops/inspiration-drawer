@@ -72,6 +72,25 @@ test('rejects substituted identities, missing permission and invalid snapshots',
   }
 });
 
+test('cleanup failures withhold content, retain the operation refusal and never retry observation or input', async () => {
+  const cleanup = await run('observe', {}, 'cleanup');
+  const timeout = await run('observe', {}, 'both-cleanups');
+  const denied = await run('observe', {}, 'cleanup', false);
+  const click = await run('click', { x: 3, y: 4 }, 'cleanup');
+  for (const reply of [cleanup, timeout, denied, click]) {
+    assert.match(reply.error, /NATIVE_CLEANUP/);
+    assert.doesNotMatch(reply.error, /private|SECRET|TITLE|SIBLING/);
+    assert.equal(reply.result, undefined);
+  }
+  assert.match(cleanup.error, /重新列出目标窗口/);
+  assert.match(timeout.error, /NATIVE_TIMEOUT/);
+  assert.deepEqual(timeout.calls, [caps, caps, get, state, ['disposeClient', {}], ['disposeRuntime', {}]]);
+  assert.match(denied.error, /APP_ACCESS_DENIED/);
+  assert.deepEqual(denied.calls, [caps, caps, get, ['disposeClient', {}]]);
+  assert.match(click.error, /不要自动重放/);
+  assert.equal(click.calls.filter(([method]) => method === 'click').length, 1);
+});
+
 test('refuses unsupported dispatch and invalid canonical IDs before opening native', async () => {
   for (const [op, args] of [['getState', {}], ['cua_run_code', {}], ['performAction', {}],
     ['list_windows', { appId: '  ' }], ['observe', { appId: '\\\\host\\app.exe' }], ['observe', { windowId: 123 }],

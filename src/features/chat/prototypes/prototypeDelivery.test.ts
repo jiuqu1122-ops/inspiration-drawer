@@ -11,10 +11,18 @@ import { routeChatToolCall } from '../tools/chatToolRouter';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { getChatFileCreationTurn } from '../runtime/chatFileCreationPolicy';
 import { saveChatHtmlArtifact } from '../html/saveChatHtmlArtifact';
+import { resolvePrototypeDelivery } from './prototypeDeliveryPolicy';
 const file={id:'file',name:'原型.sketch',path:'C:/generated/prototype.sketch',format:'sketch'};
 const call: ChatToolCall={id:'call',messageId:'m',toolName:'create_ui_prototype',status:'completed',argumentsJson:JSON.stringify({prototype:makePrototypeFixture()}),resultJson:JSON.stringify({files:[file]}),createdAt:1};
 beforeEach(()=>{vi.clearAllMocks();native.isTauri.mockReturnValue(true);native.save.mockResolvedValue('C:/user/prototype.sketch');});
 describe('real prototype delivery and conversation artifacts',()=>{
+  it('distinguishes connecting Figma MCP from requesting a design file', () => {
+    for (const text of ['帮我接一下figma 的mcp', '帮我安装 FigmaMCP', '帮我把 MCP 接入 Figma']) {
+      expect(resolvePrototypeDelivery(text)).toBeNull();
+    }
+    expect(resolvePrototypeDelivery('帮我使用 Figma MCP 导出交互 HTML 原型')?.format).toBe('html');
+    expect(resolvePrototypeDelivery('帮我用 Figma MCP 导出 .sketch 文件')?.format).toBe('sketch');
+  });
   it('preserves direct-import Sketch metadata and reconstructs the same source from persisted arguments',()=>{
     expect(getGeneratedFilesFromToolCall(call)[0]).toEqual(expect.objectContaining(file));
     const message:ChatMessage={id:'m',conversationId:'c',content:'已生成原型',role:'assistant',status:'completed',createdAt:1,attachments:[],toolCalls:[call]};

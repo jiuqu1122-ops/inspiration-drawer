@@ -40,13 +40,14 @@ describe('live clarification ownership', () => {
   });
   it.each([['仅保存回答', undefined], ['回答并继续', true]] as const)('%s binds the first choice to the live product card and verified answers', async (_label, choice) => {
     const h = make();
-    h.rpc.mockResolvedValueOnce(view());
+    const reply = view();
+    h.rpc.mockResolvedValueOnce(reply);
     await openChatQuestionTurn({
       calls: [{ id: 'provider-call', name: 'ask_user_question', arguments: JSON.stringify(args) }],
       conversationId: owner.conversationId, messageId: owner.messageId, productCallId: owner.callId,
       offered: true, interactions: h.c, scope: h.c.scopeFor(owner.conversationId), executor: vi.fn(), finish: h.finish,
     });
-    expect(h.card()).toEqual({ ...owner, ...args }); expect(h.finish).not.toHaveBeenCalled();
+    expect(h.card()).toEqual({ ...owner, ...args, expiresAt: reply.expiresAt }); expect(h.finish).not.toHaveBeenCalled();
     const receipt = deferred<unknown>(); h.rpc.mockReturnValueOnce(receipt.promise);
     await h.c.answer({ ...h.card() }, answers, true); // A reconstructed history card has no authority.
     const first = h.c.answer(h.card(), answers, choice);
@@ -72,6 +73,24 @@ describe('live clarification ownership', () => {
     expect(h.rpc.mock.calls[0][1].callId).toBe(card.callId);
     h.c.cancel(card);
     expect(h.finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'cancelled' }), expect.objectContaining({ id: card.callId }));
+  });
+  it('shows the renderer deadline when the host offers a longer lease', async () => {
+    vi.useFakeTimers();
+    const h = make();
+    h.rpc.mockResolvedValueOnce({ ...view(), expiresAt: Date.now() + 600_000 });
+    await h.open();
+    expect(h.card().expiresAt).toBe(Date.now() + 300_000);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(h.finish.mock.calls[0][0]).toMatchObject({ status: 'cancelled', reason: expect.stringContaining('等待回答超时') });
+  });
+  it('distinguishes opening the panel too late from waiting for an answer', async () => {
+    vi.useFakeTimers();
+    const h = make();
+    h.rpc.mockReturnValueOnce(deferred<unknown>().promise);
+    const opening = h.open();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await opening;
+    expect(h.finish.mock.calls[0][0]).toMatchObject({ status: 'cancelled', reason: expect.stringContaining('问题卡打开超时') });
   });
   it('revokes an opening request on navigation, closes a late host ticket, and does not resurrect it on return', async () => {
     const h = make(); const pending = deferred<unknown>(); const oldScope = h.c.scopeFor('one')!;

@@ -34,6 +34,20 @@ const SNAPSHOT_PREFIX = 'INSPIRATION_DOCUMENT_GEOMETRY_V1:';
 const snapshotProgram = readFile(new URL('./rhino-document-snapshot.py', import.meta.url), 'utf8');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const failure = (code, message, extra = {}) => ({ outcome: 'rejected', error: { code, message }, toolsNotDispatched: true, ...extra });
+// Only fixed probe diagnostics may cross the adapter boundary. The raw SDK
+// exception can contain router arguments, paths or the control script.
+class RhinoProbeError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const NUGET_UNAVAILABLE = 'RHINO_MCP_NUGET_UNAVAILABLE';
+// RhinoAI can return a successful MCP envelope containing a RhinoCode
+// initialization failure. Only classify responses from our fixed probes.
+function checkPythonProbe(raw) {
+  if (jsonBlocks(raw).some(({ payload }) => payload?.error === 'Failed'
+    && /can\s*not reach NuGet without internet access/i.test(String(payload.message)))) {
+    throw new RhinoProbeError(NUGET_UNAVAILABLE, 'Rhino could not initialize Python because NuGet was unavailable.');
+  }
+}
 const sameTarget = (a, b) => a && b && ['slotId', 'pid', 'port', 'processToken', 'documentId', 'owned', 'version'].every(key => a[key] === b[key]);
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 512
   && Array.from(value).every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127);
@@ -75,6 +89,7 @@ function payload(raw) {
   throw new Error('Official Rhino MCP returned an invalid result envelope.');
 }
 function identityFrom(raw) {
+  checkPythonProbe(raw);
   for (const value of jsonBlocks(raw)) {
     if (typeof value.stdout !== 'string') continue;
     for (const line of controlLines(value.stdout)) {
@@ -88,6 +103,7 @@ function identityFrom(raw) {
   throw new Error('The fixed Rhino identity probe did not confirm its document.');
 }
 function snapshotFrom(raw, documentId) {
+  checkPythonProbe(raw);
   for (const value of jsonBlocks(raw)) if (typeof value.stdout === 'string') for (const line of controlLines(value.stdout)) {
     if (!line.startsWith(SNAPSHOT_PREFIX)) continue;
     let snapshot;
@@ -174,7 +190,15 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
     const info = await lstat(path);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Invalid trusted Rhino MCP workspace.');
   }
-  const env = { ...getDefaultEnvironment(), ...(mode === 'draft' ? { RHINO_MCP_HOME: home } : {}) };
+  const env = getDefaultEnvironment();
+  if (mode === 'draft') {
+    env.RHINO_MCP_HOME = home;
+    env.DRAWER_RHINO_OFFICIAL_DRAFT = '1';
+    // Our Rhino 9 probes and modeling run against bundled RhinoCommon. Keep
+    // RhinoCode's optional NuGet restore out of this process's startup path.
+    // No global proxy changes, and never affect an artist's live session.
+    if (version === '9') env.RHINOCODE_BLOCK_INTERNET = '1';
+  }
   const launch = { command: routerPath, args: ['--default-version', version, '--startup-timeout', '120', '--tool-timeout', '600', ...(rhinoExePath ? ['--rhino-exe', `${version}=${rhinoExePath}`] : [])], cwd: workingDirectory, env, stderr: 'pipe', maxBufferSize: 64 * 1024 * 1024 };
   const transport = dependencies.transportFactory ? dependencies.transportFactory(launch) : new StdioClientTransport(launch);
   // Drain diagnostics without logging scripts, paths, credentials or raw errors.
@@ -235,11 +259,13 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
     check(signal);
     const listed = await listSlots(signal);
     const slot = listed.slots.find(item => item.slotId === target.slotId && item.pid === target.pid && item.port === target.port);
-    if (!slot || (target.version != null && slot.version !== target.version)) throw new Error('The pinned Rhino slot, process, version or endpoint changed.');
+    if (!slot || (target.version != null && slot.version !== target.version))
+      throw new RhinoProbeError('RHINO_MCP_ENDPOINT_CHANGED', 'The pinned Rhino slot, process, version or endpoint changed.');
     const result = await invoke('run_python', { script: IDENTITY_SCRIPT, slot: target.slotId }, signal);
     const identity = identityFrom(result);
     if (identity.pid !== target.pid || (target.processToken != null && identity.processToken !== target.processToken)
-      || (target.documentId != null && identity.documentId !== target.documentId)) throw new Error('The pinned Rhino document or process changed.');
+      || (target.documentId != null && identity.documentId !== target.documentId))
+      throw new RhinoProbeError('RHINO_MCP_DOCUMENT_CHANGED', 'The pinned Rhino document or process changed.');
     return { slot, identity, result };
   }
   async function workingFileAbsent() {
@@ -265,7 +291,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
     return { ...proof };
   }
   async function stabilizeBirth(proof, signal, expectedDocumentId) {
-    let previous, documentId = expectedDocumentId, processToken = proof.processToken;
+    let previous, documentId = expectedDocumentId, processToken = proof.processToken, nugetFailure;
     for (let attempt = 0; attempt < 6; attempt++) {
       check(signal);
       const rows = (await listSlots(signal)).slots.filter(item => item.pid === proof.pid && item.version === proof.version);
@@ -274,7 +300,9 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         try {
           const checked = await readIdentity({ ...row, ...(documentId ? { documentId } : {}), ...(processToken ? { processToken } : {}) }, signal);
           if (checked.identity.objectCount === 0) candidates.push({ target: { transport: 'official-mcp', slotId: row.slotId, pid: row.pid, port: row.port, processToken: checked.identity.processToken, documentId: checked.identity.documentId, version: row.version, owned: true }, ...checked });
-        } catch { /* Ignore candidates without a confirmed identity. */ }
+        } catch (error) {
+          if (error instanceof RhinoProbeError && error.code === NUGET_UNAVAILABLE) nugetFailure = error;
+        }
       }
       if (candidates.length && new Set(candidates.map(item => item.identity.documentId)).size === 1) {
         const selected = candidates.find(item => item.target.slotId === proof.originalSlotId) ?? candidates[0];
@@ -285,8 +313,14 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         if (key === previous) return selected;
         previous = key;
       } else previous = undefined;
-      if (attempt < 5) await new Promise(resolve => setTimeout(resolve, options.bootstrapDelayMs ?? 350));
+      // Older panel plug-ins run _MCPStart on first idle, after _MCPSpawn
+      // succeeds. Allow the listener to settle before granting a draft.
+      // A moved port must pass both probes again with the SAME process and
+      // document. Never re-route an already granted write.
+      const pause = previous && version === '9' ? 1600 : 350;
+      if (attempt < 5) await new Promise(resolve => setTimeout(resolve, options.bootstrapDelayMs ?? pause));
     }
+    if (nugetFailure) throw nugetFailure;
     throw new Error('The newly spawned empty document did not reach a stable same-process endpoint.');
   }
   // Native either reconciles a rejected empty save, or holds the verified
@@ -375,8 +409,12 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       let target, result, birthProof;
       try {
         result = await invoke('spawn_slot', { version }, signal);
-        const prelaunch = jsonBlocks(result).find(value => value.error?.code === 'rhino_not_installed')?.error;
-        if (prelaunch) return reject('RHINO_MCP_RHINO_NOT_INSTALLED', String(prelaunch.message || 'The requested Rhino installation could not be located.').slice(0, 4000), { operationId, ...boundedResult(result) });
+        const problem = jsonBlocks(result).find(value => value.error?.code)?.error;
+        if (problem?.code === 'rhino_not_installed') return reject('RHINO_MCP_RHINO_NOT_INSTALLED', 'The requested Rhino installation could not be located.', { operationId, ...boundedResult(result) });
+        // An official startup timeout can leave a launched process. Never turn
+        // that into permission to spawn again, including after cancellation.
+        if (problem) return { ...markUnknown(operationId, undefined, result),
+          spawnFailure: problem.code === 'startup_timeout' ? 'startup_timeout' : 'launch_unconfirmed' };
         const child = payload(result);
         if (!child || !validId(child.slotId) || !integer(child.pid) || !integer(child.port) || child.port > 65535 || child.adopted !== false || child.version !== version
           || before.some(item => item.pid === child.pid)) return markUnknown(operationId, undefined, result);
@@ -389,7 +427,9 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         births.set(target.pid, { ...birthProof, pregrant: false });
         bindings.set(target.slotId, target);
         return completed({ operationId, target, identity: checked.identity, birthProof: { ...birthProof, pregrant: false }, ...boundedResult(result) });
-      } catch { return { ...markUnknown(operationId, target, result), ...(birthProof ? { birthProof } : {}) }; }
+      } catch (error) { return { ...markUnknown(operationId, target, result), ...(birthProof ? { birthProof } : {}),
+        spawnFailure: error instanceof RhinoProbeError && error.code === NUGET_UNAVAILABLE ? 'nuget_unavailable'
+          : birthProof ? 'identity_unconfirmed' : 'launch_unconfirmed' }; }
     });
   }
   async function call({ operationId, target, name, args = {} }, signal) {
@@ -414,7 +454,10 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
           && cleanEmptyDraft(beforeIdentity, beforeSnapshot);
         noWorkingFile = emptyCandidate && await workingFileAbsent();
         signal?.throwIfAborted();
-      } catch { return reject('RHINO_MCP_BASELINE_INSPECTION_FAILED', 'The target identity or baseline geometry inspection was not confirmed. The requested tool was not dispatched.', { operationId, target }); }
+      } catch (error) {
+        if (error instanceof RhinoProbeError) return reject(error.code, error.message, { operationId, target });
+        return reject('RHINO_MCP_BASELINE_INSPECTION_FAILED', 'The target identity or baseline geometry inspection was not confirmed. The requested tool was not dispatched.', { operationId, target });
+      }
       let result;
       try {
         if (!readOnly) documentWrites++;
@@ -576,8 +619,15 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
     const work = api[action](...args);
     entry.active.add(work);
     try { return reply(await work); } finally { entry.active.delete(work); }
-  } catch {
+  } catch (error) {
     // No raw exception/argv/environment/script content crosses the pipe.
+    if (action === 'bindTarget' || action === 'spawnDraft') {
+      if (context.signal?.aborted) return reply(failure('RHINO_MCP_PREPARATION_CANCELLED', 'Rhino preparation was cancelled.'));
+      // spawnDraft handles every exception after invoking spawn_slot as unknown.
+      if (action === 'spawnDraft') return reply(failure('RHINO_MCP_SLOT_LIST_FAILED', 'Could not list Rhino instances before launch.'));
+      if (error instanceof RhinoProbeError) return reply(failure(error.code, error.message));
+      return reply(failure('RHINO_MCP_IDENTITY_UNAVAILABLE', 'Could not verify the original Rhino instance and document.'));
+    }
     return reply(failure('RHINO_MCP_OPERATION_REJECTED', 'The Rhino operation could not pass connection, identity or cancellation checks. No target tool was dispatched.'));
   }
 }

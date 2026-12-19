@@ -3,3 +3,5 @@ scripts/primary-runtime/** text=auto eol=lf
 scripts/cad-runtime/** text=auto eol=lf
 scripts/media-runtime/** text=auto eol=lf
 scripts/harness-cua-window-focus.patch text eol=lf
+# The bundled knowledge file is addressed by its original content hash.
+src/features/chat/skills/builtin/drowm/prompts.md text eol=lf

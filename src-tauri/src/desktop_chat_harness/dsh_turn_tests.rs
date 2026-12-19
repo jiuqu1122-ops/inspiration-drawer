@@ -1449,6 +1449,12 @@ fn bounds_and_receipt_validation_apply_before_product_tool_dispatch() {
     let mut truncated = receipt(ROOT, &[]);
     truncated.finish_reason = Some("length".into());
     assert!(check(&truncated).unwrap_err().contains("输出长度上限"));
+    let mut refused = receipt(ROOT, &[]);
+    refused.content.clear();
+    refused.finish_reason = Some("refusal".into());
+    assert_eq!(check(&refused).unwrap_err(), "模型服务拒绝了本轮请求，本批工具没有执行。");
+    refused.finish_reason = Some("content_filter".into());
+    assert!(check(&refused).unwrap_err().contains("过滤"));
     let mut no_final = receipt(ROOT, &[]);
     no_final.content = "\u{200b}".into();
     assert!(check(&no_final).is_err());

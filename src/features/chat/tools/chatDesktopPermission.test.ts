@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { invoke } from '@tauri-apps/api/core';
-import type { WorkspacePermission } from '../runtime/chatWorkspace';
+import { defaultWorkspacePreferences, workspaceInstructions, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { routeChatToolCall } from './chatToolRouter';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), Channel: class {} }));
@@ -17,6 +17,30 @@ beforeEach(() => {
 });
 
 describe('会话桌面权限', () => {
+  it('only avoids duplicate routine permission questions for active full chat, preserving explicit sensitive confirmations', () => {
+    const full = workspaceInstructions(defaultWorkspacePreferences, 'full');
+    expect(full).toContain('无需再次询问相同权限');
+    expect(full).toContain('危险或不可逆操作需单独确认');
+    expect(full).toContain('OAuth 和第三方授权由用户完成');
+    for (const scope of ['workspace', 'read_only'] as const)
+      expect(workspaceInstructions(defaultWorkspacePreferences, scope)).not.toContain('无需再次询问');
+    expect(workspaceInstructions({ ...defaultWorkspacePreferences, planning: true }, 'full')).not.toContain('无需再次询问');
+  });
+  it('allows a requested main-chat command without dialog, never through model permission fields or other scopes', async () => {
+    const args = { operation: 'run_command', command: 'Get-Location' };
+    const request = { name: 'local_computer', args, executor: vi.fn(), approvalMode: 'ask' as const,
+      context: { ...context, conversationId: 'chat-conversation-example', userText: '检查本机当前目录' }, workspacePermission: 'full' as const };
+    expect((await routeChatToolCall(request)).requiresApproval).toBe(false);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_harness_local_tool', {
+      conversationId: request.context.conversationId, requestId: context.toolCallId, tool: request.name, args,
+    });
+    for (const workspacePermission of ['workspace', 'read_only'] as const)
+      await expect(routeChatToolCall({ ...request, workspacePermission, args: { ...args, permission: 'full' } })).rejects.toThrow('完全权限');
+    await expect(routeChatToolCall({ ...request, context: { ...context, conversationId: 'canvas-chat-conversation-example' } })).rejects.toThrow('主聊天');
+    await expect(routeChatToolCall({ ...request, args: { ...args, sandboxMode: 'danger-full-access' } })).rejects.toThrow('仅接受');
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
+  });
   it.each(['list_windows', 'observe'])('完全权限直接执行只读 %s', async operation => {
     expect((await route(operation, 'full')).requiresApproval).toBe(false);
     expect(invoke).toHaveBeenCalledOnce();

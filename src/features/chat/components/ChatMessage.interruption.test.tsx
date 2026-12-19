@@ -16,6 +16,37 @@ const receipt = (toolName: string, result: unknown): Message['toolCalls'][number
 const render = (message: Message) => renderToStaticMarkup(<ChatMessage message={message} />);
 
 describe('interrupted chat reply presentation', () => {
+  it('preserves project progress and distinguishes a rejected last round from previous calls', () => {
+    const message = errorReply('请求未完成：模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。\n最后完成的步骤是“运行文件制作命令”。\n中断前的进度说明（未核实）\n已找到依赖。', {
+      usage: { settledCredits: '405.14755', raw: { completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } },
+      toolCalls: [receipt('run_command', {}), { ...receipt('read', {}), status: 'error' }],
+    });
+    const html = render(message);
+    expect(html).toContain('8,192 个输出 Token 全部用于推理');
+    expect(html).toContain('此前已完成 1 次工具调用');
+    expect(html).toContain('已结算 405.14755 积分');
+    expect(html).toContain('已找到依赖');
+    expect(html).not.toContain('本地工具未执行');
+  });
+
+  it('distinguishes a specific refusal from a silent response', () => {
+    expect(render(errorReply('请求未完成：模型服务拒绝了本轮请求，本批工具没有执行。'))).toContain('模型服务拒绝了本轮请求');
+  });
+  it('explains a settled all-reasoning limit and does not infer reasoning from an empty answer', () => {
+    const limit = '请求未完成：模型达到了单轮输出长度上限，回复不完整，本批工具没有执行。';
+    const usage = { settledCredits: '47.24935', raw: { completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } };
+    const html = render(errorReply(limit, { usage }));
+    expect(html).toContain('8,192 个输出 Token 全部用于推理');
+    expect(html).toContain('已结算 47.24935 积分');
+    expect(html).toContain('重新生成会发起新请求');
+    expect(render(errorReply(limit))).not.toContain('全部用于推理');
+    const empty = render(errorReply('请求未完成：模型结束了本轮生成，没有提交可显示的答复或工具调用。', {
+      usage: { settledCredits: '3.5872', raw: { completion_tokens: 182 } },
+    }));
+    expect(empty).toContain('模型没有返回正文或工具调用');
+    expect(empty).not.toContain('全部用于推理');
+  });
+
   it('puts partial text and delivered artifacts before the diagnostic and keeps stage commentary only in the trace', () => {
     const message = errorReply('已整理出三种材质。\n\n' + timeout, {
       thinkingSteps: [{ id: 'progress', type: 'progress', status: 'completed', title: '进展', detail: '我来整理材质。' }],

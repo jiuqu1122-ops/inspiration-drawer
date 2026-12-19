@@ -10,7 +10,7 @@ import * as Dependencies from '@deepseek-ai/dsh-tool-workspace-dependencies';
 import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox';
 import Subprocess from '@deepseek-ai/dsh-subprocess-local';
 import Sandbox from '@deepseek-ai/dsh-sandbox-local';
-import { SandboxPwshExecutor } from '@deepseek-ai/dsh-pwsh-sandbox';
+import BackgroundPwshExecutor from './features/background-pwsh.mjs';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
@@ -88,7 +88,7 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
       readLimit: 200, readMaxLineLength: 2000, readMaxBytes: 32000, readStreamMinSize: 1024 * 1024 });
     await ctx.plugin(Subprocess);
     await ctx.plugin(Sandbox);
-    await ctx.plugin(SandboxPwshExecutor, { cwd: workspace, timeoutMs: 45_000, maxTimeoutMs: 600_000,
+    await ctx.plugin(BackgroundPwshExecutor, { cwd: workspace, timeoutMs: 45_000, maxTimeoutMs: 600_000,
       maxOutputBytes: 32_000, maxSpillBytes: 32_000 });
     await ctx.plugin(ShellEnv, { dshHome: join(dirname(workspace), 'authoring-home') });
     await ctx.plugin(LocalJobRegistry, { retainBytes: 32_000, settledRetainBytes: 16_000 });

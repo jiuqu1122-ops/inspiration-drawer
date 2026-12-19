@@ -1,7 +1,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useWorkbenchPluginCatalog } from './WorkbenchPluginWorkspace';
+import { usePluginSurfaceSelection, useWorkbenchPluginCatalog } from './WorkbenchPluginWorkspace';
 
 const h = vi.hoisted(() => ({ invoke: vi.fn(), open: () => Promise.resolve<unknown>({ opened: true }), catalog: () => Promise.resolve<unknown>(null) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke, isTauri: () => true }));
@@ -38,6 +38,38 @@ afterEach(async () => {
   vi.useRealTimers(); vi.unstubAllGlobals();
 });
 const mount = async () => { await act(async () => { root!.render(createElement(Probe)); }); await advance(0); };
+
+describe('native settings selection', () => {
+  const id = 'dsh-settings:figma-mcp';
+  const closed = vi.fn();
+  function Selection({ wanted, selected }: { wanted: string; selected: string | null }) {
+    usePluginSurfaceSelection(wanted, selected, closed);
+    return null;
+  }
+  const update = async (wanted: string, selected: string | null) => {
+    await act(async () => { root!.render(createElement(Selection, { wanted, selected })); });
+  };
+  beforeEach(() => { closed.mockReset(); });
+
+  it('selects the exact settings id once, then honors the confirmed guest close', async () => {
+    await update(id, null);
+    expect(closed).not.toHaveBeenCalled();
+    expect(h.invoke).toHaveBeenCalledWith('workbench_plugin_surface', { request: { operation: 'select', id } });
+    await update(id, id);
+    await update(id, null);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not treat a normal panel change or another section opening as a close', async () => {
+    await update(id, id);
+    await update('dsh-settings:second', null);
+    await update('images', 'images');
+    await update('images', null);
+    expect(closed).not.toHaveBeenCalled();
+    expect(h.invoke.mock.calls.map(([, args]) => args.request.id)).toEqual(['dsh-settings:second', 'images']);
+  });
+});
 
 describe('native plugin catalog loading boundaries', () => {
   it('shows a startup timeout but keeps retry behind the actual Native open and close', async () => {

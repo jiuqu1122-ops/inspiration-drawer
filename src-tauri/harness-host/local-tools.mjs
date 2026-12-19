@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis';
 import FsSandbox from '@deepseek-ai/dsh-fs-sandbox';
-import PwshSandbox from '@deepseek-ai/dsh-pwsh-sandbox';
+import BackgroundPwshExecutor from './features/background-pwsh.mjs';
 import SandboxLocal from '@deepseek-ai/dsh-sandbox-local';
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
@@ -44,7 +44,7 @@ async function project({ root, sandboxMode, args }) {
     const workdir = creating ? cwd : await realpath(target.targetKey);
     await ctx.plugin(SubprocessLocal);
     await ctx.plugin(SandboxLocal);
-    await ctx.plugin(PwshSandbox, { cwd });
+    await ctx.plugin(BackgroundPwshExecutor, { cwd });
     const execute = async (command, timeoutMs) => {
       const execution = await ctx.shell.execute(ctx.shell.resolve({ command, workdir, timeoutMs, onExpiry: 'kill', signal }));
       const result = await execution.result();
@@ -251,10 +251,21 @@ async function readComputer({ operation, appId, windowId, elementId, offset = 0,
   return { appId, windowId: win.windowId, elementId, actions };
 }
 
+// DSH aggregates native request and teardown errors. Retain their codes only:
+// native messages can contain application data, screenshots or helper paths.
+function nativeCodes(error) {
+  const errors = error instanceof AggregateError ? error.errors : [error];
+  return [...new Set(errors.slice(0, 8).map(e => e?.code).filter(code =>
+    typeof code === 'string' && /^[A-Z][A-Z_]{1,48}$/.test(code)))];
+}
+
 function publicReadError(error) {
   if (error instanceof ReadRefusal) return error;
-  const code = typeof error?.code === 'string' && /^[A-Z][A-Z_]{1,48}$/.test(error.code) ? error.code : 'NATIVE_PROTOCOL';
-  return new Error(`${code}: 无法完成指定的桌面检查；没有返回窗口内容。`);
+  const codes = nativeCodes(error);
+  const detail = codes.includes('NATIVE_CLEANUP')
+    ? '桌面助手未确认清理完成，未返回窗口内容。请重新列出目标窗口后再检查。'
+    : '无法完成指定的桌面检查；没有返回窗口内容。';
+  return Object.assign(new ReadRefusal(`${codes.join(' / ') || 'NATIVE_PROTOCOL'}: ${detail}`), { codes });
 }
 
 async function computer({ type, tool, args }) {
@@ -282,6 +293,7 @@ async function computer({ type, tool, args }) {
     if (method === 'getApp') await authorizeApp(result);
     return result;
   };
+  let failure;
   try {
     if (read || op === 'click') {
       const result = await readComputer(args, call).catch(error => { throw publicReadError(error); });
@@ -297,7 +309,10 @@ async function computer({ type, tool, args }) {
     if (running !== true || typeof appHandle !== 'string' || !appHandle) throw new Error('请先手动打开指定应用');
     const target = { appHandle, windowId: args.windowId };
     if (focus) {
-      const result = await call('activateWindow', target);
+      const result = await call('activateWindow', target).catch(error => {
+        if (error?.code !== 'FOREGROUND_DENIED') throw error;
+        throw new ReadRefusal('FOREGROUND_DENIED: Windows 未允许切换前台窗口。请勿重复抢占焦点。可在授权范围内读取后台窗口，输入前请用户手动切换。');
+      });
       if (result?.dispatched !== true || result.windowId !== target.windowId) {
         throw new Error('FOCUS_UNCONFIRMED: 无法确认指定窗口已在前台；请重新观察，不要重放操作');
       }
@@ -306,10 +321,23 @@ async function computer({ type, tool, args }) {
     if (args.operation === 'type') return await call('typeText', { ...target, text: args.text });
     if (args.operation === 'press_key') return await call('pressKey', { ...target, key: args.key, modifiers: args.modifiers || [] });
     throw new Error('未知的电脑操作');
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    const cleanup = client.dispose().finally(() => native.dispose());
-    if (read) await cleanup.catch(error => { throw publicReadError(error); });
-    else await cleanup;
+    // Always close the channel before the helper. A rejected dispose must
+    // withhold the result without replacing a refusal or timeout with cleanup.
+    const cleanup = [];
+    for (const resource of [client, native]) {
+      try { await resource.dispose(); } catch (error) { cleanup.push(error); }
+    }
+    if (cleanup.length) {
+      const priorCodes = failure instanceof ReadRefusal ? failure.codes ?? [] : nativeCodes(failure);
+      const codes = new Set([...priorCodes, 'NATIVE_CLEANUP', ...cleanup.flatMap(nativeCodes)]);
+      const prior = failure instanceof ReadRefusal && !failure.codes ? failure.message + ' ' : '';
+      const advice = read ? '未返回窗口内容。请重新列出目标窗口后再检查。' : '请核对实际窗口状态，不要自动重放操作。';
+      throw new Error(`${prior}${[...codes].join(' / ')}: 桌面助手未确认清理完成。${advice}`);
+    }
   }
 }
 

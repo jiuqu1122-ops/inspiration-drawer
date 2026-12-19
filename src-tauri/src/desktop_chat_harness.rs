@@ -127,35 +127,23 @@ pub enum HarnessPermission {
     Full,
 }
 
-fn permission_bindings(app: &AppHandle) -> Result<HashMap<String, HarnessPermission>, String> {
-    match fs::read(crate::get_user_data_dir(app).join("chat-harness-permissions.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(error) => Err(error.to_string()),
-    }
-}
+#[path = "desktop_chat_harness/permission_store.rs"]
+mod permission_store;
 
 // Native callers read the current mode. Renderer writes go through the
 // asynchronous authoring_scope command so old jobs drain before a change.
 pub fn desktop_harness_permission(
     window: WebviewWindow,
     app: AppHandle,
-    state: State<'_, AgentRuntimeState>,
+    _state: State<'_, AgentRuntimeState>,
     conversation_id: String,
     permission: Option<HarnessPermission>,
 ) -> Result<HarnessPermission, String> {
     validate_session(&window, &conversation_id)?;
-    let _lock = state.harness_project_lock.lock().map_err(|_| "无法读取工作区权限")?;
-    let mut bindings = permission_bindings(&app)?;
-    if let Some(permission) = permission {
-        bindings.insert(conversation_id.clone(), permission);
-        let file = crate::get_user_data_dir(&app).join("chat-harness-permissions.json");
-        let pending = file.with_extension("pending");
-        fs::write(&pending, serde_json::to_vec(&bindings).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        fs::rename(pending, file).map_err(|error| error.to_string())?;
-    }
-    Ok(bindings.get(&conversation_id).copied().unwrap_or_default())
+    // authoring_scope serializes permission changes per conversation. Readers
+    // only see complete records, including while another conversation is busy.
+    let root = crate::get_user_data_dir(&app);
+    permission_store::access(&root, &conversation_id, permission)
 }
 
 fn allows_local_operation(permission: HarnessPermission, tool: &str, operation: &str) -> bool {
@@ -333,6 +321,11 @@ pub async fn desktop_harness_local_tool(
     args: Value,
 ) -> Result<Value, String> {
     validate_session(&window, &conversation_id)?;
+    let desktop_scope = if tool == "desktop_control" {
+        let gate = authoring_scope::gate(&state, &conversation_id)?;
+        let generation = *gate.read().await;
+        Some((gate, generation))
+    } else { None };
     let permission = desktop_harness_permission(window.clone(), app.clone(), state.clone(), conversation_id.clone(), None)?;
     let operation = args.get("operation").and_then(Value::as_str).unwrap_or_default();
     if !allows_local_operation(permission, &tool, operation) {
@@ -346,7 +339,10 @@ pub async fn desktop_harness_local_tool(
     let runtime = if system && shell_args.is_none() { None } else {
         Some(runtime_path(&app).ok_or("DeepSeek Harness 运行组件不可用")?)
     };
-    let access_channel = on_app_access.map(|id| id.channel_on(window.as_ref().clone()));
+    let desktop_access = desktop_scope.map(|(gate, generation)| DesktopAccess {
+        conversation: &conversation_id, permission, gate, generation,
+        channel: on_app_access.map(|id| id.channel_on(window.as_ref().clone())),
+    });
     let root = match tool.as_str() {
         "local_project" => Some(execution_directory(window, app.clone(), state.clone(), conversation_id.clone(), permission)?),
         "local_computer" if shell_args.is_some() => Some(app.path().home_dir().map_err(|error| error.to_string())?),
@@ -385,7 +381,7 @@ pub async fn desktop_harness_local_tool(
         } else {
             json!({"type":"start", "tool":tool, "root":root, "sandboxMode":sandbox_mode, "args":args})
         };
-        dispatch_local(runtime, frame, cancelled, &state, &conversation_id, access_channel.as_ref(), scratch.as_ref().map(|scratch|scratch.path())).await
+        dispatch_local(runtime, frame, cancelled, &state, desktop_access, scratch.as_ref().map(|scratch|scratch.path())).await
     } else {
         #[cfg(windows)]
         { tokio::task::spawn_blocking(move || local_computer::execute(args, cancelled))
@@ -428,33 +424,58 @@ impl Drop for AppAccessPrompt<'_> {
     }
 }
 
+struct DesktopAccess<'a> {
+    conversation: &'a str,
+    permission: HarnessPermission,
+    gate: Arc<tokio::sync::RwLock<u64>>,
+    generation: u64,
+    channel: Option<tauri::ipc::Channel<Value>>,
+}
+
+impl DesktopAccess<'_> {
+    async fn current(&self) -> Result<tokio::sync::RwLockReadGuard<'_, u64>, String> {
+        let guard = self.gate.read().await;
+        if *guard != self.generation { return Err("会话权限或工作区已更改，本次窗口访问已取消。".into()); }
+        Ok(guard)
+    }
+
+    fn full_chat(&self) -> bool {
+        self.permission == HarnessPermission::Full && ["chat-conversation-", "canvas-chat-conversation-"]
+            .iter().any(|prefix| self.conversation.strip_prefix(*prefix).is_some_and(|id| !id.trim().is_empty()))
+    }
+}
+
 async fn authorize_desktop_application(
-    channel: Option<&tauri::ipc::Channel<Value>>,
+    access: &DesktopAccess<'_>,
     state: &AgentRuntimeState,
-    conversation_id: &str,
     requested: &Value,
-    window_discovery_only: bool,
+    list_windows: bool,
 ) -> Result<(Option<String>, bool), String> {
     let id = requested["id"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("窗口助手返回的应用身份无效")?;
     let name = requested["name"].as_str().filter(|name| !name.is_empty()).ok_or("应用名称无效")?;
     let name: String = name.chars().filter(|ch| !ch.is_control()).take(240).collect();
+    if name.trim().is_empty() { return Err("应用名称无效".into()); }
     let path: String = requested["executablePath"].as_str().unwrap_or_default().chars()
         .filter(|ch| !ch.is_control()).take(1024).collect();
-    let key = (conversation_id.to_owned(), id.to_owned());
+    let key = (access.conversation.to_owned(), id.to_owned());
     let mut grants = state.harness_application_grants.lock().await;
+    drop(access.current().await?);
     let allowed = if let Some(allowed) = grants.get(&key) {
         *allowed
-    } else if window_discovery_only {
-        return Ok((Some(id.to_owned()), true));
+    } else if access.full_chat() {
+        // The worker binds this single reply to the verified running app. Never
+        // cache an implicit grant: a downgrade must restore the normal prompt.
+        return Ok((Some(id.to_owned()), list_windows));
     } else {
         let (send, reply) = oneshot::channel();
         let prompt = AppAccessPrompt { challenge: format!("{:032x}", rand::random::<u128>()),
-            channel: channel.ok_or("请从主聊天窗口确认应用访问")?, state };
+            channel: access.channel.as_ref().ok_or("请从主聊天窗口确认应用访问")?, state };
         state.harness_access_replies.lock().map_err(|_| "无法记录授权请求")?.insert(prompt.challenge.clone(), send);
         prompt.channel.send(json!({"challenge":prompt.challenge, "name":name, "path":path})).map_err(|_| "无法显示应用访问确认")?;
         let allowed = timeout(Duration::from_secs(300), reply).await
             .map_err(|_| "应用访问确认超时")?.map_err(|_| "应用访问确认已关闭")?;
+        let _current = access.current().await?;
         grants.insert(key, allowed);
         allowed
     };
@@ -466,12 +487,10 @@ async fn dispatch_local(
     frame: Value,
     mut cancelled: watch::Receiver<bool>,
     state: &AgentRuntimeState,
-    conversation_id: &str,
-    access_channel: Option<&tauri::ipc::Channel<Value>>,
+    desktop_access: Option<DesktopAccess<'_>>,
     scratch: Option<&Path>,
 ) -> Result<Value, String> {
-    let window_discovery_only = frame["tool"] == "desktop_control" && frame["args"]["operation"] == "list_windows"
-        && frame["sandboxMode"] == "danger-full-access";
+    let list_windows = frame["args"]["operation"] == "list_windows";
     let mut command = worker_command(&runtime);
     command.arg(runtime.join("local-tools.mjs"));
     if let Some(scratch) = scratch {
@@ -492,8 +511,11 @@ async fn dispatch_local(
         let reply = recv(&mut output, deadline).await.map_err(native_execution_unknown)?;
         if desktop {
             if let Some(request) = reply.get("applicationAccess") {
-                let (allowed, ids_only) = authorize_desktop_application(access_channel, state, conversation_id, request, window_discovery_only).await?;
+                let access = desktop_access.as_ref().ok_or("未取得当前会话的桌面权限")?;
+                let (allowed, ids_only) = authorize_desktop_application(access, state, request, list_windows).await?;
+                let current = access.current().await?;
                 send(&mut input, json!({"type":"application_access","allowedId":allowed})).await.map_err(native_execution_unknown)?;
+                drop(current);
                 let mut response = recv(&mut output, deadline).await.map_err(native_execution_unknown)?;
                 if ids_only {
                     if let Some(result) = response.get_mut("result") {
@@ -745,6 +767,48 @@ fn serve_plugin_page(
 
 const PLUGIN_SURFACE: &str = "drawer-harness-plugin-surface";
 
+// The plugin guest never gains desktop navigation or opener access. This one
+// browser handoff must match the Figma plugin's PKCE flow, including callback.
+#[cfg(any(windows, test))]
+fn is_figma_plugin_login(url: &tauri::Url) -> bool {
+    if url.as_str().len() > 2048
+        || url.origin().ascii_serialization() != "https://www.figma.com"
+        || !url.username().is_empty() || url.password().is_some()
+        || url.path() != "/oauth/mcp" || url.fragment().is_some()
+    {
+        return false;
+    }
+    let pairs = url.query_pairs().collect::<Vec<_>>();
+    let query = |name: &str| pairs.iter().find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_ref()).unwrap_or("");
+    let base64url = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    let Ok(callback) = tauri::Url::parse(query("redirect_uri")) else { return false };
+    let Some(port) = callback.port().filter(|port| *port >= 1024) else { return false };
+    pairs.len() == 7 && query("redirect_uri") == format!("http://127.0.0.1:{port}/callback")
+        && query("response_type") == "code" && query("scope") == "mcp:connect"
+        && query("code_challenge_method") == "S256"
+        && (1..=256).contains(&query("client_id").len()) && base64url(query("client_id"))
+        && query("state").len() == 22 && base64url(query("state"))
+        && query("code_challenge").len() == 43 && base64url(query("code_challenge"))
+}
+
+#[test]
+fn plugin_oauth_restricts_origin_scope_and_loopback_callback() {
+    let login = format!("https://www.figma.com/oauth/mcp?response_type=code&client_id=figma_123&redirect_uri=http%3A%2F%2F127.0.0.1%3A51976%2Fcallback&scope=mcp%3Aconnect&state={}&code_challenge={}&code_challenge_method=S256", "a".repeat(22), "b".repeat(43));
+    let check = |s: &str| is_figma_plugin_login(&tauri::Url::parse(s).unwrap());
+    assert!(check(&login));
+    for (old, new) in [
+        ("www.figma.com", "www.figma.com.example.org"), ("127.0.0.1", "example.org"),
+        ("51976", "80"), ("www.figma.com", "x@www.figma.com"), ("https:", "http:"),
+        ("/oauth/mcp", "/oauth"), ("mcp%3Aconnect", "file_read"), ("S256", "plain"),
+        ("state=", "state=x"), ("client_id=", "redirect_uri="),
+    ] {
+        assert!(!check(&login.replace(old, new)));
+    }
+    assert!(!check(&format!("{login}&state=other")));
+    assert!(!check(&format!("{login}#extra")));
+}
+
 #[cfg(windows)]
 async fn open_plugin_surface(app: &AppHandle, source: &str) -> Result<(), String> {
     let url = tauri::Url::parse(source).map_err(|_| "插件界面地址无效")?;
@@ -761,6 +825,8 @@ async fn open_plugin_surface(app: &AppHandle, source: &str) -> Result<(), String
         window.destroy().map_err(|error| error.to_string())?;
     }
     let main = app.get_webview_window("main").ok_or("主窗口已经关闭")?;
+    let auth_app = app.clone();
+    let login_pending = Arc::new(AtomicBool::new(false));
     let guest = WebviewWindowBuilder::new(app, PLUGIN_SURFACE, WebviewUrl::External(
         tauri::Url::parse("about:blank").expect("valid initial guest URL"),
     ))
@@ -770,7 +836,27 @@ async fn open_plugin_surface(app: &AppHandle, source: &str) -> Result<(), String
         .devtools(false)
         .disable_drag_drop_handler()
         .on_navigation(move |next| next.as_str() == "about:blank" || next.origin() == origin)
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_new_window(move |url, _| {
+            if is_figma_plugin_login(&url) && !login_pending.swap(true, Ordering::SeqCst) {
+                let pending = login_pending.clone();
+                let app = auth_app.clone();
+                // The guest is untrusted. Never open a URL silently or expose
+                // the state, callback or authorization code to the main view.
+                auth_app.dialog().message("仅在你刚刚点击了 Figma 登录时继续。此第三方插件可能以 Claude Code 的名称申请授权，请核对账号与权限。")
+                    .title("Figma 插件授权")
+                    .buttons(MessageDialogButtons::OkCancelCustom("在浏览器中打开 Figma".into(), "取消".into()))
+                    .show(move |allowed| {
+                        use tauri_plugin_opener::OpenerExt;
+                        pending.store(false, Ordering::SeqCst);
+                        if allowed && app.get_webview_window(PLUGIN_SURFACE).is_some()
+                            && app.opener().open_url(url.as_str(), None::<&str>).is_err()
+                        {
+                            app.dialog().message("未能打开 Figma，请检查默认浏览器后重试。").show(|_| {});
+                        }
+                    });
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
         .build().map_err(|error| error.to_string())?;
 
     let (complete, ready) = oneshot::channel();
@@ -858,6 +944,18 @@ pub async fn workbench_plugin_surface(window: WebviewWindow, request: PluginSurf
     }
 }
 
+fn local_feature_environment(command: &mut Command) {
+    // Keep provider credentials, PATH and inherited startup flags out of the local host.
+    command.env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+    }
+    // Without PATHEXT PowerShell can open even an absolute node.exe as a
+    // document, losing its exit status and pipes. Never inherit custom extensions.
+    #[cfg(windows)]
+    command.env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+}
+
 impl CapabilityHost {
     fn register_request(&self, id: &str, request: &Value, reply: oneshot::Sender<Value>) -> Result<(), String> {
         let public_pages = (request["operation"] == "plugin_call" && request["name"].as_str()
@@ -891,12 +989,7 @@ impl CapabilityHost {
         }
         let mut command = worker_command(runtime);
         if local_only {
-            // Keep the UI-only process away from provider/API env vars and inherited
-            // startup flags. The panel replay uses a browser from the standard install directories.
-            command.env_clear();
-            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
-                if let Some(value) = std::env::var_os(key) { command.env(key, value); }
-            }
+            local_feature_environment(&mut command);
         } else {
             command.arg("--expose-internals");
         }
@@ -1232,11 +1325,11 @@ pub async fn desktop_harness_capability(
             }
             request["conversationId"] = json!(id);
         }
-        "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize" | "terminal_close" | "mcp_tools" | "mcp_call" | "mcp_cancel" => {
+        "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize" | "terminal_close" | "mcp_tools" | "mcp_call" | "mcp_cancel" | "mcp_connect" => {
             let id = conversation_id.ok_or("请先打开 Chat 会话")?;
             validate_session(&window, &id)?;
             let full = desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)? == HarnessPermission::Full;
-            if !full && matches!(operation.as_str(), "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize") {
+            if !full && matches!(operation.as_str(), "terminal_open" | "terminal_poll" | "terminal_write" | "terminal_resize" | "mcp_connect") {
                 return Err("此操作需要会话的完全权限".into());
             }
             if matches!(operation.as_str(), "mcp_tools" | "mcp_call") {
@@ -1406,7 +1499,7 @@ pub async fn desktop_harness_capability(
         }
         "plugin_list" | "plugin_inspect" | "plugin_install_check" | "plugin_install" | "plugin_install_authored" | "plugin_versions" | "plugin_update" | "plugin_enable" | "bundle_enable" | "bundle_remove" | "plugin_reload" | "plugin_ui_open" | "plugin_ui_catalog" | "plugin_ui_draft_ack"
         | "plugin_market_status" | "plugin_market_enable" | "plugin_market_sources" | "plugin_market_search" | "plugin_market_detail" | "plugin_market_install_check" | "plugin_market_install"
-        | "mcp_list" | "mcp_catalog_tools" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet" | "plugin_theme_document"
+        | "mcp_list" | "mcp_catalog_tools" | "mcp_config" | "mcp_save" | "mcp_entry" | "mcp_reference" | "mcp_probe" | "mcp_restart" | "mcp_keyshot_status" | "mcp_keyshot_scripts" | "plugin_native_extensions" | "plugin_native_callback_enable" | "plugin_desktop_pet" | "plugin_theme_document"
         | "plugin_desktop_chat_enable" | "plugin_desktop_chat_claim" | "plugin_desktop_chat_result" | "plugin_desktop_chat_context" => {}
         "plugin_workbench_grant" | "plugin_workbench_claim" | "plugin_workbench_result" => {}
         _ => return Err("不支持的 Harness 操作".into()),
@@ -1645,6 +1738,26 @@ mod local_integration_tests {
 
     #[cfg(windows)]
     #[test]
+    fn local_shell_captures_native_program_streams_and_exit_status() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut shell = Command::new(windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        local_feature_environment(&mut shell);
+        shell.creation_flags(0x08000000).kill_on_drop(true)
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                if ($env:PATH -or $env:NODE_OPTIONS) { exit 10 }
+                & "$env:SystemRoot\System32\cmd.exe" /D /C 'echo native-stdout&echo native-stderr 1>&2&exit /b 7' | Out-String
+                exit $LASTEXITCODE
+            "#]);
+        let result = tauri::async_runtime::block_on(async {
+            timeout(Duration::from_secs(10), shell.output()).await.unwrap().unwrap()
+        });
+        assert_eq!(result.status.code(), Some(7), "{result:?}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "native-stdout");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("native-stderr"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn local_capability_process_uses_private_scratch_without_changing_parent_temp() {
         let Some(node)=std::env::var_os("DRAWER_SCRATCH_NODE") else {return;};
         let root=tempfile::tempdir().unwrap();let runtime=root.path().join("runtime");
@@ -1771,6 +1884,44 @@ for await (const line of readline.createInterface({input:process.stdin})) {
             let actual = settled_provider_result(serde_json::from_value(original.clone()).unwrap(), ack);
             assert_eq!(serde_json::to_value(actual).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn desktop_access_is_bound_to_native_permission_scope_and_verified_app() {
+        tauri::async_runtime::block_on(async {
+            let state = AgentRuntimeState::default();
+            let id = "a".repeat(64);
+            let request = json!({"id":id, "name":"Fixture", "permission":"full", "sandboxMode":"danger-full-access"});
+            let mut access = DesktopAccess {
+                conversation: "chat-conversation-fixture", permission: HarnessPermission::Full,
+                gate: authoring_scope::gate(&state, "chat-conversation-fixture").unwrap(),
+                generation: 0, channel: None,
+            };
+            for listing in [true, false] {
+                assert_eq!(authorize_desktop_application(&access, &state, &request, listing).await.unwrap(),
+                    (Some(id.clone()), listing));
+            }
+            assert!(state.harness_application_grants.lock().await.is_empty());
+            assert!(state.harness_access_replies.lock().unwrap().is_empty());
+            for invalid in [json!({"id":"forged", "name":"Fixture"}), json!({"id":id, "name":"\n"})] {
+                assert!(authorize_desktop_application(&access, &state, &invalid, false).await.is_err());
+            }
+            for restricted in [HarnessPermission::ReadOnly, HarnessPermission::Workspace] {
+                access.permission = restricted;
+                assert!(authorize_desktop_application(&access, &state, &request, false).await.unwrap_err().contains("确认应用访问"));
+                assert!(!allows_local_operation(restricted, "local_computer", "run_command"));
+            }
+            access.permission = HarnessPermission::Full;
+            state.harness_application_grants.lock().await.insert((access.conversation.into(), id.clone()), false);
+            assert_eq!(authorize_desktop_application(&access, &state, &request, false).await.unwrap(), (None, false));
+            access.conversation = "rhino-chat-conversation-other";
+            assert!(authorize_desktop_application(&access, &state, &request, false).await.is_err());
+            access.conversation = "canvas-chat-conversation-other";
+            access.gate = authoring_scope::gate(&state, access.conversation).unwrap();
+            assert_eq!(authorize_desktop_application(&access, &state, &request, false).await.unwrap(), (Some(id), false));
+            *access.gate.write().await += 1;
+            assert!(authorize_desktop_application(&access, &state, &request, false).await.unwrap_err().contains("权限或工作区已更改"));
+        });
     }
 
     #[test]

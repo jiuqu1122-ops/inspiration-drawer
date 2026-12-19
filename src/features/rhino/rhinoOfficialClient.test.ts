@@ -88,6 +88,18 @@ describe('official Rhino conversation admission and native receipts', () => {
     await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('read'));
     expect(invoke.mock.calls.filter(([, payload]) => payload.request.name === 'run_python')).toHaveLength(1);
   });
+  it('never trusts a preflight code alone or downgrades an unknown write after a failed post-check', async () => {
+    invoke.mockResolvedValueOnce(prepareResult()); await prepare();
+    const error = { code: 'RHINO_MCP_NUGET_UNAVAILABLE', message: 'unverified failure' };
+    const run = (id: string) => executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'x' }, ctx(id));
+    invoke.mockResolvedValueOnce({ outcome: 'rejected', target, error });
+    await expect(run('missing-dispatch-flag')).rejects.toThrow('unverified failure');
+    invoke.mockResolvedValueOnce({ outcome: 'unknown', target, inspectionFailed: true, writeBlocked: true,
+      toolOutcome: 'completed', error: { code: 'RHINO_MCP_INSPECTION_FAILED' } });
+    await expect(run('unknown')).rejects.toThrow('RHINO_NATIVE_OUTCOME_UNCONFIRMED');
+    await expect(run('blocked')).rejects.toThrow('只允许检查');
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
   it('sends a quoted document name to Native without discovering our panel plugin', async () => {
     invoke.mockResolvedValueOnce({ ...prepareResult(), mode: 'live', target: { ...target, owned: false },
       context: { identity: { documentId: 42, documentName: '茶壶.3dm' }, rawContext: {} } });

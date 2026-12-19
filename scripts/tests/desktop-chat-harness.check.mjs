@@ -181,6 +181,32 @@ async function launchCapabilities(context, directory, scratch) {
   };
 }
 
+test('bundled KeyShot can be discovered, removed and restored without any global Python setup', { skip: !supported, timeout: 75_000 }, async context => {
+  const directory = await mkdtemp(join(tmpdir(), 'drawer-keyshot-'));
+  const { call } = await launchCapabilities(context, directory);
+  assert.equal(await call('mcp_keyshot_status'), true);
+  const { keyshot } = await call('mcp_config');
+  assert.equal(keyshot.transport, 'stdio');
+  assert.equal(keyshot.command, fileURLToPath(new URL('primary-runtime/dependencies/python/python.exe', runtime)));
+  const scripts = join(directory, 'Scripts');
+  await mkdir(scripts);
+  assert.equal((await call('mcp_keyshot_scripts', { directory: scripts })).copied, 2);
+  const probe = await call('mcp_probe', { name: 'keyshot' });
+  assert.equal(probe.ok, true);
+  assert(probe.toolNames.includes('keyshot_status') && probe.toolNames.includes('get_scene_info'));
+  assert(!(await call('mcp_tools', { referenceOnly: true })).some(tool => tool.name.startsWith('mcp__keyshot__')));
+  // IPC object key order can change on the trip through Rust.
+  await call('mcp_entry', { name: 'keyshot', expected: Object.fromEntries(Object.entries(keyshot).reverse()), entry: null });
+  assert.equal((await call('mcp_config')).keyshot, undefined);
+  const args = { name: 'keyshot', preset: 'keyshot' };
+  const restored = await call('mcp_connect', { args });
+  assert.equal(restored.added, true);
+  assert.equal(restored.connected, true);
+  assert.equal(restored.toolCount, probe.toolNames.length);
+  assert.equal((await call('mcp_connect', { args })).added, false);
+  assert.deepEqual((await call('mcp_config')).keyshot, keyshot);
+});
+
 test('official Harness opens a persistent Windows terminal and applies MCP changes to the live tool catalog', { skip: !supported, timeout: 45_000 }, async context => {
   const directory = await mkdtemp(join(tmpdir(), 'drawer-harness-extensions-'));
   const { executable, call } = await launchCapabilities(context, directory);

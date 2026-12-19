@@ -205,6 +205,22 @@ impl EventCursor {
             _ => None,
         }
     }
+    fn downstream_event(&self, event: &Value) -> Value {
+        let mut outgoing = event.clone();
+        // Keep the sequence and block boundaries intact. The DSH projection
+        // treats refusal blocks as ordinary assistant text, but the final
+        // receipt excludes this provider-only field, even beside valid text.
+        if event["type"] == "text.delta"
+            && event["payload"]["text"].is_string()
+            && event["payload"]["blockIndex"]
+                .as_u64()
+                .and_then(|index| self.blocks.get(&index))
+                .is_some_and(|(kind, _)| kind == "refusal")
+        {
+            outgoing["payload"]["text"] = Value::String(String::new());
+        }
+        outgoing
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,6 +254,17 @@ pub(super) fn reference_rejection(event: &Value) -> bool {
         && event["payload"]["billingStatus"] == "released" && event["payload"]["upstreamOutcome"] == "failed"
 }
 
+// Wallet-owned error codes only. A provider quota, HTTP 402 or untrusted
+// error text cannot establish anything about this user's credits.
+pub(super) fn wallet_credit_failure(event: &Value) -> Option<&'static str> {
+    if event["type"] != "task.failed" { return None; }
+    match event["payload"]["error"]["code"].as_str()? {
+        "INSUFFICIENT_CREDITS" => Some("INSUFFICIENT_CREDITS"),
+        "INSUFFICIENT_CREDITS_PENDING" => Some("INSUFFICIENT_CREDITS_PENDING"),
+        _ => None,
+    }
+}
+
 pub(super) async fn consume_response<F, Fut>(
     mut response: reqwest::Response,
     cursor: &mut EventCursor,
@@ -267,8 +294,11 @@ where
                 continue;
             };
             let preview = cursor.preview(&event);
-            on_event(event.clone(), preview).await?;
+            on_event(cursor.downstream_event(&event), preview).await?;
             cursor.commit(&event);
+            if let Some(code) = wallet_credit_failure(&event) {
+                return Ok(StreamEnd::Failed(code.to_owned()));
+            }
             match event["type"].as_str() {
                 Some("task.completed") => {
                     if event["payload"]["resultAvailable"] != true
@@ -287,6 +317,8 @@ where
                         .unwrap_or("后台任务未完成");
                     let detail=if super::task_reconcile::unknown_event(&event) {
                         format!("UPSTREAM_RESULT_UNKNOWN: {detail}")
+                    } else if detail.trim_start().to_ascii_uppercase().starts_with("INSUFFICIENT_CREDITS") {
+                        format!("TASK_FAILED: {detail}")
                     } else {detail.to_owned()};
                     return Ok(StreamEnd::Failed(detail));
                 }
@@ -307,6 +339,31 @@ mod tests {
             json!({"v":2,"taskId":"task","attemptId":"attempt","sequence":sequence.to_string(),"type":kind,"payload":payload})
         )
     }
+    #[test]
+    fn explicit_refusal_stream_keeps_sequence_and_visible_answer_separate() {
+        let source = wire(1, "block.start", json!({"blockIndex":0, "kind":"refusal"}))
+            + &wire(2, "text.delta", json!({"blockIndex":0, "text":"private detail"}))
+            + &wire(3, "block.end", json!({"blockIndex":0}))
+            + &wire(4, "block.start", json!({"blockIndex":1, "kind":"text"}))
+            + &wire(5, "text.delta", json!({"blockIndex":1, "text":"valid answer"}));
+        let mut cursor = EventCursor::new("task");
+        for frame in SseParser::default().push(source.as_bytes()).unwrap() {
+            let event = cursor.validate(frame).unwrap().unwrap();
+            let outgoing = cursor.downstream_event(&event);
+            if event["sequence"] == "2" {
+                assert!(cursor.preview(&event).is_none());
+                assert_eq!(event["payload"]["text"], "private detail");
+                assert_eq!(outgoing["payload"]["text"], "");
+                assert_eq!(outgoing["sequence"], "2");
+            } else {
+                assert_eq!(outgoing, event);
+            }
+            cursor.commit(&event);
+        }
+        assert_eq!(cursor.last_event_id().as_deref(), Some("task:5"));
+        assert!(cursor.content_streamed);
+    }
+
     #[test]
     fn every_byte_boundary_preserves_utf8_and_replay_is_deduplicated() {
         let source = wire(1, "block.start", json!({"blockIndex":0,"kind":"text"}))
@@ -529,6 +586,19 @@ mod tests {
             assert_eq!(*observed.lock().unwrap(), ["1", "2", "3", "4", "5"]);
         });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wallet_credits_require_a_structured_terminal_code_not_a_provider_message() {
+        let mut event = json!({"type":"task.failed","payload":{"error":{"code":"UPSTREAM_UNAVAILABLE",
+            "message":"INSUFFICIENT_CREDITS: HTTP 402"}}});
+        assert_eq!(wallet_credit_failure(&event), None);
+        for code in ["INSUFFICIENT_CREDITS", "INSUFFICIENT_CREDITS_PENDING"] {
+            event["payload"]["error"]["code"] = json!(code);
+            assert_eq!(wallet_credit_failure(&event), Some(code));
+        }
+        event["type"] = json!("task.status");
+        assert_eq!(wallet_credit_failure(&event), None);
     }
 
     #[test]

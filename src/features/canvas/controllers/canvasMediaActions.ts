@@ -13,8 +13,9 @@ import { AI_GENERATED_FOLDER_NAME } from '../../../utils/canvasGeneratedFolders'
 import { blobToDataUrl,dataUrlToBlob,getCanvasAiRemoteFallbackForRotation,imageDataUrlToJpegDataUrl,imageDataUrlToPngDataUrl,isLikelyJpegOrPngImageSource,isRemoteHttpImageSource,optimizeCanvasAiInputDataUrl,rotateImageDataUrl } from '../../../utils/canvasImageData';
 import { getCanvasImageFusionInputIds,isCanvasImageFusionAi } from '../../../utils/canvasImageFusion';
 import { getCanvasInitialImageSize,readImageDisplaySize } from '../../../utils/canvasImageSize';
-import { createCanvasAiOutputBufferItem,getCanvasAiInputSourceCandidates,getCanvasAiOutputDisplaySource,getCanvasAiOutputSize,getCanvasAiSuccessfulOutputs,getCanvasItemDisplaySource,isCanvasAgentTextTarget,isCanvasWorkflowReferenceBridge,isDirectCanvasAiInputSource } from '../../../utils/canvasItemSelectors';
+import { createCanvasAiOutputBufferItem,getCanvasAiInputSourceCandidates,getCanvasAiOutputDisplaySource,getCanvasAiOutputSize,getCanvasAiSuccessfulOutputs,getCanvasItemDisplaySource,getCanvasWorkflowTemplateFromNode,isCanvasAgentTextTarget,isCanvasWorkflowReferenceBridge,isDirectCanvasAiInputSource } from '../../../utils/canvasItemSelectors';
 import { cloneDrawerValue,isDataMediaSourceValue } from '../../../utils/canvasSerialization';
+import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
 import { applyCanvasTextContextRouting,type CanvasContextRoutingTarget } from '../../../utils/canvasTextContextRouting';
 import { isCanvasAudioFileName,isCanvasImageFileName,isCanvasVideoFileName } from '../../../utils/localMediaPaths';
 import { getCanvasAiSlotClientRequestId,getCanvasAiVideoReferenceSlots,resolveCanvasAiImageModelCapabilities,resolveCanvasAiVideoModelCapabilities } from '../../canvasAiImage';
@@ -185,7 +186,30 @@ export const pasteCanvasItemsImpl = (ctx: Pick<canvasMediaActionContext, 'CANVAS
     const offsetY = targetPoint ? targetPoint.y - (sourceBounds.y + sourceBounds.height / 2) : CANVAS_PASTE_OFFSET;
     const idMap = new Map<string, string>();
 
+    // An entire expanded workflow needs its own group and eventual module ID.
+    // A single branch duplicated while editing still belongs to the source group.
+    const groups = new Map<string, { module: CanvasImageItem; templates: Set<string> }>();
+    for (const item of sourceItems) {
+      const group = getCanvasWorkflowGroup(item);
+      if (!group) continue;
+      const entry = groups.get(group.groupId) ?? { module: group.module, templates: new Set<string>() };
+      entry.templates.add(group.templateId);
+      groups.set(group.groupId, entry);
+    }
+    const copies = new Map<string, { groupId: string; module: CanvasImageItem }>();
+    for (const [groupId, { module, templates }] of groups) {
+      const workflow = getCanvasWorkflowTemplateFromNode(module);
+      if (!workflow?.nodes.every(node => templates.has(node.id))) continue;
+      const id = createAssetId();
+      copies.set(groupId, {
+        groupId: `workflow_group_${id}`,
+        module: { ...module, id: makeCanvasNodeId(id, 'workflow'), item: { ...module.item, id, createdAt: Date.now() } },
+      });
+    }
+
     const nextItems = sourceItems.map((sourceItem, index) => {
+      const group = getCanvasWorkflowGroup(sourceItem);
+      const copy = group && copies.get(group.groupId);
       const nextBufferId = createAssetId();
       const nextCanvasId = makeCanvasNodeId(
         nextBufferId,
@@ -197,6 +221,7 @@ export const pasteCanvasItemsImpl = (ctx: Pick<canvasMediaActionContext, 'CANVAS
       idMap.set(sourceItem.id, nextCanvasId);
       const nextItem: CanvasImageItem = {
         ...cloneDrawerValue(sourceItem),
+        ...(copy && { workflowGroup: { ...group, ...copy } }),
         id: nextCanvasId,
         x: Math.max(24, sourceItem.x + offsetX + (targetPoint ? 0 : index * 6)),
         y: Math.max(24, sourceItem.y + offsetY + (targetPoint ? 0 : index * 6)),

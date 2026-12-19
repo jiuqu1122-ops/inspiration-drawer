@@ -4,6 +4,7 @@ import { isDshInstalledPluginTool } from './dshInstalledPlugins';
 
 const CHAT_TOOL_LABELS: Record<string, string> = {
   list_mcp_resources: '列出 MCP 资源',
+  connect_mcp_server: '连接并检查 MCP 服务器',
   list_mcp_resource_templates: '查看 MCP 资源模板',
   read_mcp_resource: '读取 MCP 资源',
   finish_task: '核对交付结果',

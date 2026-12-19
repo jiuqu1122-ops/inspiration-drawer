@@ -496,6 +496,9 @@ struct WalletTaskStatus {
 }
 
 fn wallet_task_error(value: &Value, fallback: &str) -> String {
+    if value["error"] == "insufficient_credits" {
+        return "INSUFFICIENT_CREDITS".into();
+    }
     value
         .get("message")
         .and_then(Value::as_str)
@@ -1296,7 +1299,8 @@ async fn stream_wallet_task(
                                 }
                                 // A failed unknown receipt is not a model result. Query its
                                 // original task before allowing the Node projection to fail.
-                                if task_reconcile::unknown_event(&event) || task_events::reference_rejection(&event) {return Ok(());}
+                                if task_reconcile::unknown_event(&event) || task_events::reference_rejection(&event)
+                                    || task_events::wallet_credit_failure(&event).is_some() {return Ok(());}
                                 if let Some(sender) = forward {
                                     // A stopped Node reader cannot discard the wallet's late final receipt.
                                     let _ = sender.send(event.clone()).await;
@@ -1462,6 +1466,13 @@ fn openai_reasoning_delta(delta: &Value) -> String {
     .unwrap_or_default()
 }
 
+fn openai_choice_payload(choice: &Value) -> Option<&Value> {
+    choice
+        .get("delta")
+        .filter(|delta| delta.is_object())
+        .or_else(|| choice.get("message"))
+}
+
 fn merge_openai_choice_data(
     choice: &Value,
     content: &mut String,
@@ -1469,7 +1480,7 @@ fn merge_openai_choice_data(
     tool_calls: &mut BTreeMap<usize, OpenAiToolCallAccumulator>,
 ) -> OpenAiChoiceDelta {
     let mut update = OpenAiChoiceDelta::default();
-    let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+    let Some(delta) = openai_choice_payload(choice) else {
         return update;
     };
     if let Some(text) = delta
@@ -1910,6 +1921,21 @@ fn has_visible_chat_provider_content(content: &str) -> bool {
                 '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
             )
     })
+}
+
+// A refusal is a distinct provider signal. Never turn its raw text into a
+// successful assistant reply, a diagnostic, or the next round's context.
+fn classify_empty_chat_finish(value: &Value, finish: Option<String>) -> Option<String> {
+    if matches!(finish.as_deref(), None | Some("stop" | "completed"))
+        && value
+            .pointer("/choices/0")
+            .and_then(openai_choice_payload)
+            .and_then(|message| message.get("refusal"))
+            .is_some_and(|refusal| has_visible_chat_provider_content(&openai_text_value(refusal)))
+    {
+        return Some("refusal".to_owned());
+    }
+    finish
 }
 
 fn parse_openai_response_value(
@@ -2391,6 +2417,7 @@ async fn agent_wallet_chat(
         })
         .collect::<Vec<_>>();
     if !has_visible_chat_provider_content(&content) && tool_calls.is_empty() {
+        finish_reason = classify_empty_chat_finish(&value, finish_reason);
         log_empty_chat_provider_response(
             &request_id,
             &diagnostic_model,
@@ -2758,6 +2785,39 @@ mod tests {
             serde_json::from_str::<Value>(&calls[&0].arguments).unwrap()["script"],
             script
         );
+    }
+
+    #[test]
+    fn explicit_empty_refusal_retains_a_safe_finish_reason() {
+        let raw = "private provider detail";
+        for choice in [
+            json!({"message":{"content":null, "refusal":raw}}),
+            json!({"delta":null, "message":{"content":"", "refusal":raw}}),
+            json!({"delta":{"refusal":raw}}),
+        ] {
+            let mut content = String::new();
+            let mut calls = BTreeMap::new();
+            merge_openai_choice_data(&choice, &mut content, &mut String::new(), &mut calls);
+            assert!(content.is_empty() && calls.is_empty());
+            let value = json!({"choices":[choice]});
+            for finish in [None, Some("stop".into()), Some("completed".into())] {
+                assert_eq!(classify_empty_chat_finish(&value, finish).as_deref(), Some("refusal"));
+            }
+            for finish in ["content_filter", "length", "tool_calls"] {
+                assert_eq!(classify_empty_chat_finish(&value, Some(finish.into())).as_deref(), Some(finish));
+            }
+        }
+        for refusal in [Value::Null, json!(" \u{200b} ")] {
+            let value = json!({"choices":[{"message":{"refusal":refusal}}]});
+            assert_eq!(classify_empty_chat_finish(&value, None), None);
+        }
+        let mut content = String::new();
+        let mut calls = BTreeMap::new();
+        let mixed = json!({"delta":null,"message":{"content":"progress","refusal":raw,
+            "tool_calls":[{"id":"a","function":{"name":"inspect","arguments":"{}"}}]}});
+        merge_openai_choice_data(&mixed, &mut content, &mut String::new(), &mut calls);
+        assert_eq!(content, "progress");
+        assert_eq!(calls[&0].name, "inspect");
     }
 
     #[test]

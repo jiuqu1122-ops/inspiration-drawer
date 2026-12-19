@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ChatAgentPanel } from './ChatAgentPanel';
 import { CHAT_AGENT_KNOWLEDGE_EXTENSIONS, type ChatAgentKnowledgeFile } from '../skills/chatAgentKnowledge';
-import { getSelectedChatSkill, loadChatSkills, saveChatSkill, setGithubChatSkills, type ChatSkill } from '../skills/chatSkills';
+import { getSelectedChatSkill, loadChatSkills, loadSelectableChatSkills, saveChatSkill, setGithubChatSkills, type ChatSkill } from '../skills/chatSkills';
 
 type Effect = () => void | (() => void);
 type EditorFrame = { cursor: number; hooks: unknown[]; effects: Effect[] };
@@ -97,7 +97,7 @@ function editorUI(canvas = false, skill = agent) {
     frame.effects = [];
     ui.frame = frame;
     try {
-      return ChatAgentPanel({ conversationId: canvas ? 'canvas-chat' : 'main-chat', skills: loadChatSkills(),
+      return ChatAgentPanel({ conversationId: canvas ? 'canvas-chat' : 'main-chat', skills: loadSelectableChatSkills(),
         selectedSkill: skill, canvas, onClose: vi.fn(), onChange });
     } finally { ui.frame = undefined; }
   };
@@ -133,6 +133,21 @@ it('shows a saved and selected local agent in main Chat while keeping project im
   expect(html).toMatch(/aria-pressed="true"[^>]*>.*?<strong>材料核验助手<\/strong>/);
   expect(html).toContain('新建智能体');
   expect(html).not.toContain(project.name);
+});
+
+it.each([false, true])('selects the read-only bundled Rhino skill just for this conversation (canvas %s)', canvas => {
+  const panel = editorUI(canvas);
+  const skill = loadSelectableChatSkills().find(item => item.source === 'builtin')!;
+  const id = canvas ? 'canvas-chat' : 'main-chat';
+  expect(skill.name).toBe('Rhino 产品建模与验收');
+  expect(() => panel.button('编辑' + skill.name)).toThrow('Missing button');
+  expect(() => panel.button('删除' + skill.name)).toThrow('Missing button');
+  panel.click(skill.name + '内置 · ' + skill.description);
+  expect(getSelectedChatSkill(id)).toEqual(skill);
+  expect(getSelectedChatSkill('another-chat')).toBeUndefined();
+  panel.click('通用 Chat');
+  expect(getSelectedChatSkill(id)).toBeUndefined();
+  panel.dispose();
 });
 
 it.each([false, true])('offers installed GitHub skills directly in the picker (canvas %s)', canvas => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { access, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve, toNamespacedPath } from 'node:path';
 import test from 'node:test';
@@ -12,6 +13,42 @@ const win = process.platform === 'win32' && process.arch === 'x64';
 const runtime = resolve(process.env.DRAWER_OFFICE_RUNTIME ?? 'src-tauri/harness-host');
 const primaryRuntime = resolve(process.env.DRAWER_PRIMARY_RUNTIME ?? 'src-tauri/target/harness-primary-v3/primary-runtime');
 const { handleOfficeProduct } = await import(pathToFileURL(join(runtime, 'dsh-office-product.mjs')));
+
+test('noninteractive PowerShell is hidden on Windows before sandboxing without rewriting commands or spawning a process', async () => {
+  const requireHost = createRequire(join(runtime, 'package.json'));
+  const { Context } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/cordis')));
+  const { SandboxPwshExecutor } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-pwsh-sandbox')));
+  const { default: BackgroundPwshExecutor } = await import(pathToFileURL(join(runtime, 'features/background-pwsh.mjs')));
+  for (const mode of ['workspace-write', 'danger-full-access']) {
+    const ctx = new Context();
+    const policy = { mode, workspaceRoot: runtime };
+    const requests = [], confined = [];
+    ctx.provide('sandboxPolicy', { defaultMode: mode, resolve: () => policy });
+    ctx.provide('sandbox', { confine(argv, policy) {
+      confined.push({ argv, policy });
+      return { argv: ['fixture-sandbox', ...argv] };
+    } });
+    ctx.provide('subprocess', { spawn(spec) {
+      requests.push(spec);
+      throw new Error('fixture blocks all subprocesses');
+    } });
+    try {
+      await ctx.plugin(BackgroundPwshExecutor, { cwd: runtime });
+      const command = '& $env:DSH_NODE_EXECUTABLE --check ".dice-check.js"';
+      const spec = ctx.shell.resolve({ command });
+      const original = SandboxPwshExecutor.prototype.argv.call(ctx.shell, spec);
+      const expected = [...original];
+      if (process.platform === 'win32') expected.splice(1, 0, '-WindowStyle', 'Hidden');
+      const execution = await ctx.shell.execute(spec);
+      await assert.rejects(execution.result(), /fixture blocks all subprocesses/);
+      const restricted = mode === 'workspace-write';
+      assert.deepEqual(confined, restricted ? [{ argv: expected, policy }] : []);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(requests[0].argv, restricted ? ['fixture-sandbox', ...expected] : expected);
+      assert.ok(expected[expected.length - 1].endsWith(command));
+    } finally { await ctx.fiber.dispose(); }
+  }
+});
 const parent = resolve(process.env.DRAWER_AUTHORING_TEST_ROOT ?? 'src-tauri/target/authoring-tests');
 
 async function setup(t) {

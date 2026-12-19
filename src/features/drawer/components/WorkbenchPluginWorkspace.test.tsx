@@ -5,7 +5,9 @@ import { collectModuleProviders, moduleStorageKey, resolveModuleSelection, readM
 import { DrawerShell } from './DrawerShell';
 import { railPopoverPosition } from './WorkbenchAccountMenu';
 import { pluginUsageExcerpt } from './WorkbenchPluginDiscover';
-import { removableBundleForPanel, visiblePluginBounds, WorkbenchPluginList } from './WorkbenchPluginWorkspace';
+import { WorkbenchDshSettings } from './WorkbenchDshSettings';
+import { resolveWorkbenchSettingsSection, WorkbenchSettings } from './WorkbenchSettings';
+import { removableBundleForPanel, visiblePluginBounds, WorkbenchPluginList, WorkbenchPluginWorkspace } from './WorkbenchPluginWorkspace';
 
 vi.mock('./DrawerInteractionOverlays', () => ({ DrawerInteractionOverlays: () => null }));
 
@@ -80,6 +82,47 @@ describe('rail menus over the native plugin window', () => {
 });
 
 describe('plugin workspace navigation', () => {
+  const figma = { id: 'dsh-settings:figma-mcp', title: 'DSH Figma MCP · 设置', module: 'dsh-figma-mcp' };
+  const images = { id: 'images', title: '图片面板' };
+
+  it('groups settings separately while preserving normal panels, selection and bundle identity', () => {
+    const html = renderToStaticMarkup(<WorkbenchPluginList
+      catalog={{ entries: [figma, images], selected: figma.id }} error="" retry={vi.fn()} selected={figma.id}
+      pinned={[figma.id]} onTogglePin={vi.fn()} onSelect={vi.fn()} />);
+    expect(html).toMatch(/图片面板.*<section[^>]*aria-label="DSH 设置".*title="DSH Figma MCP · 设置"[^>]*aria-current="page"/u);
+    expect(html.match(/<span>DSH Figma MCP · 设置<\/span>/gu)).toHaveLength(1);
+    const bundle = { name: figma.module, installed: true, enabled: true, removable: true, official: false };
+    expect(removableBundleForPanel(figma, [bundle])).toBe(bundle);
+  });
+
+  it('surfaces active settings before the marketplace in both settings and plugin management', () => {
+    const panels = { entries: [images, figma], error: '', retry: vi.fn(), open: vi.fn() };
+    for (const page of [
+      <WorkbenchSettings key="app" active={resolveWorkbenchSettingsSection('harness-plugins')} onClose={vi.fn()} onChange={vi.fn()}>{null}</WorkbenchSettings>,
+      <WorkbenchPluginWorkspace key="plugins" entry={undefined} activeId={null} obscured={false} onCloseSettings={vi.fn()} />,
+    ]) {
+      const html = renderToStaticMarkup(<WorkbenchDshSettings.Provider value={panels}>{page}</WorkbenchDshSettings.Provider>);
+      expect(html).toMatch(/aria-label="DSH 设置".*DSH Figma MCP · 设置.*插件商城.*已安装/u);
+      expect(html).not.toContain('图片面板');
+    }
+  });
+
+  it('keeps plugin management available when the native settings catalog fails or has no sections', () => {
+    for (const error of ['', '插件界面启动超时']) {
+      const html = renderToStaticMarkup(<WorkbenchDshSettings.Provider value={{ entries: [images], error, open: vi.fn(), retry: vi.fn() }}>
+        <WorkbenchPluginWorkspace entry={undefined} activeId={null} obscured={false} onCloseSettings={vi.fn()} />
+      </WorkbenchDshSettings.Provider>);
+      expect(html).toContain('插件商城');
+      if (error) expect(html).toMatch(/插件界面启动超时.*重试/u);
+      else expect(html).not.toContain('DSH 设置');
+    }
+  });
+
+  it('offers a way back even with a collapsed sidebar while the settings view is opening', () => {
+    const html = renderToStaticMarkup(<WorkbenchPluginWorkspace entry={figma} activeId={null} obscured={false} onCloseSettings={vi.fn()} />);
+    expect(html).toMatch(/插件管理<\/button>.*正在打开DSH Figma MCP · 设置/u);
+  });
+
   it('puts CMF directly after Drawer and keeps the other sidebar items in order', () => {
     const html = renderDrawer(false);
     const navigation = html.match(/<nav[^>]*aria-label="工作台导航"[^>]*>.*?<\/nav>/u)?.[0];

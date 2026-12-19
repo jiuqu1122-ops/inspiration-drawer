@@ -1,10 +1,19 @@
 import { normalizeVisibleChatText } from './chatVisibleText';
+import type { ChatProviderResult } from './chatStream';
 import { MAX_WEB_SEARCH_QUERIES_PER_BATCH, MAX_WEB_SEARCH_QUERIES_PER_TURN, readWebSearchBatch, webSearchQueryKey } from '../tools/chatWebSearch';
 
 export { MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 // Native modeling can legitimately require many discovery/build/solve stages.
 // Cancellation and concrete failures bound execution; Rhino has no round quota.
 export const MAX_EMPTY_RESPONSE_RECOVERIES = 1;
+
+// Native forwards the settlement before validating the response.
+export function incompleteRoundDetail(receipt: ChatProviderResult) {
+  if (['length', 'max_tokens', 'max_output_tokens'].includes(receipt.finishReason ?? '')) return '本轮输出达到长度上限';
+  if (receipt.finishReason === 'content_filter') return '模型服务过滤了本轮回复';
+  if (receipt.finishReason === 'refusal') return '模型服务拒绝了本轮请求';
+  if (!receipt.toolCalls.length && !normalizeVisibleChatText(receipt.content)) return '未收到正文或工具调用';
+}
 
 export const preserveRhinoVisibleProgressForContinuation = (content: unknown) => {
   const visible = normalizeVisibleChatText(content);

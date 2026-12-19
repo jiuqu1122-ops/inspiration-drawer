@@ -59,7 +59,7 @@ export const drawerThemeTool = {
 };
 
 type PluginInventory = {
-  bundles: { name: string; version?: string; installed: boolean; enabled: boolean; error?: object; rows?: { entryId: string }[] }[];
+  bundles: { name: string; version?: string; installed: boolean; enabled: boolean; error?: object; rows?: { entryId: string }[]; drawerDiagnostic?: string }[];
   plugins: { entryId: string; enabled?: boolean; fiberPhase?: string }[];
 };
 
@@ -72,7 +72,7 @@ export async function readDrawerPluginInventory(pluginName?: string) {
     return { status: 'verified', requestedName: pluginName, totalInstalled: installed.length, truncated: matching.length > 40,
       entries: matching.slice(0, 40).map(bundle => ({ name: bundle.name, version: bundle.version, installed: true,
         enabled: bundle.enabled, activeHostEntry: bundle.rows?.some(row => active.has(row.entryId)) ?? false,
-        hasLoadError: Boolean(bundle.error) })) };
+        hasLoadError: Boolean(bundle.error), ...(bundle.drawerDiagnostic && { drawerDiagnostic: bundle.drawerDiagnostic }) })) };
   } catch {
     return { status: 'unavailable', requestedName: pluginName, reason: '暂时无法读取本机插件管理记录。' };
   }

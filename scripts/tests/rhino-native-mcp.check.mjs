@@ -21,7 +21,14 @@ async function setup(t, config = {}) {
   const log = join(directory, 'calls.jsonl');
   const transports = [];
   const connect = flags => createRhinoNativeMcp({ mode: config.mode ?? 'draft', routerPath: process.execPath, home: config.mode === 'live' ? undefined : join(directory, 'home'), workingDirectory: directory, version: config.version ?? '9', toolTimeoutMs: config.timeout ?? 1500, receiptBudgetBytes: config.receiptBudgetBytes, bootstrapDelayMs: 1 }, {
-    transportFactory: () => {
+    transportFactory: launch => {
+      if (config.mode === 'live') {
+        assert.equal(launch.env.DRAWER_RHINO_OFFICIAL_DRAFT, undefined);
+        assert.equal(launch.env.RHINOCODE_BLOCK_INTERNET, undefined);
+      } else {
+        assert.equal(launch.env.DRAWER_RHINO_OFFICIAL_DRAFT, '1');
+        assert.equal(launch.env.RHINOCODE_BLOCK_INTERNET, config.version === '8' ? undefined : '1');
+      }
       const transport = new StdioClientTransport({ command: process.execPath, args: [fixture], cwd: directory, env: { ...getDefaultEnvironment(), DRAWER_RHINO_FIXTURE: JSON.stringify({ ...flags, directory, log }) }, stderr: 'pipe', maxBufferSize: 64 * 1024 * 1024 });
       transports.push(transport);
       return transport;
@@ -104,7 +111,7 @@ test('explicit export, live scripts and unknown writes never take the empty draf
 test('a fresh router can recheck a native-verified empty checkpoint only on its original final endpoint', async t => {
   const { api, target, birthProof, directory, connect, calls } = await draft(t, { emptyScript: true, geometryFailure: true });
   const { afterSnapshot } = await api.call(inspection(target));
-  const raw = structuredClone(birthProof);
+  const raw = globalThis.structuredClone(birthProof);
   // Rhino may move from its launch port to the stable endpoint before admission.
   const envelope = JSON.parse(raw.receipt.content[0].text);
   envelope.payload.port = --raw.originalPort;
@@ -197,7 +204,7 @@ test('35 successive draft sessions return their router slots after a confirmed c
   const log = join(directory, 'calls.jsonl');
   const transports = new Set();
   t.after(() => Promise.allSettled([...transports].map(transport => transport.close())));
-  const handle = createRhinoNativeMcpHandler(options => createRhinoNativeMcp(options, {
+  const handle = createRhinoNativeMcpHandler(options => createRhinoNativeMcp({ ...options, bootstrapDelayMs: 1 }, {
     transportFactory: () => {
       const transport = new StdioClientTransport({ command: process.execPath, args: [fixture], cwd: directory,
         env: { ...getDefaultEnvironment(), DRAWER_RHINO_FIXTURE: JSON.stringify({ directory, log }) }, stderr: 'pipe' });
@@ -272,6 +279,40 @@ test('new draft requires a fresh process, exact identity and empty document; nev
   assert.equal((await calls()).filter(c => c.kind === 'spawn_slot').length, 1);
   assert.equal((await calls()).some(c => c.kind === 'close_slot'), false);
 });
+test('preparation distinguishes router list failure, startup timeout and read-only document checks', async t => {
+  const session = async flags => {
+    const { api, calls } = await setup(t, flags);
+    const dispatch = createRhinoNativeMcpHandler(async () => api);
+    const request = (action, data = {}) => dispatch({ sessionKey: 'test', action, ...data }, { directory: 'fixture', conversationKey: 'probe' });
+    assert.equal((await request('create')).outcome, 'completed');
+    return { request, calls, spawn: await request('spawnDraft', { operationId: 'spawn-test' }) };
+  };
+  const list = await session({ invalidSlotList: true });
+  assert.equal(list.spawn.error.code, 'RHINO_MCP_SLOT_LIST_FAILED');
+  assert.equal(list.spawn.toolsNotDispatched, true);
+  assert.deepEqual((await list.calls()).map(call => call.name), ['list_slots']);
+
+  const timeout = await session({ startupTimeout: true });
+  assert.equal(timeout.spawn.outcome, 'unknown');
+  assert.equal(timeout.spawn.spawnFailure, 'startup_timeout');
+  assert.equal((await timeout.request('spawnDraft', { operationId: 'retry' })).outcome, 'rejected');
+  assert.equal((await timeout.calls()).filter(call => call.name === 'spawn_slot').length, 1);
+  assert.ok(!timeout.spawn.error.message.includes('Private'));
+
+  const changed = await session({ changeDocumentAtBind: true });
+  const mismatch = await changed.request('bindTarget', { target: changed.spawn.target });
+  assert.equal(mismatch.error.code, 'RHINO_MCP_DOCUMENT_CHANGED');
+  const { request, calls, spawn } = await session({ failInitialBind: true });
+  assert.equal(spawn.outcome, 'completed');
+  const failed = await request('bindTarget', { target: spawn.target });
+  assert.equal(failed.error.code, 'RHINO_MCP_IDENTITY_UNAVAILABLE');
+  assert.ok(!JSON.stringify(failed).includes('Private'));
+  const rebound = await request('bindTarget', { target: spawn.target });
+  assert.equal(rebound.outcome, 'completed');
+  assert.deepEqual(rebound.target, spawn.target);
+  assert.deepEqual(rebound.birthProof, spawn.birthProof);
+  assert.deepEqual((await calls()).filter(call => !['list_slots','identity'].includes(call.kind)).map(call => call.kind), ['spawn_slot']);
+});
 test('an explicit prelaunch installation failure retains its raw receipt without inventing an unknown write', async t => {
   const { api, calls } = await setup(t, { notInstalled: true });
   const result = await api.spawnDraft('spawn');
@@ -301,6 +342,42 @@ test('routing mismatch, changed operation identity and native file paths cannot 
   await api.call({ operationId: 'same', target, name: 'get_context' });
   assert.equal((await api.call({ operationId: 'same', target, name: 'make_surface' })).outcome, 'rejected');
   assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 0);
+});
+test('a panel restart must stabilize on the same Rhino before grant, never re-route after grant', async t => {
+  const { api, target, birthProof, calls } = await draft(t, { port: 10500, moveAfterIdentity: 1, movePort: 10501 });
+  assert.equal(birthProof.originalPort, 10500);
+  assert.equal(target.port, 10501);
+  assert.equal(target.pid, birthProof.pid);
+  assert.equal((await calls()).filter(c => c.kind === 'identity').length, 3);
+  assert.equal((await api.bindTarget(target)).outcome, 'completed');
+  const changed = await draft(t, { port: 10500, moveAfterIdentity: 2, movePort: 10501 });
+  const result = await changed.api.call(inspection(changed.target));
+  assert.equal(result.error.code, 'RHINO_MCP_ENDPOINT_CHANGED');
+  assert.equal(result.toolsNotDispatched, true);
+  assert.equal((await changed.calls()).some(c => c.kind === 'user-script'), false);
+});
+test('RhinoCode NuGet failure before dispatch is actionable without repeating a launch, user script or save', async t => {
+  const blocked = await setup(t, { nugetEveryProbe: true });
+  const spawn = await blocked.api.spawnDraft('spawn');
+  assert.equal(spawn.spawnFailure, 'nuget_unavailable');
+  assert.equal((await blocked.api.spawnDraft('again')).outcome, 'rejected');
+  assert.equal((await blocked.calls()).filter(c => c.kind === 'spawn_slot').length, 1);
+  for (const config of [{ nugetProbe: 3 }, { nugetSnapshot: true }]) {
+    const { api, target, calls } = await draft(t, config);
+    const result = await api.call(inspection(target));
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.toolsNotDispatched, true);
+    assert.deepEqual(result.target, target);
+    assert.equal(result.error.code, 'RHINO_MCP_NUGET_UNAVAILABLE');
+    assert.ok(!JSON.stringify(result).includes('private detail'));
+    assert.deepEqual((await api.call(inspection(target))), result);
+    assert.ok(!(await calls()).some(c => ['user-script', 'checkpoint'].includes(c.kind)));
+  }
+  const after = await draft(t, { nugetProbe: 4 });
+  const receipt = await after.api.call(inspection(after.target));
+  assert.equal(receipt.writeBlocked, true);
+  assert.equal(receipt.error.code, 'RHINO_MCP_INSPECTION_FAILED');
+  assert.equal((await after.calls()).filter(c => c.kind === 'user-script').length, 1);
 });
 test('baseline snapshot failure prevents write dispatch', async t => {
   const { api, target, calls } = await draft(t, { badSnapshot: 1 });

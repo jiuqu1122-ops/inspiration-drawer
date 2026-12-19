@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../../utils/canvasImageData';
+import { RHINO_MODELING_SKILL_RESOURCE_TOOL, RHINO_PRODUCT_MODELING_INSTRUCTION } from '../../rhino/rhinoProductModelingKnowledge';
 import { decodeChatText } from '../attachments/chatFileContent';
 import { assertChatLocalFileSize } from '../attachments/chatLocalFileAttachments';
 import { createChatId } from '../model/chatTypes';
 import { normalizeChatAgentKnowledgeFiles, type ChatAgentKnowledgeFile } from './chatAgentKnowledge';
+import drowmInstructions from './builtin/drowm/SKILL.md?raw';
 
 export type ChatSkill = {
   id: string;
@@ -11,7 +13,7 @@ export type ChatSkill = {
   description: string;
   triggers: string[];
   instructions: string;
-  source: 'created' | 'imported' | 'github';
+  source: 'created' | 'imported' | 'github' | 'builtin';
   github?: { version: string; repository: string; directory: string; enabled: boolean };
   disabled?: boolean;
   sourceFile?: string;
@@ -29,6 +31,9 @@ export const CHAT_SKILLS_CHANGED_EVENT = 'drawer-chat-skills-changed';
 export const MAX_SHARED_SKILL_MARKDOWN_LENGTH = 40_000;
 export const MAX_CHAT_SKILL_INSTRUCTION_LENGTH = 16_000;
 const MAX_IMPORTED_BODY_LENGTH = 15_000;
+export const RHINO_MODELING_SKILL_ID = 'builtin:rhino-product-modeling';
+export const DROWM_SKILL_ID = 'builtin:drowm-product-design';
+const isBundledId = (id: string) => id === RHINO_MODELING_SKILL_ID || id === DROWM_SKILL_ID;
 
 let githubSkills: ChatSkill[] = [];
 export const setGithubChatSkills = (skills: ChatSkill[]) => { githubSkills = skills; notifyChange(); };
@@ -51,7 +56,7 @@ export const loadChatSkills = (): ChatSkill[] => {
     if (!Array.isArray(parsed)) return [...githubSkills];
     return [...githubSkills, ...parsed.filter((value): value is ChatSkill => (
       value && typeof value === 'object'
-      && typeof value.id === 'string'
+      && typeof value.id === 'string' && !isBundledId(value.id) && value.source !== 'builtin'
       && typeof value.name === 'string'
       && typeof value.instructions === 'string'
     )).map(value => ({
@@ -65,7 +70,34 @@ export const loadChatSkills = (): ChatSkill[] => {
   } catch { return [...githubSkills]; }
 };
 
+// Only the conversation picker includes bundled skills. Keep them out of user
+// storage, sharing, canvas installations and the model's agent management tools.
+export const loadSelectableChatSkills = (): ChatSkill[] => [
+  {
+    id: RHINO_MODELING_SKILL_ID, source: 'builtin', name: 'Rhino 产品建模与验收',
+    description: '犀牛建模、曲面返修与质量检查，支持实体、NURBS、SubD 和 Grasshopper。',
+    instructions: [
+      RHINO_PRODUCT_MODELING_INSTRUCTION,
+      `如需配套资料，请用 ${RHINO_MODELING_SKILL_RESOURCE_TOOL} 按文中相对路径读取当前步骤所需的参考或模板。`,
+    ].join('\n\n'),
+    triggers: [], conversionNotes: [], updatedAt: 1,
+  },
+  {
+    id: DROWM_SKILL_ID, source: 'builtin', name: 'DROWM 产品设计提示词助手',
+    description: '从 43 套产品设计提示词中检索外观、CMF、渲染、场景融合、海报详情页、广告分镜和 UV 纹理参考。',
+    instructions: drowmInstructions.trim(),
+    // Only the index travels with the skill. Rust searches the bundled document locally.
+    knowledgeFiles: [{
+      id: '8447d5123ccc284f9e6ffba1be649474', name: '43套产品设计提示词库(1).md',
+      sizeBytes: 179924, textBytes: 179924,
+    }],
+    triggers: [], conversionNotes: [], updatedAt: 1,
+  },
+  ...loadChatSkills(),
+];
+
 export const saveChatSkill = (skill: ChatSkill) => {
+  if (skill.source === 'builtin' || isBundledId(skill.id)) throw new Error('内置 Skill 不可覆盖。');
   if (skill.source === 'github') throw new Error('GitHub 原始包不可通过单文件编辑覆盖');
   const current = loadChatSkills().filter(item => item.source !== 'github');
   localStorage.setItem(SKILLS_KEY, JSON.stringify([
@@ -116,11 +148,20 @@ const loadSelections = (): Record<string, string | string[]> => {
   } catch { return {}; }
 };
 
-const enabledSkill = (skill: ChatSkill) => !skill.disabled && skill.github?.enabled !== false;
+export const enabledSkill = (skill: ChatSkill) => !skill.disabled && skill.github?.enabled !== false;
+const AUTO_MATCH_KEY = 'drawer_chat_auto_match_v1';
+export function isChatAutoMatchEnabled() {
+  try { return localStorage.getItem(AUTO_MATCH_KEY) === '1'; }
+  catch { return false; }
+}
+export function setChatAutoMatchEnabled(enabled: boolean) {
+  localStorage.setItem(AUTO_MATCH_KEY, enabled ? '1' : '0');
+  notifyChange();
+}
 export const getSelectedChatSkill = (conversationId: string): ChatSkill | undefined => {
   if (!conversationId) return undefined;
   const id = loadSelections()[conversationId];
-  return loadChatSkills().find(skill => skill.id === id && enabledSkill(skill));
+  return loadSelectableChatSkills().find(skill => skill.id === id && enabledSkill(skill));
 };
 
 export const selectChatSkill = (conversationId: string, skillId: string | null) => {
@@ -295,7 +336,7 @@ export const suggestChatSkill = (message: string, skills: ChatSkill[]): ChatSkil
   const text = message.trim().toLowerCase();
   if (!text) return undefined;
   const messageTerms = textTerms(text);
-  const ranked = skills.filter(skill => !skill.disabled).map(skill => {
+  const ranked = skills.filter(skill => skill.source !== 'builtin' && enabledSkill(skill)).map(skill => {
     if (skill.name.length >= 2 && text.includes(skill.name.toLowerCase())) return { skill, score: 100 };
     const matchingTriggers = skill.triggers.filter(trigger => trigger.length >= 2 && text.includes(trigger.toLowerCase()));
     if (matchingTriggers.length) return { skill, score: 20 + matchingTriggers.length * 5 };
@@ -307,3 +348,18 @@ export const suggestChatSkill = (message: string, skills: ChatSkill[]): ChatSkil
   if (!ranked[0]?.score || ranked[0].score === ranked[1]?.score) return undefined;
   return ranked[0].skill;
 };
+
+/** Only inject a local prompt on an unambiguous name/trigger. Files and packages require explicit selection. */
+export function autoMatchChatSkill(message: string, skills: ChatSkill[]) {
+  if (!message.trim()) return;
+  const candidate = suggestChatSkill(message, skills);
+  if (!candidate || candidate.source === 'github' || candidate.github || candidate.sourceFile === 'project:SKILL.md'
+    || candidate.knowledgeFiles?.length || candidate.sourceShareId) return;
+  const tokens = textTerms(message);
+  const matches = [candidate.name, ...candidate.triggers].some(value => {
+    const term = value.trim().toLowerCase();
+    if (term.length < 3 || COMMON_TERMS.has(term)) return false;
+    return /^[a-z][a-z0-9-]*$/.test(term) ? tokens.has(term) : message.toLowerCase().includes(term);
+  });
+  return matches ? candidate : undefined;
+}

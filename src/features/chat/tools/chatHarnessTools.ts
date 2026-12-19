@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { connectMcpServer } from './chatMcpSetup';
 import { isMcpObservationTool } from './dshObservationLimits';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { cancelChatCompletion } from '../runtime/chatStream';
@@ -30,7 +31,7 @@ const ELEMENT_ID = /^-?\d{1,10}(?:\/-?\d{1,10}){0,15}$/;
 export const isHarnessMcpTool = (name: string) => isMcpObservationTool(name) || isMcpResourceTool(name);
 
 export const isHarnessLocalTool = (name: string) => name === LOCAL_PROJECT || name === DESKTOP_CONTROL || name === LOCAL_COMPUTER
-  || isHarnessMcpTool(name) || isDshInstalledPluginTool(name);
+  || name === 'connect_mcp_server' || isHarnessMcpTool(name) || isDshInstalledPluginTool(name);
 export const canUseHarnessLocalTools = (executionSource?: string) => executionSource === 'desktop';
 
 type McpDiscovery = { tools: Array<{ name: string; description?: string; parameters: Record<string, unknown> }>;
@@ -162,6 +163,7 @@ export async function executeHarnessLocalTool(name: string, args: Record<string,
   const requestId = context.toolCallId;
   if (!requestId) throw new Error('本地工具缺少执行标识');
   context.signal?.throwIfAborted();
+  if (name === 'connect_mcp_server') return connectMcpServer(context.conversationId ?? '', context.userText ?? '', args);
   const mcpRequest = (operation: 'mcp_call' | 'mcp_cancel') => invoke('desktop_harness_capability', {
     conversationId: context.conversationId, request: { operation, name, args, callId: requestId },
   });
@@ -197,7 +199,7 @@ export async function executeHarnessLocalTool(name: string, args: Record<string,
 }
 
 export function validateHarnessLocalTool(name: string, args: Record<string, unknown>) {
-  if (isHarnessMcpTool(name)) return false;
+  if (isHarnessMcpTool(name) || name === 'connect_mcp_server') return false;
   const op = typeof args.operation === 'string' ? args.operation : '';
   if (name === LOCAL_COMPUTER) {
     if (!localComputerOperations.includes(op)) throw new Error('不支持的本机操作');

@@ -14,6 +14,41 @@ const call = (n: number, status: ChatToolCall['status'] = 'completed'): ChatTool
 const trace = (calls: ChatToolCall[], status: ChatMessage['status'] = 'completed') => renderToStaticMarkup(<ChatThinkingPanel message={{ ...base, toolCalls: calls, status }} />);
 
 describe('共享的对话执行记录', () => {
+  it('默认折叠连续同类成功步骤并完整保留逐条详情和顺序', () => {
+    const command = (i: number) => ({ ...call(i), toolName: 'run_command', resultJson: '{"exitCode":0}' });
+    const attachment = (i: number) => ({ ...call(i), toolName: 'read_chat_attachment',
+      resultJson: JSON.stringify({ fileName: `附件${i}.pdf` }) });
+    const message = { ...base, toolCalls: [command(1), command(2), command(3), attachment(4), attachment(5)].reverse() };
+    const html = renderToStaticMarkup(<ChatThinkingDetails message={message} />);
+    const groups = html.match(/<li class="chat-trace__group"><details>.*?<\/summary>/g) ?? [];
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toMatch(/运行文件制作命令.*3 次/);
+    expect(groups[1]).toMatch(/读取附件.*2 次/);
+    expect(html.indexOf('附件4.pdf')).toBeLessThan(html.indexOf('附件5.pdf'));
+    expect(html.match(/class="chat-tool-receipt__label"/g)).toHaveLength(5);
+    expect(trace(message.toolCalls)).toContain('执行记录 · 5 步');
+    expect(trace([...message.toolCalls, call(6, 'running')], 'streaming')).toContain('file6.txt');
+  });
+
+  it('提问、审批、失败、运行中、模型进展和图片均隔开前后两次命令', () => {
+    const command = (i: number) => ({ ...call(i), toolName: 'run_command', resultJson: '{"exitCode":0}' });
+    const image = { ...call(2), toolName: 'read_image',
+      resultJson: '{"source":"dsh-native","nativeTool":"read_image","operation":"image_view","imageCount":1}' };
+    for (const boundary of [call(2, 'awaiting-approval'), call(2, 'error'), call(2, 'running'), call(2, 'cancelled'),
+      { ...call(2), toolName: 'ask_user_question' }, { ...command(2), resultJson: '{"exitCode":1}' },
+      { ...command(2), resultJson: '{"pending":true}' }, { ...command(2), resultJson: '{"outcomeUnknown":true}' }, image]) {
+      const html = trace([command(1), boundary, command(3)], 'streaming');
+      expect(html).not.toContain('chat-trace__group');
+      expect(html.match(/class="chat-trace__item"/g)).toHaveLength(3);
+    }
+    const message: ChatMessage = { ...base, toolCalls: [command(1), command(3)], thinkingSteps: [
+      { id: 'phase', type: 'progress', title: '进度', detail: '页面生成完成，接下来验证。', status: 'completed', startedAt: 1_002 },
+    ] };
+    const html = renderToStaticMarkup(<ChatThinkingDetails message={message} />);
+    expect(html).not.toContain('chat-trace__group');
+    expect(html).toContain('页面生成完成');
+  });
+
   it('完整展示文档的二十张页图，超限或完成时不展示', () => {
     const render = (imageCount: number) => ({ ...call(1), toolName: 'document_render', resultJson: JSON.stringify({
       source: 'dsh-native', nativeTool: 'document_render', operation: 'render', imageCount,

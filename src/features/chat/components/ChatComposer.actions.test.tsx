@@ -32,6 +32,30 @@ function composerActions(props: Partial<ComposerProps>) {
   return actionButtons(renderToStaticMarkup(<ChatComposer {...defaults} {...props} />));
 }
 
+describe('workbench and canvas draft menus', () => {
+  it.each([false, true])('shows the full selectable list for @, keeps references and scopes / commands (canvas %s)', canvas => {
+    const render = (value: string) => renderToStaticMarkup(<ChatComposer {...defaults} value={value} workbench canvas={canvas}
+      onWorkspaceCommand={noop} onChooseWorkflow={canvas ? noop : undefined} onReference={noop} onChooseMention={async () => true}
+      mentions={[
+        { kind: 'local', id: 'abc', label: '智能体', name: '设计师', description: '设计产品' },
+        { kind: 'dsh', provider: 'filesystem', projectRevision: 'rev', label: 'DSH', name: 'CAD 建模', description: '模型分析' },
+      ]} />);
+    const menu = render('帮我@');
+    expect(menu).toContain('设计师');
+    expect(menu).toContain('CAD 建模');
+    expect(menu).toContain(canvas ? '引用其他会话' : '引用文件或会话');
+    expect(render('＠cad')).not.toContain('设计师');
+    expect(render('＠cad')).toContain('CAD 建模');
+    const commands = render('/');
+    expect(commands).toContain('/agent');
+    expect(commands).toContain('/compact');
+    expect(commands).toContain('/export');
+    expect(commands.includes('/workflow')).toBe(canvas);
+    expect(commands.includes('/permission')).toBe(!canvas);
+    expect(commands.includes('/plan')).toBe(!canvas);
+  });
+});
+
 describe('ChatComposer 发送与停止', () => {
   it.each([
     { draft: '空草稿', value: '', attachments: [], disabled: true },

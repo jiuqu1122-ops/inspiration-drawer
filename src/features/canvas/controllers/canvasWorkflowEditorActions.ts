@@ -10,6 +10,7 @@ import { BufferItem } from '../../../types';
 import type { CanvasAiPromptPreset,CanvasWorkflowExpandedGroup } from '../../../types/canvasWorkflow';
 import type { ConfirmDialogState } from '../../../types/dialogs';
 import { CANVAS_AI_DEFAULT_ASPECT_RATIO } from '../../../utils/canvasAiAspectRatio';
+import { CANVAS_AI_DEFAULT_COUNT, CANVAS_AI_DEFAULT_OUTPUT_FORMAT } from '../../../utils/canvasAiConfig';
 import { assignCanvasImageFusionInputs,isCanvasImageFusionAi,type CanvasImageFusionRole } from '../../../utils/canvasImageFusion';
 import { canUseCanvasItemAsAiInput,canUseCanvasItemAsAiTarget,canUseCanvasItemAsFrameInterpolationVideoInput,canUseCanvasItemAsImageEnhancementInput,canUseCanvasItemAsInputForTarget,canUseCanvasItemAsVideoEnhancementInput,canUseCanvasItemAsWorkflowMaterial,createCanvasAiOutputBufferItem,getCanvasAiOutputDisplaySource,getCanvasAiSuccessfulOutputs,getCanvasInputTargetLabel,getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
 import { cloneDrawerValue,prepareCanvasWorkflowTemplateItem } from '../../../utils/canvasSerialization';
@@ -563,21 +564,29 @@ export const buildCanvasWorkflowTemplateFromExpandedGroupImpl = (ctx: Pick<canva
     const bounds = getCanvasBoundsFromItems(groupItems);
     if (!bounds) return null;
     const originalWorkflow = getCanvasWorkflowTemplateFromNode(group.module);
-    const templateIdByCanvasId = new Map(groupItems.map(item => [
-      item.id,
-      getCanvasWorkflowGroup(item)?.templateId || item.id,
-    ]));
+    // Older pasted branches retain their source template ID. Give each copy
+    // a stable key before mapping either the edges or the runtime snapshots.
+    const sourceIds = groupItems.map(item => getCanvasWorkflowGroup(item)?.templateId || item.id);
+    const reserved = new Set(sourceIds);
+    const templateIdByCanvasId = new Map<string, string>();
     const idMap = new Map<string, string>();
-    templateIdByCanvasId.forEach((templateId, canvasId) => {
-      idMap.set(templateId, canvasId);
+    groupItems.forEach((item, index) => {
+      let templateId = sourceIds[index];
+      if (idMap.has(templateId)) {
+        templateId = item.id;
+        for (let i = 1; reserved.has(templateId); i++) templateId = `${item.id}-${i}`;
+        reserved.add(templateId);
+      }
+      templateIdByCanvasId.set(item.id, templateId);
+      idMap.set(templateId, item.id);
     });
     const groupCanvasIds = new Set(groupItems.map(item => item.id));
     const externalInputIds = Array.from(new Set(groupItems.flatMap(item => (
       (item.inputs || []).filter(inputId => !groupCanvasIds.has(inputId))
     ))));
-    const nodes = groupItems.map((item): CanvasWorkflowNodeTemplate => {
+    const nodes = groupItems.map((item, index): CanvasWorkflowNodeTemplate => {
       const templateId = templateIdByCanvasId.get(item.id) || item.id;
-      const originalNode = originalWorkflow?.nodes.find(node => node.id === templateId);
+      const originalNode = originalWorkflow?.nodes.find(node => node.id === sourceIds[index]);
       const isInternalSlot = isReplaceableInternalImageSlot(originalNode);
       const savedItem = isInternalSlot
         ? cloneDrawerValue(originalNode!.item)
@@ -623,6 +632,11 @@ export const buildCanvasWorkflowTemplateFromExpandedGroupImpl = (ctx: Pick<canva
         ai: item.ai
           ? {
             ...cloneDrawerValue(item.ai),
+            ...(item.ai.type === 'image-generator' && {
+              aspectRatio: item.ai.aspectRatio ?? originalNode?.ai?.aspectRatio ?? CANVAS_AI_DEFAULT_ASPECT_RATIO,
+              outputFormat: item.ai.outputFormat ?? originalNode?.ai?.outputFormat ?? CANVAS_AI_DEFAULT_OUTPUT_FORMAT,
+              count: item.ai.count ?? originalNode?.ai?.count ?? CANVAS_AI_DEFAULT_COUNT,
+            }),
             status: 'idle' as const,
             error: undefined,
             generatedAt: undefined,
@@ -722,8 +736,8 @@ export const collapseCanvasWorkflowGroupNowImpl = (ctx: Pick<canvasWorkflowEdito
     }
     const originalWorkflow = getCanvasWorkflowTemplateFromNode(group.module) || built.workflow;
     let workflowForModule: CanvasWorkflowTemplate = changed ? { ...built.workflow, builtin: false } : originalWorkflow;
+    const isCustom = customCanvasWorkflows.some(item => item.id === originalWorkflow.id);
     if (saveTemplate && changed) {
-      const isCustom = customCanvasWorkflows.some(item => item.id === originalWorkflow.id);
       workflowForModule = {
         ...built.workflow,
         id: isCustom ? originalWorkflow.id : `custom-workflow-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
@@ -732,11 +746,6 @@ export const collapseCanvasWorkflowGroupNowImpl = (ctx: Pick<canvasWorkflowEdito
         builtin: false,
         createdAt: Date.now(),
       };
-      setCustomCanvasWorkflows(prev => (
-        isCustom
-          ? prev.map(item => item.id === originalWorkflow.id ? workflowForModule : item)
-          : [workflowForModule, ...prev].slice(0, 24)
-      ));
     } else if (changed) {
       workflowForModule = {
         ...workflowForModule,
@@ -747,7 +756,15 @@ export const collapseCanvasWorkflowGroupNowImpl = (ctx: Pick<canvasWorkflowEdito
 
     const moduleDraft = buildCanvasWorkflowModuleNode(workflowForModule, { x: built.bounds.x, y: built.bounds.y }, built.externalInputIds);
     if (!moduleDraft) {
-      showToast('工作流模块恢复失败');
+      const error = validateCanvasWorkflowTemplate(workflowForModule).errors[0];
+      const index = workflowForModule.nodes.findIndex(node => error?.includes(`"${node.id}"`));
+      const target = index < 0 ? '工作流' : `第 ${index + 1} 个节点「${workflowForModule.nodes[index].item.name || '未命名'}」`;
+      const reason = error?.includes('missing executable prompt') ? target + '缺少提示词，请填写或选择预设'
+        : error?.includes('missing valid count') ? target + '生成数量无效，请重新选择'
+        : error?.includes('has a cycle') ? '节点之间存在循环连线，请断开后重试'
+        : error?.includes('reference') ? target + '缺少参考图输入，请检查连线'
+        : error?.slice(0, 96) || '无法恢复工作流模块';
+      showToast(`未折叠，已保留编辑内容。\n${reason}`);
       return;
     }
     const moduleNode: CanvasImageItem = {
@@ -792,6 +809,14 @@ export const collapseCanvasWorkflowGroupNowImpl = (ctx: Pick<canvasWorkflowEdito
       },
     };
     const groupCanvasIds = new Set(groupItems.map(item => item.id));
+    // Publish a preset only after its replacement module and snapshots are valid.
+    if (saveTemplate && changed) {
+      setCustomCanvasWorkflows(prev => (
+        isCustom
+          ? prev.map(item => item.id === originalWorkflow.id ? workflowForModule : item)
+          : [workflowForModule, ...prev].slice(0, 24)
+      ));
+    }
     canvasWorkflowSingleEditGroupIdsRef.current.delete(group.groupId);
     setCanvasWorkflowSingleEditGroupIds(prev => prev.filter(groupId => groupId !== group.groupId));
     pushCanvasUndoSnapshot('折叠工作流');

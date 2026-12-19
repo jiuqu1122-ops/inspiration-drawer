@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod github_skills;
+mod network_repair;
 mod model_file_actions;
 mod github_skill_commands;
 
@@ -747,10 +748,11 @@ fn effective_proxy_route(
         });
     }
 
-    if let Some(endpoint) = app_handle
-        .map(read_network_proxy)
-        .and_then(|value| normalize_proxy_endpoint(&value))
-    {
+    let configured = app_handle.map(network_repair::read).unwrap_or_default();
+    if configured.direct {
+        return None;
+    }
+    if let Some(endpoint) = normalize_proxy_endpoint(&configured.proxy) {
         return Some(EffectiveProxy {
             endpoint,
             source: ProxySource::AppConfigured,
@@ -840,11 +842,8 @@ fn network_proxy_config_path(app_handle: &tauri::AppHandle) -> PathBuf {
 }
 
 fn read_network_proxy(app_handle: &tauri::AppHandle) -> String {
-    let path = network_proxy_config_path(app_handle);
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    let config = network_repair::read(app_handle);
+    if config.direct { String::new() } else { config.proxy }
 }
 
 #[tauri::command]
@@ -860,6 +859,7 @@ fn set_network_proxy(app_handle: tauri::AppHandle, proxy: String) -> Result<Stri
         return Err("代理地址无效".into());
     }
     let normalized = normalized.unwrap_or_default();
+    let _lock = network_repair::lock();
     let path = network_proxy_config_path(&app_handle);
 
     if normalized.is_empty() {
@@ -892,6 +892,7 @@ pub(crate) fn build_http_client(
     timeout_secs: u64,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .no_proxy()
         .user_agent(APP_USER_AGENT)
         .redirect(Policy::limited(10))
         .connect_timeout(Duration::from_secs(20))
@@ -1536,6 +1537,7 @@ fn build_media_download_http_client(
     timeout_secs: u64,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .no_proxy()
         .user_agent(APP_USER_AGENT)
         .redirect(media_download_redirect_policy())
         .connect_timeout(Duration::from_secs(20))
@@ -2258,6 +2260,7 @@ fn build_engine_download_http_client(
     timeout_secs: u64,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .no_proxy()
         .user_agent(APP_USER_AGENT)
         .redirect(Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
@@ -16652,6 +16655,9 @@ fn main() {
             run_ffmpeg_quick_video_enhancement,
             get_network_proxy,
             set_network_proxy,
+            network_repair::network_repair_status,
+            network_repair::repair_network,
+            network_repair::restore_network,
             upload_wallet_reference_images,
             create_tmpfiles_public_image_urls,
             create_litterbox_public_image_urls,

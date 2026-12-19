@@ -1,7 +1,10 @@
 /** Public model commentary before tools, never a delivery receipt or private reasoning. */
 export function publicStageProgress(value: string): string {
   if (value.length > 12_000) return ''; // A file body is not an execution-stage caption.
+  // Some providers prepend a generic client warning to a successful tool
+  // round. Strip it only from progress with an actual caption following it.
   const prose = value
+    .replace(/^The selected model cannot continue this conversation\.\s*Please select a different model, or start a new conversation, or rewind the current conversation to an earlier point and try a different approach\.\s*(?=\S)/u, '')
     .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, '')
     .replace(/!\[[^\]]*\]\([^\n)]*\)/g, '')
     .replace(/\[([^\]]*)\]\([^\n)]*\)/g, '$1')

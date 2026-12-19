@@ -262,6 +262,14 @@ describe('same-turn pre-dispatch guard against the installed Rhino catalog', () 
     }
     expect(final([failed,inspected,written()]).canClaimCompleted).toBe(false);
   });
+  it('keeps a rejected native inspection terminal without misreporting an uncertain write', () => {
+    const error = '建模操作未派发。';
+    const failed = call(python, {}, 'error', { kind: 'rhino_mcp_inspection_failure', error, code: 'RHINO_MCP_BASELINE_INSPECTION_FAILED',
+      toolsNotDispatched: true, dispatched: false });
+    expect(final([failed])).toMatchObject({ canClaimCompleted: false, reason: error });
+    expect(getDshRhinoReceiptAdvice(turn([failed]), failed)).toMatchObject({ instruction: error, nextTools: [] });
+    for (const tool of [python, read]) expect(guard([failed], call(tool))).toMatchObject({ allow: false, reason: error });
+  });
   it('uses every original native readOnly/destructive hint during uncertain dispatch', () => {
     const failure = call(python,{},'error',{error:'RHINO_NATIVE_OUTCOME_UNCONFIRMED: connection lost'});
     for (const tool of catalog) {

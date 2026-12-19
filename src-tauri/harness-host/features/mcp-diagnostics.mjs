@@ -116,7 +116,13 @@ export async function callMcp(tool, args, signal) {
     }
     return await projectMcpResult(tool.name, result, signal);
   }
-  catch (error) { throw mcpError(error, { dispatched: true, signal }); }
+  catch (error) {
+    if (tool.name?.startsWith('mcp__keyshot__') && machineCode(error) === 'MCP_TOOL_ERROR'
+      && /Pont KeyShot introuvable/i.test(message(error))) {
+      throw Object.assign(new Error('MCP_TOOL_ERROR: 未找到 KeyShot 连接。请打开 KeyShot，在窗口 → 脚本控制台 → Scripts 中运行 MCP start，再检查连接。'), { code: 'MCP_TOOL_ERROR' });
+    }
+    throw mcpError(error, { dispatched: true, signal });
+  }
 }
 
 export function mcpErrorPayload(error) {

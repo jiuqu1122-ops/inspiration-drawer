@@ -17,6 +17,9 @@ public sealed class DrawerPlugin : PlugIn
     private static int stopping;
     private static bool loaded;
     private static readonly int BackgroundParent = int.TryParse(Environment.GetEnvironmentVariable("DRAWER_RHINO_BACKGROUND_PARENT"), out var pid) && pid > 0 ? pid : 0;
+    private static readonly Func<uint, Task>? LocalRebind = DeferredMcpStartup.LocalRebind(
+        Environment.GetEnvironmentVariable("DRAWER_RHINO_OFFICIAL_DRAFT"),
+        Environment.GetCommandLineArgs().Skip(1), RhinoTools.RebindNativeMcp);
     private static System.Threading.Timer? backgroundLifetime;
     private static readonly object serverGate = new();
     internal static BetaServer EnsureServer()
@@ -27,7 +30,7 @@ public sealed class DrawerPlugin : PlugIn
             if (Server != null) return Server;
             var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "InspirationDrawer", "RhinoBeta", $"connection-{Environment.ProcessId}.json");
             return Server = new BetaServer(path, RhinoTools.Call, RhinoTools.Context, id => RhinoTools.Parts(id),
-                BackgroundParent == 0 ? new NativeRhinoMcpClient(RhinoTools.Fingerprint, RhinoTools.RebindNativeMcp) : null,
+                BackgroundParent == 0 ? new NativeRhinoMcpClient(RhinoTools.Fingerprint, LocalRebind) : null,
                 RhinoApp.Version.Major, RhinoTools.RunBackgroundModel, backgroundOnly: BackgroundParent != 0);
         }
     }
@@ -56,8 +59,15 @@ public sealed class DrawerPlugin : PlugIn
         var success = false;
         try
         {
+            var server = EnsureServer();
+            if (LocalRebind == null)
+            {
+                StartupDiagnostics.Write("mcp.warmup.router-owned");
+                success = true;
+                return;
+            }
             StartupDiagnostics.Write("mcp.warmup.begin");
-            await EnsureServer().WarmNativeMcp(targetId, () => Volatile.Read(ref stopping) == 0);
+            await server.WarmNativeMcp(targetId, () => Volatile.Read(ref stopping) == 0);
             success = true;
             StartupDiagnostics.Write("mcp.warmup.completed");
         }

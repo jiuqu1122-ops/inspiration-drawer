@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { publicStageProgress } from './chatStageProgress';
 
 describe('public stage commentary', () => {
+  it('removes an upstream client banner only when mixed with a real progress note', () => {
+    const banner = 'The selected model cannot continue this conversation.\nPlease select a different model, or start a new conversation, or rewind the current conversation to an earlier point and try a different approach.';
+    expect(publicStageProgress(banner + '继续检查依赖。')).toBe('继续检查依赖。');
+    expect(publicStageProgress(banner)).toContain('The selected model cannot continue');
+  });
   it.each(['我先读取视频的音轨和关键画面，再用中文概括。', '找到原因，接下来修复。',
     '音轨包含中文解说，接着检查对应画面。', 'The metadata explains the mismatch. Next, I will inspect the frames.'])('keeps ordinary public intent and findings: %s', text => {
     expect(publicStageProgress(text).replace(/\n/g, ' ')).toBe(text);
