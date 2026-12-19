@@ -24,6 +24,9 @@ describe('bound live document delivery', () => {
     ["请解释如何继续完善这个盒子。", undefined],
     ["请继续完善，但不要修改现有模型。", undefined],
     ['按图建模', 'model'], ['给我模型文件','copy'], ['继续完善','continue'],
+    ['继续优化', 'continue'], ['请再优化一下，完成后把模型文件给我。', 'continue'],
+    ['继续优化，只给我建议', undefined], ['再优化一下，改用 Blender', undefined],
+    ['继续优化，别改模型', undefined], ['继续优化？', undefined],
     ['只检查这个模型', undefined], ['分析这个盒子', undefined], ['按图建模，不要导出', undefined],
   ])('classifies %s', (text, expected) => expect(liveDeliveryIntent(text!)).toBe(expected));
   it('exports a verified ordinary build and preserves partial geometry in an unsuccessful turn', () => {

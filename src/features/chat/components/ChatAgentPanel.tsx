@@ -318,7 +318,7 @@ export function ChatAgentPanel({
               try { setChatAutoMatchEnabled(event.currentTarget.checked); onChange(); }
               catch { setError('无法保存自动匹配设置。'); }
             }} />
-            <span>自动匹配智能体<small>仅本轮匹配名称或触发词。手动选择优先，带知识库和外部包的智能体需手动选择。</small></span>
+            <span>自动匹配智能体<small>仅本轮匹配名称或触发词。手动选择优先。内置技能、外部包和带知识库的智能体需手动选择。</small></span>
           </label>
           <div className={`chat-agent-panel__item${!selectedSkill && !nativeSelection ? ' is-selected' : ''}`}>
             <button type="button" className="chat-agent-panel__select" aria-pressed={!selectedSkill && !nativeSelection} onClick={() => activate(null)}>
@@ -346,7 +346,11 @@ export function ChatAgentPanel({
             return <div className={`chat-agent-panel__item${selected ? ' is-selected' : ''}`} key={skill.id}>
               <button type="button" className="chat-agent-panel__select" aria-pressed={selected} disabled={disabled || nativeSelecting} onClick={() => activate(skill.id)}>
                 {installedPackage ? <Github size={14} aria-hidden="true" /> : <Bot size={14} aria-hidden="true" />}
-                <span><strong>{skill.name}</strong>{disabled ? <small>已禁用</small> : description && <small>{skill.source === 'builtin' && '内置 · '}{description}</small>}</span>
+                <span>
+                  <strong>{skill.name}</strong>
+                  {disabled ? <small>已禁用</small> : description && <small>{skill.source === 'builtin' && '内置 · '}{description}</small>}
+                  {skill.source === 'builtin' && skill.guide && <small>示例「{skill.guide.example}」</small>}
+                </span>
                 {selected && <Check size={13} aria-hidden="true" />}
               </button>
               {!installedPackage && skill.source !== 'builtin' && <>

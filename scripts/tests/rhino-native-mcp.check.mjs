@@ -9,6 +9,8 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { checkpointScript } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
+import { buildRhinoRepairPlan, inspectRhinoRepairScript } from '../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
+import { repairScript } from '../../src-tauri/harness-host/features/rhino-native-repair.mjs';
 import { boundRhinoNativeReply, createRhinoNativeMcp, createRhinoNativeMcpHandler } from '../../src-tauri/harness-host/features/rhino-native-mcp.mjs';
 import { hasLocalFeature } from '../../src-tauri/harness-host/features/dispatch.mjs';
 const require = createRequire(new URL('../../src-tauri/harness-host/package.json', import.meta.url));
@@ -41,6 +43,197 @@ async function setup(t, config = {}) {
 async function draft(t, config) { const f = await setup(t, config); const spawned = await f.api.spawnDraft('spawn-1'); assert.equal(spawned.outcome, 'completed'); return { ...f, target: spawned.target, birthProof: spawned.birthProof }; }
 
 const inspection = target => ({ operationId: 'inspect', target, name: 'run_python', args: { script: 'print("Fixture API response")' } });
+const rimScript = 'add_part(rg.Brep.CreateFromTorus(rg.Torus(rg.Plane.WorldXY, 8, 0.4)), "Rim")';
+async function partialDraft(t, config = {}) {
+  const f = await draft(t, { repairCase: true, geometryFailure: true, ...config });
+  const failure = await f.api.call(inspection(f.target));
+  assert.equal(failure.afterSnapshot.objectCount, 1);
+  assert.equal(JSON.parse(failure.result.content[0].text).payload.error, 'Failed');
+  return { ...f, input: { operationId: 'repair-1', target: f.target, name: 'run_python', args: { script: rimScript },
+    repair: { operationId: failure.operationId, snapshot: failure.afterSnapshot } } };
+}
+test('restricted repair preflight admits finite solid construction and refuses general Python or excessive expressions', () => {
+  const script = `# A rail and a rim
+points = [rg.Point3d(8*math.sin(i*math.pi/30), 8*math.cos(i*math.pi/30), i/4) for i in range(61)]
+rail = rg.Curve.CreateInterpolatedCurve(points, 3)
+handle = rg.Brep.CreatePipe(rail, 0.3, False, rg.PipeCapMode.Round, True, 0.01, 0.02)
+add_part(handle[0], '把手')
+${rimScript}`;
+  assert.equal(inspectRhinoRepairScript(script), undefined);
+  const plan = buildRhinoRepairPlan(script);
+  assert.equal(plan.steps.filter(step => step.key === 'Point3d').length, 61);
+  assert.deepEqual(plan.parts.map(part => part.name), ['把手', 'Rim']);
+  for (const snippet of ['import Rhino', 'exec("x")', 'x = __rhino_doc__', 'rg = 1', 'doc.Objects.Clear()',
+    'x = math.__dict__', 'x = rg.RhinoDoc.ActiveDoc', 'x = rg.Point3d.Origin.GetType()',
+    'x = rg.Brep.CreateFromTorus(rg.Circle(9), 0.5)', 'x = rg.Torus(rg.Circle(8), 0, 0.4)',
+    'x = [i for i in range(257)]', 'x = [[i for i in range(2)] for j in range(2)]',
+    'x = 2**100000', 'x = math.sqrt(-2)', 'x = 1/0', 'x = 1; run()', rimScript]) {
+    assert.match(inspectRhinoRepairScript(snippet + '\n' + rimScript), /补做脚本未发送/u, snippet);
+  }
+});
+
+test('a repair requires a fresh matching owned draft, constrained arguments and a new operation', async t => {
+  const { api, calls, input } = await partialDraft(t);
+  assert.equal((await api.catalog()).partialRepairVersion, 1);
+  const changed = globalThis.structuredClone(input.repair);
+  changed.snapshot.objects[0].fingerprint = 'stale';
+  let index = 0;
+  for (const override of [
+    { name: 'get_context' }, { name: 'make_surface' }, { repair: null }, { repair: changed },
+    { args: { script: 'import Rhino\n' + rimScript } }, { args: { script: rimScript, slot: input.target.slotId } },
+    { args: { script: rimScript.replace('Rim', 'cUP') } }, { args: { ...input.args, repair: input.repair } },
+  ]) {
+    const receipt = await api.call({ ...input, ...override, operationId: 'invalid-' + index++ });
+    assert.equal(receipt.outcome, 'rejected');
+    assert.equal(receipt.toolsNotDispatched, true);
+  }
+  assert.equal((await calls()).filter(c => c.kind === 'repair').length, 0);
+  const live = await setup(t, { mode: 'live' });
+  const [slot] = (await live.api.listSlots(undefined, { identities: true })).slots;
+  const { target } = await live.api.bindTarget({ ...slot, owned: false, transport: 'official-mcp' });
+  assert.equal((await live.api.call({ ...input, target })).error.code, 'RHINO_MCP_INVALID_REPAIR');
+  assert.equal((await live.calls()).some(c => c.kind === 'repair'), false);
+});
+
+test('a solid mesh, SubD or converted extrusion cannot pass the Brep-only guard even with a matching snapshot', async t => {
+  for (const originalType of ['Rhino.Geometry.Mesh', 'Rhino.Geometry.SubD', 'Rhino.Geometry.Extrusion']) {
+    const { api, calls, input } = await partialDraft(t, { originalType });
+    assert.equal(input.repair.snapshot.objects[0].isSolid, true);
+    const result = await api.call(input);
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.toolsNotDispatched, true);
+    assert.equal((await calls()).filter(call => call.kind === 'repair').length, 0);
+  }
+});
+
+test('a scoped repair verifies every appended ID and checkpoint and never replays under a changed descriptor', async t => {
+  const { api, input, calls, directory } = await partialDraft(t, { escapedStdout: true });
+  const handle = createRhinoNativeMcpHandler(async () => api);
+  const request = (action, fields = {}) => handle({ sessionKey: 'trusted-draft', action, ...fields },
+    { directory, conversationKey: 'fixture' });
+  await request('create', { mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: directory });
+  assert.equal((await request('call', { ...input, repairOf: 'unresolved' })).outcome, 'rejected');
+  const result = await request('call', input);
+  assert.equal(result.outcome, 'completed', JSON.stringify(result.error));
+  assert.equal(result.repairVerified, true);
+  assert.equal(result.readback.objectCount, 2);
+  assert.deepEqual(result.beforeSnapshot.objects[0], result.afterSnapshot.objects[0]);
+  assert.deepEqual(await request('call', input), result);
+  assert.equal((await api.call({ ...input, repair: undefined })).error.code, 'RHINO_MCP_OPERATION_ID_CONFLICT');
+  assert.equal((await api.call({ ...input, operationId: 'another' })).error.code, 'RHINO_MCP_INVALID_REPAIR');
+  assert.deepEqual((await calls()).filter(c => ['user-script','checkpoint','repair'].includes(c.kind)).map(c => c.kind),
+    ['user-script', 'checkpoint', 'repair', 'checkpoint']);
+});
+
+test('a partial append, changed original, ambiguous marker or mismatched checkpoint stops further writes', async t => {
+  for (const flags of [{ repairFailed: true }, { noMarker: true }, { changeOriginal: true },
+    { staleRepairReadback: true }, { openRepairReadback: true }, { zeroRepairReadback: true }]) {
+    const { api, input, calls } = await partialDraft(t, flags);
+    const result = await api.call(input);
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(result.writeBlocked, true);
+    assert.equal(result.repairVerified, undefined);
+    assert.equal(result.beforeSnapshot.objectCount, 1);
+    assert.equal(result.afterSnapshot.objectCount, 2);
+    assert.equal((await api.call({ ...input, operationId: 'again' })).outcome, 'rejected');
+    assert.equal((await calls()).filter(c => c.kind === 'repair').length, 1);
+    const saved = flags.staleRepairReadback || flags.openRepairReadback || flags.zeroRepairReadback;
+    assert.equal((await calls()).filter(c => c.kind === 'checkpoint').length, saved ? 2 : 1);
+  }
+});
+
+test('the repair program checks target and duplicate solids in memory, then rolls back only its own IDs', t => {
+  const probe = 'def _id_doc_snapshot(doc): return doc.Objects.snapshot()\nprint(_ID_DOC_SNAPSHOT_MARKER+...)';
+  const target = { pid: 7301, documentId: 7, processToken: '638000000000000001' };
+  const expected = { objectCount: 1, objects: [{ id: 'original', name: 'Cup', valid: true, isSolid: true }] };
+  const plan = buildRhinoRepairPlan(`${rimScript}
+add_part(rg.Brep.CreateFromSphere(rg.Sphere(rg.Point3d.Origin, 3)), "Sphere")
+points = [rg.Point3d(8*math.cos(i*math.pi/8), 8*math.sin(i*math.pi/8), i) for i in range(17)]
+rail = rg.Curve.CreateInterpolatedCurve(points, 3)
+add_part(rg.Brep.CreatePipe(rail, 1, False, rg.PipeCapMode.Round, True, 0.001, 0.02)[0], "Spiral")`);
+  const program = repairScript(probe, target, expected, 'repair-1', plan);
+  assert.ok(!program.includes('add_part('));
+  const stub = `import sys, json
+from types import SimpleNamespace as NS
+class Brep:
+    IsValid = IsSolid = True
+    SolidOrientation = 'Outward'
+    def __init__(self, key): self.key = key
+    def GetVolume(self): return 1
+    def GetBoundingBox(self, accurate): return NS(IsValid=True)
+    def IsDuplicate(self, other, tol): return self.key == other.key
+    CreateFromTorus = staticmethod(lambda torus: Brep('rim'))
+    CreateFromSphere = staticmethod(lambda sphere: Brep('sphere'))
+    @staticmethod
+    def CreatePipe(rail, radius, local, cap, fit, tolerance, angle):
+        assert rail == 'rail' and cap == 'round'
+        assert local is False and fit is True
+        assert all(type(number) is float for number in (radius, tolerance, angle))
+        return [Brep('spiral')]
+class Point:
+    Origin = 'origin'
+    def __init__(self, x, y, z):
+        assert all(type(number) is float for number in (x, y, z))
+class Points(list):
+    def Add(self, point):
+        assert isinstance(point, Point)
+        self.append(point)
+def curve(points, degree):
+    assert isinstance(points, Points) and len(points) == 17
+    assert type(degree) is int and degree == 3
+    return 'rail'
+def primitive(plane_or_center, *radii):
+    assert all(type(number) is float for number in radii)
+    return 'primitive'
+class Objects:
+    def __init__(self, mode):
+        self.mode = mode
+        self.items = {'original': NS(Geometry=Brep('sphere' if mode == 'duplicate' else 'cup'), Name='Changed' if mode == 'changed' else 'Cup')}
+        self.attempted, self.removed = [], []
+    @property
+    def Count(self): return len(self.items)
+    def __iter__(self): return iter(self.items.values())
+    def AddBrep(self, geometry, attr):
+        self.attempted.append(geometry.key)
+        if self.mode == 'partial' and geometry.key == 'sphere': return 'empty'
+        self.items[geometry.key] = NS(Geometry=geometry, Name=attr.Name)
+        return geometry.key
+    def Delete(self, oid, quiet):
+        self.removed.append(oid)
+        del self.items[oid]
+    def snapshot(self):
+        return dict(objectCount=self.Count, objects=[dict(id=oid, name=item.Name, isSolid=True, valid=True) for oid,item in self.items.items()])
+rg = NS(Plane=NS(WorldXY=1), Point3d=Point, Sphere=primitive, Torus=primitive,
+        Curve=NS(CreateInterpolatedCurve=curve), PipeCapMode=NS(Round='round'),
+        Brep=Brep, GeometryBase=NS(GeometryEquals=lambda a,b: False))
+sys.modules['Rhino'] = NS(Geometry=rg, DocObjects=NS(ObjectAttributes=NS))
+sys.modules['System'] = NS(Guid=NS(Empty='empty'))
+sys.modules['System.Collections.Generic'] = NS(List=Points)
+sys.modules['System.Diagnostics'] = NS(Process=NS(GetCurrentProcess=lambda: current))
+source = sys.stdin.read()
+for mode in ['switched', 'reused', 'changed', 'duplicate', 'partial', 'ok']:
+    current = NS(Id=7301, StartTime=NS(ToUniversalTime=lambda: NS(Ticks=638000000000000002 if mode == 'reused' else 638000000000000001)))
+    objects = Objects(mode)
+    doc = NS(RuntimeSerialNumber=8 if mode == 'switched' else 7, Path='', Objects=objects, ModelAbsoluteTolerance=0.01,
+             Layers=NS(CurrentLayer=NS(IsLocked=False, IsVisible=True, Index=0)),
+             BeginUndoRecord=lambda name: 1, EndUndoRecord=lambda value: None)
+    try:
+        exec(source, {'__rhino_doc__': doc})
+    except RuntimeError:
+        assert mode != 'ok'
+        assert list(objects.items) == ['original']
+        assert objects.attempted == (['rim', 'sphere'] if mode == 'partial' else [])
+        assert objects.removed == (['rim'] if mode == 'partial' else [])
+    else:
+        assert mode == 'ok'
+        assert list(objects.items) == ['original', 'rim', 'sphere', 'spiral']
+`;
+  const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', stub],
+    { input: program, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (check.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated repair script test');
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(check.stdout.split('DRAWER_RHINO_REPAIR_V1 ').length, 2);
+});
 test('only an unchanged, clean empty draft can skip an implicit run_python checkpoint', async t => {
   const { api, target, calls, directory } = await draft(t, { emptyScript: true });
   const reply = await api.call(inspection(target));

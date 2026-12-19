@@ -7,6 +7,16 @@ const tool = (name: string, description = '') => ({
 const many = Array.from({ length: 35 }, (_, i) => tool('mcp__fixture__read_image_chat_attachment_' + i));
 
 describe('scoped tool discovery', () => {
+  it('finds only offered Rhino modeling tools by Chinese and English keywords', () => {
+    const python = tool('rhino_native_run_python');
+    const catalog = [tool('inspect_cad'), tool('rhino_native_get_context'), python];
+    for (const query of ['犀牛建模', '犀牛9', 'Rhino8', 'Rhino MCP', 'RhinoCommon']) {
+      const rows = searchChatTools(catalog, { query }).tools;
+      expect(rows).toContainEqual({ name: python.function.name, description: '执行 Rhino Python 脚本' });
+      expect(rows.map(row => row.name)).not.toContain('rhino_native_run_csharp');
+    }
+  });
+
   it('ranks whole identifiers in query order ahead of overlapping keywords', () => {
     const catalog = [...many, tool('read'), tool('read_chat_attachment'), tool('read_image')];
     const result = searchChatTools(catalog, { query: 'fixture 先看图 READ_IMAGE、read_chat_attachment，read_image' });

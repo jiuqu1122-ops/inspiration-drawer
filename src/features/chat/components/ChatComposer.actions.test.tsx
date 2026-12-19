@@ -3,7 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage, PendingChatAttachment } from '../model/chatTypes';
 import { ChatComposer } from './ChatComposer';
+import { ChatAgentPanel } from './ChatAgentPanel';
 import { ChatMessageList } from './ChatMessageList';
+import { loadSelectableChatSkills } from '../skills/chatSkills';
+import { skillMentions } from './chatComposerMenu';
 
 type ComposerProps = ComponentProps<typeof ChatComposer>;
 const noop = () => undefined;
@@ -33,6 +36,26 @@ function composerActions(props: Partial<ComposerProps>) {
 }
 
 describe('workbench and canvas draft menus', () => {
+  it.each([false, true])('shows the Chinese product design guides in the picker and @ search (canvas %s)', canvas => {
+    const skills = loadSelectableChatSkills();
+    const guides = skills.filter(skill => skill.guide?.group === '产品设计 SOP');
+    expect(guides).toHaveLength(10);
+    const panel = renderToStaticMarkup(<ChatAgentPanel conversationId="chat" canvas={canvas} skills={skills}
+      onChange={noop} onClose={noop} />);
+    const search = (value: string) => renderToStaticMarkup(<ChatComposer {...defaults} workbench canvas={canvas}
+      value={value} onChooseMention={async () => true} mentions={skillMentions(skills, canvas, undefined)} />);
+    for (const html of [panel, search('@产品设计'), search('＠sop')]) {
+      for (const skill of guides) {
+        for (const text of [skill.name, skill.description, skill.guide!.example]) {
+          expect(text).toMatch(/\p{Script=Han}/u);
+          expect(html).toContain(text);
+        }
+        expect(html).not.toContain('编辑' + skill.name);
+        expect(html).not.toContain('删除' + skill.name);
+      }
+    }
+  });
+
   it.each([false, true])('shows the full selectable list for @, keeps references and scopes / commands (canvas %s)', canvas => {
     const render = (value: string) => renderToStaticMarkup(<ChatComposer {...defaults} value={value} workbench canvas={canvas}
       onWorkspaceCommand={noop} onChooseWorkflow={canvas ? noop : undefined} onReference={noop} onChooseMention={async () => true}

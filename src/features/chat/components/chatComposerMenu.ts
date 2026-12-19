@@ -3,7 +3,7 @@ import { selectDshSkill } from '../skills/dshSelectedSkill';
 import { selectDshProjectSkill, type discoverDshProjectSkill } from '../tools/dshWorkspaceTools';
 
 export type MentionCatalog = Awaited<ReturnType<typeof discoverDshProjectSkill>>;
-type Summary = { name: string; description: string };
+type Summary = Pick<ChatSkill, 'name' | 'description' | 'guide'>;
 export type SkillMention = Summary & (
   | { kind: 'local'; id: string; label: string }
   | { kind: 'dsh'; provider: string; projectRevision: string; label: string }
@@ -13,8 +13,9 @@ export type SkillMention = Summary & (
 export function skillMentions(skills: ChatSkill[], canvas: boolean, native: MentionCatalog): SkillMention[] {
   return [
     ...skills.filter(skill => enabledSkill(skill) && (canvas || skill.sourceFile !== 'project:SKILL.md'))
-      .map(({ id, name, description, source }) => ({
-        kind: 'local' as const, id, name, description, label: source === 'builtin' ? '内置' : source === 'github' ? 'GitHub' : '智能体',
+      .map(({ id, name, description, source, guide }) => ({
+        kind: 'local' as const, id, name, description, guide: source === 'builtin' ? guide : undefined,
+        label: source === 'builtin' ? '内置' : source === 'github' ? 'GitHub' : '智能体',
       })),
     ...(native ? native.userSkills.map(({ name, description, provider }) => ({
       kind: 'dsh' as const, name, description, provider, label: 'DSH', projectRevision: native.projectRevision,

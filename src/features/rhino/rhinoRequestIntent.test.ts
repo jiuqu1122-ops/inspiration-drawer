@@ -1,7 +1,9 @@
-import { acceptsCurrentRhinoResult, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, requestsRhinoRefinement, requestsRhinoReferenceInspection, selectedRhinoDocumentName, selectsOpenRhinoDocument } from './rhinoRequestIntent';
+import { acceptsCurrentRhinoResult, headlessDeliveryIntent, isCanvasRhinoModelingRequest, isExplicitGhComponentsRequest, isRhinoModelingContinuation, isSelectedRhinoBuildRequest, requestsRhinoRefinement, requestsRhinoReferenceInspection, selectedRhinoDocumentName, selectsOpenRhinoDocument } from './rhinoRequestIntent';
 import { describe, expect, it } from 'vitest';
 import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometryOnlyRequest, isRhinoExplicitRenderedCaptureRequest, rhinoUserRequest, rhinoWriteCapabilityNotice } from './rhinoRequestIntent';
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
+import type { ChatMessage } from '../chat/model/chatTypes';
+import { requiresRhinoContinuationWrite, resumesRhinoTask, rhinoModelingSegment } from './rhinoRequestIntent';
 
 it.each(['用Rhino建模一个壳','继续修改这个模型','不要修改当前 Rhino 文档，在独立草稿里做','别修改当前 Rhino 文档','别使用名为“原模型”的 Rhino 文档',
   '根据图片建模\n\n[Rhino 只读上下文]\n在当前 Rhino 文档建模'])('keeps ordinary or negated requests independent: %s',text=>{
@@ -31,6 +33,18 @@ it('routes an explicit local Rhino build or reference inspection according to th
 });
 
 describe('Canvas Chat Rhino routing', () => {
+  it.each(['帮我建一个有艺术感的杯子', '按图帮我建个杯子', '帮我按参考图做个杯子', '请做一把椅子', 'Build an artistic cup'])('uses shorthand only with a selected Rhino skill: %s', text => {
+    expect(isSelectedRhinoBuildRequest(text)).toBe(true);
+    expect(isRhinoDocumentWriteRequest(text)).toBe(true);
+    expect(isCanvasRhinoModelingRequest(text)).toBe(false);
+  });
+  it.each(['做个网页', '帮我建一个数据模型', '做一款产品展示视频', '帮我做个杯子的渲染图', '做个杯子的设计方案',
+    '这是什么技能', '你会建模吗', '建模要多久', '给我一些建模建议', '如何创建一个杯子模型？', '帮我建一个杯子要多久？', '别帮我建一个杯子', '先别建模',
+    '不要用犀牛，帮我建一个杯子', '帮我建一个杯子，用 Blender', '用 Forma 建模', '用 SolidWorks 建模一个杯子',
+    '请把「帮我建一个杯子」翻译成英文', '继续', 'Explain how to build an artistic cup', 'Make a website'])(
+    'keeps other requests out of the selected Rhino build path: %s', text => {
+      expect(isSelectedRhinoBuildRequest(text)).toBe(false);
+    });
   it.each([
     ['不要删除模型，给它补螺纹', true, false, false],
     ['不要清空', true, false, false],
@@ -182,6 +196,72 @@ describe('explicit Grasshopper component preference',()=>{
   });
 });
 describe('Rhino continuation intent', () => {
+  it.each(['在当前犀牛9文档里优化这个模型', '请在当前 Rhino 8 文档中，把这个模型优化一下。',
+    '帮我优化当前 Rhino 9 文档里的模型', '在已打开的犀牛文件里优化选中的零件', '在名为“茶壶.3dm”的 Rhino 文档里优化壶嘴曲面'])(
+    'starts a live edit on an explicitly open Rhino model without requiring history: %s', prompt => {
+      expect(selectsOpenRhinoDocument(prompt)).toBe(true);
+      expect(isCanvasRhinoModelingRequest(prompt)).toBe(true);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(true);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(true);
+      expect(requestsRhinoRefinement(prompt)).toBe(false);
+      expect(isRhinoModelingContinuation(prompt)).toBe(false);
+    });
+  it.each(['我软件能优化模型吗？', '在当前犀牛9文档里可以优化这个模型吗？', '如何在当前 Rhino 文档中优化这个模型',
+    '在当前 Rhino 文档中优化这个模型，只给建议', '在当前犀牛9文档里优化这个模型，但不要修改当前模型',
+    '在当前 Rhino 文档中只读检查模型的优化空间', '在当前 Rhino 9 文档里别优化这个模型',
+    '在当前犀牛9文档里检查模型的优化空间', '查看当前 Rhino 文档里模型优化效果', '在当前犀牛9文档里能优化这个模型吗',
+    '在当前 Rhino 9 文档里优化模型，改用 Blender', '优化附件中的零件.stp', '优化我上传的 STEP 模型',
+    '在当前犀牛9文档里优化附件中的模型.stp', '继续优化，把附件 STEP 模型做薄一点'])(
+    'does not authorize Rhino writes from a capability question, exclusion or STEP input: %s', prompt => {
+      expect(requestsRhinoRefinement(prompt)).toBe(false);
+      expect(isCanvasRhinoModelingRequest(prompt, true)).toBe(false);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(false);
+      expect(isSelectedRhinoBuildRequest(prompt)).toBe(false);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(false);
+    });
+
+  it.each(['继续优化', '请继续优化一下吧！', '再优化一下', '再优化下。', '帮我接着优化', '进一步优化',
+    '继续优化，不要导出', '再优化一下，完成后把模型文件给我。', '继续优化\n\n[Rhino 只读上下文]\n只给建议'])(
+    'requests an edit only as a follow-up to a modeling task: %s', prompt => {
+      expect(requestsRhinoRefinement(prompt)).toBe(true);
+      expect(resumesRhinoTask(prompt)).toBe(false);
+      expect(isRhinoModelingContinuation(prompt)).toBe(true);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(true);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(true);
+      expect(isCanvasRhinoModelingRequest(prompt, true)).toBe(true);
+      expect(isCanvasRhinoModelingRequest(prompt)).toBe(false);
+      expect(isSelectedRhinoBuildRequest(prompt)).toBe(false);
+    });
+
+  it.each(['继续优化？', '再优化一下，可以吗？', '怎么继续优化', '别再优化了', '不要继续优化',
+    '继续优化，先别动手', '继续优化，只读检查', '继续优化，不要修改当前模型', '继续优化，别改模型',
+    '再优化一下，先只给建议', '请继续优化检查报告', '继续优化，改用 Blender', '继续优化，不用 Rhino',
+    '再优化一下，换用 Forma', '继续优化这份文档', '继续优化，帮我润色这封邮件', '只读检查\n\n[Rhino 只读上下文]\n继续优化'])(
+    'does not treat questions, other tasks, exclusions or read-only requests as refinement: %s', prompt => {
+      expect(requestsRhinoRefinement(prompt)).toBe(false);
+      expect(isRhinoModelingContinuation(prompt)).toBe(false);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(false);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(false);
+      expect(isCanvasRhinoModelingRequest(prompt, true)).toBe(false);
+    });
+
+  it('carries the original verified model across successive refinements only within its user task', () => {
+    const build: ChatMessage = { id: 'u1', role: 'user', conversationId: 'chat', status: 'completed', createdAt: 1,
+      content: '帮我建一个有艺术感的杯子', attachments: [], toolCalls: [] };
+    const reply: ChatMessage = { ...build, id: 'a1', role: 'assistant', content: '已在 Rhino 中完成', createdAt: 2,
+      toolCalls: [{ id: 'call', messageId: 'a1', toolName: 'rhino_native_run_python', status: 'completed', createdAt: 2, argumentsJson: '{}' }] };
+    const edit: ChatMessage = { ...build, id: 'u2', content: '继续优化', createdAt: 3 };
+    const again: ChatMessage = { ...build, id: 'u3', content: '再优化一下', createdAt: 4 };
+    const segment = (...history: ChatMessage[]) => rhinoModelingSegment(history, 'chat', true).requests;
+    expect(segment(build, reply, edit, again)).toEqual([again, edit, build]);
+    const live = { ...build, content: '在当前犀牛9文档里优化这个模型' };
+    expect(segment(live, reply, edit)).toEqual([edit, live]);
+    expect(segment(build, { ...reply, toolCalls: [] }, edit)).toEqual([]);
+    expect(segment(build, { ...reply, conversationId: 'other' }, edit)).toEqual([]);
+    expect(segment(build, reply, { ...edit, content: '帮我润色邮件' }, again)).toEqual([]);
+    expect(segment(build, reply, { ...edit, content: '继续优化，改用 Blender' }, again)).toEqual([]);
+  });
+
   it.each([
     '继续刚才未完成的拉链模型，复评并导出 .3dm',
     '把上次的模型再完善一下，保留已有零件',

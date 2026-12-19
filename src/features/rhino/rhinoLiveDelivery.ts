@@ -18,6 +18,7 @@ export function liveDeliveryIntent(text: string) {
   if (keepsRhinoGeometryUnchanged(text)) return;
   const request = rhinoUserRequest(text);
   const [opening] = request.split(/[，。；,;\n]/, 1);
+  if (requestsRhinoRefinement(opening) && !requestsRhinoRefinement(request)) return;
   // A request to edit the bound model can end with a separate verification instruction.
   const editExisting = isRhinoModelingContinuation(opening) && isRhinoDocumentWriteRequest(opening);
   const refineObject = /^(?:请\s*)?(?:继续|接着)完善(?:一下)?(?:这个|这块|这件|这套|该|当前的?|现有的?|已有的?|刚才的)\S+$/u.test(opening)

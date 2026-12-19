@@ -3475,7 +3475,6 @@
 .github-skills button:disabled { opacity: .45; cursor: default; }
 .github-skills__heading { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .github-skills__source { display: grid; gap: 7px; padding: 0 4px 5px; }
-.github-skills__source > button { justify-self: end; }
 .github-skills__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .github-skills small { display: block; color: var(--chat-text-soft); font-size: .92em; line-height: 1.5; overflow-wrap: anywhere; }
 .github-skills__status { display: flex; gap: 6px; align-items: center; padding: 8px 0; }

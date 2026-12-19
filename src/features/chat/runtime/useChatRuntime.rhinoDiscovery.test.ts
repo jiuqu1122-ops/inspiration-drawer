@@ -25,6 +25,7 @@ import { DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoVisualReviewTool } from '../../rh
 import { registerRhinoNativeTools, rhinoToolDefinitions, RHINO_REFERENCE_REVIEW_TOOL, type RhinoNativeTool } from '../../rhino/rhinoProtocol';
 import { readRhinoModelingSkillResource, RHINO_MODELING_SKILL_RESOURCE_TOOL, RHINO_PRODUCT_MODELING_INSTRUCTION } from '../../rhino/rhinoProductModelingKnowledge';
 import { getSelectedChatSkill, RHINO_MODELING_SKILL_ID, selectChatSkill } from '../skills/chatSkills';
+import { RHINO_DESIGN_SOP_SKILL_ID } from '../skills/productDesignSop';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_REPAIR_OUTPUTS_TOOL } from '../../rhino/rhinoGh2Model';
 import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from '../../rhino/rhinoDocumentGeometry';
 import { RhinoNativeMcpToolError } from '../../rhino/rhinoScriptPreflight';
@@ -107,6 +108,104 @@ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 
 describe('fresh desktop Rhino target admission',()=>{
+ it.each([
+  ['chat', RHINO_MODELING_SKILL_ID, '帮我建一个有艺术感的杯子'],
+  ['chat', RHINO_DESIGN_SOP_SKILL_ID, '帮我建个有艺术感的杯子'],
+  ['canvas', RHINO_MODELING_SKILL_ID, '做一个有艺术感的杯子'],
+  ['canvas', RHINO_DESIGN_SOP_SKILL_ID, '给我建一个带把手的杯子'],
+ ] as const)('uses the manually chosen %s %s for %s without a project or typed engine name', async (productProfile, skillId, text) => {
+  const transport = h.invoke.getMockImplementation()!;
+  const target = { transport: 'official-mcp', slotId: 'cup', pid: 123, port: 10501, documentId: 12,
+   processToken: '638000000000000000', owned: true, version: '9' };
+  const operations: string[] = [];
+  h.invoke.mockImplementation(async (command, args) => {
+   if (command === 'desktop_harness_permission') return 'full';
+   if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+   operations.push(args.request.action);
+   if (args.request.action === 'prepare') {
+    expect(h.requests).toHaveLength(0);
+    expect(args.request).toEqual({ action: 'prepare', mode: 'draft', useExistingWorkspace: false });
+    return { target, accountId: 'a'.repeat(64), mode: 'draft', context: { identity: { documentId: 12, objectCount: 0 } },
+     tools: [
+      { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+      { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+     ] };
+   }
+   if (args.request.action === 'call') {
+    expect(args.request.name).toBe('run_python');
+    return { target, outcome: 'completed', result: { content: [{ type: 'text', text: 'cup created' }] },
+     beforeSnapshot: beforeWrite, afterSnapshot: { ...beforeWrite, objectCount: 1, objects: [{ ...bodyPart, fingerprint: 'cup' }] } };
+   }
+   throw new Error('Unexpected action ' + args.request.action);
+  });
+  const runtime = setup(undefined, { productProfile, conversationScope: productProfile === 'chat' ? 'desktop' : 'canvas',
+   prepareCanvasRhinoTurn: async (id, request, continuation) => ({
+    ...await liveBridge.prepareCanvasRhinoTurn(id, 'cup', request, continuation), exportModel: undefined,
+   }),
+   additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'cup'),
+  });
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, skillId);
+  h.replies.push(call('cup', { script: 'doc.Objects.AddBrep(cup)' }, 'rhino_native_run_python'), { content: '已建好杯子。', toolCalls: [] });
+  await runtime.sendMessage(text);
+  expect(operations, last().content).toEqual(['prepare', 'call']);
+  expect(last().status, last().content).toBe('completed');
+  const offered = h.requests[0].tools.map((tool: { function: { name: string } }) => tool.function.name);
+  expect(offered).toEqual(expect.arrayContaining(['rhino_native_run_python', 'rhino_native_get_context']));
+  expect(offered).not.toContain('create_forma_model');
+  expect(offered).not.toContain('inspect_cad');
+  expect(h.requests[0].messages.at(-1).content).toBe(text);
+  expect(executed).not.toHaveBeenCalled();
+ });
+
+ it.each([
+  ['no selection', '帮我建一个有艺术感的杯子'],
+  ['read only', '帮我建一个有艺术感的杯子'],
+  ['planning', '帮我建一个有艺术感的杯子'],
+  ['question', '如何建一个有艺术感的杯子？'],
+  ['declined', '不要 Rhino，帮我建一个有艺术感的杯子'],
+  ['other app', '用 Blender 帮我建一个有艺术感的杯子'],
+  ['unrelated', '帮我建一个产品展示网站'],
+ ])('keeps automatic Rhino admission off for %s', async (scenario, text) => {
+  if (scenario === 'read only') vi.spyOn(workspacePermission, 'resolveWorkspacePermission').mockResolvedValue('read_only');
+  if (scenario === 'planning') vi.spyOn(workspacePermission, 'readWorkspacePreferences').mockReturnValue({ mode: 'standard', planning: true, goal: '' });
+  const prepareCanvasRhinoTurn = vi.fn();
+  const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn });
+  const { id } = await runtime.newConversation();
+  if (scenario !== 'no selection') selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+  h.replies.push({ content: '普通回复。', toolCalls: [] });
+  await runtime.sendMessage(text);
+  expect(prepareCanvasRhinoTurn).not.toHaveBeenCalled();
+  expect(JSON.stringify(h.requests[0].tools)).not.toContain('rhino_native_run_python');
+  expect(executed).not.toHaveBeenCalled();
+ });
+
+ it('reports an unavailable Rhino host without trying another modeling engine', async () => {
+  const prepareCanvasRhinoTurn = vi.fn().mockRejectedValue(new Error('Rhino MCP 暂不可用'));
+  const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn });
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+  await runtime.sendMessage('帮我建一个有艺术感的杯子');
+  expect(prepareCanvasRhinoTurn).toHaveBeenCalledWith(id, '帮我建一个有艺术感的杯子', undefined);
+  expect(last().status).toBe('error');
+  expect(last().content).toContain('Rhino MCP 暂不可用');
+  expect(h.requests).toHaveLength(0);
+  expect(executed).not.toHaveBeenCalled();
+ });
+
+ it('resumes the same workspace and original task after a manual shorthand build', async () => {
+  const prepareCanvasRhinoTurn = vi.fn(async () => ({ context: '{}', documentName: '杯子', release: vi.fn() }));
+  const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn });
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+  executed.mockResolvedValueOnce(writeReceipt);
+  h.replies.push(call('build', { script: 'doc.Objects.AddBrep(cup)' }, 'rhino_native_run_python'),
+    { content: '杯子初模已建好。', toolCalls: [] }, { content: '请说明想改哪里？', toolCalls: [] });
+  await runtime.sendMessage('帮我建一个有艺术感的杯子');
+  await runtime.sendMessage('继续');
+  expect(prepareCanvasRhinoTurn).toHaveBeenNthCalledWith(2, id, '帮我建一个有艺术感的杯子', { requestedMajor: undefined, useExistingWorkspace: true });
+ });
+
  it.each(['犀牛9', 'rhino9', 'rhin9'])('requests the same official Rhino 9 draft for %s before any model call', async name => {
   const transport = h.invoke.getMockImplementation()!;
   h.invoke.mockImplementation(async (command, args) => {
@@ -173,7 +272,118 @@ describe('fresh desktop Rhino target admission',()=>{
   expect(JSON.parse(result.toolCalls[0].resultJson!)).toMatchObject({ code, dispatched: read, toolsNotDispatched: !read });
  });
 
- it('starts a separate desktop conversation for an explicit draft after a live document',async()=>{
+ it('reports the official constructor error and partial geometry without accepting a model claim or repeating the write', async () => {
+  const transport = h.invoke.getMockImplementation()!;
+  const target = { transport: 'official-mcp', slotId: 'cup', pid: 123, port: 10501, documentId: 12,
+   processToken: '638000000000000000', owned: true, version: '9' };
+  const dispatched: string[] = [];
+  h.invoke.mockImplementation(async (command, args) => {
+   if (command === 'desktop_harness_permission') return 'full';
+   if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+   if (args.request.action === 'prepare') return {
+    accountId: 'a'.repeat(64), mode: 'draft', target, context: { identity: { documentId: 12, objectCount: 0 } },
+    tools: [
+     { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+     { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+    ],
+   };
+   if (args.request.action !== 'call') throw Error('Unexpected action ' + args.request.action);
+   dispatched.push(args.request.name);
+   const base = { target, mode: 'draft', outcome: 'completed', operationId: args.request.callId };
+   const result = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
+   if (args.request.name === 'get_context') return { ...base, result: result({ document: { objectCount: 3, layerCount: 5 } }) };
+   return { ...base, toolOutcome: 'completed', beforeSnapshot: beforeWrite,
+    afterSnapshot: { ...beforeWrite, objectCount: 3, objects: [1, 2, 3].map(i => ({ ...bodyPart, id: bodyPart.id.slice(0, -1) + i, fingerprint: 'part-' + i })) },
+    checkpoint: { target, outcome: 'completed' },
+    result: result({ error: 'Failed', message: 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)' }) };
+  });
+  const runtime = setup(undefined, {
+   productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => 'cup',
+   prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'cup', text, continuation),
+   additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'cup'),
+  });
+  h.replies.push(call('cup', { script: 'build()' }, 'rhino_native_run_python'),
+   call('inspect', {}, 'rhino_native_get_context'), { content: '杯子已完成。', toolCalls: [] });
+  await runtime.sendMessage('调用rhino9帮我建一个有艺术感的杯子');
+  const result = last();
+  expect(result.status, result.content).toBe('error');
+  expect(dispatched, result.content).toEqual(['run_python', 'get_context']);
+  const failed = JSON.parse(result.toolCalls[0].resultJson!);
+  expect(failed.partialWriteEvidence).toMatchObject({ documentId: 12, beforeObjectCount: 0, afterObjectCount: 3, addedCount: 3 });
+  expect(failed).not.toHaveProperty('geometryVerification');
+  expect(result.content).toContain('需要平面（Plane）');
+  expect(result.content).toContain('传入了圆（Circle）');
+  expect(result.content).toContain('新增 3 个');
+  expect(result.content).toContain('5 个图层');
+  expect(result.content).not.toMatch(/杯子已完成|无法确认.*写入结果|原文档已切换|Void .ctor/);
+ });
+
+ it.each(['append', 'replay', 'early finish', 'premature refusal', 'wrong count', 'wrong final count', 'unverified repair', 'disabled', 'no permission'])(
+  'uses a fresh context, a single bound append and independent verification for a partially built draft (%s)', async scenario => {
+   const transport = h.invoke.getMockImplementation()!;
+   const target = { transport: 'official-mcp', slotId: 'part', pid: 123, port: 10501, documentId: 12,
+    processToken: '638000000000000000', owned: true, version: '9' };
+   const snapshot = (count: number) => ({ ...beforeWrite, objectCount: count,
+    objects: Array.from({length: count}, (_, i) => ({...bodyPart, id: bodyPart.id.slice(0, -1) + (i+1), fingerprint: 'part-' + i,
+     geometryType: 'Rhino.Geometry.Brep', volume: 1, isSolid: true, isValid: true, bboxValid: true,
+     solidOrientation: 'Outward', min: [0,0,i], max: [1,1,i+1] })) });
+   const writes: Array<{callId: string; repairOf?: string; args: {script: string}}> = [];
+   h.invoke.mockImplementation(async (command, args) => {
+    if (command === 'desktop_harness_permission') return scenario === 'no permission' ? 'workspace' : 'full';
+    if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+    if (args.request.action === 'prepare') return {
+     accountId: 'a'.repeat(64), mode: 'draft', target, partialRepairVersion: scenario === 'disabled' ? undefined : 1,
+     context: { identity: { documentId: 12, objectCount: 0 } },
+     tools: [
+      { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+      { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+     ],
+    };
+    const base = { target, mode: 'draft', outcome: 'completed', operationId: 'native-' + args.request.callId };
+    const result = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
+    if (args.request.name === 'get_context') {
+     const mismatch = writes.length === 1 ? scenario === 'wrong count' : scenario === 'wrong final count';
+     return { ...base, result: result({ document: { objectCount: mismatch ? 9 : writes.length + 2, layerCount: 5 } }) };
+    }
+    if (args.request.action === 'exportModel') return { ...base, readback: { verified: true, objectCount: 4 },
+     files: [{ id: 'model', format: '3dm', path: 'C:/fixture/repaired.3dm', name: 'repaired.3dm' }] };
+    if (args.request.name !== 'run_python') throw Error('Unexpected call');
+    writes.push(args.request);
+    const initial = writes.length === 1;
+    const afterSnapshot = snapshot(initial ? 3 : 4);
+    const readback = { verified: true, ...afterSnapshot };
+    return { ...base, toolOutcome: 'completed', beforeSnapshot: snapshot(initial ? 0 : 3), afterSnapshot, readback,
+     checkpoint: { ...base, operationId: base.operationId + ':checkpoint', readback,
+      sourceState: { ...target, modifiedPreserved: true, modifiedBefore: true, modifiedAfter: true,
+       pathBefore: '', pathAfter: '', pathPreserved: true } },
+     repairVerified: !initial && scenario !== 'unverified repair',
+     result: result(initial ? { error: 'Failed', message: 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)' }
+      : { stdout: 'added' }) };
+   });
+   const runtime = setup(undefined, {
+    productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => 'cup',
+    prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'cup', text, continuation),
+    additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'cup'),
+   });
+   const script = 'add_part(rg.Brep.CreateFromTorus(rg.Torus(rg.Plane.WorldXY, 8, 0.4)), "Rim")';
+   const run = (id: string, code: string) => call(id, { script: code }, 'rhino_native_run_python');
+   h.replies.push(run('cup','build()'), call('inspect', {}, 'rhino_native_get_context'));
+   if (scenario === 'replay') h.replies.push(run('replay','build()'));
+   if (scenario === 'early finish') h.replies.push({ content: '接下来我会修正杯口。', toolCalls: [] });
+   if (scenario === 'premature refusal') h.replies.push({ content: '无法继续建模，请确认是否补做杯口？', toolCalls: [] });
+   h.replies.push(run('rim',script), call('verify', {}, 'rhino_native_get_context'), {content:'已补好杯口。',toolCalls:[]});
+   await runtime.sendMessage('调用rhino9帮我建一个有艺术感的杯子');
+   const answer = last();
+   const allowed = !['wrong count','disabled','no permission'].includes(scenario);
+   expect(writes, answer.content).toHaveLength(allowed ? 2 : 1);
+   if (allowed) {
+    expect(writes[1]).toMatchObject({repairOf: writes[0].callId, args: {script}});
+    expect(JSON.stringify(h.requests[2].messages)).toContain('add_part');
+   }
+   expect(answer.status, answer.content).toBe(['append','replay','early finish','premature refusal'].includes(scenario) ? 'completed' : 'error');
+  });
+
+ it.each([RHINO_MODELING_SKILL_ID, RHINO_DESIGN_SOP_SKILL_ID])('starts a separate desktop conversation for an explicit draft after a live document and keeps %s',async skillId=>{
   const canvas='isolated-draft-canvas';
   const prepareCanvasRhinoTurn=vi.fn(async()=>({context:'{"documentId":42}', documentName:'独立草稿',release:vi.fn()}));
   const runtime=setup(undefined,{conversationScope:'desktop',prepareCanvasRhinoTurn,
@@ -184,7 +394,7 @@ describe('fresh desktop Rhino target admission',()=>{
   localStorage.setItem(key,binding);
   h.replies.push({content:'原文档',toolCalls:[]});
   await runtime.sendMessage('LIVE_OBJECT_FIXTURE');
-  selectChatSkill(previous.id, RHINO_MODELING_SKILL_ID);
+  selectChatSkill(previous.id, skillId);
   h.replies.push(call('ctx', {}, 'rhino_get_context'),{content:'已读取草稿。',toolCalls:[]});
   await runtime.sendMessage('不要修改当前 Rhino 文档，请用 Rhino 在独立草稿中建模一个外壳');
   const next=runtime.getConversationState().activeConversationId;
@@ -192,7 +402,11 @@ describe('fresh desktop Rhino target admission',()=>{
   expect(localStorage.getItem(key)).toBe(binding);
   expect(prepareCanvasRhinoTurn.mock.calls[0]).toEqual(expect.arrayContaining([next]));
   expect(JSON.stringify(h.requests[1].messages)).not.toContain('LIVE_OBJECT_FIXTURE');
-  expect(getSelectedChatSkill(next)?.id).toBe(RHINO_MODELING_SKILL_ID);
+  expect(getSelectedChatSkill(next)?.id).toBe(skillId);
+  if (skillId === RHINO_DESIGN_SOP_SKILL_ID) {
+   expect(JSON.stringify(h.requests[1].messages)).toContain('在俯视图核对宽深比');
+   expect(JSON.stringify(h.requests[1].messages)).not.toContain('本轮用户选用的智能体：Rhino 产品建模与验收');
+  }
   expect(getSelectedChatSkill((await runtime.newConversation()).id)).toBeUndefined();
  });
  it('forks a persistent draft before storing the new user message and excludes its old history from the model request',async()=>{
@@ -898,6 +1112,37 @@ describe('local Rhino API preflight corrects the reported ObjectTable failure be
  });
 });
 
+it('returns all cup API mistakes to the model before the first document edit and dispatches only the correction', async () => {
+ const invalid = [
+  'import Rhino.Geometry as rg',
+  'doc = __rhino_doc__',
+  'doc.Objects.AddBrep(body)',
+  'ring = rg.Torus(rg.Circle(rg.Plane.WorldXY, 8.15), 0.0, 0.38)',
+  'rim = rg.Brep.CreateFromTorus(rg.Circle(rg.Plane.WorldXY, 8.15), 0.38)',
+  'handle = rg.Brep.CreatePipe(rail, 0.92, True, rg.PipeCapMode.Round, 0.001, 0.01)',
+  'ridge = rg.Brep.CreatePipe(spiral, 0.24, True, rg.PipeCapMode.Round, 0.001, 0.01)',
+ ].join('\n');
+ const corrected = [
+  'import Rhino.Geometry as rg',
+  'rim = rg.Brep.CreateFromTorus(rg.Torus(rg.Plane.WorldXY, 8.15, 0.38))',
+  'if rim and rim.IsValid and rim.IsSolid: __rhino_doc__.Objects.AddBrep(rim)',
+ ].join('\n');
+ h.replies.push(call('cup-unchecked', { script: invalid }, 'rhino_native_run_python'),
+  call('cup-fixed', { script: corrected }, 'rhino_native_run_python'),
+  { content: '已提交修正后的杯口。', toolCalls: [] });
+ executed.mockResolvedValueOnce(writeReceipt);
+ await setup().sendMessage('在 Rhino 中为杯子制作金色杯口。', [], undefined, undefined, undefined, 'rhino');
+ expect(executed).toHaveBeenCalledOnce();
+ expect(executed).toHaveBeenCalledWith('rhino_native_run_python', expect.objectContaining({ script: corrected }), expect.anything());
+ const response = JSON.parse(last().toolCalls[0].resultJson!);
+ expect(response).toMatchObject({ dispatched: false, documentChanged: false, scriptExecuted: false });
+ expect(response.issues.map((item: {line: number}) => item.line)).toEqual([4, 5, 6, 7]);
+ const feedback = JSON.stringify(h.requests[1].messages);
+ expect(feedback).toContain('rhino_torus_requires_plane');
+ expect(feedback).toContain('rhino_brep_requires_torus');
+ expect(feedback).toContain('fitRail');
+});
+
 describe('Python 3 enum preflight preserves the one-correction workflow', () => {
  it.each(['rg.PipeCapMode.None', 'getattr(rg.PipeCapMode, "None")'])('corrects %s locally, then dispatches only the supported script', async expression => {
   const invalid = 'import Rhino.Geometry as rg\ncap = ' + expression;
@@ -1256,7 +1501,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       expect([...h.messages.values()].find(m => m.content === '继续')?.attachments).toEqual([]);
     });
 
-  it.each(['named mouse', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
+  it.each(['named mouse', 'optimize again', 'unnamed workpiece', 'review without edit', 'neutral retry', 'review only',
     'empty workpiece', 'replaced workpiece', 'different canvas', 'retain no export', 'independent chat', 'new topic',
     'denied removal', 'lost write receipt', 'saved file only', 'accepted current', 'unbound file request'] as const)(
     'routes literal 继续完善 within its original Home Chat workpiece (%s)', async mode => {
@@ -1264,7 +1509,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
       const part = nativePart('外壳', bodyPart.id, 'Brep');
       const actions: string[] = [];
-      const editsModel = mode === 'named mouse' || mode === 'unnamed workpiece' || mode === 'retain no export';
+      const editsModel = mode === 'named mouse' || mode === 'optimize again' || mode === 'unnamed workpiece' || mode === 'retain no export';
       const filePath = 'C:/fixture/refined-mouse.3dm';
       const transport = h.invoke.getMockImplementation()!;
       h.invoke.mockImplementation((command, args) => {
@@ -1331,7 +1576,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       }
       h.replies.push(call('finish', { summary: '请查看本条成果附带的 Rhino .3dm。' }, 'finish_task'));
       await runtime.sendMessage(mode === 'accepted current' ? '\u8fd9\u4e2a\u7a0b\u5ea6\u53ef\u4ee5\u4e86\uff0c\u76f4\u63a5\u63d0\u4ea4\u5f53\u524d\u7ed3\u679c' : mode === 'saved file only' || mode === 'unbound file request' ? '给我模型文件啊'
-        : mode === 'neutral retry' || mode === 'review only' ? '继续' : '继续完善',
+        : mode === 'neutral retry' || mode === 'review only' ? '继续' : mode === 'optimize again' ? '继续优化' : '继续完善',
         [], undefined, undefined, undefined, 'desktop', conversationId);
       const final = last();
       if (mode === 'accepted current') {
@@ -1925,6 +2170,17 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
  });
 });
 describe('bundled Rhino product-modeling Skill resources in the real Chat tool loop',()=>{
+ it.each(['chat', 'canvas'] as const)('includes the selected design guide without enabling the Rhino reference tool in unbound %s',async productProfile=>{
+  const runtime = setup(undefined, { productProfile, conversationScope: productProfile === 'chat' ? 'desktop' : 'canvas' });
+  const { id } = await runtime.newConversation();
+  selectChatSkill(id, RHINO_DESIGN_SOP_SKILL_ID);
+  h.replies.push({content:'建议准备六视图和灯罩直径。',toolCalls:[]});
+  await runtime.sendMessage('我需要准备哪些参考资料？');
+  expect(last().status, last().content).toBe('completed');
+  expect(JSON.stringify(h.requests[0].messages)).toContain('在俯视图核对宽深比');
+  expect(JSON.stringify(h.requests[0].tools)).not.toContain(RHINO_MODELING_SKILL_RESOURCE_TOOL);
+  expect(executed).not.toHaveBeenCalled();
+ });
  it.each(['chat', 'canvas'] as const)('loads the selected Rhino skill and reads a local guide without a connected document in %s',async productProfile=>{
   const runtime = setup(undefined, { productProfile, conversationScope: productProfile === 'chat' ? 'desktop' : 'canvas' });
   const { id } = await runtime.newConversation();

@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { autoMatchChatSkill, getCanvasInstalledChatSkills, getSelectedChatSkill, isChatAutoMatchEnabled, loadChatSkills, type ChatSkill } from './chatSkills';
 import { hydrateGithubSkill } from './githubSkillClient';
+import { hydrateProductDesignSopSkill } from './productDesignSop';
 import { resolveSelectedDshSkill } from './dshSelectedSkill';
 
 type TurnSkillOptions = {
@@ -41,7 +42,7 @@ export async function resolveChatTurnSkills({ conversationId, canvasId, allowGit
   }
   const available = skills.filter(skill => allowGithub || skill.source !== 'github');
   return Promise.all(available.map(async (skill, index) => {
-    const loaded = await hydrateGithubSkill(skill, signal);
+    const loaded = skill.source === 'builtin' ? await hydrateProductDesignSopSkill(skill) : await hydrateGithubSkill(skill, signal);
     signal?.throwIfAborted();
     if (!useDshBridge || loaded.source === 'builtin' || loaded.sourceFile === 'project:SKILL.md') return loaded;
     return bridgeSkill(conversationId, loaded, index + 1, signal);

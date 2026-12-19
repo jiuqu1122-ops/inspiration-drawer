@@ -20,7 +20,7 @@ describe('independent Rhino runtime contract and bundled fallback', () => {
     expect(buildRhinoWorkflowInstruction()).toContain('PipeCapMode.NONE');
     expect(guardRhinoGeometryStageScript('stage=DrawerGeometryStage()')).toContain('<drawer-geometry-stage>');
   });
-  it('retains the host enum checks when an older cached runtime lacks them', async () => {
+  it('retains the host Python API checks when an older cached runtime lacks them', async () => {
     const oldRuntime = Object.keys(bundled).map(name => `export const ${name} = ${name === 'apiVersion' ? '1' : '() => []'};`).join('\n');
     vi.mocked(invoke).mockResolvedValueOnce({ path: `data:text/javascript,${encodeURIComponent(oldRuntime)}`, version: 'cached-fixture', sha256: '' });
     vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
@@ -29,6 +29,12 @@ describe('independent Rhino runtime contract and bundled fallback', () => {
       expect(rhinoRuntimeStatus().version).toBe('cached-fixture');
       expect(guardRhinoGeometryStageScript('stage=DrawerGeometryStage()')).toContain('def require_groove(');
       expect(() => assertRhinoScriptPreflight('rhino_native_run_python', { script: 'import Rhino.Geometry as rg\ncap=rg.PipeCapMode.ROUND' })).toThrow(/PipeCapMode\.Round/);
+      expect(() => assertRhinoScriptPreflight('rhino_native_run_python', {
+        script: 'import Rhino.Geometry as rg\nrg.Torus(rg.Circle(plane, major), 0, minor)',
+      })).toThrow(/Circle supplied where Plane is required/);
+      expect(() => assertRhinoScriptPreflight('rhino_native_run_python', {
+        script: 'import Rhino.Geometry as rg\nrg.Brep.CreatePipe(curve, r, True, cap, tol, angle)',
+      })).toThrow(/fitRail/);
     } finally { vi.unstubAllGlobals(); }
   });
 });

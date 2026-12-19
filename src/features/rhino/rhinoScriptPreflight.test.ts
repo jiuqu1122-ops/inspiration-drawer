@@ -364,6 +364,63 @@ describe('nonuniform Scale overload preflight',()=>{
  });
 });
 
+describe('RhinoCommon torus and pipe Python signatures', () => {
+  const imports = 'import Rhino.Geometry as rg\n';
+  it('rejects all mismatched calls in a single preflight before an earlier document write can run', () => {
+    const script = imports + [
+      '__rhino_doc__.Objects.Add(body)',
+      't = rg.Torus(rg.Circle(rg.Plane(center, rg.Vector3d.ZAxis), r), 0.0, minor)',
+      'ring = rg.Brep.CreateFromTorus(rg.Circle(plane, r), minor)',
+      'handle = rg.Brep.CreatePipe(rail, radius, True, rg.PipeCapMode.Round, tol, angle)',
+      'ridge = rg.Brep.CreatePipe(',
+      '    curves[i], radius, True, rg.PipeCapMode.Round, tol, angle,',
+      ')',
+    ].join('\n');
+    const issues = inspectRhinoScript(python, script);
+    expect(issues).toMatchObject([
+      { code: 'rhino_torus_requires_plane', line: 3, instruction: expect.stringContaining('Torus(basePlane, majorRadius, minorRadius)') },
+      { code: 'rhino_brep_requires_torus', line: 4, instruction: expect.stringContaining('Brep.CreateFromTorus') },
+      { code: 'rhino_pipe_arity', line: 5, instruction: expect.stringContaining('cap, fitRail, absoluteTolerance') },
+      { code: 'rhino_pipe_arity', line: 6 },
+    ]);
+    try {
+      assertRhinoScriptPreflight(python, { script });
+      throw new Error('Expected local script rejection');
+    } catch (error) {
+      expect(error).toBeInstanceOf(RhinoNativeScriptPreflightError);
+      expect(rhinoArgumentRejection(native, error as Error)).toMatchObject({
+        correctionTool: python, dispatched: false, scriptExecuted: false, documentChanged: false,
+      });
+    }
+  });
+
+  it.each([
+    ['from Rhino.Geometry import Circle as C, Torus as T\nT(C(plane, r), 0, minor)', 'rhino_torus_requires_plane'],
+    ['from Rhino import Geometry as G\nG.Brep.CreateFromTorus(G.Circle(plane, r))', 'rhino_brep_requires_torus'],
+    ['import Rhino\nRhino.Geometry.Brep.CreateFromTorus(circle, radius)', 'rhino_brep_requires_torus'],
+    ['from Rhino.Geometry import Brep as B\nB.CreatePipe(curve, r, True, cap, tol, angle)', 'rhino_pipe_arity'],
+  ])('recognizes RhinoCommon import aliases in %s', (script, code) => {
+    expect(inspectRhinoScript(python, script)).toMatchObject([{ code, line: 2 }]);
+  });
+
+  it.each([
+    'rg.Brep.CreateFromTorus(rg.Torus(plane, major, minor))',
+    'rg.Torus(rg.Circle(plane, major).Plane, major, minor)',
+    'rg.Torus(rg.Circle(plane, major).Plane.Clone(), major, minor)',
+    'rg.Torus(dynamic_plane, major, minor)',
+    'rg.Brep.CreatePipe(curve, radius, True, cap, False, tol, angle)',
+    'rg.Brep.CreatePipe(curve, [0, 1], [r0, r1], True, cap, False, tol, angle)',
+    'rg.Brep.CreatePipe(curve, radius, True, cap, *other, angle)',
+    'rg.Brep.CreateFromTorus(*args, **kwargs)',
+    'other.Brep.CreateFromTorus(circle, minor)',
+    'rg = another_api()\nrg.Torus(rg.Circle(plane, r), 0, minor)',
+    'def f(rg):\n    return rg.Brep.CreateFromTorus(circle, radius)',
+    's = "rg.Torus(rg.Circle(plane, r), 0, minor)"\n# rg.Brep.CreateFromTorus(circle, radius)',
+  ])('allows supported, dynamic and unrelated calls in %s', script => {
+    expect(inspectRhinoScript(python, imports + script)).toEqual([]);
+  });
+});
+
 describe('Rhino Python 3 None enum compatibility', () => {
   it.each([
     ['import Rhino.Geometry as rg\ncap = rg.PipeCapMode.None', 2],

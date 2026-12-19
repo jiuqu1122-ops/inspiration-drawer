@@ -200,6 +200,7 @@ beforeEach(() => {
           if (operation === 'product_office_catalog') return null;
           if (operation === 'plugin_draft_workspace') return projectRoot ?? 'C:\\fixture-app-data';
           if (operation === 'plugin_draft_prepare') return { prepared: true };
+          if (operation === 'plugin_panel_replay') return { passed: true, steps: ['打开面板'] };
           if (operation === 'approval_review' && args.request.toolName === CREATE_DSH_PLUGIN) return {
             conversationId: args.conversationId, messageId: args.request.messageId, callId: args.request.callId,
             outcome: args.request.allowOnce ? 'allowed-once' : 'rejected',
@@ -299,7 +300,7 @@ describe('DSH plugin drafts in Chat', () => {
   it.each([['C:/fixture-workspace', false], [null, true]] as const)('saves the local archive with project %s and install=%s', async (root, install) => {
     projectRoot = root;
     const expectedRoot = root ?? 'C:\\fixture-app-data';
-    permission = 'full';
+    permission = 'workspace';
     await mount();
     const inferredHost = '能把刚才那套文本格式化工具接进我平常用的应用里，当成一个扩展吗？';
     const confirmHost = '对，就装进灵感抽屉。';
@@ -350,6 +351,64 @@ describe('DSH plugin drafts in Chat', () => {
       status: 'completed', content: expect.stringContaining(install ? '已安装并启用' : '文件卡的「安装插件」'),
       toolCalls: [expect.objectContaining({ toolName: CREATE_DSH_PLUGIN, status: 'completed', resultJson: expect.stringContaining(file.name) })],
     });
+  });
+
+  it.each([false, true])('validates and saves a full-access draft without a synthetic approval, install=%s', async install => {
+    permission = 'full';
+    await mount();
+    const file = { id: 'plugin-draft-46adb4d92dd037631ed0', name: 'drawer-test-format-0.1.0.tgz',
+      path: 'C:/fixture-app-data/dsh-plugins/46adb4d92dd037631ed0/drawer-test-format-0.1.0.tgz', format: 'tgz', size: 500 };
+    savePluginDraft.mockReturnValue({ saved: true, name: args.name, version: '0.1.0', installSpec: 'file:' + file.path, files: [file] });
+    provider.mockReturnValueOnce({ content: '', toolCalls: [call('draft', CREATE_DSH_PLUGIN, args)] });
+    const answer = await send('帮我给灵感抽屉做一个文本格式化插件' + (install ? '并安装。' : '，先不要安装。'));
+    expect(chat.pendingToolApproval).toBeFalsy();
+    expect(savePluginDraft).toHaveBeenCalledOnce();
+    const steps = ipc.mock.calls.filter(([cmd]) => cmd === 'desktop_harness_capability')
+      .map(([, fields]) => fields as { conversationId: string; request: { operation: string } })
+      .filter(({ request }) => /^(plugin_draft_|plugin_install_authored|approval_review)/u.test(request.operation));
+    expect(steps.map(({ request }) => request.operation)).toEqual([
+      'plugin_draft_workspace', 'plugin_draft_prepare', 'plugin_draft_create', ...(install ? ['plugin_install_authored'] : []),
+    ]);
+    expect(steps.every(step => step.conversationId === chat.activeConversationId)).toBe(true);
+    expect(answer.content).toContain(install ? '已安装并启用' : '已保存插件包');
+  });
+
+  it('replays the immediately preceding panel on 继续优化 and saves a new patch without reinstalling', async () => {
+    permission = 'full';
+    await mount();
+    const draft = { name: args.name, description: args.description,
+      panel: { title: '格式化', source: 'function Panel({ React }) { return React.createElement("div"); }' } };
+    for (const [id, version] of [['46adb4d92dd037631ed0', '0.1.0'], ['abcde4d92dd037631ed1', '0.1.1']]) {
+      const name = args.name + '-' + version + '.tgz';
+      const path = 'C:/fixture-app-data/dsh-plugins/' + id + '/' + name;
+      savePluginDraft.mockReturnValueOnce({ saved: true, name: args.name, version, panelTitle: draft.panel.title,
+        installSpec: 'file:' + path, files: [{ id: 'plugin-draft-' + id, name, path, format: 'tgz', size: 500 }] });
+    }
+    provider.mockReturnValueOnce({ content: '', toolCalls: [call('draft', CREATE_DSH_PLUGIN, draft)] });
+    expect((await send('帮我给灵感抽屉做一个文本格式化插件并安装。')).content).toContain('已安装并启用');
+    provider.mockImplementationOnce(first => {
+      expect(offer(first, 'test_plugin_panel')).toBeDefined();
+      expect(offer(first, CREATE_DSH_PLUGIN)).toBeDefined();
+      expect(first.messages.filter(message => message.role === 'system').map(message => message.content).join('\n'))
+        .toContain('panel.source="@tested-panel"');
+      return { content: '', toolCalls: [call('baseline', 'test_plugin_panel', { name: draft.name })] };
+    })
+      .mockReturnValueOnce({ content: '', toolCalls: [call('revise', 'test_plugin_panel',
+        { name: draft.name, edits: [{ find: 'div', replace: 'section' }] })] })
+      .mockReturnValueOnce({ content: '', toolCalls: [call('new-version', CREATE_DSH_PLUGIN,
+        { ...draft, panel: { ...draft.panel, source: '@tested-panel' } })] });
+    const result = await send('继续优化');
+    expect(chat.pendingToolApproval).toBeFalsy();
+    expect(result.content).toContain('0.1.1');
+    expect(result.content).not.toContain('已安装并启用');
+    expect(savePluginDraft).toHaveBeenCalledTimes(2);
+    expect(savePluginDraft.mock.calls[1][0]).toMatchObject({ request: { draft: {
+      ...draft, panel: { ...draft.panel, source: draft.panel.source.replace('div', 'section'), revisionOf: '0.1.0' },
+    } } });
+    const operations = ipc.mock.calls.filter(([cmd]) => cmd === 'desktop_harness_capability')
+      .map(([, fields]) => (fields?.request as { operation: string }).operation);
+    expect(operations.filter(operation => operation === 'plugin_install_authored')).toHaveLength(1);
+    expect(operations.filter(operation => operation === 'plugin_panel_replay')).toHaveLength(2);
   });
 
   it.each(['readonly', 'canvas'] as const)('keeps the draft tool unavailable for %s', async scope => {

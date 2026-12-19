@@ -6,13 +6,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
 import { CHECKPOINT_PREFIX, checkpointScript } from './rhino-native-checkpoint.mjs';
+import { buildRhinoRepairPlan } from './rhino-native-repair-plan.mjs';
+import { REPAIR_PREFIX, guardRepairDocument, matchesRepairBaseline, repairScript,
+  verifiedRepairDelta, verifiedRepairCheckpoint } from './rhino-native-repair.mjs';
 
 const MAX_RESULT = 16 * 1024 * 1024;
 const BUSY = 'RHINO_MCP_UNRESOLVED_WRITE';
 const IDENTITY_PREFIX = 'DRAWER_RHINO_IDENTITY_V1 ';
 const IDENTITY_SCRIPT = 'import json\nfrom System.Diagnostics import Process\nprocess_token=str(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks)\nprint("DRAWER_RHINO_IDENTITY_V1 " + json.dumps({"pid": int(Process.GetCurrentProcess().Id), "processStartTimeUtcTicks":process_token, "processToken":process_token, "documentId": int(__rhino_doc__.RuntimeSerialNumber), "objectCount": int(__rhino_doc__.Objects.Count), "documentName": str(__rhino_doc__.Name or ""), "documentPath": str(__rhino_doc__.Path or ""), "documentModified": bool(__rhino_doc__.Modified)}))';
 const PRIVATE_TOOLS = new Set(['list_slots', 'spawn_slot', 'close_slot', 'adopt_slot', 'open_doc', 'import_doc', 'save_doc', 'export_doc', 'close_doc', 'manage_plugin_commands']);
-const ROUTING_FIELDS = new Set(['slot', 'slotId', 'pid', 'port', 'documentId', 'processToken', 'originSpawn', 'recoverEmptyDraft']);
+const ROUTING_FIELDS = new Set(['slot', 'slotId', 'pid', 'port', 'documentId', 'processToken', 'originSpawn', 'recoverEmptyDraft', 'repair', 'repairOf']);
 const UNKNOWN_READ_TOOLS = new Set(['get_context', 'list_objects', 'get_selection']);
 // Keep in sync with geometry_read in rhino_official_draft.rs. Optional MCP
 // hints must neither turn diagnostics into saves nor suppress a write receipt.
@@ -74,7 +77,7 @@ function controlLines(stdout) {
   // Older official routers expose an already JSON-escaped stdout string body.
   // Decode at most one layer, only for our fixed control programs; raw tool
   // receipts and user script output are never rewritten.
-  if ([IDENTITY_PREFIX, SNAPSHOT_PREFIX, CHECKPOINT_PREFIX].some(prefix => stdout.startsWith(prefix))) {
+  if ([IDENTITY_PREFIX, SNAPSHOT_PREFIX, CHECKPOINT_PREFIX, REPAIR_PREFIX].some(prefix => stdout.startsWith(prefix))) {
     try {
       const decoded = JSON.parse('"' + stdout + '"');
       if (typeof decoded === 'string' && decoded !== stdout) variants.push(decoded);
@@ -173,6 +176,17 @@ function checkpointFrom(raw, target) {
   throw new Error('The checkpoint did not return independent readback facts.');
 }
 
+function repairMarker(raw) {
+  const values = jsonBlocks(raw);
+  if (raw.isError || values.some(value => value.error || value.isError || value.stderr)) return;
+  const markers = [];
+  for (const value of values) if (typeof value.stdout === 'string') for (const line of controlLines(value.stdout)) {
+    if (!line.startsWith(REPAIR_PREFIX)) continue;
+    try { markers.push(JSON.parse(line.slice(REPAIR_PREFIX.length))); } catch { /* Try the router's escaped form. */ }
+  }
+  if (markers.length === 1) return markers[0];
+}
+
 export async function createRhinoNativeMcp(options, dependencies = {}) {
   options.signal?.throwIfAborted();
   const { mode, routerPath, home, workingDirectory, rhinoExePath, version = '9' } = options;
@@ -210,7 +224,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
   catch (error) { await client.close().catch(() => {}); throw error; }
   const server = client.getServerVersion();
   if (server?.name !== 'rhino-mcp-router') { await client.close(); throw new Error('The selected process is not the official Rhino MCP router.'); }
-  const bindings = new Map(), operations = new Map(), births = new Map();
+  const bindings = new Map(), operations = new Map(), births = new Map(), repairs = new Set();
   const normalizedPath = path => path ? (process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path)) : null;
   const scopeHash = digest(canonical({ mode, home: normalizedPath(home), workingDirectory: normalizedPath(workingDirectory), routerPath: normalizedPath(routerPath), rhinoExePath: normalizedPath(rhinoExePath), version }));
   let tools = [], unknown, disposed = false, sequence = Promise.resolve(), retainedReceiptBytes = 0, documentWrites = 0, checkpointWrites = 0;
@@ -238,7 +252,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       if (values.length > 1024) throw new Error('Official Rhino MCP tool catalog exceeded the limit.');
     } while (cursor);
     tools = values;
-    return completed({ tools: tools.filter(tool => !PRIVATE_TOOLS.has(tool.name) && !tool.name.startsWith('_router_')).map(businessTool) });
+    return completed({ partialRepairVersion: 1, tools: tools.filter(tool => !PRIVATE_TOOLS.has(tool.name) && !tool.name.startsWith('_router_')).map(businessTool) });
   }
   async function listSlots(signal, { identities = false } = {}) {
     check(signal);
@@ -432,8 +446,8 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
           : birthProof ? 'identity_unconfirmed' : 'launch_unconfirmed' }; }
     });
   }
-  async function call({ operationId, target, name, args = {} }, signal) {
-    return once(operationId, { action: 'call', target, name, args }, () => serializeTarget(target, async () => {
+  async function call({ operationId, target, name, args = {}, repair }, signal) {
+    return once(operationId, { action: 'call', target, name, args, repair }, () => serializeTarget(target, async () => {
       check(signal);
       if (!sameTarget(bindings.get(target?.slotId), target)) return reject('RHINO_MCP_INVALID_TARGET', 'The call does not match this session’s trusted Rhino binding.');
       if (!args || typeof args !== 'object' || Array.isArray(args) || (Object.hasOwn(args, 'slot') && args.slot !== target.slotId)) return reject('RHINO_MCP_INVALID_ARGUMENTS', 'The native tool arguments cannot change the pinned Rhino slot.');
@@ -446,10 +460,26 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       // can change view settings, but needs no geometry snapshot or 3DM checkpoint.
       const readOnly = GEOMETRY_READ_TOOLS.has(name);
       if ((unknown || targetQuarantine.has(targetKey(target))) && !UNKNOWN_READ_TOOLS.has(name)) return blocked(target);
+      let plan, toolArgs = args;
+      if (repair !== undefined) {
+        if (name !== 'run_python' || mode !== 'draft' || target.owned !== true || !validId(repair?.operationId)
+          || repair.operationId === operationId || !repair.snapshot || repairs.has(repair.operationId)
+          || !Object.hasOwn(args, 'script') || Object.keys(args).length !== 1) {
+          return reject('RHINO_MCP_INVALID_REPAIR', 'Only one append to the original owned Rhino draft is allowed.', { operationId, target });
+        }
+        try { plan = buildRhinoRepairPlan(args.script); }
+        catch (error) { return reject('RHINO_MCP_INVALID_REPAIR_PLAN', error.message, { operationId, target }); }
+      }
       let beforeSnapshot, beforeIdentity, emptyCandidate = false, noWorkingFile = false;
       try {
         beforeIdentity = (await readIdentity(target, signal)).identity;
         if (!readOnly) beforeSnapshot = snapshotFrom(await invoke('run_python', { script: await snapshotProgram, slot: target.slotId }, signal), target.documentId);
+        if (plan) {
+          if (!matchesRepairBaseline(beforeIdentity, beforeSnapshot, repair.snapshot, plan.parts)) {
+            return reject('RHINO_MCP_REPAIR_BASELINE_CHANGED', 'The draft no longer matches the failed write or already contains a proposed part name.', { operationId, target });
+          }
+          toolArgs = { script: repairScript(await snapshotProgram, target, beforeSnapshot, operationId, plan) };
+        }
         emptyCandidate = mode === 'draft' && name === 'run_python' && target.owned === true
           && cleanEmptyDraft(beforeIdentity, beforeSnapshot);
         noWorkingFile = emptyCandidate && await workingFileAbsent();
@@ -461,9 +491,11 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       let result;
       try {
         if (!readOnly) documentWrites++;
-        result = await invoke(name, { ...args, slot: target.slotId }, signal);
+        if (plan) repairs.add(repair.operationId);
+        result = await invoke(name, { ...toolArgs, slot: target.slotId }, signal);
       } catch {
-        return readOnly ? reject('RHINO_MCP_READ_FAILED', 'The read-only Rhino tool did not return a terminal result.', { operationId, target }) : markUnknown(operationId, target);
+        return readOnly ? reject('RHINO_MCP_READ_FAILED', 'The read-only Rhino tool did not return a terminal result.', { operationId, target })
+          : { ...markUnknown(operationId, target), ...(plan ? { writeBlocked: true } : {}) };
       }
       let afterSnapshot, afterIdentity;
       try {
@@ -477,6 +509,22 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       }
       const snapshots = beforeSnapshot ? { beforeSnapshot, afterSnapshot } : {};
       if (readOnly) return completed({ operationId, target, ...boundedResult(result) });
+      if (plan) {
+        const terminal = boundedResult(result);
+        const blockRepair = checkpoint => ({ ...markUnknown(operationId, target), toolOutcome: 'completed', writeBlocked: true,
+          ...snapshots, ...terminal, checkpoint, error: { code: 'RHINO_MCP_REPAIR_UNVERIFIED',
+            message: 'The complete append and preservation of prior geometry could not be verified. Do not repeat it.' } });
+        // Keep the previous 3DM intact on partial, ambiguous or failed append.
+        if (signal?.aborted || terminal.resultOmitted || afterIdentity.documentPath !== ''
+          || afterIdentity.objectCount !== afterSnapshot.objectCount
+          || !verifiedRepairDelta(beforeSnapshot, afterSnapshot, plan.parts, repairMarker(result), operationId)) {
+          return blockRepair({ outcome: 'not_dispatched' });
+        }
+        const saved = await saveCheckpoint(target, operationId + ':checkpoint', signal, afterSnapshot);
+        if (signal?.aborted || !verifiedRepairCheckpoint(afterSnapshot, saved)) return blockRepair(saved);
+        return completed({ operationId, target, toolOutcome: 'completed', repairVerified: true,
+          ...snapshots, ...terminal, checkpoint: saved, files: saved.files, readback: saved.readback });
+      }
       // The fixed identity probes bracket the script. A checkpoint's sourceState
       // only brackets the save itself and cannot rule out an earlier layer edit.
       const emptyDraftUnchanged = emptyCandidate && !signal?.aborted && isDeepStrictEqual(beforeIdentity, afterIdentity)
@@ -499,11 +547,12 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         ...(saved.files ? { files: saved.files, readback: saved.readback } : {}) });
     }));
   }
-  async function saveCheckpoint(target, operationId, signal) {
+  async function saveCheckpoint(target, operationId, signal, expected) {
     let dispatched = false;
     try {
       check(signal);
-      const script = checkpointScript(workingDirectory, digest(operationId).slice(0, 24), target);
+      const guard = expected ? guardRepairDocument(await snapshotProgram, target, expected) : '';
+      const script = guard + checkpointScript(workingDirectory, digest(operationId).slice(0, 24), target);
       dispatched = true;
       checkpointWrites++;
       const result = await invoke('run_python', { script, slot: target.slotId }, signal);
@@ -575,6 +624,9 @@ export const handleRhinoNativeMcp = createRhinoNativeMcpHandler();
 
 async function dispatchRhinoNativeMcp(sessions, create, request, context) {
   const { sessionKey, action } = request;
+  if (Object.hasOwn(request, 'repairOf') || (Object.hasOwn(request, 'repair') && action !== 'call')) {
+    return failure('RHINO_MCP_INVALID_REPAIR', 'Native must resolve repair evidence for a single call.');
+  }
   if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
   const key = `${context.directory}\0${context.conversationKey}\0${sessionKey}`;
   let entry = sessions.get(key);
@@ -609,7 +661,8 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
       })();
       try { return reply(await entry.closing); } finally { entry.closing = undefined; }
     }
-    const args = action === 'call' ? [{ operationId: request.operationId, target: request.target, name: request.name, args: request.args }, context.signal]
+    const args = action === 'call' ? [{ operationId: request.operationId, target: request.target, name: request.name, args: request.args,
+      ...(Object.hasOwn(request, 'repair') ? { repair: request.repair } : {}) }, context.signal]
       : action === 'spawnDraft' ? [request.operationId, context.signal]
       : ['closeOwned', 'checkpoint', 'exportModel'].includes(action) ? [request.target, request.operationId, context.signal]
       : action === 'listSlots' ? [context.signal, { identities: true }]

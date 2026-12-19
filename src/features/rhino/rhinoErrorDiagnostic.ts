@@ -91,6 +91,9 @@ function geometryResultCount(message: unknown) {
   if (label) return { operation, label, count: Number(match[2]) };
 }
 
+const circleToPlaneMessage = 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)';
+export const RHINO_CIRCLE_PLANE_FAILURE = '构造几何对象时，第一个参数需要平面（Plane），脚本传入了圆（Circle）。';
+
 /** Only the original, isolated official MCP failure block qualifies. The diagnostic
  * alone cannot certify a completed script, the state of the document or a safe retry. */
 export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: string; text?: string }>): string | undefined {
@@ -103,6 +106,7 @@ export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: stri
     const envelope = JSON.parse(block.text);
     const payload = envelope?.payload;
     if (payload?.error !== 'Failed' || Object.keys(envelope).length !== 1 || Object.keys(payload).length !== 2) return;
+    if (payload.message === circleToPlaneMessage) return RHINO_CIRCLE_PLANE_FAILURE;
     const result = geometryResultCount(payload.message);
     if (result) return `${result.operation} result count ${result.count}`;
   } catch { /* A malformed envelope provides no trusted diagnostic. */ }

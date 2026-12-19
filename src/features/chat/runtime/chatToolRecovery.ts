@@ -44,7 +44,8 @@ export function failedIntermediateStep(call: ChatToolCall) {
   if (record(result.sandbox) && (result.sandbox.denied || result.sandbox.runnerFailed)) return false;
   if (call.toolName === 'run_command') return result.source === 'dsh-native' && result.nativeTool === call.toolName
     && result.kind === 'foreground' && typeof result.cwd === 'string' && !result.timedOut;
-  return call.toolName === 'local_project' && args.operation === 'run' && (!result.timedOut || result.executionConfirmedStopped === true);
+  return (call.toolName === 'local_project' && args.operation === 'run'
+    || call.toolName === 'local_computer' && args.operation === 'run_command') && (!result.timedOut || result.executionConfirmedStopped === true);
 }
 
 // A read-only synthesis would discard the execution transcript. Never treat
@@ -52,6 +53,7 @@ export function failedIntermediateStep(call: ChatToolCall) {
 export function hasProjectExecution(calls: readonly ChatToolCall[]) {
   return calls.some(call => {
     if (['run_command', 'create_dsh_plugin', 'test_plugin_panel', 'stage_plugin_panel'].includes(call.toolName)) return true;
+    if (call.toolName === 'local_computer') return !isRecoverableRead(call.toolName, parseChatToolResult(call.argumentsJson) as Record<string, unknown>);
     if (call.toolName !== 'local_project') return false;
     const args = parseChatToolResult(call.argumentsJson);
     return record(args) && ['write', 'replace', 'insert', 'run'].includes(String(args.operation));

@@ -68,6 +68,20 @@ describe('official Rhino geometry counts without a traceback', () => {
   const block = (value: unknown) => ({ type: 'text', text: JSON.stringify(value) });
   const payload = { error: 'Failed', message: 'cavity result count 0' };
 
+  it('shows only a fixed description of the precise Circle → Plane constructor failure', () => {
+    const message = 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)';
+    const failed = { payload: { error: 'Failed', message } };
+    const reason = officialRhinoGeometryFailure([block(failed)])!;
+    expect(reason).toContain('需要平面（Plane）');
+    expect(reason).toContain('传入了圆（Circle）');
+    expect(reason).not.toContain('Void .ctor');
+    expect(isConfirmedRhinoScriptFailure(new RhinoNativeMcpToolError(reason))).toBe(false);
+    for (const value of [message + ' token=abc', message + '\n', message.replace('Circle', 'Arc'), 'secret ' + message])
+      expect(officialRhinoGeometryFailure([block({ payload: { ...failed.payload, message: value } })])).toBeUndefined();
+    expect(officialRhinoGeometryFailure([block({ stdout: JSON.stringify(failed) })])).toBeUndefined();
+    expect(officialRhinoGeometryFailure([block(failed), block(failed)])).toBeUndefined();
+  });
+
   it.each([
     ['cavity result count 0', 'cavity result count 0', '内腔', '0'],
     ['BooleanDifference result count: 2', 'boolean difference result count 2', '布尔差集', '2'],

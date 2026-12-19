@@ -1,5 +1,5 @@
-import type { ChatGeneratedFile, ChatMessage, ChatToolCall } from '../model/chatTypes';
-import { deliveredFiles } from './chatDeliveryLedger';
+import { isStoredFilePath, isSuccessfulFileResult, type ChatGeneratedFile, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
+import { deliveredFiles, isLocalFileWriter } from './chatDeliveryLedger';
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { SEARCH_TOOLS, mentionedTools } from '../tools/chatToolSearch';
 import { desktopSetupKind } from './desktopChatInstructions';
@@ -73,12 +73,34 @@ export function addDiscoveries(names: Set<string>, call: ChatToolCall) {
   }
 }
 
-// This is a hint, never an execution or a grant. Do not guess between multiple
-// artifacts. Only a completed, native, same-conversation receipt can supply a path.
+const refinement = /^(?:请|麻烦|帮我|那就|你|\s)*(?:继续|接着|再)?(?:优化|完善|改进|润色|修改)(?:一下|下|吧|啊|它|上[一个]版|这个文件)*[！!。.]?$/u;
+
+// A working file is not a delivery. Require a fresh read in the same workspace
+// before relying on a version or content from a previous turn.
+function workingFile(message: ChatMessage) {
+  const candidates = new Map<string, { path: string; version?: string; revision: string }>();
+  for (const call of message.toolCalls) {
+    const project = call.toolName === 'local_project';
+    if (!project && !['write', 'edit'].includes(call.toolName)) continue;
+    const result = receipt(call);
+    if (call.status !== 'completed' || call.messageId !== message.id || !isSuccessfulFileResult(result)
+      || result.reusedCompletedReceipt || !isStoredFilePath(result.path) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(result.path)
+      || typeof result.hostProjectRevision !== 'string' || !result.hostProjectRevision) continue;
+    if (project) {
+      if (!['create', 'update'].includes(String(result.operation)) || typeof result.version !== 'string' || !result.version) continue;
+    } else if (result.source !== 'dsh-native' || result.nativeTool !== call.toolName) continue;
+    candidates.set(result.path, { path: result.path, revision: result.hostProjectRevision,
+      ...(project && typeof result.version === 'string' && { version: result.version }) });
+  }
+  if (candidates.size === 1) return [...candidates.values()][0];
+}
+
+// Receipts only guide tool selection. They never grant access or count as a new delivery.
 export function priorWork(history: readonly ChatMessage[], conversationId: string, userText: string) {
   const names = new Set<string>();
-  if (!followup.test(userText)) return { names };
+  if (!followup.test(userText) || /换个话题|新话题|另一个任务|不要沿用|从头开始|new topic/i.test(userText)) return { names };
   const { source, target } = conversionGoal(userText) ?? {};
+  const revise = refinement.test(userText.trim());
   const files = new Map<string, ChatGeneratedFile>();
   let reachedAssistant = false;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -86,17 +108,26 @@ export function priorWork(history: readonly ChatMessage[], conversationId: strin
     if (message.conversationId !== conversationId) continue;
     if (message.role === 'user' && reachedAssistant && !followup.test(message.content)) break;
     if (message.role !== 'assistant' || message.status === 'streaming') continue;
-    if (!message.toolCalls.length && !reachedAssistant) continue;
+    // An explicit conversion like "把刚才的 PPT 导出 PDF" can reach past
+    // dialogue. A bare "继续优化" must not cross a change of topic.
+    if (message.status === 'cancelled' || message.toolCalls.some(c => receipt(c).outcomeUnknown)) break;
+    if (source && target && !message.toolCalls.length && !reachedAssistant) continue;
     reachedAssistant = true;
     for (const call of message.toolCalls) addDiscoveries(names, call);
     if (files.size) continue;
     const nativeOutputs = message.toolCalls.filter(call => {
+      if (call.messageId !== message.id) return false;
+      if (revise && isLocalFileWriter(call.toolName)) return true;
       if (!['present', 'document_convert', 'document_recalculate'].includes(call.toolName)) return false;
       const result = receipt(call);
       return result.source === 'dsh-native' && result.nativeTool === call.toolName;
     });
     for (const file of deliveredFiles(nativeOutputs)) {
       if (!source || formatOf(file.format) === source) files.set(file.path, file);
+    }
+    if (revise && !files.size && message.toolCalls.length) {
+      if (deliveredFiles(message.toolCalls).length) break;
+      return { names, working: workingFile(message) };
     }
   }
   if (files.size !== 1) return { names };
@@ -106,7 +137,7 @@ export function priorWork(history: readonly ChatMessage[], conversationId: strin
 }
 
 type TurnNeeds = {
-  text: string; prior: ReturnType<typeof priorWork>; attachments: boolean; office: boolean;
+  text: string; prior: ReturnType<typeof priorWork>; attachments: boolean; office: boolean; cad?: boolean;
   project: boolean; rhino: boolean; blender: boolean; model: boolean;
 };
 
@@ -124,10 +155,12 @@ export function initialToolNames(needs: TurnNeeds, available: ReadonlySet<string
   else {
     if (usesOffice(needs)) add('skill', 'read', 'write', 'edit', 'run_command', 'present', 'document_render',
       'load_workspace_dependencies', 'document_convert', 'document_recalculate', 'read_image', 'view_image', 'import_attachment');
-    if (needs.project || /代码|工作区|仓库|文件|编程|终端|脚本|项目|开发|应用|程序|软件|原型|网站|源码|\b(?:git|code|repository|project|script|file|terminal|app|demo|prototype|website)\b/i.test(text))
+    if (needs.project || prior.working || prior.file || /代码|工作区|仓库|文件|编程|终端|脚本|项目|开发|应用|程序|软件|原型|网站|源码|\b(?:git|code|repository|project|script|file|terminal|app|demo|prototype|website)\b/i.test(text))
       add('local_project', 'read', 'write', 'edit', 'run_command', 'present');
   }
   if (needs.attachments || /附件|上传|\battachments?\b/i.test(text)) add('read_chat_attachment', 'import_attachment', 'read_image', 'view_image');
+  if (needs.cad && !needs.rhino && !needs.blender)
+    add('inspect_cad', 'import_attachment', 'load_workspace_dependencies', 'write', 'edit', 'run_command', 'present');
   if (/https?:\/\/|网页|联网|搜索|查[找看询]|最新|今日|新闻|调研|搜[一下索]|\b(?:research|search|news|web|latest|today)\b/i.test(text)) add('web_search', 'web_fetch');
   if (/图片|图像|照片|插画|配图|画[一个张幅]|\b(?:image|photo|illustration)\b/i.test(text)) add('generate_image', 'edit_image', 'collect_web_images', 'read_image');
   if (/视频|动画|音频|\b(?:video|audio|animation)\b/i.test(text)) add('read_media', 'generate_video', 'local_video');

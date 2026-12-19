@@ -484,6 +484,8 @@ it('does not treat arbitrary model/plugin output as a deliverable or authoritati
   expect(chatRuntimeDeliveryCandidates([call('web_search', { verified: true, files: [{ path: 'C:/fake.pdf', format: 'pdf' }] })])).toEqual([]);
   expect(trustedProductExecutionUnknown('arbitrary_plugin', {}, { timedOut: true, outcomeUnknown: true }, true)).toBe(false);
   expect(trustedProductExecutionUnknown('local_project', { operation: 'run' }, { timedOut: true, exitCode: null }, true)).toBe(true);
+  expect(trustedProductExecutionUnknown('local_computer', { operation: 'run_command' }, { timedOut: true, exitCode: null }, true)).toBe(true);
+  expect(trustedProductExecutionUnknown('local_computer', { operation: 'run_command' }, { timedOut: true, exitCode: 1, executionConfirmedStopped: true }, true)).toBe(false);
   expect(trustedProductExecutionUnknown('local_project', { operation: 'run' }, { outcomeUnknown: true }, false)).toBe(false);
   expect(trustedProductExecutionUnknown('local_project', { operation: 'run' }, { outcomeUnknown: true, dispatched: false }, true)).toBe(false);
   expect(trustedProductExecutionUnknown('local_project', { operation: 'read' }, { timedOut: true, exitCode: null }, true)).toBe(false);

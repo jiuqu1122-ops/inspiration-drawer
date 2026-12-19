@@ -6,11 +6,13 @@ import { assertChatLocalFileSize } from '../attachments/chatLocalFileAttachments
 import { createChatId } from '../model/chatTypes';
 import { normalizeChatAgentKnowledgeFiles, type ChatAgentKnowledgeFile } from './chatAgentKnowledge';
 import drowmInstructions from './builtin/drowm/SKILL.md?raw';
+import { productDesignSopSkills } from './productDesignSop';
 
 export type ChatSkill = {
   id: string;
   name: string;
   description: string;
+  guide?: { group: string; example: string };
   triggers: string[];
   instructions: string;
   source: 'created' | 'imported' | 'github' | 'builtin';
@@ -33,7 +35,8 @@ export const MAX_CHAT_SKILL_INSTRUCTION_LENGTH = 16_000;
 const MAX_IMPORTED_BODY_LENGTH = 15_000;
 export const RHINO_MODELING_SKILL_ID = 'builtin:rhino-product-modeling';
 export const DROWM_SKILL_ID = 'builtin:drowm-product-design';
-const isBundledId = (id: string) => id === RHINO_MODELING_SKILL_ID || id === DROWM_SKILL_ID;
+const bundledIds = new Set([RHINO_MODELING_SKILL_ID, DROWM_SKILL_ID, ...productDesignSopSkills.map(skill => skill.id)]);
+const isBundledId = (id: string) => bundledIds.has(id);
 
 let githubSkills: ChatSkill[] = [];
 export const setGithubChatSkills = (skills: ChatSkill[]) => { githubSkills = skills; notifyChange(); };
@@ -93,6 +96,7 @@ export const loadSelectableChatSkills = (): ChatSkill[] => [
     }],
     triggers: [], conversionNotes: [], updatedAt: 1,
   },
+  ...productDesignSopSkills,
   ...loadChatSkills(),
 ];
 

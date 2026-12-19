@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatToolExecutionContext } from '../chat/model/chatTypes';
-import { buildDshRhinoProductGuidance } from './dshRhinoAcceptance';
+import type { ChatToolCall, ChatToolExecutionContext } from '../chat/model/chatTypes';
+import { assessDshRhinoFinal, buildDshRhinoProductGuidance, guardDshRhinoTool, pendingRhinoModelRepair } from './dshRhinoAcceptance';
 import { executeOfficialRhinoTool, getOfficialRhinoTools, hasOfficialRhinoTurn, hasOfficialRhinoWorkspace, prepareOfficialRhinoTurn } from './rhinoOfficialClient';
 import { isRhinoCanvasLocked } from './rhinoProtocol';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -19,6 +19,11 @@ const prepareResult = () => ({ accountId: 'a'.repeat(64), mode: 'draft', target:
 const ctx = (id = 'call-1'): ChatToolExecutionContext => ({ conversationId: conversationId, messageId: 'assistant-one', toolCallId: id, userText: '在Rhino建一个球体', recentMessages: [], executionSource: 'rhino' });
 const snapshot = (objects: object[]) => ({ version: 1, documentId: 42, documentChanged: false, readOnly: true, units: 'Millimeters', tolerance: 0.01, objectCount: objects.length, objects });
 const part = { id: 'a1111111-1111-4111-8111-111111111111', fingerprint: 'shape-one', valid: true, isValid: true, isSolid: true, solidOrientation: 'Outward', isBrep: true };
+const failureTurn = (calls: ChatToolCall[]) => ({ conversationId, messageId: ctx().messageId, userText: ctx().userText,
+  hasReferenceImage: false, officialDocumentId: target.documentId, calls });
+const pythonCall = (id: string, error?: unknown): ChatToolCall => ({ id, messageId: ctx().messageId, toolName: 'rhino_native_run_python',
+  argumentsJson: JSON.stringify({ script: 'build()' }), status: error ? 'error' : 'pending', createdAt: 1,
+  resultJson: error ? JSON.stringify({ ...error, error: String(error) }) : undefined });
 function emptyDraftFailure() {
   const readback = { verified: true, objectCount: 0, objects: [], units: 'Millimeters' };
   return { outcome: 'completed', toolOutcome: 'completed', target, mode: 'draft', operationId: 'call-one',
@@ -203,6 +208,68 @@ describe('official Rhino conversation admission and native receipts', () => {
       name: 'RhinoDocumentGeometryWriteError', geometryVerification: { writeFailed: true, documentWriteWasDispatched: true, addedCount: 1 },
     });
     expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('keeps changed geometry separate from completion, replay and unbound or reused readbacks', async () => {
+    const result = { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message: 'private text' } }) }] };
+    invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce({
+      outcome: 'completed', toolOutcome: 'completed', mode: 'draft', target, result, beforeSnapshot: snapshot([part]),
+      afterSnapshot: snapshot([{ ...part, fingerprint: 'new' }]),
+    });
+    const turn = await prepare();
+    const error = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'build()' }, ctx()).catch(e => e);
+    expect(error).toMatchObject({ name: 'RhinoNativeMcpToolError', partialWriteEvidence: {
+      toolCallId: 'call-1', documentId: 42, changedCount: 1, addedCount: 0, deletedCount: 0 } });
+    expect(error).not.toHaveProperty('geometryVerification');
+    const failed = pythonCall('call-1', error);
+    const context = (patch: object = {}): ChatToolCall => ({ ...failed, id: 'read', toolName: 'rhino_native_get_context',
+      status: 'completed', argumentsJson: '{}', resultJson: JSON.stringify({ source: 'rhino', documentId: 42, officialMcp: true,
+        officialTarget: target, content: '{"payload":{"document":{"objectCount":1,"layerCount":5}}}', ...patch }) });
+    const report = (read = context()) => assessDshRhinoFinal(failureTurn([failed, read]));
+    expect(report()).toMatchObject({ canClaimCompleted: false, reason: expect.stringContaining('修改 1 个') });
+    expect(report().reason).toContain('5 个图层');
+    expect(report().reason).not.toMatch(/private text|切回/);
+    for (const patch of [{ reusedCompletedReceipt: true }, { outcomeUnknown: true }, { documentId: 43 },
+      { officialTarget: { ...target, processToken: '638000000000000012' } }, { officialMcp: false },
+      { content: '{"payload":{"document":{"objectCount":5,"layerCount":5}}}' },
+      { content: '{"isError":true,"payload":{"document":{"objectCount":1,"layerCount":5}}}' }])
+      expect(report(context(patch)).reason).not.toContain('图层');
+    expect(report({ ...context(), messageId: 'previous' }).reason).not.toContain('图层');
+    for (const changed of [pythonCall('previous-call', error), pythonCall('call-1', { ...error, outcomeUnknown: true }),
+      pythonCall('call-1', { ...error, partialWriteEvidence: { ...error.partialWriteEvidence, changedCount: 2 } })])
+      expect(assessDshRhinoFinal(failureTurn([changed])).reason).toContain('无法确认');
+    const retry = pythonCall('retry');
+    expect(guardDshRhinoTool(failureTurn([failed, context(), retry]), retry).allow).toBe(false);
+    expect(pendingRhinoModelRepair(failureTurn([failed, context()]))).toBeUndefined();
+    turn.release();
+    expect(report().reason).toContain('无法确认');
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it.each(['same process', 'different process'])('reports a changed target without treating snapshots as evidence (%s)', async mode => {
+    const other = mode === 'same process' ? { ...target, documentId: 43 } : { ...target, processToken: '638000000000000012' };
+    invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce({ outcome: 'completed', mode: 'draft', target: other,
+      toolOutcome: 'completed', beforeSnapshot: snapshot([]), afterSnapshot: snapshot([part]), result: { content: [] } });
+    await prepare();
+    const error = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'build()' }, ctx()).catch(e => e);
+    expect(error).not.toHaveProperty('partialWriteEvidence');
+    const report = assessDshRhinoFinal(failureTurn([pythonCall('call-1', error)]));
+    expect(report.canClaimCompleted).toBe(false);
+    expect(report.reason).toContain(mode === 'same process' ? '切回本次建模的原文档' : '无法核实原 Rhino 实例');
+    expect(report.reason).not.toContain('新增');
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'other()' }, ctx('next'))).rejects.toThrow('只允许检查');
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('never turns a constructor error into a repair permit, even with a verified unchanged draft', async () => {
+    const failure = emptyDraftFailure();
+    failure.result.content[0].text = JSON.stringify({ payload: { error: 'Failed',
+      message: 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)' } });
+    invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce(failure);
+    await prepare();
+    const error = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'build()' }, ctx()).catch(e => e);
+    expect(error).toMatchObject({ name: 'RhinoNativeMcpToolError', message: expect.stringContaining('需要平面（Plane）') });
+    expect(error).not.toHaveProperty('geometryVerification');
+    expect(error).not.toHaveProperty('partialWriteEvidence');
+    const failed = pythonCall('call-1', error);
+    expect(pendingRhinoModelRepair(failureTurn([failed]))).toBeUndefined();
   });
   it('does not accept a terminal success without its bound document identity', async () => {
     invoke.mockResolvedValueOnce(prepareResult()); await prepare();

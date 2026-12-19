@@ -1,6 +1,8 @@
-//! Public GitHub skill packages. No shell, executable loader, or external credential access.
+//! Public GitHub skill packages. Only the REST client may use the optional desktop grant.
 #[path = "github_skill_archive.rs"]
 mod archive;
+#[path = "github_skill_auth.rs"]
+pub(crate) mod auth;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -244,8 +246,11 @@ pub trait Remote: Send + Sync {
     }
 }
 const PRIMARY_LIMIT: &str = "GitHub 匿名 API 额度已用完";
+const ACCOUNT_LIMIT: &str = "GitHub 账号 API 额度已用完";
 pub struct Github {
     client: reqwest::blocking::Client,
+    use_desktop_grant: bool,
+    anonymous_fallback: AtomicBool,
     started: Instant,
     on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
 }
@@ -256,21 +261,30 @@ impl Github {
         source: Source,
         cancel: &AtomicBool,
     ) -> Result<Inspection, String> {
-        match store.inspect(self, source.clone(), cancel) {
-            Err(limit) if limit.starts_with(PRIMARY_LIMIT) => {
-                let (repo, _) = parse_source(&source)?;
-                let result = archive::Archive::discover(self, &repo, cancel)
-                    .and_then(|archive| store.inspect(&archive, source, cancel));
-                result.map_err(|e| {
-                    if cancel.load(Ordering::SeqCst) {
-                        e
-                    } else {
-                        format!("{limit}。读取公开源码包也未成功：{e}")
-                    }
-                })
+        let (repo, _) = parse_source(&source)?;
+        check_cancel(cancel)?;
+        // Git refs and codeload do not consume the user's REST quota. Each selected
+        // Skill still passes the same inspection, confirmation and install checks.
+        let archive_error = match archive::Archive::discover(self, &repo, cancel)
+            .and_then(|zip| store.inspect(&zip, source.clone(), cancel))
+        {
+            Ok(preview) => return Ok(preview),
+            Err(error) => error,
+        };
+        check_cancel(cancel)?;
+        // Large archives, repositories with submodules or networks that block
+        // codeload can still use the public tree and individually verified blobs.
+        store.inspect(self, source, cancel).map_err(|error| {
+            if cancel.load(Ordering::SeqCst) || error == archive_error {
+                error
+            } else {
+                format!("{error}。公开源码包检查也未成功：{archive_error}")
             }
-            result => result,
-        }
+        })
+    }
+    pub(crate) fn with_desktop_grant(mut self) -> Self {
+        self.use_desktop_grant = true;
+        self
     }
     pub fn with_progress(mut self, callback: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
         self.on_progress = Some(Box::new(callback));
@@ -278,6 +292,8 @@ impl Github {
     }
     pub fn new() -> Result<Self, String> {
         Ok(Self {
+            use_desktop_grant: false,
+            anonymous_fallback: AtomicBool::new(false),
             client: reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
@@ -317,6 +333,71 @@ impl Remote for Github {
         if self.started.elapsed() > Duration::from_secs(180) {
             return Err("技能下载总超时（180 秒）".into());
         }
+        // A preview and an install use different HTTP clients. Recheck the
+        // exact path and Git blob before using the immutable shared snapshot.
+        match archive::cached_file(repo, commit, directory, entry, cancel) {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Err(_) => check_cancel(cancel)?, // e.g. export-ignore in an API tree
+            Ok(None) => {}
+        }
+        let raw = self.raw_file(repo, commit, directory, entry, cancel);
+        match raw {
+            Ok(bytes) => Ok(bytes),
+            Err(raw_error) => {
+                check_cancel(cancel)?;
+                archive::fetch_file(self, repo, commit, directory, entry, cancel).map_err(|error| {
+                    if cancel.load(Ordering::SeqCst) {
+                        error
+                    } else {
+                        format!("{raw_error}。固定版本源码包也未成功：{error}")
+                    }
+                })
+            }
+        }
+    }
+    fn json(&self, path: &str, cancel: &AtomicBool) -> Result<Value, String> {
+        check_cancel(cancel)?;
+        if !self.use_desktop_grant || self.anonymous_fallback.load(Ordering::SeqCst) {
+            return self.api_json(path, None, cancel);
+        }
+        self.with_optional_grant(auth::access_token(), cancel, |grant| {
+            self.api_json(path, grant, cancel)
+        })
+    }
+}
+impl Github {
+    fn with_optional_grant(
+        &self,
+        grant: Result<Option<String>, String>,
+        cancel: &AtomicBool,
+        fetch: impl FnOnce(Option<&str>) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        check_cancel(cancel)?;
+        match grant {
+            Ok(token) => fetch(token.as_deref()),
+            Err(reason) => {
+                // Public repositories still work if credential storage or renewal
+                // is temporarily unavailable. Do not renew again for every file.
+                self.anonymous_fallback.store(true, Ordering::SeqCst);
+                fetch(None).map_err(|error| {
+                    if cancel.load(Ordering::SeqCst) {
+                        error
+                    } else {
+                        format!("{error}。{reason}")
+                    }
+                })
+            }
+        }
+    }
+
+    fn raw_file(
+        &self,
+        repo: &str,
+        commit: &str,
+        directory: &str,
+        entry: &FileEntry,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
         let path = if directory.is_empty() {
             entry.path.clone()
         } else {
@@ -373,7 +454,12 @@ impl Remote for Github {
         }
         Ok(result)
     }
-    fn json(&self, path: &str, cancel: &AtomicBool) -> Result<Value, String> {
+    fn api_json(
+        &self,
+        path: &str,
+        grant: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
         check_cancel(cancel)?;
         if self.started.elapsed() > Duration::from_secs(180) {
             return Err("技能操作总超时（180 秒）".into());
@@ -383,17 +469,18 @@ impl Remote for Github {
         if !path.starts_with("/repos/") || !allowed_api(&url) {
             return Err("禁止非 GitHub 官方 API 下载目标".into());
         }
-        // No authorization/cookies, zero redirects, zero automatic retries. Never forwards wallet/model credentials.
         let response = self
-            .client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
+            .api_request(url, grant)?
             .send()
             .map_err(|e| format!("GitHub 网络失败：{e}"))?;
         if !allowed_api(response.url()) {
             return Err("GitHub 最终下载域名不允许".into());
         }
         let status = response.status().as_u16();
+        if let (401, Some(token)) = (status, grant) {
+            auth::invalidate_access_token(token)?;
+            return Err("GitHub 授权已失效，请重新连接 GitHub 或直接匿名重试".into());
+        }
         if status != 200 {
             let reset = response
                 .headers()
@@ -416,7 +503,12 @@ impl Remote for Github {
                             .to_string()
                     });
                 return Err(format!(
-                    "{PRIMARY_LIMIT}（HTTP {status}）{}",
+                    "{}（HTTP {status}）{}",
+                    if grant.is_some() {
+                        ACCOUNT_LIMIT
+                    } else {
+                        PRIMARY_LIMIT
+                    },
                     time.map(|t| format!("，额度将在 {t} 恢复"))
                         .unwrap_or_default()
                 ));
@@ -451,6 +543,25 @@ impl Remote for Github {
             }
         }
         serde_json::from_slice(&bytes).map_err(|e| format!("GitHub 响应无效：{e}"))
+    }
+    fn api_request(
+        &self,
+        url: url::Url,
+        grant: Option<&str>,
+    ) -> Result<reqwest::blocking::RequestBuilder, String> {
+        // No default Authorization on the shared client: Git refs, raw and
+        // codeload must stay anonymous, including after a successful login.
+        if !allowed_api(&url) || !url.path().starts_with("/repos/") {
+            return Err("禁止非 GitHub 官方 API 下载目标".into());
+        }
+        let request = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json");
+        Ok(match grant {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        })
     }
 }
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -1416,6 +1527,69 @@ impl Service {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_github_repository_api_can_receive_the_optional_grant() {
+        use reqwest::header::AUTHORIZATION;
+        let github = Github::new().unwrap().with_desktop_grant();
+        let url = url::Url::parse("https://api.github.com/repos/org/repo").unwrap();
+        let request = github
+            .api_request(url.clone(), Some("fixture"))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer fixture");
+        assert!(request.headers()[AUTHORIZATION].is_sensitive());
+        let anonymous = github.api_request(url, None).unwrap().build().unwrap();
+        assert!(!anonymous.headers().contains_key(AUTHORIZATION));
+        for target in [
+            "https://github.com/org/repo.git/info/refs",
+            "https://codeload.github.com/org/repo/zip/main",
+            "https://raw.githubusercontent.com/org/repo/main/SKILL.md",
+            "https://api.github.com/user",
+            "https://api.github.com/repos/../user",
+            "https://api.github.com:8443/repos/org/repo",
+            "https://api.github.com.example.org/repos/org/repo",
+            "http://api.github.com/repos/org/repo",
+        ] {
+            let url = url::Url::parse(target).unwrap();
+            assert!(github.api_request(url.clone(), Some("fixture")).is_err());
+            assert!(!github
+                .client
+                .get(url)
+                .build()
+                .unwrap()
+                .headers()
+                .contains_key(AUTHORIZATION));
+        }
+    }
+
+    #[test]
+    fn renewal_failure_allows_public_reads_but_does_not_repeat_rate_limited_requests() {
+        let github = Github::new().unwrap().with_desktop_grant();
+        let cancel = AtomicBool::new(false);
+        let result = github
+            .with_optional_grant(Err("offline".into()), &cancel, |grant| {
+                assert!(grant.is_none());
+                Ok(json!({"private": false}))
+            })
+            .unwrap();
+        assert_eq!(result["private"], false);
+        assert!(github.anonymous_fallback.load(Ordering::SeqCst));
+        let github = Github::new().unwrap().with_desktop_grant();
+        let error = github
+            .with_optional_grant(Ok(Some("fixture".into())), &cancel, |grant| {
+                assert_eq!(grant, Some("fixture"));
+                Err(ACCOUNT_LIMIT.into())
+            })
+            .unwrap_err();
+        assert_eq!(error, ACCOUNT_LIMIT);
+        assert!(!github.anonymous_fallback.load(Ordering::SeqCst));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(github
+            .with_optional_grant(Err("offline".into()), &cancel, |_| panic!())
+            .is_err());
+    }
+
     struct Fixture {
         values: Mutex<HashMap<String, Value>>,
         calls: Mutex<Vec<String>>,

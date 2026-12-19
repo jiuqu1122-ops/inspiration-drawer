@@ -44,6 +44,14 @@ beforeEach(() => {
 });
 afterEach(() => { setGithubChatSkills([]); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 describe('GitHub Skills through the real router and executor (offline native fixture)', () => {
+  it('never exposes GitHub account operations to chat tools or model-supplied arguments', async () => {
+    for (const operation of ['github_status', 'github_start', 'github_poll', 'github_cancel', 'github_disconnect']) {
+      expect(GITHUB_SKILL_TOOL_NAMES).not.toContain(operation);
+      await expect(tool(operation)).rejects.toThrow();
+      await expect(tool('inspect_github_skill', { url: 'https://github.com/fixture/skills', operation })).rejects.toThrow('参数不合法');
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
   it('searches GitHub directly through web search', async () => {
     const result = { title: 'Manga screenwriting', url: 'https://github.com/fixture/manga-skills' };
     search.mockResolvedValue({ results: [result] });

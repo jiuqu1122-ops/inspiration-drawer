@@ -18,6 +18,9 @@ export const searchGithubSkillResources = (skillId:string,version:string,query:s
 export type SkillResource = { skillId: string; version: string; path: string; content: string; totalCharacters: number; nextOffset: number | null };
 export type GithubSkillRequest =
   | { operation: 'list' }
+  | { operation: 'github_status' | 'github_disconnect' }
+  | { operation: 'github_start'; client_id?: string }
+  | { operation: 'github_poll' | 'github_cancel'; session_id: string }
   | { operation: 'inspect'; source: { url: string; reference?: string; directory?: string } }
   | { operation: 'install'; preview_id: string; skill_id: string; action: 'install' | 'update'; use_in_current_conversation?: boolean }
   | { operation: 'read'; skill_id: string; version: string; path: string; offset: number; limit: number }

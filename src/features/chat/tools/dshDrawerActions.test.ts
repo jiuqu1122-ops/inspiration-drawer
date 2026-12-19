@@ -66,6 +66,8 @@ describe('DSH desktop product actions', () => {
     expect(isChatPluginInstallRequest('我能不能直接让你帮我装这个插件？')).toBe(true);
     expect(isChatPluginInstallRequest('看看这个插件的安装说明')).toBe(false);
     expect(isChatPluginInstallRequest('先别安装这个插件')).toBe(false);
+    expect(isChatPluginInstallRequest('不需要你帮我安装插件')).toBe(false);
+    expect(isChatPluginInstallRequest('先不要把附件安装到插件管理器')).toBe(false);
   });
 
   it('uses the existing product executor with original arguments and requires approval for a destructive action', async () => {
@@ -76,10 +78,30 @@ describe('DSH desktop product actions', () => {
     expect(await routeChatToolCall({ ...base, approved: true })).toMatchObject({ requiresApproval: false, result: { saved: true } });
     expect(executeExistingTool).toHaveBeenCalledExactlyOnceWith('drawer_manage', base.args, { userRequest: context.userText });
   });
-  it('retains destructive canvas confirmation even with full permission and does not expose workflow execution in read-only mode', () => {
+  it('requires an explicit scope for direct removal and preserves lower permission checks', () => {
     expect(drawerActionPermission('canvas_manage', { action: 'clear_canvas' }, 'full', '清空画布', 'auto'))
-      .toMatchObject({ riskLevel: 'destructive', requiresConfirmation: true });
+      .toMatchObject({ riskLevel: 'destructive', requiresConfirmation: false });
+    expect(drawerActionPermission('canvas_manage', { action: 'clear_canvas' }, 'workspace', '清空画布', 'auto').requiresConfirmation).toBe(true);
+    expect(drawerActionPermission('canvas_manage', { action: 'clear_canvas' }, 'full', '如何清空画布？').requiresConfirmation).toBe(true);
+    expect(() => drawerActionPermission('canvas_manage', { action: 'clear_canvas' }, 'full', '不要清空画布')).toThrow('保留现有内容');
+    const remove = { action: 'delete_nodes', targetIds: ['node-1'] };
+    expect(drawerActionPermission('canvas_manage', remove, 'full', '请删除节点 node-1').requiresConfirmation).toBe(false);
+    expect(drawerActionPermission('canvas_manage', remove, 'full', '请删除节点 node-12').requiresConfirmation).toBe(true);
+    expect(drawerActionPermission('canvas_manage', { ...remove, targetIds: ['node-1', 'extra'] }, 'full', '删除节点 node-1').requiresConfirmation).toBe(true);
+    expect(drawerActionPermission('calendar_manage', { action: 'delete_schedule', scheduleId: 's-3' }, 'full', '删除日程 s-3').requiresConfirmation).toBe(false);
+    expect(drawerActionPermission('drawer_manage', { action: 'delete_items', targetIds: ['a', 'b'] }, 'full', '删除素材 a、b').requiresConfirmation).toBe(false);
     expect(() => drawerActionPermission('canvas_run_workflow', { nodeIds: ['workflow-node'] }, 'read_only', '运行工作流', 'auto')).toThrow();
+  });
+  it('matches an explicit organization request to the most recent preview for this conversation', () => {
+    const preview: ChatMessage = { id: 'plan', role: 'assistant', status: 'completed', conversationId: context.conversationId,
+      content: '', createdAt: 0, attachments: [], toolCalls: [{ id: 'preview', toolName: 'drawer_plan_organization',
+        createdAt: 0, messageId: 'plan', argumentsJson: '{}', status: 'completed', resultJson: '{"planId":"p1"}' }] };
+    const request = (planId: string, msg = preview) => drawerActionPermission('drawer_apply_organization', { planId }, 'full',
+      '执行刚才的整理计划', 'ask', { ...context, recentMessages: [msg] }).requiresConfirmation;
+    expect(request('p1')).toBe(false);
+    expect(request('p2')).toBe(true);
+    expect(request('p1', { ...preview, conversationId: 'other' })).toBe(true);
+    expect(drawerActionPermission('drawer_apply_organization', { planId: 'p1' }, 'workspace', '执行整理计划 p1').requiresConfirmation).toBe(true);
   });
   it('enforces read-only mode and rejects attempts to run paid nodes through an editing action', async () => {
     const { invoke, executeExistingTool } = executor();
@@ -148,7 +170,9 @@ describe('DSH desktop product actions', () => {
     await expect(routeChatToolCall({ ...base, approved: true })).rejects.toThrow('画布已切换');
     active = 'canvas-a';
     await expect(routeChatToolCall({ ...base, approved: true, context: { ...base.context, recentMessages: [] } })).rejects.toThrow('加载回执');
-    await expect(routeChatToolCall({ ...base, approved: true })).resolves.toMatchObject({ result: { installed: true, canvasId: active } });
+    const explicit = { ...base, context: { ...base.context, userText: '请在当前画布安装这个技能' } };
+    await expect(routeChatToolCall({ ...explicit, workspacePermission: 'workspace' })).resolves.toMatchObject({ requiresApproval: true });
+    await expect(routeChatToolCall(explicit)).resolves.toMatchObject({ requiresApproval: false, result: { installed: true, canvasId: active } });
     expect(getCanvasInstalledChatSkill('canvas-a')).toMatchObject({ id: skillId, instructions: 'Check original evidence.' });
     expect(getCanvasInstalledChatSkill('canvas-b')).toBeUndefined();
   });
@@ -167,7 +191,10 @@ describe('DSH desktop product actions', () => {
     await expect(routeChatToolCall({ ...base, approved: true })).rejects.toThrow('画布已切换');
     active = 'canvas-a';
     await expect(routeChatToolCall({ ...base, approved: true, args: { pluginId: 'not-in-package' } })).rejects.toThrow('没有随当前版本提供');
-    await expect(routeChatToolCall({ ...base, approved: true })).resolves.toMatchObject({ result: { enabled: true, canvasId: active, version: '0.2.3-alpha.4' } });
+    const explicit = { ...base, context: { ...base.context, userText: '在画布启用这个插件' } };
+    await expect(routeChatToolCall({ ...explicit, workspacePermission: 'workspace' })).resolves.toMatchObject({ requiresApproval: true });
+    await expect(routeChatToolCall({ ...base, context: { ...base.context, userText: '不要启用这个插件' } })).rejects.toThrow('不执行');
+    await expect(routeChatToolCall(explicit)).resolves.toMatchObject({ requiresApproval: false, result: { enabled: true, canvasId: active, version: '0.2.3-alpha.4' } });
     expect(isDshCanvasPluginEnabled('canvas-a', 'dsh-office')).toBe(true);
     expect(isDshCanvasPluginEnabled('canvas-b', 'dsh-office')).toBe(false);
   });

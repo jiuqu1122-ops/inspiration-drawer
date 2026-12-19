@@ -368,7 +368,8 @@ pub async fn desktop_harness_local_tool(
         active.insert(request_id.clone(), cancel);
     }
     let project_write = tool == "local_project" && matches!(operation, "write" | "replace" | "insert");
-    let project_run = (tool == "local_project" && operation == "run" && permission == HarnessPermission::Full)
+    let project_run = ((tool == "local_project" && operation == "run" || shell_args.is_some())
+        && permission == HarnessPermission::Full)
         .then(|| dsh_turn::present::run_hash(&args));
     let mut result = if let Some(runtime) = runtime {
         let sandbox_mode = match permission {
@@ -1147,7 +1148,9 @@ pub async fn desktop_harness_capability(
     let mut native_file_tool = None;
     // Serialize admission through the complete pipe write, never through the
     // command's execution. A rebind can then interrupt even long foreground jobs.
-    let command_scope = if operation == "product_office_execute" &&
+    let command_scope = if matches!(operation.as_str(), "plugin_draft_prepare" | "plugin_draft_create")
+        || operation == "plugin_install_authored" && conversation_id.is_some()
+        || operation == "product_office_execute" &&
         matches!(request["name"].as_str(), Some("run_command" | "job_list" | "job_output" | "job_kill")) {
         let id = conversation_id.as_deref().ok_or("请先打开 Chat 会话")?;
         validate_session(&window, id)?;
@@ -1263,8 +1266,23 @@ pub async fn desktop_harness_capability(
                         if operation == "product_office_execute" && matches!(request["name"].as_str(),Some("inspect_cad" | "read_media")) {
                             let input = request["args"]["input"].as_str().ok_or("缺少文件或附件 ID")?;
                             let candidate = std::path::Path::new(input);
+                            let home_output = if unbound_full && !input.starts_with("sha256:") {
+                                dsh_turn::document::home_output(&app, document_binding.as_ref(), &account,
+                                    request["name"].as_str().unwrap_or_default(), input)?
+                            } else {
+                                None
+                            };
                             let is_reference = input.starts_with("sha256:") || (!candidate.is_absolute() && !root.join(candidate).is_file());
-                            let actual = if is_reference {
+                            let actual = if let Some((file, guards)) = home_output {
+                                if !candidate.is_absolute() && !is_reference {
+                                    return Err("用户主目录和会话目录中都有此文件，请提供已确认的绝对路径".into());
+                                }
+                                // The native reader receives a single locked file, never a
+                                // renderer-selected root or permission to list the profile.
+                                present_guards = guards;
+                                request["inputRoots"] = json!([file.parent().ok_or("文件路径无效")?]);
+                                file
+                            } else if is_reference {
                                 let private = dsh_turn::authoring_directory(&app,&account,&id)?;
                                 let imported = file_inputs::import(&app,&id,input,private.clone(),office_cancellation.clone()).await?;
                                 request["inputRoots"] = json!([private]);
@@ -1285,6 +1303,9 @@ pub async fn desktop_harness_capability(
                         scoped_feature_account = Some(account);
                         root
                     } else if matches!(operation.as_str(), "plugin_draft_prepare" | "plugin_draft_create") {
+                        // Both stages use the current native permission. Never trust the
+                        // renderer or turn this into an approval on the user's behalf.
+                        request["directDraftWrite"] = json!(permission == HarnessPermission::Full);
                         plugin_draft_workspace(window.clone(), app.clone(), state.clone(), id.clone())?
                     } else {
                         desktop_harness_project(window, app.clone(), state.clone(), id.clone())?
@@ -1496,6 +1517,19 @@ pub async fn desktop_harness_capability(
                 request.as_object_mut().expect("validated request object").remove("approvalToken");
             }
             request["conversationId"] = json!(id);
+        }
+        "plugin_install_authored" if conversation_id.is_some() => {
+            // Automatic install after a full-access draft write. A file-card
+            // click uses the separate, unscoped manual installation route.
+            let id = conversation_id.ok_or("缺少插件所属的会话")?;
+            if desktop_harness_permission(window.clone(), app.clone(), state.clone(), id.clone(), None)? != HarnessPermission::Full {
+                return Err("会话权限已更改，插件包已保留，未自动安装。".into());
+            }
+            let root = plugin_draft_workspace(window, app.clone(), state.clone(), id)?;
+            let path = request["path"].as_str().ok_or("未找到刚保存的插件包")?;
+            if std::path::Path::new(path).ancestors().nth(3) != Some(root.as_path()) {
+                return Err("插件包与当前工作区不匹配，未自动安装。".into());
+            }
         }
         "plugin_list" | "plugin_inspect" | "plugin_install_check" | "plugin_install" | "plugin_install_authored" | "plugin_versions" | "plugin_update" | "plugin_enable" | "bundle_enable" | "bundle_remove" | "plugin_reload" | "plugin_ui_open" | "plugin_ui_catalog" | "plugin_ui_draft_ack"
         | "plugin_market_status" | "plugin_market_enable" | "plugin_market_sources" | "plugin_market_search" | "plugin_market_detail" | "plugin_market_install_check" | "plugin_market_install"

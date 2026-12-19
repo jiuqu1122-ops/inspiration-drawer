@@ -22,6 +22,8 @@ import { buildRhinoWorkflowInstruction } from './rhinoRuntime';
 import { buildWebSearchTurnInstruction } from '../chat/runtime/chatTurnPolicy';
 import { getRhinoNativeWorkflowPhase } from './rhinoWorkflow';
 import { buildOfficialRhinoAgentInstruction, buildRhinoPanelAgentInstruction } from './rhinoOfficialAgent';
+import { officialPartialWrite } from './rhinoOfficialClient';
+import { inspectRhinoRepairScript, RHINO_REPAIR_INSTRUCTION } from '../../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
 
 /** The caller owns the bound conversation and supplies this assistant message's local calls in dispatch order. */
 export interface DshRhinoTurn {
@@ -31,6 +33,8 @@ export interface DshRhinoTurn {
   userText: string;
   hasReferenceImage: boolean;
   canRefine?: boolean;
+  /** Taken from this turn's host permission, never inferred from a model request. */
+  fullAccess?: boolean;
   /** Host-only revision of the inventory just reopened in the bound workspace. */
   resumedRevisionId?: string;
   /** Validated at official MCP admission, independent of viewport and model output. */
@@ -176,6 +180,42 @@ function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
 }
 
 const uncertain = (call: ChatToolCall) => `无法确认 ${call.toolName} 的写入结果，已保留现有文档。请只读检查当前状态，本回合不再自动写入。`;
+function targetMismatch(call: ChatToolCall) {
+  if (call.status !== 'error' || !isRhino(call.toolName)) return;
+  const r = receipt(call);
+  if (r.reusedCompletedReceipt || !isRhinoUnconfirmedWriteFailure(call)) return;
+  if (r.officialTargetMismatch === 'document') return 'Rhino 回执对应另一份文档。请切回本次建模的原文档，只读检查现有对象。';
+  if (r.officialTargetMismatch === 'binding') return '无法核实原 Rhino 实例和文档的身份。请在原窗口只读检查原文档。';
+}
+
+// Reporting a difference never counts as a completed write, a repair permit or a saved file.
+function failedWriteSummary(turn: DshRhinoTurn, call: ChatToolCall, later: ChatToolCall[]) {
+  const mismatch = targetMismatch(call) || later.map(targetMismatch).find(Boolean);
+  if (mismatch) return mismatch + '无法确认写入结果，本回合不再自动写入。';
+  const r = receipt(call);
+  if (call.toolName !== 'rhino_native_run_python' || call.status !== 'error' || !r.partialWriteEvidence
+    || r.reusedCompletedReceipt || r.outcomeUnknown || r.cancelled || isRhinoUnconfirmedWriteFailure(call)) return uncertain(call);
+  const partial = officialPartialWrite(turn.conversationId, turn.messageId, call.id, r.partialWriteEvidence);
+  if (!partial || partial.evidence.documentId !== turn.officialDocumentId) return uncertain(call);
+  const { documentId, beforeObjectCount, afterObjectCount, addedCount, changedCount, deletedCount } = partial.evidence;
+  const changes = [addedCount && `新增 ${addedCount} 个`, changedCount && `修改 ${changedCount} 个`, deletedCount && `删除 ${deletedCount} 个`].filter(Boolean);
+  const reason = partial.diagnostic ? readableRhinoMcpFailure(partial.diagnostic) : '';
+  const summary = `Rhino 建模脚本执行失败。${reason}\n原文档已有变化。执行前有 ${beforeObjectCount} 个对象，执行后有 ${afterObjectCount} 个（${changes.join('、')}）。`;
+  const switched = later.some(c => inspectionIssue(c) && receipt(c).code === 'RHINO_MCP_DOCUMENT_CHANGED');
+  if (switched) return summary + '后续检查发现 Rhino 实例或文档已切换。请切回原文档核对，不能自动重放脚本。';
+  const followUp = later.filter(c => isRhino(c.toolName) && !guardReceipt(c));
+  const context = [...followUp].reverse().find(c => c.toolName === 'rhino_native_get_context');
+  let layers = '';
+  if (context && followUp.every(c => readOnly(turn, c.toolName)) && boundRead(turn, context, documentId)
+    && matchesOfficialInventory(context, afterObjectCount)) {
+    const read = receipt(context), envelope = parse(String(read.content)), payload = record(envelope.payload);
+    const document = record(payload.document);
+    if (partial.matchesTarget(read.officialTarget) && !read.outcomeUnknown && !read.resultOmitted && !read.cancelled
+      && !envelope.isError && !payload.isError && !document.error && !document.isError && positive(document.layerCount))
+      layers = `后续只读检查确认同一文档有 ${document.layerCount} 个图层。`;
+  }
+  return summary + layers + '模型尚未验收。为避免重复写入，本回合不会自动重放脚本。';
+}
 function inspectionIssue(call: ChatToolCall) {
   if (call.status !== 'error' || !isRhino(call.toolName)) return;
   const r = receipt(call);
@@ -557,10 +597,69 @@ function scriptFailureSummary(call: ChatToolCall) {
     (empty ? '回读确认当前文档里有 0 个对象，尚无可导出的模型。' : '回读确认这次操作没有改变现有几何。');
 }
 
+const draftContext = 'rhino_native_get_context';
+const draftScript = 'rhino_native_run_python';
+// Only a new, owned draft with a confirmed error, verified checkpoint and a
+// fresh original-document read can enter the host's append-only repair path.
+function partialRecovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, candidate?: ChatToolCall):
+  { reason: string; instruction?: string; nextTools?: string[]; terminal?: boolean; resolved?: boolean } | undefined {
+  const failed = calls[index];
+  if (!turn.fullAccess || turn.resumedRevisionId || failed?.toolName !== draftScript || failed.status !== 'error'
+    || keepsRhinoGeometryUnchanged(turn.userText) || requestsOnlyRhinoReview(turn.userText)
+    || !getRhinoNativeTool(draftContext, turn.conversationId)?.readOnly || isRhinoUnconfirmedWriteFailure(failed)) return;
+  const r = receipt(failed);
+  if (!r.partialWriteEvidence || r.cancelled || r.outcomeUnknown || r.reusedCompletedReceipt) return;
+  const partial = officialPartialWrite(turn.conversationId, turn.messageId, failed.id, r.partialWriteEvidence);
+  const repair = partial?.repair;
+  if (!partial || !repair || partial.evidence.documentId !== turn.officialDocumentId) return;
+  const later = calls.slice(index + 1).filter(c => isRhino(c.toolName) && c.status !== 'pending');
+  const rejected = later.filter(guardReceipt);
+  const summary = failedWriteSummary(turn, failed, later);
+  const stop = (error: string) => ({ reason: summary + '\n' + error, terminal: true });
+  const inspect = (reason: string) => ({ reason, nextTools: [draftContext] });
+  const originalCount = partial.evidence.afterObjectCount;
+  let inspected = false, edited = false;
+  for (const call of later) {
+    if (guardReceipt(call)) continue;
+    const result = receipt(call);
+    if (call.status !== 'completed' || !partial.matchesTarget(result.officialTarget) || result.documentId !== turn.officialDocumentId
+      || result.outcomeUnknown || result.cancelled || result.resultOmitted || result.reusedCompletedReceipt || result.error || result.isError)
+      return stop('未收到匹配原草稿的有效回执，已停止补做。');
+    if (readOnly(turn, call.toolName)) {
+      if (call.toolName !== draftContext) continue;
+      if (!repair.inspected(call.id) || !boundRead(turn, call, turn.officialDocumentId)
+        || !matchesOfficialInventory(call, edited ? repair.verifiedCount : originalCount))
+        return stop('只读核对未通过，已停止补做。');
+      if (edited) return { reason: '', resolved: true };
+      inspected = true;
+      continue;
+    }
+    const proof = record(result.geometryVerification);
+    if (!inspected || edited || call.toolName !== draftScript || call.id !== repair.dispatched || result.repairOf !== failed.id
+      || result.repairVerified !== true || !structuralProof(turn, call) || proof.beforeObjectCount !== originalCount
+      || proof.afterObjectCount !== repair.verifiedCount || proof.changedCount !== 0 || proof.deletedCount !== 0 || !positive(proof.addedCount))
+      return stop('补做未通过原有对象和新增零件检查。');
+    edited = true;
+  }
+  if (edited) return inspect('补做已提交，尚未验收。用 rhino_native_get_context 复核同一文档，应有 ' + repair.verifiedCount + ' 个对象。');
+  if (rejected.length >= 2) return stop('两次补做请求都未通过预检，已保留原草稿。');
+  if (!inspected) return inspect(summary + '\n先单独调用 rhino_native_get_context 检查原草稿，核实后可定向补做。');
+  const instruction = '原草稿已核实。保留已有零件，只能用 rhino_native_run_python 单独补做一次缺失的实体。'
+    + '原零件包围盒和单位为 ' + JSON.stringify({ parts: repair.parts, units: repair.units }) + '。' + RHINO_REPAIR_INSTRUCTION;
+  if (!candidate) return { reason: summary + '\n已核对原草稿，缺失的零件还没有补齐。', instruction, nextTools: [draftScript] };
+  const args = argsOf(candidate);
+  if (candidate.toolName !== draftScript || Object.keys(args).length !== 1 || isUnchangedRhinoFailureReplay(failed, draftScript, args))
+    return { reason: '禁止重放原脚本或改用其他写入工具。' + instruction };
+  const invalid = inspectRhinoRepairScript(args.script);
+  return { reason: invalid ? invalid + ' ' + instruction : '' };
+}
+
 // A recovery is derived from the ordered native receipts. A successful read never
 // promotes an uncertain dispatch into a retryable write.
 function recovery(turn: DshRhinoTurn, calls: ChatToolCall[], index: number, candidate?: ChatToolCall) {
   const failed = calls[index];
+  const partial = partialRecovery(turn, calls, index, candidate);
+  if (partial) return partial;
   const gh = structuredSolveFailure(failed);
   const scriptFailure = confirmedScriptFailure(failed);
   if ((!gh && !scriptFailure) || isRhinoUnconfirmedWriteFailure(failed)) return;
@@ -652,10 +751,14 @@ export function dshRhinoTerminalRecoveryIssue(turn: DshRhinoTurn) {
   }
 }
 
-// A verified zero-change operation and a fresh inventory allow the provider to
-// choose a changed repair. Never infer object IDs or repeat a submitted write.
+// Never infer object IDs or repeat a submitted write.
 export function pendingRhinoModelRepair(turn: DshRhinoTurn) {
   const calls = currentCalls(turn);
+  const partialIndex = calls.findIndex(c => c.toolName === draftScript && c.status === 'error' && receipt(c).partialWriteEvidence);
+  if (partialIndex >= 0) {
+    const step = partialRecovery(turn, calls, partialIndex);
+    if (step?.nextTools) return { failedCallId: calls[partialIndex].id, nextTools: step.nextTools, instruction: step.instruction ?? step.reason, partial: true };
+  }
   const failed = [...calls].reverse().find(c => stagedName(turn,c.toolName) && !guardReceipt(c) && !verifiedGeometryQuery(c));
   if (!failed) return;
   const index = calls.indexOf(failed);
@@ -743,7 +846,7 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
     const content = typeof r.content === 'string' ? parse(r.content) : {};
     if (call.status !== 'completed' || !Object.keys(r).length || r.error || r.isError || r.cancelled || r.reusedCompletedReceipt
       || content.error || content.isError || content.solved === false
-      || isRhinoUnconfirmedWriteFailure(call)) return uncertain(call);
+      || isRhinoUnconfirmedWriteFailure(call)) return failedWriteSummary(turn, call, calls.slice(index + 1));
     if (structuralProof(turn, call)) continue;
     if (verifiedGeometryQuery(call)) continue;
     const geometry = record(r.geometryVerification);
@@ -894,11 +997,13 @@ export function getDshRhinoReceiptAdvice(turn: DshRhinoTurn, call: ChatToolCall)
   if (call.status === 'error' || r.isError || isRhinoUnconfirmedWriteFailure(call)) {
     if (readOnly(turn,call.toolName)) return advise('Report the failed read and its diagnostic; it supplies no evidence of completion.',[]);
     if (!isRhinoUnconfirmedWriteFailure(call)) {
+      const partial = partialRecovery(turn, prior, prior.findIndex(c => c.id === call.id));
+      if (partial?.nextTools) return advise(partial.instruction ?? partial.reason, partial.nextTools);
       const gh = structuredSolveFailure(call);
       if (gh) return advise(buildGhSolveRecoveryInstruction(gh), [graphRead]);
       if (confirmedScriptFailure(call)) return advise(buildRhinoNativeFailureDiagnosisInstruction(call), inspectionOptions(turn, call));
     }
-    return advise(`${uncertain(call)} ${r.error || ''}`, inspectionOptions(turn, call));
+    return advise(`${failedWriteSummary(turn, call, [])} ${r.error || ''}`, inspectionOptions(turn, call));
   }
   if (call.status !== 'completed' || r.reusedCompletedReceipt) return;
   const gh = structuredSolveFailure(call);
@@ -988,6 +1093,9 @@ export function assessDshRhinoFinal(turn: DshRhinoTurn): {
   for (const [index, denied] of calls.entries()) {
     if (!guardReceipt(denied)) continue;
     if (isSupersededRhinoReviewRejection(turn, denied)) continue;
+    if (denied.toolName === draftScript && calls.slice(0,index).some((c,i) =>
+      receipt(c).partialWriteEvidence && partialRecovery(turn, calls, i)?.resolved
+      && calls.slice(index + 1).some(next => receipt(next).repairOf === c.id))) continue;
     const revision = receipt(denied).reviewAvailabilityRecheck;
     if (revision && calls.slice(index+1).some(c => c.toolName === internalReview && c.status === 'completed'
       && receipt(c).reviewedWriteId === revision)) continue;

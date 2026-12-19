@@ -1,6 +1,6 @@
 //! Unbound full-access commands run in the user's home. The file tools have a
 //! separate, conversation-private workspace. Bridge only individual new outputs
-//! from this turn, never the home directory, command text or a renderer receipt.
+//! from this turn, never the entire home directory, command text or a renderer receipt.
 use super::{context, turns, Active, ObservationTarget};
 use crate::commands::chat_files::preview::paths;
 use serde_json::{json, Value};
@@ -205,6 +205,22 @@ fn listed(run: &Run, path: &str, byte_count: Option<u64>) -> bool {
         if ends_in_path(line) {
             return true;
         }
+        // Open CASCADE appends a count immediately after the STEP path. Only a
+        // complete successful export line counts, never an error or similar name.
+        if let Some(suffix) = line
+            .strip_prefix("step file name : ")
+            .and_then(|s| s.strip_prefix(path))
+            .and_then(|s| s.strip_prefix('('))
+        {
+            if let Some((count, status)) = suffix.split_once(" ents)") {
+                if count.parse::<u64>().is_ok_and(|n| n > 0)
+                    && status.split_ascii_whitespace().eq(["write", "done"])
+                    && (path.ends_with(".step") || path.ends_with(".stp"))
+                {
+                    return true;
+                }
+            }
+        }
         // Blender's render log quotes the full filename. A basename, shell
         // argument or similarly named file is not a matching output.
         if let Some(saved) = line
@@ -263,11 +279,15 @@ fn pin(
         home.join(paths::relative(relative).ok()?)
     };
     let relative = path.strip_prefix(home).ok()?;
-    // Never bridge a profile file or an application/credential directory.
-    if relative.components().count() < 2
+    // A command launched at home may export a file directly there. Keep the
+    // same exact-path and same-command proof as for a subdirectory.
+    if relative.as_os_str().is_empty()
         || relative.iter().any(|s| {
-            let name = s.to_string_lossy();
-            name.starts_with('.') || name.eq_ignore_ascii_case("AppData")
+            let name = s.to_string_lossy().to_ascii_lowercase();
+            name.starts_with('.')
+                || name == "appdata"
+                || name.starts_with("ntuser.")
+                || matches!(name.as_str(), "desktop.ini" | "thumbs.db" | "user.dat")
         })
     {
         return None;
@@ -287,6 +307,14 @@ fn pin(
         return None;
     }
     let metadata = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+        if metadata.file_attributes() & 0x6 != 0 {
+            return None;
+        }
+    }
     let modified = metadata.modified().ok()?;
     if !metadata.is_file()
         || metadata.len() == 0
@@ -314,7 +342,7 @@ fn path_under(path: &Path, root: &Path) -> bool {
 
 /// For an unbound, full-access run, reuse the exact same stdout, timestamp,
 /// profile exclusions and filesystem locks as delivery. Keep all locks through SDK readback.
-pub(super) fn pin_image(
+pub(super) fn pin_home_output(
     app: &AppHandle,
     input: &str,
     runs: &[Run],
@@ -422,6 +450,70 @@ mod tests {
             let mut wrong = receipt.clone();
             wrong[field] = bad;
             assert!(successful_output(&wrong).is_none());
+        }
+    }
+
+    #[test]
+    fn unbound_home_step_is_available_by_exact_path_only_for_its_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = paths::absolute(&dir.path().canonicalize().unwrap()).unwrap();
+        let name = "artistic_twist_cup.step";
+        let output = home.join(name);
+        fs::write(&output, b"fixture").unwrap();
+        let modified = output.metadata().unwrap().modified().unwrap();
+        let path = output.to_str().unwrap();
+        let export = |suffix: &str| {
+            Run {
+            started: modified,
+            finished: modified,
+            stdout: output_evidence(&home, &format!(
+                "** WorkSession : Sending all data\n Step File Name : {path}{suffix}\n{{'out': 'ignored'}}"
+            )).unwrap(),
+        }
+        };
+        let mut run = export("(7840 ents)  Write  Done");
+        for input in [path, name, "./artistic_twist_cup.step"] {
+            let (actual, held) = pin(&home, input, std::slice::from_ref(&run), &[]).unwrap();
+            assert_eq!(actual, output);
+            assert!(!held.is_empty());
+            assert_eq!(fs::read(&actual).unwrap(), b"fixture");
+        }
+        for invalid in [
+            ".bak(7840 ents) Write Done",
+            "(7840 ents) Write Failed",
+            "(0 ents) Write Done",
+        ] {
+            assert!(pin(&home, name, &[export(invalid)], &[]).is_none());
+        }
+        assert!(pin(&home, name, &[], &[]).is_none());
+        assert!(pin(
+            &home,
+            name,
+            std::slice::from_ref(&run),
+            std::slice::from_ref(&home)
+        )
+        .is_none());
+        run.started = modified + std::time::Duration::from_secs(1);
+        run.finished = run.started;
+        assert!(pin(&home, path, &[run], &[]).is_none());
+    }
+
+    #[test]
+    fn unbound_home_command_evidence_only_tracks_shell_operations() {
+        for (name, op) in [("local_project", "run"), ("local_computer", "run_command")] {
+            let args = json!({"operation":op,"command":"example"});
+            let target = observation_target(name, &args.to_string());
+            assert!(
+                matches!(target, Some(ObservationTarget::ProjectRun {args_hash, ..}) if args_hash == run_hash(&args))
+            );
+        }
+        for (name, op) in [
+            ("local_project", "run_command"),
+            ("local_computer", "run"),
+            ("local_project", "read"),
+        ] {
+            let args = json!({"operation":op});
+            assert!(observation_target(name, &args.to_string()).is_none());
         }
     }
 
@@ -592,7 +684,9 @@ mod tests {
             "AppData/Roaming/file.exe",
             ".secrets/x",
             "Project/.env",
-            "readme.txt",
+            "NTUSER.DAT",
+            ".env",
+            "desktop.ini",
         ] {
             let f = home.join(path);
             fs::create_dir_all(f.parent().unwrap()).unwrap();

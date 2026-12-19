@@ -93,6 +93,7 @@ mod host {
     const MAX_RECEIPT: usize = 32 * 1024 * 1024;
     const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024;
     const UNKNOWN: &str = "RHINO_OUTCOME_UNKNOWN: 原操作或保存结果尚未确认。已保留工作件和回执，禁止重放、换实例和自动关闭；请先检查此会话。";
+    const REPAIR_REJECTED: &str = "RHINO_REPAIR_REJECTED: 无法核实原脚本、草稿或最近检查点，未派发补建。请保留当前文档并只读检查。";
 
     fn hash(bytes: impl AsRef<[u8]>) -> String {
         format!("{:x}", Sha256::digest(bytes.as_ref()))
@@ -217,6 +218,14 @@ mod host {
             scope: &Scope,
             operation: Option<(&str, &str, Option<&Value>)>,
         ) -> Result<(), String> {
+            self.save_event(scope, operation, None)
+        }
+        fn save_event(
+            &mut self,
+            scope: &Scope,
+            operation: Option<(&str, &str, Option<&Value>)>,
+            call: Option<&Value>,
+        ) -> Result<(), String> {
             let text = serde_json::to_string(scope).map_err(|e| e.to_string())?;
             let tx = self.db.transaction().map_err(|e| e.to_string())?;
             if let Some((id, digest, _)) = operation {
@@ -247,7 +256,18 @@ mod host {
                 }
                 tx.execute("INSERT INTO operations(id,digest,receipt) VALUES(?1,?2,?3)
                     ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt WHERE operations.digest=excluded.digest", params![id,digest,receipt]).map_err(|e| e.to_string())?;
-                let event = json!({"digest":digest,"receiptSha256":receipt.as_ref().map(hash),"outcome":receipt.as_ref().and_then(|text|serde_json::from_str::<Value>(text).ok()).map(|receipt|receipt["outcome"].clone()).unwrap_or(json!("pending"))});
+                let mut event = json!({"digest":digest,"receiptSha256":receipt.as_ref().map(hash),"outcome":receipt.as_ref().and_then(|text|serde_json::from_str::<Value>(text).ok()).map(|receipt|receipt["outcome"].clone()).unwrap_or(json!("pending"))});
+                // A terminal MCP envelope does not identify the invoked tool. Keep that
+                // fact in the native dispatch transaction, without storing any script.
+                if let Some(call) = call.filter(|c| c["action"] == "call" && c["operationId"] == id) {
+                    event["tool"] = call["name"].clone();
+                    if call["name"] == "run_python" {
+                        event["repair"] = json!(call.get("repair").is_some());
+                        if let Some(script) = call["args"]["script"].as_str() {
+                            event["scriptHash"] = json!(hash(script.trim()));
+                        }
+                    }
+                }
                 tx.execute(
                     "INSERT INTO events(operation_id,value) VALUES(?1,?2)",
                     params![id, event.to_string()],
@@ -626,7 +646,7 @@ mod host {
         scope.pending = Some(
             json!({"operationId":id,"action":request["action"],"name":request["name"],"digest":digest}),
         );
-        store.save(scope, Some((id, digest, None)))?;
+        store.save_event(scope, Some((id, digest, None)), Some(&request))?;
         if let Some(lease) = target_lease.as_mut() {
             lease.begin(scope)?;
         }
@@ -970,12 +990,9 @@ mod host {
         }
         Ok(input)
     }
-    // A restarted router has no in-memory binding. Re-establish only a settled,
-    // empty draft on its original granted endpoint. The launch port may have
-    // changed during bootstrap, so match the *final* target in both journals.
-    fn saved_empty_binding(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease)
-        -> Option<(Value, File)>
-    {
+    // The launch port may have changed during bootstrap. Match the final
+    // granted endpoint in both journals and the original spawn receipt.
+    fn settled_draft(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
         let target = scope.target.as_ref()?;
         let owner = lease.store.load().ok()??;
         let birth = scope.origin_spawn.as_ref()?;
@@ -998,6 +1015,17 @@ mod host {
         {
             return None;
         }
+        Some(spawn)
+    }
+
+    // A restarted router has no in-memory binding. Re-establish only a settled,
+    // empty draft on its original granted endpoint.
+    fn saved_empty_binding(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease)
+        -> Option<(Value, File)>
+    {
+        let spawn = settled_draft(scope, store, lease)?;
+        let target = scope.target.as_ref()?;
+        let birth = scope.origin_spawn.as_ref()?;
         // Ignore subsequent reads, never step over a later write/checkpoint.
         let (id, raw): (String,String) = store.db.query_row(
             "SELECT id,receipt FROM operations WHERE receipt IS NULL OR json_type(receipt,'$.checkpoint') IS NOT NULL
@@ -1026,6 +1054,192 @@ mod host {
         let file = verify_checkpoint(directory, &saved).ok()?;
         Some((json!({"action":"bindTarget","target":target,"originSpawn":birth,
             "savedEmptyDraft":{"target":spawn["target"],"snapshot":snapshot}}), file))
+    }
+
+    fn repair_available(catalog: &Value, scope: &Scope, permission: HarnessPermission) -> bool {
+        permission == HarnessPermission::Full && scope.mode == "draft"
+            && catalog["outcome"] == "completed" && catalog["partialRepairVersion"] == 1
+            && catalog["tools"].as_array().is_some_and(|ts| ts.iter().any(|t| t["name"] == "run_python"))
+    }
+
+    fn call_digest(name: &str, args: &Value, target: &Value, repair_of: Option<&str>) -> Result<String, String> {
+        let mut key = json!({"name":name,"args":args,"target":target});
+        if let Some(id) = repair_of {
+            key["repairOf"] = json!(id);
+        }
+        Ok(hash(serde_json::to_vec(&key).map_err(|e| e.to_string())?))
+    }
+
+    fn verified_repair_reply(reply: &Value, id: &str, target: &Value) -> bool {
+        let cp = &reply["checkpoint"];
+        reply["repairVerified"] == true && reply["target"] == *target && reply["mode"] == "draft"
+            && reply["operationId"] == id && reply["toolOutcome"] == "completed" && reply["outcome"] == "completed"
+            && reply["error"].is_null() && reply["resultOmitted"] != true && reply["result"]["isError"] != true
+            && reply["result"]["content"].is_array() && cp["operationId"] == format!("{id}:checkpoint")
+            && cp["target"] == *target && cp["outcome"] == "completed" && cp["checkpointFailed"] != true
+            && cp["files"] == reply["files"] && cp["readback"] == reply["readback"]
+            && cp["readback"]["verified"] == true
+    }
+
+    // The official router also reports a specific constructor failure without
+    // isError. Only the exact isolated envelope qualifies, never script stdout.
+    fn terminal_script_failure(result: &Value) -> bool {
+        if result["isError"] == true {
+            return result["content"].is_array();
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope { payload: Failure }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Failure { error: String, message: String }
+        let block = &result["content"][0];
+        result.as_object().is_some_and(|o| o.len() == 1)
+            && result["content"].as_array().is_some_and(|a| a.len() == 1)
+            && block.as_object().is_some_and(|o| o.len() == 2) && block["type"] == "text"
+            // Serde structs also accept positional JSON arrays. The protocol
+            // here has two objects and fixed scalar values, never arrays.
+            && block["text"].as_str().filter(|s| s.len() <= 1024 && !s.contains('['))
+                .and_then(|s| serde_json::from_str::<Envelope>(s).ok()).is_some_and(|e| {
+                    e.payload.error == "Failed" && e.payload.message ==
+                        "Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)"
+                })
+    }
+
+    fn repair_snapshot<'a>(saved: &'a Value, target: &Value, id: &str) -> Option<&'a Value> {
+        let before = &saved["beforeSnapshot"];
+        let after = &saved["afterSnapshot"];
+        let cp = &saved["checkpoint"];
+        let source = &cp["sourceState"];
+        let read = &saved["readback"];
+        let objects = after["objects"].as_array()?;
+        let inventory = read["objects"].as_array()?;
+        if saved["operationId"] != id || saved["mode"] != "draft" || saved["target"] != *target
+            || saved["outcome"] != "completed" || saved["toolOutcome"] != "completed"
+            || !saved["error"].is_null() || saved["writeBlocked"] == true || saved["inspectionFailed"] == true
+            || saved["resultOmitted"] == true || saved["reusedCompletedReceipt"] == true
+            || saved["emptyDraftUnchanged"] == true || saved["repairVerified"] == true
+            || !terminal_script_failure(&saved["result"])
+            || [before, after].iter().any(|s| s["version"] != 1 || s["documentId"] != target["documentId"]
+                || s["readOnly"] != true || s["documentChanged"] != false)
+            || before["objectCount"] != 0 || !before["objects"].as_array()?.is_empty()
+            || !valid_id(after["units"].as_str()?) || before["units"] != after["units"]
+            || after["tolerance"].as_f64()? <= 0.0 || before["tolerance"] != after["tolerance"]
+            || !(1..=100).contains(&objects.len()) || after["objectCount"] != objects.len()
+            || cp["outcome"] != "completed" || cp["mode"] != "draft" || cp["checkpointFailed"] == true
+            || !cp["error"].is_null() || cp["resultOmitted"] == true || cp["target"] != *target
+            || cp["operationId"] != format!("{id}:checkpoint") || cp["files"] != saved["files"]
+            || source["pid"] != target["pid"] || source["processToken"] != target["processToken"]
+            || source["documentId"] != target["documentId"] || source["pathPreserved"] != true
+            || source["pathBefore"] != "" || source["pathAfter"] != "" || source["modifiedPreserved"] != true
+            || !source["modifiedBefore"].is_boolean() || source["modifiedBefore"] != source["modifiedAfter"]
+            || cp["readback"] != *read || read["verified"] != true || read["units"] != after["units"]
+            || read["objectCount"] != after["objectCount"] || inventory.len() != objects.len()
+        {
+            return None;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let point = |v: &Value| v.as_array().is_some_and(|xyz| xyz.len() == 3 && xyz.iter().all(Value::is_number));
+        for item in objects {
+            let id = item["id"].as_str()?;
+            if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+            }) || id == "00000000-0000-0000-0000-000000000000" || !ids.insert(id.to_ascii_lowercase())
+                || item["valid"] != true || item["isValid"] != true || item["bboxValid"] != true
+                || item["geometryType"] != "Rhino.Geometry.Brep"
+                || item["isSolid"] != true || item["solidOrientation"] != "Outward"
+                || !point(&item["min"]) || !point(&item["max"]) || item["fingerprint"].as_str()?.is_empty()
+                // The checkpoint program only measures closed Breps. Reject
+                // other originals before dispatch, not after appending to them.
+                || !inventory.iter().any(|obj| obj["id"] == id && obj["valid"] == true
+                    && obj["closed"] == true && obj["volume"].as_f64().is_some_and(|n| n.is_finite() && n > 0.0))
+            {
+                return None;
+            }
+        }
+        Some(after)
+    }
+
+    fn repair_read(tool: &str, saved: &Value, snapshot: &Value) -> bool {
+        let result = &saved["result"];
+        let failed = |v: &Value| !v["error"].is_null() || v["isError"] == true;
+        if !matches!(tool, "get_context" | "get_selection" | "list_objects" | "get_viewport_image")
+            || failed(saved) || failed(result) || failed(&result["structuredContent"])
+            || saved["inspectionFailed"] == true || saved["writeBlocked"] == true || saved["resultOmitted"] == true
+            || saved["reusedCompletedReceipt"] == true || !saved["checkpoint"].is_null()
+            || !saved["beforeSnapshot"].is_null() || !saved["afterSnapshot"].is_null()
+        {
+            return false;
+        }
+        let Some(blocks) = result["content"].as_array() else { return false };
+        if blocks.is_empty() || tool == "get_context" && blocks.len() != 1 {
+            return false;
+        }
+        blocks.iter().all(|block| {
+            if tool == "get_viewport_image" && block["type"] == "image" {
+                return block["data"].as_str().is_some_and(|data| !data.is_empty());
+            }
+            if block["type"] != "text" { return false; }
+            let Some(body) = block["text"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok())
+                else { return false };
+            let doc = &body["payload"]["document"];
+            (body.is_object() || body.is_array()) && !failed(&body) && !failed(&body["payload"])
+                && !failed(&body["structuredContent"]) && !failed(doc)
+                && (tool != "get_context" || doc["objectCount"] == snapshot["objectCount"]
+                    && (doc.get("documentId").is_none() || doc["documentId"] == snapshot["documentId"]))
+        })
+    }
+
+    // Read the native dispatch record and its terminal receipt under BOTH locks.
+    // A second attempt, even a rejected one, counts as a later non-read operation.
+    fn repair_evidence(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease,
+        original: &str, script: &str) -> Option<Value> {
+        settled_draft(scope, store, lease)?;
+        let target = scope.target.as_ref()?;
+        let id = format!("call-{}", hash(original));
+        let mut query = store.db.prepare(
+            "SELECT o.id,o.digest,o.receipt,
+              (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq LIMIT 1),
+              (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq DESC LIMIT 1)
+             FROM operations o WHERE o.rowid >= (SELECT rowid FROM operations WHERE id=?1)
+             ORDER BY o.rowid").ok()?;
+        let mut rows = query.query([&id]).ok()?;
+        let mut failed: Option<Value> = None;
+        let mut inspected = false;
+        while let Some(row) = rows.next().ok()? {
+            let operation: String = row.get(0).ok()?;
+            let digest: String = row.get(1).ok()?;
+            let raw: String = row.get(2).ok()?;
+            let first: Value = serde_json::from_str(&row.get::<_, String>(3).ok()?).ok()?;
+            let last: Value = serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?;
+            let saved: Value = serde_json::from_str(&raw).ok()?;
+            if first["outcome"] != "pending" || first["digest"] != digest || last["digest"] != digest
+                || last["outcome"] != "completed" || last["receiptSha256"] != hash(&raw)
+                || saved["target"] != *target || saved["operationId"] != operation || saved["outcome"] != "completed"
+            {
+                return None;
+            }
+            if operation != id {
+                let tool = first["tool"].as_str()?;
+                if !repair_read(tool, &saved, &failed.as_ref()?["afterSnapshot"]) {
+                    return None;
+                }
+                inspected |= tool == "get_context";
+                continue;
+            }
+            let previous = first["scriptHash"].as_str()?;
+            if first["tool"] != "run_python" || first["repair"] != false || previous.len() != 64
+                || previous == hash("") || previous == hash(script.trim()) || script.trim().is_empty()
+            {
+                return None;
+            }
+            failed = Some(saved);
+        }
+        let failed = failed.filter(|_| inspected)?;
+        let snapshot = repair_snapshot(&failed, target, &id)?;
+        // Release the read handle before the adapter replaces working.3dm.
+        drop(verify_checkpoint(directory, &failed).ok()?);
+        Some(json!({"operationId":id,"snapshot":snapshot}))
     }
 
     fn finish_export(
@@ -1429,9 +1643,11 @@ mod host {
             let catalog = send(&app, &runtime, &scope, json!({"action":"catalog"})).await?;
             let view = catalog_view(&catalog, permission)?;
             drop(prepare_lease);
-            return Ok(
-                json!({"accountId":account,"mode":scope.mode,"target":scope.target,"tools":view["tools"],"disabledTools":view["disabledTools"],"requiresFullPermission":view["requiresFullPermission"],"context":{"identity":reply["identity"],"rawContext":context["result"]},"hasExistingRevision":scope.has_checkpoint,"legacyReadOnly":false}),
-            );
+            let mut prepared = json!({"accountId":account,"mode":scope.mode,"target":scope.target,"tools":view["tools"],"disabledTools":view["disabledTools"],"requiresFullPermission":view["requiresFullPermission"],"context":{"identity":reply["identity"],"rawContext":context["result"]},"hasExistingRevision":scope.has_checkpoint,"legacyReadOnly":false});
+            if repair_available(&catalog, &scope, permission) {
+                prepared["partialRepairVersion"] = json!(1);
+            }
+            return Ok(prepared);
         }
         if action == "catalog" {
             require_keys(&request, &["action"])?;
@@ -1447,7 +1663,7 @@ mod host {
             .ok_or("请先创建并绑定官方 Rhino 工作件")?;
         target_valid(&target, None, &scope.mode, scope.major)?;
         if action == "call" {
-            require_keys(&request, &["action", "callId", "name", "args"])?;
+            require_keys(&request, &["action", "callId", "name", "args", "repairOf"])?;
             if permission == HarnessPermission::ReadOnly && !diagnostic {
                 return Err("只读权限不执行 Rhino 模型工具".into());
             }
@@ -1480,17 +1696,24 @@ mod host {
                 .filter(|id| valid_id(id))
                 .ok_or("缺少 Rhino 调用 ID")?;
             let id = format!("call-{}", hash(call_id));
-            let digest = hash(
-                serde_json::to_vec(&json!({"name":name,"args":args,"target":target}))
-                    .map_err(|e| e.to_string())?,
-            );
+            let repair_of = request.get("repairOf").map(|value| {
+                value.as_str().filter(|source| valid_id(source) && *source != call_id
+                    && name == "run_python" && repair_available(&catalog, &scope, permission)
+                    && object.len() == 1 && args["script"].is_string()).ok_or(REPAIR_REJECTED)
+            }).transpose()?;
+            let digest = call_digest(name, args, &target, repair_of)?;
             if let Some(receipt) = store.receipt(&id, &digest)? {
                 return Ok(receipt);
             }
             let mut target_lease = TargetLease::open(&app, &target, &scope, &store, diagnostic)?;
+            let mut dispatch = json!({"action":"call","operationId":id,"target":target,"name":name,"args":args});
+            if let Some(source) = repair_of {
+                dispatch["repair"] = repair_evidence(&directory, &scope, &store, &target_lease,
+                    source, args["script"].as_str().ok_or(REPAIR_REJECTED)?).ok_or(REPAIR_REJECTED)?;
+            }
             if geometry_read(name) {
-                store.save(&scope, Some((&id, &digest, None)))?;
-                let reply=match send(&app,&runtime,&scope,json!({"action":"call","operationId":id,"target":target,"name":name,"args":args})).await {
+                store.save_event(&scope, Some((&id, &digest, None)), Some(&dispatch))?;
+                let reply=match send(&app,&runtime,&scope,dispatch).await {
                     Ok(reply)=>reply,
                     Err(error)=>json!({"outcome":"unknown","operationId":id,"error":{"code":"RHINO_DIAGNOSTIC_UNCONFIRMED","message":error}}),
                 };
@@ -1504,12 +1727,13 @@ mod host {
                 &mut scope,
                 &id,
                 &digest,
-                json!({"action":"call","operationId":id,"target":target,"name":name,"args":args}),
+                dispatch,
                 Some(&mut target_lease),
             )
             .await?;
             if reply["outcome"] == "completed"
-                && (reply["writeBlocked"] == true || reply["inspectionFailed"] == true)
+                && (reply["writeBlocked"] == true || reply["inspectionFailed"] == true
+                    || repair_of.is_some() && !verified_repair_reply(&reply, &id, &target))
             {
                 let mut unknown = reply.clone();
                 unknown["adapterOutcome"] = json!("completed");
@@ -1656,6 +1880,163 @@ mod host {
                 "checkpoint":{"outcome":"not_required","reason":"unchanged_empty_draft",
                     "beforeModified":false,"afterModified":false}})
         }
+        #[test]
+        fn partial_repair_requires_the_capability_full_permission_and_a_distinct_digest() {
+            let mut catalog = json!({"outcome":"completed","partialRepairVersion":1,"tools":[{"name":"run_python"}]});
+            assert!(repair_available(&catalog, &scope(), HarnessPermission::Full));
+            for permission in [HarnessPermission::ReadOnly, HarnessPermission::Workspace] {
+                assert!(!repair_available(&catalog, &scope(), permission));
+            }
+            let mut live = scope();
+            live.mode = "live".into();
+            assert!(!repair_available(&catalog, &live, HarnessPermission::Full));
+            catalog["partialRepairVersion"] = Value::Null;
+            assert!(!repair_available(&catalog, &scope(), HarnessPermission::Full));
+            let args = json!({"script":"add()"});
+            let digest = |source| call_digest("run_python", &args, &target(), source).unwrap();
+            let original = hash(serde_json::to_vec(&json!({"name":"run_python","args":args,"target":target()})).unwrap());
+            assert_eq!(digest(None), original);
+            assert_ne!(digest(Some("first")), original);
+            assert_ne!(digest(Some("first")), digest(Some("other")));
+        }
+
+        fn failed_partial(id: &str) -> Value {
+            let mut reply = empty_probe();
+            let object = "a1111111-1111-4111-8111-111111111111";
+            reply["mode"] = json!("draft");
+            reply["operationId"] = json!(id);
+            reply["result"] = json!({"content":[{"type":"text","text":json!({"payload":{"error":"Failed",
+                "message":"Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)"}}).to_string()}]});
+            reply["afterSnapshot"]["objectCount"] = json!(1);
+            reply["afterSnapshot"]["objects"] = json!([{"id":object,"valid":true,"isValid":true,"bboxValid":true,
+                "geometryType":"Rhino.Geometry.Brep","isSolid":true,"solidOrientation":"Outward","min":[0,0,0],"max":[1,1,1],"fingerprint":"shape"}]);
+            reply["readback"] = json!({"verified":true,"objectCount":1,"units":"Millimeters","objects":[{"id":object,"valid":true,"closed":true,"volume":1.0}]});
+            reply["checkpoint"] = json!({"outcome":"completed","mode":"draft","operationId":format!("{id}:checkpoint"),
+                "target":target(),"readback":reply["readback"],"sourceState":{"pid":123,"processToken":target()["processToken"],
+                "documentId":42,"pathBefore":"","pathAfter":"","pathPreserved":true,"modifiedPreserved":true,"modifiedBefore":true,"modifiedAfter":true}});
+            reply
+        }
+
+        #[test]
+        fn partial_repair_checks_the_failure_and_every_bound_object_before_and_after() {
+            let saved = failed_partial("source");
+            let eligible = |r: &Value| repair_snapshot(r, &target(), "source").is_some();
+            assert!(eligible(&saved));
+            let mut flagged = saved.clone();
+            flagged["result"] = json!({"isError":true,"content":[]});
+            assert!(eligible(&flagged));
+            for (path, value) in [
+                ("/outcome", json!("unknown")), ("/toolOutcome", json!("unknown")),
+                ("/target/documentId", json!(44)), ("/operationId", json!("wrong")),
+                ("/beforeSnapshot/objectCount", json!(1)), ("/afterSnapshot/readOnly", json!(false)),
+                ("/afterSnapshot/units", json!("Inches")), ("/afterSnapshot/objects/0/isValid", json!(false)),
+                ("/afterSnapshot/objects/0/solidOrientation", json!("Inward")), ("/afterSnapshot/objects/0/max", json!([1,2])),
+                ("/afterSnapshot/objects/0/geometryType", json!("Rhino.Geometry.Extrusion")),
+                ("/afterSnapshot/objects/0/fingerprint", json!("")), ("/checkpoint/target/pid", json!(456)),
+                ("/checkpoint/sourceState/processToken", json!("638000000000000001")),
+                ("/checkpoint/sourceState/pathAfter", json!("other.3dm")), ("/checkpoint/operationId", json!("different")),
+                ("/readback/verified", json!(false)), ("/readback/objects/0/id", json!("different")),
+                ("/result/content/0/text", json!("{\"payload\":{\"error\":\"Failed\",\"message\":\"untrusted\"}}")),
+                ("/result/content", json!([saved["result"]["content"][0],saved["result"]["content"][0]])),
+            ] {
+                let mut altered = saved.clone();
+                *altered.pointer_mut(path).unwrap() = value;
+                assert!(!eligible(&altered), "{path}");
+            }
+            for (field, value) in [("closed", Value::Null), ("closed", json!(false)),
+                ("volume", Value::Null), ("volume", json!(0)), ("volume", json!(-1))] {
+                let mut invalid = saved.clone();
+                invalid["readback"]["objects"][0][field] = value;
+                invalid["checkpoint"]["readback"] = invalid["readback"].clone();
+                assert!(!eligible(&invalid), "{field}");
+            }
+            let mut duplicate = saved.clone();
+            duplicate["afterSnapshot"]["objects"] = json!(vec![&saved["afterSnapshot"]["objects"][0]; 2]);
+            duplicate["afterSnapshot"]["objectCount"] = json!(2);
+            duplicate["readback"]["objects"] = json!(vec![&saved["readback"]["objects"][0]; 2]);
+            duplicate["readback"]["objectCount"] = json!(2);
+            duplicate["checkpoint"]["readback"] = duplicate["readback"].clone();
+            assert!(!eligible(&duplicate));
+            let mut repaired = saved.clone();
+            repaired["result"] = json!({"content":[{"type":"text","text":"ok"}]});
+            assert!(!verified_repair_reply(&repaired, "source", &target()));
+            repaired["repairVerified"] = json!(true);
+            assert!(verified_repair_reply(&repaired, "source", &target()));
+            repaired["checkpoint"]["outcome"] = json!("unknown");
+            assert!(!verified_repair_reply(&repaired, "source", &target()));
+        }
+
+        #[test]
+        fn partial_repair_uses_the_native_journal_once_and_allows_intervening_context_reads() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            fs::create_dir_all(dir.join("workpiece")).unwrap();
+            let path = dir.join("workpiece/working.3dm");
+            fs::write(&path, b"first").unwrap();
+            let mut local = Store::open(dir.clone()).unwrap();
+            let mut owner = scope();
+            let spawn = format!("spawn-{}", owner.session_key);
+            let birth = json!({"v":1,"pregrant":false,"pid":123,"spawnOperationId":spawn,"processToken":target()["processToken"]});
+            owner.origin_spawn = Some(birth.clone());
+            let mut lease = TargetLease::open_at(temp.path(), &target(), &owner, &local, false).unwrap();
+            lease.begin(&owner).unwrap();
+            owner.has_checkpoint = true;
+            let granted = json!({"operationId":spawn,"outcome":"completed","target":target(),"birthProof":birth});
+            local.save(&owner, Some((&spawn, &hash(&spawn), Some(&granted)))).unwrap();
+            let id = format!("call-{}",hash("initial"));
+            let mut saved = failed_partial(&id);
+            saved["files"] = json!([{"path":path,"size":5,"id":hash("first"),"format":"3dm"}]);
+            saved["checkpoint"]["files"] = saved["files"].clone();
+            let record = |db: &mut Store, request: Value, receipt: &Value| {
+                let key = request["operationId"].as_str().unwrap();
+                let digest = hash(key);
+                db.save_event(&owner, Some((key, &digest, None)), Some(&request)).unwrap();
+                db.save(&owner, Some((key, &digest, Some(receipt)))).unwrap();
+            };
+            let request = json!({"action":"call","operationId":id,"name":"run_python","args":{"script":"original_script()"}});
+            record(&mut local, request.clone(), &saved);
+            let check = |db: &Store| repair_evidence(&dir, &owner, db, &lease, "initial", "add()");
+            assert!(check(&local).is_none());
+            let read = |op: &str, text: &str| json!({"operationId":op,"outcome":"completed","target":target(),
+                "result":{"content":[{"type":"text","text":text}]}});
+            for tool in ["get_selection", "list_objects", "get_viewport_image"] {
+                record(&mut local, json!({"action":"call","operationId":tool,"name":tool}), &read(tool, r#"{"payload":[]}"#));
+            }
+            assert!(check(&local).is_none());
+            let context = read("context", r#"{"payload":{"document":{"objectCount":1,"layerCount":3}}}"#);
+            record(&mut local, json!({"action":"call","operationId":"context","name":"get_context"}), &context);
+            assert_eq!(check(&local).unwrap(), json!({"operationId":id,"snapshot":saved["afterSnapshot"]}));
+            assert!(repair_evidence(&dir, &owner, &local, &lease, "initial", "  original_script()  ").is_none());
+            let mut other = owner.clone();
+            other.pending = Some(json!({"operationId":"pending"}));
+            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()").is_none());
+            other = owner.clone();
+            other.workspace_id = "elsewhere".into();
+            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()").is_none());
+            let mismatched = read("context", r#"{"payload":{"document":{"objectCount":2}}}"#);
+            local.save(&owner, Some(("context",&hash("context"),Some(&mismatched)))).unwrap();
+            assert!(check(&local).is_none());
+            let failed = read("context", r#"{"payload":{"error":"Failed","document":{"objectCount":1}}}"#);
+            local.save(&owner, Some(("context",&hash("context"),Some(&failed)))).unwrap();
+            assert!(check(&local).is_none());
+            local.save(&owner, Some(("context",&hash("context"),Some(&context)))).unwrap();
+            assert!(check(&local).is_some());
+            fs::write(&path, b"other").unwrap();
+            assert!(check(&local).is_none());
+            fs::write(&path, b"first").unwrap();
+            let second = format!("call-{}",hash("second"));
+            let mut repair = request;
+            repair["operationId"] = json!(second);
+            repair["repair"] = check(&local).unwrap();
+            saved["operationId"] = json!(second);
+            saved["checkpoint"]["operationId"] = json!(format!("{second}:checkpoint"));
+            record(&mut local, repair, &saved);
+            record(&mut local, json!({"action":"call","operationId":"verify","name":"get_context"}),
+                &read("verify", r#"{"payload":{"document":{"objectCount":1}}}"#));
+            assert!(check(&local).is_none());
+            assert!(repair_evidence(&dir, &owner, &local, &lease, "second", "another()").is_none());
+        }
+
         #[test]
         fn empty_draft_probe_only_skips_a_verified_clean_no_op() {
             let temp = tempfile::tempdir().unwrap();

@@ -180,6 +180,8 @@ export type ChatToolExecutionContext = {
   workspacePermission?: import('../runtime/chatWorkspace').WorkspacePermission;
   approvedLayeredPsd?: import('../tools/chatLayeredPsd').LayeredPsdProposal;
   approvedPluginDraftRoot?: string;
+  /** Host-prepared draft in a full-access turn, independent of a one-time user approval. */
+  preparedPluginDraftRoot?: string;
   installPluginDraft?: boolean;
   signal?: AbortSignal;
   onProgress?: (value: unknown) => void | Promise<void>;
