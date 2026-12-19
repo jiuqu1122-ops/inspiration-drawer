@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { checkPluginFileImport, validateChatPluginDraft } from './chatPluginDraft';
+import { checkPluginFileImport, requestedPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
 import { routeChatToolCall } from './chatToolRouter';
 import * as layeredPsd from './chatLayeredPsd';
 
@@ -281,6 +281,56 @@ describe('Chat tool router', () => {
   });
 });
 
+describe('direct plugin drafts', () => {
+  const context = { userText: '', conversationId: 'chat-conversation-one', messageId: 'answer', toolCallId: 'turn',
+    executionSource: 'desktop' as const, productProfile: 'chat' as const, recentMessages: [] };
+  const args = { name: 'draft-tool', description: 'Counter', source: 'export function apply(ctx) {}' };
+  it.each([
+    ['创建一个灵感抽屉插件', 'save'],
+    ['给灵感抽屉开发一个插件并安装', 'install'],
+    ['帮我写一个插件，做好后直接使用', 'install'],
+    ['帮我写个插件并使用', 'install'],
+    ['创建一个插件，需要提供安装指南', 'save'],
+    ['开发一个插件，先不要启用', 'save'],
+    ['做一个插件，使用 React 和 JavaScript', 'save'],
+    ['build and install a Drawer plugin', 'install'],
+    ['create a plugin without installing it', 'save'],
+    ['帮我安装这个插件', undefined],
+    ['帮我开发一个 Chrome 插件', undefined],
+    ['把 Chrome 插件适配到灵感抽屉', 'save'],
+    ['不要做一个新插件', undefined],
+    ['如何开发插件？', undefined],
+    ['不要保存插件，只要讲解', undefined],
+  ])('uses only the requested action for %s', (userText, expected) => {
+    expect(requestedPluginDraft({ ...context, userText: userText! })).toBe(expected);
+  });
+  it('uses the last user request to clarify a plugin host without carrying authorization into unrelated work', () => {
+    const prior = { id: 'u', role: 'user' as const, conversationId: context.conversationId,
+      content: '能把刚才的工具接进我常用的软件，当成一个扩展吗？', status: 'completed' as const, createdAt: 1, attachments: [], toolCalls: [] };
+    const intent = (userText: string) => requestedPluginDraft({ ...context, recentMessages: [prior], userText });
+    expect(intent('对，就装进灵感抽屉。')).toBe('install');
+    expect(intent('继续帮我写报告')).toBeUndefined();
+    expect(requestedPluginDraft({ ...context, recentMessages: [{ ...prior, role: 'assistant' }], userText: '好的，安装' })).toBeUndefined();
+  });
+  it('does not create an archive from unsolicited model output', async () => {
+    const executor = vi.fn();
+    await expect(routeChatToolCall({ name: 'create_dsh_plugin', args, context: { ...context, userText: '检查当前的插件' },
+      workspacePermission: 'full', executor })).rejects.toThrow('没有明确要求');
+    expect(executor).not.toHaveBeenCalled();
+  });
+  it('still runs native syntax and panel checks before writing in full mode', async () => {
+    const ipc = vi.mocked(invoke).mockReset().mockResolvedValueOnce('C:/fixture')
+      .mockResolvedValueOnce({ prepared: false, repair: { section: 'source', message: '脚本有误' } });
+    const executor = vi.fn();
+    try {
+      await expect(routeChatToolCall({ name: 'create_dsh_plugin', args, context: { ...context, userText: '给我做一个插件并安装' },
+        workspacePermission: 'full', executor })).rejects.toThrow('脚本有误');
+      expect(executor).not.toHaveBeenCalled();
+      expect(ipc).toHaveBeenCalledTimes(2);
+    } finally { ipc.mockReset(); }
+  });
+});
+
 describe('agent creation write guard', () => {
   const args = { name: 'An agent', description: 'A reusable assistant', triggers: ['research'], instructions: 'Analyze the task.' };
   const context = { conversationId: 'intent-test', messageId: 'assistant-current', recentMessages: [] };
@@ -309,7 +359,7 @@ describe('agent creation write guard', () => {
     const upload = { id: 'upload', conversationId: context.conversationId, role: 'user' as const, content: '', status: 'completed' as const,
       createdAt: 1, attachments: [attachment], toolCalls: [] };
     const request = { name: 'create_agent', args: { ...args, knowledgeAttachmentIds: [attachment.id] }, executor,
-      workspacePermission: 'full' as const, approvalMode: 'auto' as const,
+      workspacePermission: 'workspace' as const, approvalMode: 'auto' as const,
       context: { ...context, executionSource: 'desktop' as const, recentMessages: [upload], userText: '帮我创建一个维护智能体' } };
     await expect(routeChatToolCall(request)).resolves.toMatchObject({ requiresApproval: true, proposal: { knowledgeFiles: ['maintenance.pdf'] } });
     await expect(routeChatToolCall({ ...request, context: { ...request.context, conversationId: 'other-chat' }, approved: true })).rejects.toThrow('当前对话');
@@ -317,5 +367,23 @@ describe('agent creation write guard', () => {
     expect(executor).not.toHaveBeenCalled();
     await expect(routeChatToolCall({ ...request, approved: true })).resolves.toMatchObject({ result: { created: true } });
     expect(executor).toHaveBeenCalledOnce();
+    executor.mockClear();
+    for (const suffix of ['', '，但不要保存知识库或启用', '，保存为知识库智能体']) {
+      const routed = await routeChatToolCall({ ...request, workspacePermission: 'full',
+        context: { ...request.context, userText: request.context.userText + suffix } });
+      expect(routed.requiresApproval).toBe(false);
+      expect(executor).toHaveBeenLastCalledWith('create_agent', args, expect.anything());
+    }
+    await routeChatToolCall({ ...request, workspacePermission: 'full',
+      context: { ...request.context, userText: '帮我创建一个维护智能体，并把附件加入知识库' } });
+    expect(executor).toHaveBeenLastCalledWith('create_agent', request.args, expect.anything());
+    const privateUpload = { ...upload, id: 'private', attachments: [{ ...attachment, id: 'private-doc', path: 'C:/private/finance.pdf' }] };
+    await routeChatToolCall({ ...request, workspacePermission: 'full',
+      args: { ...request.args, knowledgeAttachmentIds: [attachment.id, 'private-doc'], activate: true },
+      context: { ...request.context, recentMessages: [privateUpload, upload],
+        userText: '请创建一个维护智能体，并把 maintenance.pdf 加入知识库，先不要启用。' } });
+    expect(executor).toHaveBeenLastCalledWith('create_agent', { ...request.args, activate: false }, expect.anything());
+    await expect(routeChatToolCall({ ...request, workspacePermission: 'full',
+      context: { ...request.context, conversationId: 'other-chat' } })).rejects.toThrow('当前对话');
   });
 });

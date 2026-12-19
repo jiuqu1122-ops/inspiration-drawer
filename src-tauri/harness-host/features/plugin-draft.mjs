@@ -268,11 +268,15 @@ export async function handlePluginDraft(request, { signal, conversationKey }) {
         if (!replay.passed) return { prepared: false, repair: { section: 'panel', line: replay.line,
           message: '隔离复测在「' + replay.failedStep + '」失败。' + replay.message + (replay.excerpt ? '\n' + replay.excerpt : '') } };
       }
-      preparedDrafts.set(key, { digest, replay, deadline: Date.now() + 300_000, approved: false });
+      preparedDrafts.set(key, { digest, replay, deadline: Date.now() + 300_000, approved: false,
+        direct: request.directDraftWrite === true });
     }
     return { prepared: true };
   }
-  if (!pending?.approved || pending.digest !== digest) throw new Error('插件草稿缺少对应的一次性确认。');
+  // Only the native bridge sets directDraftWrite, once per dispatch. A draft
+  // prepared at a lower permission cannot inherit a subsequent elevation.
+  const direct = pending?.direct && request.directDraftWrite === true;
+  if (!pending || pending.digest !== digest || (!pending.approved && !direct)) throw new Error('插件草稿缺少对应的一次性确认。');
   preparedDrafts.delete(key);
   const workspace = await realpath(root);
   const output = join(workspace, outputFolder);

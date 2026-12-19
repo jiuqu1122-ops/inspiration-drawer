@@ -298,6 +298,33 @@ describe('context and authorization boundaries', () => {
       convertingExisting: true, requiredFileFormats: ['csv'] })?.incomplete).toBe(true);
   });
 
+  it('continues a single working file as a read hint, never as a new file delivery', () => {
+    const saved = { path: 'C:/project/prototype.html', hostProjectRevision: 'revision', source: 'dsh-native', nativeTool: 'write' };
+    const first = assistant('write', saved);
+    const hint = priorWork([first], 'session', '继续优化');
+    expect(hint.working).toEqual({ path: saved.path, revision: 'revision' });
+    expect(hint.file).toBeUndefined();
+    const project = assistant('local_project', { path: 'src/main.ts', version: 'v2', operation: 'update', hostProjectRevision: 'revision' });
+    expect(priorWork([project], 'session', '再优化一下').working).toEqual({ path: 'src/main.ts', version: 'v2', revision: 'revision' });
+    const second = assistant('write', { ...saved, path: 'C:/project/other.html' });
+    const many = { ...first, toolCalls: [...first.toolCalls, ...second.toolCalls] };
+    for (const row of [many, assistant('write', { ...saved, nativeTool: 'read' }), assistant('write', { ...saved, outcomeUnknown: true }),
+      assistant('write', { ...saved, hostProjectRevision: undefined }), assistant('write', { ...saved, path: '../other.txt' })]) {
+      expect(priorWork([row], 'session', '继续优化').working).toBeUndefined();
+    }
+    expect(priorWork([first], 'other', '继续优化').working).toBeUndefined();
+    expect(priorWork([first], 'session', '用户想继续优化的话也可以吗？').working).toBeUndefined();
+  });
+
+  it('does not silently pick an earlier deliverable after a topic switch', () => {
+    const files = [{ name: 'page.html', path: 'C:/project/page.html' }];
+    const saved = assistant('create_ui_prototype', { files });
+    expect(priorWork([saved], 'session', '继续优化').file?.path).toBe(files[0].path);
+    const text = { ...assistant('read', {}), id: 'other', content: '好的。', toolCalls: [] };
+    expect(priorWork([saved, { ...user, content: '请给我写一封邮件' }, text], 'session', '继续优化').file).toBeUndefined();
+    expect(priorWork([saved], 'session', '换个话题，继续优化').file).toBeUndefined();
+  });
+
   it('keeps exact registered names, drops stale permissions, and does not replay suggestions', () => {
     const found = assistant('search_tools', { tools: [{ name: 't1' }, { name: 'removed' }], availableTools: ['suggestion'] });
     const prior = priorWork([found], 'session', '继续');

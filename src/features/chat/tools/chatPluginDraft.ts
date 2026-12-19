@@ -1,6 +1,8 @@
 import { toolFailureReason } from '../model/chatFailureReason';
 import { invoke } from '@tauri-apps/api/core';
-import { parseChatToolResult, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isSuccessfulFileResult, parseChatToolResult,
+  type ChatMessage, type ChatToolCall, type ChatToolExecutionContext, type ChatGeneratedFile } from '../model/chatTypes';
+import { ToolInputIssue } from '../../toolInputIssue';
 import { isModuleSlot } from '../../drawer/workbenchModulePreferences';
 import { drawerBundlesChanged, moduleApiScopes, themeSlots, type ModuleApiScope, type NativePluginEntry } from '../../drawer/drawerNativeExtensions';
 
@@ -60,16 +62,46 @@ const packageName = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const callbackName = /^[a-z][\w-]{0,63}$/i;
 const callbackToolField = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' };
 
+// Resolve only short, unambiguous edits. A fresh request, a question or another
+// target in the same sentence must not inherit the last package's identity.
+function asksForPluginRevision(text: string) {
+  const request = text.trim().replace(/[。！!.]+$/u, '').trim();
+  return /^(?:请|麻烦|帮我|给我)?(?:继续|接着|再|进一步)?(?:优化|完善|改进|改良|修复)(?:一下)?(?:(?:刚才的?|上一个|上一版的?|这[个款]|该)?(?:插件(?:的界面|面板)?|面板|界面|它))?(?:一下|吧)?$/u.test(request)
+    || /^(?:please )?(?:keep (?:improving|optimizing|refining)|(?:improve|optimize|refine)(?: (?:it|(?:the|this) (?:plugin|panel)))?)(?: further)?$/iu.test(request);
+}
+
+// Only the user's request can authorize installation. Never infer it from
+// package metadata, an attachment, a tool result or the assistant's proposal.
+export function requestedPluginDraft(context: ChatToolExecutionContext): 'save' | 'install' | undefined {
+  const current = context.userText.trim();
+  const continuation = /^(?:(?:对|是的|好的?|可以|yes)[，,。！!\s]*(?:就)?(?:装进灵感抽屉|用灵感抽屉|灵感抽屉|安装|启用)?|(?:继续|接着)(?:做|修复|写|完成)?|按刚才的方案继续|continue|fix it)[。！!.]?$/iu;
+  if (asksForPluginRevision(current) && !continuation.test(current)) return;
+  const prior = continuation.test(current) && [...context.recentMessages].reverse().find(m =>
+    m.role === 'user' && m.conversationId === context.conversationId && m.content.trim() !== current);
+  if (prior && context.recentMessages.some(m => m.conversationId === context.conversationId && m.role === 'assistant'
+    && m.createdAt >= prior.createdAt && m.toolCalls.some(call => call.toolName === CREATE_DSH_PLUGIN && call.status === 'completed'))) return;
+  const request = prior ? prior.content + '\n' + current : current;
+  if (/(?:不要|别|先不|暂不|无需|不用|禁止|不需要).{0,8}(?:开发|创建|生成|打包|保存|写入|做|写)|只(?:需|要)?(?:讲解|说明|分析|咨询|提供思路|看方案)|(?:怎么|如何).{0,18}(?:做|写|创建|开发)|\b(?:how to|explain|do not|don't)\s+(?:build|create|save|write|make)\b/iu.test(request)) return;
+  if (/(?:chrome|firefox|rhino|figma|blender|vscode|photoshop|浏览器|犀牛)\s*(?:的)?\s*(?:插件|扩展|plug-?in|extension)/iu.test(request)
+    && !/(?:适配|移植|转换|迁移).{0,12}(?:灵感抽屉|drawer|dsh)/iu.test(request)) return;
+  if (!/(?:插件|扩展|plug-?in|extension)/iu.test(request)
+    || !/(?:开发|创建|做|写|制作|生成|保存|打包|适配|移植|改造|修复|更新|挂到|接进|当成|改成|改为|\b(?:build|create|make|write|save|package|adapt|fix|update)\b)/iu.test(request)
+    || /(?:插件|扩展)(?:的)?(?:说明|文档|使用指南|安装教程|教程|介绍|方案|提示词)/u.test(request)) return;
+  if (/(?:不要|不用|无需|先不|暂不|不必|别|禁止|不需要|我自己).{0,12}(?:装|启用|使用|运行)|只(?:需|要)?(?:保存|打包|生成|创建)|(?:安装|启用)(?:说明|教程|指南|步骤)|(?:怎么|如何|是否).{0,6}(?:安装|启用)|\b(?:do not|don't|without|never|how to)\s+(?:install|enable|use|run)/iu.test(request)) return 'save';
+  return /(?:并且?|然后|顺便|直接|立即|马上|帮我|给我|再|一起|完成后|做好后|[，,。；;\s])\s*(?:把(?:它|插件))?(?:安装(?!包)|启用|装上|装好|使用(?:它|这个插件|该插件|(?=[，,。！!]|$)))|(?:装进|挂到|装到)\s*灵感抽屉|(?:直接|马上|立即)(?:使用|用起来)|\b(?:install|enable|use)\s+(?:it|this plugin)|\band\s+(?:install|enable)\b/iu.test(current)
+    ? 'install' : 'save';
+}
+
 export const chatPluginDraftTool = {
   type: 'function' as const,
   function: {
     name: CREATE_DSH_PLUGIN,
-    description: 'Propose a new installable plugin for 灵感抽屉 using its DeepSeek Harness runtime. Use only when the user wants the plugin built and 灵感抽屉 is established as its host by the latest request or relevant conversation. If the host is unclear, ask before proposing a bundle. For a complex panel, discover stage_plugin_panel and submit short sections across separate model rounds, then reference the assembled code using panel.source="@staged-panel:N". Implement the requested regions, states and interactions before packaging. A valid package is not proof of visual or functional testing. Use complete code: panel for an embedded page or visual controls, source for tools callable from Chat, or both. The host chooses the destination and lets the user save the package or save and install it from the same confirmation. Use the actual receipt to report the outcome.',
+    description: 'Build an installable plugin for 灵感抽屉 using its DeepSeek Harness runtime only when the user requests a plugin for this host. For a complex panel, discover stage_plugin_panel and submit short sections across separate model rounds, then reference the assembled code using panel.source="@staged-panel:N". Implement the requested regions, states and interactions before packaging. Provide complete panel code for embedded pages or visual controls, source for Chat tools, or both. The host validates the draft and selects the destination. Full access saves a requested draft directly and installs it only on an explicit request to install or use it. Workspace mode offers a save or install choice. Report only what the actual test, save and installation receipts verify.',
     parameters: {
       type: 'object', additionalProperties: false,
       required: ['name', 'description'],
       properties: {
-        name: { type: 'string', pattern: packageName.source, description: 'New lowercase npm package name using only letters, digits and hyphens. Do not reuse an existing bundle name.' },
+        name: { type: 'string', pattern: packageName.source, description: 'New lowercase npm package name using only letters, digits and hyphens. Only for a tested revision, reuse the exact saved name with panel.source="@tested-panel". The host sets the version.' },
         description: { type: 'string', minLength: 1, maxLength: 300, description: 'The concrete purpose of this Harness plugin.' },
         source: { type: 'string', minLength: 1, maxLength: 32000, description: 'Optional host-side JavaScript ESM for Chat tools. Export const inject = ["tools"] and export function apply(ctx). Register with ctx.tools.register({name,description,parameters,output,execute}); parameters are field schemas, output has a schema and render(_args,value) returning text blocks. No external dependencies or Markdown fences.' },
         panel: {
@@ -265,6 +297,75 @@ export type ChatPluginDraftReceipt = {
   installation?: { installed: boolean; message: string };
 };
 
+type PluginDraft = ReturnType<typeof validateChatPluginDraft>;
+
+function isSavedDraftReceipt(draft: PluginDraft, value: unknown): value is ChatPluginDraftReceipt {
+  if (!isSuccessfulFileResult(value) || !Array.isArray(value.files) || value.files.length !== 1) return false;
+  const file = value.files[0];
+  const previous = draft.panel?.revisionOf?.split('.');
+  const version = previous ? [previous[0], previous[1], Number(previous[2]) + 1].join('.') : '0.1.0';
+  return value.saved === true && value.name === draft.name && value.version === version
+    && value.panelTitle === draft.panel?.title.trim()
+    && file?.name === draft.name + '-' + version + '.tgz' && file.format === 'tgz'
+    && typeof file.path === 'string' && /^[A-Za-z]:[\\/]/.test(file.path)
+    && value.installSpec === 'file:' + file.path;
+}
+
+function previousPlugin(history: readonly ChatMessage[], conversationId: string, messageId: string, userText: string) {
+  if (!asksForPluginRevision(userText)) return;
+  const index = history.findIndex(m => m.id === messageId && m.role === 'assistant' && m.conversationId === conversationId);
+  if (index !== history.length - 1 || index < 2) return;
+  const user = history[index - 1], answer = history[index - 2];
+  if (user.conversationId !== conversationId || user.role !== 'user' || user.status !== 'completed'
+    || user.attachments.length || user.content.trim() !== userText.trim()
+    || answer.conversationId !== conversationId || answer.role !== 'assistant' || answer.status !== 'completed') return;
+  const completed = answer.toolCalls.filter(call => call.status === 'completed');
+  const saved = completed.filter(call => call.toolName === CREATE_DSH_PLUGIN);
+  if (saved.length !== 1 || saved[0].messageId !== answer.id || completed.some(call => call !== saved[0]
+    && (['create_agent', 'create_workflow'].includes(call.toolName)
+      || getGeneratedFilesFromToolCall(call).length || getGeneratedMediaFromToolCall(call).length))) return;
+  const receipt = parseChatToolResult(saved[0].resultJson);
+  try {
+    const draft = validateChatPluginDraft(JSON.parse(saved[0].argumentsJson));
+    if (isSavedDraftReceipt(draft, receipt) && isChatPluginArchive(receipt.files[0])) return { draft, version: receipt.version };
+  } catch { /* A missing or truncated draft cannot be revised safely. */ }
+}
+
+// Give the model the package identity, never the old install instruction or source.
+export function savedPluginRevision(history: readonly ChatMessage[], conversationId: string, messageId: string, userText: string) {
+  const saved = previousPlugin(history, conversationId, messageId, userText);
+  if (saved) return { name: saved.draft.name, version: saved.version, canReplay: !!saved.draft.panel };
+}
+
+export function directPluginDraftIntent(context: ChatToolExecutionContext, draft: PluginDraft) {
+  if (!asksForPluginRevision(context.userText)) return requestedPluginDraft(context);
+  const saved = previousPlugin(context.recentMessages, context.conversationId, context.messageId, context.userText);
+  // A rejected first draft still follows its original repair flow. It has no
+  // saved package to revise and cannot carry an installation into this turn.
+  const previous = context.recentMessages[context.recentMessages.length - 3];
+  if (!saved && !draft.panel?.revisionOf && previous?.role === 'assistant' && previous.conversationId === context.conversationId) {
+    const rejected = latestRejectedPluginDraft(previous.toolCalls);
+    const first = parseChatToolResult(rejected?.argumentsJson) as { name?: string } | undefined;
+    if (rejected?.messageId === previous.id && first?.name === draft.name && requestedPluginDraft(context)) return 'save';
+  }
+  if (!saved) throw new ToolInputIssue('没有找到上一轮唯一可核实的插件包，不能按这条指令保存新版。');
+  if (!saved.draft.panel) throw new ToolInputIssue('当前只支持复测并升级带面板的插件。这个插件没有面板，未保存新版。');
+  const { panel, ...rest } = draft;
+  const { panel: original, ...base } = saved.draft;
+  if (!panel || panel.revisionOf !== saved.version || panel.title !== original.title
+    || panel.source === original.source.replace(/\r\n/g, '\n') || JSON.stringify(rest) !== JSON.stringify(base)) {
+    throw new ToolInputIssue('请在上一版同名插件上用 test_plugin_panel 修改并复测面板，再用 @tested-panel 保存，不要替换包名、版本或其他能力。');
+  }
+  const turn = context.recentMessages[context.recentMessages.length - 1];
+  const test = [...turn.toolCalls].reverse().find(call => call.toolName === 'test_plugin_panel');
+  const result = parseChatToolResult(test?.resultJson);
+  if (test?.messageId !== context.messageId || test.status !== 'completed' || !isSuccessfulFileResult(result)
+    || result.name !== draft.name || result.passed !== true || result.sourceRef !== '@tested-panel') {
+    throw new ToolInputIssue('未核实本轮同名插件修改后的复测结果，请先用 test_plugin_panel 复测通过。');
+  }
+  return 'save';
+}
+
 export function describeSavedChatPlugin(call: ChatToolCall) {
   if (call.toolName !== CREATE_DSH_PLUGIN || call.status !== 'completed') return;
   const receipt = parseChatToolResult(call.resultJson ?? '') as Partial<ChatPluginDraftReceipt> | null;
@@ -295,10 +396,10 @@ export function isChatPluginArchive(file: ChatGeneratedFile) {
     && /^[A-Za-z]:[\\/]/u.test(file.path) && file.path.replace(/\\/g, '/').endsWith(`/dsh-plugins/${archiveId}/${file.name}`));
 }
 
-export async function installChatPluginArchive(file: ChatGeneratedFile, locations: readonly string[] = []): Promise<NonNullable<ChatPluginDraftReceipt['installation']>> {
+export async function installChatPluginArchive(file: ChatGeneratedFile, locations: readonly string[] = [], conversationId?: string): Promise<NonNullable<ChatPluginDraftReceipt['installation']>> {
   if (!isChatPluginArchive(file)) throw new Error('无法识别这个聊天插件包。');
   const result = await invoke<{ application: string; enabled?: boolean; error?: { message?: string; diagnostic?: string } }>(
-    'desktop_harness_capability', { request: { operation: 'plugin_install_authored', archiveId: file.id.slice('plugin-draft-'.length), path: file.path } },
+    'desktop_harness_capability', { ...(conversationId && { conversationId }), request: { operation: 'plugin_install_authored', archiveId: file.id.slice('plugin-draft-'.length), path: file.path } },
   );
   if (typeof window !== 'undefined' && ['applied', 'already-installed', 'overridden'].includes(result?.application)) {
     window.dispatchEvent(new Event(drawerBundlesChanged));
@@ -315,18 +416,12 @@ export async function installChatPluginArchive(file: ChatGeneratedFile, location
 }
 
 export async function executeChatPluginDraft(args: Record<string, unknown>, context: ChatToolExecutionContext): Promise<ChatPluginDraftReceipt> {
-  const { approvedPluginDraftRoot } = context;
-  if (!approvedPluginDraftRoot) throw new Error('请先确认插件草稿和保存工作区。');
+  const directRoot = context.workspacePermission === 'full' ? context.preparedPluginDraftRoot : undefined;
+  const project = directRoot ?? context.approvedPluginDraftRoot;
+  if (!project) throw new Error('请先确认插件草稿和保存工作区。');
   const draft = validateChatPluginDraft(args);
-  const receipt = await callPluginDraft<ChatPluginDraftReceipt>('plugin_draft_create', draft, approvedPluginDraftRoot, context);
-  const file = receipt?.files?.[0];
-  const previous = draft.panel?.revisionOf?.split('.');
-  const expectedVersion = previous ? [previous[0], previous[1], Number(previous[2]) + 1].join('.') : '0.1.0';
-  if (receipt?.saved !== true || receipt.name !== draft.name || receipt.version !== expectedVersion || receipt.files?.length !== 1
-    || receipt.panelTitle !== draft.panel?.title.trim()
-    || file?.name !== `${receipt.name}-${receipt.version}.tgz` || file.format !== 'tgz'
-    || typeof file.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(file.path)
-    || receipt.installSpec !== `file:${file.path}`) throw new Error('没有收到有效的插件包保存回执，请检查工作区。');
+  const receipt = await callPluginDraft<ChatPluginDraftReceipt>('plugin_draft_create', draft, project, context);
+  if (!isSavedDraftReceipt(draft, receipt)) throw new Error('没有收到有效的插件包保存回执，请检查工作区。');
   if (!context.installPluginDraft) return receipt;
   try {
     context.signal?.throwIfAborted();
@@ -338,7 +433,7 @@ export async function executeChatPluginDraft(args: Record<string, unknown>, cont
     if (draft.drawer?.workbenchModules?.length) locations.add('设置「工作区模块」');
     if (draft.drawer?.desktopChat) locations.add('插件设置「启用桌宠聊天」');
     else if (draft.source) locations.add('聊天工具与插件回调');
-    return { ...receipt, installation: await installChatPluginArchive(file, [...locations]) };
+    return { ...receipt, installation: await installChatPluginArchive(receipt.files[0], [...locations], directRoot ? context.conversationId : undefined) };
   } catch (reason) {
     return { ...receipt, installation: { installed: false, message: `安装未完成。${reason instanceof Error ? reason.message : String(reason)}` } };
   }

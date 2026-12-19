@@ -1,0 +1,40 @@
+.github-connection {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-block: 15px;
+  border-block: 1px solid var(--drawer-border-soft);
+  font-size: var(--workbench-body);
+}
+.github-connection p {
+  margin: 0;
+  font-size: var(--workbench-meta);
+  line-height: 1.55;
+  color: var(--chat-text-soft, var(--drawer-muted));
+  overflow-wrap: anywhere;
+}
+.github-connection p[role="alert"] { color: var(--drawer-danger, #b91c1c); }
+.github-connection > button { justify-self: start; }
+.github-connection label { display: grid; gap: 4px; max-width: 330px; min-width: 0; }
+.github-connection__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; }
+.github-connection strong { display: inline-flex; align-items: center; gap: 5px; font-weight: var(--workbench-medium, 500); overflow-wrap: anywhere; }
+.github-connection code { font-size: 1.35em; letter-spacing: .08em; user-select: all; }
+.github-skills .github-connection {
+  gap: 6px;
+  margin: 5px 4px 9px;
+  padding: 9px;
+  border: 1px solid var(--chat-border);
+  border-radius: var(--ui-radius-panel-inner);
+  font-size: inherit;
+}
+.github-skills .github-connection input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  color: var(--chat-text);
+  background: var(--chat-bg);
+  border: 1px solid var(--chat-border);
+  border-radius: var(--ui-radius-panel-inner);
+  user-select: text;
+}

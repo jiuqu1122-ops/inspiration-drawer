@@ -109,7 +109,7 @@ const wrongEnumCase = (type: string, member: string) => Object.prototype.hasOwnP
   : undefined;
 
 /** Check known Rhino namespace bindings only; never evaluate or rewrite Python. */
-function pythonEnumIssues(script: string, code: string): RhinoScriptIssue[] {
+function pythonApiIssues(script: string, code: string): RhinoScriptIssue[] {
   const ironPython = /^\uFEFF?[ \t]*#![ \t]*python[ \t]+2\b/i.test(script);
   const roots = new Map<string, string>([['Rhino', 'Rhino']]);
   // A possible explicit rebinding anywhere makes the receiver ambiguous.
@@ -160,10 +160,10 @@ function pythonEnumIssues(script: string, code: string): RhinoScriptIssue[] {
     const attribute = /^\s*(['"])([A-Za-z_]\w*)\1\s*,?\s*\)/.exec(script.slice(match.index! + match[0].length));
     if (attribute) add(match[2], attribute[2], match.index! + match[1].length);
   }
-  return issues;
+  return issues.concat(pythonGeometryCalls(code, rhinoPath));
 }
 
-export const inspectRhinoPythonEnumMembers = (script: string) => pythonEnumIssues(script, maskNonCode(script, false));
+export const inspectRhinoPythonApi = (script: string) => pythonApiIssues(script, maskNonCode(script, false));
 
 type KnownType = 'Point3d' | 'Plane' | 'Ray3d' | 'RayShootEvent[]' | 'RayShootEvent' | 'BrepFace' | 'Brep' | 'Brep[]' | 'Curve' | 'Vector3d' | 'Boolean' | 'Number' | 'RhinoObject' | 'AnalyticBrep' | 'NonUniformTransform';
 function expressionType(expression: string, known: Map<string, KnownType>): KnownType | undefined {
@@ -227,7 +227,7 @@ function knownAssignments(code: string): Map<string, KnownType> {
   return known;
 }
 
-function callArguments(code: string, start: number): string[] | undefined {
+function callArguments(code: string, start: number, requireEnd = false): string[] | undefined {
   const args: string[] = [];
   const stack = [')'];
   let beginning = start;
@@ -236,13 +236,47 @@ function callArguments(code: string, start: number): string[] | undefined {
     if (char === '(' || char === '[' || char === '{') stack.push(char === '(' ? ')' : char === '[' ? ']' : '}');
     else if (char === ')' || char === ']' || char === '}') {
       if (stack.pop() !== char) return undefined;
-      if (!stack.length) { const last = code.slice(beginning, index).trim(); if (last) args.push(last); return args; }
+      if (!stack.length) {
+        if (requireEnd && index !== code.length - 1) return undefined;
+        const last = code.slice(beginning, index).trim();
+        if (last) args.push(last);
+        return args;
+      }
     } else if (char === ',' && stack.length === 1) {
       args.push(code.slice(beginning, index).trim()); beginning = index + 1;
       if (args.length > 16) return undefined;
     }
   }
   return undefined;
+}
+
+const TORUS_GUIDANCE = 'Use Brep.CreateFromTorus(Torus(basePlane, majorRadius, minorRadius)). For an existing Circle, use its Plane and Radius as the first two Torus arguments. Build and validate all parts in memory before adding objects or layers.';
+const PIPE_GUIDANCE = 'Brep.CreatePipe(rail, radius, localBlending, cap, fitRail, absoluteTolerance, angleToleranceRadians) needs a Boolean fitRail after cap. For variable radius, replace radius with railRadiiParameters and radii. Preserve the intended shape and validate every returned Brep before committing.';
+
+/** Only direct calls on known imports. Never guess a variable's type or count unpacked arguments. */
+function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => string | undefined): RhinoScriptIssue[] {
+  const issues: RhinoScriptIssue[] = [];
+  const directCircle = (arg: string) => {
+    const call = /^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(/.exec(arg);
+    // Circle(...).Plane or a chained method can be a valid Plane.
+    return call && rhinoPath(call[1]) === 'Rhino.Geometry.Circle' && !!callArguments(arg, call[0].length, true);
+  };
+  for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(/g)) {
+    const api = rhinoPath(match[1]);
+    if (api !== 'Rhino.Geometry.Torus' && api !== 'Rhino.Geometry.Brep.CreateFromTorus' && api !== 'Rhino.Geometry.Brep.CreatePipe') continue;
+    const args = callArguments(code, match.index! + match[0].length);
+    if (!args || args.some(arg => !arg || /^(?:\*|\w+\s*=(?!=))|\blambda\b/.test(arg))) continue;
+    const line = code.slice(0, match.index).split('\n').length;
+    if (api === 'Rhino.Geometry.Torus' && args.length === 3 && directCircle(args[0])) {
+      issues.push({ code: 'rhino_torus_requires_plane', line, api, actualType: 'Circle supplied where Plane is required', instruction: TORUS_GUIDANCE });
+    } else if (api === 'Rhino.Geometry.Brep.CreateFromTorus' && (args.length === 2 || args.length === 1 && directCircle(args[0]))) {
+      issues.push({ code: 'rhino_brep_requires_torus', line, api, actualType: args.length === 2 ? 'Two arguments supplied, expected one Torus' : 'Circle supplied where Torus is required', instruction: TORUS_GUIDANCE });
+    } else if (api === 'Rhino.Geometry.Brep.CreatePipe' && args.length === 6) {
+      issues.push({ code: 'rhino_pipe_arity', line, api, actualType: 'Six arguments supplied, expected seven or eight', instruction: PIPE_GUIDANCE });
+    }
+    if (issues.length >= 8) break;
+  }
+  return issues;
 }
 
 const EXTRUSION_GUIDANCE = 'Surface.CreateExtrusion(profile: Curve, direction: Vector3d) only extrudes a curve. For a trimmed BrepFace (including holes), use face.CreateExtrusion(pathCurve: Curve, cap: bool), check the returned Brep for null/IsValid/IsSolid, and preserve all inner loops. Do not replace the face with only its outer boundary, delete holes, flatten freeform geometry, or commit objects until all in-memory parts validate.';
@@ -302,7 +336,7 @@ export function inspectRhinoScript(name: string, script: string): RhinoScriptIss
   const code = maskNonCode(script, name.endsWith('run_csharp'));
   const imports = name === 'rhino_native_run_python' ? missingPythonNamespaceImports(code) : [];
   const issues: RhinoScriptIssue[] = [];
-  if (name === 'rhino_native_run_python') issues.push(...pythonEnumIssues(script, code), ...inspectRhinoGh2Sdk(script, code));
+  if (name === 'rhino_native_run_python') issues.push(...pythonApiIssues(script, code), ...inspectRhinoGh2Sdk(script, code));
   if (name === 'rhino_native_run_python' && /\b(?:from|import)\s+Grasshopper2\b/.test(code)) {
     const lines = code.split('\n');
     for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.Pins)\.GetType\s*\(/g)) {

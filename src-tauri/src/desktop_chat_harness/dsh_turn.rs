@@ -667,11 +667,12 @@ fn observation_target(name: &str, arguments: &str) -> Option<ObservationTarget> 
         (1..=59).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
         return Some(ObservationTarget::Mcp { name: name.to_owned() });
     }
-    if matches!(name, "local_project" | "present") {
+    if matches!(name, "local_project" | "local_computer" | "present") {
         let args: Value = serde_json::from_str(arguments).ok()?;
         return match name {
             "present" => Some(ObservationTarget::Present { args_hash: context::hash_json(&args) }),
-            _ if args["operation"] == "run" => Some(ObservationTarget::ProjectRun {
+            _ if (name == "local_project" && args["operation"] == "run")
+                || (name == "local_computer" && args["operation"] == "run_command") => Some(ObservationTarget::ProjectRun {
                 args_hash: context::hash_json(&args), started: std::time::SystemTime::now(),
             }),
             _ => None,

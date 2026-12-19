@@ -58,7 +58,7 @@ const usage = new Map<string, string>([
   ['batch_image_operation', '仅用于多张输入逐张处理。analysisSummary 是用户可见的任务摘要。'],
   ['add_to_canvas', '只有 canvasInsertion 的节点回执能证明插入成功。'],
   ['create_desktop_pet', '分别核对 saved 和 shown 回执。'],
-  ['create_dsh_plugin', '插件草稿与安装分开确认。plugin_draft_repair 表示未保存，可按诊断修正。'],
+  ['create_dsh_plugin', '按会话权限校验并保存插件，仅在用户要求时安装。plugin_draft_repair 表示未保存，可按诊断修正。'],
   ['create_agent', '只有保存回执能确认已创建可复用智能体。'],
   ['derive_workflow', '使用已读取的工作流 ID 和真实节点，保留原工作流。'],
 ]);
@@ -96,6 +96,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       hints.push('独立交付的成品用 present 提交并核对文件卡片。正文链接用回执中的绝对路径，含空格时用尖括号包裹。不要编造 sandbox: 下载链接或把源码改动当附件。');
     }
     if (name === 'run_command') {
+      if (names.has('present')) hints.push('在命令实际工作目录中生成文件，用同一路径检查和交付。');
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
       if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
     }
@@ -111,6 +112,10 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     }
     if (includeIndex && name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
     if (name === 'local_computer' && Array.isArray(operation) && operation.includes('run_command')) hints.push(commandRetry);
+    if (names.has('present') && (name === 'local_project' && Array.isArray(operation) && operation.includes('run')
+      || name === 'local_computer' && Array.isArray(operation) && operation.includes('run_command'))) {
+      hints.push('未选项目且有完全权限时，本地命令默认从用户主目录查找文件。在导出成功的同一条命令中单独输出每个成品的绝对路径，再用该路径检查和交付。');
+    }
     if (name === 'local_project' && Array.isArray(operation) && operation.includes('run')) {
       if (names.has('run_command')) hints.push('制作文件和耗时任务优先用 run_command。未选项目时两者工作目录不同，跨工具请核对绝对路径。');
       hints.push(commandRetry);

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
+import { buildChatContext } from '../context/chatContextBuilder';
+import { chooseSkillMention, skillMentions } from '../components/chatComposerMenu';
 import { routeChatToolCall } from '../tools/chatToolRouter';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import {
@@ -22,6 +24,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
   });
 });
 
@@ -79,6 +82,66 @@ it('leaves DROWM unselected even when automatic matching is enabled and protects
   expect(() => saveChatSkill({ ...assistant, source: 'created' })).toThrow('内置');
   selectChatSkill('a', assistant.id);
   expect(await resolveChatTurnSkills(options)).toEqual([assistant]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('keeps product design skills manual, read-only and scoped to the selected conversation', async () => {
+  const skills = loadSelectableChatSkills();
+  const design = skills.filter(skill => skill.id.startsWith('builtin:product-design-sop/'));
+  expect(new Set(design.map(skill => skill.id)).size).toBe(10);
+  setChatAutoMatchEnabled(true);
+  for (const skill of design) {
+    expect(skill).toMatchObject({ source: 'builtin', triggers: [], instructions: '' });
+    expect(suggestChatSkill(skill.name, skills)).toBeUndefined();
+    expect(() => saveChatSkill({ ...skill, source: 'created' })).toThrow('内置');
+    expect(() => setCanvasInstalledChatSkill('canvas', skill.id)).toThrow();
+    const options = { conversationId: 'chat', allowGithub: false, automaticMessage: skill.name, useDshBridge: true };
+    expect(await resolveChatTurnSkills(options)).toEqual([]);
+    for (const canvas of [false, true]) {
+      const row = skillMentions(skills, canvas, undefined).find(row => row.name === skill.name)!;
+      expect(await chooseSkillMention('chat', row, () => true)).toBe(true);
+      expect(getSelectedChatSkill('chat')?.id).toBe(skill.id);
+      expect(getSelectedChatSkill('other')).toBeUndefined();
+      selectChatSkill('chat', null);
+    }
+  }
+  expect(loadChatSkills()).toEqual([]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('packages only the ten local guides and loads the selected guide in either context builder', async () => {
+  const base = './builtin/product-design-sop/';
+  const files = import.meta.glob<string>('./builtin/product-design-sop/**/*', { query: '?raw', import: 'default' });
+  const directories = Object.keys(files).filter(path => path.endsWith('/SKILL.md')).map(path => path.slice(base.length).split('/')[0]);
+  expect(directories).toHaveLength(10);
+  expect(Object.keys(files)).toHaveLength(10);
+  const latest: ChatMessage = { id: 'message', conversationId: 'chat', role: 'user', content: '看看这些资料',
+    status: 'completed', createdAt: 1, attachments: [], toolCalls: [] };
+  const options = { conversationId: 'chat', canvasId: 'canvas', useDshBridge: true, allowGithub: false };
+  const runtimeContext = {
+    taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } as const,
+    taskState: { goals: [], decisions: [], completed: [], failures: [], unfinished: [], nextSteps: [] },
+  };
+  for (const directory of directories) {
+    const id = 'builtin:product-design-sop/' + directory;
+    selectChatSkill('chat', id);
+    const skills = await resolveChatTurnSkills(options);
+    expect(skills.map(skill => skill.id)).toEqual([id]);
+    const { instructions } = skills[0];
+    expect(instructions).toContain('product-design-sop-skills/tree/a76dbecab04daa028e09c8b0c0eb57ab7efe2e64/skills/' + directory);
+    expect(instructions.match(/^name: .+/gm)).toEqual(['name: ' + directory]);
+    for (const [path, read] of Object.entries(files)) {
+      if (!path.startsWith(base + directory + '/') || path.endsWith('README.md') || path.endsWith('.yaml')) continue;
+      expect(instructions).toContain(await read());
+    }
+    for (const runtime of [undefined, runtimeContext]) {
+      const messages = await buildChatContext({ messages: [latest], latestUserMessage: latest, skills, runtimeContext: runtime });
+      expect(messages).toContainEqual({ role: 'user', content: expect.stringContaining(instructions) });
+      expect(messages).toContainEqual({ role: 'system', content: expect.stringContaining('不执行包内脚本') });
+    }
+  }
+  selectChatSkill('chat', null);
+  expect(await resolveChatTurnSkills(options)).toEqual([]);
   expect(invoke).not.toHaveBeenCalled();
 });
 

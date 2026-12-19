@@ -48,6 +48,24 @@ const localTest = (name, run) => test(name, async t => {
   return run({ request, dispatch, prepare, approve, save, root, timers: t.mock.timers });
 });
 
+localTest('full access still binds one validated draft to the same call, root and live permission', async ({ request, prepare, dispatch }) => {
+  const full = { directDraftWrite: true };
+  await assert.rejects(dispatch(full), /一次性确认/);
+  assert.deepEqual(await prepare(), { prepared: true });
+  await assert.rejects(dispatch(full), /一次性确认/);
+  const attempt = { ...full, callId: 'full-write' };
+  assert.deepEqual(await prepare(attempt), { prepared: true });
+  await assert.rejects(dispatch({ callId: attempt.callId }), /一次性确认/);
+  await assert.rejects(dispatch({ ...attempt, expectedRoot: 'another-workspace' }), /工作区/);
+  await assert.rejects(dispatch({ ...attempt, draft: { ...request.draft, description: 'changed' } }), /一次性确认/);
+  await assert.rejects(dispatch({ ...attempt, messageId: 'another-message' }), /一次性确认/);
+  assert.equal((await dispatch(attempt)).saved, true);
+  await assert.rejects(dispatch(attempt), /一次性确认/);
+  const broken = { ...full, callId: 'bad-script', draft: { ...request.draft, source: 'export function apply( {' } };
+  assert.equal((await prepare(broken)).prepared, false);
+  await assert.rejects(dispatch(broken), /一次性确认/);
+});
+
 localTest('writes a reproducible DSH bundle that installs as an npm archive', async ({ request, dispatch, save, root }) => {
   const receipt = await save();
   const [{ path, name, format, size }] = receipt.files;

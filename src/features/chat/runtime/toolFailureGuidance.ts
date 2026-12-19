@@ -1,0 +1,120 @@
+import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+import { isDshOfficeTool } from '../tools/dshWorkspaceTools';
+import { isLocalFileWriter } from './chatDeliveryLedger';
+import { failedIntermediateStep, isRecoverableRead } from './chatToolRecovery';
+
+type Fields = Record<string, unknown>;
+const fields = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value);
+const text = (value: unknown) => typeof value === 'string' ? value : '';
+const stream = (value: unknown) => text(fields(value) ? value.text : value).slice(-4096);
+
+// Only fixed strings leave this module. Diagnostics can select a hint or narrow
+// recovery, never prove that a command stopped or that a write had no effect.
+const commandHints = {
+  stopped: '本地进程超时后已停止，可能已产生部分结果。',
+  powershell: '检查 PowerShell 参数、引号、转义和管道语法，核实命令在当前终端可用。',
+  python: '核对 Python 解释器、报错位置的语法、缩进和参数类型。',
+  python_import: '核对当前 Python 解释器、虚拟环境和模块名，优先使用已有依赖。',
+  node: '核对 Node.js 版本、脚本语法和模块格式，检查参数类型。',
+  node_import: '核对 Node.js 模块路径、项目依赖和导入方式，优先使用已有依赖。',
+  missing: '核对工作目录、输入文件名和依赖路径。',
+  encoding: '检查输入文件的实际编码和读取方式，保留原件。',
+  command: '根据退出诊断检查命令参数、工作目录和环境依赖。',
+};
+type Guidance = {
+  kind: 'fix_input' | 'inspect_output' | 'inspect_read' | 'stop';
+  instruction: string;
+  diagnosis?: keyof typeof commandHints;
+};
+const stop = (instruction: string): Guidance => ({ kind: 'stop', instruction });
+const doNotReplay = '停止重试此操作。保留现有结果，说明尚未确认的部分，不得换工具重放或声称成功。';
+const constrained = '停止此操作，保留已有成果并说明受限原因。不得绕过授权、付费或保护措施。';
+
+function commandDiagnosis(command: string, detail: string, stopped: boolean): keyof typeof commandHints {
+  if (stopped) return 'stopped';
+  if (/ParserError|CommandNotFoundException|ParameterBindingException|FullyQualifiedErrorId|无法将.+识别为.+命令/iu.test(detail)) return 'powershell';
+  if (/ModuleNotFoundError|ImportError|No module named/iu.test(detail)) return 'python_import';
+  if (/MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot find (?:module|package)/iu.test(detail)) return 'node_import';
+  if (/Unicode(?:Decode|Encode)Error|invalid UTF-8|FS_NOT_TEXT/iu.test(detail)) return 'encoding';
+  if (/ENOENT|FileNotFoundError|No such file or directory|FS_NOT_FOUND/iu.test(detail)) return 'missing';
+  if (/Traceback \(most recent call last\)|IndentationError/iu.test(detail) || /\b(?:py|python[23]?)(?:\.exe)?\b/iu.test(command)) return 'python';
+  if (/node:internal|Node\.js|npm (?:ERR!|error)/iu.test(detail) || /\b(?:node|npm|npx|pnpm|yarn)(?:\.exe|\.cmd)?\b/iu.test(command)) return 'node';
+  return 'command';
+}
+
+const extraReads = new Set(['search_tools', 'search_assets', 'read_github_files', 'get_ui_prototype',
+  'get_canvas_selection', 'get_canvas_selected_shapes', 'list_installed_skills', 'read_skill_resource', 'search_skill_resources']);
+const fileOperations = new Set(['mkdir', 'write', 'replace', 'insert']);
+const fileTools = new Set(['write', 'edit', 'import_attachment', 'document_convert', 'document_recalculate', 'document_render']);
+const dedicated = /^(?:rhino_|dsh_plugin__|plugin_manager$|plugin_market$|create_dsh_plugin$|test_plugin_panel$|stage_plugin_panel$|create_forma_model$|local_video$|generate_video$|finish_task$|ask_user_question$|request_full_permission$|present$|job_(?:output|kill)$)/u;
+const blocked = /denied|unauthori[sz]ed|forbidden|permission|EACCES|EPERM|protected|sandbox|read.only|not.allowed|requires.approval|cancel(?:ed|led)|用户拒绝|取消|不允许|禁止|只读|仅允许|未获准|拒绝访问|保护|权限|授权|确认后|沙盒|付费|积分不足|不重复|不能重复|不得重复/iu;
+const sensitivePath = /(?:^|[\\/\s"'])(?:\.env(?:[.\s"']|$)|\.ssh\b|\.aws\b|\.git[\\/]|id_(?:rsa|ed25519)\b)|\.(?:pem|pfx|key)\b|^\\\\/iu;
+const externalOrDestructive = /\b(?:ssh|scp|sftp|curl|wget|Invoke-(?:WebRequest|RestMethod|Command)|Send-MailMessage|git\s+(?:push|reset|clean)|npm\s+publish|gh\s+(?:release|pr)|deploy|publish|Remove-Item|rm|rmdir|del|erase|drop|truncate)\b|https?:\/\//iu;
+
+// Limit advice per turn and target, even if the model changes the tool-call ID
+// or superficial arguments. Never put the target itself into the returned hint.
+function exhausted(call: ChatToolCall, args: Fields, previous: readonly ChatToolCall[]) {
+  const target = (input: Fields) => text(input.file_path ?? input.path ?? input.output ?? input.fileName
+    ?? input.attachmentId ?? input.workdir ?? input.url).trim().replace(/\\/g, '/').toLowerCase();
+  const key = target(args);
+  let count = 0;
+  for (const prior of previous) {
+    if (prior.id === call.id) break;
+    if (prior.messageId !== call.messageId || prior.status !== 'error' || prior.toolName !== call.toolName) continue;
+    const input = parseChatToolResult(prior.argumentsJson);
+    if (fields(input) && input.operation === args.operation && target(input) === key && ++count >= 2) return true;
+  }
+  return false;
+}
+
+/** Advice only. Existing dispatch, permission, deduplication and verification gates still apply. */
+export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatToolCall[]): Guidance | undefined {
+  const name = call.toolName;
+  if (dedicated.test(name)) return;
+  if (call.status === 'declined' || call.status === 'cancelled') return stop('操作已拒绝或取消。不要再次提交，保留已有进度。');
+  if (call.status !== 'error') return;
+  const args = parseChatToolResult(call.argumentsJson), result = parseChatToolResult(call.resultJson);
+  if (!fields(args) || !fields(result)) return stop(doNotReplay);
+  const error = [result.code, result.error, result.reason, result.outcome].map(text).join(' ');
+  const sandbox = fields(result.sandbox) ? result.sandbox : {};
+  if (result.outcomeUnknown || result.outcome === 'unknown' || result.pending || result.resultOmitted
+    || result.aborted || result.cancelled || result.reusedCompletedReceipt || result.signal != null
+    || /prior_unknown|OUTCOME_UNKNOWN|RESULT_UNKNOWN|OUTCOME_UNCONFIRMED|IPC_RESPONSE_LOST|RPC_CONNECTION_LOST|结果未确认|结果未知/iu.test(error)) return stop(doNotReplay);
+  if (result.environmentBlocked || sandbox.denied || sandbox.runnerFailed || result.protected || result.permissionDenied
+    || result.confirmationRequired || result.requiresFullPermission || result.deliveryConflict || result.denied
+    || result.externalWrite || result.paid || result.chargedCredits && result.chargedCredits !== '0' || blocked.test(error)) return stop(constrained);
+
+  const command = name === 'run_command' || name === 'local_project' && args.operation === 'run'
+    || name === 'local_computer' && args.operation === 'run_command';
+  const read = isRecoverableRead(name, args) || extraReads.has(name);
+  const file = fileTools.has(name) || isLocalFileWriter(name) || name === 'local_project' && fileOperations.has(text(args.operation));
+  // Unknown tools, remote writes, paid operations and interactive actions have
+  // no generic retry contract, even if their payload claims a validation error.
+  if (!command && !read && !file) return stop(constrained);
+  if ([args.file_path, args.path, args.input, args.output, args.workdir, args.command].some(value => sensitivePath.test(text(value)))
+    || command && externalOrDestructive.test(text(args.command))) return stop(constrained);
+  if (exhausted(call, args, previous)) return stop('同一目标已多次失败。停止重复尝试，说明已核实的进度和具体阻碍。');
+
+  const notSent = result.dispatched === false || result.notDispatched === true || result.outcome === 'needs_adjustment';
+  if (notSent) {
+    if (result.timedOut || result.dispatched === true || result.exitCode != null || result.partial || result.files
+      || result.scriptExecuted || result.executionConfirmedStopped || result.documentChanged || result.written) return stop(doNotReplay);
+    return { kind: 'fix_input', instruction: '按本轮工具定义核对必填字段、类型、范围和目标。只在授权范围内修正有误的参数，避免原样提交。依据新回执验证结果。' };
+  }
+  if (read) {
+    const detail = /FS_NOT_TEXT|invalid UTF-8/iu.test(error) ? '核实文件格式和编码，使用匹配的只读方式。'
+      : /FS_NOT_FOUND|ENOENT|not found|未找到/iu.test(error) ? '先核对目录、文件名或来源标识，不要重跑生成步骤。'
+        : '核对来源和读取范围，换用已获准的只读方式或其他可靠来源。';
+    return { kind: 'inspect_read', instruction: detail + '验证读到的内容是否符合需求，无法核实的部分请标明。' };
+  }
+  if (command) {
+    if (!failedIntermediateStep(call) || result.executionConfirmedStopped === false) return stop(doNotReplay);
+    const detail = stream(result.stderr) + '\n' + stream(result.stdout);
+    if (blocked.test(detail)) return stop(constrained);
+    const diagnosis = commandDiagnosis(text(args.command), detail, result.timedOut === true);
+    return { kind: 'inspect_output', diagnosis, instruction: commandHints[diagnosis]
+      + '先只读核对已产生的文件和其他影响。禁止原样重放，涉及外部操作或影响不明时停止。仅修正已确认安全的本地步骤，随后核验退出状态和实际产物。' };
+  }
+  if (result.timedOut || isDshOfficeTool(name) && (result.source !== 'dsh-native' || result.nativeTool !== name)) return stop(doNotReplay);
+  return { kind: 'inspect_output', instruction: '先只读核对目标文件、当前版本和已有内容，保留其他改动。仅在确认缺项且有权限时定向修正，避免覆盖或重复生成。回读验证内容和格式，结果不明时停止。' };
+}

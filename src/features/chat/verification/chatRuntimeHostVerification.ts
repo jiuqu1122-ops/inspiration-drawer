@@ -170,8 +170,9 @@ export function trustedProductExecutionUnknown(name: string, args: Record<string
     || ['write', 'edit'].includes(name) && output.source === 'dsh-native' && output.nativeTool === name)) return true;
   if (name === 'run_command' && output.source === 'dsh-native' && output.nativeTool === name
     && output.kind === 'foreground' && typeof output.cwd === 'string') return output.outcomeUnknown === true || output.timedOut === true || output.aborted === true;
-  if (name === 'local_project' && ['run', 'ssh'].includes(String(args.operation))) {
-    if (args.operation === 'run' && output.executionConfirmedStopped === true && Number.isInteger(output.exitCode)
+  if (name === 'local_project' && ['run', 'ssh'].includes(String(args.operation))
+    || name === 'local_computer' && args.operation === 'run_command') {
+    if (args.operation !== 'ssh' && output.executionConfirmedStopped === true && Number.isInteger(output.exitCode)
       && output.aborted !== true && output.outcomeUnknown !== true) return false;
     return output.outcomeUnknown === true || (output.timedOut === true
       && ('exitCode' in output || typeof output.stdout === 'string' || typeof output.stderr === 'string'));
@@ -190,6 +191,7 @@ export function trustedProductExceptionUnknown(name: string, args: Record<string
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   if (code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' || /^NATIVE_EXECUTION_OUTCOME_UNKNOWN:/.test(message)) return !isRecoverableRead(name, args);
   const mutating = name === 'local_project' && ['run', 'ssh', 'write', 'replace', 'insert', 'mkdir'].includes(String(args.operation))
+    || name === 'local_computer' && ['run_command','create_text','create_directory','copy_file'].includes(String(args.operation))
     || name.startsWith('rhino_native_');
   if (!mutating) return false;
   if (/^(?:NATIVE_EXECUTION_OUTCOME_UNKNOWN|TOOL_OUTCOME_UNKNOWN|RHINO_OUTCOME_UNKNOWN|IPC_RESPONSE_LOST|RPC_CONNECTION_LOST)$/.test(code)) return true;

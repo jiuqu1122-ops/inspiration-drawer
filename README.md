@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **10.1.16**
+当前构建版本 **10.1.17**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.16/Inspiration.Drawer_10.1.16_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.16)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.17/Inspiration.Drawer_10.1.17_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.17)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.17 更新
+
+完全权限下可根据错误记录继续修正任务。改进 Rhino 建模和 STEP 文件修改，新增 10 项中文产品设计技能，支持登录 GitHub 下载公开技能。[查看 10.1.17 更新说明](docs/releases/10.1.17.md)
 
 ## 10.1.16 更新
 

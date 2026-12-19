@@ -24,6 +24,18 @@ const rpc = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0'
 const raw = payload => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
 const scriptResult = stdout => raw({ stdout: config.escapedStdout ? JSON.stringify(stdout).slice(1, -1).replaceAll('\\"', '\\u0022') : stdout, stderr: '' });
 const object = () => ({ id: '11111111-1111-4111-8111-111111111111', type: 'Surface', geometryType: 'Rhino.Geometry.NurbsSurface', valid: true, isSolid: false, min: [0, 0, 0], max: [10, 10, 0], volume: null, fingerprint: 'surface-fixture' });
+const rim = { id: '22222222-2222-4222-8222-222222222222', name: 'Rim', valid: true,
+  type: 'Brep', geometryType: 'Rhino.Geometry.Brep', bboxValid: true, min: [-8,-8,20], max: [8,8,21],
+  isValid: true, isSolid: true, solidOrientation: 'Outward', volume: 2, fingerprint: 'new-solid' };
+function inventory() {
+  if (!count) return [];
+  if (!config.repairCase) return [object()];
+  const original = { ...rim, id: object().id, name: 'Cup', fingerprint: 'existing-solid' };
+  if (config.originalType) original.geometryType = config.originalType;
+  if (count === 1) return [original];
+  if (config.changeOriginal) original.fingerprint = 'edited-existing-object';
+  return [original, rim];
+}
 createInterface({ input: process.stdin }).on('line', async line => {
   let frame;
   try { frame = JSON.parse(line); } catch { return; }
@@ -33,7 +45,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (frame.method !== 'tools/call') return rpc(frame.id, {});
   const { name, arguments: args } = frame.params;
   let kind = name;
-  if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
+  if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('DRAWER_RHINO_REPAIR_V1') ? 'repair' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
   await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
   if (name === 'list_slots') {
     if (config.invalidSlotList) return rpc(frame.id, raw({ blocked: true }));
@@ -71,10 +83,19 @@ createInterface({ input: process.stdin }).on('line', async line => {
   })));
   if (kind === 'snapshot') {
     snapshotCount++;
-    const objects = count ? [object()] : [];
+    const objects = inventory();
     const bad = config.badSnapshot === snapshotCount;
     const tolerance = snapshotCount > 1 && config.changeTolerance ? 0.02 : 0.01;
     return rpc(frame.id, scriptResult('INSPIRATION_DOCUMENT_GEOMETRY_V1:' + JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: 'Millimeters', tolerance, readOnly: true, documentChanged: false })));
+  }
+  if (kind === 'repair') {
+    if (!args.script.includes('_guard_draft()') || args.script.includes('add_part(')) return rpc(frame.id, raw({ error: 'unsafe repair' }));
+    count = 2;
+    if (config.repairFailed) return rpc(frame.id, raw({ error: 'Failed', message: 'Stopped while appending.' }));
+    if (config.noMarker) return rpc(frame.id, scriptResult('Incomplete result'));
+    return rpc(frame.id, scriptResult('DRAWER_RHINO_REPAIR_V1 ' + JSON.stringify({
+      operationId: 'repair-1', parts: [{ id: rim.id, name: rim.name }],
+    })));
   }
   if (kind === 'checkpoint') {
     if (config.dropCheckpoint) return;
@@ -82,7 +103,12 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const path = join(config.directory, 'working.3dm'), bytes = Buffer.from('Offline fixture only; not a real 3DM');
     await writeFile(path, bytes);
     const sourceState = { pid: slot.pid, processToken, documentId: config.badCheckpointIdentity ? documentId + 1 : documentId };
-    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path, name: 'working.3dm', size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, objectCount: count ? 1 : 0, units: 'Millimeters', objects: count ? [{ ...object(), closed: false, volumeUnavailableReason: 'not_closed_brep' }] : [] } })));
+    if (config.repairCase) Object.assign(sourceState, { pathPreserved: true, modifiedPreserved: true });
+    const objects = inventory().map(item => ({ ...item, closed: item.isSolid, volumeUnavailableReason: item.isSolid ? null : 'not_closed_brep' }));
+    if (config.staleRepairReadback && count === 2) objects.pop();
+    if (config.openRepairReadback && count === 2) objects[1].closed = false;
+    if (config.zeroRepairReadback && count === 2) objects[1].volume = 0;
+    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path, name: 'working.3dm', size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, objectCount: objects.length, units: 'Millimeters', objects } })));
   }
   if (name === 'make_surface' || kind === 'user-script') {
     if (config.writeDelayMs) await new Promise(resolve => setTimeout(resolve, config.writeDelayMs));

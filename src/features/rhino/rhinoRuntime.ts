@@ -1,7 +1,7 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import * as bundled from './runtime/entry';
 import { RhinoNativeArgumentError, RhinoNativeScriptPreflightError } from './rhinoArgumentRecovery';
-import { inspectRhinoPythonEnumMembers } from './rhinoScriptPreflight';
+import { inspectRhinoPythonApi } from './rhinoScriptPreflight';
 
 export type RhinoRuntimeModule = typeof bundled;
 type RuntimeLocation = { path: string; version: string; sha256: string } | null;
@@ -53,9 +53,9 @@ export const rhinoRuntimeStatus = () => ({ version: activeVersion, error: loadEr
 export const inspectRhinoScript: RhinoRuntimeModule['inspectRhinoScript'] = (name, script) => {
   const issues = active.inspectRhinoScript(name, script);
   if (active === bundled || name !== 'rhino_native_run_python') return issues;
-  // A cached older modeling module must not bypass the desktop's enum checks.
-  const currentEnumIssues = inspectRhinoPythonEnumMembers(script);
-  return [...issues, ...currentEnumIssues.filter(issue => !issues.some(existing =>
+  // Enforce current Python API checks even with an older cached modeling module.
+  const currentApiIssues = inspectRhinoPythonApi(script);
+  return [...issues, ...currentApiIssues.filter(issue => !issues.some(existing =>
     existing.code === issue.code && existing.line === issue.line && existing.api === issue.api))];
 };
 export const rhinoScriptFailureExplanation: RhinoRuntimeModule['rhinoScriptFailureExplanation'] = error =>

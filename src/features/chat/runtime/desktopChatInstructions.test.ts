@@ -52,6 +52,8 @@ describe('desktop tool discovery and review', () => {
     expect(descriptions.get('run_command')).toMatch(/load_workspace_dependencies.*绝对路径.*PATH/);
     expect(descriptions.get('run_command')).toMatch(/jobId.*job_output\(job_id, wait=true\)/);
     expect(descriptions.get('local_project')).toMatch(/run_command.*工作目录不同.*绝对路径/);
+    expect(descriptions.get('local_project')).toMatch(/未选项目且有完全权限.*用户主目录.*同一条命令.*绝对路径/);
+    expect(descriptions.get('run_command')).toContain('在命令实际工作目录中生成文件');
     for (const name of ['local_project', 'run_command']) {
       expect(descriptions.get(name)).toMatch(/重试前.*已有文件.*结果未知.*勿重复/);
       expect(descriptions.get(name)).toMatch(/另开终端.*Start-Process -WindowStyle Hidden.*交互窗口时除外/);

@@ -55,6 +55,15 @@ beforeAll(() => registerRhinoNativeTools(conversationId, [
 ]));
 afterAll(() => registerRhinoNativeTools(conversationId, []));
 
+it.each(['帮我建一个有艺术感的杯子', '建个杯子', '做一款茶壶', 'Build an artistic cup'])(
+  'requires a verified write on a new or resumed Rhino document for a direct build: %s', userText => {
+    const inspection = call('rhino_native_get_context', {}, 'completed', native);
+    expect(final([], { userText }).canClaimCompleted).toBe(false);
+    expect(final([inspection], { userText }).canClaimCompleted).toBe(false);
+    expect(final([inspection], { userText, resumedRevisionId: 'old' }).canClaimCompleted).toBe(false);
+    expect(final([written()], { userText }).canClaimCompleted).toBe(true);
+  });
+
 it('continues a confirmed in-memory ring failure only after checking the same live document', () => {
   const failed = call(python, {script: 'ring=rg.Brep.CreateBooleanDifference(outer,inner,tol)\nif not ring or len(ring)!=1 or not ring[0].IsValid or not ring[0].IsSolid: raise Exception("ring")'}, 'error', {
     error: 'Traceback:\n  File "<drawer-user-script>", line 2\nException: 未保存自由文本。',

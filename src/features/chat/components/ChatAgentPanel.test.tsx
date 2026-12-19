@@ -1,9 +1,15 @@
 import { open } from '@tauri-apps/plugin-dialog';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { isValidElement, type ReactElement, type ReactNode, type SetStateAction } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ChatAgentPanel } from './ChatAgentPanel';
+import { GithubConnection } from './GithubConnection';
+import { GithubSkillManager } from './GithubSkillManager';
+import { makeInstalledSkillFixture, makeSkillInspectionFixture } from '../skills/githubSkillFixture';
+import type { GithubSkillRequest } from '../skills/githubSkillClient';
 import { CHAT_AGENT_KNOWLEDGE_EXTENSIONS, type ChatAgentKnowledgeFile } from '../skills/chatAgentKnowledge';
 import { getSelectedChatSkill, loadChatSkills, loadSelectableChatSkills, saveChatSkill, setGithubChatSkills, type ChatSkill } from '../skills/chatSkills';
 
@@ -43,6 +49,8 @@ vi.mock('react', async original => {
   };
 });
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('@tauri-apps/api/core', async original => ({ ...await original<typeof import('@tauri-apps/api/core')>(), invoke: vi.fn() }));
 vi.mock('../tools/dshWorkspaceTools', () => ({ discoverDshProjectSkill: vi.fn().mockResolvedValue(undefined), selectDshProjectSkill: vi.fn() }));
 
@@ -69,11 +77,14 @@ beforeEach(() => {
   vi.mocked(invoke).mockReset();
   vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, removeItem: (key: string) => storage.delete(key), setItem });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 type NodeProps = {
   children?: ReactNode; 'aria-label'?: string; disabled?: boolean; onClick?: () => void | Promise<void>;
   onChange?: (event: { target: { value: string } }) => void;
+  onSubmit?: (event: { preventDefault: () => void }) => void;
+  resumePreview?: boolean;
+  onConnected?: () => void;
 };
 
 function nodes(node: ReactNode): ReactElement<NodeProps>[] {
@@ -90,16 +101,19 @@ function label(node: ReactNode): string {
 
 function editorUI(canvas = false, skill = agent) {
   saveChatSkill(skill);
-  const frame: EditorFrame = { cursor: 0, hooks: [], effects: [] };
   const onChange = vi.fn();
+  const editor = panelUI(() => ChatAgentPanel({ conversationId: canvas ? 'canvas-chat' : 'main-chat', skills: loadSelectableChatSkills(),
+    selectedSkill: skill, canvas, onClose: vi.fn(), onChange }));
+  return { ...editor, onChange };
+}
+
+function panelUI(component: () => ReactNode) {
+  const frame: EditorFrame = { cursor: 0, hooks: [], effects: [] };
   const render = () => {
     frame.cursor = 0;
     frame.effects = [];
     ui.frame = frame;
-    try {
-      return ChatAgentPanel({ conversationId: canvas ? 'canvas-chat' : 'main-chat', skills: loadSelectableChatSkills(),
-        selectedSkill: skill, canvas, onClose: vi.fn(), onChange });
-    } finally { ui.frame = undefined; }
+    try { return component(); } finally { ui.frame = undefined; }
   };
   render();
   const cleanups = frame.effects.map(effect => effect());
@@ -114,7 +128,7 @@ function editorUI(canvas = false, skill = agent) {
     return onClick?.();
   };
   return {
-    click, button, onChange, text: () => label(render()), dispose: () => cleanups.forEach(cleanup => cleanup?.()),
+    click, button, nodes: () => nodes(render()), text: () => label(render()), dispose: () => cleanups.forEach(cleanup => cleanup?.()),
     fill: (name: string, value: string) => {
       const field = nodes(render()).find(({ type, props }) => type === 'label' && label(props.children) === name);
       const input = nodes(field?.props.children).find(({ type }) => type === 'input' || type === 'textarea');
@@ -123,6 +137,202 @@ function editorUI(canvas = false, skill = agent) {
     },
   };
 }
+
+const managed = { configured: true, managed: true, connected: false };
+const device = { sessionId: 'native-session', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device', expiresIn: 60, interval: 5 };
+const githubRequests = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'github_skills_request')
+  .map(([, args]) => (args as { request: GithubSkillRequest }).request);
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+it('connects GitHub only on click, observes poll backoff, and supports manual code entry and disconnect', async () => {
+  vi.useFakeTimers();
+  const onConnected = vi.fn();
+  vi.mocked(invoke).mockResolvedValueOnce(managed).mockResolvedValueOnce(device)
+    .mockResolvedValueOnce({ status: 'pending', interval: 5 }).mockResolvedValueOnce({ status: 'slow_down', interval: 10 })
+    .mockResolvedValueOnce({ status: 'connected', login: 'fixture' }).mockResolvedValueOnce(null);
+  const panel = panelUI(() => GithubConnection({ onConnected }));
+  await tick();
+  expect(panel.text()).toContain('匿名');
+  expect(panel.text()).not.toContain('Client ID');
+  expect(githubRequests()).toEqual([{ operation: 'github_status' }]);
+  const connecting = panel.click('连接 GitHub');
+  await tick(4999);
+  expect(githubRequests()[1]).toEqual({ operation: 'github_start' });
+  expect(githubRequests()).toHaveLength(2);
+  expect(panel.text()).toContain(device.userCode);
+  panel.click('复制验证码');
+  panel.click('github.com/login/device');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(device.userCode);
+  expect(openUrl).toHaveBeenCalledExactlyOnceWith(device.verificationUri);
+  await tick(15000);
+  expect(githubRequests().slice(2)).toEqual(Array(2).fill({ operation: 'github_poll', session_id: device.sessionId }));
+  expect(onConnected).not.toHaveBeenCalled();
+  await tick(1);
+  await connecting;
+  expect(onConnected).toHaveBeenCalledOnce();
+  expect(panel.text()).toContain('@fixture');
+  expect(panel.text()).not.toContain(device.userCode);
+  await panel.click('断开连接');
+  expect(githubRequests().slice(-1)).toEqual([{ operation: 'github_disconnect' }]);
+  expect(panel.text()).toContain('匿名');
+  expect(setItem).not.toHaveBeenCalled();
+  panel.dispose();
+});
+
+it('accepts only a public OAuth App ID in an unconfigured build and releases the session on unmount', async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValueOnce({ configured: false, managed: false, connected: false })
+    .mockResolvedValueOnce(device).mockResolvedValueOnce(null);
+  const panel = panelUI(() => GithubConnection({ compact: true }));
+  await tick();
+  expect(panel.text()).toContain('Device Flow');
+  for (const value of ['', 'ghp_' + '1'.repeat(36), 'a'.repeat(40), 'Iv' + '0'.repeat(18)]) {
+    panel.fill('OAuth App Client ID', value);
+    expect(panel.button('连接 GitHub').disabled).toBe(true);
+  }
+  panel.fill('OAuth App Client ID', 'a'.repeat(20));
+  expect(panel.button('连接 GitHub').disabled).toBe(false);
+  const id = 'Ov' + '2'.repeat(18);
+  panel.fill('OAuth App Client ID', ` ${id} `);
+  const connecting = panel.click('连接 GitHub');
+  await tick();
+  panel.dispose();
+  await tick(60000);
+  await connecting;
+  expect(githubRequests().slice(1)).toEqual([
+    { operation: 'github_start', client_id: id }, { operation: 'github_cancel', session_id: device.sessionId },
+  ]);
+  expect(setItem).not.toHaveBeenCalled();
+});
+
+it('re-authorizes a locally stored account after GitHub rejects its credential', async () => {
+  vi.useFakeTimers();
+  const onConnected = vi.fn();
+  vi.mocked(invoke).mockResolvedValueOnce({ ...managed, connected: true, login: 'fixture' })
+    .mockResolvedValueOnce(device).mockResolvedValueOnce({ status: 'connected', login: 'fixture' });
+  const panel = panelUI(() => GithubConnection({ onConnected, authorizationExpired: true, resumePreview: true }));
+  await tick();
+  expect(panel.text()).toContain('授权已失效');
+  const connecting = panel.click('重新授权');
+  await tick();
+  expect(panel.text()).toContain(device.userCode);
+  await tick(5000);
+  await connecting;
+  expect(onConnected).toHaveBeenCalledOnce();
+  expect(githubRequests().map(request => request.operation)).toEqual(['github_status', 'github_start', 'github_poll']);
+  panel.dispose();
+});
+
+it('cancels a native session while a poll is in flight and ignores late results', async () => {
+  vi.useFakeTimers();
+  const onConnected = vi.fn();
+  let complete!: (value: unknown) => void;
+  vi.mocked(invoke).mockResolvedValueOnce(managed).mockResolvedValueOnce(device)
+    .mockReturnValueOnce(new Promise(resolve => { complete = resolve; })).mockResolvedValue(null);
+  const panel = panelUI(() => GithubConnection({ onConnected }));
+  await tick();
+  const connecting = panel.click('连接 GitHub');
+  await tick(5000);
+  panel.click('取消授权');
+  expect(githubRequests()[3]).toEqual({ operation: 'github_cancel', session_id: device.sessionId });
+  complete({ status: 'connected', login: 'too-late' });
+  await connecting;
+  expect(onConnected).not.toHaveBeenCalled();
+  expect(panel.text()).not.toContain('too-late');
+  panel.dispose();
+});
+
+it('clears an expired device prompt and lets the user start again', async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValueOnce(managed).mockResolvedValueOnce({ ...device, expiresIn: 5 }).mockResolvedValueOnce(null);
+  const panel = panelUI(() => GithubConnection({}));
+  await tick();
+  const connecting = panel.click('连接 GitHub');
+  await tick(5000);
+  await connecting;
+  expect(githubRequests()[2].operation).toBe('github_cancel');
+  expect(panel.text()).toContain('已过期');
+  expect(panel.button('连接 GitHub').disabled).toBe(false);
+  panel.dispose();
+});
+
+it.each(['GitHub 匿名 API 额度已用完', 'GitHub 账号 API 额度已用完', 'GitHub 授权已失效'])(
+  'offers login for %s and retries only the same inspection once', async message => {
+    vi.useFakeTimers();
+    vi.mocked(invoke).mockResolvedValueOnce([]).mockRejectedValueOnce(message).mockRejectedValueOnce(message);
+    const panel = panelUI(() => GithubSkillManager({ open: true, conversationId: 'chat', onChange: vi.fn(), onOpenChange: vi.fn() }));
+    await tick();
+    expect(panel.button('GitHub 连接').disabled).toBe(false);
+    panel.fill('公开仓库或技能目录链接', 'https://github.com/fixture/skills');
+    panel.fill('ref（可选）', ' feature/design ');
+    panel.fill('技能目录（可选）', 'skills/design');
+    panel.nodes().find(n => n.type === 'form')!.props.onSubmit!({ preventDefault: vi.fn() });
+    await tick();
+    const connection = () => panel.nodes().find(n => n.type === GithubConnection)!.props;
+    expect(connection().resumePreview).toBe(true);
+    expect(githubRequests().map(request => request.operation)).toEqual(['list', 'inspect']);
+    connection().onConnected!();
+    await tick();
+    expect(connection().resumePreview).toBe(false);
+    connection().onConnected!();
+    await tick();
+    expect(githubRequests().slice(1)).toEqual(Array(2).fill({
+      operation: 'inspect', source: { url: 'https://github.com/fixture/skills', reference: 'feature/design', directory: 'skills/design' },
+    }));
+    panel.dispose();
+  },
+);
+
+it('previews a public repository without requiring or starting GitHub authentication', async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValueOnce([]).mockResolvedValueOnce(makeSkillInspectionFixture());
+  const panel = panelUI(() => GithubSkillManager({ open: true, conversationId: 'chat', onChange: vi.fn(), onOpenChange: vi.fn() }));
+  await tick();
+  panel.fill('公开仓库或技能目录链接', 'https://github.com/fixture/skills');
+  panel.nodes().find(n => n.type === 'form')!.props.onSubmit!({ preventDefault: vi.fn() });
+  await tick();
+  expect(panel.text()).toContain('确认安装');
+  expect(githubRequests().map(request => request.operation)).toEqual(['list', 'inspect']);
+  panel.dispose();
+});
+
+it('drops a deferred preview when the source form changes during authorization', async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValueOnce([]).mockRejectedValueOnce('GitHub 限流 HTTP 429');
+  const panel = panelUI(() => GithubSkillManager({ open: true, conversationId: 'chat', onChange: vi.fn(), onOpenChange: vi.fn() }));
+  await tick();
+  const form = () => panel.nodes().find(n => n.type === 'form')!.props;
+  panel.fill('公开仓库或技能目录链接', 'https://github.com/fixture/skills');
+  form().onSubmit!({ preventDefault: vi.fn() });
+  await tick();
+  const onConnected = panel.nodes().find(n => n.type === GithubConnection)!.props.onConnected!;
+  panel.fill('ref（可选）', 'another');
+  form().onChange!({ target: { value: 'another' } });
+  onConnected();
+  await tick();
+  expect(githubRequests().map(request => request.operation)).toEqual(['list', 'inspect']);
+  panel.dispose();
+});
+
+it('rechecks the installed ref after authorization without installing an update', async () => {
+  vi.useFakeTimers();
+  const installed = makeInstalledSkillFixture();
+  vi.mocked(invoke).mockResolvedValueOnce([installed]).mockRejectedValueOnce('GitHub 授权已失效')
+    .mockResolvedValueOnce({ ...makeSkillInspectionFixture(), commit: '2'.repeat(40) });
+  const panel = panelUI(() => GithubSkillManager({ open: true, conversationId: 'chat', onChange: vi.fn(), onOpenChange: vi.fn() }));
+  try {
+    await tick();
+    panel.click('Fixture skill已启用 · ' + installed.package.commit.slice(0, 12));
+    panel.click('检查更新');
+    await tick();
+    panel.nodes().find(n => n.type === GithubConnection)!.props.onConnected!();
+    await tick();
+    expect(panel.text()).toContain('确认更新');
+    expect(githubRequests().slice(1)).toEqual(Array(2).fill({
+      operation: 'inspect', source: { url: 'https://github.com/fixture/skills', reference: installed.package.originalRef, directory: installed.package.directory },
+    }));
+  } finally { panel.dispose(); setGithubChatSkills([]); }
+});
 
 it('shows a saved and selected local agent in main Chat while keeping project imports scoped', () => {
   const saved: ChatSkill = { id: 'agent', name: '材料核验助手', description: '核对材料证据', instructions: 'Verify evidence.',

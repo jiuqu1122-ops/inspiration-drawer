@@ -163,6 +163,26 @@ fn is_image_review(tool: &str) -> bool {
     matches!(tool, "read_image" | "view_image")
 }
 
+/// Only the exact pending read may reuse a successful home-directory export.
+/// A user-supplied path alone is not proof that this turn created that file.
+pub(crate) fn home_output(
+    app: &AppHandle,
+    binding: Option<&Binding>,
+    account: &str,
+    tool: &str,
+    input: &str,
+) -> Result<Option<(PathBuf, Vec<File>)>, String> {
+    let Some(binding) = binding else { return Ok(None) };
+    if !matches!(tool, "inspect_cad" | "read_media") || binding.tool != tool
+        || binding.account != account || binding.input != input {
+        return Err(NOT_PENDING.into());
+    }
+    let runs = turns(app).scoped(&binding.session, &binding.run, |live| {
+        Ok(live.project_outputs.iter().cloned().collect::<Vec<_>>())
+    })?;
+    Ok(super::present::pin_home_output(app, input, &runs))
+}
+
 /// Authorize the exact path and keep its handles locked while the SDK reads it.
 /// Neither the renderer nor tool arguments supply the provider's model or paths.
 pub(crate) fn authorize_image(
@@ -186,8 +206,8 @@ pub(crate) fn authorize_image(
         Ok((live.started, live.project_outputs.iter().cloned().collect::<Vec<_>>(), model))
     })?;
     let (path, guards) = workspace_image(root, input, started)
-        .or_else(|| if unbound_full { super::present::pin_image(app, input, &runs) } else { None })
-        .ok_or("只可查看本轮生成的工作区图片。未绑定项目时，用同一条成功命令保存到用户目录下的项目文件夹，并单独输出图片的绝对路径。")?;
+        .or_else(|| if unbound_full { super::present::pin_home_output(app, input, &runs) } else { None })
+        .ok_or("只可查看本轮生成的工作区图片。完全权限且未绑定项目时，可保存在用户主目录或其子目录，并在生成图片的同一条命令中单独输出绝对路径。")?;
     if guards.last().and_then(|f| f.metadata().ok()).is_none_or(|m| !(1..=16 * 1024 * 1024).contains(&m.len())) {
         return Err("请提供 16 MiB 以内的非空图片".into());
     }

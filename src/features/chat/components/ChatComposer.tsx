@@ -184,7 +184,7 @@ export function ChatComposer({
   const picking = useRef(false);
   const menuId = useId();
   const visibleSkills = mention == null || !onChooseMention ? [] : (mentions ?? []).filter(skill =>
-    !mention || [skill.name, skill.description, skill.label].some(text => text.toLowerCase().includes(mention)));
+    !mention || [skill.name, skill.description, skill.label, skill.guide?.group ?? ''].some(text => text.toLowerCase().includes(mention)));
   const commands = workspaceCommands.filter(item => item.id === 'workflow' ? onChooseWorkflow
     : canvas && ['permission', 'plan', 'goal'].includes(item.id) ? false
     : item.id === 'file' || item.id === 'drawer' || item.id === 'model' || onWorkspaceCommand);
@@ -311,7 +311,13 @@ export function ChatComposer({
         {visibleSkills.map((skill, index) => <button type="button" role="menuitem" id={menuId + '-' + index}
           key={skill.kind === 'dsh' ? JSON.stringify([skill.provider, skill.name]) : skill.id}
           className={index === selectedIndex ? 'is-selected' : ''} onMouseDown={event => event.preventDefault()} onClick={() => void chooseMention(index)}>
-          <Bot size={14} /><span><strong>{skill.name}</strong>{skill.description && <small>{skill.description}</small>}</span><small>{skill.label}</small>
+          <Bot size={14} />
+          <span>
+            <strong>{skill.name}</strong>
+            {skill.description && <small>{skill.description}</small>}
+            {skill.guide && <small>示例「{skill.guide.example}」</small>}
+          </span>
+          <small>{skill.label}</small>
         </button>)}
         {mentionsLoading && <small role="status">正在读取 DSH 技能…</small>}
         {!mentionsLoading && visibleSkills.length === 0 && <small role="status">没有匹配的智能体</small>}

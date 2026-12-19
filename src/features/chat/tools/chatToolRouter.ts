@@ -7,6 +7,8 @@ import { isGithubSkillTool, mayUseGithubSkillTool, validateGithubSkillTool } fro
 import { parsePrototype } from '../prototypes/prototypeSchema';
 import { assertGeometryCorrection } from '../../rhino/rhinoGeometryRecovery';
 import { assertRhinoScriptPreflight } from '../../rhino/rhinoRuntime';
+import { awaitingDraftAppend } from '../../rhino/rhinoOfficialClient';
+import { inspectRhinoRepairScript } from '../../../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
 import { assertSafePlanarRoute, SAFE_PROFILE_TOOL } from '../../rhino/rhinoSafeModeling';
 import { RhinoNativeArgumentError } from '../../rhino/rhinoArgumentRecovery';
 import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissionGate';
@@ -25,9 +27,9 @@ import { canUseHarnessLocalTools, executeHarnessLocalTool, isHarnessLocalTool, L
 import { CHAT_TASK_PLAN_TOOL, updateChatTaskPlan } from './chatTaskPlan';
 import { drawerActionPermission, isDshDrawerAction } from './dshDrawerActions';
 import { invokeDshInstalledPluginTool, isDshInstalledPluginTool, isDshPluginManagementTool, type PluginRunProposal } from './dshInstalledPlugins';
-import { READ_CHAT_ATTACHMENT, readChatAttachmentBatch } from '../attachments/chatAttachmentPages';
+import { collectChatDocumentAttachments, READ_CHAT_ATTACHMENT, readChatAttachmentBatch } from '../attachments/chatAttachmentPages';
 import { agentKnowledgeAttachmentIntent, resolveAgentKnowledgeAttachments } from '../skills/chatAgentKnowledge';
-import { CREATE_DSH_PLUGIN, checkPluginFileImport, getChatPluginDraftWorkspace, prepareChatPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
+import { CREATE_DSH_PLUGIN, checkPluginFileImport, directPluginDraftIntent, getChatPluginDraftWorkspace, prepareChatPluginDraft, validateChatPluginDraft } from './chatPluginDraft';
 import { APPLY_DRAWER_THEME } from './chatDrawerAdaptation';
 import { applyDrawerTheme, parseDrawerTheme } from '../../drawer/drawerVisualStyle';
 import { defaultAutomationTimeZone, describeAutomation, listAutomation, saveAutomation } from '../../drawer/drawerAutomation';
@@ -147,16 +149,22 @@ export const routeChatToolCall = async (input: {
       && message.toolCalls.some(call => call.toolName === name && call.status === 'completed'))) {
       throw new ToolInputIssue('本轮插件包已保存，请查看已有结果。');
     }
+    const direct = workspacePermission === 'full' && !approved;
+    const intent = direct && directPluginDraftIntent(context, draft);
+    if (direct && !intent) throw new ToolInputIssue('本次请求没有明确要求创建并保存灵感抽屉插件。请按用户原意处理，不要创建插件包。');
     const project = await getChatPluginDraftWorkspace(context.conversationId);
     if (!project) throw new Error('无法定位插件保存目录。');
-    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: true, reasons: ['plugin-draft-workspace'] };
+    const permission = { riskLevel: 'safe_write' as const, requiresConfirmation: !direct, reasons: ['plugin-draft-workspace'] };
     if (!approved) {
       await prepareChatPluginDraft(draft, project, context);
-      return { requiresApproval: true, permission, proposal: { pluginDraftRoot: project } };
+      if (!direct) return { requiresApproval: true, permission, proposal: { pluginDraftRoot: project } };
+    } else if (context.approvedPluginDraftRoot !== project) {
+      throw new ToolInputIssue('工作区已切换，请在目标工作区重新创建插件。');
     }
-    if (context.approvedPluginDraftRoot !== project) throw new ToolInputIssue('工作区已切换，请在目标工作区重新创建插件。');
+    context.signal?.throwIfAborted();
     await input.onExecuting?.();
-    return { requiresApproval: false, permission, result: await input.executor(name, draft, context) };
+    return { requiresApproval: false, permission, result: await input.executor(name, draft, direct
+      ? { ...context, workspacePermission, preparedPluginDraftRoot: project, installPluginDraft: intent === 'install' } : context) };
   }
   if (name === READ_CHAT_ATTACHMENT) {
     const { executionSource, conversationId } = input.context;
@@ -171,7 +179,7 @@ export const routeChatToolCall = async (input: {
   }
   if (isDshDrawerAction(name)) {
     if (input.context.executionSource !== 'desktop') throw new ToolInputIssue('该操作仅在抽屉或画布聊天中提供。');
-    const permission = drawerActionPermission(name, input.args, input.workspacePermission ?? 'read_only', input.context.userText, input.approvalMode);
+    const permission = drawerActionPermission(name, input.args, input.workspacePermission ?? 'read_only', input.context.userText, input.approvalMode, input.context);
     if (permission.requiresConfirmation && !input.approved) return { requiresApproval: true, permission };
     await input.onExecuting?.();
     return { requiresApproval: false, permission, result: await input.executor(name, input.args, input.context) };
@@ -267,7 +275,12 @@ export const routeChatToolCall = async (input: {
     const native = getRhinoNativeTool(name, input.context.conversationId)!;
     assertSafePlanarRoute(name, input.args, isRhinoNativeTool(SAFE_PROFILE_TOOL, input.context.conversationId), input.context.userText);
     if (name === SAFE_PROFILE_TOOL) assertGeometryCorrection(input.args, input.context.recentMessages.flatMap(message => message.id === input.context.messageId ? message.toolCalls : []).filter(call => call.status !== 'running' && call.status !== 'pending'));
-    assertRhinoScriptPreflight(name, input.args);
+    if (native.transport === 'official-mcp' && name === 'rhino_native_run_python'
+      && awaitingDraftAppend(input.context.conversationId, input.context.messageId)) {
+      // The append interpreter supplies rg and math and rejects import statements.
+      const invalid = inspectRhinoRepairScript(input.args.script);
+      if (invalid) throw new RhinoNativeArgumentError(invalid);
+    } else assertRhinoScriptPreflight(name, input.args);
     const validation = validateRhinoNativeArguments(native, input.args);
     if (!validation.valid) throw new RhinoNativeArgumentError(validation.message);
     const permission = {
@@ -323,13 +336,31 @@ export const routeChatToolCall = async (input: {
   )) {
     throw new ToolInputIssue('创建智能体需要名称、适用场景、触发关键词和技能指令');
   }
+  let executionArgs = input.args;
   if (name === 'create_agent') {
     const files = resolveAgentKnowledgeAttachments(input.args.knowledgeAttachmentIds, input.context);
     const intent = agentKnowledgeAttachmentIntent(input.context.userText);
-    if (files.length && intent === 'exclude') throw new ToolInputIssue('用户要求不保存知识库，请移除附件参数后再创建。');
-    if (files.length && input.approved !== true && intent !== 'include') {
+    if (files.length && input.workspacePermission === 'full') {
+      // Full permission removes a prompt, but does not make temporary source
+      // material part of the agent's permanent knowledge base. A generic
+      // request for "the attachments" cannot silently include older uploads.
+      const { knowledgeAttachmentIds: _temporary, ...withoutKnowledge } = input.args;
+      const { conversationId, recentMessages, userText } = input.context;
+      const uploads = recentMessages.filter(m => m.role === 'user' && m.conversationId === conversationId);
+      const latest = collectChatDocumentAttachments(uploads.slice(-1));
+      const named = collectChatDocumentAttachments(uploads).filter(f => userText.includes(f.fileName));
+      const scope = named.length ? named : /附件|文档|这(?:份|个)文件|attachments?|documents?|this file/iu.test(userText) ? latest : [];
+      const permitted = intent === 'include' ? files.filter(file => scope.some(item => item.attachmentId === file.attachmentId)) : [];
+      executionArgs = permitted.length
+        ? { ...withoutKnowledge, knowledgeAttachmentIds: permitted.map(file => file.attachmentId) } : withoutKnowledge;
+    } else if (files.length && intent === 'exclude') {
+      throw new ToolInputIssue('用户要求不保存知识库，请移除附件参数后再创建。');
+    } else if (files.length && input.approved !== true && intent !== 'include') {
       return { requiresApproval: true, proposal: { knowledgeFiles: files.map(file => file.fileName) },
         permission: { riskLevel: 'safe_write' as const, requiresConfirmation: true, reasons: ['persistent-agent-knowledge'] } };
+    }
+    if (executionArgs.activate && /(?:不要|先不|暂不|别|无需|不用).{0,6}(?:启用|切换|使用)|\b(?:do not|don't|without)\s+(?:activate|enable|use)/iu.test(input.context.userText)) {
+      executionArgs = { ...executionArgs, activate: false };
     }
   }
   if (name === 'create_workflow' && (
@@ -358,6 +389,6 @@ export const routeChatToolCall = async (input: {
     return { requiresApproval: true, permission };
   }
   await input.onExecuting?.();
-  const result = await input.executor(name, input.args, input.context);
+  const result = await input.executor(name, executionArgs, input.context);
   return { requiresApproval: false, result: compactChatToolResult(name, result), permission };
 };

@@ -59,7 +59,7 @@ function deferred<T>() {
   const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
   return { promise, resolve, reject };
 }
-type Turn = { conversationId: string; request: DshTurnRequest; events: { onmessage: (frame: unknown) => void }; native: ReturnType<typeof deferred<ChatProviderResult>> };
+type Turn = { conversationId: string; request: DshTurnRequest; initialTools?: string[]; events: { onmessage: (frame: unknown) => void }; native: ReturnType<typeof deferred<ChatProviderResult>> };
 const scope = (t: Turn) => ({ conversationId: t.conversationId, requestId: t.request.requestId });
 const providerId = (t: Turn, round: number) => round === 1 ? t.request.requestId : `${t.request.requestId}.dsh-r${round}`;
 const call = (id: string, name: string, args: Record<string, unknown>): ChatProviderToolCall => ({ id, name, arguments: JSON.stringify(args) });
@@ -326,6 +326,7 @@ beforeEach(async () => {
           return { url: 'https://example.org/doc', statusCode: 200, text: 'Fetched example content', truncated: false };
         }
         if (op === 'mcp_call') {
+          if ((args.request as { name: string }).name === 'mcp__studio__validate') return { isError: true, content: [{ type: 'text', text: 'Invalid part' }] };
           if (figmaManagerEnabled && (args.request as { name: string }).name === 'mcp__figma__whoami') return { connected: true };
           if ((args.request as { name: string }).name === 'mcp__studio__render') return {
             source: 'mcp', nativeTool: 'mcp__studio__render', imageCount: 3, transientMcpImages: [png, png, png], text: 'Three views',
@@ -454,7 +455,7 @@ beforeEach(async () => {
           }
           if (request.name === 'write') {
             const name = request.args.file_path!;
-            if (!/^[a-z0-9-]+\.(?:txt|pyw|svg)$/.test(name) || typeof request.args.content !== 'string') throw new Error('Unexpected Native write');
+            if (!/^[a-z0-9-]+\.(?:txt|pyw?|svg)$/.test(name) || typeof request.args.content !== 'string') throw new Error('Unexpected Native write');
             const path = join(directory, `${args.conversationId}-${name}`);
             let before: string | null = null;
             if (writtenFiles.has(`${args.conversationId}:${name}`)) before = await readFile(path, 'utf8');
@@ -898,6 +899,15 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('document_render')).toHaveLength(1);
   });
 
+  it('offers the native STEP edit and inspection tools when a user supplies an STP', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('帮我优化这个零件。', [{ id: 'part', type: 'file', path: 'C:/fixture/plate.STP' }]);
+    expect(JSON.stringify(turn.t.request.messages)).toContain('cadPython');
+    expect(turn.t.initialTools).toEqual(expect.arrayContaining(['inspect_cad','load_workspace_dependencies','import_attachment','run_command','present']));
+    await act(async () => { finish(turn.t, 1, '正在检查输入。'); await turn.done; });
+  });
+
   it.each(['inspect_cad','read_media'])('hands %s pixels to the model without treating observations as deliverables', async name => {
     await renderRuntime('chat'); const turn=await start('检查附件内容，不修改原文件。');
     const output=await toolReply(turn.t,1,call('native-read',name,{input:'source-reference'}));
@@ -1111,6 +1121,81 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(answer).toMatchObject({ status: 'completed', content: summary });
     expect(answer.toolCalls[0]).toMatchObject({ toolName: 'run_command', status: 'error' });
     expect(answer.toolCalls.flatMap(getGeneratedFilesFromToolCall)).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(1);
+  });
+
+  const failedBuild = () => ({ cwd: directory, kind: 'foreground', exitCode: 2, signal: null, timedOut: false, aborted: false,
+    stdout: { text: '', truncated: false }, stderr: { text: 'ModuleNotFoundError: No module named fixture', truncated: false } });
+  const buildCommand = { command: 'python build.py', description: 'Check local script' };
+
+  it('uses a full-access local failure receipt to repair a script without confirmation or blind replay', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('检查本地脚本并修复已知错误。');
+    expect(turn.t.request.tools.map(t => (t.function as {name: string}).name)).not.toContain('ask_user_question');
+    nativeCommandResult = failedBuild();
+    const failed = await toolReply(turn.t, 1, call('bad', 'run_command', buildCommand), true);
+    expect(failed).toMatchObject({ failureGuidance: { kind: 'inspect_output', diagnosis: 'python_import' } });
+    expect(await toolReply(turn.t, 2, call('early', 'finish_task', { summary: '已经完成。' }), true))
+      .toMatchObject({ kind: 'awaiting_local_repair' });
+    expect(await toolReply(turn.t, 3, call('again', 'run_command', { ...buildCommand, description: 'Try again' }), true))
+      .toMatchObject({ kind: 'same_failed_command', dispatched: false });
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    await toolReply(turn.t, 4, call('fix', 'write', txt('build.py', 'print("fixed")')));
+    nativeCommandResult = undefined;
+    await toolReply(turn.t, 5, call('check', 'run_command', buildCommand));
+    const answer = await complete(turn, 6, '已修改脚本并通过检查。');
+    expect(nativeCalls('run_command')).toHaveLength(2);
+    expect(answer.toolCalls[0].resultJson).toContain('python_import');
+    expect(hook.pendingToolApproval).toBeFalsy();
+  });
+
+  it('continues one premature plain answer in a local-only full-access repair round', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('检查本地脚本并修复错误。');
+    nativeCommandResult = failedBuild();
+    await toolReply(turn.t, 1, call('bad', 'run_command', buildCommand), true);
+    await act(async () => {
+      finish(turn.t, 2, '无法继续。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3000 });
+    });
+    const resumed = turns[1];
+    const names = resumed.request.tools.map(t => (t.function as { name: string }).name);
+    expect(names).toContain('run_command');
+    expect(names).not.toContain('generate_image');
+    expect(JSON.stringify(resumed.request.messages)).toContain('python_import');
+    expect(JSON.stringify(resumed.request.messages)).toContain('build.py');
+    nativeCommandResult = undefined;
+    await toolReply(resumed, 1, call('check', 'run_command', { ...buildCommand, command: 'python -I build.py' }));
+    await complete({ t: resumed, done: turn.done }, 2, '已验证脚本。');
+    expect(turns).toHaveLength(2);
+  });
+
+  it('does not claim success if the extra local repair round returns only prose', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('检查脚本并修复错误。');
+    nativeCommandResult = failedBuild();
+    await toolReply(turn.t, 1, call('bad', 'run_command', buildCommand), true);
+    await act(async () => {
+      finish(turn.t, 2, '修复已完成。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3000 });
+      finish(turns[1], 1, '修复已完成。');
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('还没有修复成功') });
+    expect(turns).toHaveLength(2);
+  });
+
+  it('respects an explicit stop on failure in full-access local repair', async () => {
+    nativePermission = 'full';
+    await renderRuntime('chat');
+    const turn = await start('检查本地脚本，失败就停。');
+    nativeCommandResult = failedBuild();
+    await toolReply(turn.t, 1, call('bad', 'run_command', buildCommand), true);
+    await act(async () => { finish(turn.t, 2, '检查失败。'); await turn.done; });
+    expect(turns).toHaveLength(1);
     expect(nativeCalls('run_command')).toHaveLength(1);
   });
 
@@ -1906,6 +1991,18 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const follow = await start('继续');
     expect(follow.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n')).not.toContain('每批预览');
     await act(async () => { finish(follow.t, 1, '下面解释关键帧。'); await follow.done; });
+  });
+
+  it('records MCP isError receipts and returns them to the model without replaying the tool', async () => {
+    nativePermission = 'full';
+    mcpNames = ['mcp__studio__validate'];
+    await renderRuntime('chat');
+    const turn = await start('检查当前工作件。');
+    const result = await toolReply(turn.t, 1, call('verify', mcpNames[0], {}), true);
+    expect(result).toMatchObject({ isError: true, failureGuidance: { kind: 'stop' } });
+    await act(async () => { finish(turn.t, 2, '工作件检查未通过。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].toolCalls[0].status).toBe('error');
+    expect(turns).toHaveLength(1);
   });
 
   it.each([true, false])('sends MCP pixels only to vision routes and keeps them out of stored tool output (%s)', async vision => {

@@ -1,4 +1,4 @@
-use crate::github_skills::{Github, Service, Source};
+use crate::github_skills::{auth, Github, Service, Source};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{
@@ -11,6 +11,17 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    GithubStatus,
+    GithubStart {
+        client_id: Option<String>,
+    },
+    GithubPoll {
+        session_id: String,
+    },
+    GithubCancel {
+        session_id: String,
+    },
+    GithubDisconnect,
     List,
     Inspect {
         source: Source,
@@ -77,6 +88,10 @@ pub async fn github_skills_request(
     if request_id.len() < 8 || request_id.len() > 100 {
         return Err("技能请求 ID 无效".into());
     }
+    // Cancel immediately even when all download slots are occupied.
+    if let Request::GithubCancel { session_id } = &request {
+        return auth::cancel(session_id);
+    }
     let service = app.state::<Arc<Service>>().inner().clone();
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -86,12 +101,26 @@ pub async fn github_skills_request(
         }
         requests.insert(request_id.clone(), cancel.clone());
     }
-    let session_authorized = if let Request::Install { conversation_id: Some(id), action, .. } = &request {
+    let session_authorized = if let Request::Install {
+        conversation_id: Some(id),
+        action,
+        ..
+    } = &request
+    {
         use crate::agent::desktop_harness::{desktop_harness_permission, HarnessPermission};
-        action == "install" && id.starts_with("chat-conversation-")
-            && desktop_harness_permission(window.clone(), app.clone(), app.state(), id.clone(), None)
-                .is_ok_and(|permission| permission == HarnessPermission::Full)
-    } else { false };
+        action == "install"
+            && id.starts_with("chat-conversation-")
+            && desktop_harness_permission(
+                window.clone(),
+                app.clone(),
+                app.state(),
+                id.clone(),
+                None,
+            )
+            .is_ok_and(|permission| permission == HarnessPermission::Full)
+    } else {
+        false
+    };
     let done = service.clone();
     let done_id = request_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -108,14 +137,32 @@ pub async fn github_skills_request(
         let remote = || -> Result<Github, String> {
             let progress_app = app.clone();
             let id = request_id.clone();
-            Ok(Github::new()?.with_progress(move |completed, total| {
-                let _ = progress_app.emit(
-                    "github-skills-progress",
-                    serde_json::json!({"requestId":id,"completed":completed,"total":total}),
-                );
-            }))
+            Ok(Github::new()?
+                .with_desktop_grant()
+                .with_progress(move |completed, total| {
+                    let _ = progress_app.emit(
+                        "github-skills-progress",
+                        serde_json::json!({"requestId":id,"completed":completed,"total":total}),
+                    );
+                }))
         };
         match request {
+            Request::GithubStatus => auth::status(),
+            Request::GithubStart { client_id } => {
+                let device = auth::start(client_id)?;
+                if cancel.load(Ordering::SeqCst) {
+                    if let Some(session) = device["sessionId"].as_str() {
+                        let _ = auth::cancel(session);
+                    }
+                    return Err("已取消 GitHub 连接".into());
+                }
+                // The dialog also shows a manual link if the browser cannot start.
+                let _ = open::that_detached(auth::VERIFICATION_URI);
+                Ok(device)
+            }
+            Request::GithubPoll { session_id } => auth::poll(&session_id, &cancel),
+            Request::GithubCancel { session_id } => auth::cancel(&session_id),
+            Request::GithubDisconnect => auth::disconnect(),
             Request::List => serde_json::to_value(service.store.list()?).map_err(|e| e.to_string()),
             Request::Inspect { source } => {
                 serde_json::to_value(remote()?.inspect(&service.store, source, &cancel)?)

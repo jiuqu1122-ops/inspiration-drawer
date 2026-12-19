@@ -2,11 +2,12 @@ import { isTauri } from '@tauri-apps/api/core';
 import { setDrawerChatStatusPlugin, useDrawerChatStatusPlugin, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { ThemeViewPicker } from './WorkbenchThemeViews';
 import { APP_DISPLAY_NAME } from '../../../app/appBrand';
-import { ArrowLeft, Cable, Database, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, ReceiptText, Sun, Wallet, Wifi } from 'lucide-react';
+import { ArrowLeft, Cable, Database, Github, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, ReceiptText, Sun, Wallet, Wifi } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import { WorkbenchHarnessSettings } from './WorkbenchHarnessSettings';
 import { WorkbenchPriceList } from './WorkbenchPriceList';
+import { GithubConnection } from '../../chat/components/GithubConnection';
 import { removeDrawerTheme, setDrawerVisualStyle, useDrawerVisualStyle } from '../drawerVisualStyle';
 
 export type WorkbenchTheme = 'light' | 'dark' | 'system';
@@ -29,6 +30,7 @@ const groups = [
     { id: 'design-memory', title: '设计记忆', icon: History, description: '查看和管理 Chat 可用的设计记忆。' },
   ] },
   { title: '集成', items: [
+    { id: 'github', title: 'GitHub 连接', icon: Github, description: '管理在本机检查和安装公开 GitHub 技能时使用的账号。' },
     { id: 'harness-plugins', title: 'Harness 插件', icon: Puzzle, description: '管理已安装的插件，打开插件提供的设置和授权页面。' },
     { id: 'harness-mcp', title: 'MCP 服务器', icon: Plug2, description: '管理 stdio 和 Streamable HTTP 服务器。' },
     { id: 'rhino-plugin', title: 'Rhino 插件', icon: Cable, description: `在 Rhino 中连接 ${APP_DISPLAY_NAME}。` },
@@ -125,6 +127,7 @@ export function WorkbenchSettings({ active, onChange, onClose, children }: {
           </header>
           {children}
           {active.id === 'prices' && <WorkbenchPriceList />}
+          {active.id === 'github' && <GithubConnection />}
           {active.id === 'harness-plugins' && <WorkbenchHarnessSettings key={active.id} mode="plugins" />}
           {active.id === 'harness-mcp' && <WorkbenchHarnessSettings key={active.id} mode="mcp" />}
         </div>

@@ -82,6 +82,11 @@ describe('rail menus over the native plugin window', () => {
 });
 
 describe('plugin workspace navigation', () => {
+  it('opens GitHub account settings from integrations', () => {
+    const html = renderToStaticMarkup(<WorkbenchSettings active={resolveWorkbenchSettingsSection('github')} onClose={vi.fn()} onChange={vi.fn()}>{null}</WorkbenchSettings>);
+    expect(html).toMatch(/<h3>集成<\/h3>.*?aria-current="page".*?GitHub 连接<\/button>/u);
+    expect(html).toContain('aria-label="GitHub 账号"');
+  });
   const figma = { id: 'dsh-settings:figma-mcp', title: 'DSH Figma MCP · 设置', module: 'dsh-figma-mcp' };
   const images = { id: 'images', title: '图片面板' };
 
