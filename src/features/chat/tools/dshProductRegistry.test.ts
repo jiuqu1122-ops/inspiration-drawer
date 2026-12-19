@@ -34,13 +34,15 @@ describe('DSH product tool catalog', () => {
   it('limits Forma to a scoped desktop product executor and rechecks live permission and edit revision at dispatch', async () => {
     const name = 'create_forma_model';
     for (const productProfile of ['chat', 'canvas'] as const) {
-      expect(operations(registry({ productProfile, permission: 'workspace' }).tools, name)).toEqual(['build', 'read']);
-      expect(operations(registry({ productProfile, permission: 'full', planning: true }).tools, name)).toEqual(['read']);
-      expect(operations(registry({ productProfile, executionSource: 'rhino' }).tools, name)).toBeUndefined();
-      expect(operations(registry({ productProfile, capabilities: [] }).tools, name)).toBeUndefined();
+      expect(operations(registry({ productProfile, permission: 'full' }).tools, name)).toBeUndefined();
+      expect(operations(registry({ productProfile, formaRequested: true, permission: 'workspace' }).tools, name)).toEqual(['build', 'read']);
+      expect(operations(registry({ productProfile, formaRequested: true, permission: 'full', planning: true }).tools, name)).toEqual(['read']);
+      expect(operations(registry({ productProfile, formaRequested: true, executionSource: 'rhino' }).tools, name)).toBeUndefined();
+      expect(operations(registry({ productProfile, formaRequested: true, capabilities: [] }).tools, name)).toBeUndefined();
     }
-    const context = { executionSource: 'desktop', productProfile: 'chat', conversationId: 'fixture', messageId: 'test', userText: '建模', recentMessages: [] } as const;
+    const context = { executionSource: 'desktop', productProfile: 'chat', conversationId: 'fixture', messageId: 'test', userText: '用 Forma 建模', recentMessages: [] } as const;
     const input = { name, context: { ...context, recentMessages: [] }, executor: vi.fn(), args: { operation: 'build', code: 'part = box(1,2,3)' } };
+    await expect(routeChatToolCall({ ...input, workspacePermission: 'full', context: { ...input.context, userText: '建模一个充电宝' } })).rejects.toThrow('未指定使用 Forma');
     await expect(routeChatToolCall({ ...input, workspacePermission: 'read_only' })).rejects.toThrow();
     await expect(routeChatToolCall({ ...input, workspacePermission: 'full', context: { ...input.context, executionSource: 'rhino' } })).rejects.toThrow();
     for (const extra of [{ expectedRevision: 1 }, { modelId: 'id' }, { modelId: 'id', expectedRevision: 0 }, { conversationId: 'elsewhere' }, { previewPath: 'override.png' }]) {

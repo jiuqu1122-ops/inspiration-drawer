@@ -237,6 +237,8 @@ describe('self-contained native Python imports before dispatch',()=>{
   ['angle = math.pi','math',1],
   ['pt = rg.Point3d(0,0,0)','rg',1],
   ['sc.doc.Views.Redraw()','sc',1],
+  ['import Rhino\nfrom Rhino.Geometry import *\nd=__rhino_doc__\nprint(Brep.CreateFromLoft.__doc__); print(NurbsSurface.CreateThroughPoints.__doc__)', 'Brep',4],
+  ['import Rhino.Geometry as rg\np=Point3d(0,0,0)', 'Point3d',2],
  ])('rejects missing %s import before any native request', (script,name,line)=>{
    expect(inspectRhinoScript(python,script)).toContainEqual(expect.objectContaining({code:'rhino_python_missing_import',api:name,line}));
    try{assertRhinoScriptPreflight(python,{script});throw new Error('expected rejection');}catch(error){
@@ -259,6 +261,10 @@ describe('self-contained native Python imports before dispatch',()=>{
   'System = get_dynamic_namespace()\nx=System.Guid.Empty',
   'from library import System\nx=System.Guid.Empty',
   'from library import *\nx=System.Guid.Empty',
+  'from Rhino.Geometry import Brep\nprint(Brep.CreateFromLoft.__doc__)',
+  'import Rhino.Geometry as G\nprint(G.Brep.CreateFromLoft.__doc__)',
+  'from Rhino.Geometry import (Brep, Point3d)\np=Point3d(0,0,0)',
+  'from Rhino.Geometry import *\n# Brep.JoinBreps()\nprint("Brep.CreateFromLoft")',
   'globals().update(dynamic_bindings)\nx=System.Guid.Empty',
   'from __future__ import annotations\ndef f(x: System.Guid): pass',
   'obj.System.Guid.Empty',
@@ -353,8 +359,18 @@ describe('conservative RayShoot overload coordinate preflight',()=>{
 
 
 describe('nonuniform Scale overload preflight',()=>{
+ it('uses the outer constructor for a plane with a point origin in the shaver script',()=>{
+  const pivot = 'rg.Plane(rg.Point3d(x,y,z),rg.Vector3d.XAxis,rg.Vector3d.YAxis)';
+  for (const script of [
+   'pl='+pivot+'\ns.Transform(rg.Transform.Scale(pl,rx,ry,rz))',
+   'rg.Transform.Scale('+pivot+',2,3,4)',
+   'rg.Transform.Scale(local_frame(rg.Point3d(0,0,0)),2,3,4)',
+   'rg.Transform.Scale(rg.Point3d(1,2,3).DistanceTo(p),2,3,4)',
+   'var pl = new Rhino.Geometry.Plane(new Rhino.Geometry.Point3d(0,0,0),x,y);\nRhino.Geometry.Transform.Scale(pl,2,3,4);'
+  ]) expect(inspectGeometryFragment(python,script)).toEqual([]);
+ });
  it('rejects a known point pivot with three factors before dispatch',()=>{
-  for(const pivot of ['rg.Point3d.Origin','rg.Point3d(1,2,3)','origin']){
+  for(const pivot of ['rg.Point3d.Origin','rg.Point3d(1,2,3)','origin','new Rhino.Geometry.Point3d(x,y,z)']){
    const script='origin=rg.Point3d(1,2,3)\nrg.Transform.Scale('+pivot+',2,3,4)';
    expect(inspectGeometryFragment(python,script)).toContainEqual(expect.objectContaining({code:'rhino_nonuniform_scale_requires_plane'}));
   }

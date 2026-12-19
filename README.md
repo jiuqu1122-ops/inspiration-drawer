@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **10.1.17**
+当前构建版本 **10.1.18**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.17/Inspiration.Drawer_10.1.17_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.17)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.18/Inspiration.Drawer_10.1.18_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.18)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.18 更新
+
+Rhino 建模自动加载产品设计知识，支持分层批量建模，改进脚本纠错与视图检查。Forma 仅在明确指定时启用，任务需要完全权限时会弹窗提示。[查看 10.1.18 更新说明](docs/releases/10.1.18.md)
 
 ## 10.1.17 更新
 

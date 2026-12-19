@@ -55,6 +55,49 @@ beforeAll(() => registerRhinoNativeTools(conversationId, [
 ]));
 afterAll(() => registerRhinoNativeTools(conversationId, []));
 
+describe('strictly local Rhino script corrections', () => {
+  const rejected = (script: string, overrides: object = {}) => call(python, { script }, 'error', {
+    kind: 'rhino_native_script_preflight', toolName: python, correctionTool: python,
+    scriptExecuted: false, dispatched: false, documentChanged: false, error: 'invalid API', ...overrides,
+  });
+  const changed = () => call(python, { script: 'doc.Objects.AddBrep(part)' });
+  it('offers a final changed script only after two distinct local rejections, then requires a verified write', () => {
+    const pair = [rejected('oldApi()'), rejected('otherApi()')];
+    const checked = call('rhino_native_get_context', {}, 'completed', native);
+    expect(guard([checked, ...pair], changed()).allow).toBe(true);
+    expect(getDshRhinoReceiptAdvice(turn(pair), pair[1])?.nextTools).toEqual([python]);
+    expect(final(pair).canClaimCompleted).toBe(false);
+    expect(final([...pair, written()]).canClaimCompleted).toBe(true);
+    const third = rejected('thirdApi()');
+    expect(guard([...pair, third], changed()).allow).toBe(false);
+    expect(getDshRhinoReceiptAdvice(turn([...pair, third]), third)?.nextTools).toEqual([]);
+  });
+  it('does not treat optional arguments, whitespace, comments or replaying the first script as changes', () => {
+    const first = rejected('oldApi()'), second = rejected('otherApi()');
+    const same = call(python, { script: 'oldApi( )\n# new comment', timeout: 50 });
+    expect(guard([first], same).allow).toBe(false);
+    expect(guard([first, second], same).allow).toBe(false);
+    expect(guard([first, second], call(python, { script: 'otherApi()', timeout: 50 })).allow).toBe(false);
+    expect(guard([first, rejected('oldApi( )')], changed()).allow).toBe(false);
+    expect(guard([first, second], call(python, { script: '# no code' })).allow).toBe(false);
+  });
+  it.each([
+    { kind: 'rhino_native_argument_validation' }, { kind: 'rhino_native_runtime_compatibility' },
+    { dispatched: true }, { dispatched: undefined }, { documentChanged: true }, { documentChanged: undefined },
+    { scriptExecuted: true }, { scriptExecuted: undefined }, { outcomeUnknown: true }, { cancelled: true },
+    { error: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: timeout' }, { geometryVerification: { writeFailed: true } },
+    { partialWriteEvidence: {} }, { correctionTool: read }, { reusedCompletedReceipt: true },
+  ])('keeps the existing ceiling when either receipt is not purely local: %j', override => {
+    expect(guard([rejected('oldApi()', override), rejected('otherApi()')], changed()).allow).toBe(false);
+    expect(guard([rejected('oldApi()'), rejected('otherApi()', override)], changed()).allow).toBe(false);
+  });
+  it('does not extend a chain separated by another call, or following an actual write', () => {
+    const first = rejected('oldApi()'), second = rejected('otherApi()');
+    expect(guard([first, call('rhino_native_get_context', {}, 'completed', native), second], changed()).allow).toBe(false);
+    expect(guard([written(), first, second], call(python, { script: 'buildOtherPart()' })).allow).toBe(false);
+  });
+});
+
 it.each(['帮我建一个有艺术感的杯子', '建个杯子', '做一款茶壶', 'Build an artistic cup'])(
   'requires a verified write on a new or resumed Rhino document for a direct build: %s', userText => {
     const inspection = call('rhino_native_get_context', {}, 'completed', native);
@@ -367,8 +410,8 @@ describe('official MCP reference review', () => {
     canRefine: true, officialDocumentId: 12 });
   beforeAll(() => {
     for (const targetMode of modes) registerRhinoNativeTools(options(targetMode).conversationId,
-      [python, viewport].map(name => ({ name, transport: 'official-mcp', targetMode, description: name,
-        inputSchema: {}, readOnly: name === viewport, destructive: false })));
+      [python, viewport, 'rhino_native_get_context'].map(name => ({ name, transport: 'official-mcp', targetMode, description: name,
+        inputSchema: {}, readOnly: name !== python, destructive: false })));
   });
   afterAll(() => {
     for (const mode of modes) registerRhinoNativeTools(options(mode).conversationId, []);
@@ -377,6 +420,89 @@ describe('official MCP reference review', () => {
   const built = (part: string, owned = true) => call(python, { script: part }, 'completed',
     { source: 'rhino', documentId: 12, officialMcp: true, officialTarget: { owned, documentId: 12 }, geometryVerification });
   const edit = () => call(python, { script: 'add_detail()' });
+  const target = { transport: 'official-mcp', slotId: 'one', version: '9.1', pid: 1234, processToken: '638000000000000000', port: 12345, documentId: 12, owned: true };
+  const draft = { outcome: 'completed', mode: 'draft', target, operationId: 'write:checkpoint', readback: { verified: true, objectCount: 1 } };
+  const verified = (props: object = {}) => call(python, { script: 'build()' }, 'completed', {
+    ...native, officialMcp: true, officialTarget: target, operationId: 'write', checkpoint: draft, geometryVerification, ...props,
+  });
+  const failedView = (error = 'Rhino 目标和保存路径只能由原生工作件绑定') =>
+    call(viewport, { view: 'perspective', target: {x: 0, y: 0, z: 0} }, 'error', { error });
+  const image = (props: object = {}, view = 'perspective') => call(viewport, { view }, 'completed',
+    { ...native, officialMcp: true, officialTarget: target, viewportImageCount: 1, ...props });
+  const modeling = { ...options('draft'), hasReferenceImage: false, fullAccess: true, userText: '调用犀牛9帮我建模一个充电宝，要有设计感一点' };
+  it('retains the verified draft when only an optional viewport failed, without treating context as an image', () => {
+    const failure = failedView();
+    const context = call('rhino_native_get_context', {}, 'completed', { ...native, officialMcp: true, officialTarget: target });
+    const outcome = final([context, verified(), failure, { ...context, id: 'inspect' }], modeling);
+    expect(outcome).toMatchObject({canClaimCompleted: true, reason: '', nonBlockingViewportIds: [failure.id]});
+    expect(outcome.reviewSummary).toContain('几何已写入');
+    expect(outcome.reviewSummary).toContain('共 1 个对象');
+    expect(outcome.reviewSummary).toContain('外观尚未核验');
+    expect(outcome.reviewSummary).not.toContain('已导出');
+  });
+  it('reports an in-document edit without promising a file for a live target', () => {
+    const live = verified({ officialTarget: { ...target, owned: false }, checkpoint: undefined });
+    const outcome = final([live,failedView()], { ...modeling, ...options('live'), hasReferenceImage: false });
+    expect(outcome.canClaimCompleted).toBe(true);
+    expect(outcome.reviewSummary).toContain('外观尚未核验');
+    expect(outcome.reviewSummary).not.toMatch(/草稿|保存|导出/);
+  });
+  it.each(['请提供预览图', '请截图', '输出透视图', '对照参考图验收', 'render the result', 'show me a preview'])(
+    'does not mark required visual work complete: %s', visual => {
+      const outcome = final([verified(),failedView()], { ...modeling, userText: modeling.userText + '，' + visual });
+      expect(outcome.canClaimCompleted).toBe(false);
+      expect(outcome.reason).toContain('几何已写入');
+      expect(outcome.reason).toContain('外观尚未核验');
+      expect(outcome.nonBlockingViewportIds).toBeUndefined();
+    });
+  it('keeps reference reviews mandatory even after a corrected capture', () => {
+    const flags = options('draft');
+    expect(final([verified(), failedView()], flags).reason).toContain('几何已写入');
+    expect(final([verified(), failedView(), image()], flags).canClaimCompleted).toBe(false);
+  });
+  it('requires a new image of the same target and requested view to supersede a failure', () => {
+    const flags = { ...modeling, userText: '用犀牛建模并截图，给我透视图' };
+    const failure = failedView();
+    for (const bad of [image({ viewportImageCount: 0 }), image({ reusedCompletedReceipt: true }), image({documentId: 29}),
+      image({ officialTarget: { ...target, pid: 77 } }), image({}, 'top'), image({ resultOmitted: true })]) {
+      expect(final([verified(), failure, bad], flags).canClaimCompleted).toBe(false);
+    }
+    const outcome = final([verified(), failure, image()], flags);
+    expect(outcome).toMatchObject({ canClaimCompleted: true, nonBlockingViewportIds: [failure.id] });
+    expect(outcome.reviewSummary).toBeUndefined();
+    expect(final([verified(), failure, image(), verified()], flags).canClaimCompleted).toBe(false);
+  });
+  it('never uses a stale or unverifiable write, a missing checkpoint, or a failed non-viewport tool as an optional image', () => {
+    for (const broken of [{ checkpoint: undefined }, { checkpoint: {...draft, outcome: 'unknown'} }, { reusedCompletedReceipt: true },
+      { checkpoint: {...draft, target: {...target, documentId: 721}} }, { checkpoint: {...draft, operationId: 'old:checkpoint'} },
+      { checkpoint: {...draft, readback: { verified: true, objectCount: 2 } } }, { officialTarget: { ...target, owned: false } },
+      { geometryVerification: {...geometryVerification, writeFailed: true} }]) {
+      expect(final([verified(), verified(broken), failedView()], modeling).canClaimCompleted).toBe(false);
+    }
+    expect(final([{ ...verified(), messageId: 'older' }, failedView()], modeling).canClaimCompleted).toBe(false);
+    expect(final([verified(), failedView('RHINO_NATIVE_OUTCOME_UNCONFIRMED: unknown')], modeling).canClaimCompleted).toBe(false);
+    const failedContext = call('rhino_native_get_context', {}, 'error', {error: 'get_context rejected'});
+    expect(final([verified(), failedView(), failedContext], modeling).reason).toContain('get_context rejected');
+    const changed = call('rhino_native_get_context', {}, 'completed', { ...native, officialMcp: true, officialTarget: { ...target, pid: 9 } });
+    expect(final([verified(), failedView(), changed], modeling).canClaimCompleted).toBe(false);
+    expect(final([verified(), { ...failedView(), status: 'cancelled' }], modeling).canClaimCompleted).toBe(false);
+    expect(final([verified(), failedView(), image({reusedCompletedReceipt: true})], modeling).canClaimCompleted).toBe(false);
+    expect(final([verified(), failedView('RHINO_VIEWPORT_RETRY_EXHAUSTED')], modeling).reviewSummary).toContain('外观尚未核验');
+  });
+  it('guides a single changed-argument retry and honors the transport retry budget', () => {
+    const failure = failedView();
+    const advice = getDshRhinoReceiptAdvice(turn([failure], modeling),failure);
+    expect(advice?.nextTools).toEqual([viewport]);
+    expect(advice?.instruction).toContain('不要重新建模');
+    const retry = call(viewport, {view: 'perspective'});
+    expect(guard([failure], retry, modeling).allow).toBe(true);
+    expect(guard([failure], call(viewport, JSON.parse(failure.argumentsJson)), modeling).allow).toBe(false);
+    const exhausted = failedView('RHINO_VIEWPORT_RETRY_EXHAUSTED');
+    for (const prior of [[exhausted], [failure, failedView()]]) {
+      expect(guard(prior, retry, modeling).allow).toBe(false);
+      expect(getDshRhinoReceiptAdvice(turn(prior, modeling),prior[prior.length - 1])?.nextTools).toEqual([]);
+    }
+  });
   const assess = (prior: ChatToolCall[], image: ChatToolCall, flags: Partial<DshRhinoTurn>, refine = false) => {
     const candidate = call(DSH_RHINO_VISUAL_REVIEW_TOOL, refine
       ? { status: 'needs_improvement', issues: ['Missing grip'], correctionPlan: 'Add grip' }
@@ -386,6 +512,17 @@ describe('official MCP reference review', () => {
       delivery: { conversationId: bound.conversationId, messageId, providerRound: 3, viewportRound: 2,
         viewportCallId: image.id, referenceImagesDelivered: true, viewportImagesDelivered: 1 } });
   };
+  it('accepts a different camera only after reviewing the new capture when the user did not specify a view', () => {
+    const flags = { ...options('draft'), userText: '用 Rhino 根据两张参考图建模剃须刀' };
+    const failure = failedView(), top = image({}, 'top');
+    const prior = [verified(), failure, top];
+    expect(final(prior, flags).canClaimCompleted).toBe(false);
+    const review = assess(prior, top, flags);
+    if (!review.accepted) throw Error(review.reason);
+    const checked = { ...flags, referenceReview: review.referenceReview };
+    expect(final([...prior, review.call], checked)).toMatchObject({ canClaimCompleted: true, nonBlockingViewportIds: [failure.id] });
+    expect(final([...prior, review.call], { ...checked, userText: flags.userText + '，用透视图复核' }).canClaimCompleted).toBe(false);
+  });
   it.each(modes)('reviews the actual bound document after reopening %s', mode => {
     const flags = { ...options(mode), resumedRevisionId: 'reopened' };
     expect(guard([], edit(), flags).allow).toBe(false);
@@ -519,6 +656,64 @@ describe('native GH and reference acceptance', () => {
     expect(guard([built,view],call(python,{script:'different()'}),ref).allow).toBe(false);
     expect(guard([built,view,fail],call(python,{script:'different()'}),{...ref,referenceReview:{...binding,assessmentCallId:fail.id}}).allow).toBe(true);
     expect(final([built,view,ok,written()],ref).canClaimCompleted).toBe(false);
+  });
+});
+
+describe.each(['draft', 'live'] as const)('recovering an official %s reference review', mode => {
+  const viewport = 'rhino_native_get_viewport_image';
+  const flags = { conversationId: 'review-recovery-' + mode, hasReferenceImage: true, officialDocumentId: 12 };
+  const target = { transport: 'official-mcp', slotId: 'one', version: '9.1', pid: 1234, processToken: '638000000000000000',
+    port: 12345, documentId: 12, owned: mode === 'draft' };
+  const bound = { ...native, officialTarget: target, officialMcp: true };
+  const build = () => call(python, { script: 'add_body()' }, 'completed', { ...bound, geometryVerification, operationId: 'build',
+    ...(target.owned && { checkpoint: { outcome: 'completed', mode, target, operationId: 'build:checkpoint',
+      readback: { verified: true, objectCount: 1 } } }) });
+  const capture = () => call(viewport, {}, 'completed', { ...bound, viewportImageCount: 1 });
+  beforeAll(() => registerRhinoNativeTools(flags.conversationId, [python, viewport].map(name => ({
+    name, transport: 'official-mcp', targetMode: mode, description: name, inputSchema: {}, readOnly: name === viewport, destructive: false,
+  }))));
+  afterAll(() => registerRhinoNativeTools(flags.conversationId, []));
+
+  function sequenceWithRetry(kind: 'format' | 'batch' | 'delivery') {
+    const write = build(), first = capture(), next = capture();
+    const args = { status: 'complete', issues: [] };
+    const request = call(DSH_RHINO_VISUAL_REVIEW_TOOL, kind === 'format' ? { ...args, extra: true } : args);
+    const review = (calls: ChatToolCall[], image: ChatToolCall, candidate: ChatToolCall, round: number) =>
+      acceptDshRhinoVisualReview(turn([...calls, candidate], flags), candidate, {
+        round, roundCallIds: round === 3 && kind === 'batch' ? [candidate.id, 'other'] : [candidate.id],
+        delivery: { conversationId: flags.conversationId, messageId, providerRound: round, viewportRound: round - 1,
+          viewportCallId: image.id, referenceImagesDelivered: round !== 3 || kind !== 'delivery', viewportImagesDelivered: 1 },
+      });
+    const failed = review([write, first], first, request, 3);
+    if (failed.accepted) throw Error('Expected the first review to be rejected');
+    const rejected: ChatToolCall = { ...request, status: 'error', resultJson: JSON.stringify(failed.receipt) };
+    const prior = [write, first, rejected, next];
+    const accepted = review(prior, next, call(DSH_RHINO_VISUAL_REVIEW_TOOL, args), 5);
+    if (!accepted.accepted) throw Error(accepted.reason);
+    return { write, first, rejected, next, assessment: accepted.call, checked: { ...flags, referenceReview: accepted.referenceReview } };
+  }
+
+  it.each(['format', 'batch', 'delivery'] as const)('clears a rejected %s only after a fresh image and a complete bound review', kind => {
+    const { write, first, rejected, next, assessment, checked } = sequenceWithRetry(kind);
+    const prior = [write, first, rejected, next];
+    expect(final(prior, flags).canClaimCompleted).toBe(false);
+    expect(final([...prior, assessment], checked)).toMatchObject({ canClaimCompleted: true, reason: '' });
+  });
+
+  it('keeps a stale, unrelated or incomplete retry from releasing the original rejection', () => {
+    const { write, first, rejected, next, assessment, checked } = sequenceWithRetry('format');
+    const before = [write, first, rejected];
+    const report = (props: object) => ({ ...next, resultJson: JSON.stringify({ ...bound, viewportImageCount: 1, ...props }) });
+    for (const image of [report({ officialTarget: { ...target, pid: 2222 } }), report({ documentId: 17 }),
+      report({ reusedCompletedReceipt: true }), report({ resultOmitted: true }), report({ viewportImageCount: 0 }),
+      { ...next, messageId: 'other' }]) {
+      expect(final([...before, image, assessment], checked).canClaimCompleted).toBe(false);
+    }
+    expect(final([write, next, rejected, assessment], checked).canClaimCompleted).toBe(false);
+    expect(final([...before, build(), next, assessment], checked).canClaimCompleted).toBe(false);
+    expect(final([rejected, write, next, assessment], checked).canClaimCompleted).toBe(false);
+    expect(final([...before, next, { ...verdict(write.id, ['握把偏粗']), id: assessment.id }], checked).canClaimCompleted).toBe(false);
+    expect(final([write, first, { ...rejected, toolName: python }, next, assessment], checked).canClaimCompleted).toBe(false);
   });
 });
 

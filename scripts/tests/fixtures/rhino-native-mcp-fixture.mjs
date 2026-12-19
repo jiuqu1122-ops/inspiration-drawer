@@ -46,6 +46,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   const { name, arguments: args } = frame.params;
   let kind = name;
   if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('DRAWER_RHINO_REPAIR_V1') ? 'repair' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
+  if (kind === 'snapshot' && args.script.includes('_guard_draft()') && args.script.includes('_doc.Layers.Count')) kind = 'corrected';
   await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
   if (name === 'list_slots') {
     if (config.invalidSlotList) return rpc(frame.id, raw({ blocked: true }));
@@ -66,6 +67,14 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.unconfirmedClose) return rpc(frame.id, raw({ closed: false }));
     spawned = false;
     return rpc(frame.id, raw({ closed: true }));
+  }
+  if (name === 'get_context' && config.changeDocumentAtContext) documentId++;
+  if (name === 'get_context' && config.memberFailure) return rpc(frame.id, raw({ document: {
+    objectCount: count, layerCount: count && config.addedLayer ? 8 : 7,
+  } }));
+  if (kind === 'corrected') {
+    count = 1;
+    return rpc(frame.id, scriptResult('Created body'));
   }
   if (kind === 'identity' && ++identityCount === 3) {
     if (config.failInitialBind) return rpc(frame.id, raw({ error: 'Private probe diagnostics' }));
@@ -104,6 +113,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     await writeFile(path, bytes);
     const sourceState = { pid: slot.pid, processToken, documentId: config.badCheckpointIdentity ? documentId + 1 : documentId };
     if (config.repairCase) Object.assign(sourceState, { pathPreserved: true, modifiedPreserved: true });
+    if (config.memberFailure) Object.assign(sourceState, { pathBefore: '', pathAfter: '', modifiedBefore: !!config.dirtyAfter, modifiedAfter: !!config.dirtyAfter });
     const objects = inventory().map(item => ({ ...item, closed: item.isSolid, volumeUnavailableReason: item.isSolid ? null : 'not_closed_brep' }));
     if (config.staleRepairReadback && count === 2) objects.pop();
     if (config.openRepairReadback && count === 2) objects[1].closed = false;
@@ -118,6 +128,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.dropWrite) return;
     if (config.bigWrite) return rpc(frame.id, { content: [{ type: 'text', text: 'x'.repeat(17 * 1024 * 1024) }] });
     if (config.geometryFailure) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message: 'cavity result count 0' } }) }] });
+    if (config.lookupBlock) return rpc(frame.id, { content: [{ type: 'text', text: config.lookupBlock }] });
+    if (config.memberFailure) return rpc(frame.id, raw({ error: 'Failed', message: config.memberFailure }));
     if (inspectEmpty && !config.toolError) return rpc(frame.id, scriptResult('Fixture API response'));
     return rpc(frame.id, { isError: config.toolError === true, content: [{ type: 'text', text: config.toolError ? 'Known script failure with partial geometry' : 'Native surface created' }] });
   }
