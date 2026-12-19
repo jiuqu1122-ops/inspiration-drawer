@@ -40,6 +40,9 @@ export function modelingTargets(text: string) {
 }
 
 function blocksRhinoModeling(request: string) {
+  // A request to wait can be stripped along with a declined clause below.
+  if (/脚本(?:错误|报错)/.test(request)
+    && /(?:不要|不用|别|不|禁止|勿)\s*(?:再|继续)?\s*(?:执行|运行|写入|动手|建模)\s*(?:$|[，。；,;！!\n])/.test(request)) return true;
   const { positive, declined } = modelingTargets(request);
   return declined.has('rhino') || leaveRhino.test(positive) || switchesSoftware.test(positive.replace(negatedRhinoClause, ' ')) || explanationOnly.test(request);
 }
@@ -259,7 +262,12 @@ function skillBuildText(text: string) {
   const raw = rhinoUserRequest(text);
   if (blocksRhinoModeling(raw) || questionOrExplanation.test(raw)
     || /[?？]|吗[。！\s]*$|是否|如果|假设|要多久|只读|只看|只要(?:思路|方案)|先不动|先别动|不(?:用|要|必)动手/.test(raw)) return '';
-  const request = modelingTargets(raw).positive.replace(negatedRhinoClause, ' ').trim();
+  const positive = modelingTargets(raw).positive.replace(negatedRhinoClause, ' ').trim();
+  // A standalone correction of the last failed script describes a build retry.
+  // Keep all other script mentions, including requests to deliver code, excluded.
+  const request = namesRhinoTarget(positive) && /(?:继续|接着|重新)\s*建模/.test(positive)
+    ? positive.replace(/(^|[，。；,;\n])\s*(?:请)?(?:修正|修复)(?:上次|上一轮|刚才)的?脚本(?:错误|报错)\s*(?=$|[，。；,;\n])/g, '$1')
+    : positive;
   if (nonCadModel.test(request)
     || /\b(?:blender|forma|maya|houdini|solid\s*works|fusion\s*360|sketchup|cinema\s*4d|c4d|3ds\s*max|freecad|onshape|zbrush|keyshot|figma|cadquery|openscad|autocad)\b|\.blend\b|其他软件|别的软件/i.test(request)
     || /教程|提示词|工作流|脚本|代码|步骤|计划|介绍|说明|分析|建议|思路|方法|讲解|解释|咨询|翻译|改写|润色|\b(?:tutorial|prompt|workflow|script|code|plan|explain)\b/i.test(request)
@@ -326,6 +334,18 @@ export function isRhinoGeometryOnlyRequest(text: string) {
 /** Preserve the active viewport mode unless the user specifically requests a Rendered-mode capture. */
 export const isRhinoExplicitRenderedCaptureRequest=(text:string)=>/(?:\u5207\u6362|\u6539\u6210|\u6539\u4e3a|\u8bbe\u4e3a|\u8bbe\u7f6e\u4e3a|\u4f7f\u7528|\u7528|\u6309)\s*(?:\u5230\s*)?(?:\u6e32\u67d3|\brendered\b)\s*(?:\u6a21\u5f0f|\u89c6\u56fe|\u663e\u793a\u6a21\u5f0f)|\b(?:switch|set|use)\b.{0,32}\b(?:to\s+)?rendered\s+(?:mode|viewport|display\s+mode)\b|\bcapture\b.{0,48}\b(?:in\s+)?rendered\s+(?:viewport\s+)?mode\b/i.test(rhinoUserRequest(text));
 
+// An inspection *after* an explicit build is a verification step. Do not infer
+// permission to build from an inspection of an existing model or a tutorial.
+function buildsBeforeInspection(raw: string, request: string) {
+  const inspection = /检查|查看|\b(?:inspect|check)\b/i.exec(request);
+  if (!inspection || !skillBuildText(raw)) return false;
+  const before = request.slice(0, inspection.index).trim().replace(/^(?:(?:请你?|麻烦你?|帮我|给我|为我|先|现在|直接)\s*){1,4}/, '');
+  if (!/^(?:使用|调用|用|在|通过)\s*(?:本地|本机)?\s*(?:rhino(?:ceros)?|犀牛)\s*[89]?/i.test(before)
+    || /读取|列出|查询|只(?:需|要)?看|仅(?:需|要)?看|建模(?:了|的|结果|质量|过程|效果|文件|进度)/.test(before)) return false;
+  const build = before.split(/[。；;\n]/, 1)[0].indexOf('建模');
+  return directRhinoBuild.test(before) || (build >= 0 && /[，。；,;\n后再并]/.test(before.slice(build + 2)));
+}
+
 /** Requests that need Rhino document/GH write tools, not read-only context. */
 export function isRhinoDocumentWriteRequest(text: string) {
   const raw = rhinoUserRequest(text);
@@ -333,7 +353,9 @@ export function isRhinoDocumentWriteRequest(text: string) {
   if (refinement !== undefined) return !!refinement;
   const request = raw.replace(negatedRhinoClause, ' ');
   // Preflight stays conservative; questions/analysis are not document mutations.
-  if (/(?:如何|怎么|为什么|解释|说明|教程|步骤|分析|查询|查看|读取|列出|检查|\b(?:how|why|explain|describe|list|inspect|analy[sz]e|check)\b)/i.test(request) && !/(?:直接|立即|现在|马上).{0,8}(?:执行|创建|建模|修改|删除)|\b(?:execute|apply)\b/i.test(request)) return false;
+  if (/(?:如何|怎么|为什么|解释|说明|教程|步骤|分析|查询|查看|读取|列出|检查|\b(?:how|why|explain|describe|list|inspect|analy[sz]e|check)\b)/i.test(request)
+    && !/(?:直接|立即|现在|马上).{0,8}(?:执行|创建|建模|修改|删除)|\b(?:execute|apply)\b/i.test(request)
+    && !buildsBeforeInspection(raw, request)) return false;
   if (!request) return false;
   if (directObjectBuild(request) && skillBuildText(request)) return true;
   if (!questionOrExplanation.test(request) && !nonCadModel.test(request) && directRhinoBuild.test(request)) return true;

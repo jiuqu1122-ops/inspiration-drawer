@@ -275,6 +275,95 @@ test('brackets failed scripts with identity and geometry probes, even after savi
   }
 });
 
+const emptyMemberDraft = {
+  emptyScript: true, dirtyAfter: true, repairCase: true,
+  memberFailure: "type object 'Brep' has no attribute 'CreateFromExtrusion'",
+};
+test('terminal member failure can leave layers but no geometry, then one guarded corrected script can rebuild', async t => {
+  const { api, target, calls } = await draft(t, emptyMemberDraft);
+  assert.equal((await api.catalog()).emptyRetryVersion, 1);
+  const failure = await api.call(inspection(target));
+  assert.equal(failure.emptyDraftUnchanged, undefined);
+  assert.equal(failure.emptyGeometryVerified, true);
+  assert.equal(failure.emptyGeometryLayerCount, 7);
+  assert.equal(failure.readback.objectCount, 0);
+  const input = { operationId: 'correction', target, name: 'run_python', args: { script: 'build_with_correct_api()' },
+    emptyRetry: { operationId: failure.operationId, snapshot: failure.afterSnapshot, layerCount: 7 } };
+  const corrected = await api.call(input);
+  assert.equal(corrected.emptyRetryVerified, true);
+  assert.equal(corrected.emptyGeometryLayerCount, 7);
+  assert.equal(corrected.beforeSnapshot.objectCount, 0);
+  assert.equal(corrected.afterSnapshot.objectCount, 1);
+  assert.equal(corrected.readback.objectCount, 1);
+  assert.equal((await api.call({ ...input, operationId: 'again' })).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.kind === 'corrected').length, 1);
+});
+test('a new missing name on a rebound layer-only draft can be corrected once on the same target', async t => {
+  const { api, target, calls, connect, birthProof } = await draft(t, emptyMemberDraft);
+  const previous = await api.call(inspection(target));
+  const resumed = await connect({ ...emptyMemberDraft, alreadySpawned: true, pid: target.pid, port: target.port,
+    processToken: target.processToken, dirty: true, memberFailure: "name 'Brep' is not defined" });
+  const binding = await resumed.bindTarget(target, undefined, birthProof, '1', {
+    target, snapshot: previous.afterSnapshot, modifiedLayerCount: previous.emptyGeometryLayerCount,
+  });
+  assert.equal(binding.resumedLayerCount, 7);
+  const failure = await resumed.call({ ...inspection(target), operationId: 'new-call', args: { script: 'body = Brep()' } });
+  assert.equal(failure.emptyGeometryVerified, true);
+  assert.equal(failure.emptyGeometryLayerCount, 7);
+  assert.equal(failure.emptyDraftUnchanged, undefined);
+  assert.deepEqual(failure.beforeSnapshot, failure.afterSnapshot);
+  assert.equal(failure.readback.objectCount, 0);
+  const read = await resumed.call({ operationId: 'read', target, name: 'get_context', args: {} });
+  assert.deepEqual(JSON.parse(read.result.content[0].text).payload.document, { objectCount: 0, layerCount: 7 });
+  const input = { operationId: 'correct', target, name: 'run_python',
+    args: { script: 'import Rhino.Geometry as rg\ndoc.Objects.AddBrep(rg.Brep())' },
+    emptyRetry: { operationId: failure.operationId, snapshot: failure.afterSnapshot, layerCount: 7 } };
+  const result = await resumed.call(input);
+  assert.equal(result.emptyRetryVerified, true);
+  assert.equal(result.readback.objectCount, 1);
+  assert.equal((await resumed.call({ ...input, operationId: 'twice' })).outcome, 'rejected');
+  assert.equal((await calls()).filter(c => c.kind === 'corrected').length, 1);
+});
+test('a lookup error requires a single isolated Failed envelope and a verified empty document', async t => {
+  const message = "name 'Brep' is not defined";
+  for (const flags of [
+    { lookupBlock: JSON.stringify({ payload: { stdout: message } }) },
+    { lookupBlock: '{"payload":{"error":"Failed","message":"timeout","message":"name \'Brep\' is not defined"}}' },
+    { memberFailure: message + '\ntimeout' }, { memberFailure: "name 'rg.Brep' is not defined" },
+    { memberFailure: "name '9' is not defined" }, { memberFailure: "name '" + 'a'.repeat(65) + "' is not defined" },
+    { emptyScript: false }, { badCheckpointIdentity: true }, { failCheckpoint: true },
+  ]) {
+    const { api, target } = await draft(t, { ...emptyMemberDraft, memberFailure: message, ...flags });
+    assert.equal((await api.call(inspection(target))).emptyGeometryVerified, undefined, JSON.stringify(flags));
+  }
+});
+test('an empty retry never broadens eligibility to unconfirmed or nonempty drafts', async t => {
+  for (const flags of [{ memberFailure: 'timeout' }, { missingModified: true }, { changeTolerance: true },
+    { documentPath: 'file.3dm' }, { emptyScript: false }, { failCheckpoint: true }, { badCheckpointIdentity: true }]) {
+    const { api, target } = await draft(t, { ...emptyMemberDraft, ...flags });
+    assert.equal((await api.call(inspection(target))).emptyGeometryVerified, undefined, JSON.stringify(flags));
+  }
+  const { api, target, calls } = await draft(t, { ...emptyMemberDraft, dirtyAfter: false,
+    memberFailure: "type object 'Surface' has no attribute 'Unknown2'" });
+  const failure = await api.call(inspection(target));
+  assert.equal(failure.emptyDraftUnchanged, true);
+  assert.equal(failure.emptyGeometryVerified, true);
+  const changed = await api.call({ ...inspection(target), operationId: 'changed',
+    emptyRetry: { operationId: failure.operationId, snapshot: failure.afterSnapshot, layerCount: 8 } });
+  assert.equal(changed.outcome, 'rejected');
+  assert.equal(changed.toolsNotDispatched, true);
+  assert.equal((await calls()).filter(c => c.kind === 'corrected').length, 0);
+});
+test('a corrected script changing the layer count cannot claim a verified checkpoint', async t => {
+  const { api, target } = await draft(t, { ...emptyMemberDraft, addedLayer: true });
+  const failure = await api.call(inspection(target));
+  const corrected = await api.call({ ...inspection(target), operationId: 'changed', args: { script: 'correct()' },
+    emptyRetry: { operationId: failure.operationId, snapshot: failure.afterSnapshot, layerCount: 7 } });
+  assert.equal(corrected.outcome, 'unknown');
+  assert.equal(corrected.writeBlocked, true);
+  assert.equal(corrected.emptyRetryVerified, undefined);
+});
+
 test('dirty state, missing evidence, changed units metadata, tool errors and existing files retain checkpoint checks', async t => {
   for (const flags of [{ dirty: true }, { dirtyAfter: true }, { missingModified: true }, { changeTolerance: true },
     { documentPath: 'existing.3dm' }, { toolError: true }, { existingFile: true }]) {
@@ -333,10 +422,41 @@ test('a fresh router can recheck a native-verified empty checkpoint only on its 
   }
   const bound = await fresh(binding);
   assert.equal(bound.resumedEmptyDraft, true);
+  assert.equal(bound.resumedLayerCount, undefined);
   assert.deepEqual(bound.target, target);
   assert.equal((await fresh({ action: 'identity', target, sessionKey: '1' })).outcome, 'completed');
   assert.deepEqual((await calls()).filter(c => ['user-script', 'checkpoint', 'spawn_slot'].includes(c.kind)).map(c => c.kind),
     ['spawn_slot', 'user-script', 'checkpoint']);
+});
+
+test('a restarted router resumes a modified empty draft only after rechecking the pinned geometry, layers and identity', async t => {
+  const { api, target, birthProof, connect, calls } = await draft(t, emptyMemberDraft);
+  const failure = await api.call(inspection(target));
+  const saved = { target, snapshot: failure.afterSnapshot, modifiedLayerCount: failure.emptyGeometryLayerCount };
+  assert.equal(saved.modifiedLayerCount, 7);
+  const restart = flags => connect({ alreadySpawned: true, pid: target.pid, port: target.port, processToken: target.processToken,
+    memberFailure: emptyMemberDraft.memberFailure, dirty: true, ...flags });
+  const resume = (router, proof = saved) => router.bindTarget(target, undefined, birthProof, '1', proof);
+  const fresh = await restart();
+  for (const modifiedLayerCount of [0, -1, 0.5, '7', null, true, 8]) {
+    assert.equal((await resume(fresh, { ...saved, modifiedLayerCount })).outcome, 'rejected');
+  }
+  assert.equal((await resume(fresh, { target, snapshot: saved.snapshot })).outcome, 'rejected');
+  assert.equal((await resume(fresh, { ...saved, snapshot: { ...saved.snapshot, tolerance: 0.02 } })).outcome, 'rejected');
+  for (const flags of [{ dirty: false }, { missingModified: true }, { memberFailure: false }, { count: 1 }, { documentPath: 'other.3dm' }]) {
+    assert.equal((await resume(await restart(flags))).outcome, 'rejected', JSON.stringify(flags));
+  }
+  for (const flags of [{ changeDocumentAtContext: true }, { processToken: '639000000000000001' }]) {
+    await assert.rejects(resume(await restart(flags)), { code: 'RHINO_MCP_DOCUMENT_CHANGED' });
+  }
+  const bound = await resume(fresh);
+  assert.equal(bound.resumedEmptyDraft, true);
+  assert.equal(bound.identity.documentModified, true);
+  assert.equal(bound.resumedLayerCount, 7);
+  assert.deepEqual(bound.target, target);
+  assert.equal((await resume(fresh)).outcome, 'rejected');
+  const writes = (await calls()).filter(c => ['user-script', 'checkpoint', 'spawn_slot', 'close_slot', 'corrected'].includes(c.kind));
+  assert.deepEqual(writes.map(c => c.kind), ['spawn_slot', 'user-script', 'checkpoint']);
 });
 
 test('private binding can inspect an old rejected empty checkpoint without replay or changing targets', async t => {

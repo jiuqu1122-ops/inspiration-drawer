@@ -1071,6 +1071,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await renderRuntime('chat');
     nativeCommandResult = kind === 'native-transport' ? new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: Native reply lost')
       : { cwd: directory, kind: 'foreground', exitCode: null, timedOut: kind === 'timedOut', aborted: kind === 'aborted',
+        code: 'SANDBOX_PREPARATION_FAILED',
         stdout: { text: 'partial', truncated: false }, stderr: { text: '', truncated: false } };
     const turn = await start('运行原生文档脚本。');
     const result = await toolReply(turn.t, 1, call('native-command', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
@@ -1080,6 +1081,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('run_command')).toHaveLength(1); expect(nativeCalls('write')).toHaveLength(0);
     expect(ackIds()).toEqual([turn.t.request.requestId]);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+    expect(confirmFullPermission).not.toHaveBeenCalled();
     expect(await fileNames()).toHaveLength(0);
   });
 
@@ -1213,7 +1215,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('run_command')).toHaveLength(2);
   });
 
-  it.each(['coded-exception', 'legacy-exception', 'invalid-temp', 'native-receipt'] as const)('settles Native sandbox %s failure and stops before a second provider request', async kind => {
+  it.each(['coded-exception', 'legacy-exception', 'invalid-temp', 'native-receipt'] as const)('settles Native sandbox %s failure and stops after permission refusal without another provider request', async kind => {
     await renderRuntime('chat');
     const diagnostic = 'sandbox-local: windows-acl temp directory ACL grant: Win32 5. The command did not run; check workspace and temp permissions.';
     nativeCommandResult = kind === 'native-receipt'
@@ -1236,7 +1238,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('run_command')).toHaveLength(1);
     expect(turns).toHaveLength(1);
     expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
-    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+    expect(confirmFullPermission.mock.calls[0][0]).toContain('命令没有执行');
+    expect(ackIds()).toEqual([providerId(turn.t, 1)]);
     expect(nativePermission).toBe('workspace');
     if (kind === 'coded-exception') {
       // A fresh user request after the environment is fixed is still admitted.
@@ -1249,6 +1253,60 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       expect(nativeCalls('run_command')).toHaveLength(2);
       expect(nativePermission).toBe('workspace');
     }
+  });
+
+  it('waits for the Native sandbox stop and approval, then resumes the same task without replaying successful writes', async () => {
+    const decision = deferred<boolean>();
+    confirmFullPermission.mockReturnValue(decision.promise);
+    await renderRuntime('chat');
+    const request = '编写 build.py 并执行一次，检查脚本输出。';
+    const turn = await start(request);
+    await toolReply(turn.t, 1, call('save', 'write', txt('build.py', 'print(42)')));
+    nativeCommandResult = new Error('SANDBOX_PREPARATION_FAILED: Windows ACL grant failed, command did not run');
+    await toolReply(turn.t, 2, call('blocked', 'run_command', buildCommand), true);
+    expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'blocked')).toMatchObject({ stopAfterReceipt: 'sandbox_environment', isError: true });
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    await act(async () => {
+      turn.t.native.reject(new Error('SANDBOX_ENVIRONMENT_BLOCKED: command did not run'));
+      await vi.waitFor(() => expect(confirmFullPermission).toHaveBeenCalledTimes(1), { timeout: 3_000 });
+      expect(nativePermission).toBe('workspace');
+      expect(turns).toHaveLength(1);
+      expect(nativeCalls('run_command')).toHaveLength(1);
+      nativeCommandResult = undefined;
+      decision.resolve(true);
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    const resumed = turns[1];
+    expect(nativePermission).toBe('full');
+    expect(resumed.conversationId).toBe(turn.t.conversationId);
+    expect(resumed.request.requestId).not.toBe(turn.t.request.requestId);
+    const context = JSON.stringify(resumed.request.messages);
+    expect(context).toContain(request);
+    expect(context).toContain('SANDBOX_PREPARATION_FAILED');
+    expect(context).toContain('write');
+    await toolReply(resumed, 1, call('run-once', 'run_command', buildCommand));
+    await complete({ ...turn, t: resumed }, 2, '脚本已运行。');
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(2);
+    expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2), providerId(resumed, 1), providerId(resumed, 2)]);
+    expect(persisted(turn.t.conversationId)).toHaveLength(1);
+  });
+
+  it.each(['missing-ack', 'full'] as const)('does not request Full on Native sandbox stop with %s', async kind => {
+    if (kind === 'full') nativePermission = 'full';
+    await renderRuntime('chat');
+    nativeCommandResult = new Error('SANDBOX_PREPARATION_FAILED: command did not run');
+    const turn = await start('执行脚本检查实际文件。');
+    await toolReply(turn.t, 1, call('blocked', 'run_command', buildCommand), true);
+    await act(async () => {
+      turn.t.native.reject(new Error(kind === 'full' ? 'SANDBOX_ENVIRONMENT_BLOCKED: command did not run' : 'lost host acknowledgement'));
+      await turn.done;
+    });
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    expect(turns).toHaveLength(1);
   });
 
   it('rechecks Native file permissions immediately before dispatch and never marks preflight refusal unknown', async () => {
@@ -1737,10 +1795,20 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('chat_read_attachment_page')).toHaveLength(4);
   });
 
+  it.each(['chat', 'canvas'] as const)('keeps Forma out of ordinary modeling and discovery in %s', async profile => {
+    await renderRuntime(profile);
+    const turn = await start('帮我建模一个充电宝。');
+    expect(turn.t.request.tools).not.toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'create_forma_model' }) }));
+    const discovery = await toolReply(turn.t, 1, call('find', 'search_tools', { query: 'create_forma_model' }));
+    expect(discovery).not.toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'create_forma_model' })]) });
+    await complete(turn, 2, '暂未完成。');
+    expect(argsFor('chat_forma_model')).toEqual([]);
+  });
+
   it.each(['chat', 'canvas'] as const)('builds from real image parts and revises the same local model in %s', async profile => {
     withRhinoBridge = true;
     await renderRuntime(profile);
-    const first = await start('请根据这张参考图建模，做一个法兰模型。', [{ id: 'flange-ref', type: 'image', path: 'reference.png', mimeType: 'image/png' }]);
+    const first = await start('请用 Forma 根据这张参考图建模，做一个法兰模型。', [{ id: 'flange-ref', type: 'image', path: 'reference.png', mimeType: 'image/png' }]);
     if (profile === 'chat') {
       const system = first.t.request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
       expect(system).toContain('create_forma_model');
@@ -1761,7 +1829,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const build = message.toolCalls.find(c => c.toolName === 'create_forma_model')!;
     expect(getGeneratedFilesFromToolCall(build)).toMatchObject([{ name: '法兰.glb', revision: 1 }]);
     expect(build.resultJson).not.toContain('data:image/');
-    const next = await start('把孔径加大一点。');
+    const next = await start('用 Forma 把孔径加大一点。');
     expect(next.t.conversationId).toBe(first.t.conversationId);
     expect(next.t.request.messages.some(m => typeof m.content === 'string' && m.content.includes('本对话已生成的模型') && m.content.includes(formaModelId))).toBe(true);
     const read = await toolReply(next.t, 1, call('read', 'create_forma_model', { operation: 'read', modelId: formaModelId }));
@@ -1777,7 +1845,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
 
   it('keeps the delivered GLB when its final preview cannot be observed', async () => {
     previewAvailable = false;
-    const turn = await start('建模一个法兰。');
+    const turn = await start('用 Forma 建模一个法兰。');
     const receipt = await toolReply(turn.t, 1, call('build', 'create_forma_model', { operation: 'build', code: formaSource }));
     expect(receipt).toMatchObject({ files: [expect.objectContaining({ format: 'glb' })], imageCount: 0 });
     expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('observationImages');
@@ -1787,11 +1855,11 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('reads a historical revision in read-only mode without issuing a new file or demanding a build', async () => {
-    const original = await start('请建模一个法兰。');
+    const original = await start('请用 Forma 建模一个法兰。');
     await toolReply(original.t, 1, call('create', 'create_forma_model', { operation: 'build', code: formaSource }));
     await complete(original, 2, '法兰模型已完成。');
     nativePermission = 'read_only';
-    const inspect = await start('只读，解释上次法兰的孔径。');
+    const inspect = await start('用 Forma 只读，解释上次法兰的孔径。');
     expect(await toolReply(inspect.t, 1, call('history', 'create_forma_model', { operation: 'read', modelId: formaModelId, expectedRevision: 1 })))
       .toMatchObject({ code: formaSource, revision: 1 });
     const answer = '上次已生成的法兰用了半径 0.5 的圆柱切孔，直径为 1。';
@@ -1838,7 +1906,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('lets the next model round inspect the final PNG before accepting finish_task', async () => {
-    const turn = await start('按这张参考图建模。', [{ id: 'ref', type: 'image', path: 'ref.png' }]);
+    const turn = await start('用 Forma 按这张参考图建模。', [{ id: 'ref', type: 'image', path: 'ref.png' }]);
     const build = call('create', 'create_forma_model', { operation: 'build', code: formaSource });
     const early = call('early', 'finish_task', { summary: '已核对。' });
     await act(async () => {
@@ -1863,7 +1931,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   });
 
   it('prevents fabricated delivery when a modeling turn produces only prose twice', async () => {
-    const turn = await start('帮我建模一个法兰。');
+    const turn = await start('帮我用 Forma 建模一个法兰。');
     await act(async () => { finish(turn.t, 1, '模型已完成。'); await vi.waitFor(() => expect(turns).toHaveLength(2)); });
     await act(async () => { finish(turns[1], 1, '已生成模型。'); await turn.done; });
     expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('没有收到模型构建回执') });
@@ -1872,7 +1940,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
 
   it('narrows the schema in read-only mode and rejects host identity in model arguments', async () => {
     nativePermission = 'read_only';
-    const turn = await start('只读，查看模型。');
+    const turn = await start('只读，查看 Forma 模型。');
     expect(turn.t.request.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({
       name: 'create_forma_model', parameters: expect.objectContaining({ properties: expect.objectContaining({ operation: { type: 'string', enum: ['read'] } }) }),
     }) }));
@@ -1884,7 +1952,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
 
   it('accepts a truthful finish_task explanation of a read-only build refusal', async () => {
     nativePermission = 'read_only';
-    const turn = await start('帮我建模一个法兰。');
+    const turn = await start('帮我用 Forma 建模一个法兰。');
     await toolReply(turn.t, 1, call('blocked', 'create_forma_model', { operation: 'build', code: formaSource }), true);
     const summary = '当前仅可读取本对话的模型，本轮没有生成新的 GLB。';
     expect(await toolReply(turn.t, 2, call('finish', 'finish_task', { summary }))).toEqual({ summary });

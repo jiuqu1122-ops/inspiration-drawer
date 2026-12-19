@@ -4,6 +4,7 @@ import { isRhinoBlankViewportError, isRhinoDocumentWriteRequest, isRhinoGeometry
 import { isRhinoCanvasImageRequest } from './useRhinoBridge';
 import type { ChatMessage } from '../chat/model/chatTypes';
 import { requiresRhinoContinuationWrite, resumesRhinoTask, rhinoModelingSegment } from './rhinoRequestIntent';
+import { keepsRhinoGeometryUnchanged, requestedRhinoMajor, requestsIndependentRhinoDraft, requestsRhinoModelingReference } from './rhinoRequestIntent';
 
 it.each(['用Rhino建模一个壳','继续修改这个模型','不要修改当前 Rhino 文档，在独立草稿里做','别修改当前 Rhino 文档','别使用名为“原模型”的 Rhino 文档',
   '根据图片建模\n\n[Rhino 只读上下文]\n在当前 Rhino 文档建模'])('keeps ordinary or negated requests independent: %s',text=>{
@@ -33,6 +34,49 @@ it('routes an explicit local Rhino build or reference inspection according to th
 });
 
 describe('Canvas Chat Rhino routing', () => {
+  const resumeDraft = '请调用 Rhino 9 在本会话的独立草稿里，按这两张参考图继续建模这把剃须刀。先核对草稿，保留已有图层，修正上次脚本错误。做出黄绿色弯曲手柄、黑色面板、按键、防滑纹和刀头，按部件分层命名。建好后用透视图和侧视图对照参考图检查，交付可编辑的 3DM。只用官方 Rhino MCP，不改其他文档。';
+  it('resumes a failed build without assuming a prior model already exists', () => {
+    expect(isRhinoModelingContinuation(resumeDraft)).toBe(true);
+    expect(requestsRhinoRefinement(resumeDraft)).toBe(false);
+    expect(isCanvasRhinoModelingRequest(resumeDraft, true)).toBe(true);
+    expect(headlessDeliveryIntent(resumeDraft).protectRemove).toBe(true);
+  });
+  it.each([
+    resumeDraft,
+    '请用 Rhino 9 在独立草稿里按两张参考图建模这把黄绿色剃须刀。保留弯曲的手柄轮廓、黑色面板、按键、防滑纹和刀头结构，按部件分层命名。建好后用透视图和侧视图对照参考图检查，必要时修正，交付可编辑的 3DM 文件。不要改动已经打开的其他文档。',
+    '请调用犀牛9按这两张参考图帮我建模一把剃须刀，使用独立草稿，按部件分层，核对透视图和侧视图并交付3DM。',
+    '请用犀牛9按两张参考图建模一把剃须刀，再检查刀头轮廓。使用独立草稿。',
+  ])('keeps an explicit draft build with a subsequent inspection on the native route: %s', text => {
+    expect(isCanvasRhinoModelingRequest(text)).toBe(true);
+    expect(isRhinoDocumentWriteRequest(text)).toBe(true);
+    expect(isSelectedRhinoBuildRequest(text)).toBe(true);
+    expect(requestsRhinoModelingReference(text)).toBe(true);
+    expect(requestedRhinoMajor(text)).toBe(9);
+    expect(requestsIndependentRhinoDraft(text)).toBe(true);
+    expect(selectsOpenRhinoDocument(text)).toBe(false);
+    expect(requestsRhinoReferenceInspection(text)).toBe(false);
+    expect(keepsRhinoGeometryUnchanged(text)).toBe(false);
+    expect(isRhinoCanvasImageRequest(text, 2)).toBe(false);
+  });
+  it.each([
+    '请用 Rhino 9 只检查现有模型，修正上次脚本错误，不要继续建模。',
+    '请调用 Rhino 9 继续建模这把剃须刀，修正上次脚本错误。先别执行，先检查外观。',
+    '请调用 Rhino 9 继续建模这把剃须刀，修正上次脚本错误。只写脚本，先别执行。建好后检查外观。',
+    '请用 Rhino 9 继续建模这把剃须刀，修正上次脚本错误的示例，检查代码。',
+    '不用犀牛，按两张参考图建模剃须刀，建好后检查外形。',
+    '用 Rhino 9 只检查这两张参考图和现有模型，不要建模。',
+    '请用 Rhino 9 对照参考图检查建模结果。',
+    '这是 Rhino 9 的建模结果，帮我检查外形。',
+    '我刚用 Rhino 9 建模了一把剃须刀，帮我检查外形。',
+    '用犀牛9建模的剃须刀，帮我对照参考图检查轮廓。',
+    '如何用 Rhino 9 按两张参考图建模剃须刀，建好后检查外形？',
+    '请写一段用 Rhino 9 建模剃须刀并检查外形的提示词。',
+    '只读检查外形。\n\n[Rhino 只读上下文]\n请用 Rhino 9 建模剃须刀，建好后检查轮廓。',
+  ])('does not infer a native build from inspection, declined engines or discussion: %s', text => {
+    expect(isCanvasRhinoModelingRequest(text)).toBe(false);
+    expect(isRhinoDocumentWriteRequest(text)).toBe(false);
+    expect(isSelectedRhinoBuildRequest(text)).toBe(false);
+  });
   it.each(['帮我建一个有艺术感的杯子', '按图帮我建个杯子', '帮我按参考图做个杯子', '请做一把椅子', 'Build an artistic cup'])('uses shorthand only with a selected Rhino skill: %s', text => {
     expect(isSelectedRhinoBuildRequest(text)).toBe(true);
     expect(isRhinoDocumentWriteRequest(text)).toBe(true);

@@ -213,21 +213,23 @@ export const ChatView = memo(function ChatView({
     return () => { current = false; };
   }, [visible, runtime.activeConversationId]);
   useEffect(() => {
-    if (!visible || !sessionId || !inWorkbench) return;
+    if (!visible || !sessionId || !useWorkbenchStyle) return;
     let current = true;
     void getWorkspacePermission(sessionId).then(value => {
       if (current) setPermissionSelection({ id: sessionId, value });
     }).catch(error => { if (current) setWorkspaceError(String(error)); });
     const syncPermission = (event: Event) => {
       const detail = (event as CustomEvent<{ id: string; value: WorkspacePermission }>).detail;
-      if (detail?.id === sessionId) setPermissionSelection(detail);
+      if (detail?.id !== sessionId) return;
+      current = false; // An earlier permission read must not overwrite the confirmed switch.
+      setPermissionSelection(detail);
     };
     window.addEventListener(workspacePermissionChanged, syncPermission);
     return () => {
       current = false;
       window.removeEventListener(workspacePermissionChanged, syncPermission);
     };
-  }, [visible, sessionId, inWorkbench]);
+  }, [visible, sessionId, useWorkbenchStyle]);
   const projectPath = workspace?.id === runtime.activeConversationId ? workspace.path : '';
   const onWorkspaceScope = workbench?.onWorkspaceScope;
   useEffect(() => {
@@ -1493,7 +1495,13 @@ export const ChatView = memo(function ChatView({
           {composerPluginActions.length > 0 && <div className="chat-native-plugin-actions" aria-label="输入区插件操作">
             {composerPluginActions.map(action => <button type="button" key={action.id} title={action.plugin} onClick={action.run}>{action.label}</button>)}
           </div>}
-          {permissionCard?.conversationId === sessionId && <section className="chat-approval" aria-label="会话权限确认">
+          {permissionCard?.conversationId === sessionId && <section className="chat-approval chat-permission-popover"
+            role="dialog" aria-label="会话权限确认" aria-live="polite"
+            onKeyDown={event => {
+              if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+              event.stopPropagation();
+              permissionCard.resolve(false);
+            }}>
             <div className="chat-prompt__header">
               <span><KeyRound size={14} aria-hidden="true" />会话权限</span>
               <button type="button" className="chat-prompt__close" aria-label="关闭并取消"
@@ -1514,7 +1522,7 @@ export const ChatView = memo(function ChatView({
             canvas={inCanvas}
             workbenchWelcome={Boolean(welcome)}
             workspaceContext={welcome && workspaceControls}
-            permissionControl={inWorkbench && <ChatPermissionPicker permission={permission} planning={preferences.planning} disabled={runtime.loading}
+            permissionControl={useWorkbenchStyle && <ChatPermissionPicker permission={permission} planning={preferences.planning} disabled={runtime.loading}
               open={permissionOpen} onOpen={setPermissionOpen} onChange={value => void choosePermission(value)} />}
             onWorkspaceCommand={useWorkbenchStyle ? command => void runWorkspaceCommand(command) : undefined}
             mentions={mentions}

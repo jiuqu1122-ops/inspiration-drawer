@@ -262,7 +262,7 @@ mod host {
                 if let Some(call) = call.filter(|c| c["action"] == "call" && c["operationId"] == id) {
                     event["tool"] = call["name"].clone();
                     if call["name"] == "run_python" {
-                        event["repair"] = json!(call.get("repair").is_some());
+                        event["repair"] = json!(call.get("repair").is_some() || call.get("emptyRetry").is_some());
                         if let Some(script) = call["args"]["script"].as_str() {
                             event["scriptHash"] = json!(hash(script.trim()));
                         }
@@ -520,6 +520,39 @@ mod host {
                     | "import_doc"
                     | "import_file"
             )
+    }
+    fn checked_call_arguments<'a>(
+        name: &str,
+        args: &'a Value,
+    ) -> Result<&'a serde_json::Map<String, Value>, String> {
+        let object = args.as_object().ok_or("Rhino 工具参数必须是对象")?;
+        let camera = matches!(name, "get_viewport_image" | "set_camera");
+        if blocked_tool(name)
+            || object.keys().any(|key| match key.as_str() {
+                "slot" | "slotId" | "slot_id" | "pid" | "port" | "documentId" | "processToken"
+                | "routerPath" | "home" | "workingDirectory" | "originSpawn" | "recoverEmptyDraft"
+                | "repair" | "repairOf" | "emptyRetry" | "emptyRetryOf" => true,
+                "target" => !camera,
+                "path" | "filePath" | "savePath" | "outputPath" => camera,
+                _ => false,
+            })
+        {
+            return Err("Rhino 目标和保存路径只能由原生工作件绑定".into());
+        }
+        // RhinoAI calls the camera look-at point args.target. The outer dispatch
+        // target always comes from the native scope, never from tool arguments.
+        if let Some(point) = object.get("target") {
+            let valid = point.as_object().is_some_and(|xyz| {
+                xyz.len() == 3
+                    && ["x", "y", "z"].iter().all(|axis| {
+                        xyz.get(*axis).and_then(Value::as_f64).is_some_and(f64::is_finite)
+                    })
+            });
+            if !valid {
+                return Err("RHINO_INVALID_CAMERA_TARGET: 相机注视点 target 只能包含 x、y、z 三个有限数值。请修正坐标或省略 target，操作未发送。".into());
+            }
+        }
+        Ok(object)
     }
     fn tools(reply: &Value) -> Result<Vec<Value>, String> {
         Ok(reply["tools"]
@@ -1041,8 +1074,8 @@ mod host {
             || saved["resultOmitted"] == true || cp["outcome"] != "completed" || cp["checkpointFailed"] == true
             || cp["operationId"] != format!("{id}:checkpoint") || cp["target"] != *target
             || source["pid"] != target["pid"] || source["processToken"] != target["processToken"]
-            || source["documentId"] != target["documentId"] || source["modifiedBefore"] != false
-            || source["modifiedAfter"] != false || source["pathBefore"] != "" || source["pathAfter"] != ""
+            || source["documentId"] != target["documentId"] || !source["modifiedBefore"].is_boolean()
+            || source["modifiedAfter"] != source["modifiedBefore"] || source["pathBefore"] != "" || source["pathAfter"] != ""
             || cp["files"] != saved["files"] || cp["readback"] != *read || read["objectCount"] != 0
             || !read["objects"].as_array().is_some_and(Vec::is_empty) || read["units"] != snapshot["units"]
             || *snapshot != saved["afterSnapshot"] || snapshot["documentId"] != target["documentId"]
@@ -1051,9 +1084,22 @@ mod host {
         {
             return None;
         }
+        let mut draft = json!({"target":spawn["target"],"snapshot":snapshot});
+        if source["modifiedBefore"] == true {
+            // Reconnect only. This does not authorize a replay or manufacture a
+            // retry receipt for a failure recorded by a previous app version.
+            if saved["mode"] != "draft" || cp["mode"] != "draft" || source["modifiedPreserved"] != true
+                || source["pathPreserved"] != true || !cp["error"].is_null() || !saved["error"].is_null()
+                || saved["reusedCompletedReceipt"] == true || cp["resultOmitted"] == true || read["verified"] != true
+                || !terminal_script_failure(&saved["result"], true)
+            {
+                return None;
+            }
+            let (_, layers) = checked_failure_history(store, target, &id, None, true)?;
+            draft["modifiedLayerCount"] = json!(layers?);
+        }
         let file = verify_checkpoint(directory, &saved).ok()?;
-        Some((json!({"action":"bindTarget","target":target,"originSpawn":birth,
-            "savedEmptyDraft":{"target":spawn["target"],"snapshot":snapshot}}), file))
+        Some((json!({"action":"bindTarget","target":target,"originSpawn":birth,"savedEmptyDraft":draft}), file))
     }
 
     fn repair_available(catalog: &Value, scope: &Scope, permission: HarnessPermission) -> bool {
@@ -1062,17 +1108,28 @@ mod host {
             && catalog["tools"].as_array().is_some_and(|ts| ts.iter().any(|t| t["name"] == "run_python"))
     }
 
-    fn call_digest(name: &str, args: &Value, target: &Value, repair_of: Option<&str>) -> Result<String, String> {
+    fn call_digest(name: &str, args: &Value, target: &Value, repair_of: Option<&str>, empty_retry: bool) -> Result<String, String> {
         let mut key = json!({"name":name,"args":args,"target":target});
         if let Some(id) = repair_of {
-            key["repairOf"] = json!(id);
+            key[if empty_retry { "emptyRetryOf" } else { "repairOf" }] = json!(id);
         }
         Ok(hash(serde_json::to_vec(&key).map_err(|e| e.to_string())?))
     }
 
-    fn verified_repair_reply(reply: &Value, id: &str, target: &Value) -> bool {
+    fn verified_repair_reply(reply: &Value, id: &str, target: &Value, empty_retry: bool) -> bool {
         let cp = &reply["checkpoint"];
-        reply["repairVerified"] == true && reply["target"] == *target && reply["mode"] == "draft"
+        let verified = if empty_retry {
+            let before = &reply["beforeSnapshot"];
+            let after = &reply["afterSnapshot"];
+            reply["emptyRetryVerified"] == true && before["objectCount"] == 0 && before["objects"] == json!([])
+                && before["documentId"] == target["documentId"] && after["documentId"] == target["documentId"]
+                && before["units"] == after["units"] && before["tolerance"] == after["tolerance"]
+                && after["objectCount"].as_u64().is_some_and(|count| count > 0)
+                && after["objectCount"] == cp["readback"]["objectCount"]
+        } else {
+            reply["repairVerified"] == true
+        };
+        verified && reply["target"] == *target && reply["mode"] == "draft"
             && reply["operationId"] == id && reply["toolOutcome"] == "completed" && reply["outcome"] == "completed"
             && reply["error"].is_null() && reply["resultOmitted"] != true && reply["result"]["isError"] != true
             && reply["result"]["content"].is_array() && cp["operationId"] == format!("{id}:checkpoint")
@@ -1083,9 +1140,9 @@ mod host {
 
     // The official router also reports a specific constructor failure without
     // isError. Only the exact isolated envelope qualifies, never script stdout.
-    fn terminal_script_failure(result: &Value) -> bool {
+    fn terminal_script_failure(result: &Value, empty_retry: bool) -> bool {
         if result["isError"] == true {
-            return result["content"].is_array();
+            return !empty_retry && result["content"].is_array();
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -1101,12 +1158,22 @@ mod host {
             // here has two objects and fixed scalar values, never arrays.
             && block["text"].as_str().filter(|s| s.len() <= 1024 && !s.contains('['))
                 .and_then(|s| serde_json::from_str::<Envelope>(s).ok()).is_some_and(|e| {
-                    e.payload.error == "Failed" && e.payload.message ==
-                        "Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)"
+                    if e.payload.error != "Failed" { return false; }
+                    if !empty_retry {
+                        return e.payload.message == "Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)";
+                    }
+                    let ident = |s: &str| (1..=64).contains(&s.len())
+                        && s.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit());
+                    if let Some(name) = e.payload.message.strip_prefix("name '").and_then(|s| s.strip_suffix("' is not defined")) {
+                        return ident(name);
+                    }
+                    e.payload.message.strip_prefix("type object '").and_then(|s| s.strip_suffix('\''))
+                        .and_then(|s| s.split_once("' has no attribute '"))
+                        .is_some_and(|(kind, member)| ident(kind) && ident(member))
                 })
     }
 
-    fn repair_snapshot<'a>(saved: &'a Value, target: &Value, id: &str) -> Option<&'a Value> {
+    fn repair_snapshot<'a>(saved: &'a Value, target: &Value, id: &str, empty_retry: bool) -> Option<&'a Value> {
         let before = &saved["beforeSnapshot"];
         let after = &saved["afterSnapshot"];
         let cp = &saved["checkpoint"];
@@ -1118,14 +1185,14 @@ mod host {
             || saved["outcome"] != "completed" || saved["toolOutcome"] != "completed"
             || !saved["error"].is_null() || saved["writeBlocked"] == true || saved["inspectionFailed"] == true
             || saved["resultOmitted"] == true || saved["reusedCompletedReceipt"] == true
-            || saved["emptyDraftUnchanged"] == true || saved["repairVerified"] == true
-            || !terminal_script_failure(&saved["result"])
+            || !empty_retry && saved["emptyDraftUnchanged"] == true || saved["repairVerified"] == true || saved["emptyRetryVerified"] == true
+            || !terminal_script_failure(&saved["result"], empty_retry)
             || [before, after].iter().any(|s| s["version"] != 1 || s["documentId"] != target["documentId"]
                 || s["readOnly"] != true || s["documentChanged"] != false)
             || before["objectCount"] != 0 || !before["objects"].as_array()?.is_empty()
             || !valid_id(after["units"].as_str()?) || before["units"] != after["units"]
             || after["tolerance"].as_f64()? <= 0.0 || before["tolerance"] != after["tolerance"]
-            || !(1..=100).contains(&objects.len()) || after["objectCount"] != objects.len()
+            || after["objectCount"] != objects.len()
             || cp["outcome"] != "completed" || cp["mode"] != "draft" || cp["checkpointFailed"] == true
             || !cp["error"].is_null() || cp["resultOmitted"] == true || cp["target"] != *target
             || cp["operationId"] != format!("{id}:checkpoint") || cp["files"] != saved["files"]
@@ -1138,6 +1205,14 @@ mod host {
         {
             return None;
         }
+        // This only proves an empty geometry inventory. The failed command
+        // may have created layers, setting the document's modified flag.
+        if empty_retry {
+            return (saved["emptyGeometryVerified"] == true && before == after && objects.is_empty()
+                && saved["emptyGeometryLayerCount"].as_u64().is_some_and(|n| n > 0 && n <= u32::MAX as u64))
+                .then_some(after);
+        }
+        if !(1..=100).contains(&objects.len()) { return None; }
         let mut ids = std::collections::HashSet::new();
         let point = |v: &Value| v.as_array().is_some_and(|xyz| xyz.len() == 3 && xyz.iter().all(Value::is_number));
         for item in objects {
@@ -1160,7 +1235,7 @@ mod host {
         Some(after)
     }
 
-    fn repair_read(tool: &str, saved: &Value, snapshot: &Value) -> bool {
+    fn repair_read(tool: &str, saved: &Value, snapshot: &Value, layers: &mut Option<u64>) -> bool {
         let result = &saved["result"];
         let failed = |v: &Value| !v["error"].is_null() || v["isError"] == true;
         if !matches!(tool, "get_context" | "get_selection" | "list_objects" | "get_viewport_image")
@@ -1183,6 +1258,7 @@ mod host {
             let Some(body) = block["text"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok())
                 else { return false };
             let doc = &body["payload"]["document"];
+            if tool == "get_context" { *layers = doc["layerCount"].as_u64(); }
             (body.is_object() || body.is_array()) && !failed(&body) && !failed(&body["payload"])
                 && !failed(&body["structuredContent"]) && !failed(doc)
                 && (tool != "get_context" || doc["objectCount"] == snapshot["objectCount"]
@@ -1190,22 +1266,20 @@ mod host {
         })
     }
 
-    // Read the native dispatch record and its terminal receipt under BOTH locks.
-    // A second attempt, even a rejected one, counts as a later non-read operation.
-    fn repair_evidence(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease,
-        original: &str, script: &str) -> Option<Value> {
-        settled_draft(scope, store, lease)?;
-        let target = scope.target.as_ref()?;
-        let id = format!("call-{}", hash(original));
+    // Verify the journal under both locks. A new write must have a different
+    // script. Rebinding (no script) only restores a read-verified connection.
+    fn checked_failure_history(store: &Store, target: &Value, id: &str, script: Option<&str>,
+        empty_retry: bool) -> Option<(Value, Option<u64>)> {
         let mut query = store.db.prepare(
             "SELECT o.id,o.digest,o.receipt,
               (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq LIMIT 1),
               (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq DESC LIMIT 1)
              FROM operations o WHERE o.rowid >= (SELECT rowid FROM operations WHERE id=?1)
              ORDER BY o.rowid").ok()?;
-        let mut rows = query.query([&id]).ok()?;
+        let mut rows = query.query([id]).ok()?;
         let mut failed: Option<Value> = None;
         let mut inspected = false;
+        let mut observed_layers = None;
         while let Some(row) = rows.next().ok()? {
             let operation: String = row.get(0).ok()?;
             let digest: String = row.get(1).ok()?;
@@ -1221,25 +1295,47 @@ mod host {
             }
             if operation != id {
                 let tool = first["tool"].as_str()?;
-                if !repair_read(tool, &saved, &failed.as_ref()?["afterSnapshot"]) {
+                let failure = failed.as_ref()?;
+                let mut layers = None;
+                if !repair_read(tool, &saved, &failure["afterSnapshot"], &mut layers) {
                     return None;
+                }
+                if empty_retry && tool == "get_context" {
+                    let count = layers?;
+                    if !(1..=u32::MAX as u64).contains(&count) || observed_layers.is_some_and(|n| n != count)
+                        || (script.is_some() || failure.get("emptyGeometryLayerCount").is_some())
+                            && failure["emptyGeometryLayerCount"] != count
+                    {
+                        return None;
+                    }
+                    observed_layers = Some(count);
                 }
                 inspected |= tool == "get_context";
                 continue;
             }
             let previous = first["scriptHash"].as_str()?;
             if first["tool"] != "run_python" || first["repair"] != false || previous.len() != 64
-                || previous == hash("") || previous == hash(script.trim()) || script.trim().is_empty()
+                || previous == hash("") || script.is_some_and(|s| previous == hash(s.trim()) || s.trim().is_empty())
             {
                 return None;
             }
             failed = Some(saved);
         }
-        let failed = failed.filter(|_| inspected)?;
-        let snapshot = repair_snapshot(&failed, target, &id)?;
+        Some((failed.filter(|_| inspected)?, observed_layers))
+    }
+
+    fn repair_evidence(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease,
+        original: &str, script: &str, empty_retry: bool) -> Option<Value> {
+        settled_draft(scope, store, lease)?;
+        let target = scope.target.as_ref()?;
+        let id = format!("call-{}", hash(original));
+        let (failed, _) = checked_failure_history(store, target, &id, Some(script), empty_retry)?;
+        let snapshot = repair_snapshot(&failed, target, &id, empty_retry)?;
         // Release the read handle before the adapter replaces working.3dm.
         drop(verify_checkpoint(directory, &failed).ok()?);
-        Some(json!({"operationId":id,"snapshot":snapshot}))
+        let mut evidence = json!({"operationId":id,"snapshot":snapshot});
+        if empty_retry { evidence["layerCount"] = failed["emptyGeometryLayerCount"].clone(); }
+        Some(evidence)
     }
 
     fn finish_export(
@@ -1520,9 +1616,12 @@ mod host {
                     && bound["error"]["code"] == "RHINO_MCP_OWNERSHIP_UNPROVEN"
                 {
                     if let Some((resume, _file)) = saved_empty_binding(&directory, &scope, &store, &lease) {
+                        let expected_layers = resume["savedEmptyDraft"]["modifiedLayerCount"].as_u64();
                         bound = send(&app, &runtime, &scope, resume).await?;
                         if bound["resumedEmptyDraft"] != true || bound["identity"]["objectCount"] != 0
-                            || bound["identity"]["documentModified"] != false || bound["identity"]["documentPath"] != ""
+                            || bound["identity"]["documentModified"] != expected_layers.is_some()
+                            || bound["resumedLayerCount"].as_u64() != expected_layers
+                            || bound["identity"]["documentPath"] != ""
                             || bound.get("birthProof") != scope.origin_spawn.as_ref()
                         {
                             return Err(prepare_failure(true, &bound));
@@ -1642,11 +1741,33 @@ mod host {
             }
             let catalog = send(&app, &runtime, &scope, json!({"action":"catalog"})).await?;
             let view = catalog_view(&catalog, permission)?;
-            drop(prepare_lease);
             let mut prepared = json!({"accountId":account,"mode":scope.mode,"target":scope.target,"tools":view["tools"],"disabledTools":view["disabledTools"],"requiresFullPermission":view["requiresFullPermission"],"context":{"identity":reply["identity"],"rawContext":context["result"]},"hasExistingRevision":scope.has_checkpoint,"legacyReadOnly":false});
             if repair_available(&catalog, &scope, permission) {
                 prepared["partialRepairVersion"] = json!(1);
+                if catalog["emptyRetryVersion"] == 1 {
+                    prepared["emptyRetryVersion"] = json!(1);
+                    // A previous checkpoint can contain only layers. Reconfirm
+                    // the saved inventory and this admission's live context under
+                    // the original lease. This never authorizes a historical retry.
+                    if request["useExistingWorkspace"] == true && scope.has_checkpoint
+                        && reply["identity"]["objectCount"] == 0 && reply["identity"]["documentModified"] == true
+                        && reply["identity"]["documentPath"] == "" && context["target"] == reply["target"]
+                    {
+                        if let Some((binding, _file)) = prepare_lease.as_ref()
+                            .and_then(|lease| saved_empty_binding(&directory, &scope, &store, lease))
+                        {
+                            let saved = &binding["savedEmptyDraft"];
+                            let mut layers = None;
+                            if repair_read("get_context", &context, &saved["snapshot"], &mut layers)
+                                && layers.is_some() && layers == saved["modifiedLayerCount"].as_u64()
+                            {
+                                prepared["emptyRetryLayerCount"] = saved["modifiedLayerCount"].clone();
+                            }
+                        }
+                    }
+                }
             }
+            drop(prepare_lease);
             return Ok(prepared);
         }
         if action == "catalog" {
@@ -1663,7 +1784,7 @@ mod host {
             .ok_or("请先创建并绑定官方 Rhino 工作件")?;
         target_valid(&target, None, &scope.mode, scope.major)?;
         if action == "call" {
-            require_keys(&request, &["action", "callId", "name", "args", "repairOf"])?;
+            require_keys(&request, &["action", "callId", "name", "args", "repairOf", "emptyRetryOf"])?;
             if permission == HarnessPermission::ReadOnly && !diagnostic {
                 return Err("只读权限不执行 Rhino 模型工具".into());
             }
@@ -1672,17 +1793,7 @@ mod host {
                 .filter(|name| valid_id(name))
                 .ok_or("Rhino 工具名称无效")?;
             let args = &request["args"];
-            let object = args.as_object().ok_or("Rhino 工具参数必须是对象")?;
-            if blocked_tool(name)
-                || object.keys().any(|key| {
-                    matches!(
-                        key.as_str(),
-                        "slot" | "slotId" | "slot_id" | "target" | "pid" | "port" | "documentId"
-                    )
-                })
-            {
-                return Err("Rhino 目标和保存路径只能由原生工作件绑定".into());
-            }
+            let object = checked_call_arguments(name, args)?;
             if !safe_read(name) && !ordinary_modeling(name) && permission != HarnessPermission::Full
             {
                 return Err("此官方 Rhino 工具可运行代码或外部操作，需要完全权限".into());
@@ -1696,20 +1807,25 @@ mod host {
                 .filter(|id| valid_id(id))
                 .ok_or("缺少 Rhino 调用 ID")?;
             let id = format!("call-{}", hash(call_id));
-            let repair_of = request.get("repairOf").map(|value| {
+            let empty_retry = request.get("emptyRetryOf").is_some();
+            if empty_retry && (request.get("repairOf").is_some() || catalog["emptyRetryVersion"] != 1) {
+                return Err(REPAIR_REJECTED.into());
+            }
+            let repair_of = request.get(if empty_retry { "emptyRetryOf" } else { "repairOf" }).map(|value| {
                 value.as_str().filter(|source| valid_id(source) && *source != call_id
                     && name == "run_python" && repair_available(&catalog, &scope, permission)
                     && object.len() == 1 && args["script"].is_string()).ok_or(REPAIR_REJECTED)
             }).transpose()?;
-            let digest = call_digest(name, args, &target, repair_of)?;
+            let digest = call_digest(name, args, &target, repair_of, empty_retry)?;
             if let Some(receipt) = store.receipt(&id, &digest)? {
                 return Ok(receipt);
             }
             let mut target_lease = TargetLease::open(&app, &target, &scope, &store, diagnostic)?;
             let mut dispatch = json!({"action":"call","operationId":id,"target":target,"name":name,"args":args});
             if let Some(source) = repair_of {
-                dispatch["repair"] = repair_evidence(&directory, &scope, &store, &target_lease,
-                    source, args["script"].as_str().ok_or(REPAIR_REJECTED)?).ok_or(REPAIR_REJECTED)?;
+                dispatch[if empty_retry { "emptyRetry" } else { "repair" }] =
+                    repair_evidence(&directory, &scope, &store, &target_lease,
+                        source, args["script"].as_str().ok_or(REPAIR_REJECTED)?, empty_retry).ok_or(REPAIR_REJECTED)?;
             }
             if geometry_read(name) {
                 store.save_event(&scope, Some((&id, &digest, None)), Some(&dispatch))?;
@@ -1733,7 +1849,7 @@ mod host {
             .await?;
             if reply["outcome"] == "completed"
                 && (reply["writeBlocked"] == true || reply["inspectionFailed"] == true
-                    || repair_of.is_some() && !verified_repair_reply(&reply, &id, &target))
+                    || repair_of.is_some() && !verified_repair_reply(&reply, &id, &target, empty_retry))
             {
                 let mut unknown = reply.clone();
                 unknown["adapterOutcome"] = json!("completed");
@@ -1893,7 +2009,8 @@ mod host {
             catalog["partialRepairVersion"] = Value::Null;
             assert!(!repair_available(&catalog, &scope(), HarnessPermission::Full));
             let args = json!({"script":"add()"});
-            let digest = |source| call_digest("run_python", &args, &target(), source).unwrap();
+            let digest = |source| call_digest("run_python", &args, &target(), source, false).unwrap();
+            assert_ne!(digest(Some("first")), call_digest("run_python", &args, &target(), Some("first"), true).unwrap());
             let original = hash(serde_json::to_vec(&json!({"name":"run_python","args":args,"target":target()})).unwrap());
             assert_eq!(digest(None), original);
             assert_ne!(digest(Some("first")), original);
@@ -1917,10 +2034,57 @@ mod host {
             reply
         }
 
+        fn empty_member_failure(id: &str) -> Value {
+            let mut saved = failed_partial(id);
+            saved["emptyGeometryVerified"] = json!(true);
+            saved["emptyGeometryLayerCount"] = json!(7);
+            saved["result"]["content"][0]["text"] = json!(r#"{"payload":{"error":"Failed","message":"type object \u0027Brep\u0027 has no attribute \u0027CreateFromExtrusion\u0027"}}"#);
+            saved["afterSnapshot"] = saved["beforeSnapshot"].clone();
+            saved["readback"] = json!({"verified":true,"objectCount":0,"objects":[],"units":"Millimeters"});
+            saved["checkpoint"]["readback"] = saved["readback"].clone();
+            saved
+        }
+
+        #[test]
+        fn empty_retry_requires_isolated_lookup_failure_unchanged_geometry_and_verified_checkpoint() {
+            let saved = empty_member_failure("original");
+            let accepts = |s: &Value| repair_snapshot(s, &target(), "original", true).is_some();
+            assert!(accepts(&saved));
+            assert!(repair_snapshot(&saved, &target(), "original", false).is_none());
+            assert!(!accepts(&failed_partial("original")));
+            let mut other = saved.clone();
+            other["result"]["content"][0]["text"] = json!(r#"{"payload":{"error":"Failed","message":"type object 'Surface' has no attribute 'Missing_API2'"}}"#);
+            assert!(accepts(&other));
+            other["result"]["content"][0]["text"] = json!(r#"{"payload":{"error":"Failed","message":"name \u0027Brep\u0027 is not defined"}}"#);
+            assert!(accepts(&other));
+            assert!(repair_snapshot(&other, &target(), "original", false).is_none());
+            for (path, value) in [
+                ("/emptyGeometryVerified", json!(false)), ("/emptyGeometryLayerCount", json!(0)),
+                ("/outcome", json!("unknown")), ("/toolOutcome", json!("unknown")), ("/target/documentId", json!(2)),
+                ("/beforeSnapshot/objectCount", json!(1)), ("/afterSnapshot/objectCount", json!(1)),
+                ("/checkpoint/sourceState/pathAfter", json!("other.3dm")), ("/checkpoint/readback/verified", json!(false)),
+                ("/readback/objectCount", json!(1)), ("/checkpoint/outcome", json!("unknown")),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"timeout"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"stdout":"type object 'Brep' has no attribute 'A'"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"type object 'Brep' has no attribute 'A' or timed out"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"name 'Brep' is not defined: timeout"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"name 'rg.Brep' is not defined"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"name '1' is not defined"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"stdout":"name 'Brep' is not defined"}}"#)),
+                ("/result/content/0/text", json!(r#"{"payload":{"error":"Failed","message":"timeout","message":"name 'Brep' is not defined"}}"#)),
+            ] {
+                for original in [&saved, &other] {
+                    let mut altered = original.clone();
+                    *altered.pointer_mut(path).unwrap() = value.clone();
+                    assert!(!accepts(&altered), "{path}");
+                }
+            }
+        }
+
         #[test]
         fn partial_repair_checks_the_failure_and_every_bound_object_before_and_after() {
             let saved = failed_partial("source");
-            let eligible = |r: &Value| repair_snapshot(r, &target(), "source").is_some();
+            let eligible = |r: &Value| repair_snapshot(r, &target(), "source", false).is_some();
             assert!(eligible(&saved));
             let mut flagged = saved.clone();
             flagged["result"] = json!({"isError":true,"content":[]});
@@ -1959,11 +2123,11 @@ mod host {
             assert!(!eligible(&duplicate));
             let mut repaired = saved.clone();
             repaired["result"] = json!({"content":[{"type":"text","text":"ok"}]});
-            assert!(!verified_repair_reply(&repaired, "source", &target()));
+            assert!(!verified_repair_reply(&repaired, "source", &target(), false));
             repaired["repairVerified"] = json!(true);
-            assert!(verified_repair_reply(&repaired, "source", &target()));
+            assert!(verified_repair_reply(&repaired, "source", &target(), false));
             repaired["checkpoint"]["outcome"] = json!("unknown");
-            assert!(!verified_repair_reply(&repaired, "source", &target()));
+            assert!(!verified_repair_reply(&repaired, "source", &target(), false));
         }
 
         #[test]
@@ -1995,7 +2159,7 @@ mod host {
             };
             let request = json!({"action":"call","operationId":id,"name":"run_python","args":{"script":"original_script()"}});
             record(&mut local, request.clone(), &saved);
-            let check = |db: &Store| repair_evidence(&dir, &owner, db, &lease, "initial", "add()");
+            let check = |db: &Store| repair_evidence(&dir, &owner, db, &lease, "initial", "add()", false);
             assert!(check(&local).is_none());
             let read = |op: &str, text: &str| json!({"operationId":op,"outcome":"completed","target":target(),
                 "result":{"content":[{"type":"text","text":text}]}});
@@ -2006,13 +2170,13 @@ mod host {
             let context = read("context", r#"{"payload":{"document":{"objectCount":1,"layerCount":3}}}"#);
             record(&mut local, json!({"action":"call","operationId":"context","name":"get_context"}), &context);
             assert_eq!(check(&local).unwrap(), json!({"operationId":id,"snapshot":saved["afterSnapshot"]}));
-            assert!(repair_evidence(&dir, &owner, &local, &lease, "initial", "  original_script()  ").is_none());
+            assert!(repair_evidence(&dir, &owner, &local, &lease, "initial", "  original_script()  ", false).is_none());
             let mut other = owner.clone();
             other.pending = Some(json!({"operationId":"pending"}));
-            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()").is_none());
+            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()", false).is_none());
             other = owner.clone();
             other.workspace_id = "elsewhere".into();
-            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()").is_none());
+            assert!(repair_evidence(&dir, &other, &local, &lease, "initial", "add()", false).is_none());
             let mismatched = read("context", r#"{"payload":{"document":{"objectCount":2}}}"#);
             local.save(&owner, Some(("context",&hash("context"),Some(&mismatched)))).unwrap();
             assert!(check(&local).is_none());
@@ -2034,7 +2198,55 @@ mod host {
             record(&mut local, json!({"action":"call","operationId":"verify","name":"get_context"}),
                 &read("verify", r#"{"payload":{"document":{"objectCount":1}}}"#));
             assert!(check(&local).is_none());
-            assert!(repair_evidence(&dir, &owner, &local, &lease, "second", "another()").is_none());
+            assert!(repair_evidence(&dir, &owner, &local, &lease, "second", "another()", false).is_none());
+
+            let empty_id = format!("call-{}", hash("empty"));
+            let mut empty = empty_member_failure(&empty_id);
+            empty["files"] = saved["files"].clone();
+            empty["checkpoint"]["files"] = saved["files"].clone();
+            let original = json!({"action":"call","operationId":empty_id,"name":"run_python","args":{"script":"original()"}});
+            record(&mut local, original.clone(), &empty);
+            let check_empty = |db: &Store| repair_evidence(&dir, &owner, db, &lease, "empty", "corrected()", true);
+            let reconnect = |db: &Store| saved_empty_binding(&dir, &owner, db, &lease)
+                .map(|(request, _)| request["savedEmptyDraft"]["modifiedLayerCount"].clone());
+            assert!(check_empty(&local).is_none());
+            assert!(reconnect(&local).is_none());
+            record(&mut local, json!({"action":"call","operationId":"inspect","name":"get_context"}),
+                &read("inspect", r#"{"payload":{"document":{"objectCount":0,"layerCount":7}}}"#));
+            let evidence = check_empty(&local).unwrap();
+            assert_eq!(evidence["layerCount"], 7);
+            assert_eq!(reconnect(&local), Some(json!(7)));
+            assert!(repair_evidence(&dir, &owner, &local, &lease, "empty", "original()", true).is_none());
+            let wrong = read("inspect", r#"{"payload":{"document":{"objectCount":0,"layerCount":8}}}"#);
+            local.save(&owner, Some(("inspect",&hash("inspect"),Some(&wrong)))).unwrap();
+            assert!(check_empty(&local).is_none());
+            assert!(reconnect(&local).is_none());
+            let same = read("inspect", r#"{"payload":{"document":{"objectCount":0,"layerCount":7}}}"#);
+            local.save(&owner, Some(("inspect",&hash("inspect"),Some(&same)))).unwrap();
+            assert!(check_empty(&local).is_some());
+            // A previous release only had the layer count in the later read.
+            // Reconnect the original session without enabling old-write replay.
+            let mut legacy = empty.clone();
+            legacy.as_object_mut().unwrap().remove("emptyGeometryVerified");
+            legacy.as_object_mut().unwrap().remove("emptyGeometryLayerCount");
+            let replace = |db: &mut Store, receipt: &Value|
+                db.save(&owner, Some((&empty_id, &hash(&empty_id), Some(receipt)))).unwrap();
+            replace(&mut local, &legacy);
+            assert_eq!(reconnect(&local), Some(json!(7)));
+            assert!(check_empty(&local).is_none());
+            legacy["result"]["content"][0]["text"] = json!(r#"{"payload":{"error":"Failed","message":"name 'Brep' is not defined"}}"#);
+            replace(&mut local, &legacy);
+            assert_eq!(reconnect(&local), Some(json!(7)));
+            assert!(check_empty(&local).is_none());
+            let mut uncertain = legacy.clone();
+            uncertain["result"] = json!({"isError":true});
+            replace(&mut local, &uncertain);
+            assert!(reconnect(&local).is_none());
+            replace(&mut local, &empty);
+            let retry_id = format!("call-{}", hash("corrected"));
+            record(&mut local, json!({"action":"call","operationId":retry_id,"name":"run_python","emptyRetry":evidence,
+                "args":{"script":"corrected()"}}), &empty_member_failure(&retry_id));
+            assert!(check_empty(&local).is_none());
         }
 
         #[test]
@@ -2261,6 +2473,59 @@ mod host {
                 9
             )
             .is_err());
+        }
+        #[test]
+        fn camera_look_at_points_are_distinct_from_the_native_document_binding() {
+            let viewport = json!({
+                "boxMin":{"x":-65,"y":-38,"z":-12}, "boxMax":{"x":65,"y":38,"z":14},
+                "displayMode":"Shaded", "target":{"x":0,"y":0,"z":0},
+                "cameraLocation":{"x":130,"y":-150,"z":105}, "width":900, "height":650
+            });
+            let args = checked_call_arguments("get_viewport_image", &viewport).unwrap();
+            assert_eq!(args["target"], json!({"x":0,"y":0,"z":0}));
+            let camera = json!({"location":{"x":3,"y":2,"z":1},"target":{"x":-1.25,"y":0,"z":0.5}});
+            assert!(checked_call_arguments("set_camera", &camera).is_ok());
+            for name in ["get_viewport_image", "set_camera"] {
+                assert!(checked_call_arguments(name, &json!({})).is_ok());
+            }
+        }
+        #[test]
+        fn malformed_camera_points_report_a_correctable_argument_error() {
+            for name in ["get_viewport_image", "set_camera"] {
+                for point in [
+                    Value::Null, json!("other-slot"), json!([0, 0, 0]), target(),
+                    json!({"x":0,"y":0}), json!({"x":"0","y":0,"z":0}),
+                    json!({"x":0,"y":false,"z":0}), json!({"x":0,"y":0,"z":null}),
+                    json!({"x":0,"y":0,"z":{"documentId":42}}),
+                    json!({"x":0,"y":0,"z":0,"slot":"other"}),
+                    json!({"x":0,"y":0,"z":0,"path":"other.3dm"}),
+                ] {
+                    let args = json!({"target":point});
+                    let error = checked_call_arguments(name, &args).unwrap_err();
+                    assert!(error.starts_with("RHINO_INVALID_CAMERA_TARGET:"), "{name} {args}");
+                }
+            }
+        }
+        #[test]
+        fn camera_exception_cannot_select_a_document_path_or_router() {
+            let point = json!({"x":1,"y":2,"z":3});
+            for name in ["get_viewport_image", "set_camera"] {
+                for field in [
+                    "slot", "slotId", "slot_id", "pid", "port", "documentId", "processToken",
+                    "routerPath", "home", "workingDirectory", "originSpawn", "recoverEmptyDraft",
+                    "repair", "repairOf", "emptyRetry", "emptyRetryOf", "path", "filePath", "savePath", "outputPath",
+                ] {
+                    let args = json!({"target":point, (field):"other"});
+                    let error = checked_call_arguments(name, &args).unwrap_err();
+                    assert!(error.contains("原生工作件绑定"), "{name} {field}");
+                }
+            }
+            for name in ["run_python", "get_context", "set_camera_extra", "get_viewport_image_v2"] {
+                assert!(checked_call_arguments(name, &json!({"target":point})).is_err());
+            }
+            for name in ["open_doc", "save_doc", "close_doc", "import_file", "export_doc", "spawn_slot"] {
+                assert!(checked_call_arguments(name, &json!({})).is_err());
+            }
         }
         #[test]
         fn capability_projection_keeps_code_files_and_viewport_side_effects_out_of_workspace_reads()

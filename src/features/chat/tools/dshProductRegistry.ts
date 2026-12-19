@@ -34,6 +34,8 @@ export interface DshProductCatalogOptions {
   /** Actual executor for this turn, not the type of window displaying it. */
   executionSource: ChatExecutionSource;
   productProfile?: 'chat' | 'canvas';
+  /** Opt-in for this user turn only. Previous revisions do not enable the engine. */
+  formaRequested?: boolean;
   /** Resolved by the host, never taken from tool arguments. Planning can only narrow it. */
   permission: WorkspacePermission;
   planning?: boolean;
@@ -151,7 +153,7 @@ export function buildDshProductToolCatalog(options: DshProductCatalogOptions): D
     add(tool);
   }
   if (executionSource === 'desktop') {
-    if (conversationId && (options.productProfile === 'chat' || options.productProfile === 'canvas') && capabilities.has(FORMA_MODEL)) {
+    if (options.formaRequested && conversationId && (options.productProfile === 'chat' || options.productProfile === 'canvas') && capabilities.has(FORMA_MODEL)) {
       add(formaModelTool(permission === 'read_only'));
     }
     for (const tool of options.localTools ?? []) {

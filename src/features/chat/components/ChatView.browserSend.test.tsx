@@ -196,15 +196,27 @@ it('identifies an explicit redraw only for the canvas image card', () => {
   }
 });
 
-it('places the permission decision above the active conversation composer', () => {
+it.each(['drawer', 'canvas'] as const)('places the permission popover above the active %s composer and preserves drafts', variant => {
   const card = { conversationId: 'A', reason: '需要连接 Blender。', resolve: vi.fn() };
-  const renderCard = (id: string) => render(true, [user('读取场景。', id)], id, 'drawer', undefined, card);
+  const renderCard = (id: string) => render(true, [user('读取场景。', id)], id, variant, undefined, card);
+  render(true, [user('读取场景。')], 'A', variant);
+  h.composer!.onChange('保留草稿');
+  const attachment = { id: 'pending-file', type: 'file', path: 'D:/reference.stp' };
+  h.composer!.onAttachmentsChange([attachment]);
   const html = renderCard('A');
+  expect(html).toContain('chat-approval chat-permission-popover');
+  expect(html).toContain('role="dialog" aria-label="会话权限确认"');
+  expect(html).toContain('aria-label="会话权限"');
   expect(html).toMatch(/会话权限确认.*chat-prompt__header.*会话权限.*chat-prompt__close.*关闭并取消.*chat-approval__copy.*chat-approval__actions/s);
   expect(html).toContain(card.reason);
   expect(html).toContain('保持当前权限');
   expect(html.indexOf('切换并继续')).toBeGreaterThan(0);
   expect(html.indexOf('切换并继续')).toBeLessThan(html.indexOf('aria-label="聊天消息"'));
+  expect(h.composer!.value).toBe('保留草稿');
+  expect(h.composer!.attachments).toEqual([attachment]);
+  render(true, [user('读取场景。')], 'A', variant);
+  expect(h.composer!.value).toBe('保留草稿');
+  expect(h.composer!.attachments).toEqual([attachment]);
   expect(renderCard('B')).not.toContain('切换并继续');
   expect(renderCard('B')).not.toContain('会话权限确认');
   expect(card.resolve).not.toHaveBeenCalled();

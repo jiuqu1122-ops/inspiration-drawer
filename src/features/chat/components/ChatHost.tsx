@@ -1,6 +1,6 @@
 import { readRhinoImageSettings, resolveRhinoImageSettings, RHINO_IMAGE_SETTINGS_KEY, type RhinoImageSettings } from '../../rhino/rhinoImageSettings';
 import { useDesignMemoryConversationRequest } from '../../designMemory/navigation';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { prepareChatImageAttachment } from '../attachments/prepareChatImageAttachment';
 import type { AgentCanvasSelectionItem } from '../../agentModel';
@@ -121,6 +121,14 @@ export function ChatHost({
       const cancel = () => finish(false);
       signal.addEventListener('abort', cancel, { once: true });
       setPermissionCards(cards => ({ ...cards, [conversationId]: { conversationId, reason, resolve: finish } }));
+      // Notify once per request, never on a re-render or when revisiting the chat.
+      // Keep the task, conversation and permission decision inside the app.
+      if (isTauri() && /Windows/i.test(navigator.userAgent) && globalThis.Notification?.permission !== 'denied') {
+        void invoke('show_system_notification', {
+          title: '聊天任务需要完全权限',
+          body: '请回到应用，在聊天输入框上方选择是否切换权限。',
+        }).catch(() => { /* The in-app prompt remains usable without a system notification. */ });
+      }
     });
   const runtimeOptions: UseChatRuntimeOptions = {
     model,
@@ -146,7 +154,6 @@ export function ChatHost({
     drawerActionsEnabled: true,
     additionalTools: getRhinoTools,
     onNotice,
-    confirmFullPermission: viewProps.workbench && !inCanvas ? confirmPermission : undefined,
     onGeneratedMediaReady: inCanvas && onGeneratedMediaReady ? (media, origin) => {
       try { assertRhinoResultTarget(origin.conversationId, canvasId); }
       catch {
@@ -164,6 +171,7 @@ export function ChatHost({
   };
   const runtime = useChatRuntime({
     ...runtimeOptions,
+    confirmFullPermission: viewProps.workbench || inCanvas ? confirmPermission : undefined,
     productProfile: productProfile ?? (inCanvas ? 'canvas' : 'chat'),
     conversationScope: inCanvas ? 'canvas' : 'desktop',
     resumeVisible: resolvedVisible && Boolean(account && model.trim()) && !viewProps.modelOptionsLoading,

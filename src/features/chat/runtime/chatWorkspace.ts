@@ -28,6 +28,9 @@ export function saveWorkspacePreferences(id: string, preferences: WorkspacePrefe
 
 export const workspacePermissionChanged = 'drawer-workspace-permission-changed';
 
+/** Only trusted local adapters can signal that preparation stopped before dispatch. */
+export class FullPermissionRequired extends Error {}
+
 export function isWindowsWorkspaceSandboxUnavailable(result: unknown) {
   const reason = typeof result === 'string' ? result
     : result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' ? result.error : '';

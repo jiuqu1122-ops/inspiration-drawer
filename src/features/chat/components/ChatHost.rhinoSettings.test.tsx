@@ -1,6 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isValidElement, type ReactElement } from 'react';
-const mocks=vi.hoisted(()=>({ states:[] as any[],cursor:0,bridge:vi.fn(),runtime:vi.fn(),canvasVisible:false }));
+const mocks=vi.hoisted(()=>({ states:[] as any[],cursor:0,bridge:vi.fn(),runtime:vi.fn(),canvasVisible:false,invoke:vi.fn() }));
+vi.mock('@tauri-apps/api/core', async original => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(), isTauri: () => true, invoke: mocks.invoke,
+}));
 vi.mock('react',async original=>({
   ...await original<typeof import('react')>(),
   useState:(initial:any)=>{const index=mocks.cursor++;if(index>=mocks.states.length)mocks.states[index]=typeof initial==='function'?initial():initial;
@@ -30,7 +33,7 @@ function render(p: ChatHostProps) {
   if (isValidElement(rhino) && typeof rhino.type === 'function') {
     (rhino.type as (props: unknown) => unknown)(rhino.props);
   }
-  return isValidElement(view) ? view as ReactElement<{ visible: boolean }> : undefined;
+  return isValidElement(view) ? view as ReactElement<Pick<ChatHostProps, 'visible' | 'permissionCard'>> : undefined;
 }
 beforeEach(()=>{mocks.states.length=0;mocks.cursor=0;mocks.canvasVisible=false;vi.clearAllMocks();mocks.runtime.mockImplementation(()=>({loading:false,conversations:[],messages:[]}));});
 describe('ChatHost Rhino image preference integration',()=>{
@@ -53,6 +56,65 @@ describe('ChatHost Rhino image preference integration',()=>{
   expect(rhino).toMatchObject({conversationScope:'rhino',imageModel:'rhino-model',imageResolution:'4K',imageAspectRatio:'4096x2304',imageQuality:'max'});
   expect(p.onImageModelChange).not.toHaveBeenCalled();expect(p.onImageResolutionChange).not.toHaveBeenCalled();expect(p.onImageAspectRatioChange).not.toHaveBeenCalled();
  });
+});
+
+describe('ChatHost permission requests', () => {
+  beforeEach(() => {
+    mocks.canvasVisible = true;
+    mocks.runtime.mockReturnValue({ loading: false, conversations: [], messages: [], activeConversationId: 'A' });
+    mocks.invoke.mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { userAgent: 'Windows NT 10.0' });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(['drawer', 'canvas'] as const)('notifies once without task details and waits for a decision in %s', async variant => {
+    const p: ChatHostProps = { ...props(), variant,
+      workbench: variant === 'drawer' ? { active: true, historyTarget: null, onHistorySelect: vi.fn() } : undefined };
+    render(p);
+    const [chat, rhino] = mocks.runtime.mock.calls.map(([options]) => options);
+    expect(rhino?.confirmFullPermission).toBeUndefined();
+    const reason = 'private task and command';
+    const answer = vi.fn();
+    const decision = chat.confirmFullPermission(reason, 'A', new AbortController().signal).then(answer);
+    expect(render(p)?.props.permissionCard?.reason).toBe(reason);
+    const pending = render(p)?.props.permissionCard;
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('show_system_notification', {
+      title: '聊天任务需要完全权限', body: '请回到应用，在聊天输入框上方选择是否切换权限。',
+    });
+    await Promise.resolve();
+    expect(answer).not.toHaveBeenCalled();
+    pending?.resolve(variant === 'canvas');
+    await decision;
+    expect(answer).toHaveBeenCalledWith(variant === 'canvas');
+    expect(render(p)?.props.permissionCard).toBeUndefined();
+  });
+
+  it('keeps the decision in chat when notifications are denied and clears it on abort', async () => {
+    vi.stubGlobal('Notification', { permission: 'denied' });
+    const p: ChatHostProps = { ...props(), variant: 'canvas' };
+    render(p);
+    const { confirmFullPermission } = mocks.runtime.mock.calls[0][0];
+    const controller = new AbortController();
+    const decision = confirmFullPermission('test', 'A', controller.signal);
+    expect(render(p)?.props.permissionCard).toBeDefined();
+    controller.abort();
+    expect(await decision).toBe(false);
+    expect(render(p)?.props.permissionCard).toBeUndefined();
+    expect(await confirmFullPermission('aborted', 'A', controller.signal)).toBe(false);
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it('leaves the in-app decision available after a Windows notification error', async () => {
+    mocks.invoke.mockRejectedValueOnce(new Error('notifications unavailable'));
+    const p: ChatHostProps = { ...props(), variant: 'canvas' };
+    render(p);
+    const { confirmFullPermission } = mocks.runtime.mock.calls[0][0];
+    const decision = confirmFullPermission('test', 'A', new AbortController().signal);
+    await Promise.resolve();
+    render(p)?.props.permissionCard?.resolve(false);
+    expect(await decision).toBe(false);
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
 });
 
 describe('ChatHost product surfaces', () => {

@@ -1,14 +1,15 @@
+import { FullPermissionRequired } from '../chat/runtime/chatWorkspace';
 import { invoke } from '@tauri-apps/api/core';
 import type { ChatToolExecutionContext } from '../chat/model/chatTypes';
 import { rhinoNativeFunctionName } from './rhinoClient';
 import { compareDocumentGeometrySnapshots, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
-import { nativePythonFailure, officialRhinoGeometryFailure, RHINO_CIRCLE_PLANE_FAILURE } from './rhinoErrorDiagnostic';
+import { nativePythonFailure, officialRhinoGeometryFailure, RHINO_CIRCLE_PLANE_FAILURE, UNSAFE_DIAGNOSTIC_LABEL } from './rhinoErrorDiagnostic';
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoInspectionFailure } from './rhinoInspectionFailure';
 import { buildOfficialRhinoAgentInstruction } from './rhinoOfficialAgent';
 import { lockRhinoCanvas, registerRhinoNativeTools, type RhinoNativeTool } from './rhinoProtocol';
 import { isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, selectedRhinoDocumentName } from './rhinoRequestIntent';
-import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError } from './rhinoScriptPreflight';
+import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError, rhinoExecutableScriptCode } from './rhinoScriptPreflight';
 import { getRhinoNativeWorkflowPhase, validateRhinoNativeArguments } from './rhinoWorkflow';
 
 type Data = Record<string, unknown>;
@@ -19,6 +20,7 @@ type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type PartialWriteEvidence = {
   version: 1; toolCallId: string; documentId: number; beforeObjectCount: number; afterObjectCount: number;
   addedCount: number; changedCount: number; deletedCount: number;
+  emptyGeometryVerified?: true; emptyGeometryLayerCount?: number; missingType?: string; missingMember?: string; missingName?: string;
 };
 type DraftRepair = {
   original: DocumentGeometrySnapshot;
@@ -28,6 +30,11 @@ type DraftRepair = {
 };
 type Session = { workspaceId: string; canvasId: string; mode: Mode; accountId: string; target: OfficialTarget; tools: RhinoNativeTool[]; unknown: boolean;
   supportsRepair: boolean;
+  supportsEmptyRetry: boolean;
+  emptyRetryLayerCount?: number;
+  simplifiedViewport?: boolean;
+  framingRevision?: symbol;
+  framing?: { messageId: string; box: Data };
   partialWrite?: { messageId: string; evidence: PartialWriteEvidence; diagnostic?: string; repair?: DraftRepair } };
 const active = new Map<string, Session>();
 type Workspace = { workspaceId: string; mode: Mode; accountId?: string };
@@ -62,7 +69,8 @@ export function hasOfficialRhinoWorkspace(conversation: string, canvas: string, 
 export const hasOfficialRhinoTurn = (conversation: string) => active.has(conversation);
 export function awaitingDraftAppend(conversationId?: string, messageId?: string) {
   const partial = conversationId ? active.get(conversationId)?.partialWrite : undefined;
-  return !!partial?.repair && partial.messageId === messageId && !partial.repair.dispatched && partial.repair.readIds.size > 0;
+  return !!partial?.repair && !partial.evidence.emptyGeometryVerified && partial.messageId === messageId
+    && !partial.repair.dispatched && partial.repair.readIds.size > 0;
 }
 
 function validateTarget(value: unknown, mode: Mode): OfficialTarget {
@@ -81,6 +89,11 @@ function sameTarget(left: OfficialTarget, right: Data) {
   return left.transport === right.transport && left.version === right.version && left.slotId === right.slotId
     && left.pid === right.pid && left.port === right.port && left.documentId === right.documentId
     && left.processToken === right.processToken && left.owned === right.owned;
+}
+export function sameOfficialRhinoTarget(left: unknown, right: unknown) {
+  try {
+    return sameTarget(validateTarget(left, data(left).owned === true ? 'draft' : 'live'), data(right));
+  } catch { return false; }
 }
 /** A stored tool result alone cannot vouch for its origin or process lifetime. */
 export function officialPartialWrite(conversationId: string, messageId: string, toolCallId: string, saved: unknown) {
@@ -101,7 +114,15 @@ function assertSession(conversation: string, session: Session) {
   if (active.get(conversation) !== session) throw new Error('Rhino 会话目标已变化，请返回原对话。');
 }
 const privateTools = /^(?:_router_|(?:list|spawn|close|adopt|kill)_slot(?:s)?$)|^(?:open|close|save|import|export)_doc$/;
-const routingFields = ['slot', 'slotId', 'pid', 'port', 'documentId', 'processToken', 'routerPath', 'home', 'workingDirectory'];
+const routingFields = ['slot', 'slotId', 'slot_id', 'pid', 'port', 'documentId', 'processToken', 'routerPath',
+  'home', 'workingDirectory', 'originSpawn', 'recoverEmptyDraft', 'repair', 'repairOf', 'emptyRetry', 'emptyRetryOf'];
+const cameraTool = (name: string) => name === 'get_viewport_image' || name === 'set_camera';
+const hasField = (record: Data, key: string) => Object.prototype.hasOwnProperty.call(record, key);
+function privateFields(name: string) {
+  // args.target is a camera coordinate only on these two tools. The separate
+  // process/document target is supplied by Native and is never model input.
+  return routingFields.concat(cameraTool(name) ? ['path', 'filePath', 'savePath', 'outputPath'] : ['target']);
+}
 function modelTools(value: unknown, mode: Mode): RhinoNativeTool[] {
   if (!Array.isArray(value) || value.length > 512) throw new Error('官方 Rhino MCP 工具目录无效。');
   const names = new Set<string>();
@@ -112,9 +133,17 @@ function modelTools(value: unknown, mode: Mode): RhinoNativeTool[] {
     const name = rhinoNativeFunctionName(raw.name);
     const schema = structuredClone(raw.inputSchema);
     const properties = data(schema.properties);
-    for (const field of routingFields) delete properties[field];
+    const hidden = privateFields(raw.name);
+    for (const field of hidden) delete properties[field];
+    if (cameraTool(raw.name) && hasField(properties, 'target')) {
+      properties.target = {
+        type: 'object', description: 'Camera look-at point in model coordinates.',
+        properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } },
+        required: ['x', 'y', 'z'], additionalProperties: false,
+      };
+    }
     if (schema.properties) schema.properties = properties;
-    if (Array.isArray(schema.required)) schema.required = schema.required.filter(field => !routingFields.includes(String(field)));
+    if (Array.isArray(schema.required)) schema.required = schema.required.filter(field => !hidden.includes(String(field)));
     const workflowPhase = getRhinoNativeWorkflowPhase(name);
     const readOnly = raw.annotations?.readOnlyHint === true && !/^run_(?:python|csharp|command)$/.test(raw.name);
     return { name, rawName: raw.name, description: raw.description || raw.name, inputSchema: schema, transport: 'official-mcp', targetMode: mode,
@@ -151,6 +180,10 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
         if (state?.mode === options.mode && validAccount(state.accountId) && (state.target || state.pending))
           rememberWorkspace(key, { workspaceId, mode: options.mode, accountId: state.accountId });
       }
+      if (options.mode === 'live' && (error === '操作当前 Rhino 文档需要完全权限'
+        || error instanceof Error && error.message === '操作当前 Rhino 文档需要完全权限')) {
+        throw new FullPermissionRequired('操作当前 Rhino 文档需要完全权限。');
+      }
       throw error;
     });
     if (!validAccount(result.accountId) || (saved?.accountId && result.accountId !== saved.accountId) || result.mode !== options.mode)
@@ -162,15 +195,26 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
     // the next turn must reuse this workpiece instead of opening another Rhino.
     rememberWorkspace(key, { workspaceId, mode: options.mode, accountId: result.accountId });
     if (result.requiresFullPermission === true && (isRhinoDocumentWriteRequest(userText) || options.mode === 'draft' && !options.useExistingWorkspace))
-      throw new Error('官方 Rhino 脚本可以操作本机，需要此会话的完全权限。请在输入框切换权限后重试；本轮尚未请求模型或执行建模。');
+      throw new FullPermissionRequired('在 Rhino 中运行建模脚本需要完全权限，当前还没有执行建模。');
     const tools = modelTools(result.tools, options.mode);
     if (!tools.length) throw new Error('目标 Rhino 没有开放可用的官方 MCP 工具。');
+    const identity = data(data(result.context).identity);
+    // On resume a zero count alone is not enough. Native proves the same
+    // layer-only checkpoint on the original target under its document lease.
+    const layers = result.emptyRetryLayerCount;
+    const resumedEmpty = !!saved && result.hasExistingRevision === true
+      && identity.pid === target.pid && identity.processToken === target.processToken
+      && identity.documentModified === true && identity.documentPath === ''
+      && typeof layers === 'number' && Number.isSafeInteger(layers) && layers > 0;
     session = { workspaceId, canvasId, mode: options.mode, accountId: result.accountId, target, tools, unknown: false,
-      supportsRepair: result.partialRepairVersion === 1 && options.mode === 'draft' && target.owned };
+      supportsRepair: result.partialRepairVersion === 1 && options.mode === 'draft' && target.owned,
+      supportsEmptyRetry: result.emptyRetryVersion === 1 && options.mode === 'draft' && target.owned
+        && identity.documentId === target.documentId && identity.objectCount === 0
+        && (resumedEmpty || !options.useExistingWorkspace && !result.hasExistingRevision),
+      ...(resumedEmpty && { emptyRetryLayerCount: layers }) };
     active.set(conversationId, session);
     registerRhinoNativeTools(conversationId, tools);
     const current = session;
-    const identity = data(data(result.context).identity);
     // A pinned live document can have geometry without a prior file export.
     // Recheck the current document on every admission, including after a clear.
     const hasExistingRevision = options.mode === 'live'
@@ -219,10 +263,13 @@ function snapshot(value: unknown, target: OfficialTarget): DocumentGeometrySnaps
 }
 
 // A short router error has no traceback. Only the host's independent probes
-// and Native-verified checkpoint can establish an unchanged empty workpiece.
-function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeometrySnapshot, after?: DocumentGeometrySnapshot) {
+// and Native-verified checkpoint can establish an empty workpiece. Zero geometry
+// does not mean the script left layer metadata or the document dirty flag alone.
+function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeometrySnapshot, after?: DocumentGeometrySnapshot,
+  geometryOnly = false) {
   if (session.mode !== 'draft' || !session.target.owned || session.unknown || reply.mode !== 'draft'
-    || reply.toolOutcome !== 'completed' || reply.emptyDraftUnchanged !== true || reply.error || reply.resultOmitted
+    || reply.toolOutcome !== 'completed' || (geometryOnly ? reply.emptyGeometryVerified : reply.emptyDraftUnchanged) !== true
+    || reply.error || reply.resultOmitted || reply.reusedCompletedReceipt || reply.cancelled
     || reply.inspectionFailed || reply.writeBlocked || !before || !after || before.objectCount !== 0 || after.objectCount !== 0
     || !before.units || before.units !== after.units || !(before.tolerance > 0) || before.tolerance !== after.tolerance) return false;
   const cp = data(reply.checkpoint), source = data(cp.sourceState);
@@ -233,8 +280,56 @@ function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeom
     && sameTarget(session.target, data(cp.target)) && source.pid === session.target.pid
     && source.processToken === session.target.processToken && source.documentId === session.target.documentId
     && source.pathPreserved === true && source.pathBefore === '' && source.pathAfter === ''
-    && source.modifiedPreserved === true && source.modifiedBefore === false && source.modifiedAfter === false
+    && source.modifiedPreserved === true && typeof source.modifiedBefore === 'boolean' && source.modifiedBefore === source.modifiedAfter
+    && (!source.modifiedBefore || geometryOnly && !reply.emptyDraftUnchanged)
+    && !cp.reusedCompletedReceipt && !cp.cancelled && !cp.inspectionFailed && !cp.writeBlocked
     && emptyReadback(data(cp.readback)) && emptyReadback(data(reply.readback));
+}
+
+// This is deliberately narrower than diagnostic display. Match an isolated
+// router failure to executable code, never to stdout, comments or a quoted example.
+function missingOfficialLookup(result: Data, blocks: Block[], script: unknown) {
+  const block = blocks[0];
+  if (typeof script !== 'string' || blocks.length !== 1 || block.type !== 'text' || typeof block.text !== 'string'
+    || block.text.length > 1024 || Object.keys(block).length !== 2 || block.text.match(/"\s*:/g)?.length !== 3
+    || Object.keys(result).some(key => key !== 'content' && key !== 'isError')) return;
+  try {
+    const envelope = data(JSON.parse(block.text)), payload = data(envelope.payload);
+    if (Object.keys(envelope).length !== 1 || Object.keys(payload).length !== 2 || payload.error !== 'Failed'
+      || typeof payload.message !== 'string') return;
+    const code = rhinoExecutableScriptCode('rhino_native_run_python', script);
+    const name = /^name '([A-Za-z_]\w{0,63})' is not defined$/.exec(payload.message)?.[1];
+    if (name && !UNSAFE_DIAGNOSTIC_LABEL.test(name) && unboundPythonUse(code, name)) return { missingName: name };
+    const match = /^type object '([A-Za-z_]\w{0,63})' has no attribute '([A-Za-z_]\w{0,63})'$/.exec(payload.message);
+    if (match && new RegExp('\\b' + match[1] + '\\s*\\.\\s*' + match[2] + '\\b')
+      .test(code)) return { missingType: match[1], missingMember: match[2] };
+  } catch { /* No trusted diagnostic. */ }
+}
+
+// Match a bare name even in Array[Brep] or isinstance(x, Brep). A qualified
+// rg.Brep or a preceding, explicit top-level import resolves that lookup.
+function unboundPythonUse(code: string, name: string) {
+  const bare = new RegExp('(?:^|[^\\w.])' + name + '\\b');
+  for (const line of code.replace(/\\\r?\n/g, ' ').replace(/\.\s+/g, '.').split(/\r?\n/)) {
+    if (!bare.test(line)) continue;
+    const imported = /^(?:from\s+[\w.]+\s+)?import\s+([^;]+)$/.exec(line);
+    if (!imported) return true;
+    for (const part of imported[1].split(',')) {
+      const binding = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+      if (binding && (binding[2] ?? binding[1].split('.')[0]) === name) return false;
+    }
+  }
+  return false;
+}
+
+export function emptyDraftCorrectionIssue(script: unknown, member?: string, missingName?: string) {
+  if (typeof script !== 'string' || (!member && !missingName)) return '需要提供修正后的建模脚本。';
+  const code = rhinoExecutableScriptCode('rhino_native_run_python', script);
+  if (member && new RegExp('\\.\\s*' + member + '\\b').test(code)) return '脚本仍调用了不可用的方法，请改用已确认可用的建模接口。';
+  if (missingName && (!/^[A-Za-z_]\w{0,63}$/.test(missingName) || unboundPythonUse(code, missingName)))
+    return '脚本仍含未定义的名称。请先显式导入该名称，或使用已导入模块的限定名。';
+  if (/\.\s*(?:Layers\s*\.\s*(?!Find\w*\b|Count\b|Get\w*\b)\w+|(?:Add|Delete|Rename|Purge|Modify)Layer\w*|Delete\w*|Purge\w*|Clear|Replace|RunScript|Undo|Save\w*)\s*\(/.test(code)
+    || !/\.\s*Objects\s*\.\s*Add\w*\s*\(/.test(code)) return '只允许复用已有图层并用文档 Objects.Add 系列方法补建几何，不要改动图层或清空文档。';
 }
 
 function verifiedDraftParts(session: Session, reply: Data, after: DocumentGeometrySnapshot) {
@@ -257,12 +352,68 @@ function verifiedDraftParts(session: Session, reply: Data, after: DocumentGeomet
     && validRead(data(cp.readback)) && validRead(data(reply.readback));
 }
 
+// The complete post-write snapshot includes unchanged parts. A delta alone
+// would crop the assembly down to the most recently edited component.
+function assemblyBox(after: DocumentGeometrySnapshot): Data | undefined {
+  if (!after.objectCount || !after.units) return;
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const { visible, hidden, min, max } of after.objects) {
+    if (visible !== true || hidden !== false || !Array.isArray(min) || !Array.isArray(max)) return;
+    for (let i = 0; i < 3; i++) {
+      if (!(min[i] < max[i])) return;
+      lo[i] = Math.min(lo[i], min[i]);
+      hi[i] = Math.max(hi[i], max[i]);
+    }
+  }
+  if (!hi.every((n,i) => Number.isFinite(n - lo[i]))) return;
+  const xyz = ([x,y,z]: number[]) => ({ x,y,z });
+  return { boxMin: xyz(lo), boxMax: xyz(hi) };
+}
+
+function supportsAssemblyBox(tool: RhinoNativeTool, args: Data, userText: string) {
+  if (Object.keys(args).some(k => !['view','displayMode','width','height'].includes(k))
+    || (hasField(args, 'view') && !/^(?:perspective|front|back|top|bottom|left|right)$/i.test(String(args.view)))
+    || /局部|选中|所选|特写|放大|缩放|当前视|原视|相机|镜头|取景|裁剪|框选|细节图|\b(?:selected|selection|detail|close[- ]?up|zoom|camera|crop|current view)\b/iu.test(userText)) return false;
+  const props = data(tool.inputSchema?.properties);
+  const corners = [data(props.boxMin), data(props.boxMax)];
+  if (!corners.every(p => p.type === 'object' && ['x','y','z'].every(axis => data(data(p.properties)[axis]).type === 'number')
+    && (!p.required || (Array.isArray(p.required) && p.required.every(key => ['x','y','z'].includes(key)))))) return false;
+  // Some catalogs need a separate zoom mode. Never infer it from field names.
+  const docs = [tool.description, ...corners.map(p => p.description), data(props.zoom).description].join(' ');
+  return /(?:fit|frame|zoom)\w* (?:to |the |a |model |viewport |view |specified |given |custom )*(?:bounding box|boxMin\s+and\s+boxMax)/i.test(docs)
+    && !/\b(?:requires?|must|only|unless|ignored|if zoom|when zoom)\b|zoom\s*[:=]/i.test(docs);
+}
+
+// Only a confirmed argument failure can trigger a second local capture.
+// A failed connection, missing identity, or uncertain result is never replayed.
+function viewportParameterError(reply: Data, target: OfficialTarget) {
+  if (reply.outcome !== 'completed' || reply.writeBlocked || reply.inspectionFailed || reply.reusedCompletedReceipt
+    || reply.resultOmitted || reply.error || !sameTarget(target, data(reply.target))) return false;
+  const result = data(reply.result);
+  if (!Array.isArray(result.content)) return false;
+  const error = (item: Data) => {
+    if (item.isError !== true && data(item.structuredContent).isError !== true) return false;
+    if (data(item.error).code === -32602) return true;
+    return Array.isArray(item.content) && item.content.some(block => block?.type === 'text'
+      && /invalid (?:params|parameter|argument)|(?:cameraLocation|target|boxMin|boxMax|zoom).{0,40}(?:expected|invalid|must be)|参数(?:无效|错误)/i.test(String(block.text).slice(0, 500)));
+  };
+  return error(result) || result.content.some(block => {
+    if (block?.type !== 'text' || typeof block.text !== 'string' || block.text.length > 8192) return false;
+    try { return error(data(JSON.parse(block.text))); } catch { return false; }
+  });
+}
+
 export async function executeOfficialRhinoTool(conversationId: string, canvasId: string, name: string, args: Data, context: ChatToolExecutionContext): Promise<Data> {
   const session = active.get(conversationId);
   if (!session || session.canvasId !== canvasId) throw new Error('官方 Rhino 工具没有匹配的会话和画布。');
   const tool = session.tools.find(tool => tool.name === name);
   if (!tool?.rawName) throw new Error('该工具不在当前文档的官方 MCP 目录中。');
-  if (routingFields.some(field => Object.prototype.hasOwnProperty.call(args, field))) throw new Error('工具参数不能修改原生进程或文档绑定。');
+  if (privateFields(tool.rawName).some(field => hasField(args, field))) throw new Error('工具参数不能修改原生进程、文档绑定或保存路径。');
+  if (hasField(args, 'target')) {
+    const point = data(args.target);
+    if (Object.keys(point).length !== 3 || !['x', 'y', 'z'].every(axis => hasField(point, axis) && Number.isFinite(point[axis])))
+      throw new Error('RHINO_INVALID_CAMERA_TARGET: 相机注视点 target 只能包含 x、y、z 三个有限数值。请修正坐标或省略 target，操作未发送。');
+  }
   const validation = validateRhinoNativeArguments(tool, args);
   if (!validation.valid) throw new Error(validation.message);
   if (!context.toolCallId) throw new Error('官方 Rhino 工具缺少本轮执行标识，操作未发送。');
@@ -270,20 +421,65 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   context.signal?.throwIfAborted();
   const partial = session.partialWrite;
   const repair = partial?.messageId === context.messageId ? partial.repair : undefined;
+  const empty = partial?.evidence.emptyGeometryVerified;
   // The binding travels outside model arguments. Native resolves the failed
   // operation from its own store and checks the snapshot again before editing.
-  let repairOf: string | undefined;
+  let repairOf: string | undefined, emptyRetryOf: string | undefined;
+  if (empty && !tool.readOnly && !repair) throw new Error('原草稿与本次补做请求不匹配。');
   if (repair && !tool.readOnly && !repair.verifiedCount) {
     if (repair.dispatched || !repair.readIds.size || name !== 'rhino_native_run_python' || !partial)
       throw new Error('这份草稿只允许在核对原文档后补做一次。');
-    repairOf = partial.evidence.toolCallId;
+    if (empty) {
+      const issue = emptyDraftCorrectionIssue(args.script, partial.evidence.missingMember, partial.evidence.missingName);
+      if (issue) throw new Error(issue);
+      emptyRetryOf = partial.evidence.toolCallId;
+    } else repairOf = partial.evidence.toolCallId;
     repair.dispatched = context.toolCallId;
   }
-  let reply: Data;
-  try { reply = await request(conversationId, session, { action: 'call', callId: context.toolCallId, name: tool.rawName, args,
-    ...(repairOf && { repairOf }) }); }
+  const send = (callId: string, params: Data) => request(conversationId, session, {
+    action: 'call', callId, name: tool.rawName, args: params, ...(repairOf && { repairOf }), ...(emptyRetryOf && { emptyRetryOf }),
+  });
+  const canSimplify = tool.rawName === 'get_viewport_image' && tool.readOnly && !tool.destructive
+    && !session.unknown && !session.simplifiedViewport && !repairOf
+    && !/(?:不要|禁止|不用|无需|别)(?:再|自动)?(?:重试|修复|继续|补做)|失败就停|仅执行一次|\b(?:do not retry|stop on failure)\b/iu.test(context.userText);
+  const revision = tool.rawName === 'get_viewport_image' && tool.readOnly ? undefined : Symbol();
+  if (revision) {
+    session.framingRevision = revision;
+    session.framing = undefined;
+  }
+  if (canSimplify && session.framing && session.framing.messageId === context.messageId
+    && supportsAssemblyBox(tool, args, context.userText)) {
+    const framed = { ...args, ...session.framing.box };
+    if (validateRhinoNativeArguments(tool, framed).valid) args = framed;
+  }
+  const retry = canSimplify ? Object.fromEntries(Object.entries(args)
+    .filter(([key]) => !['target', 'cameraLocation', 'boxMin', 'boxMax', 'zoom'].includes(key))) : undefined;
+  const fallback = retry && Object.keys(retry).length < Object.keys(args).length
+    && validateRhinoNativeArguments(tool, retry).valid ? retry : undefined;
+  let reply: Data, simplified = false;
+  try {
+    let rejectedCamera = false;
+    const first = await send(context.toolCallId, args).catch(error => {
+      // Older Native hosts reject this valid coordinate before dispatch.
+      if (fallback && hasField(args, 'target') && String(error).replace(/^Error: /, '') === 'Rhino 目标和保存路径只能由原生工作件绑定') {
+        rejectedCamera = true;
+        return;
+      }
+      throw error;
+    });
+    if (fallback && (rejectedCamera || (first && viewportParameterError(first, session.target)))) {
+      assertSession(conversationId, session);
+      context.signal?.throwIfAborted();
+      if (session.unknown || session.simplifiedViewport) throw new Error('本轮已停止自动重试视口。');
+      simplified = session.simplifiedViewport = true;
+      reply = await send('viewport-' + crypto.randomUUID(), fallback);
+    } else if (first) reply = first;
+    else throw new Error('未收到 Rhino 回执。');
+  }
   catch (error) {
     if (!tool.readOnly) session.unknown = true;
+    if (simplified && !context.signal?.aborted)
+      throw new Error('RHINO_VIEWPORT_RETRY_EXHAUSTED: 简化视口参数后仍未取得截图。' + String(error).slice(0, 400));
     throw error;
   }
   assertSession(conversationId, session);
@@ -308,8 +504,10 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: 官方 MCP 终态缺少原文档身份。');
   }
   const result = data(reply.result);
+  if (simplified && viewportParameterError(reply, session.target))
+    throw new RhinoNativeMcpToolError('RHINO_VIEWPORT_RETRY_EXHAUSTED: 简化视口参数后截图参数仍被拒绝。');
   if (reply.outcome !== 'completed' || !Array.isArray(result.content)) {
-    if (reply.outcome === 'completed' && reply.resultOmitted === true) return {
+    if (!emptyRetryOf && reply.outcome === 'completed' && reply.resultOmitted === true) return {
       source: 'rhino', documentId: session.target.documentId, officialMcp: true, officialTarget: session.target,
       content: '官方工具已执行并返回终态，输出超过显示限制。请读取当前状态；不要重复原操作。',
       resultOmitted: true, resultBytes: reply.resultBytes, resultHash: reply.resultHash, checkpoint: reply.checkpoint,
@@ -330,12 +528,48 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   const failure = name === 'rhino_native_run_python' ? nativePythonFailure(diagnosticBlocks(blocks), failedResult)
     : failedResult ? blocks.filter(block => block.type === 'text').map(block => block.text || '').join('\n') || '官方 Rhino MCP 返回了工具失败回执。' : undefined;
   if (reply.writeBlocked === true || reply.inspectionFailed === true) session.unknown = true;
+  if (emptyRetryOf && repair) {
+    const saved = data(reply.checkpoint);
+    const matches = (read: Data) => {
+      if (!after || read.verified !== true || read.units !== repair.original.units || read.objectCount !== after.objectCount
+        || !Array.isArray(read.objects) || read.objects.length !== after.objectCount) return false;
+      const ids = new Set(read.objects.filter(item => item?.valid === true).map(item => item.id));
+      return after.objects.every(item => ids.has(item.id));
+    };
+    if (failure || session.unknown || reply.emptyRetryVerified !== true || reply.error || reply.reusedCompletedReceipt
+      || reply.emptyGeometryLayerCount !== partial?.evidence.emptyGeometryLayerCount
+      || reply.mode !== 'draft' || reply.toolOutcome !== 'completed' || reply.resultOmitted || reply.cancelled || context.signal?.aborted
+      || !before || !after || before.objectCount !== 0 || !after.objectCount || geometryVerification?.status !== 'passed'
+      || before.units !== repair.original.units || before.units !== after.units || before.tolerance !== repair.original.tolerance
+      || before.tolerance !== after.tolerance || !sameOfficialRhinoTarget(session.target, saved.target)
+      || typeof reply.operationId !== 'string' || !reply.operationId || saved.operationId !== reply.operationId + ':checkpoint'
+      || saved.mode !== 'draft' || saved.outcome !== 'completed' || saved.error || saved.checkpointFailed || saved.resultOmitted
+      || !matches(data(reply.readback)) || !matches(data(saved.readback))) {
+      session.unknown = true;
+      throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: 空几何草稿补做后未通过同一文档和 3DM 回读核验，请只读检查原工作件。');
+    }
+    repair.verifiedCount = after.objectCount;
+  }
   if (failure) {
     if (failure.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED:')) session.unknown = true;
     const diagnostic = name === 'rhino_native_run_python' && !session.unknown
       && Object.keys(result).every(key => key === 'content' || key === 'isError')
       ? officialRhinoGeometryFailure(originalBlocks) : undefined;
     const error = new RhinoNativeMcpToolError(diagnostic ?? failure);
+    const layers = reply.emptyGeometryLayerCount;
+    const missing = !partial && session.supportsEmptyRetry && name === 'rhino_native_run_python' && !tool.readOnly && !context.signal?.aborted
+      && (session.emptyRetryLayerCount === undefined || session.emptyRetryLayerCount === layers)
+      && Number.isSafeInteger(layers) && Number(layers) > 0 && verifiedEmptyDraft(session, reply, before, after, true)
+      && missingOfficialLookup(result, originalBlocks, args.script);
+    if (missing && after && geometryVerification?.status === 'no_geometry_change') {
+      const evidence: PartialWriteEvidence = { version: 1, toolCallId: context.toolCallId, documentId: session.target.documentId,
+        beforeObjectCount: 0, afterObjectCount: 0, addedCount: 0, changedCount: 0, deletedCount: 0,
+        emptyGeometryVerified: true, emptyGeometryLayerCount: Number(layers), ...missing };
+      session.partialWrite = { messageId: context.messageId, evidence, diagnostic: failure,
+        repair: { original: after, readIds: new Set<string>() } };
+      throw Object.assign(new RhinoDocumentGeometryWriteError(error, { ...geometryVerification, writeFailed: true,
+        documentWriteWasDispatched: true, emptyGeometryVerified: true }), { partialWriteEvidence: { ...evidence } });
+    }
     // The fixed constructor diagnostic is display-only. It must never authorize a repair.
     const emptyDraft = diagnostic && diagnostic !== RHINO_CIRCLE_PLANE_FAILURE && verifiedEmptyDraft(session, reply, before, after);
     const failureError = geometryVerification && !session.unknown && (emptyDraft || isConfirmedRhinoScriptFailure(error))
@@ -377,11 +611,33 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   const observedBlocks = viewport ? blocks.map(block => block.type === 'text' && block.text
     ? { ...block, text: String(withoutViewportPixels(block.text)) } : block) : blocks;
   const observation = rhinoToolObservation(name, observedBlocks, session.target.documentId);
+  if (viewport && !observation.viewportImageCount)
+    throw new RhinoNativeMcpToolError((simplified ? 'RHINO_VIEWPORT_RETRY_EXHAUSTED: ' : '') + '未收到有效的 Rhino 视口图片，尚未核验外观。');
   if (repair && name === 'rhino_native_get_context' && tool.readOnly && !session.unknown && !reply.error
-    && !reply.reusedCompletedReceipt && !reply.resultOmitted && !reply.inspectionFailed && !context.signal?.aborted)
+    && !reply.reusedCompletedReceipt && !reply.resultOmitted && !reply.inspectionFailed && !context.signal?.aborted) {
+    if (empty) {
+      let envelope: Data = {};
+      try { envelope = data(JSON.parse(observation.content)); } catch { /* Missing inventory keeps the repair closed. */ }
+      const payload = data(envelope.payload), document = data(payload.document);
+      if (envelope.error || envelope.isError || payload.error || payload.isError || document.error || document.isError
+        || document.objectCount !== (repair.verifiedCount ?? 0) || document.layerCount !== partial.evidence.emptyGeometryLayerCount) {
+        session.unknown = true;
+        throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: 原草稿的对象或图层数量与回执不一致，未能核实补做条件。');
+      }
+    }
     repair.readIds.add(context.toolCallId);
+  }
+  if (revision && revision === session.framingRevision && !tool.readOnly && !context.signal?.aborted
+    && session.mode === 'draft' && session.target.owned && context.messageId && !reply.cancelled
+    && before && after && before.units === after.units && geometryVerification?.status === 'passed'
+    && verifiedDraftParts(session, reply, after)) {
+    const box = assemblyBox(after);
+    if (box) session.framing = { messageId: context.messageId, box };
+  }
   return { ...observation, officialMcp: true, officialTarget: session.target, operationId: reply.operationId,
+    ...(simplified && { viewportRetry: { reason: 'camera_arguments', usedDefaultFraming: true } }),
     ...(repairOf && { repairOf, repairVerified: true }),
+    ...(emptyRetryOf && { emptyRetryOf, emptyRetryVerified: true }),
     nativeResult: viewport ? withoutViewportPixels(result) : { ...result, content: blocks.map(block => block.type === 'image' ? { type: 'image', mimeType: block.mimeType, pixelsOmitted: true } : block) },
     ...(reply.checkpoint ? { checkpoint: reply.checkpoint } : {}), ...(geometryVerification ? { geometryVerification } : {}) };
 }

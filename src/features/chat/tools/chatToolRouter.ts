@@ -8,6 +8,7 @@ import { parsePrototype } from '../prototypes/prototypeSchema';
 import { assertGeometryCorrection } from '../../rhino/rhinoGeometryRecovery';
 import { assertRhinoScriptPreflight } from '../../rhino/rhinoRuntime';
 import { awaitingDraftAppend } from '../../rhino/rhinoOfficialClient';
+import { resolveRhinoInputs } from '../../rhino/rhinoOfficialInputs';
 import { inspectRhinoRepairScript } from '../../../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
 import { assertSafePlanarRoute, SAFE_PROFILE_TOOL } from '../../rhino/rhinoSafeModeling';
 import { RhinoNativeArgumentError } from '../../rhino/rhinoArgumentRecovery';
@@ -15,7 +16,7 @@ import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissi
 import type { LegacyAgentAction } from '../../appAgent/commands/commandTypes';
 import type { ChatToolExecutionContext, ChatToolExecutor } from '../model/chatTypes';
 import { compactChatToolResult } from './chatToolResult';
-import { executeFormaModel, FORMA_MODEL } from './chatFormaModel';
+import { executeFormaModel, explicitlyRequestsForma, FORMA_MODEL } from './chatFormaModel';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldComposeImageVariants, shouldUseIndependentImageVariants } from './chatToolDefinitions';
 import { normalizeImageVariants } from './imageVariantNormalization';
@@ -95,6 +96,7 @@ export const routeChatToolCall = async (input: {
   const name = normalizeChatToolName(input.name);
   if (name === FORMA_MODEL) {
     const { context, workspacePermission } = input;
+    if (!explicitlyRequestsForma(context.userText)) throw new ToolInputIssue('本轮用户未指定使用 Forma，未调用该引擎。');
     if (context.executionSource !== 'desktop' || !['chat', 'canvas'].includes(context.productProfile ?? '')
       || !context.conversationId || !workspaceAllowsTool(name, input.args, workspacePermission ?? 'read_only')) {
       throw new ToolInputIssue('当前会话或工作区权限不允许此建模操作。');
@@ -273,15 +275,16 @@ export const routeChatToolCall = async (input: {
   if (!SUPPORTED_TOOLS.has(name) && !rhinoTool) throw new Error(`???? Chat ???${input.name}`);
   if (isRhinoNativeTool(name, input.context.conversationId)) {
     const native = getRhinoNativeTool(name, input.context.conversationId)!;
-    assertSafePlanarRoute(name, input.args, isRhinoNativeTool(SAFE_PROFILE_TOOL, input.context.conversationId), input.context.userText);
+    const nativeArgs = resolveRhinoInputs(native, input.args);
+    assertSafePlanarRoute(name, nativeArgs, isRhinoNativeTool(SAFE_PROFILE_TOOL, input.context.conversationId), input.context.userText);
     if (name === SAFE_PROFILE_TOOL) assertGeometryCorrection(input.args, input.context.recentMessages.flatMap(message => message.id === input.context.messageId ? message.toolCalls : []).filter(call => call.status !== 'running' && call.status !== 'pending'));
     if (native.transport === 'official-mcp' && name === 'rhino_native_run_python'
       && awaitingDraftAppend(input.context.conversationId, input.context.messageId)) {
       // The append interpreter supplies rg and math and rejects import statements.
-      const invalid = inspectRhinoRepairScript(input.args.script);
+      const invalid = inspectRhinoRepairScript(nativeArgs.script);
       if (invalid) throw new RhinoNativeArgumentError(invalid);
-    } else assertRhinoScriptPreflight(name, input.args);
-    const validation = validateRhinoNativeArguments(native, input.args);
+    } else assertRhinoScriptPreflight(name, nativeArgs);
+    const validation = validateRhinoNativeArguments(native, nativeArgs);
     if (!validation.valid) throw new RhinoNativeArgumentError(validation.message);
     const permission = {
       riskLevel: native.readOnly ? 'read' : native.destructive ? 'destructive' : 'safe_write',
@@ -290,7 +293,7 @@ export const routeChatToolCall = async (input: {
       reasons: [native.readOnly ? 'rhino-read-only' : 'rhino-native-document-change'],
     } as const;
     await input.onExecuting?.();
-    return { requiresApproval: false, result: await input.executor(name, input.args, input.context), permission };
+    return { requiresApproval: false, result: await input.executor(name, nativeArgs, input.context), permission };
   }
   if (isRhinoReadTool(name)) {
     await input.onExecuting?.();

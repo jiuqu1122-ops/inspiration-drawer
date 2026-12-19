@@ -36,7 +36,7 @@ function emptyDraftFailure() {
 const releases: Array<() => void> = [];
 let conversationId = '';
 let sequence = 0;
-async function prepare(options: { mode: 'draft' | 'live'; requestedMajor?: 8 | 9 } = { mode: 'draft' }, text = 'Rhino建模') {
+async function prepare(options: { mode: 'draft' | 'live'; requestedMajor?: 8 | 9; useExistingWorkspace?: boolean } = { mode: 'draft' }, text = 'Rhino建模') {
   const turn = await prepareOfficialRhinoTurn(conversationId, 'canvas-one', text, options);
   releases.push(turn.release); return turn;
 }
@@ -47,6 +47,172 @@ beforeEach(() => {
   invoke.mockReset();
 });
 afterEach(() => { releases.splice(0).forEach(release => release()); localStorage.clear(); });
+
+describe('official Rhino viewport camera and correction', () => {
+  const tool = 'rhino_native_get_viewport_image';
+  const framing = { view: 'perspective', displayMode: 'Shaded', width: 900, height: 650 };
+  const camera = { ...framing, target: { x: 0, y: 0, z: 0 }, cameraLocation: { x: 130, y: -150, z: 105 },
+    boxMin: { x: -65, y: -38, z: -12 }, boxMax: { x: 65, y: 38, z: 14 }, zoom: 1.1 };
+  const picture = { outcome: 'completed', target, result: { content: [{ type: 'image', mimeType: 'image/png', data: pixel }] } };
+  const invalidParams = { isError: true, content: [{ type: 'text', text: 'Invalid parameter: cameraLocation' }] };
+  const rejected = { outcome: 'completed', target, result: invalidParams };
+  const capture = (context = ctx('preview')) => executeOfficialRhinoTool(conversationId, 'canvas-one', tool, camera, context);
+  const bind = async () => { invoke.mockResolvedValueOnce(prepareResult()); await prepare(); };
+  const bindAssembly = async (description = 'Fit the viewport to the bounding box.', invalid = false) => {
+    const xyz = { type: 'object', properties: { x: {type:'number'}, y: {type:'number'}, z: {type:'number'} } };
+    invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1, tools: rawTools.map(t => t.name === 'get_viewport_image'
+      ? { ...t, description, inputSchema: { type: 'object', properties: { boxMin: xyz, boxMax: xyz } } } : t) });
+    await prepare();
+    const first = { ...part, geometryType: 'Rhino.Geometry.Brep', bboxValid:true, hidden:false, visible:true,
+      min:[-30,0,0], max:[10,4,5], closed:true, volume:50 };
+    const second = { ...first, id:'b1111111-1111-4111-8111-111111111111', min:[0,-7,0], max:[20,invalid ? -10 : 2,10] };
+    const afterSnapshot = snapshot([first,second]), readback = { ...afterSnapshot, verified:true };
+    const receipt = emptyDraftFailure();
+    invoke.mockResolvedValueOnce({ ...receipt, emptyDraftUnchanged:false, beforeSnapshot:snapshot([first]), afterSnapshot,
+      readback, checkpoint:{ ...receipt.checkpoint, readback }, result:{ content:[{type:'text',text:'ok'}] } });
+    await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', {script:'add()'}, ctx('call-one'));
+  };
+  const viewArgs = async (args: object = framing, context = ctx('view')) => {
+    invoke.mockResolvedValueOnce(picture);
+    await executeOfficialRhinoTool(conversationId, 'canvas-one', tool, {...args}, context);
+    return invoke.mock.calls[invoke.mock.calls.length - 1][1].request.args;
+  };
+  it('frames the entire verified draft including unchanged parts, keeping the requested view and explicit framing', async () => {
+    await bindAssembly();
+    expect(await viewArgs()).toEqual({...framing, boxMin:{x:-30,y:-7,z:0}, boxMax:{x:20,y:4,z:10}});
+    expect(await viewArgs(camera)).toEqual(camera);
+    expect(await viewArgs({selection:true})).toEqual({selection:true});
+    expect(await viewArgs(framing, {...ctx(),userText:'请放大局部'})).toEqual(framing);
+    expect(await viewArgs(framing, {...ctx(),messageId:'another'})).toEqual(framing);
+    invoke.mockResolvedValueOnce({ outcome:'rejected',target });
+    await expect(executeOfficialRhinoTool(conversationId,'canvas-one','rhino_native_run_python',{script:'edit()'},ctx('edit'))).rejects.toThrow();
+    expect(await viewArgs()).toEqual(framing);
+  });
+  it.each([['Fit the bounding box only when zoom=box',false],['Capture',false],['Fit the bounding box',true]] as const)(
+    'skips unsupported or invalid framing %s %s', async (description, invalid) => {
+      await bindAssembly(description, invalid);
+      expect(await viewArgs()).toEqual(framing);
+    });
+  it('retries a rejected auto box only once without changing the requested view', async () => {
+    await bindAssembly();
+    invoke.mockResolvedValueOnce(rejected);
+    expect(await viewArgs()).toEqual(framing);
+    expect(invoke.mock.calls[2][1].request.args.boxMin).toBeDefined();
+    expect(await viewArgs()).toEqual(framing);
+    expect(invoke).toHaveBeenCalledTimes(5);
+  });
+
+  it('exposes only the xyz coordinate and keeps process, document and path fields private at both boundaries', async () => {
+    const reserved = ['slot', 'slotId', 'slot_id', 'pid', 'port', 'documentId', 'processToken', 'routerPath', 'workingDirectory',
+      'home', 'originSpawn', 'recoverEmptyDraft', 'repair', 'repairOf', 'path', 'filePath', 'savePath', 'outputPath'];
+    const inputSchema = { type: 'object', properties: { target: { type: 'object' }, view: { type: 'string' },
+      ...Object.fromEntries(reserved.map(key => [key, {type: 'string'}])) }, required: ['view', ...reserved] };
+    invoke.mockResolvedValueOnce({ ...prepareResult(), tools: [
+      { name: 'get_viewport_image', inputSchema, annotations: { readOnlyHint: true } },
+      { name: 'set_camera', inputSchema },
+      { name: 'run_python', inputSchema: { type: 'object', required: ['target', 'script'],
+        properties: { target: {type: 'object'}, script: {type: 'string'} } } },
+    ] });
+    await prepare();
+    const [viewport, setCamera, python] = getOfficialRhinoTools(conversationId);
+    for (const offered of [viewport, setCamera]) {
+      expect(offered.function.parameters).toMatchObject({ required: ['view'], properties: { target: {
+        type: 'object', required: ['x', 'y', 'z'], additionalProperties: false,
+        properties: { x: {type: 'number'}, y: {type: 'number'}, z: {type: 'number'} },
+      } } });
+      expect(Object.keys(offered.function.parameters.properties as object).sort()).toEqual(['target', 'view']);
+      for (const key of reserved) {
+        await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', offered.function.name,
+          { ...camera, [key]: 'override' }, ctx())).rejects.toThrow('绑定');
+      }
+    }
+    expect(python.function.parameters.required).toEqual(['script']);
+    expect(python.function.parameters.properties).not.toHaveProperty('target');
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', python.function.name,
+      { script: 'pass', target: camera.target }, ctx())).rejects.toThrow('绑定');
+    expect(invoke).toHaveBeenCalledTimes(1);
+    invoke.mockResolvedValueOnce(picture);
+    await expect(capture()).resolves.toMatchObject({ viewportImageCount: 1, officialTarget: target });
+    expect(invoke.mock.calls[1][1].request).toEqual({ action: 'call', name: 'get_viewport_image', callId: 'preview', args: camera });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('rejects malformed coordinates and target routing objects before native dispatch', async () => {
+    await bind();
+    for (const point of [null, target, 'other', [0, 0, 0], {x:0,y:0}, {...camera.target, pid:1},
+      {...camera.target, z:'1'}, {...camera.target, y:NaN}, {...camera.target, x:Infinity}]) {
+      await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', tool, {target:point}, ctx()))
+        .rejects.toThrow('RHINO_INVALID_CAMERA_TARGET');
+    }
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+  it.each(['native', 'outer', 'wrapped', 'rpc'])('corrects a %s parameter error once without changing the requested view or target', async variant => {
+    await bind();
+    if (variant === 'native') invoke.mockRejectedValueOnce(new Error('Rhino 目标和保存路径只能由原生工作件绑定'));
+    else if (variant === 'wrapped') invoke.mockResolvedValueOnce({ ...rejected,
+      result: { content: [{ type: 'text', text: JSON.stringify(invalidParams) }] } });
+    else if (variant === 'rpc') invoke.mockResolvedValueOnce({ ...rejected,
+      result: { isError: true, error: { code: -32602 }, content: [] } });
+    else invoke.mockResolvedValueOnce(rejected);
+    invoke.mockResolvedValueOnce(picture);
+    await expect(capture()).resolves.toMatchObject({ viewportImageCount: 1, officialTarget: target,
+      viewportRetry: { reason: 'camera_arguments', usedDefaultFraming: true } });
+    expect(invoke).toHaveBeenCalledTimes(3);
+    const [, first, retry] = invoke.mock.calls;
+    expect(first[1].request.args).toEqual(camera);
+    expect(retry[1]).toEqual({ ...first[1], request: { ...first[1].request, callId: expect.any(String), args: framing } });
+    expect(retry[1].request.callId).not.toBe(first[1].request.callId);
+  });
+  it('does not loop or replenish the correction budget for another call in the same turn', async () => {
+    await bind();
+    invoke.mockResolvedValue(rejected);
+    await expect(capture()).rejects.toThrow('RHINO_VIEWPORT_RETRY_EXHAUSTED');
+    expect(invoke).toHaveBeenCalledTimes(3);
+    await expect(capture(ctx('next-image'))).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+  it('observes cancellation between the rejected request and the prospective retry', async () => {
+    await bind();
+    const controller = new AbortController();
+    invoke.mockImplementationOnce(async () => { controller.abort(); return rejected; });
+    await expect(capture({ ...ctx(), signal: controller.signal })).rejects.toMatchObject({name: 'AbortError'});
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ['null receipt', null], ['missing receipt', undefined], ['missing binding', { ...rejected, target: undefined }],
+    ['changed document', { ...rejected, target: { ...target, documentId: 43 } }],
+    ['changed process', { ...rejected, target: { ...target, processToken: '638100000000000000' } }],
+    ['unknown outcome', { ...rejected, outcome: 'unknown' }],
+    ['native rejection', { ...rejected, outcome: 'rejected' }],
+    ['unrelated error', { ...rejected, result: { isError: true, content: [{ type: 'text', text: 'No active viewport' }] } }],
+  ])('does not retry after %s', async (_label, receipt) => {
+    await bind();
+    invoke.mockResolvedValueOnce(receipt);
+    await expect(capture()).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('rechecks the document on the retry before accepting any pixels', async () => {
+    await bind();
+    invoke.mockResolvedValueOnce(rejected).mockResolvedValueOnce({ ...picture, target: { ...target, documentId: 43 } });
+    await expect(capture()).rejects.toMatchObject({officialTargetMismatch: 'document'});
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+  it('honors an explicit request not to retry', async () => {
+    await bind();
+    invoke.mockResolvedValueOnce(rejected);
+    await expect(capture({ ...ctx(), userText: '取一张透视图，失败就停' })).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('never retries scripts or write-capable tools even when their error resembles a camera argument error', async () => {
+    invoke.mockResolvedValueOnce({ ...prepareResult(), tools: [rawTools[0], { ...rawTools[2], annotations: {readOnlyHint:false} }] });
+    await prepare();
+    invoke.mockResolvedValue(rejected);
+    await expect(capture()).rejects.toThrow();
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python',
+      {script: 'build()', zoom: 1}, ctx('write'))).rejects.toThrow();
+    expect(invoke.mock.calls.map(([, payload]) => payload.request.name)).toEqual([undefined, 'get_viewport_image', 'run_python']);
+  });
+});
+
 describe('official Rhino conversation admission and native receipts', () => {
   it('uses raw official tools and an isolated persistent target without custom plugin IPC', async () => {
     invoke.mockResolvedValueOnce(prepareResult());
@@ -172,6 +338,134 @@ describe('official Rhino conversation admission and native receipts', () => {
     await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'x' }, ctx())).resolves.toMatchObject({ resultOmitted: true });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+  function layeredDraftFailure(message = "type object 'Brep' has no attribute 'CreateFromExtrusion'") {
+    const failure = emptyDraftFailure();
+    return { ...failure, emptyDraftUnchanged: undefined, emptyGeometryVerified: true, emptyGeometryLayerCount: 7,
+      result: { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message } }) }] },
+      checkpoint: { ...failure.checkpoint, sourceState: { ...failure.checkpoint.sourceState, modifiedBefore: true, modifiedAfter: true } } };
+  }
+  const failedScript = 'rg.Brep.CreateFromExtrusion(c, v, True)';
+  const correction = 'doc.Objects.AddExtrusion(rg.Extrusion.Create(c, h, True), attrs)';
+  const nameError = "name 'Brep' is not defined";
+  const nameScript = 'import System\nimport Rhino.Geometry as rg\ndoc = __rhino_doc__\nitems = [rg.Sphere(rg.Point3d.Origin, 5).ToBrep()]\nparts = System.Array[Brep](items)\ndoc.Objects.AddBrep(parts[0])';
+  const rebind = async (admission: object = {}, identity: object = {}) => {
+    invoke.mockResolvedValueOnce(prepareResult());
+    (await prepare()).release();
+    invoke.mockResolvedValueOnce({ ...prepareResult(), emptyRetryVersion: 1, hasExistingRevision: true, emptyRetryLayerCount: 7,
+      context: { identity: { documentId: 42, pid: target.pid, processToken: target.processToken, objectCount: 0,
+        documentPath: '', documentModified: true, ...identity } }, ...admission });
+    return prepare({ mode: 'draft', useExistingWorkspace: true });
+  };
+  const executeScript = (script: string, id: string) =>
+    executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script }, ctx(id));
+  const readContext = (objectCount: number) => ({ target, outcome: 'completed', result: { content: [{ type: 'text',
+    text: JSON.stringify({ payload: { document: { objectCount, layerCount: 7 } } }) }] } });
+  it.each(['qualified', 'imported'] as const)('allows one %s fix for an undefined name after a verified layer-only resume', async method => {
+    expect((await rebind()).hasExistingRevision).toBe(false);
+    invoke.mockResolvedValueOnce(layeredDraftFailure(nameError));
+    await expect(executeScript(nameScript, 'new-failure')).rejects.toMatchObject({
+      geometryVerification: { emptyGeometryVerified: true, beforeObjectCount: 0, afterObjectCount: 0 },
+      partialWriteEvidence: { toolCallId: 'new-failure', missingName: 'Brep', emptyGeometryLayerCount: 7 },
+    });
+    const changed = method === 'qualified' ? nameScript.replace('[Brep]', '[rg.Brep]') : 'from Rhino.Geometry import Brep\n' + nameScript;
+    await expect(executeScript(changed, 'before-read')).rejects.toThrow(/核对/);
+    invoke.mockResolvedValueOnce(readContext(0));
+    await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('check'));
+    for (const script of [nameScript, nameScript + '\nfrom Rhino.Geometry import Brep',
+      'from Rhino.Geometry import Brep as Other\n' + nameScript, '# from Rhino.Geometry import Brep\n' + nameScript,
+      'doc.Layers.Add(layer)\n' + changed, 'doc.Objects.Delete(id)\n' + changed]) {
+      await expect(executeScript(script, 'same-error')).rejects.toThrow();
+    }
+    expect(invoke).toHaveBeenCalledTimes(4);
+    const readback = { verified: true, ...snapshot([part]) };
+    invoke.mockResolvedValueOnce({ target, mode: 'draft', operationId: 'corrected', outcome: 'completed', toolOutcome: 'completed',
+      emptyRetryVerified: true, emptyGeometryLayerCount: 7, beforeSnapshot: snapshot([]), afterSnapshot: snapshot([part]),
+      readback, checkpoint: { target, mode: 'draft', outcome: 'completed', operationId: 'corrected:checkpoint', readback },
+      result: { content: [{ type: 'text', text: 'Body created' }] } });
+    await expect(executeScript(changed, 'fix')).resolves.toMatchObject({ emptyRetryOf: 'new-failure', emptyRetryVerified: true });
+    expect(invoke.mock.calls[4][1].request).toMatchObject({ emptyRetryOf: 'new-failure', args: { script: changed } });
+    invoke.mockResolvedValueOnce(readContext(1));
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('verify')))
+      .resolves.toMatchObject({ documentId: 42 });
+  });
+  it('rejects stale, nonempty, cross-document or unproven resumed drafts and unrelated name diagnostics', async () => {
+    const cases: { admission?: object; identity?: object; script?: string; message?: string }[] = [
+      { admission: { emptyRetryLayerCount: undefined } }, { admission: { emptyRetryLayerCount: 8 } },
+      { admission: { emptyRetryVersion: undefined } }, { admission: { hasExistingRevision: false } },
+      { identity: { documentId: 12 } }, { identity: { objectCount: 1 } }, { identity: { objectCount: undefined } },
+      { identity: { processToken: '638123451234500000' } }, { identity: { pid: 1111 } },
+      { identity: { documentPath: 'changed.3dm' } }, { identity: { documentModified: false } },
+      { script: 'print("Brep") # Brep.Create()' }, { script: 'x = rg.Brep.Create()' },
+      { script: 'from Rhino.Geometry import Brep\nx = Brep()' }, { message: "name 'Unknown' is not defined" },
+      { message: nameError + ' timeout' }, { message: "name 'rg.Brep' is not defined" },
+    ];
+    for (const { admission, identity, script = nameScript, message = nameError } of cases) {
+      conversationId = 'rebound-draft-' + ++sequence;
+      await rebind(admission, identity);
+      invoke.mockResolvedValueOnce(layeredDraftFailure(message));
+      const error = await executeScript(script, 'new-failure').catch(e => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toHaveProperty('partialWriteEvidence.emptyGeometryVerified');
+    }
+  });
+  it('requires the active empty geometry capability, verified checkpoint, and exact executable diagnostic', async () => {
+    const failure = layeredDraftFailure();
+    const bad: object[] = [
+      { emptyGeometryVerified: undefined }, { emptyGeometryLayerCount: 0 }, { emptyDraftUnchanged: true },
+      { outcome: 'completed', toolOutcome: 'unknown' }, { reusedCompletedReceipt: true }, { cancelled: true },
+      { beforeSnapshot: snapshot([part]) }, { afterSnapshot: snapshot([part]) }, { readback: { ...failure.readback, objectCount: 1 } },
+      { checkpoint: { ...failure.checkpoint, operationId: 'other' } },
+      { checkpoint: { ...failure.checkpoint, target: { ...target, pid: 4444 } } },
+      { checkpoint: { ...failure.checkpoint, sourceState: { ...failure.checkpoint.sourceState, modifiedAfter: false } } },
+      { result: { ...failure.result, structuredContent: { error: 'other' } } },
+      { result: { content: [...failure.result.content, ...failure.result.content] } },
+    ];
+    const cases = [
+      ...bad.map(patch => ({ patch, script: failedScript, emptyRetryVersion: 1 })),
+      { patch: {}, script: '# ' + failedScript, emptyRetryVersion: 1 },
+      { patch: {}, script: 'rg.Box.CreateFromExtrusion(c, v, True)', emptyRetryVersion: 1 },
+      { patch: {}, script: failedScript, emptyRetryVersion: undefined },
+    ];
+    for (const { patch, script, emptyRetryVersion } of cases) {
+      conversationId = 'empty-verified-' + ++sequence;
+      invoke.mockResolvedValueOnce({ ...prepareResult(), emptyRetryVersion })
+        .mockResolvedValueOnce({ ...failure, ...patch });
+      await prepare();
+      const error = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script }, ctx()).catch(e => e);
+      expect(error).not.toHaveProperty('geometryVerification.emptyGeometryVerified');
+      expect(error).not.toHaveProperty('partialWriteEvidence.emptyGeometryVerified');
+    }
+  });
+  it.each(['replay', 'layers', 'wrong-count', 'invalid-read', 'invalid-correction'] as const)(
+    'prevents a blind retry after an empty geometry receipt (%s)', async scenario => {
+      invoke.mockResolvedValueOnce({ ...prepareResult(), emptyRetryVersion: 1 }).mockResolvedValueOnce(layeredDraftFailure());
+      await prepare();
+      const run = (script: string, id: string) => executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script }, ctx(id));
+      await expect(run(failedScript, 'original')).rejects.toMatchObject({ geometryVerification: { emptyGeometryVerified: true },
+        partialWriteEvidence: { toolCallId: 'original', emptyGeometryLayerCount: 7 } });
+      await expect(run(correction, 'before-read')).rejects.toThrow(/核对/);
+      const payload = { document: { objectCount: scenario === 'wrong-count' ? 1 : 0, layerCount: scenario === 'layers' ? 8 : 7 } };
+      invoke.mockResolvedValueOnce({ target, outcome: 'completed', result: { content: [{ type: 'text',
+        text: scenario === 'invalid-read' ? 'no inventory' : JSON.stringify({ payload }) }] } });
+      const read = executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('read'));
+      if (scenario === 'replay') {
+        await read;
+        for (const script of [failedScript, failedScript + '\n' + correction, 'doc.Layers.Add(layer)\n' + correction, 'doc.Objects.Delete(id)\n' + correction]) {
+          await expect(run(script, 'retry')).rejects.toThrow();
+        }
+      } else if (scenario === 'invalid-correction') {
+        await read;
+        invoke.mockResolvedValueOnce({ target, outcome: 'completed', toolOutcome: 'completed', beforeSnapshot: snapshot([]),
+          afterSnapshot: snapshot([part]), result: { content: [{ type: 'text', text: 'completed' }] } });
+        await expect(run(correction, 'retry')).rejects.toThrow(/OUTCOME_UNCONFIRMED/);
+        await expect(run(correction, 'second')).rejects.toThrow(/OUTCOME_UNCONFIRMED/);
+      } else {
+        await expect(read).rejects.toThrow(/OUTCOME_UNCONFIRMED/);
+        await expect(run(correction, 'retry')).rejects.toThrow(/OUTCOME_UNCONFIRMED/);
+      }
+      expect(invoke).toHaveBeenCalledTimes(scenario === 'invalid-correction' ? 4 : 3);
+    });
+
   it('retains the official short geometry failure and verified empty draft without replaying the script', async () => {
     invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce(emptyDraftFailure());
     await prepare();
@@ -307,9 +601,8 @@ describe('official Rhino conversation admission and native receipts', () => {
     const printed = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'print("a picture")' }, ctx('printed'));
     expect(printed).not.toHaveProperty('transientRhinoImages');
     invoke.mockResolvedValueOnce({ outcome: 'completed', target, result: { content: [{ type: 'text', text: JSON.stringify({ content: [{ type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }] }) }] } });
-    const invalid = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_viewport_image', {}, ctx('invalid-picture'));
-    expect(invalid).toMatchObject({ viewportImageCount: 0 });
-    expect(invalid).not.toHaveProperty('transientRhinoImages');
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_viewport_image', {}, ctx('invalid-picture')))
+      .rejects.toThrow('未收到有效的 Rhino 视口图片');
   });
   it('rejects PID reuse even when port, slot name and first document serial match', async () => {
     invoke.mockResolvedValueOnce(prepareResult()); await prepare();

@@ -54,8 +54,10 @@ const PYTHON_NAMESPACE_IMPORTS: Record<string, string> = {
 };
 function missingPythonNamespaceImports(code: string): RhinoScriptIssue[] {
   const logical = code.replace(/\\\r?\n/g, ' ');
-  // Dynamic namespace construction and wildcard imports cannot be proven locally.
-  if (/\b(?:exec|eval|globals|locals|vars|__import__)\s*\(|\bimport\s*\*|\bfrom\s+__future__\s+import[^;]*\bannotations\b/.test(logical)) return [];
+  // Python.NET can resolve a qualified type while a star import leaves it
+  // unbound. Only check known geometry names for that namespace.
+  const geometryStar = /\bfrom\s+Rhino\.Geometry\s+import\s*\*/g;
+  if (/\b(?:exec|eval|globals|locals|vars|__import__)\s*\(|\bimport\s*\*|\bfrom\s+__future__\s+import[^;]*\bannotations\b/.test(logical.replace(geometryStar, ''))) return [];
   const bound = new Set<string>();
   for (const match of logical.matchAll(/\bimport\s+([^;\r\n]+)/g)) {
     for (const item of match[1].split(',')) {
@@ -77,6 +79,15 @@ function missingPythonNamespaceImports(code: string): RhinoScriptIssue[] {
   }
   const usageCode = code.replace(/(^|[;\n])([ \t]*)(?:from[ \t]+[\w.]+[ \t]+import[ \t]*(?:\([\s\S]*?\)|[^;\r\n]*)|import[ \t]+[^;\r\n]*)/g, match => match.replace(/[^\r\n]/g, ' '));
   const issues: RhinoScriptIssue[] = [];
+  const bare = /(?:^|[^\w.])(Brep|Surface|NurbsSurface|NurbsCurve|Extrusion|Curve|Point3d|Vector3d|Transform|Plane|Line|Arc|Circle|LoftType|Interval|Mesh|SubD|PolylineCurve|PipeCapMode)\s*(?=\.|\()/gm;
+  for (const match of usageCode.matchAll(bare)) {
+    const name = match[1];
+    if (bound.has(name)) continue;
+    bound.add(name);
+    issues.push({code:'rhino_python_missing_import', api:name, line:usageCode.slice(0,match.index + match[0].indexOf(name)).split('\n').length,
+      actualType:'Rhino.Geometry type without an explicit Python binding',
+      instruction:'Use import Rhino.Geometry as rg and qualify geometry types, e.g. rg.' + name + '. A wildcard import may leave names undefined. For API signatures use inspectMethods when offered. Nothing was dispatched. Correct this call without repeating earlier writes.'});
+  }
   for (const [name, statement] of Object.entries(PYTHON_NAMESPACE_IMPORTS)) {
     if (bound.has(name)) continue;
     const use = new RegExp('(^|[^\\w.])' + name + '\\s*\\.', 'm').exec(usageCode);
@@ -89,7 +100,7 @@ function missingPythonNamespaceImports(code: string): RhinoScriptIssue[] {
   return issues;
 }
 
-const PYTHON_ENUM_NONE_GUIDANCE = 'In Rhino Python 3 (Python.NET), .NET enum members named None are exposed as NONE. Use rg.PipeCapMode.NONE (no cap), not .None, .None_ or getattr(rg.PipeCapMode, "None"). For code shared with IronPython, explicitly import rhinocompat as compat and use compat.ENUM_NONE(rg.PipeCapMode). Preserve the requested cap behavior; Flat/Round change the geometry. This local rejection dispatched nothing; correct the complete script once without replaying earlier completed writes.';
+const PYTHON_ENUM_NONE_GUIDANCE = 'In Rhino Python 3 (Python.NET), .NET enum members named None are exposed as NONE. Use rg.PipeCapMode.NONE (no cap), not .None, .None_ or getattr(rg.PipeCapMode, "None"). For code shared with IronPython, explicitly import rhinocompat as compat and use compat.ENUM_NONE(rg.PipeCapMode). Preserve the requested cap behavior; Flat/Round change the geometry. This local rejection dispatched nothing; correct the complete script within the remaining preflight budget without replaying earlier completed writes.';
 
 // Names verified against both Rhino 8 and Rhino 9 SDKs. Only correct case variants
 // of known members so a newer enum member or a dynamic lookup can still be used.
@@ -170,9 +181,12 @@ function expressionType(expression: string, known: Map<string, KnownType>): Know
   let value = expression.trim();
   while (/^\([^()]*\)$/.test(value)) value = value.slice(1, -1).trim();
   if (/^[A-Za-z_]\w*$/.test(value) && known.has(value)) return known.get(value);
-  if (/\b(?:Rhino\.Geometry|rg)\.Point3d(?:\s*\([\s\S]*\)|\.Origin)$/.test(value)) return 'Point3d';
-  if (/\b(?:Rhino\.Geometry|rg)\.Plane(?:\s*\([\s\S]*\)|\.World(?:XY|YZ|ZX))$/.test(value)) return 'Plane';
-  if (/\b(?:Rhino\.Geometry|rg)\.Ray3d\s*\([\s\S]*\)$/.test(value)) return 'Ray3d';
+  // A Plane often contains a Point3d origin. A nested constructor or the
+  // receiver of a chained call cannot determine the expression's type.
+  const ctor = /^(?:new\s+)?(?:Rhino\.Geometry|rg)\.(Point3d|Plane|Ray3d)\s*\(/.exec(value);
+  if (ctor && callArguments(value, ctor[0].length, true)) return ctor[1] as 'Point3d' | 'Plane' | 'Ray3d';
+  if (/^(?:Rhino\.Geometry|rg)\.Point3d\.Origin$/.test(value)) return 'Point3d';
+  if (/^(?:Rhino\.Geometry|rg)\.Plane\.World(?:XY|YZ|ZX)$/.test(value)) return 'Plane';
   const eventIndex = value.match(/^([A-Za-z_]\w*)\s*\[[^\[\]]+\]$/);
   if (eventIndex && known.get(eventIndex[1]) === 'RayShootEvent[]') return 'RayShootEvent';
   const rayShoot = value.match(/\b(?:Rhino\.Geometry|rg)\.Intersect\.Intersection\.RayShoot\s*\(/);
@@ -282,7 +296,7 @@ function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => stri
 const EXTRUSION_GUIDANCE = 'Surface.CreateExtrusion(profile: Curve, direction: Vector3d) only extrudes a curve. For a trimmed BrepFace (including holes), use face.CreateExtrusion(pathCurve: Curve, cap: bool), check the returned Brep for null/IsValid/IsSolid, and preserve all inner loops. Do not replace the face with only its outer boundary, delete holes, flatten freeform geometry, or commit objects until all in-memory parts validate.';
 
 const MESH_PARAMETER_GUIDANCE = 'Rhino DocObjects.BrepObject/RhinoObject has no SetMeshParameters method. For optional per-object render meshing use SetRenderMeshParameters(MeshingParameters) and check its boolean return value; omit cosmetic render-mesh tuning when it is not needed. Do not replace the model with a mesh or repeat completed geometry writes.';
-const OBJECT_NAME_LOOKUP_GUIDANCE = 'RhinoCommon ObjectTable has no FindByObjectName method. For name lookup, use Objects.FindByFilter(new Rhino.DocObjects.ObjectEnumeratorSettings()) and filter the returned RhinoObject values by Attributes.Name, then use the real Id of the found object for later operations. Alternatively, enumerate the bound document Objects and compare Attributes.Name. Do not invent or call ObjectTable.FindByObjectName. This local preflight ran before Rhino dispatch; correct the lookup and continue once without replaying any completed writes.';
+const OBJECT_NAME_LOOKUP_GUIDANCE = 'RhinoCommon ObjectTable has no FindByObjectName method. For name lookup, use Objects.FindByFilter(new Rhino.DocObjects.ObjectEnumeratorSettings()) and filter the returned RhinoObject values by Attributes.Name, then use the real Id of the found object for later operations. Alternatively, enumerate the bound document Objects and compare Attributes.Name. Do not invent or call ObjectTable.FindByObjectName. This local preflight ran before Rhino dispatch; correct the lookup and follow verificationAdvice without replaying any completed writes.';
 
 function inspectKnownRhinoApis(code: string, known: Map<string, KnownType>): RhinoScriptIssue[] {
   const issues: RhinoScriptIssue[] = [];
