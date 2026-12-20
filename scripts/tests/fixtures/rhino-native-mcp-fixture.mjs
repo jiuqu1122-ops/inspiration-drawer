@@ -18,12 +18,13 @@ const tools = [
   { name: 'save_doc', inputSchema: { type: 'object', properties: { path: {}, slot: {} } }, annotations: { readOnlyHint: false } },
   { name: 'get_context', inputSchema: { type: 'object', properties: { slot: {} } }, annotations: config.missingReadHint ? undefined : { readOnlyHint: true } },
   { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' }, slot: {} }, required: ['script'] }, annotations: { readOnlyHint: config.scriptReadOnly === true } },
+  ...(config.enableCSharp ? [{ name: 'run_csharp', inputSchema: { type: 'object', properties: { script: { type: 'string' }, slot: {} }, required: ['script'] } }] : []),
   { name: 'make_surface', inputSchema: { type: 'object', properties: { detail: { $ref: '#/$defs/detail' }, slot: {} }, $defs: { detail: { type: 'string' } } }, annotations: { readOnlyHint: config.surfaceReadHint === true } },
 ];
 const rpc = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 const raw = payload => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
 const scriptResult = stdout => raw({ stdout: config.escapedStdout ? JSON.stringify(stdout).slice(1, -1).replaceAll('\\"', '\\u0022') : stdout, stderr: '' });
-const object = () => ({ id: '11111111-1111-4111-8111-111111111111', type: 'Surface', geometryType: 'Rhino.Geometry.NurbsSurface', valid: true, isSolid: false, min: [0, 0, 0], max: [10, 10, 0], volume: null, fingerprint: 'surface-fixture' });
+const object = () => ({ id: '11111111-1111-4111-8111-111111111111', name: '', type: 'Surface', geometryType: 'Rhino.Geometry.NurbsSurface', valid: true, isSolid: false, min: [0, 0, 0], max: [10, 10, 0], volume: null, fingerprint: 'surface-fixture' });
 const rim = { id: '22222222-2222-4222-8222-222222222222', name: 'Rim', valid: true,
   type: 'Brep', geometryType: 'Rhino.Geometry.Brep', bboxValid: true, min: [-8,-8,20], max: [8,8,21],
   isValid: true, isSolid: true, solidOrientation: 'Outward', volume: 2, fingerprint: 'new-solid' };
@@ -45,6 +46,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (frame.method !== 'tools/call') return rpc(frame.id, {});
   const { name, arguments: args } = frame.params;
   let kind = name;
+  if (name === 'run_csharp') kind = 'user-script';
   if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('DRAWER_RHINO_REPAIR_V1') ? 'repair' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
   if (kind === 'snapshot' && args.script.includes('_guard_draft()') && args.script.includes('_doc.Layers.Count')) kind = 'corrected';
   await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
@@ -55,7 +57,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       slot.adopted = true;
     }
     const listed = config.adoptAfterSpawn ? { ...slot, adopted: true } : slot;
-    return rpc(frame.id, raw(spawned ? [listed] : []));
+    return rpc(frame.id, raw(spawned ? (config.duplicateSlot ? [listed, { ...listed, port: listed.port + 1 }] : [listed]) : []));
   }
   if (name === 'spawn_slot') {
     if (config.startupTimeout) return rpc(frame.id, { content: [{ type: 'text', text: JSON.stringify({ error: { code: 'startup_timeout', message: 'Private router diagnostics' } }) }] });
@@ -92,10 +94,16 @@ createInterface({ input: process.stdin }).on('line', async line => {
   })));
   if (kind === 'snapshot') {
     snapshotCount++;
+    if (config.dropSnapshot === snapshotCount) return;
     const objects = inventory();
+    if (config.changeSnapshot === snapshotCount) objects[0].fingerprint = 'same-bounds-different-geometry';
     const bad = config.badSnapshot === snapshotCount;
     const tolerance = snapshotCount > 1 && config.changeTolerance ? 0.02 : 0.01;
-    return rpc(frame.id, scriptResult('INSPIRATION_DOCUMENT_GEOMETRY_V1:' + JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: 'Millimeters', tolerance, readOnly: true, documentChanged: false })));
+    const snapshot = JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: 'Millimeters', tolerance, readOnly: true, documentChanged: false });
+    const result = scriptResult('INSPIRATION_DOCUMENT_GEOMETRY_V1:' + (config.signedZero ? snapshot.replace('"min":[0,', '"min":[-0.0,') : snapshot));
+    if (config.errorSnapshot) result.isError = true;
+    if (config.duplicateSnapshot) result.content.push(result.content[0]);
+    return rpc(frame.id, result);
   }
   if (kind === 'repair') {
     if (!args.script.includes('_guard_draft()') || args.script.includes('add_part(')) return rpc(frame.id, raw({ error: 'unsafe repair' }));
@@ -115,6 +123,11 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.repairCase) Object.assign(sourceState, { pathPreserved: true, modifiedPreserved: true });
     if (config.memberFailure) Object.assign(sourceState, { pathBefore: '', pathAfter: '', modifiedBefore: !!config.dirtyAfter, modifiedAfter: !!config.dirtyAfter });
     const objects = inventory().map(item => ({ ...item, closed: item.isSolid, volumeUnavailableReason: item.isSolid ? null : 'not_closed_brep' }));
+    if (config.exportProof) {
+      Object.assign(sourceState, { pathPreserved: true, pathBefore: '', pathAfter: '', modifiedPreserved: true,
+        modifiedBefore: config.dirty === true, modifiedAfter: config.dirty === true, ...config.exportSource });
+      if (objects.length) Object.assign(objects[0], { type: objects[0].geometryType.split('.').pop(), ...config.exportReadObject });
+    }
     if (config.staleRepairReadback && count === 2) objects.pop();
     if (config.openRepairReadback && count === 2) objects[1].closed = false;
     if (config.zeroRepairReadback && count === 2) objects[1].volume = 0;

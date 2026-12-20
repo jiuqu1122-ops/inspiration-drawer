@@ -11,7 +11,13 @@ const incoming = readJsonLines(process.stdin);
 const lifetime = new AbortController();
 const active = new Map();
 const revocations = new Map();
-const reply = frame => process.stdout.write(`${JSON.stringify(frame)}\n`);
+let usedRhino = false;
+// Native may disappear with both pipe ends closed (for example during an
+// upgrade). A broken reply pipe must not interrupt another pending checkpoint.
+process.stdout.on('error', error => {
+  if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') throw error;
+});
+const reply = frame => process.stdout.writable && process.stdout.write(`${JSON.stringify(frame)}\n`);
 incoming.on('line', line => {
   let req;
   try { req = JSON.parse(line); } catch { return; }
@@ -55,7 +61,10 @@ incoming.on('line', line => {
   if (owner && revocations.has(owner)) return reply({ id: req.id, error: 'Native command scope is changing.' });
   const item = { controller, office, owner, rhino: req.operation === 'rhino_native_mcp' };
   active.set(req.id, item);
-  const signal = AbortSignal.any([lifetime.signal, controller.signal]);
+  // Explicit Native cancellation still applies. EOF alone must let accepted
+  // Rhino operations finish their readback and write evidence before teardown.
+  usedRhino ||= item.rhino;
+  const signal = item.rhino ? controller.signal : AbortSignal.any([lifetime.signal, controller.signal]);
   item.done = dispatchLocalFeature(req, directory, signal)
     .then(value => reply({id:req.id, result:value ?? null}), e => {
       const code = office && req.name === 'run_command'
@@ -64,4 +73,12 @@ incoming.on('line', line => {
     })
     .finally(() => active.delete(req.id));
 });
-incoming.once('close', () => { lifetime.abort(); void disposeAuthoringJobs(); });
+incoming.once('close', async () => {
+  lifetime.abort();
+  void disposeAuthoringJobs();
+  if (!usedRhino) return;
+  // Include requests still loading the handler when the final line arrived.
+  await Promise.allSettled([...active.values()].filter(item => item.rhino).map(item => item.done));
+  const rhino = await import('./features/rhino-native-mcp.mjs').catch(() => null);
+  await rhino?.handleRhinoNativeMcp.endOfInput();
+});

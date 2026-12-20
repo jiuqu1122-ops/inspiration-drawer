@@ -4,6 +4,34 @@ import Rhino as _id_doc_Rhino
 import json as _id_doc_json
 import math as _id_doc_math
 
+# Identity, snapshot, repair and 3DM readback must count the same objects.
+# Default iterators skip hidden objects, including those on a hidden layer.
+def _id_doc_filter(definitions=False):
+    settings = _id_doc_Rhino.DocObjects.ObjectEnumeratorSettings()
+    settings.ActiveObjects = True
+    settings.NormalObjects = True
+    settings.HiddenObjects = True
+    settings.LockedObjects = True
+    # In Rhino 9 this selects ONLY definition members. It isn't additive.
+    settings.IdefObjects = definitions
+    settings.ReferenceObjects = False
+    settings.DeletedObjects = False
+    settings.VisibleFilter = False
+    settings.SelectedObjectsFilter = False
+    settings.IncludeGrips = False
+    settings.IncludePhantoms = False
+    settings.IncludeLights = False  # Separate 3DM table.
+    return settings
+
+def _id_doc_count(doc):
+    return sum(doc.Objects.ObjectCount(_id_doc_filter(kind)) for kind in (False, True))
+
+def _id_doc_objects(doc):
+    for kind in (False, True):
+        for obj in doc.Objects.GetObjectList(_id_doc_filter(kind)):
+            if not obj.IsDeleted and not obj.IsReference:
+                yield obj
+
 _ID_DOC_SNAPSHOT_MARKER="INSPIRATION_DOCUMENT_GEOMETRY_V1:"
 
 def _id_doc_num(value):
@@ -15,10 +43,9 @@ def _id_doc_snapshot(doc):
     if doc is None or doc.RuntimeSerialNumber != __rhino_doc__.RuntimeSerialNumber:
         raise ValueError("Geometry inspection must target the bound active document")
     objects=[]
-    for obj in doc.Objects.GetObjectList(_id_doc_Rhino.DocObjects.ObjectType.AnyObject):
-        if obj.IsDeleted:continue
+    for obj in _id_doc_objects(doc):
         geo=obj.Geometry
-        if geo is None:continue
+        if geo is None:raise ValueError("Missing geometry in a model object")
         if len(objects)>=5000:raise ValueError("Document geometry inspection limit exceeded")
         try:
             box=geo.GetBoundingBox(True)

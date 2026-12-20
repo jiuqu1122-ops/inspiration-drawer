@@ -7,8 +7,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { createRequire } from 'node:module';
-import { spawnSync } from 'node:child_process';
-import { checkpointScript } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { checkpointScript, IDENTITY_SCRIPT, snapshotProgram } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
 import { buildRhinoRepairPlan, inspectRhinoRepairScript } from '../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
 import { repairScript } from '../../src-tauri/harness-host/features/rhino-native-repair.mjs';
 import { boundRhinoNativeReply, createRhinoNativeMcp, createRhinoNativeMcpHandler } from '../../src-tauri/harness-host/features/rhino-native-mcp.mjs';
@@ -143,7 +145,7 @@ test('a partial append, changed original, ambiguous marker or mismatched checkpo
 });
 
 test('the repair program checks target and duplicate solids in memory, then rolls back only its own IDs', t => {
-  const probe = 'def _id_doc_snapshot(doc): return doc.Objects.snapshot()\nprint(_ID_DOC_SNAPSHOT_MARKER+...)';
+  const probe = 'def _id_doc_count(doc): return doc.Objects.ObjectCount(None)\ndef _id_doc_objects(doc): return doc.Objects\ndef _id_doc_snapshot(doc): return doc.Objects.snapshot()\nprint(_ID_DOC_SNAPSHOT_MARKER+...)';
   const target = { pid: 7301, documentId: 7, processToken: '638000000000000001' };
   const expected = { objectCount: 1, objects: [{ id: 'original', name: 'Cup', valid: true, isSolid: true }] };
   const plan = buildRhinoRepairPlan(`${rimScript}
@@ -192,6 +194,7 @@ class Objects:
         self.attempted, self.removed = [], []
     @property
     def Count(self): return len(self.items)
+    def ObjectCount(self, settings): return len(self.items)
     def __iter__(self): return iter(self.items.values())
     def AddBrep(self, geometry, attr):
         self.attempted.append(geometry.key)
@@ -233,6 +236,23 @@ for mode in ['switched', 'reused', 'changed', 'duplicate', 'partial', 'ok']:
   if (check.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated repair script test');
   assert.equal(check.status, 0, check.stderr);
   assert.equal(check.stdout.split('DRAWER_RHINO_REPAIR_V1 ').length, 2);
+});
+test('C# failures receive the same clean empty draft evidence without Python layer recovery', async t => {
+  for (const dirtyAfter of [false, true]) {
+    const { api, target } = await draft(t, { enableCSharp: true, emptyScript: true, dirtyAfter, memberFailure: 'Invalid profile.' });
+    const reply = await api.call({ ...inspection(target), name: 'run_csharp', args: { script: 'Trial();' } });
+    assert.equal(reply.emptyDraftUnchanged, dirtyAfter ? undefined : true);
+    assert.equal(reply.emptyGeometryVerified, undefined);
+    assert.equal(reply.checkpoint.readback.verified, true);
+    assert.equal(reply.checkpoint.readback.objectCount, 0);
+  }
+});
+test('an attempted mutation returning normally on an empty draft keeps independent readback', async t => {
+  const { api, target } = await draft(t, { emptyScript: true });
+  const reply = await api.call({ ...inspection(target), args: { script: 'if valid: doc.Objects.AddCurve(profile)' } });
+  assert.equal(reply.emptyDraftUnchanged, true);
+  assert.equal(reply.checkpoint.readback.verified, true);
+  assert.equal(reply.checkpoint.readback.objectCount, 0);
 });
 test('only an unchanged, clean empty draft can skip an implicit run_python checkpoint', async t => {
   const { api, target, calls, directory } = await draft(t, { emptyScript: true });
@@ -429,6 +449,212 @@ test('a fresh router can recheck a native-verified empty checkpoint only on its 
     ['spawn_slot', 'user-script', 'checkpoint']);
 });
 
+async function savedModelCase(t, dirty = true, repairCase = false) {
+  const { api, target, birthProof, connect, directory, calls } = await draft(t, {
+    port: 15050, moveAfterIdentity: 1, movePort: 15051, dirtyAfter: dirty, repairCase,
+  });
+  const write = await api.call(inspection(target));
+  assert.equal(write.checkpoint.readback.verified, true);
+  assert.equal(write.afterSnapshot.objectCount, 1);
+  const savedModelDraft = { target, snapshot: write.afterSnapshot, documentModified: dirty };
+  const binding = { action: 'bindTarget', target, originSpawn: birthProof, savedModelDraft };
+  const restart = async (flags = {}, sessionKey = '1') => {
+    const handle = createRhinoNativeMcpHandler(() => connect({ alreadySpawned: true, count: 1, dirty, repairCase,
+      pid: target.pid, port: target.port, processToken: target.processToken, ...flags }));
+    const request = fields => handle({ sessionKey, ...fields }, { directory, conversationKey: 'fixture' });
+    const started = await request({ action: 'create', mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: join(directory, 'home') });
+    assert.equal(started.outcome, 'completed');
+    return request;
+  };
+  const baseline = (await calls()).length;
+  return { api, binding, restart, probes: async () => (await calls()).slice(baseline) };
+}
+
+test('nonempty draft restart checks the exact saved model on its final granted endpoint with read-only probes', async t => {
+  const { api, binding, restart, probes } = await savedModelCase(t);
+  const { target, originSpawn, savedModelDraft } = binding;
+  assert.notEqual(target.port, originSpawn.originalPort);
+  const fresh = await restart({ signedZero: true, escapedStdout: true });
+  assert.equal((await api.bindTarget(target, undefined, originSpawn, '1', undefined, savedModelDraft)).outcome, 'rejected');
+  assert.equal((await fresh({ action: 'bindTarget', target, originSpawn })).outcome, 'rejected');
+  const result = await fresh(JSON.parse(JSON.stringify(binding)));
+  assert.equal(result.outcome, 'completed');
+  assert.equal(result.resumedModelDraft, true);
+  assert.equal(result.resumedEmptyDraft, undefined);
+  assert.deepEqual(result.target, target);
+  assert.deepEqual(result.birthProof, originSpawn);
+  assert.equal(result.identity.documentModified, true);
+  assert.equal(result.identity.documentPath, '');
+  assert.equal(result.identity.objectCount, 1);
+  assert.equal((await fresh(binding)).outcome, 'rejected');
+  assert.deepEqual((await probes()).map(c => c.kind), ['list_slots', 'identity', 'snapshot', 'list_slots', 'identity']);
+  assert.equal((await fresh({ action: 'identity', target })).outcome, 'completed');
+  for (const field of ['savedEmptyDraft', 'savedModelDraft']) {
+    const screened = await fresh({ action: 'call', target, operationId: 'spoof-' + field, name: 'run_python',
+      args: { script: 'print(1)', [field]: savedModelDraft } });
+    assert.equal(screened.error.code, 'RHINO_MCP_INVALID_ARGUMENTS');
+  }
+  assert.ok((await probes()).every(c => !c.slot || c.slot === target.slotId));
+});
+
+test('model resume rejects conflicting, stale and incomplete Native proofs even with the same object count', async t => {
+  const { binding, restart, probes } = await savedModelCase(t);
+  const { target, originSpawn, savedModelDraft } = binding;
+  const { snapshot } = savedModelDraft;
+  const fresh = await restart();
+  assert.equal((await (await restart({}, 'other'))(binding)).outcome, 'rejected');
+  for (const patch of [{ savedModelDraft: null }, { recoverEmptyDraft: true }, { savedEmptyDraft: savedModelDraft },
+    { action: 'identity' }, { originSpawn: null }, { target: { ...target, owned: false } },
+    { savedModelDraft: { ...savedModelDraft, documentModified: 1 } },
+    ...[{ scopeHash: 'wrong' }, { pregrant: true }, { spawnOperationId: 'spawn-other' }, { receipt: {} },
+      { pid: target.pid + 1 }, { baselinePids: [target.pid] }, { originalPort: target.port },
+      { receipt: { ...originSpawn.receipt, isError: true } }].map(change => ({ originSpawn: { ...originSpawn, ...change } })),
+    ...[{ slotId: 'other' }, { pid: target.pid + 1 }, { port: originSpawn.originalPort }, { transport: 'other' },
+      { version: '8' }, { documentId: 8 }, { processToken: '639000000000000001' }].map(change => ({
+      savedModelDraft: { ...savedModelDraft, target: { ...target, ...change } },
+    })),
+  ]) assert.equal((await fresh({ ...binding, ...patch })).outcome, 'rejected', JSON.stringify(patch));
+  assert.deepEqual(await probes(), []);
+  for (const delta of [{ units: 'Meters' }, { tolerance: 0.010000000000000002 }, { objects: [] },
+    { objectCount: 0, objects: [] }, { documentId: 8 }, { readOnly: false }, { documentChanged: true },
+    ...[{ fingerprint: 'different' }, { id: '22222222-2222-4222-8222-222222222222' },
+      { valid: false }, { name: 'changed' }, { max: [9, 10, 0] }].map(change => ({ objects: [{ ...snapshot.objects[0], ...change }] })),
+  ]) {
+    const result = await fresh({ ...binding, savedModelDraft: { ...savedModelDraft, snapshot: { ...snapshot, ...delta } } });
+    assert.equal(result.outcome, 'rejected', JSON.stringify(delta));
+  }
+  assert.equal((await fresh({ action: 'identity', target })).outcome, 'rejected');
+  assert.ok((await probes()).every(c => ['identity', 'snapshot', 'list_slots'].includes(c.kind)));
+});
+
+test('model resume rejects any changed live document, endpoint, flag or probe without bootstrapping or writing', async t => {
+  const { binding, restart, probes } = await savedModelCase(t, false);
+  const { target } = binding;
+  for (const flags of [{ dirty: true }, { missingModified: true }, { documentPath: 'saved.3dm' }, { dirtyAfter: true },
+    { count: 0 }, { count: 2 }, { documentId: 8 }, { pid: target.pid + 1 }, { processToken: '639000000000000001' },
+    { port: target.port + 1 }, { version: '8' }, { moveAfterIdentity: 1, movePort: target.port + 1 },
+    { duplicateSlot: true }, { badSnapshot: 1 }, { errorSnapshot: true }, { duplicateSnapshot: true }, { repairCase: true }]) {
+    const changed = await restart(flags);
+    assert.equal((await changed(binding)).outcome, 'rejected', JSON.stringify(flags));
+    assert.equal((await changed({ action: 'identity', target })).outcome, 'rejected');
+  }
+  const bound = await (await restart())(binding);
+  assert.equal(bound.resumedModelDraft, true);
+  assert.equal(bound.identity.documentModified, false);
+  assert.ok((await probes()).every(c => ['identity', 'snapshot', 'list_slots'].includes(c.kind)));
+});
+
+test('an explicit draft checkpoint or export supplies a new restart proof only after matching both probes and file readback', async t => {
+  for (const action of ['checkpoint', 'exportModel']) {
+    const { binding, restart, probes } = await savedModelCase(t, action === 'exportModel', action === 'exportModel');
+    const request = await restart({ exportProof: true, escapedStdout: true, signedZero: true });
+    assert.equal((await request(binding)).resumedModelDraft, true);
+    const before = (await probes()).length;
+    const save = { action, operationId: 'save-model', target: binding.target };
+    const receipt = await request(save);
+    assert.equal(receipt.outcome, 'completed');
+    // The live -0.0 is preserved for comparison and becomes 0 over Native JSON IPC.
+    assert.deepEqual(JSON.parse(JSON.stringify(receipt.afterSnapshot)), binding.savedModelDraft.snapshot);
+    assert.equal(receipt.beforeSnapshot, undefined);
+    assert.equal(receipt.readback.verified, true);
+    assert.equal(receipt.files[0].name, 'working.3dm');
+    assert.deepEqual(await request(save), receipt);
+    assert.deepEqual((await probes()).slice(before).map(c => c.kind),
+      ['list_slots', 'identity', 'checkpoint', 'snapshot', 'list_slots', 'identity']);
+    const resumed = await (await restart())({ ...binding, savedModelDraft: {
+      target: receipt.target, snapshot: JSON.parse(JSON.stringify(receipt.afterSnapshot)), documentModified: receipt.sourceState.modifiedAfter,
+    } });
+    assert.equal(resumed.resumedModelDraft, true);
+  }
+});
+
+test('a verified write supplies a private baseline and leaves enough time for a slow geometry proof', async t => {
+  const { api, target, calls } = await draft(t, { exportProof: true, repairCase: true });
+  const built = await api.call(inspection(target));
+  const expected = structuredClone(built.afterSnapshot);
+  built.afterSnapshot.objects[0].fingerprint = 'caller-mutation';
+  const timeout = AbortSignal.timeout, deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
+  const offset = (await calls()).length;
+  const saved = await api.exportModel(target, 'save-after-build');
+  assert.deepEqual(saved.afterSnapshot, expected);
+  assert.deepEqual((await calls()).slice(offset).map(c => c.kind),
+    ['list_slots', 'identity', 'checkpoint', 'snapshot', 'list_slots', 'identity']);
+  assert.ok(deadlines.includes(600_000));
+  assert.ok(!deadlines.includes(15_000));
+});
+
+test('a failed fresh proof discards the baseline, then a slow pre-save probe can rebuild it without repeating the save', async t => {
+  const { api, target, calls } = await draft(t, { exportProof: true, changeSnapshot: 3 });
+  const built = await api.call(inspection(target));
+  const changed = await api.exportModel(target, 'save-after-external-edit');
+  assert.equal(changed.readback.verified, true);
+  assert.equal(changed.afterSnapshot, undefined);
+  const timeout = AbortSignal.timeout, deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
+  const offset = (await calls()).length;
+  const fresh = await api.exportModel(target, 'save-verified-again');
+  assert.deepEqual(fresh.afterSnapshot, built.afterSnapshot);
+  assert.deepEqual((await calls()).slice(offset).map(c => c.kind),
+    ['list_slots', 'identity', 'snapshot', 'checkpoint', 'snapshot', 'list_slots', 'identity']);
+  assert.ok(deadlines.some(ms => ms > 70_000 && ms <= 150_000));
+});
+
+test('a failed optional baseline cannot consume the save or attach stale geometry', async t => {
+  const { api, target, calls } = await draft(t, { badSnapshot: 3 });
+  await api.call(inspection(target));
+  const offset = (await calls()).length;
+  const saved = await api.exportModel(target, 'save-anyway');
+  assert.equal(saved.readback.verified, true);
+  assert.equal(saved.afterSnapshot, undefined);
+  assert.deepEqual((await calls()).slice(offset).map(c => c.kind), ['list_slots', 'identity', 'snapshot', 'checkpoint']);
+});
+
+test('optional restart evidence can fail after export without losing or repeating the verified save', async t => {
+  const { binding, restart, probes } = await savedModelCase(t, true, true);
+  // The first snapshot belongs to the successful restart and the second independently checks the export.
+  for (const flags of [{ badSnapshot: 2 }, { dropSnapshot: 2 }, { changeSnapshot: 2 },
+    { exportSource: { pathAfter: 'changed.3dm' } }, { exportSource: { modifiedBefore: false } },
+    { moveAfterIdentity: 3, movePort: binding.target.port + 1 },
+    ...[{ name: 'another' }, { id: 'other' }, { valid: false }, { type: 'Mesh' }, { max: [0, 0, 0] }, { closed: false }, { volume: 99 }]
+      .map(exportReadObject => ({ exportReadObject }))]) {
+    const request = await restart({ exportProof: true, ...flags });
+    assert.equal((await request(binding)).resumedModelDraft, true);
+    const before = (await probes()).length;
+    const save = { action: 'exportModel', operationId: 'export-model', target: binding.target };
+    const receipt = await request(save);
+    assert.equal(receipt.outcome, 'completed', JSON.stringify(flags));
+    assert.equal(receipt.afterSnapshot, undefined, JSON.stringify(flags));
+    assert.equal(receipt.readback.verified, true);
+    assert.equal(receipt.files[0].name, 'working.3dm');
+    assert.deepEqual(await request(save), receipt);
+    assert.equal((await probes()).slice(before).filter(c => c.kind === 'checkpoint').length, 1);
+  }
+});
+
+test('explicit export retains failed and unknown save receipts and skips restart probes on live or empty documents', async t => {
+  const { binding, restart } = await savedModelCase(t);
+  for (const flags of [{ failCheckpoint: true }, { badCheckpointIdentity: true }, { dropCheckpoint: true }]) {
+    const request = await restart({ exportProof: true, ...flags });
+    assert.equal((await request(binding)).resumedModelDraft, true);
+    const receipt = await request({ action: 'exportModel', operationId: 'export-model', target: binding.target });
+    assert.equal(receipt.afterSnapshot, undefined);
+    assert.equal(receipt.outcome, flags.dropCheckpoint ? 'unknown' : 'completed');
+    assert.equal(receipt.error.code, flags.dropCheckpoint ? 'NATIVE_EXECUTION_OUTCOME_UNKNOWN'
+      : flags.failCheckpoint ? 'RHINO_MCP_CHECKPOINT_FAILED' : 'RHINO_MCP_CHECKPOINT_UNVERIFIED');
+  }
+  const blank = await draft(t, { exportProof: true });
+  const live = await setup(t, { mode: 'live', count: 1, exportProof: true });
+  const [slot] = (await live.api.listSlots(undefined, { identities: true })).slots;
+  const { target } = await live.api.bindTarget({ ...slot, owned: false, transport: 'official-mcp' });
+  for (const item of [blank, { ...live, target }]) {
+    const saved = await item.api.exportModel(item.target, 'export-model');
+    assert.equal(saved.readback.verified, true);
+    assert.equal(saved.afterSnapshot, undefined);
+    assert.equal((await item.calls()).some(c => c.kind === 'snapshot'), false);
+  }
+});
+
 test('a restarted router resumes a modified empty draft only after rechecking the pinned geometry, layers and identity', async t => {
   const { api, target, birthProof, connect, calls } = await draft(t, emptyMemberDraft);
   const failure = await api.call(inspection(target));
@@ -509,6 +735,80 @@ test('a cold router gets a full handshake window before any draft is spawned', a
   assert.ok(deadlines.includes(60_000), `unexpected handshake deadlines: ${deadlines.join(', ')}`);
   assert.deepEqual(await calls(), []);
   assert.equal((await api.dispose()).disposed, true);
+});
+
+test('features host drains the last write on stdin EOF and exits without closing the user draft', { timeout: 15000 }, async t => {
+  const directory = await mkdtemp(join(temporary, 'rhino-host-eof-'));
+  const log = join(directory, 'calls.jsonl');
+  const host = new URL('../../src-tauri/harness-host/features-host.mjs', import.meta.url);
+  // Run the real JSON-lines host and SDK. Only substitute the offline router
+  // executable in this isolated child, never launch Rhino or touch a user file.
+  const start = `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = cp.spawn;
+    cp.spawn = (command, args, options) => {
+      if (command !== process.execPath || args[0] !== '--default-version') throw new Error('Expected offline router');
+      return spawn(command, [process.argv[3]], {
+        ...options, windowsHide: true, env: { ...options.env, DRAWER_RHINO_FIXTURE: process.argv[4] }
+      });
+    };
+    syncBuiltinESMExports();
+    await import(process.argv[1]);
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', start, host.href, directory, fixture,
+    JSON.stringify({ directory, log, writeDelayMs: 100 })], { windowsHide: true, cwd: directory });
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    await closed;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const request = async (action, fields = {}) => {
+    child.stdin.write(JSON.stringify({ id: action, sessionKey: 'eof', operation: 'rhino_native_mcp',
+      conversationId: 'fixture', action, ...fields }) + '\n');
+    const { value } = await lines.next();
+    assert.ok(value, 'No response to ' + action);
+    const frame = JSON.parse(value);
+    assert.equal(frame.id, action);
+    assert.equal(frame.error, undefined);
+    return frame.result;
+  };
+  const created = await request('create', { mode: 'draft', routerPath: process.execPath, workingDirectory: directory, home: directory });
+  assert.equal(created.outcome, 'completed');
+  const { target } = await request('spawnDraft', { operationId: 'spawn' });
+  assert.equal((await request('dispose')).error.code, 'RHINO_MCP_OWNED_SLOT_OPEN');
+  assert.equal((await request('endOfInput')).error.code, 'RHINO_MCP_INVALID_REQUEST');
+  const last = request('call', { operationId: 'write', target, name: 'make_surface' });
+  child.stdin.end();
+  const receipt = await last;
+  assert.equal(receipt.outcome, 'completed');
+  assert.equal(receipt.readback.verified, true);
+  assert.equal(receipt.files[0].format, '3dm');
+  assert.deepEqual(await closed, [0, null]);
+  const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(calls.filter(call => call.name === 'make_surface').length, 1);
+  assert.equal(calls.filter(call => call.kind === 'checkpoint').length, 1);
+  assert.equal(calls.some(call => call.name === 'close_slot'), false);
+});
+
+test('EOF disconnects an idle router with an unresolved write without replaying or confirming it', async t => {
+  const { api, target, calls } = await draft(t, { dropWrite: true, timeout: 200 });
+  const handle = createRhinoNativeMcpHandler(async () => api);
+  const request = (action, fields = {}) => handle({ sessionKey: 'eof', action, ...fields }, { directory: 'fixture', conversationKey: 'idle' });
+  assert.equal((await request('create')).outcome, 'completed');
+  const result = await request('call', { operationId: 'make', target, name: 'make_surface' });
+  assert.equal(result.outcome, 'unknown');
+  assert.equal((await request('dispose')).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+  const before = await calls();
+  assert.equal(before.filter(call => call.name === 'make_surface').length, 1);
+  const cleanup = handle.endOfInput();
+  assert.equal(cleanup, handle.endOfInput());
+  await cleanup;
+  assert.equal((await request('create')).error.code, 'RHINO_MCP_SESSION_CLOSING');
+  await assert.rejects(api.listSlots(), /disposed/);
+  assert.deepEqual(await calls(), before);
 });
 
 test('35 successive draft sessions return their router slots after a confirmed close', async t => {
@@ -753,6 +1053,17 @@ for pid, token, doc_id in [(7301,638000000000000001,8),(7302,638000000000000001,
   const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', stub], { input: script, encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (check.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated checkpoint script test');
   assert.equal(check.status, 0, check.stderr);
+});
+test('identity, snapshots and saved copies include hidden, locked and block geometry and reject incomplete readback', async t => {
+  const mirror = await readFile(new URL('../../src/features/rhino/modeling/document_geometry_snapshot.py', import.meta.url), 'utf8');
+  assert.equal(snapshotProgram.replaceAll('\r\n', '\n'), mirror.replaceAll('\r\n', '\n'));
+  const checkpoint = checkpointScript('.', 'inventory', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
+  const probe = fileURLToPath(new URL('./fixtures/rhino-native-inventory.py', import.meta.url));
+  const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', probe], {
+    input: JSON.stringify([IDENTITY_SCRIPT, snapshotProgram, checkpoint]), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  if (result.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated Rhino inventory test');
+  assert.equal(result.status, 0, result.stderr);
 });
 test('a receipt from a different document cannot verify the requested 3DM', async t => {
   const { api, target } = await draft(t, { badCheckpointIdentity: true });

@@ -177,6 +177,8 @@ class Tree:
 
 class Objects:
     def GetObjectList(self, kind):
+        if getattr(kind, 'IdefObjects', False):
+            return []
         return list(self.rows.values())
 
     def __init__(self):
@@ -194,7 +196,7 @@ class Objects:
         if self.add_count == self.failure_on_add:
             raise RuntimeError("fixture add failure")
         oid = Guid("fixture-" + str(self.add_count))
-        self.rows[oid] = types.SimpleNamespace(Id=oid, Geometry=geometry.Duplicate(), Attributes=attributes.Duplicate(), Name=attributes.Name, ObjectType=type(geometry).__name__, IsDeleted=False, IsHidden=False, IsLocked=False)
+        self.rows[oid] = types.SimpleNamespace(Id=oid, Geometry=geometry.Duplicate(), Attributes=attributes.Duplicate(), Name=attributes.Name, ObjectType=type(geometry).__name__, IsDeleted=False, IsReference=False, IsHidden=False, IsLocked=False)
         self.writes.append(("add", oid))
         return oid
 
@@ -244,6 +246,7 @@ def execute_program(doc, relative_path, other_doc=None):
     rhino.Geometry = rg
     rhino.DocObjects = types.ModuleType("Rhino.DocObjects")
     rhino.DocObjects.ObjectAttributes = Attributes
+    rhino.DocObjects.ObjectEnumeratorSettings = types.SimpleNamespace
     rhino.DocObjects.ObjectType = types.SimpleNamespace(AnyObject=0)
     system = types.ModuleType("System")
     system.Guid = Guid

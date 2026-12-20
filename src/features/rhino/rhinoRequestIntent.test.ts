@@ -41,6 +41,30 @@ describe('Canvas Chat Rhino routing', () => {
     expect(isCanvasRhinoModelingRequest(resumeDraft, true)).toBe(true);
     expect(headlessDeliveryIntent(resumeDraft).protectRemove).toBe(true);
   });
+  it('keeps an error report and subsequent named edit with the same bound user brief', () => {
+    const build: ChatMessage = { id: 'brief', role: 'user', conversationId: 'chat', status: 'completed', createdAt: 1,
+      content: resumeDraft, attachments: [{ id: 'product', messageId: 'brief', type: 'image', path: 'product.png', createdAt: 1 }], toolCalls: [] };
+    const reply: ChatMessage = { ...build, id: 'response', role: 'assistant', createdAt: 2, status: 'error',
+      content: '无法确认写入，当前文档包含杯子。', attachments: [],
+      toolCalls: [{ id: 'call', messageId: 'response', toolName: 'rhino_native_get_context', status: 'completed', createdAt: 2, argumentsJson: '{}' }] };
+    const diagnostic = { ...build, id: 'report', createdAt: 3, content: '继续   不要只读，帮我改' };
+    const clarify = { ...reply, id: 'clarify', createdAt: 4, content: '要改截图还是模型？', toolCalls: [] };
+    const segment = (prompt: string, messages = [build, reply, diagnostic, clarify]) =>
+      rhinoModelingSegment(messages, 'chat', true, prompt).requests;
+    for (const prompt of [diagnostic.content, '继续改剃须刀', '接着修改这把剃须刀吧', '继续改这个模型']) {
+      expect(requestsRhinoRefinement(prompt)).toBe(true);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(true);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(true);
+      expect(isCanvasRhinoModelingRequest(prompt)).toBe(false);
+      expect(segment(prompt)).toEqual([diagnostic, build]);
+    }
+    expect(segment('继续改杯子')).toEqual([]);
+    expect(segment('继续改杯子', [{ ...build, content: resumeDraft + '不要动杯子。' }, reply])).toEqual([]);
+    expect(segment('继续修改刚才的模型')).toEqual([diagnostic, build]);
+    expect(segment('继续', [build, reply, { ...diagnostic, content: '继续改杯子' }])).toEqual([]);
+    expect(segment('继续改剃须刀', [build, clarify])).toEqual([]);
+    expect(segment('继续改剃须刀', [build, reply, { ...diagnostic, content: '修改一下这张截图' }])).toEqual([]);
+  });
   it.each([
     resumeDraft,
     '请用 Rhino 9 在独立草稿里按两张参考图建模这把黄绿色剃须刀。保留弯曲的手柄轮廓、黑色面板、按键、防滑纹和刀头结构，按部件分层命名。建好后用透视图和侧视图对照参考图检查，必要时修正，交付可编辑的 3DM 文件。不要改动已经打开的其他文档。',
@@ -329,6 +353,12 @@ describe('Rhino continuation intent', () => {
     '继续刚才的模型，换成 Blender 来做',
     '继续刚才的营销数据模型分析',
     '继续写刚才的故事',
+    '继续修改截图',
+    '继续改剃须刀，改用 Blender',
+    '继续改剃须刀？',
+    '继续改剃须刀，先别写入',
+    '继续，不要只读，帮我改邮件',
+    '继续改用 Forma',
     '请继续修改这份 Word 文档',
     '继续完善刚才的文档草稿',
   ])('does not carry Rhino into a stop, question or new task: %s', prompt => {

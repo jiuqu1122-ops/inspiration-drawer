@@ -14,6 +14,14 @@ const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PNG_BYTES: u64 = 2_475_000;
 static PREVIEWS: Semaphore = Semaphore::const_new(1);
 
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewView {
+    #[default]
+    Sheet,
+    Render,
+}
+
 fn session_component(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -86,6 +94,7 @@ fn prepare_preview(
     cache: &Path,
     conversation: &str,
     path: &Path,
+    view: PreviewView,
     render: impl FnOnce(&Path, bool) -> Result<Vec<u8>, String>,
 ) -> Result<Option<PathBuf>, String> {
     let Ok(source) = paths::absolute(path) else {
@@ -110,6 +119,11 @@ fn prepare_preview(
     key.update([0]);
     key.update(&bytes);
     let key = hex::encode(key.finalize());
+    // Old sheets can be wireframes. Never reuse one as an opaque model render.
+    let key = match view {
+        PreviewView::Sheet => key,
+        PreviewView::Render => format!("render-v1-{key}"),
+    };
     let use_nine = crate::rhino_headless::prefer_rhino9(&bytes);
     // An earlier desktop may have cached an 8-rendered image for a v90 file.
     let key = if use_nine { format!("r9-{key}") } else { key };
@@ -185,6 +199,7 @@ pub async fn chat_rhino_model_preview(
     state: State<'_, AgentRuntimeState>,
     conversation_id: String,
     path: PathBuf,
+    view: Option<PreviewView>,
 ) -> Result<Option<PathBuf>, String> {
     if desktop_harness::validate_session(&window, &conversation_id).is_err() {
         return Ok(None);
@@ -213,8 +228,14 @@ pub async fn chat_rhino_model_preview(
         let permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
             let _permit = permit;
-            prepare_preview(&roots, &cache, &conversation_id, &path, |dir, use_nine| {
-                crate::rhino_headless::render_archive(&app, dir, use_nine)
+            let view = view.unwrap_or_default();
+            prepare_preview(&roots, &cache, &conversation_id, &path, view, |dir, use_nine| {
+                crate::rhino_headless::render_archive(
+                    &app,
+                    dir,
+                    use_nine,
+                    matches!(view, PreviewView::Render),
+                )
             })
         })
         .await
@@ -222,7 +243,7 @@ pub async fn chat_rhino_model_preview(
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, state, path);
+        let _ = (app, state, path, view);
         Ok(None)
     }
 }

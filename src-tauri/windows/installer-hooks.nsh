@@ -1,6 +1,8 @@
 ﻿Var ExistingInstallBeforeCopy
 
 Var HarnessInstallCompleted
+Var HarnessRetiredNode
+Var HarnessMainPath
 
 Caption "灵感harness"
 
@@ -61,13 +63,177 @@ Function .onGUIEnd
   ${EndIf}
 FunctionEnd
 
+; Tauri loads utils.nsh before this file. Its default check kills processes by
+; executable name during /P and /S upgrades, including other installations.
+; Use the destination path for both of Tauri's install and uninstall checks.
+!ifmacrodef CheckIfAppIsRunning
+  !macroundef CheckIfAppIsRunning
+!endif
+!macro CheckIfAppIsRunning executableName productName
+  StrCpy $6 24
+  ${Do}
+    ; OPEN_EXISTING + GENERIC_WRITE probes a mapped executable without
+    ; changing its contents. A new installation has no executable to wait for.
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${executableName}", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r7 ?e'
+    Pop $8
+    ${If} $7 P<> -1
+      System::Call 'kernel32::CloseHandle(p r7)'
+      ${ExitDo}
+    ${EndIf}
+    ${If} $8 = 2
+    ${OrIf} $8 = 3
+      ${ExitDo}
+    ${EndIf}
+    IntOp $6 $6 - 1
+    ${If} $6 = 0
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请保存工作并退出此目录的灵感harness，再重试。$\r$\n$INSTDIR\${executableName}" /SD IDCANCEL IDRETRY +2
+      Abort "目标程序仍在运行或没有写入权限。"
+      StrCpy $6 24
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+  ClearErrors
+!macroend
+
+; Recheck the installed executable while waiting on the worker, in case the
+; application restarts during the update.
+Function PrepareHarnessRuntime
+  StrCpy $HarnessRetiredNode ""
+  check_path:
+    ; Even a new installation must not write through an empty junction.
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+    IntOp $0 $0 & 0x400
+    IntCmp $0 0 +2
+    Goto blocked
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\h") i.r0 ?e'
+    Pop $1
+    ${If} $0 = -1
+    ${AndIf} $1 = 2
+      Goto ready
+    ${EndIf}
+    IntOp $0 $0 & 0x400
+    IntCmp $0 0 +2
+    Goto blocked
+    IfFileExists "$INSTDIR\h\node.exe" 0 ready
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\h\node.exe") i.r0'
+    IntOp $0 $0 & 0x411
+    IntCmp $0 0 +2
+    Goto blocked
+
+    ; An older uninstaller can leave just the locked executable behind. In
+    ; that case require the registered installation directory as evidence.
+    IfFileExists "$HarnessMainPath" 0 registered
+    IfFileExists "$INSTDIR\h\worker.mjs" claimed
+  registered:
+    StrCmp $4 "" unrecognized
+    GetFullPathName $4 "$4"
+    StrCmp $4 "$INSTDIR" claimed
+  unrecognized:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认该目录中的 h\node.exe 属于灵感harness。请检查安装位置或选择空目录。" /SD IDOK
+    Abort "无法确认旧运行组件的归属。"
+  claimed:
+    StrCpy $2 24
+  wait_for_exit:
+    IfFileExists "$HarnessMainPath" 0 check_node
+    System::Call 'kernel32::CreateFileW(w "$HarnessMainPath", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0'
+    ${If} $0 P= -1
+      Goto wait
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r0)'
+  check_node:
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\h\node.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0 ?e'
+    Pop $1
+    ${If} $0 P<> -1
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto ready
+    ${EndIf}
+    ; Wait briefly for a normal worker shutdown. On a persistent sharing
+    ; violation, move ONLY this installation's executable on the same volume.
+    ; Windows keeps the old process mapped to the original file.
+    IntCmp $1 32 +2
+    Goto wait
+    IntCmp $2 20 retire retire wait
+  retire:
+    ClearErrors
+    GetTempFileName $3 "$INSTDIR\h"
+    IfErrors blocked
+    Delete "$3"
+    IfErrors blocked
+    ClearErrors
+    Rename "$INSTDIR\h\node.exe" "$3"
+    IfErrors wait
+    StrCpy $HarnessRetiredNode "$3"
+    Goto ready
+  wait:
+    IntOp $2 $2 - 1
+    IntCmp $2 0 blocked blocked
+    Sleep 250
+    Goto wait_for_exit
+  blocked:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请完全退出灵感harness，并检查安装目录的写入权限后重试。$\r$\n$INSTDIR\h\node.exe" /SD IDCANCEL IDRETRY check_path
+    Abort "无法更新灵感harness运行组件。"
+  ready:
+    ClearErrors
+FunctionEnd
+
+Function RestoreHarnessRuntime
+  ; If extraction was interrupted before node.exe was copied, restore the
+  ; previous path. Never remove a replacement or another installer's files.
+  StrCmp $HarnessRetiredNode "" done
+  IfFileExists "$INSTDIR\h\node.exe" done
+  Rename "$HarnessRetiredNode" "$INSTDIR\h\node.exe"
+  done:
+FunctionEnd
+
+Function .onInstFailed
+  Call RestoreHarnessRuntime
+FunctionEnd
+
+!macro RequireHarnessFile name
+  ClearErrors
+  FileOpen $0 "$INSTDIR\h\${name}" r
+  IfErrors incomplete
+  FileSeek $0 0 END $1
+  FileClose $0
+  IfErrors incomplete
+  IntCmp $1 0 incomplete incomplete
+!macroend
+
+Function FinishHarnessRuntime
+  !insertmacro RequireHarnessFile "node.exe"
+  !insertmacro RequireHarnessFile "worker.mjs"
+  !insertmacro RequireHarnessFile "turn-worker.mjs"
+  StrCmp $HarnessRetiredNode "" done
+  Delete /REBOOTOK "$HarnessRetiredNode"
+  StrCpy $HarnessRetiredNode ""
+  ClearErrors
+  Goto done
+  incomplete:
+    Call RestoreHarnessRuntime
+    MessageBox MB_OK|MB_ICONEXCLAMATION "灵感harness运行组件未完整安装，请退出程序后重新安装。" /SD IDOK
+    Abort "运行组件缺失或为空。"
+  done:
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
+  ; The Tauri template extracts the bundled files directly between the two
+  ; hooks. Never offer Ignore for a failed extraction of a required component.
+  AllowSkipFiles off
+  ; The template's own check is after PREINSTALL. Wait before touching Node.
+  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Tauri includes this file before defining MAINBINARYNAME and MANUPRODUCTKEY.
+  ; Resolve them at macro expansion time, not in the helper declarations.
+  StrCpy $HarnessMainPath "$INSTDIR\${MAINBINARYNAME}.exe"
+  ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
   StrCpy $ExistingInstallBeforeCopy 0
-  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 +2
+  IfFileExists "$HarnessMainPath" 0 +2
     StrCpy $ExistingInstallBeforeCopy 1
+  Call PrepareHarnessRuntime
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  AllowSkipFiles on
+  Call FinishHarnessRuntime
   ; The stable uninstall key also identifies the existing installation on updates.
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "灵感harness"
   StrCpy $HarnessInstallCompleted 1
@@ -85,6 +251,7 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${If} $UpdateMode <> 1
     !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
     !insertmacro DeleteHarnessShortcut "$DESKTOP\${HARNESS_LINK_NAME}.lnk"

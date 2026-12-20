@@ -23,6 +23,30 @@ const message = (toolCalls: ChatToolCall[], content = reason): Message => ({
 const render = (m: Message) => renderToStaticMarkup(<ChatMessage message={m} />);
 
 describe('Rhino reference review interruption in the shared message body', () => {
+  it('describes the retained 3DM and the unfinished attribute update from older receipts without changing history', () => {
+    const error = "RhinoNativeMcpToolError: 'ObjectAttributes' object has no attribute 'CommitChanges'";
+    const partial = row('write', 'rhino_native_run_python', { error, partialWriteEvidence: {
+      version: 1, toolCallId: 'write', documentId: 16, beforeObjectCount: 24, afterObjectCount: 25,
+      addedCount: 1, changedCount: 0, deletedCount: 0,
+    } }, 'error');
+    const draft = row('export', 'rhino_headless_export', {
+      draft: true, target: { documentId: 16 }, documentId: 0,
+      readback: { verified: true, objectCount: 25,
+        objects: Array.from({ length: 25 }, (_, i) => ({ id: String(i), valid: true, closed: true, type: 'Brep' })) },
+      files: [{ format: '3dm', name: 'Rhino 工作稿.3dm', path: 'C:/fixture/draft.3dm' }],
+    });
+    const original = message([partial, draft], 'Rhino 定向修正未通过。\n' + error
+      + '\n\n3DM 导出或重读未完成：Error: 交付结果尚未通过宿主回读核验，请先查询原文件或对象。');
+    const copy = structuredClone(original);
+    const body = render(original).split('class="chat-generated-file')[0];
+    expect(body).toContain('已附上 3DM 工作稿「Rhino 工作稿.3dm」');
+    expect(body).toContain('25 个对象，均为有效闭合实体，本次新增 1 个');
+    expect(body).toContain('Rhino 未能提交对象属性');
+    expect(body).toContain('桌面端独立核验未通过');
+    expect(body).not.toMatch(/完成建模|3DM 导出或重读未完成|CommitChanges|RhinoNativeMcpToolError/);
+    expect(original).toEqual(copy);
+  });
+
   it('renders the downloadable working 3DM while the modeling result remains incomplete', () => {
     const draft = row('draft', 'rhino_headless_export', {
       draft: true, readback: { verified: true },

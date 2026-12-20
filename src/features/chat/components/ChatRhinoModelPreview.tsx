@@ -1,6 +1,8 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
+import { Box, Grid2x2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
+import { chatModelAssetUrl } from './chatGlbAsset';
 
 type Props = {
   path: string;
@@ -9,45 +11,101 @@ type Props = {
   onPreview?: (media: ChatGeneratedMedia, related: ChatGeneratedMedia[]) => void;
 };
 
-export function ChatRhinoModelPreview({ path, conversationId, previewPath, onPreview }: Props) {
+const views = {
+  render: { label: '渲染预览', icon: Box },
+  sheet: { label: '四视图', icon: Grid2x2 },
+};
+type View = keyof typeof views;
+type Result = { path: string; url: string; error?: never } | { path?: never; error: string } | null;
+
+function previewFile(path: string | null): Result {
+  if (!path) return null;
+  const url = chatModelAssetUrl(path, 'png');
+  return url ? { path, url } : { error: '无法读取预览图片' };
+}
+
+export function ChatRhinoModelPreview(props: Props) {
+  return <ModelViews key={JSON.stringify([props.conversationId, props.path, props.previewPath])} {...props} />;
+}
+
+function ModelViews({ path, conversationId, previewPath, onPreview }: Props) {
   const container = useRef<HTMLDivElement>(null);
-  const [generated, setGenerated] = useState<string | null>();
-  const [broken, setBroken] = useState<string>();
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  const supplied = previewPath && previewPath !== broken ? previewPath : undefined;
+  const triedPoster = useRef(false);
+  const requests = useRef<Partial<Record<View, Promise<string | null>>>>({});
+  const [selected, setSelected] = useState<View>(conversationId ? 'render' : 'sheet');
+  const [results, setResults] = useState<Partial<Record<View, Result>>>(() => {
+    const poster = previewPath && previewFile(previewPath);
+    return poster && poster.path ? { sheet: poster } : {};
+  });
+  const unavailable = (key: View) => results[key] !== undefined && !results[key]?.path;
+  const other = selected === 'render' ? 'sheet' : 'render';
+  const fallback = !!conversationId && unavailable(selected) && !unavailable(other);
+  const view = fallback ? other : selected;
+  const result = results[view];
+  // Keep the saved poster usable until the requested view is ready. Never use
+  // a live viewport, which could already show a different model revision.
+  const displayed = result === undefined && results[other]?.path ? other : view;
+  const image = results[displayed];
   useEffect(() => {
-    if (supplied || !conversationId) return;
+    if (!conversationId || result !== undefined) return;
     let current = true;
     const load = () => {
-      void invoke<string | null>('chat_rhino_model_preview', { conversationId, path }).then(result => {
-        if (current) setGenerated(result);
-      }).catch(reason => { if (current) setError(String(reason || '无法生成模型预览')); });
+      const args = view === 'render' ? { conversationId, path, view } : { conversationId, path };
+      const save = (value: Result) => {
+        if (!current) return;
+        delete requests.current[view];
+        setResults(old => ({ ...old, [view]: value }));
+      };
+      // Switching tabs does not cancel a native render. Reuse the same job
+      // when switching back, without letting its completion change selection.
+      const request = requests.current[view] ??= invoke<string | null>('chat_rhino_model_preview', args);
+      void request.then(file => save(previewFile(file)))
+        .catch(reason => save({ error: String(reason || '无法生成模型预览') }));
     };
     const element = container.current;
     let observer: IntersectionObserver | undefined;
     if (element && typeof IntersectionObserver !== 'undefined') {
       observer = new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); load(); }
+        if (current && entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); load(); }
       }, { rootMargin: '240px' });
       observer.observe(element);
     } else load();
     return () => { current = false; observer?.disconnect(); };
-  }, [conversationId, path, supplied, attempt]);
+  }, [conversationId, path, result, view]);
 
-  const imagePath = supplied || generated;
-  if (generated === null && !supplied) return null;
   const name = path.split(/[\\/]/).pop() || 'Rhino 模型';
-  const retry = () => { setError(''); setGenerated(undefined); setAttempt(value => value + 1); };
-  const image = imagePath && <img src={convertFileSrc(imagePath)} alt="Rhino 模型预览" title={name}
-    loading="lazy" onError={() => { if (supplied && conversationId) setBroken(supplied); else setError('无法读取预览图片'); }} />;
-  return <div ref={container} className="chat-rhino-preview" aria-label={name + ' 预览'}>
+  const choose = (next: View) => {
+    if (unavailable(next)) setResults(old => ({ ...old, [next]: !conversationId && previewPath ? previewFile(previewPath) : undefined }));
+    setSelected(next);
+  };
+  if ((!conversationId && !result) || (results.render === null && results.sheet === null)) return null;
+  const error = result?.error || (result === null ? results[other]?.error || '预览暂不可用' : '');
+  const status = result === undefined ? (view === 'render' ? '正在渲染模型…' : '正在加载四视图…')
+    : fallback ? (view === 'sheet' ? '渲染暂不可用，已显示四视图' : '四视图暂不可用，已显示渲染预览') : '';
+  const thumbnail = image?.path && <img key={displayed + image.path} src={image.url} alt="Rhino 模型预览"
+    title={name + ' · ' + views[displayed].label} loading="lazy" onError={() => {
+      // An invalid poster on an old receipt can be regenerated from the archive.
+      const regenerate = displayed === 'sheet' && image.path === previewPath && !!conversationId && !triedPoster.current;
+      if (regenerate) triedPoster.current = true;
+      setResults(old => old[displayed] === image
+        ? { ...old, [displayed]: regenerate ? undefined : { error: '无法读取预览图片' } } : old);
+    }} />;
+  return <div ref={container} className="chat-rhino-preview" aria-label={name + ' 预览'} data-model-view={displayed}>
+    {conversationId && <div className="chat-rhino-views" role="group" aria-label="模型视图">
+      {(['render', 'sheet'] as const).map(key => {
+        const { label, icon: Icon } = views[key];
+        const retry = unavailable(key);
+        return <button key={key} type="button" aria-pressed={key === view} onClick={() => choose(key)}
+          title={retry ? '重新加载' + label : label}><Icon size={13} aria-hidden="true" />{label}</button>;
+      })}
+      {status && <span role="status">{status}</span>}
+    </div>}
     {error.includes('没有已连接的 Rhino 9 后台插件') && <span role="status">连接 Rhino 9 后台插件后可重新加载预览。</span>}
-    {error ? <button type="button" title={error} onClick={retry}>重新加载模型预览</button>
-      : imagePath && onPreview ? <button type="button" aria-label={'放大预览 ' + name} onClick={() => {
-        const media: ChatGeneratedMedia = { id: 'rhino-preview:' + path, name, type: 'image', path: imagePath };
+    {error ? <button type="button" title={error} onClick={() => choose(view)}>重新加载模型预览</button>
+      : image?.path && onPreview ? <button type="button" aria-label={'放大预览 ' + name} onClick={() => {
+        const media: ChatGeneratedMedia = { id: 'rhino-preview:' + displayed + ':' + path, name, type: 'image', path: image.path };
         onPreview(media, [media]);
-      }}>{image}</button>
-      : image || <span role="status">正在加载模型预览…</span>}
+      }}>{thumbnail}</button>
+      : thumbnail}
   </div>;
 }

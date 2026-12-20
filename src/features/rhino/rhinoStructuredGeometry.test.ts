@@ -13,6 +13,16 @@ const top = profile.map(([x, y]) => [x, y, 12]);
 const rounded = (z: number) => ({ width: 20, depth: 10, radius: 2, center: [0, 0, z] });
 
 describe('structured Rhino build plan', () => {
+  it('reports independent parameter problems together and never compiles a partially valid batch', () => {
+    const invalid = batch(
+      {operation:'loft', name:'outer', roundedRectangleSections:[0,1].map(z => ({...rounded(z), radius:6}))},
+      {operation:'cylinder', name:'pin', axis:[0,0,0]},
+      {operation:'extrude', name:'rim', vector:[0,0,0], points:profile},
+    );
+    expect(() => buildStructuredRhinoScript(invalid)).toThrow(/第 1 个截面[\s\S]+第 2 个截面[\s\S]+缺少参数 radius[\s\S]+缺少参数 height[\s\S]+axis[\s\S]+vector/);
+    expect(() => buildStructuredRhinoScript(batch({ ...box, size:[0,1,-2] }, { ...hole, radius:-1 })))
+      .toThrow(/parts\.0\.size\.0[\s\S]+parts\.0\.size\.2[\s\S]+parts\.1\.radius/);
+  });
   it('advertises a flat provider schema without recursive refs or Unicode property regexes', () => {
     expect(rhinoStructuredGeometrySchema).toMatchObject({
       type: 'object', additionalProperties: false,

@@ -476,6 +476,17 @@ export class ChatRuntimeHostVerification {
   }
 }
 
-export const runtimeVerificationMessage = (gate: Gate) => gate.blockers.some(b => b.status === 'unverified')
-  ? '交付结果尚未通过宿主回读核验，请先查询原文件或对象；不要重新提交未知结果的操作。'
-  : '宿主回读发现交付验证失败。请更新任务计划，修复后重新验收。';
+export function runtimeVerificationMessage(gate: Gate) {
+  const [blocker] = gate.blockers;
+  if (gate.blockers.length === 1 && gate.reports.some(r => r.targetId === blocker.targetId && r.kind === 'rhino')) {
+    if (blocker.checks.some(c => c.code === 'PROBE_FAILED' || c.code === 'PROBE_UNAVAILABLE'))
+      return '桌面端的 3DM 独立核验未返回有效结果。请检查软件安装是否完整，再核验原文件。';
+    if (blocker.checks.some(c => c.code === 'VERIFICATION_TIMEOUT'))
+      return '桌面端的 3DM 独立核验超时，请稍后重新核验原文件。';
+    if (blocker.checks.some(c => c.name === 'current_revision' && c.status === 'failed'))
+      return '独立核验时发现 3DM 文件的内容已变化，请核对文件版本。';
+  }
+  return gate.blockers.some(b => b.status === 'unverified')
+    ? '交付结果尚未通过宿主回读核验，请先查询原文件或对象；不要重新提交未知结果的操作。'
+    : '宿主回读发现交付验证失败。请更新任务计划，修复后重新验收。';
+}

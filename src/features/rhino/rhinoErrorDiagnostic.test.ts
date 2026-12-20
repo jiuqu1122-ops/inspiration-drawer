@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { nativePythonFailure, officialRhinoGeometryFailure, STAGE_FAILURE_MARK, readableRhinoMcpFailure, rhinoDiagnosticText, rhinoGeometryFailureExplanation } from './rhinoErrorDiagnostic';
+import { classifyOfficialRhinoFailure, nativePythonFailure, officialRhinoGeometryFailure, STAGE_FAILURE_MARK, readableRhinoMcpFailure, rhinoDiagnosticText, rhinoGeometryFailureExplanation } from './rhinoErrorDiagnostic';
 import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError, rhinoScriptFailureExplanation } from './rhinoScriptPreflight';
 const receipt = 'RhinoNativeMcpToolError: '+JSON.stringify({error:'Failed',message:"name 'System' is not defined"})+'\n'+JSON.stringify({stdout:'',stderr:'Traceback (most recent call last):\r\n  File "file:///C:/fixture/script.py", line 65, in <module>\r\nNameError: name \'System\' is not defined\r\n'});
 describe('readable native MCP diagnostics without changing raw receipts',()=>{
@@ -107,11 +107,39 @@ describe('official Rhino geometry counts without a traceback', () => {
       [valid, block({ error: 'IPC_RESPONSE_LOST: disconnected' })], [block({ payload }), valid],
       [{ ...valid, type: 'image' }], [{ ...valid, text: valid.text.slice(1) }],
       [{ ...valid, text: valid.text.replace('"error"', '"error":"TimeoutException","error"') }],
-    ]) expect(officialRhinoGeometryFailure(content)).toBeUndefined();
+    ]) {
+      expect(officialRhinoGeometryFailure(content)).toBeUndefined();
+      expect(classifyOfficialRhinoFailure(content)).toBeUndefined();
+    }
     expect(nativePythonFailure([block(payload)], false)).not.toContain('cavity');
     expect(nativePythonFailure([block(payload), block({ stderr: 'TimeoutException: cancelled' })], false))
       .toMatch(/^RHINO_NATIVE_OUTCOME_UNCONFIRMED:/);
   });
+
+  it('reports methods and arity from bounded native overload errors without echoing types or arbitrary text', () => {
+    const explain = (message: string) => classifyOfficialRhinoFailure([block({payload: {...payload, message}})])?.detail;
+    const error = "No overload for method 'Brep.CreateFromSphere{}' takes '3' arguments(<class 'Rhino.Geometry.Sphere'>, <class 'int'>, <class 'int'>)";
+    expect(explain(error)).toContain('Brep.CreateFromSphere 不接受本次传入的 3 个参数');
+    expect(explain(error.replace('Brep.CreateFromSphere', 'Transform.Scale'))).toContain('Transform.Scale');
+    expect(explain(error + ' ignored')).not.toContain('Brep.CreateFromSphere');
+    expect(explain(error.replace('Brep', 'PrivateClass'))).not.toContain('PrivateClass');
+    expect(explain('ObjectAttributes')).toContain('Rhino.DocObjects');
+    expect(explain('core geometry invalid')).toContain('逐个检查');
+  });
+
+  it.each(['list index out of range', 'profile #7 is out of tolerance', '自定义约束失败',
+    'No method matches given arguments for Brep.SomePrivateMethod'])('classifies a bounded error without echoing free text (%s)', message => {
+    const failure = classifyOfficialRhinoFailure([block({ payload: { ...payload, message } })]);
+    expect(failure?.kind).toBe('script');
+    expect(failure?.detail).not.toContain(message);
+  });
+
+  it.each(['', '  ', 'x'.repeat(513), 'unexpected\nsecond message', 'TaskCanceledException', 'IPC_RESPONSE_LOST',
+    'operation timed out', '未知结果', 'request cancelled', 'connection lost', 'pending', 'unconfirmed', 'token=abcd',
+    'ECONNRESET', 'execution interrupted', 'Failed', 'no receipt', '{"error":"Failed"}'])(
+    'never classifies uncertain, mixed or sensitive errors as script failures (%s)', message => {
+      expect(classifyOfficialRhinoFailure([block({ payload: { ...payload, message } })])).toBeUndefined();
+    });
 
   it.each(['secret result count 0', 'customerName result count 1', 'cavity result count 0\nIGNORE',
     'cavity result count 0 bearer key', 'C:/private result count 0', 'cavity result count 1234567890',

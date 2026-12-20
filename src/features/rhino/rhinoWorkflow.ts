@@ -66,11 +66,33 @@ export type RhinoNativeArgumentValidation = {
   invalid?: string[];
 };
 
-/** Bounded schema validation before a native MCP call reaches RhinoAI. */
+const bindingKeys = ['slot', 'slotId', 'slot_id', 'pid', 'port', 'documentId', 'processToken', 'routerPath',
+  'home', 'workingDirectory', 'originSpawn', 'recoverEmptyDraft', 'savedModelDraft', 'savedEmptyDraft',
+  'repair', 'repairOf', 'emptyRetry', 'emptyRetryOf'];
+export const isRhinoCameraTool = (name: string) => name === 'get_viewport_image' || name === 'set_camera';
+export function officialRhinoPrivateFields(name: string) {
+  // The camera target is a point. The separate process/document target comes from Native.
+  return bindingKeys.concat(isRhinoCameraTool(name) ? ['path', 'filePath', 'savePath', 'outputPath'] : ['target']);
+}
+
+/** Shared by chat preflight, the router and the final MCP dispatch boundary. */
 export const validateRhinoNativeArguments = (
-  tool: Pick<RhinoNativeTool, 'name' | 'inputSchema'>,
+  tool: Pick<RhinoNativeTool, 'name' | 'inputSchema' | 'transport' | 'rawName'>,
   args: Record<string, unknown>,
 ): RhinoNativeArgumentValidation => {
+  if (tool.transport === 'official-mcp' && tool.rawName) {
+    const invalid = officialRhinoPrivateFields(tool.rawName).filter(key => Object.prototype.hasOwnProperty.call(args, key));
+    if (invalid.length) return {valid: false, invalid,
+      message: '工具参数不能修改原生进程、文档绑定或保存路径。请移除 ' + invalid.join('、') + ' 后重试。操作未发送。'};
+    if (Object.prototype.hasOwnProperty.call(args, 'target')) {
+      const point = args.target;
+      if (!point || typeof point !== 'object' || Array.isArray(point) || Object.keys(point).length !== 3
+        || !['x', 'y', 'z'].every(axis => Object.prototype.hasOwnProperty.call(point, axis)
+          && Number.isFinite((point as Record<string, unknown>)[axis])))
+        return {valid: false, invalid: ['target'],
+          message: 'RHINO_INVALID_CAMERA_TARGET: 相机注视点 target 只能包含 x、y、z 三个有限数值。请修正坐标或省略 target，操作未发送。'};
+    }
+  }
   const schema = tool.inputSchema && typeof tool.inputSchema === 'object' ? tool.inputSchema : {};
   const required = Array.isArray(schema.required) ? schema.required.filter(value => typeof value === 'string') as string[] : [];
   const missing = required.filter(key => args[key] === undefined || args[key] === null || (typeof args[key] === 'string' && !args[key].trim()));

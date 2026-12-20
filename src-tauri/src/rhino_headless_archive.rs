@@ -6,6 +6,8 @@ use std::{fs::File, io::Write, path::Path, time::Duration};
 use tauri::{AppHandle, Manager};
 
 const PREVIEW: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"drawer/previewArchive"}"#;
+// Use a distinct method so an older worker cannot return a wireframe as a render.
+const RENDER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"drawer/renderArchive"}"#;
 const PREPARE: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"drawer/preparePluginPreview"}"#;
 
 pub(crate) fn prefer_rhino9(bytes: &[u8]) -> bool {
@@ -27,6 +29,7 @@ pub(crate) fn render_archive(
     app: &AppHandle,
     dir: &Path,
     use_nine: bool,
+    rendered: bool,
 ) -> Result<Vec<u8>, String> {
     let majors: &[u8] = if use_nine { &[9] } else { &[8, 9] };
     let mut failures = Vec::new();
@@ -42,11 +45,12 @@ pub(crate) fn render_archive(
             }
         };
         let seconds = if major == 9 { 20 } else { 75 };
-        match execute_with_timeout(&worker, &system, dir, PREVIEW, Duration::from_secs(seconds)) {
+        let request = if rendered { RENDER } else { PREVIEW };
+        match execute_with_timeout(&worker, &system, dir, request, Duration::from_secs(seconds)) {
             Ok(data) => return decode_png(&data),
             Err(error) => failures.push(format!("Rhino {major} 独立内核：{error}")),
         }
-        if major == 9 {
+        if major == 9 && !rendered {
             match plugin_preview(app, &worker, &system, dir) {
                 Ok(png) => return Ok(png),
                 Err(error) => failures.push(format!("Rhino 9 后台插件：{error}")),

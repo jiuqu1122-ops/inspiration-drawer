@@ -62,6 +62,8 @@ export const buildRhinoQualityReviewCapabilityInstruction = (eligibleWriteToolNa
   : [
     'RHINO_QUALITY_REVIEW_TOOL_HANDOFF_V1: This request is intentionally read-only. The runtime found no eligible document-bound Rhino write tools for a refinement, so do not pretend a correction can run. If visible defects remain and the required operation genuinely cannot be performed with available capabilities, choose blocked and state the exact missing capability. Do not claim a model passed.',
   ].join(' ');
+export const RHINO_REVIEW_VERDICT_GUIDANCE =
+  'Use complete only with issues: [] and no plan or blocker. Put only unresolved, requested defects in issues, never successful checks, general observations or out-of-scope limitations. For fixable issues use needs_improvement and a specific correctionPlan. Use blocked only with a concrete blockedReason.';
 export const rhinoReferenceFidelityAssessmentTool = {
   type: 'function' as const,
   function: {
@@ -73,7 +75,8 @@ export const rhinoReferenceFidelityAssessmentTool = {
       required: ['status', 'issues'],
       properties: {
         status: { type: 'string', enum: ['complete', 'needs_improvement', 'blocked'] },
-        issues: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 500 } },
+        issues: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 500 },
+          description: 'Unresolved defects within the brief only. For complete, send an empty array. Describe verified results separately in the final answer.' },
         correctionPlan: { type: 'string', maxLength: 1200, description: 'Required for needs_improvement.' },
         blockedReason: { type: 'string', maxLength: 600, description: 'Required for blocked.' },
       },
@@ -130,6 +133,21 @@ export const bindRhinoVisualFidelityAssessment = (
   return { status, issues: issues.map(item => item.trim()), correctionPlan: correctionPlan.trim(), blockedReason: blockedReason.trim(), reviewedWriteId };
 };
 
+/** Only normalize new submissions. Never reinterpret an old receipt or turn a conflicting verdict into a pass. */
+export function bindSubmittedRhinoVisualReview(args: Record<string, unknown>, writeId: string, allowAutomaticCorrection: boolean) {
+  const { status, issues, correctionPlan = '', blockedReason = '' } = args;
+  if ((status === 'complete' || status === 'needs_improvement') && Array.isArray(issues) && issues.length
+    && typeof blockedReason === 'string' && !blockedReason.trim() && typeof correctionPlan === 'string'
+    && (correctionPlan.trim() || allowAutomaticCorrection)) {
+    return bindRhinoVisualFidelityAssessment({
+      ...args, status: 'needs_improvement',
+      correctionPlan: correctionPlan ||
+        '先对照原图和当前视口逐项复核，排除已完成的检查和需求范围外的事项。选择最影响外观的实际偏差，明确部件和修正方法，仅局部修改并保留合格部件。修改后重新取景验收。',
+    }, writeId);
+  }
+  return bindRhinoVisualFidelityAssessment(args, writeId);
+}
+
 export const getRhinoVisualFidelityAssessmentState = (calls: ChatToolCall[], latestWriteId?: string) => {
   const assessments = calls.flatMap(call => {
     if (call.toolName !== RHINO_REFERENCE_FIDELITY_ASSESSMENT_TOOL || call.status !== 'completed') return [];
@@ -170,6 +188,7 @@ export const buildRhinoQualityReviewInstruction = (writeId: string, draft: strin
   'Decide whether the requested result is actually met. If visible proportions, primary form, continuous transitions or requested features remain materially wrong, choose needs_improvement and propose a targeted correction using the available tools and relevant Skill reference. A valid closed Brep and an honest disclaimer do not make a coarse model complete. Do not stop merely because the next step is harder.',
   RHINO_PART_ASSEMBLY_REVIEW_INSTRUCTION,
   RHINO_REFERENCE_REVIEW_SCOPE,
+  RHINO_REVIEW_VERDICT_GUIDANCE,
   'If earlier required issues still exist and no successful geometry revision followed, you cannot clear them by rewording the report. Choose a different safe construction plan or name a concrete external blocker. Numerical G1/G2 certification cannot be inferred from a screenshot.',
   'Return only the structured assessment tool call. No modeling, camera changes, installs or paid image/video generation are allowed in this review.',
   JSON.stringify({ provisionalDraft: draft.slice(-10000) }),

@@ -555,6 +555,7 @@ describe('independent Native write/present deliveries through the chat runtime',
     expect(failed).toMatchObject({ status: 'error', resultJson: expect.stringContaining('模拟磁盘写入失败') });
     await expectVisibleFiles(assistant, [good]);
     expectPartial(assistant, [bad.fileName]);
+    expect(assistant.content.split(good.fileName)).toHaveLength(2);
     expect(provider).toHaveBeenCalledTimes(1);
   });
 

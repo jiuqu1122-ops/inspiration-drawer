@@ -67,7 +67,7 @@ fn content_cache_reuses_repairs_and_refuses_redirected_model_files() {
         Ok(image.clone())
     };
     let preview = || {
-        prepare_preview(&roots, &cache, "chat-a", &model, render)
+        prepare_preview(&roots, &cache, "chat-a", &model, PreviewView::Sheet, render)
             .unwrap()
             .unwrap()
     };
@@ -77,11 +77,36 @@ fn content_cache_reuses_repairs_and_refuses_redirected_model_files() {
     );
     assert_eq!(
         Some(first.clone()),
-        prepare_preview(&roots, &cache, "chat-a", &model, |_, _| panic!(
-            "cache miss"
-        ))
+        prepare_preview(
+            &roots,
+            &cache,
+            "chat-a",
+            &model,
+            PreviewView::Sheet,
+            |_, _| panic!("cache miss")
+        )
         .unwrap()
     );
+    let single = |run| {
+        prepare_preview(
+            &roots,
+            &cache,
+            "chat-a",
+            &model,
+            PreviewView::Render,
+            |dir, nine| {
+                if run {
+                    render(dir, nine)
+                } else {
+                    Err("no complete geometry".into())
+                }
+            },
+        )
+    };
+    assert!(single(false).is_err(), "a sheet is not a cached render");
+    let rendered = single(true).unwrap().unwrap();
+    assert_ne!(first, rendered);
+    assert_eq!(single(false).unwrap().unwrap(), rendered);
     fs::write(&first, b"truncated png").unwrap();
     let repaired = preview();
     assert_ne!(first, repaired);
@@ -109,14 +134,27 @@ fn content_cache_reuses_repairs_and_refuses_redirected_model_files() {
     ] {
         assert_eq!(
             None,
-            prepare_preview(&roots, &cache, "chat-a", denied, |_, _| panic!("untrusted")).unwrap()
+            prepare_preview(
+                &roots,
+                &cache,
+                "chat-a",
+                denied,
+                PreviewView::Render,
+                |_, _| panic!("untrusted")
+            )
+            .unwrap()
         );
     }
     assert_eq!(
         None,
-        prepare_preview(&roots, &cache, "chat-b", &model, |_, _| panic!(
-            "cross-session"
-        ))
+        prepare_preview(
+            &roots,
+            &cache,
+            "chat-b",
+            &model,
+            PreviewView::Render,
+            |_, _| panic!("cross-session")
+        )
         .unwrap()
     );
     let untouched = temp.path().join("outside.png");

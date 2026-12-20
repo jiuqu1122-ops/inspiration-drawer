@@ -63,12 +63,33 @@ export const runWithDocumentGeometryVerification=async <T>(input:{snapshot:()=>P
  catch(error){return {result,verification:{version:1,status:'inspection_failed',structuralOnly:true,photoFidelityVerified:false,error:String(error),documentWriteWasDispatched:true,instruction:'The geometry call already ran. Do not replay it; inspect current Rhino objects and viewport first.'}};}
 };
 
+// Track direct object-table bindings in source order. A lookup, copy or other
+// reassignment ends the binding; Add on a temporary collection stays local.
+function writesObjectTable(code: string) {
+  if (!/\.\s*Objects\b/.test(code)) return false;
+  const aliases = new Set<string>();
+  const source = /\s*([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)[ \t]*(?=;|\r|\n|$)/y;
+  const operations = /(\.\s*)?\b([A-Za-z_]\w*)\s*(?:=(?!=|>)|\.\s*(?:Add[A-Za-z]*|Delete|Transform|Replace|ModifyGeometry)\s*\()/g;
+  for (const match of code.matchAll(operations)) {
+    const [token, member, name] = match;
+    if (token.endsWith('(')) {
+      if (member ? name === 'Objects' : aliases.has(name)) return true;
+    } else if (!member) {
+      source.lastIndex = match.index + token.length;
+      const value = source.exec(code)?.[1].replace(/\s+/g, '');
+      if (value && (value.endsWith('.Objects') || aliases.has(value))) aliases.add(name);
+      else aliases.delete(name);
+    }
+  }
+  return false;
+}
+
 /** Evidence from actual script APIs, not the subject noun in the user's sentence. */
 export const hasExplicitRhinoGeometryMutation = (name: string, args: Record<string,unknown>) => {
   if (!['rhino_native_run_python','rhino_native_run_csharp'].includes(name) || typeof args.script !== 'string') return false;
   const code = rhinoExecutableScriptCode(name,args.script);
   const staged = [...code.matchAll(/\b([A-Za-z_]\w*)\s*=\s*DrawerGeometryStage\s*\(/g)]
     .some(match => new RegExp('\\b' + match[1] + '\\s*\\.\\s*commit\\s*\\(').test(code));
-  return staged || /\.\s*BakeGeometry\s*\(/.test(code) || /\.\s*Objects\s*\.\s*(?:Add[A-Za-z]*|Delete|Transform|Replace|ModifyGeometry)\s*\(/.test(code)
+  return staged || /\.\s*BakeGeometry\s*\(/.test(code) || writesObjectTable(code)
     || /\b(?:rs|rhinoscriptsyntax)\s*\.\s*(?:Add[A-Za-z]+|DeleteObjects?|MoveObjects?|RotateObjects?|ScaleObjects?|TransformObjects?)\s*\(/.test(code);
 };

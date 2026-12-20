@@ -1,6 +1,22 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const CHECKPOINT_PREFIX = 'DRAWER_RHINO_CHECKPOINT_V1 ';
+// Reuse the fixed Python enumerator without running the expensive geometry probe.
+export const snapshotProgram = readFileSync(new URL('./rhino-document-snapshot.py', import.meta.url), 'utf8');
+const inventoryEnd = snapshotProgram.indexOf('\n_ID_DOC_SNAPSHOT_MARKER=');
+if (inventoryEnd < 0) throw new Error('Incomplete Rhino inventory program.');
+const inventoryProgram = snapshotProgram.slice(0, inventoryEnd);
+
+export const IDENTITY_SCRIPT = `${inventoryProgram}
+import json
+from System.Diagnostics import Process
+process_token=str(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks)
+print("DRAWER_RHINO_IDENTITY_V1 " + json.dumps({
+    "pid": int(Process.GetCurrentProcess().Id), "processStartTimeUtcTicks": process_token, "processToken": process_token,
+    "documentId": int(__rhino_doc__.RuntimeSerialNumber), "objectCount": int(_id_doc_count(__rhino_doc__)),
+    "documentName": str(__rhino_doc__.Name or ""), "documentPath": str(__rhino_doc__.Path or ""),
+    "documentModified": bool(__rhino_doc__.Modified)}))`;
 
 // Native chooses the working directory. No model argument is interpolated here.
 export function checkpointScript(directory, suffix, binding) {
@@ -22,6 +38,7 @@ process_token = str(process.StartTime.ToUniversalTime().Ticks)
 document_id = int(doc.RuntimeSerialNumber)
 if pid != ${JSON.stringify(binding.pid)} or process_token != ${JSON.stringify(binding.processToken)} or document_id != ${JSON.stringify(binding.documentId)}:
     raise RuntimeError('The Rhino process or document identity changed before checkpointing.')
+${inventoryProgram}
 source_path = str(doc.Path or '')
 source_modified = bool(doc.Modified)
 target = ${JSON.stringify(target)}
@@ -29,6 +46,17 @@ temporary = ${JSON.stringify(temporary)}
 if os.path.lexists(temporary):
     raise RuntimeError('Another checkpoint already occupies this temporary filename.')
 archive = None
+# Saving a 3DM can compact layer and material tables after edits. Index
+# equality is neither necessary nor sufficient to identify the same entry.
+def same_component(source, saved, old, new, allow_unassigned=False):
+    if old < 0 or new < 0:
+        return allow_unassigned and old == new
+    try:
+        first, second = source[old], saved[new]
+        return (first is not None and second is not None and first.Id == second.Id
+                and str(first.Id) not in ('', 'None', '00000000-0000-0000-0000-000000000000'))
+    except (IndexError, KeyError):
+        return False
 try:
     options = FileWriteOptions()
     options.FileVersion = 8
@@ -38,7 +66,10 @@ try:
     options.WriteSelectedObjectsOnly = False
     options.WriteGeometryOnly = False
     options.SuppressAllInput = True
-    originals = list(doc.Objects)
+    originals = list(_id_doc_objects(doc))
+    original_ids = {str(item.Id) for item in originals}
+    if len(original_ids) != len(originals) or len(originals) != _id_doc_count(doc):
+        raise RuntimeError('The model object inventory is incomplete or contains duplicate IDs.')
     if not doc.Write3dmFile(temporary, options):
         raise RuntimeError('The independent Rhino checkpoint could not be written.')
     archive = File3dm.Read(temporary)
@@ -46,15 +77,18 @@ try:
         raise RuntimeError('The independent checkpoint could not be read back.')
     restored = list(archive.Objects)
     units = str(doc.ModelUnitSystem)
-    if str(archive.Settings.ModelUnitSystem) != units or len(restored) != len(originals):
-        raise RuntimeError('Checkpoint units or object count changed during readback.')
+    if str(archive.Settings.ModelUnitSystem) != units:
+        raise RuntimeError('Checkpoint units changed during readback.')
     by_id = {str(item.Attributes.ObjectId): item for item in restored}
+    if len(by_id) != len(restored):
+        raise RuntimeError('Duplicate checkpoint object IDs during readback.')
+    if original_ids != by_id.keys():
+        raise RuntimeError('Checkpoint object IDs changed during readback (expected %d, found %d, missing %d, extra %d).' %
+                           (len(originals), len(restored), len(original_ids - by_id.keys()), len(by_id.keys() - original_ids)))
     inventory = []
     for original in originals:
         object_id = str(original.Id)
-        loaded = by_id.get(object_id)
-        if loaded is None:
-            raise RuntimeError('A checkpoint object ID is missing after readback.')
+        loaded = by_id[object_id]
         before, geometry = original.Geometry, loaded.Geometry
         if str(before.GetType().FullName) != str(geometry.GetType().FullName):
             raise RuntimeError('A checkpoint geometry type changed during readback.')
@@ -64,8 +98,12 @@ try:
         if not equal:
             raise RuntimeError('Native checkpoint geometry differs from the bound document.')
         a, b = original.Attributes, loaded.Attributes
-        if a.Name != b.Name or a.LayerIndex != b.LayerIndex or a.MaterialIndex != b.MaterialIndex:
-            raise RuntimeError('Checkpoint object attributes changed during readback.')
+        if a.Name != b.Name:
+            raise RuntimeError('Checkpoint object attributes changed during readback (name).')
+        if not same_component(doc.Layers, archive.Layers, a.LayerIndex, b.LayerIndex):
+            raise RuntimeError('Checkpoint object attributes changed during readback (layer).')
+        if a.MaterialSource != b.MaterialSource or not same_component(doc.Materials, archive.Materials, a.MaterialIndex, b.MaterialIndex, True):
+            raise RuntimeError('Checkpoint object attributes changed during readback (material).')
         box = geometry.GetBoundingBox(True)
         bounds = None
         if box.IsValid:

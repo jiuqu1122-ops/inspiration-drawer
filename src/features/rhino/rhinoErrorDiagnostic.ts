@@ -94,9 +94,14 @@ function geometryResultCount(message: unknown) {
 const circleToPlaneMessage = 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)';
 export const RHINO_CIRCLE_PLANE_FAILURE = '构造几何对象时，第一个参数需要平面（Plane），脚本传入了圆（Circle）。';
 
+// A short Failed envelope can also carry a transport, cancellation or pending
+// operation message. Never infer a terminal script error from those.
+const indeterminateFailure = /(?:^|[\W_])unknown(?:$|[\W_])|uncertain|unconfirmed|pending|in[ _-]?progress|still running|cancel|abort|interrupt|no (?:reply|response|result|receipt)|timed?[ _-]?out|deadline|超时|丢失|未确认|未确定|无法确认|不明|未知|取消|中止|仍在执行|未响应|未收到/iu;
+const transportFailure = /disconnect|connection|network|transport|socket|broken pipe|lost|ECONN|ETIMEDOUT|(?:ipc|rpc|mcp|http)[ _-]|断开|断连|连接失败|通信失败/iu;
+
 /** Only the original, isolated official MCP failure block qualifies. The diagnostic
  * alone cannot certify a completed script, the state of the document or a safe retry. */
-export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: string; text?: string }>): string | undefined {
+function officialFailureMessage(content: ReadonlyArray<{ type: string; text?: string }>): string | undefined {
   const block = content[0];
   if (content.length !== 1 || block?.type !== 'text' || typeof block.text !== 'string' || block.text.length > 1024
       || Object.keys(block).length !== 2) return;
@@ -106,10 +111,57 @@ export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: stri
     const envelope = JSON.parse(block.text);
     const payload = envelope?.payload;
     if (payload?.error !== 'Failed' || Object.keys(envelope).length !== 1 || Object.keys(payload).length !== 2) return;
-    if (payload.message === circleToPlaneMessage) return RHINO_CIRCLE_PLANE_FAILURE;
-    const result = geometryResultCount(payload.message);
-    if (result) return `${result.operation} result count ${result.count}`;
+    if (typeof payload.message === 'string' && payload.message.length <= 512 && payload.message.trim()
+      && !/^\s*(?:[[{]|(?:failed|error|exception|null|undefined)\s*$)/i.test(payload.message)
+      && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(payload.message)
+      && !uncertainDiagnostic.test(payload.message) && !indeterminateFailure.test(payload.message) && !transportFailure.test(payload.message)
+      && !UNSAFE_DIAGNOSTIC_LABEL.test(payload.message)) return payload.message;
   } catch { /* A malformed envelope provides no trusted diagnostic. */ }
+}
+
+function geometryDiagnostic(message?: string) {
+  if (message === circleToPlaneMessage) return RHINO_CIRCLE_PLANE_FAILURE;
+  const result = geometryResultCount(message);
+  if (result) return `${result.operation} result count ${result.count}`;
+}
+
+export function officialRhinoGeometryFailure(content: ReadonlyArray<{ type: string; text?: string }>): string | undefined {
+  return geometryDiagnostic(officialFailureMessage(content));
+}
+
+// Some official routers return a compact Failed envelope without Python frames.
+// Keep coordinates and public API types, never arbitrary exception text or stdout.
+function scriptDiagnostic(message: string) {
+  if (safeMessage(message)) return message;
+  if (/^(?:ObjectAttributes|ObjectColorSource|Layer)$/.test(message))
+    return '请核对 ' + message + ' 的命名空间。对象属性、颜色来源与图层类型位于 Rhino.DocObjects，几何类型位于 Rhino.Geometry。';
+  if (/^(?:core )?geometry invalid$/i.test(message))
+    return '几何检查未通过。请在写入前逐个检查返回值、有效性和封闭性，记录首个失败部件及构造步骤。';
+  const overload = /^No overload for method '((?:Brep|Curve|Surface|Extrusion|Mesh|Transform|Intersection|Plane|Point3d|Vector3d|NurbsCurve|NurbsSurface)\.[A-Z][A-Za-z0-9]{0,63})(?:\{\})?' takes '(\d{1,2})' arguments?(?:\((?:<class '[A-Za-z0-9_.]+'>(?:, )?)*\))?$/.exec(message);
+  if (overload) return overload[1] + ' 不接受本次传入的 ' + overload[2]
+    + ' 个参数。请用 inspectMethods 查询当前版本的重载，核对参数类型、个数和顺序。';
+  if (/^Compile Error\.?$/i.test(message))
+    return '脚本编译失败，Rhino 未提供行号。请核对命名空间、类型和重载，先编译最小片段。C# 的 ObjectTable、MaterialTable 等表类型在 Rhino.DocObjects.Tables 中。';
+  if (/^(?:list|tuple|string) index out of range$/.test(message))
+    return '访问的索引超出范围。请先检查构造结果是否为空、返回的元素数量和当前索引。';
+  if (/^(?:No method matches given arguments for |No overload for method |No constructor matches given arguments)/i.test(message))
+    return '调用参数与 RhinoCommon 接口不匹配。请核对当前版本的重载签名、参数类型和顺序。';
+  const sample = /^Missing (front|back|left|right|top|bottom|surface) sample (-?\d{1,8}(?:\.\d{1,9})?) (-?\d{1,8}(?:\.\d{1,9})?)$/.exec(message);
+  if (sample) return message + '。采样未命中，请先量取该截面的实际边界，向内调整采样位置，检查交点后再修改。';
+  if (/^Rhino\.DocObjects\.ObjectAttributes value cannot be converted to System\.Boolean in method Boolean Replace\(System\.Guid, Rhino\.Geometry\.[A-Za-z]{1,40}, Boolean\)$/.test(message))
+    return 'Objects.Replace 的第三个参数需要 Boolean，却传入了 ObjectAttributes。请先检查 Replace(id, geometry) 的返回值，再用 ModifyAttributes(id, attributes, True) 更新属性。属性类型是 Rhino.DocObjects.ObjectAttributes。';
+}
+
+// The host may separately prove the state of an owned draft even if a custom
+// exception cannot be displayed. Return only fixed guidance or allowlisted text.
+export function classifyOfficialRhinoFailure(content: ReadonlyArray<{ type: string; text?: string }>) {
+  const message = officialFailureMessage(content);
+  if (!message) return;
+  const geometry = geometryDiagnostic(message);
+  if (geometry) return { kind: geometry === RHINO_CIRCLE_PLANE_FAILURE ? 'constructor' : 'geometry', detail: geometry } as const;
+  const lookup = /^(?:name '[A-Za-z_]\w{0,63}' is not defined|type object '[A-Za-z_]\w{0,63}' has no attribute '[A-Za-z_]\w{0,63}')$/.test(message);
+  return { kind: lookup ? 'lookup' : 'script', detail: scriptDiagnostic(message)
+    ?? 'Rhino 脚本返回了异常。请在内存中分步检查输入和返回值，记录失败步骤及尺寸或数量，再调整构造。' } as const;
 }
 
 /** The C# bridge can join native text blocks with LF before setting isError again.

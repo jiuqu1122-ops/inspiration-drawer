@@ -47,9 +47,29 @@ function blocksRhinoModeling(request: string) {
   return declined.has('rhino') || leaveRhino.test(positive) || switchesSoftware.test(positive.replace(negatedRhinoClause, ' ')) || explanationOnly.test(request);
 }
 
+// An edit shorthand can refine an existing user task, never start one. A
+// rejection of read-only handling is also a signal that an attached error
+// screenshot describes the failed attempt, not a replacement product design.
+function editFollowUp(request: string) {
+  if (request.length > 80) return;
+  const match = /^(?:请\s*)?(?:继续|接着)[\s，,、]*(?:(不要|不用|别)再?只读[\s，,、]*)?(?:帮我|给我)?\s*(?:修改|改|调整|修正)(?:一下|下)?\s*(?:这[个把件款]|刚才的)?([\p{L}\d-]{2,24}?)?吧?[！!。.]?$/u.exec(request);
+  if (!match) return;
+  const subject = match[2]?.toLowerCase();
+  if (subject && (!skillBuildText(subject) || namesRhinoTarget(subject)
+    || /^(?:用|为|成|到)|邮件|截图|图片|文档|文件|附件|\b(?:step|stp)\b|只读|不要|不用|先别|别改|吗$/.test(subject))) return;
+  // Preserve the existing CAD intent rules for “继续修改刚才的模型”.
+  if (!match[1] && previousWork.test(request) && cadWork.test(request) && cadAction.test(request)) return;
+  return { subject: subject && !/^(?:模型|草稿|工作件)$/.test(subject) ? subject : undefined, diagnostic: !!match[1] };
+}
+
+export const isRhinoDiagnosticFollowUp = (text: string) => editFollowUp(rhinoUserRequest(text))?.diagnostic === true;
+
 /** A different user topic ends the segment. Assistant text cannot establish a Rhino target. */
-export function rhinoModelingSegment(history: readonly ChatMessage[], conversationId: string, desktop: boolean) {
+export function rhinoModelingSegment(history: readonly ChatMessage[], conversationId: string, desktop: boolean, currentText = '') {
   const continuations: ChatMessage[] = [];
+  const subjects = new Set<string>();
+  const currentSubject = editFollowUp(rhinoUserRequest(currentText))?.subject;
+  if (currentSubject) subjects.add(currentSubject);
   let nativeRoute = false;
   let boundDocument = false;
   let builtInReply = false;
@@ -64,14 +84,24 @@ export function rhinoModelingSegment(history: readonly ChatMessage[], conversati
         || message.toolCalls.some(call => call.toolName.startsWith('rhino_') && call.status === 'completed');
     }
     if (message.role !== 'user' || message.id.startsWith('chat-user-steering-')) continue;
-    if (isRhinoModelingContinuation(message.content) || requestsRhinoRefinement(message.content)) {
+    const request = rhinoUserRequest(message.content);
+    // A complete, bound draft brief may itself say “continue modeling”. It
+    // still identifies the subject and images after earlier history expires.
+    const boundBrief = boundDocument && namesRhinoTarget(request) && requestsIndependentRhinoDraft(request)
+      && message.attachments.some(a => a.type === 'image') && isSelectedRhinoBuildRequest(request);
+    if (!boundBrief && (isRhinoModelingContinuation(request) || requestsRhinoRefinement(request))) {
+      const subject = editFollowUp(request)?.subject;
+      if (subject) subjects.add(subject);
       continuations.push(message);
       builtInReply = false;
       boundDocument = false;
       nativeRoute = false;
       continue;
     }
-    const request = rhinoUserRequest(message.content);
+    if (subjects.size) {
+      const target = positiveTarget(request).toLowerCase();
+      if ([...subjects].some(subject => !target.includes(subject))) return { reachedBoundary: true, requests: [] };
+    }
     // Older home chats could bind Rhino after a terse image-based build request.
     const legacyBuild = builtInReply && !blocksRhinoModeling(request) && !questionOrExplanation.test(request)
       && message.attachments.some(a => a.type === 'image') && /(?:按图|照图|根据.{0,8}图)(?:帮我)?建(?!议)/.test(request);
@@ -88,6 +118,7 @@ export const resumesRhinoTask = (text: string) => /^(?:请\s*)?(?:继续(?:做|�
 // A named live target can start a modeling segment. A short edit can only
 // inherit one. Check restrictions before removing negative clauses.
 function refinementIntent(request: string): 'live' | 'follow-up' | false | undefined {
+  if (editFollowUp(request)) return 'follow-up';
   const live = request.includes('优化') && namesRhinoTarget(request) && selectsOpenRhinoDocument(request);
   if (!live && !/^(?:请\s*)?(?:帮我\s*)?(?:继续完善|(?:继续|接着|再|进一步)\s*优化)(?:一下|下)?(?:吧)?\s*(?:$|[，。；！？,;!?.\n])/.test(request)) return;
   const action = skillBuildText(request);
@@ -163,6 +194,18 @@ export function selectedRhinoDocumentName(text: string): string | undefined {
   const match = namedDocumentSelection.exec(request);
   const name = (match?.[1] || match?.[2])?.trim();
   return name && !/[\\/]/.test(name) && [...name].every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127) ? name : undefined;
+}
+
+// A review can finish without a geometry change when the user asks to
+// deliver the existing state. "Editable" describes the file, not an edit.
+export function requestsRhinoAsIsDelivery(text: string) {
+  const request = rhinoUserRequest(text);
+  if (forbidsRhinoExport(request) || /[?？]|如果|假如|如何|怎么|能否|是否要|不(?:按|以|照)|\b(?:if|how|whether)\b/i.test(request)) return false;
+  if (!/(?:按|以|照)\s*(?:现状|原样|(?:当前|现在|现有)(?:的|实际)?(?:状态|版本|样子|结果|模型|草稿))\s*(?:直接)?\s*(?:交付|导出|另存|保存)|(?:交付|导出|另存|保存)\s*(?:当前|现有)(?:的|实际)?(?:状态|版本|结果|草稿|工作稿)|\b(?:export|save|deliver)\b[^.!?\n]{0,48}\b(?:as[- ]is|current (?:state|version))\b/i.test(request)) return false;
+  const actions = request.replace(/可编辑|\beditable\b/gi, '')
+    .replace(/(?:不要|无需|不必|不用|不再|不|勿|别|\b(?:do not|don't|without)\s+)\s*(?:再|继续)?(?:修改|改动|优化|调整|完善|补齐|重建|添加|新增|加|写入|editing|changing|modify|edit|change)/gi, '');
+  return !requiresRhinoContinuationWrite(actions)
+    && !/改为|改成|补齐|优化|完善|重画|开孔|扩孔|移动|挪动|写入|(?:然后|再|接着|顺便|同时|并)\s*(?:改|加|补|做)|\b(?:build|create|change|edit|move|refine)\b/i.test(actions);
 }
 
 export const requestsRhino3dmExport = (text: string) =>

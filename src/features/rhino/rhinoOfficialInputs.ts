@@ -10,8 +10,10 @@ export const OFFICIAL_GEOMETRY_GUIDANCE =
   'For the bound official run_python tool use ONE input at a time. Prefer geometry for new solids: box, cylinder, sphere, extrude, loft, revolve or batch. '
   + 'Example: {"geometry":{"operation":"batch","parts":[{"operation":"box","name":"Body","size":[30,20,10],"layer":"Shell"}]}}. '
   + 'Batch booleans consume earlier part names in the same batch. Use script for other geometry, editing, or specific repair instructions. '
-  + 'For API lookup use {"inspectMethods":["Brep.CreateFromLoft","Brep.JoinBreps"]}. This only reads signatures and never builds parts. '
+  + 'For API lookup use {"inspectMethods":["Brep.CreateFromLoft","Intersection.CurveBrep","Mesh.SolidOrientation","Layer.Name"]}. This only reads signatures and never builds parts. '
   + 'Use explicit import Rhino.Geometry as rg and qualified types such as rg.Brep in scripts. Never rely on import *. '
+  + 'Layer, ObjectAttributes and ObjectColorSource belong to Rhino.DocObjects. Set attributes before adding objects or update an existing ID with doc.Objects.ModifyAttributes(id, attrs, True). '
+  + 'For an open-ended loft through closed sections use closed=False, then check and cap planar ends. Check for null and validate each part in memory before adding it. '
   + 'If a construction fails before adding any solids, adjust the failed dimensions or profile and check the new receipt. Never rebuild existing parts.';
 
 // Extend only the model-facing schema. The live MCP catalog and target remain
@@ -34,7 +36,7 @@ export function withRhinoInputs<T extends {function:{name:string}}>(offered: T, 
     parameters: { ...fields, properties: { ...(schema.properties as Data),
       geometry: rhinoStructuredGeometrySchema,
       inspectMethods: { type: 'array', items: { type: 'string', pattern: method.source }, minItems: 1, maxItems: 8,
-        description: 'Read public Rhino.Geometry method signatures, for example Brep.CreateFromLoft. No expressions or arguments.' },
+        description: 'Read public Rhino.Geometry and Rhino.DocObjects signatures and properties, e.g. Brep.CreateFromLoft, Intersection.CurveBrep or Layer.Name. No expressions or arguments.' },
     } },
   } };
 }
@@ -44,7 +46,7 @@ export function withRhinoInputs<T extends {function:{name:string}}>(offered: T, 
 function inspectMethods(value: unknown) {
   if (!Array.isArray(value) || !value.length || value.length > 8
     || value.some(item => typeof item !== 'string' || !method.test(item))) {
-    throw new RhinoNativeArgumentError('inspectMethods 须提供 1 至 8 个 Rhino.Geometry 的类型和方法名，如 Brep.CreateFromLoft。');
+    throw new RhinoNativeArgumentError('inspectMethods 须提供 1 至 8 个 Rhino.Geometry 或 Rhino.DocObjects 类型的公开成员名，如 Brep.CreateFromLoft 或 Layer.Name。');
   }
   return [
     'import Rhino.Geometry as rg',
@@ -53,8 +55,17 @@ function inspectMethods(value: unknown) {
     'for _key in ' + JSON.stringify(value) + ':',
     '    try:',
     '        _type, _member = _key.split(".")',
-    '        _method = getattr(getattr(rg, _type, None), _member, None)',
-    '        _info[_key] = str(_method.__doc__ or "available")[:1200] if callable(_method) else "unavailable"',
+    '        if _type == "Intersection":',
+    '            from Rhino.Geometry.Intersect import Intersection as _owner',
+    '        else:',
+    '            _owner = getattr(rg, _type, None)',
+    '            if _owner is None:',
+    '                import Rhino.DocObjects as rd',
+    '                _owner = getattr(rd, _type, None)',
+    '                if _owner is None:',
+    '                    _owner = getattr(getattr(rd, "Tables", None), _type, None)',
+    '        _item = getattr(_owner, _member, None)',
+    '        _info[_key] = str(_item.__doc__ or "available")[:1200] if _item is not None else "unavailable"',
     '    except Exception:',
     '        _info[_key] = "unavailable"',
     'print(json.dumps(_info))',
