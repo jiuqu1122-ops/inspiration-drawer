@@ -13,6 +13,35 @@ use tauri::AppHandle;
 use tokio::sync::watch;
 
 const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const COPY_UNCONFIRMED: &str = "附件工作副本未通过回读，请先核对当前工作区和原附件 ID";
+
+fn confirm_import(
+    path: &Path, expected_size: u64, expected_sha: &str, cancelled: Option<&watch::Receiver<bool>>,
+) -> Result<(), String> {
+    // Reopen the name clients actually consume. Neither a successful write nor
+    // the source file's digest proves the destination can be used in this scope.
+    let mut file = paths::open_result_file(path).map_err(|_| COPY_UNCONFIRMED)?;
+    if file.metadata().map_err(|_| COPY_UNCONFIRMED)?.len() != expected_size {
+        return Err(COPY_UNCONFIRMED.into());
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut count = 0u64;
+    loop {
+        if cancelled.is_some_and(|cancel| *cancel.borrow()) {
+            return Err("任务已停止，副本回读已取消".into());
+        }
+        let size = file.read(&mut buffer).map_err(|_| COPY_UNCONFIRMED)?;
+        if size == 0 { break; }
+        count += size as u64;
+        if count > expected_size { return Err(COPY_UNCONFIRMED.into()); }
+        hash.update(&buffer[..size]);
+    }
+    if count != expected_size || hex::encode(hash.finalize()) != expected_sha {
+        return Err(COPY_UNCONFIRMED.into());
+    }
+    Ok(())
+}
 
 fn copy_input(
     source_path: &Path, source: &mut File, version: &chat_service::AttachmentFileVersion,
@@ -22,9 +51,11 @@ fn copy_input(
     if source_size > MAX_INPUT_BYTES { return Err("附件超过 512 MiB 本地处理上限".into()); }
     let name = source_path.file_name().and_then(|name| name.to_str()).ok_or("附件名称无效")?;
     // Validate Windows names and ancestors using the same guarded native paths as delivery.
-    let folder = paths::absolute(&destination_root.join("imports").join(format!("{:032x}",rand::random::<u128>())))?;
-    let held = paths::lock_directories(&folder,true)?;
-    let destination = paths::absolute(&folder.join(name))?;
+    let workspace = paths::absolute(destination_root)?;
+    let relative = format!("imports/{:032x}/{name}", rand::random::<u128>());
+    let destination = paths::absolute(&workspace.join(paths::relative(&relative)?))?;
+    let folder = destination.parent().ok_or("附件工作区路径无效")?;
+    let held = paths::lock_directories(folder, true)?;
     let mut options = OpenOptions::new(); options.write(true).create_new(true);
     #[cfg(windows)] {
         use std::os::windows::fs::OpenOptionsExt;
@@ -45,11 +76,21 @@ fn copy_input(
         let sha = hex::encode(hash.finalize());
         if identity.starts_with("sha256:") && identity != format!("sha256:{sha}") { return Err("附件内容与上传引用不符".into()); }
         output.sync_all().map_err(|_| "附件副本保存失败")?;
-        Ok(json!({"attachmentId":identity,"path":destination,"name":name,"bytes":count,"sha256":sha,"imported":true}))
+        Ok(sha)
     })();
-    drop(output); drop(held);
-    if copied.is_err() { let _ = fs::remove_file(&destination); let _ = fs::remove_dir(&folder); }
-    copied
+    drop(output);
+    let sha = match copied {
+        Ok(sha) => sha,
+        Err(error) => {
+            let _ = fs::remove_file(&destination);
+            drop(held);
+            let _ = fs::remove_dir(folder);
+            return Err(error);
+        }
+    };
+    confirm_import(&destination, source_size, &sha, cancelled.as_ref())?;
+    Ok(json!({"attachmentId":identity,"path":destination,"name":name,"bytes":source_size,"sha256":sha,
+        "imported":true,"copyVerified":true,"workspace":workspace,"workspaceRelativePath":relative}))
 }
 
 // Assistant attachments alone never authorize filesystem reads. Bind an exact
@@ -125,7 +166,9 @@ pub(super) async fn import(
     }
     let app = app.clone(); let conversation = conversation.to_owned(); let identity = identity.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        match chat_service::open_user_media_attachment(&app,&conversation,&identity) {
+        let attachments = Connection::open_with_flags(database_path(&app), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| "无法读取本会话的附件记录")?;
+        match chat_service::open_user_media_attachment(attachments,&conversation,&identity) {
             Ok((path,mut source,version)) => copy_input(&path,&mut source,&version,&destination,&identity,cancelled),
             Err(error) => {
                 let db = Connection::open_with_flags(database_path(&app), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -140,6 +183,99 @@ pub(super) async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn historical_attachment(run: impl FnOnce(&Path, &Value, &Path)) {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("项目 [第 1 版] & user's page.html");
+        let bytes = b"<!doctype html><h1>Original</h1>";
+        fs::write(&original, bytes).unwrap();
+        let version = chat_service::file_attachment_version(&original).unwrap();
+        let identity = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let metadata = json!({"fileVersion":version,"dshFile":{"attachmentId":identity,"bytes":bytes.len()}});
+        let database = temp.path().join("test.db");
+        let db = Connection::open(&database).unwrap();
+        crate::db::schema::ensure_schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO chat_conversations(id,title,model,created_at,updated_at)
+                 VALUES ('room','test','model',1,2),('unrelated','test','model',1,2);
+             INSERT INTO chat_messages(id,conversation_id,role,status,created_at)
+                 VALUES ('initial','room','user','completed',1),('later','room','user','completed',2);"
+        ).unwrap();
+        db.execute("INSERT INTO chat_attachments(id,message_id,type,path,metadata_json,created_at)
+            VALUES ('first-file','initial','file',?1,?2,1)", [original.to_str().unwrap(), &metadata.to_string()]).unwrap();
+        drop(db);
+        let open = |room: &str, id: &str| chat_service::open_user_media_attachment(
+            Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(), room, id);
+        assert!(open("unrelated", &identity).is_err());
+        assert!(open("room", "wrong-id").is_err());
+        assert!(open("room", "first-file").is_ok());
+        let (path, mut file, version) = open("room", &identity).unwrap();
+        let workspace = |owner: &str, room: &str| super::super::dsh_turn::authoring_directory_in(
+            temp.path().join("应用 数据 [1]"), owner, room).unwrap();
+        let first = workspace(&"a".repeat(64), "room");
+        let next = workspace(&"a".repeat(64), "room");
+        assert_eq!(first, next);
+        let receipt = copy_input(&path, &mut file, &version, &next, &identity, None).unwrap();
+        let relative = receipt["workspaceRelativePath"].as_str().unwrap();
+        assert!(relative.starts_with("imports/") && !relative.contains('\\'));
+        assert_eq!(receipt["copyVerified"], true);
+        assert_eq!(receipt["workspace"], next.to_str().unwrap());
+        let imported = next.join(relative);
+        assert_eq!(Path::new(receipt["path"].as_str().unwrap()), imported);
+        assert_eq!(fs::read(&imported).unwrap(), bytes);
+        let unrelated = workspace(&"a".repeat(64), "unrelated");
+        assert!(!unrelated.join(relative).exists());
+        assert!(!workspace(&"b".repeat(64), "room").join(relative).exists());
+        run(temp.path(), &receipt, &unrelated);
+        assert_eq!(fs::read(&original).unwrap(), bytes);
+        fs::write(&imported, vec![0u8; bytes.len()]).unwrap();
+        assert!(confirm_import(&imported, bytes.len() as u64, receipt["sha256"].as_str().unwrap(), None).is_err());
+        fs::write(&original, b"changed after upload").unwrap();
+        assert!(open("room", &identity).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn previous_turn_attachment_uses_the_same_private_workspace_and_verified_copy() {
+        historical_attachment(|_, _, _| {});
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_project_import_and_command_use_the_same_dos_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("项目 空间 [1]");
+        fs::create_dir(&root).unwrap();
+        let binding = root.canonicalize().unwrap();
+        assert!(binding.to_str().unwrap().starts_with(r"\\?\"));
+        let source = temp.path().join("副本 [1] & user's.txt");
+        fs::write(&source, b"sample").unwrap();
+        let version = chat_service::file_attachment_version(&source).unwrap();
+        let mut input = File::open(&source).unwrap();
+        let receipt = copy_input(&source, &mut input, &version, &binding, "input", None).unwrap();
+        let cwd = super::super::project_tool_path(binding);
+        assert_eq!(receipt["workspace"], cwd.to_str().unwrap());
+        assert!(!cwd.to_str().unwrap().starts_with(r"\\?\"));
+        let imported = cwd.join(receipt["workspaceRelativePath"].as_str().unwrap());
+        assert_eq!(Path::new(receipt["path"].as_str().unwrap()), imported);
+        assert_eq!(fs::read(imported).unwrap(), b"sample");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Node and the installed desktop harness dependencies"]
+    fn previous_turn_attachment_through_native_file_tools() {
+        historical_attachment(|home, receipt, unrelated| {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/tests/fixtures/native-attachment.mjs");
+            let mut command = std::process::Command::new("node");
+            crate::hide_console_window(&mut command).arg(fixture).arg(json!({
+                "home":home,"receipt":receipt,"unrelated":unrelated
+            }).to_string());
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        });
+    }
 
     #[test]
     fn collected_image_import_binds_receipt_cache_and_content_to_this_conversation() {

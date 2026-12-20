@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ChatAttachment, ChatMessage } from '../model/chatTypes';
-import { getChatLocalFileExtension } from './chatLocalFileAttachments';
+import { chatLocalAttachmentName, getChatLocalFileExtension } from './chatLocalFileAttachments';
 import { readChatAttachmentPdfPage } from './chatAttachmentPdf';
 
 export const READ_CHAT_ATTACHMENT = 'read_chat_attachment';
@@ -43,19 +43,25 @@ export function readableChatAttachmentName(attachment: Pick<ChatAttachment, 'typ
   return attachment.path.split(/[\\/]/).pop() || undefined;
 }
 
-export function collectChatDocumentAttachments(messages: readonly ChatMessage[]) {
+export function collectChatDocumentAttachments(messages: readonly ChatMessage[], preferredText = '') {
   const files = new Map<string, { attachmentId: string; fileName: string }>();
+  const preferred = new Map<string, { attachmentId: string; fileName: string }>();
+  const query = preferredText.toLowerCase();
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (message.role !== 'user') continue;
     for (const attachment of message.attachments) {
-      const fileName = readableChatAttachmentName(attachment);
-      if (!fileName || !attachment.id || files.has(attachment.id)) continue;
-      files.set(attachment.id, { attachmentId: chatDshFileReference(attachment) || attachment.id, fileName });
-      if (files.size === 16) return [...files.values()];
+      const localName = readableChatAttachmentName(attachment);
+      if (attachment.messageId !== message.id || !localName || !attachment.id || files.has(attachment.id) || preferred.has(attachment.id)) continue;
+      const fileName = chatLocalAttachmentName(attachment).split(/[\\/]/).pop() || localName;
+      const entry = { attachmentId: chatDshFileReference(attachment) || attachment.id, fileName };
+      if (query.includes(fileName.toLowerCase()) || query.includes(localName.toLowerCase())) preferred.set(attachment.id, entry);
+      else if (files.size < 16) files.set(attachment.id, entry);
+      if (preferred.size === 16) return [...preferred.values()];
+      if (!query && files.size === 16) return [...files.values()];
     }
   }
-  return [...files.values()];
+  return [...preferred.values(), ...files.values()].slice(0, 16);
 }
 
 type ChatAttachmentPage = {
@@ -94,9 +100,9 @@ export function chatDshFileReference(attachment: Pick<ChatAttachment, 'metadataJ
   return undefined;
 }
 
-function attachmentExtension(attachmentId: string, messages: readonly ChatMessage[]) {
-  const attachment = [...messages].reverse().filter(message => message.role === 'user')
-    .flatMap(message => [...message.attachments].reverse()).find(candidate => candidate.type === 'file'
+function attachmentExtension(conversationId: string, attachmentId: string, messages: readonly ChatMessage[]) {
+  const attachment = [...messages].reverse().filter(message => message.role === 'user' && message.conversationId === conversationId)
+    .flatMap(message => message.attachments.filter(a => a.messageId === message.id).reverse()).find(candidate => candidate.type === 'file'
       && (candidate.id === attachmentId || chatDshFileReference(candidate) === attachmentId));
   return attachment ? getChatLocalFileExtension(attachment.path) : '';
 }
@@ -116,7 +122,7 @@ export async function readChatAttachmentPage(
     || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
     throw new Error('请用当前对话的 attachmentId 和非负整数 offset 读取附件。');
   }
-  return readNativePage(conversationId, attachmentId, offset, attachmentExtension(attachmentId, messages), signal);
+  return readNativePage(conversationId, attachmentId, offset, attachmentExtension(conversationId, attachmentId, messages), signal);
 }
 
 async function readNativePage(
@@ -182,7 +188,7 @@ export async function readChatAttachmentBatch(
     turnReaders.set(signal, readers);
   }
   const reader = state;
-  const extension = attachmentExtension(attachmentId, messages);
+  const extension = attachmentExtension(conversationId, attachmentId, messages);
   const result = reader.queue.then(() => readBatch(reader, conversationId, attachmentId, cursor, extension, signal, archiveEntry, encoding));
   reader.queue = result.then(() => {}, () => {});
   return result;

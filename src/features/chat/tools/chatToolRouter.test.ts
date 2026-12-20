@@ -377,7 +377,9 @@ describe('agent creation write guard', () => {
     await routeChatToolCall({ ...request, workspacePermission: 'full',
       context: { ...request.context, userText: '帮我创建一个维护智能体，并把附件加入知识库' } });
     expect(executor).toHaveBeenLastCalledWith('create_agent', request.args, expect.anything());
-    const privateUpload = { ...upload, id: 'private', attachments: [{ ...attachment, id: 'private-doc', path: 'C:/private/finance.pdf' }] };
+    const privateUpload = { ...upload, id: 'private', attachments: [{ ...attachment, messageId: 'private', id: 'private-doc', path: 'C:/private/finance.pdf' }] };
+    await expect(routeChatToolCall({ ...request, approved: true,
+      context: { ...request.context, recentMessages: [{ ...upload, id: 'wrong-owner' }] } })).rejects.toThrow('当前对话');
     await routeChatToolCall({ ...request, workspacePermission: 'full',
       args: { ...request.args, knowledgeAttachmentIds: [attachment.id, 'private-doc'], activate: true },
       context: { ...request.context, recentMessages: [privateUpload, upload],

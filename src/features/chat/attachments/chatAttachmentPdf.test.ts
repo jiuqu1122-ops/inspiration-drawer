@@ -135,10 +135,14 @@ describe('readChatAttachmentPdfPage', () => {
   it('uses the common batch reader for PDF order, direct page locations, and end-of-text', async () => {
     const texts = Array.from({ length: 9 }, (_, index) => `Page ${index + 1}\n` + '章🧪'.repeat(1_000));
     mockDocument([...texts.slice(0, 5), ' ', ...texts.slice(5)], ['i', 'ii', 'iii', 'iv', 'v', 'scan', 'A', 'B', 'C', 'D']);
-    const messages = [{
-      role: 'user',
-      attachments: [{ id: 'attachment', type: 'file', path: fileName }],
-    }] as ChatMessage[];
+    const message: ChatMessage = {
+      id: 'upload', conversationId: 'conversation', role: 'user', status: 'completed',
+      content: '', createdAt: 1, toolCalls: [],
+      attachments: [{ id: 'attachment', messageId: 'upload', type: 'file', path: 'C:/uploads/' + fileName, createdAt: 1 }],
+    };
+    // Neither a foreign conversation nor a stale owner may override this file's reader.
+    const other = { ...message, attachments: [{ ...message.attachments[0], path: 'C:/uploads/unrelated.txt' }] };
+    const messages = [message, { ...other, conversationId: 'other' }, { ...other, id: 'wrong-owner' }];
     const { signal } = new AbortController();
     const read = (cursor?: string) => readChatAttachmentBatch('conversation', { attachmentId: 'attachment', cursor }, messages, signal);
 

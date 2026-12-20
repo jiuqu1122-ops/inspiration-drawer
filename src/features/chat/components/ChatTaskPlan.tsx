@@ -13,13 +13,17 @@ export function ChatTaskPlan({ message, inline = false }: { message?: ChatMessag
   const count = countChatTasks(tasks);
   const live = message.status === 'streaming';
   const runningLabel = message.status === 'cancelled' ? '已停止' : '未完成';
-  const summary = [
+  // A completed checklist is a progress receipt, not a successful final result.
+  const interruptedAfterChecklist = count.completed === tasks.length
+    && (message.status === 'error' || message.status === 'cancelled');
+  const heading = interruptedAfterChecklist ? `任务${runningLabel}` : '任务';
+  const summary = interruptedAfterChecklist ? `清单已勾选 ${count.completed} 步` : [
     count.inProgress > 0 && `${count.inProgress} ${live ? '进行中' : runningLabel}`,
     count.pending > 0 && `${count.pending} 待处理`,
     count.completed > 0 && `${count.completed} 已完成`,
   ].filter(Boolean).join(' · ');
   return <details className={inline ? 'chat-task-plan chat-task-plan--inline' : 'chat-task-plan'} aria-label="任务清单">
-    <summary><ListTodo size={15} /><strong>任务</strong><span aria-live="polite">{summary}</span><ChevronDown size={13} /></summary>
+    <summary aria-live="polite" aria-atomic="true"><ListTodo size={15} /><strong>{heading}</strong><span>{summary}</span><ChevronDown size={13} /></summary>
     <ol>
       {tasks.map(task => {
         const Icon = task.status === 'completed' ? Check : task.status === 'in_progress' && live ? LoaderCircle : Circle;

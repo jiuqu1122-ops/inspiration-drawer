@@ -17,6 +17,7 @@ import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import * as ShellEnv from '@deepseek-ai/dsh-shell-env';
 
 import { commandNames } from './features/authoring-jobs.mjs';
+import { localDrivePath } from './features/windows-drive-path.mjs';
 export { commandNames };
 export const authoringNames = Object.freeze(['load_workspace_dependencies', 'read', 'write', 'edit', ...commandNames]);
 const modes = new Set(['read-only', 'workspace-write', 'danger-full-access']);
@@ -42,9 +43,16 @@ function fileDescription({ name, description, guidance }, sandboxMode) {
   return combined.length <= 240 ? combined : description;
 }
 
+// Normalize structured tool paths only. Never rewrite PowerShell source.
+function ordinaryPath(input) {
+  return process.platform === 'win32' && typeof input === 'string' && input.startsWith('\\\\?\\')
+    ? localDrivePath(input)?.absolute : input;
+}
+
 // File tools are deliberately narrower than the SDK's general-purpose local provider.
 // Native chooses the workspace; model paths cannot read another account's journal or secrets.
 async function checkedPath(root, input) {
+  input = ordinaryPath(input);
   if (typeof input !== 'string' || !input || input.includes('\0') || input.length > 4096) throw new Error('Invalid workspace path.');
   const absolute = resolve(root, input);
   if (!beneath(root, absolute)) throw new Error('File path is outside the bound workspace.');
@@ -60,6 +68,22 @@ async function checkedPath(root, input) {
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return absolute;
+}
+
+// checkedPath also supports not-yet-created output files. A process cwd,
+// however, must already be a directory. Do not turn a malformed cwd into
+// either an ENOENT for the bundled runner or a command in a different folder.
+async function commandDirectory(workspace, input) {
+  input = ordinaryPath(input);
+  if (typeof input !== 'string' || !input.trim() || input.length > 4096
+    || /[\x00-\x1f]/u.test(input)
+    || (process.platform === 'win32' && (/^[A-Za-z]:(?![\\/])/u.test(input) || /[<>"|?*]/u.test(input)))) return;
+  const candidate = await checkedPath(workspace, input);
+  try {
+    if ((await lstat(candidate)).isDirectory()) return candidate;
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+  }
 }
 
 /** Compose the actual alpha.4 file/Pwsh/dependency plugins; no template writer or host Python fallback. */
@@ -124,7 +148,13 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
         }
         if (commandNames.includes(name) && sandboxMode === 'read-only') throw new Error('Native file policy is read-only.');
         if (name === 'run_command') {
-          if (args.workdir !== undefined) args = { ...args, workdir: await checkedPath(workspace, args.workdir) };
+          if (args.workdir !== undefined) {
+            const workdir = await commandDirectory(workspace, args.workdir);
+            if (!workdir) return { kind: 'argument_rejection', code: 'INVALID_COMMAND_WORKDIR',
+              dispatched: false, outcome: 'needs_adjustment',
+              error: '命令未启动。workdir 不是有效的工作目录。使用当前工作区时省略 workdir，或提供工作区内已存在的文件夹。文件路径应放在命令中。' };
+            args = { ...args, workdir };
+          }
           shellRuntime ??= prepareShellRuntime();
           await shellRuntime;
         }

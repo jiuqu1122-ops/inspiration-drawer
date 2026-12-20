@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
+import { ErrorLogExport } from '../../diagnostics/ErrorLogExport';
 
 type NetworkStatus = { direct: boolean; route: string; message: string };
 
@@ -95,5 +96,6 @@ export function WorkbenchNetworkSettings() {
         <button type="button" disabled={busy} onClick={() => void save('')}>跟随系统</button>
       </form>
     </div>
+    <ErrorLogExport />
   </section>;
 }

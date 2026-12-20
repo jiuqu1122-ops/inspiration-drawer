@@ -10,6 +10,8 @@ import { SaxesParser } from 'saxes';
 
 import { authoringNames, commandNames, nativeAuthoring } from './dsh-authoring-native.mjs';
 import { executeAuthoringCommand } from './features/authoring-jobs.mjs';
+import { maxPresentFiles as maxFiles, normalizePresentArgs } from './features/present-arguments.mjs';
+import { hasAsciiControl, localDrivePath, validPart } from './features/windows-drive-path.mjs';
 
 const requireHost = createRequire(import.meta.url);
 const version = '0.2.3-alpha.4';
@@ -17,7 +19,6 @@ const maxInput = 128 * 1024 * 1024;
 const maxOutput = 128 * 1024 * 1024;
 const maxImages = 20;
 const maxImageBytes = 16 * 1024 * 1024; // Native preview reader per-PNG limit.
-const maxFiles = 8;
 const maxPresentedBytes = 512 * 1024 * 1024;
 const tools = ['present', 'document_convert', 'document_recalculate', 'document_render', ...authoringNames];
 const aliases = Object.freeze({ office_convert: 'document_convert', office_recalculate: 'document_recalculate', office_render: 'document_render' });
@@ -65,20 +66,9 @@ function presentedMediaType(name, header) {
     '.zip':'application/zip', '.gz':'application/gzip', '.tgz':'application/gzip' };
   return known[extension] ?? 'application/octet-stream';
 }
-const deviceName = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu;
 let bindings;
 let running = 0;
 
-function hasAsciiControl(value) {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 32 || code === 127) return true;
-  }
-  return false;
-}
-
-const validPart = part => part.length > 0 && part.length <= 255 && part.isWellFormed()
-  && !hasAsciiControl(part) && !/[\\/:*?"<>|]/u.test(part) && !/[. ]$/u.test(part) && !deviceName.test(part);
 // Only a deterministic source rejection may remove an input from a presentation.
 // A failed probe, a copy error or an aborted operation must still fail the call.
 class UnavailableInput extends Error {}
@@ -138,14 +128,9 @@ async function embeddedDocxImages(bytes) {
 }
 
 function absoluteLocal(value) {
-  if (typeof value !== 'string' || value.length > 2_048) throw pathUnavailable();
-  const input = (/^\\\\\?\\[a-z]:\\/iu.test(value) ? value.slice(4) : value).replaceAll('/', '\\');
-  const drive = input.slice(0, 3);
-  if (!/^[a-z]:\\$/iu.test(drive)) throw pathUnavailable();
-  const rest = input.slice(3).replace(/\\$/u, '');
-  const parts = rest ? rest.split('\\') : [];
-  if (parts.length > 48 || !parts.every(validPart)) throw pathUnavailable();
-  return { drive, parts, absolute: path.join(drive, ...parts) };
+  const local = localDrivePath(value);
+  if (!local) throw pathUnavailable();
+  return local;
 }
 
 function inside(root, candidate) {
@@ -163,7 +148,7 @@ function isArtifact(scope, candidate) {
 
 function scopedPath(input, workspace, artifacts) {
   if (typeof input !== 'string' || !input || input.length > 1_024) throw pathUnavailable();
-  if (/^[a-z]:[\\/]/iu.test(input)) {
+  if (path.isAbsolute(input)) {
     const { absolute } = absoluteLocal(input);
     if (!inside(workspace, absolute) && !artifacts.some(scope => isArtifact(scope, absolute))) throw pathUnavailable();
     return absolute;
@@ -410,25 +395,19 @@ function validateCall(request) {
   if (!tools.includes(name) || !validText(callId, 300) || !callId.trim() || !Number.isSafeInteger(round) || round < 1) {
     throw new Error('Office requires a known tool and a bound call in an open turn.');
   }
-  if (!args || typeof args !== 'object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args)) > 240_000) {
+  if (args && typeof args === 'object' && Buffer.byteLength(JSON.stringify(args)) > 240_000) {
     throw new Error('Invalid Office arguments.');
   }
-  if (authoringNames.includes(name)) return;
-  if (name === 'present') {
-    if (Array.isArray(args.files) && args.files.length > maxFiles) {
-      throw new Error(`本次未交付文件。present 每次最多接收 ${maxFiles} 个文件，请将尚未交付的文件分批提交。`);
-    }
-    if (Object.keys(args).length !== 1 || !Array.isArray(args.files) || !args.files.length
-      || args.files.some(file => !file || !Object.keys(file).every(key => key === 'path' || key === 'description')
-        || !validText(file.path, 1_024) || !file.path.trim() || (file.description !== undefined && !validText(file.description, 500)))) {
-      throw new Error('Invalid deliverable file list.');
-    }
-  } else if (name === 'document_render' && Array.isArray(args.pages) && args.pages.length > maxImages) {
+  if (name === 'present') return normalizePresentArgs(args);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Office arguments.');
+  if (authoringNames.includes(name)) return args;
+  if (name === 'document_render' && Array.isArray(args.pages) && args.pages.length > maxImages) {
     throw new Error(pageBatchHint);
   } else if (!validText(args.input, 1_024) || (args.pages !== undefined && !Array.isArray(args.pages))
     || (args.sheet !== undefined && !validText(args.sheet, 255)) || (args.range !== undefined && !validText(args.range, 32))) {
     throw new Error('Invalid or oversized Office selection.');
   }
+  return args;
 }
 
 function boundedFs(readEntry, workspace) {
@@ -692,13 +671,14 @@ export async function handleOfficeProduct(request, { signal: hostSignal, directo
   if (request.operation === 'product_office_catalog') {
     if (!isWin64()) return { tools: [] };
     if (!/^[0-9a-f]{64}$/u.test(request.accountId ?? '')) throw new Error('Office requires a Native account binding.');
-    return withPath(absoluteLocal(request.root).absolute, signal, true, () => catalog(request));
+    const root = absoluteLocal(request.root).absolute;
+    return withPath(root, signal, true, () => catalog({ ...request, root }));
   }
   if (request.operation !== 'product_office_execute' || !isWin64()) throw new Error('Office product tools are unavailable.');
   if (!/^[0-9a-f]{64}$/u.test(request.accountId ?? '')) throw new Error('Office requires a Native account binding.');
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(request.sandboxMode)) throw new Error('Invalid Native file policy.');
   request = { ...request, name: aliases[request.name] ?? request.name };
-  validateCall(request);
+  request.args = validateCall(request);
   if (request.sandboxMode === 'read-only' && !readonly.has(request.name)) throw new Error('Native file policy is read-only.');
   if (!/^[0-9a-f]{64}$/u.test(conversationKey ?? '')) throw new Error('Office requires a bound conversation scope.');
   conversationKey = createHash('sha256').update(JSON.stringify(['drawer-native-authoring', request.accountId, conversationKey])).digest('hex');

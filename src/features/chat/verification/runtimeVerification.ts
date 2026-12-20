@@ -31,6 +31,7 @@ const plain = (value: unknown): value is Record<string, unknown> => value !== nu
 const id = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
   && value.length <= 2_048 && !/\p{Cc}/u.test(value);
 const parseable = new Set(['pdf', 'docx', 'pptx', 'xlsx', '3dm', 'stp', 'step', 'glb', 'gltf',
+  'png', 'jpg', 'jpeg', 'webp', 'gif',
   'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus']);
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 function freeze<T>(value: T): T {
@@ -61,6 +62,13 @@ function check(name: string, actual: unknown): RuntimeVerificationCheck {
     : { name, status: 'unverified', code: 'EVIDENCE_MISSING' };
 }
 
+function decodeCheck(name: string, actual: unknown, probeCode: unknown): RuntimeVerificationCheck {
+  if (actual !== false && (probeCode === 'IMAGE_DECODE_LIMIT' || probeCode === 'IMAGE_DECODER_UNSUPPORTED')) {
+    return { name, status: 'unverified', code: probeCode };
+  }
+  return check(name, actual);
+}
+
 function assessEvidence(target: RuntimeVerificationTarget, evidence: unknown): RuntimeVerificationCheck[] {
   if (!plain(evidence)) return [{ name: 'host_readback', status: 'unverified', code: 'INVALID_HOST_EVIDENCE' }];
   const nodes = validIds(evidence.nodeIds) ? evidence.nodeIds : undefined;
@@ -72,10 +80,12 @@ function assessEvidence(target: RuntimeVerificationTarget, evidence: unknown): R
     checks.push(check('exists', evidence.exists), check('readable', evidence.readable));
   }
   if (target.kind === 'file') {
-    if (target.requireParse || parseable.has(target.format.toLowerCase()) || evidence.parsed !== undefined) checks.push(check('format_parsed', evidence.parsed));
+    if (target.requireParse || parseable.has(target.format.toLowerCase()) || evidence.parsed !== undefined) {
+      checks.push(decodeCheck('format_parsed', evidence.parsed, evidence.imageProbeCode));
+    }
     checks.push(check('requested_format', typeof evidence.format === 'string' ? evidence.format.toLowerCase() === target.format.toLowerCase() : undefined));
   } else if (target.kind === 'image') {
-    checks.push(check('image_decodable', evidence.decodable));
+    checks.push(decodeCheck('image_decodable', evidence.decodable, evidence.imageProbeCode));
   } else if (target.kind === 'video') {
     checks.push(check('video_playable', evidence.playable));
   } else if (target.kind === 'canvas') {

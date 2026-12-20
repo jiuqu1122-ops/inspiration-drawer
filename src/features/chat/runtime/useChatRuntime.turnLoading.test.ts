@@ -71,6 +71,7 @@ beforeEach(async () => {
       harness.requests.push(request);
       const reply = harness.replies.shift();
       if (!reply) throw new Error('Unexpected extra model call');
+      if (reply instanceof Error) throw reply;
       return reply;
     },
     fallback(command, args) {
@@ -103,15 +104,28 @@ beforeEach(async () => {
       };
       if (command === 'desktop_harness_capability' && args.request.operation === 'product_office_execute') {
         const { name, args: input } = args.request;
+        if (name === 'import_attachment' && input.attachmentId === 'sha256:' + 'a'.repeat(64)) return {
+          imported: true, attachmentId: input.attachmentId, path: 'C:/workspace/imports/index.html',
+          workspaceRelativePath: 'imports/index.html', workspace: 'C:/workspace', copyVerified: true, bytes: 98000,
+        };
         if (name === 'import_attachment' && input.attachmentId === 'saved-photo') return {
           imported: true, attachmentId: input.attachmentId, path: 'C:/workspace/imports/photo.jpg', pageUrl: 'https://example.org/lamp',
         };
         if (name === 'read') return { text: 'local test data' };
+        if (name === 'edit') return { path: 'C:/workspace/' + input.file_path,
+          before: 'before'.repeat(15000), after: 'after'.repeat(15000) };
         if (name === 'write') return { path: `C:/workspace/${input.file_path}`, operation: 'create', before: null, after: input.content };
+        if (name === 'run_command' && input.command === 'fixture-preflight') {
+          throw new Error('SANDBOX_PREPARATION_FAILED: sandbox-local: windows-acl SetNamedSecurityInfoW failed (Win32 5): grantWrite. The command did not run.');
+        }
+        if (name === 'run_command' && input.command === 'fixture-missing') return {
+          cwd: 'C:/workspace', kind: 'foreground', exitCode: 1, timedOut: false, aborted: false,
+          stdout: { text: '' }, stderr: { text: 'Get-Content: Cannot find path. PathNotFound' },
+        };
         if (name === 'run_command') return { cwd: 'C:/workspace', kind: 'foreground', exitCode: 0, timedOut: false, aborted: false,
           stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
         if (name === 'document_convert') return { files: [{ name: 'fixture.pdf', path: 'C:/synthetic/fixture.pdf', bytes: 160 }] };
-        if (name === 'present') return { files: input.files.map((file: { path: string }) => ({ name: file.path, path: `C:/synthetic/${file.path}`, bytes: 128,
+        if (name === 'present') return { files: input.files.map((file: { path: string }) => ({ name: file.path.split('/').pop(), path: `C:/synthetic/${file.path}`, bytes: 128,
           embeddedImageCount: file.path.endsWith('v2.docx') ? 1 : 0 })) };
       }
       return null;
@@ -139,6 +153,155 @@ async function measure() {
 }
 
 describe('turn loading', () => {
+  it.each(['text', 'finish_task'])('recovers an already edited copy after a failed save-as instead of substituting a short rewrite (%s)', async end => {
+    const runtime = setupRuntime();
+    harness.permission = 'workspace';
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    const action = (id: string, name: string, args: object) => ({ content: '', toolCalls: [{ id, name, arguments: JSON.stringify(args) }] });
+    const source = { file_path: 'imports/index.html' };
+    const summary = '我没有保留原文件中完整的业务逻辑，简化成了演示版。';
+    harness.replies.push(action('copy','import_attachment',{ attachmentId }),
+      action('open','read',source), action('patch','edit',{ ...source, old_string: 'before', new_string: 'after' }),
+      action('check','read',source), action('bad-copy','run_command',{ command: 'fixture-missing', description: 'Copy the revised file' }),
+      action('rewrite','write',{ file_path: 'short.html', content: '<html>demo</html>' }),
+      end === 'text' ? textReply(summary) : action('stop','finish_task',{ summary }),
+      action('check-again','read',source),
+      action('deliver','present',{ files: [{ path: source.file_path }] }),
+      action('finish','finish_task',{ summary: '已交付修改后的文件，仅静态核对。' }));
+    await runtime.sendMessage('优化这个文件', [{ id: 'source', type: 'file', path: 'C:/uploads/sample.html',
+      mimeType: 'text/html', metadataJson: JSON.stringify({ dshFile: { attachmentId } }) }]);
+    expect(nativeActions('import_attachment')).toHaveLength(1);
+    expect(nativeActions('edit')).toHaveLength(1);
+    expect(nativeActions('run_command')).toHaveLength(1);
+    expect(nativeActions('write')).toHaveLength(0);
+    expect(nativeActions('read')).toHaveLength(3);
+    expect(lastAssistant().toolCalls.find(c => c.toolName === 'present')).toMatchObject({ status: 'completed' });
+    expect(nativeActions('present')).toHaveLength(1);
+    expect(lastAssistant()).toMatchObject({ status: 'completed', content: expect.stringContaining('已交付') });
+    expect(JSON.stringify(harness.requests)).not.toContain('before'.repeat(500));
+    if (end === 'text') {
+      expect(turns()[1].request.tools.map((t: {function:{name:string}}) => t.function.name).sort()).toEqual(['finish_task','present','read']);
+    }
+  });
+  it('keeps an admitted loss of functionality incomplete even when a new file exists', async () => {
+    const runtime = setupRuntime();
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    harness.replies.push({ content: '', toolCalls: [{ id: 'saved', name: 'write',
+      arguments: JSON.stringify({ file_path: 'short.html', content: '<html>demo</html>' }) }] },
+      textReply('没有保留原有功能，只是一个演示版。'));
+    await runtime.sendMessage('优化这个文件', [{ id: 'source', type: 'file', path: 'C:/uploads/sample.html',
+      mimeType: 'text/html', metadataJson: JSON.stringify({ dshFile: { attachmentId } }) }]);
+    expect(lastAssistant()).toMatchObject({ status: 'error', content: expect.stringContaining('原文件修改未完成') });
+    expect(turns()).toHaveLength(1);
+  });
+  it.each(['missing', 'preflight', 'probe'])('resumes an attachment edit after model admission failed, then recovers from a %s command', async kind => {
+    const confirmFullPermission = vi.fn(async () => false);
+    const runtime = useChatRuntime({ model: 'gpt-6-luna', approvalMode: 'auto', conversationScope: 'desktop',
+      productProfile: 'chat', executeTool: harness.execute, confirmFullPermission });
+    harness.permission = 'workspace';
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    const action = (id: string, name: string, args: object) => ({ content: '', toolCalls: [{ id, name, arguments: JSON.stringify(args) }] });
+    const failure = 'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用；未提交模型请求';
+    harness.replies.push(Object.assign(new Error(failure), { content: '', toolCalls: [] }));
+    await runtime.sendMessage('帮我优化一下', [{ id: 'source', type: 'file', path: 'C:/uploads/sample.html',
+      mimeType: 'text/html', metadataJson: JSON.stringify({ dshFile: { attachmentId } }) }]);
+    expect(lastAssistant()).toMatchObject({ status: 'error', content: expect.stringContaining('MODEL_CONTEXT_UNAVAILABLE') });
+    expect(nativeActions('import_attachment')).toHaveLength(0);
+    const command = kind === 'probe' ? 'Test-Path -LiteralPath ./imports/index.html' : 'fixture-' + kind;
+    harness.replies.push(action('copy','import_attachment',{}),
+      action('shell','run_command',{ command, description: 'Check copy' }),
+      textReply('导入的副本在命令行工作区中无法按回执路径读取。请重新上传 HTML 文件。'),
+      action('check','read',{ file_path: 'imports/index.html' }),
+      action('save','write',{ file_path: 'updated.html', content: '<html>修改后</html>' }),
+      action('verify','read',{ file_path: 'updated.html' }),
+      action('deliver','present',{ files: [{ path: 'updated.html' }] }),
+      action('finish','finish_task',{ summary: '已交付 updated.html，未运行脚本。' }));
+    await runtime.sendMessage('继续');
+    expect(turns()[1].initialTools).toEqual(expect.arrayContaining(['import_attachment','read','edit','write','present']));
+    expect(nativeActions('import_attachment')).toHaveLength(1);
+    expect(nativeActions('run_command')).toHaveLength(1);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(turns()).toHaveLength(3);
+    expect(turns()[2].request.tools.map((t: {function:{name:string}}) => t.function.name)).not.toContain('run_command');
+    expect(nativeActions('write')).toHaveLength(1);
+    expect(nativeActions('present')).toHaveLength(1);
+    expect(lastAssistant()).toMatchObject({ status: 'completed', content: expect.stringContaining('updated.html') });
+  });
+
+  it.each(['preflight','missing'])('continues an attachment edit in workspace after a %s failure without escalating or replaying', async kind => {
+    const confirmFullPermission = vi.fn(async () => false);
+    const runtime = useChatRuntime({ model: 'gpt-6.3-astra', approvalMode: 'auto', conversationScope: 'desktop',
+      productProfile: 'chat', executeTool: harness.execute, confirmFullPermission });
+    harness.permission = 'workspace';
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    const action = (id: string, name: string, args: object) => ({ content: '', toolCalls: [{ id, name, arguments: JSON.stringify(args) }] });
+    const source = { file_path: 'imports/index.html' };
+    harness.replies.push(action('copy','import_attachment',{ attachmentId }), action('check','read',source),
+      action('shell','run_command',{ command: 'fixture-' + kind, description: 'Inspect imported file' }),
+      ...(kind === 'preflight' ? [action('again','run_command',{ command: 'fixture-preflight', description: 'Retry' })]
+        : [textReply('找不到副本，请重新上传附件。')]),
+      action('verify','read',source),
+      action('save','write',{ file_path: 'updated.html', content: '<html>修改后</html>' }),
+      action('check-output','read',{ file_path: 'updated.html' }),
+      action('deliver','present',{ files: [{ path: 'updated.html' }] }),
+      action('finish','finish_task',{ summary: '已交付 updated.html，未运行脚本。' }));
+    await runtime.sendMessage('请优化这份附件并交付修改后的副本', [{ id: 'source', type: 'file', path: 'C:/uploads/example.html',
+      mimeType: 'text/html', metadataJson: JSON.stringify({ dshFile: { attachmentId } }) }]);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(nativeActions('run_command')).toHaveLength(1);
+    expect(nativeActions('import_attachment')).toHaveLength(1);
+    expect(nativeActions('write')).toHaveLength(1);
+    expect(nativeActions('present')).toHaveLength(1);
+    expect(fileCards().map(file => file.name)).toContain('updated.html');
+    expect(lastAssistant()).toMatchObject({ status: 'completed', content: expect.stringContaining('updated.html') });
+    if (kind === 'missing') {
+      const retry = turns()[turns().length - 1];
+      expect(turns()).toHaveLength(2);
+      expect(retry.request.tools.map((tool: {function:{name:string}}) => tool.function.name)).not.toContain('run_command');
+    }
+  });
+
+  it('preloads attachment tools and reuses the scoped user file for a later implicit edit without a project', async () => {
+    const runtime = setupRuntime();
+    harness.permission = 'workspace';
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    const filename = '73aa1ed0-d1ce-4771-90ca-f55f978bbcb2_index.html';
+    harness.replies.push(textReply('已检查源码。'), {
+      content: '', toolCalls: [{ id: 'copy-source', name: 'import_attachment', arguments: '{}' }],
+    }, textReply('已导入工作副本。'));
+    await runtime.sendMessage('查看源码', [{ id: 'source-file', type: 'file', path: 'C:/uploads/' + filename,
+      mimeType: 'text/html', metadataJson: JSON.stringify({ fileName: 'index.html', dshFile: { attachmentId } }) }]);
+    await runtime.sendMessage('这个动画结束时长度会变，请修复一下这个问题');
+    const [first, second] = turns();
+    for (const turn of [first, second]) {
+      expect(turn.initialTools).toEqual(expect.arrayContaining(['read_chat_attachment', 'import_attachment']));
+      expect(JSON.stringify(turn.request.messages)).toContain(attachmentId);
+      expect(JSON.stringify(turn.request.messages)).toContain('index.html');
+    }
+    expect(second.initialTools).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'run_command', 'present']));
+    const imports = harness.invoke.mock.calls.filter(([cmd, input]) =>
+      cmd === 'desktop_harness_capability' && input.request.operation === 'product_office_execute' && input.request.name === 'import_attachment');
+    expect(imports.map(([, input]) => input.request.args)).toEqual([{ attachmentId }]);
+    expect(JSON.stringify(harness.requests[harness.requests.length - 1])).toContain('imports/index.html');
+  });
+
+  it.each(['workspace', 'full'])('reminds a %s edit to verify a confirmed native copy before requesting another upload', async permission => {
+    const runtime = setupRuntime();
+    harness.permission = permission;
+    const attachmentId = 'sha256:' + 'a'.repeat(64);
+    harness.replies.push({
+      content: '', toolCalls: [{ id: 'copy-source', name: 'import_attachment', arguments: JSON.stringify({ attachmentId }) }],
+    }, textReply('本地工作目录里没找到，请重新上传附件。'), {
+      content: '', toolCalls: [{ id: 'read-copy', name: 'read', arguments: '{"file_path":"imports/index.html"}' }],
+    }, textReply('已从工作区读取副本。'));
+    await runtime.sendMessage('帮我修复这个附件', [{ id: 'source', type: 'file', path: 'C:/uploads/example.html',
+      mimeType: 'text/html', metadataJson: JSON.stringify({ dshFile: { attachmentId } }) }]);
+    const steps = harness.invoke.mock.calls.filter(([cmd, input]) =>
+      cmd === 'desktop_harness_capability' && input.request.operation === 'product_office_execute');
+    expect(steps.map(([, input]) => input.request.name)).toEqual(['import_attachment', 'read']);
+    expect(JSON.stringify(harness.requests[2])).toContain('imports/index.html');
+  });
+
   it('uses one conversation and one source for creation, export and a later greeting', async () => {
     const runtime = setupRuntime();
     harness.replies.push(textReply('Hello!'), fileReply(), textReply('已交付。'));

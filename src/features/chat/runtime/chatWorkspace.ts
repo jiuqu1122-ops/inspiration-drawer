@@ -32,10 +32,21 @@ export const workspacePermissionChanged = 'drawer-workspace-permission-changed';
 export class FullPermissionRequired extends Error {}
 
 export function isWindowsWorkspaceSandboxUnavailable(result: unknown) {
-  const reason = typeof result === 'string' ? result
-    : result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' ? result.error : '';
-  return reason.includes('DSH 没能启用 Windows 沙盒，命令未执行。')
-    || (reason.includes('no sandbox backend is usable on this host') && reason.includes('ACL restricted-token runner'));
+  // Only a top-level local_project exception can establish non-execution.
+  // An actual command may print the exact same message to either stream.
+  const fields = result && typeof result === 'object' ? result as Record<string, unknown> : {};
+  if (fields.outcomeUnknown || fields.outcome === 'unknown' || fields.pending || fields.dispatched === true
+    || fields.aborted || fields.cancelled || fields.timedOut || fields.executionConfirmedStopped
+    || 'exitCode' in fields || 'stdout' in fields || 'stderr' in fields || fields.signal != null
+    || fields.code === 'NATIVE_EXECUTION_OUTCOME_UNKNOWN') return false;
+  const message = typeof result === 'string' ? result : typeof fields.error === 'string' ? fields.error : '';
+  const reason = message.trim().replace(/^(?:Error|SandboxPreparationError|SandboxUnavailableError):\s*/u, '');
+  if (reason.includes('NATIVE_EXECUTION_OUTCOME_UNKNOWN')) return false;
+  return reason.startsWith('DSH 没能启用 Windows 沙盒，命令未执行。')
+    || /^SANDBOX_(?:PREPARATION_FAILED|INVALID_TEMP_ROOT)\b/u.test(reason)
+    || (/^sandbox-local:\s*windows-acl\b/iu.test(reason) && /\bthe command did not run\b/iu.test(reason))
+    || (/^(?:sandbox mode "workspace-write" is requested but )?no sandbox backend is usable on this host/u.test(reason)
+      && reason.includes('ACL restricted-token runner'));
 }
 
 export function getWorkspacePermission(conversationId: string, permission?: WorkspacePermission) {

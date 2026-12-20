@@ -100,7 +100,7 @@ let mcpNames: string[];
 let projectSkillCatalog: Array<{ name: string; description: string; provider: string }>;
 let mcpTransportUnknown: boolean;
 let mcpDiscoveryState: 'restricted' | 'configuration' | 'failed' | undefined;
-let workspaceSandboxUnavailable: boolean;
+let workspaceSandboxUnavailable: boolean | string;
 let nativePermission: 'read_only' | 'workspace' | 'full';
 let nativeCommandResult: Record<string, unknown> | Error | undefined;
 let simulateSandboxProviderContinuation = false, sandboxProviderCalls = 0;
@@ -286,8 +286,9 @@ beforeEach(async () => {
           return { exitCode: 1, timedOut: true, executionConfirmedStopped: true, stdout: 'started', stderr: '' };
         }
         if (args.tool === 'local_project' && input.operation === 'ssh' && input.command === '__fixture_lost_reply') throw new Error('DeepSeek Harness 响应超时');
-        if (workspaceSandboxUnavailable && args.tool === 'local_project' && input.operation === 'run') {
-          throw new Error('DSH 没能启用 Windows 沙盒，命令未执行。');
+        if (workspaceSandboxUnavailable && args.tool === 'local_project' && ['run','mkdir'].includes(input.operation)) {
+          throw new Error(typeof workspaceSandboxUnavailable === 'string'
+            ? workspaceSandboxUnavailable : 'DSH 没能启用 Windows 沙盒，命令未执行。');
         }
         if (args.tool === 'local_project' && input.command === 'Get-Content package.json' && nativePermission === 'full') return { exitCode: 0, stdout: '{}' };
         if (args.tool === 'local_project' && input.command === 'node render.mjs') return { exitCode: 0, stdout: 'launch.mp4' };
@@ -455,7 +456,7 @@ beforeEach(async () => {
           }
           if (request.name === 'write') {
             const name = request.args.file_path!;
-            if (!/^[a-z0-9-]+\.(?:txt|pyw?|svg)$/.test(name) || typeof request.args.content !== 'string') throw new Error('Unexpected Native write');
+            if (!/^[a-z0-9-]+\.(?:txt|pyw?|svg|html)$/.test(name) || typeof request.args.content !== 'string') throw new Error('Unexpected Native write');
             const path = join(directory, `${args.conversationId}-${name}`);
             let before: string | null = null;
             if (writtenFiles.has(`${args.conversationId}:${name}`)) before = await readFile(path, 'utf8');
@@ -762,6 +763,67 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       expect(probes.length).toBeGreaterThanOrEqual(2);
       expect(probes[probes.length - 1]).toMatchObject({ kind: 'file', expectedRevision: expect.any(String) });
     }
+  });
+
+  it.each([
+    ['passed', '已生成图片。'],
+    ['invalid', '原图解码失败'],
+    ['missing', '未找到图片原文件'],
+    ['changed', '图片路径或内容在核验期间发生变化'],
+    ['limit', '超出本机解码核验上限'],
+    ['unsupported', '不支持该图片格式'],
+    ['no-receipt', '未能取得原图的完整核验结果'],
+  ])('checks the saved image, never the preview, without a second generation (%s)', async (scenario, reason) => {
+    const path = 'C:/素材库/生成结果/chat-image-01.png';
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'desktop_runtime_verify_artifact') return previous(cmd, args);
+      expect(args?.reference).toBe(path);
+      const probe = await syntheticVerificationFixture(cmd, args);
+      if (!probe || scenario === 'no-receipt') return undefined;
+      if (scenario === 'missing') return { ...probe, exists: false, readable: false, observedRevision: 'missing' };
+      if (scenario === 'changed' && args?.expectedRevision) return { ...probe, observedRevision: 'changed' };
+      if (scenario === 'invalid') return { ...probe, decodable: false };
+      if (scenario === 'limit' || scenario === 'unsupported') return { ...probe, decodable: null,
+        imageProbeCode: scenario === 'limit' ? 'IMAGE_DECODE_LIMIT' : 'IMAGE_DECODER_UNSUPPORTED' };
+      return probe;
+    });
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'a', assetId: 'a', type: 'image', path,
+      url: 'https://example.test/preview', thumbnail: 'C:/素材库/thumbs/01.jpg' }] });
+    await renderRuntime('chat');
+    const turn = await start('生成一张女孩的图片');
+    await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: '人物插画' }));
+    await act(async () => { finish(turn.t, 2, '已生成图片。'); await turn.done; });
+    const [assistant] = persisted(turn.t.conversationId);
+    expect(assistant.status).toBe(scenario === 'passed' ? 'completed' : 'error');
+    expect(assistant.content).toContain(reason);
+    expect(assistant.toolCalls).toMatchObject([{ toolName: 'generate_image', status: 'completed' }]);
+    const probes = argsFor('desktop_runtime_verify_artifact');
+    expect(probes.length).toBeGreaterThanOrEqual(2);
+    expect(probes.every(row => row.reference === path && row.kind === 'image')).toBe(true);
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(turns).toHaveLength(1);
+  });
+
+  it('retains valid images when another original is invalid, with no automatic paid replay', async () => {
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'desktop_runtime_verify_artifact') return previous(cmd, args);
+      return { ...await syntheticVerificationFixture(cmd, args), decodable: args?.reference === 'C:/cache/1.png' };
+    });
+    for (const id of ['1', '2']) generateImage.mockResolvedValueOnce({
+      media: [{ id, type: 'image', path: 'C:/cache/' + id + '.png', thumbnail: 'C:/thumbs/' + id + '.jpg' }],
+    });
+    await renderRuntime('chat');
+    const turn = await start('生成两张海报');
+    await toolReply(turn.t, 1, call('image', 'generate_image', { prompt: '海报', count: 2 }));
+    await act(async () => { finish(turn.t, 2, '已生成两张海报。'); await turn.done; });
+    const [assistant] = persisted(turn.t.conversationId);
+    expect(assistant.status).toBe('error');
+    expect(assistant.content).toContain('已通过原图核验 1 张，另有 1 张未通过核验');
+    expect(assistant.content).toContain('原图解码失败');
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(turns).toHaveLength(1);
   });
 
   it('lets a verified renamed media copy close the plan and finish without retrying the cache path or paid generation', async () => {
@@ -1129,6 +1191,60 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   const failedBuild = () => ({ cwd: directory, kind: 'foreground', exitCode: 2, signal: null, timedOut: false, aborted: false,
     stdout: { text: '', truncated: false }, stderr: { text: 'ModuleNotFoundError: No module named fixture', truncated: false } });
   const buildCommand = { command: 'python build.py', description: 'Check local script' };
+
+  it('repairs malformed cwd and missing delivery paths in workspace mode without launching or delivering twice', async () => {
+    nativePermission = 'workspace';
+    await renderRuntime('chat');
+    const turn = await start('帮我看看改一下这个小游戏，看看有啥Bug', [
+      { id: 'source-game', type: 'file', path: 'C:/fixture/original.html', mimeType: 'text/html' },
+    ]);
+    nativeCommandResult = { kind: 'argument_rejection', code: 'INVALID_COMMAND_WORKDIR',
+      error: '命令未启动，工作目录无效。', dispatched: false, outcome: 'needs_adjustment' };
+    const bad = await toolReply(turn.t, 1, call('bad', 'run_command', { ...buildCommand, workdir: 'C:"} malformed' }), true);
+    expect(bad).toMatchObject({ dispatched: false, failureGuidance: { kind: 'fix_input', instruction: expect.stringContaining('workdir') } });
+    nativeCommandResult = undefined;
+    await toolReply(turn.t, 2, call('check', 'run_command', buildCommand));
+    await toolReply(turn.t, 3, call('save', 'write', txt('index.html', '<!doctype html><h1>已修正</h1>')));
+    const delivery = await toolReply(turn.t, 4, call('bad-list', 'present', { files: [{ description: '页面' }] }), true);
+    expect(delivery).toMatchObject({ dispatched: false, code: 'INVALID_PRESENT_ARGUMENTS', workspaceFiles: ['index.html'],
+      failureGuidance: { kind: 'fix_input' }, error: expect.stringContaining('files[0].path') });
+    expect(nativeCalls('present')).toHaveLength(0);
+    expect(await toolReply(turn.t, 5, call('early', 'finish_task', { summary: '文件已保存' }), true))
+      .toMatchObject({ kind: 'awaiting_local_repair', workspaceFiles: ['index.html'] });
+    await toolReply(turn.t, 6, call('deliver', 'present', { files: [{ path: 'index.html' }] }));
+    const summary = '已修正并交付 index.html。';
+    expect(await toolReply(turn.t, 7, call('done', 'finish_task', { summary }))).toMatchObject({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 7, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 7), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(nativeCalls('present')).toHaveLength(1);
+    expect(persisted(turn.t.conversationId)[0].status).toBe('completed');
+  });
+
+  it('allows one delivery-only recovery if a workspace turn ends after a malformed list', async () => {
+    nativePermission = 'workspace';
+    await renderRuntime('chat');
+    const turn = await start('生成一份 review.txt。');
+    await toolReply(turn.t, 1, call('save', 'write', txt('review.txt', '结果')));
+    await toolReply(turn.t, 2, call('missing-path', 'present', { files: [{}] }), true);
+    await act(async () => {
+      finish(turn.t, 3, '没有文件。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3000 });
+    });
+    const resumed = turns[1];
+    const names = resumed.request.tools.map(t => (t.function as { name: string }).name);
+    expect(names).toContain('present');
+    expect(names.every(name => ['present', 'read', 'finish_task'].includes(name))).toBe(true);
+    expect(JSON.stringify(resumed.request.messages)).toContain('review.txt');
+    await toolReply(resumed, 1, call('deliver', 'present', { files: [{ path: 'review.txt' }] }));
+    await complete({ t: resumed, done: turn.done }, 2, '已交付 review.txt。');
+    expect(turns).toHaveLength(2);
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(nativeCalls('present')).toHaveLength(1);
+  });
 
   it('uses a full-access local failure receipt to repair a script without confirmation or blind replay', async () => {
     nativePermission = 'full';
@@ -2232,6 +2348,33 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(turn.t, 2, call('read-registry', 'local_computer', args));
     expect(argsFor('desktop_harness_local_tool')).toEqual([expect.objectContaining({ tool: 'local_computer', args })]);
     await complete(turn, 3, '已查询本机软件信息。');
+  });
+
+  it.each(['run', 'mkdir'])('keeps attachment work in the workspace after a local_project.%s ACL preparation failure', async operation => {
+    workspacePath = directory;
+    workspaceSandboxUnavailable = 'sandbox-local: windows-acl workspace directory ACL grant failed: '
+      + 'SetNamedSecurityInfoW failed (Win32 5): grantWrite. The command did not run; check workspace and temp permissions.';
+    await renderRuntime('chat');
+    const turn = await start('请修改附件中的标题，交付修改后的文件', [
+      { id: 'source-doc', type: 'file', path: 'C:/fixture/original.html', mimeType: 'text/html' },
+    ]);
+    const run = { operation: 'run', command: 'Get-Location' };
+    const mkdir = { operation: 'mkdir', path: 'drafts' };
+    const blocked = { dispatched: false, environmentBlocked: true, workspaceFileFallback: true, hint: expect.stringContaining('read') };
+    const first = await toolReply(turn.t, 1, call('preflight', 'local_project', operation === 'run' ? run : mkdir), true);
+    expect(first).toMatchObject(blocked);
+    expect(first).not.toHaveProperty('diagnostic');
+    const row = [...toolRows.values()].find(item => item.toolName === 'local_project');
+    expect(JSON.parse(row!.resultJson!)).toMatchObject({ ...blocked, diagnostic: expect.stringContaining('grantWrite') });
+    expect(await toolReply(turn.t, 2, call('other-shell', 'local_project', operation === 'run' ? mkdir : run), true)).toMatchObject(blocked);
+    expect(await toolReply(turn.t, 3, call('native', 'run_command', buildCommand), true)).toMatchObject(blocked);
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
+    expect(nativeCalls('run_command')).toHaveLength(0);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(nativePermission).toBe('workspace');
+    await toolReply(turn.t, 4, call('write-output', 'write', txt('index.html', '<h1>标题</h1>')));
+    await toolReply(turn.t, 5, call('deliver-output', 'present', { files: [{ path: 'index.html' }] }));
+    await complete(turn, 6, '已交付 index.html。');
   });
 
   it.each([true, false])('asks once after a Windows sandbox startup failure and honors approval %s', async approved => {
