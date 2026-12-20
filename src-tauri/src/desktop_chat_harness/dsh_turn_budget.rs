@@ -16,6 +16,9 @@ const OUTPUT_POLICY_TOKENS: u64 = 4_096;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CACHE_ITEMS: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+const METADATA_RETRY_DELAY: Duration = Duration::from_millis(250);
+const SEND_FAILED: &str = "模型容量查询暂时不可用；未提交模型请求";
+const READ_FAILED: &str = "模型容量回执读取中断";
 fn failure(detail: &str) -> String {
     format!("MODEL_CONTEXT_UNAVAILABLE: {detail}")
 }
@@ -205,6 +208,64 @@ struct MetadataReply {
     status: u16,
     body: Vec<u8>,
 }
+enum MetadataFailure {
+    Transient(String),
+    Final(String),
+}
+fn transport_failure(error: reqwest::Error, detail: &str) -> MetadataFailure {
+    // Use the wallet's classification, but never expose a raw URL or token.
+    if error.is_builder() {
+        return MetadataFailure::Final(failure("模型容量请求参数无效"));
+    }
+    let category = crate::commands::license::CloudTransportFailure::from_reqwest(&error, false, false).category;
+    if category.is_retryable() && !error.is_redirect() {
+        MetadataFailure::Transient(failure(detail))
+    } else {
+        MetadataFailure::Final(failure(detail))
+    }
+}
+fn http_failure(status: u16) -> String {
+    failure(&format!("容量查询未确认（HTTP {status}）"))
+}
+async fn fetch_metadata(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: String,
+) -> Result<MetadataReply, MetadataFailure> {
+    let mut response = client
+        .get(url)
+        .bearer_auth(token)
+        .header("X-Drawer-Model-Capabilities", "1")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| transport_failure(error, SEND_FAILED))?;
+    let status = response.status().as_u16();
+    if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
+        return Err(MetadataFailure::Final(failure("模型容量回执超过大小限制")));
+    }
+    // Never retry rate limits or disobey server-directed backoff. Only the
+    // success and legacy-endpoint cases require reading a response body.
+    if matches!(status, 408 | 502 | 503 | 504)
+        && !response.headers().contains_key(reqwest::header::RETRY_AFTER)
+    {
+        return Err(MetadataFailure::Transient(http_failure(status)));
+    }
+    let mut body = Vec::new();
+    if matches!(status, 200 | 404) {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| transport_failure(error, READ_FAILED))?
+        {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(MetadataFailure::Final(failure("模型容量回执超过大小限制")));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+    Ok(MetadataReply { status, body })
+}
 fn descriptor(reply: MetadataReply) -> Result<Option<Descriptor>, String> {
     if reply.body.len() > MAX_RESPONSE_BYTES {
         return Err(failure("模型容量回执超过大小限制"));
@@ -221,7 +282,7 @@ fn descriptor(reply: MetadataReply) -> Result<Option<Descriptor>, String> {
         return Ok(None); // Old servers lack this endpoint; this is explicitly a policy default.
     }
     if reply.status != 200 {
-        return Err(failure(&format!("容量查询未确认（HTTP {}）", reply.status)));
+        return Err(http_failure(reply.status));
     }
     serde_json::from_slice(&reply.body)
         .map(Some)
@@ -243,7 +304,7 @@ async fn resolve_with<T, TF, R, RF, A, L, U>(
 where
     T: Future<Output = Result<String, String>>,
     TF: FnMut() -> T,
-    R: Future<Output = Result<MetadataReply, String>>,
+    R: Future<Output = Result<MetadataReply, MetadataFailure>>,
     RF: FnMut(String) -> R,
     A: Fn(&str) -> Result<String, String>,
     L: Fn(&str) -> bool,
@@ -266,14 +327,28 @@ where
         }
         return Ok(cached);
     }
-    for attempt in 0..2 {
+    // These two independent allowances apply only to the read-only metadata
+    // GET. A credential refresh cannot reset the transient retry allowance.
+    let mut retried = false;
+    let mut refreshed = false;
+    loop {
         if account(&sent_token)? != owner || !live(&owner) {
             return Err(account_changed());
         }
-        let reply = request(sent_token.clone()).await?;
+        let reply = match request(sent_token.clone()).await {
+            Ok(reply) => reply,
+            Err(MetadataFailure::Transient(_)) if !retried => {
+                retried = true;
+                tokio::time::sleep(METADATA_RETRY_DELAY).await;
+                sent_token = token().await?;
+                continue;
+            }
+            Err(MetadataFailure::Transient(reason) | MetadataFailure::Final(reason)) => return Err(reason),
+        };
         if reply.status == 401 {
             unauthorized(&sent_token);
-            if attempt == 0 {
+            if !refreshed {
+                refreshed = true;
                 sent_token = token().await?;
                 continue;
             }
@@ -289,7 +364,6 @@ where
             .insert(result.clone(), Instant::now());
         return Ok(result);
     }
-    Err(failure("模型容量查询未完成"))
 }
 
 pub(super) async fn resolve(
@@ -305,7 +379,10 @@ pub(super) async fn resolve(
         return Err(failure("无效的会话"));
     }
     let selected = model_name(model)?;
-    let client = crate::build_async_http_client(Some(app), None, 15)?;
+    // Keep the configured route. Disable hidden redirects and protocol
+    // retries so the only additional requests are authorized above.
+    let route = crate::effective_proxy_route(Some(app), None);
+    let client = crate::build_async_http_client_for_route_with_redirects(route.as_ref(), 15, false)?;
     let mut url = reqwest::Url::parse("https://api.unmind.art/v1/ai/models/context")
         .map_err(|_| failure("模型容量地址无效"))?;
     url.query_pairs_mut().append_pair("model", &selected);
@@ -314,39 +391,7 @@ pub(super) async fn resolve(
         refresh,
         CACHE.get_or_init(|| Mutex::new(BudgetCache::default())),
         || crate::commands::license::cloud_access_token(app),
-        |token| {
-            let client = client.clone();
-            let url = url.clone();
-            async move {
-                let mut response = client
-                    .get(url)
-                    .bearer_auth(token)
-                    .header("X-Drawer-Model-Capabilities", "1")
-                    .timeout(Duration::from_secs(15))
-                    .send()
-                    .await
-                    .map_err(|_| failure("模型容量查询暂时不可用；未提交模型请求"))?;
-                let status = response.status().as_u16();
-                let mut body = Vec::new();
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-                {
-                    return Err(failure("模型容量回执超过大小限制"));
-                }
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|_| failure("模型容量回执读取中断"))?
-                {
-                    if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                        return Err(failure("模型容量回执超过大小限制"));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(MetadataReply { status, body })
-            }
-        },
+        |token| fetch_metadata(&client, url.clone(), token),
         |token| {
             crate::commands::license::cloud_account_subject(token)
                 .filter(|subject| !subject.is_empty() && !subject.chars().any(char::is_control))
@@ -400,6 +445,92 @@ mod tests {
     }
     fn reply(value: Descriptor) -> MetadataReply {
         MetadataReply{status:200,body:serde_json::to_vec(&json!({"canonicalModelId":value.canonical_model_id,"contextWindowTokens":value.context_window_tokens,"maxOutputTokens":value.max_output_tokens,"source":value.source,"revision":value.revision})).unwrap()}
+    }
+
+    // Run the real HTTP client against a loopback-only endpoint. An empty
+    // response closes the connection before headers reach the client.
+    async fn local_query(responses: Vec<String>) -> Result<Budget, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://{}/v1/ai/models/context?model=auto", listener.local_addr().unwrap()
+        )).unwrap();
+        let expected = responses.len();
+        let server = tokio::spawn(async move {
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 8192);
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with("get /v1/ai/models/context?model=auto http/1.1\r\n"));
+                assert!(headers.contains("\r\nx-drawer-model-capabilities: 1\r\n"));
+                assert!(headers.contains("\r\nauthorization: bearer fixture\r\n"));
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let client = crate::build_async_http_client_for_route_with_redirects(None, 3, false).unwrap();
+        let cache = Mutex::new(BudgetCache::default());
+        let attempts = Cell::new(0);
+        let result = resolve_with(
+            "auto".into(), true, &cache, || async { Ok("fixture".into()) },
+            |token| {
+                attempts.set(attempts.get() + 1);
+                fetch_metadata(&client, url.clone(), token)
+            },
+            |token| Ok(token.into()), |_| true, |_| {},
+        ).await;
+        assert_eq!(attempts.get(), expected);
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        assert_eq!(cache.lock().unwrap().entries.len(), usize::from(result.is_ok()));
+        result
+    }
+
+    #[test]
+    fn only_transient_metadata_gets_retry_once_and_never_guess_capacity() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let payload = String::from_utf8(reply(known(256000)).body).unwrap();
+            let success = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+            for first in [String::new(), "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{".into()] {
+                let resolved = local_query(vec![first, success.clone()]).await.unwrap();
+                assert_eq!(resolved.max_context_tokens, 256000);
+                assert_eq!(resolved.capacity_source, "discovery");
+            }
+            let unauthorized = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into();
+            let failed = local_query(vec![String::new(), unauthorized, String::new()]).await.unwrap_err();
+            assert_eq!(failed, failure(SEND_FAILED));
+            for response in ["HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 503 Unavailable\r\nRetry-After: 10\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Length: 16385\r\n\r\n"] {
+                let error = local_query(vec![response.into()]).await.unwrap_err();
+                assert!(!error.contains(SEND_FAILED) && !error.contains(READ_FAILED));
+            }
+        });
+    }
+
+    #[test]
+    fn retry_cannot_cross_accounts_or_use_stale_cached_capacity() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let cache = Mutex::new(BudgetCache::default());
+            cache.lock().unwrap().insert(budget("a", "auto", Some(known(128000))).unwrap(), Instant::now());
+            let requests = Cell::new(0);
+            let result = resolve_with(
+                "auto".into(), true, &cache,
+                || std::future::ready(Ok(if requests.get() == 0 { "a" } else { "b" }.into())),
+                |_| {
+                    requests.set(requests.get() + 1);
+                    async { Err(MetadataFailure::Transient(failure(SEND_FAILED))) }
+                },
+                |token| Ok(token.into()), |_| true, |_| {},
+            ).await;
+            assert_eq!(result.unwrap_err(), account_changed());
+            assert_eq!(requests.get(), 1);
+        });
     }
     #[test]
     fn reasoning_requires_negotiated_levels_and_preserves_explicit_none() {
@@ -536,7 +667,7 @@ mod tests {
                 false,
                 &cache,
                 || async { Ok("a".into()) },
-                |_| async { Err(failure("network failed")) },
+                |_| async { Err(MetadataFailure::Final(failure("network failed"))) },
                 |token| Ok(token.into()),
                 |_| true,
                 |_| {},

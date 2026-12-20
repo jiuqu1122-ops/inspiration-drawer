@@ -2818,7 +2818,11 @@ pub(crate) fn conversation_reviews(app: &AppHandle, conversation: &str) -> Resul
 /// Document authoring has an account/conversation workspace even when no project
 /// was selected. Full permission never silently chooses the user's home here.
 pub(super) fn authoring_directory(app: &AppHandle, account: &str, conversation: &str) -> Result<PathBuf, String> {
-    let runtime = json!({"version":2,"root":app.path().app_data_dir().map_err(|_| ADMISSION_FAILED)?.join("dsh-runtime-v2"),
+    authoring_directory_in(app.path().app_data_dir().map_err(|_| ADMISSION_FAILED)?, account, conversation)
+}
+
+pub(super) fn authoring_directory_in(app_data: PathBuf, account: &str, conversation: &str) -> Result<PathBuf, String> {
+    let runtime = json!({"version":2,"root":app_data.join("dsh-runtime-v2"),
         "accountId":account,"conversationId":conversation,"runId":"native-authoring-workspace"});
     let domain = resources::collaboration_directory(&runtime)?;
     let directory = domain.directory.join("workspace");

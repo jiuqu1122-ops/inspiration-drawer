@@ -114,9 +114,9 @@ pub(crate) fn open_user_file_attachment(
 }
 
 pub(crate) fn open_user_media_attachment(
-    app_handle: &tauri::AppHandle, conversation_id: &str, attachment_id: &str,
+    connection: Connection, conversation_id: &str, attachment_id: &str,
 ) -> Result<(PathBuf, File, AttachmentFileVersion),String> {
-    let (path,metadata) = ChatRepository::new(attachment_connection(app_handle)?)
+    let (path,metadata) = ChatRepository::new(connection)
         .find_user_media_attachment(conversation_id,attachment_id)?
         .ok_or("当前对话中没有此用户上传的附件")?;
     let expected = metadata.as_deref().and_then(|raw| serde_json::from_str::<AttachmentPreviewMetadata>(raw).ok()).and_then(|value| value.file_version);

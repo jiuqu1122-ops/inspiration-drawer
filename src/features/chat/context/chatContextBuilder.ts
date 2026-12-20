@@ -144,7 +144,7 @@ const buildAttachmentContent = async (
   if (attachments.length === 0 && fileParts.length === 0) return text;
   const parts: Array<Record<string, unknown>> = [{ type: 'text', text }, ...fileParts];
   for (const attachment of attachments.filter(item => ['file', 'video', 'audio'].includes(item.type))) {
-    const name = attachment.path.split(/[\\/]/).pop() || '文件';
+    const name = chatLocalAttachmentName(attachment).split(/[\\/]/).pop() || '文件';
     let preview: { text?: string; truncated?: boolean } | undefined;
     try { preview = JSON.parse(attachment.metadataJson || 'null') ?? undefined; }
     catch { /* Older attachments may only have a local path. */ }
@@ -153,11 +153,13 @@ const buildAttachmentContent = async (
       ? preview.text.slice(0, Math.floor(950 * 3.2)).replace(/[\uD800-\uDBFF]$/, '')
       : undefined;
     const partial = preview?.truncated === true || excerpt !== preview?.text;
-    const id = textFile ? `\nattachmentId: ${chatDshFileReference(attachment) || attachment.id}` : '';
+    const attachmentId = chatDshFileReference(attachment) || attachment.id;
+    const id = textFile ? `\nattachmentId: ${attachmentId}` : '';
     const hint = nativeFileReadHint(chatLocalAttachmentName(attachment));
     if (hint) { parts.push({ type: 'text', text: `用户文件附件：${name}${id}\n${hint}\n此标签不代表已读取内容。` }); continue; }
     const continueReading = textAttachmentPaging && textFile && (excerpt === undefined || partial)
-      ? '\n需要后续正文时，用 read_chat_attachment 传附件 ID 即可自动开始或继续读取。'
+      ? '\n需要后续正文时，用 read_chat_attachment 传附件 ID 即可自动开始或继续读取。参数示例 '
+        + JSON.stringify({ attachmentId }) + '。不要使用文件名或文件名前缀。'
       : '';
     parts.push({ type: 'text', text: excerpt !== undefined
       ? `文件附件：${name}${partial ? '（节选）' : ''}\n以下是用户附加的资料内容：\n${excerpt}${id}${continueReading}`
@@ -224,7 +226,9 @@ const buildAttachmentContent = async (
 const contextFiles = (messages: ChatMessage[], latest: ChatMessage) => {
   const files = latest.attachments.filter(attachment => attachment.type === 'file');
   if (files.length) return files;
-  const earlier = messages.filter(message => message.id !== latest.id && message.role === 'user').reverse();
+  const end = messages.findIndex(message => message.id === latest.id);
+  const earlier = messages.slice(0, end < 0 ? messages.length : end)
+    .filter(message => message.conversationId === latest.conversationId && message.createdAt <= latest.createdAt && message.role === 'user').reverse();
   for (const message of earlier) {
     const attached = message.attachments.filter(attachment => attachment.type === 'file');
     const matching = attached.filter(attachment => latest.content.includes(chatLocalAttachmentName(attachment)));
@@ -252,7 +256,7 @@ const buildFileParts = async (input: {
   for (const attachment of files) {
     const name = chatLocalAttachmentName(attachment);
     const origin = attachment.messageId === input.latest.id ? '本轮文件附件' : '历史文件附件';
-    const label = `${origin}：${JSON.stringify(name)}（attachmentId: ${attachment.id}）`;
+    const label = `${origin}：${JSON.stringify(name)}（attachmentId: ${chatDshFileReference(attachment) || attachment.id}）`;
     try {
       if (!input.resolve) throw new Error('本次未加载文件阅读器。');
       const result = await input.resolve(attachment);
@@ -311,6 +315,8 @@ export const buildChatContext = async (input: {
   /** Keep memory sources attributable without reporting unrelated recall status. */
   compactMemoryContext?: boolean;
   textAttachmentPaging?: boolean;
+  /** Metadata only. Do not project hidden conversation text or attach older file contents. */
+  earlierDocumentIndex?: readonly ChatMessage[];
   /** Runtime V2 keeps the existing attachment/Skill preparation, then applies one final five-layer budget. */
   runtimeContext?: { taskState: RuntimeTaskState; taskSource: RuntimeContextSource;
     projectEntries?: readonly RuntimeContextEntry[]; reservedTokens?: number };
@@ -444,7 +450,8 @@ export const buildChatContext = async (input: {
   }
   if (archivedSearch) providerMessages.push({ role: 'assistant', content: archivedSearch });
   const priorTextFiles = input.textAttachmentPaging
-    ? collectChatDocumentAttachments(priorMessages.filter(isConversationTurn))
+    ? collectChatDocumentAttachments([...(input.earlierDocumentIndex ?? []), ...priorMessages].filter(message =>
+      isConversationTurn(message) && message.createdAt <= input.latestUserMessage.createdAt), input.latestUserMessage.content)
     : [];
   if (priorTextFiles.length) {
     addData({ role: 'user', content: `本对话中先前上传的文档附件索引（仅用于按 ID 定位资料）：\n${JSON.stringify(priorTextFiles)}` },

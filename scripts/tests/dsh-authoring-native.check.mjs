@@ -108,6 +108,78 @@ test('file discovery carries only the admitted tool’s static alpha.4 guidance'
   }
 });
 
+test('bad workdir is rejected before launch, then the same workspace can run and deliver a verified copy', { skip: !win }, async t => {
+  const { root, execute } = await setup(t);
+  const file = '原稿 [1].html';
+  await execute('write', { file_path: file, content: '<p>first</p>' });
+  for (const workdir of ['C:"} invalid directory', 'C:relative', 'missing', file, ' ', null]) {
+    const result = await execute('run_command', { command: 'Set-Content -LiteralPath "should-not-exist" -Value bad',
+      description: 'Test invalid cwd', workdir });
+    assert.equal(result.dispatched, false);
+    assert.equal(result.code, 'INVALID_COMMAND_WORKDIR');
+    assert.match(result.error, /省略 workdir/);
+  }
+  await assert.rejects(access(join(root, 'should-not-exist')), { code: 'ENOENT' });
+  await assert.rejects(execute('run_command', { command: 'Get-Location', description: 'Scope check', workdir: '..' }), /outside/);
+  await mkdir(join(root, '校验 [2]'));
+  for (const cwd of [{}, { workdir: '校验 [2]' }]) {
+    const ok = await execute('run_command', { command: '(Get-Location).Path', description: 'Read cwd', ...cwd });
+    assert.equal(ok.exitCode, 0, JSON.stringify(ok).slice(0, 350));
+    assert.equal(ok.cwd, join(root, cwd.workdir || ''));
+  }
+  const verbatim = toNamespacedPath(root);
+  const checked = await execute('run_command', {
+    workdir: verbatim, command: 'Get-Content -LiteralPath "原稿 [1].html" -Raw', description: 'Inspect imported file',
+  }, { root: verbatim });
+  assert.equal(checked.cwd, root);
+  assert.equal(checked.exitCode, 0);
+  assert.equal(checked.stdout.text.trim(), '<p>first</p>');
+  await assert.rejects(execute('run_command', {
+    workdir: toNamespacedPath(join(root, '..')), command: 'Get-Location', description: 'Scope check',
+  }), /outside/);
+  const copy = await execute('write', { file_path: 'revised.html', content: '<p>second</p>' });
+  const delivered = await execute('present', { files: [{ path: copy.path }] });
+  assert.equal(delivered.files.length, 1);
+  assert.equal(await readFile(join(root, file), 'utf8'), '<p>first</p>');
+});
+
+test('Windows PowerShell 5.1 starts in the literal workspace on repeated calls with bracketed ancestors', { skip: !win }, async t => {
+  const { root, home, execute } = await setup(t);
+  const ordinary = '中文 空格 (1)';
+  const literal = "项目 [1] & user's files";
+  const rel = 'imports/abcd/页面 [2] (示例).html';
+  const content = '<p>中文 输入</p>';
+  for (const dir of [ordinary, literal]) {
+    await mkdir(join(root, dir, 'imports', 'abcd'), { recursive: true });
+    await writeFile(join(root, dir, rel), content);
+  }
+  // Trigger DSH's Windows PowerShell fallback without changing the machine.
+  const saved = { ProgramFiles: process.env.ProgramFiles, PATH: process.env.PATH };
+  t.after(() => Object.assign(process.env, saved));
+  process.env.ProgramFiles = home;
+  process.env.PATH = join(process.env.SystemRoot, 'System32');
+  for (const [base, workdir] of [[root, ordinary], [root, literal], [join(root, literal)], [root, ordinary]]) {
+    const cwd = workdir ? join(base, workdir) : base;
+    const file_path = join(workdir ?? '', rel);
+    const read = await execute('read', { file_path }, { root: base });
+    assert.equal(read.lines[0].text, content);
+    const command = [
+      '$ErrorActionPreference = "Stop"', '$PSVersionTable.PSVersion.Major', '$PWD.Path', '[Environment]::CurrentDirectory',
+      `$p = [IO.Path]::GetFullPath('${rel}')`, 'Get-Content -LiteralPath $p -Encoding UTF8 -Raw',
+      `[IO.File]::ReadAllText('${rel}')`,
+      'Set-Content -LiteralPath ([IO.Path]::GetFullPath("回读 [3].txt")) -Value "写入成功" -Encoding UTF8',
+    ].join('; ');
+    const shell = await execute('run_command', { command, description: 'Read and write in the same workspace',
+      ...(workdir && { workdir }) }, { root: base });
+    assert.equal(shell.exitCode, 0, shell.stderr?.text);
+    assert.equal(shell.sandbox.mode, 'workspace-write');
+    assert.equal(shell.cwd, cwd);
+    assert.deepEqual(shell.stdout.text.trim().split(/\r?\n/), ['5', cwd, cwd, content, content]);
+    const output = await execute('read', { file_path: join(workdir ?? '', '回读 [3].txt') }, { root: base });
+    assert.equal(output.lines[0].text, '写入成功');
+  }
+});
+
 test('official file definitions execute real writes/reads/edits and reject scope and permission escapes', { skip: !win }, async t => {
   const { root, home, execute } = await setup(t);
   const first = await execute('write', { file_path: 'draft.html', content: '<h1>Original</h1>' });

@@ -1,6 +1,6 @@
 [package]
 name = "inspiration-drawer"
-version = "10.1.19"
+version = "10.1.20"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -49,6 +49,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 time = { version = "0.3", features = ["formatting"] }
 screenshots = "0.8"        # 截屏引擎
+png = "=0.17.16"          # Stream large generated PNGs with the already locked decoder.
 base64 = "0.22"            # Base64 编码
 open = "5.3"               # 调用系统默认程序打开文件
 local-ip-address = "0.6"   # 获取局域网 IP

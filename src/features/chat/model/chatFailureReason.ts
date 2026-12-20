@@ -24,6 +24,10 @@ export function toolFailureReason(call: ChatToolCall) {
   const raw = parseChatToolResult(call.resultJson);
   const result = raw && typeof raw === 'object' ? raw as Record<string, unknown> : undefined;
   const error = result?.error;
+  if (result?.dispatched === false && result?.kind === 'argument_rejection') {
+    if (call.toolName === 'run_command' && result.code === 'INVALID_COMMAND_WORKDIR') return '命令没有启动，指定的工作目录无效。';
+    if (call.toolName === 'present' && result.code === 'INVALID_PRESENT_ARGUMENTS') return '文件清单不完整或格式有误，未能确认交付。';
+  }
   const nested = error && typeof error === 'object' ? error as Record<string, unknown> : undefined;
   const message = publicFailureDetail(nested?.message || (typeof error === 'string' ? error : undefined) || result?.reason || result?.message
     || (typeof raw === 'string' && !/^[{[]/.test(raw.trim()) ? raw : undefined));

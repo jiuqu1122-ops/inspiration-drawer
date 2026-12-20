@@ -16,6 +16,10 @@ const computerFields = {
 } as const;
 export const localComputerOperations = Object.keys(computerFields);
 const discoveredComputerTools = new WeakMap<object, string>();
+// Without a project this legacy tool uses its own scratch directory. It is
+// not the account-scoped workspace that import_attachment populated.
+const unboundProjectTools = new WeakSet<object>();
+export const isUnboundProjectTool = (tool: object) => unboundProjectTools.has(tool);
 export const isDiscoveredComputerTool = (tool: object, conversationId?: string) =>
   !!conversationId && discoveredComputerTools.get(tool) === conversationId;
 const PROJECT_OPERATIONS = ['list', 'read', 'mkdir', 'write', 'replace', 'insert', 'run', 'ssh'];
@@ -133,6 +137,7 @@ export async function getHarnessLocalTools(conversationId: string, permission: W
     },
   };
   if (projectAvailable && permission !== 'read_only') discoveredRunners.set(project, conversationId);
+  if (!projectPath) unboundProjectTools.add(project);
   const system = {
     type: 'function' as const,
     function: {

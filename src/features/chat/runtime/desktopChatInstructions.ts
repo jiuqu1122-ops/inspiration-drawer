@@ -48,7 +48,7 @@ export function desktopMcpSetupGuidance(request: string) {
 const usage = new Map<string, string>([
   ['read_media', '概览用 samplingMode=overview，局部细节用 detail，剪辑核对用 editing。按 coverage.nextStartSeconds 续读未覆盖区间。仅补帧可用 transcribe=false。'],
   [READ_CHAT_ATTACHMENT, CHAT_ATTACHMENT_READ_INSTRUCTIONS],
-  ['import_attachment', '用附件 ID 导入，按返回的 path 处理副本，保留原件。'],
+  ['import_attachment', '本对话当前或历史文件都可用附件 ID 导入副本。保留原件，优先用 workspaceRelativePath 在原生工作区内处理，path 是副本的绝对路径。'],
   ['load_workspace_dependencies', '先核对内置库，复用返回的解释器绝对路径。Office 文档按对应 office Skill 处理。'],
   ['inspect_cad', 'STEP/STP 修改后复查实体有效性、尺寸和体积，不能仅依据网格预览确认。'],
   ['run_command', '退出码不能证明产物可用。' + commandRetry],
@@ -88,17 +88,22 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const hints: string[] = [];
     const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'import_attachment' && names.has('run_command')) {
-      const authoring = ['load_workspace_dependencies', 'write', 'run_command', 'present'].filter(key => names.has(key));
+      const authoring = ['read', 'edit', 'load_workspace_dependencies', 'write', 'run_command', 'present'].filter(key => names.has(key));
       hints.push('制作成品可在同一工作区使用 ' + authoring.join(' ') + '。');
+      if (names.has('read')) hints.push('先用 read 核对副本。其他目录中未找到副本时，回到原生工作区核对，不能由此认定需要重传附件。');
     }
     if (names.has('present') && (['write', 'edit', 'run_command'].includes(name)
       || (name === 'local_project' && Array.isArray(operation) && operation.includes('run')))) {
       hints.push('独立交付的成品用 present 提交并核对文件卡片。正文链接用回执中的绝对路径，含空格时用尖括号包裹。不要编造 sandbox: 下载链接或把源码改动当附件。');
     }
     if (name === 'run_command') {
+      hints.push("默认省略 workdir，直接在原生工作区执行。只有切到已核实的子目录时才填写 workdir。PowerShell 读取具体文件用 -LiteralPath 和正确引用的绝对路径。相对路径用 -LiteralPath (Join-Path $PWD '工作区相对路径')，避免目录中的方括号导致误匹配。");
       if (names.has('present')) hints.push('在命令实际工作目录中生成文件，用同一路径检查和交付。');
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
       if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
+    }
+    if (name === 'present') {
+      hints.push('参数为 {"files":[{"path":"已核实的成品路径"}]}。每项必须有 path，不能只写说明。仅提交用户要求的成品，勿用原件、脚本或修复工具代替成品。');
     }
     if (name === 'document_render' && names.has('present')) {
       hints.push('渲染页只在执行记录里预览。用 present 交付用户需要的成品，仅在用户要求导出页图时交付相应图片。');
@@ -118,6 +123,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     }
     if (name === 'local_project' && Array.isArray(operation) && operation.includes('run')) {
       if (names.has('run_command')) hints.push('制作文件和耗时任务优先用 run_command。未选项目时两者工作目录不同，跨工具请核对绝对路径。');
+      if (names.has('import_attachment')) hints.push('此处不能直接套用 import_attachment 的相对路径。回到原生工作区处理导入副本。');
       hints.push(commandRetry);
       hints.push('制作成品时按用户要求的范围验证实际使用流程，覆盖关键状态和容易失败的边界。能安全修复的已知问题，修复后复测。构建成功只说明构建通过。');
       if (image) hints.push('有视觉输出时，用 ' + image + ' 查看本轮实际截图或渲染，核对布局、可读性和交互状态。未能查看时说明限制。');

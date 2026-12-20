@@ -6,7 +6,7 @@ import { imageReviewCatalog, reviewImage } from './dsh-read-image.mjs';
 
 const input = { type: 'string', description: 'Current conversation attachment ID, or an existing file path inside this workspace.' };
 const extraTools = [
-  { name: 'import_attachment', description: 'Copy a user attachment or a verified collected web image from this conversation into the current workspace using its attachment ID. Use the returned path in scripts. Original bytes are preserved. This does not execute the file.',
+  { name: 'import_attachment', description: 'Copy a user attachment or collected web image by ID from this conversation, including earlier turns. Use workspaceRelativePath with read/edit/run_command/present in this workspace, not local_project. The original stays unchanged.',
     parameters: { type: 'object', additionalProperties: false, properties: { attachmentId: {type:'string'} }, required:['attachmentId'] }, requiredLevel:'write' },
   { name: 'inspect_cad', description: 'Read a real STEP/STP CAD file with the bundled solid geometry kernel. Returns actual shape validity, solids, dimensions, volume and a geometry preview. Use the returned CAD Python environment to edit an imported copy, then inspect and present the real result.',
     parameters: { type:'object', additionalProperties:false, properties:{input}, required:['input'] }, requiredLevel:'read' },

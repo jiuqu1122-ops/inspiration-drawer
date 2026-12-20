@@ -521,36 +521,88 @@ fn office_package(bytes: &[u8], format: &str) -> Option<()> {
     Some(())
 }
 
-fn decode_image(bytes: &[u8]) -> bool {
-    use screenshots::image;
-    let Ok(format) = image::guess_format(bytes) else {
-        return false;
-    };
-    let dimensions =
-        image::io::Reader::with_format(std::io::Cursor::new(bytes), format).into_dimensions();
-    let Ok((width, height)) = dimensions else {
-        return false;
-    };
-    if width == 0
-        || height == 0
-        || width > 8192
-        || height > 8192
-        || u64::from(width) * u64::from(height) > 16 * 1024 * 1024
-    {
-        return false;
+const MAX_IMAGE_SIDE: u32 = 8192;
+const MAX_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum ImageIssue {
+    Invalid,
+    Limit,
+    Unsupported,
+}
+
+impl From<screenshots::image::ImageError> for ImageIssue {
+    fn from(error: screenshots::image::ImageError) -> Self {
+        use screenshots::image::ImageError;
+        match error {
+            ImageError::Limits(_) => Self::Limit,
+            ImageError::Unsupported(_) => Self::Unsupported,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+impl From<png::DecodingError> for ImageIssue {
+    fn from(error: png::DecodingError) -> Self {
+        match error {
+            png::DecodingError::LimitsExceeded => Self::Limit,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+fn image_dimensions((width, height): (u32, u32)) -> Result<(), ImageIssue> {
+    if width == 0 || height == 0 {
+        Err(ImageIssue::Invalid)
+    } else if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        Err(ImageIssue::Limit)
+    } else {
+        Ok(())
+    }
+}
+
+fn decode_image(bytes: &[u8]) -> Result<(), ImageIssue> {
+    use screenshots::image::{self, ImageDecoder, ImageFormat};
+    // The generator supports 8K. Decode the original stream without requiring
+    // an 8K RGBA allocation or using the separately cached UI thumbnail.
+    let format = image::guess_format(bytes).map_err(|_| match bytes.get(4..12) {
+        Some(b"ftypavif" | b"ftypavis" | b"ftypheic" | b"ftypmif1") => ImageIssue::Unsupported,
+        _ => ImageIssue::Invalid,
+    })?;
+    if format == ImageFormat::Png {
+        let mut decoder = png::Decoder::new_with_limits(bytes, png::Limits { bytes: MAX_IMAGE_ALLOC as usize });
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_transformations(png::Transformations::EXPAND);
+        image_dimensions(decoder.read_header_info()?.size())?;
+        let mut reader = decoder.read_info()?;
+        while reader.next_row()?.is_some() {}
+        reader.finish()?;
+        return Ok(());
+    }
+    if format == ImageFormat::Jpeg {
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(bytes)?;
+        image_dimensions(decoder.dimensions())?;
+        // Leave room for the decoder's own temporary pixel buffer.
+        if decoder.total_bytes() > MAX_IMAGE_ALLOC / 2 {
+            decoder.scale(1024, 1024)?;
+        }
+        if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+            return Err(ImageIssue::Limit);
+        }
+        image::DynamicImage::from_decoder(decoder)?;
+        return Ok(());
     }
     let mut reader = image::io::Reader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     reader.limits(limits);
-    reader.decode().is_ok()
+    let image = reader.decode()?;
+    image_dimensions((image.width(), image.height()))
 }
-fn image_valid(bytes: &[u8], format: &str) -> bool {
-    if format != "svg" {
-        return decode_image(bytes);
-    }
+fn svg_valid(bytes: &[u8]) -> bool {
     if bytes.len() > 8 * 1024 * 1024 {
         return false;
     }
@@ -595,7 +647,7 @@ fn image_valid(bytes: &[u8], format: &str) -> bool {
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    pixmap.encode_png().is_ok_and(|png| decode_image(&png))
+    pixmap.encode_png().is_ok_and(|png| decode_image(&png).is_ok())
 }
 
 fn glb_envelope(bytes: &[u8]) -> bool {
@@ -687,9 +739,9 @@ fn gltf_valid(bytes: &[u8], format: &str) -> Option<bool> {
     Some(true)
 }
 
-fn file_evidence(reference: &str, file: &mut File, format: &str) -> Result<Value, String> {
+fn file_evidence(reference: &str, file: &mut File, format: &str, kind: &str) -> Result<Value, String> {
     let info = file.metadata().map_err(|_| "无法读取产物状态")?;
-    if media_format(format) && info.is_file() && info.len() <= 512*1024*1024 {
+    if kind != "image" && media_format(format) && info.is_file() && info.len() <= 512*1024*1024 {
         file.seek(SeekFrom::Start(0)).map_err(|_| "无法读取媒体")?;
         let mut hash=Sha256::new(); let mut count=0u64; let mut buffer=[0u8;65536];
         loop { let size=file.read(&mut buffer).map_err(|_|"媒体验收读取失败")?; if size==0 {break;}
@@ -707,6 +759,30 @@ fn file_evidence(reference: &str, file: &mut File, format: &str) -> Result<Value
         .map_err(|_| "产物读取未完成")?;
     if bytes.len() as u64 != info.len() || bytes.len() as u64 > MAX_BYTES {
         return Err("产物在验收中发生变化".into());
+    }
+    if kind == "image" || (kind == "file" && matches!(format, "png" | "jpg" | "jpeg" | "gif" | "webp")) {
+        // Hash and decode exactly the same bytes. A read error or unsupported
+        // decoder is not a negative pixel check, and cannot authorize success.
+        let mut evidence = json!({"reference":reference,"observedRevision":hex::encode(Sha256::digest(&bytes)),
+            "exists":true,"readable":true,"format":format});
+        let field = if kind == "image" { "decodable" } else { "parsed" };
+        let decoded = if format == "svg" {
+            svg_valid(&bytes).then_some(()).ok_or(ImageIssue::Invalid)
+        } else {
+            decode_image(&bytes)
+        };
+        evidence[field] = match decoded {
+            Ok(()) => json!(true),
+            Err(ImageIssue::Invalid) => json!(false),
+            Err(issue) => {
+                evidence["imageProbeCode"] = json!(match issue {
+                    ImageIssue::Limit => "IMAGE_DECODE_LIMIT",
+                    _ => "IMAGE_DECODER_UNSUPPORTED",
+                });
+                Value::Null
+            }
+        };
+        return Ok(evidence);
     }
     let pdf = (format == "pdf").then(|| super::pdf::load(&bytes)).flatten();
     let parsed = match format {
@@ -750,7 +826,7 @@ pub(crate) async fn document_receipts(result: &mut Value) {
         let evidence = tauri::async_runtime::spawn_blocking(move || {
             let _held = paths::lock_directories(path.parent()?, false).ok()?;
             let mut source = paths::open_result_file(&path).ok()?;
-            file_evidence(path.to_str()?, &mut source, "pdf").ok()
+            file_evidence(path.to_str()?, &mut source, "pdf", "file").ok()
         }).await.ok().flatten();
         if let Some(count) = evidence.as_ref().and_then(|value| value["embeddedImageCount"].as_u64()) {
             file["embeddedImageCount"] = json!(count);
@@ -992,36 +1068,16 @@ pub async fn desktop_runtime_verify_artifact(
     let mut file = paths::open_result_file(&path)?;
     let read_reference = reference.clone();
     let actual_format = extension.clone();
+    let read_kind = kind.clone();
     let (mut evidence, _file_guard) = tauri::async_runtime::spawn_blocking(move || {
-        file_evidence(&read_reference, &mut file, &actual_format).map(|evidence| (evidence, file))
+        file_evidence(&read_reference, &mut file, &actual_format, &read_kind).map(|evidence| (evidence, file))
     })
     .await
     .map_err(|_| "产物读取失败")??;
-    if kind == "image" || (kind == "file" && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")) {
-        let mut image_file = _file_guard
-            .try_clone()
-            .map_err(|_| "无法固定图片验收内容")?;
-        let format = extension.clone();
-        let decodable = tauri::async_runtime::spawn_blocking(move || {
-            let mut bytes = Vec::new();
-            if image_file.seek(SeekFrom::Start(0)).is_err()
-                || Read::by_ref(&mut image_file)
-                    .take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                || bytes.len() as u64 > MAX_BYTES
-            {
-                return false;
-            }
-            image_valid(&bytes, &format)
-        })
-        .await
-        .map_err(|_| "图片验收未完成")?;
-        evidence[if kind == "image" { "decodable" } else { "parsed" }] = json!(decodable);
-    } else if kind == "rhino" || (kind == "file" && extension == "3dm") {
+    if kind == "rhino" || (kind == "file" && extension == "3dm") {
         let readback = file_probe(&app, &canonical,"rhino",None).await?;
         apply_3dm_readback(&mut evidence, &readback);
-    } else if matches!(extension.as_str(),"step"|"stp") || media_format(&extension) {
+    } else if kind != "image" && (matches!(extension.as_str(),"step"|"stp") || media_format(&extension)) {
         let probe_kind=if matches!(extension.as_str(),"step"|"stp") {"cad"} else {"media"};
         let readback=file_probe(&app,&canonical,probe_kind,evidence["observedRevision"].as_str()).await?;
         if readback["ok"]==true && readback["observedRevision"]==evidence["observedRevision"] {
@@ -1074,7 +1130,7 @@ mod tests {
                 let base = check("session-A", root, &reference, "file").unwrap();
                 let path = artifact_reference_path(&reference, Some(&base)).unwrap();
                 let mut file = paths::open_result_file(&path).unwrap();
-                let read = file_evidence(&reference, &mut file, extension).unwrap();
+                let read = file_evidence(&reference, &mut file, extension, "file").unwrap();
                 assert_eq!(read["reference"], reference);
                 assert_eq!(read["observedRevision"], hex::encode(Sha256::digest(bytes)));
                 assert!(check("session-B", root, &reference, "file").is_err());
@@ -1135,7 +1191,7 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         use std::io::Write;
         file.write_all(br#"{"real":true}"#).unwrap();
-        let result = file_evidence("output.json", &mut file, "json").unwrap();
+        let result = file_evidence("output.json", &mut file, "json", "file").unwrap();
         assert_eq!(result["parsed"], true);
         assert_eq!(
             result["observedRevision"],
@@ -1237,18 +1293,64 @@ mod tests {
         image::DynamicImage::new_rgba8(2, 2)
             .write_to(&mut png, image::ImageOutputFormat::Png)
             .unwrap();
-        assert!(image_valid(png.get_ref(), "png"));
-        assert!(!image_valid(b"not-a-png", "png"));
-        assert!(!image_valid(
-            &png.get_ref()[..png.get_ref().len() / 2],
-            "png"
-        ));
-        assert!(image_valid(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,"svg"));
-        assert!(!image_valid(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="file:///private.png"/></svg>"#,"svg"));
-        assert!(!image_valid(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="999999999" height="999999999"/>"#,
-            "svg"
-        ));
+        assert_eq!(decode_image(png.get_ref()), Ok(()));
+        assert_eq!(decode_image(b"not-a-png"), Err(ImageIssue::Invalid));
+        for cut in [png.get_ref().len() / 2, png.get_ref().len() - 8] {
+            assert_eq!(decode_image(&png.get_ref()[..cut]), Err(ImageIssue::Invalid));
+        }
+        assert!(svg_valid(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#));
+        assert!(!svg_valid(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="file:///private.png"/></svg>"#));
+        assert!(!svg_valid(br#"<svg xmlns="http://www.w3.org/2000/svg" width="999999999" height="999999999"/>"#));
+    }
+
+    #[test]
+    fn generated_image_readback_checks_the_original_pixels_and_revision_through_8k() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("生成图片 01.png");
+        for side in [1024u32, 2048, 4096, 8192, 8200] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, side, side);
+            encoder.set_depth(png::BitDepth::One);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.write_header().unwrap()
+                .write_image_data(&vec![0x55; (side * side / 8) as usize]).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut file = paths::open_result_file(&path).unwrap();
+            let evidence = file_evidence(path.to_str().unwrap(), &mut file, "png", "image").unwrap();
+            assert_eq!(evidence["reference"], path.to_str().unwrap());
+            assert_eq!(evidence["observedRevision"], hex::encode(Sha256::digest(&bytes)));
+            if side <= 8192 {
+                assert_eq!(evidence["decodable"], true, "{side}");
+            } else {
+                assert!(evidence["decodable"].is_null());
+                assert_eq!(evidence["imageProbeCode"], "IMAGE_DECODE_LIMIT");
+            }
+        }
+    }
+
+    #[test]
+    fn image_probe_distinguishes_invalid_bytes_from_unavailable_decoders() {
+        use screenshots::image::{DynamicImage, ImageOutputFormat};
+        let mut file = tempfile::tempfile().unwrap();
+        for format in [ImageOutputFormat::Jpeg(85), ImageOutputFormat::WebP, ImageOutputFormat::Gif] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(256, 128).write_to(&mut bytes, format).unwrap();
+            assert_eq!(decode_image(bytes.get_ref()), Ok(()));
+        }
+        for (bytes, invalid) in [(b"invalid image".as_slice(), true), (b"0000ftypavif".as_slice(), false)] {
+            file.set_len(0).unwrap();
+            file.rewind().unwrap();
+            std::io::Write::write_all(&mut file, bytes).unwrap();
+            for (kind, field) in [("file", "parsed"), ("image", "decodable")] {
+                let evidence = file_evidence("image.png", &mut file, "png", kind).unwrap();
+                if invalid {
+                    assert_eq!(evidence[field], false);
+                } else {
+                    assert!(evidence.get(field).unwrap().is_null());
+                    assert_eq!(evidence["imageProbeCode"], "IMAGE_DECODER_UNSUPPORTED");
+                }
+            }
+        }
     }
     #[test]
     fn videos_cannot_autodetect_playlists_or_enable_external_mov_tracks() {

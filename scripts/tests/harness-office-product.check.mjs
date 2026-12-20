@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { link, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, toNamespacedPath } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 
 const windows = process.platform === 'win32' && process.arch === 'x64';
@@ -152,6 +153,128 @@ test('official present delivers an immutable, byte-accurate snapshot and the bou
   assert.deepEqual(await readFile(file.path), data);
   await assert.rejects(execute('present', { files: [{ path: file.path }] }, {},
     { ...context, conversationKey: 'b'.repeat(64) }), /inside the bound project/);
+});
+
+test('workspace file tools edit and deliver a paged attachment copy without a command runtime', options, async t => {
+  const { home, execute } = await setup(t);
+  const root = join(home, '项目 资料(2)');
+  const extra = { root, primaryRuntime: join(home, 'missing-runtime') };
+  const name = '页面 草稿 [A](1).html';
+  const original = join(home, name);
+  // Match the relative path returned by the conversation owner's import_attachment.
+  const file_path = `imports/${'c'.repeat(32)}/${name}`;
+  const copy = join(root, file_path);
+  // Keep executable behavior on both sides of the edit, well beyond a single read page.
+  const lines = Array.from({ length: 2462 }, (_, i) => '// 保留现有功能和配置 ' + i);
+  lines[0] = '<!doctype html><meta charset="utf-8"><script>';
+  lines[1] = 'function total(values) { return values.reduce((a,b) => a + b, 0) }';
+  lines[1313] = 'function discount(price, percent) { return price - percent }';
+  lines[2460] = 'function format(amount) { return "金额 " + amount.toFixed(2) }';
+  lines[2461] = '</script>';
+  const source = lines.join('\r\n');
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  await mkdir(dirname(copy), { recursive: true });
+  await writeFile(original, source);
+  await copyFile(original, copy);
+  const originalHash = sha256(await readFile(original));
+  const page = { file_path, offset: 1313, limit: 3 };
+  const before = await execute('read', page, extra);
+  assert.equal(before.totalLines, 2462);
+  assert.equal(before.lines[1].text, lines[1313]);
+  for (const old_string of ['不存在的函数', '保留现有功能']) {
+    await assert.rejects(execute('edit', { file_path, old_string, new_string: '拒绝' }, extra), /old_string/);
+    assert.equal(sha256(await readFile(copy)), originalHash);
+  }
+  const old_string = before.lines[1].text;
+  const new_string = 'function discount(price, percent) { return price * (1 - percent / 100) }';
+  await execute('edit', { file_path, old_string, new_string }, extra);
+  assert.equal((await execute('read', page, extra)).lines[1].text, new_string);
+  const { files } = await execute('present', { files: [{ path: file_path }] }, extra);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].sourcePath, copy);
+  assert.notEqual(files[0].path, copy);
+  const delivered = await readFile(files[0].path, 'utf8');
+  assert.equal(delivered, source.replace(old_string, new_string));
+  assert.equal(files[0].sha256, sha256(delivered));
+  assert.equal(sha256(await readFile(original)), originalHash);
+  const script = delivered.match(/<script>([\s\S]+)<\/script>/)[1];
+  assert.equal(runInNewContext(script + '\nformat(discount(total([60, 140]), 25))', {}, { timeout: 1000 }), '金额 150.00');
+});
+
+test('native tools share the ordinary drive spelling for a verbatim workspace without relaxing path checks', options, async t => {
+  const { home, execute, trusted, context } = await setup(t);
+  const { handleOfficeProduct } = await import(moduleUrl);
+  const workspace = join(home, 'Inspiration Drawer', '文档', '项目1');
+  await mkdir(workspace, { recursive: true });
+  const root = toNamespacedPath(workspace);
+  const catalog = await handleOfficeProduct({ operation: 'product_office_catalog', ...trusted, root }, context);
+  assert.equal(catalog.workspace, workspace);
+  const file = join(workspace, '文稿 (1).txt');
+  const file_path = toNamespacedPath(file);
+  await writeFile(file, 'previous');
+  assert.equal((await execute('read', { file_path }, { root })).path, file);
+  await execute('edit', { file_path, old_string: 'previous', new_string: 'updated' }, { root: workspace });
+  const { files } = await execute('present', { files: [{ path: file_path }] }, { root });
+  assert.equal(files[0].sourcePath, file);
+  assert.equal(await readFile(files[0].path, 'utf8'), 'updated');
+  const outside = join(home, 'private.txt');
+  await writeFile(outside, 'unrelated');
+  await link(outside, join(workspace, 'hard.txt'));
+  for (const input of [toNamespacedPath(outside), root + '\\hard.txt', root + '\\..\\项目1\\文稿 (1).txt',
+    file_path + ':stream', file_path + '.', root + '\\CON', '\\\\?\\UNC\\host\\share\\file', '\\\\?\\GLOBALROOT\\Device\\test']) {
+    await assert.rejects(execute('read', { file_path: input }, { root }));
+    await assert.rejects(execute('present', { files: [{ path: input }] }, { root }));
+  }
+});
+
+test('present normalizes only explicit paths and leaves the original request unchanged', async () => {
+  const { normalizePresentArgs } = await import(new URL('./features/present-arguments.mjs', moduleUrl));
+  const path = './方案 📄/交付,1.html';
+  const canonical = { files: [{ path }] };
+  for (const args of [canonical, { files: path }, { files: [path] }, { files: { path } }, { path },
+    { filePath: path }, { files: [{ file_path: path, description: null }] }]) {
+    const original = structuredClone(args);
+    assert.deepEqual(normalizePresentArgs(args), canonical);
+    assert.deepEqual(args, original);
+  }
+  assert.deepEqual(normalizePresentArgs({ files: [
+    path, { filePath: '模型.3dm', description: '可编辑' }, { file_path: '导出.step', description: '' },
+  ] }), { files: [{ path }, { path: '模型.3dm', description: '可编辑' }, { path: '导出.step', description: '' }] });
+  assert.equal(normalizePresentArgs({ files: Array(8).fill(path) }).files.length, 8);
+  assert.throws(() => normalizePresentArgs({ files: Array(9).fill(path) }), /最多接收 8 个/);
+  for (const invalid of [null, path, [path], {}, { files: [] }, { files: null }, { files: [null] },
+    { files: [path], path }, { files: [path], description: 'x' }, { files: [{ path, filePath: path }] },
+    { files: [{ path, file_path: 'other' }] }, { path, output: 'other' }, { files: [[path]] },
+    { path: '  ' }, { path: 'line\nfeed' }, { path: '控制符\u007f' }, { path: '\ud800' }, { path: 1 },
+    { path, description: 1 }, { path, description: '字'.repeat(167) }, { path: '字'.repeat(342) },
+    { path, description: '\u0000' }, { path, description: '\udc00' }]) {
+    assert.throws(() => normalizePresentArgs(invalid), /本次未交付文件.*仅重试 present/);
+  }
+});
+
+test('official present rejects description-only batches before publishing any file and accepts a corrected retry', options, async t => {
+  const { home, root, execute, directory } = await setup(t);
+  const name = '结果.html';
+  const source = '<h1>已写入</h1>';
+  await writeFile(join(root, name), source);
+  await writeFile(join(root, '报告.txt'), 'report');
+  const missing = { files: [{ description: name }] };
+  await assert.rejects(execute('present', missing), /files\[0\]\.path 缺失.*仅重试 present.*"files":\[\{"path"/);
+  await assert.rejects(execute('present', { files: ['报告.txt', { description: '说明' }] }), /files\[1\]\.path 缺失/);
+  await assert.rejects(stat(directory), { code: 'ENOENT' });
+  const result = await execute('present', { files: [
+    { file_path: name, description: '预览' }, '报告.txt',
+  ] }, { callId: 'corrected' });
+  assert.equal(result.files[0].htmlSource, source);
+  assert.equal(result.files[0].description, '预览');
+  assert.equal(result.delivery.data.callId, 'corrected');
+  assert.deepEqual(result.delivery.data.files, [{ path: result.files[0].path, description: '预览' }, { path: result.files[1].path }]);
+  assert.equal(await readFile(join(root, name), 'utf8'), source);
+  const outside = join(home, 'unrelated.txt');
+  await writeFile(outside, 'private');
+  for (const args of [{ filePath: outside }, { files: '../unrelated.txt' }, { files: [{ file_path: outside }] }]) {
+    await assert.rejects(execute('present', args), /requires a regular file/);
+  }
 });
 
 test('official present accepts one relative prefix without normalizing an escape or disguised absolute path', options, async t => {
@@ -466,8 +589,8 @@ test('rejects escaping paths, reparse points, hard links, non-files, and unbound
     await assert.rejects(execute('present', { files: [{ path: input }] }), /requires a regular file/);
   }
   await assert.rejects(execute('present', { files: [{ path: 'draft.txt' }] }, { round: 0 }), /bound call/);
-  await assert.rejects(execute('present', { files: [{ path: 'draft.txt', output: join(outside, 'other.txt') }] }), /deliverable file list/);
-  await assert.rejects(execute('present', { files: [{ path: 'draft.txt', sourcePath: join(outside, 'private.txt') }] }), /deliverable file list/);
+  await assert.rejects(execute('present', { files: [{ path: 'draft.txt', output: join(outside, 'other.txt') }] }), /仅接受 path 和可选的 description/);
+  await assert.rejects(execute('present', { files: [{ path: 'draft.txt', sourcePath: join(outside, 'private.txt') }] }), /仅接受 path 和可选的 description/);
   await assert.rejects(execute('present', { files: [] }, { name: 'shell' }), /known tool/);
 });
 

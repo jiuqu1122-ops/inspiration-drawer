@@ -30,6 +30,7 @@ mod workbench_browser;
 mod reference_upload;
 mod chat_reference;
 mod renderer_diagnostics;
+mod error_log_export;
 mod rhino_beta;
 mod rhino_headless;
 mod rhino_official_draft;
@@ -16492,6 +16493,7 @@ fn main() {
             rhino_headless::live::rhino_export_live_document,
             rhino_beta::rhino_beta_request,
             renderer_diagnostics::record_renderer_diagnostic,
+            error_log_export::export_error_log,
             renderer_diagnostics::diagnostic_minimize_window,
             renderer_diagnostics::diagnostic_show_window,
             renderer_diagnostics::diagnostic_hide_window,

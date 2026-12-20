@@ -166,11 +166,31 @@ pub fn desktop_harness_project(
     conversation_id: String,
 ) -> Result<Option<PathBuf>, String> {
     validate_session(&window, &conversation_id)?;
+    Ok(bound_project(&app, &state, &conversation_id)?.map(project_tool_path))
+}
+
+// Keep the persisted canonical path for identity checks and revision hashes,
+// including bindings created before the display/command path was normalized.
+fn bound_project(app: &AppHandle, state: &AgentRuntimeState, conversation_id: &str) -> Result<Option<PathBuf>, String> {
     let _lock = state
         .harness_project_lock
         .lock()
         .map_err(|_| "无法读取本地项目")?;
-    Ok(project_bindings(&app).remove(&conversation_id))
+    Ok(project_bindings(app).remove(conversation_id))
+}
+
+// File imports use ordinary DOS paths. Give the model and PowerShell the
+// same spelling; never turn a special Windows namespace into a local path.
+fn project_tool_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dos) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if let Ok(local) = crate::commands::chat_files::preview::paths::absolute(&path) {
+            if local.to_str().is_some_and(|s| s.eq_ignore_ascii_case(dos)) {
+                return local;
+            }
+        }
+    }
+    path
 }
 
 fn execution_directory(
@@ -268,8 +288,8 @@ pub async fn desktop_harness_choose_project(
     };
     let gate = authoring_scope::gate(&state, &conversation_id)?;
     let mut generation = gate.write().await;
-    if desktop_harness_project(window, app.clone(), state.clone(), conversation_id.clone())? == path {
-        return Ok(path);
+    if bound_project(&app, &state, &conversation_id)? == path {
+        return Ok(path.map(project_tool_path));
     }
     authoring_scope::revoke(&state, &conversation_id, &mut generation).await?;
     let _lock = state
@@ -290,7 +310,7 @@ pub async fn desktop_harness_choose_project(
     )
     .map_err(|error| error.to_string())?;
     fs::rename(pending, file).map_err(|error| error.to_string())?;
-    Ok(path)
+    Ok(path.map(project_tool_path))
 }
 
 fn system_command_args(args: &Value) -> Result<Value, String> {
@@ -1151,7 +1171,7 @@ pub async fn desktop_harness_capability(
     let command_scope = if matches!(operation.as_str(), "plugin_draft_prepare" | "plugin_draft_create")
         || operation == "plugin_install_authored" && conversation_id.is_some()
         || operation == "product_office_execute" &&
-        matches!(request["name"].as_str(), Some("run_command" | "job_list" | "job_output" | "job_kill")) {
+        matches!(request["name"].as_str(), Some("run_command" | "job_list" | "job_output" | "job_kill" | "import_attachment")) {
         let id = conversation_id.as_deref().ok_or("请先打开 Chat 会话")?;
         validate_session(&window, id)?;
         Some(authoring_scope::gate(&state, id)?)
@@ -1226,7 +1246,7 @@ pub async fn desktop_harness_capability(
                             }
                         }
                         let account = automation_account_key(&app).await?;
-                        let project = desktop_harness_project(window.clone(), app.clone(), state.clone(), id.clone())?;
+                        let project = bound_project(&app, &state, &id)?;
                         let unbound_full = project.is_none() && permission == HarnessPermission::Full;
                         let root = match project {
                             Some(root) => root,
@@ -1254,8 +1274,9 @@ pub async fn desktop_harness_capability(
                             present_guards = dsh_turn::document::authorize_image(&app, document_binding.as_ref(), &account, &root, unbound_full, &mut request)?;
                         }
                         if operation == "product_office_execute" && request["name"] == "import_attachment" {
-                            let args = request["args"].as_object().filter(|args|args.len()==1).ok_or("请只提供附件 ID")?;
-                            let identity = args.get("attachmentId").and_then(Value::as_str).ok_or("缺少附件 ID")?;
+                            let identity = request["args"].as_object().filter(|args| args.len() == 1)
+                                .and_then(|args| args.get("attachmentId")).and_then(Value::as_str)
+                                .ok_or(r#"导入参数仅接受 {"attachmentId":"本会话中的附件 ID"}，可使用历史轮次的 ID，无需提供源路径或目标目录。"#)?;
                             let mut imported = file_inputs::import(&app,&id,identity,root.clone(),office_cancellation.clone()).await?;
                             if !crate::commands::license::cached_cloud_account_key_matches(&account) {
                                 return Err(native_execution_unknown("钱包账户已切换，附件副本回执停止转发"));
@@ -1326,10 +1347,10 @@ pub async fn desktop_harness_capability(
                         let turn = request["requestId"].as_str().ok_or("缺少变更所属的任务")?;
                         request["reviewDir"] = json!(dsh_turn::review_directory(&app, &id, turn)?);
                     }
-                    request["root"] = json!(root);
+                    request["root"] = json!(project_tool_path(root));
                 }
                 Some("optional-project") => {
-                    let root = desktop_harness_project(window, app.clone(), state.clone(), id.clone())?;
+                    let root = bound_project(&app, &state, &id)?;
                     let revision = root.as_ref().map(|folder| crate::stable_hash_hex(&folder.to_string_lossy()))
                         .unwrap_or_else(|| "user-skills".to_owned());
                     if operation != "project_skill_catalog" && request["projectRevision"].as_str() != Some(revision.as_str()) {
@@ -1338,7 +1359,7 @@ pub async fn desktop_harness_capability(
                     request.as_object_mut().expect("validated request object").remove("projectRevision");
                     project_revision = Some(revision);
                     if let Some(root) = root {
-                        request["root"] = json!(root);
+                        request["root"] = json!(project_tool_path(root));
                     }
                 }
                 Some("conversation") => (),
@@ -1744,6 +1765,22 @@ fn settled_provider_result(result: AgentOpenAiChatResult, acknowledgement: Resul
 #[cfg(test)]
 mod local_integration_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn project_tool_path_only_converts_safe_local_drive_bindings() {
+        let ordinary = PathBuf::from(r"D:\设计 项目\素材 [1]");
+        let stored = PathBuf::from(r"\\?\D:\设计 项目\素材 [1]");
+        assert_eq!(project_tool_path(stored), ordinary);
+        assert_eq!(project_tool_path(ordinary.clone()), ordinary);
+        for value in [
+            r"\\?\UNC\host\share\folder", r"\\.\D:\folder", r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"\\?\D:\folder\..\other", r"\\?\D:\folder:stream", r"\\?\D:\name.",
+            r"\\?\D:\CON", r"\\?\D:/folder", r"D:relative",
+        ] {
+            assert_eq!(project_tool_path(PathBuf::from(value)).as_os_str(), value);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

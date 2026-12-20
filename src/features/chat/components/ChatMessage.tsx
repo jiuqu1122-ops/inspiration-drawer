@@ -1,6 +1,8 @@
 import { getMessageHtmlArtifacts } from '../html/chatHtmlArtifacts';
 import { invoke } from '@tauri-apps/api/core';
 import { readChatInterruption } from './chatInterruption';
+import { ChatNetworkRepair } from './ChatNetworkRepair';
+import { ErrorLogExport } from '../../diagnostics/ErrorLogExport';
 import { readRhinoReviewInterruption } from './chatRhinoReviewInterruption';
 import { ChatRhinoStepPreview, RhinoPreviewsInMessageBody } from './ChatRhinoStepPreview';
 import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
@@ -199,7 +201,9 @@ export const ChatMessage = memo(function ChatMessage({
         })}
         {workspace && <ChatWorkspaceLocation message={message} locations={workspace} />}
         {rhinoReview?.preview && <ChatRhinoStepPreview call={rhinoReview.preview} />}
-        {interruption ? (
+        {interruption && 'networkRepair' in interruption && interruption.networkRepair ? (
+          <ChatNetworkRepair summary={interruption.summary} />
+        ) : interruption ? (
           <details className="chat-message__status">
             <summary>{interruption.summary} · 查看详情</summary>
             <p>{interruption.detail}</p>
@@ -211,9 +215,10 @@ export const ChatMessage = memo(function ChatMessage({
           <ChatThinkingPanel message={message} renderChecks={renderChecks} />
         </RhinoPreviewsInMessageBody.Provider>}
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
-          <div className="chat-message__actions">
+          <div className={interrupted ? 'chat-message__actions chat-message__actions--error' : 'chat-message__actions'}>
             {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}
             {onRetry && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
+            {interrupted && <ErrorLogExport compact />}
             {message.status !== 'streaming' && sentTime && <time>{sentTime}</time>}
           </div>
         )}

@@ -2,6 +2,7 @@ import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { isDshOfficeTool } from '../tools/dshWorkspaceTools';
 import { isLocalFileWriter } from './chatDeliveryLedger';
 import { failedIntermediateStep, isRecoverableRead } from './chatToolRecovery';
+import { rejectedFileInput } from './nativeFileArguments';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -32,6 +33,7 @@ const constrained = '停止此操作，保留已有成果并说明受限原因�
 
 function commandDiagnosis(command: string, detail: string, stopped: boolean): keyof typeof commandHints {
   if (stopped) return 'stopped';
+  if (/PathNotFound|Cannot find path|找不到路径|找不到指定的路径/iu.test(detail)) return 'missing';
   if (/ParserError|CommandNotFoundException|ParameterBindingException|FullyQualifiedErrorId|无法将.+识别为.+命令/iu.test(detail)) return 'powershell';
   if (/ModuleNotFoundError|ImportError|No module named/iu.test(detail)) return 'python_import';
   if (/MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot find (?:module|package)/iu.test(detail)) return 'node_import';
@@ -70,10 +72,11 @@ function exhausted(call: ChatToolCall, args: Fields, previous: readonly ChatTool
 /** Advice only. Existing dispatch, permission, deduplication and verification gates still apply. */
 export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatToolCall[]): Guidance | undefined {
   const name = call.toolName;
-  if (dedicated.test(name)) return;
+  if (dedicated.test(name) && name !== 'present') return;
   if (call.status === 'declined' || call.status === 'cancelled') return stop('操作已拒绝或取消。不要再次提交，保留已有进度。');
   if (call.status !== 'error') return;
   const args = parseChatToolResult(call.argumentsJson), result = parseChatToolResult(call.resultJson);
+  if (name === 'present' && !rejectedFileInput(name, result)) return;
   if (!fields(args) || !fields(result)) return stop(doNotReplay);
   const error = [result.code, result.error, result.reason, result.outcome].map(text).join(' ');
   const sandbox = fields(result.sandbox) ? result.sandbox : {};
@@ -87,7 +90,7 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
   const command = name === 'run_command' || name === 'local_project' && args.operation === 'run'
     || name === 'local_computer' && args.operation === 'run_command';
   const read = isRecoverableRead(name, args) || extraReads.has(name);
-  const file = fileTools.has(name) || isLocalFileWriter(name) || name === 'local_project' && fileOperations.has(text(args.operation));
+  const file = name === 'present' || fileTools.has(name) || isLocalFileWriter(name) || name === 'local_project' && fileOperations.has(text(args.operation));
   // Unknown tools, remote writes, paid operations and interactive actions have
   // no generic retry contract, even if their payload claims a validation error.
   if (!command && !read && !file) return stop(constrained);
@@ -99,6 +102,9 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
   if (notSent) {
     if (result.timedOut || result.dispatched === true || result.exitCode != null || result.partial || result.files
       || result.scriptExecuted || result.executionConfirmedStopped || result.documentChanged || result.written) return stop(doNotReplay);
+    if (rejectedFileInput(name, result)) return { kind: 'fix_input', instruction: name === 'present'
+      ? '交付未执行。核对本轮写入回执和文件内容，确保是用户要求的成品，不能拿原件、脚本或辅助工具代替。仅用 present 补交已核实的成品，格式为 {"files":[{"path":"实际成品路径"}]}。不要重新生成或付费。'
+      : '命令尚未执行。核对已导入副本，使用工作区相对路径，默认省略 workdir。修正错误参数后继续原任务，也可用 read 和 edit 修改副本。不要改用主目录或要求重传现有附件。' };
     return { kind: 'fix_input', instruction: '按本轮工具定义核对必填字段、类型、范围和目标。只在授权范围内修正有误的参数，避免原样提交。依据新回执验证结果。' };
   }
   if (read) {

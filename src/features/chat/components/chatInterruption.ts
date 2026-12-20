@@ -32,6 +32,17 @@ export function readChatInterruption(content: string, message?: Pick<ChatMessage
   const footer = /(?:^|\r?\n)([^\r\n]+)(?:\r?\n(最后完成的步骤是“[^”\r\n]+”。|停在“[^”\r\n]+”。[^\r\n]*))?$/u.exec(project ? project[0] : content.trimEnd());
   if (!footer) return;
   const reason = footer[1].replace(/^请求未完成[：:]\s*/u, '');
+  // Only transport failures from the context lookup are network issues.
+  // The same code also covers authentication and invalid model metadata.
+  if (/^MODEL_CONTEXT_UNAVAILABLE:\s*(?:模型容量查询暂时不可用；未提交模型请求|模型容量回执读取中断)[。.]?$/u.test(reason)) {
+    return {
+      body: [content.slice(0, footer.index).trimEnd(), footer[2]].filter(Boolean).join('\n\n'),
+      summary: '网络错误，请修复。',
+      detail: footer[1],
+      networkRepair: true,
+      rejectedBatch: false,
+    };
+  }
   if (/^present[：:]/iu.test(reason) && presentPathRejected(reason.replace(/^present[：:]/iu, ''))) {
     return {
       body: [content.slice(0, footer.index).trimEnd(), '客户端未能核实文件的保存位置，暂时无法提供交付链接。', footer[2]].filter(Boolean).join('\n\n'),

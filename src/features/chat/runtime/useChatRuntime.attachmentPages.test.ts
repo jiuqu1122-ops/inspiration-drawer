@@ -780,6 +780,25 @@ describe('desktop chat text attachment paging', () => {
     expect(pageInvokes()).toEqual([]);
   });
 
+  it('recovers a missing ID for the single current document, including calls with only encoding', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('first', { encoding: 'text' })] });
+    await send('请查看这份文件。', [txt]);
+    expect(pageInvokes()).toEqual([{ conversationId: chat.activeConversationId, attachmentId: txt.id, offset: 0 }]);
+    expect(receipt(provider.mock.calls[1][0], 'first')).toMatchObject({ attachmentId: txt.id, text: savedText });
+  });
+
+  it('returns actionable feedback instead of choosing among files, and accepts a corrected ID', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('missing', {})] })
+      .mockReturnValueOnce({ content: '', toolCalls: [read('fixed', { attachment_id: txt.id, cursor: null })] });
+    await send('核对这两份文件。', [txt, md]);
+    expect(receipt(provider.mock.calls[1][0], 'missing')).toMatchObject({
+      isError: true, output: { error: expect.stringContaining('多个附件') },
+    });
+    expect(pageInvokes()).toEqual([{ conversationId: chat.activeConversationId, attachmentId: txt.id, offset: 0 }]);
+  });
+
   it('rejects extra path and conversationId arguments before IPC and preserves native scope denial', async () => {
     await mount();
     const otherConversationId = chat.activeConversationId;
@@ -806,6 +825,20 @@ describe('desktop chat text attachment paging', () => {
       isError: true, output: { error: expect.stringContaining('outside this conversation') },
     });
     expect(JSON.stringify(denied.messages)).not.toContain(savedText);
+  });
+
+  it('preserves a section cursor when the next call omits the single document ID', async () => {
+    await mount();
+    provider.mockReturnValueOnce({ content: '', toolCalls: [read('index', {})] })
+      .mockImplementationOnce(request => {
+        const batch = receipt<ChatAttachmentBatch>(request, 'index');
+        const cursor = batch.sections?.find(section => section.label === '库存')?.cursor;
+        return { content: '', toolCalls: [read('sheet', { cursor })] };
+      });
+    await send('阅读库存表。', [excel]);
+    expect(receipt(provider.mock.calls[2][0], 'sheet')).toMatchObject({
+      attachmentId: excel.id, coverage: 'from_section', sectionLabel: '库存', text: secondSheet,
+    });
   });
 
   it('locates an Excel sheet directly without advancing sequential coverage or sharing its cursor', async () => {

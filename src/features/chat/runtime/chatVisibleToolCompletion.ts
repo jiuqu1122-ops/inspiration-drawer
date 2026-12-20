@@ -216,7 +216,17 @@ export const summarizeCompletedVisibleToolCalls = (
       ? ['本轮尚未调用文件写入工具。', lastStep && (lastStep.status === 'completed' ? '最后完成了“' + getChatToolLabel(lastStep.toolName) + '”。'
         : getChatToolLabel(lastStep.toolName) + '：' + toolFailureReason(lastStep))].filter(Boolean).join('')
       : !failures.size ? '已调用文件工具，但没有收到可验证的保存结果。' : '';
-    const lines = ['**没有可确认交付的文件**', stage, ...missingDetails,
+    const drafts = new Set<string>();
+    for (const call of attempts) {
+      if (call.status !== 'completed' || !['write','edit'].includes(call.toolName)) continue;
+      const receipt = parseChatToolResult(call.resultJson) as Record<string, unknown> | undefined;
+      if (receipt?.source !== 'dsh-native' || receipt.nativeTool !== call.toolName || receipt.dispatched === false
+        || receipt.outcomeUnknown || receipt.error || receipt.cancelled || typeof receipt.path !== 'string') continue;
+      const name = receipt.path.split(/[\\/]/).pop();
+      if (name && name.length <= 160 && !/[\p{Cc}<>*\x60[\]]/u.test(name)) drafts.add('「' + name + '」');
+    }
+    const saved = drafts.size ? '已在工作区写入' + [...drafts].slice(0, 5).join('、') + '。这些文件尚未确认为可交付的成品。' : '';
+    const lines = ['**没有可确认交付的文件**', saved, stage, ...missingDetails,
       ...Array.from(failures, ([name, detail]) => `${name}：${detail}`)];
     return { mediaCount: 0, fileCount: 0, incomplete: true, content: lines.filter(Boolean).join('\n\n') };
   }
