@@ -140,7 +140,9 @@ function pythonApiIssues(script: string, code: string): RhinoScriptIssue[] {
   }
   for (const match of code.matchAll(/\b(?:def|class)\s+([A-Za-z_]\w*)|\bfor\s+([A-Za-z_]\w*)\s+in|\b([A-Za-z_]\w*)\s*(?::[^=\r\n]+)?=(?!=)/g)) shadowed.add(match[1] || match[2] || match[3]);
   for (const match of code.matchAll(/\bdef\s+\w+\s*\(([^)]*)\)|\blambda\s+([^:\r\n]+):/g)) {
-    for (const token of (match[1] || match[2] || '').matchAll(/[A-Za-z_]\w*/g)) shadowed.add(token[0]);
+    // A namespace referenced by a default value (axis=rg.Vector3d.ZAxis)
+    // remains a namespace. Only formal parameter names create bindings.
+    for (const token of (match[1] || match[2] || '').matchAll(/(?:^|,)\s*\*{0,2}([A-Za-z_]\w*)/g)) shadowed.add(token[1]);
   }
   const rhinoPath = (receiver: string) => {
     const [root, ...parts] = receiver.replace(/\s/g, '').split('.');
@@ -149,10 +151,18 @@ function pythonApiIssues(script: string, code: string): RhinoScriptIssue[] {
       ? [namespace, ...parts].join('.') : undefined;
   };
   const issues: RhinoScriptIssue[] = [];
+  const wrongNamespaces = new Set<string>();
   const add = (receiver: string, member: string, index: number) => {
     const api = rhinoPath(receiver);
     if (!api) return;
     const line = code.slice(0, index).split('\n').length;
+    const misplaced = /^Rhino\.Geometry\.(Layer|ObjectAttributes|ObjectColorSource)(?:\.|$)/.exec(api + '.' + member)?.[1];
+    if (misplaced && !wrongNamespaces.has(misplaced)) {
+      wrongNamespaces.add(misplaced);
+      issues.push({ code: 'rhino_docobjects_namespace', line, api: 'Rhino.Geometry.' + misplaced,
+        actualType: 'Rhino.DocObjects.' + misplaced,
+        instruction: 'Import Rhino.DocObjects as rd and use rd.' + misplaced + '. Prepare layers and object attributes before adding geometry. This script has not run.' });
+    }
     if (!ironPython && (member === 'None' || member === 'None_')) {
       issues.push({ code: 'rhino_python_enum_none', line, api: `${api}.${member}`,
         actualType: 'Python 3 keyword / missing Python.NET enum attribute', instruction: PYTHON_ENUM_NONE_GUIDANCE });
@@ -176,7 +186,7 @@ function pythonApiIssues(script: string, code: string): RhinoScriptIssue[] {
 
 export const inspectRhinoPythonApi = (script: string) => pythonApiIssues(script, maskNonCode(script, false));
 
-type KnownType = 'Point3d' | 'Plane' | 'Ray3d' | 'RayShootEvent[]' | 'RayShootEvent' | 'BrepFace' | 'Brep' | 'Brep[]' | 'Curve' | 'Vector3d' | 'Boolean' | 'Number' | 'RhinoObject' | 'AnalyticBrep' | 'NonUniformTransform';
+type KnownType = 'Point3d' | 'Plane' | 'Ray3d' | 'RayShootEvent[]' | 'RayShootEvent' | 'BrepFace' | 'Brep' | 'Brep[]' | 'Curve' | 'Vector3d' | 'Boolean' | 'Number' | 'RhinoDoc' | 'RhinoObject' | 'ObjectAttributes' | 'AnalyticBrep' | 'NonUniformTransform';
 function expressionType(expression: string, known: Map<string, KnownType>): KnownType | undefined {
   let value = expression.trim();
   while (/^\([^()]*\)$/.test(value)) value = value.slice(1, -1).trim();
@@ -187,7 +197,7 @@ function expressionType(expression: string, known: Map<string, KnownType>): Know
   if (ctor && callArguments(value, ctor[0].length, true)) return ctor[1] as 'Point3d' | 'Plane' | 'Ray3d';
   if (/^(?:Rhino\.Geometry|rg)\.Point3d\.Origin$/.test(value)) return 'Point3d';
   if (/^(?:Rhino\.Geometry|rg)\.Plane\.World(?:XY|YZ|ZX)$/.test(value)) return 'Plane';
-  const eventIndex = value.match(/^([A-Za-z_]\w*)\s*\[[^\[\]]+\]$/);
+  const eventIndex = value.match(/^([A-Za-z_]\w*)\s*\[[^[\]]+\]$/);
   if (eventIndex && known.get(eventIndex[1]) === 'RayShootEvent[]') return 'RayShootEvent';
   const rayShoot = value.match(/\b(?:Rhino\.Geometry|rg)\.Intersect\.Intersection\.RayShoot\s*\(/);
   if (rayShoot) {
@@ -204,8 +214,12 @@ function expressionType(expression: string, known: Map<string, KnownType>): Know
     const factors = args?.length === 4 ? args.slice(1) : [];
     if (factors.length === 3 && factors.every(factor => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(factor)) && new Set(factors.map(Number)).size > 1) return 'NonUniformTransform';
   }
-  if (/\.Objects\.(?:FindId|Find|FindByRuntimeSerialNumber)\s*\([\s\S]*\)$/.test(value)) return 'RhinoObject';
-  if (/\.Faces\s*\[[^\[\]]+\]$/.test(value)) return 'BrepFace';
+  if (known.get(value) === 'RhinoDoc') return 'RhinoDoc';
+  const lookup = /^([\w.]+)\s*\.\s*Objects\s*\.\s*(?:FindId|Find|FindByRuntimeSerialNumber)\s*\(/.exec(value);
+  if (lookup && known.get(lookup[1]) === 'RhinoDoc' && callArguments(value, lookup[0].length, true)) return 'RhinoObject';
+  const attributes = /^([A-Za-z_]\w*)\s*\.\s*Attributes(?:\s*\.\s*Duplicate\s*\(\s*\))?$/.exec(value);
+  if (attributes && known.get(attributes[1]) === 'RhinoObject') return 'ObjectAttributes';
+  if (/\.Faces\s*\[[^[\]]+\]$/.test(value)) return 'BrepFace';
   if (/\b(?:ToBrep|DuplicateFace)\s*\([^()]*\)$/.test(value)) return 'Brep';
   if (/\bCreatePlanarBreps\s*\([\s\S]*\)\s*\[[^\]]+\]$/.test(value)) return 'Brep';
   if (/\bCreatePlanarBreps\s*\([\s\S]*\)$/.test(value)) return 'Brep[]';
@@ -224,16 +238,40 @@ function knownAssignments(code: string): Map<string, KnownType> {
   for (const match of code.matchAll(/(?:def\s+\w+|(?:public|private|internal|protected)\s+(?:\w+\s+)*\w+)\s*\(([^)]*)\)/g)) {
     for (const token of match[1].matchAll(/[A-Za-z_]\w*/g)) shadowed.add(token[0]);
   }
-  for (const match of code.matchAll(/\bfor\s+([A-Za-z_]\w*)\s+in\b/g)) shadowed.add(match[1]);
+  const objectLoops = new Map<string, string[]>();
+  for (const match of code.matchAll(/\bfor\s+([A-Za-z_]\w*)\s+in\b(?:\s+([\w.]+)\.Objects\s*:)?/g)) {
+    if (!match[2]) shadowed.add(match[1]);
+    else {
+      const docs = objectLoops.get(match[1]) || [];
+      docs.push(match[2]);
+      objectLoops.set(match[1], docs);
+      assignments.set(match[1], []);
+    }
+  }
+  for (const match of code.matchAll(/\blambda\s+([^:\r\n]+):/g)) {
+    for (const token of match[1].matchAll(/[A-Za-z_]\w*/g)) shadowed.add(token[0]);
+  }
   for (const match of code.replace(/;/g, '\n').matchAll(/^\s*(?:(?:var|BrepFace|Brep|Curve|Surface|Vector3d)\s+)?([A-Za-z_]\w*)\s*=\s*([^=\r\n][^\r\n]*)/gm)) {
     const values = assignments.get(match[1]) || [];
     values.push(match[2].trim());
     assignments.set(match[1], values);
   }
   const known = new Map<string, KnownType>();
+  // Only trace lookups through a host document or a single unambiguous alias.
+  for (const path of ['doc', '__rhino_doc__', 'sc.doc', 'scriptcontext.doc', 'Rhino.RhinoDoc.ActiveDoc']) {
+    const root = path.split('.')[0];
+    if (!assignments.has(root) && !shadowed.has(root)) known.set(path, 'RhinoDoc');
+  }
   for (let pass = 0; pass < 4; pass++) {
     for (const [name, values] of assignments) {
-      if (values.length !== 1 || shadowed.has(name)) continue;
+      if (shadowed.has(name)) continue;
+      // A common object name is reused for enumeration, creation and readback.
+      // Require every binding to prove the same type, including every loop.
+      if (values.length !== 1 || objectLoops.has(name)) {
+        if ((objectLoops.get(name) || []).every(doc => known.get(doc) === 'RhinoDoc')
+          && values.every(value => expressionType(value, known) === 'RhinoObject')) known.set(name, 'RhinoObject');
+        continue;
+      }
       const type = expressionType(values[0], known);
       if (type) known.set(name, type);
     }
@@ -266,6 +304,8 @@ function callArguments(code: string, start: number, requireEnd = false): string[
 
 const TORUS_GUIDANCE = 'Use Brep.CreateFromTorus(Torus(basePlane, majorRadius, minorRadius)). For an existing Circle, use its Plane and Radius as the first two Torus arguments. Build and validate all parts in memory before adding objects or layers.';
 const PIPE_GUIDANCE = 'Brep.CreatePipe(rail, radius, localBlending, cap, fitRail, absoluteTolerance, angleToleranceRadians) needs a Boolean fitRail after cap. For variable radius, replace radius with railRadiiParameters and radii. Preserve the intended shape and validate every returned Brep before committing.';
+const SPHERE_GUIDANCE = 'Use Brep.CreateFromSphere(Sphere(center, radius)) with exactly one Sphere. Omit mesh subdivision counts for a Brep. Check the returned Brep for null, IsValid and IsSolid before any document writes. Do not replay earlier completed writes.';
+const CYLINDER_GUIDANCE = 'Use Brep.CreateFromCylinder(cylinder, capBottom, capTop). Set both flags to True for a closed solid, or choose each end separately for an open part. Verify the finite cylinder and returned Brep in memory before any writes.';
 
 /** Only direct calls on known imports. Never guess a variable's type or count unpacked arguments. */
 function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => string | undefined): RhinoScriptIssue[] {
@@ -277,7 +317,7 @@ function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => stri
   };
   for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(/g)) {
     const api = rhinoPath(match[1]);
-    if (api !== 'Rhino.Geometry.Torus' && api !== 'Rhino.Geometry.Brep.CreateFromTorus' && api !== 'Rhino.Geometry.Brep.CreatePipe') continue;
+    if (!api || !/^Rhino\.Geometry\.(?:Torus|Brep\.Create(?:FromTorus|Pipe|FromSphere|FromCylinder))$/.test(api)) continue;
     const args = callArguments(code, match.index! + match[0].length);
     if (!args || args.some(arg => !arg || /^(?:\*|\w+\s*=(?!=))|\blambda\b/.test(arg))) continue;
     const line = code.slice(0, match.index).split('\n').length;
@@ -287,6 +327,10 @@ function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => stri
       issues.push({ code: 'rhino_brep_requires_torus', line, api, actualType: args.length === 2 ? 'Two arguments supplied, expected one Torus' : 'Circle supplied where Torus is required', instruction: TORUS_GUIDANCE });
     } else if (api === 'Rhino.Geometry.Brep.CreatePipe' && args.length === 6) {
       issues.push({ code: 'rhino_pipe_arity', line, api, actualType: 'Six arguments supplied, expected seven or eight', instruction: PIPE_GUIDANCE });
+    } else if (api === 'Rhino.Geometry.Brep.CreateFromSphere' && args.length !== 1) {
+      issues.push({ code: 'rhino_sphere_arity', line, api, actualType: args.length + ' arguments supplied, expected one Sphere', instruction: SPHERE_GUIDANCE });
+    } else if (api === 'Rhino.Geometry.Brep.CreateFromCylinder' && args.length === 2) {
+      issues.push({ code: 'rhino_cylinder_arity', line, api, actualType: 'Two arguments supplied, expected Cylinder and two cap flags', instruction: CYLINDER_GUIDANCE });
     }
     if (issues.length >= 8) break;
   }
@@ -296,11 +340,12 @@ function pythonGeometryCalls(code: string, rhinoPath: (receiver: string) => stri
 const EXTRUSION_GUIDANCE = 'Surface.CreateExtrusion(profile: Curve, direction: Vector3d) only extrudes a curve. For a trimmed BrepFace (including holes), use face.CreateExtrusion(pathCurve: Curve, cap: bool), check the returned Brep for null/IsValid/IsSolid, and preserve all inner loops. Do not replace the face with only its outer boundary, delete holes, flatten freeform geometry, or commit objects until all in-memory parts validate.';
 
 const MESH_PARAMETER_GUIDANCE = 'Rhino DocObjects.BrepObject/RhinoObject has no SetMeshParameters method. For optional per-object render meshing use SetRenderMeshParameters(MeshingParameters) and check its boolean return value; omit cosmetic render-mesh tuning when it is not needed. Do not replace the model with a mesh or repeat completed geometry writes.';
+const ATTRIBUTE_COMMIT_GUIDANCE = 'ObjectAttributes has no CommitChanges method. For new geometry, prepare names, layers and colors on ObjectAttributes before adding it. For an existing object, use attrs = obj.Attributes.Duplicate(), edit attrs, then check doc.Objects.ModifyAttributes(obj.Id, attrs, True). Read back the existing ID and attributes. Do not add the geometry again.';
 const OBJECT_NAME_LOOKUP_GUIDANCE = 'RhinoCommon ObjectTable has no FindByObjectName method. For name lookup, use Objects.FindByFilter(new Rhino.DocObjects.ObjectEnumeratorSettings()) and filter the returned RhinoObject values by Attributes.Name, then use the real Id of the found object for later operations. Alternatively, enumerate the bound document Objects and compare Attributes.Name. Do not invent or call ObjectTable.FindByObjectName. This local preflight ran before Rhino dispatch; correct the lookup and follow verificationAdvice without replaying any completed writes.';
 
 function inspectKnownRhinoApis(code: string, known: Map<string, KnownType>): RhinoScriptIssue[] {
   const issues: RhinoScriptIssue[] = [];
-  for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\s*\[[^\[\]\r\n]+\])?)\s*\.\s*([XYZ])\b/g)) {
+  for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\s*\[[^[\]\r\n]+\])?)\s*\.\s*([XYZ])\b/g)) {
     if (expressionType(match[1], known) !== 'RayShootEvent') continue;
     issues.push({ code: 'rhino_rayshoot_event_coordinate', line: code.slice(0, match.index).split('\n').length,
       api: 'RayShootEvent.' + match[2], actualType: 'RayShootEvent, not Point3d',
@@ -315,6 +360,11 @@ function inspectKnownRhinoApis(code: string, known: Map<string, KnownType>): Rhi
     if (known.get(match[1]) !== 'RhinoObject') continue;
     issues.push({ code: 'rhino_object_mesh_api', line: code.slice(0, match.index).split('\n').length,
       api: `${match[1]}.SetMeshParameters`, actualType: 'RhinoObject/BrepObject', instruction: MESH_PARAMETER_GUIDANCE });
+  }
+  for (const match of code.matchAll(/\b([A-Za-z_]\w*(?:\s*\.\s*Attributes)?)\s*\.\s*CommitChanges\s*\(\s*\)/g)) {
+    if (code.slice(0, match.index).trimEnd().endsWith('.') || expressionType(match[1], known) !== 'ObjectAttributes') continue;
+    issues.push({ code: 'rhino_attributes_commit', line: code.slice(0, match.index).split('\n').length,
+      api: 'ObjectAttributes.CommitChanges', actualType: 'Rhino.DocObjects.ObjectAttributes', instruction: ATTRIBUTE_COMMIT_GUIDANCE });
   }
   for (const match of code.matchAll(/\b([A-Za-z_]\w*)\s*\.Transform\s*\(/g)) {
     if (known.get(match[1]) !== 'AnalyticBrep') continue;
@@ -437,6 +487,8 @@ export function rhinoScriptFailureExplanation(error: unknown): string | undefine
     if (expected) return `RhinoCommon 枚举区分大小写。请使用 ${type}.${expected}。先核对当前文档中已写入的部件，再补做这一步。`;
   }
   if (/BrepObject|RhinoObject/.test(text) && /SetMeshParameters/.test(text)) return '脚本调用了 Rhino 对象不存在的 SetMeshParameters。可选的渲染网格设置应使用 SetRenderMeshParameters；不能因此重放已经完成的几何建模。';
+  if (/ObjectAttributes['"]?\s+object has no attribute\s+['"]CommitChanges['"]/.test(text)) return 'ObjectAttributes 上没有 CommitChanges 方法。先回读文档并定位已创建的对象，复制 obj.Attributes.Duplicate() 后补齐属性，再用 doc.Objects.ModifyAttributes(obj.Id, attrs, True) 提交并核对返回值。不要重复添加几何体。';
+  if (/\bgeometry (?:is )?invalid\b/i.test(text)) return '请在内存里逐件检查几何，并记录失败部件、输入尺寸和空返回值。若使用 CreateFromLoft，closed=True 会把末截面绕回首截面，至少需要三个截面。沿轴排列的截面通常用 False，再按需封盖。先核实已有对象，避免重复写入。';
   if (/Transformed solid invalid|transform(?:ed|ation)?[^\n]{0,60}(?:invalid|failed)/i.test(text)) return '实体在变换后未通过有效性检查。需核对缩放因子、变换矩阵、几何类型和实体朝向；不能只凭此错误认定参考图有问题，也不能忽略失败部件或自动重跑已执行脚本。';
   if (/RayShootEvent/.test(text) && /(?:has no attribute|does not contain|not.*member)[^\n]{0,80}['"]?[XYZ]/i.test(text)) return '脚本把 RayShootEvent 命中事件当作 Point3d 读取坐标。RhinoCommon 的 RayShoot(geometry, ray, maxReflections) 返回事件数组，应读取 event.Point.X/Y/Z；RayShoot(ray, geometry, maxReflections) 才返回点数组。先确认所调用重载、真实类型及当前文档部分写入，再做一次定向纠正，不能直接重放原脚本。';
   if (/Point3d[^\n]{0,100}(?:converted|convert)[^\n]{0,80}Plane/i.test(text) && /(?:Transform[. ]+)?Scale\(Rhino[.]Geometry[.]Plane/i.test(text)) return '三轴缩放把 Point3d 当成了 Plane。非均匀缩放应以实际中心和局部轴定义基准平面，并传入三个缩放因子；点重载只接受一个统一缩放因子。先检查文档状态，不能重放失败脚本。';

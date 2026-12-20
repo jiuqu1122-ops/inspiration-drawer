@@ -5,6 +5,25 @@ import { isRhinoCanvasImageRequest } from './useRhinoBridge';
 import type { ChatMessage } from '../chat/model/chatTypes';
 import { requiresRhinoContinuationWrite, resumesRhinoTask, rhinoModelingSegment } from './rhinoRequestIntent';
 import { keepsRhinoGeometryUnchanged, requestedRhinoMajor, requestsIndependentRhinoDraft, requestsRhinoModelingReference } from './rhinoRequestIntent';
+import { requestedRhinoViews } from './rhinoRequestedViews';
+
+it.each(['请按三视图建模', '按画布里的三视图重新建模', '根据我提供的三视图生成模型', '对照上传的三视图检查'])(
+  'keeps a three-view reference as input only: %s', text => {
+    expect(requestsRhinoModelingReference(text)).toBe(true);
+    expect(requestedRhinoViews(text)).toEqual([]);
+  },
+);
+it('separates three-view outputs from the reference needed by a modeling instruction', () => {
+  const request = '请用 Rhino 建模后给我三视图';
+  expect(requestsRhinoModelingReference(request)).toBe(false);
+  expect(requestedRhinoViews(request)).toEqual(['front', 'top', 'side']);
+  const both = '按原图建模后输出三视图';
+  expect(requestsRhinoModelingReference(both)).toBe(true);
+  expect(requestedRhinoViews(both)).toEqual(['front', 'top', 'side']);
+  const reference = '按提供的三视图建模，再输出三视图，不要俯视图';
+  expect(requestsRhinoModelingReference(reference)).toBe(true);
+  expect(requestedRhinoViews(reference)).toEqual(['front', 'side']);
+});
 
 it.each(['用Rhino建模一个壳','继续修改这个模型','不要修改当前 Rhino 文档，在独立草稿里做','别修改当前 Rhino 文档','别使用名为“原模型”的 Rhino 文档',
   '根据图片建模\n\n[Rhino 只读上下文]\n在当前 Rhino 文档建模'])('keeps ordinary or negated requests independent: %s',text=>{
@@ -40,6 +59,30 @@ describe('Canvas Chat Rhino routing', () => {
     expect(requestsRhinoRefinement(resumeDraft)).toBe(false);
     expect(isCanvasRhinoModelingRequest(resumeDraft, true)).toBe(true);
     expect(headlessDeliveryIntent(resumeDraft).protectRemove).toBe(true);
+  });
+  it('keeps an error report and subsequent named edit with the same bound user brief', () => {
+    const build: ChatMessage = { id: 'brief', role: 'user', conversationId: 'chat', status: 'completed', createdAt: 1,
+      content: resumeDraft, attachments: [{ id: 'product', messageId: 'brief', type: 'image', path: 'product.png', createdAt: 1 }], toolCalls: [] };
+    const reply: ChatMessage = { ...build, id: 'response', role: 'assistant', createdAt: 2, status: 'error',
+      content: '无法确认写入，当前文档包含杯子。', attachments: [],
+      toolCalls: [{ id: 'call', messageId: 'response', toolName: 'rhino_native_get_context', status: 'completed', createdAt: 2, argumentsJson: '{}' }] };
+    const diagnostic = { ...build, id: 'report', createdAt: 3, content: '继续   不要只读，帮我改' };
+    const clarify = { ...reply, id: 'clarify', createdAt: 4, content: '要改截图还是模型？', toolCalls: [] };
+    const segment = (prompt: string, messages = [build, reply, diagnostic, clarify]) =>
+      rhinoModelingSegment(messages, 'chat', true, prompt).requests;
+    for (const prompt of [diagnostic.content, '继续改剃须刀', '接着修改这把剃须刀吧', '继续改这个模型']) {
+      expect(requestsRhinoRefinement(prompt)).toBe(true);
+      expect(isRhinoDocumentWriteRequest(prompt)).toBe(true);
+      expect(requiresRhinoContinuationWrite(prompt)).toBe(true);
+      expect(isCanvasRhinoModelingRequest(prompt)).toBe(false);
+      expect(segment(prompt)).toEqual([diagnostic, build]);
+    }
+    expect(segment('继续改杯子')).toEqual([]);
+    expect(segment('继续改杯子', [{ ...build, content: resumeDraft + '不要动杯子。' }, reply])).toEqual([]);
+    expect(segment('继续修改刚才的模型')).toEqual([diagnostic, build]);
+    expect(segment('继续', [build, reply, { ...diagnostic, content: '继续改杯子' }])).toEqual([]);
+    expect(segment('继续改剃须刀', [build, clarify])).toEqual([]);
+    expect(segment('继续改剃须刀', [build, reply, { ...diagnostic, content: '修改一下这张截图' }])).toEqual([]);
   });
   it.each([
     resumeDraft,
@@ -329,6 +372,12 @@ describe('Rhino continuation intent', () => {
     '继续刚才的模型，换成 Blender 来做',
     '继续刚才的营销数据模型分析',
     '继续写刚才的故事',
+    '继续修改截图',
+    '继续改剃须刀，改用 Blender',
+    '继续改剃须刀？',
+    '继续改剃须刀，先别写入',
+    '继续，不要只读，帮我改邮件',
+    '继续改用 Forma',
     '请继续修改这份 Word 文档',
     '继续完善刚才的文档草稿',
   ])('does not carry Rhino into a stop, question or new task: %s', prompt => {

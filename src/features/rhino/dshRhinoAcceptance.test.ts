@@ -3,7 +3,10 @@ import type { ChatToolCall } from '../chat/model/chatTypes';
 import catalog from './rhinoAiToolCatalog.fixture.json';
 import failedPlan from './modeling/profile_failure_fixture.json';
 import correctedPlan from './modeling/profile_corrected_fixture.json';
-import { acceptDshRhinoVisualReview, assessDshRhinoFinal, DSH_RHINO_VISUAL_REVIEW_TOOL, getDshRhinoReceiptAdvice, guardDshRhinoTool, pendingRhinoModelRepair, type DshRhinoTurn } from './dshRhinoAcceptance';
+import { acceptDshRhinoVisualReview, assessDshRhinoFinal, buildDshRhinoProductGuidance, DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoTerminalRecoveryIssue,
+  getDshRhinoReceiptAdvice, guardDshRhinoTool, hasVerifiedRhinoScriptRepair, isSupersededRhinoReviewRejection, pendingOfficialRhinoReview, pendingRhinoModelRepair,
+  savedOfficialDraftCount, type DshRhinoTurn } from './dshRhinoAcceptance';
+import { requestsRhinoAsIsDelivery } from './rhinoRequestIntent';
 import { compareDocumentGeometrySnapshots, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { geometryFailureReceipt } from './rhinoGeometryRecovery';
 import { gh2ModelTools, GH2_VERIFY_MODEL_TOOL, GH2_MODEL_MARKER, GH2_REPAIR_OUTPUTS_TOOL } from './rhinoGh2Model';
@@ -410,7 +413,7 @@ describe('official MCP reference review', () => {
     canRefine: true, officialDocumentId: 12 });
   beforeAll(() => {
     for (const targetMode of modes) registerRhinoNativeTools(options(targetMode).conversationId,
-      [python, viewport, 'rhino_native_get_context'].map(name => ({ name, transport: 'official-mcp', targetMode, description: name,
+      [python, viewport, 'rhino_native_get_context', 'rhino_native_list_objects'].map(name => ({ name, transport: 'official-mcp', targetMode, description: name,
         inputSchema: {}, readOnly: name !== python, destructive: false })));
   });
   afterAll(() => {
@@ -430,6 +433,84 @@ describe('official MCP reference review', () => {
   const image = (props: object = {}, view = 'perspective') => call(viewport, { view }, 'completed',
     { ...native, officialMcp: true, officialTarget: target, viewportImageCount: 1, ...props });
   const modeling = { ...options('draft'), hasReferenceImage: false, fullAccess: true, userText: '调用犀牛9帮我建模一个充电宝，要有设计感一点' };
+  describe('resuming an owned draft after a missing API member', () => {
+    const scope = { ...modeling, userText: '继续修改本对话的模型，保留已有零件。', resumedRevisionId: 'original' };
+    const list = 'rhino_native_list_objects', context = 'rhino_native_get_context';
+    const failed = () => call(python, { script: 'print(obj.OptionalProperty)' }, 'error', {
+      error: "RhinoNativeMcpToolError: 'Layer' object has no attribute 'OptionalProperty'",
+      geometryVerification: { ...geometryVerification, writeFailed: true, documentWriteWasDispatched: true,
+        status: 'no_geometry_change', documentChanged: false, beforeObjectCount: 1, afterObjectCount: 1,
+        addedCount: 0, changedCount: 0, deletedCount: 0, unchangedCount: 1, unchangedDraftTarget: target },
+    });
+    const inventory = (payload: object, extra: object = {}) => ({ ...native, officialMcp: true, officialTarget: target,
+      content: JSON.stringify({payload}), ...extra });
+    const checked = (objectCount = 1) => call(context, {}, 'completed', inventory({document: {objectCount}}));
+    const page = (args: object = {}, extra: object = {}) => call(list,
+      { includeHidden: true, includeLocked: true, limit: 200, offset: 0, ...args }, 'completed',
+      inventory({objects: [{id: component}], count: 1, truncated: false}, extra));
+    const repaired = () => verified({geometryVerification: { ...geometryVerification, beforeObjectCount: 1,
+      addedCount: 0, changedCount: 1, afterObjectCount: 1 }});
+    it('uses a complete list, then requires a fresh bound count after a filtered post-edit read', () => {
+      const first = failed(), before = [first, page()];
+      expect(guard(before, edit(), scope).allow).toBe(true);
+      expect(pendingRhinoModelRepair(turn(before, scope))?.instruction).toContain('getattr');
+      expect(guard(before, call(python, JSON.parse(first.argumentsJson)), scope).allow).toBe(false);
+      const after = [...before, repaired(), page({layer: 'Housing'})];
+      expect(dshRhinoTerminalRecoveryIssue(turn(after, scope))).toBeUndefined();
+      expect(pendingRhinoModelRepair(turn(after, scope))?.nextTools).toEqual([context]);
+      expect(pendingRhinoModelRepair(turn(after, scope))?.failedCallId)
+        .not.toBe(pendingRhinoModelRepair(turn(after.slice(0, -1), scope))?.failedCallId);
+      expect(hasVerifiedRhinoScriptRepair(turn(after, scope), first.id)).toBe(false);
+      expect(guard(after, edit(), scope).allow).toBe(false);
+      expect(hasVerifiedRhinoScriptRepair(turn([...after, checked()], scope), first.id)).toBe(true);
+      expect(hasVerifiedRhinoScriptRepair(turn([...after, checked(2)], scope), first.id)).toBe(false);
+    });
+    it('funnels successive filtered pages into a single context request and disregards old-turn diagnostics', () => {
+      const old = { ...failed(), messageId: 'previous' };
+      const before = [old, failed(), page({includeLocked: false}), page({offset: 1})];
+      const step = pendingRhinoModelRepair(turn(before, scope));
+      expect(step).toMatchObject({automatic: true, nextTools: [context]});
+      expect(step?.failedCallId).not.toBe(pendingRhinoModelRepair(turn(before.slice(0, 2), scope))?.failedCallId);
+      expect(step?.failedCallId).toBe(pendingRhinoModelRepair(turn(before.slice(0, 3), scope))?.failedCallId);
+      const info = getDshRhinoReceiptAdvice(turn(before, scope), before[3]);
+      expect(info?.nextTools).toEqual([context]);
+      expect(guard(before, edit(), scope).allow).toBe(false);
+      expect(guard([...before, checked()], edit(), scope).allow).toBe(true);
+      expect(guard([...before, checked()], edit(), {...scope, fullAccess: false}).allow).toBe(false);
+      expect(guard([...before, checked()], edit(), {...scope, userText: '只检查，不要修改模型。'}).allow).toBe(false);
+    });
+    it('does not let a later context hide invalid or stale inspection evidence', () => {
+      for (const bad of [{cancelled: true}, {outcomeUnknown: true}, {officialTargetMismatch: true}, {resultOmitted: true},
+        {inspectionFailed: true}, {officialMcp: false}, {officialTarget: {...target, processToken: '638000000000000001'}},
+        {content: JSON.stringify({payload: {isError: true, truncated: true}})}]) {
+        const before = [failed(), page({layer: 'Assembly'}, bad), checked()];
+        expect(guard(before, edit(), scope).allow, JSON.stringify(bad)).toBe(false);
+      }
+      const partial = page({layer: 'Assembly'});
+      expect(guard([failed(), partial, repaired(), checked()], edit(), scope).allow).toBe(false);
+      expect(guard([failed(), checked(), checked(2)], edit(), scope).allow).toBe(false);
+    });
+  });
+  it('offers only the last verified draft after an interrupted review, never a stale, empty or unconfirmed write', () => {
+    const saved = (calls: ChatToolCall[]) => savedOfficialDraftCount(calls, modeling.conversationId, 12);
+    expect(saved([verified(), failedView()])).toBe(1);
+    const unchangedError = (count: number, pid: number) => call(python, {}, 'error', { error: 'script failed', geometryVerification: {
+      ...geometryVerification, writeFailed: true, documentWriteWasDispatched: true, unchangedDraftTarget: { ...target, pid },
+      status: 'no_geometry_change', documentChanged: false, beforeObjectCount: count, afterObjectCount: count,
+      addedCount: 0, changedCount: 0, deletedCount: 0, unchangedCount: count,
+    } });
+    expect(saved([unchangedError(1, target.pid)])).toBeUndefined();
+    expect(saved([verified(), unchangedError(1, target.pid)])).toBe(1);
+    expect(saved([verified(), unchangedError(2, target.pid)])).toBeUndefined();
+    expect(saved([verified(), unchangedError(1, 4567)])).toBeUndefined();
+    expect(saved([verified(), image(), call(DSH_RHINO_VISUAL_REVIEW_TOOL, {}, 'error', { error: 'invalid review' })])).toBe(1);
+    for (const next of [
+      image({ officialTarget: { ...target, pid: 9001 } }), failedView('RHINO_NATIVE_OUTCOME_UNCONFIRMED: timeout'),
+      call(python, {}, 'error', { error: 'unverified' }), verified({ checkpoint: { ...draft, readback: { verified: true, objectCount: 0 } } }),
+      verified({ checkpoint: { ...draft, operationId: 'older:checkpoint' } }), verified({ officialTarget: { ...target, owned: false } }),
+      verified({ geometryVerification: { ...geometryVerification, invalidCount: 1 } }),
+    ]) expect(saved([verified(), next])).toBeUndefined();
+  });
   it('retains the verified draft when only an optional viewport failed, without treating context as an image', () => {
     const failure = failedView();
     const context = call('rhino_native_get_context', {}, 'completed', { ...native, officialMcp: true, officialTarget: target });
@@ -522,6 +603,188 @@ describe('official MCP reference review', () => {
     const checked = { ...flags, referenceReview: review.referenceReview };
     expect(final([...prior, review.call], checked)).toMatchObject({ canClaimCompleted: true, nonBlockingViewportIds: [failure.id] });
     expect(final([...prior, review.call], { ...checked, userText: flags.userText + '，用透视图复核' }).canClaimCompleted).toBe(false);
+  });
+  it('requires both requested cameras after the final write and recovers a premature reference pass', () => {
+    const flags = { ...options('draft'), userText: '用 Rhino 按参考图建模一盏灯。用透视图和侧视图对照原图验收。' };
+    const first = verified(), perspective = image(), side = image({}, 'right');
+    const prior = [first, perspective];
+    const advice = getDshRhinoReceiptAdvice(turn(prior, flags), perspective);
+    expect(advice?.instruction).toContain('侧视图');
+    expect(advice?.nextTools).toContain(viewport);
+    const early = assess(prior, perspective, flags);
+    if (early.accepted) throw Error('early reference pass');
+    expect(early.reason).toContain('侧视图');
+    const rejected = call(DSH_RHINO_VISUAL_REVIEW_TOOL, {}, 'error', early.receipt);
+    expect(pendingOfficialRhinoReview(turn([...prior, rejected], flags))?.nextTools).toEqual([viewport]);
+    const ready = [...prior, rejected, side];
+    const valid = assess(ready, side, flags);
+    if (!valid.accepted) throw Error(valid.reason);
+    const completed = [...ready, valid.call];
+    const checked = { ...flags, referenceReview: valid.referenceReview };
+    expect(final(completed, checked).canClaimCompleted).toBe(true);
+    expect(final([...completed, verified(), image()], checked).canClaimCompleted).toBe(false);
+    expect(assess([first, side, verified(), perspective], perspective, flags).accepted).toBe(false);
+  });
+  it('prompts only for missing views and still permits a correction after the read-only review', () => {
+    const flags = { ...options('draft'), userText: '用 Rhino 根据参考图建模。检查正视图和俯视图。' };
+    const build = verified(), front = image({}, 'front'), top = image({}, 'top');
+    const initial = pendingOfficialRhinoReview(turn([build], flags));
+    expect(initial?.instruction).toContain('正视图');
+    const reminder = call('finish_task', {}, 'error', { kind: 'awaiting_rhino_model_repair', repairFor: initial?.failedCallId });
+    expect(pendingOfficialRhinoReview(turn([build, reminder], flags))).toBeUndefined();
+    const after = [build, reminder, front];
+    expect(getDshRhinoReceiptAdvice(turn(after, flags), front)?.nextTools).toEqual([viewport]);
+    const next = pendingOfficialRhinoReview(turn(after, flags), front.id);
+    expect(next?.nextTools).toEqual([viewport]);
+    expect(next?.instruction).toContain('俯视图');
+    expect(next?.instruction).not.toContain('正视图');
+    expect(next?.failedCallId).not.toBe(initial?.failedCallId);
+    const ready = [...after, top];
+    expect(pendingOfficialRhinoReview(turn(ready, flags), top.id)?.nextTools).toEqual([DSH_RHINO_VISUAL_REVIEW_TOOL]);
+    expect(guard(ready, edit(), flags).allow).toBe(false);
+    const review = assess(ready, top, flags, true);
+    if (!review.accepted) throw Error(review.reason);
+    expect(guard([...ready, review.call], edit(), { ...flags, referenceReview: review.referenceReview }).allow).toBe(true);
+  });
+  it('clears only resolved camera failures before asking for remaining views', () => {
+    const flags = { ...options('draft'), userText: '用 Rhino 建模。用透视图和侧视图复核。' };
+    const build = verified(), failure = failedView();
+    expect(pendingOfficialRhinoReview(turn([build, failure], flags))).toBeUndefined();
+    const resumed = [build, failure, image()];
+    expect(pendingOfficialRhinoReview(turn(resumed, flags))?.instruction).toContain('侧视图');
+    const leftFailure = call(viewport, { view: 'left' }, 'error', { error: 'invalid framing' });
+    const right = image({}, 'right');
+    const ready = [...resumed, leftFailure, right];
+    expect(pendingOfficialRhinoReview(turn(ready, flags), right.id)?.nextTools).toEqual([DSH_RHINO_VISUAL_REVIEW_TOOL]);
+    expect(pendingOfficialRhinoReview(turn(ready, { ...flags, userText: '用 Rhino 建模后请给我左视图' }))).toBeUndefined();
+  });
+  it.each([
+    '按提供的正视图和侧视图生成模型', '用 Rhino 建模，不需要看俯视图', '请展示模型，不要截图',
+    '请用 Rhino 建模，不要再给我三视图', '请用 Rhino 建模，无需输出正视图，俯视图，侧视图',
+    '只讨论如何生成三视图', '正视图，侧视图，俯视图有什么区别', '如何提供正视图，侧视图，俯视图',
+    'Build a Rhino part using the provided side view.', '建模即可\n\n[Rhino 只读上下文]\n请给我透视图',
+  ])('does not impose camera checks from a source drawing, negation or scene context (%s)', userText => {
+    const flags = { ...modeling, userText };
+    expect(final([verified()], flags).canClaimCompleted).toBe(true);
+    expect(pendingOfficialRhinoReview(turn([verified()], flags))).toBeUndefined();
+  });
+  it.each(['请提供正视图，俯视图，侧视图', '用正视图，俯视图，侧视图检查', '请给我三视图'])(
+    'requires front, top and one supported side capture without a source drawing (%s)', instruction => {
+      const flags = { ...modeling, userText: '用 Rhino 建模后' + instruction };
+      const build = verified(), front = image({}, 'front'), top = image({}, 'top');
+      const pending = pendingOfficialRhinoReview(turn([build, front, top], flags));
+      expect(pending?.nextTools).toEqual([viewport]);
+      expect(pending?.instruction).toContain('view=right 或 left');
+      expect(final([build, front, top, image()], flags).canClaimCompleted).toBe(false);
+      for (const side of ['left', 'right']) {
+        expect(final([build, front, top, image({}, side)], flags).canClaimCompleted).toBe(true);
+      }
+    },
+  );
+  it('keeps a specific side requirement and does not add negated views in comma lists', () => {
+    const flags = { ...modeling, userText: '请用 Rhino 建模后输出正视图，右视图，不要俯视图' };
+    const calls = [verified(), image({}, 'front')];
+    expect(final([...calls, image({}, 'left')], flags).canClaimCompleted).toBe(false);
+    expect(final([...calls, image({}, 'right')], flags).canClaimCompleted).toBe(true);
+  });
+  it('requires requested views without references and only counts fresh same-process image receipts', () => {
+    const flags = { ...modeling, userText: 'Build a Rhino model and show perspective and side views.' };
+    const build = verified(), perspective = image();
+    expect(final([build], flags).canClaimCompleted).toBe(false);
+    expect(pendingOfficialRhinoReview(turn([build, perspective], flags))?.nextTools).toEqual([viewport]);
+    for (const wrong of [image({}, 'top'), image({ officialTarget: { ...target, port: 10112 } }, 'right'),
+      image({ viewportImageCount: 0 }, 'left'), image({ reusedCompletedReceipt: true }, 'left'),
+      image({ content: JSON.stringify({ metadata: { viewport: { name: 'Perspective' } } }) }, 'left')]) {
+      expect(final([build, perspective, wrong], flags).canClaimCompleted).toBe(false);
+    }
+    const valid = [build, perspective, image({ content: JSON.stringify({ metadata: { viewport: { name: 'Left' } } }) }, 'active')];
+    expect(final(valid, flags).canClaimCompleted).toBe(true);
+    expect(pendingOfficialRhinoReview(turn(valid, flags))).toBeUndefined();
+    expect(final(valid, { ...flags, userText: '用 Rhino 建模然后输出右视图' }).canClaimCompleted).toBe(false);
+  });
+  it('allows the requested edit of a reopened full-access draft after context inspection but still requires final review', () => {
+    const flags = { ...options('draft'), resumedRevisionId: 'reopened', fullAccess: true,
+      userText: '继续修改 Rhino 9 独立草稿里的剃须刀，改好后再对照参考图检查' };
+    const read = call('rhino_native_get_context', {}, 'completed', {
+      ...native, officialMcp: true, officialTarget: target, content: JSON.stringify({payload: {document: {objectCount: 33}}}),
+    });
+    expect(guard([], edit(), flags).allow).toBe(false);
+    expect(guard([read], edit(), flags).allow).toBe(true);
+    expect(final([read, verified()], flags).canClaimCompleted).toBe(false);
+    expect(guard([read], edit(), { ...flags, fullAccess: false }).allow).toBe(false);
+    expect(guard([read], edit(), { ...flags, officialDocumentId: 18 }).allow).toBe(false);
+    expect(guard([read], edit(), { ...flags, ...options('live') }).allow).toBe(false);
+    expect(guard([read], edit(), { ...flags, userText: '仅核对当前模型，不要修改' }).allow).toBe(false);
+  });
+  describe('review and hand off an unchanged draft', () => {
+    const userText = '继续用 Rhino 9 官方 MCP 验收本会话的原独立草稿。上轮已加入的部件不要重复建，先用完整对象清单核对原稿（含隐藏、锁定对象），保留归档图层。'
+      + '用渲染透视图和侧视图对照原来的两张参考图检查。无需再加新造型，按当前实际状态交付可编辑、分层的 3DM，说明已完成和未通过的部分。不改动其他文档。';
+    const scope = { ...options('draft'), userText, resumedRevisionId: 'reopened', fullAccess: true };
+    const list = call('rhino_native_list_objects', {limit:200,includeHidden:true,includeLocked:true}, 'completed', {
+      ...native, officialMcp:true, officialTarget:target, content:JSON.stringify({payload:{objects:[{id:component}],count:1,truncated:false}}),
+    });
+    const blockedScript = () => {
+      const probe = call(python, {script:'print(doc.Objects.Count)'});
+      const rejection = guard([list], probe, scope);
+      if (rejection.allow) throw Error('Script should be withheld');
+      return {...probe, status:'error' as const, resultJson:JSON.stringify(rejection.receipt)};
+    };
+    it('separates file properties from requested edits and withholds arbitrary scripts', () => {
+      for (const text of [userText, '复核，按现状导出模型', '对照参考图，以当前版本交付。', 'Review and export the model as-is.'])
+        expect(requestsRhinoAsIsDelivery(text), text).toBe(true);
+      for (const text of ['先修改模型，按现状导出', '按现状交付并补齐孔位', '不按现状交付', '不要按现状交付', '只复核，导出 3DM', '按原样导出后移动支架', '按现状交付并改个颜色'])
+        expect(requestsRhinoAsIsDelivery(text), text).toBe(false);
+      const tools = [python, viewport, 'rhino_native_list_objects', DSH_RHINO_VISUAL_REVIEW_TOOL].map(name => ({function:{name}}));
+      const guidance = buildDshRhinoProductGuidance(scope, tools);
+      expect(guidance.tools).toEqual(tools.slice(1));
+      expect(guard([list], edit(), scope).allow).toBe(false);
+    });
+    it('only marks a passed, unchanged draft after the bound review and never treats an unknown operation as a denial', () => {
+      const denied = blockedScript(), front = image(), side = image({}, 'left');
+      const before = [list, denied, front, side];
+      const review = assess(before, side, scope);
+      if (!review.accepted) throw Error(review.reason);
+      const checked = {...scope, referenceReview:review.referenceReview};
+      expect(final([...before, review.call], checked)).toMatchObject({canClaimCompleted:true, reviewedExistingDraft:true,
+        reviewSummary:expect.stringContaining('外观验收通过')});
+      const unknown = {...denied, resultJson:JSON.stringify({...JSON.parse(denied.resultJson!), outcomeUnknown:true})};
+      expect(final([list, unknown, front, side, review.call], checked).canClaimCompleted).toBe(false);
+    });
+    it.each([false,true])('uses the later viewport review for a rejected script, including historical receipts (legacy=%s)', legacy => {
+      const denied = blockedScript(), front = image(), side = image({}, 'right');
+      if (legacy) denied.resultJson = JSON.stringify({kind:'dsh_rhino_guard',dispatched:false,
+        error:'当前几何版本尚未通过参考图外观验收，需要该版本的新视口图像及对应的只读评审。'});
+      const before = [list, denied, front, side];
+      const review = assess(before, side, scope, true);
+      if (!review.accepted) throw Error(review.reason);
+      expect(review.correction).toBeUndefined();
+      const calls = [...before, review.call], checked = {...scope, referenceReview:review.referenceReview};
+      expect(isSupersededRhinoReviewRejection(turn(calls, checked), denied)).toBe(true);
+      expect(guard(calls, edit(), checked).allow).toBe(false);
+      expect(pendingRhinoModelRepair(turn(calls, checked))).toBeUndefined();
+      const outcome = final(calls, checked);
+      expect(outcome).toMatchObject({canClaimCompleted:true, reviewedExistingDraft:true, reason:''});
+      expect(outcome.reviewSummary).toContain('Missing grip');
+      expect(outcome.reviewSummary).toContain('外观验收未通过');
+      expect(outcome.reviewSummary).not.toMatch(/需要该版本的新视口|已导出|已交付/);
+      for (const invalid of [before, [denied, side, review.call], [front, side, denied, review.call],
+        [list, denied, front, verified(), side, review.call],
+        [list, denied, image({officialTarget:{...target,pid:9999}}), side, review.call],
+        [{...denied, resultJson: JSON.stringify({...JSON.parse(denied.resultJson!), dispatched:true})}, front, side, review.call]]) {
+        expect(final(invalid, checked).canClaimCompleted).toBe(false);
+      }
+      expect(final(calls, {...checked, resumedRevisionId:'other'}).canClaimCompleted).toBe(false);
+    });
+    it('does not pass an unfinished modeling request or ask for another capture after a valid review', () => {
+      const view = image(), flags = {...options('draft'),userText:'修改模型以后对照参考图验收'};
+      const before = [verified(), view];
+      const review = assess(before, view, flags, true);
+      if (!review.accepted) throw Error(review.reason);
+      const outcome = final([...before,review.call], {...flags, referenceReview:review.referenceReview});
+      expect(outcome.canClaimCompleted).toBe(false);
+      expect(outcome.reason).toContain('Missing grip');
+      expect(outcome.reason).not.toContain('需要该版本的新视口');
+    });
   });
   it.each(modes)('reviews the actual bound document after reopening %s', mode => {
     const flags = { ...options(mode), resumedRevisionId: 'reopened' };
@@ -673,6 +936,57 @@ describe.each(['draft', 'live'] as const)('recovering an official %s reference r
     name, transport: 'official-mcp', targetMode: mode, description: name, inputSchema: {}, readOnly: name === viewport, destructive: false,
   }))));
   afterAll(() => registerRhinoNativeTools(flags.conversationId, []));
+
+  function submitReview(calls: ChatToolCall[], args: object, options: Partial<DshRhinoTurn> = {}) {
+    const request = call(DSH_RHINO_VISUAL_REVIEW_TOOL, args);
+    return acceptDshRhinoVisualReview(turn([...calls, request], { ...flags, fullAccess: true, canRefine: true, ...options }), request, {
+      round: 3, roundCallIds: [request.id],
+      delivery: { conversationId: flags.conversationId, messageId, providerRound: 3, viewportRound: 2,
+        viewportCallId: calls[calls.length - 1].id, referenceImagesDelivered: true, viewportImagesDelivered: 1 },
+    });
+  }
+
+  it('keeps the shaver revision editable after a contradictory pass and requires another verified write and review', () => {
+    const original = build(), first = capture();
+    const issues = ['已核实 33 个闭合实体', '面板侧面不贴合手柄', '防滑纹理偏疏'];
+    const args = { status: 'complete', issues };
+    const review = submitReview([original, first], args);
+    if (!review.accepted) throw Error(review.reason);
+    expect(JSON.parse(review.call.argumentsJson)).toEqual(args);
+    expect(JSON.parse(review.call.resultJson!)).toMatchObject({
+      status: 'needs_improvement', issues, reviewedWriteId: original.id, correctionPlan: expect.stringContaining('局部修改'),
+    });
+    expect(review.correction).toContain('面板侧面不贴合手柄');
+    const before = [original, first, review.call];
+    const active = { ...flags, fullAccess: true, canRefine: true, referenceReview: review.referenceReview };
+    expect(final(before, active)).toMatchObject({ canClaimCompleted: false, reason: expect.stringContaining('防滑纹理偏疏') });
+    expect(guard(before, call(python, { script: 'fit_panel()' }), active).allow).toBe(true);
+    const pass = { status: 'complete', issues: [] };
+    expect(submitReview([...before, capture()], pass, active).accepted).toBe(false);
+    const fixed = { ...build(), argumentsJson: JSON.stringify({ script: 'fit_panel()' }) };
+    expect(final([...before, fixed], active).canClaimCompleted).toBe(false);
+    const after = [...before, fixed, capture()];
+    const checked = submitReview(after, pass, active);
+    if (!checked.accepted) throw Error(checked.reason);
+    expect(final([...after, checked.call], { ...active, referenceReview: checked.referenceReview }).canClaimCompleted).toBe(true);
+  });
+
+  it('preserves concrete correction plans and does not invent a pass, clear blockers or broaden review-only requests', () => {
+    const calls = [build(), capture()];
+    const conflict = { status: 'complete', issues: ['防滑纹间距偏宽'] };
+    const correctionPlan = '沿握把侧壁加密纹理';
+    const review = submitReview(calls, { ...conflict, correctionPlan });
+    if (!review.accepted) throw Error(review.reason);
+    expect(JSON.parse(review.call.resultJson!)).toMatchObject({ status: 'needs_improvement', correctionPlan });
+    for (const options of [{ fullAccess: false }, { canRefine: false }, { userText: '仅复核当前模型，不要修改' }]) {
+      expect(submitReview(calls, conflict, options)).toMatchObject({ accepted: false, reason: expect.stringContaining('重新取景') });
+    }
+    for (const malformed of [{ ...conflict, blockedReason: '缺少背面照片' }, { ...conflict, issues: ['x'.repeat(501)] },
+      { ...conflict, correctionPlan: 2 }, { ...conflict, issues: [], correctionPlan }, { ...conflict, status: 'unknown' }]) {
+      expect(submitReview(calls, malformed).accepted).toBe(false);
+    }
+    expect(() => bindRhinoVisualFidelityAssessment(conflict, 'stale')).toThrow('cannot pass');
+  });
 
   function sequenceWithRetry(kind: 'format' | 'batch' | 'delivery') {
     const write = build(), first = capture(), next = capture();

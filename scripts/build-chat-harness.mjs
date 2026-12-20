@@ -126,6 +126,11 @@ async function buildHost() {
     },
   });
   // Validate the packaged client graph, including service dependencies not caught by imports.
+  // Exercise the file reader after trimming CAD packages, with the shipped Node executable.
+  execFileSync(join(runtime, 'node.exe'), ['--test', join(root, 'scripts/tests/runtime-artifact.check.mjs')], {
+    env: { ...process.env, DRAWER_DSH_TURN_RUNTIME: runtime },
+    cwd: runtime, stdio: 'inherit', windowsHide: true,
+  });
   execFileSync(join(runtime, 'node.exe'), ['--test', join(root, 'scripts/tests/plugin-client-graph.check.mjs')], {
     env: { ...process.env, DRAWER_TEST_PLUGIN_HOST: join(runtime, 'capabilities.mjs') },
     cwd: runtime, stdio: 'inherit', windowsHide: true,

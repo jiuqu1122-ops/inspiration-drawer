@@ -56,6 +56,20 @@ using (var crossStream = new MemoryStream(RenderReviewSheet(crossing))) using (v
 using (var flatStream = new MemoryStream(RenderReviewSheet([new(new(0,0,0),new(10,0,0),new(0,8,0),red,1)])))
 using (var flat = new Bitmap(flatStream))
     Check(Pixels(flat, 0).Bounds is { Width: >500, Height: 1 } && Pixels(flat, 2).Bounds is { Width: >500, Height: 1 }, "edge-on planar part remains visible");
+using (var renderStream = new MemoryStream(RenderModel([new(new(0,0,10),new(10,0,0),new(0,0,0),red,1,blue,red)])))
+using (var render = new Bitmap(renderStream))
+{
+    Check(render.Width == 1024 && render.Height == 860, "single anti-aliased model render, no engineering sheet");
+    var gradient = new HashSet<int>();
+    for (var x = 0; x < render.Width; x++)
+    {
+        var pixel = render.GetPixel(x, render.Height * 2 / 3);
+        if (pixel.R < 225 && pixel.B < 225) gradient.Add(pixel.ToArgb());
+    }
+    Check(gradient.Count > 50, "interpolate lighting across a triangle even when its vertices are reordered");
+}
+try { RenderModel([]); throw new Exception("empty scene accepted as rendered preview"); }
+catch (InvalidOperationException) { }
 if (args.Length == 1) File.WriteAllBytes(args[0], png);
 Console.WriteLine($"Raster PASS: 4 independently fitted views, complementary visibility, small far-origin geometry, depth crossing, edge-on surface; {png.Length} PNG bytes.");
 

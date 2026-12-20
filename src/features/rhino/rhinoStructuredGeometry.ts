@@ -25,7 +25,7 @@ const part = z.strictObject({
   sections: z.array(profile).min(2).max(12).optional().describe('Loft: corresponding planar rings with matching start point and winding.'),
   profileCurve: z.enum(['polyline', 'smooth']).optional().describe('Smooth uses periodic cubic interpolation, 4+ distinct points per section.'),
   roundedRectangleSections: z.array(z.strictObject({ center: xyz, width: length, depth: length, radius: length }))
-    .min(2).max(12).optional().describe('Loft alternative: XY rounded rectangles ordered by Z, width/depth > 2*radius.'),
+    .min(2).max(12).optional().describe('Loft alternative: XY rounded rectangles ordered by Z, min(width, depth) > 2*radius + 0.01 mm on every section.'),
   ids: z.array(label).min(2).max(16).optional().describe('Batch union or difference consumes earlier part names, never document IDs. Difference = body minus remaining cutters.'),
 });
 const plan = part.extend({
@@ -51,8 +51,16 @@ const fields: Record<Part['operation'], string[]> = {
 const distance = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const toleranceMm = 0.01;
 
-function validatePart(p: Part, index: number, available: Set<string>) {
-  const fail = (detail: string): never => { throw new Error(`parts[${index}] ${p.operation} · ${detail}`); };
+// Give the caller one bounded list to fix before dispatch. A single invalid
+// dimension must not hide errors in the remaining sections or other parts.
+function inputError(issues: string[]): Error {
+  const limit = 16;
+  return new Error(issues.slice(0, limit).map(issue => issue.slice(0, 240)).join('\n') +
+    (issues.length > limit ? `\n另有 ${issues.length - limit} 处问题，请一并检查同类参数。` : ''));
+}
+
+function validatePart(p: Part, index: number, available: Set<string>, issues: string[]) {
+  const fail = (detail: string) => { issues.push(`parts[${index}] ${p.operation} · ${detail}`); };
   const allowed = fields[p.operation];
   for (const key of Object.keys(p)) {
     if (!['operation', 'name', 'layer', 'color', ...allowed].includes(key)) fail(`不支持参数 ${key}`);
@@ -69,7 +77,10 @@ function validatePart(p: Part, index: number, available: Set<string>) {
   if (p.roundedRectangleSections) {
     let direction = 0;
     p.roundedRectangleSections.forEach(({ center, width, depth, radius }, i, rings) => {
-      if (Math.min(width, depth) - 2 * radius <= toleranceMm) fail(`第 ${i + 1} 个截面圆角过大`);
+      if (Math.min(width, depth) - 2 * radius <= toleranceMm) {
+        fail(`第 ${i + 1} 个截面圆角过大（宽 ${width}，深 ${depth}，半径 ${radius} mm）。` +
+          `每个截面均需满足 2 × radius < min(width, depth) − ${toleranceMm} mm，请减小半径或调整截面尺寸。`);
+      }
       if (!i) return;
       const dz = center[2] - rings[i - 1].center[2];
       if (Math.abs(dz) <= toleranceMm || (direction && Math.sign(dz) !== direction)) fail('圆角截面 Z 值须严格递增或递减，间距大于 0.01 mm');
@@ -92,22 +103,23 @@ function validatePart(p: Part, index: number, available: Set<string>) {
 export function buildStructuredRhinoScript(input: unknown): string {
   const result = plan.safeParse(input);
   if (!result.success) {
-    const issue = result.error.issues[0];
-    throw new Error(`Rhino 参数错误 ${issue.path.join('.')} · ${issue.message}`);
+    throw inputError(result.error.issues.map(issue => `Rhino 参数错误 ${issue.path.join('.')} · ${issue.message}`));
   }
   const { operation, parts, ...parameters } = result.data;
   if (operation === 'batch' ? !parts || Object.keys(parameters).length : !!parts) {
     throw new Error('批量建模请仅提供 operation=batch 和 parts 数组，单个零件请省略 parts');
   }
   const steps: Part[] = operation === 'batch' ? parts! : [{ operation, ...parameters }];
+  const issues: string[] = [];
   const names = new Set<string>(), available = new Set<string>();
   steps.forEach((step, index) => {
-    validatePart(step, index, available);
+    validatePart(step, index, available, issues);
     const name = step.name ?? step.operation;
-    if (names.has(name.toLowerCase())) throw new Error(`零件名重复「${name}」`);
+    if (names.has(name.toLowerCase())) issues.push(`parts[${index}] 零件名重复「${name}」`);
     names.add(name.toLowerCase());
     available.add(name);
   });
+  if (issues.length) throw inputError(issues);
   const data = JSON.stringify(steps);
   if (new TextEncoder().encode(data).length > 48 * 1024) throw new Error('单批参数过大，请拆成多个独立批次');
   // Escape the JSON string again as one Python string literal. Never splice

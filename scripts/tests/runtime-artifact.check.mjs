@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 const runtime = process.env.DRAWER_DSH_TURN_RUNTIME;
 const helper = runtime ? join(runtime, 'verify-artifact.mjs') : fileURLToPath(new URL('../../src-tauri/harness-host/verify-artifact.mjs', import.meta.url));
 const require = createRequire(pathToFileURL(helper));
-const rhino3dm = (await import(pathToFileURL(require.resolve('rhino3dm')).href)).default;
+const rhino3dm = (await import(pathToFileURL(require.resolve('rhino3dm/rhino3dm.min.js')).href)).default;
 
 async function probe(request) {
   const child = spawn(process.execPath, [helper], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

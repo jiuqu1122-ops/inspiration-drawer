@@ -37,6 +37,20 @@ const forma = {
 };
 
 describe('model deliveries in completed replies', () => {
+  it('names the available files and media in an older interrupted reply without promoting previews or rejected outputs', () => {
+    const deck = receipt('create_file', { files: [{ name: '提案.pdf', path: 'C:/fixture/提案.pdf', format: 'pdf' }] });
+    const failed = { ...receipt('create_svg', { files: [{ name: '错误.svg', path: 'C:/bad.svg' }] }), status: 'error' as const };
+    const image = receipt('generate_image', { media: [{ type: 'image', path: 'C:/out/cover.png' }] });
+    const video = receipt('generate_video', { media: [{ type: 'video', path: 'C:/out/demo.mp4' }] });
+    const inspection = receipt('blender_review_render', { media: [check] });
+    const result: Message = { id: 'reply', conversationId: 'chat', createdAt: 1, role: 'assistant', status: 'error',
+      content: '未交付配音文件，语音合成失败。', attachments: [], toolCalls: [deck, failed, image, video, inspection] };
+    const body = renderToStaticMarkup(<ChatMessage message={result} />).split('class="chat-generated-media"')[0];
+    expect(body).toContain('已保留附件 「提案.pdf」、1 张图片、1 个视频');
+    expect(body).toContain(result.content);
+    expect(body).not.toMatch(/check\.png|错误\.svg|全部完成/);
+  });
+
   it.each([
     'read_image', 'view_image', 'inspect_cad', 'read_media', 'rhino_review_viewport',
     'rhino_native_get_viewport_image', 'blender_review_render',

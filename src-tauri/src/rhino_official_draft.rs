@@ -174,6 +174,10 @@ mod host {
         _lock: File,
         _directories: Vec<File>,
     }
+    enum JournalFact<'a> {
+        Dispatch(&'a Value),
+        PublishedDraft(Value),
+    }
     impl Store {
         fn open(directory: PathBuf) -> Result<Self, String> {
             let directories = paths::lock_revision_parent(&directory, true)?;
@@ -224,7 +228,7 @@ mod host {
             &mut self,
             scope: &Scope,
             operation: Option<(&str, &str, Option<&Value>)>,
-            call: Option<&Value>,
+            fact: Option<JournalFact<'_>>,
         ) -> Result<(), String> {
             let text = serde_json::to_string(scope).map_err(|e| e.to_string())?;
             let tx = self.db.transaction().map_err(|e| e.to_string())?;
@@ -257,16 +261,22 @@ mod host {
                 tx.execute("INSERT INTO operations(id,digest,receipt) VALUES(?1,?2,?3)
                     ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt WHERE operations.digest=excluded.digest", params![id,digest,receipt]).map_err(|e| e.to_string())?;
                 let mut event = json!({"digest":digest,"receiptSha256":receipt.as_ref().map(hash),"outcome":receipt.as_ref().and_then(|text|serde_json::from_str::<Value>(text).ok()).map(|receipt|receipt["outcome"].clone()).unwrap_or(json!("pending"))});
-                // A terminal MCP envelope does not identify the invoked tool. Keep that
-                // fact in the native dispatch transaction, without storing any script.
-                if let Some(call) = call.filter(|c| c["action"] == "call" && c["operationId"] == id) {
-                    event["tool"] = call["name"].clone();
-                    if call["name"] == "run_python" {
-                        event["repair"] = json!(call.get("repair").is_some() || call.get("emptyRetry").is_some());
-                        if let Some(script) = call["args"]["script"].as_str() {
-                            event["scriptHash"] = json!(hash(script.trim()));
+                match fact {
+                    // The operation receipt becomes the public file. Keep the private working
+                    // file proof bound to that delivery's digest and bytes in the same commit.
+                    Some(JournalFact::PublishedDraft(checkpoint)) => event["draftExport"] = checkpoint,
+                    // A terminal MCP envelope does not identify the invoked tool. Keep that
+                    // fact in the native dispatch transaction, without storing any script.
+                    Some(JournalFact::Dispatch(call)) if call["action"] == "call" && call["operationId"] == id => {
+                        event["tool"] = call["name"].clone();
+                        if call["name"] == "run_python" {
+                            event["repair"] = json!(call.get("repair").is_some() || call.get("emptyRetry").is_some());
+                            if let Some(script) = call["args"]["script"].as_str() {
+                                event["scriptHash"] = json!(hash(script.trim()));
+                            }
                         }
                     }
+                    _ => {}
                 }
                 tx.execute(
                     "INSERT INTO events(operation_id,value) VALUES(?1,?2)",
@@ -531,6 +541,7 @@ mod host {
             || object.keys().any(|key| match key.as_str() {
                 "slot" | "slotId" | "slot_id" | "pid" | "port" | "documentId" | "processToken"
                 | "routerPath" | "home" | "workingDirectory" | "originSpawn" | "recoverEmptyDraft"
+                | "savedModelDraft" | "savedEmptyDraft"
                 | "repair" | "repairOf" | "emptyRetry" | "emptyRetryOf" => true,
                 "target" => !camera,
                 "path" | "filePath" | "savePath" | "outputPath" => camera,
@@ -600,12 +611,15 @@ mod host {
             json!({"tools":available,"disabledTools":disabled,"requiresFullPermission":permission!=HarnessPermission::Full && !disabled.is_empty()}),
         )
     }
-    fn request_budget(action: &str) -> Duration {
+    fn request_budget(request: &Value) -> Duration {
         // The router allows 600s per modeling tool. Native also waits for the
         // surrounding identity, geometry and checkpoint checks. Leave headroom
         // before the 15-minute chat tool deadline. Stop uses a separate signal.
-        match action {
+        match request["action"].as_str().unwrap_or_default() {
             "call" | "checkpoint" | "exportModel" => Duration::from_secs(13 * 60),
+            // A cold model bind computes a full geometry snapshot between two
+            // identity checks. Ordinary binds only need the short probe budget.
+            "bindTarget" if request["savedModelDraft"].is_object() => Duration::from_secs(13 * 60),
             // Rhino startup itself may use 120s before slot stabilization.
             "spawnDraft" => Duration::from_secs(3 * 60),
             _ => Duration::from_secs(125),
@@ -620,7 +634,7 @@ mod host {
         request["operation"] = json!("rhino_native_mcp");
         request["sessionKey"] = json!(&scope.session_key);
         request["conversationId"] = json!(&scope.conversation_id);
-        let budget = request_budget(request["action"].as_str().unwrap_or_default());
+        let budget = request_budget(&request);
         trusted_rhino_feature_request(
             app,
             runtime,
@@ -679,7 +693,7 @@ mod host {
         scope.pending = Some(
             json!({"operationId":id,"action":request["action"],"name":request["name"],"digest":digest}),
         );
-        store.save_event(scope, Some((id, digest, None)), Some(&request))?;
+        store.save_event(scope, Some((id, digest, None)), Some(JournalFact::Dispatch(&request)))?;
         if let Some(lease) = target_lease.as_mut() {
             lease.begin(scope)?;
         }
@@ -995,7 +1009,7 @@ mod host {
         }
     }
 
-    fn verify_checkpoint(directory: &Path, reply: &Value) -> Result<File, String> {
+    fn checkpoint_file<'a>(directory: &Path, reply: &'a Value) -> Result<(PathBuf, &'a Value), String> {
         if reply["readback"]["verified"] != true {
             return Err("Rhino 保存缺少实际 3DM 重读证据".into());
         }
@@ -1009,16 +1023,30 @@ mod host {
         {
             return Err("Rhino 保存路径不是本会话工作件".into());
         }
-        let _directories =
-            paths::lock_directories(expected.parent().ok_or("工作件路径无效")?, false)?;
-        let mut input = paths::open_result_file(&expected)?;
+        Ok((expected, &files[0]))
+    }
+    fn model_signature(input: &mut File) -> Result<(u64, String), String> {
         let length = input.metadata().map_err(|e| e.to_string())?.len();
-        if length == 0 || length > MAX_MODEL_BYTES || files[0]["size"].as_u64() != Some(length) {
+        if length == 0 || length > MAX_MODEL_BYTES {
             return Err("Rhino 保存文件大小无效".into());
         }
         let mut digest = Sha256::new();
-        std::io::copy(&mut input, &mut digest).map_err(|e| e.to_string())?;
-        if files[0]["id"].as_str() != Some(format!("{:x}", digest.finalize()).as_str()) {
+        input.rewind().map_err(|e| e.to_string())?;
+        if std::io::copy(input, &mut digest).map_err(|e| e.to_string())? != length {
+            return Err("Rhino 保存文件读取不完整".into());
+        }
+        Ok((length, format!("{:x}", digest.finalize())))
+    }
+    fn verify_checkpoint(directory: &Path, reply: &Value) -> Result<File, String> {
+        let (expected, file) = checkpoint_file(directory, reply)?;
+        let _directories =
+            paths::lock_directories(expected.parent().ok_or("工作件路径无效")?, false)?;
+        let mut input = paths::open_result_file(&expected)?;
+        let (length, digest) = model_signature(&mut input)?;
+        if file["size"].as_u64() != Some(length) {
+            return Err("Rhino 保存文件大小无效".into());
+        }
+        if file["id"].as_str() != Some(digest.as_str()) {
             return Err("Rhino 保存文件 SHA256 不匹配".into());
         }
         Ok(input)
@@ -1026,11 +1054,18 @@ mod host {
     // The launch port may have changed during bootstrap. Match the final
     // granted endpoint in both journals and the original spawn receipt.
     fn settled_draft(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
+        if scope.pending.is_some() || lease.store.load().ok()??.pending.is_some() {
+            return None;
+        }
+        draft_origin(scope, store, lease)
+    }
+
+    fn draft_origin(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
         let target = scope.target.as_ref()?;
         let owner = lease.store.load().ok()??;
         let birth = scope.origin_spawn.as_ref()?;
-        if scope.mode != "draft" || !scope.has_checkpoint || scope.closed || scope.pending.is_some()
-            || owner.pending.is_some() || owner.closed || owner.version != scope.version
+        if scope.mode != "draft" || !scope.has_checkpoint || scope.closed
+            || owner.closed || owner.version != scope.version
             || owner.session_key != scope.session_key || owner.account_id != scope.account_id
             || owner.conversation_id != scope.conversation_id || owner.workspace_id != scope.workspace_id
             || owner.mode != scope.mode || owner.major != scope.major || owner.target != scope.target
@@ -1051,20 +1086,217 @@ mod host {
         Some(spawn)
     }
 
-    // A restarted router has no in-memory binding. Re-establish only a settled,
-    // empty draft on its original granted endpoint.
+    mod inventory_recovery {
+        include!("rhino_draft_inventory.rs");
+    }
+
+    fn latest_draft_checkpoint(store: &Store) -> Option<(String, Value)> {
+        // Ignore subsequent reads, never step over a later write/checkpoint.
+        let (id, digest, raw): (String,String,String) = store.db.query_row(
+            "SELECT id,digest,receipt FROM operations WHERE receipt IS NULL OR json_type(receipt,'$.checkpoint') IS NOT NULL
+             OR json_type(receipt,'$.files') IS NOT NULL OR json_type(receipt,'$.beforeSnapshot') IS NOT NULL
+             OR id GLOB 'export-*'
+             ORDER BY rowid DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).ok()?;
+        let mut saved: Value = serde_json::from_str(&raw).ok()?;
+        if id.starts_with("export-") {
+            // A failed local copy keeps the native checkpoint in operations. After
+            // publication recover it only from the matching final journal event.
+            let text: String = store.db.query_row(
+                "SELECT value FROM events WHERE operation_id=?1 ORDER BY seq DESC LIMIT 1",
+                [&id], |row| row.get(0)).ok()?;
+            let mut event: Value = serde_json::from_str(&text).ok()?;
+            if event["digest"] != digest || event["receiptSha256"] != hash(&raw)
+                || hash(serde_json::to_vec(&saved["target"]).ok()?) != digest {
+                return None;
+            }
+            if saved["source"] == "rhino" {
+                // Older deliveries replaced the native receipt entirely. Keep
+                // this distinct from either kind of confirmed checkpoint.
+                if event.get("draftExport").is_none() {
+                    return Some((id, saved));
+                }
+                let proof = event.get_mut("draftExport")?.take();
+                if proof["target"] != saved["target"] || saved["documentId"] != 0
+                    || proof["readback"] != saved["readback"] {
+                    return None;
+                }
+                saved = proof;
+            } else if event["outcome"] != "completed" || event.get("draftExport").is_some() {
+                return None;
+            }
+        }
+        Some((id, saved))
+    }
+
+    // A legacy export left the SHA-256 of its complete native receipt in the
+    // journal. The fixed checkpoint program emits the same payload for the
+    // same document except for the new file's hash and size. Reconstruct that
+    // receipt in memory only. Even one other differing byte rules out recovery.
+    fn legacy_export_matches(
+        prior: &Value, raw_readback: &str, operation: &str, session: &str,
+        file_hash: &str, size: u64, expected: &Value,
+    ) -> Option<()> {
+        let mut proof = prior.clone();
+        let old_hash = prior["files"][0]["id"].as_str()?;
+        let old_size = prior["files"][0]["size"].as_u64()?;
+        let text = prior["result"]["content"][0]["text"].as_str()?;
+        if old_hash.len() != 64 || !old_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !text.contains("DRAWER_RHINO_CHECKPOINT_V1 ") || !text.contains(old_hash)
+            || !raw_readback.starts_with('{') || raw_readback.len() > MAX_RECEIPT {
+            return None;
+        }
+        proof["operationId"] = json!(operation);
+        proof["sessionKey"] = json!(session);
+        proof["files"][0]["id"] = json!(file_hash);
+        proof["files"][0]["size"] = json!(size);
+        proof["result"]["content"][0]["text"] = json!(text.replacen(old_hash, file_hash, 1)
+            .replacen(&format!(": {old_size}}}]"), &format!(": {size}}}]"), 1));
+        // Preserve the stored decimal spelling of areas, volumes and bounds
+        // across JSON readers. No rounding or tolerance in the digest check.
+        proof["readback"] = Value::Null;
+        let body = serde_json::to_string(&proof).ok()?.replacen(
+            "\"readback\":null", &format!("\"readback\":{raw_readback}"), 1);
+        (expected.as_str()? == hash(body)).then_some(())
+    }
+
+    fn legacy_model_export(
+        directory: &Path, scope: &Scope, store: &Store, id: &str, delivery: &Value,
+    ) -> Option<(String, Value, File)> {
+        let target = scope.target.as_ref()?;
+        if delivery["target"] != *target || delivery["documentId"] != 0 || delivery["source"] != "rhino"
+            || delivery["files"].as_array()?.len() != 1 || delivery["files"][0]["format"] != "3dm"
+            || delivery["readback"]["verified"] != true || delivery["readback"]["objectCount"].as_u64()? == 0 {
+            return None;
+        }
+        let digest = hash(serde_json::to_vec(target).ok()?);
+        let mut events = store.db.prepare(
+            "SELECT value FROM events WHERE operation_id=?1 ORDER BY seq LIMIT 4").ok()?;
+        let history = events.query_map([id], |row| row.get::<_, String>(0)).ok()?
+            .map(|row| serde_json::from_str::<Value>(&row.ok()?).ok()).collect::<Option<Vec<_>>>()?;
+        if history.len() != 3 || history.iter().any(|event| event["digest"] != digest)
+            || history[0]["outcome"] != "pending" || !history[0]["receiptSha256"].is_null()
+            || history[1]["outcome"] != "completed" || history[2].get("outcome") != Some(&Value::Null) {
+            return None;
+        }
+        // Walk back through confirmed observations only. Never cross another
+        // export, attempted write, unknown result, missing event or new target.
+        let mut stmt = store.db.prepare(
+            "SELECT o.id,o.digest,o.receipt,json_extract(o.receipt,'$.checkpoint.readback'),
+             (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq LIMIT 1),
+             (SELECT value FROM events WHERE operation_id=o.id ORDER BY seq DESC LIMIT 1)
+             FROM operations o WHERE o.rowid < (SELECT rowid FROM operations WHERE id=?1)
+             ORDER BY o.rowid DESC").ok()?;
+        let mut rows = stmt.query([id]).ok()?;
+        while let Some(row) = rows.next().ok()? {
+            let key: String = row.get(0).ok()?;
+            let digest: String = row.get(1).ok()?;
+            let raw: String = row.get(2).ok()?;
+            let first: Value = serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?;
+            let last: Value = serde_json::from_str(&row.get::<_, String>(5).ok()?).ok()?;
+            let prior: Value = serde_json::from_str(&raw).ok()?;
+            if !key.starts_with("call-") || first["outcome"] != "pending" || first["digest"] != digest
+                || last["outcome"] != "completed" || last["digest"] != digest || last["receiptSha256"] != hash(&raw)
+                || prior["target"] != *target || prior["operationId"] != key || prior["sessionKey"] != scope.session_key
+                || prior["mode"] != "draft" || prior["outcome"] != "completed" || !prior["error"].is_null()
+                || prior["inspectionFailed"] == true || prior["writeBlocked"] == true || prior["resultOmitted"] == true {
+                return None;
+            }
+            if geometry_read(first["tool"].as_str()?) {
+                if prior.get("checkpoint").is_some() || prior.get("files").is_some()
+                    || prior.get("beforeSnapshot").is_some() || prior.get("afterSnapshot").is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let cp = &prior["checkpoint"];
+            let path = directory.join("workpiece/working.3dm");
+            if cp["files"].as_array()?.len() != 1 || cp["files"][0]["format"] != "3dm"
+                || Path::new(cp["files"][0]["path"].as_str()?) != path || cp["readback"] != delivery["readback"] {
+                return None;
+            }
+            let mut input = paths::open_result_file(&path).ok()?;
+            let size = input.metadata().ok()?.len();
+            if size == 0 || size > MAX_MODEL_BYTES || delivery["files"][0]["size"] != size {
+                return None;
+            }
+            let mut sha = Sha256::new();
+            if std::io::copy(&mut input, &mut sha).ok()? != size { return None; }
+            legacy_export_matches(cp, &row.get::<_, String>(3).ok()?, id, &scope.session_key,
+                &format!("{:x}", sha.finalize()), size, &history[1]["receiptSha256"])?;
+            return Some((key, prior, input));
+        }
+        None
+    }
+
+    // Reconnecting is not a write retry. Use the latest settled POST-state,
+    // regardless of whether that script created geometry or just inspected it.
+    // Hold the verified 3DM open while the router independently probes Rhino.
+    fn saved_model_binding(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease)
+        -> Option<(Value, File)>
+    {
+        let spawn = settled_draft(scope, store, lease)?;
+        let target = &spawn["target"];
+        let (id, saved) = latest_draft_checkpoint(store)?;
+        let (id, saved, file) = if id.starts_with("export-") && saved["source"] == "rhino" {
+            legacy_model_export(directory, scope, store, &id, &saved)?
+        } else {
+            let file = verify_checkpoint(directory, &saved).ok()?;
+            (id, saved, file)
+        };
+        // Explicit exports are checkpoints themselves. Only tool calls have a
+        // nested checkpoint and a separate toolOutcome.
+        let export = id.starts_with("export-");
+        let cp = if export { &saved } else { &saved["checkpoint"] };
+        let source = &cp["sourceState"];
+        let snapshot = &saved["afterSnapshot"];
+        let read = &saved["readback"];
+        let objects = snapshot["objects"].as_array()?;
+        let inventory = read["objects"].as_array()?;
+        if saved["operationId"] != id
+            || export && (saved["sessionKey"] != scope.session_key || saved.get("checkpoint").is_some()
+                || saved.get("toolOutcome").is_some() && saved["toolOutcome"] != "completed")
+            || !export && (saved["toolOutcome"] != "completed" || cp["operationId"] != format!("{id}:checkpoint"))
+            || [&saved, cp].iter().any(|r| r["outcome"] != "completed" || r["mode"] != "draft" || r["target"] != *target
+                || !r["error"].is_null() || r["checkpointFailed"] == true || r["writeBlocked"] == true
+                || r["inspectionFailed"] == true || r["reusedCompletedReceipt"] == true || r["resultOmitted"] == true
+                || r["cancelled"] == true || r["outcomeUnknown"] == true)
+            || source["pid"] != target["pid"] || source["processToken"] != target["processToken"]
+            || source["documentId"] != target["documentId"] || source["pathPreserved"] != true
+            || source["pathBefore"] != "" || source["pathAfter"] != "" || source["modifiedPreserved"] != true
+            || !source["modifiedBefore"].is_boolean() || source["modifiedAfter"] != source["modifiedBefore"]
+            || cp["files"] != saved["files"] || cp["readback"] != *read || read["verified"] != true
+            || snapshot["documentId"] != target["documentId"] || snapshot["version"] != 1
+            || snapshot["readOnly"] != true || snapshot["documentChanged"] != false
+            || !valid_id(snapshot["units"].as_str()?) || snapshot["units"] != read["units"] || snapshot["tolerance"].as_f64()? <= 0.0
+            || objects.is_empty() || objects.len() != inventory.len() || read["objectCount"] != objects.len()
+            || snapshot["objectCount"] != objects.len()
+        {
+            return None;
+        }
+        let mut by_id = std::collections::HashMap::new();
+        for item in inventory {
+            if item["valid"] != true || by_id.insert(item["id"].as_str()?, item).is_some() { return None; }
+        }
+        for entity in objects {
+            let key = entity["id"].as_str()?;
+            let item = by_id.remove(key)?;
+            if key.is_empty() || entity["valid"] != true || entity["fingerprint"].as_str()?.is_empty()
+                || entity["name"] != item["name"] || entity["geometryType"].as_str()?.strip_prefix("Rhino.Geometry.")? != item["type"].as_str()?
+            {
+                return None;
+            }
+        }
+        Some((json!({"action":"bindTarget","target":target,"originSpawn":spawn["birthProof"],
+            "savedModelDraft":{"target":target,"snapshot":snapshot,"documentModified":source["modifiedAfter"]}}), file))
+    }
+
     fn saved_empty_binding(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease)
         -> Option<(Value, File)>
     {
         let spawn = settled_draft(scope, store, lease)?;
         let target = scope.target.as_ref()?;
         let birth = scope.origin_spawn.as_ref()?;
-        // Ignore subsequent reads, never step over a later write/checkpoint.
-        let (id, raw): (String,String) = store.db.query_row(
-            "SELECT id,receipt FROM operations WHERE receipt IS NULL OR json_type(receipt,'$.checkpoint') IS NOT NULL
-             OR json_type(receipt,'$.files') IS NOT NULL OR json_type(receipt,'$.beforeSnapshot') IS NOT NULL
-             ORDER BY rowid DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).ok()?;
-        let saved: Value = serde_json::from_str(&raw).ok()?;
+        let (id, saved) = latest_draft_checkpoint(store)?;
         let cp = &saved["checkpoint"];
         let source = &cp["sourceState"];
         let snapshot = &saved["beforeSnapshot"];
@@ -1369,9 +1601,16 @@ mod host {
         };
         scope.has_checkpoint = true;
         scope.pending = None;
-        // On copy failure keep the exact transport receipt already committed
-        // by mutation(). Only a published artifact replaces it.
-        store.save(scope, delivery.as_ref().ok().map(|value| (id, digest, Some(value))))?;
+        // Copy failure leaves the original working-file receipt intact. On
+        // success never substitute the public path/id for working.3dm.
+        let proof = if delivery.is_ok() && scope.mode == "draft" && reply["afterSnapshot"].is_object() {
+            let mut checkpoint = reply;
+            checkpoint.as_object_mut().ok_or(UNKNOWN)?.remove("result");
+            Some(JournalFact::PublishedDraft(checkpoint))
+        } else {
+            None
+        };
+        store.save_event(scope, delivery.as_ref().ok().map(|value| (id, digest, Some(value))), proof)?;
         lease.settle(scope, id)?;
         delivery
     }
@@ -1574,11 +1813,12 @@ mod host {
         {
             return Err("请在新会话中选择建模目标并授予工作区权限；原草稿已保留".into());
         }
-        let recover_empty = action == "prepare" && permission == HarnessPermission::Full
+        let recover_checkpoint = action == "prepare" && permission == HarnessPermission::Full
             && request["useExistingWorkspace"] == true && scope.mode == "draft"
-            && scope.target.is_some() && !scope.has_checkpoint && scope.origin_spawn.is_some()
+            && scope.target.is_some() && scope.origin_spawn.is_some()
             && scope.pending.as_ref().is_some_and(|p| p["action"] == "checkpoint");
-        let recheck_spawn = if scope.pending.is_some() && action != "catalog" && !diagnostic && !recover_empty {
+        let recover_empty = recover_checkpoint && !scope.has_checkpoint;
+        let recheck_spawn = if scope.pending.is_some() && action != "catalog" && !diagnostic && !recover_checkpoint {
             if action != "prepare" || request["useExistingWorkspace"] != true {
                 return Err(UNKNOWN.into());
             }
@@ -1599,23 +1839,39 @@ mod host {
             )?;
             let mut prepare_lease = None;
             let mut recovery = None;
+            let mut inventory = None;
             let reply = if let Some(target) = &scope.target {
                 target_valid(target, None, &scope.mode, scope.major).map_err(|_| {
                     "RHINO_TARGET_LOST: 原工作件缺少有效进程身份；已保留旧文件，不会自动接管或重建"
                 })?;
-                let lease = TargetLease::open(&app, target, &scope, &store, recover_empty)?;
+                let lease = TargetLease::open(&app, target, &scope, &store, recover_checkpoint)?;
                 let mut binding = json!({"action":"bindTarget","target":target});
                 if recover_empty {
                     recovery = Some(EmptyDraftRecovery::load(&directory, &scope, &store, &lease)?);
                     binding["recoverEmptyDraft"] = json!(true);
                     binding["originSpawn"] = json!(&scope.origin_spawn);
+                } else if recover_checkpoint {
+                    let plan = inventory_recovery::Plan::load(&directory, &scope, &store, &lease).ok_or(UNKNOWN)?;
+                    binding = plan.binding(&scope);
+                    inventory = Some(plan);
                 }
                 let mut bound = send(&app, &runtime, &scope, binding).await?;
-                if !recover_empty && permission == HarnessPermission::Full && request["useExistingWorkspace"] == true
+                if !recover_checkpoint && permission == HarnessPermission::Full && request["useExistingWorkspace"] == true
                     && bound["outcome"] == "rejected" && bound["toolsNotDispatched"] == true
                     && bound["error"]["code"] == "RHINO_MCP_OWNERSHIP_UNPROVEN"
                 {
-                    if let Some((resume, _file)) = saved_empty_binding(&directory, &scope, &store, &lease) {
+                    if let Some((resume, _file)) = saved_model_binding(&directory, &scope, &store, &lease) {
+                        let model = &resume["savedModelDraft"];
+                        let expected_count = model["snapshot"]["objectCount"].as_u64();
+                        let modified = model["documentModified"].as_bool();
+                        bound = send(&app, &runtime, &scope, resume).await?;
+                        if bound["resumedModelDraft"] != true || bound["identity"]["objectCount"].as_u64() != expected_count
+                            || bound["identity"]["documentModified"].as_bool() != modified
+                            || bound["identity"]["documentPath"] != "" || bound.get("birthProof") != scope.origin_spawn.as_ref()
+                        {
+                            return Err(prepare_failure(true, &bound));
+                        }
+                    } else if let Some((resume, _file)) = saved_empty_binding(&directory, &scope, &store, &lease) {
                         let expected_layers = resume["savedEmptyDraft"]["modifiedLayerCount"].as_u64();
                         bound = send(&app, &runtime, &scope, resume).await?;
                         if bound["resumedEmptyDraft"] != true || bound["identity"]["objectCount"] != 0
@@ -1727,6 +1983,12 @@ mod host {
                 recovery.settle(&directory, &mut scope, &mut store,
                     prepare_lease.as_mut().ok_or(UNKNOWN)?, &reply)?;
             }
+            if let Some(mut plan) = inventory {
+                let check = plan.checkpoint(&scope, &reply).ok_or(UNKNOWN)?;
+                let saved = send(&app, &runtime, &scope, check).await?;
+                plan.settle(&directory, &mut scope, &mut store,
+                    prepare_lease.as_mut().ok_or(UNKNOWN)?, saved)?;
+            }
             scope.target = Some(reply["target"].clone());
             scope.pending = None;
             store.save(&scope, None)?;
@@ -1828,7 +2090,7 @@ mod host {
                         source, args["script"].as_str().ok_or(REPAIR_REJECTED)?, empty_retry).ok_or(REPAIR_REJECTED)?;
             }
             if geometry_read(name) {
-                store.save_event(&scope, Some((&id, &digest, None)), Some(&dispatch))?;
+                store.save_event(&scope, Some((&id, &digest, None)), Some(JournalFact::Dispatch(&dispatch)))?;
                 let reply=match send(&app,&runtime,&scope,dispatch).await {
                     Ok(reply)=>reply,
                     Err(error)=>json!({"outcome":"unknown","operationId":id,"error":{"code":"RHINO_DIAGNOSTIC_UNCONFIRMED","message":error}}),
@@ -1958,14 +2220,19 @@ mod host {
         use super::*;
         #[test]
         fn router_deadlines_allow_native_work_and_fit_the_outer_chat_turn() {
-            for action in ["call", "checkpoint", "exportModel"] {
-                let budget = request_budget(action);
+            for request in [
+                json!({"action":"call"}),
+                json!({"action":"checkpoint"}),
+                json!({"action":"exportModel"}),
+                json!({"action":"bindTarget","savedModelDraft":{}}),
+            ] {
+                let budget = request_budget(&request);
                 assert!(budget > Duration::from_secs(600));
                 assert!(budget + Duration::from_secs(10) < Duration::from_secs(15 * 60));
             }
-            assert!(request_budget("spawnDraft") > Duration::from_secs(125));
-            for action in ["create", "catalog", "listSlots", "identity", "dispose"] {
-                assert_eq!(request_budget(action), Duration::from_secs(125));
+            assert!(request_budget(&json!({"action":"spawnDraft"})) > Duration::from_secs(125));
+            for action in ["create", "catalog", "listSlots", "identity", "dispose", "bindTarget"] {
+                assert_eq!(request_budget(&json!({"action":action})), Duration::from_secs(125));
             }
         }
         fn scope() -> Scope {
@@ -2154,7 +2421,7 @@ mod host {
             let record = |db: &mut Store, request: Value, receipt: &Value| {
                 let key = request["operationId"].as_str().unwrap();
                 let digest = hash(key);
-                db.save_event(&owner, Some((key, &digest, None)), Some(&request)).unwrap();
+                db.save_event(&owner, Some((key, &digest, None)), Some(JournalFact::Dispatch(&request))).unwrap();
                 db.save(&owner, Some((key, &digest, Some(receipt)))).unwrap();
             };
             let request = json!({"action":"call","operationId":id,"name":"run_python","args":{"script":"original_script()"}});
@@ -2289,6 +2556,205 @@ mod host {
             assert!(!eligible(&scope(), &not_empty));
             fs::write(dir.join("workpiece/working.3dm"), b"preserve").unwrap();
             assert!(!eligible(&scope(), &probe));
+        }
+        #[test]
+        fn rebind_a_settled_model_only_through_its_last_verified_checkpoint() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            fs::create_dir_all(dir.join("workpiece")).unwrap();
+            let path = dir.join("workpiece/working.3dm");
+            fs::write(&path, b"model").unwrap();
+            let mut local = Store::open(dir.clone()).unwrap();
+            let mut owner = scope();
+            let spawn = format!("spawn-{}", owner.session_key);
+            let birth = json!({"v":1,"pregrant":false,"pid":123,"originalPort":8999,
+                "spawnOperationId":spawn,"processToken":target()["processToken"]});
+            owner.origin_spawn = Some(birth.clone());
+            let mut lease = TargetLease::open_at(temp.path(), &target(), &owner, &local, false).unwrap();
+            lease.begin(&owner).unwrap();
+            owner.has_checkpoint = true;
+            let granted = json!({"operationId":spawn,"outcome":"completed","target":target(),"birthProof":birth});
+            local.save(&owner, Some((&spawn,&hash(&spawn),Some(&granted)))).unwrap();
+            let mut saved = empty_probe();
+            saved["mode"] = json!("draft");
+            saved["afterSnapshot"]["objectCount"] = json!(1);
+            saved["afterSnapshot"]["objects"] = json!([{"id":"abc","name":"rim","geometryType":"Rhino.Geometry.Mesh",
+                "valid":true,"fingerprint":"mesh-v1"}]);
+            saved["files"] = json!([{"path":path,"size":5,"id":hash("model"),"format":"3dm"}]);
+            saved["readback"] = json!({"verified":true,"objectCount":1,"objects":[{"id":"abc","name":"rim",
+                "type":"Mesh","valid":true}],"units":"Millimeters"});
+            saved["checkpoint"] = json!({"operationId":"call-probe:checkpoint","outcome":"completed","mode":"draft",
+                "target":target(),"files":saved["files"],"readback":saved["readback"],
+                "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,"pathPreserved":true,
+                    "modifiedBefore":true,"modifiedAfter":true,"modifiedPreserved":true,"pathBefore":"","pathAfter":""}});
+            local.save(&owner, Some(("call-probe","digest",Some(&saved)))).unwrap();
+            local.save(&owner, Some(("context","read",Some(&json!({"outcome":"completed"}))))).unwrap();
+            let check = |s: &Scope, db: &Store| saved_model_binding(&dir, s, db, &lease).map(|(v,_)| v);
+            assert_eq!(check(&owner,&local).unwrap()["savedModelDraft"]["snapshot"], saved["afterSnapshot"]);
+            assert!(saved_empty_binding(&dir,&owner,&local,&lease).is_none());
+            let mut wrong = owner.clone();
+            wrong.pending = Some(json!({"operationId":"pending"}));
+            assert!(check(&wrong,&local).is_none());
+            wrong = owner.clone();
+            wrong.workspace_id = "another".into();
+            assert!(check(&wrong,&local).is_none());
+            fs::write(&path, b"other").unwrap();
+            assert!(check(&owner,&local).is_none());
+            fs::write(&path, b"model").unwrap();
+            for (key,value) in [("/target/port",json!(9001)),("/checkpoint/sourceState/modifiedAfter",json!(false)),
+                ("/afterSnapshot/objects/0/id",json!("changed")),("/afterSnapshot/documentId",json!(99)),
+                ("/outcome",json!("unknown")),("/checkpoint/operationId",json!("stale"))] {
+                let mut changed = saved.clone();
+                *changed.pointer_mut(key).unwrap() = value;
+                local.save(&owner,Some(("call-probe","digest",Some(&changed)))).unwrap();
+                assert!(check(&owner,&local).is_none(),"{key}");
+            }
+            local.save(&owner,Some(("call-probe","digest",Some(&saved)))).unwrap();
+            local.save(&owner,Some(("later","unknown",None))).unwrap();
+            assert!(check(&owner,&local).is_none());
+        }
+        #[test]
+        fn legacy_export_requires_the_original_completed_event_and_matching_working_file() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            fs::create_dir_all(dir.join("workpiece")).unwrap();
+            let path = dir.join("workpiece/working.3dm");
+            let bytes = b"new 3dm from export";
+            fs::write(&path, bytes).unwrap();
+            let mut local = Store::open(dir.clone()).unwrap();
+            let mut owner = scope();
+            owner.has_checkpoint = true;
+            let spawn = format!("spawn-{}", owner.session_key);
+            let birth = json!({"v":1,"pregrant":false,"pid":123,"originalPort":8999,
+                "spawnOperationId":spawn,"processToken":target()["processToken"]});
+            owner.origin_spawn = Some(birth.clone());
+            let granted = json!({"operationId":spawn,"outcome":"completed","target":target(),"birthProof":birth});
+            local.save(&owner, Some((&spawn,&hash(&spawn),Some(&granted)))).unwrap();
+            let mut lease = TargetLease::open_at(temp.path(), &target(), &owner, &local, false).unwrap();
+            lease.begin(&owner).unwrap();
+            let mut snapshot = empty_probe()["afterSnapshot"].clone();
+            snapshot["objectCount"] = json!(1);
+            snapshot["objects"] = json!([{"id":"abc","name":"侧面","geometryType":"Rhino.Geometry.Brep",
+                "valid":true,"fingerprint":"v2"}]);
+            let readback = json!({"verified":true,"units":"Millimeters","objectCount":1,
+                "objects":[{"id":"abc","name":"侧面","valid":true,"type":"Brep","volume":8.5123456789}]});
+            let checkpoint = |id: &str, data: &[u8]| {
+                let files = json!([{"id":hash(data),"path":path,"size":data.len(),"format":"3dm"}]);
+                let line = format!("DRAWER_RHINO_CHECKPOINT_V1 [{{file: {}, size: {}}}]", hash(data), data.len());
+                json!({"mode":"draft","operationId":id,"target":target(),"outcome":"completed",
+                    "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,
+                        "pathBefore":"","pathAfter":"","pathPreserved":true,"modifiedPreserved":true,
+                        "modifiedBefore":true,"modifiedAfter":true},
+                    "result":{"content":[{"type":"text","text":line}]},
+                    "files":files,"readback":readback})
+            };
+            let previous = checkpoint("call-build:checkpoint", b"prior");
+            let build = json!({"mode":"draft","operationId":"call-build","target":target(),"outcome":"completed",
+                "sessionKey":owner.session_key,"checkpoint":previous,"afterSnapshot":snapshot,
+                "toolOutcome":"completed","files":previous["files"],"readback":readback});
+            let read = json!({"mode":"draft","operationId":"call-view","target":target(),"outcome":"completed",
+                "sessionKey":owner.session_key});
+            for (tool, receipt) in [("run_python", &build), ("get_viewport_image", &read)] {
+                let id = receipt["operationId"].as_str().unwrap();
+                let request = json!({"operationId":id,"action":"call","name":tool});
+                local.save_event(&owner, Some((id,"d",None)), Some(JournalFact::Dispatch(&request))).unwrap();
+                local.save(&owner, Some((id,"d",Some(receipt)))).unwrap();
+            }
+            let id = "export-once";
+            let digest = hash(serde_json::to_vec(&target()).unwrap());
+            let mut old_export = checkpoint(id, bytes);
+            old_export["sessionKey"] = json!(owner.session_key);
+            let delivered = json!({"source":"rhino","documentId":0,"target":target(),"readback":readback,
+                "files":[{"id":"copy","path":"copy.3dm","format":"3dm","size":bytes.len()}]});
+            for receipt in [None, Some(&old_export), Some(&delivered)] {
+                local.save(&owner, Some((id, &digest, receipt))).unwrap();
+            }
+            let bind = || saved_model_binding(&dir, &owner, &local, &lease).map(|(v,_)| v);
+            assert_eq!(bind().unwrap()["savedModelDraft"]["snapshot"], snapshot);
+            assert_eq!(local.receipt(id, &digest).unwrap().unwrap(), delivered);
+            fs::write(&path, vec![0; bytes.len()]).unwrap();
+            assert!(bind().is_none());
+            fs::write(&path, bytes).unwrap();
+            assert!(bind().is_some());
+            local.db.execute("UPDATE events SET value=json_set(value,'$.receiptSha256',?1)
+                WHERE operation_id=?2 AND json_extract(value,'$.outcome')='completed'",
+                params![hash("other checkpoint"), id]).unwrap();
+            assert!(bind().is_none());
+        }
+        #[test]
+        fn rebind_after_export_uses_the_latest_private_checkpoint_even_when_copy_failed() {
+            for case in ["published", "copy-error", "missing-snapshot", "wrong-session", "bad-source"] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("session");
+                fs::create_dir_all(dir.join("workpiece")).unwrap();
+                let path = dir.join("workpiece/working.3dm");
+                let bytes = b"the current native checkpoint";
+                fs::write(&path, bytes).unwrap();
+                let mut local = Store::open(dir.clone()).unwrap();
+                let mut owner = scope();
+                let spawn = format!("spawn-{}", owner.session_key);
+                let birth = json!({"v":1,"pregrant":false,"pid":123,"originalPort":8999,
+                    "spawnOperationId":spawn,"processToken":target()["processToken"]});
+                owner.origin_spawn = Some(birth.clone());
+                let granted = json!({"operationId":spawn,"outcome":"completed","target":target(),"birthProof":birth});
+                local.save(&owner, Some((&spawn,&hash(&spawn),Some(&granted)))).unwrap();
+                let id = format!("export-{}", hash("export-once"));
+                let digest = hash(serde_json::to_vec(&target()).unwrap());
+                let mut lease = TargetLease::open_at(temp.path(), &target(), &owner, &local, false).unwrap();
+                owner.pending = Some(json!({"action":"exportModel","operationId":id,"digest":digest}));
+                local.save(&owner, Some((&id, &digest, None))).unwrap();
+                lease.begin(&owner).unwrap();
+                let mut snapshot = empty_probe()["afterSnapshot"].clone();
+                snapshot["objectCount"] = json!(1);
+                snapshot["objects"] = json!([{"id":"abc","name":"侧面 02","geometryType":"Rhino.Geometry.Mesh",
+                    "valid":true,"fingerprint":"mesh-v2"}]);
+                let mut native = json!({"operationId":id,"sessionKey":owner.session_key,
+                    "target":target(),"mode":"draft","outcome":"completed","afterSnapshot":snapshot,
+                    "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,
+                        "pathBefore":"","pathAfter":"","pathPreserved":true,"modifiedPreserved":true,
+                        "modifiedBefore":true,"modifiedAfter":true},
+                    "files":[{"path":path,"id":hash(bytes),"size":bytes.len(),"format":"3dm"}],
+                    "readback":{"verified":true,"units":"Millimeters","objectCount":1,
+                        "objects":[{"id":"abc","name":"侧面 02","valid":true,"type":"Mesh"}]}});
+                match case {
+                    "missing-snapshot" => { native.as_object_mut().unwrap().remove("afterSnapshot"); }
+                    "wrong-session" => native["sessionKey"] = json!("other"),
+                    "bad-source" => native["sourceState"]["documentId"] = json!(43),
+                    _ => {}
+                }
+                record_mutation_reply(&mut local, &mut owner, &id, &digest, &native).unwrap();
+                let public = json!({"source":"rhino","documentId":0,"target":target(),"readback":native["readback"],
+                    "files":[{"id":"public-copy","path":"delivered.3dm","format":"3dm","size":bytes.len()}]});
+                let result = finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
+                    native.clone(), |_, _, _| if case == "copy-error" {
+                        Err("copy failed".into())
+                    } else { Ok(public.clone()) });
+                assert_eq!(result.is_err(), case == "copy-error");
+                local.save(&owner, Some(("later-read", "context", Some(&json!({"outcome":"completed"}))))).unwrap();
+                drop(lease);
+                drop(local);
+                let mut local = Store::open(dir.clone()).unwrap();
+                let mut owner = local.load().unwrap().unwrap();
+                let mut lease = TargetLease::open_at(temp.path(), &target(), &owner, &local, false).unwrap();
+                let cached = local.receipt(&id, &digest).unwrap().unwrap();
+                assert_eq!(cached, if case == "copy-error" { native } else { public.clone() });
+                assert!(local.receipt(&id, "changed-digest").is_err());
+                let replay = finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
+                    cached, |_, _, _| panic!("a cached export cannot be published again"));
+                if case == "copy-error" { assert!(replay.is_err()); } else { assert_eq!(replay.unwrap(), public); }
+                let binding = saved_model_binding(&dir, &owner, &local, &lease).map(|(v,_)| v);
+                if !matches!(case, "published" | "copy-error") {
+                    assert!(binding.is_none(), "{case}");
+                    continue;
+                }
+                assert_eq!(binding.unwrap()["savedModelDraft"]["snapshot"], snapshot);
+                assert!(saved_empty_binding(&dir, &owner, &local, &lease).is_none());
+                fs::write(&path, vec![0; bytes.len()]).unwrap();
+                assert!(saved_model_binding(&dir, &owner, &local, &lease).is_none());
+                fs::write(&path, bytes).unwrap();
+                local.db.execute("UPDATE operations SET receipt=receipt || ' ' WHERE id=?1", [&id]).unwrap();
+                assert!(saved_model_binding(&dir, &owner, &local, &lease).is_none());
+            }
         }
         #[test]
         fn rebind_only_the_verified_saved_empty_draft_on_its_granted_target() {

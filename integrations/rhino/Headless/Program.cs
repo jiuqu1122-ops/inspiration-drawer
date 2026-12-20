@@ -37,12 +37,16 @@ internal static class Program
             using var coreForArchive = new RhinoCore();
             return ArchivePluginCheckpoint.Prepare(directory);
         }
-        if (rpc["method"]?.GetValue<string>() == "drawer/previewArchive")
+        var method = rpc["method"]?.GetValue<string>();
+        if (method is "drawer/previewArchive" or "drawer/renderArchive" or "drawer/previewInventory")
         {
             // The desktop stages a validated snapshot in a private temporary folder.
             // This method never opens the modeling workspace or its active checkpoint.
             using var previewCore = new RhinoCore();
-            return Convert.ToBase64String(BackgroundRhinoModel.PreviewArchive(Path.Combine(directory, "snapshot.3dm")));
+            if (method == "drawer/previewInventory")
+                return BackgroundRhinoModel.PreviewInventory(Path.Combine(directory, "snapshot.3dm"));
+            return Convert.ToBase64String(BackgroundRhinoModel.PreviewArchive(
+                Path.Combine(directory, "snapshot.3dm"), method == "drawer/renderArchive"));
         }
         if (rpc["method"]?.GetValue<string>() != "tools/call") throw new ArgumentException("Unsupported MCP method.");
         var parameters = rpc["params"]!.AsObject();

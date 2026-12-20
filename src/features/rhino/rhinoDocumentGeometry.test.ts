@@ -107,6 +107,31 @@ describe('failed geometry write inspection, never replay', () => {
 });
 
 describe('geometry checks selected by dispatched script, not product nouns',()=>{
+ it.each([
+   ['python', 'objects = __rhino_doc__.Objects\nnew_id = objects.AddBrep(body)'],
+   ['python', 'table = sc.doc.Objects; parts = table\nparts.Transform(id, xform, True)'],
+   ['python', 'tbl = doc.Objects  # bound document\nif valid: tbl.Replace(id, replacement)'],
+   ['csharp', 'var table = doc.Objects; var id = table.AddBrep(body);'],
+   ['csharp', 'Rhino.DocObjects.Tables.ObjectTable tbl = Rhino.RhinoDoc.ActiveDoc.Objects; tbl.Delete(id, true);'],
+   ['csharp', 'var table = doc.Objects; var other = table; other.Add(mesh);'],
+ ])('identifies a write through a %s object table alias: %s', (language, script) => {
+   const name = 'rhino_native_run_' + language;
+   expect(hasExplicitRhinoGeometryMutation(name, {script})).toBe(true);
+   expect(isRhinoDocumentGeometryWrite({name,readOnly:false,workflowPhase:'write'}, {script:'Grasshopper.Instances.ActiveCanvas.Document; ' + script})).toBe(true);
+ });
+ it.each([
+   ['python', 'table = doc.Objects\nprint(table.Count)\nparts.AddBrep(body)'],
+   ['python', 'table = doc.Objects\ntable = List[Brep]()\ntable.Add(body)'],
+   ['python', 'table = doc.Objects.FindId(id)\ntable.Transform(xform)'],
+   ['python', 'table = doc.Objects\n# table.AddMesh(mesh)\nprint("table.Delete(id)")'],
+   ['csharp', 'var table = doc.Objects; table.FindId(id); var copy = new List<Brep>(); copy.Add(b);'],
+   ['csharp', 'var table = doc.Objects; cache.table.Add(b); table.Select(id);'],
+   ['csharp', 'var table = doc.Objects; /* table.AddBrep(body); */ Print("table.Add(b)");'],
+   ['csharp', 'var table = doc.Objects.ToList(); table.Add(obj);'],
+   ['csharp', 'table.Add(b); table = doc.Objects;'],
+ ])('keeps %s reads, local collections and non-code out of write evidence: %s', (language, script) => {
+   expect(hasExplicitRhinoGeometryMutation('rhino_native_run_' + language, {script})).toBe(false);
+ });
  it.each(['__rhino_doc__.Objects.AddBrep(solid)','doc.Objects.AddMesh(mesh)','doc.Objects.Transform(id,xform,True)','rs.AddSphere((0,0,0),2)'])('recognizes actual geometry mutation: %s',script=>expect(hasExplicitRhinoGeometryMutation('rhino_native_run_python',{script})).toBe(true));
  it.each(['# doc.Objects.AddBrep(solid)','print("doc.Objects.AddBrep(solid)")','doc.Views.Redraw()','attrs.ObjectColor = System.Drawing.Color.Red','doc.Objects.Select(id)'])('does not apply a geometry-delta requirement to nongeometry code: %s',script=>expect(hasExplicitRhinoGeometryMutation('rhino_native_run_python',{script})).toBe(false));
 });

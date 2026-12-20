@@ -280,6 +280,66 @@ describe('self-contained native Python imports before dispatch',()=>{
 
 
 describe('Rhino object API and singular-transform preflight', () => {
+  it('reports both invalid calls before even the first script write is dispatched', () => {
+    const script = [
+      'import Rhino.Geometry as rg',
+      'gid = doc.Objects.AddBrep(body)',
+      'o = doc.Objects.FindId(gid); o.Attributes.ObjectColor = color; o.Attributes.CommitChanges()',
+      'part = rg.Brep.CreateFromSphere(',
+      '    rg.Sphere(c, 1.0), 12, 8,',
+      ')',
+    ].join('\n');
+    expect(inspectRhinoScript(python, script)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'rhino_attributes_commit', line: 3, instruction: expect.stringContaining('ModifyAttributes(obj.Id, attrs, True)') }),
+      expect.objectContaining({ code: 'rhino_sphere_arity', line: 4, instruction: expect.stringContaining('Brep.CreateFromSphere(Sphere(center, radius))') }),
+    ]));
+    try {
+      assertRhinoScriptPreflight(python, { script });
+      throw new Error('Expected a local rejection');
+    } catch (error) {
+      expect(error).toBeInstanceOf(RhinoNativeScriptPreflightError);
+      expect(rhinoArgumentRejection(native, error as Error)).toMatchObject({
+        correctionTool: python, dispatched: false, scriptExecuted: false, documentChanged: false,
+      });
+    }
+  });
+  it.each([
+    'item = __rhino_doc__.Objects.FindId(gid)\nitem.Attributes.CommitChanges()',
+    'doc=__rhino_doc__\nfor o in doc.Objects:\n    print(o.Attributes.Name)\ndef add(gid):\n    o=doc.Objects.FindId(gid); o.Attributes.Name=name\n    o.Attributes.ObjectColor=color; o.Attributes.CommitChanges()\nfor gid in ids:\n    o=doc.Objects.FindId(gid)',
+    'import scriptcontext as sc\ndoc = sc.doc\nitem = doc.Objects.FindId(get_id())\na = item.Attributes.Duplicate()\na.CommitChanges()',
+    'obj = doc.Objects.FindByRuntimeSerialNumber(serial); a = obj.Attributes; a.CommitChanges()',
+  ])('tracks attribute receivers only through direct document lookups in %s', script => {
+    expect(inspectRhinoScript(python, script)).toMatchObject([{ code: 'rhino_attributes_commit' }]);
+  });
+  it.each([
+    'o = doc.Objects.FindId(id)\no.Attributes.ObjectColor = color\no.CommitChanges()',
+    'o = doc.Objects.FindId(id)\na = o.Attributes.Duplicate()\na.Name = "part"\nassert doc.Objects.ModifyAttributes(o.Id, a, True)',
+    'o = custom_api()\no.Attributes.CommitChanges()',
+    'o = other.Objects.FindId(id)\no.Attributes.CommitChanges()',
+    'doc = custom_api()\no = doc.Objects.FindId(id)\no.Attributes.CommitChanges()',
+    'o = custom(doc.Objects.FindId(id))\no.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id).custom()\no.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\no = another_api()\no.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\nfor o in other.Objects:\n    o.Attributes.CommitChanges()',
+    'for o in doc.Objects:\n    print(o)\no = custom()\no.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\ndef update(o):\n    o.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\nupdate = lambda o: o.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\ncustom.o.Attributes.CommitChanges()',
+    'o = doc.Objects.FindId(id)\ngetattr(o.Attributes, method)()',
+    'o = doc.Objects.FindId(id)\ns = "o.Attributes.CommitChanges()"\n# o.Attributes.CommitChanges()',
+  ])('allows valid commits and skips uncertain object receivers in %s', script => {
+    expect(inspectRhinoScript(python, script)).toEqual([]);
+  });
+  it('keeps a remote attribute failure distinct from a local rejection', () => {
+    const error = new RhinoNativeMcpToolError("AttributeError: 'ObjectAttributes' object has no attribute 'CommitChanges'");
+    expect(rhinoScriptFailureExplanation(error)).toContain('不要重复添加几何体');
+    expect(error).not.toBeInstanceOf(RhinoNativeScriptPreflightError);
+  });
+  it('gives conditional loft advice for a geometry error without banning closed lofts', () => {
+    const error = new RhinoNativeMcpToolError('Exception: core geometry invalid');
+    expect(rhinoScriptFailureExplanation(error)).toContain('closed=True');
+    expect(inspectRhinoScript(python, 'import Rhino.Geometry as rg\nrg.Brep.CreateFromLoft(cs, a, b, rg.LoftType.Normal, True)')).toEqual([]);
+  });
   it('rejects the reported document-object mesh API before any model writes run', () => {
     const script = 'import Rhino\nobj = __rhino_doc__.Objects.FindId(object_id)\nobj.SetMeshParameters(parameters)';
     expect(inspectRhinoScript(python, script)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'rhino_object_mesh_api', line: 3 })]));
@@ -380,8 +440,23 @@ describe('nonuniform Scale overload preflight',()=>{
  });
 });
 
-describe('RhinoCommon torus and pipe Python signatures', () => {
+describe('RhinoCommon sphere, torus and pipe Python signatures', () => {
   const imports = 'import Rhino.Geometry as rg\n';
+  it('identifies misplaced document types once each and catches a missing cylinder cap flag in the same submission', () => {
+    const script = imports + [
+      'layer = rg.Layer()',
+      'a = rg.ObjectAttributes(); a.ColorSource = rg.ObjectColorSource.ColorFromObject',
+      'b = rg.ObjectAttributes()',
+      'solid = rg.Brep.CreateFromCylinder(rg.Cylinder(circle, height), True)',
+      'def make(axis=rg.Vector3d.ZAxis): return axis',
+    ].join('\n');
+    expect(inspectRhinoScript(python, script)).toMatchObject([
+      { code: 'rhino_docobjects_namespace', line: 2, actualType: 'Rhino.DocObjects.Layer' },
+      { code: 'rhino_docobjects_namespace', line: 3, actualType: 'Rhino.DocObjects.ObjectAttributes' },
+      { code: 'rhino_docobjects_namespace', line: 3, actualType: 'Rhino.DocObjects.ObjectColorSource' },
+      { code: 'rhino_cylinder_arity', line: 5, instruction: expect.stringContaining('cylinder, capBottom, capTop') },
+    ]);
+  });
   it('rejects all mismatched calls in a single preflight before an earlier document write can run', () => {
     const script = imports + [
       '__rhino_doc__.Objects.Add(body)',
@@ -415,6 +490,8 @@ describe('RhinoCommon torus and pipe Python signatures', () => {
     ['from Rhino import Geometry as G\nG.Brep.CreateFromTorus(G.Circle(plane, r))', 'rhino_brep_requires_torus'],
     ['import Rhino\nRhino.Geometry.Brep.CreateFromTorus(circle, radius)', 'rhino_brep_requires_torus'],
     ['from Rhino.Geometry import Brep as B\nB.CreatePipe(curve, r, True, cap, tol, angle)', 'rhino_pipe_arity'],
+    ['from Rhino.Geometry import Brep as B\nB.CreateFromSphere(center, radius)', 'rhino_sphere_arity'],
+    ['import Rhino\nRhino.Geometry.Brep.CreateFromSphere()', 'rhino_sphere_arity'],
   ])('recognizes RhinoCommon import aliases in %s', (script, code) => {
     expect(inspectRhinoScript(python, script)).toMatchObject([{ code, line: 2 }]);
   });
@@ -428,6 +505,19 @@ describe('RhinoCommon torus and pipe Python signatures', () => {
     'rg.Brep.CreatePipe(curve, [0, 1], [r0, r1], True, cap, False, tol, angle)',
     'rg.Brep.CreatePipe(curve, radius, True, cap, *other, angle)',
     'rg.Brep.CreateFromTorus(*args, **kwargs)',
+    'rg.Brep.CreateFromSphere(rg.Sphere(c, 1.0))',
+    'import Rhino.DocObjects as rd\nlayer = rd.Layer()\na = rd.ObjectAttributes(); a.ColorSource = rd.ObjectColorSource.ColorFromObject',
+    'rg.Brep.CreateFromCylinder(cyl, True, True)',
+    'rg.Brep.CreateFromCylinder(cyl, *flags)',
+    'def f(rg):\n    return rg.Layer(), rg.ObjectAttributes(), rg.ObjectColorSource.ColorFromObject',
+    's = "rg.ObjectAttributes()"\n# rg.Layer()',
+    'rg.Brep.CreateFromSphere(sphere)',
+    'rg.Mesh.CreateFromSphere(rg.Sphere(c, 1.0), 12, 8)',
+    'rg.Brep.CreateFromSphere(*args, **kwargs)',
+    'rg.Brep.CreateFromSphere(sphere=s, **args)',
+    'other.Brep.CreateFromSphere(sphere, u, v)',
+    'def f(rg):\n    return rg.Brep.CreateFromSphere(sphere, u, v)',
+    's = "rg.Brep.CreateFromSphere(sphere, u, v)"\n# rg.Brep.CreateFromSphere(c, r)',
     'other.Brep.CreateFromTorus(circle, minor)',
     'rg = another_api()\nrg.Torus(rg.Circle(plane, r), 0, minor)',
     'def f(rg):\n    return rg.Brep.CreateFromTorus(circle, radius)',

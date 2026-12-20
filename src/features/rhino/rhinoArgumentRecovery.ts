@@ -8,11 +8,12 @@ export const RHINO_SCRIPT_PREFLIGHT_REJECTION = 'rhino_native_script_preflight';
 export const RHINO_HEADLESS_GEOMETRY_REJECTION = 'rhino_headless_geometry_rejection';
 export type RhinoGhReflectionRecoveryState = 'none' | 'inspect' | 'continue' | 'complete' | 'failed';
 
-/** Only the static script checker supplies all three negative execution flags.
+/** Only local validation or the static script checker supplies all three negative execution flags.
  * A different correction target (e.g. GH reflection) has its own recovery path. */
 export function isLocalRhinoScriptRejection(call: ChatToolCall, r: Record<string, unknown>) {
   return call.status === 'error' && /^rhino_native_run_(?:python|csharp)$/.test(call.toolName)
-    && r.kind === RHINO_SCRIPT_PREFLIGHT_REJECTION && r.toolName === call.toolName && r.correctionTool === call.toolName
+    && (r.kind === RHINO_SCRIPT_PREFLIGHT_REJECTION || r.kind === RHINO_ARGUMENT_REJECTION && r.stage === 'input_validation')
+    && r.toolName === call.toolName && r.correctionTool === call.toolName
     && r.dispatched === false && r.documentChanged === false && r.scriptExecuted === false
     && !r.cancelled && !r.outcomeUnknown && !r.resultOmitted && !r.reusedCompletedReceipt
     && !r.geometryVerification && !r.partialWriteEvidence && !r.officialTargetMismatch
@@ -145,9 +146,10 @@ export function rhinoArgumentRepairExhausted(calls: ChatToolCall[], tool: RhinoN
 }
 
 export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => ({
-  correctionTool: error instanceof RhinoNativeArgumentError ? error.correctionTool : undefined,
+  correctionTool: error instanceof RhinoNativeArgumentError ? error.correctionTool ?? tool.name : undefined,
   kind: error instanceof RhinoNativeScriptPreflightError ? RHINO_SCRIPT_PREFLIGHT_REJECTION : RHINO_ARGUMENT_REJECTION,
-  ...(error instanceof RhinoNativeScriptPreflightError ? { scriptExecuted: false, documentChanged: false, issues: error.issues } : {}),
+  ...(error instanceof RhinoNativeScriptPreflightError ? { scriptExecuted: false, documentChanged: false, issues: error.issues }
+    : error instanceof RhinoNativeArgumentError ? { stage: 'input_validation', scriptExecuted: false, documentChanged: false } : {}),
   toolName: tool.name,
   error: error.message,
   dispatched: false,
@@ -157,7 +159,7 @@ export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => (
     ? 'No geometry was written. Inspect the current inventory, omit unused optional fields, and send only the arguments required for the intended operation. For Boolean difference create any missing cutter as a separate solid first, then use the confirmed subject and cutter IDs in order. Verify the cut before continuing with other features.'
     : error instanceof RhinoNativeScriptPreflightError && error.correctionTool === tool.name
       ? 'The local checker did not send or execute this script. Follow verificationAdvice for the remaining correction budget. Fix all listed issues together. Never repeat a script, replay completed work or retry an uncertain write.'
-      : 'This call was rejected locally before dispatch; Rhino has not executed it. Correct the arguments using inputSchema and submit a new call once. For run_python/run_csharp supply the complete non-empty script string, not {}. Never repeat completed writes or retry an uncertain dispatched write. Do not ask the user to supply the script or approve it again.',
+      : 'Local validation rejected the input before dispatch. Correct all related arguments using the offered tool schema and the specific error. Keep the chosen input variant when possible. Never repeat a completed write or retry an uncertain dispatch.',
 });
 
 export const rhinoArgumentRepairInstruction = (toolName: string) => (

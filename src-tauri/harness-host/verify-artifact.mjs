@@ -1,7 +1,6 @@
 // Native-only, read-only 3DM verification. No model adapter, tools or profiles.
 import { open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import rhino3dm from 'rhino3dm';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -37,6 +36,9 @@ try {
     bytes = await handle.readFile();
     if (bytes.length !== info.size) throw new Error('file changed');
   } finally { await handle.close(); }
+  // Load only for 3DM so a missing decoder cannot disable CAD or media checks.
+  // The packaged CAD viewer ships the minified entry and its companion WASM.
+  const { default: rhino3dm } = await import('rhino3dm/rhino3dm.min.js');
   const rhino = await rhino3dm();
   const file = rhino.File3dm.fromByteArray(new Uint8Array(bytes));
   if (!file) throw new Error('invalid 3dm');

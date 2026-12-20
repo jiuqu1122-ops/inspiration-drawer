@@ -20,6 +20,7 @@ import { ChatMarkdown } from './ChatMarkdown';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
 import { ChatTaskPlan } from './ChatTaskPlan';
 import { deliveredFiles } from '../runtime/chatDeliveryLedger';
+import { partialDeliveryText } from '../runtime/chatPartialDelivery';
 import { fileCardKey, getGeneratedMediaFromToolCall, parseChatToolResult, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
@@ -127,7 +128,7 @@ export const ChatMessage = memo(function ChatMessage({
       : modelInterruption;
     const message = {
       ...storedMessage,
-      content,
+      content: partialDeliveryText(storedMessage, content),
       toolCalls: rhinoReview?.committed ? storedMessage.toolCalls.filter(c => c.messageId === storedMessage.id) : storedMessage.toolCalls,
       reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
       thinkingSteps: storedMessage.thinkingSteps?.map(step => {

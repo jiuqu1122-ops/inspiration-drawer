@@ -1528,49 +1528,85 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const shot = { source: 'rhino', documentId: 12, content: 'Current model', transientRhinoImages: [{ mimeType: 'image/png', data: viewportPixels }] };
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
   const headlessRevision = 'plugin:9:' + 'a'.repeat(64);
-  it.each(['review', 'same-batch', 'older-view', 'repeat', 'stop', 'no-preview', 'no-tool', 'premature-write', 'refine', 'empty-geometry', 'corrected-preflight'] as const)(
+  it.each(['review', 'same-batch', 'older-view', 'repeat', 'stop', 'no-preview', 'no-tool', 'premature-write', 'refine', 'empty-geometry', 'corrected-preflight',
+    'resume with error screenshot', 'resume named edit after clarification', 'resume after script failures', 'empty draft trial',
+    'deliver as-is after a review', 'deliver as-is short request',
+    'C# to Python', 'C# to Python unverified', 'C# to Python resumed', 'draft verifier unavailable', 'draft changed'] as const)(
     'requires one read-only official reference check before accepting an early finish (%s)', async scenario => {
       const transport = h.invoke.getMockImplementation()!;
-      const noReminder = ['stop', 'no-preview', 'no-tool'].includes(scenario);
+      const verificationIssue = scenario === 'draft verifier unavailable' || scenario === 'draft changed';
+      const noReminder = ['stop', 'no-preview', 'no-tool'].includes(scenario) || verificationIssue;
       const empty = scenario === 'empty-geometry';
+      const trial = scenario === 'empty draft trial';
+      const crossLanguage = scenario.startsWith('C# to Python');
+      const unverified = scenario === 'C# to Python unverified';
+      const resumedRepair = scenario === 'C# to Python resumed';
+      const observedViews: string[] = [];
+      const recover = scenario === 'resume after script failures';
+      const asIs = scenario.startsWith('deliver as-is');
+      const resume = asIs || recover || scenario === 'resume with error screenshot' || scenario === 'resume named edit after clarification';
+      const workspaceId = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
       let failureId: string | undefined;
       const target = { transport: 'official-mcp', slotId: 'review', pid: 135, port: 10503, documentId: 12,
         processToken: '638000000000000000', owned: true, version: '9' };
       const actions: string[] = [];
       const viewport = 'rhino_native_get_viewport_image';
       const file = { id: 'review', name: 'review.3dm', format: '3dm', path: 'C:/fixture/review.3dm' };
-      let snapshot = beforeWrite;
+      let snapshot = resume ? { ...beforeWrite, objectCount: 1, objects: [{ ...bodyPart, fingerprint: 'old-body', volume: 48,
+        geometryType: 'Rhino.Geometry.Brep', isSolid: true, isValid: true, solidOrientation: 'Outward',
+        bboxValid: true, min: [-10,-4,-3], max: [10,4,3] }] } : beforeWrite;
       h.invoke.mockImplementation(async (command, args) => {
         if (command === 'desktop_harness_permission') return 'full';
+        if (verificationIssue && command === 'desktop_runtime_verify_artifact' && args.reference === file.path) {
+          expect(args.kind).toBe('rhino');
+          if (scenario === 'draft verifier unavailable') throw new Error('原生文件验收回执无效');
+          const observedRevision = args.expectedRevision ? 'changed' : 'original';
+          return { reference: file.path, exists: true, readable: true, observedRevision,
+            readbackVerified: true, readbackRevision: observedRevision, geometryValid: true };
+        }
         if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
         const request = args.request;
         actions.push(request.name ?? request.action);
+        if (request.action === 'prepare' && resume) {
+          expect(args.workspaceId).toBe(workspaceId);
+          expect(request).toMatchObject({ mode: 'draft', requestedMajor: 9, useExistingWorkspace: true });
+        }
         if (request.action === 'prepare') return {
-          accountId: 'a'.repeat(64), mode: 'draft', target, emptyRetryVersion: 1, context: { identity: { documentId: 12, objectCount: 0 } },
+          accountId: 'a'.repeat(64), mode: 'draft', target, emptyRetryVersion: 1, partialRepairVersion: 1, hasExistingRevision: resume,
+          context: { identity: { documentId: 12, objectCount: resume ? 1 : 0 } },
           tools: [
             { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+            ...(crossLanguage ? [{ name: 'run_csharp', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } }] : []),
             { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
             ...(scenario === 'no-tool' ? [] : [
-              { name: 'get_viewport_image', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+              { name: 'get_viewport_image', inputSchema: { type: 'object', properties: { view: { type: 'string' } } }, annotations: { readOnlyHint: true } },
             ]),
           ],
         };
         const base = { target, mode: 'draft', outcome: 'completed', operationId: 'native-' + request.callId };
         const result = (payload: object) => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
         if (request.name === 'get_context') return { ...base, result: result({ document: { objectCount: snapshot.objectCount, layerCount: 7 } }) };
-        if (request.name === 'run_python') {
+        if (request.name === 'run_python' || request.name === 'run_csharp') {
           const beforeSnapshot = snapshot;
           if (empty && request.args.script === 'print(doc.Objects.Count)') return { ...base, toolOutcome: 'completed',
             beforeSnapshot, afterSnapshot: snapshot, result: result({ stdout: '0' }) };
-          if (empty && !failureId) {
+          if (trial && request.args.script.includes('curve is not None')) return { ...base, toolOutcome: 'completed',
+            beforeSnapshot, afterSnapshot: snapshot, result: result({ stdout: 'curve valid' }) };
+          if (request.name === 'run_csharp' || ((empty || trial) && !failureId) || (recover && request.args.script !== 'fix_panel()')) {
             failureId = request.callId;
             const readback = { ...snapshot, verified: true };
+            const message = crossLanguage ? 'Compile Error'
+              : trial ? "'NoneType' object has no attribute 'IsValid'"
+              : empty ? "type object 'Brep' has no attribute 'CreateFromExtrusion'"
+              : request.args.script === 'sample_panel()' ? 'Missing front sample 6.900 74.000'
+              : 'Rhino.DocObjects.ObjectAttributes value cannot be converted to System.Boolean in method Boolean Replace(System.Guid, Rhino.Geometry.Brep, Boolean)';
             return { ...base, toolOutcome: 'completed', beforeSnapshot, afterSnapshot: snapshot, readback,
-              emptyGeometryVerified: true, emptyGeometryLayerCount: 7,
-              result: result({ error: 'Failed', message: "type object 'Brep' has no attribute 'CreateFromExtrusion'" }),
+              ...(empty && { emptyGeometryVerified: true, emptyGeometryLayerCount: 7 }),
+              ...(trial && { emptyDraftUnchanged: true }),
+              result: result({ error: 'Failed', message }),
               checkpoint: { ...base, operationId: base.operationId + ':checkpoint', readback, sourceState: {
                 pid: target.pid, processToken: target.processToken, documentId: target.documentId,
-                pathPreserved: true, pathBefore: '', pathAfter: '', modifiedPreserved: true, modifiedBefore: true, modifiedAfter: true,
+                pathPreserved: true, pathBefore: '', pathAfter: '', modifiedPreserved: true, modifiedBefore: !trial, modifiedAfter: !trial,
               } } };
           }
           if (empty) {
@@ -1578,7 +1614,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
             expect(request.args).not.toHaveProperty('emptyRetryOf');
             expect(request.args.script).not.toContain('CreateFromExtrusion');
           }
-          snapshot = { ...beforeWrite, objectCount: 1, objects: [{ ...bodyPart, geometryType: 'Rhino.Geometry.Brep',
+          snapshot = { ...beforeWrite, objectCount: 1, objects: [{ ...bodyPart, geometryType: 'Rhino.Geometry.Brep', volume: 48,
             fingerprint: request.callId, isSolid: true, isValid: true, solidOrientation: 'Outward', bboxValid: true, min: [-10,-4,-3], max: [10,4,3] }] };
           const readback = { ...snapshot, verified: true };
           return { ...base, toolOutcome: 'completed', beforeSnapshot, afterSnapshot: snapshot, readback,
@@ -1586,18 +1622,48 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
             checkpoint: { ...base, operationId: base.operationId + ':checkpoint', readback },
             result: { content: [{ type: 'text', text: 'body created' }] } };
         }
+        if (trial && request.name === 'get_viewport_image') observedViews.push(request.args.view);
         if (request.name === 'get_viewport_image') return { ...base,
           result: { content: [{ type: 'image', mimeType: 'image/png', data: viewportPixels }] } };
         if (request.action === 'exportModel') return { ...base, readback: { ...snapshot, verified: true }, files: [file] };
         throw new Error('Unexpected Rhino request');
       });
-      const runtime = setup(async () => inlinePng(referencePixels), {
+      const runtime = setup(async image => image.id === 'side' || image.id === 'error-shot'
+        ? 'reference-images/' + image.id + '.png' : inlinePng(referencePixels), {
         productProfile: 'chat', conversationScope: 'desktop', getActiveCanvasId: () => 'review',
         prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'review', text, continuation),
         additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'review'),
       });
       const finish = (id: string) => call(id, { summary: '已完成建模。' }, 'finish_task');
-      const preview = (id: string) => call(id, {}, viewport);
+      const preview = (id: string, view?: string) => call(id, view ? { view } : {}, viewport);
+      if (asIs) {
+        const { id: conversationId } = await runtime.newConversation('搭扣复核');
+        localStorage.setItem(`rhino-official-workspace-v1:${conversationId}:review`, JSON.stringify({ workspaceId, mode: 'draft' }));
+        h.messages.set('parts', { id: 'parts', conversationId, role: 'user', createdAt: 1, status: 'completed', toolCalls: [],
+          content: '请用 Rhino 9 按两张参考图继续优化原草稿的搭扣外壳，必要时修正。',
+          attachments: ['front', 'side'].map(id => ({ id, type: 'image', messageId: 'parts', path: id + '.png', createdAt: 1 })) });
+        h.messages.set('previous', { id: 'previous', conversationId, role: 'assistant', status: 'error', createdAt: 2,
+          content: '已保留原草稿。', attachments: [], toolCalls: [{ id: 'prior', messageId: 'previous',
+            toolName: 'rhino_native_get_context', status: 'completed', createdAt: 2, argumentsJson: '{}' }] });
+        h.replies.push(call('check', {}, 'rhino_native_get_context'), preview('angle', 'perspective'),
+          preview('side', 'right'), improve(), text('外观全部一致。'));
+        await runtime.sendMessage(scenario === 'deliver as-is short request'
+          ? '用 Rhino 9 只检查原草稿，按原来两张参考图复核透视图和右视图。不要修改几何，按当前状态交付可编辑的 3DM。'
+          : '用 Rhino 9 验收本会话原独立草稿，按原来两张参考图复核透视图和右视图。无需再加新造型，按当前状态交付可编辑的 3DM。',
+          [], undefined, undefined, undefined, 'desktop', conversationId);
+        const answer = last();
+        expect(actions, answer.content).toEqual(['prepare', 'get_context', 'get_viewport_image', 'get_viewport_image', 'exportModel']);
+        expect(answer.status, answer.content).toBe('completed');
+        expect(answer.content).toContain('外观验收未通过');
+        expect(answer.content).toContain('握把与外壳过渡太直');
+        expect(answer.content).toContain('已交付 3DM 工作稿');
+        expect(answer.content).toContain('共 1 个对象');
+        expect(answer.content).not.toMatch(/外观全部一致|需要该版本的新视口|本轮只核验原稿/);
+        const saved = answer.toolCalls.find(c => c.toolName === 'rhino_headless_export');
+        expect(JSON.parse(saved!.resultJson!)).toMatchObject({ draft: true, desktopVerification: 'passed' });
+        return;
+      }
+      if (resume) h.replies.push(preview('draft-preview'), improve('draft-review'));
       if (scenario === 'corrected-preflight') h.replies.push(call('invalid-scale', {
         script: 'import Rhino.Geometry as rg\nxf=rg.Transform.Scale(rg.Point3d.Origin,2,3,4)\ndoc.Objects.AddBrep(body)'
       }, python));
@@ -1607,39 +1673,114 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         call('inspect', {}, 'rhino_native_get_context'),
         call('correct', { script: 'import Rhino\nidx = doc.Layers.FindByFullPath(name, -1)\nex = Rhino.Geometry.Extrusion.Create(curve, height, True)\ndoc.Objects.AddExtrusion(ex, attrs)' }, python),
         call('check', {}, 'rhino_native_get_context'));
+      else if (trial) h.replies.push(
+        call('failed', { script: 'curve = interpolate(points)\nprint(curve.IsValid)' }, python),
+        call('inspect', {}, 'rhino_native_get_context'),
+        call('probe', { script: 'curve = nurbs(points)\nprint(curve is not None and curve.IsValid)' }, python),
+        call('build', { script: 'doc.Objects.AddBrep(body)' }, python),
+        call('check', {}, 'rhino_native_get_context'));
+      else if (recover) h.replies.push(finish('early'),
+        call('sample', { script: 'sample_panel()' }, python), call('inspect', {}, 'rhino_native_get_context'),
+        call('replace', { script: 'replace_panel()' }, python), call('recheck', {}, 'rhino_native_get_context'),
+        call('fix', { script: 'fix_panel()' }, python), call('check', {}, 'rhino_native_get_context'));
       else h.replies.push(call('build', { script: 'doc.Objects.AddBrep(body)' }, python));
       if (scenario === 'older-view') h.replies.push(preview('stale'));
-      h.replies.push(scenario === 'same-batch'
+      if (trial) h.replies.push(preview('perspective', 'perspective'));
+      if (!recover) h.replies.push(scenario === 'same-batch'
         ? { content: '', toolCalls: [...preview('view').toolCalls, ...finish('early').toolCalls] } : finish('early'));
       if (scenario === 'repeat') h.replies.push(finish('again'));
       else if (!noReminder) {
         if (scenario === 'premature-write') h.replies.push(call('extra', { script: 'doc.Objects.AddBrep(other)' }, python));
-        if (scenario !== 'same-batch') h.replies.push(preview('view'));
+        if (scenario !== 'same-batch') h.replies.push(preview('view', trial ? 'right' : undefined));
         if (scenario === 'refine') h.replies.push(improve(), call('edit', { script: 'doc.Objects.Replace(bodyId, adjusted)' }, python), preview('renewed'));
-        h.replies.push(async req => {
+        if (crossLanguage) h.replies.push(improve(),
+          call('edit', { script: 'doc.Objects.Replace(bodyId, adjusted);' }, 'rhino_native_run_csharp'),
+          call('inspect', {}, 'rhino_native_get_context'),
+          call('fix', { script: 'doc.Objects.Replace(bodyId, corrected)' }, python),
+          ...(unverified || resumedRepair ? [finish('skipped-check'), finish('again')] : []),
+          ...(unverified ? [text('任务未完成。')] : [call('verify', {}, 'rhino_native_get_context'), preview('renewed')]));
+        if (!unverified) h.replies.push(async req => {
           const images = req.messages.flatMap(m => Array.isArray(m.content)
             ? m.content.filter(p => p.type === 'image_url').map(p => p.image_url.url) : []);
           expect(images[0]).toBe(inlinePng(referencePixels));
+          if (resume) expect(images.filter(url => url !== inlinePng(viewportPixels))).toEqual([inlinePng(referencePixels), 'reference-images/side.png']);
           expect(images[images.length - 1]).toBe(inlinePng(viewportPixels));
           return pass();
-        }, finish('done'));
+        }, resumedRepair ? text('已完成建模和外观检查。') : finish('done'));
       }
-      const limit = scenario === 'stop' ? '，不要继续' : scenario === 'no-preview' ? '，不要截图' : '';
-      await runtime.sendMessage('用犀牛9根据参考图建模' + limit, [reference]);
+      const limit = scenario === 'stop' || verificationIssue ? '，不要继续' : scenario === 'no-preview' ? '，不要截图' : '';
+      if (resume) {
+        const { id: conversationId } = await runtime.newConversation('剃须刀');
+        localStorage.setItem(`rhino-official-workspace-v1:${conversationId}:review`, JSON.stringify({ workspaceId, mode: 'draft' }));
+        const brief: ChatMessage = { id: 'brief', conversationId, role: 'user', createdAt: 1, status: 'completed', toolCalls: [],
+          content: '请调用 Rhino 9 在独立草稿里，按两张参考图继续建模这把剃须刀。保留已有图层，修正上次脚本错误。只用官方 Rhino MCP。',
+          attachments: ['front', 'side'].map(id => ({ id, type: 'image', messageId: 'brief', path: id + '.png', createdAt: 1 })) };
+        h.messages.set(brief.id, brief);
+        h.messages.set('error', { ...brief, id: 'error', role: 'assistant', status: 'error', createdAt: 2,
+          content: '无法确认写入，已保留现有文档。', attachments: [], toolCalls: [{
+            id: 'prior', messageId: 'error', toolName: 'rhino_native_get_context', status: 'completed', createdAt: 2, argumentsJson: '{}' }] });
+        const report = '继续   不要只读，帮我改';
+        const screenshot = { id: 'error-shot', type: 'image' as const, path: 'error.png' };
+        if (scenario === 'resume named edit after clarification') {
+          h.messages.set('report', { ...brief, id: 'report', content: report, createdAt: 3,
+            attachments: [{ ...screenshot, messageId: 'report', createdAt: 3 }] });
+          h.messages.set('clarification', { ...brief, id: 'clarification', role: 'assistant', createdAt: 4,
+            content: '要改截图还是剃须刀？', attachments: [] });
+          await runtime.sendMessage('继续改剃须刀', [], undefined, undefined, undefined, 'desktop', conversationId);
+        } else {
+          await runtime.sendMessage(report, [screenshot], undefined, undefined, undefined, 'desktop', conversationId);
+        }
+        const first = h.requests[0]?.messages as DshTurnRequest['messages'];
+        expect(first, last().content).toBeDefined();
+        expect(first.flatMap(m => Array.isArray(m.content)
+          ? m.content.filter(p => p.type === 'image_url').map(p => p.image_url.url) : []))
+          .toEqual([inlinePng(referencePixels), 'reference-images/side.png']);
+      } else if (trial) await runtime.sendMessage('请用 Rhino 9 在独立草稿里按两张参考图建模这把黄绿色剃须刀。建好后用透视图和侧视图对照参考图检查，必要时修正，交付可编辑的 3DM 文件。不要改动已经打开的其他文档。',
+        [reference, { id: 'side', type: 'image', path: 'side.png' }]);
+      else await runtime.sendMessage('用犀牛9根据参考图建模' + limit, [reference]);
       const answer = last();
       const initial = (h.requests[0].messages as DshTurnRequest['messages']).map(m => String(m.content)).join('\n');
       expect(initial.split(RHINO_PRODUCT_MODELING_INSTRUCTION)).toHaveLength(2);
       expect(initial.split(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION)).toHaveLength(2);
       expect(initial).not.toMatch(/roundedRectangleSections|cutterExtension|stage\.require_groove/);
       const reminders = answer.toolCalls.filter(c => c.toolName === 'finish_task' && c.status === 'error');
-      expect(reminders, answer.content).toHaveLength(noReminder ? 0 : 1);
+      if (crossLanguage) {
+        expect(answer.toolCalls.find(c => c.id === failureId)?.status, answer.content).toBe('error');
+        const done = answer.toolCalls.find(c => c.toolName === 'finish_task' && c.status === 'completed');
+        expect(JSON.parse(done?.resultJson || '{}'), answer.content).toMatchObject({ incomplete: unverified || resumedRepair });
+        if (unverified) {
+          expect(answer.status).toBe('error');
+          expect(answer.content).toMatch(/只读验证|核对/);
+          expect(actions).toEqual(['prepare', 'run_python', 'get_viewport_image', 'run_csharp', 'get_context', 'run_python', 'exportModel']);
+          return;
+        }
+      }
+      expect(reminders, answer.content).toHaveLength(noReminder ? 0 : resumedRepair ? 2 : 1);
       expect(h.replies, answer.content).toHaveLength(0);
-      if (!noReminder) expect(JSON.parse(reminders[0].resultJson!)).toMatchObject({
+      if (recover) expect(JSON.parse(reminders[0].resultJson!)).toMatchObject({
+        nextTools: [python], error: expect.stringContaining('握把与外壳过渡太直'),
+      });
+      else if (!noReminder) expect(JSON.parse(reminders[0].resultJson!)).toMatchObject({
         nextTools: [scenario === 'same-batch' ? DSH_RHINO_VISUAL_REVIEW_TOOL : viewport], error: expect.stringContaining('只读'),
       });
       if (scenario === 'repeat' || noReminder) {
-        expect(actions).toEqual(['prepare', 'run_python']);
+        expect(actions).toEqual(['prepare', 'run_python', 'exportModel']);
         expect(answer.status).toBe('error');
+        expect(answer.content).toContain('3DM 工作稿');
+        const draft = answer.toolCalls.find(c => c.toolName === 'rhino_headless_export');
+        expect(JSON.parse(draft!.resultJson!)).toMatchObject({ draft: true, readback: { verified: true, objectCount: 1 },
+          desktopVerification: scenario === 'draft verifier unavailable' ? 'unverified' : scenario === 'draft changed' ? 'failed' : 'passed' });
+        expect(answer.content).toContain('3DM 工作稿「Rhino 工作稿.3dm」');
+        expect(answer.content).toContain('1 个对象');
+        expect(answer.content.split('Rhino 工作稿.3dm')).toHaveLength(2);
+        expect(answer.content.includes('桌面端独立核验已通过')).toBe(!verificationIssue);
+        if (verificationIssue) {
+          expect(answer.content).toContain('已附上 3DM 工作稿');
+          expect(answer.content).toContain(scenario === 'draft verifier unavailable' ? '独立核验未返回有效结果' : '内容已变化');
+          expect(answer.content).not.toMatch(/3DM 导出或重读未完成|Error:|已完成建模/);
+          expect(draft?.status).toBe('completed');
+          expect(answer.toolCalls.filter(c => c.toolName === 'rhino_headless_export')).toHaveLength(1);
+        }
         expect(h.requests).toHaveLength(noReminder ? 2 : 3);
         return;
       }
@@ -1647,9 +1788,20 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         geometryVerification: { emptyGeometryVerified: true, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
         partialWriteEvidence: { missingType: 'Brep', missingMember: 'CreateFromExtrusion', emptyGeometryLayerCount: 7 },
       });
-      expect(actions, answer.content).toEqual(['prepare', 'run_python',
+      if (trial) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject({
+        geometryVerification: { verifiedEmptyDraft: true, unchangedDraftTarget: target, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
+      });
+      if (trial) {
+        expect(observedViews).toEqual(['perspective', 'right']);
+        expect(JSON.parse(reminders[0].resultJson!).error).toContain('侧视图');
+        expect(JSON.parse(reminders[0].resultJson!).error).not.toContain('透视图');
+      }
+      expect(actions, answer.content).toEqual(['prepare', ...(resume ? ['get_viewport_image'] : []), 'run_python',
+        ...(trial ? ['get_context', 'run_python', 'run_python', 'get_context', 'get_viewport_image'] : []),
+        ...(recover ? ['get_context', 'run_python', 'get_context', 'run_python', 'get_context'] : []),
         ...(empty ? ['run_python', 'get_context', 'run_python', 'get_context'] : []), 'get_viewport_image',
         ...(scenario === 'older-view' ? ['get_viewport_image'] : []),
+        ...(crossLanguage ? ['run_csharp', 'get_context', 'run_python', 'get_context', 'get_viewport_image'] : []),
         ...(scenario === 'refine' ? ['run_python', 'get_viewport_image'] : []), 'exportModel']);
       expect(answer.status, answer.content).toBe('completed');
       expect(answer.content).toContain(file.path);
@@ -2522,7 +2674,8 @@ it.each(['verified', 'readback failed', 'empty workspace'])('offers a panel draf
 describe('official Rhino follow-through after safe investigation', () => {
  const python = 'rhino_native_run_python', read = 'rhino_native_get_context';
  const registry: RhinoNativeTool[] = [
-  { ...tools.find(tool => tool.name === python)!, rawName: 'run_python', transport: 'official-mcp', targetMode: 'draft' },
+  { ...tools.find(tool => tool.name === python)!, rawName: 'run_python', transport: 'official-mcp', targetMode: 'draft',
+    inputSchema: { type: 'object', properties: { script: { description: 'Script' } }, required: ['script'] } },
   { name: read, rawName: 'get_context', transport: 'official-mcp', targetMode: 'draft', readOnly: true, destructive: false,
     description: 'Read bound document state', inputSchema: { type: 'object', properties: {} } },
  ];
@@ -2538,13 +2691,16 @@ describe('official Rhino follow-through after safe investigation', () => {
  const inspect = call('probe', { script: 'import Rhino.Geometry as rg\nprint(rg.Brep.CreateBooleanDifference)' }, python);
  it('routes a safe signature probe and batch geometry through the bound Python tool without exposing target fields', async () => {
   const parts = [{operation: 'box', size: [20,10,5], name: '机身', layer: '主体'}];
+  const inspectMethods = ['Intersection.CurveBrep', 'Brep.CreateFromLoft', 'Brep.CapPlanarHoles', 'Mesh.SolidOrientation', 'Curve.CreateInterpolatedCurve'];
   executed.mockResolvedValueOnce(probe).mockResolvedValueOnce({ ...writeReceipt, officialMcp: true });
-  h.replies.push(call('query', {inspectMethods: ['Brep.CreateFromLoft']}, python),
+  h.replies.push(call('query', {inspectMethods}, python),
     call('parts', {geometry: {operation:'batch', parts}}, python), text('已完成。'));
   await task();
   expect(JSON.stringify(h.requests[0].tools)).toContain('roundedRectangleSections');
   expect(executed).toHaveBeenCalledTimes(2);
-  expect(executed).toHaveBeenNthCalledWith(1, python, {script:expect.stringContaining('Brep.CreateFromLoft')}, expect.anything());
+  expect(executed).toHaveBeenNthCalledWith(1, python, {script:expect.stringContaining(JSON.stringify(inspectMethods))}, expect.anything());
+  expect(registry[0].inputSchema.required).toEqual(['script']);
+  expect(JSON.parse(last().toolCalls[0].argumentsJson)).toEqual({ inspectMethods });
   expect(executed).toHaveBeenNthCalledWith(2, python, {script:expect.stringContaining('_drawer_build(__rhino_doc__')}, expect.anything());
   expect(last().status, last().content).toBe('completed');
  });

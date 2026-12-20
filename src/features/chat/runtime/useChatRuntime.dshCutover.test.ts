@@ -2006,6 +2006,42 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 1, '暂未渲染。');
   });
 
+  it.each(['matched', 'unrelated', 'host-error'])('keeps Blender preview preflight separate from later native evidence (%s)', async mode => {
+    routeVision = true;
+    workspacePath = directory;
+    const boundary = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd === 'desktop_harness_blender_previews') throw new Error('预览读取失败');
+      return boundary(cmd, args);
+    });
+    await renderRuntime('chat');
+    const turn = await start('用 Blender 建模，检查侧面轮廓并交付工程文件。');
+    const rejected = await toolReply(turn.t, 1, call('review', 'blender_review_render', {
+      names: mode === 'host-error' ? ['side.png'] : 'side.png',
+    }), true);
+    if (mode === 'host-error') {
+      expect(rejected).toEqual({ error: '预览读取失败' });
+    } else {
+      expect(rejected).toMatchObject({ dispatched: false, outcome: 'needs_adjustment' });
+      expect(argsFor('desktop_harness_blender_previews')).toHaveLength(0);
+    }
+    await toolReply(turn.t, 2, call('preview', 'read_image', { file_path: mode === 'unrelated' ? 'render/top.png' : 'render/side.png' }));
+    expect(argsFor('desktop_dsh_tool_result')[1]).toMatchObject({ observationImages: [renderedPng] });
+    await toolReply(turn.t, 3, call('deliver', 'present', { files: [{ path: 'C:/workspace/scene.blend' }] }));
+    const summary = '已检查侧面并交付工程文件。';
+    const report = await toolReply(turn.t, 4, call('finish', 'finish_task', { summary })) as { summary: string };
+    if (mode === 'matched') expect(report).toEqual({ summary });
+    else expect(report.summary).not.toBe(summary);
+    expect(JSON.parse([...toolRows.values()].find(row => row.toolName === 'finish_task')!.resultJson!)).toMatchObject({ incomplete: mode !== 'matched' });
+    await act(async () => {
+      turn.t.events.onmessage({ type: 'local_done', ...scope(turn.t), round: 4, summary: report.summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 4), content: report.summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(nativeCalls('run_command')).toHaveLength(0);
+    expect(nativeCalls('present')).toHaveLength(1);
+  });
+
   it('can inspect eight successive single-view Blender revisions without replaying the same receipt', async () => {
     routeVision = true;
     workspacePath = directory;
@@ -2158,6 +2194,30 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     }
     expect(await toolReply(turn.t, 3, call('hidden', 'search_tools', { query: 'secretxyz' }))).toMatchObject({ tools: [] });
     await complete(turn, 4, '查询完成。');
+  });
+
+  it('settles invalid desktop arguments locally and routes only the corrected read in the same turn', async () => {
+    nativePermission = 'workspace';
+    const boundary = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd === 'desktop_harness_computer_available') return true;
+      if (cmd === 'desktop_harness_local_tool' && args?.tool === 'desktop_control') return { apps: [] };
+      return boundary(cmd, args);
+    });
+    await renderRuntime('chat');
+    const turn = await start('查看电脑当前运行的应用。');
+    for (const [i, args] of [{ operation: 'click' }, { operation: 'list_apps', typo: 1 }, { operation: 'observe' }].entries()) {
+      const result = await toolReply(turn.t, i + 1, call('invalid-' + i, 'desktop_control', args), true);
+      expect(result).toMatchObject({ dispatched: false, nextStep: expect.stringContaining('desktop_control') });
+      expect(argsFor('desktop_dsh_tool_result')[i]).not.toHaveProperty('outcome');
+    }
+    expect(argsFor('desktop_harness_local_tool')).toHaveLength(0);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    const args = { operation: 'list_apps' };
+    await toolReply(turn.t, 4, call('valid-read', 'desktop_control', args));
+    expect(argsFor('desktop_harness_local_tool')).toEqual([expect.objectContaining({ tool: 'desktop_control', args })]);
+    await complete(turn, 5, '已查询运行中的应用。');
   });
 
   it('continues a local computer turn after invalid arguments and forwards a corrected command exactly once', async () => {

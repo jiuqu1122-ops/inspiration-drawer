@@ -40,7 +40,7 @@ def _check_target():
         raise RuntimeError('The bound Rhino draft identity changed.')
 def _guard_draft():
     _check_target()
-    if int(_doc.Objects.Count) != _expected['objectCount'] or _id_doc_snapshot(_doc) != _expected:
+    if int(_id_doc_count(_doc)) != _expected['objectCount'] or _id_doc_snapshot(_doc) != _expected:
         raise RuntimeError('The bound Rhino draft changed before append or checkpoint.')
 _guard_draft()
 `;
@@ -91,7 +91,7 @@ for step in _plan['steps']:
 
 def _unique_name(name):
     return str(name or '').strip().casefold()
-_originals = list(_doc.Objects)
+_originals = list(_id_doc_objects(_doc))
 _names = {_unique_name(obj.Name) for obj in _originals}
 _geometries = [obj.Geometry for obj in _originals]
 _layer = _doc.Layers.CurrentLayer
