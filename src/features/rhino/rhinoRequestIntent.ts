@@ -353,10 +353,15 @@ export function isCanvasRhinoModelingRequest(text: string, followsModeling = fal
   return followsModeling && /截面|壳体|外壳|倒角|圆角|装配|壁厚|零件|零部件|凹座|布尔|开孔|(?:按钮|按键).{0,8}(?:嵌入|移到|内缩)|\b(?:fillet|chamfer|boolean|shell|section|assembly)\b/i.test(request);
 }
 
+// A three-view drawing may be input to modeling or a requested set of outputs.
+// Do not let a preceding modeling instruction turn an output into a missing attachment.
+export const hasRhinoThreeViewSource = (text: string) =>
+  /(?:根据|按照?|照着|对照|参考|看着|依据|基于)(?:(?!建模|生成|展示|给我|输出|导出|提供(?!的))[^，。；,;\n]){0,16}三视图|(?:提供的|上传的|给的|附的|画布上的|附件中的|原始|这张|这套)三视图|三视图\s*(?:为准|为参考|作为参考|(?:帮我)?(?:重新)?建模|建一个|还原|生成.{0,8}模型)/u.test(text);
+
 /** An explicit reference dependency can exist even when the user forgot to attach the image. */
 export const requestsRhinoModelingReference = (text: string) => {
   const request = rhinoUserRequest(text).replace(/(?:不需要|不用|无需|别|不要)\s*(?:用|按|看|参考)?\s*(?:三视图|多视图|参考图|原图|图片|图纸|附图)|\b(?:without|ignore)\s+(?:(?:the|any)\s+)?(?:three[- ]views?|reference (?:images?|photos?))/gi, '');
-  return /三视图|多视图|(?:根据|按照|照着|对照|按|参考|用|看着).{0,16}(?:参考图|原图|图片|图纸|附图|画布.{0,6}图)|按图|\b(?:three[- ]views?|orthographic views?|reference images?|reference photos?|attached (?:images?|photos?|drawings?))\b/i.test(request);
+  return hasRhinoThreeViewSource(request) || /多视图|(?:根据|按照|照着|对照|按|参考|用|看着).{0,16}(?:参考图|原图|图片|图纸|附图|画布.{0,6}图)|按图|\b(?:three[- ]views?|orthographic views?|reference images?|reference photos?|attached (?:images?|photos?|drawings?))\b/i.test(request);
 };
 
 /** Explicit geometry creation/editing must not become image editing merely

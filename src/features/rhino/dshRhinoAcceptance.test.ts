@@ -660,11 +660,32 @@ describe('official MCP reference review', () => {
   });
   it.each([
     '按提供的正视图和侧视图生成模型', '用 Rhino 建模，不需要看俯视图', '请展示模型，不要截图',
+    '请用 Rhino 建模，不要再给我三视图', '请用 Rhino 建模，无需输出正视图，俯视图，侧视图',
+    '只讨论如何生成三视图', '正视图，侧视图，俯视图有什么区别', '如何提供正视图，侧视图，俯视图',
     'Build a Rhino part using the provided side view.', '建模即可\n\n[Rhino 只读上下文]\n请给我透视图',
   ])('does not impose camera checks from a source drawing, negation or scene context (%s)', userText => {
     const flags = { ...modeling, userText };
     expect(final([verified()], flags).canClaimCompleted).toBe(true);
     expect(pendingOfficialRhinoReview(turn([verified()], flags))).toBeUndefined();
+  });
+  it.each(['请提供正视图，俯视图，侧视图', '用正视图，俯视图，侧视图检查', '请给我三视图'])(
+    'requires front, top and one supported side capture without a source drawing (%s)', instruction => {
+      const flags = { ...modeling, userText: '用 Rhino 建模后' + instruction };
+      const build = verified(), front = image({}, 'front'), top = image({}, 'top');
+      const pending = pendingOfficialRhinoReview(turn([build, front, top], flags));
+      expect(pending?.nextTools).toEqual([viewport]);
+      expect(pending?.instruction).toContain('view=right 或 left');
+      expect(final([build, front, top, image()], flags).canClaimCompleted).toBe(false);
+      for (const side of ['left', 'right']) {
+        expect(final([build, front, top, image({}, side)], flags).canClaimCompleted).toBe(true);
+      }
+    },
+  );
+  it('keeps a specific side requirement and does not add negated views in comma lists', () => {
+    const flags = { ...modeling, userText: '请用 Rhino 建模后输出正视图，右视图，不要俯视图' };
+    const calls = [verified(), image({}, 'front')];
+    expect(final([...calls, image({}, 'left')], flags).canClaimCompleted).toBe(false);
+    expect(final([...calls, image({}, 'right')], flags).canClaimCompleted).toBe(true);
   });
   it('requires requested views without references and only counts fresh same-process image receipts', () => {
     const flags = { ...modeling, userText: 'Build a Rhino model and show perspective and side views.' };

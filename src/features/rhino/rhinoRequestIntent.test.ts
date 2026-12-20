@@ -5,6 +5,25 @@ import { isRhinoCanvasImageRequest } from './useRhinoBridge';
 import type { ChatMessage } from '../chat/model/chatTypes';
 import { requiresRhinoContinuationWrite, resumesRhinoTask, rhinoModelingSegment } from './rhinoRequestIntent';
 import { keepsRhinoGeometryUnchanged, requestedRhinoMajor, requestsIndependentRhinoDraft, requestsRhinoModelingReference } from './rhinoRequestIntent';
+import { requestedRhinoViews } from './rhinoRequestedViews';
+
+it.each(['请按三视图建模', '按画布里的三视图重新建模', '根据我提供的三视图生成模型', '对照上传的三视图检查'])(
+  'keeps a three-view reference as input only: %s', text => {
+    expect(requestsRhinoModelingReference(text)).toBe(true);
+    expect(requestedRhinoViews(text)).toEqual([]);
+  },
+);
+it('separates three-view outputs from the reference needed by a modeling instruction', () => {
+  const request = '请用 Rhino 建模后给我三视图';
+  expect(requestsRhinoModelingReference(request)).toBe(false);
+  expect(requestedRhinoViews(request)).toEqual(['front', 'top', 'side']);
+  const both = '按原图建模后输出三视图';
+  expect(requestsRhinoModelingReference(both)).toBe(true);
+  expect(requestedRhinoViews(both)).toEqual(['front', 'top', 'side']);
+  const reference = '按提供的三视图建模，再输出三视图，不要俯视图';
+  expect(requestsRhinoModelingReference(reference)).toBe(true);
+  expect(requestedRhinoViews(reference)).toEqual(['front', 'side']);
+});
 
 it.each(['用Rhino建模一个壳','继续修改这个模型','不要修改当前 Rhino 文档，在独立草稿里做','别修改当前 Rhino 文档','别使用名为“原模型”的 Rhino 文档',
   '根据图片建模\n\n[Rhino 只读上下文]\n在当前 Rhino 文档建模'])('keeps ordinary or negated requests independent: %s',text=>{

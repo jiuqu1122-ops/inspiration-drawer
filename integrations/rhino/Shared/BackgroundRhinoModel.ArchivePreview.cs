@@ -8,6 +8,39 @@ namespace InspirationDrawer.Rhino;
 
 internal static partial class BackgroundRhinoModel
 {
+    // Verify both readers see the same geometry and display attributes before
+    // letting a different installed Rhino version mesh an immutable snapshot.
+    internal static string PreviewInventory(string snapshot)
+    {
+        using var archive = File3dm.Read(snapshot) ?? throw new InvalidDataException("无法核对 3DM 模型。");
+        using var digest = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        var ids = new HashSet<Guid>();
+        void Include(object data) => digest.AppendData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(data));
+        Include(new { archive.Settings.ModelUnitSystem, archive.Settings.ModelAbsoluteTolerance });
+        foreach (var row in archive.Objects)
+        {
+            var a = row.Attributes;
+            if (a.ObjectId == Guid.Empty || !ids.Add(a.ObjectId) || row.Geometry is not (Brep or Extrusion or Mesh or Surface or Curve))
+                throw new InvalidDataException("跨版本预览无法核实对象。");
+            var layer = archive.AllLayers.FindIndex(a.LayerIndex) ?? throw new InvalidDataException("缺少对象图层。");
+            var visited = new HashSet<Guid>();
+            var materialIndex = a.MaterialSource == ObjectMaterialSource.MaterialFromObject ? a.MaterialIndex : layer.RenderMaterialIndex;
+            var material = materialIndex >= 0 ? archive.AllMaterials.FindIndex(materialIndex) : null;
+            Include(new { a.ObjectId, a.Visible, a.Mode, a.ColorSource, a.MaterialSource,
+                color = a.ObjectColor.ToArgb(), diffuse = material?.DiffuseColor.ToArgb(),
+                type = row.Geometry.GetType().Name, crc = row.Geometry.DataCRC(0) });
+            while (true)
+            {
+                if (!visited.Add(layer.Id)) throw new InvalidDataException("图层循环引用。");
+                Include(new { layer.Id, layer.IsVisible, color = layer.Color.ToArgb() });
+                if (layer.ParentLayerId == Guid.Empty) break;
+                layer = archive.AllLayers.FindId(layer.ParentLayerId) ?? throw new InvalidDataException("缺少父图层。");
+            }
+        }
+        if (ids.Count == 0 || ids.Count != archive.Objects.Count) throw new InvalidDataException("3DM 对象清单不完整。");
+        return Convert.ToHexString(digest.GetHashAndReset());
+    }
+
     internal static byte[] PreviewArchive(string snapshot, bool rendered = false)
     {
         // A script can save edited geometry while retaining an old embedded viewport.
