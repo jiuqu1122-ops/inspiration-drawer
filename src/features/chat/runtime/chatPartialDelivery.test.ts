@@ -101,6 +101,28 @@ it('keeps a reply that already accounts for delivered files and the missing step
   expect(partialDeliveryText(message)).toBe(message.content);
 });
 
+it('separates an exported draft from its failed appearance check even for a saved old reply', () => {
+  const target = { pid: 123, processToken: 'token', documentId: 6, slotId: 'draft', port: 50 };
+  const build = output('body', 'rhino_native_run_python', { officialTarget: target });
+  const view = output('capture', 'rhino_native_get_viewport_image', { officialTarget: target });
+  const review = output('review', 'rhino_assess_reference_view', {
+    reviewedWriteId: build.id, status: 'needs_improvement', issues: ['侧面内收缺失'],
+  });
+  const guard = { ...output('guard', 'rhino_assess_reference_view', { dispatched: false }), status: 'error' as const };
+  const saved = output('saved', 'rhino_headless_export', {
+    draft: true, desktopVerification: 'passed', files: [model], target, readback: { verified: true, objectCount: 14 },
+  });
+  const message = answer([build, view, review, guard, saved],
+    '已交付 3DM 工作稿「外壳.3dm」。Rhino 已重读文件，共 14 个对象。桌面端独立核验已通过。\n\n未完成修正。');
+  const text = partialDeliveryText(message);
+  expect(text).toContain('外观验收未通过');
+  expect(text).toContain('侧面内收缺失');
+  expect(text).not.toContain('已交付');
+  expect(partialDeliveryText(message, text)).toBe(text);
+  const passed = output('new', review.toolName, { status: 'complete', issues: [] });
+  expect(partialDeliveryText(answer([build, view, review, passed, saved]))).not.toContain('侧面内收缺失');
+});
+
 it('renders a previously summarized working file once and retains the reason a read-only check stopped', () => {
   const detail = "'Layer' object has no attribute 'RenderMaterialInstanceId'";
   const failure = { ...output('inspect', 'rhino_native_run_python', {

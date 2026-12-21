@@ -1,20 +1,21 @@
 import type { RhinoNativeTool } from './rhinoProtocol';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
-import { buildStructuredRhinoScript, rhinoStructuredGeometrySchema } from './rhinoStructuredGeometry';
 
 type Data = Record<string, unknown>;
 const method = /^[A-Z][A-Za-z0-9]{0,63}\.[A-Z][A-Za-z0-9]{0,63}$/;
 const python = 'rhino_native_run_python';
 
-export const OFFICIAL_GEOMETRY_GUIDANCE =
-  'For the bound official run_python tool use ONE input at a time. Prefer geometry for new solids: box, cylinder, sphere, extrude, loft, revolve or batch. '
-  + 'Example: {"geometry":{"operation":"batch","parts":[{"operation":"box","name":"Body","size":[30,20,10],"layer":"Shell"}]}}. '
-  + 'Batch booleans consume earlier part names in the same batch. Use script for other geometry, editing, or specific repair instructions. '
-  + 'For API lookup use {"inspectMethods":["Brep.CreateFromLoft","Intersection.CurveBrep","Mesh.SolidOrientation","Layer.Name"]}. This only reads signatures and never builds parts. '
+const SCRIPT_GUIDANCE =
+  'For API lookup use {"inspectMethods":["Brep.CreateFromLoft","Intersection.CurveBrep","Mesh.SolidOrientation","Layer.Name"]}. This only reads signatures and never builds parts. '
   + 'Use explicit import Rhino.Geometry as rg and qualified types such as rg.Brep in scripts. Never rely on import *. '
   + 'Layer, ObjectAttributes and ObjectColorSource belong to Rhino.DocObjects. Set attributes before adding objects or update an existing ID with doc.Objects.ModifyAttributes(id, attrs, True). '
   + 'For an open-ended loft through closed sections use closed=False, then check and cap planar ends. Check for null and validate each part in memory before adding it. '
-  + 'If a construction fails before adding any solids, adjust the failed dimensions or profile and check the new receipt. Never rebuild existing parts.';
+  + 'If a construction fails before adding any solids, adjust the failed dimensions or profile and check the new receipt. Preserve correct parts. If a reviewed main shape is wrong, validate its replacement in memory and replace the affected shape within the authorized scope.';
+
+export const OFFICIAL_SCRIPT_GUIDANCE =
+  'Use run_python with a single script string for RhinoCommon modeling or inspectMethods to check signatures. Choose the method for each part from the actual constraints. '
+  + 'Compare candidate geometry in memory before committing. For images, estimate the reference camera and project samples at multiple sections. Compare contour spans and gaps in the same frame, adjust the candidate, then check fresh Rhino views. Do not invent measurements when the camera or scale is unknown. '
+  + SCRIPT_GUIDANCE;
 
 // Extend only the model-facing schema. The live MCP catalog and target remain
 // untouched. All variants pass through the same permission and dispatch path.
@@ -32,13 +33,27 @@ export function withRhinoInputs<T extends {function:{name:string}}>(offered: T, 
   const schema = original.parameters ?? native.inputSchema;
   const { required: _script, ...fields } = schema;
   return { ...offered, function: { ...offered.function,
-    description: (original.description || native.description) + ' Supply exactly one of geometry (new solids in mm), inspectMethods (signatures), or script (custom Python).',
+    description: (original.description || native.description) + ' Supply script for RhinoCommon modeling, or inspectMethods to check signatures.',
     parameters: { ...fields, properties: { ...(schema.properties as Data),
-      geometry: rhinoStructuredGeometrySchema,
+      script: { ...(schema.properties as { script: Data }).script, type: 'string', minLength: 1,
+        description: 'Python source as one plain string. No nested code or script object.' },
       inspectMethods: { type: 'array', items: { type: 'string', pattern: method.source }, minItems: 1, maxItems: 8,
         description: 'Read public Rhino.Geometry and Rhino.DocObjects signatures and properties, e.g. Brep.CreateFromLoft, Intersection.CurveBrep or Layer.Name. No expressions or arguments.' },
     } },
   } };
+}
+
+// Normalize only a single unambiguous source envelope before recording the call.
+// Replay checks, approvals, preflight and execution must all see the same script.
+export function canonicalRhinoScriptArguments(tool: RhinoNativeTool | undefined, raw: string): string {
+  if (tool?.transport !== 'official-mcp' || !['run_python', 'run_csharp'].includes(tool.rawName ?? '')) return raw;
+  let args;
+  try { args = JSON.parse(raw); } catch { return raw; }
+  if (!args || Object.keys(args).length !== 1 || !args.script || typeof args.script !== 'object') return raw;
+  const keys = Object.keys(args.script);
+  if (keys.length !== 1 || !['script', 'code'].includes(keys[0])) return raw;
+  const source = args.script[keys[0]];
+  return typeof source === 'string' && source.trim() ? JSON.stringify({ script: source }) : raw;
 }
 
 // Fixed query, no eval or method invocation. Missing types/members produce data,
@@ -74,8 +89,8 @@ function inspectMethods(value: unknown) {
 
 export function resolveRhinoInputs(tool: RhinoNativeTool, args: Data): Data {
   if (!supportsRhinoInputs(tool) || !('geometry' in args || 'inspectMethods' in args)) return args;
-  if (Object.keys(args).length !== 1) throw new RhinoNativeArgumentError('请在 geometry、inspectMethods、script 中仅选一项，不能附加其他参数。');
-  if ('inspectMethods' in args) return { script: inspectMethods(args.inspectMethods) };
-  try { return {script: buildStructuredRhinoScript(args.geometry)}; }
-  catch (error) { throw new RhinoNativeArgumentError(error instanceof Error ? error.message : '几何参数无效。'); }
+  if ('geometry' in args || Object.keys(args).length !== 1) {
+    throw new RhinoNativeArgumentError('请求未执行。请根据任务编写 RhinoCommon 源码，使用 script 字符串。查询签名时只传 inspectMethods。');
+  }
+  return { script: inspectMethods(args.inspectMethods) };
 }

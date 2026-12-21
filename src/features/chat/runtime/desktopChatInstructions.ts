@@ -103,6 +103,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
     }
     if (name === 'present') {
+      hints.push('正文内嵌本地预览图时，先在本轮' + (image ? '用 ' + image + ' 读取该图片，或' : '') + '用 present 单独提交图片并使用回执路径。仅交付 ZIP 不能代替图片回执。');
       hints.push('参数为 {"files":[{"path":"已核实的成品路径"}]}。每项必须有 path，不能只写说明。仅提交用户要求的成品，勿用原件、脚本或修复工具代替成品。');
     }
     if (name === 'document_render' && names.has('present')) {

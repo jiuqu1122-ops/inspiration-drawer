@@ -5,7 +5,7 @@ import failedPlan from './modeling/profile_failure_fixture.json';
 import correctedPlan from './modeling/profile_corrected_fixture.json';
 import { acceptDshRhinoVisualReview, assessDshRhinoFinal, buildDshRhinoProductGuidance, DSH_RHINO_VISUAL_REVIEW_TOOL, dshRhinoTerminalRecoveryIssue,
   getDshRhinoReceiptAdvice, guardDshRhinoTool, hasVerifiedRhinoScriptRepair, isSupersededRhinoReviewRejection, pendingOfficialRhinoReview, pendingRhinoModelRepair,
-  savedOfficialDraftCount, type DshRhinoTurn } from './dshRhinoAcceptance';
+  hasReplacedDraftCalculation, completedDraftWorkspaceStep, savedOfficialDraftCount, type DshRhinoTurn } from './dshRhinoAcceptance';
 import { requestsRhinoAsIsDelivery } from './rhinoRequestIntent';
 import { compareDocumentGeometrySnapshots, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { geometryFailureReceipt } from './rhinoGeometryRecovery';
@@ -629,6 +629,78 @@ describe('official MCP reference review', () => {
       delivery: { conversationId: bound.conversationId, messageId, providerRound: 3, viewportRound: 2,
         viewportCallId: image.id, referenceImagesDelivered: true, viewportImagesDelivered: 1 } });
   };
+  const preflight = (script: string) => call(python, { script }, 'error', {
+    kind: 'rhino_native_script_preflight', toolName: python, correctionTool: python,
+    dispatched: false, documentChanged: false, scriptExecuted: false, error: 'invalid API',
+  });
+  it('renews local correction attempts after verified writes, retaining review and replay guards', () => {
+    const flags = { ...modeling, hasReferenceImage: true };
+    const first = preflight('oldApi()'), built = verified(), front = image();
+    const prior = [first, built, front];
+    const firstReview = assess(prior, front, flags, true);
+    if (!firstReview.accepted) throw Error(firstReview.reason);
+    const changed = { ...verified(), argumentsJson: JSON.stringify({script:'refine()'}) };
+    const top = image({}, 'top');
+    const revised = [...prior, firstReview.call, changed, top];
+    const nextReview = assess(revised, top, flags, true);
+    if (!nextReview.accepted) throw Error(nextReview.reason);
+    const checked = { ...flags, referenceReview: nextReview.referenceReview };
+    const next = preflight('wrongScale()');
+    const calls = [...revised, nextReview.call, next];
+    expect(getDshRhinoReceiptAdvice(turn(calls, checked), next)?.nextTools).toEqual([python]);
+    expect(pendingRhinoModelRepair(turn(calls, checked))).toMatchObject({ automatic:true, failedCallId:next.id });
+    expect(guard(calls, edit(), checked).allow).toBe(true);
+    expect(guard(calls, edit(), flags).allow).toBe(false);
+    for (const script of ['oldApi( )', 'wrongScale()', 'refine()', 'build()'])
+      expect(guard(calls, call(python, { script }), checked).allow).toBe(false);
+    const last = preflight('secondScale()');
+    expect(guard([...calls, last], edit(), checked).allow).toBe(true);
+    expect(guard([...calls, last, preflight('thirdScale()')], edit(), checked).allow).toBe(false);
+  });
+  it('does not renew local correction attempts from a read, ambiguous save or unrelated draft', () => {
+    const first = preflight('oldApi()'), last = preflight('wrongScale()');
+    for (const between of [image(), verified({ reusedCompletedReceipt:true }), verified({ outcomeUnknown:true }),
+      verified({ checkpoint:{ ...draft, outcome:'unknown' } }), verified({ officialTarget:{ ...target, pid:4444 } }),
+      verified({ documentId:13 }), verified({ geometryVerification:{ ...geometryVerification, status:'no_geometry_change', documentChanged:false } })]) {
+      const prior = [first, between, last];
+      expect(getDshRhinoReceiptAdvice(turn(prior, modeling), last)?.nextTools).toEqual([]);
+      expect(pendingRhinoModelRepair(turn(prior, modeling))).toBeUndefined();
+      expect(guard(prior, edit(), modeling).allow).toBe(false);
+    }
+  });
+  it('keeps a completed draft review after undispatched script guards before and after the bound image', () => {
+    const flags = { ...modeling, hasReferenceImage: true };
+    const first = verified(), front = image();
+    const initial = assess([first, front], front, flags, true);
+    if (!initial.accepted) throw Error(initial.reason);
+    const revised = { ...verified(), argumentsJson: JSON.stringify({script:'refine()'}) };
+    const before = [first, front, initial.call, revised];
+    const inspect = () => call(python, { script:'print(mesh.Vertices.Count)' });
+    const denied = guard(before, inspect(), { ...flags, referenceReview:initial.referenceReview });
+    if (denied.allow) throw Error('must still require a review');
+    const early = { ...inspect(), status:'error' as const, resultJson:JSON.stringify(denied.receipt) };
+    const view = image();
+    const prior = [...before, early, view];
+    const review = assess(prior, view, flags);
+    if (!review.accepted) throw Error(review.reason);
+    const checked = { ...flags, referenceReview:review.referenceReview };
+    const after = [...prior, review.call, image({}, 'top')];
+    const skipped = guard(after, inspect(), checked);
+    if (skipped.allow) throw Error('must not execute another write');
+    expect(skipped.reason).toContain('已通过');
+    const late = { ...inspect(), status:'error' as const, resultJson:JSON.stringify(skipped.receipt) };
+    expect(final([...after, late], checked).canClaimCompleted).toBe(true);
+    const legacy = { ...late, resultJson:JSON.stringify({ kind:'dsh_rhino_guard', dispatched:false, error:denied.reason }) };
+    expect(final([...after, legacy], checked).canClaimCompleted).toBe(true);
+    for (const extra of [{ dispatched:true }, { outcomeUnknown:true }, { error:'different error' }, { reviewGuardRevision:first.id }]) {
+      const uncertain = { ...late, resultJson:JSON.stringify({ ...skipped.receipt, ...extra }) };
+      expect(final([...after, uncertain], checked).canClaimCompleted).toBe(false);
+    }
+    expect(final([...after, late, verified()], checked).canClaimCompleted).toBe(false);
+    expect(final([...after, late], { ...checked, referenceReview:initial.referenceReview }).canClaimCompleted).toBe(false);
+    const wrongView = { ...image({ officialTarget:{ ...target, pid:4444 } }), id:view.id };
+    expect(final([...after.map(c => c === view ? wrongView : c), late], checked).canClaimCompleted).toBe(false);
+  });
   it('accepts a different camera only after reviewing the new capture when the user did not specify a view', () => {
     const flags = { ...options('draft'), userText: '用 Rhino 根据两张参考图建模剃须刀' };
     const failure = failedView(), top = image({}, 'top');
@@ -660,6 +732,26 @@ describe('official MCP reference review', () => {
     expect(final(completed, checked).canClaimCompleted).toBe(true);
     expect(final([...completed, verified(), image()], checked).canClaimCompleted).toBe(false);
     expect(assess([first, side, verified(), perspective], perspective, flags).accepted).toBe(false);
+  });
+  it('continues to review after a corrected foreground calculation and a verified native write', () => {
+    const flags = { ...options('draft'), fullAccess: true, userText: '用 Rhino 根据参考图建模，交付 3DM。' };
+    const receipt = { source: 'dsh-native', nativeTool: 'run_command', kind: 'foreground', cwd: 'work', exitCode: 0 };
+    const failed = (extra = {}) => call('run_command', { command: 'a' }, 'error', { ...receipt, exitCode: 1, ...extra });
+    const ok = call('run_command', { command: 'b' }, 'completed', receipt);
+    const first = failed(), build = verified();
+    const run = turn([first, ok, build], flags);
+    expect(completedDraftWorkspaceStep(ok)).toBe(true);
+    expect(hasReplacedDraftCalculation(run, first)).toBe(true);
+    expect(pendingOfficialRhinoReview(run)?.nextTools).toEqual([viewport]);
+    for (const bad of [{ timedOut: true }, { outcomeUnknown: true }, { cancelled: true }, { sandbox: { denied: true } },
+      { executionConfirmedStopped: false }, { cwd: 'elsewhere' }, { pending: true }]) {
+      expect(pendingOfficialRhinoReview(turn([failed(bad), ok, build], flags))).toBeUndefined();
+    }
+    expect(hasReplacedDraftCalculation({ ...run, fullAccess: false }, first)).toBe(false);
+    expect(hasReplacedDraftCalculation({ ...run, officialDocumentId: 55 }, first)).toBe(false);
+    expect(hasReplacedDraftCalculation(turn([first, ok], flags), first)).toBe(false);
+    expect(hasReplacedDraftCalculation(turn([first, build, ok], flags), first)).toBe(false);
+    expect(pendingOfficialRhinoReview(turn([first, build], flags))).toBeUndefined();
   });
   it('prompts only for missing views and still permits a correction after the read-only review', () => {
     const flags = { ...options('draft'), userText: '用 Rhino 根据参考图建模。检查正视图和俯视图。' };
@@ -1048,6 +1140,28 @@ describe.each(['draft', 'live'] as const)('recovering an official %s reference r
     const prior = [write, first, rejected, next];
     expect(final(prior, flags).canClaimCompleted).toBe(false);
     expect(final([...prior, assessment], checked)).toMatchObject({ canClaimCompleted: true, reason: '' });
+  });
+
+  it('retires an earlier refused review only after the repaired geometry passes its own bound assessment', () => {
+    const original = build(), first = capture();
+    const review = submitReview([original, first], { status: 'needs_improvement', issues: ['轮廓偏差'], correctionPlan: '修改截面' });
+    if (!review.accepted) throw Error(review.reason);
+    const denial = call(DSH_RHINO_VISUAL_REVIEW_TOOL, {}, 'error',
+      { kind: 'dsh_rhino_guard', dispatched: false, error: '当前版本已评审' });
+    const replacement = { ...build(), argumentsJson: JSON.stringify({script: 'rebuild()'}) };
+    const next = capture();
+    const before = [original, first, review.call, capture(), denial, replacement, next];
+    const accepted = submitReview(before, { status: 'complete', issues: [] });
+    if (!accepted.accepted) throw Error(accepted.reason);
+    const checked = { ...flags, referenceReview: accepted.referenceReview };
+    const calls = [...before, accepted.call, capture()];
+    expect(final(calls, checked).canClaimCompleted).toBe(true);
+    expect(isSupersededRhinoReviewRejection(turn(calls, checked), denial)).toBe(true);
+    const other = { ...original, resultJson: JSON.stringify({ ...JSON.parse(original.resultJson!),
+      officialTarget: { ...target, processToken: '638000000000000123' } }) };
+    for (const bad of [before, [other, ...calls.slice(1)], [...calls, build()], calls.filter(c => c !== next)]) {
+      expect(isSupersededRhinoReviewRejection(turn(bad, checked), denial)).toBe(false);
+    }
   });
 
   it('keeps a stale, unrelated or incomplete retry from releasing the original rejection', () => {

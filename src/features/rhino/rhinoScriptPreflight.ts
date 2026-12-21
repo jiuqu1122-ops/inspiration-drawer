@@ -108,6 +108,7 @@ const GEOMETRY_ENUM_MEMBERS: Record<string, readonly string[]> = {
   PipeCapMode: ['Flat', 'Round'],
   MeshPipeCapStyle: ['Flat', 'Box', 'Dome'],
   LoftType: ['Normal', 'Loose', 'Tight', 'Straight', 'Developable', 'Uniform'],
+  CurveKnotStyle: ['Uniform', 'Chord', 'ChordSquareRoot', 'UniformPeriodic', 'ChordPeriodic', 'ChordSquareRootPeriodic'],
   CurveOffsetCornerStyle: ['Sharp', 'Round', 'Smooth', 'Chamfer'],
   BlendContinuity: ['Position', 'Tangency', 'Curvature'],
   PointContainment: ['Unset', 'Inside', 'Outside', 'Coincident'],
@@ -169,6 +170,18 @@ function pythonApiIssues(script: string, code: string): RhinoScriptIssue[] {
       return;
     }
     const type = /^Rhino\.Geometry\.(\w+)$/.exec(api)?.[1];
+    if (type === 'LoftType' && member === 'Smooth') {
+      issues.push({ code: 'rhino_python_invalid_loft_type', line, api: api + '.Smooth',
+        actualType: 'Rhino 8/9 LoftType has no Smooth member',
+        instruction: 'Use LoftType.Normal for a normal loft. For a smooth skin, align section direction and seams, and use smooth input curves. The final flag is False unless the last section connects back to the first. This script has not run.' });
+      return;
+    }
+    if (type === 'CurveKnotStyle' && member === 'Periodic') {
+      issues.push({ code: 'rhino_python_invalid_curve_knot_style', line, api: api + '.Periodic',
+        actualType: 'Rhino 8/9 CurveKnotStyle has no Periodic member',
+        instruction: 'For a periodic interpolated curve, choose CurveKnotStyle.UniformPeriodic for uniform spacing, ChordPeriodic for chord length or ChordSquareRootPeriodic for square-root chord length. Keep the intended periodic seam and verify the resulting curve before writing. This script has not run.' });
+      return;
+    }
     const expected = type && wrongEnumCase(type, member);
     if (expected) issues.push({ code: 'rhino_python_enum_member_case', line, api: `${api}.${member}`,
       actualType: 'RhinoCommon enum member names are case-sensitive',
@@ -483,6 +496,9 @@ export function rhinoScriptFailureExplanation(error: unknown): string | undefine
   const enumError = text.match(/type object\s+['"](?:Rhino\.Geometry\.)?(\w+)['"]\s+has no attribute\s+['"](\w+)['"]/);
   if (enumError) {
     const [, type, member] = enumError;
+    if (type === 'CurveKnotStyle' && member === 'Periodic') {
+      return 'CurveKnotStyle 没有 Periodic 成员。周期插值曲线可按等距、弦长或弦长平方根参数化分别选用 CurveKnotStyle.UniformPeriodic、ChordPeriodic 或 ChordSquareRootPeriodic。先核对已写入的对象，保留周期接缝并验证曲线。';
+    }
     const expected = wrongEnumCase(type, member);
     if (expected) return `RhinoCommon 枚举区分大小写。请使用 ${type}.${expected}。先核对当前文档中已写入的部件，再补做这一步。`;
   }

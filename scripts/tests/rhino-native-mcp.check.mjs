@@ -1030,6 +1030,28 @@ test('an explicit draft checkpoint or export supplies a new restart proof only a
   }
 });
 
+test('published closed Brep bounds can drift within a capped millimeter tolerance only with matching volume and live geometry', async t => {
+  // Observed difference between Rhino 9 and the reopened curved shell, in mm.
+  const drift = 71.05055242989948 - 71.050453;
+  const max = [8, 8, 21 + drift];
+  for (const [expected, flags, read] of [
+    [true, { snapshotTolerance: 0.001 }, { max }],
+    [false, { snapshotTolerance: 0.00001 }, { max }],
+    [false, { snapshotTolerance: 0.01 }, { max: [8, 8, 21.0011] }],
+    [false, { snapshotUnits: 'Meters' }, { max }],
+    [false, { noPublishedProof: true }, { max }],
+    [false, { changeSnapshot: 3 }, { max }],
+    [false, {}, { max, volume: 2.00001 }],
+    [false, { repairCase: false }, { max: [10, 10, drift] }],
+  ]) {
+    const { api, target } = await draft(t, { exportProof: true, repairCase: true, ...flags, exportReadObject: read });
+    const built = await api.call(inspection(target));
+    const saved = await api.exportModel(target, 'export-curved');
+    assert.equal(saved.readback.verified, true);
+    assert.deepEqual(saved.afterSnapshot, expected ? built.afterSnapshot : undefined, JSON.stringify({ flags, read }));
+  }
+});
+
 test('a verified write supplies a private baseline and leaves enough time for a slow geometry proof', async t => {
   const { api, target, calls } = await draft(t, { exportProof: true, repairCase: true });
   const built = await api.call(inspection(target));
@@ -1587,6 +1609,27 @@ test('script metadata cannot waive write snapshots or unknown quarantine', async
   assert.equal(result.beforeSnapshot.objectCount, 0); assert.equal(result.afterSnapshot.objectCount, 1);
   assert.equal(result.readback.verified, true); assert.equal((await calls()).filter(c => c.kind === 'snapshot').length, 2);
 });
+test('get_context exposes bound units and tolerances through the existing read probes without a user script or save', async t => {
+  const modelSettings = { units: 'Inches', absoluteTolerance: 0.0001, angleToleranceRadians: Math.PI / 360 };
+  const { api, target, calls } = await draft(t, { modelSettings, escapedStdout: true });
+  const context = (await api.catalog()).tools.find(tool => tool.name === 'get_context');
+  assert.match(context.description, /modelSettings.*units.*absoluteTolerance.*angleToleranceRadians.*angleToleranceDegrees/);
+  const offset = (await calls()).length;
+  const reply = await api.call({ operationId: 'read', target, name: 'get_context' });
+  assert.equal(reply.outcome, 'completed');
+  assert.deepEqual(reply.result.modelSettings, { ...modelSettings, angleToleranceDegrees: 0.5 });
+  assert.deepEqual(JSON.parse(reply.result.content[0].text), { payload: { count: 0 } });
+  assert.deepEqual((await calls()).slice(offset).map(call => call.kind), ['list_slots', 'identity', 'get_context', 'list_slots', 'identity']);
+});
+test('get_context never assumes units when the bound settings changed, are missing or invalid', async t => {
+  const modelSettings = { units: 'Inches', absoluteTolerance: 0.0001, angleToleranceRadians: Math.PI / 360 };
+  for (const config of [{}, { modelSettings, changeUnitsAtContext: true }, { modelSettings: { ...modelSettings, absoluteTolerance: -1 } }]) {
+    const { api, target } = await draft(t, config);
+    const reply = await api.call({ operationId: 'read', target, name: 'get_context' });
+    assert.equal(reply.outcome, 'completed');
+    assert.equal(reply.result.modelSettings, null);
+  }
+});
 test('diagnosing an uncertain write never saves a 3DM when the catalog omits readOnlyHint', async t => {
   const { api, target, calls } = await draft(t, { missingReadHint: true, dropWrite: true, timeout: 250 });
   assert.equal((await api.call({ operationId: 'make', target, name: 'make_surface' })).outcome, 'unknown');
@@ -1610,12 +1653,45 @@ test('a 230-character scoped Rhino directory keeps its sibling checkpoint under 
   assert.equal(staging, join(directory, '~0123456789ab.3dm'));
   assert.ok(staging.length < 260);
 });
+test('Rhino Brep readback only accepts the same native geometry and identical canonical bytes after reloading', t => {
+  const program = checkpointScript('.', 'compare', { pid: 1, documentId: 1, processToken: '1' });
+  const compare = program.slice(program.indexOf('def same_serialized_brep'), program.indexOf('def verified_inventory'));
+  const stub = `import sys
+from types import SimpleNamespace as NS
+class Brep:
+    IsValid = IsSolid = True
+    def __init__(self, value, crc=1):
+        self.value, self.crc = value, crc
+    def DataCRC(self, seed): return self.crc
+    def ToJSON(self, options):
+        assert options.Version == 8 and not options.WriteUserData
+        return self.value
+    def Dispose(self): disposed.append(self)
+disposed = []
+sys.modules['Rhino.FileIO'] = NS(SerializationOptions=NS)
+sys.modules['Rhino.Runtime'] = NS(CommonObject=NS(FromJSON=lambda value: Brep(value.split(':')[0])))
+GeometryBase = NS(GeometryEquals=lambda a,b: True)
+exec(sys.stdin.read())
+a, b = Brep('shape:cached'), Brep('shape:disk')
+assert same_serialized_brep(a,b)
+assert len(disposed) == 2 and a not in disposed and b not in disposed
+assert not same_serialized_brep(a,Brep('changed:disk'))
+assert not same_serialized_brep(a,Brep('shape:disk',2))
+GeometryBase.GeometryEquals = lambda a,b: False
+assert not same_serialized_brep(a,b)
+assert len(disposed) == 6
+`;
+  const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', stub],
+    { input: compare, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (check.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated checkpoint script test');
+  assert.equal(check.status, 0, check.stderr);
+});
 test('checkpoint refuses a changed document or process before touching the file or document state', t => {
   const script = checkpointScript(temporary, 'test', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
   const stub = `import sys
 from types import SimpleNamespace as NS
 sys.modules['Rhino.FileIO'] = NS(File3dm=None, FileWriteOptions=None)
-sys.modules['Rhino.Geometry'] = NS(GeometryBase=None, Brep=None, VolumeMassProperties=None)
+sys.modules['Rhino.Geometry'] = NS(GeometryBase=None, Brep=None, SubD=None, VolumeMassProperties=None)
 sys.modules['System.Diagnostics'] = NS(Process=NS(GetCurrentProcess=lambda: current))
 source = sys.stdin.read()
 for pid, token, doc_id in [(7301,638000000000000001,8),(7302,638000000000000001,7),(7301,638000000000000002,7)]:

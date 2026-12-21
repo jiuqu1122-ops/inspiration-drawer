@@ -1,7 +1,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import * as bundled from './runtime/entry';
 import { RhinoNativeArgumentError, RhinoNativeScriptPreflightError } from './rhinoArgumentRecovery';
-import { inspectRhinoPythonApi } from './rhinoScriptPreflight';
 
 export type RhinoRuntimeModule = typeof bundled;
 type RuntimeLocation = { path: string; version: string; sha256: string } | null;
@@ -52,11 +51,14 @@ export async function ensureRhinoRuntimeLoaded(): Promise<void> {
 export const rhinoRuntimeStatus = () => ({ version: activeVersion, error: loadError });
 export const inspectRhinoScript: RhinoRuntimeModule['inspectRhinoScript'] = (name, script) => {
   const issues = active.inspectRhinoScript(name, script);
-  if (active === bundled || name !== 'rhino_native_run_python') return issues;
-  // Enforce current Python API checks even with an older cached modeling module.
-  const currentApiIssues = inspectRhinoPythonApi(script);
-  return [...issues, ...currentApiIssues.filter(issue => !issues.some(existing =>
-    existing.code === issue.code && existing.line === issue.line && existing.api === issue.api))];
+  if (active === bundled || (name !== 'rhino_native_run_python' && name !== 'rhino_native_run_csharp')) return issues;
+  // Cached runtime 2026.12.05.1 mistakes Plane(Point3d(...), ...) for a point.
+  // Let the host decide this overload, while retaining independent runtime diagnostics.
+  const current = bundled.inspectRhinoScript(name, script);
+  const key = (issue: typeof current[number]) => `${issue.code}:${issue.line}:${issue.api}`;
+  const seen = new Set(current.map(key));
+  return [...current, ...issues.filter(issue =>
+    issue.code !== 'rhino_nonuniform_scale_requires_plane' && !seen.has(key(issue)))];
 };
 export const rhinoScriptFailureExplanation: RhinoRuntimeModule['rhinoScriptFailureExplanation'] = error =>
   active.rhinoScriptFailureExplanation(error) ?? (active !== bundled ? bundled.rhinoScriptFailureExplanation(error) : undefined);
@@ -65,7 +67,9 @@ export const guardRhinoGeometryStageScript: RhinoRuntimeModule['guardRhinoGeomet
 export const guardRhinoGhScript: RhinoRuntimeModule['guardRhinoGhScript'] = (...args) => active.guardRhinoGhScript(...args);
 export const buildGhVerificationScript: RhinoRuntimeModule['buildGhVerificationScript'] = (...args) => active.buildGhVerificationScript(...args);
 export const buildDocumentGeometrySnapshotScript: RhinoRuntimeModule['buildDocumentGeometrySnapshotScript'] = (...args) => active.buildDocumentGeometrySnapshotScript(...args);
-export const readRhinoModelingSkillResource: RhinoRuntimeModule['readRhinoModelingSkillResource'] = (...args) => active.readRhinoModelingSkillResource(...args);
+export const readRhinoModelingSkillResource: RhinoRuntimeModule['readRhinoModelingSkillResource'] = (...args) =>
+  (Number.isInteger(active.modelingSkillVersion) && active.modelingSkillVersion >= bundled.modelingSkillVersion
+    ? active : bundled).readRhinoModelingSkillResource(...args);
 export const buildGh2ParameterInspectionScript: RhinoRuntimeModule['buildGh2ParameterInspectionScript'] = (...args) => {
   try { return (active.buildGh2ParameterInspectionScript || bundled.buildGh2ParameterInspectionScript)(...args); }
   catch (error) {

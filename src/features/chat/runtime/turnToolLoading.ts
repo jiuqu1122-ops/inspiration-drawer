@@ -168,8 +168,10 @@ export function initialToolNames(needs: TurnNeeds, available: ReadonlySet<string
   if (/技能|\bskills?\b/i.test(text)) add('skill');
   if (desktopSetupKind(text) === 'figma_plugin') add('plugin_manager', 'request_full_permission');
   else if (/\bmcp\b/i.test(text)) add('list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource');
-  if (needs.rhino) add('rhino_get_context', 'rhino_native_get_context', 'rhino_native_headless_inspect', 'rhino_native_headless_build',
-    'rhino_native_run_python', 'rhino_native_drawer_subd_build', 'rhino_review_viewport', 'rhino_native_get_viewport_image', 'rhino_assess_reference_view');
+  if (needs.rhino) add('rhino_get_context', 'rhino_native_get_context', 'rhino_native_list_objects',
+    'rhino_read_modeling_skill_resource', 'rhino_native_headless_inspect', 'rhino_native_headless_build',
+    'rhino_native_run_python', 'rhino_native_run_csharp', 'rhino_native_run_command', 'rhino_native_drawer_subd_build',
+    'rhino_review_viewport', 'rhino_native_get_viewport_image', 'rhino_assess_reference_view');
   if (needs.blender) add('blender_environment', 'blender_review_render', 'mcp__blender__get_scene_info', 'mcp__blender__execute_code');
   if (needs.model) add('create_forma_model');
   if (needs.rhino || needs.blender || needs.model) add('read_image', 'present', 'run_command');

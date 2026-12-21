@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -148,7 +149,8 @@ def checked_copy(mode):
 identity, snapshot, checkpoint, verify = json.load(sys.stdin)
 doc = NS(Objects=Table(), RuntimeSerialNumber=7, Name='Fixture', Modified=True, Path='',
          Layers={2: NS(Id='layer')}, Materials={5: NS(Id='ink')},
-         ModelUnitSystem='Millimeters', ModelAbsoluteTolerance=0.01, Write3dmFile=write)
+         ModelUnitSystem='Millimeters', ModelAbsoluteTolerance=0.01,
+         ModelAngleToleranceRadians=math.radians(0.7), Write3dmFile=write)
 current = NS(Id=7301, StartTime=NS(ToUniversalTime=lambda: NS(Ticks=638000000000000001)))
 sys.modules['System.Diagnostics'] = NS(Process=NS(GetCurrentProcess=lambda: current))
 geometry = NS(Brep=type('Brep', (), {}), Extrusion=type('Extrusion', (), {}), Surface=type('Surface', (), {}),
@@ -160,13 +162,29 @@ sys.modules['Rhino.FileIO'] = NS(File3dm=NS(Read=read), FileWriteOptions=Options
 sys.modules['System.IO'] = NS(File=NS(Replace=replace))
 
 assert doc.Objects.Count < len(stored)
-assert run(identity, 'DRAWER_RHINO_IDENTITY_V1 ')['objectCount'] == len(stored)
+facts = run(identity, 'DRAWER_RHINO_IDENTITY_V1 ')
+assert facts['objectCount'] == len(stored)
+assert facts['modelSettings'] == {'units': 'Millimeters', 'absoluteTolerance': 0.01,
+                                  'angleToleranceRadians': math.radians(0.7)}
+with patch.object(doc, 'ModelAbsoluteTolerance', float('nan')):
+    assert run(identity, 'DRAWER_RHINO_IDENTITY_V1 ')['modelSettings'] is None
+del doc.ModelAngleToleranceRadians
+assert run(identity, 'DRAWER_RHINO_IDENTITY_V1 ')['modelSettings'] is None
 live = run(snapshot, 'INSPIRATION_DOCUMENT_GEOMETRY_V1:')
 assert live['objectCount'] == len(stored)
 assert [obj['id'] for obj in live['objects']] == sorted(stored)
 assert [obj['id'] for obj in live['objects'] if obj['hidden']] == ['hidden']
 assert [obj['id'] for obj in live['objects'] if obj['locked']] == ['locked']
 
+class Shell(Point, geometry.SubD):
+    Vertices, Edges, Faces = NS(Count=1060), NS(Count=2120), NS(Count=1060)
+    IsSolid = True
+
+    def GetType(self):
+        return NS(Name='SubD', FullName='Rhino.Geometry.SubD')
+
+
+rows[1].Geometry = Shell()
 with tempfile.TemporaryDirectory() as folder:
     cwd = Path.cwd()
     try:
@@ -239,6 +257,8 @@ with tempfile.TemporaryDirectory() as folder:
             else:
                 assert expected is None and saved['verified'] and saved['objectCount'] == len(stored)
                 assert [obj['id'] for obj in saved['objects']] == stored
+                assert saved['objects'][1]['controlNet'] == dict(vertexCount=1060, edgeCount=2120, faceCount=1060, isSolid=True)
+                assert 'controlNet' not in saved['objects'][0]
                 assert target.read_bytes() == payload
             assert doc.Modified and not doc.Path and list(Path('.').iterdir()) == [target]
     finally:

@@ -11,18 +11,31 @@ const inventoryProgram = snapshotProgram.slice(0, inventoryEnd);
 export const IDENTITY_SCRIPT = `${inventoryProgram}
 import json
 from System.Diagnostics import Process
+def _id_model_settings(doc):
+    # Some routers omit these from get_context. Never switch to ActiveDoc
+    # or let an unavailable optional property invalidate document binding.
+    try:
+        absolute = float(doc.ModelAbsoluteTolerance)
+        angle = float(doc.ModelAngleToleranceRadians)
+        if all(_id_doc_math.isfinite(x) and x > 0 for x in (absolute, angle)):
+            return {"units": str(doc.ModelUnitSystem), "absoluteTolerance": absolute,
+                    "angleToleranceRadians": angle}
+    except Exception:
+        pass
+    return None
 process_token=str(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks)
 print("DRAWER_RHINO_IDENTITY_V1 " + json.dumps({
     "pid": int(Process.GetCurrentProcess().Id), "processStartTimeUtcTicks": process_token, "processToken": process_token,
     "documentId": int(__rhino_doc__.RuntimeSerialNumber), "objectCount": int(_id_doc_count(__rhino_doc__)),
     "documentName": str(__rhino_doc__.Name or ""), "documentPath": str(__rhino_doc__.Path or ""),
+    "modelSettings": _id_model_settings(__rhino_doc__),
     "documentModified": bool(__rhino_doc__.Modified)}))`;
 
 // Native chooses the path. Only the read-only verifier can target a delivery.
 function checkpointPrelude(target, binding) {
   return `import json, os, hashlib, math, stat
 from Rhino.FileIO import File3dm
-from Rhino.Geometry import GeometryBase, Brep, VolumeMassProperties
+from Rhino.Geometry import GeometryBase, Brep, SubD, VolumeMassProperties
 from System.Diagnostics import Process
 doc = __rhino_doc__
 # Recheck inside the save operation. The active document can change between
@@ -76,6 +89,38 @@ def same_component(source, saved, old, new, allow_unassigned=False):
                 and str(first.Id) not in ('', 'None', '00000000-0000-0000-0000-000000000000'))
     except (IndexError, KeyError):
         return False
+def same_serialized_brep(before, restored):
+    # A live boolean Brep can carry runtime caches that a File3dm Brep
+    # does not. Compare both on equal terms, with no coordinate tolerance.
+    # CRC is only a fast rejection. Require identical canonical geometry
+    # bytes AND the native comparison. Never replace either document object.
+    if not before.IsValid or not restored.IsValid or before.IsSolid != restored.IsSolid:
+        return False
+    if before.DataCRC(0) != restored.DataCRC(0):
+        return False
+    from Rhino.FileIO import SerializationOptions
+    from Rhino.Runtime import CommonObject
+    options = SerializationOptions()
+    options.Version = 8
+    options.WriteUserData = False
+    copies = []
+    try:
+        for source in (before, restored):
+            item = CommonObject.FromJSON(source.ToJSON(options))
+            if item is None:
+                return False
+            copies.append(item)
+            if (not isinstance(item, Brep) or not item.IsValid or item.IsSolid != source.IsSolid
+                    or item.DataCRC(0) != source.DataCRC(0)):
+                return False
+        first, second = copies
+        return (GeometryBase.GeometryEquals(first, second)
+                and first.ToJSON(options) == second.ToJSON(options))
+    except Exception:
+        return False
+    finally:
+        for item in copies:
+            item.Dispose()
 def verified_inventory(archive):
     restored = list(archive.Objects)
     if str(archive.Settings.ModelUnitSystem) != units:
@@ -95,9 +140,10 @@ def verified_inventory(archive):
             raise RuntimeError('A checkpoint geometry type changed during readback.')
         equal = GeometryBase.GeometryEquals(before, geometry)
         if not equal and isinstance(before, Brep) and isinstance(geometry, Brep):
-            equal = before.IsDuplicate(geometry, 0.000000001)
+            equal = before.IsDuplicate(geometry, 0.000000001) or same_serialized_brep(before, geometry)
         if not equal:
-            raise RuntimeError('Native checkpoint geometry differs from the bound document.')
+            raise RuntimeError('Native checkpoint geometry differs from the bound document. Object #%d (%s).' %
+                               (len(inventory) + 1, str(geometry.GetType().Name)))
         a, b = original.Attributes, loaded.Attributes
         if a.Name != b.Name:
             raise RuntimeError('Checkpoint object attributes changed during readback (name).')
@@ -127,6 +173,18 @@ def verified_inventory(archive):
             'valid': bool(geometry.IsValid), 'closed': closed, 'bounds': bounds,
             'min': bounds['min'] if bounds else None, 'max': bounds['max'] if bounds else None,
             'volume': volume, 'volumeUnavailableReason': reason})
+        if isinstance(geometry, Brep):
+            from Rhino.Geometry import EdgeAdjacency
+            inventory[-1]['topology'] = {
+                'faceCount': int(geometry.Faces.Count),
+                'nakedEdgeCount': sum(1 for edge in geometry.Edges if edge.Valence == EdgeAdjacency.Naked),
+                'solidOrientation': str(geometry.SolidOrientation)}
+        elif isinstance(geometry, SubD):
+            # Read the saved control net directly. Never convert the user's
+            # editable object to a Brep or count render-mesh vertices.
+            inventory[-1]['controlNet'] = {
+                'vertexCount': int(geometry.Vertices.Count), 'edgeCount': int(geometry.Edges.Count),
+                'faceCount': int(geometry.Faces.Count), 'isSolid': bool(geometry.IsSolid)}
     return inventory
 def read_verified_checkpoint(path, expected=None):
     signature = checkpoint_signature(path)

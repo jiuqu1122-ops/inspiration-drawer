@@ -1180,8 +1180,11 @@ fn baseline_tool(name: &str) -> bool {
         | "job_list" | "job_output" | "job_kill" | "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
         | "skill" | "present" | "ask_user_question" | "subagent" | "fork_subagent" | "delegate_team" | "goal_progress"
         | "read_chat_attachment" | "collect_web_images" | "import_attachment" | "run_command" | "read" | "write" | "edit"
-        | "rhino_get_context" | "rhino_native_get_context" | "rhino_native_headless_inspect"
-        | "rhino_native_headless_build" | "rhino_native_run_python" | "rhino_native_drawer_subd_build"
+        // Bound Rhino turns omit initialTools. Include the reference reader and
+        // construction alternatives here, but leave Grasshopper to search_tools.
+        | "rhino_get_context" | "rhino_native_get_context" | "rhino_native_list_objects"
+        | "rhino_read_modeling_skill_resource" | "rhino_native_headless_inspect" | "rhino_native_headless_build"
+        | "rhino_native_run_python" | "rhino_native_run_csharp" | "rhino_native_run_command" | "rhino_native_drawer_subd_build"
         | "rhino_review_viewport" | "rhino_native_get_viewport_image" | "rhino_assess_reference_view")
 }
 

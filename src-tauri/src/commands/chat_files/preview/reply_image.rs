@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -24,6 +24,7 @@ struct Receipt {
     turn: String,
     delivered: bool,
     presented: bool,
+    archive: Option<PathBuf>,
     digest: Option<String>,
     size: Option<u64>,
     dimensions: Option<(u64, u64)>,
@@ -31,12 +32,36 @@ struct Receipt {
     end: u64,
 }
 
-fn same_path(value: &Value, path: &Path) -> bool {
+fn local_path(value: &Value) -> Option<PathBuf> {
     value
         .as_str()
         .filter(|s| !s.starts_with(['/', '\\']))
         .and_then(|s| paths::absolute(Path::new(s)).ok())
+}
+
+fn same_path(value: &Value, path: &Path) -> bool {
+    local_path(value)
         .is_some_and(|candidate| candidate.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+}
+
+// An older reply may have presented a package alongside a workspace image
+// without separately presenting the image. Only consider an unambiguous ZIP
+// created beside it. Its delivered copy and the exact member are verified below.
+fn package_for_image<'a>(files: &'a [Value], path: &Path) -> Option<(PathBuf, &'a Value)> {
+    let parent = path.parent()?;
+    let mut matches = files.iter().filter_map(|file| {
+        let source = local_path(&file["sourcePath"])?;
+        let package = local_path(&file["path"])?;
+        (source
+            .parent()?
+            .as_os_str()
+            .eq_ignore_ascii_case(parent.as_os_str())
+            && package.extension()?.eq_ignore_ascii_case("zip")
+            && package.file_name()? == source.file_name()?)
+        .then_some((package, file))
+    });
+    let package = matches.next()?;
+    matches.next().is_none().then_some(package)
 }
 
 fn receipt(
@@ -59,6 +84,8 @@ fn receipt(
     let mut rows = query
         .query(params![message, conversation, call_id])
         .map_err(|_| DENIED)?;
+    let mut package = None;
+    let mut ambiguous = false;
     while let Some(row) = rows.next().map_err(|_| DENIED)? {
         let tool: String = row.get(3).map_err(|_| DENIED)?;
         let raw: String = row.get(5).map_err(|_| DENIED)?;
@@ -73,11 +100,21 @@ fn receipt(
             continue;
         }
         let delivered = matches!(tool.as_str(), "present" | "document_render");
+        let mut archive = None;
         let (sha, size, dimensions) = if delivered {
-            let Some(file) = result["files"]
-                .as_array()
-                .and_then(|files| files.iter().find(|file| same_path(&file["path"], path)))
-            else {
+            let Some(files) = result["files"].as_array() else {
+                continue;
+            };
+            let file = if let Some(file) = files.iter().find(|file| same_path(&file["path"], path))
+            {
+                file
+            } else if tool == "present" && call_id.is_none() && image_format(path).is_some() {
+                let Some((zip, file)) = package_for_image(files, path) else {
+                    continue;
+                };
+                archive = Some(zip);
+                file
+            } else {
                 continue;
             };
             let size = file["bytes"].as_u64().ok_or(DENIED)?;
@@ -129,18 +166,25 @@ fn receipt(
                     .ok_or(DENIED)
             })
             .transpose()?;
-        return Ok(Receipt {
+        let proof = Receipt {
             turn: row.get(0).map_err(|_| DENIED)?,
             start: row.get(1).map_err(|_| DENIED)?,
             end: row.get(2).map_err(|_| DENIED)?,
             delivered,
             presented: tool == "present",
+            archive,
             digest,
             size,
             dimensions,
-        });
+        };
+        if proof.archive.is_none() {
+            return Ok(proof);
+        }
+        // Prefer direct receipts, including ones whose original has since
+        // changed. Never use a ZIP to override a direct read or delivery.
+        ambiguous |= package.replace(proof).is_some();
     }
-    Err(DENIED.into())
+    package.filter(|_| !ambiguous).ok_or_else(|| DENIED.into())
 }
 
 fn verified_bytes(path: &Path, proof: &Receipt, limit: u64) -> Result<Vec<u8>, String> {
@@ -203,21 +247,77 @@ fn preview_html(path: &Path, proof: &Receipt) -> Result<String, String> {
     Ok(source)
 }
 
-fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
-    let format = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    Some(
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "webp" => ImageFormat::WebP,
+            "gif" => ImageFormat::Gif,
+            _ => return None,
+        },
+    )
+}
+
+fn packaged_image(path: &Path, archive: &Path, proof: &Receipt) -> Result<Vec<u8>, String> {
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or(DENIED)?;
+    let source = verified_bytes(archive, proof, LIMIT)?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(source)).map_err(|_| INVALID)?;
+    let index = zip.index_for_name(name).ok_or(DENIED)?;
     {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::WebP,
-        "gif" => ImageFormat::Gif,
-        _ => return Err(INVALID.into()),
+        let entry = zip.by_index_raw(index).map_err(|_| INVALID)?;
+        if !entry.is_file()
+            || entry.is_symlink()
+            || !(1..=LIMIT).contains(&entry.size())
+            || !matches!(
+                entry.compression(),
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            )
+        {
+            return Err(INVALID.into());
+        }
+    }
+    // Never extract to disk or grant access to arbitrary archive contents.
+    // Both the workspace file and its delivered duplicate must still agree.
+    let entry = zip.by_index(index).map_err(|_| INVALID)?;
+    let size = entry.size();
+    let mut bytes = Vec::with_capacity(size as usize);
+    entry
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| INVALID)?;
+    if bytes.len() as u64 != size {
+        return Err(INVALID.into());
+    }
+    let original = Receipt {
+        turn: proof.turn.clone(),
+        delivered: false,
+        presented: false,
+        archive: None,
+        digest: None,
+        size: Some(size),
+        dimensions: None,
+        start: proof.start,
+        end: proof.end,
     };
-    let bytes = verified_bytes(path, proof, LIMIT)?;
+    if verified_bytes(path, &original, LIMIT)? != bytes {
+        return Err(CHANGED.into());
+    }
+    Ok(bytes)
+}
+
+fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
+    let format = image_format(path).ok_or(INVALID)?;
+    let bytes = match &proof.archive {
+        Some(archive) => packaged_image(path, archive, proof)?,
+        None => verified_bytes(path, proof, LIMIT)?,
+    };
     if image::guess_format(&bytes).ok() != Some(format) {
         return Err(INVALID.into());
     }
@@ -370,8 +470,11 @@ async fn load_preview(
         )?;
         let office = data.join("harness/local-features/office");
         if proof.delivered {
+            if proof.archive.is_some() && !reveal::below(&item, &workspace) {
+                return Err(DENIED.into());
+            }
             super::super::native_delivery::candidate(
-                &item,
+                proof.archive.as_deref().unwrap_or(&item),
                 &owner,
                 &conversation_id,
                 &roots,
@@ -529,6 +632,55 @@ mod tests {
             assert!(preview(&path, &proof).is_ok());
             assert!(receipt(&db, "chat", "msg", &source, None).is_err());
         }
+    }
+
+    #[test]
+    fn reply_image_accepts_only_the_identical_workspace_copy_in_a_presented_package() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let root = paths::absolute(temp.path()).unwrap();
+        let image = root.join("workspace").join("Preview.png");
+        fs::create_dir(image.parent().unwrap()).unwrap();
+        image::DynamicImage::new_rgb8(32, 24).save(&image).unwrap();
+        let pixels = fs::read(&image).unwrap();
+        let archive = root.join("Product.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("Preview.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&pixels).unwrap();
+        drop(zip.finish().unwrap());
+        let source = image.with_file_name("Product.zip");
+        let file = json!({"path": archive, "sourcePath": source, "bytes": fs::metadata(&archive).unwrap().len()});
+        let db = fixture(
+            "present",
+            json!({}),
+            json!({"source":"dsh-native", "nativeTool":"present", "files":[file]}),
+        );
+        let proof = receipt(&db, "chat", "msg", &image, None).unwrap();
+        assert_eq!(proof.archive.as_ref(), Some(&archive));
+        assert!(preview(&image, &proof)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(receipt(&db, "chat", "msg", &image, Some("first")).is_err());
+        assert!(receipt(&db, "other", "msg", &image, None).is_err());
+        assert!(receipt(&db, "chat", "other", &image, None).is_err());
+        assert!(receipt(
+            &db,
+            "chat",
+            "msg",
+            &root.join("other").join("Preview.png"),
+            None
+        )
+        .is_err());
+        assert!(receipt(&db, "chat", "msg", &image.with_extension("html"), None).is_err());
+        assert!(preview(&image.with_file_name("Unknown.png"), &proof).is_err());
+        let mut wrong = pixels.clone();
+        wrong[0] ^= 1;
+        fs::write(&image, wrong).unwrap();
+        assert!(matches!(preview(&image,&proof), Err(e) if e == CHANGED));
+        fs::write(&image, pixels).unwrap();
+        fs::write(&archive, b"changed").unwrap();
+        assert!(matches!(preview(&image,&proof), Err(e) if e == CHANGED));
     }
 
     #[test]

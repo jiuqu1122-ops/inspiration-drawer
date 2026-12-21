@@ -32,6 +32,8 @@ export type ChatDeliveryContext = {
   documentGoal?: DocumentGoal;
   /** Each format needs a current file receipt, e.g. ['pdf', 'docx']. */
   requiredFileFormats?: readonly string[];
+  /** A verified Rhino draft is queued for native export and independent file verification. */
+  native3dmExportPending?: boolean;
   /** An existing source is an input, not a second output. */
   convertingExisting?: boolean;
 };
@@ -68,7 +70,7 @@ export function needsReceiptForReply(text: string) {
 }
 
 // Only a direct output operand can bind a lone filename. The ledger handles lists and counts.
-const outputVerb = /^(?:(?:请|帮我|麻烦|然后|please)\s*)*(?:交付|生成|创建|制作|导出|输出|给我|保存为?|做成|写成|deliver\b|generate\b|export\b|create\b|make\b|save(?: as)?\b)\s*(.+)$/i;
+const outputVerb = /^(?:(?:请|帮我|麻烦|然后|还需(?:要)?|另外|同时|please|also\b)\s*)*(?:交付|生成|创建|制作|导出|输出|给我|保存为?|做成|写成|deliver\b|generate\b|export\b|create\b|make\b|save(?: as)?\b)\s*(.+)$/i;
 function outputOperands(request: string) {
   return request.split(/[，,\n]/).flatMap(clause => {
     const operand = clause.trim().match(outputVerb)?.[1].trim().replace(/[.]$/, '');
@@ -165,7 +167,7 @@ export const summarizeCompletedVisibleToolCalls = (
   const delivered = [...files, ...completedCalls.flatMap(getPublishedVideoFiles)];
   const request = deliveryRequestText(userText);
   const hasGoal = !!(context.documentGoal || context.presentationText || context.requiredFileFormats?.length);
-  const checkRequest = !terminal || files.length > 0 || media.length > 0 || calls.some(c => isLocalFileWriter(c.toolName))
+  const checkRequest = context.native3dmExportPending || !terminal || files.length > 0 || media.length > 0 || calls.some(c => isLocalFileWriter(c.toolName))
     || (context.finalText !== undefined ? needsReceiptForReply(context.finalText) : hasGoal);
   const delivery = assessFileDelivery(calls, checkRequest ? request : '', context.mediaCopies);
   const missing = new Set(delivery.missing);
@@ -182,7 +184,10 @@ export const summarizeCompletedVisibleToolCalls = (
     const operands = outputOperands(request);
     for (const operand of operands) {
       const formats = operand.split(/\s*(?:、|和|与|及|&|\band\b)\s*/i).map(explicitFormat);
-      if (formats.every(Boolean)) for (const format of formats) required.add(format!);
+      if (formats.every(Boolean)) for (const format of formats) {
+        if (context.native3dmExportPending && format === '3dm') continue;
+        required.add(format!);
+      }
       const name = singleFilename(operand);
       if (!name) continue;
       const key = name.toLowerCase();
@@ -190,7 +195,11 @@ export const summarizeCompletedVisibleToolCalls = (
     }
     const deliveredFormats = new Set(delivered.map(f => f.format));
     for (const format of required) if (!deliveredFormats.has(format)) formats.add(format);
-    missingFile = !delivered.length && (isChatFileDeliveryRequest(request)
+    // "导出 3DM 文件" is also a generic file request. Keep every other
+    // clause, including any named .3dm output, subject to normal checks.
+    const fileRequest = context.native3dmExportPending ? request.split(/[，,\n]/)
+      .filter(clause => explicitFormat(clause.trim().match(outputVerb)?.[1] ?? '') !== '3dm').join('\n') : request;
+    missingFile = !delivered.length && (isChatFileDeliveryRequest(fileRequest)
       || operands.some(s => /^(?:一[份个]|an?\s+)?(?:可下载的?|downloadable\s+)?(?:文件|file)$/i.test(s)));
   }
   const missingDetails = [
@@ -202,7 +211,16 @@ export const summarizeCompletedVisibleToolCalls = (
   if (media.length === 0 && files.length === 0) {
     // A normal tool round can still repair a failed write. Once the provider
     // stops, disconnects, or the app restarts, prose cannot certify delivery.
-    const attempts = calls.filter(call => isLocalFileWriter(call.toolName) || ['write', 'edit', 'present', 'document_convert', 'document_recalculate'].includes(call.toolName));
+    const attempts = calls.filter(call => {
+      if (call.toolName !== 'write' && call.toolName !== 'edit') return isLocalFileWriter(call.toolName)
+        || ['present', 'document_convert', 'document_recalculate'].includes(call.toolName);
+      // Scratch files used to calculate the model do not create a separate
+      // delivery requirement. Explicit user requests are checked above.
+      if (!context.native3dmExportPending || call.status !== 'completed') return true;
+      const r = parseChatToolResult(call.resultJson) as Record<string, unknown> | undefined;
+      return r?.source !== 'dsh-native' || r.nativeTool !== call.toolName || r.dispatched === false
+        || r.outcomeUnknown || r.cancelled || r.error || !r.path;
+    });
     if (!terminal || (!attempts.length && !missingFile && !missingDetails.length)) return null;
     const failures = new Map<string, string>();
     for (const call of attempts) {

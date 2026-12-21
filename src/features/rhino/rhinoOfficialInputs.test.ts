@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
-import { resolveRhinoInputs, withRhinoInputs } from './rhinoOfficialInputs';
+import { canonicalRhinoScriptArguments, OFFICIAL_SCRIPT_GUIDANCE, resolveRhinoInputs, withRhinoInputs } from './rhinoOfficialInputs';
 import type { RhinoNativeTool } from './rhinoProtocol';
 import { validateRhinoNativeArguments } from './rhinoWorkflow';
 
@@ -13,6 +13,16 @@ const native: RhinoNativeTool = {
 };
 
 describe('official Rhino Python input variants', () => {
+  it('keeps native modeling and signature lookup without steering a reference image toward a fixed rectangular loft', () => {
+    const offered = { function: { name: native.name, parameters: native.inputSchema } };
+    const image = withRhinoInputs(offered, native);
+    expect(image.function.parameters.properties).toEqual({ script: expect.any(Object), inspectMethods: expect.any(Object) });
+    expect(OFFICIAL_SCRIPT_GUIDANCE).toContain('inspectMethods');
+    expect(JSON.stringify(image) + OFFICIAL_SCRIPT_GUIDANCE).not.toMatch(/roundedRectangleSections|"operation":"box"/);
+    expect(() => resolveRhinoInputs(native, { geometry: {} })).toThrow(/script/);
+    expect(native.inputSchema.required).toEqual(['script']);
+  });
+
   it('rejects private routing fields and invalid camera targets in the shared pre-dispatch validation', () => {
     for (const key of ['slot','pid','documentId','target','savedModelDraft','savedEmptyDraft','repairOf']) {
       const invalid = validateRhinoNativeArguments(native, { script:'pass', [key]: 'hidden-value' });
@@ -26,6 +36,22 @@ describe('official Rhino Python input variants', () => {
     }
     expect(validateRhinoNativeArguments(camera, {outputPath:'blocked'})).toMatchObject({valid:false});
   });
+  it('uses plain script strings even when the native catalog omits their type', () => {
+    const model = withRhinoInputs({ function: { name: native.name, parameters: native.inputSchema } }, native);
+    expect(model.function.parameters.properties).toMatchObject({ script: { type: 'string' } });
+    for (const script of [{ code: 'print(42)' }, { script: 'print(42)' }]) {
+      const raw = JSON.stringify({ script });
+      expect(JSON.parse(canonicalRhinoScriptArguments(native, raw))).toEqual({ script: 'print(42)' });
+      expect(canonicalRhinoScriptArguments(undefined, raw)).toBe(raw);
+    }
+    for (const args of [{ script: { code: 'x', extra: 1 } }, {script: { script: 'x' }, documentId: 2},
+      { script: ['x'] }, { script: { code: { code: 'x' } } }, { script: '' }]) {
+      const raw = JSON.stringify(args);
+      expect(canonicalRhinoScriptArguments(native, raw)).toBe(raw);
+      expect(validateRhinoNativeArguments(native, args).valid).toBe(false);
+    }
+  });
+
   it('preserves the MCP script requirement and validates the compiled query against it', () => {
     const tool = withRhinoInputs({ function: { name: native.name, parameters: native.inputSchema } }, native);
     expect(tool.function.parameters.required).toBeUndefined();

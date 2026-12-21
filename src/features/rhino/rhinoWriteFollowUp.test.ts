@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { ChatMessage } from '../chat/model/chatTypes';
 import { rhinoModelingSegment } from './rhinoRequestIntent';
-import { explainRhinoWrite, pendingRhinoWrite } from './rhinoWriteFollowUp';
+import { checkpointExplanation, explainRhinoWrite, pendingRhinoWrite } from './rhinoWriteFollowUp';
 
 const user: ChatMessage = {
   role: 'user', id: 'build', conversationId: 'one', content: '调用犀牛帮我建模一个带结构的翻盖盒子',
@@ -41,4 +41,26 @@ it('shows host size evidence but does not echo untrusted errors or claim the dis
   expect(explainRhinoWrite(failure)).toContain('3DM');
   expect(explainRhinoWrite(failure)).not.toContain('已满');
   expect(explainRhinoWrite(failure + '\nsecret')).not.toContain('secret');
+});
+
+it('preserves a native readback mismatch after an unavailable file review without replay', () => {
+  const prefix = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: ';
+  const issue = 'Rhino 草稿重读时，第 2 个对象（Brep）的几何与原文档不一致。';
+  for (const reason of [issue, 'Rhino 草稿重读时，几何与原文档不一致。', 'Rhino 草稿重读时，对象材质与原文档不一致。',
+    'Rhino 无法重新读取独立的 3DM 草稿。', issue.replace('2', '5000').replace('Brep', 'SubD')]) {
+    expect(checkpointExplanation(prefix + reason)).toContain(reason);
+  }
+  const explanation = explainRhinoWrite(prefix + issue, {
+    pending: true, checkpoint: true, file: 'unavailable', live: 4, before: 2, after: 4,
+    actual: undefined, reported: undefined, readback: undefined,
+  });
+  expect(explanation).toContain(issue);
+  expect(explanation).toContain('当前有 4 个对象');
+  expect(explanation).toContain('无法读取原 3DM 草稿');
+  expect(explanation).toContain('没有重跑脚本');
+  for (const reason of [issue + '\nprivate', issue.replace('Brep', 'private'), issue.replace('2', '02'),
+    issue.replace('2', '5001'), issue.replace('2', '0'), 'Native checkpoint geometry differs from the bound document.']) {
+    expect(checkpointExplanation(prefix + reason)).toBeUndefined();
+  }
+  expect(checkpointExplanation(issue)).toBeUndefined();
 });

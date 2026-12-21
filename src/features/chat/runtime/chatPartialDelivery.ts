@@ -49,6 +49,31 @@ function historicalReview(body: string, calls: ChatToolCall[], target: unknown) 
   return body.slice(0, -waiting.length) + ['已对照参考图检查当前工作稿。外观验收未通过，仍有以下差异。', '', ...details].join('\n');
 }
 
+// The independent 3DM check verifies a file. Keep the last actual visual
+// verdict visible if work stopped before a correction could be reviewed.
+function priorVisualDefects(calls: ChatToolCall[], target: unknown) {
+  if (!record(target) || !target.processToken || !target.documentId || !target.pid) return;
+  const review = [...calls].reverse().find(c => c.status === 'completed'
+    && ['rhino_assess_reference_view', 'rhino_reference_fidelity_assessment'].includes(c.toolName));
+  if (!review) return;
+  const index = calls.indexOf(review);
+  const result = parseChatToolResult(review.resultJson);
+  if (!record(result) || result.status !== 'needs_improvement' || !Array.isArray(result.issues)
+    || !result.issues.length || result.issues.length > 12
+    || result.issues.some(text => typeof text !== 'string' || !text.trim() || text.length > 600)) return;
+  const write = calls.findIndex(c => c.id === result.reviewedWriteId && c.status === 'completed'
+    && /^rhino_native_run_(python|csharp)$/.test(c.toolName));
+  if (write < 0 || write >= index) return;
+  const bound = (call: ChatToolCall) => {
+    const r = parseChatToolResult(call.resultJson);
+    const t = record(r) && r.officialTarget;
+    return record(t) && ['pid', 'processToken', 'documentId', 'slotId', 'port'].every(k => t[k] === target[k]);
+  };
+  if (!bound(calls[write]) || !calls.slice(write + 1, index).some(c =>
+    c.toolName === 'rhino_native_get_viewport_image' && c.status === 'completed' && bound(c))) return;
+  return result.issues.map((issue: string) => '- ' + issue.trim().replace(/\p{Cc}/gu, ' ').replace(/[\\*<>\x60[\]]/gu, '\\$&')).join('\n');
+}
+
 // Translate only exceptions reported by this turn. Keep the surrounding
 // readback and recovery details, and leave the original tool log intact.
 function scriptFailureText(calls: ChatToolCall[], content: string) {
@@ -124,14 +149,21 @@ export function deliveryReport(message: Pick<ChatMessage, 'id' | 'status' | 'too
     const passed = result.desktopVerification === 'passed';
     if (passed && result.draft === true) body = historicalReview(body, before, result.target);
     const kind = result.draft === true ? '3DM 工作稿' : '3DM 文件';
-    const verification = passed ? '桌面端独立核验已通过。'
+    const defects = passed && result.draft === true && message.status === 'error'
+      ? priorVisualDefects(before, result.target) : undefined;
+    const verification = defects ? '3DM 文件核验通过，外观验收未通过。' : passed ? '桌面端独立核验已通过。'
       : !body.includes('独立核验') && (legacyFailure.test(body) || ['failed', 'unverified'].includes(String(result.desktopVerification)))
         ? '桌面端独立核验未通过。' : '';
     const inventoryText = inventory(before, result, result.readback, checkpoint ? body : '');
     if (inventoryText && count(result.readback.objectCount))
       body = body.replace('原草稿的 ' + result.readback.objectCount + ' 个对象几何未变', '原草稿的几何未变');
-    lines.push((passed ? '已交付 ' : '已附上 ') + kind + name + '。Rhino 已重读文件'
-      + inventoryText + '。' + verification);
+    const archive = kind + name + '。Rhino 已重读文件' + inventoryText + '。';
+    lines.push((defects ? '已保存 ' : passed ? '已交付 ' : '已附上 ') + archive + verification);
+    if (defects) {
+      const old = '已交付 ' + archive + '桌面端独立核验已通过。';
+      if (body.startsWith(old)) body = body.slice(old.length).trim();
+      if (!body.includes('仍未通过本次需求的外观验收')) lines.push('上次对照参考图时发现的差异\n\n' + defects);
+    }
     body = body.replace(legacyFailure, '')
       .replace('已另存 Rhino 最后保存的 3DM 工作稿，并重新读取验证。可从下方打开或另存。', '');
   }
