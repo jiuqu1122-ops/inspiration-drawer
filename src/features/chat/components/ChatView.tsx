@@ -101,7 +101,7 @@ export type ChatWorkbenchProps = {
 
 export type ChatViewProps = {
   runtime: ChatRuntime;
-  permissionCard?: { conversationId: string; reason: string; resolve: (approved: boolean) => void };
+  permissionCard?: { kind?: 'permission' | 'rhino-restart'; conversationId: string; reason: string; resolve: (approved: boolean) => void };
   variant: 'canvas' | 'drawer';
   workbench?: ChatWorkbenchProps;
   visible?: boolean;
@@ -197,6 +197,7 @@ export const ChatView = memo(function ChatView({
   const [referenceQuery, setReferenceQuery] = useState('');
   const referenceDraft = useRef<{ id: string; value: string; clean: string } | undefined>(undefined);
   const sessionId = runtime.activeConversationId || '';
+  const rhinoRestart = permissionCard?.kind === 'rhino-restart';
   const activeConversationIdRef = useRef(runtime.activeConversationId);
   activeConversationIdRef.current = runtime.activeConversationId;
   const preferences = preferenceSelection?.id === sessionId ? preferenceSelection.value : readWorkspacePreferences(sessionId);
@@ -1083,7 +1084,7 @@ export const ChatView = memo(function ChatView({
     void runtime.stop(sessionId);
   };
   const choosePermission = async (value: WorkspacePermission) => {
-    if (permissionCard?.conversationId === sessionId && value === 'full') {
+    if (!rhinoRestart && permissionCard?.conversationId === sessionId && value === 'full') {
       permissionCard.resolve(true);
       return;
     }
@@ -1499,25 +1500,30 @@ export const ChatView = memo(function ChatView({
             {composerPluginActions.map(action => <button type="button" key={action.id} title={action.plugin} onClick={action.run}>{action.label}</button>)}
           </div>}
           {permissionCard?.conversationId === sessionId && <section className="chat-approval chat-permission-popover"
-            role="dialog" aria-label="会话权限确认" aria-live="polite"
+            key={sessionId + ':' + permissionCard.kind}
+            role="dialog" aria-label={rhinoRestart ? 'Rhino 重试确认' : '会话权限确认'} aria-live="polite"
             onKeyDown={event => {
               if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
               event.stopPropagation();
               permissionCard.resolve(false);
             }}>
             <div className="chat-prompt__header">
-              <span><KeyRound size={14} aria-hidden="true" />会话权限</span>
+              {rhinoRestart
+                ? <span><Workflow size={14} aria-hidden="true" />Rhino 建模</span>
+                : <span><KeyRound size={14} aria-hidden="true" />会话权限</span>}
               <button type="button" className="chat-prompt__close" aria-label="关闭并取消"
                 onClick={() => permissionCard.resolve(false)}><X size={16} aria-hidden="true" /></button>
             </div>
             <div className="chat-approval__copy">
-              <h2>这项操作需要完全权限</h2>
+              <h2>{rhinoRestart ? '在本对话中用新草稿重试建模？' : '这项操作需要完全权限'}</h2>
               <p>{permissionCard.reason}</p>
-              <p>允许此会话访问本机文件、运行命令和调用已配置的 MCP 工具。</p>
+              <p>{rhinoRestart ? '确认后将启动新的 Rhino 进程，使用独立的空白文档。' : '允许此会话访问本机文件、运行命令和调用已配置的 MCP 工具。'}</p>
             </div>
             <div className="chat-approval__actions">
-              <button type="button" onClick={() => permissionCard.resolve(false)}>保持当前权限</button>
-              <button type="button" className="chat-approval__allow" onClick={() => permissionCard.resolve(true)}>切换并继续</button>
+              <button type="button" onClick={() => permissionCard.resolve(false)}>{rhinoRestart ? '取消' : '保持当前权限'}</button>
+              <button type="button" className="chat-approval__allow" onClick={() => permissionCard.resolve(true)}>
+                {rhinoRestart ? '新建草稿并重试' : '切换并继续'}
+              </button>
             </div>
           </section>}
           <ChatComposer

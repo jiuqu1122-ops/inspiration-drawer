@@ -334,7 +334,8 @@ beforeEach(async () => {
           if ((args.request as { name: string }).name === 'mcp__studio__render') return {
             source: 'mcp', nativeTool: 'mcp__studio__render', imageCount: 3, transientMcpImages: [png, png, png], text: 'Three views',
           };
-          if (mcpTransportUnknown) throw new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: capability host closed');
+          if (mcpTransportUnknown) throw new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: ' +
+            ((args.request as {name:string}).name === 'mcp__keyshot__keyshot_status' ? 'MCP_TIMEOUT: REQUEST_TIMEOUT' : 'capability host closed'));
           expect(args.request).toMatchObject({ name: 'mcp__blender__get_scene_info', args: {} });
           return { objectCount: 3 };
         }
@@ -577,6 +578,20 @@ async function toolReply(t: Turn, round: number, tool: ChatProviderToolCall, isE
   const [reply] = matching(); expect(reply).toMatchObject({ ...scope(t), round, callId: tool.id, isError });
   return reply.output;
 }
+async function diagnose(turn: Awaited<ReturnType<typeof start>>, trigger: () => void, answer = '本次没有收到可靠结果，先核对现场。') {
+  const before = turns.length;
+  await act(async () => {
+    trigger();
+    await vi.waitFor(() => expect(turns.length).toBe(before + 1), { timeout: 3500 });
+    const recovery = turns[before];
+    expect(recovery.request.requestId).not.toBe(turn.t.request.requestId);
+    expect(recovery.request.tools.every(t => ['local_project', 'desktop_control'].includes(String((t.function as {name:string}).name)))).toBe(true);
+    finish(recovery, 1, answer);
+    await turn.done;
+  });
+  expect(persisted(turn.t.conversationId)[0].content).toContain(answer);
+}
+
 async function complete(turn: Awaited<ReturnType<typeof start>>, round: number, answer: string) {
   await act(async () => { finish(turn.t, round, answer); await turn.done; });
   const [assistant] = persisted(turn.t.conversationId);
@@ -647,16 +662,35 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.busy).toBe(false);
   });
 
-  it.each(['error', 'cancelled'] as const)('settles one visible and durable pair when desktop classification ends with %s', async status => {
+  it('keeps one durable pair and gets a tool-free answer when desktop classification is unavailable', async () => {
+    const { conversationId, text, intent, done, accepted } = await submitWhileClassifying();
+    await act(async () => {
+      intent.native.reject(new Error('HTTP 503 fixture offline'));
+      await vi.waitFor(() => expect(turns).toHaveLength(1), { timeout: 3500 });
+    });
+    expect(turns[0].request.tools ?? []).toHaveLength(0);
+    expect(JSON.stringify(turns[0].request.messages)).toContain(text);
+    const answer = '建议按项目和版本归档。';
+    await complete({ t: turns[0], done }, 1, answer);
+    expect([...messages.values()]).toMatchObject([
+      { conversationId, role: 'user', content: text, status: 'completed' },
+      { conversationId, role: 'assistant', content: answer, status: 'completed' },
+    ]);
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect(hook.busy).toBe(false);
+    expect(prepareRhino).not.toHaveBeenCalled();
+  });
+
+  it('settles one visible and durable pair when desktop classification is cancelled', async () => {
     const { conversationId, text, intent, done } = await submitWhileClassifying();
     await act(async () => {
-      if (status === 'cancelled') await hook.stop();
-      intent.native.reject(new Error(status === 'cancelled' ? 'Agent 请求已取消' : 'HTTP 503 fixture offline'));
+      await hook.stop();
+      intent.native.reject(new Error('Agent 请求已取消'));
       await done;
     });
     expect(hook.messages).toMatchObject([
       { conversationId, role: 'user', content: text, status: 'completed' },
-      { conversationId, role: 'assistant', status, content: expect.stringMatching(/\S/) },
+      { conversationId, role: 'assistant', status: 'cancelled', content: expect.stringMatching(/\S/) },
     ]);
     expect([...messages.values()]).toMatchObject(hook.messages.map(({ id, role, status, content }) => ({ id, role, status, content })));
     expect(hook.busy).toBe(false);
@@ -1227,7 +1261,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('chat_create_file')).toHaveLength(0);
   });
 
-  it.each(['timedOut', 'aborted', 'native-transport'] as const)('quarantines Native run_command %s before another model round or write', async kind => {
+  it.each(['timedOut', 'aborted', 'native-transport'] as const)('isolates Native run_command %s from the model diagnosis and forbids writes', async kind => {
     await renderRuntime('chat');
     nativeCommandResult = kind === 'native-transport' ? new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: Native reply lost')
       : { cwd: directory, kind: 'foreground', exitCode: null, timedOut: kind === 'timedOut', aborted: kind === 'aborted',
@@ -1237,15 +1271,15 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const result = await toolReply(turn.t, 1, call('native-command', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
     expect(result).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
     expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'native-command')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await act(async () => { toolRound(turn.t, 2, call('forbidden-next-write', 'write', txt('duplicate.txt', 'must not run'))); await turn.done; });
+    await diagnose(turn, () => toolRound(turn.t, 2, call('forbidden-next-write', 'write', txt('duplicate.txt', 'must not run'))));
     expect(nativeCalls('run_command')).toHaveLength(1); expect(nativeCalls('write')).toHaveLength(0);
-    expect(ackIds()).toEqual([turn.t.request.requestId]);
+    expect(ackIds()).toEqual([turn.t.request.requestId, turns[1].request.requestId]);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
     expect(confirmFullPermission).not.toHaveBeenCalled();
     expect(await fileNames()).toHaveLength(0);
   });
 
-  it('does not open a paid synthesis turn after a search followed by an unknown native execution', async () => {
+  it('only allows diagnosis after a search followed by an unknown native execution', async () => {
     nativePermission = 'full';
     searchResponses.push({ results: [{ title: 'fixture', url: 'https://example.com/fixture', content: '可读取的资料。' }] });
     await renderRuntime('canvas');
@@ -1254,8 +1288,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const turn = await start('查找公开资料，运行文档脚本。');
     await toolReply(turn.t, 1, call('read-source', 'web_search', { query: 'fixture' }));
     await toolReply(turn.t, 2, call('uncertain', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
-    await act(async () => { turn.t.native.reject(new Error('操作的结果尚未确认')); await turn.done; });
-    expect(turns).toHaveLength(1);
+    await diagnose(turn, () => turn.t.native.reject(new Error('操作的结果尚未确认')));
+    expect(turns).toHaveLength(2);
     expect(nativeCalls('run_command')).toHaveLength(1);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
@@ -1553,15 +1587,66 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 1, '当前只读，未执行修改。');
   });
 
-  it('preserves an exact Native capability-host unknown code through a general MCP product tool', async () => {
-    nativePermission = 'full'; mcpNames = ['mcp__blender__get_scene_info']; mcpTransportUnknown = true;
+  it('diagnoses a lost vendor response via computer use, then accepts new work in the same conversation', async () => {
+    const name = 'mcp__studio__apply';
+    nativePermission = 'full'; mcpNames = [name]; mcpTransportUnknown = true;
+    const boundary = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd === 'desktop_harness_computer_available') return true;
+      if (cmd === 'desktop_harness_local_tool' && args?.tool === 'desktop_control') return { apps: ['studio'] };
+      return boundary(cmd, args);
+    });
+    await renderRuntime('chat');
+    const turn = await start('应用当前材质，失败请查窗口。');
+    await toolReply(turn.t, 1, call('catalog', 'search_tools', { query:name }));
+    await toolReply(turn.t, 2, call('uncertain', name, {}), true);
+    await act(async () => {
+      turn.t.native.reject(new Error('原生操作结果尚未确认'));
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout:3500 });
+    });
+    const diagnosis = turns[1];
+    const catalog = JSON.stringify(diagnosis.request.tools);
+    expect(catalog).toContain('desktop_control');
+    expect(catalog).not.toMatch(/"click"|"type"\s*,|"press_key"|mcp__|run_command/);
+    const apps = await toolReply(diagnosis, 1, call('look', 'desktop_control', { operation:'list_apps' }));
+    expect(apps).toMatchObject({ apps:['studio'] });
+    const answer = '应用还在运行，请把提示框截图发来。';
+    await act(async () => { finish(diagnosis, 2, answer); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status:'error', content:answer });
+    expect(hook.busy).toBe(false);
+    const next = await start('先换个任务，整理一份新的备忘录。');
+    expect(next.t.conversationId).toBe(turn.t.conversationId);
+    expect(JSON.stringify(next.t.request.messages)).toContain('请把提示框截图发来');
+    await toolReply(next.t, 1, call('write-new', 'write', txt('new-note.txt', '明天开会')));
+    await act(async () => { finish(next.t, 2, '备忘录已写入。'); await next.done; });
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(argsFor('desktop_harness_capability').filter(r => (r.request as {operation:string}).operation === 'mcp_call')).toHaveLength(1);
+    expect(hook.busy).toBe(false);
+  });
+
+  it.each(['mcp__blender__get_scene_info','mcp__keyshot__keyshot_status'])('explains an unknown %s receipt with no access to tools or replay', async name => {
+    nativePermission = 'full'; mcpNames = [name]; mcpTransportUnknown = true;
     await renderRuntime('chat');
     const turn = await start('读取已连接应用的实际场景。');
-    await toolReply(turn.t, 1, call('discover-host-tool', 'search_tools', { query: 'mcp__blender__get_scene_info' }));
-    const output = await toolReply(turn.t, 2, call('unknown-host-tool', 'mcp__blender__get_scene_info', {}), true);
+    await toolReply(turn.t, 1, call('discover-host-tool', 'search_tools', { query: name }));
+    const output = await toolReply(turn.t, 2, call('unknown-host-tool', name, {}), true);
     expect(output).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'unknown-host-tool')).toMatchObject({ outcome: 'unknown' });
-    await act(async () => { finish(turn.t, 3, '尚未取得真实场景。'); await turn.done; });
+    const reply = '本次没有收到应用的回复，暂时无法核实场景。';
+    await act(async () => {
+      turn.t.native.reject(new Error('原生操作结果尚未确认'));
+      // The DSH client allows one second for late native receipts after a rejection.
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3500 });
+      const recovery = turns[1];
+      expect(recovery.request.tools).toEqual([]);
+      expect(recovery.request.requestId).not.toBe(turn.t.request.requestId);
+      expect(JSON.stringify(recovery.request.messages)).toContain(name);
+      if (name.includes('keyshot')) expect(JSON.stringify(recovery.request.messages)).toContain('请求超时');
+      finish(recovery, 1, reply);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0].content).toBe(reply);
+    expect(argsFor('desktop_dsh_tool_result').filter(row => row.callId === 'unknown-host-tool')).toHaveLength(1);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -1629,18 +1714,18 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const output = await toolReply(turn.t, 2, call('timed-command', 'local_project', { operation: 'run', command: '__fixture_timeout' }), true);
     expect(output).toMatchObject({ timedOut: true, exitCode: null });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'timed-command')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await act(async () => { finish(turn.t, 3, '原操作结果尚未确认，请先查询。'); await turn.done; });
+    await diagnose(turn, () => finish(turn.t, 3, '原操作结果尚未确认，请先查询。'));
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
-  it('avoids extra inference after a read followed by a missing project command receipt', async () => {
+  it('gives the missing project command receipt to the model without replay', async () => {
     nativePermission = 'full'; workspacePath = directory;
     await renderRuntime('chat');
     const turn = await start('阅读网页并检查项目脚本结果。');
     await toolReply(turn.t, 1, call('source', 'web_fetch', { url: 'https://example.org/doc' }));
     await toolReply(turn.t, 2, call('uncertain', 'local_project', { operation: 'run', command: '__fixture_timeout' }), true);
-    await act(async () => { turn.t.native.reject(new Error('操作的结果尚未确认')); await turn.done; });
-    expect(turns).toHaveLength(1);
+    await diagnose(turn, () => turn.t.native.reject(new Error('操作的结果尚未确认')));
+    expect(turns).toHaveLength(2);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -1652,7 +1737,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const output = await toolReply(turn.t, 2, call('lost-ssh', 'local_project', { operation: 'ssh', command: '__fixture_lost_reply', ssh: { host: 'fixture.invalid' } }), true);
     expect(output).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'lost-ssh')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await act(async () => { finish(turn.t, 3, '原渠道结果未知，没有重新发送命令。'); await turn.done; });
+    await diagnose(turn, () => finish(turn.t, 3, '原渠道结果未知，没有重新发送命令。'));
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -2911,6 +2996,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       toolRound(turn.t, lastRound, call('invalid-last', 'create_dsh_plugin', draft));
       await vi.waitFor(() => expect(argsFor('desktop_dsh_cancel')).toContainEqual(scope(turn.t)));
       turn.t.native.reject(new Error('DSH stopped'));
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3500 });
+      expect(turns[1].request.tools).toEqual([]);
+      finish(turns[1], 1, '界面校验错误，源码需要修正。');
       await turn.done;
     });
     const assistant = persisted(turn.t.conversationId)[0];
@@ -3250,15 +3338,16 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   it.each([
     ['用「已有玩法」玩法画一张图（recipe: mine:missing）。', '图片插件找不到这个玩法'],
     ['用「小朋友画的」玩法画一张图（recipe: builtin:kid-crayon-redraw）。\n参考图已附上：照片或插画。', '「小朋友画的」需要 1 张参考图，请在这条消息里附上图片后重试。'],
-  ])('reports the recipe failure once and stops before model dispatch for %s', async (draft, reason) => {
+  ])('asks the model about the failed recipe without dispatching generation for %s', async (draft, reason) => {
     await renderRuntime('chat');
-    await act(async () => {
-      await hook.sendMessage(draft);
-    });
-    expect(turns).toHaveLength(0);
+    const turn = await start(draft);
+    expect(turn.t.request.tools).toEqual([]);
+    expect(JSON.stringify(turn.t.request.messages)).toContain(reason);
+    await act(async () => { finish(turn.t, 1, '请补充相应的素材。'); await turn.done; });
+    expect(turns).toHaveLength(1);
     expect(generateImage).not.toHaveBeenCalled();
     expect(persisted(hook.activeConversationId!)).toMatchObject([{
-      status: 'error', content: '读取图片玩法失败：' + reason,
+      status: 'error', content: '读取图片玩法失败：' + reason + '\n\n请补充相应的素材。',
       toolCalls: [expect.objectContaining({ toolName: 'read_image_recipe', status: 'error', resultJson: JSON.stringify({ error: reason }) })],
     }]);
   });

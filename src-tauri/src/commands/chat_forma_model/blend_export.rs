@@ -118,6 +118,12 @@ fn windows_candidates() -> Vec<PathBuf> {
     paths
 }
 
+// Preview requests never accept executable paths from model arguments, project files or PATH.
+#[cfg(windows)]
+pub(crate) fn installed_blender() -> Option<PathBuf> {
+    windows_candidates().iter().find_map(|path| blender_executable(path))
+}
+
 fn locate(override_bin: Option<&OsStr>) -> Result<PathBuf, String> {
     if let Some(value) = override_bin.filter(|v| !v.to_string_lossy().trim().is_empty()) {
         return blender_executable(Path::new(value))

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -190,7 +190,13 @@ test('bundled KeyShot can be discovered, removed and restored without any global
   assert.equal(keyshot.command, fileURLToPath(new URL('primary-runtime/dependencies/python/python.exe', runtime)));
   const scripts = join(directory, 'Scripts');
   await mkdir(scripts);
-  assert.equal((await call('mcp_keyshot_scripts', { directory: scripts })).copied, 2);
+  const localName = 'MCP Files.py';
+  const local = await readFile(new URL('ks/keyshotmcp/addin/' + localName, runtime))
+    .catch(error => { if (error.code !== 'ENOENT') throw error; });
+  const installed = await call('mcp_keyshot_scripts', { directory: scripts });
+  assert.equal(installed.copied, local ? 3 : 2);
+  assert.equal(installed.localScript, local ? true : undefined);
+  if (local) assert.deepEqual(await readFile(join(scripts, localName)), local);
   const probe = await call('mcp_probe', { name: 'keyshot' });
   assert.equal(probe.ok, true);
   assert(probe.toolNames.includes('keyshot_status') && probe.toolNames.includes('get_scene_info'));

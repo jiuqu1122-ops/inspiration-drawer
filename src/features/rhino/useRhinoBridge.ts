@@ -132,7 +132,7 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
   }
   if (isExplicitGhComponentsRequest(userText))
     return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
-  return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'draft', requestedMajor, useExistingWorkspace: continuation?.useExistingWorkspace, ...(continuation?.inspectOnly && { inspectOnly: true }) }).then(target => {
+  return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'draft', requestedMajor, useExistingWorkspace: continuation?.useExistingWorkspace, ...(continuation?.restartFrom && { restartFrom: continuation.restartFrom }), ...(continuation?.inspectOnly && { inspectOnly: true }) }).then(target => {
     rememberPanelDraft(conversationId); return target;
   });
 }

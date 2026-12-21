@@ -13,6 +13,23 @@ const render = (format: string, props: Partial<ChatGeneratedFile> = {}, onPrevie
     onPreview={onPreview} onPreviewDocument={onPreviewDocument} />);
 
 describe('生成文件交付行', () => {
+  it('opens verified direct 3DM geometry in chat without mounting the Rhino viewport image loader', () => {
+    const path = 'C:/generated/solid.3dm';
+    const directPlan = { objects: [{ type: 'box', size: [20, 15, 3] }] };
+    const [file] = getGeneratedFilesFromToolCall({
+      id: 'receipt', messageId: 'message', createdAt: 1, argumentsJson: '{}', toolName: 'rhino_headless_export',
+      status: 'completed', resultJson: JSON.stringify({
+        source: 'rhino3dm', readback: { verified: true }, directPlan,
+        files: [{ name: 'solid.3dm', path, format: '3dm' }],
+      }),
+    });
+    const html = renderToStaticMarkup(<ChatGeneratedFileCard file={file} conversationId="owner" />);
+    expect(html).toContain('aria-label="solid.3dm 交互模型"');
+    expect(html).toContain('收起预览');
+    expect(html).not.toContain('chat-rhino-preview');
+    expect(html).not.toContain('data-model-view');
+    expect(html).toContain('更多文件操作');
+  });
   it('preserves native arbitrary file metadata and shows playback only for declared local media', () => {
     for (const [name, mediaType, tag] of [['record.wav','audio/wav','audio'],['movie.mp4','video/mp4','video']] as const) {
       const call = { toolName:'present',status:'completed',resultJson:JSON.stringify({ source:'dsh-native',nativeTool:'present',

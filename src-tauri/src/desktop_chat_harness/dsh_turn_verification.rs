@@ -1075,7 +1075,23 @@ pub async fn desktop_runtime_verify_artifact(
     .await
     .map_err(|_| "产物读取失败")??;
     if kind == "rhino" || (kind == "file" && extension == "3dm") {
-        let readback = file_probe(&app, &canonical,"rhino",None).await?;
+        // A protected native delivery can have a different representation
+        // in Rhino and in the desktop host. Reuse the native final-path
+        // readback only for the exact public bytes pinned by this probe.
+        #[cfg(windows)]
+        let paired = if kind == "rhino" && extension == "3dm" {
+            crate::rhino_official_draft::protected_delivery_evidence(
+                &app, &account, &conversation_id, &canonical,
+                _file_guard.metadata().map_err(|_| "无法读取 3DM 交付文件状态")?.len(),
+                evidence["observedRevision"].as_str().ok_or("缺少 3DM 交付文件摘要")?,
+            )?
+        } else { None };
+        #[cfg(not(windows))]
+        let paired: Option<Value> = None;
+        let readback = match paired {
+            Some(proof) => proof,
+            None => file_probe(&app, &canonical,"rhino",None).await?,
+        };
         apply_3dm_readback(&mut evidence, &readback);
     } else if kind != "image" && (matches!(extension.as_str(),"step"|"stp") || media_format(&extension)) {
         let probe_kind=if matches!(extension.as_str(),"step"|"stp") {"cad"} else {"media"};

@@ -67,6 +67,9 @@ export type ChatGeneratedMedia = {
 };
 
 export type ChatGeneratedFile = {
+  /** Validated millimetre geometry used to write and read back an offline 3DM. */
+  directPlan?: unknown;
+  studioView?: 'product' | 'exploded';
   /** Native present's source path can be linked to the delivered copy in this reply. */
   sourcePath?: string;
   id: string;
@@ -329,6 +332,11 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
         && isStoredFilePath(file.sourcePath) && { sourcePath: file.sourcePath }),
       name,
       path,
+      ...(call.toolName === 'rhino_headless_export' && format === '3dm' && parsed.source === 'rhino'
+        && parsed.desktopVerification === 'passed' && !parsed.draft && (parsed.readback as { verified?: boolean } | undefined)?.verified === true
+        && (parsed.studioView === 'product' || parsed.studioView === 'exploded') && { studioView: parsed.studioView }),
+      ...(call.toolName === 'rhino_headless_export' && format === '3dm' && parsed.source === 'rhino3dm'
+        && (parsed.readback as { verified?: boolean } | undefined)?.verified === true && { directPlan: parsed.directPlan }),
       previewPath: typeof file.previewPath === 'string' && (call.toolName === 'rhino_headless_export'
         || call.toolName === 'create_forma_model' || /\.glb$/i.test(path)) ? file.previewPath : undefined,
       modelId: typeof modelId === 'string' ? modelId.trim() || undefined : undefined,

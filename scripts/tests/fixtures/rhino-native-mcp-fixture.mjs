@@ -3,8 +3,8 @@ import process from 'node:process';
 import { Buffer } from 'node:buffer';
 import { setTimeout } from 'node:timers';
 import { createInterface } from 'node:readline';
-import { appendFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 const config = JSON.parse(process.env.DRAWER_RHINO_FIXTURE);
 let count = config.count ?? 0, documentId = config.documentId ?? 7, snapshotCount = 0, identityCount = 0;
@@ -49,6 +49,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (name === 'run_csharp') kind = 'user-script';
   if (name === 'run_python') kind = args.script.includes('DRAWER_RHINO_IDENTITY_V1') ? 'identity' : args.script.includes('DRAWER_RHINO_CHECKPOINT_V1') ? 'checkpoint' : args.script.includes('DRAWER_RHINO_REPAIR_V1') ? 'repair' : args.script.includes('INSPIRATION_DOCUMENT_GEOMETRY_V1:') ? 'snapshot' : 'user-script';
   if (kind === 'snapshot' && args.script.includes('_guard_draft()') && args.script.includes('_doc.Layers.Count')) kind = 'corrected';
+  if (kind === 'checkpoint' && !args.script.includes('doc.Write3dmFile')) kind = 'verify-published';
   await appendFile(config.log, JSON.stringify({ name, kind, slot: args.slot, argumentKeys: Object.keys(args).sort(), at: Date.now() }) + '\n');
   if (name === 'list_slots') {
     if (config.invalidSlotList) return rpc(frame.id, raw({ blocked: true }));
@@ -114,11 +115,20 @@ createInterface({ input: process.stdin }).on('line', async line => {
       operationId: 'repair-1', parts: [{ id: rim.id, name: rim.name }],
     })));
   }
-  if (kind === 'checkpoint') {
+  if (kind === 'checkpoint' || kind === 'verify-published') {
+    const verify = kind === 'verify-published';
+    if (verify && (!args.script.includes('_guard_draft()') || !args.script.includes('if bool(_doc.Modified) != ')
+      || /FileWriteOptions|File\.Replace|os\.(?:remove|replace|rename)|doc\.Modified\s*=/.test(args.script))) {
+      return rpc(frame.id, raw({ error: 'unsafe verification' }));
+    }
     if (config.dropCheckpoint) return;
     if (config.failCheckpoint) return rpc(frame.id, { isError: true, content: [{ type: 'text', text: 'Checkpoint fixture failure' }] });
-    const path = join(config.directory, 'working.3dm'), bytes = Buffer.from('Offline fixture only; not a real 3DM');
-    await writeFile(path, bytes);
+    const path = verify && config.deliveryPath ? config.deliveryPath : join(config.directory, 'working.3dm');
+    if (verify && JSON.parse(/^target = (.+)$/mu.exec(args.script)[1]) !== path) {
+      return rpc(frame.id, raw({ error: 'unexpected verification path' }));
+    }
+    const bytes = verify ? await readFile(path) : Buffer.from('Offline fixture only; not a real 3DM');
+    if (!verify) await writeFile(path, bytes);
     const sourceState = { pid: slot.pid, processToken, documentId: config.badCheckpointIdentity ? documentId + 1 : documentId };
     if (config.repairCase) Object.assign(sourceState, { pathPreserved: true, modifiedPreserved: true });
     if (config.memberFailure) Object.assign(sourceState, { pathBefore: '', pathAfter: '', modifiedBefore: !!config.dirtyAfter, modifiedAfter: !!config.dirtyAfter });
@@ -131,7 +141,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.staleRepairReadback && count === 2) objects.pop();
     if (config.openRepairReadback && count === 2) objects[1].closed = false;
     if (config.zeroRepairReadback && count === 2) objects[1].volume = 0;
-    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path, name: 'working.3dm', size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, objectCount: objects.length, units: 'Millimeters', objects } })));
+    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path: config.receiptPath ?? path, name: basename(path), size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, publishedVerified: !config.noPublishedProof, objectCount: objects.length, units: 'Millimeters', objects } })));
   }
   if (name === 'make_surface' || kind === 'user-script') {
     if (config.writeDelayMs) await new Promise(resolve => setTimeout(resolve, config.writeDelayMs));

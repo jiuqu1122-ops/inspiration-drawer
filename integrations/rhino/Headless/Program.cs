@@ -38,11 +38,13 @@ internal static class Program
             return ArchivePluginCheckpoint.Prepare(directory);
         }
         var method = rpc["method"]?.GetValue<string>();
-        if (method is "drawer/previewArchive" or "drawer/renderArchive" or "drawer/previewInventory")
+        if (method is "drawer/previewArchive" or "drawer/renderArchive" or "drawer/previewInventory" or "drawer/studioMesh")
         {
             // The desktop stages a validated snapshot in a private temporary folder.
             // This method never opens the modeling workspace or its active checkpoint.
             using var previewCore = new RhinoCore();
+            if (method == "drawer/studioMesh")
+                return BackgroundRhinoModel.StudioMesh(directory);
             if (method == "drawer/previewInventory")
                 return BackgroundRhinoModel.PreviewInventory(Path.Combine(directory, "snapshot.3dm"));
             return Convert.ToBase64String(BackgroundRhinoModel.PreviewArchive(

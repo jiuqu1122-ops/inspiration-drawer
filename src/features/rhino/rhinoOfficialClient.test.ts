@@ -61,6 +61,82 @@ describe('official Rhino viewport camera and correction', () => {
   const rejected = { outcome: 'completed', target, result: invalidParams };
   const capture = (context = ctx('preview')) => executeOfficialRhinoTool(conversationId, 'canvas-one', tool, camera, context);
   const bind = async () => { invoke.mockResolvedValueOnce(prepareResult()); await prepare(); };
+  const second = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const rendered = { ...picture, result: { content: [{ type:'text', text:JSON.stringify({content:[
+    { type: 'image', mimeType:'image/png', data:second },
+  ]}) }] } };
+  const bindViews = async (live = false, modes = ['Shaded','Rendered']) => {
+    const mode = live ? 'live' : 'draft';
+    invoke.mockResolvedValueOnce({ ...prepareResult(), mode, target:{...target,owned:!live},
+      tools:[{name:'get_viewport_image', annotations:{readOnlyHint:false, destructiveHint:false},
+        inputSchema:{type:'object',properties:{displayMode:{type:'string',enum:modes}}} }] });
+    return prepare({mode});
+  };
+  it('captures Shaded then refreshed Rendered pixels with identical framing on a bound draft', async () => {
+    const turn = await bindViews();
+    expect(turn.modelingInstruction).toContain('createdIds');
+    expect(turn.modelingInstruction).toContain('Shaded');
+    invoke.mockResolvedValueOnce(picture).mockResolvedValueOnce(picture).mockResolvedValueOnce(rendered);
+    vi.useFakeTimers();
+    try {
+      const pending = capture();
+      await vi.advanceTimersByTimeAsync(349);
+      expect(invoke).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      const result = await pending;
+      expect(result).toMatchObject({viewportImageCount:2,transientRhinoImages:[{data:pixel},{data:second}]});
+      const {transientRhinoImages: _images,...history} = result;
+      expect(JSON.stringify(history)).not.toContain(pixel);
+      expect(JSON.stringify(history)).not.toContain(second);
+      const calls = invoke.mock.calls.slice(1).map(([,call]) => call);
+      expect(new Set(calls.map(call=>call.request.callId)).size).toBe(3);
+      const view = { ...camera,displayMode:'Rendered' };
+      expect(calls.map(call=>call.request.args)).toEqual([camera,view,view]);
+      for (const call of calls) expect(call).toMatchObject({conversationId,workspaceId:calls[0].workspaceId,
+        expectedAccountId:'a'.repeat(64),request:{action:'call',name:'get_viewport_image'}});
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['stale','wrong target','invalid','error','unknown','transport'])('preserves export after optional %s capture', async issue => {
+    const turn = await bindViews();
+    invoke.mockResolvedValueOnce(picture);
+    if (issue === 'transport') invoke.mockRejectedValueOnce(new Error('display busy'));
+    else if (issue === 'unknown') invoke.mockResolvedValueOnce({...picture,outcome:'unknown'});
+    else if (issue === 'wrong target') invoke.mockResolvedValueOnce({...rendered,target:{...target,processToken:'638100000000000000'}});
+    else if (issue === 'error') invoke.mockResolvedValueOnce({...rendered,result:{...rendered.result,isError:true}});
+    else if (issue === 'invalid') invoke.mockResolvedValueOnce({...picture,result:{content:[]}});
+    else invoke.mockResolvedValueOnce(rendered).mockResolvedValueOnce(picture);
+    const result = await executeOfficialRhinoTool(conversationId,'canvas-one',tool,{},ctx('main'));
+    expect(result).toMatchObject({viewportImageCount:1,transientRhinoImages:[{data:pixel}]});
+    expect(invoke.mock.calls[1][1].request.args).toEqual({displayMode:'Shaded'});
+    expect(invoke).toHaveBeenCalledTimes(issue === 'stale' ? 4 : 3);
+    const file = { target, readback:{verified:true}, files:[{id:'saved'}] };
+    invoke.mockResolvedValueOnce(file);
+    await expect(turn.exportModel()).resolves.toEqual(file);
+  });
+  it('cancels during display refresh without dispatching a further frame', async () => {
+    await bindViews();
+    const controller = new AbortController();
+    invoke.mockResolvedValueOnce(picture).mockResolvedValueOnce(picture);
+    vi.useFakeTimers();
+    try {
+      const pending = capture({...ctx(),signal:controller.signal});
+      await vi.advanceTimersByTimeAsync(1);
+      expect(invoke).toHaveBeenCalledTimes(3);
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({name:'AbortError'});
+      await vi.advanceTimersByTimeAsync(400);
+      expect(invoke).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['live','unsupported','explicit'])('does not change an %s viewport mode',async kind => {
+    await bindViews(kind==='live',kind==='unsupported'?['Shaded']:undefined);
+    invoke.mockResolvedValueOnce({...picture,target:{...target,owned:kind!=='live'}});
+    const args = kind==='explicit' ? {...camera,displayMode:'Rendered'} : camera;
+    const observed = await executeOfficialRhinoTool(conversationId,'canvas-one',tool,args,ctx());
+    expect(observed.viewportImageCount).toBe(1);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls[1][1].request.args).toEqual(args);
+  });
   const bindAssembly = async (description = 'Fit the viewport to the bounding box.', invalid = false) => {
     const xyz = { type: 'object', properties: { x: {type:'number'}, y: {type:'number'}, z: {type:'number'} } };
     invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1, tools: rawTools.map(t => t.name === 'get_viewport_image'

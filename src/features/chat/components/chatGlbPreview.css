@@ -13,9 +13,15 @@
 .chat-glb-preview__poster img { display: block; width: 100%; height: clamp(140px, 25vh, 240px); object-fit: contain; }
 .chat-glb-preview__poster span, .chat-glb-preview__controls button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; }
 .chat-glb-preview__stage { position: relative; height: clamp(200px, 32vh, 320px); background: #eef1f3; }
+.chat-glb-preview[data-direct-model] .chat-glb-preview__stage { height: clamp(280px, 47vh, 480px); background: #f9f8f5; }
 .chat-glb-preview__stage canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .chat-glb-preview__stage canvas:active { cursor: grabbing; }
 .chat-glb-preview__stage [role="status"] { position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; text-align: center; color: #444; pointer-events: none; }
 .chat-glb-preview__controls { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; padding: 4px; }
 .chat-glb-preview__controls small { flex: 1; min-width: 9em; padding-left: 5px; color: var(--chat-text-soft); }
-.chat-glb-preview__controls button:disabled { opacity: .5; }
+.chat-glb-preview__steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--chat-border); font-size: 12px; }
+.chat-glb-preview__steps label { display: flex; align-items: center; gap: 8px; flex: 1 1 160px; white-space: nowrap; }
+.chat-glb-preview__steps input { flex: 1; width: 0; cursor: pointer; accent-color: var(--chat-text); }
+.chat-glb-preview__steps output { max-width: 15em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.chat-glb-preview__steps button { padding: 5px; }
+.chat-glb-preview :is(.chat-glb-preview__steps, .chat-glb-preview__controls) button:disabled { opacity: .5; }

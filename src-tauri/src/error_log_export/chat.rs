@@ -119,6 +119,10 @@ fn rhino_failure(text: &str) -> Option<&'static str> {
             ("新进程或文档的身份发生冲突", "RHINO_STARTUP_CONFLICT"),
             ("新文档已含有对象", "RHINO_STARTUP_OCCUPIED"),
             ("Python 初始化时无法连接 NuGet", "RHINO_STARTUP_NUGET"),
+            ("Rhino 进程在建模服务连接前退出", "RHINO_STARTUP_EXITED"),
+            ("Rhino 进程已在运行，但启动界面尚未就绪", "RHINO_STARTUP_WINDOW_PENDING"),
+            ("Rhino 已创建窗口，但建模服务未监听", "RHINO_STARTUP_LISTENER_PENDING"),
+            ("另一次 Rhino 启动尚未就绪", "RHINO_STARTUP_BUSY"),
             ("Rhino 启动超时或提前退出", "RHINO_STARTUP_TIMEOUT"),
             ("未能确认新实例和空白文档的身份", "RHINO_STARTUP_IDENTITY"),
         ]
@@ -397,6 +401,27 @@ mod tests {
         assert_eq!(events[3]["dispatched"], false);
         assert_eq!(events[4]["code"], "RHINO_STARTUP_TIMEOUT");
         assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn exports_only_anonymous_rhino_launch_stage_for_known_timeout_diagnostics() {
+        let db = database();
+        for (index, (detail, code)) in [
+            ("Rhino 进程在建模服务连接前退出", "RHINO_STARTUP_EXITED"),
+            ("Rhino 进程已在运行，但启动界面尚未就绪", "RHINO_STARTUP_WINDOW_PENDING"),
+            ("Rhino 已创建窗口，但建模服务未监听", "RHINO_STARTUP_LISTENER_PENDING"),
+            ("另一次 Rhino 启动尚未就绪", "RHINO_STARTUP_BUSY"),
+        ].into_iter().enumerate() {
+            let text = format!("请求未完成：RHINO_OUTCOME_UNKNOWN: {detail}。本轮未派发建模，当前对话不会重复启动。private/path");
+            db.execute(
+                "INSERT INTO chat_messages VALUES (?1,'assistant','error',?2,?3)",
+                rusqlite::params![format!("private-{index}"), 500 + index as i64, text],
+            ).unwrap();
+            let events = read(&db, 500 + index as i64).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["code"], code);
+            assert!(!events[0].to_string().contains("private"));
+        }
     }
 
     #[test]

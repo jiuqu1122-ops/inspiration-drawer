@@ -106,6 +106,15 @@ fn content_cache_reuses_repairs_and_refuses_redirected_model_files() {
     assert!(single(false).is_err(), "a sheet is not a cached render");
     let rendered = single(true).unwrap().unwrap();
     assert_ne!(first, rendered);
+    let studio = |view| prepare_preview(&roots, &cache, "chat-a", &model, view, render).unwrap().unwrap();
+    let product = studio(PreviewView::Product);
+    let exploded = studio(PreviewView::Exploded);
+    assert_ne!(product, exploded);
+    assert_eq!(product, studio(PreviewView::Product));
+    for view in [product, exploded] {
+        assert_ne!(view, first);
+        assert_ne!(view, rendered);
+    }
     assert_eq!(single(false).unwrap().unwrap(), rendered);
     fs::write(&first, b"truncated png").unwrap();
     let repaired = preview();
@@ -182,7 +191,11 @@ fn actual_tauri_command_with_packaged_worker() {
     if let Ok(id) = std::env::var("DRAWER_RHINO_TEST_IDENTIFIER") {
         context.config_mut().identifier = id;
     }
-    let args = serde_json::json!({ "conversationId": conversation, "path": model });
+    let mut args = serde_json::json!({ "conversationId": conversation, "path": model });
+    if let Ok(view) = std::env::var("DRAWER_RHINO_TEST_VIEW") {
+        assert!(matches!(view.as_str(), "sheet" | "render" | "product" | "exploded"));
+        args["view"] = view.into();
+    }
     let page = r#"<!doctype html><body><script>
     onload = async () => {
       let result;
@@ -192,6 +205,8 @@ fn actual_tauri_command_with_packaged_worker() {
         if (await preview({...args, conversationId:'foreign-preview-test-session'}) !== null) throw Error('foreign model');
         const path = await preview(args);
         if (!path || await preview(args) !== path) throw Error('missing or unstable cache');
+        if (['product', 'exploded'].includes(args.view) && !path.includes('cycles-' + args.view + '-'))
+          throw Error('unexpected renderer');
         const image = new Image();
         image.src = api.convertFileSrc(path, 'asset');
         await image.decode();

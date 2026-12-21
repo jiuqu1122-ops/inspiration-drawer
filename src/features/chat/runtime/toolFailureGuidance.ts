@@ -28,8 +28,8 @@ type Guidance = {
   diagnosis?: keyof typeof commandHints;
 };
 const stop = (instruction: string): Guidance => ({ kind: 'stop', instruction });
-const doNotReplay = '停止重试此操作。保留现有结果，说明尚未确认的部分，不得换工具重放或声称成功。';
-const constrained = '停止此操作，保留已有成果并说明受限原因。不得绕过授权、付费或保护措施。';
+const doNotReplay = '停止重试此操作。保留现有结果，继续从其他只读证据核实，说明尚未确认的部分，不得换工具重放或声称成功。';
+const constrained = '停止此操作，保留已有成果并说明受限原因。继续分析错误和已有证据，在允许的范围内查找独立的只读验证方式。不得绕过授权、付费或保护措施。';
 
 function commandDiagnosis(command: string, detail: string, stopped: boolean): keyof typeof commandHints {
   if (stopped) return 'stopped';
@@ -83,6 +83,15 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
   if (result.outcomeUnknown || result.outcome === 'unknown' || result.pending || result.resultOmitted
     || result.aborted || result.cancelled || result.reusedCompletedReceipt || result.signal != null
     || /prior_unknown|OUTCOME_UNKNOWN|RESULT_UNKNOWN|OUTCOME_UNCONFIRMED|IPC_RESPONSE_LOST|RPC_CONNECTION_LOST|结果未确认|结果未知/iu.test(error)) return stop(doNotReplay);
+  if (name.startsWith('mcp__') && result.dispatched === undefined && !result.denied && !result.permissionDenied
+    && /MCP_(?:READ_FAILED|TOOL_ERROR|SERVER_UNAVAILABLE)/u.test(error)) {
+    if ((name === 'mcp__keyshot__wait_for_render' || name === 'mcp__keyshot__render_status')
+      && /MCP_READ_FAILED/u.test(error) && typeof args.job_id === 'string' && /^[a-f0-9]{8}$/u.test(args.job_id)) {
+      return { kind: 'inspect_read', instruction: '进度查询未成功。用 render_status 核对任务 ' + args.job_id
+        + '，仍在渲染就继续用同一编号 wait_for_render，完成后核实输出文件。若状态也不可读，检查连接和窗口。不要重启渲染。' };
+    }
+    return { kind: 'inspect_read', instruction: '先核实故障发生在哪一步。工具列表只能说明服务已注册。请检查应用是否实际响应，主动检索 desktop_control 查看获准的窗口或弹窗，或只读检查相关错误记录。不要重复派发原请求，不得改动系统防护或读取凭据。需要用户协助时说明具体缺的一步。' };
+  }
   if (result.environmentBlocked || sandbox.denied || sandbox.runnerFailed || result.protected || result.permissionDenied
     || result.confirmationRequired || result.requiresFullPermission || result.deliveryConflict || result.denied
     || result.externalWrite || result.paid || result.chargedCredits && result.chargedCredits !== '0' || blocked.test(error)) return stop(constrained);

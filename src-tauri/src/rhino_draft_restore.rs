@@ -189,9 +189,36 @@ fn copy_verified(source: &mut File, path: &Path) -> Result<File, String> {
     Ok(pinned)
 }
 
-fn import_script(path: &Path, target: &Value) -> Result<String, String> {
-    // The only substitutions are verified integers and a JSON string created
-    // from a private, host-generated path, never conversation content.
+fn import_script(path: &Path, target: &Value, native: Option<&Value>) -> Result<String, String> {
+    // Only private, host-generated paths, verified integers and a validated
+    // native digest enter this fixed script. The host may see a different
+    // stream from Rhino. Recheck both before importing into the new draft.
+    let native_guard = if let Some(view) = native {
+        let digest = view["id"]
+            .as_str()
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(INVALID)?;
+        let size = view["size"]
+            .as_u64()
+            .filter(|n| (1..=MAX_MODEL_BYTES).contains(n))
+            .ok_or(INVALID)?;
+        format!(
+            r#"import hashlib
+native_sha = hashlib.sha256()
+native_size = 0
+with open(source, "rb") as stream:
+    for chunk in iter(lambda: stream.read(65536), b""):
+        native_size += len(chunk)
+        if native_size > {size}:
+            raise ValueError("Unexpected protected file length")
+        native_sha.update(chunk)
+if native_size != {size} or native_sha.hexdigest() != "{digest}":
+    raise ValueError("Protected file does not match the original Rhino checkpoint")
+"#
+        )
+    } else {
+        String::new()
+    };
     let file = serde_json::to_string(path.to_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
     let pid = target["pid"].as_u64().ok_or(INVALID)?;
     let document = target["documentId"].as_u64().ok_or(INVALID)?;
@@ -202,7 +229,7 @@ doc = __rhino_doc__
 if System.Diagnostics.Process.GetCurrentProcess().Id != {pid} or doc.RuntimeSerialNumber != {document} or doc.Path or doc.Modified or doc.Objects.Count:
     raise ValueError("Restore requires a newly verified empty document")
 source = {file}
-model = Rhino.FileIO.File3dm.Read(source)
+{native_guard}model = Rhino.FileIO.File3dm.Read(source)
 if not model:
     raise ValueError("Missing source model")
 try:
@@ -285,7 +312,11 @@ pub(super) async fn recover(
     next.pending = None;
     store.save(&next, None)?;
     let id = format!("restore-{nonce}");
-    let script = import_script(&copy, &target)?;
+    let script = import_script(
+        &copy,
+        &target,
+        binding["savedModelDraft"].get("verifyPublishedFile"),
+    )?;
     let dispatch = json!({"action":"call","target":target,"operationId":id,"name":"run_python","args":{"script":script}});
     let receipt = mutation(
         app,
@@ -402,6 +433,27 @@ mod tests {
             *wrong.pointer_mut(path).unwrap() = Value::Null;
             assert!(!same_geometry(&original, &wrong));
         }
+    }
+
+    #[test]
+    fn protected_import_verifies_the_native_stream_before_opening_the_archive() {
+        let path = Path::new("fixture/source.3dm");
+        let target = json!({"pid":123,"documentId":42});
+        let native = json!({"size":538259,"id":hash(b"native stream")});
+        let script = import_script(path, &target, Some(&native)).unwrap();
+        let check = script.find("native_size != 538259").unwrap();
+        assert!(check < script.find("File3dm.Read").unwrap());
+        assert!(check < script.find("doc.Import").unwrap());
+        assert!(script.contains(native["id"].as_str().unwrap()));
+        for bad in [
+            json!({"id":"unexpected","size":20}),
+            json!({"id":native["id"],"size":0}),
+        ] {
+            assert!(import_script(path, &target, Some(&bad)).is_err());
+        }
+        assert!(!import_script(path, &target, None)
+            .unwrap()
+            .contains("native_size"));
     }
 
     #[test]

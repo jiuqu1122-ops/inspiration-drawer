@@ -1,10 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import process from 'node:process';
+import { fileURLToPath, URL } from 'node:url';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { seedKeyshot, installKeyshotScripts } from '../../src-tauri/harness-host/features/keyshot.mjs';
 import { newMcpConnection } from '../../src-tauri/harness-host/features/mcp-connect.mjs';
+import { patchKeyshotBridge } from '../keyshot-bridge-patch.mjs';
+
+test('KeyShot build refuses to patch an unrecognized add-in', () => {
+  assert.throws(() => patchKeyshotBridge('BRIDGE_VERSION = "1.1.1"'), /Unrecognized/);
+});
+
+const packaged = process.env.DRAWER_TEST_KEYSHOT_RUNTIME;
+test('packaged KeyShot MCP releases clients and recovers after a stalled Windows timer', {
+  skip: process.platform !== 'win32' || !packaged ? 'requires DRAWER_TEST_KEYSHOT_RUNTIME on Windows' : false,
+}, () => {
+  const python = join(packaged, 'primary-runtime/dependencies/python/python.exe');
+  const script = fileURLToPath(new URL('./fixtures/keyshot-bridge.py', import.meta.url));
+  execFileSync(python, ['-I', '-B', '-S', script, join(packaged, 'ks')], {
+    timeout: 50000, windowsHide: true, stdio: 'inherit',
+  });
+});
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'keyshot-mcp-'));

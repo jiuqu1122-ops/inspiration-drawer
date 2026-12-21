@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Box, Grid2x2 } from 'lucide-react';
+import { Box, Camera, Grid2x2, Layers } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
 import { chatModelAssetUrl } from './chatGlbAsset';
@@ -8,14 +8,19 @@ type Props = {
   path: string;
   conversationId?: string;
   previewPath?: string;
+  studioView?: 'product' | 'exploded';
   onPreview?: (media: ChatGeneratedMedia, related: ChatGeneratedMedia[]) => void;
 };
 
 const views = {
-  render: { label: '渲染预览', icon: Box },
-  sheet: { label: '四视图', icon: Grid2x2 },
+  render: { label: '渲染预览', icon: Box, loading: '正在渲染模型…' },
+  sheet: { label: '四视图', icon: Grid2x2, loading: '正在加载四视图…' },
+  product: { label: '效果图', icon: Camera, loading: '正在用 Blender 渲染效果图…' },
+  exploded: { label: '爆炸图', icon: Layers, loading: '正在用 Blender 渲染爆炸图…' },
 };
 type View = keyof typeof views;
+const localViews = ['render', 'sheet'] as const;
+const allViews = [...localViews, 'product', 'exploded'] as const;
 type Result = { path: string; url: string; error?: never } | { path?: never; error: string } | null;
 
 function previewFile(path: string | null): Result {
@@ -25,32 +30,32 @@ function previewFile(path: string | null): Result {
 }
 
 export function ChatRhinoModelPreview(props: Props) {
-  return <ModelViews key={JSON.stringify([props.conversationId, props.path, props.previewPath])} {...props} />;
+  return <ModelViews key={JSON.stringify([props.conversationId, props.path, props.previewPath, props.studioView])} {...props} />;
 }
 
-function ModelViews({ path, conversationId, previewPath, onPreview }: Props) {
+function ModelViews({ path, conversationId, previewPath, studioView, onPreview }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const triedPoster = useRef(false);
   const requests = useRef<Partial<Record<View, Promise<string | null>>>>({});
-  const [selected, setSelected] = useState<View>(conversationId ? 'render' : 'sheet');
+  const [selected, setSelected] = useState<View>(conversationId ? studioView ?? 'render' : 'sheet');
   const [results, setResults] = useState<Partial<Record<View, Result>>>(() => {
     const poster = previewPath && previewFile(previewPath);
     return poster && poster.path ? { sheet: poster } : {};
   });
   const unavailable = (key: View) => results[key] !== undefined && !results[key]?.path;
-  const other = selected === 'render' ? 'sheet' : 'render';
-  const fallback = !!conversationId && unavailable(selected) && !unavailable(other);
-  const view = fallback ? other : selected;
+  // Never launch Blender as a fallback or switch from one studio job to another.
+  const view = conversationId && unavailable(selected)
+    ? localViews.find(key => !unavailable(key)) ?? selected : selected;
   const result = results[view];
   // Keep the saved poster usable until the requested view is ready. Never use
   // a live viewport, which could already show a different model revision.
-  const displayed = result === undefined && results[other]?.path ? other : view;
+  const displayed = result === undefined ? localViews.find(key => results[key]?.path) ?? view : view;
   const image = results[displayed];
   useEffect(() => {
     if (!conversationId || result !== undefined) return;
     let current = true;
     const load = () => {
-      const args = view === 'render' ? { conversationId, path, view } : { conversationId, path };
+      const args = view === 'sheet' ? { conversationId, path } : { conversationId, path, view };
       const save = (value: Result) => {
         if (!current) return;
         delete requests.current[view];
@@ -78,10 +83,15 @@ function ModelViews({ path, conversationId, previewPath, onPreview }: Props) {
     if (unavailable(next)) setResults(old => ({ ...old, [next]: !conversationId && previewPath ? previewFile(previewPath) : undefined }));
     setSelected(next);
   };
-  if ((!conversationId && !result) || (results.render === null && results.sheet === null)) return null;
-  const error = result?.error || (result === null ? results[other]?.error || '预览暂不可用' : '');
-  const status = result === undefined ? (view === 'render' ? '正在渲染模型…' : '正在加载四视图…')
-    : fallback ? (view === 'sheet' ? '渲染暂不可用，已显示四视图' : '四视图暂不可用，已显示渲染预览') : '';
+  if (!conversationId && !result) return null;
+  const error = result?.error || (result === null ? results.render?.error || results.sheet?.error || '预览暂不可用' : '');
+  const studioFailed = (selected === 'product' || selected === 'exploded') && unavailable(selected);
+  const reason = results[selected]?.error ?? '';
+  const studioStatus = reason.includes('没有找到已安装的 Blender') ? '未找到 Blender，无法生成' + views[selected].label
+    : 'Blender ' + views[selected].label + (reason.includes('超时') ? '渲染超时' : '生成失败');
+  const progress = result === undefined ? views[view].loading : result?.path && view !== selected ? '已显示' + views[view].label : '';
+  const status = studioFailed ? [studioStatus, progress].filter(Boolean).join('，')
+    : view !== selected && result?.path ? (selected === 'render' ? '渲染' : '四视图') + '暂不可用，' + progress : progress;
   const thumbnail = image?.path && <img key={displayed + image.path} src={image.url} alt="Rhino 模型预览"
     title={name + ' · ' + views[displayed].label} loading="lazy" onError={() => {
       // An invalid poster on an old receipt can be regenerated from the archive.
@@ -92,7 +102,7 @@ function ModelViews({ path, conversationId, previewPath, onPreview }: Props) {
     }} />;
   return <div ref={container} className="chat-rhino-preview" aria-label={name + ' 预览'} data-model-view={displayed}>
     {conversationId && <div className="chat-rhino-views" role="group" aria-label="模型视图">
-      {(['render', 'sheet'] as const).map(key => {
+      {allViews.map(key => {
         const { label, icon: Icon } = views[key];
         const retry = unavailable(key);
         return <button key={key} type="button" aria-pressed={key === view} onClick={() => choose(key)}

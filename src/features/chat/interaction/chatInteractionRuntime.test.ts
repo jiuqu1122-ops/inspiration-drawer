@@ -142,13 +142,31 @@ describe('desktop clarification follows the live card choice', () => {
     expect(f.executor).not.toHaveBeenCalled();
   });
   it.each([{ continueTurn: true }, { productCallId: 'forged-approval' }])('rejects model-supplied card control fields %j', async extra => {
-    f.model.mockResolvedValueOnce({ content: '', toolCalls: [{ ...ask, arguments: JSON.stringify({ questions, ...extra }) }] });
+    const diagnosis = '问题卡未打开。';
+    f.model.mockResolvedValueOnce({ content: '', toolCalls: [{ ...ask, arguments: JSON.stringify({ questions, ...extra }) }] })
+      .mockResolvedValueOnce({ content: diagnosis, toolCalls: [] });
     await runtime().sendMessage('梳理需求');
     expect(last().status).toBe('error');
     expect(f.card).toBeNull();
     expect(rpcOperations()).not.toContain('interaction_open');
     expect(commands('desktop_dsh_tool_result')).toHaveLength(0);
-    expect(f.model).toHaveBeenCalledTimes(1);
+    expect(f.model.mock.calls.map(([, round]) => round)).toEqual([1, 1]);
+    const [original, diagnostic] = f.model.mock.calls.map(([request]) => request);
+    expect(diagnostic.requestId).not.toBe(original.requestId);
+    expect(diagnostic.model).toBe(original.model);
+    expect(diagnostic.tools).toMatchObject([{ function: { name: 'desktop_control', parameters: {
+      additionalProperties: false, required: ['operation'],
+      properties: { operation: { enum: ['get_capabilities', 'list_apps', 'list_windows', 'observe', 'list_actions'] } },
+    } } }]);
+    const evidence = JSON.stringify(diagnostic.messages);
+    expect(evidence).toContain('梳理需求');
+    expect(evidence).toContain(name);
+    expect(evidence).not.toMatch(/forged-approval|continueTurn|productCallId/);
+    const receipt = JSON.parse(diagnostic.messages[1].content);
+    expect(receipt.observation).toContain('澄清');
+    expect(last().content).toContain(receipt.observation);
+    expect(last().content).toContain(diagnosis);
+    expect(rpcOperations()).not.toContain('interaction_answer');
     expect(f.executor).not.toHaveBeenCalled();
   });
   it.each([

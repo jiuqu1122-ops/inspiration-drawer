@@ -42,6 +42,9 @@ pub async fn desktop_rhino_official_mcp(
 }
 
 #[cfg(windows)]
+pub(crate) use host::delivery::protected_delivery_evidence;
+
+#[cfg(windows)]
 mod host {
     use super::*;
     use crate::agent::desktop_harness::{
@@ -169,6 +172,7 @@ mod host {
         closed: bool,
     }
     struct Store {
+        directory: PathBuf,
         db: Connection,
         _main: File,
         _lock: File,
@@ -200,6 +204,7 @@ mod host {
                 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, value TEXT NOT NULL);")
                 .map_err(|e| e.to_string())?;
             Ok(Self {
+                directory,
                 db,
                 _main: main,
                 _lock: lock,
@@ -264,7 +269,12 @@ mod host {
                 match fact {
                     // The operation receipt becomes the public file. Keep the private working
                     // file proof bound to that delivery's digest and bytes in the same commit.
-                    Some(JournalFact::PublishedDraft(checkpoint)) => event["draftExport"] = checkpoint,
+                    Some(JournalFact::PublishedDraft(checkpoint)) => {
+                        if checkpoint.get("hostFileView").is_some() {
+                            event["draftExportDigest"] = json!(hash(serde_json::to_vec(&checkpoint).map_err(|e| e.to_string())?));
+                        }
+                        event["draftExport"] = checkpoint;
+                    }
                     // A terminal MCP envelope does not identify the invoked tool. Keep that
                     // fact in the native dispatch transaction, without storing any script.
                     Some(JournalFact::Dispatch(call)) if call["action"] == "call" && call["operationId"] == id => {
@@ -330,13 +340,18 @@ mod host {
         .map_err(|e| e.to_string())?;
         db.busy_timeout(Duration::from_millis(250))
             .map_err(|e| e.to_string())?;
-        let text: Option<String> = db
+        // Keep scope and operation facts on the same read-only snapshot.
+        let snapshot = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let text: Option<String> = snapshot
             .query_row("SELECT value FROM scope WHERE id=1", [], |row| row.get(0))
             .optional()
             .map_err(|e| e.to_string())?;
-        text.map(|text| serde_json::from_str(&text).map(|scope| read(scope, &db))
+        text.map(|text| serde_json::from_str(&text).map(|scope| read(scope, &snapshot))
             .map_err(|_| String::from("Rhino 会话记录损坏")))
             .transpose()
+    }
+    mod direct {
+        include!("rhino_direct_3dm.rs");
     }
     mod restore {
         include!("rhino_draft_restore.rs");
@@ -460,6 +475,31 @@ mod host {
             format!("Rhino {major} 没有可用的官方 MCP router；不会自动降级到其他版本或自家插件")
         })
     }
+    // Only an unversioned first launch may select 8. Having RhinoCommon
+    // installed is insufficient: many Rhino 8 installs have no official router.
+    fn default_candidate(major: u8) -> bool {
+        let Some(system) = crate::rhino_headless::installed_rhino_system(major) else {
+            return false;
+        };
+        major == 9 || (router(major).is_ok() && paths::open_result_file(&system.join("Rhino.exe")).is_ok())
+    }
+
+    fn new_draft_request(request: &Value) -> bool {
+        request["action"] == "prepare" && request["useExistingWorkspace"] == false
+            && request["mode"].as_str().unwrap_or("draft") == "draft"
+            && request.get("documentName").is_none() && request.get("selection").is_none()
+    }
+
+    fn select_major(request: &Value, saved: Option<&Scope>, candidate: impl Fn(u8) -> bool) -> Result<u8, String> {
+        if let Some(value) = request.get("requestedMajor") {
+            return value.as_u64().filter(|major| matches!(major, 8 | 9))
+                .map(|major| major as u8).ok_or_else(|| "Rhino 版本必须是 8 或 9".into());
+        }
+        if let Some(scope) = saved {
+            return Ok(scope.major);
+        }
+        Ok(if new_draft_request(request) && !candidate(9) && candidate(8) { 8 } else { 9 })
+    }
     fn target_valid(
         target: &Value,
         identity: Option<&Value>,
@@ -557,7 +597,8 @@ mod host {
             || object.keys().any(|key| match key.as_str() {
                 "slot" | "slotId" | "slot_id" | "pid" | "port" | "documentId" | "processToken"
                 | "routerPath" | "home" | "workingDirectory" | "originSpawn" | "recoverEmptyDraft"
-                | "savedModelDraft" | "savedEmptyDraft"
+                | "savedModelDraft" | "savedEmptyDraft" | "recoverMismatchedCheckpoint" | "recoveredMismatchedCheckpoint"
+                | "verifyDeliveryPath" | "verifiedDeliveryPath" | "verifyPublishedFile"
                 | "repair" | "repairOf" | "emptyRetry" | "emptyRetryOf" => true,
                 "target" => !camera,
                 "path" | "filePath" | "savePath" | "outputPath" => camera,
@@ -751,6 +792,13 @@ mod host {
             reply["error"] = json!({"code":"RHINO_BIRTH_PROOF_MISSING","message":"官方新实例缺少原生出生证明；没有授予建模目标，不能接管既存文档"});
         }
         record_mutation_reply(store, scope, id, digest, &reply)?;
+        if !spawn {
+            if let Some(_pinned) = inventory_recovery::reconcile_published(
+                app, runtime, &store.directory, scope, &mut reply,
+            ).await {
+                store.save(scope, Some((id, digest, Some(&reply))))?;
+            }
+        }
         if reply["outcome"] == "rejected" {
             if let Some(lease) = target_lease.as_mut() {
                 lease.settle(scope, id)?;
@@ -778,40 +826,72 @@ mod host {
             json!({"outcome":"rejected","operationId":id,"target":target,"toolsNotDispatched":true,"error":{"code":"RHINO_NOT_DISPATCHED","message":error}})
         }
     }
-    // Previous adapters kept the router's structured spawn receipt without
-    // projecting its code. Read only that code for diagnostics. Never infer
-    // a safe retry, a dead process or a failed licence from router text.
-    fn legacy_spawn_timeout(reply: &Value) -> bool {
-        reply["receivedTerminalReceipt"] == true
-            && reply.pointer("/result/content/0/type").and_then(Value::as_str) == Some("text")
-            && reply.pointer("/result/content/0/text").and_then(Value::as_str)
-                .filter(|text| text.len() <= 16 * 1024)
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|body| body["error"]["code"] == "startup_timeout")
+    // v10.1.22 stored the router's original JSON envelope. Read only a
+    // terminal startup_timeout, never generic tool output or model text.
+    fn legacy_spawn_timeout(reply: &Value) -> Option<Value> {
+        if reply["receivedTerminalReceipt"] != true
+            || reply.pointer("/result/content/0/type")?.as_str()? != "text"
+        {
+            return None;
+        }
+        let text = reply.pointer("/result/content/0/text")?.as_str()?;
+        if text.len() > 16 * 1024 {
+            return None;
+        }
+        let body: Value = serde_json::from_str(text).ok()?;
+        (body["error"]["code"] == "startup_timeout").then_some(body)
+    }
+    // Mirror startupDiagnostic in rhino-native-mcp.mjs. Never echo paths,
+    // process IDs or other router text. Ambiguous matches stay unclassified.
+    fn legacy_startup_diagnostic(message: &str) -> Option<&'static str> {
+        let mut matches = [
+            (message.contains("exited with code ") && message.contains(" before binding port "), "exited_before_bind"),
+            (message.contains("is running but never created a main window"), "window_not_ready"),
+            (message.contains("has a main window but did not bind port "), "listener_not_ready"),
+            (message.contains("was already being launched by another router but never became ready")
+                || (message.contains("s for a sibling Rhino ") && message.contains(" to become ready but none did.")),
+                "concurrent_launch"),
+        ].into_iter().filter_map(|(matched, code)| matched.then_some(code));
+        let code = matches.next()?;
+        matches.next().is_none().then_some(code)
     }
     fn unconfirmed_spawn(reply: &Value) -> String {
         if reply["spawnFailure"] == "nuget_unavailable" {
-            return "RHINO_OUTCOME_UNKNOWN: Rhino 已启动，但 Python 初始化时无法连接 NuGet。未派发建模，本会话不会重复启动 Rhino。请检查网络代理和 Rhino 脚本环境，恢复后新建会话。".to_string();
+            return "RHINO_OUTCOME_UNKNOWN: Rhino 已启动，但 Python 初始化时无法连接 NuGet。未派发建模。请检查网络代理和 Rhino 脚本环境，恢复后可以在本对话中请求重试。".to_string();
         }
+        let legacy = legacy_spawn_timeout(reply);
         let reason = if reply["spawnFailure"] == "startup_timeout"
-            || (reply["spawnFailure"].is_null() && legacy_spawn_timeout(reply)) {
-            "Rhino 启动超时或提前退出，官方路由未能连接到建模服务。"
+            || (reply["spawnFailure"].is_null() && legacy.is_some())
+        {
+            let diagnostic = reply["spawnDiagnostic"].as_str().or_else(|| {
+                legacy.as_ref()?["error"]["message"].as_str().and_then(legacy_startup_diagnostic)
+            });
+            match diagnostic {
+                Some("exited_before_bind") => "Rhino 进程在建模服务连接前退出。",
+                Some("window_not_ready") => "Rhino 进程已在运行，但启动界面尚未就绪。",
+                Some("listener_not_ready") => "Rhino 已创建窗口，但建模服务未监听。",
+                Some("concurrent_launch") => "另一次 Rhino 启动尚未就绪。",
+                _ => "Rhino 启动超时或提前退出，官方路由未能连接到建模服务。",
+            }
         } else if reply["spawnFailure"] == "identity_unconfirmed" {
             "Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。"
         } else {
             "未能确认 Rhino 独立草稿是否已启动。"
         };
-        // Diagnostics are from the fixed startup probes only. Never display
-        // free-form router output, paths, process IDs or document names.
-        let detail = match reply["spawnDiagnostic"].as_str() {
-            Some("slot_missing") => "未能读到新进程的服务端口。",
-            Some("probe_unavailable") => "新进程未返回有效的文档身份。",
-            Some("endpoint_unstable") => "新进程的连接未能连续两次保持一致。",
-            Some("identity_conflict") => "新进程或文档的身份发生冲突。",
-            Some("document_occupied") => "新文档已含有对象，已保留原内容。",
+        let detail = match (reply["spawnFailure"].as_str(), reply["spawnDiagnostic"].as_str()) {
+            (Some("identity_unconfirmed"), Some("slot_missing")) => "未能读到新进程的服务端口。",
+            (Some("identity_unconfirmed"), Some("probe_unavailable")) => "新进程未返回有效的文档身份。",
+            (Some("identity_unconfirmed"), Some("endpoint_unstable")) => "新进程的连接未能连续两次保持一致。",
+            (Some("identity_unconfirmed"), Some("identity_conflict")) => "新进程或文档的身份发生冲突。",
+            (Some("identity_unconfirmed"), Some("document_occupied")) => "新文档已含有对象，已保留原内容。",
             _ => "",
         };
-        format!("RHINO_OUTCOME_UNKNOWN: {reason}本轮未派发建模，当前对话不会重复启动。{detail}请检查 Rhino 的许可、更新提示或插件状态（_MCPStatus）。确认服务正常后，新建对话再建模，无需切换前台或指定已有文档。")
+        let retry = if reply["outcome"] == "unknown" {
+            "处理后可在本对话中请求重试。确认前不会再次启动。"
+        } else {
+            "尚未收到启动回执，当前对话不会重复启动。请先检查原进程，再决定是否新建对话。"
+        };
+        format!("RHINO_OUTCOME_UNKNOWN: {reason}{detail}本轮未派发建模。请检查是否有插件报错、许可或更新弹窗，或查看插件状态（_MCPStatus）。{retry}")
     }
     fn prepare_failure(existing: bool, reply: &Value) -> String {
         if reply["outcome"] != "rejected" {
@@ -838,18 +918,70 @@ mod host {
             format!("RHINO_PREPARATION_REJECTED: {reason}尚未派发建模操作。")
         }
     }
-    // A crash or transient probe failure can leave a completed spawn awaiting
-    // bindTarget. Read its exact receipt, never call spawnDraft again. No other
-    // pending operation may use this path, even if it has a terminal receipt.
-    fn pending_spawn_for_recheck(scope: &Scope, store: &Store) -> Result<Value, String> {
-        let pending = scope.pending.as_ref().ok_or(UNKNOWN)?;
+    fn pending_spawn_key(scope: &Scope) -> Option<(String, String)> {
+        let pending = scope.pending.as_ref()?;
         let id = format!("spawn-{}", scope.session_key);
         let digest = hash(&id);
         if scope.mode != "draft" || scope.closed || scope.target.is_some() || scope.has_checkpoint
             || pending["action"] != "spawnDraft" || pending["operationId"] != id || pending["digest"] != digest
         {
-            return Err(UNKNOWN.into());
+            return None;
         }
+        Some((id, digest))
+    }
+
+    // Inspection never opens Store (which can create files), starts a client,
+    // or treats an in-flight operation without a receipt as a failed launch.
+    fn inspect_startup_failure(scope: &Scope, db: &Connection) -> Option<(String, bool)> {
+        if direct::recorded_missing_install(scope, db) {
+            return Some((direct::UNAVAILABLE.to_owned(), true));
+        }
+        let (id, digest) = pending_spawn_key(scope)?;
+        let raw: String = db.query_row(
+            "SELECT receipt FROM operations WHERE id=?1 AND digest=?2
+             AND length(CAST(receipt AS BLOB)) BETWEEN 1 AND ?3",
+            params![&id, &digest, MAX_RECEIPT as i64],
+            |row| row.get(0),
+        ).ok()?;
+        let reply: Value = serde_json::from_str(&raw).ok()?;
+        if reply["outcome"] != "unknown"
+            || reply.get("operationId").is_some_and(|value| value.as_str() != Some(id.as_str()))
+            || reply.get("sessionKey").is_some_and(|value| value.as_str() != Some(scope.session_key.as_str()))
+            || reply.get("mode").is_some_and(|value| value.as_str() != Some("draft"))
+        {
+            return None;
+        }
+        Some((unconfirmed_spawn(&reply), scope.origin_spawn.is_none() && direct::terminal_launch_failure(&reply)))
+    }
+
+    fn inspect_session(
+        directory: &Path, account: &str, conversation: &str, workspace: &str, key: &str,
+    ) -> Result<Value, String> {
+        let inspected = read_directory(directory, |scope, db| -> Result<Value, String> {
+            if scope.version != 1 || scope.account_id != account || scope.conversation_id != conversation
+                || scope.workspace_id != workspace || scope.session_key != key
+            {
+                return Err("Rhino 会话所有者不匹配".into());
+            }
+            let mut status = json!({"accountId":account,"mode":scope.mode,"target":scope.target,
+                "originSpawn":scope.origin_spawn,"pending":scope.pending,
+                "hasExistingRevision":scope.has_checkpoint,"closed":scope.closed});
+            if let Some((message, eligible)) = inspect_startup_failure(&scope, db) {
+                status["direct3dmAvailable"] = json!(eligible);
+                status["startupFailure"] = json!(message);
+                status["originSpawn"] = Value::Null;
+            }
+            Ok(status)
+        })?;
+        inspected.unwrap_or_else(|| Ok(json!({"accountId":account,"mode":null,"target":null,
+            "pending":null,"hasExistingRevision":false,"closed":false})))
+    }
+
+    // A crash or transient probe failure can leave a completed spawn awaiting
+    // bindTarget. Read its exact receipt, never call spawnDraft again. No other
+    // pending operation may use this path, even if it has a terminal receipt.
+    fn pending_spawn_for_recheck(scope: &Scope, store: &Store) -> Result<Value, String> {
+        let (id, digest) = pending_spawn_key(scope).ok_or(UNKNOWN)?;
         let reply = match store.receipt(&id, &digest) {
             Ok(Some(receipt)) => receipt,
             Ok(None) => return Err(unconfirmed_spawn(&Value::Null)),
@@ -1124,10 +1256,17 @@ mod host {
     }
 
     fn draft_origin(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
+        if !scope.has_checkpoint { return None; }
+        matching_draft_origin(scope, store, lease)
+    }
+
+    // A first checkpoint can have failed verification. Its origin still has
+    // to match both journals before checking the pending operation itself.
+    fn matching_draft_origin(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
         let target = scope.target.as_ref()?;
         let owner = lease.store.load().ok()??;
         let birth = scope.origin_spawn.as_ref()?;
-        if scope.mode != "draft" || !scope.has_checkpoint || scope.closed
+        if scope.mode != "draft" || scope.closed
             || owner.closed || owner.version != scope.version
             || owner.session_key != scope.session_key || owner.account_id != scope.account_id
             || owner.conversation_id != scope.conversation_id || owner.workspace_id != scope.workspace_id
@@ -1161,6 +1300,15 @@ mod host {
              OR id GLOB 'export-*'
              ORDER BY rowid DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).ok()?;
         let mut saved: Value = serde_json::from_str(&raw).ok()?;
+        if saved["checkpoint"].get("hostFileView").is_some() || saved["checkpoint"].get("rhinoFileView").is_some() {
+            let text: String = store.db.query_row(
+                "SELECT value FROM events WHERE operation_id=?1 ORDER BY seq DESC LIMIT 1",
+                [&id], |row| row.get(0)).ok()?;
+            let event: Value = serde_json::from_str(&text).ok()?;
+            if event["outcome"] != "completed" || event["digest"] != digest || event["receiptSha256"] != hash(&raw) {
+                return None;
+            }
+        }
         if id.starts_with("export-") {
             // A failed local copy keeps the native checkpoint in operations. After
             // publication recover it only from the matching final journal event.
@@ -1179,6 +1327,10 @@ mod host {
                     return Some((id, saved));
                 }
                 let proof = event.get_mut("draftExport")?.take();
+                if proof.get("hostFileView").is_some() || proof.get("rhinoFileView").is_some() || event.get("draftExportDigest").is_some() {
+                    let encoded: String = store.db.query_row("SELECT json_extract(?1,'$.draftExport')", [&text], |row| row.get(0)).ok()?;
+                    if event["draftExportDigest"] != hash(encoded) || !proof["hostFileView"].is_object() { return None; }
+                }
                 if proof["target"] != saved["target"] || saved["documentId"] != 0
                     || proof["readback"] != saved["readback"] {
                     return None;
@@ -1349,8 +1501,10 @@ mod host {
                 return None;
             }
         }
+        let mut proof = json!({"target":target,"snapshot":snapshot,"documentModified":source["modifiedAfter"]});
+        inventory_recovery::resume_view(cp, &mut proof)?;
         Some((json!({"action":"bindTarget","target":target,"originSpawn":spawn["birthProof"],
-            "savedModelDraft":{"target":target,"snapshot":snapshot,"documentModified":source["modifiedAfter"]}}), file))
+            "savedModelDraft":proof}), file))
     }
 
     fn saved_empty_binding(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease)
@@ -1633,14 +1787,18 @@ mod host {
         Some(evidence)
     }
 
-    fn finish_export(
+    pub(crate) mod delivery {
+        include!("rhino_draft_delivery.rs");
+    }
+
+    async fn finish_export(
         store: &mut Store,
         scope: &mut Scope,
         lease: &mut TargetLease,
         directory: &Path,
         (id, digest): (&str, &str),
-        reply: Value,
-        publish: impl FnOnce(&Scope, File, &Value) -> Result<Value, String>,
+        mut reply: Value,
+        publish: impl std::ops::AsyncFnOnce(&Scope, File, &mut Value) -> Result<Value, String>,
     ) -> Result<Value, String> {
         if reply["outcome"] != "completed" {
             return Ok(reply);
@@ -1660,7 +1818,7 @@ mod host {
         let delivery = if count == 0 {
             Err("Rhino 工作件为空，不能作为已完成模型交付".into())
         } else {
-            publish(scope, input, &reply)
+            publish(scope, input, &mut reply).await
         };
         scope.has_checkpoint = true;
         scope.pending = None;
@@ -1786,22 +1944,11 @@ mod host {
         }
         if action == "inspect" {
             require_keys(&request, &["action"])?;
-            let loaded = inspect_directory(&directory)?;
-            if let Some(scope) = loaded {
-                if scope.version != 1
-                    || scope.account_id != account
-                    || scope.conversation_id != conversation
-                    || scope.workspace_id != workspace
-                {
-                    return Err("Rhino 会话所有者不匹配".into());
-                }
-                return Ok(
-                    json!({"accountId":account,"mode":scope.mode,"target":scope.target,"originSpawn":scope.origin_spawn,"pending":scope.pending,"hasExistingRevision":scope.has_checkpoint,"closed":scope.closed}),
-                );
+            let status = inspect_session(&directory, &account, &conversation, &workspace, &key)?;
+            if !crate::commands::license::cached_cloud_account_key_matches(&account) {
+                return Err("钱包账户已切换，已停止返回 Rhino 状态".into());
             }
-            return Ok(
-                json!({"accountId":account,"mode":null,"target":null,"pending":null,"hasExistingRevision":false,"closed":false}),
-            );
+            return Ok(status);
         }
         let mut store = Store::open(directory.clone())?;
         if restore::selected(&root,&base)?.1 != key {
@@ -1811,18 +1958,12 @@ mod host {
         if !matches!(requested_mode, "draft" | "live") {
             return Err("未知的 Rhino 文档目标".into());
         }
-        let major = request
-            .get("requestedMajor")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|major| matches!(major, 8 | 9))
-                    .map(|major| major as u8)
-                    .ok_or("Rhino 版本必须是 8 或 9")
-            })
-            .transpose()?
-            .unwrap_or(9);
         let loaded = store.load()?;
+        if action == "direct3dm" && loaded.is_none() {
+            return Err("没有此工作件的 Rhino 启动记录，不能切换到免启动建模".into());
+        }
+        let major = select_major(&request, loaded.as_ref(), default_candidate)?;
+        let first_draft = loaded.is_none() && new_draft_request(&request);
         if loaded.is_none() && action == "prepare" && request["useExistingWorkspace"] == true {
             return Err("RHINO_WORKSPACE_NOT_FOUND: 原官方工作件绑定不存在；请导出旧草稿或明确新建工作件，不会静默重建".into());
         }
@@ -1859,6 +2000,15 @@ mod host {
             || scope.session_key != key
         {
             return Err("Rhino 会话所有者不匹配".into());
+        }
+        if action == "direct3dm" {
+            require_keys(&request, &["action", "plan", "previous"])?;
+            if permission == HarnessPermission::ReadOnly || expected.as_deref() != Some(&account)
+                || !matches!(inspect_startup_failure(&scope, &store.db), Some((_, true)))
+            {
+                return Err("未确认独立 Rhino 启动失败或无写入权限，不能切换到免启动建模".into());
+            }
+            return direct::build(&app, &runtime, &scope, &request).await;
         }
         // Only a validated user turn may reopen a committed independent draft.
         // Reviews, incidental tool calls and named live documents never launch.
@@ -1912,6 +2062,10 @@ mod host {
                 {
                     return Err(UNKNOWN.into());
                 }
+            }
+            if let Some(pinned) = inventory_recovery::pinned_resume(&directory,&scope,&store,&lease)? {
+                client(&app,&runtime,&scope,&directory).await?;
+                inventory_recovery::resume_pinned(&app,&runtime,&scope,pinned).await?;
             }
             let mut dispatch=json!({"action":action,"target":target});
             let mut response = if action=="motionContext" {
@@ -1983,6 +2137,15 @@ mod host {
             }
             Some(pending_spawn_for_recheck(&scope, &store)?)
         } else { None };
+        if action == "prepare" && direct::unbound_draft(&scope) {
+            if direct::recorded_missing_install(&scope, &store.db) {
+                return Err(direct::UNAVAILABLE.into());
+            }
+            if first_draft && crate::rhino_headless::installed_rhino_system(scope.major).is_none() {
+                direct::record_missing_install(&mut store, &scope)?;
+                return Err(direct::UNAVAILABLE.into());
+            }
+        }
         client(&app, &runtime, &scope, &directory).await?;
         if action == "prepare" {
             require_keys(
@@ -2005,16 +2168,29 @@ mod host {
                 })?;
                 let lease = TargetLease::open(&app, target, &scope, &store, recover_checkpoint)?;
                 let mut binding = json!({"action":"bindTarget","target":target});
-                if recover_empty {
-                    recovery = Some(EmptyDraftRecovery::load(&directory, &scope, &store, &lease)?);
-                    binding["recoverEmptyDraft"] = json!(true);
-                    binding["originSpawn"] = json!(&scope.origin_spawn);
-                } else if recover_checkpoint {
-                    let plan = inventory_recovery::Plan::load(&directory, &scope, &store, &lease).ok_or(UNKNOWN)?;
-                    binding = plan.binding(&scope);
-                    inventory = Some(plan);
+                if recover_checkpoint {
+                    if let Some(plan) = inventory_recovery::Plan::load(&directory, &scope, &store, &lease) {
+                        if plan.size_mismatch() && (!continuing || expected.as_deref() != Some(&account)) {
+                            return Err(UNKNOWN.into());
+                        }
+                        binding = plan.binding(&scope);
+                        inventory = Some(plan);
+                    } else if recover_empty {
+                        recovery = Some(EmptyDraftRecovery::load(&directory, &scope, &store, &lease)?);
+                        binding["recoverEmptyDraft"] = json!(true);
+                        binding["originSpawn"] = json!(&scope.origin_spawn);
+                    } else {
+                        return Err(UNKNOWN.into());
+                    }
                 }
-                let mut bound = send(&app, &runtime, &scope, binding).await?;
+                let mut bound = if let Some(pinned) = inventory_recovery::pinned_resume(&directory,&scope,&store,&lease)? {
+                    if !continuing || permission != HarnessPermission::Full || expected.as_deref() != Some(&account) {
+                        return Err(UNKNOWN.into());
+                    }
+                    inventory_recovery::resume_pinned(&app,&runtime,&scope,pinned).await?
+                } else {
+                    send(&app, &runtime, &scope, binding).await?
+                };
                 if !recover_checkpoint && permission == HarnessPermission::Full && request["useExistingWorkspace"] == true
                     && bound["outcome"] == "rejected" && bound["toolsNotDispatched"] == true
                     && bound["error"]["code"] == "RHINO_MCP_OWNERSHIP_UNPROVEN"
@@ -2023,8 +2199,12 @@ mod host {
                         let model = &resume["savedModelDraft"];
                         let expected_count = model["snapshot"]["objectCount"].as_u64();
                         let modified = model["documentModified"].as_bool();
-                        bound = send(&app, &runtime, &scope, resume).await?;
-                        if bound["resumedModelDraft"] != true || bound["identity"]["objectCount"].as_u64() != expected_count
+                        if model.get("verifyPublishedFile").is_some() && expected.as_deref() != Some(&account) {
+                            return Err(UNKNOWN.into());
+                        }
+                        bound = send(&app, &runtime, &scope, resume.clone()).await?;
+                        if !inventory_recovery::resume_verified(&scope, model, &bound)
+                            || bound["resumedModelDraft"] != true || bound["identity"]["objectCount"].as_u64() != expected_count
                             || bound["identity"]["documentModified"].as_bool() != modified
                             || bound["identity"]["documentPath"] != "" || bound.get("birthProof") != scope.origin_spawn.as_ref()
                         {
@@ -2143,8 +2323,19 @@ mod host {
                     prepare_lease.as_mut().ok_or(UNKNOWN)?, &reply)?;
             }
             if let Some(mut plan) = inventory {
-                let check = plan.checkpoint(&scope, &reply).ok_or(UNKNOWN)?;
-                let saved = send(&app, &runtime, &scope, check).await?;
+                if plan.size_mismatch() && !crate::commands::license::cached_cloud_account_key_matches(&account) {
+                    return Err(UNKNOWN.into());
+                }
+                let saved = match plan.checkpoint(&directory, &scope, &reply).ok_or(UNKNOWN)? {
+                    inventory_recovery::Step::Verified(proof) => proof,
+                    inventory_recovery::Step::Save(check) => {
+                        let mut saved = send(&app, &runtime, &scope, check).await?;
+                        let _ = inventory_recovery::reconcile_published(
+                            &app, &runtime, &directory, &scope, &mut saved,
+                        ).await;
+                        saved
+                    }
+                };
                 plan.settle(&directory, &mut scope, &mut store,
                     prepare_lease.as_mut().ok_or(UNKNOWN)?, saved)?;
             }
@@ -2335,8 +2526,12 @@ mod host {
             .await?;
             return finish_export(
                 &mut store, &mut scope, &mut target_lease, &directory, (&id, &digest), reply,
-                |scope, input, proof| export_delivery(&app, scope, input, proof),
-            );
+                async |scope, input, proof| {
+                    let public = export_delivery(&app, scope, input, proof)?;
+                    delivery::verify_published_copy(&app, &runtime, scope, proof, &public).await?;
+                    Ok(public)
+                },
+            ).await;
         }
         if action == "close" {
             require_keys(&request, &["action"])?;
@@ -2863,6 +3058,222 @@ mod host {
             fs::write(dir.join("workpiece/working.3dm"), b"preserve").unwrap();
             assert!(!eligible(&scope(), &probe));
         }
+        fn size_conflict(root: &Path, same_hash: bool, prior: bool, same_length: bool) -> (Scope, Store, TargetLease, Value, Value) {
+            let dir = root.join("session");
+            fs::create_dir_all(dir.join("workpiece")).unwrap();
+            let path = dir.join("workpiece/working.3dm");
+            let original = vec![9u8; 542355];
+            fs::write(&path, &original).unwrap();
+            let mut db = Store::open(dir.clone()).unwrap();
+            let mut owner = scope();
+            owner.has_checkpoint = prior;
+            let spawn = format!("spawn-{}", owner.session_key);
+            let birth = json!({"v":1,"pregrant":false,"pid":123,"originalPort":8999,"originalSlotId":"fixture-owl",
+                "spawnOperationId":spawn,"processToken":target()["processToken"]});
+            owner.origin_spawn = Some(birth.clone());
+            let granted = json!({"operationId":spawn,"outcome":"completed","target":target(),"birthProof":birth});
+            db.save(&owner, Some((&spawn,&hash(&spawn),Some(&granted)))).unwrap();
+            let mut lease = TargetLease::open_at(root, &target(), &owner, &db, false).unwrap();
+            let id = format!("call-{}",hash("model"));
+            let digest = hash("request");
+            owner.pending = Some(json!({"action":"call","operationId":id,"digest":digest,"name":"run_python"}));
+            let dispatch = json!({"action":"call","operationId":id,"name":"run_python","args":{"script":"create()"}});
+            db.save_event(&owner, Some((&id,&digest,None)), Some(JournalFact::Dispatch(&dispatch))).unwrap();
+            lease.begin(&owner).unwrap();
+            let mut reply = empty_probe();
+            reply["operationId"] = json!(id);
+            reply["mode"] = json!("draft");
+            reply["sessionKey"] = json!(owner.session_key);
+            reply["result"]["content"][0]["text"] = json!(json!({"payload":{"stdout":"done"}}).to_string());
+            reply["afterSnapshot"]["objectCount"] = json!(1);
+            reply["afterSnapshot"]["objects"] = json!([{"id":"part","name":"rim","geometryType":"Rhino.Geometry.Mesh",
+                "valid":true,"fingerprint":"mesh-v1","min":[0,0,0],"max":[1,2,3]}]);
+            let reported = if same_length { original.len() } else { 538259 };
+            let claimed = if same_hash { hash(&original) } else { hash(vec![8u8;reported]) };
+            reply["files"] = json!([{"path":path,"size":reported,"id":claimed,"format":"3dm"}]);
+            reply["readback"] = json!({"verified":true,"objectCount":1,"objects":[{"id":"part","name":"rim",
+                "type":"Mesh","valid":true,"min":[0,0,0],"max":[1.0000002,2,3]}],"units":"Millimeters"});
+            reply["checkpoint"] = json!({"operationId":format!("{id}:checkpoint"),"outcome":"completed","mode":"draft",
+                "target":target(),"files":reply["files"],"readback":reply["readback"],
+                "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,"pathPreserved":true,
+                    "modifiedBefore":true,"modifiedAfter":true,"modifiedPreserved":true,"pathBefore":"","pathAfter":""}});
+            record_mutation_reply(&mut db, &mut owner, &id, &digest, &reply).unwrap();
+            let reason = verify_checkpoint(&dir,&reply).unwrap_err();
+            owner.pending = Some(json!({"action":"checkpoint","operationId":id,"name":"run_python","digest":digest,"reason":reason}));
+            reply["adapterOutcome"] = json!("completed");
+            reply["outcome"] = json!("unknown");
+            reply["checkpoint"]["outcome"] = json!("unknown");
+            reply["error"] = json!({"code":"RHINO_CHECKPOINT_UNCONFIRMED","message":reason});
+            db.save(&owner,Some((&id,&digest,Some(&reply)))).unwrap();
+            let bound = json!({"mode":"draft","sessionKey":owner.session_key,"outcome":"completed",
+                "target":target(),"birthProof":birth,"resumedModelDraft":true,"recoveredMismatchedCheckpoint":true,
+                "identity":{"pid":123,"processStartTimeUtcTicks":target()["processToken"],"documentId":42,
+                "objectCount":1,"documentPath":"","documentModified":true}});
+            (owner,db,lease,reply,bound)
+        }
+
+        #[test]
+        fn size_mismatch_verifies_same_digest_in_place_or_guards_one_new_checkpoint_only() {
+            use inventory_recovery::{Plan, Step};
+            for (same_hash, prior) in [(true,false),(false,false),(false,true)] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("session");
+                let (mut owner, mut db, mut lease, old, bound) = size_conflict(temp.path(),same_hash,prior,false);
+                let path = dir.join("workpiece/working.3dm");
+                let original = fs::read(&path).unwrap();
+                let mut plan = Plan::load(&dir,&owner,&db,&lease).unwrap();
+                let bind = plan.binding(&owner);
+                let proof = &bind["savedModelDraft"];
+                assert_eq!(proof["recoverMismatchedCheckpoint"],true);
+                assert_eq!(proof.get("verifyOnly").is_some(),same_hash);
+                assert_eq!(proof["snapshot"],old["afterSnapshot"]);
+                assert!(proof.get("legacyOmittedIds").is_none());
+                let saved = match plan.checkpoint(&dir,&owner,&bound).unwrap() {
+                    Step::Verified(saved) => {
+                        assert!(same_hash);
+                        assert_eq!(saved["files"][0]["size"],542355);
+                        assert!(OpenOptions::new().write(true).open(&path).is_err());
+                        saved
+                    }
+                    Step::Save(request) => {
+                        assert!(!same_hash);
+                        assert_eq!(request,json!({"action":"checkpoint","target":target(),
+                            "operationId":old["checkpoint"]["operationId"],"recoverMismatchedCheckpoint":true}));
+                        let backup = path.parent().unwrap().join(format!("~c{:.20}.3dm",hash(&original)));
+                        assert_eq!(fs::read(&backup).unwrap(), original);
+                        assert!(OpenOptions::new().write(true).open(&backup).is_err());
+                        let bytes = b"new verified model";
+                        fs::write(&path, bytes).unwrap();
+                        let mut fresh = old["checkpoint"].clone();
+                        fresh["outcome"] = json!("completed");
+                        fresh["sessionKey"] = json!(owner.session_key);
+                        fresh["recoveredMismatchedCheckpoint"] = json!(true);
+                        fresh["afterSnapshot"] = old["afterSnapshot"].clone();
+                        fresh["readback"]["publishedVerified"] = json!(true);
+                        fresh["files"][0]["size"] = json!(bytes.len());
+                        fresh["files"][0]["id"] = json!(hash(bytes));
+                        fresh
+                    }
+                };
+                plan.settle(&dir,&mut owner,&mut db,&mut lease,saved).unwrap();
+                assert!(owner.has_checkpoint && owner.pending.is_none());
+                assert!(lease.store.load().unwrap().unwrap().pending.is_none());
+                let settled = db.receipt(old["operationId"].as_str().unwrap(),&hash("request")).unwrap().unwrap();
+                assert_eq!(settled["checkpointReconciliation"]["priorCheckpoint"],old["checkpoint"]);
+                assert_eq!(settled["checkpointReconciliation"]["replayed"],false);
+                assert_eq!(settled["checkpointReconciliation"]["saved"],!same_hash);
+                assert!(saved_model_binding(&dir,&owner,&db,&lease).is_some());
+                assert!(Plan::load(&dir,&owner,&db,&lease).is_none());
+            }
+        }
+
+        #[test]
+        fn size_mismatch_distinct_file_views_require_rhino_reopen_and_stable_host_bytes() {
+            use inventory_recovery::{Plan, Step};
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            let (mut owner,mut db,mut lease,old,mut bound) = size_conflict(temp.path(), false, false, false);
+            let mut plan = Plan::load(&dir,&owner,&db,&lease).unwrap();
+            let native = json!({"size":538259,"id":old["files"][0]["id"]});
+            assert_eq!(plan.binding(&owner)["savedModelDraft"]["verifyPublishedFile"],native);
+            bound["publishedFile"] = native.clone();
+            bound["publishedReadback"] = old["readback"].clone();
+            bound["publishedReadback"]["publishedVerified"] = json!(true);
+            for (field,value) in [
+                ("/publishedReadback/publishedVerified",json!(false)),
+                ("/publishedReadback/objects/0/id",json!("unrelated")),
+                ("/publishedReadback/objects/0/max/0",json!(2)),
+                ("/publishedFile/size",json!(542355)),("/publishedFile/id",json!(hash("a different file"))),
+            ] {
+                let mut wrong = bound.clone();
+                *wrong.pointer_mut(field).unwrap() = value;
+                assert!(plan.checkpoint(&dir,&owner,&wrong).is_none(),"{field}");
+            }
+            let Step::Verified(proof) = plan.checkpoint(&dir,&owner,&bound).unwrap() else {
+                panic!("a verified pair of file views must not cause another save")
+            };
+            let path = dir.join("workpiece/working.3dm");
+            let mut disk = fs::read(&path).unwrap();
+            assert_eq!(proof["hostFileView"],json!({"size":542355,"id":hash(&disk)}));
+            assert_eq!(proof["rhinoFileView"],native);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+            plan.settle(&dir,&mut owner,&mut db,&mut lease,proof).unwrap();
+            let settled = db.receipt(old["operationId"].as_str().unwrap(),&hash("request")).unwrap().unwrap();
+            assert_eq!(settled["checkpointReconciliation"]["saved"],false);
+            assert_eq!(settled["checkpointReconciliation"]["replayed"],false);
+            assert_eq!(settled["checkpoint"]["rhinoFileView"],native);
+            assert!(saved_model_binding(&dir,&owner,&db,&lease).is_some());
+            disk[1] ^= 1;
+            fs::write(&path,disk).unwrap();
+            assert!(saved_model_binding(&dir,&owner,&db,&lease).is_none());
+        }
+
+        #[test]
+        fn equal_length_distinct_digests_require_both_proofs_before_and_after_reconnect() {
+            use inventory_recovery::{Plan, Step};
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            let (mut owner,mut db,mut lease,old,mut bound) = size_conflict(temp.path(), false, false, true);
+            let mut plan = Plan::load(&dir,&owner,&db,&lease).unwrap();
+            let native = json!({"size":542355,"id":old["files"][0]["id"]});
+            bound["publishedReadback"] = old["readback"].clone();
+            bound["publishedReadback"]["publishedVerified"] = json!(true);
+            bound["publishedFile"] = json!({"size":542355,"id":hash("unexpected")});
+            assert!(plan.checkpoint(&dir,&owner,&bound).is_none());
+            bound["publishedFile"] = native.clone();
+            let Step::Verified(proof) = plan.checkpoint(&dir,&owner,&bound).unwrap() else {
+                panic!("must not resave when both streams are confirmed")
+            };
+            assert_eq!(proof["hostFileView"]["size"],proof["rhinoFileView"]["size"]);
+            assert_ne!(proof["hostFileView"]["id"],proof["rhinoFileView"]["id"]);
+            plan.settle(&dir,&mut owner,&mut db,&mut lease,proof).unwrap();
+            let (resume,_file) = inventory_recovery::pinned_resume(&dir,&owner,&db,&lease).unwrap().unwrap();
+            let saved = &resume["savedModelDraft"];
+            assert_eq!(saved["verifyOnly"],true);
+            assert_eq!(saved["verifyPublishedFile"],native);
+            assert!(inventory_recovery::resume_verified(&owner,saved,&bound));
+            for field in ["/publishedFile/id","/publishedReadback/objects/0/id","/publishedReadback/publishedVerified",
+                "/publishedReadback/objects/0/max/0","/identity/processStartTimeUtcTicks","/target/slotId","/sessionKey"] {
+                let mut wrong = bound.clone();
+                *wrong.pointer_mut(field).unwrap() = Value::Null;
+                assert!(!inventory_recovery::resume_verified(&owner,saved,&wrong),"{field}");
+            }
+            // Neither a recorded digest nor the native audit field may be
+            // edited after commitment, even if disk contents did not change.
+            db.db.execute("UPDATE operations SET receipt=json_set(receipt,'$.checkpoint.rhinoFileView.id',?1) WHERE id=?2",
+                [&hash("changed"),old["operationId"].as_str().unwrap()]).unwrap();
+            assert!(saved_model_binding(&dir,&owner,&db,&lease).is_none());
+            assert!(inventory_recovery::pinned_resume(&dir,&owner,&db,&lease).is_err());
+        }
+
+        #[test]
+        fn size_mismatch_rejects_changed_owner_identity_journal_or_file_without_dispatch() {
+            use inventory_recovery::Plan;
+            assert!(checked_call_arguments("run_python",&json!({"recoverMismatchedCheckpoint":true})).is_err());
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("session");
+            let (owner,db,lease,old,bound) = size_conflict(temp.path(), false, false, false);
+            let mut wrong = owner.clone();
+            wrong.account_id = "another".into();
+            assert!(Plan::load(&dir,&wrong,&db,&lease).is_none());
+            for field in ["/birthProof/pid","/identity/documentId","/identity/processStartTimeUtcTicks",
+                "/identity/documentModified","/sessionKey","/recoveredMismatchedCheckpoint","/target/slotId"] {
+                let mut changed = bound.clone();
+                *changed.pointer_mut(field).unwrap() = Value::Null;
+                let mut plan = Plan::load(&dir,&owner,&db,&lease).unwrap();
+                assert!(plan.checkpoint(&dir,&owner,&changed).is_none(),"{field}");
+            }
+            let path = dir.join("workpiece/working.3dm");
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path,&original[..538259]).unwrap();
+            assert!(Plan::load(&dir,&owner,&db,&lease).is_none());
+            fs::write(&path,&original).unwrap();
+            db.db.execute("DELETE FROM events WHERE operation_id=?1 AND json_extract(value,'$.outcome')='completed'",
+                [old["operationId"].as_str().unwrap()]).unwrap();
+            assert!(Plan::load(&dir,&owner,&db,&lease).is_none());
+        }
+
         #[test]
         fn rebind_a_settled_model_only_through_its_last_verified_checkpoint() {
             let temp = tempfile::tempdir().unwrap();
@@ -2989,7 +3400,7 @@ mod host {
         }
         #[test]
         fn rebind_after_export_uses_the_latest_private_checkpoint_even_when_copy_failed() {
-            for case in ["published", "copy-error", "missing-snapshot", "wrong-session", "bad-source"] {
+            for case in ["published", "protected", "copy-error", "missing-snapshot", "wrong-session", "bad-source"] {
                 let temp = tempfile::tempdir().unwrap();
                 let dir = temp.path().join("session");
                 fs::create_dir_all(dir.join("workpiece")).unwrap();
@@ -3023,6 +3434,16 @@ mod host {
                     "readback":{"verified":true,"units":"Millimeters","objectCount":1,
                         "objects":[{"id":"abc","name":"侧面 02","valid":true,"type":"Mesh"}]}});
                 match case {
+                    "protected" => {
+                        native["hostFileView"] = json!({"size":bytes.len(),"id":hash(bytes)});
+                        native["rhinoFileView"] = json!({"size":bytes.len(),"id":hash("native")});
+                        native["readback"]["publishedVerified"] = json!(true);
+                        for (key,point) in [("min",json!([0,0,0])),("max",json!([1,2,3]))] {
+                            snapshot["objects"][0][key] = point.clone();
+                            native["readback"]["objects"][0][key] = point;
+                        }
+                        native["afterSnapshot"] = snapshot.clone();
+                    }
                     "missing-snapshot" => { native.as_object_mut().unwrap().remove("afterSnapshot"); }
                     "wrong-session" => native["sessionKey"] = json!("other"),
                     "bad-source" => native["sourceState"]["documentId"] = json!(43),
@@ -3031,10 +3452,10 @@ mod host {
                 record_mutation_reply(&mut local, &mut owner, &id, &digest, &native).unwrap();
                 let public = json!({"source":"rhino","documentId":0,"target":target(),"readback":native["readback"],
                     "files":[{"id":"public-copy","path":"delivered.3dm","format":"3dm","size":bytes.len()}]});
-                let result = finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
-                    native.clone(), |_, _, _| if case == "copy-error" {
+                let result = tauri::async_runtime::block_on(finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
+                    native.clone(), async |_, _, _| if case == "copy-error" {
                         Err("copy failed".into())
-                    } else { Ok(public.clone()) });
+                    } else { Ok(public.clone()) }));
                 assert_eq!(result.is_err(), case == "copy-error");
                 local.save(&owner, Some(("later-read", "context", Some(&json!({"outcome":"completed"}))))).unwrap();
                 drop(lease);
@@ -3045,11 +3466,15 @@ mod host {
                 let cached = local.receipt(&id, &digest).unwrap().unwrap();
                 assert_eq!(cached, if case == "copy-error" { native } else { public.clone() });
                 assert!(local.receipt(&id, "changed-digest").is_err());
-                let replay = finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
-                    cached, |_, _, _| panic!("a cached export cannot be published again"));
+                let replay = tauri::async_runtime::block_on(finish_export(&mut local, &mut owner, &mut lease, &dir, (&id, &digest),
+                    cached, async |_, _, _| panic!("a cached export cannot be published again")));
                 if case == "copy-error" { assert!(replay.is_err()); } else { assert_eq!(replay.unwrap(), public); }
                 let binding = saved_model_binding(&dir, &owner, &local, &lease).map(|(v,_)| v);
-                if !matches!(case, "published" | "copy-error") {
+                if case == "protected" {
+                    let (pinned, _file) = inventory_recovery::pinned_resume(&dir,&owner,&local,&lease).unwrap().unwrap();
+                    assert_eq!(pinned["savedModelDraft"]["verifyPublishedFile"]["id"],hash("native"));
+                }
+                if !matches!(case, "published" | "protected" | "copy-error") {
                     assert!(binding.is_none(), "{case}");
                     continue;
                 }
@@ -3508,14 +3933,14 @@ mod host {
                 lease.begin(&owner).unwrap();
                 record_mutation_reply(&mut local, &mut owner, "export-1", "d", &reply).unwrap();
                 let published = json!({"source":"rhino","readback":{"verified":true}});
-                let delivery = finish_export(
+                let delivery = tauri::async_runtime::block_on(finish_export(
                     &mut local, &mut owner, &mut lease, &dir, ("export-1", "d"), reply.clone(),
-                    |_, _, _| match case {
+                    async |_, _, _| match case {
                         "copy-error" => Err("destination unavailable".into()),
                         "success" => Ok(published.clone()),
                         _ => panic!("must not attempt local publication for {case}"),
                     },
-                );
+                ));
                 let settled = matches!(case, "copy-error" | "empty" | "success");
                 let saved = local.load().unwrap().unwrap();
                 assert_eq!(saved.has_checkpoint, settled, "{case}");
@@ -3529,10 +3954,10 @@ mod host {
                 }
                 assert_eq!(receipt, if case == "success" { published } else { reply });
                 if case == "copy-error" || case == "empty" {
-                    assert!(finish_export(
+                    assert!(tauri::async_runtime::block_on(finish_export(
                         &mut local, &mut owner, &mut lease, &dir, ("export-1", "d"), receipt,
-                        |_, _, _| panic!("must not publish the same operation twice"),
-                    ).is_err());
+                        async |_, _, _| panic!("must not publish the same operation twice"),
+                    )).is_err());
                 }
                 drop(lease);
                 let mut other = scope();
@@ -3680,7 +4105,7 @@ mod host {
             store.save(&owner, Some((&id,&digest,Some(&timeout)))).unwrap();
             let message = pending_spawn_for_recheck(&retained, &store).unwrap_err();
             assert!(message.starts_with("RHINO_OUTCOME_UNKNOWN:") && message.contains("许可"));
-            assert!(message.contains("_MCPStatus") && message.contains("新建对话"));
+            assert!(message.contains("_MCPStatus") && message.contains("在本对话中请求重试"));
             let failed = json!({"outcome":"unknown","spawnFailure":"nuget_unavailable"});
             store.save(&owner, Some((&id,&digest,Some(&failed)))).unwrap();
             let failure = pending_spawn_for_recheck(&retained, &store).unwrap_err();
@@ -3696,12 +4121,175 @@ mod host {
             assert_eq!(store.receipt(&id, &digest).unwrap().unwrap(), original);
             let no_code = json!({"receivedTerminalReceipt":true,
                 "result":{"content":[{"type":"text","text":"startup_timeout"}]}});
-            assert!(!legacy_spawn_timeout(&no_code));
+            assert!(legacy_spawn_timeout(&no_code).is_none());
             store.save(&owner, Some((&id,&digest,None))).unwrap();
             let missing = pending_spawn_for_recheck(&retained, &store).unwrap_err();
             assert!(missing.contains("当前对话不会重复启动") && missing.contains("新建对话"));
             assert_eq!(store.load().unwrap().unwrap().pending, owner.pending);
         }
+        #[test]
+        fn startup_timeout_diagnostics_match_legacy_receipts_and_never_echo_router_output() {
+            let legacy = |message: &str| json!({
+                "outcome":"unknown", "spawnFailure":"startup_timeout", "receivedTerminalReceipt":true,
+                "result":{"content":[{"type":"text","text":json!({
+                    "error":{"code":"startup_timeout","message":message}
+                }).to_string()}]}
+            });
+            for (code, detail, raw) in [
+                ("exited_before_bind", "Rhino 进程在建模服务连接前退出",
+                 "Rhino private/path exited with code 144 before binding port 4567"),
+                ("window_not_ready", "Rhino 进程已在运行，但启动界面尚未就绪",
+                 "Rhino private/path is running but never created a main window"),
+                ("listener_not_ready", "Rhino 已创建窗口，但建模服务未监听",
+                 "Rhino private/path has a main window but did not bind port 4567"),
+                ("concurrent_launch", "另一次 Rhino 启动尚未就绪",
+                 "Rhino private/path was already being launched by another router but never became ready"),
+                ("concurrent_launch", "另一次 Rhino 启动尚未就绪",
+                 "Waited 120s for a sibling Rhino private/path to become ready but none did."),
+            ] {
+                let current = unconfirmed_spawn(&json!({
+                    "outcome":"unknown", "spawnFailure":"startup_timeout", "spawnDiagnostic":code, "error":{"message":"private/path"}
+                }));
+                assert!(current.starts_with("RHINO_OUTCOME_UNKNOWN: "));
+                assert!(current.contains(detail) && current.contains("启动") && current.contains("未派发建模"));
+                assert!(!current.contains("private") && !current.contains("4567"));
+                let mut old = legacy(raw);
+                assert_eq!(unconfirmed_spawn(&old), current);
+                old.as_object_mut().unwrap().remove("spawnFailure");
+                assert_eq!(unconfirmed_spawn(&old), current);
+            }
+            let generic = unconfirmed_spawn(&json!({"outcome":"unknown","spawnFailure":"startup_timeout"}));
+            let mut ambiguous = legacy("is running but never created a main window; has a main window but did not bind port 4567");
+            assert_eq!(unconfirmed_spawn(&ambiguous), generic);
+            ambiguous["receivedTerminalReceipt"] = json!(false);
+            assert_eq!(unconfirmed_spawn(&ambiguous), generic);
+            let mut untrusted = legacy("is running but never created a main window");
+            untrusted["result"]["content"][0]["type"] = json!("image");
+            assert_eq!(unconfirmed_spawn(&untrusted), generic);
+            let oversized = legacy(&format!("{} is running but never created a main window", "x".repeat(16384)));
+            assert_eq!(unconfirmed_spawn(&oversized), generic);
+            assert_eq!(unconfirmed_spawn(&json!({"outcome":"unknown","spawnFailure":"startup_timeout",
+                "spawnDiagnostic":"private path", "error":{"message":"is running but never created a main window"}})), generic);
+        }
+
+        #[test]
+        fn direct_default_version_selects_only_an_available_official_fresh_draft() {
+            let draft = json!({"action":"prepare","mode":"draft","useExistingWorkspace":false});
+            assert_eq!(select_major(&draft, None, |major| major == 8).unwrap(), 8);
+            assert_eq!(select_major(&draft, None, |_| true).unwrap(), 9);
+            assert_eq!(select_major(&draft, None, |_| false).unwrap(), 9);
+            let no_probe = |_| panic!("explicit or existing target must not be probed");
+            let mut saved = scope();
+            saved.major = 8;
+            assert_eq!(select_major(&draft, Some(&saved), no_probe).unwrap(), 8);
+            for (field, value) in [("mode", json!("live")), ("action", json!("direct3dm")),
+                ("useExistingWorkspace", json!(true)), ("documentName", json!("part.3dm")),
+                ("selection", json!({"slotId":"known"}))] {
+                let mut pinned = draft.clone();
+                pinned[field] = value;
+                assert_eq!(select_major(&pinned, None, no_probe).unwrap(), 9);
+            }
+            let mut explicit = draft;
+            for major in [8, 9] {
+                explicit["requestedMajor"] = json!(major);
+                assert_eq!(select_major(&explicit, None, no_probe).unwrap(), major);
+            }
+            explicit["requestedMajor"] = json!(7);
+            assert!(select_major(&explicit, None, no_probe).is_err());
+        }
+
+        #[test]
+        fn direct_unavailable_requires_the_original_draft_preflight_receipt() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("session");
+            let mut owner = scope();
+            owner.target = None;
+            let inspect = || inspect_session(&directory, &owner.account_id, &owner.conversation_id,
+                &owner.workspace_id, &owner.session_key).unwrap();
+            let mut store = Store::open(directory.clone()).unwrap();
+            assert!(inspect().get("direct3dmAvailable").is_none());
+            store.save(&owner, None).unwrap();
+            assert!(inspect().get("direct3dmAvailable").is_none());
+            direct::record_missing_install(&mut store, &owner).unwrap();
+            drop(store);
+            let facts = inspect();
+            assert_eq!(facts["direct3dmAvailable"], true);
+            assert_eq!(facts["startupFailure"], direct::UNAVAILABLE);
+            assert!(facts["pending"].is_null());
+            let store = Store::open(directory.clone()).unwrap();
+            for (field, value) in [
+                ("major", json!(8)), ("mode", json!("live")), ("sessionKey", json!("other")),
+                ("target", target()), ("originSpawn", json!({"v":1})), ("closed", json!(true)),
+                ("hasCheckpoint", json!(true)), ("pending", json!({"action":"checkpoint"})),
+            ] {
+                let mut altered = serde_json::to_value(&owner).unwrap();
+                altered[field] = value;
+                assert!(!direct::recorded_missing_install(&serde_json::from_value(altered).unwrap(), &store.db), "{field}");
+            }
+            store.db.execute("UPDATE operations SET receipt=NULL", []).unwrap();
+            assert!(inspect().get("direct3dmAvailable").is_none());
+        }
+
+        #[test]
+        fn inspect_reports_only_the_matching_failed_startup_without_writing_the_journal() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("session");
+            let mut owner = scope();
+            owner.target = None;
+            owner.origin_spawn = Some(json!({"receipt":"private/birth"}));
+            let id = format!("spawn-{}", owner.session_key);
+            let digest = hash(&id);
+            owner.pending = Some(json!({"action":"spawnDraft","operationId":id,"digest":digest}));
+            let inspect = |expected: &Scope| inspect_session(&directory, &expected.account_id,
+                &expected.conversation_id, &expected.workspace_id, &expected.session_key);
+            assert!(inspect(&owner).unwrap().get("startupFailure").is_none());
+            assert!(!directory.exists());
+            let mut store = Store::open(directory.clone()).unwrap();
+            let failure = json!({"outcome":"unknown","sessionKey":owner.session_key,"operationId":id,
+                "mode":"draft","spawnFailure":"startup_timeout","spawnDiagnostic":"listener_not_ready",
+                "error":{"message":"private/path"}});
+            store.save(&owner, Some((&id, &digest, None))).unwrap();
+            assert!(inspect(&owner).unwrap().get("startupFailure").is_none());
+            store.save(&owner, Some((&id, &digest, Some(&failure)))).unwrap();
+            let db_path = directory.join("rhino-official.sqlite3");
+            let before = fs::read(&db_path).unwrap();
+            let facts = inspect(&owner).unwrap();
+            assert_eq!(facts["startupFailure"], unconfirmed_spawn(&failure));
+            assert_eq!(facts["pending"], *owner.pending.as_ref().unwrap());
+            assert!(!facts.to_string().contains("private"));
+            assert_eq!(fs::read(&db_path).unwrap(), before);
+            assert_eq!(store.receipt(&id, &digest).unwrap(), Some(failure.clone()));
+            assert_eq!(pending_spawn_for_recheck(&owner, &store).unwrap_err(), unconfirmed_spawn(&failure));
+            for field in ["accountId", "conversationId", "workspaceId", "sessionKey"] {
+                let mut other = serde_json::to_value(&owner).unwrap();
+                other[field] = json!("another");
+                assert!(inspect(&serde_json::from_value(other).unwrap()).is_err(), "{field}");
+            }
+            for (field, value) in [
+                ("/closed", json!(true)), ("/mode", json!("live")), ("/hasCheckpoint", json!(true)),
+                ("/target", target()), ("/pending/action", json!("call")),
+                ("/pending/operationId", json!("other")), ("/pending/digest", json!("other")),
+                ("/pending", Value::Null),
+            ] {
+                let mut changed = serde_json::to_value(&owner).unwrap();
+                *changed.pointer_mut(field).unwrap() = value;
+                store.save(&serde_json::from_value(changed).unwrap(), None).unwrap();
+                assert!(inspect(&owner).unwrap().get("startupFailure").is_none(), "{field}");
+            }
+            for (field, value) in [
+                ("outcome", "completed"), ("outcome", "rejected"), ("operationId", "other"),
+                ("sessionKey", "other"), ("mode", "live"),
+            ] {
+                let mut reply = failure.clone();
+                reply[field] = json!(value);
+                store.save(&owner, Some((&id, &digest, Some(&reply)))).unwrap();
+                assert!(inspect(&owner).unwrap().get("startupFailure").is_none(), "{field}");
+            }
+            store.save(&owner, Some((&id, &digest, Some(&failure)))).unwrap();
+            store.db.execute("UPDATE operations SET digest='other' WHERE id=?1", [&id]).unwrap();
+            assert!(inspect(&owner).unwrap().get("startupFailure").is_none());
+        }
+
         #[test]
         fn startup_diagnostics_are_fixed_and_never_suggest_an_existing_target() {
             for (diagnostic, detail) in [

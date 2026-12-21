@@ -206,6 +206,26 @@ function presentWrittenFiles(calls: ChatProviderToolCall[]) {
 }
 
 describe('actual main Runtime verification gate', () => {
+  const diagnosis = { content: '核验未通过。已保留原文件。', toolCalls: [] };
+  const expectReadOnlyDiagnosis = (rounds: number, originalTurns = 1) => {
+    expect(provider).toHaveBeenCalledTimes(rounds + 1);
+    const request = provider.mock.calls[rounds][0];
+    const turns = ipc.invoke.mock.calls.filter(([command]) => command === 'desktop_dsh_turn').map(([, args]) => args);
+    expect(turns).toHaveLength(originalTurns + 1);
+    expect(turns[originalTurns].request.requestId).toBe(request.requestId);
+    expect(turns[originalTurns].conversationId).toBe(turns[0].conversationId);
+    expect(turns.slice(0, -1).map(turn => turn.request.requestId)).not.toContain(request.requestId);
+    expect(request.model).toBe(provider.mock.calls[0][0].model);
+    const receipt = JSON.parse(String(request.messages[1].content));
+    expect(receipt.observation).toContain('验证失败');
+    expect(request.tools).toEqual([]);
+    const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
+    expect(assistant.status).toBe('error');
+    expect(assistant.content).toContain(receipt.observation);
+    expect(assistant.content).toContain(diagnosis.content);
+    expect(otherTool).not.toHaveBeenCalled();
+  };
+
   it('snapshots the Native canonical budget and sends the actual composed manifest', async () => {
     admittedContextTokens = 96_000;
     provider.mockReturnValueOnce({ content: '普通回复', toolCalls: [] });
@@ -380,13 +400,12 @@ describe('actual main Runtime verification gate', () => {
         if (mode === 'external') await writeFile(join(directory, 'bad.svg'), 'user edit');
         return { content: '', toolCalls: [write('fix', 'bad.svg', '<svg>fixed</svg>'),
           ...(mode === 'external' ? [] : [write('stray', mode === 'passed' ? 'good.svg' : 'other.svg', '<svg>bad</svg>')])] };
-      });
+      }).mockReturnValueOnce(diagnosis);
     await verificationRuntime().sendMessage('请生成 bad.svg 和 good.svg。');
     expect(attemptedNames()).toEqual(['bad.svg', 'good.svg']);
     expect(await readFile(join(directory, 'bad.svg'), 'utf8')).toBe(mode === 'external' ? 'user edit' : '<svg>');
     expect(await readFile(join(directory, 'good.svg'), 'utf8')).toBe('<svg>original</svg>');
-    expect(provider).toHaveBeenCalledTimes(3);
-    expect([...messages.values()].filter(m => m.role === 'assistant').pop()?.status).toBe('error');
+    expectReadOnlyDiagnosis(3);
   });
 
   it('returns only one automatic repair request for an unchanged host failure with the original goal', async () => {
@@ -436,12 +455,16 @@ describe('actual main Runtime verification gate', () => {
     for (const query of ['read', 'present', 'write']) provider.mockReturnValueOnce({ content: '', toolCalls: [
       { id: 'search-' + query, name: 'search_tools', arguments: JSON.stringify({ query }) },
     ] });
+    provider.mockReturnValueOnce(diagnosis);
     await verificationRuntime().sendMessage('请生成 report.svg。');
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
     expect(assistant.toolCalls.filter(c => c.toolName === 'search_tools' && c.status === 'completed')).toHaveLength(2);
-    expect(provider).toHaveBeenCalledTimes(5); expect(nativeCreate).toHaveBeenCalledTimes(1);
-    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task')).toHaveLength(5);
+    // A rejected final text already closed its DSH turn before the bounded repair.
+    expectReadOnlyDiagnosis(5, ending === 'reply' ? 2 : 1);
+    expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task').map(([, args]) => args.requestId))
+      .toEqual(provider.mock.calls.map(([request]) => request.requestId));
   });
 
   it('rejects the whole repair batch before dispatching a write alongside an unrelated command', async () => {
@@ -449,11 +472,13 @@ describe('actual main Runtime verification gate', () => {
     const original = file('report.svg', 'txt', '<svg/>');
     provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', original), finish(falseClaim)]) })
       .mockReturnValueOnce({ content: '', toolCalls: [create('rewrite', { ...original, content: '<svg>changed</svg>' }),
-        { id: 'command', name: 'run_command', arguments: JSON.stringify({ command: 'echo unrelated' }) }] });
+        { id: 'command', name: 'run_command', arguments: JSON.stringify({ command: 'echo unrelated' }) }] })
+      .mockReturnValueOnce(diagnosis);
     await verificationRuntime().sendMessage('请生成 report.svg。');
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
-    expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
+    expectReadOnlyDiagnosis(2);
+    expect(nativeCreate).toHaveBeenCalledTimes(1);
     expect(await readFile(join(directory, original.fileName), 'utf8')).toBe(original.content);
     expect(ipc.invoke.mock.calls.some(([command, args]) => command === 'desktop_harness_capability'
       && args.request.operation === 'product_office_execute' && args.request.name === 'run_command')).toBe(false);

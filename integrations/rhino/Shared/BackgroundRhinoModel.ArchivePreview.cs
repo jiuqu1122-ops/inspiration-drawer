@@ -26,8 +26,10 @@ internal static partial class BackgroundRhinoModel
             var visited = new HashSet<Guid>();
             var materialIndex = a.MaterialSource == ObjectMaterialSource.MaterialFromObject ? a.MaterialIndex : layer.RenderMaterialIndex;
             var material = materialIndex >= 0 ? archive.AllMaterials.FindIndex(materialIndex) : null;
+            var studio = StudioMaterial(material?.DiffuseColor ?? a.ObjectColor, material);
             Include(new { a.ObjectId, a.Visible, a.Mode, a.ColorSource, a.MaterialSource,
                 color = a.ObjectColor.ToArgb(), diffuse = material?.DiffuseColor.ToArgb(),
+                baseColor = studio.color.ToArgb(), studio.roughness, studio.metallic,
                 type = row.Geometry.GetType().Name, crc = row.Geometry.DataCRC(0) });
             while (true)
             {
@@ -47,25 +49,7 @@ internal static partial class BackgroundRhinoModel
         // Always render the archive geometry for a path-based chat preview.
         using var archive = File3dm.Read(snapshot) ?? throw new InvalidDataException("无法读取 3DM 模型。");
         var parts = new List<ReviewPart>();
-        var visibility = new Dictionary<int, bool>();
-        foreach (var obj in archive.Objects)
-        {
-            if (!obj.Attributes.Visible || obj.Attributes.Mode is ObjectMode.Hidden or ObjectMode.InstanceDefinitionObject) continue;
-            var layer = archive.AllLayers.FindIndex(obj.Attributes.LayerIndex);
-            if (layer != null && !LayerVisible(layer)) continue;
-            var part = ReviewObject(obj.Attributes, obj.Geometry, archive.AllMaterials.FindIndex);
-            if (rendered)
-            {
-                var attrs = obj.Attributes;
-                var materialIndex = attrs.MaterialSource == ObjectMaterialSource.MaterialFromObject
-                    ? attrs.MaterialIndex : layer?.RenderMaterialIndex ?? -1;
-                var material = materialIndex >= 0 ? archive.AllMaterials.FindIndex(materialIndex) : null;
-                var displayColor = attrs.ColorSource == ObjectColorSource.ColorFromObject
-                    ? attrs.ObjectColor : layer?.Color ?? part.Color;
-                part = part with { Color = material?.DiffuseColor ?? displayColor };
-            }
-            parts.Add(part);
-        }
+        VisitArchiveParts(archive, rendered, (part, _) => parts.Add(part));
         // A dedicated rendered preview must be complete. Do not return a sheet of
         // edges when one of the solids could not be meshed.
         if (rendered) return ReviewSheet(parts.ToArray(), view: ReviewOutput.ArchiveRender);
@@ -77,6 +61,33 @@ internal static partial class BackgroundRhinoModel
             // installed mesher accepts. Project the actual 3DM edges in all four views.
             return ArchiveWireframe(parts, unit);
         }
+    }
+
+    private static void VisitArchiveParts(File3dm archive, bool rendered, Action<ReviewPart, Material?> visit)
+    {
+        var visibility = new Dictionary<int, bool>();
+        var count = 0;
+        foreach (var obj in archive.Objects)
+        {
+            ++count;
+            if (!obj.Attributes.Visible || obj.Attributes.Mode is ObjectMode.Hidden or ObjectMode.InstanceDefinitionObject) continue;
+            var layer = archive.AllLayers.FindIndex(obj.Attributes.LayerIndex);
+            if (layer != null && !LayerVisible(layer)) continue;
+            var part = ReviewObject(obj.Attributes, obj.Geometry, archive.AllMaterials.FindIndex);
+            Material? material = null;
+            if (rendered)
+            {
+                var attrs = obj.Attributes;
+                var materialIndex = attrs.MaterialSource == ObjectMaterialSource.MaterialFromObject
+                    ? attrs.MaterialIndex : layer?.RenderMaterialIndex ?? -1;
+                material = materialIndex >= 0 ? archive.AllMaterials.FindIndex(materialIndex) : null;
+                var displayColor = attrs.ColorSource == ObjectColorSource.ColorFromObject
+                    ? attrs.ObjectColor : layer?.Color ?? part.Color;
+                part = part with { Color = material?.DiffuseColor ?? displayColor };
+            }
+            visit(part, material);
+        }
+        if (count != archive.Objects.Count) throw new InvalidDataException("3DM 对象清单不完整。");
 
         bool LayerVisible(Layer layer)
         {
