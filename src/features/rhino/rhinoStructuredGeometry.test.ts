@@ -158,10 +158,13 @@ finally:
 
 function simulate(mode: string) {
   const input = buildStructuredRhinoScript(batch(box, { ...box, size: [5, 4, 10], name: '小件' }));
-  return spawnSync('python', ['-I', '-S', '-B', '-X', 'utf8', '-c', fixture, mode], { input, encoding: 'utf8', timeout: 10_000 });
+  // Match the other Rhino Python fixtures. Cold startup on Windows CI may exceed Vitest's default timeout.
+  const run = spawnSync('python', ['-I', '-S', '-B', '-X', 'utf8', '-c', fixture, mode], { input, encoding: 'utf8', timeout: 30_000 });
+  if (run.error) throw run.error;
+  return run;
 }
 
-describe('structured Rhino document staging', () => {
+describe('structured Rhino document staging', { timeout: 45_000 }, () => {
   it('converts document units and reads back IDs, names and bounds', () => {
     const run = simulate('ok');
     expect(run.status, run.stderr).toBe(0);
