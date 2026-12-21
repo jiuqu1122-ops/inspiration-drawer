@@ -36,7 +36,62 @@ const forma = {
   previewPath: 'C:/forma/2/preview.png', sourcePath: 'C:/forma/2/source.js',
 };
 
+const clip = { type: 'video', name: 'Rhino-motion-1.mp4', path: 'D:/录像/Rhino-motion-1.mp4' };
+const published = { source: 'local-render', nativeRhino: true, media: [clip] };
+const recording = { ...receipt('local_video', published), argumentsJson: JSON.stringify({ operation: 'publish', path: clip.name }) };
+
+function renderWithMediaActions(...toolCalls: ChatToolCall[]) {
+  const message: Message = { id: 'reply', role: 'assistant', conversationId: 'model', createdAt: 1,
+    status: 'completed', content: '录像完成。', attachments: [], toolCalls };
+  return renderToStaticMarkup(<ChatMessage message={message} onRegenerateMedia={vi.fn()} />);
+}
+
 describe('model deliveries in completed replies', () => {
+  it('plays a verified native Rhino recording once with direct file actions and no paid media retry', () => {
+    const mirror = { ...clip, path: 'd:\\录像\\rhino-motion-1.mp4', mimeType: 'video/mp4' };
+    const html = renderWithMediaActions(receipt('generate_video', { media: [mirror] }), recording,
+      { ...recording, id: 'same-output' }, receipt('present', { files: [mirror] }));
+    expect(html.match(/<video\b/g)).toHaveLength(1);
+    expect(html).toContain('src="asset:' + clip.path + '"');
+    expect(html).toContain('aria-label="播放视频：' + clip.name + '"');
+    expect(html).toContain('preload="metadata"');
+    expect(html).toContain('打开文件');
+    expect(html).toContain('定位文件 · ' + clip.path);
+    expect(html).not.toMatch(/重新生成|更多文件操作|另存为/);
+  });
+
+  it('keeps the interactive script beside the single player after reloading the native recording', () => {
+    const id = 'a'.repeat(32);
+    const script = { id, name: 'Rhino-motion.py', format: 'py', path: 'D:/chat/model/rhino-official/ws/' + id + '.py' };
+    const html = renderWithMediaActions({ ...recording, resultJson: JSON.stringify({ ...published, files: [script] }) });
+    expect(html.match(/<video\b/g)).toHaveLength(1);
+    expect(html.match(/aria-label="生成文件：[^"]+"/g)).toEqual([
+      'aria-label="生成文件：' + clip.name + '"', 'aria-label="生成文件：Rhino-motion.py"',
+    ]);
+    expect(html.match(/aria-label="更多文件操作"/g)).toHaveLength(1);
+    expect(html).not.toContain('重新生成');
+  });
+
+  it.each([
+    { status: 'error' as const },
+    { messageId: 'other' },
+    { argumentsJson: JSON.stringify({ operation: 'publish', path: 'other.mp4' }) },
+    { resultJson: JSON.stringify({ ...published, source: 'cloud' }) },
+    { resultJson: JSON.stringify({ ...published, media: [{ ...clip, path: 'https://example.org/' + clip.name }] }) },
+    { resultJson: JSON.stringify({ ...published, cancelled: true }) },
+  ])('never promotes an invalid Rhino receipt to a playable or regenerable attachment (%j)', patch => {
+    expect(renderWithMediaActions({ ...recording, ...patch })).not.toMatch(/<video\b|打开文件|定位文件|重新生成/);
+  });
+
+  it('preserves normal video actions for unmarked local recordings and unrelated generated videos', () => {
+    const old = { ...recording, resultJson: JSON.stringify({ source: 'local-render', media: [clip] }) };
+    expect(renderWithMediaActions(old)).toContain('重新生成');
+    const other = receipt('generate_video', { media: [{ type: 'video', path: 'C:/other.mp4' }] });
+    const html = renderWithMediaActions(recording, other);
+    expect(html.match(/<video\b/g)).toHaveLength(2);
+    expect(html.match(/重新生成/g)).toHaveLength(1);
+  });
+
   it('names the available files and media in an older interrupted reply without promoting previews or rejected outputs', () => {
     const deck = receipt('create_file', { files: [{ name: '提案.pdf', path: 'C:/fixture/提案.pdf', format: 'pdf' }] });
     const failed = { ...receipt('create_svg', { files: [{ name: '错误.svg', path: 'C:/bad.svg' }] }), status: 'error' as const };

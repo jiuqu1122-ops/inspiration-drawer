@@ -39,8 +39,10 @@ const sketchImport = '将 .sketch 文件拖入 Figma 文件列表即可导入，
 const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
 type Action = 'open' | 'save' | 'folder' | 'install' | 'copy';
 
-export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia }: {
+export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia, rhinoRecording }: {
   file: ChatGeneratedFile;
+  /** Viewport captures live in media storage, outside chat_copy_generated_file's scope. */
+  rhinoRecording?: boolean;
   conversationId?: string;
   onPreviewMedia?: (media: ChatGeneratedMedia) => void;
   onPreview?: () => void;
@@ -165,9 +167,9 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
         disabled={!!busy} onClick={installPrimary ? () => void run('install') : preview ?? (() => void run(isPluginDraft ? 'folder' : isSketch ? 'save' : 'open'))}>
         <PrimaryIcon size={15} className={busy ? 'chat-spin' : undefined} aria-hidden="true" /><span>{primaryLabel}</span>
       </button>
-      <button type="button" ref={more} className="chat-file-attachment__more" aria-label="更多文件操作" title="更多文件操作"
+      {!rhinoRecording && <button type="button" ref={more} className="chat-file-attachment__more" aria-label="更多文件操作" title="更多文件操作"
         aria-haspopup="menu" aria-expanded={menuOpen} disabled={!!busy} onClick={() => menuOpen ? closeMenu(false) : setMenuOpen(true)}
-        onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); setMenuOpen(true); } }}><Ellipsis size={17} aria-hidden="true" /></button>
+        onKeyDown={event => { if (event.key === 'ArrowDown') { event.preventDefault(); setMenuOpen(true); } }}><Ellipsis size={17} aria-hidden="true" /></button>}
     </div>
     {menuOpen && more.current && <ChatHistoryPopover anchor={more.current} label="文件操作" align="end" items={items} onClose={closeMenu}
       onBack={() => setFormatsOpen(false)} submenu={formaRevision && formatsOpen ? { label: '另存为…', items: formaExportFormats.map(option => ({
@@ -186,9 +188,10 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
       path={file.path} previewPath={file.previewPath} conversationId={conversationId} onPreview={onPreviewMedia} />}
     {format === 'glb' && <ChatGlbPreview key={file.path} file={file} />}
     {mediaSource && !mediaFailed && (mediaKind === 'video'
-      ? <video className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放视频：${file.name}`} onError={() => setMediaFailed(true)} />
+      ? <video className="chat-file-attachment__media" src={mediaSource} controls preload={rhinoRecording ? 'metadata' : 'none'} aria-label={`播放视频：${file.name}`} onError={() => setMediaFailed(true)} />
       : <audio className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放音频：${file.name}`} onError={() => setMediaFailed(true)} />)}
-    {mediaSource && mediaFailed && <p className="chat-file-attachment__saved" role="status">此文件暂无法在聊天中播放，可另存后用播放器打开。</p>}
+    {rhinoRecording && (!mediaSource || mediaFailed) && <p className="chat-file-attachment__saved" role="status">聊天内无法播放此录像，可点“打开”使用系统播放器，或点“定位文件”检查原文件。</p>}
+    {!rhinoRecording && mediaSource && mediaFailed && <p className="chat-file-attachment__saved" role="status">此文件暂无法在聊天中播放，可另存后用播放器打开。</p>}
     {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
   </div>;
 }

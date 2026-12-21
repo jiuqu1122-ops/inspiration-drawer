@@ -1,6 +1,7 @@
 import { FullPermissionRequired } from '../chat/runtime/chatWorkspace';
 import { invoke } from '@tauri-apps/api/core';
 import type { ChatToolExecutionContext } from '../chat/model/chatTypes';
+import type { RhinoMotionPlan } from './rhinoMotionPlan';
 import { rhinoNativeFunctionName } from './rhinoClient';
 import { compareDocumentGeometrySnapshots, hasExplicitRhinoGeometryMutation, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
 import { classifyOfficialRhinoFailure, nativePythonFailure, UNSAFE_DIAGNOSTIC_LABEL } from './rhinoErrorDiagnostic';
@@ -82,16 +83,24 @@ export async function reviewOfficialRhinoState(conversationId: string, canvasId:
     actual: count(state.actualBytes), reported: count(state.reportedBytes),
   };
 }
-/** Only the native host selects a viewport and supplies the display program. */
-export async function playOfficialRhinoWorkspace(conversationId: string, canvasId: string, animate: boolean, record: boolean) {
+function playbackWorkspace(conversationId: string, canvasId: string) {
   const saved = savedWorkspace(conversationId, canvasId);
   if (!saved || !validAccount(saved.accountId))
     throw new Error('未找到原对话的 Rhino 绑定。请在原建模对话中操作。');
   if (active.has(conversationId)) throw new Error('这段 Rhino 对话已有任务在运行。');
+  return { workspaceId: saved.workspaceId, accountId: saved.accountId };
+}
+
+export function officialRhinoMotionContext(conversationId: string, canvasId: string) {
+  return request(conversationId, playbackWorkspace(conversationId, canvasId), { action: 'motionContext' });
+}
+
+/** Only the native host selects a viewport and supplies the display program. */
+export async function playOfficialRhinoWorkspace(conversationId: string, canvasId: string, animate: boolean, record: boolean, motionPlan?: RhinoMotionPlan) {
+  const saved = playbackWorkspace(conversationId, canvasId);
   const unlock = lockRhinoCanvas(`rhino-official:${conversationId}:${saved.workspaceId}`);
   try {
-    return await request(conversationId, { workspaceId: saved.workspaceId, accountId: saved.accountId },
-      { action: 'playback', animate, record });
+    return await request(conversationId, saved, { action: 'playback', animate, record, ...(motionPlan && { motionPlan }) });
   } finally { unlock(); }
 }
 

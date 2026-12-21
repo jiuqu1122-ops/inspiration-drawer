@@ -139,11 +139,17 @@ fn rhino_media_bin(runtime: &Path) -> Result<PathBuf, String> {
     Ok(bin)
 }
 
-fn prepare_rhino_frames(dir: &Path, frames: &[Value], motion: bool) -> Result<(), String> {
-    let valid_count = if motion { frames.len() == 61 } else { (2..=8).contains(&frames.len()) };
-    if !valid_count {
-        return Err(INVALID_CAPTURE.into());
+// (capture fps, encoded frame count). Each assembly stage lasts one second.
+fn rhino_video_timing(count: usize, motion: bool) -> Result<(usize, usize), String> {
+    match (motion, count) {
+        (true, 61) => Ok((12, 61)),
+        (false, 12..=48) if count % 6 == 0 => Ok((6, count / 6 * 12)),
+        _ => Err(INVALID_CAPTURE.into()),
     }
+}
+
+fn prepare_rhino_frames(dir: &Path, frames: &[Value], motion: bool) -> Result<(usize, usize), String> {
+    let timing = rhino_video_timing(frames.len(), motion)?;
     let static_video = "Rhino 视口帧完全相同，未将静止画面作为动画交付。";
     if frames.iter().all(|frame| frame == &frames[0]) { return Err(static_video.into()); }
     let mut remaining = 6 * 1024 * 1024usize;
@@ -175,10 +181,10 @@ fn prepare_rhino_frames(dir: &Path, frames: &[Value], motion: bool) -> Result<()
             .map_err(|_| "无法写入 Rhino 视口帧，请检查结果目录的可用空间。")?;
     }
     if !changed { return Err(static_video.into()); }
-    Ok(())
+    Ok(timing)
 }
 
-fn render_rhino_frames(bin: &Path, dir: &Path, count: usize, motion: bool) -> Result<(), String> {
+fn render_rhino_frames(bin: &Path, dir: &Path, (input_fps, output_frames): (usize, usize)) -> Result<(), String> {
     let run = |tool: &str, args: &[&str]| {
         let mut command = Command::new(bin.join(tool));
         command.current_dir(dir).env_clear().args(args);
@@ -187,11 +193,11 @@ fn render_rhino_frames(bin: &Path, dir: &Path, count: usize, motion: bool) -> Re
         }
         crate::run_hidden_command_with_timeout(&mut command, "Rhino 视频编码", Duration::from_secs(45))
     };
-    let rate = if motion { "12" } else { "1" };
-    let expected = if motion { count } else { 12 * count }.to_string();
+    let rate = input_fps.to_string();
+    let expected = output_frames.to_string();
     run("ffmpeg.exe", &[
         "-nostdin", "-v", "error", "-xerror", "-n", "-protocol_whitelist", "file",
-        "-f", "image2", "-framerate", rate, "-start_number", "0", "-c:v", "mjpeg",
+        "-f", "image2", "-framerate", &rate, "-start_number", "0", "-c:v", "mjpeg",
         "-i", "frame%03d.jpg", "-an", "-vf", "fps=12", "-frames:v", &expected,
         "-c:v", "libopenh264", "-b:v", "2400k", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", "capture.mp4",
@@ -217,8 +223,8 @@ pub(crate) fn encode_rhino_video(
     let started = crate::current_time_millis() as u64;
     fs::create_dir_all(root).map_err(|_| "无法创建视频结果目录。")?;
     let temp = tempfile::tempdir_in(root).map_err(|_| "无法创建 Rhino 视频临时目录。")?;
-    prepare_rhino_frames(temp.path(), frames, motion)?;
-    render_rhino_frames(&rhino_media_bin(&runtime)?, temp.path(), frames.len(), motion)?;
+    let timing = prepare_rhino_frames(temp.path(), frames, motion)?;
+    render_rhino_frames(&rhino_media_bin(&runtime)?, temp.path(), timing)?;
     let relative = Path::new("capture.mp4");
     inspect_render(temp.path(), relative, started)?;
     let name = format!("Rhino-{}-{started}.mp4", if motion { "motion" } else { "steps" });
@@ -275,14 +281,30 @@ mod tests {
     }
 
     #[test]
+    fn rhino_video_preserves_hinge_speed_and_records_one_second_per_stage() {
+        assert_eq!(rhino_video_timing(61, true).unwrap(), (12, 61));
+        for count in [0, 60, 62] {
+            assert!(rhino_video_timing(count, true).is_err());
+        }
+        for stages in 2..=8 {
+            assert_eq!(rhino_video_timing(stages * 6, false).unwrap(), (6, stages * 12));
+        }
+        for count in [0, 2, 6, 8, 11, 13, 47, 49, 54, 61] {
+            assert!(rhino_video_timing(count, false).is_err());
+        }
+    }
+
+    #[test]
     fn rhino_video_rejects_malformed_oversize_or_incomplete_sequences() {
         let dir = tempfile::tempdir().unwrap();
         let prepare = |frames: &[Value], motion| prepare_rhino_frames(dir.path(), frames, motion);
         assert!(prepare(&[], false).is_err());
         assert!(prepare(&[json!("a"), json!("b")], true).is_err());
-        assert!(prepare(&[json!("../x.jpg"), Value::Null], false).is_err());
-        assert!(prepare(&[Value::String("A".repeat(6 * 1024 * 1024 + 1)), Value::Null], false).is_err());
-        assert!(prepare(&[jpeg(959, 20), Value::Null], false).is_err());
+        for invalid in [json!("../x.jpg"), Value::String("A".repeat(6 * 1024 * 1024 + 1)), jpeg(959, 20)] {
+            let mut frames = vec![Value::Null; 12];
+            frames[0] = invalid;
+            assert!(prepare(&frames, false).is_err());
+        }
         assert!(prepare(&vec![jpeg(960, 20); 61], true).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
@@ -295,14 +317,17 @@ mod tests {
         // Insert a JPEG comment. The bytes change but the displayed pixels do not.
         data.splice(2..2, [0xff, 0xfe, 0, 3, b'x']);
         let same = Value::String(STANDARD.encode(data));
-        let result = prepare_rhino_frames(dir.path(), &[start.clone(), same], false);
+        let mut frames = vec![start; 12];
+        frames[11] = same;
+        let result = prepare_rhino_frames(dir.path(), &frames, false);
         assert!(result.unwrap_err().contains("完全相同"));
-        let frames = [start, jpeg(960, 180)];
+        frames[6..].fill(jpeg(960, 180));
         let fresh = tempfile::tempdir().unwrap();
-        prepare_rhino_frames(fresh.path(), &frames, false).unwrap();
+        assert_eq!(prepare_rhino_frames(fresh.path(), &frames, false).unwrap(), (6, 24));
         let file = fresh.path().join("frame000.jpg");
         let before = fs::read(&file).unwrap();
-        assert!(prepare_rhino_frames(fresh.path(), &[frames[1].clone(), frames[0].clone()], false).is_err());
+        frames.reverse();
+        assert!(prepare_rhino_frames(fresh.path(), &frames, false).is_err());
         assert_eq!(fs::read(file).unwrap(), before);
     }
 

@@ -29,7 +29,7 @@ pub(crate) async fn trusted_rhino_feature_request(
     let id = format!("rhino-{}", SEQUENCE.fetch_add(1, Ordering::Relaxed));
     request["id"] = json!(&id);
     let (sender, reply) = oneshot::channel();
-    let identity_probe = matches!(request["action"].as_str(), Some("identity" | "playback"));
+    let identity_probe = matches!(request["action"].as_str(), Some("identity" | "playback" | "motionContext"));
     let (requests, input) = {
         let mut hosts = state.harness_rhino_features.lock().await;
         let needs_start = match hosts.get_mut(account) {
