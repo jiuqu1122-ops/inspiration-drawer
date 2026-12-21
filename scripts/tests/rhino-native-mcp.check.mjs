@@ -40,7 +40,7 @@ async function setup(t, config = {}) {
   });
   t.after(async () => { await Promise.all(transports.map(transport => transport.close())); await rm(directory, { recursive: true, force: true }); });
   const calls = async () => { try { return (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
-  return { api: await connect(config), connect, calls, directory };
+  return { api: await connect(config), connect, calls, directory, transport: transports[0] };
 }
 async function draft(t, config) { const f = await setup(t, config); const spawned = await f.api.spawnDraft('spawn-1'); assert.equal(spawned.outcome, 'completed'); return { ...f, target: spawned.target, birthProof: spawned.birthProof }; }
 
@@ -686,10 +686,10 @@ test('an explicit draft checkpoint or export supplies a new restart proof only a
 test('a verified write supplies a private baseline and leaves enough time for a slow geometry proof', async t => {
   const { api, target, calls } = await draft(t, { exportProof: true, repairCase: true });
   const built = await api.call(inspection(target));
-  const expected = structuredClone(built.afterSnapshot);
+  const expected = globalThis.structuredClone(built.afterSnapshot);
   built.afterSnapshot.objects[0].fingerprint = 'caller-mutation';
-  const timeout = AbortSignal.timeout, deadlines = [];
-  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
+  const timeout = globalThis.AbortSignal.timeout, deadlines = [];
+  t.mock.method(globalThis.AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
   const offset = (await calls()).length;
   const saved = await api.exportModel(target, 'save-after-build');
   assert.deepEqual(saved.afterSnapshot, expected);
@@ -705,8 +705,8 @@ test('a failed fresh proof discards the baseline, then a slow pre-save probe can
   const changed = await api.exportModel(target, 'save-after-external-edit');
   assert.equal(changed.readback.verified, true);
   assert.equal(changed.afterSnapshot, undefined);
-  const timeout = AbortSignal.timeout, deadlines = [];
-  t.mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
+  const timeout = globalThis.AbortSignal.timeout, deadlines = [];
+  t.mock.method(globalThis.AbortSignal, 'timeout', ms => { deadlines.push(ms); return timeout(ms); });
   const offset = (await calls()).length;
   const fresh = await api.exportModel(target, 'save-verified-again');
   assert.deepEqual(fresh.afterSnapshot, built.afterSnapshot);
@@ -1071,6 +1071,79 @@ test('routing mismatch, changed operation identity and native file paths cannot 
   assert.equal((await api.call({ operationId: 'same', target, name: 'make_surface' })).outcome, 'rejected');
   assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 0);
 });
+// Interpose on the fixture's replies so the SDK, real spawn receipt and
+// operation ledger still run. Only fixed bootstrap probes are altered.
+async function coldDraft(t, alter) {
+  const { api, calls, transport } = await setup(t);
+  const receive = transport.onmessage;
+  let listed = 0, probed = 0;
+  transport.onmessage = frame => {
+    const block = frame.result?.content?.[0];
+    if (block?.type === 'text') {
+      const data = JSON.parse(block.text);
+      if (Array.isArray(data.payload) && data.payload.length) alter(data, ++listed, 0);
+      if (data.payload?.stdout?.startsWith('DRAWER_RHINO_IDENTITY_V1 ')) alter(data, listed, ++probed);
+      block.text = JSON.stringify(data);
+    }
+    receive(frame);
+  };
+  return { api, calls };
+}
+
+test('one cold launch tolerates late slot, delayed Python and a gap between successive empty checks', async t => {
+  const { api, calls } = await coldDraft(t, (data, listed, probed) => {
+    if (!probed && listed <= 9) data.payload = [];
+    if (probed && (probed <= 7 || probed === 9)) data.payload = { error: 'Private warming-up message' };
+  });
+  const spawned = await api.spawnDraft('cold');
+  assert.equal(spawned.outcome, 'completed');
+  assert.equal(spawned.target.pid, spawned.birthProof.pid);
+  assert.equal(spawned.target.processToken, spawned.birthProof.processToken);
+  assert.equal(spawned.identity.objectCount, 0);
+  assert.deepEqual(await api.spawnDraft('cold'), spawned);
+  const observed = await calls();
+  assert.equal(observed.filter(c => c.kind === 'identity').length, 11);
+  assert.deepEqual(observed.filter(c => !['list_slots','identity'].includes(c.kind)).map(c => c.kind), ['spawn_slot']);
+});
+
+test('a missing listener or cold probe timeout is distinct from conflicting identity, with no retry of spawn', async t => {
+  for (const [reason, alter] of [
+    ['slot_missing', (data, _n, probe) => { if (!probe) data.payload = []; }],
+    ['probe_unavailable', (data, _n, probe) => { if (probe) data.payload = { error: 'Private details' }; }],
+    ['endpoint_unstable', (data, n, probe) => { if (!probe && n % 2 === 0) data.payload[0].port++; }],
+    ['identity_conflict', (data, _n, probe) => { if (!probe) data.payload[0].pid++; }],
+    ['identity_conflict', (data, _n, probe) => { if (!probe) data.payload.push({ ...data.payload[0], port: 123 }); }],
+    ['identity_conflict', (data, _n, probe) => { if (!probe) data.payload[0].port++; }],
+    ...[{ documentId: 999 }, { processToken: '638000000000000001', processStartTimeUtcTicks: '638000000000000001' },
+      { objectCount: 2 }].map(change => [change.objectCount ? 'document_occupied' : 'identity_conflict', (data, _n, probe) => {
+      if (probe !== 2) return;
+      const prefix = 'DRAWER_RHINO_IDENTITY_V1 ';
+      data.payload.stdout = prefix + JSON.stringify({ ...JSON.parse(data.payload.stdout.slice(prefix.length)), ...change });
+    }]),
+  ]) {
+    const { api, calls } = await coldDraft(t, alter);
+    const spawn = await api.spawnDraft('initial');
+    assert.equal(spawn.outcome, 'unknown', reason);
+    assert.equal(spawn.spawnDiagnostic, reason);
+    assert.ok(!JSON.stringify(spawn).includes('Private'));
+    assert.equal((await api.spawnDraft('retry')).outcome, 'rejected');
+    const observed = await calls();
+    assert.deepEqual(observed.filter(c => !['list_slots','identity'].includes(c.kind)).map(c => c.kind), ['spawn_slot']);
+    if (reason === 'identity_conflict' || reason === 'document_occupied') assert.ok(observed.filter(c => c.kind === 'identity').length <= 2);
+  }
+});
+
+test('cancelling bootstrap stops probes and never launches a replacement', async t => {
+  const controller = new globalThis.AbortController();
+  const { api, calls } = await coldDraft(t, (_data, _listed, probe) => {
+    if (probe === 1) controller.abort();
+  });
+  const spawn = await api.spawnDraft('initial', controller.signal);
+  assert.equal(spawn.outcome, 'unknown');
+  assert.equal((await api.spawnDraft('retry')).outcome, 'rejected');
+  assert.deepEqual((await calls()).map(c => c.kind), ['list_slots', 'spawn_slot', 'list_slots', 'identity']);
+});
+
 test('a panel restart must stabilize on the same Rhino before grant, never re-route after grant', async t => {
   const { api, target, birthProof, calls } = await draft(t, { port: 10500, moveAfterIdentity: 1, movePort: 10501 });
   assert.equal(birthProof.originalPort, 10500);

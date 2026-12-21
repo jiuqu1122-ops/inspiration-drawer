@@ -798,7 +798,17 @@ mod host {
         } else {
             "未能确认 Rhino 独立草稿是否已启动。"
         };
-        format!("RHINO_OUTCOME_UNKNOWN: {reason}本轮未派发建模，当前对话不会重复启动。请手动打开 Rhino，检查许可或更新提示，在目标文档输入 _MCPStatus。确认服务已启动后，新建对话并指定“在当前 Rhino 文档中建模”。")
+        // Diagnostics are from the fixed startup probes only. Never display
+        // free-form router output, paths, process IDs or document names.
+        let detail = match reply["spawnDiagnostic"].as_str() {
+            Some("slot_missing") => "未能读到新进程的服务端口。",
+            Some("probe_unavailable") => "新进程未返回有效的文档身份。",
+            Some("endpoint_unstable") => "新进程的连接未能连续两次保持一致。",
+            Some("identity_conflict") => "新进程或文档的身份发生冲突。",
+            Some("document_occupied") => "新文档已含有对象，已保留原内容。",
+            _ => "",
+        };
+        format!("RHINO_OUTCOME_UNKNOWN: {reason}本轮未派发建模，当前对话不会重复启动。{detail}请检查 Rhino 的许可、更新提示或插件状态（_MCPStatus）。确认服务正常后，新建对话再建模，无需切换前台或指定已有文档。")
     }
     fn prepare_failure(existing: bool, reply: &Value) -> String {
         if reply["outcome"] != "rejected" {
@@ -869,6 +879,7 @@ mod host {
         }
         if bound["target"] != spawn["target"] || bound["birthProof"] != spawn["birthProof"]
             || bound["identity"]["objectCount"] != 0 || bound["identity"] != spawn["identity"]
+            || bound["identity"]["documentPath"] != "" || bound["identity"]["documentModified"] != false
         {
             return Err("RHINO_TARGET_LOST: 新建的 Rhino 实例或空白文档已变化，未派发建模操作。".into());
         }
@@ -3585,6 +3596,11 @@ mod host {
             let original = pending_spawn_for_recheck(&retained, &store).unwrap();
             assert_eq!(original, reply);
             assert!(confirm_spawn_binding(&original, &reply).is_ok());
+            for (field, value) in [("documentPath",json!("existing.3dm")), ("documentModified",json!(true)), ("documentModified",Value::Null)] {
+                let mut changed = reply.clone();
+                changed["identity"][field] = value;
+                assert!(confirm_spawn_binding(&changed, &changed).is_err());
+            }
             // A router can switch ports during startup. The final endpoint in
             // the completed receipt must match the new probe, not the launch port.
             let mut moved = reply.clone();
@@ -3637,6 +3653,19 @@ mod host {
             let missing = pending_spawn_for_recheck(&retained, &store).unwrap_err();
             assert!(missing.contains("当前对话不会重复启动") && missing.contains("新建对话"));
             assert_eq!(store.load().unwrap().unwrap().pending, owner.pending);
+        }
+        #[test]
+        fn startup_diagnostics_are_fixed_and_never_suggest_an_existing_target() {
+            for (diagnostic, detail) in [
+                ("slot_missing", "服务端口"), ("probe_unavailable", "有效的文档身份"),
+                ("endpoint_unstable", "连续两次"), ("identity_conflict", "身份发生冲突"),
+                ("document_occupied", "已含有对象"), ("private/path", "未能确认新实例"),
+            ] {
+                let message = prepare_failure(false, &json!({"outcome":"unknown", "spawnFailure":"identity_unconfirmed",
+                    "spawnDiagnostic":diagnostic,"error":{"message":"private/path"}}));
+                assert!(message.contains(detail) && message.contains("本轮未派发建模"));
+                assert!(!message.contains("private") && !message.contains("在当前 Rhino 文档中建模"));
+            }
         }
         #[test]
         fn rejected_preparation_and_lost_ready_target_are_not_fictitious_unknown_writes() {

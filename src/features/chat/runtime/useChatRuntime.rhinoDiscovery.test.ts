@@ -70,7 +70,9 @@ const confirmedWriteFailure = (message: string) => new RhinoDocumentGeometryWrit
   ...unchangedReceipt.geometryVerification, writeFailed: true, documentWriteWasDispatched: true,
 });
 const graphReadReceipt = { source: 'rhino', documentId: 12, content: JSON.stringify({ objects: [bodyPart], wires: [] }) };
+const intentReplies: Array<string | Error> = [];
 beforeEach(()=>{
+ intentReplies.length = 0;
  h.intent='specialized';
  h.deferStateUpdaters=false;
  const localFetch = globalThis.fetch;
@@ -83,7 +85,11 @@ beforeEach(()=>{
  h.messages.clear();h.replies.length=0;h.requests.length=0;h.invoke.mockReset();executed.mockReset();executed.mockImplementation(async()=>({source:'rhino',content:'{"hits":[]}'}));
  const transport = createRhinoDshWorkerTransport({
   async forward(request: DshTurnRequest) {
-   if (request.requestId.startsWith('chat-intent-')) return {content:h.intent,toolCalls:[]};
+   if (request.requestId.startsWith('chat-intent-')) {
+    const content = intentReplies.shift() ?? h.intent;
+    if (content instanceof Error) throw content;
+    return { content, toolCalls:[] };
+   }
    h.requests.push(request);
    const next = await h.replies.shift();
    if (!next) throw Error('Unexpected extra model request');
@@ -200,6 +206,161 @@ describe('Rhino conversation binding', () => {
     await runtime.sendMessage('原文档到底有多少个对象');
     expect(requests).toEqual([{action:'reviewState'}]);
   });
+});
+
+describe('desktop semantic admission on a fresh Rhino conversation', () => {
+  const intentRequests = () => h.invoke.mock.calls.filter(([cmd, args]) =>
+    cmd === 'desktop_dsh_turn' && args.request.requestId.startsWith('chat-intent-')).map(([, args]) => args.request);
+  const setupDesktop = (failPrepare = false) => {
+    const transport = h.invoke.getMockImplementation()!;
+    const requests: Record<string, unknown>[] = [];
+    const target = { transport:'official-mcp', slotId:'new', pid:123, port:10501, documentId:12,
+      processToken:'638000000000000000', owned:true, version:'9' };
+    const afterSnapshot = { ...beforeWrite, objectCount:1, objects:[{ ...bodyPart, fingerprint:'body',
+      isValid:true, isSolid:true, solidOrientation:'Outward', bboxValid:true, min:[0,0,0], max:[100,60,40] }] };
+    const readback = { verified:true, ...afterSnapshot };
+    h.invoke.mockImplementation(async (command, args) => {
+      if (command === 'desktop_harness_permission') return 'full';
+      // A normal desktop session does have window control and a local command runner.
+      if (command === 'desktop_harness_computer_available' || command === 'desktop_harness_project_available') return true;
+      if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+      const request = args.request;
+      requests.push(request);
+      if (request.action === 'inspect') return {};
+      if (request.action === 'prepare') {
+        if (failPrepare) throw new Error('Rhino MCP 暂不可用');
+        return { target, mode:'draft', accountId:'a'.repeat(64), context:{ identity:{ documentId:12, objectCount:0 } },
+          tools:[{ name:'run_python', inputSchema:{ type:'object', properties:{ script:{ type:'string' } } } }] };
+      }
+      const base = { target, mode:'draft', outcome:'completed', operationId:'native-' + request.callId };
+      if (request.name === 'run_python') return { ...base, toolOutcome:'completed', beforeSnapshot:beforeWrite, afterSnapshot,
+        readback, checkpoint:{ ...base, operationId:base.operationId + ':checkpoint', readback },
+        result:{ content:[{ type:'text', text:'created' }] } };
+      if (request.action === 'exportModel') return { ...base, readback,
+        files:[{ id:'body', name:'body.3dm', format:'3dm', path:'C:/fixture/body.3dm' }] };
+      throw new Error('Unexpected native dispatch');
+    });
+    const runtime = setup(undefined, {
+      productProfile:'chat', conversationScope:'desktop', getActiveCanvasId:() => 'default', rhinoCanvasId:'default',
+      prepareCanvasRhinoTurn:(id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'default', text, continuation),
+      additionalTools:getRhinoTools, executeTool:withRhinoTools(executed, 'default'),
+    });
+    return { runtime, requests };
+  };
+
+  it.each([
+    ['draft', '犀牛里做个带铰链的收纳盒'],
+    ['cad', '调用犀牛帮我建模一个带结构的翻盖盒子'],
+    ['general', 'Could you shape a hinged case in Rhinoceros?'],
+  ])('prepares an independent document before tools when the first decision is %s', async (initial, text) => {
+    const { runtime, requests } = setupDesktop();
+    intentReplies.push(initial);
+    if (initial !== 'draft') intentReplies.push('draft');
+    h.replies.push(call('build', { script:'doc.Objects.AddBrep(body)' }, 'rhino_native_run_python'),
+      { content:'模型已创建。', toolCalls:[] });
+    await runtime.sendMessage(text);
+    expect(requests, last()?.content).toEqual([
+      { action:'prepare', mode:'draft', useExistingWorkspace:false },
+      expect.objectContaining({ action:'call', name:'run_python' }),
+      expect.objectContaining({ action:'exportModel' }),
+    ]);
+    expect(intentReplies).toHaveLength(0);
+    expect(intentRequests()).toHaveLength(initial === 'draft' ? 1 : 2);
+    for (const req of intentRequests()) expect(req).toMatchObject({ tools:[], usageContext:'system_internal' });
+    expect(h.invoke.mock.calls.some(([cmd]) => cmd === 'desktop_harness_local_tool')).toBe(false);
+    expect(last().content).toContain('C:/fixture/body.3dm');
+    expect(last().status).toBe('completed');
+    const tools = h.requests[0].tools.map((t: { function: { name:string } }) => t.function.name);
+    expect(tools).toContain('rhino_native_run_python');
+    expect(tools).not.toContain('desktop_control');
+    expect(tools).not.toContain('project_terminal');
+    expect(executed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['draft', '给我用 Rhino 做一个杯子'],
+    ['live', '在我已经打开的犀牛文档里建个杯子'],
+  ])('stops after failed %s preparation without running generic tools or a script', async (mode, text) => {
+    const { runtime, requests } = setupDesktop(true);
+    intentReplies.push('general', mode);
+    await runtime.sendMessage(text);
+    expect(requests).toEqual([{ action:'prepare', mode, useExistingWorkspace:false }, { action:'inspect' }]);
+    expect(last().status).toBe('error');
+    expect(h.requests).toHaveLength(0);
+    expect(executed).not.toHaveBeenCalled();
+  });
+
+  it('preserves manual skill context when the model initially sees generic CAD', async () => {
+    const { runtime, requests } = setupDesktop(true);
+    const { id } = await runtime.newConversation();
+    selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+    intentReplies.push('cad', 'draft');
+    await runtime.sendMessage('给这款收纳盒做个带开合机构的立体款');
+    expect(requests[0]).toEqual({ action:'prepare', mode:'draft', useExistingWorkspace:false });
+    expect(h.requests).toHaveLength(0);
+    expect(executed).not.toHaveBeenCalled();
+  });
+
+  it.each(['cad', 'clarify', new Error('Offline target reviewer')])('keeps an unresolved decision (%s) out of desktop automation', async review => {
+    const { runtime, requests } = setupDesktop();
+    intentReplies.push('cad', review);
+    await runtime.sendMessage('调用犀牛给我弄个模型');
+    expect(intentReplies).toHaveLength(0);
+    expect(requests).toEqual([]);
+    expect(h.requests).toHaveLength(0);
+    expect(executed).not.toHaveBeenCalled();
+  });
+
+  it('keeps unrelated desktop tools available when a Rhino skill was previously selected', async () => {
+    const { runtime, requests } = setupDesktop();
+    const { id } = await runtime.newConversation();
+    selectChatSkill(id, RHINO_MODELING_SKILL_ID);
+    intentReplies.push('general', 'general');
+    h.replies.push({ content:'已切换话题。', toolCalls:[] });
+    await runtime.sendMessage('请看看记事本有没有打开');
+    expect(intentReplies).toHaveLength(0);
+    expect(requests).toEqual([]);
+    const tools = h.requests[0].tools.map((t: {function: {name: string}}) => t.function.name);
+    expect(tools).toContain('desktop_control');
+    expect(tools).not.toContain('rhino_native_run_python');
+  });
+
+  it('keeps a confirmed Rhino discussion from falling back to window input or shell execution', async () => {
+    const { runtime, requests } = setupDesktop();
+    intentReplies.push('general', 'general');
+    h.replies.push({ content: '可以说明原理。', toolCalls: [] });
+    await runtime.sendMessage('介绍一下 Rhino 装配动画的工作原理');
+    expect(intentReplies).toHaveLength(0);
+    const tools = h.requests[0].tools.map((t: {function: {name: string}}) => t.function.name);
+    expect(tools).not.toContain('desktop_control');
+    expect(tools).not.toContain('local_computer');
+    expect(tools).not.toContain('project_terminal');
+    expect(tools).not.toContain('run_command');
+    expect(requests).toEqual([]);
+  });
+
+  it('blocks direct unbound Rhino window targeting even when the model discovered the program on its own', async () => {
+    const { runtime, requests } = setupDesktop();
+    intentReplies.push('general');
+    h.replies.push(call('window', { operation: 'list_windows', appId: 'D:/Program Files/Rhino 9/System/Rhino.exe' }, 'desktop_control'));
+    await runtime.sendMessage('现在是什么情况');
+    expect(last().status).toBe('error');
+    expect(last().content).toContain('未绑定 Rhino 文档');
+    expect(requests).toEqual([]);
+    expect(h.invoke.mock.calls.filter(([name])=>name==='desktop_harness_local_tool')).toEqual([]);
+    expect(executed).not.toHaveBeenCalled();
+  });
+
+  it.each(['“调用犀牛帮我建模”用英语怎么说？', '不要用 Rhino 操作任何文档，讲讲铰链原理。'])(
+    'does not treat an application name as authorization: %s', async text => {
+      const { runtime, requests } = setupDesktop();
+      h.intent = 'general';
+      h.replies.push({ content:'仅作解释。', toolCalls:[] });
+      await runtime.sendMessage(text);
+      expect(last().content).toContain('仅作解释');
+      expect(requests).toEqual([]);
+      expect(executed).not.toHaveBeenCalled();
+    });
 });
 
 describe('fresh desktop Rhino target admission',()=>{

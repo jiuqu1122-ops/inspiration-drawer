@@ -112,7 +112,19 @@ fn rhino_failure(text: &str) -> Option<&'static str> {
         return Some(code);
     }
     if text.contains("RHINO_OUTCOME_UNKNOWN:") && text.contains("启动") {
-        return Some("RHINO_STARTUP_UNCONFIRMED");
+        return [
+            ("未能读到新进程的服务端口", "RHINO_STARTUP_SLOT_MISSING"),
+            ("新进程未返回有效的文档身份", "RHINO_STARTUP_PROBE_UNAVAILABLE"),
+            ("新进程的连接未能连续两次保持一致", "RHINO_STARTUP_UNSTABLE"),
+            ("新进程或文档的身份发生冲突", "RHINO_STARTUP_CONFLICT"),
+            ("新文档已含有对象", "RHINO_STARTUP_OCCUPIED"),
+            ("Python 初始化时无法连接 NuGet", "RHINO_STARTUP_NUGET"),
+            ("Rhino 启动超时或提前退出", "RHINO_STARTUP_TIMEOUT"),
+            ("未能确认新实例和空白文档的身份", "RHINO_STARTUP_IDENTITY"),
+        ]
+        .into_iter()
+        .find_map(|(marker, code)| text.contains(marker).then_some(code))
+        .or(Some("RHINO_STARTUP_UNCONFIRMED"));
     }
     if text.contains("Rhino 草稿文件为 ") && text.contains(" MiB 上限") {
         return Some("RHINO_CHECKPOINT_TOO_LARGE");
@@ -383,8 +395,25 @@ mod tests {
         assert_eq!(events[2]["code"], "RHINO_CHECKPOINT_SIZE_INVALID");
         assert_eq!(events[3]["code"], "RHINO_LAYER_INVALID");
         assert_eq!(events[3]["dispatched"], false);
-        assert_eq!(events[4]["code"], "RHINO_STARTUP_UNCONFIRMED");
+        assert_eq!(events[4]["code"], "RHINO_STARTUP_TIMEOUT");
         assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn separates_startup_phases_without_exposing_probe_details() {
+        for (detail, code) in [
+            ("未能读到新进程的服务端口", "RHINO_STARTUP_SLOT_MISSING"),
+            ("新进程未返回有效的文档身份", "RHINO_STARTUP_PROBE_UNAVAILABLE"),
+            ("新进程的连接未能连续两次保持一致", "RHINO_STARTUP_UNSTABLE"),
+            ("新进程或文档的身份发生冲突", "RHINO_STARTUP_CONFLICT"),
+            ("新文档已含有对象", "RHINO_STARTUP_OCCUPIED"),
+            ("", "RHINO_STARTUP_IDENTITY"),
+        ] {
+            let failure = format!("RHINO_OUTCOME_UNKNOWN: Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。{detail} private/path");
+            assert_eq!(classify(&failure, None), code);
+        }
+        assert_eq!(classify("RHINO_OUTCOME_UNKNOWN: Rhino 已启动，但 Python 初始化时无法连接 NuGet", None), "RHINO_STARTUP_NUGET");
+        assert_eq!(classify("RHINO_OUTCOME_UNKNOWN: 未能确认 Rhino 独立草稿是否已启动。", None), "RHINO_STARTUP_UNCONFIRMED");
     }
 
     #[test]
