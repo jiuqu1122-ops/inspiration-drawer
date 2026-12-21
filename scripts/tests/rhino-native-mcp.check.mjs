@@ -49,7 +49,7 @@ const inspection = target => ({ operationId: 'inspect', target, name: 'run_pytho
 const stagedProof = { objectCount: 2, stageCount: 2, animated: false, restored: true, frames: 2 };
 async function playbackFixture(t, { proof = stagedProof, stdout, ...flags } = {}) {
   const lookupBlock = JSON.stringify({ payload: { stdout: stdout ?? 'DRAWER_PROCESS_REPLAY_V1 ' + JSON.stringify(proof) + '\n', stderr: '' } });
-  const { api, calls, directory } = await setup(t, {
+  const { api, calls, directory, transport } = await setup(t, {
     mode: 'live', count: 2, repairCase: true, emptyScript: true, lookupBlock, ...flags,
   });
   const handle = createRhinoNativeMcpHandler(async () => api);
@@ -60,7 +60,8 @@ async function playbackFixture(t, { proof = stagedProof, stdout, ...flags } = {}
   const { target } = await request({ action: 'bindTarget', target: { ...slot, owned: false, transport: 'official-mcp' } });
   assert.ok(target);
   const offset = (await calls()).length;
-  return { target, play: args => request({ action: 'playback', target, animate: false, record: false, ...args }),
+  return { target, transport, play: args => request({ action: 'playback', target, animate: false, record: false, ...args }),
+    context: args => request({ action: 'motionContext', target, ...args }),
     probes: async () => (await calls()).slice(offset) };
 }
 
@@ -84,8 +85,165 @@ test('private playback captures only the pinned viewport, comparing geometry wit
   assert.ok(commands[0].includes('Process.GetCurrentProcess().Id != ' + target.pid));
   assert.ok(commands[0].includes('.Ticks) != ' + target.processToken));
   assert.ok(commands[0].includes('__rhino_doc__.RuntimeSerialNumber != ' + target.documentId));
+  assert.match(commands[0], /^_drawer_motion_plan = None$/mu);
   assert.match(commands[0], /__DRAWER_ANIMATE__ = True\r?\n__DRAWER_RECORD__ = True/u);
   assert.match(commands[0], /view\.CaptureToBitmap\(/u);
+});
+
+// Fixed vectors for the fixture's "existing-solid" and "new-solid" object fingerprints.
+const sliding = { ids: ['11111111-1111-4111-8111-111111111111'], move: [2.5, -4, 0], axis: [0, 0, 1], pivot: [0, 0, 0], degrees: 0 };
+const spinning = { ids: ['22222222-2222-4222-8222-222222222222'], move: [0, 0, 0], axis: [1, 1, 0], pivot: [-2, 0, 3], degrees: -360 };
+const coordinated = { sourceKey: '8cbacb1e8eba685a35c9e93e454d333bc82791c0eba336abde865d374103d90b', tracks: [sliding, spinning] };
+const single = { sourceKey: 'fe4de6782a25c932619f374fbff1a8ab998649adc4f8883c00955050cf7bc6fd', tracks: [sliding] };
+
+// The shared fixture predates visibility fields. Add the live probe's flags only
+// to geometry snapshots while leaving the SDK, slot and identity probes intact.
+async function motionFixture(t, options, alter = objects => objects) {
+  const fixture = await playbackFixture(t, options);
+  const { transport } = fixture;
+  const receive = transport.onmessage;
+  const marker = 'INSPIRATION_DOCUMENT_GEOMETRY_V1:';
+  transport.onmessage = frame => {
+    const block = frame.result?.content?.[0];
+    if (block?.type === 'text' && block.text.includes(marker)) {
+      const data = JSON.parse(block.text);
+      const snapshot = JSON.parse(data.payload.stdout.slice(marker.length));
+      snapshot.objects = alter(snapshot.objects.map(obj => ({ ...obj, visible: true, hidden: false })));
+      snapshot.objectCount = snapshot.objects.length;
+      data.payload.stdout = marker + JSON.stringify(snapshot);
+      block.text = JSON.stringify(data);
+    }
+    receive(frame);
+  };
+  return fixture;
+}
+
+test('private motionContext summarizes only visible objects but keys the full sorted live geometry', async t => {
+  const label = '组🔩'.repeat(45);
+  const { target, context, probes, play } = await motionFixture(t, {}, ([a, b]) => [{ ...b, hidden: true }, { ...a, name: label }]);
+  const result = await context();
+  assert.equal(result.outcome, 'completed');
+  assert.deepEqual(result.target, target);
+  assert.equal(result.identity.documentId, target.documentId);
+  assert.equal(result.identity.objectCount, 2);
+  assert.deepEqual(result.context, { sourceKey: coordinated.sourceKey, units: 'Millimeters', objects: [
+    { id: sliding.ids[0], name: '组🔩'.repeat(40), min: [-8, -8, 20], max: [8, 8, 21], geometryType: 'Rhino.Geometry.Brep' },
+  ] });
+  assert.deepEqual((await probes()).map(c => c.kind), ['list_slots', 'identity', 'snapshot']);
+  assert.equal((await play({ animate: true, motionPlan: coordinated })).error.code, 'RHINO_PLAYBACK_UNAVAILABLE');
+  assert.ok((await probes()).every(c => c.kind !== 'user-script'));
+});
+
+test('private motionContext never returns a partial selection above 128 visible objects', async t => {
+  let visibleCount = 129;
+  const { context } = await motionFixture(t, { count: 129 }, ([obj]) => Array.from({ length: 129 }, (_, i) => ({
+    ...obj, id: 'abcdabcd-1234-1234-1234-' + String(i).padStart(12, '0'), visible: i < visibleCount,
+  })));
+  const large = await context();
+  assert.deepEqual(large.context.objects, []);
+  visibleCount = 128;
+  const smaller = await context();
+  assert.equal(smaller.context.objects.length, 128);
+  assert.equal(smaller.context.sourceKey, large.context.sourceKey);
+});
+
+test('private motionContext accepts only the bound target and requires a fresh verified snapshot', async t => {
+  const { target, context, probes } = await motionFixture(t, { changeSnapshot: 2 });
+  for (const args of [{ script: 'print(1)' }, { animate: true }, { record: false }, { motionPlan: single },
+    { target: { ...target, documentId: target.documentId + 1 } }]) {
+    const result = await context(args);
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.toolsNotDispatched, true);
+  }
+  assert.deepEqual(await probes(), []);
+  assert.equal((await context()).context.sourceKey, coordinated.sourceKey);
+  assert.notEqual((await context()).context.sourceKey, coordinated.sourceKey);
+  const bad = await playbackFixture(t, { errorSnapshot: true });
+  assert.equal((await bad.context()).error.code, 'RHINO_PLAYBACK_UNAVAILABLE');
+});
+
+test('private playback sends only checked motion tracks to the pinned viewport and clears them on the next call', async t => {
+  const send = t.mock.method(StdioClientTransport.prototype, 'send');
+  const proof = { ...stagedProof, animated: true, frames: 61, images: Array(61).fill('/9j/2Q==') };
+  const { play, probes } = await motionFixture(t, { proof });
+  for (const args of [{ motionPlan: coordinated }, {}]) {
+    const result = await play({ ...args, animate: true, record: true });
+    assert.equal(result.outcome, 'completed');
+    assert.deepEqual(result.proof, proof);
+    assert.equal(result.geometryUnchanged, true);
+  }
+  const scripts = send.mock.calls.map(c => c.arguments[0]?.params?.arguments?.script).filter(s => s?.includes('DRAWER_PROCESS_REPLAY_V1'));
+  assert.equal(scripts.length, 2);
+  assert.ok(scripts[0].includes('_drawer_motion_plan = ' + JSON.stringify(coordinated.tracks) + '\n'));
+  assert.ok(!scripts[0].includes(coordinated.sourceKey));
+  assert.match(scripts[1], /^_drawer_motion_plan = None$/mu);
+  assert.ok((await probes()).every(c => ['list_slots', 'identity', 'snapshot', 'user-script'].includes(c.kind)));
+});
+
+test('private playback accepts a single visible moving part only with a matching one-track plan', async t => {
+  const proof = { objectCount: 1, stageCount: 1, animated: true, frames: 61, restored: true };
+  const { play } = await motionFixture(t, { count: 1, proof });
+  assert.deepEqual((await play({ animate: true, motionPlan: single })).proof, proof);
+  assert.equal((await play({ animate: true })).error.code, 'RHINO_PLAYBACK_UNVERIFIED');
+  const both = await motionFixture(t, { proof: { ...proof, objectCount: 2 } });
+  assert.equal((await both.play({ animate: true, motionPlan: coordinated })).error.code, 'RHINO_PLAYBACK_UNVERIFIED');
+  const hidden = await motionFixture(t, { proof });
+  const grouped = { ...coordinated, tracks: [{ ...sliding, ids: [...sliding.ids, ...spinning.ids] }] };
+  assert.equal((await hidden.play({ animate: true, motionPlan: grouped })).error.code, 'RHINO_PLAYBACK_UNVERIFIED');
+});
+
+test('private playback rejects malformed, oversized or executable motion data before contacting the document', async t => {
+  const { play, probes } = await playbackFixture(t);
+  const ids = Array.from({ length: 128 }, (_, i) => 'abcdabcd-1234-1234-1234-' + String(i).padStart(12, '0'));
+  const invalid = [
+    null, undefined, {}, { ...coordinated, script: 'bad' }, { ...coordinated, sourceKey: coordinated.sourceKey.toUpperCase() },
+    { ...coordinated, sourceKey: 'a'.repeat(63) }, { ...coordinated, tracks: [] },
+    { ...coordinated, tracks: ids.slice(0, 7).map(id => ({ ...sliding, ids: [id] })) },
+    { ...coordinated, tracks: [sliding, { ...spinning, ids }] },
+    { ...coordinated, tracks: [{ ...sliding, ids: [ids[0]] }, { ...spinning, ids: [ids[0].toUpperCase()] }] },
+    ...[
+      { script: 'bad' }, { ids: [] }, { ids: ['bad'] }, { ids: [sliding.ids[0] + '";print(1)'] },
+      { ids: ['00000000-0000-0000-0000-000000000000'] },
+      { ids: [...sliding.ids, ...sliding.ids] }, { ids: sliding.ids[0] }, { ids: [null] }, { degrees: '42' },
+      { axis: [0, 0, 0] }, { pivot: [0, 0] }, { axis: [0, NaN, 1] }, { degrees: Infinity }, { degrees: 361 }, { degrees: -361 },
+      { move: [0, 0, 0] }, { move: [1, 2, 3, 4] }, { move: [1, '0', 2] }, { move: [-1e9 - 1, 0, 0] }, { pivot: [1e9 + 1, 0, 0] },
+    ].map(change => ({ ...coordinated, tracks: [{ ...sliding, ...change }] })),
+    ...Object.keys(sliding).map(key => ({ ...coordinated, tracks: [Object.fromEntries(Object.entries(sliding).filter(([k]) => k !== key))] })),
+  ];
+  for (const args of [{ motionPlan: coordinated }, { action: 'identity', animate: true, motionPlan: coordinated },
+    ...invalid.map(motionPlan => ({ animate: true, motionPlan }))]) {
+    const result = await play(args);
+    assert.equal(result.error?.code, 'RHINO_MCP_INVALID_REQUEST', JSON.stringify(args));
+    assert.equal(result.toolsNotDispatched, true);
+  }
+  assert.deepEqual(await probes(), []);
+});
+
+test('private playback checks all live fingerprints and selected IDs immediately before presenting a motion plan', async t => {
+  const absent = { ...sliding, ids: ['aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'] };
+  for (const [options, motionPlan] of [
+    [{}, { ...coordinated, tracks: [absent] }],
+    [{}, single], // A hash of just the selected object must not match a two-object document.
+    [{ changeSnapshot: 1 }, { ...coordinated, tracks: [spinning] }], // An unselected object changed.
+  ]) {
+    const { play, probes } = await motionFixture(t, options);
+    const result = await play({ animate: true, motionPlan });
+    assert.equal(result.error?.code, 'RHINO_PLAYBACK_UNAVAILABLE');
+    assert.equal(result.toolsNotDispatched, true);
+    assert.deepEqual((await probes()).map(c => c.kind), ['list_slots', 'identity', 'snapshot']);
+  }
+  const { play } = await motionFixture(t, { proof: { ...stagedProof, animated: true, frames: 61 }, changeSnapshot: 2 });
+  const result = await play({ animate: true, motionPlan: coordinated });
+  assert.equal(result.error?.code, 'RHINO_PLAYBACK_UNVERIFIED');
+  assert.equal(result.toolsNotDispatched, false);
+});
+
+test('private playback captures six frames per recorded stage and passes through only the validated model key', async t => {
+  const proof = { ...stagedProof, frames: 12, images: Array.from({ length: 12 }, (_, i) => 'image' + i), modelKey: 'a9'.repeat(32) };
+  const { play } = await playbackFixture(t, { proof: { ...proof, unrelated: 'discard' } });
+  const receipt = await play({ record: true });
+  assert.equal(receipt.outcome, 'completed');
+  assert.deepEqual(receipt.proof, proof);
 });
 
 test('private playback supports a single escaped stdout layer from older routers', async t => {
@@ -127,7 +285,11 @@ test('private playback does not certify changed geometry, a lost binding, missin
     { changeSnapshot: 2 }, { drift: true }, { badSnapshot: 2 }, { dirtyAfter: true },
     { stdout: 'No marker' }, { proof: { restored: true } }, { proof: { ...stagedProof, restored: false } },
     { proof: { ...stagedProof, objectCount: 3 } }, { proof: { ...stagedProof, frames: 1 } },
-    { record: true, proof: { ...stagedProof, images: ['one'] } },
+    { record: true, proof: { ...stagedProof, images: ['one', 'two'] } },
+    { record: true, proof: { ...stagedProof, frames: 11, images: Array(11).fill('image') } },
+    { record: true, proof: { ...stagedProof, frames: 12, images: Array(11).fill('image') } },
+    { proof: { ...stagedProof, frames: 12 } },
+    ...[null, ['a'.repeat(64)], 'a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64)].map(modelKey => ({ proof: { ...stagedProof, modelKey } })),
     { animate: true, proof: { ...stagedProof, animated: true, frames: 60 } },
   ]) {
     const { play, probes } = await playbackFixture(t, flags);
@@ -155,6 +317,7 @@ test('private playback cannot bypass or clear the lock for a dispatched write wi
   const offset = (await calls()).length;
   const playback = await api.playback(target, true, false);
   assert.equal(playback.error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+  assert.equal((await api.motionContext(target)).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
   assert.equal(playback.blockedOperationId, write.operationId);
   assert.equal((await api.call({ ...write, operationId: 'next' })).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
   assert.equal((await calls()).length, offset);

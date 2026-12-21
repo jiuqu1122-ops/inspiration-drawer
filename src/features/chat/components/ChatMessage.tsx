@@ -24,10 +24,34 @@ import { ChatThinkingPanel } from './ChatThinkingPanel';
 import { ChatTaskPlan } from './ChatTaskPlan';
 import { deliveredFiles } from '../runtime/chatDeliveryLedger';
 import { partialDeliveryText } from '../runtime/chatPartialDelivery';
-import { fileCardKey, getGeneratedMediaFromToolCall, parseChatToolResult, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
+import { fileCardKey, getGeneratedMediaFromToolCall, getPublishedVideoFiles, parseChatToolResult, type ChatGeneratedFile, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
 const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+const recordingKey = (path: string) => /^[a-z]:[\\/]/i.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path;
+
+function messageDeliveries(message: ChatMessageType, reviewing: boolean) {
+  const recordings = new Map<string, ChatGeneratedFile>();
+  const media = message.toolCalls.flatMap(call => {
+    if (reviewing && call.toolName.startsWith('rhino_')) return [];
+    if (call.toolName === 'local_video' && (parseChatToolResult(call.resultJson) as { nativeRhino?: unknown })?.nativeRhino === true) {
+      // Never offer paid media regeneration for a local viewport capture.
+      const [file] = getPublishedVideoFiles(call);
+      if (file && message.role === 'assistant' && call.messageId === message.id) {
+        recordings.set(recordingKey(file.path), { ...file, id: call.id, mimeType: 'video/mp4' });
+      }
+      return [];
+    }
+    return getGeneratedMediaFromToolCall(call);
+  });
+  const files = deliveredFiles(message.toolCalls);
+  return {
+    recordings,
+    generated: recordings.size ? media.filter(item => !item.path || !recordings.has(recordingKey(item.path))) : media,
+    generatedFiles: recordings.size ? files.filter(file => !recordings.has(recordingKey(file.path))) : files,
+  };
+}
 
 function useBlenderPreviews(message: ChatMessageType) {
   const { conversationId, id: messageId, role, toolCalls, dshTurnId } = message;
@@ -144,12 +168,10 @@ export const ChatMessage = memo(function ChatMessage({
     };
     return { message, interruption, rhinoReview };
   }, [storedMessage, userText]);
-  const generated = message.toolCalls.flatMap(call => rhinoReview && call.toolName.startsWith('rhino_')
-    ? [] : getGeneratedMediaFromToolCall(call));
+  const { generated, generatedFiles, recordings } = messageDeliveries(message, !!rhinoReview);
   const blenderPreviews = useBlenderPreviews(message);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
-  const generatedFiles = deliveredFiles(message.toolCalls);
-  const workspace = !generatedFiles.length && !generated.length && !rhinoReview
+  const workspace = !recordings.size && !generatedFiles.length && !generated.length && !rhinoReview
     ? recordedWorkspaceLocations(message) : undefined;
   const { model, checks } = splitBlenderPreviews(message, generatedFiles, blenderPreviews);
   const renderChecks = checks.length > 0 && <ChatBlenderPreviews inspection media={checks} message={message} onPreview={onPreviewMedia} />;
@@ -187,6 +209,7 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewMedia}
           />
         ))}
+        {Array.from(recordings, ([key, file]) => <ChatGeneratedFileCard key={key} file={file} rhinoRecording />)}
         {generatedFiles.map(file => {
           const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
           return <ChatGeneratedFileCard key={fileCardKey(file)} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}

@@ -301,10 +301,13 @@ export function getPublishedVideoFiles(call: Pick<ChatToolCall, 'toolName' | 'st
 }
 
 export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGeneratedFile[] => {
-  if (!['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export', 'rhino_live_document_export',
-    'present', 'document_convert', 'document_recalculate', 'document_render', 'office_convert', 'office_recalculate', 'office_render', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName) || call.status !== 'completed') return [];
+  const playback = call.toolName === 'local_video';
+  if ((!playback && !['create_file', 'create_layered_psd', 'create_svg', 'create_ui_prototype', 'animate_ui_prototype', 'rhino_headless_export', 'rhino_live_document_export',
+    'present', 'document_convert', 'document_recalculate', 'document_render', 'office_convert', 'office_recalculate', 'office_render', 'create_dsh_plugin', 'create_forma_model'].includes(call.toolName)) || call.status !== 'completed') return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!isSuccessfulFileResult(parsed)) return [];
+  if (playback && (parsed.nativeRhino !== true || getPublishedVideoFiles(call).length !== 1
+    || !Array.isArray(parsed.files) || parsed.files.length !== 1)) return [];
   if (call.toolName === 'rhino_live_document_export' && (parsed.readback as { verified?: boolean } | undefined)?.verified !== true) return [];
   const files: unknown[] = Array.isArray(parsed.files) ? parsed.files : [];
   const forma = call.toolName === 'create_forma_model' ? parsed : undefined;
@@ -315,6 +318,9 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
     const path = file.path.trim();
     const name = receiptName({ id: file.id, name: file.name, path }) || 'AI 生成文件';
     const format = typeof file.format === 'string' && file.format.trim() || name.match(/[^./\\]\.([^./\\]+)$/)?.[1];
+    if (playback && (typeof file.id !== 'string' || !/^[a-f0-9]{32}$/.test(file.id)
+      || !/^(?:[a-z]:[\\/]|\/(?!\/)).+[\\/][a-f0-9]{32}\.py$/i.test(path)
+      || receiptName({ path }) !== file.id + '.py' || format !== 'py' || !/^Rhino-(motion|steps)\.py$/.test(name))) return [];
     const modelId = forma && (file.modelId ?? forma.modelId);
     const revision = forma && (file.revision ?? forma.revision);
     return [{

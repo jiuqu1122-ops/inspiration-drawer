@@ -7,7 +7,7 @@ export type ChatSpecialRoute = 'public-page' | 'embedded-browser' | 'rhino';
 // These identifiers describe the host API, not phrases the user has to say.
 export const desktopRoutes = [
   'general', 'public-page', 'blender', 'forma', 'cad', 'draft', 'live', 'resume', 'edit',
-  'review', 'inspect', 'save', 'accept', 'replay', 'animate', 'record-steps', 'record-motion', 'clarify',
+  'review', 'inspect', 'save', 'accept', 'replay', 'animate', 'record-steps', 'record-motion', 'viewport-steps', 'viewport-motion', 'clarify',
 ] as const;
 export type DesktopRoute = typeof desktopRoutes[number];
 export type DesktopContext = {
@@ -24,7 +24,8 @@ const nativeTargetCriteria = [
   '用户希望用 Rhino 建出新的实体、装配、模型或可编辑 3DM 时，默认选 draft。即使只指定软件和成品、没有指定任何文档，或该软件已经运行，仍选 draft。不能交给 general 或 cad 去尝试桌面操作或编写代用脚本。',
   '用户明确要操作已打开且尚未绑定的文档才选 live。已有绑定且需求承接原模型时沿用原件，即使还未命名。另起独立模型才选 draft。继续未完成建模选 resume，变更原有几何选 edit。',
   '关心结果是否存在、保存进度、对象数量或前次执行异常选 review。深入读取原文档、分析尺寸或查看几何选 inspect。只交付已有版本的 3DM 副本选 save，明确接受当前状态作为最终文件才选 accept。要改完再交付仍选 edit。',
-  '使用原模型展示形成过程或零件装配顺序选 replay。实际演示绕轴开合运动选 animate。要求交付原生视口录像时，分步过程选 record-steps，铰链运动选 record-motion。礼貌问句可能是操作请求。只有明确要文件才录制。原模型动效不交给通用视频工具。',
+  '请根据用户希望看到的内容判断 Rhino 演示类型。看形成过程、零件依次出现或装配次序用 replay。让已有模型或部件连续运动、平移、旋转、开合或多组联动用 animate，可同时转动和移动。永久改变零件位置选 edit。明确要求录像时对应 record-steps、record-motion。这四项都默认将原模型视口录制成聊天中能直接播放的视频，用户无需指定文件格式。不要用通用视频工具。',
+  '结合模型结构、前文和纠正理解省略的请求。礼貌问句可能是操作请求。对可开合的产品，用户希望看它动起来时优先演示机构动作；明确要建模过程时展示分步装配。仅在明确要求只现场演示或禁止录像时才选 viewport-steps（分步）或 viewport-motion（运动）。',
   '结合资料选择一个动作。目标、是否要求执行或动作类型确实不清，或原生运动超出支持范围时选 clarify。不得用示意图、其他软件或重建替代原件。',
 ].join('\n');
 const routeCriteria: Record<IntentRoute, string> = {
@@ -50,7 +51,7 @@ function excerpt(text: string, limit: number) {
   return text.slice(0, half) + '\n…\n' + text.slice(-half);
 }
 
-function intentText(text: string, limit: number) {
+export function intentText(text: string, limit: number) {
   const hint = (address: string) => {
     try {
       const url = new URL(address);

@@ -102,7 +102,52 @@ function singleModelProbe(result, prefix) {
   }
   return count === 1;
 }
-function playbackProof(result, objectCount, animate, record) {
+const motionId = id => typeof id === 'string' && id !== '00000000-0000-0000-0000-000000000000'
+  && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(id);
+function checkedMotionPlan(value) {
+  const exact = (item, keys) => item && typeof item === 'object' && !Array.isArray(item)
+    && Object.keys(item).length === keys.length && keys.every(key => Object.hasOwn(item, key));
+  const vector = v => Array.isArray(v) && v.length === 3
+    && [0, 1, 2].every(i => Number.isFinite(v[i]) && Math.abs(v[i]) <= 1e9);
+  if (!exact(value, ['sourceKey', 'tracks']) || typeof value.sourceKey !== 'string' || !/^[a-f0-9]{64}$/u.test(value.sourceKey)
+    || !Array.isArray(value.tracks) || !value.tracks.length || value.tracks.length > 6) return;
+  const seen = new Set();
+  const tracks = [];
+  for (const track of value.tracks) {
+    if (!exact(track, ['ids', 'move', 'axis', 'pivot', 'degrees'])) return;
+    const { ids, move, axis, pivot, degrees } = track;
+    if (!Array.isArray(ids) || !ids.length || seen.size + ids.length > 128
+      || !vector(move) || !vector(axis) || !vector(pivot) || !axis.some(n => n !== 0)
+      || !Number.isFinite(degrees) || Math.abs(degrees) > 360 || (degrees === 0 && !move.some(n => n !== 0))) return;
+    const selected = [];
+    for (const id of ids) {
+      if (!motionId(id) || seen.has(id.toLowerCase())) return;
+      seen.add(id.toLowerCase());
+      selected.push(id.toLowerCase());
+    }
+    // Rebuild only numeric vectors, scalar angles and canonical GUIDs for the fixed Python program.
+    tracks.push({ ids: selected, move: [...move], axis: [...axis], pivot: [...pivot], degrees });
+  }
+  return { sourceKey: value.sourceKey, tracks };
+}
+function motionContextFrom({ objects, units }) {
+  if (!validId(units) || objects.some(obj => !motionId(obj.id))
+    || new Set(objects.map(obj => obj.id.toLowerCase())).size !== objects.length) return;
+  // Include hidden and unselected geometry. Fixed-width GUIDs sort in the same order as native IDs.
+  const sourceKey = digest(objects.map(obj => obj.id + ':' + obj.fingerprint).sort().join('|'));
+  const visible = objects.filter(obj => obj.visible === true && obj.hidden === false);
+  const point = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+  const context = { sourceKey, units, objects: [] };
+  if (visible.length <= 128) {
+    for (const { id, name, min, max, geometryType } of visible) {
+      if (!point(min) || !point(max) || min.some((n, i) => n > max[i]) || !validId(geometryType)) continue;
+      const label = typeof name === 'string' ? Array.from(name.slice(0, 160)).slice(0, 80).join('') : '';
+      context.objects.push({ id: id.toLowerCase(), name: label, min, max, geometryType });
+    }
+  }
+  return context;
+}
+function playbackProof(result, objectCount, animate, record, plan) {
   if (result?.content?.length !== 1 || result.isError || result.structuredContent?.isError || result.structuredContent?.error) return;
   const value = payload(result);
   if (value.error || value.stderr?.trim() || typeof value.stdout !== 'string' || value.stdout.length > 6 * 1024 * 1024 + 8192) return;
@@ -112,17 +157,20 @@ function playbackProof(result, objectCount, animate, record) {
   const lines = controlLines(text).filter(line => line.startsWith(PLAYBACK_PREFIX) && /^\{\s*"/u.test(line.slice(PLAYBACK_PREFIX.length)));
   if (lines.length !== 1) return;
   const proof = JSON.parse(lines[0].slice(PLAYBACK_PREFIX.length));
-  const { objectCount: visible, stageCount, frames, animated, restored, images } = proof;
+  const { objectCount: visible, stageCount, frames, animated, restored, images, modelKey } = proof;
+  if (modelKey !== undefined && (typeof modelKey !== 'string' || !/^[a-f0-9]{64}$/u.test(modelKey))) return;
+  const expectedFrames = animate ? 61 : stageCount * (record ? 6 : 1);
   if (restored !== true || ![visible, stageCount, frames].every(n => Number.isSafeInteger(n) && n >= 0)
     || visible > objectCount || stageCount > Math.min(visible, 8) || typeof animated !== 'boolean') return;
+  if (plan && (!frames || stageCount !== plan.tracks.length || visible < plan.tracks.reduce((n, track) => n + track.ids.length, 0))) return;
   // Zero frames is an explicit unsupported result. Native explains a missing
   // hinge or too few stages without claiming a replay or trying to encode it.
   if (!frames) {
     if (animated || (!animate && stageCount >= 2) || images !== undefined) return;
-  } else if (stageCount < 2 || animated !== animate || frames !== (animate ? 61 : stageCount)
+  } else if ((!plan && stageCount < 2) || animated !== animate || frames !== expectedFrames
     || (record ? !Array.isArray(images) || images.length !== frames || images.some(item => typeof item !== 'string' || !item)
       : images !== undefined)) return;
-  return { objectCount: visible, stageCount, frames, animated, restored, ...(images && { images }) };
+  return { objectCount: visible, stageCount, frames, animated, restored, ...(images && { images }), ...(modelKey && { modelKey }) };
 }
 function payload(raw) {
   const envelope = jsonBlocks(raw).find(value => Object.hasOwn(value, 'payload') || Object.hasOwn(value, 'error'));
@@ -903,26 +951,47 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       || snapshot.objects.some(item => typeof item.fingerprint !== 'string' || !item.fingerprint.trim())) return;
     return { identity, snapshot };
   }
-  // This private action accepts two booleans. Never take a script, output path
-  // or object selection from the model. In particular it cannot run a draft
-  // save, clear a write quarantine or recreate a lost document.
-  async function playback(target, animate, record, signal) {
+  async function withPlaybackState(target, signal, work) {
     return serializeTarget(target, async () => {
       check(signal);
-      if (typeof animate !== 'boolean' || typeof record !== 'boolean'
-        || target?.transport !== 'official-mcp' || !sameTarget(bindings.get(target.slotId), target) || !validToken(target.processToken)
+      if (target?.transport !== 'official-mcp' || !sameTarget(bindings.get(target.slotId), target) || !validToken(target.processToken)
         || !integer(target.documentId) || !integer(target.pid))
         return reject('RHINO_MCP_INVALID_TARGET', 'An active document binding is required.');
       if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
       const before = await playbackState(target, signal).catch(() => undefined);
       if (!before || signal?.aborted || !sameTarget(bindings.get(target.slotId), target))
         return reject('RHINO_PLAYBACK_UNAVAILABLE', 'Could not verify the bound document before playback.');
+      return work(before);
+    });
+  }
+  async function motionContext(target, signal) {
+    return withPlaybackState(target, signal, ({ identity, snapshot }) => {
+      const context = motionContextFrom(snapshot);
+      return context ? completed({ target, identity, context })
+        : reject('RHINO_PLAYBACK_UNAVAILABLE', 'Invalid geometry for motion planning.');
+    });
+  }
+  // A motion plan can only select objects from the just-verified geometry.
+  // No script or output path is accepted and no draft is created or saved.
+  async function playback(target, animate, record, signal, motionPlan) {
+    if (typeof animate !== 'boolean' || typeof record !== 'boolean')
+      return reject('RHINO_MCP_INVALID_TARGET', 'An active document binding is required.');
+    const plan = animate && motionPlan !== undefined ? checkedMotionPlan(motionPlan) : undefined;
+    if (motionPlan !== undefined && !plan) return reject('RHINO_MCP_INVALID_REQUEST', 'Invalid Rhino motion plan.');
+    return withPlaybackState(target, signal, async before => {
+      if (plan) {
+        const context = motionContextFrom(before.snapshot);
+        const ids = new Set(context?.objects.map(obj => obj.id));
+        if (context?.sourceKey !== plan.sourceKey || !plan.tracks.every(track => track.ids.every(id => ids.has(id))))
+          return reject('RHINO_PLAYBACK_UNAVAILABLE', 'The motion plan does not match the bound geometry.');
+      }
       const script = [
         'from System.Diagnostics import Process',
         'if (Process.GetCurrentProcess().Id != ' + target.pid
           + ' or int(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks) != ' + target.processToken
           + ' or __rhino_doc__.RuntimeSerialNumber != ' + target.documentId + '):',
         '    raise RuntimeError("Rhino playback binding changed.")',
+        '_drawer_motion_plan = ' + (plan ? JSON.stringify(plan.tracks) : 'None'),
         playbackProgram.replace('__DRAWER_ANIMATE__ = False', '__DRAWER_ANIMATE__ = ' + (animate ? 'True' : 'False'))
           .replace('__DRAWER_RECORD__ = False', '__DRAWER_RECORD__ = ' + (record ? 'True' : 'False')),
       ].join('\n');
@@ -931,7 +1000,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         const result = await invoke('run_python', { script, slot: target.slotId }, signal);
         const after = await playbackState(target, signal);
         if (signal?.aborted || !isDeepStrictEqual(before, after) || !sameTarget(bindings.get(target.slotId), target)) return failed();
-        const proof = playbackProof(result, before.identity.objectCount, animate, record);
+        const proof = playbackProof(result, before.identity.objectCount, animate, record, plan);
         return proof ? completed({ target, identity: after.identity, geometryUnchanged: true, proof }) : failed();
       } catch { return failed(); }
     });
@@ -955,7 +1024,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       return completed({ disposed: true });
     });
   }
-  return { info: () => completed({ scopeHash }), catalog, listSlots, spawnDraft, bindTarget, call, checkpoint, exportModel: checkpoint, closeOwned, identity, playback, dispose, [disconnectRouter]: disconnect };
+  return { info: () => completed({ scopeHash }), catalog, listSlots, spawnDraft, bindTarget, call, checkpoint, exportModel: checkpoint, closeOwned, identity, motionContext, playback, dispose, [disconnectRouter]: disconnect };
 }
 
 // Called only through Native's dedicated, account-keyed features-host pipe.
@@ -978,9 +1047,13 @@ export const handleRhinoNativeMcp = createRhinoNativeMcpHandler();
 
 async function dispatchRhinoNativeMcp(sessions, create, request, context) {
   const { sessionKey, action } = request;
-  if (action === 'playback' && Object.keys(request).some(key =>
-    !['id', 'operation', 'conversationId', 'sessionKey', 'action', 'target', 'animate', 'record'].includes(key))) {
-    return failure('RHINO_MCP_INVALID_REQUEST', 'Only the bound document and playback flags are accepted.');
+  if (Object.hasOwn(request, 'motionPlan') && (action !== 'playback' || request.animate !== true || !request.motionPlan)) {
+    return failure('RHINO_MCP_INVALID_REQUEST', 'A motion plan requires animated playback.');
+  }
+  if ((action === 'playback' || action === 'motionContext') && Object.keys(request).some(key =>
+    !['id', 'operation', 'conversationId', 'sessionKey', 'action', 'target'].includes(key)
+      && (action !== 'playback' || !['animate', 'record', 'motionPlan'].includes(key)))) {
+    return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private playback fields.');
   }
   const resumeModel = Object.hasOwn(request, 'savedModelDraft');
   if (resumeModel && (action !== 'bindTarget' || !request.savedModelDraft || Object.hasOwn(request, 'savedEmptyDraft')
@@ -989,7 +1062,7 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
     || ((Object.hasOwn(request, 'repair') || Object.hasOwn(request, 'emptyRetry')) && action !== 'call')) {
     return failure('RHINO_MCP_INVALID_REPAIR', 'Native must resolve repair evidence for a single call.');
   }
-  if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'playback', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
+  if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'motionContext', 'playback', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
   const key = `${context.directory}\0${context.conversationKey}\0${sessionKey}`;
   let entry = sessions.get(key);
   const reply = value => boundRhinoNativeReply({ sessionKey, ...value });
@@ -1032,8 +1105,8 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
       : action === 'bindTarget' ? [request.target, context.signal, request.originSpawn,
         request.recoverEmptyDraft === true || request.savedEmptyDraft || resumeModel ? sessionKey : undefined,
         request.savedEmptyDraft, request.savedModelDraft]
-      : action === 'playback' ? [request.target, request.animate, request.record, context.signal]
-      : action === 'identity' ? [request.target, context.signal] : [context.signal];
+      : action === 'playback' ? [request.target, request.animate, request.record, context.signal, request.motionPlan]
+      : action === 'identity' || action === 'motionContext' ? [request.target, context.signal] : [context.signal];
     const work = api[action](...args);
     entry.active.add(work);
     try { return reply(await work); } finally { entry.active.delete(work); }

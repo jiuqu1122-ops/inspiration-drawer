@@ -338,6 +338,9 @@ mod host {
             .map_err(|_| String::from("Rhino 会话记录损坏")))
             .transpose()
     }
+    mod restore {
+        include!("rhino_draft_restore.rs");
+    }
     mod playback {
         include!("rhino_playback.rs");
     }
@@ -1752,17 +1755,22 @@ mod host {
             conversation.clone(),
             None,
         )?;
-        let key = hash(format!(
+        let base = hash(format!(
             "rhino-official-v1\0{account}\0{conversation}\0{workspace}"
         ));
-        let directory = crate::get_user_data_dir(&app)
+        let root = crate::get_user_data_dir(&app)
             .join("rhino-official")
             .join(&account)
-            .join(&key);
+            .join(&base);
+        let gate = scope_gate(&base)?;
+        let _gate = if action == "reviewState" || action == "inspect" {
+            gate.try_lock().map_err(|_| "Rhino 正在处理当前任务")?
+        } else {
+            gate.lock().await
+        };
+        let (mut directory, key) = restore::selected(&root, &base)?;
         if action == "reviewState" {
             require_keys(&request, &["action"])?;
-            let gate = scope_gate(&key)?;
-            let _gate = gate.try_lock().map_err(|_| "Rhino 正在处理当前任务")?;
             let (scope, mut facts) = read_directory(&directory, |scope, db| {
                 review::read(scope, db, &directory, &account, &conversation, &workspace, &key)
             })?.ok_or("找不到此对话的 Rhino 工作件")??;
@@ -1795,9 +1803,10 @@ mod host {
                 json!({"accountId":account,"mode":null,"target":null,"pending":null,"hasExistingRevision":false,"closed":false}),
             );
         }
-        let gate = scope_gate(&key)?;
-        let _gate = gate.lock().await;
         let mut store = Store::open(directory.clone())?;
+        if restore::selected(&root,&base)?.1 != key {
+            return Err("Rhino 工作件已在另一进程中更新，请重试。".into());
+        }
         let requested_mode = request["mode"].as_str().unwrap_or("draft");
         if !matches!(requested_mode, "draft" | "live") {
             return Err("未知的 Rhino 文档目标".into());
@@ -1834,7 +1843,7 @@ mod host {
             account_id: account.clone(),
             conversation_id: conversation.clone(),
             workspace_id: workspace.clone(),
-            session_key: key,
+            session_key: key.clone(),
             mode: requested_mode.into(),
             major,
             target: None,
@@ -1847,20 +1856,49 @@ mod host {
             || scope.account_id != account
             || scope.conversation_id != conversation
             || scope.workspace_id != workspace
+            || scope.session_key != key
         {
             return Err("Rhino 会话所有者不匹配".into());
         }
-        if action == "playback" {
-            require_keys(&request, &["action", "animate", "record"])?;
+        // Only a validated user turn may reopen a committed independent draft.
+        // Reviews, incidental tool calls and named live documents never launch.
+        let motion_plan=request.get("motionPlan");
+        if let Some(plan)=motion_plan {
+            if action!="playback" || request["animate"]!=true {return Err(playback::UNAVAILABLE.into());}
+            playback::checked_tracks(plan)?;
+        }
+        let continuing = match action {
+            "prepare" if request["useExistingWorkspace"] == true && requested_mode == "draft"
+                && request.get("documentName").is_none()
+                && (request.get("requestedMajor").is_none() || scope.major == major) => {
+                require_keys(&request, &["action","mode","requestedMajor","useExistingWorkspace"])?;
+                true
+            }
+            "playback" if request["animate"].is_boolean() && request["record"].is_boolean() => {
+                require_keys(&request, &["action","animate","record","motionPlan"])?;
+                true
+            }
+            "motionContext" => {
+                require_keys(&request,&["action"])?;
+                true
+            }
+            _ => false,
+        };
+        if continuing && scope.mode == "draft" && scope.pending.is_none() && scope.has_checkpoint
+            && !scope.closed && permission == HarnessPermission::Full && expected.as_deref() == Some(&account)
+            && scope.target.as_ref().is_some_and(restore::exited)
+        {
+            (directory,store,scope) = restore::recover(&app,&runtime,&root,&base,&directory,&mut store,&scope).await?;
+        }
+        if action == "playback" || action == "motionContext" {
+            require_keys(&request, &["action", "animate", "record", "motionPlan"])?;
             if permission != HarnessPermission::Full || expected.as_deref() != Some(&account)
-                || scope.closed || scope.session_key != hash(format!("rhino-official-v1\0{account}\0{conversation}\0{workspace}"))
+                || scope.closed
             {
                 return Err("请在原对话中确认完全权限及 Rhino 文档绑定。".into());
             }
             let target = scope.target.as_ref().ok_or(playback::UNAVAILABLE)?;
             target_valid(target, None, &scope.mode, scope.major)?;
-            let (Some(animate), Some(record)) = (request["animate"].as_bool(), request["record"].as_bool())
-                else { return Err(playback::UNAVAILABLE.into()); };
             // A terminal model write followed by a failed save can still be
             // displayed. Never resume an in-flight write or clear either lock.
             let lease = TargetLease::open(&app, target, &scope, &store, scope.pending.is_some())?;
@@ -1875,10 +1913,20 @@ mod host {
                     return Err(UNKNOWN.into());
                 }
             }
-            let reply = send(&app, &runtime, &scope, json!({
-                "action":"playback","target":target,"animate":animate,"record":record
-            })).await?;
-            let response = playback::result(&app, &scope, reply, animate, record).await?;
+            let mut dispatch=json!({"action":action,"target":target});
+            let mut response = if action=="motionContext" {
+                let reply=send(&app,&runtime,&scope,dispatch).await?;
+                playback::context(&scope,reply)?
+            } else {
+                let (Some(animate),Some(record))=(request["animate"].as_bool(),request["record"].as_bool())
+                    else {return Err(playback::UNAVAILABLE.into());};
+                dispatch["animate"]=json!(animate);
+                dispatch["record"]=json!(record);
+                if let Some(plan)=motion_plan {dispatch["motionPlan"]=plan.clone();}
+                let reply = send(&app, &runtime, &scope, dispatch).await?;
+                playback::result(&app, &scope, reply, animate, record,motion_plan).await?
+            };
+            if scope.session_key!=base {response["recoveredFromFile"]=json!(true);}
             if !crate::commands::license::cached_cloud_account_key_matches(&account) {
                 return Err("钱包账户已切换，已停止返回 Rhino 结果。".into());
             }

@@ -133,6 +133,27 @@ it('retains Save As after a local audio codec fails and does not launch a file o
   }));
 });
 
+it('keeps open and reveal actions when a native Rhino recording fails to play', async () => {
+  const video = { id: 'clip', name: 'Rhino-steps-1.mp4', format: 'mp4', mimeType: 'video/mp4', path: 'E:/media/Rhino-steps-1.mp4' };
+  const ui = card({ file: video, rhinoRecording: true });
+  const player = ui.render().find(node => node.type === 'video')!.props as { onError: () => void; controls?: boolean };
+  expect(player.controls).toBe(true);
+  player.onError();
+  expect(ui.render().some(node => node.type === 'video')).toBe(false);
+  expect(ui.feedback('status')).toContain('系统播放器');
+  expect(ui.feedback('status')).not.toContain('另存');
+  expect(invoke).not.toHaveBeenCalled();
+  const button = (title: string) => ui.render().find(node => node.type === 'button' &&
+    (node.props as { title?: string }).title === title)!.props as { onClick: () => void; disabled: boolean };
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  button('打开文件').onClick();
+  await vi.waitFor(() => expect(button('打开文件').disabled).toBe(false));
+  button('定位文件 · ' + video.path).onClick();
+  expect(invoke).toHaveBeenNthCalledWith(1, 'open_file', { path: video.path });
+  expect(invoke).toHaveBeenNthCalledWith(2, 'show_in_folder', { path: video.path });
+  expect(save).not.toHaveBeenCalled();
+});
+
 it.each(['Dockerfile','.gitkeep'])('saves %s without forcing an artificial suffix', async name => {
   const ui = card({file:{id:'plain',name,format:'',path:`E:/delivery/${name}`},conversationId:'owner'});
   vi.mocked(save).mockResolvedValueOnce(null);

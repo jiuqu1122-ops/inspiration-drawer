@@ -1,5 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import type { ChatMessage, ChatToolExecutor } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, getPublishedVideoFiles, parseChatToolResult, type ChatMessage, type ChatToolExecutor } from '../model/chatTypes';
+import { deliveredFiles } from './chatDeliveryLedger';
 import type { DshTestModelResult } from './testSupport/dshTestTransport';
 import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 // @ts-expect-error Node-only worker/stdio fixture outside the application's DOM tsconfig.
@@ -116,18 +117,23 @@ const last=()=>[...h.messages.values()].filter(message=>message.role==='assistan
 
 describe('Rhino conversation binding', () => {
   const workspaceId = '850182ee-efd2-4287-818f-326ff646a2f0', accountId = 'a'.repeat(64);
-  const setupBound = async (live: boolean, permission = 'full') => {
+  const scriptId = '0123456789abcdef0123456789abcdef';
+  const setupBound = async (live: boolean, permission = 'full', fault?: 'missing-video' | 'missing-frames' | 'missing-script') => {
     const invoke = h.invoke.getMockImplementation()!;
     const prepare = vi.fn(async () => { throw new Error('Unexpected new Rhino draft'); });
-    const runtime = setup(undefined, { productProfile:'chat', conversationScope:'desktop', rhinoCanvasId:'qa-box', prepareCanvasRhinoTurn:prepare });
+    const runtime = setup(undefined, {
+      productProfile:'chat', conversationScope:'desktop', getActiveCanvasId:() => 'default', rhinoCanvasId:'default',
+      prepareCanvasRhinoTurn:prepare, additionalTools:getRhinoTools, executeTool:withRhinoTools(executed, 'default'),
+    });
     const { id } = await runtime.newConversation();
-    localStorage.setItem('rhino-official-workspace-v1:' + id + ':qa-box', JSON.stringify({workspaceId,accountId,mode:'draft'}));
+    localStorage.setItem('rhino-official-workspace-v1:' + id + ':default', JSON.stringify({workspaceId,accountId,mode:'draft'}));
     const requests: Record<string, any>[] = [];
     h.invoke.mockImplementation(async (command, args) => {
       if (command === 'desktop_harness_permission') return permission;
       if (command !== 'desktop_rhino_official_mcp') return invoke(command,args);
       expect(args).toMatchObject({ conversationId:id, workspaceId, expectedAccountId:accountId });
       const req = args.request;
+      if (req.action === 'motionContext') return { objects:[] };
       requests.push(req);
       if (req.action === 'reviewState') return {
         mode:'draft', pending:true, checkpointUnconfirmed:true, beforeObjectCount:0, afterObjectCount:7, readbackObjectCount:7,
@@ -135,9 +141,17 @@ describe('Rhino conversation binding', () => {
       };
       if (req.action === 'playback') {
         expect(Object.keys(req).sort()).toEqual(['action', 'animate', 'record']);
-        return { objectCount: 2, stageCount: 2, animated: req.animate, frames: req.animate ? 61 : 2,
+        const base = req.animate ? 'Rhino-motion' : 'Rhino-steps';
+        const video = {
+          source:'local-render', nativeRhino:true,
+          media:[{ type:'video', name:base + '-123.mp4', path:'D:/results/' + base + '-123.mp4' }],
+          files:fault === 'missing-script' ? [] : [{ id:scriptId, name:base + '.py', path:'D:/results/' + scriptId + '.py',
+            format:'py', mimeType:'text/x-python', size:23456 }],
+        };
+        const frames = req.animate ? 61 : req.record && fault !== 'missing-frames' ? 12 : 2;
+        return { objectCount: 2, stageCount: 2, animated: req.animate, frames,
           restored: true, geometryUnchanged: true, checkpointUnconfirmed: true,
-          ...(req.record && { video: { source:'local-render', media:[{ type:'video', name:'native.mp4', path:'D:/results/native.mp4' }] } }) };
+          ...(req.record && fault !== 'missing-video' && { video }) };
       }
       throw new Error('Unexpected Rhino request');
     });
@@ -158,20 +172,91 @@ describe('Rhino conversation binding', () => {
     expect(prepare).not.toHaveBeenCalled();
     expect(h.requests).toHaveLength(0);
   });
-  it.each([['你帮我在犀牛里回放一下建模过程','replay'],['让我看看刚才那个盖子是怎么开合的','animate'], ['晃给我瞅一眼','animate'], ['能播放一下开开合情况吗','animate'], ['A clip of that please','record-motion'], ['留一段能发给客户的','record-steps']])(
-    'plays the existing document from chat without rerunning a build: %s',async(text,intent)=>{
+  it.each([
+    ['你帮我在犀牛里回放一下建模过程', 'replay', false],
+    ['让我看看刚才那个盖子是怎么开合的', 'animate', true],
+    ['晃给我瞅一眼', 'animate', true],
+    ['能播放一下开开合情况吗', 'animate', true],
+    ['A clip of that please', 'record-motion', true],
+    ['留一段能发给客户的', 'record-steps', false],
+  ] as const)('retains one playable native MP4 and a separate Python attachment without rerunning a build: %s',
+    async (text, intent, animate) => {
       h.intent=intent;
       const {runtime,requests,prepare}=await setupBound(true);
       await runtime.sendMessage(text);
-      expect(last().content).toContain('已恢复视图');
-      if (intent==='animate') expect(last().content).toContain('打开和合上');
-      expect(requests).toEqual([{action:'playback',animate:intent==='animate'||intent==='record-motion',record:intent.startsWith('record-')}]);
-      expect(last().content).toContain('草稿保存仍未确认');
-      if (intent.startsWith('record-')) expect(last().toolCalls[0]).toMatchObject({toolName:'local_video',status:'completed',resultJson:expect.stringContaining('native.mp4')});
-      else expect(last().toolCalls).toEqual([]);
+      const answer = last();
+      expect(requests).toEqual([{ action:'playback', animate, record:true }]);
+      expect(answer.status).toBe('completed');
+      expect(answer.content).toContain('已恢复视图');
+      expect(answer.content).toContain('.py');
+      if (animate) expect(answer.content).toContain('打开和合上');
+      expect(answer.content).toContain('草稿保存仍未确认');
+      expect(answer.toolCalls).toHaveLength(1);
+      const [video] = answer.toolCalls;
+      expect(video).toMatchObject({ messageId:answer.id, toolName:'local_video', status:'completed' });
+      expect(h.invoke).toHaveBeenCalledWith('chat_upsert_tool_call', { call:video });
+      expect(parseChatToolResult(video.resultJson)).toMatchObject({ source:'local-render', nativeRhino:true });
+      const name = animate ? 'Rhino-motion-123.mp4' : 'Rhino-steps-123.mp4';
+      const path = 'D:/results/' + name;
+      expect(getPublishedVideoFiles(video)).toEqual([{ format:'mp4', name, path }]);
+      expect(answer.toolCalls.flatMap(getGeneratedMediaFromToolCall)).toMatchObject([
+        { type:'video', name, path },
+      ]);
+      expect(deliveredFiles(answer.toolCalls)).toMatchObject([
+        { id:scriptId, format:'py', name:animate ? 'Rhino-motion.py' : 'Rhino-steps.py',
+          path:'D:/results/' + scriptId + '.py', mimeType:'text/x-python', size:23456 },
+      ]);
+      expect(h.requests).toHaveLength(0);
       expect(prepare).not.toHaveBeenCalled();
       expect(executed).not.toHaveBeenCalled();
     });
+  it('preserves the verified MP4 when the optional Python attachment was not exported', async () => {
+    const {runtime, requests} = await setupBound(true, 'full', 'missing-script');
+    h.intent = 'animate';
+    await runtime.sendMessage('能给我看下实际动作吗');
+    expect(requests).toEqual([{ action:'playback', animate:true, record:true }]);
+    const answer = last();
+    expect(answer.status).toBe('completed');
+    expect(answer.content).toContain('未能导出交互脚本');
+    expect(deliveredFiles(answer.toolCalls)).toEqual([]);
+    expect(answer.toolCalls.flatMap(getPublishedVideoFiles)).toEqual([
+      { format:'mp4', name:'Rhino-motion-123.mp4', path:'D:/results/Rhino-motion-123.mp4' },
+    ]);
+    expect(h.requests).toHaveLength(0);
+    expect(executed).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['只在犀牛窗口分步演示，不要录制', 'viewport-steps', false],
+    ['就在原窗口给我开合一下，不用做视频', 'viewport-motion', true],
+  ] as const)('keeps playback in Rhino only when explicitly requested: %s',
+    async (text, intent, animate) => {
+      h.intent=intent;
+      const {runtime,requests,prepare}=await setupBound(true);
+      await runtime.sendMessage(text);
+      expect(requests).toEqual([{ action:'playback', animate, record:false }]);
+      expect(last().status).toBe('completed');
+      expect(last().content).toContain('已恢复视图');
+      expect(last().toolCalls).toEqual([]);
+      expect(h.invoke.mock.calls.some(([cmd]) => cmd === 'chat_upsert_tool_call')).toBe(false);
+      expect(h.requests).toHaveLength(0);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(executed).not.toHaveBeenCalled();
+    });
+  it.each([
+    ['missing-video', 'animate', '让它动一下我看看'],
+    ['missing-frames', 'replay', '看看组装的过程'],
+  ] as const)('does not claim success or run a substitute renderer after %s', async (fault, intent, text) => {
+    const {runtime, requests, prepare} = await setupBound(true, 'full', fault);
+    h.intent = intent;
+    await runtime.sendMessage(text);
+    expect(requests).toEqual([{ action:'playback', animate:intent === 'animate', record:true }]);
+    expect(last().status).toBe('error');
+    expect(last().content).toContain('RHINO_PLAYBACK_UNVERIFIED');
+    expect(last().toolCalls).toEqual([]);
+    expect(h.requests).toHaveLength(0);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(executed).not.toHaveBeenCalled();
+  });
   it.each(['edit', 'resume', 'inspect', 'save', 'accept'])('obeys a semantic %s decision on an elliptical turn', async route => {
     const {runtime,requests,prepare}=await setupBound(true);
     h.intent=route;
@@ -196,16 +281,18 @@ describe('Rhino conversation binding', () => {
     expect(requests).toEqual([]);
     expect(executed).not.toHaveBeenCalled();
   });
-  it('requires permission for the local animation but not a read-only review',async()=>{
-    const {runtime,requests}=await setupBound(true,'read_only');
-    h.intent='replay';
-    await runtime.sendMessage('帮我在犀牛里回放建模过程');
-    expect(requests).toHaveLength(0);
-    expect(last().content).toContain('完全权限');
-    h.intent='review';
-    await runtime.sendMessage('原文档到底有多少个对象');
-    expect(requests).toEqual([{action:'reviewState'}]);
-  });
+  it.each(['replay', 'animate', 'record-motion', 'record-steps', 'viewport-motion', 'viewport-steps'])(
+    'requires permission for %s but not a read-only review', async intent => {
+      const {runtime,requests}=await setupBound(true,'read_only');
+      h.intent=intent;
+      await runtime.sendMessage('帮我在犀牛里回放建模过程');
+      expect(requests).toHaveLength(0);
+      expect(last().content).toContain('完全权限');
+      expect(last().toolCalls).toEqual([]);
+      h.intent='review';
+      await runtime.sendMessage('原文档到底有多少个对象');
+      expect(requests).toEqual([{action:'reviewState'}]);
+    });
 });
 
 describe('desktop semantic admission on a fresh Rhino conversation', () => {

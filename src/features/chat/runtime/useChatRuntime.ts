@@ -79,6 +79,7 @@ import {
 createChatId,
 createDshRequestId,
 parseChatToolResult,
+getPublishedVideoFiles,
 getGeneratedFilesFromToolCall,
 getGeneratedMediaFromToolCall,
 type ChatAttachment,
@@ -4849,7 +4850,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const acceptedCurrentResult = imageAttachments(userMessage).length === 0
       && (desktopRoute ? desktopRoute === 'accept' : acceptsCurrentRhinoResult(userMessage.content));
     const savedFileRequest = desktopRoute ? desktopRoute === 'save' || acceptedCurrentResult : requestsSavedRhinoFile(userMessage.content) || acceptedCurrentResult;
-    const rhinoFollowUp = desktopRoute ? ['resume','edit','review','inspect','save','accept','animate','replay','record-steps','record-motion'].includes(desktopRoute)
+    const playback = desktopRoute && ['animate','replay','record-steps','record-motion','viewport-steps','viewport-motion'].includes(desktopRoute);
+    const rhinoFollowUp = desktopRoute ? playback || ['resume','edit','review','inspect','save','accept'].includes(desktopRoute)
       : resumesRhinoTask(userMessage.content) || requestsRhinoRefinement(userMessage.content) || savedFileRequest;
     const diagnosticFollowUp = isRhinoDiagnosticFollowUp(userMessage.content);
     if (existingMessages.length === 0 || diagnosticFollowUp || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
@@ -5132,9 +5134,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         updateConversationBusy(conversationId, false);
         return true;
       }
-      if (intent && ['review', 'replay', 'animate', 'record-steps', 'record-motion'].includes(intent)) {
+      if (intent && (intent === 'review' || playback)) {
         const review = intent === 'review';
-        const record = intent === 'record-motion' || intent === 'record-steps';
+        const record = !review && intent !== 'viewport-motion' && intent !== 'viewport-steps';
         const signal = preparation.signal;
         signal.throwIfAborted();
         patchThinkingStep(assistantMessage.id, 'rhino-document', {
@@ -5153,13 +5155,24 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (await resolveWorkspacePermission(conversationId, false) !== 'full')
             await requireFullPermission('在 Rhino 视口演示需要运行内置脚本。');
           const { playRhinoProcess } = await import('../../rhino/rhinoProcessReplay');
+          const animate = intent === 'animate' || intent === 'record-motion' || intent === 'viewport-motion';
           const result = await playRhinoProcess({ conversationId, canvasId: canvas, messageId: assistantMessage.id,
-            signal, animate: intent === 'animate' || intent === 'record-motion', record });
+            signal, animate, record, motion: animate ? {
+              request: userMessage.content, history: contextHistory,
+              model: resolveValidAgentModel({ savedModel: requestModel, availableModels: optionsRef.current.modelOptions, usageContext: 'chat' }).requestedModel,
+              onSettled: () => optionsRef.current.onWalletSettlementComplete?.(),
+            } : undefined });
           content = result.content;
           call = result.call;
-          if (call) await upsertChatToolCall(call);
+          if (call) {
+            try { await upsertChatToolCall(call); }
+            catch {
+              const file = getPublishedVideoFiles(call)[0];
+              content += '\n\n视频已保存，但写入对话记录失败。文件位置为 ' + file.path;
+            }
+          }
         }
-        signal.throwIfAborted();
+        if (!call) signal.throwIfAborted();
         patchMessage(assistantMessage.id, message => finalizeChatMessageState({ ...message, content,
           toolCalls: call ? [...message.toolCalls, call] : message.toolCalls }, 'completed'), true);
         updateConversationBusy(conversationId, false);
