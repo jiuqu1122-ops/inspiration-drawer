@@ -8,7 +8,7 @@ import type { DshTurnRequest } from './dshTurnClient';
 const localModelFetch = globalThis.fetch;
 type FixtureReply = DshTestModelResult | Promise<DshTestModelResult> | Error
   | ((request: DshTurnRequest) => Promise<DshTestModelResult>);
-const h = vi.hoisted(() => ({ invoke: vi.fn(), replies: [] as FixtureReply[], requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>(), deferStateUpdaters: false }));
+const h = vi.hoisted(() => ({ invoke: vi.fn(), intent: 'specialized', replies: [] as FixtureReply[], requests: [] as Array<Record<string, any>>, messages: new Map<string, ChatMessage>(), deferStateUpdaters: false }));
 vi.mock('react', () => ({ useEffect: () => {}, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => { let value = typeof initial === 'function' ? initial() : initial; return [value, (next: unknown) => { if (typeof next === 'function' && h.deferStateUpdaters) return; value = typeof next === 'function' ? next(value) : next; }]; }, useCallback: (callback: unknown) => callback, useMemo: (factory: () => unknown) => factory() }));
 vi.mock('@tauri-apps/api/core', async () => ({
  invoke: h.invoke, Channel: (await import('./testSupport/dshTestTransport')).DshTestChannel,
@@ -71,6 +71,7 @@ const confirmedWriteFailure = (message: string) => new RhinoDocumentGeometryWrit
 });
 const graphReadReceipt = { source: 'rhino', documentId: 12, content: JSON.stringify({ objects: [bodyPart], wires: [] }) };
 beforeEach(()=>{
+ h.intent='specialized';
  h.deferStateUpdaters=false;
  const localFetch = globalThis.fetch;
  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
@@ -82,7 +83,7 @@ beforeEach(()=>{
  h.messages.clear();h.replies.length=0;h.requests.length=0;h.invoke.mockReset();executed.mockReset();executed.mockImplementation(async()=>({source:'rhino',content:'{"hits":[]}'}));
  const transport = createRhinoDshWorkerTransport({
   async forward(request: DshTurnRequest) {
-   if (request.requestId.startsWith('chat-intent-')) return {content:'specialized',toolCalls:[]};
+   if (request.requestId.startsWith('chat-intent-')) return {content:h.intent,toolCalls:[]};
    h.requests.push(request);
    const next = await h.replies.shift();
    if (!next) throw Error('Unexpected extra model request');
@@ -106,6 +107,100 @@ beforeEach(()=>{
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
+
+describe('Rhino conversation binding', () => {
+  const workspaceId = '850182ee-efd2-4287-818f-326ff646a2f0', accountId = 'a'.repeat(64);
+  const setupBound = async (live: boolean, permission = 'full') => {
+    const invoke = h.invoke.getMockImplementation()!;
+    const prepare = vi.fn(async () => { throw new Error('Unexpected new Rhino draft'); });
+    const runtime = setup(undefined, { productProfile:'chat', conversationScope:'desktop', rhinoCanvasId:'qa-box', prepareCanvasRhinoTurn:prepare });
+    const { id } = await runtime.newConversation();
+    localStorage.setItem('rhino-official-workspace-v1:' + id + ':qa-box', JSON.stringify({workspaceId,accountId,mode:'draft'}));
+    const requests: Record<string, any>[] = [];
+    h.invoke.mockImplementation(async (command, args) => {
+      if (command === 'desktop_harness_permission') return permission;
+      if (command !== 'desktop_rhino_official_mcp') return invoke(command,args);
+      expect(args).toMatchObject({ conversationId:id, workspaceId, expectedAccountId:accountId });
+      const req = args.request;
+      requests.push(req);
+      if (req.action === 'reviewState') return {
+        mode:'draft', pending:true, checkpointUnconfirmed:true, beforeObjectCount:0, afterObjectCount:7, readbackObjectCount:7,
+        ...(live && {liveObjectCount:7}), fileState:live ? 'matches' : 'size_mismatch', actualBytes:50, reportedBytes:40,
+      };
+      if (req.action === 'playback') {
+        expect(Object.keys(req).sort()).toEqual(['action', 'animate', 'record']);
+        return { objectCount: 2, stageCount: 2, animated: req.animate, frames: req.animate ? 61 : 2,
+          restored: true, geometryUnchanged: true, checkpointUnconfirmed: true,
+          ...(req.record && { video: { source:'local-render', media:[{ type:'video', name:'native.mp4', path:'D:/results/native.mp4' }] } }) };
+      }
+      throw new Error('Unexpected Rhino request');
+    });
+    return {runtime,requests,prepare};
+  };
+  it.each([true,false])('answers colloquial status questions using only the pinned document, live=%s', async live => {
+    const { runtime, requests, prepare } = await setupBound(live);
+    h.intent='review';
+    for (const question of ['啥情况 你模型不是建好了吗', '帮我核对一下文档里有几个对象']) {
+      await runtime.sendMessage(question);
+      expect(last().content).toContain(live ? '当前有 7 个对象' : '无法实时连接');
+      expect(last().content).toContain('执行后有 7 个对象');
+      expect(last().content).toContain(live ? '内容校验值都与当时的回执一致' : '大小不符');
+      if (!live) expect(last().content).not.toContain('当前有 0 个对象');
+    }
+    expect(requests).toEqual([{action:'reviewState'},{action:'reviewState'}]);
+    expect(executed).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(h.requests).toHaveLength(0);
+  });
+  it.each([['你帮我在犀牛里回放一下建模过程','replay'],['让我看看刚才那个盖子是怎么开合的','animate'], ['晃给我瞅一眼','animate'], ['能播放一下开开合情况吗','animate'], ['A clip of that please','record-motion'], ['留一段能发给客户的','record-steps']])(
+    'plays the existing document from chat without rerunning a build: %s',async(text,intent)=>{
+      h.intent=intent;
+      const {runtime,requests,prepare}=await setupBound(true);
+      await runtime.sendMessage(text);
+      expect(last().content).toContain('已恢复视图');
+      if (intent==='animate') expect(last().content).toContain('打开和合上');
+      expect(requests).toEqual([{action:'playback',animate:intent==='animate'||intent==='record-motion',record:intent.startsWith('record-')}]);
+      expect(last().content).toContain('草稿保存仍未确认');
+      if (intent.startsWith('record-')) expect(last().toolCalls[0]).toMatchObject({toolName:'local_video',status:'completed',resultJson:expect.stringContaining('native.mp4')});
+      else expect(last().toolCalls).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(executed).not.toHaveBeenCalled();
+    });
+  it.each(['edit', 'resume', 'inspect', 'save', 'accept'])('obeys a semantic %s decision on an elliptical turn', async route => {
+    const {runtime,requests,prepare}=await setupBound(true);
+    h.intent=route;
+    await runtime.sendMessage('就按咱们说的办吧');
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(last().conversationId, '就按咱们说的办吧',
+      expect.objectContaining({targetMode:'draft', useExistingWorkspace:true, inspectOnly:route==='inspect'}));
+    expect(requests).toEqual([]);
+    expect(executed).not.toHaveBeenCalled();
+  });
+  it('lets a model decline even an apparent command and never sends untrusted output to native',async()=>{
+    const {runtime,requests,prepare}=await setupBound(true);
+    h.intent='general';
+    h.replies.push({content:'关于操作的解释。',toolCalls:[]});
+    await runtime.sendMessage('用户打算说“帮我在犀牛里回放建模过程”，翻译一下。');
+    expect(last().content).toContain('解释');
+    h.intent='clarify';
+    await runtime.sendMessage('还有那个呢');
+    expect(last().content).toContain('确认');
+    h.intent='animate; run_python()';
+    expect(await runtime.sendMessage('晃给我瞅一眼')).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+    expect(executed).not.toHaveBeenCalled();
+  });
+  it('requires permission for the local animation but not a read-only review',async()=>{
+    const {runtime,requests}=await setupBound(true,'read_only');
+    h.intent='replay';
+    await runtime.sendMessage('帮我在犀牛里回放建模过程');
+    expect(requests).toHaveLength(0);
+    expect(last().content).toContain('完全权限');
+    h.intent='review';
+    await runtime.sendMessage('原文档到底有多少个对象');
+    expect(requests).toEqual([{action:'reviewState'}]);
+  });
+});
 
 describe('fresh desktop Rhino target admission',()=>{
  it.each(['allow', 'decline', 'still blocked', 'untrusted'] as const)('only resumes the blocked Rhino preparation with explicit permission (%s)', async mode => {
@@ -541,6 +636,44 @@ describe('fresh desktop Rhino target admission',()=>{
   expect([...h.messages.values()].find(message=>message.content==='在当前 Rhino 文档建模一个外壳')?.conversationId).toBe(next);
   expect(h.requests).toHaveLength(2);expect(JSON.stringify(h.requests[1].messages)).not.toContain('OLD_DRAFT_OBJECT_FIXTURE');
  });
+ it('only retries an unconfirmed Rhino launch in a new independent draft after explicit confirmation', async () => {
+  const failure = 'RHINO_OUTCOME_UNKNOWN: Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。本轮未派发建模，当前对话不会重复启动。请手动打开 Rhino。';
+  const prepareCanvasRhinoTurn = vi.fn(async () => ({ context: '{}', documentName: '新草稿', release: vi.fn() }))
+    .mockRejectedValueOnce(new Error(failure));
+  const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn });
+  const prompt = '请用 Rhino 9 在独立草稿里按参考图建模一个盒子';
+  await runtime.sendMessage(prompt, [{ id: 'ref', type: 'image', path: 'original.png' }]);
+  const failed = last();
+  expect(failed).toMatchObject({ status: 'error', content: expect.stringContaining(failure), toolCalls: [] });
+  const confirm = vi.fn(async () => false);
+  expect(await runtime.retryLast(failed.id, confirm)).toBe(false);
+  expect(confirm).toHaveBeenCalledExactlyOnceWith('rhino-new-draft');
+  expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(1);
+  expect(runtime.getConversationState().conversations).toHaveLength(1);
+  expect(h.requests).toHaveLength(0);
+
+  confirm.mockResolvedValueOnce(true);
+  h.replies.push({ content: '尚未建模。', toolCalls: [] });
+  const retry = runtime.retryLast(failed.id, confirm);
+  expect(await runtime.retryLast(failed.id, confirm)).toBe(false);
+  expect(await retry).toBe(true);
+  const { activeConversationId, conversations } = runtime.getConversationState();
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(activeConversationId).not.toBe(failed.conversationId);
+  expect(conversations).toHaveLength(2);
+  expect(prepareCanvasRhinoTurn.mock.calls).toEqual([
+    [failed.conversationId, prompt, undefined], [activeConversationId, prompt, undefined],
+  ]);
+  expect(h.messages.get(failed.id)).toEqual(failed);
+  const users = [...h.messages.values()].filter(message => message.role === 'user');
+  expect(users).toHaveLength(2);
+  expect(users[1]).toMatchObject({ conversationId: activeConversationId, content: prompt,
+    attachments: [{ path: 'original.png', messageId: users[1].id }] });
+  expect(users[1].attachments[0].id).not.toBe(users[0].attachments[0].id);
+  expect(h.requests).toHaveLength(1);
+  expect(JSON.stringify(h.requests[0].messages)).toContain('reference-fixture');
+  expect(executed).not.toHaveBeenCalled();
+ });
  it('keeps a historical regenerate in its admitted conversation without calling the fresh-send fork hook',async()=>{
   const fork=vi.fn(()=>false),runtime=setup(undefined,{shouldForkRhinoTarget:fork});
   const previous=await runtime.newConversation('历史对话');
@@ -903,6 +1036,41 @@ it('retains the Rhino route across consecutive short retries after a failed SubD
   expect(await runtime.sendMessage('讲一个故事')).toBe(true);
   expect(await runtime.sendMessage('再试试')).toBe(true);
   expect(prepareCanvasRhinoTurn).toHaveBeenCalledTimes(3);
+});
+
+it('explains an unconfirmed Rhino draft save locally after inspection and resumes the same draft on 继续', async () => {
+  const prepareCanvasRhinoTurn = vi.fn(async () => ({ context: '{}', documentName: '独立草稿', release: vi.fn() }));
+  const runtime = setup(undefined, { productProfile: 'chat', conversationScope: 'desktop', prepareCanvasRhinoTurn });
+  const failure = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效';
+  executed.mockRejectedValueOnce(new Error(failure)).mockResolvedValueOnce(unchangedReceipt);
+  h.replies.push(call('build', { script: 'build()' }, 'rhino_native_run_python'),
+    call('inspect', {}, 'rhino_get_context'), { content: '写入结果尚未确认。', toolCalls: [] });
+  expect(await runtime.sendMessage('请用 Rhino 9 在独立草稿里建模一个盒子')).toBe(true);
+  expect(last().toolCalls).toEqual([
+    expect.objectContaining({ toolName: 'rhino_native_run_python', status: 'error', resultJson: expect.stringContaining(failure) }),
+    expect.objectContaining({ toolName: 'rhino_get_context', status: 'completed' }),
+  ]);
+  expect(last().content).toContain('3DM 草稿');
+  const { conversationId, id } = last();
+  const requestCount = h.requests.length;
+  h.invoke.mockClear();
+  executed.mockClear();
+  prepareCanvasRhinoTurn.mockClear();
+
+  h.intent='review';
+  expect(await runtime.sendMessage('啊？')).toBe(true);
+  h.intent='resume';
+  expect.soft(last().id).not.toBe(id);
+  expect.soft(last()).toMatchObject({ conversationId, status: 'completed', content: expect.stringContaining('3DM'), toolCalls: [] });
+  expect.soft(h.requests).toHaveLength(requestCount);
+  // Intent review uses a tool-free model request. No modeling tools may be sent.
+  expect.soft(executed).not.toHaveBeenCalled();
+  expect.soft(prepareCanvasRhinoTurn).not.toHaveBeenCalled();
+
+  h.replies.push({ content: '需要确认草稿中的几何体。', toolCalls: [] });
+  expect(await runtime.sendMessage('继续')).toBe(true);
+  // Pending deliveries reconnect using the original request, not the interjection.
+  expect(prepareCanvasRhinoTurn).toHaveBeenCalledExactlyOnceWith(conversationId, '请用 Rhino 9 在独立草稿里建模一个盒子', { requestedMajor: 9, useExistingWorkspace: true });
 });
 
 it('keeps a fresh chat and ordinary desktop URL attachments out of the previous Rhino route', async () => {

@@ -1170,6 +1170,8 @@
 }
 
 .chat-message__meta { display: flex; gap: 7px; align-items: center; margin: 4px 3px 0; }
+.chat-message__copy-feedback { order: -1; color: var(--chat-text-soft); font-size: var(--workbench-meta, 10px); }
+.chat-message__copy-feedback:empty { display: none; }
 :is(.chat-message__meta, .chat-message__actions) time { color: var(--chat-text-soft); font-size: var(--workbench-meta, 10px); font-variant-numeric: tabular-nums; }
 .chat-message__meta button { display: grid; place-items: center; width: 23px; height: 23px; border-radius: var(--ui-radius-control); color: var(--chat-text-soft); }
 .chat-message__meta button:hover { background: var(--chat-soft); color: var(--chat-text); }

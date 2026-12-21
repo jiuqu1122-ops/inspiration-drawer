@@ -11,6 +11,10 @@ const batch = (...parts: unknown[]) => ({ operation: 'batch', parts });
 const profile = [[10, 0, 0], [0, 6, 0], [-10, 0, 0], [0, -6, 0]];
 const top = profile.map(([x, y]) => [x, y, 12]);
 const rounded = (z: number) => ({ width: 20, depth: 10, radius: 2, center: [0, 0, z] });
+function scriptSteps(script: string) {
+  const literal = script.match(/_drawer_build\(__rhino_doc__, json\.loads\((.+)\)\)\s*$/)?.[1];
+  return JSON.parse(JSON.parse(literal!));
+}
 
 describe('structured Rhino build plan', () => {
   it('reports independent parameter problems together and never compiles a partially valid batch', () => {
@@ -40,8 +44,40 @@ describe('structured Rhino build plan', () => {
     expect(script).toContain('import Rhino.Geometry as rg');
     expect(script).toContain('rg.Surface.CreateExtrusion(');
     expect(script).not.toMatch(/ActiveDoc|Brep\.CreateFromExtrusion|\b(?:exec|eval)\(/);
-    const literal = script.match(/_drawer_build\(__rhino_doc__, json\.loads\((.+)\)\)\s*$/)?.[1];
-    expect(JSON.parse(JSON.parse(literal!))).toEqual(input.parts);
+    expect(scriptSteps(script)).toEqual(input.parts);
+  });
+
+  it('passes safe layer hierarchies as flat labels in the JSON plan without changing part references', () => {
+    const outside = { ...box, layer: '盒体/外壳' }, bottom = { ...cut, layer: '盒体::底部' };
+    const script = buildStructuredRhinoScript(batch(outside, hole, bottom));
+    expect(inspectRhinoScript('rhino_native_run_python', script)).toEqual([]);
+    expect(scriptSteps(script)).toEqual([{ ...box, layer: '盒体·外壳' }, hole, { ...cut, layer: '盒体·底部' }]);
+    expect(outside.layer).toBe('盒体/外壳');
+    expect(scriptSteps(buildStructuredRhinoScript({ ...box, layer: '展示 :: 盒体 / 左侧(1) :: 外壳' })))
+      .toEqual([{ ...box, layer: '展示·盒体·左侧(1)·外壳' }]);
+    expect(scriptSteps(buildStructuredRhinoScript(batch(outside, { ...hole, layer: '盒体::外壳' }))))
+      .toEqual([{ ...box, layer: '盒体·外壳' }, { ...hole, layer: '盒体·外壳' }]);
+  });
+
+  it('refuses ambiguous flat labels in either order before dispatch', () => {
+    const nested = { ...box, layer: 'Body/Shell' }, flat = { ...hole, layer: 'body·shell' };
+    for (const input of [batch(nested, flat), batch(flat, nested),
+      batch({ ...box, layer: 'A·B/C' }, { ...hole, layer: 'A/B·C' })]) {
+      expect(() => buildStructuredRhinoScript(input)).toThrow(/parts\.1\.layer.*冲突/);
+    }
+  });
+
+  it('limits separators to layers and rejects paths, empty segments, controls, code and excessive nesting', () => {
+    for (const layer of ['A/', '/A', '::A', 'A::', 'A//B', 'A:: ::B', 'A/./B', 'A/../B', 'A/  /B',
+      'C:/work', 'D:\\folder', 'https://example', 'A\\B', 'A:B', 'A/\nB', 'A/B\n', '\tA/B', 'A/"); print(1); #',
+      'A/B/C/D/E', 'A/' + 'B'.repeat(99)]) {
+      expect(() => buildStructuredRhinoScript(batch(box, { ...hole, layer })), layer).toThrow(/parts\.1\.layer/);
+    }
+    for (const name of ['盒体/外壳', '盒体::外壳']) {
+      expect(() => buildStructuredRhinoScript({ ...box, name })).toThrow(/参数错误 name/);
+      expect(() => buildStructuredRhinoScript(batch(box, hole, { ...cut, ids: [name, '刀具'] })))
+        .toThrow(/parts\.2\.ids\.0/);
+    }
   });
 
   it('accepts planar profiles, smooth or ruled lofts and revolution', () => {

@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **10.1.20**
+当前构建版本 **10.1.21**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.20/Inspiration.Drawer_10.1.20_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.20)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.21/Inspiration.Drawer_10.1.21_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.21)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 10.1.21 更新
+
+桌面聊天会结合前文理解建模和追问，优先核对原对话的 Rhino 文档。支持在原生视口演示装配过程、铰链开合，按需录制 MP4。改进草稿校验、复制反馈和失败重试。[查看 10.1.21 更新说明](docs/releases/10.1.21.md)
 
 ## 10.1.20 更新
 

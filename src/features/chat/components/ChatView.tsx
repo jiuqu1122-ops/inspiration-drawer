@@ -865,7 +865,10 @@ export const ChatView = memo(function ChatView({
     void runtime.loadOlderMessages();
   }, [runtime.loadOlderMessages]);
   const retryLastMessage = useCallback((messageId: string, canvasImageId?: string) => {
-    void runtime.retryLast(messageId, reason => confirm(
+    void runtime.retryLast(messageId, reason => reason === 'rhino-new-draft' ? confirm(
+      '上次启动后，无法确认 Rhino 窗口和空白文档，建模还没开始。重试会将原需求和附件带到新对话，另开 Rhino 窗口创建独立草稿。原对话和原窗口保持不变。',
+      { title: '在新对话中重试建模？', okLabel: '新建对话并重试', cancelLabel: '取消', kind: 'warning' },
+    ) : confirm(
       reason === 'upstream'
         ? '上一轮结果尚未确认。重新生成会发起新请求，可能再次消耗积分。是否继续？'
         : '上一轮包含工具操作。重新生成可能再次执行操作或消耗积分。是否继续？',

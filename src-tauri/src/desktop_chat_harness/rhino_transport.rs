@@ -29,6 +29,7 @@ pub(crate) async fn trusted_rhino_feature_request(
     let id = format!("rhino-{}", SEQUENCE.fetch_add(1, Ordering::Relaxed));
     request["id"] = json!(&id);
     let (sender, reply) = oneshot::channel();
+    let identity_probe = matches!(request["action"].as_str(), Some("identity" | "playback"));
     let (requests, input) = {
         let mut hosts = state.harness_rhino_features.lock().await;
         let needs_start = match hosts.get_mut(account) {
@@ -36,6 +37,11 @@ pub(crate) async fn trusted_rhino_feature_request(
             None => true,
         };
         if needs_start {
+            // A review may inspect only an existing router session. Starting a
+            // fresh worker cannot recover its in-memory document binding.
+            if identity_probe {
+                return Err("原 Rhino 会话不在线".into());
+            }
             if !hosts.contains_key(account) && hosts.len() >= 8 {
                 return Err("保留的 Rhino 账户运行组件已达上限，请保存工作件并关闭旧会话后重启应用；本次操作未发送".into());
             }
@@ -62,7 +68,8 @@ pub(crate) async fn trusted_rhino_feature_request(
         if let Ok(mut entries) = requests.lock() { entries.remove(&id); }
         return Err(error);
     }
-    let response = capability_transport::wait_reply(reply, cancelled, budget, Duration::from_secs(10), || async {
+    let drain = Duration::from_secs(if identity_probe { 1 } else { 10 });
+    let response = capability_transport::wait_reply(reply, cancelled, budget, drain, || async {
         let _ = capability_transport::write_frame(input, cancel, Duration::from_secs(2)).await;
     }).await;
     if let Ok(mut entries) = requests.lock() { entries.remove(&id); }

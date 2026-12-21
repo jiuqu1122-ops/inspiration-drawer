@@ -309,6 +309,12 @@ mod host {
         }
     }
     fn inspect_directory(directory: &Path) -> Result<Option<Scope>, String> {
+        read_directory(directory, |scope, _| scope)
+    }
+    fn read_directory<T>(
+        directory: &Path,
+        read: impl FnOnce(Scope, &Connection) -> T,
+    ) -> Result<Option<T>, String> {
         let path = directory.join("rhino-official.sqlite3");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -328,8 +334,15 @@ mod host {
             .query_row("SELECT value FROM scope WHERE id=1", [], |row| row.get(0))
             .optional()
             .map_err(|e| e.to_string())?;
-        text.map(|text| serde_json::from_str(&text).map_err(|_| "Rhino 会话记录损坏".into()))
+        text.map(|text| serde_json::from_str(&text).map(|scope| read(scope, &db))
+            .map_err(|_| String::from("Rhino 会话记录损坏")))
             .transpose()
+    }
+    mod playback {
+        include!("rhino_playback.rs");
+    }
+    mod review {
+        include!("rhino_draft_review.rs");
     }
     // The official listener is process-scoped. Session locks alone cannot stop
     // two conversations/accounts from interleaving calls into the same process.
@@ -616,6 +629,7 @@ mod host {
         // surrounding identity, geometry and checkpoint checks. Leave headroom
         // before the 15-minute chat tool deadline. Stop uses a separate signal.
         match request["action"].as_str().unwrap_or_default() {
+            "identity" => Duration::from_secs(5),
             "call" | "checkpoint" | "exportModel" => Duration::from_secs(13 * 60),
             // A cold model bind computes a full geometry snapshot between two
             // identity checks. Ordinary binds only need the short probe budget.
@@ -1025,31 +1039,66 @@ mod host {
         }
         Ok((expected, &files[0]))
     }
-    fn model_signature(input: &mut File) -> Result<(u64, String), String> {
+    // Keep the diagnostic codes independent of the UI text. Review and the
+    // original save must inspect the same pinned file using the same checks.
+    enum CheckpointError {
+        Unavailable(String),
+        Empty,
+        Oversize(u64),
+        InvalidSize(u64),
+        SizeMismatch { actual: u64, reported: u64 },
+        HashMismatch,
+    }
+    impl From<String> for CheckpointError {
+        fn from(reason: String) -> Self {
+            Self::Unavailable(reason)
+        }
+    }
+    fn model_signature(input: &mut File) -> Result<(u64, String), CheckpointError> {
         let length = input.metadata().map_err(|e| e.to_string())?.len();
-        if length == 0 || length > MAX_MODEL_BYTES {
-            return Err("Rhino 保存文件大小无效".into());
+        if length == 0 {
+            return Err(CheckpointError::Empty);
+        }
+        if length > MAX_MODEL_BYTES {
+            return Err(CheckpointError::Oversize(length));
         }
         let mut digest = Sha256::new();
         input.rewind().map_err(|e| e.to_string())?;
         if std::io::copy(input, &mut digest).map_err(|e| e.to_string())? != length {
-            return Err("Rhino 保存文件读取不完整".into());
+            return Err(CheckpointError::Unavailable("Rhino 保存文件读取不完整".into()));
         }
         Ok((length, format!("{:x}", digest.finalize())))
     }
-    fn verify_checkpoint(directory: &Path, reply: &Value) -> Result<File, String> {
+    fn check_checkpoint(directory: &Path, reply: &Value) -> Result<File, CheckpointError> {
         let (expected, file) = checkpoint_file(directory, reply)?;
-        let _directories =
-            paths::lock_directories(expected.parent().ok_or("工作件路径无效")?, false)?;
+        let parent = expected.parent().ok_or_else(|| String::from("工作件路径无效"))?;
+        let _directories = paths::lock_directories(parent, false)?;
         let mut input = paths::open_result_file(&expected)?;
         let (length, digest) = model_signature(&mut input)?;
-        if file["size"].as_u64() != Some(length) {
-            return Err("Rhino 保存文件大小无效".into());
+        let reported = file["size"].as_u64().ok_or(CheckpointError::InvalidSize(length))?;
+        if reported != length {
+            return Err(CheckpointError::SizeMismatch { actual: length, reported });
         }
         if file["id"].as_str() != Some(digest.as_str()) {
-            return Err("Rhino 保存文件 SHA256 不匹配".into());
+            return Err(CheckpointError::HashMismatch);
         }
         Ok(input)
+    }
+    fn verify_checkpoint(directory: &Path, reply: &Value) -> Result<File, String> {
+        check_checkpoint(directory, reply).map_err(|error| match error {
+            CheckpointError::Unavailable(reason) => reason,
+            CheckpointError::Empty => "Rhino 草稿文件为 0 字节，请检查磁盘剩余空间。".into(),
+            CheckpointError::Oversize(length) => format!(
+                "Rhino 草稿文件为 {length} 字节，超过 {} MiB 上限。", MAX_MODEL_BYTES / (1024 * 1024)
+            ),
+            CheckpointError::InvalidSize(length) => format!(
+                "Rhino 草稿回执中的文件大小缺失或无效，磁盘文件为 {length} 字节。"
+            ),
+            CheckpointError::SizeMismatch { actual, reported } => format!(
+                "Rhino 草稿大小不一致，回执为 {reported} 字节，磁盘文件为 {actual} 字节。"
+            ),
+            CheckpointError::HashMismatch => "Rhino 保存文件 SHA256 不匹配".into(),
+        })
     }
     // The launch port may have changed during bootstrap. Match the final
     // granted endpoint in both journals and the original spawn receipt.
@@ -1699,6 +1748,23 @@ mod host {
             .join("rhino-official")
             .join(&account)
             .join(&key);
+        if action == "reviewState" {
+            require_keys(&request, &["action"])?;
+            let gate = scope_gate(&key)?;
+            let _gate = gate.try_lock().map_err(|_| "Rhino 正在处理当前任务")?;
+            let (scope, mut facts) = read_directory(&directory, |scope, db| {
+                review::read(scope, db, &directory, &account, &conversation, &workspace, &key)
+            })?.ok_or("找不到此对话的 Rhino 工作件")??;
+            if let Some(probe) = review::identity_request(&scope) {
+                if let Ok(reply) = send(&app, &runtime, &scope, probe).await {
+                    review::record_identity(&scope, &reply, &mut facts);
+                }
+            }
+            if !crate::commands::license::cached_cloud_account_key_matches(&account) {
+                return Err("钱包账户已切换，已停止返回 Rhino 状态".into());
+            }
+            return Ok(facts);
+        }
         if action == "inspect" {
             require_keys(&request, &["action"])?;
             let loaded = inspect_directory(&directory)?;
@@ -1772,6 +1838,40 @@ mod host {
             || scope.workspace_id != workspace
         {
             return Err("Rhino 会话所有者不匹配".into());
+        }
+        if action == "playback" {
+            require_keys(&request, &["action", "animate", "record"])?;
+            if permission != HarnessPermission::Full || expected.as_deref() != Some(&account)
+                || scope.closed || scope.session_key != hash(format!("rhino-official-v1\0{account}\0{conversation}\0{workspace}"))
+            {
+                return Err("请在原对话中确认完全权限及 Rhino 文档绑定。".into());
+            }
+            let target = scope.target.as_ref().ok_or(playback::UNAVAILABLE)?;
+            target_valid(target, None, &scope.mode, scope.major)?;
+            let (Some(animate), Some(record)) = (request["animate"].as_bool(), request["record"].as_bool())
+                else { return Err(playback::UNAVAILABLE.into()); };
+            // A terminal model write followed by a failed save can still be
+            // displayed. Never resume an in-flight write or clear either lock.
+            let lease = TargetLease::open(&app, target, &scope, &store, scope.pending.is_some())?;
+            if scope.pending.is_some() {
+                let owner = lease.store.load()?.ok_or(UNKNOWN)?;
+                let (_, facts) = review::read(scope.clone(), &store.db, &directory, &account,
+                    &conversation, &workspace, &scope.session_key)?;
+                if owner.session_key != scope.session_key || owner.target != scope.target
+                    || owner.pending.as_ref().map(|p| &p["operationId"]) != scope.pending.as_ref().map(|p| &p["operationId"])
+                    || facts["checkpointUnconfirmed"] != true || !facts["afterObjectCount"].is_u64()
+                {
+                    return Err(UNKNOWN.into());
+                }
+            }
+            let reply = send(&app, &runtime, &scope, json!({
+                "action":"playback","target":target,"animate":animate,"record":record
+            })).await?;
+            let response = playback::result(&app, &scope, reply, animate, record).await?;
+            if !crate::commands::license::cached_cloud_account_key_matches(&account) {
+                return Err("钱包账户已切换，已停止返回 Rhino 结果。".into());
+            }
+            return Ok(response);
         }
         if action == "listTargets" {
             require_keys(&request, &["action", "requestedMajor"])?;
@@ -2231,7 +2331,8 @@ mod host {
                 assert!(budget + Duration::from_secs(10) < Duration::from_secs(15 * 60));
             }
             assert!(request_budget(&json!({"action":"spawnDraft"})) > Duration::from_secs(125));
-            for action in ["create", "catalog", "listSlots", "identity", "dispose", "bindTarget"] {
+            assert_eq!(request_budget(&json!({"action":"identity"})), Duration::from_secs(5));
+            for action in ["create", "catalog", "listSlots", "dispose", "bindTarget"] {
                 assert_eq!(request_budget(&json!({"action":action})), Duration::from_secs(125));
             }
         }
@@ -2299,6 +2400,152 @@ mod host {
                 "target":target(),"readback":reply["readback"],"sourceState":{"pid":123,"processToken":target()["processToken"],
                 "documentId":42,"pathBefore":"","pathAfter":"","pathPreserved":true,"modifiedPreserved":true,"modifiedBefore":true,"modifiedAfter":true}});
             reply
+        }
+
+        #[test]
+        fn review_state_preserves_pending_and_reads_only_its_original_checkpoint() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("review");
+            let mut store = Store::open(directory.clone()).unwrap();
+            let mut owner = scope();
+            let id = format!("call-{}", hash("write"));
+            let digest = hash("request");
+            owner.pending = Some(json!({"action":"checkpoint","operationId":id,"name":"run_python","digest":digest}));
+            let mut saved = failed_partial(&id);
+            saved["sessionKey"] = json!(owner.session_key);
+            saved["adapterOutcome"] = json!("completed");
+            saved["outcome"] = json!("unknown");
+            saved["checkpoint"]["outcome"] = json!("unknown");
+            saved["error"] = json!({"code":"RHINO_CHECKPOINT_UNCONFIRMED","message":"secret path"});
+            store.save(&owner, Some((&id, &digest, Some(&saved)))).unwrap();
+            store.save(&owner, Some(("diagnostic", "other", Some(&json!({"objectCount":99}))))).unwrap();
+            let read = || read_directory(&directory, |s, db| review::read(s, db, &directory, &owner.account_id,
+                &owner.conversation_id, &owner.workspace_id, &owner.session_key)).unwrap().unwrap().unwrap().1;
+            assert_eq!(read(), json!({"mode":"draft","pending":true,"hasExistingRevision":false,
+                "checkpointUnconfirmed":true,"beforeObjectCount":0,"afterObjectCount":1,"readbackObjectCount":1}));
+            assert_eq!(store.load().unwrap().unwrap().pending, owner.pending);
+            assert_eq!(store.receipt(&id, &digest).unwrap(), Some(saved.clone()));
+
+            // Altering the receipt without its last journal commitment invalidates the facts.
+            store.db.execute("UPDATE operations SET receipt=receipt || ' ' WHERE id=?1", [&id]).unwrap();
+            assert!(read().get("afterObjectCount").is_none());
+            for field in ["/sessionKey", "/operationId", "/target/processToken",
+                "/afterSnapshot/objectCount", "/beforeSnapshot/documentId", "/toolOutcome"] {
+                let mut bad = saved.clone();
+                *bad.pointer_mut(field).unwrap() = json!("wrong");
+                store.save(&owner, Some((&id, &digest, Some(&bad)))).unwrap();
+                assert!(read().get("afterObjectCount").is_none(), "{field}");
+            }
+            for field in ["/checkpoint/operationId", "/checkpoint/readback/verified", "/checkpoint/sourceState/pid"] {
+                let mut bad = saved.clone();
+                *bad.pointer_mut(field).unwrap() = json!("wrong");
+                store.save(&owner, Some((&id, &digest, Some(&bad)))).unwrap();
+                let facts = read();
+                assert_eq!(facts["afterObjectCount"], 1);
+                assert!(facts.get("readbackObjectCount").is_none(), "{field}");
+            }
+        }
+
+        #[test]
+        fn review_state_checks_only_the_pending_3dm_and_never_commits_it() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("review");
+            let mut store = Store::open(directory.clone()).unwrap();
+            let path = directory.join("workpiece/working.3dm");
+            let mut owner = scope();
+            let id = format!("call-{}", hash("write"));
+            let digest = hash("request");
+            owner.pending = Some(json!({"action":"checkpoint","operationId":id,"name":"run_python","digest":digest}));
+            let mut saved = failed_partial(&id);
+            saved["sessionKey"] = json!(owner.session_key);
+            saved["adapterOutcome"] = json!("completed");
+            saved["outcome"] = json!("unknown");
+            saved["checkpoint"]["outcome"] = json!("unknown");
+            saved["error"] = json!({"code":"RHINO_CHECKPOINT_UNCONFIRMED","message":"Rhino 保存文件大小无效"});
+            let files = json!([{"id":hash(b"abc"),"format":"3dm","size":3,"path":path}]);
+            saved["files"] = files.clone();
+            saved["checkpoint"]["files"] = files;
+            let persist = |store: &mut Store, data: &Value| store.save(&owner, Some((&id,&digest,Some(data)))).unwrap();
+            let review = || read_directory(&directory, |s, db| review::read(s, db, &directory, &owner.account_id,
+                &owner.conversation_id, &owner.workspace_id, &owner.session_key)).unwrap().unwrap().unwrap().1;
+            persist(&mut store, &saved);
+            assert_eq!(review()["fileState"], "unavailable");
+            assert!(!directory.join("workpiece").exists());
+            fs::create_dir_all(directory.join("workpiece")).unwrap();
+            fs::write(&path, b"").unwrap();
+            assert_eq!(review()["fileState"], "empty");
+            File::create(&path).unwrap().set_len(MAX_MODEL_BYTES + 1).unwrap();
+            assert_eq!(review()["fileState"], "oversize");
+            fs::write(&path, b"ab").unwrap();
+            let mismatch = review();
+            assert_eq!(mismatch["fileState"], "size_mismatch");
+            assert_eq!((mismatch["actualBytes"].as_u64(),mismatch["reportedBytes"].as_u64()),(Some(2),Some(3)));
+            fs::write(&path, b"abd").unwrap();
+            assert_eq!(review()["fileState"], "hash_mismatch");
+            fs::write(&path, b"abc").unwrap();
+            assert_eq!(review(), json!({"mode":"draft","pending":true,"hasExistingRevision":false,
+                "checkpointUnconfirmed":true,"beforeObjectCount":0,"afterObjectCount":1,
+                "readbackObjectCount":1,"fileState":"matches"}));
+            assert_eq!(store.load().unwrap().unwrap().pending, owner.pending);
+            assert_eq!(store.receipt(&id, &digest).unwrap(), Some(saved.clone()));
+            let mut legacy = saved.clone();
+            legacy["files"][0].as_object_mut().unwrap().remove("size");
+            legacy["checkpoint"]["files"] = legacy["files"].clone();
+            persist(&mut store, &legacy);
+            assert_eq!(review()["fileState"], "invalid_size");
+            legacy["files"][0]["size"] = json!(1_u64 << 53);
+            legacy["checkpoint"]["files"] = legacy["files"].clone();
+            persist(&mut store, &legacy);
+            let unsafe_size = review();
+            assert_eq!(unsafe_size["fileState"], "size_mismatch");
+            assert!(unsafe_size.get("reportedBytes").is_none());
+            for field in ["/files/0/path", "/checkpoint/files/0/id", "/checkpoint/operationId",
+                "/checkpoint/sourceState/processToken", "/checkpoint/readback/verified"] {
+                let mut bad = saved.clone();
+                *bad.pointer_mut(field).unwrap() = json!("wrong");
+                persist(&mut store, &bad);
+                assert!(review().get("fileState").is_none(), "{field}");
+            }
+            let other = temp.path().join("another.3dm");
+            fs::write(&other, b"abc").unwrap();
+            saved["files"][0]["path"] = json!(other);
+            saved["checkpoint"]["files"] = saved["files"].clone();
+            persist(&mut store, &saved);
+            assert!(review().get("fileState").is_none());
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+        }
+
+        #[test]
+        fn review_state_accepts_only_the_pinned_identity_without_a_new_binding() {
+            let db = Connection::open_in_memory().unwrap();
+            let mut owner = scope();
+            let read = |s: Scope| review::read(s, &db, Path::new("."), &owner.account_id,
+                &owner.conversation_id, &owner.workspace_id, &owner.session_key);
+            let (_, mut facts) = read(owner.clone()).unwrap();
+            let mut foreign = owner.clone();
+            foreign.conversation_id = "other".into();
+            assert!(read(foreign).is_err());
+            assert_eq!(review::identity_request(&owner).unwrap(), json!({"action":"identity","target":target()}));
+            let response = json!({"mode":"draft","sessionKey":owner.session_key,"outcome":"completed",
+                "target":target(),"identity":{"pid":123,"documentId":42,"objectCount":0,
+                "processToken":target()["processToken"],"processStartTimeUtcTicks":target()["processToken"]}});
+            for field in ["/sessionKey", "/target/slotId", "/identity/pid", "/identity/documentId",
+                "/identity/processToken", "/identity/processStartTimeUtcTicks", "/identity/objectCount"] {
+                let mut bad = response.clone();
+                *bad.pointer_mut(field).unwrap() = json!("wrong");
+                review::record_identity(&owner, &bad, &mut facts);
+                assert!(facts.get("liveObjectCount").is_none(), "{field}");
+            }
+            review::record_identity(&owner, &response, &mut facts);
+            assert_eq!(facts, json!({"mode":"draft","pending":false,"hasExistingRevision":false,
+                "checkpointUnconfirmed":false,"liveObjectCount":0}));
+            owner.pending = Some(json!({"action":"checkpoint"}));
+            assert!(review::identity_request(&owner).is_some());
+            owner.pending = Some(json!({"action":"spawnDraft"}));
+            assert!(review::identity_request(&owner).is_none());
+            owner.pending = None;
+            owner.closed = true;
+            assert!(review::identity_request(&owner).is_none());
         }
 
         fn empty_member_failure(id: &str) -> Value {
@@ -3122,6 +3369,35 @@ mod host {
             let alias = temp.path().join("linked.sqlite3");
             fs::hard_link(file, alias).unwrap();
             assert!(Store::open(directory).is_err());
+        }
+        #[test]
+        fn checkpoint_file_reports_disk_and_receipt_size_errors_separately() {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("session");
+            fs::create_dir_all(directory.join("workpiece")).unwrap();
+            let path = directory.join("workpiece/working.3dm");
+            let mut proof = json!({
+                "files": [{"id":hash(b"abc"), "path":path, "format":"3dm"}],
+                "readback":{"verified":true, "objectCount":1}
+            });
+            let error = |reply: &Value| verify_checkpoint(&directory, reply).unwrap_err();
+            fs::write(&path, b"").unwrap();
+            assert_eq!(error(&proof), "Rhino 草稿文件为 0 字节，请检查磁盘剩余空间。");
+            File::create(&path).unwrap().set_len(MAX_MODEL_BYTES + 1).unwrap();
+            assert_eq!(error(&proof), "Rhino 草稿文件为 134217729 字节，超过 128 MiB 上限。");
+            fs::write(&path, b"abc").unwrap();
+            let invalid = "Rhino 草稿回执中的文件大小缺失或无效，磁盘文件为 3 字节。";
+            assert_eq!(error(&proof), invalid);
+            for size in [json!(null), json!(-1), json!(3.5), json!("3")] {
+                proof["files"][0]["size"] = size;
+                assert_eq!(error(&proof), invalid);
+            }
+            proof["files"][0]["size"] = json!(4);
+            assert_eq!(error(&proof), "Rhino 草稿大小不一致，回执为 4 字节，磁盘文件为 3 字节。");
+            proof["files"][0]["size"] = json!(3);
+            assert!(verify_checkpoint(&directory, &proof).is_ok());
+            fs::write(&path, b"xyz").unwrap();
+            assert_eq!(error(&proof), "Rhino 保存文件 SHA256 不匹配");
         }
         #[test]
         fn checkpoint_file_must_match_the_exact_native_path_size_hash_and_readback() {

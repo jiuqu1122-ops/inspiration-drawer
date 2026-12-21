@@ -1,5 +1,6 @@
 // Private Native IPC only. This adapter never reads or writes user MCP settings.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,6 +11,8 @@ import { buildRhinoRepairPlan } from './rhino-native-repair-plan.mjs';
 import { REPAIR_PREFIX, guardRepairDocument, matchesRepairBaseline, repairScript,
   verifiedRepairDelta, verifiedRepairCheckpoint } from './rhino-native-repair.mjs';
 
+const playbackProgram = readFileSync(new URL('./rhino-native-playback.py', import.meta.url), 'utf8');
+const PLAYBACK_PREFIX = 'DRAWER_PROCESS_REPLAY_V1 ';
 const MAX_RESULT = 16 * 1024 * 1024;
 const BUSY = 'RHINO_MCP_UNRESOLVED_WRITE';
 const IDENTITY_PREFIX = 'DRAWER_RHINO_IDENTITY_V1 ';
@@ -77,7 +80,7 @@ function controlLines(stdout) {
   // Older official routers expose an already JSON-escaped stdout string body.
   // Decode at most one layer, only for our fixed control programs; raw tool
   // receipts and user script output are never rewritten.
-  if ([IDENTITY_PREFIX, SNAPSHOT_PREFIX, CHECKPOINT_PREFIX, REPAIR_PREFIX].some(prefix => stdout.startsWith(prefix))) {
+  if ([IDENTITY_PREFIX, SNAPSHOT_PREFIX, CHECKPOINT_PREFIX, REPAIR_PREFIX, PLAYBACK_PREFIX].some(prefix => stdout.startsWith(prefix))) {
     try {
       const decoded = JSON.parse('"' + stdout + '"');
       if (typeof decoded === 'string' && decoded !== stdout) variants.push(decoded);
@@ -97,6 +100,28 @@ function singleModelProbe(result, prefix) {
     }
   }
   return count === 1;
+}
+function playbackProof(result, objectCount, animate, record) {
+  if (result?.content?.length !== 1 || result.isError || result.structuredContent?.isError || result.structuredContent?.error) return;
+  const value = payload(result);
+  if (value.error || value.stderr?.trim() || typeof value.stdout !== 'string' || value.stdout.length > 6 * 1024 * 1024 + 8192) return;
+  const text = value.stdout.trim();
+  if (!text.startsWith(PLAYBACK_PREFIX) || /[\r\n]/u.test(text)) return;
+  // The same fixed marker may contain one layer of escaped stdout on older routers.
+  const lines = controlLines(text).filter(line => line.startsWith(PLAYBACK_PREFIX) && /^\{\s*"/u.test(line.slice(PLAYBACK_PREFIX.length)));
+  if (lines.length !== 1) return;
+  const proof = JSON.parse(lines[0].slice(PLAYBACK_PREFIX.length));
+  const { objectCount: visible, stageCount, frames, animated, restored, images } = proof;
+  if (restored !== true || ![visible, stageCount, frames].every(n => Number.isSafeInteger(n) && n >= 0)
+    || visible > objectCount || stageCount > Math.min(visible, 8) || typeof animated !== 'boolean') return;
+  // Zero frames is an explicit unsupported result. Native explains a missing
+  // hinge or too few stages without claiming a replay or trying to encode it.
+  if (!frames) {
+    if (animated || (!animate && stageCount >= 2) || images !== undefined) return;
+  } else if (stageCount < 2 || animated !== animate || frames !== (animate ? 61 : stageCount)
+    || (record ? !Array.isArray(images) || images.length !== frames || images.some(item => typeof item !== 'string' || !item)
+      : images !== undefined)) return;
+  return { objectCount: visible, stageCount, frames, animated, restored, ...(images && { images }) };
 }
 function payload(raw) {
   const envelope = jsonBlocks(raw).find(value => Object.hasOwn(value, 'payload') || Object.hasOwn(value, 'error'));
@@ -840,6 +865,47 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       } catch { return markUnknown(operationId, target, closeReceipt); }
     }));
   }
+  async function playbackState(target, signal) {
+    const { identity, result } = await readIdentity(target, signal, true);
+    if (!singleModelProbe(result, IDENTITY_PREFIX)) return;
+    const snapshot = await checkpointSnapshot(target, signal);
+    if (!snapshot || identity.objectCount !== snapshot.objectCount
+      || snapshot.objects.some(item => typeof item.fingerprint !== 'string' || !item.fingerprint.trim())) return;
+    return { identity, snapshot };
+  }
+  // This private action accepts two booleans. Never take a script, output path
+  // or object selection from the model. In particular it cannot run a draft
+  // save, clear a write quarantine or recreate a lost document.
+  async function playback(target, animate, record, signal) {
+    return serializeTarget(target, async () => {
+      check(signal);
+      if (typeof animate !== 'boolean' || typeof record !== 'boolean'
+        || target?.transport !== 'official-mcp' || !sameTarget(bindings.get(target.slotId), target) || !validToken(target.processToken)
+        || !integer(target.documentId) || !integer(target.pid))
+        return reject('RHINO_MCP_INVALID_TARGET', 'An active document binding is required.');
+      if (unknown || targetQuarantine.has(targetKey(target))) return blocked(target);
+      const before = await playbackState(target, signal).catch(() => undefined);
+      if (!before || signal?.aborted || !sameTarget(bindings.get(target.slotId), target))
+        return reject('RHINO_PLAYBACK_UNAVAILABLE', 'Could not verify the bound document before playback.');
+      const script = [
+        'from System.Diagnostics import Process',
+        'if (Process.GetCurrentProcess().Id != ' + target.pid
+          + ' or int(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks) != ' + target.processToken
+          + ' or __rhino_doc__.RuntimeSerialNumber != ' + target.documentId + '):',
+        '    raise RuntimeError("Rhino playback binding changed.")',
+        playbackProgram.replace('__DRAWER_ANIMATE__ = False', '__DRAWER_ANIMATE__ = ' + (animate ? 'True' : 'False'))
+          .replace('__DRAWER_RECORD__ = False', '__DRAWER_RECORD__ = ' + (record ? 'True' : 'False')),
+      ].join('\n');
+      const failed = () => reject('RHINO_PLAYBACK_UNVERIFIED', 'No verified native presentation.', { toolsNotDispatched: false });
+      try {
+        const result = await invoke('run_python', { script, slot: target.slotId }, signal);
+        const after = await playbackState(target, signal);
+        if (signal?.aborted || !isDeepStrictEqual(before, after) || !sameTarget(bindings.get(target.slotId), target)) return failed();
+        const proof = playbackProof(result, before.identity.objectCount, animate, record);
+        return proof ? completed({ target, identity: after.identity, geometryUnchanged: true, proof }) : failed();
+      } catch { return failed(); }
+    });
+  }
   async function identity(target, signal) {
     if (!sameTarget(bindings.get(target?.slotId), target) && !sameTarget(unknown?.target, target)) return reject('RHINO_MCP_INVALID_TARGET', 'The identity probe requires a trusted session target.');
     const checked = await readIdentity(target, signal);
@@ -859,7 +925,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       return completed({ disposed: true });
     });
   }
-  return { info: () => completed({ scopeHash }), catalog, listSlots, spawnDraft, bindTarget, call, checkpoint, exportModel: checkpoint, closeOwned, identity, dispose, [disconnectRouter]: disconnect };
+  return { info: () => completed({ scopeHash }), catalog, listSlots, spawnDraft, bindTarget, call, checkpoint, exportModel: checkpoint, closeOwned, identity, playback, dispose, [disconnectRouter]: disconnect };
 }
 
 // Called only through Native's dedicated, account-keyed features-host pipe.
@@ -882,6 +948,10 @@ export const handleRhinoNativeMcp = createRhinoNativeMcpHandler();
 
 async function dispatchRhinoNativeMcp(sessions, create, request, context) {
   const { sessionKey, action } = request;
+  if (action === 'playback' && Object.keys(request).some(key =>
+    !['id', 'operation', 'conversationId', 'sessionKey', 'action', 'target', 'animate', 'record'].includes(key))) {
+    return failure('RHINO_MCP_INVALID_REQUEST', 'Only the bound document and playback flags are accepted.');
+  }
   const resumeModel = Object.hasOwn(request, 'savedModelDraft');
   if (resumeModel && (action !== 'bindTarget' || !request.savedModelDraft || Object.hasOwn(request, 'savedEmptyDraft')
     || Object.hasOwn(request, 'recoverEmptyDraft'))) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid model draft binding.');
@@ -889,7 +959,7 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
     || ((Object.hasOwn(request, 'repair') || Object.hasOwn(request, 'emptyRetry')) && action !== 'call')) {
     return failure('RHINO_MCP_INVALID_REPAIR', 'Native must resolve repair evidence for a single call.');
   }
-  if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
+  if (!validId(sessionKey) || !['create', 'catalog', 'listSlots', 'spawnDraft', 'bindTarget', 'call', 'checkpoint', 'exportModel', 'closeOwned', 'identity', 'playback', 'dispose'].includes(action)) return failure('RHINO_MCP_INVALID_REQUEST', 'Invalid private Rhino MCP operation.');
   const key = `${context.directory}\0${context.conversationKey}\0${sessionKey}`;
   let entry = sessions.get(key);
   const reply = value => boundRhinoNativeReply({ sessionKey, ...value });
@@ -932,6 +1002,7 @@ async function dispatchRhinoNativeMcp(sessions, create, request, context) {
       : action === 'bindTarget' ? [request.target, context.signal, request.originSpawn,
         request.recoverEmptyDraft === true || request.savedEmptyDraft || resumeModel ? sessionKey : undefined,
         request.savedEmptyDraft, request.savedModelDraft]
+      : action === 'playback' ? [request.target, request.animate, request.record, context.signal]
       : action === 'identity' ? [request.target, context.signal] : [context.signal];
     const work = api[action](...args);
     entry.active.add(work);

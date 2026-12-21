@@ -1,6 +1,7 @@
 """Run all three fixed programs against a document whose default iterator misses hidden objects."""
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 
 class Settings:
@@ -66,7 +68,7 @@ class Table:
 
 def write(path, options):
     assert not options.UpdateDocumentPath and not options.WriteSelectedObjectsOnly
-    Path(path).write_bytes(b'checkpoint')
+    Path(path).write_bytes(payload)
     doc.Modified = False
     return True
 
@@ -77,6 +79,27 @@ def run(script, prefix):
     line = output.getvalue().strip()
     assert line.startswith(prefix), line
     return json.loads(line[len(prefix):])
+
+
+def checked_copy(mode):
+    handles = []
+    real_fstat = os.fstat
+
+    def measure(fd):
+        handles.append(fd)
+        stat = real_fstat(fd)
+        # Simulate a short read, a change of length, or a same-size edit.
+        size_delta = int(mode == 'short-read' or (mode == 'grew' and len(handles) == 2))
+        time_delta = int(mode == 'edited' and len(handles) == 2)
+        return NS(st_size=stat.st_size + size_delta, st_mtime_ns=stat.st_mtime_ns + time_delta)
+
+    with patch.object(os, 'fstat', measure), patch.object(os.path, 'getsize', side_effect=AssertionError):
+        result = run(checkpoint, 'DRAWER_RHINO_CHECKPOINT_V1 ')
+    assert len(handles) == 2 and handles[0] == handles[1]
+    file, = result['files']
+    assert type(file['size']) is int and file['size'] == len(payload)
+    assert file['id'] == hashlib.sha256(payload).hexdigest()
+    return result['readback']
 
 
 identity, snapshot, checkpoint = json.load(sys.stdin)
@@ -105,12 +128,15 @@ with tempfile.TemporaryDirectory() as folder:
     try:
         os.chdir(folder)
         target = Path('working.3dm')
-        for mode, expected in [('ok', None), ('missing', 'missing 1, extra 0'), ('extra', 'missing 0, extra 1'),
+        for mode, expected in [('ok', None), ('short-read', 'changed during hashing'),
+                               ('grew', 'changed during hashing'), ('edited', 'changed during hashing'),
+                               ('missing', 'missing 1, extra 0'), ('extra', 'missing 0, extra 1'),
                                ('substitution', 'missing 1, extra 1'), ('duplicate', 'Duplicate checkpoint object IDs'),
                                ('units', 'units changed'), ('attributes', 'attributes changed'),
                                ('renumbered', None), ('layer-swap', 'changed during readback (layer)'),
                                ('material-swap', 'changed during readback (material)'),
                                ('source', 'changed during readback (material)'), ('geometry', 'geometry differs')]:
+            payload = b'checkpoint' * (110000 if mode == 'ok' else 1)
             target.write_bytes(b'previous')
             objects = copy.deepcopy(rows[:len(stored)])
             archive = NS(Objects=objects, Settings=NS(ModelUnitSystem='Millimeters'), Dispose=lambda: None,
@@ -143,14 +169,14 @@ with tempfile.TemporaryDirectory() as folder:
                 objects[2].Geometry.DataCRC = lambda seed: 99
             objects.reverse()
             try:
-                saved = run(checkpoint, 'DRAWER_RHINO_CHECKPOINT_V1 ')['readback']
+                saved = checked_copy(mode)
             except RuntimeError as error:
                 assert expected and expected in str(error), (mode, str(error))
                 assert target.read_bytes() == b'previous'
             else:
                 assert expected is None and saved['verified'] and saved['objectCount'] == len(stored)
                 assert [obj['id'] for obj in saved['objects']] == stored
-                assert target.read_bytes() == b'checkpoint'
+                assert target.read_bytes() == payload
             assert doc.Modified and not doc.Path and list(Path('.').iterdir()) == [target]
     finally:
         os.chdir(cwd)

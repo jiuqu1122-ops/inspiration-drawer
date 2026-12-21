@@ -1,8 +1,12 @@
 use super::{desktop_harness_permission, execution_directory, AgentRuntimeState, HarnessPermission};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use screenshots::image::{self, ImageFormat};
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, State, WebviewWindow};
 
@@ -93,6 +97,139 @@ fn inspect_render(root: &Path, relative: &Path, started_at: u64) -> Result<Value
     }] }))
 }
 
+// This path is private to the bound Rhino replay. Neither an executable, an
+// output name nor an input path can be specified in the model's tool arguments.
+const MEDIA_MANIFEST_SHA256: &str = "2c83ac37b8df3053eadbf628cd1e52b07989628a9cebfbbdafead6585e496551";
+const INVALID_RUNTIME: &str = "内置视频编码组件缺失或校验未通过。";
+const INVALID_CAPTURE: &str = "Rhino 视口帧无效或不完整，未导出视频。";
+
+// Same pinned Win64 runtime as dsh-media-native.mjs. Never search the project,
+// system PATH or a user-configured plugin directory for an encoder.
+fn rhino_media_bin(runtime: &Path) -> Result<PathBuf, String> {
+    let media = runtime.join("media-runtime");
+    let manifest = media.join("media-runtime.json");
+    if fs::metadata(&manifest).map_err(|_| INVALID_RUNTIME)?.len() > 4 * 1024 * 1024 {
+        return Err(INVALID_RUNTIME.into());
+    }
+    let bytes = fs::read(manifest).map_err(|_| INVALID_RUNTIME)?;
+    if hex::encode(Sha256::digest(&bytes)) != MEDIA_MANIFEST_SHA256 {
+        return Err(INVALID_RUNTIME.into());
+    }
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_RUNTIME)?;
+    let bin = media.join("ffmpeg/bin");
+    let mut tools = (false, false);
+    for entry in data["files"].as_array().ok_or(INVALID_RUNTIME)? {
+        let Some(name) = entry["path"].as_str().and_then(|s| s.strip_prefix("ffmpeg/bin/")) else { continue };
+        if name == "ffmpeg.exe" { tools.0 = true; }
+        else if name == "ffprobe.exe" { tools.1 = true; }
+        else if !name.ends_with(".dll") { continue; }
+        let path = bin.join(name);
+        let info = fs::symlink_metadata(&path).map_err(|_| INVALID_RUNTIME)?;
+        if !info.is_file() || Some(info.len()) != entry["bytes"].as_u64() {
+            return Err(INVALID_RUNTIME.into());
+        }
+        let mut file = File::open(path).map_err(|_| INVALID_RUNTIME)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash).map_err(|_| INVALID_RUNTIME)?;
+        if hex::encode(hash.finalize()) != entry["sha256"].as_str().ok_or(INVALID_RUNTIME)? {
+            return Err(INVALID_RUNTIME.into());
+        }
+    }
+    if tools != (true, true) { return Err(INVALID_RUNTIME.into()); }
+    Ok(bin)
+}
+
+fn prepare_rhino_frames(dir: &Path, frames: &[Value], motion: bool) -> Result<(), String> {
+    let valid_count = if motion { frames.len() == 61 } else { (2..=8).contains(&frames.len()) };
+    if !valid_count {
+        return Err(INVALID_CAPTURE.into());
+    }
+    let static_video = "Rhino 视口帧完全相同，未将静止画面作为动画交付。";
+    if frames.iter().all(|frame| frame == &frames[0]) { return Err(static_video.into()); }
+    let mut remaining = 6 * 1024 * 1024usize;
+    let mut first = None;
+    let mut changed = false;
+    for (index, value) in frames.iter().enumerate() {
+        let encoded = value.as_str().ok_or(INVALID_CAPTURE)?;
+        remaining = remaining.checked_sub(encoded.len()).ok_or(INVALID_CAPTURE)?;
+        let jpeg = STANDARD.decode(encoded).map_err(|_| INVALID_CAPTURE)?;
+        if !jpeg.starts_with(&[0xff, 0xd8]) || !jpeg.ends_with(&[0xff, 0xd9]) {
+            return Err(INVALID_CAPTURE.into());
+        }
+        let mut reader = image::io::Reader::with_format(io::Cursor::new(&jpeg), ImageFormat::Jpeg);
+        let mut limits = image::io::Limits::default();
+        limits.max_image_width = Some(960);
+        limits.max_image_height = Some(600);
+        limits.max_alloc = Some(8 * 1024 * 1024);
+        reader.limits(limits);
+        let frame = reader.decode().map_err(|_| INVALID_CAPTURE)?;
+        if (frame.width(), frame.height()) != (960, 600) { return Err(INVALID_CAPTURE.into()); }
+        // Changing JPEG metadata alone does not prove that a viewport moved.
+        if !changed {
+            let rgb = frame.into_rgb8();
+            if let Some(ref baseline) = first { changed = baseline != &rgb; }
+            else { first = Some(rgb); }
+        }
+        File::create_new(dir.join(format!("frame{index:03}.jpg")))
+            .and_then(|mut file| file.write_all(&jpeg))
+            .map_err(|_| "无法写入 Rhino 视口帧，请检查结果目录的可用空间。")?;
+    }
+    if !changed { return Err(static_video.into()); }
+    Ok(())
+}
+
+fn render_rhino_frames(bin: &Path, dir: &Path, count: usize, motion: bool) -> Result<(), String> {
+    let run = |tool: &str, args: &[&str]| {
+        let mut command = Command::new(bin.join(tool));
+        command.current_dir(dir).env_clear().args(args);
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+        }
+        crate::run_hidden_command_with_timeout(&mut command, "Rhino 视频编码", Duration::from_secs(45))
+    };
+    let rate = if motion { "12" } else { "1" };
+    let expected = if motion { count } else { 12 * count }.to_string();
+    run("ffmpeg.exe", &[
+        "-nostdin", "-v", "error", "-xerror", "-n", "-protocol_whitelist", "file",
+        "-f", "image2", "-framerate", rate, "-start_number", "0", "-c:v", "mjpeg",
+        "-i", "frame%03d.jpg", "-an", "-vf", "fps=12", "-frames:v", &expected,
+        "-c:v", "libopenh264", "-b:v", "2400k", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", "capture.mp4",
+    ]).map_err(|_| "Rhino 视口视频编码失败，请检查结果目录的可用空间。")?;
+    let probe = run("ffprobe.exe", &[
+        "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-select_streams", "v:0",
+        "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames",
+        "-of", "json", "capture.mp4",
+    ]).map_err(|_| INVALID_CAPTURE)?;
+    let data: Value = serde_json::from_str(&probe).map_err(|_| INVALID_CAPTURE)?;
+    let video = &data["streams"][0];
+    if video["codec_name"] != "h264" || video["width"] != 960 || video["height"] != 600
+        || video["nb_read_frames"].as_str() != Some(expected.as_str()) {
+        return Err(INVALID_CAPTURE.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_rhino_video(
+    app: &AppHandle, root: &Path, frames: &[Value], motion: bool,
+) -> Result<Value, String> {
+    let runtime = super::runtime_path(app).ok_or(INVALID_RUNTIME)?;
+    let started = crate::current_time_millis() as u64;
+    fs::create_dir_all(root).map_err(|_| "无法创建视频结果目录。")?;
+    let temp = tempfile::tempdir_in(root).map_err(|_| "无法创建 Rhino 视频临时目录。")?;
+    prepare_rhino_frames(temp.path(), frames, motion)?;
+    render_rhino_frames(&rhino_media_bin(&runtime)?, temp.path(), frames.len(), motion)?;
+    let relative = Path::new("capture.mp4");
+    inspect_render(temp.path(), relative, started)?;
+    let name = format!("Rhino-{}-{started}.mp4", if motion { "motion" } else { "steps" });
+    let output = crate::result_storage::publish_asset(&root.join(name), |file| {
+        let mut source = File::open(temp.path().join(relative)).map_err(|_| INVALID_CAPTURE)?;
+        io::copy(&mut source, file).map_err(|_| "无法保存 Rhino 视频，请检查可用空间。")?;
+        Ok(())
+    })?;
+    inspect_render(root, Path::new(output.file_name().ok_or(INVALID_CAPTURE)?), started)
+}
+
 #[tauri::command]
 pub fn desktop_harness_local_video(
     window: WebviewWindow,
@@ -123,5 +260,60 @@ pub fn desktop_harness_local_video(
         "publish" => inspect_render(&root, Path::new(path.as_deref().ok_or("缺少 MP4 相对路径")?),
             started_at.ok_or("缺少本轮开始时间")?),
         _ => Err("未知的本地视频操作。".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg(width: u32, color: u8) -> Value {
+        let pixels = image::RgbImage::from_pixel(width, 600, image::Rgb([color, 42, 76]));
+        let mut bytes = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode_image(&pixels).unwrap();
+        Value::String(STANDARD.encode(bytes))
+    }
+
+    #[test]
+    fn rhino_video_rejects_malformed_oversize_or_incomplete_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepare = |frames: &[Value], motion| prepare_rhino_frames(dir.path(), frames, motion);
+        assert!(prepare(&[], false).is_err());
+        assert!(prepare(&[json!("a"), json!("b")], true).is_err());
+        assert!(prepare(&[json!("../x.jpg"), Value::Null], false).is_err());
+        assert!(prepare(&[Value::String("A".repeat(6 * 1024 * 1024 + 1)), Value::Null], false).is_err());
+        assert!(prepare(&[jpeg(959, 20), Value::Null], false).is_err());
+        assert!(prepare(&vec![jpeg(960, 20); 61], true).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rhino_video_compares_decoded_pixels_and_never_replaces_an_existing_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = jpeg(960, 20);
+        let mut data = STANDARD.decode(start.as_str().unwrap()).unwrap();
+        // Insert a JPEG comment. The bytes change but the displayed pixels do not.
+        data.splice(2..2, [0xff, 0xfe, 0, 3, b'x']);
+        let same = Value::String(STANDARD.encode(data));
+        let result = prepare_rhino_frames(dir.path(), &[start.clone(), same], false);
+        assert!(result.unwrap_err().contains("完全相同"));
+        let frames = [start, jpeg(960, 180)];
+        let fresh = tempfile::tempdir().unwrap();
+        prepare_rhino_frames(fresh.path(), &frames, false).unwrap();
+        let file = fresh.path().join("frame000.jpg");
+        let before = fs::read(&file).unwrap();
+        assert!(prepare_rhino_frames(fresh.path(), &[frames[1].clone(), frames[0].clone()], false).is_err());
+        assert_eq!(fs::read(file).unwrap(), before);
+    }
+
+    #[test]
+    fn rhino_video_uses_the_same_manifest_pin_as_the_packaged_media_tools() {
+        assert!(include_str!("../../harness-host/dsh-media-native.mjs")
+            .contains(&format!("MEDIA_MANIFEST_SHA256='{MEDIA_MANIFEST_SHA256}'")));
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media-runtime");
+        fs::create_dir_all(&media).unwrap();
+        fs::write(media.join("media-runtime.json"), b"{}").unwrap();
+        assert!(rhino_media_bin(dir.path()).is_err());
     }
 }

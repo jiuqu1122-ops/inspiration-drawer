@@ -8,7 +8,8 @@ import { ChatRhinoStepPreview, RhinoPreviewsInMessageBody } from './ChatRhinoSte
 import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
 import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } from '../runtime/chatReadRecovery';
 import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
-import { Check, Copy, RotateCcw, PanelsTopLeft } from 'lucide-react';
+import { RotateCcw, PanelsTopLeft } from 'lucide-react';
+import { ChatCopyButton } from './ChatCopyButton';
 import { useChatLinkNavigation } from './chatLinkNavigation';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspaceLocation, recordedWorkspaceLocations } from './ChatWorkspaceLocation';
@@ -143,7 +144,6 @@ export const ChatMessage = memo(function ChatMessage({
     };
     return { message, interruption, rhinoReview };
   }, [storedMessage, userText]);
-  const [copied, setCopied] = useState(false);
   const generated = message.toolCalls.flatMap(call => rhinoReview && call.toolName.startsWith('rhino_')
     ? [] : getGeneratedMediaFromToolCall(call));
   const blenderPreviews = useBlenderPreviews(message);
@@ -155,12 +155,6 @@ export const ChatMessage = memo(function ChatMessage({
   const renderChecks = checks.length > 0 && <ChatBlenderPreviews inspection media={checks} message={message} onPreview={onPreviewMedia} />;
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
   const interrupted = message.role === 'assistant' && message.status === 'error';
-  const copy = async () => {
-    if (!message.content.trim()) return;
-    await navigator.clipboard.writeText(message.content).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1000);
-  };
   return (
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
@@ -216,7 +210,7 @@ export const ChatMessage = memo(function ChatMessage({
         </RhinoPreviewsInMessageBody.Provider>}
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className={interrupted ? 'chat-message__actions chat-message__actions--error' : 'chat-message__actions'}>
-            {message.content.trim() && <button type="button" onClick={() => void copy()}>{copied ? <Check size={12} /> : <Copy size={12} />}{copied ? '已复制' : '复制'}</button>}
+            {message.content.trim() && <ChatCopyButton text={message.content} kind="assistant" />}
             {onRetry && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
             {interrupted && <ErrorLogExport compact />}
             {message.status !== 'streaming' && sentTime && <time>{sentTime}</time>}
@@ -225,7 +219,7 @@ export const ChatMessage = memo(function ChatMessage({
       </div>
       {message.role === 'user' && (sentTime || message.content.trim()) && <div className="chat-message__meta">
         {sentTime && <time>{sentTime}</time>}
-        {message.content.trim() && <button type="button" onClick={() => void copy()} aria-label={copied ? '已复制' : '复制消息'} title={copied ? '已复制' : '复制消息'}>{copied ? <Check size={13} /> : <Copy size={13} />}</button>}
+        {message.content.trim() && <ChatCopyButton text={message.content} kind="user" />}
       </div>}
     </article>
   );
