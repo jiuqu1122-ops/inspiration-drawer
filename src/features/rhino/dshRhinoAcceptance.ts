@@ -7,7 +7,8 @@ import { rhinoExecutableScriptCode } from './rhinoScriptPreflight';
 import { OFFICIAL_GEOMETRY_GUIDANCE, supportsRhinoInputs, withRhinoInputs } from './rhinoOfficialInputs';
 import { buildRhinoNativeFailureDiagnosisInstruction, isFreshRhinoFailureInspection, isRhinoFailureInspectionTool, rhinoBooleanDifferenceFailureLine,
   isRhinoUnconfirmedWriteFailure, isUnchangedRhinoFailureReplay } from './rhinoFailureRecovery';
-import { readableRhinoMcpFailure, rhinoOutwardMeshFailurePart } from './rhinoErrorDiagnostic';
+import { checkpointExplanation } from './rhinoWriteFollowUp';
+import { readableRhinoMcpFailure, rhinoOutwardMeshFailurePart, rhinoDiagnosticText } from './rhinoErrorDiagnostic';
 import { RHINO_INSPECTION_FAILURE } from './rhinoInspectionFailure';
 import { hasExplicitRhinoGeometryMutation } from './rhinoDocumentGeometry';
 import { assertGeometryCorrection, geometryFailureSummary, MAX_GEOMETRY_PREFLIGHT_CORRECTIONS } from './rhinoGeometryRecovery';
@@ -232,7 +233,11 @@ function matchesCorrection(failed: ChatToolCall, next: ChatToolCall) {
   return true;
 }
 
-const uncertain = (call: ChatToolCall) => `无法确认 ${call.toolName} 的写入结果，已保留现有文档。请只读检查当前状态，本回合不再自动写入。`;
+const uncertain = (call: ChatToolCall) => {
+  const reason = checkpointExplanation(rhinoDiagnosticText(call.resultJson));
+  if (reason) return reason + ' 模型可能已写入，已保留原文档并暂停重复写入。';
+  return `无法确认 ${call.toolName} 的写入结果，已保留现有文档。请只读检查当前状态，本回合不再自动写入。`;
+};
 function targetMismatch(call: ChatToolCall) {
   if (call.status !== 'error' || !isRhino(call.toolName)) return;
   const r = receipt(call);
@@ -1285,8 +1290,16 @@ function writeBlocker(turn: DshRhinoTurn, calls: ChatToolCall[], candidate?: Cha
         if (candidate?.toolName === headless && (latest || !isUnchangedRhinoFailureReplay(call, name, argsOf(candidate)))) continue;
         return String(r.error);
       }
-      if (preparesSeparateCutter(call, calls.slice(index + 1), candidate)) continue;
-      const corrected = calls.slice(index + 1).some(c => c.status === 'completed' && !receipt(c).reusedCompletedReceipt && matchesCorrection(call, c));
+      const later = calls.slice(index + 1);
+      if (preparesSeparateCutter(call, later, candidate)) continue;
+      // A dispatched retry can fail while saving a changed model. Defer to its
+      // own write blocker without treating the retry as a successful correction.
+      if (r.dispatched === false && target === name && later.some(c => {
+        if (c.toolName !== target || c.status !== 'error') return false;
+        const retry = receipt(c);
+        return retry.dispatched !== false && !retry.reusedCompletedReceipt && isRhinoUnconfirmedWriteFailure(c);
+      })) continue;
+      const corrected = later.some(c => c.status === 'completed' && !receipt(c).reusedCompletedReceipt && matchesCorrection(call, c));
       if (corrected) continue;
       if (candidate && matchesCorrection(call, candidate)) {
         const rejected = calls.filter(c => c.toolName === name && correctionTool(c));

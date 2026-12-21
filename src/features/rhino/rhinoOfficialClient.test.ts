@@ -262,6 +262,57 @@ describe('official Rhino conversation admission and native receipts', () => {
     await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('read'));
     expect(invoke.mock.calls.filter(([, payload]) => payload.request.name === 'run_python')).toHaveLength(1);
   });
+  it('keeps the original checkpoint error and blocks repeated viewport calls locally after diagnostic reads', async () => {
+    const extraReads = ['list_objects', 'get_selection', 'g1_search_components'].map(name => ({
+      name, inputSchema: { type: 'object' }, annotations: { readOnlyHint: true },
+    }));
+    invoke.mockResolvedValueOnce({ ...prepareResult(), tools: [...rawTools, ...extraReads] });
+    const turn = await prepare();
+    const message = 'Rhino 保存文件大小无效';
+    const execute = (raw: string, id: string) => executeOfficialRhinoTool(conversationId, 'canvas-one',
+      'rhino_native_' + raw, raw === 'run_python' ? { script: 'build()' } : {}, ctx(id));
+    invoke.mockResolvedValueOnce({ outcome: 'unknown', mode: 'draft', target, toolOutcome: 'completed',
+      beforeSnapshot: snapshot([]), afterSnapshot: snapshot([part]), error: { code: 'RHINO_CHECKPOINT_UNCONFIRMED', message } });
+    await expect(execute('run_python', 'write')).rejects.toMatchObject({ message: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: ' + message });
+    const read = (payload: object) => ({ outcome: 'completed', target, result: {
+      content: [{ type: 'text', text: JSON.stringify({ payload }) }],
+    } });
+    invoke.mockResolvedValueOnce(read({ document: { objectCount: 2 } }))
+      .mockResolvedValueOnce(read({ count: 1, objects: [{ id: part.id, name: 'private name' }], truncated: true }))
+      .mockResolvedValueOnce(read({ selection: [] }));
+    const current = await execute('get_context', 'context');
+    expect(current.inspectionOnly).toContain('不再请求视口');
+    await execute('list_objects', 'list');
+    await execute('get_selection', 'selection');
+    for (const [i, raw] of ['get_viewport_image', 'get_viewport_image', 'g1_search_components', 'run_python'].entries()) {
+      const blocked = await execute(raw, 'blocked-' + i).catch(error => error);
+      expect(blocked).toMatchObject({ dispatched: false, message: expect.stringContaining(message) });
+      expect(blocked.message.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED')).toBe(raw === 'run_python');
+      expect(blocked.message).toContain('检查时文档有 2 个对象');
+      expect(blocked.message).toContain('写入前 0 个对象，写入后 1 个对象');
+      expect(blocked.message).toContain('对象列表本页返回 1 项');
+      expect(blocked.message).not.toContain('private name');
+    }
+    expect(invoke.mock.calls.map(([, call]) => call.request.name)).toEqual([undefined, 'run_python', 'get_context', 'list_objects', 'get_selection']);
+    expect(turn.modelingInstruction).toContain('RHINO_NATIVE_OUTCOME_UNCONFIRMED');
+  });
+  it('omits untrusted checkpoint text and foreign or cached counts from local inspection summaries', async () => {
+    invoke.mockResolvedValueOnce(prepareResult());
+    await prepare();
+    invoke.mockResolvedValueOnce({ outcome: 'unknown', mode: 'draft', target, toolOutcome: 'completed',
+      beforeSnapshot: snapshot([]), afterSnapshot: { ...snapshot([part]), documentId: 99 },
+      error: { code: 'RHINO_CHECKPOINT_UNCONFIRMED', message: 'private diagnostic' } });
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'x' }, ctx()))
+      .rejects.toThrow('private diagnostic');
+    for (const [id, documentId, reusedCompletedReceipt] of [['foreign', 99, false], ['cached', 42, true]] as const) {
+      invoke.mockResolvedValueOnce({ outcome: 'completed', target, reusedCompletedReceipt, result: { content: [
+        { type: 'text', text: JSON.stringify({ payload: { document: { documentId, objectCount: 4 } } }) },
+      ] } });
+      const observation = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx(id));
+      expect(observation.inspectionOnly).toContain('3DM 保存校验未通过');
+      expect(observation.inspectionOnly).not.toMatch(/private diagnostic|个对象/);
+    }
+  });
   it('never trusts a preflight code alone or downgrades an unknown write after a failed post-check', async () => {
     invoke.mockResolvedValueOnce(prepareResult()); await prepare();
     const error = { code: 'RHINO_MCP_NUGET_UNAVAILABLE', message: 'unverified failure' };

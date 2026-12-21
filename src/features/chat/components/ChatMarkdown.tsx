@@ -4,9 +4,10 @@ import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
 import { replyPathFromLink, remarkReplyFileLinks, type ReplyFile } from './chatModelFileLinks';
 import { htmlCodeArtifactId, isHtmlLanguage, type ChatHtmlArtifact } from '../html/chatHtmlArtifacts';
-import { Check, Copy, PanelsTopLeft } from 'lucide-react';
+import { PanelsTopLeft } from 'lucide-react';
+import { ChatCopyButton } from './ChatCopyButton';
 import { useChatLinkNavigation } from './chatLinkNavigation';
-import { isValidElement, memo, useCallback, useState, type ComponentProps, type ReactNode } from 'react';
+import { isValidElement, memo, useCallback, type ComponentProps, type ReactNode } from 'react';
 import ReactMarkdown, { type ExtraProps } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
@@ -19,17 +20,9 @@ const getNodeText = (node: ReactNode): string => {
 };
 
 function MarkdownCodeBlock({ children, onPreview }: { children?: ReactNode; onPreview?: () => void }) {
-  const [copied, setCopied] = useState(false);
   const code = getNodeText(children).replace(/\n$/, '');
   const child = isValidElement<{ className?: string }>(children) ? children : null;
   const language = child?.props.className?.match(/language-([^\s]+)/)?.[1] || '代码';
-
-  const copy = async () => {
-    if (!code) return;
-    await navigator.clipboard.writeText(code).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
-  };
 
   return (
     <div className="chat-markdown__code-block">
@@ -37,10 +30,7 @@ function MarkdownCodeBlock({ children, onPreview }: { children?: ReactNode; onPr
         <span>{language}</span>
         <div className="chat-markdown__code-actions">
           {isHtmlLanguage(language) && onPreview && <button type="button" onClick={onPreview} aria-label="预览 HTML"><PanelsTopLeft size={12} />预览</button>}
-          <button type="button" onClick={() => void copy()} aria-label="复制代码">
-            {copied ? <Check size={11} /> : <Copy size={11} />}
-            {copied ? '已复制' : '复制'}
-          </button>
+          <ChatCopyButton text={code} kind="code" />
         </div>
       </div>
       <pre>{children}</pre>

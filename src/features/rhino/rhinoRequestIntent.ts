@@ -1,4 +1,5 @@
 import { defersVisualGeneration } from '../chat/context/chatVisualIntent';
+import { isRhinoDocumentFollowUp, pendingRhinoWrite } from './rhinoWriteFollowUp';
 import type { ChatMessage } from '../chat/model/chatTypes';
 
 /** Use only the user's request, never appended scene data, to pick a workflow. */
@@ -84,6 +85,14 @@ export function rhinoModelingSegment(history: readonly ChatMessage[], conversati
         || message.toolCalls.some(call => call.toolName.startsWith('rhino_') && call.status === 'completed');
     }
     if (message.role !== 'user' || message.id.startsWith('chat-user-steering-')) continue;
+    // Local review/playback does not replace the original modeling request.
+    if (desktop && !message.attachments.length && isRhinoDocumentFollowUp(history[index + 1])
+      && history[index + 1].conversationId === conversationId) continue;
+    // A clarification about a failed save does not replace the user's build brief.
+    if (desktop && !message.attachments.length
+      && history[index + 1]?.role === 'assistant'
+      && history[index + 1].toolCalls.some(call => call.toolName === 'desktop_control')
+      && pendingRhinoWrite(history, conversationId, index + 2)) continue;
     const request = rhinoUserRequest(message.content);
     // A complete, bound draft brief may itself say “continue modeling”. It
     // still identifies the subject and images after earlier history expires.
@@ -214,7 +223,7 @@ export const requestsRhino3dmExport = (text: string) =>
 export const declinesRhinoReference = (text: string) =>
   /(?:不需要|不用|无需|别|不要|取消)\s*(?:再)?\s*(?:用|看|按|参考|使用|对照)?\s*(?:原图|旧图|参考图|图片|图纸|附图)|\b(?:without|ignore|do not (?:use|review))\s+(?:the\s+)?(?:(?:original|old)\s+)?(?:references?|images?|photos?)\b/i.test(rhinoUserRequest(text));
 
-export type RhinoContinuation = { requestedMajor?: 8 | 9; useExistingWorkspace: boolean };
+export type RhinoContinuation = { requestedMajor?: 8 | 9; useExistingWorkspace: boolean; targetMode?: 'draft' | 'live'; inspectOnly?: boolean };
 
 const negatedRhinoClause = /(?:不要|不用|无需|不需要|先别|先不|(?<!分)别(?=再?(?:删|移除|清))|勿|禁止|不能|不允许|\b(?:don't|do not|never)\b)[^，。；;,.！!\n]*/gi;
 const removal = /清空|清除|删(?:除|掉)?|移除|\b(?:clear|delete|remove|empty)\b/i;

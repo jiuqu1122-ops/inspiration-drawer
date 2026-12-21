@@ -2,6 +2,7 @@
 pub mod dsh_turn;
 #[path = "desktop_chat_harness/local_video.rs"]
 pub mod local_video;
+pub(crate) use local_video::encode_rhino_video;
 #[path = "desktop_chat_harness/blender_previews.rs"]
 pub mod blender_previews;
 #[path = "desktop_chat_harness/capability_transport.rs"]

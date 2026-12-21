@@ -44,6 +44,8 @@ import { isGithubSkillTool, pinGithubSkillForTurn } from '../skills/githubSkillT
 import { RHINO_HEADLESS_BUILD_TOOL,RHINO_HEADLESS_EXPORT_TOOL,RHINO_HEADLESS_INSPECT_TOOL,RhinoHeadlessGeometryError, uncutRhinoDraftSummary, verifyHeadlessReviewRevision } from '../../rhino/rhinoHeadless';
 import { mergeHtmlToolDraft,type HtmlToolDraftState } from '../html/chatHtmlToolDraft';
 import { collectChatHtmlArtifacts } from '../html/chatHtmlArtifacts';
+import { hasOfficialRhinoWorkspace, reviewOfficialRhinoState } from '../../rhino/rhinoOfficialClient';
+import { describeRhinoReview, explainRhinoWrite, pendingRhinoWrite } from '../../rhino/rhinoWriteFollowUp';
 import { geometryFailureReceipt } from '../../rhino/rhinoGeometryRecovery';
 import { firstRequestTitle } from '../model/chatConversationTitle';
 import { RhinoDocumentGeometryWriteError } from '../../rhino/rhinoDocumentGeometry';
@@ -163,7 +165,7 @@ import { isPublicWebRead, MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatW
 import { failedIntermediateStep, hasProjectExecution, projectInterruption, readTransportFailure } from './chatToolRecovery';
 import { toolFailureGuidance } from './toolFailureGuidance';
 import { failedCommandReplay, fileWorkWithoutShell, pendingImportRead, pendingLocalRepair, repairToolAllowed, workspaceFileHint } from './localTaskRepair';
-import { buildChatRequestIntentMessages, type ChatSpecialRoute } from './chatRequestIntent';
+import { buildChatRequestIntentMessages, parseDesktopRoute, type DesktopContext, type DesktopRoute, type ChatSpecialRoute, type IntentRoute } from './chatRequestIntent';
 import { addDiscoveries, initialToolNames, priorWork, standaloneGreeting, usesOffice } from './turnToolLoading';
 import { desktopMcpSetupGuidance, desktopSetupKind, desktopTurnTools, officialDesktopPolicy } from './desktopChatInstructions';
 import { connectMcpTool } from '../tools/chatMcpSetup';
@@ -258,6 +260,7 @@ export type UseChatRuntimeOptions = {
   getActiveCanvasId?: () => string | undefined;
   productProfile?: 'chat' | 'canvas';
   additionalTools?: (conversationId: string, executionSource?: ChatExecutionSource) => ReturnType<typeof getChatToolDefinitions>;
+  rhinoCanvasId?: string;
   shouldForkRhinoTarget?: (conversationId: string, userText: string) => boolean;
   prepareCanvasRhinoTurn?: (conversationId: string, userText: string, continuation?: RhinoContinuation) => Promise<{
     context: string;
@@ -290,6 +293,7 @@ export type UseChatRuntimeOptions = {
 type ChatRetry = {
   user: ChatMessage;
   scope: ChatRetryScope;
+  newRhinoDraft?: boolean;
   replace?: { id: string; createdAt: number; isLatest: boolean };
 };
 
@@ -2159,8 +2163,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if (first && next.title !== current.title) await enqueueConversationPersist(next);
   }, [enqueueConversationPersist]);
 
-  const reviewRequestRoute = useCallback(async (route: ChatSpecialRoute, input: string, history: readonly ChatMessage[],
-    selectedModel?: string, signal?: AbortSignal) => {
+  const classifyRequest = useCallback(async (route: IntentRoute, input: string, history: readonly ChatMessage[],
+    selectedModel?: string, signal?: AbortSignal, context?: DesktopContext) => {
     const model = resolveValidAgentModel({
       savedModel: selectedModel || optionsRef.current.model, availableModels: optionsRef.current.modelOptions, usageContext: 'chat',
     }).requestedModel;
@@ -2168,21 +2172,23 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const receipt = await runDshTurn({
         conversationId: createChatId('chat-conversation'), signal,
         request: {
-          requestId: createChatId('chat-intent'), model, messages: buildChatRequestIntentMessages(route, input, history),
+          requestId: createChatId('chat-intent'), model, messages: buildChatRequestIntentMessages(route, input, history, context),
           tools: [], stream: false, usageContext: 'system_internal',
         },
         onRound: () => {},
         onTool: async () => { throw new Error('需求判断不执行工具。'); },
       });
-      return receipt.content.trim().toLowerCase() === 'specialized';
+      return receipt.content.trim().toLowerCase();
     } catch (error) {
       signal?.throwIfAborted();
-      if (walletCreditNotice(error) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
-      return false;
+      if (route === 'desktop' || walletCreditNotice(error) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+      return 'general';
     } finally {
       optionsRef.current.onWalletSettlementComplete?.();
     }
   }, []);
+  const reviewRequestRoute = useCallback(async (route: ChatSpecialRoute, input: string, history: readonly ChatMessage[],
+    model?: string, signal?: AbortSignal) => await classifyRequest(route, input, history, model, signal) === 'specialized', [classifyRequest]);
 
   const confirmAndApplyFullPermission = useCallback(async (reason: string, conversationId: string, messageId: string, signal: AbortSignal) => {
     const confirm = optionsRef.current.confirmFullPermission;
@@ -2214,7 +2220,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     retryScope?: ChatRetryScope,
     knowledgeFiles: ReturnType<typeof getTurnKnowledgeFiles> = [],
     allowSteering = true, expectedWalletAccount?: string, visionResolver?: ChatVisionAttachmentResolver,
-    preparedContext?: PreparedChatRuntimeContext, retryHistory?: ChatMessage[], greeting = false, resume?: ChatResume) => {
+    preparedContext?: PreparedChatRuntimeContext, retryHistory?: ChatMessage[], greeting = false, resume?: ChatResume, route?: DesktopRoute) => {
     const readingRetry = retryScope !== undefined && retryScope !== 'regenerate';
     const agentDraft = typeof retryScope === 'object' ? retryScope : undefined;
     const retryAgentCreation = retryScope === 'agent-creation' || !!agentDraft;
@@ -2311,11 +2317,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const history = turnHistory();
       const productProfile = optionsRef.current.productProfile;
       const lastAssistant = [...history].reverse().find(m => m.conversationId === conversationId && m.role === 'assistant' && m.id !== assistantMessageId);
-      const modelEngine = rhino ? 'rhino' : requestedModelEngine(userText, lastAssistant);
+      const modelEngine = rhino ? 'rhino' : route ? (route === 'blender' ? 'blender' : undefined) : requestedModelEngine(userText, lastAssistant);
       const editingForma = lastAssistant?.toolCalls.some(call => call.toolName === FORMA_MODEL && call.status === 'completed');
-      const formaRequested = executionSource === 'desktop' && !!productProfile && !modelEngine && explicitlyRequestsForma(userText);
-      const formaDemand = formaRequested && isFormaBuildRequest(userText, editingForma);
-      const cadBuild = executionSource === 'desktop' && !!productProfile && !modelEngine && !formaRequested
+      const formaRequested = route ? route === 'forma' : executionSource === 'desktop' && !!productProfile && !modelEngine && explicitlyRequestsForma(userText);
+      const formaDemand = formaRequested && (!!route || isFormaBuildRequest(userText, editingForma));
+      const cadBuild = route ? route === 'cad' : executionSource === 'desktop' && !!productProfile && !modelEngine && !formaRequested
         && isGeneralModelBuildRequest(userText);
       const formaDeliveryIssue = (calls: ChatToolCall[], answer: string) => {
         const attempt = [...calls].reverse().find(c => c.toolName === FORMA_MODEL && parseArguments(c.argumentsJson).operation === 'build');
@@ -2815,7 +2821,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       let hostIntegration: string | undefined;
       const mcpTask = !!modelEngine || /(?:\b|keyshot|figma|blender)mcp\b/i.test(userText);
-      const blenderCreation = modelEngine === 'blender' && isBlenderCreationRequest(userText);
+      const blenderCreation = modelEngine === 'blender' && (!!route || isBlenderCreationRequest(userText));
       // A background render may leave only command receipts. Recover the brief for
       // commentary on a bare continuation, never for tool routing or permissions.
       const previousBrief = resumesRhinoTask(userText) && [...history].reverse().find(m =>
@@ -4684,8 +4690,49 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       && (!retry || retry.scope === 'regenerate') ? getSelectedChatSkill(conversation.id) : undefined;
     const manualRhino = selected?.source === 'builtin'
       && (selected.id === RHINO_MODELING_SKILL_ID || selected.id === RHINO_DESIGN_SOP_SKILL_ID) ? selected : undefined;
-    if (conversation && executionSource === 'desktop' && !retry && !resumeRequestId && !automation && !resume
-      && optionsRef.current.shouldForkRhinoTarget?.(conversation.id, text)) {
+    // In the desktop host, a single tool-free model decision precedes even
+    // target selection. Do not admit or veto a user request by a phrase match.
+    const canvas = optionsRef.current.rhinoCanvasId;
+    let desktopRoute: DesktopRoute | undefined;
+    let switchTarget = false;
+    if (canvas && useReasoningChoice && !resumeRequestId && !resume && !retry?.newRhinoDraft
+      && (!retry || retry.scope === 'regenerate')) {
+      if (!conversation) {
+        try { conversation = await createConversation(requestModel); }
+        catch (error) { optionsRef.current.onNotice?.(visibleChatRequestError(error)); return false; }
+      }
+      const id = conversation.id;
+      const gate = { controller: new AbortController(), messageIds: [] as string[] };
+      preparingTurns.current.set(id, gate);
+      updateConversationBusy(id, true);
+      try {
+        const binding = hasOfficialRhinoWorkspace(id, canvas, 'live') ? 'live'
+          : hasOfficialRhinoWorkspace(id, canvas, 'draft') ? 'draft' : 'none';
+        let history = getConversationMessages(id).filter(m => m.conversationId === id);
+        if (!history.length && binding !== 'none') {
+          const page = await listChatMessages(id, { limit: PAGE_SIZE });
+          history = page.messages.filter(m => m.conversationId === id).sort((a,b) => a.createdAt - b.createdAt);
+        }
+        const cutoff = retry && history.findIndex(m => m.id === retry.user.id);
+        const decision = await classifyRequest('desktop', text, cutoff !== undefined && cutoff >= 0
+          ? history.slice(0, cutoff) : history, requestModel, gate.controller.signal, {
+          binding, selectedRhinoSkill: !!manualRhino, attachments: (retry?.user.attachments ?? pendingAttachments).map(a => a.type),
+        });
+        gate.controller.signal.throwIfAborted();
+        desktopRoute = parseDesktopRoute(decision);
+        if (!desktopRoute) throw new Error('需求判断未返回有效操作，请重试。没有执行任何工具。');
+        switchTarget = (desktopRoute === 'draft' && binding !== 'none') || (desktopRoute === 'live' && binding === 'draft');
+        if (switchTarget && retry) desktopRoute = 'clarify';
+      } catch (error) {
+        if (!gate.controller.signal.aborted) optionsRef.current.onNotice?.(visibleChatRequestError(error));
+        return false;
+      } finally {
+        if (preparingTurns.current.get(id) === gate) preparingTurns.current.delete(id);
+        updateConversationBusy(id, false);
+      }
+    }
+    if (conversation && executionSource === 'desktop' && !resumeRequestId && !automation && !resume
+      && (retry?.newRhinoDraft || (!retry && (desktopRoute ? switchTarget : optionsRef.current.shouldForkRhinoTarget?.(conversation.id, text))))) {
       const originalConversationId = conversation.id;
       rhinoTargetForks.current.add(originalConversationId);
       try {
@@ -4770,9 +4817,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       toolCalls: [],
     }, now + 1);
     let existingMessages = getConversationMessages(conversationId);
-    const acceptedCurrentResult = imageAttachments(userMessage).length === 0 && acceptsCurrentRhinoResult(userMessage.content);
-    const savedFileRequest = requestsSavedRhinoFile(userMessage.content) || acceptedCurrentResult;
-    const rhinoFollowUp = resumesRhinoTask(userMessage.content) || requestsRhinoRefinement(userMessage.content) || savedFileRequest;
+    const acceptedCurrentResult = imageAttachments(userMessage).length === 0
+      && (desktopRoute ? desktopRoute === 'accept' : acceptsCurrentRhinoResult(userMessage.content));
+    const savedFileRequest = desktopRoute ? desktopRoute === 'save' || acceptedCurrentResult : requestsSavedRhinoFile(userMessage.content) || acceptedCurrentResult;
+    const rhinoFollowUp = desktopRoute ? ['resume','edit','review','inspect','save','accept','animate','replay','record-steps','record-motion'].includes(desktopRoute)
+      : resumesRhinoTask(userMessage.content) || requestsRhinoRefinement(userMessage.content) || savedFileRequest;
     const diagnosticFollowUp = isRhinoDiagnosticFollowUp(userMessage.content);
     if (existingMessages.length === 0 || diagnosticFollowUp || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
       try {
@@ -4845,10 +4894,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const desktopChat = optionsRef.current.conversationScope === 'desktop';
     const chatModeling = !!optionsRef.current.productProfile;
     const previousAssistant = [...contextHistory].reverse().find(m => m.role === 'assistant' && m.conversationId === conversationId);
-    const modelEngine = requestedModelEngine(userMessage.content, chatModeling ? previousAssistant : undefined);
-    const asIs = (namesRhinoTarget(userMessage.content) || /(?:3dm|模型|建模|几何|视图|外观评审|\bmodel\b)/i.test(userMessage.content))
+    const modelEngine = desktopRoute ? (desktopRoute === 'blender' ? 'blender'
+      : rhinoFollowUp || desktopRoute === 'draft' || desktopRoute === 'live' ? 'rhino' : undefined)
+      : requestedModelEngine(userMessage.content, chatModeling ? previousAssistant : undefined);
+    const asIs = desktopRoute ? savedFileRequest : (namesRhinoTarget(userMessage.content) || /(?:3dm|模型|建模|几何|视图|外观评审|\bmodel\b)/i.test(userMessage.content))
       && requestsRhinoAsIsDelivery(userMessage.content);
-    const manualRhinoBuild = manualRhino && modelEngine !== 'blender' && isSelectedRhinoBuildRequest(userMessage.content);
+    const manualRhinoBuild = desktopRoute ? !!manualRhino && modelEngine === 'rhino' : (manualRhino || freshRetry?.newRhinoDraft) && modelEngine !== 'blender' && isSelectedRhinoBuildRequest(userMessage.content);
     const canPromptBeforeDispatch = !!optionsRef.current.confirmFullPermission && executionSource === 'desktop'
       && !automation && !resume && !resumeRequestId && (!freshRetry || freshRetry.scope === 'regenerate')
       && !readWorkspacePreferences(conversationId).planning;
@@ -4856,11 +4907,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let confirmRhinoIntent = false;
     if (!automation && !resume && (!freshRetry || freshRetry.scope === 'regenerate') && executionSource === 'desktop' && prepareDesktopRhino) {
       const request = userMessage.content;
-      const explicitDocument = selectsOpenRhinoDocument(request);
-      const referenceInspection = imageAttachments(userMessage).length > 0 && requestsRhinoReferenceInspection(request);
-      const inheritedRhino = modelEngine === 'rhino' && !requestedModelEngine(request);
-      const refinement = requestsRhinoRefinement(request);
-      const continuationRequest = asIs || refinement || isRhinoModelingContinuation(request) || inheritedRhino;
+      const explicitDocument = desktopRoute ? desktopRoute === 'live' : selectsOpenRhinoDocument(request);
+      const referenceInspection = desktopRoute ? desktopRoute === 'inspect' : imageAttachments(userMessage).length > 0 && requestsRhinoReferenceInspection(request);
+      const inheritedRhino = desktopRoute ? rhinoFollowUp : modelEngine === 'rhino' && !requestedModelEngine(request);
+      const refinement = desktopRoute ? desktopRoute === 'edit' : requestsRhinoRefinement(request);
+      const continuationRequest = desktopRoute ? ['edit', 'resume', 'inspect', 'save', 'accept'].includes(desktopRoute) : asIs || refinement || isRhinoModelingContinuation(request) || inheritedRhino;
       let priorRequests: ChatMessage[] = [];
       if (continuationRequest && contextHistory.length) {
         let segmentHistory = contextHistory;
@@ -4886,18 +4937,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       }
       const followsModeling = priorRequests.length > 0;
-      const namesRhino = manualRhinoBuild || namesRhinoTarget(request) || requestedModelEngine(request) === 'rhino';
-      const routesToRhino = (!chatModeling || namesRhino || explicitDocument || followsModeling) && modelEngine !== 'blender' && !explicitlyRequestsForma(request)
+      const namesRhino = desktopRoute ? modelEngine === 'rhino' : manualRhinoBuild || namesRhinoTarget(request) || requestedModelEngine(request) === 'rhino';
+      const routesToRhino = desktopRoute ? (continuationRequest || desktopRoute === 'draft' || desktopRoute === 'live') : (!chatModeling || namesRhino || explicitDocument || followsModeling) && modelEngine !== 'blender' && !explicitlyRequestsForma(request)
         && !modelingTargets(request).declined.has('rhino')
         && (!continuationRequest || followsModeling || namesRhino)
         && (manualRhinoBuild || inheritedRhino || (refinement && followsModeling) || referenceInspection || asIs || isCanvasRhinoModelingRequest(request, followsModeling) || requestsRhino3dmExport(request) || (explicitDocument && continuationRequest && namesRhino));
       const permission = routesToRhino && await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning);
-      if (permission && canPromptBeforeDispatch && namesRhino && (manualRhinoBuild || isRhinoDocumentWriteRequest(request))
+      if (permission && canPromptBeforeDispatch && namesRhino && (desktopRoute ? !referenceInspection : (manualRhinoBuild || isRhinoDocumentWriteRequest(request)))
         && (permission === 'read_only' || (permission !== 'full' && explicitDocument))) {
         fullPermissionReason = explicitDocument ? '这项任务需要在当前打开的 Rhino 文档中执行建模操作。' : '此会话处于只读模式，运行 Rhino 建模脚本需要完全权限。';
       }
       if (routesToRhino && (permission !== 'read_only' || fullPermissionReason)) {
-        confirmRhinoIntent = !manualRhinoBuild && !followsModeling && !(chatModeling && namesRhino) && (!desktopChat || !namesRhino);
+        confirmRhinoIntent = !desktopRoute && !manualRhinoBuild && !followsModeling && !(chatModeling && namesRhino) && (!desktopChat || !namesRhino);
         prepareCanvasRhino = prepareDesktopRhino;
         if (referenceInspection && !explicitDocument) continuation = { requestedMajor: requestedRhinoMajor(request), useExistingWorkspace: true };
         if (followsModeling) {
@@ -4915,6 +4966,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             inheritedReference = sameDocumentRequests.find(message =>
               !isRhinoDiagnosticFollowUp(message.content) && rhinoReferenceImages(message).length > 0);
           }
+        }
+        if (desktopRoute) {
+          const live = explicitDocument || (canvas && hasOfficialRhinoWorkspace(conversationId, canvas, 'live'));
+          continuation = { ...continuation, useExistingWorkspace: continuationRequest,
+            targetMode: live ? 'live' : 'draft', inspectOnly: referenceInspection };
+          if (desktopRoute !== 'resume') pendingDelivery = undefined;
         }
       }
     }
@@ -5027,6 +5084,58 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const applied = await confirmAndApplyFullPermission(reason, conversationId, assistantMessage.id, preparation.signal);
         if (!applied) throw new Error(reason + '未切换权限，本次操作没有执行。可在输入框左下角切换到完全权限后重试。');
       };
+      const bound = !!canvas && hasOfficialRhinoWorkspace(conversationId, canvas);
+      let intent = desktopRoute;
+      // Older embedded hosts have no canvas key. They can still explain an
+      // unfinished save based on the native receipt, without attempting a write.
+      if (!intent && !canvas && executionSource === 'desktop' && !automation && !resume && !resumeRequestId
+        && !attachments.length && pendingRhinoWrite(contextHistory, conversationId)) {
+        const decision = await classifyRequest('desktop', userMessage.content, contextHistory, requestModel, preparation.signal,
+          { binding: 'none', selectedRhinoSkill: false, attachments: [] });
+        if (decision === 'review') intent = decision;
+      }
+      if (intent === 'clarify') {
+        patchMessage(assistantMessage.id, m => finalizeChatMessageState({ ...m, content:
+          '请再说明想处理哪个对象、希望看到什么结果。我先保留现状，等你确认。' }, 'completed'), true);
+        updateConversationBusy(conversationId, false);
+        return true;
+      }
+      if (intent && ['review', 'replay', 'animate', 'record-steps', 'record-motion'].includes(intent)) {
+        const review = intent === 'review';
+        const record = intent === 'record-motion' || intent === 'record-steps';
+        const signal = preparation.signal;
+        signal.throwIfAborted();
+        patchThinkingStep(assistantMessage.id, 'rhino-document', {
+          type: 'context', title: review ? '回查原 Rhino 文档' : record ? '录制原 Rhino 视口' : '在原 Rhino 视口演示', status: 'running',
+        });
+        let content: string;
+        let call: ChatToolCall | undefined;
+        if (review) {
+          const state = canvas && bound ? await reviewOfficialRhinoState(conversationId, canvas).catch(() => undefined) : undefined;
+          const prior = pendingRhinoWrite(contextHistory, conversationId);
+          content = prior ? explainRhinoWrite(prior, state)
+            : state ? describeRhinoReview(state) : '无法核实原会话绑定的 Rhino 文档。没有切换窗口或重跑建模。';
+        } else {
+          if (!canvas || !bound) throw new Error('请回到原建模对话中演示。没有新建空白文档或生成替代视频。');
+          if (readWorkspacePreferences(conversationId).planning) throw new Error('请退出规划模式后播放 Rhino 演示。');
+          if (await resolveWorkspacePermission(conversationId, false) !== 'full')
+            await requireFullPermission('在 Rhino 视口演示需要运行内置脚本。');
+          const { playRhinoProcess } = await import('../../rhino/rhinoProcessReplay');
+          const result = await playRhinoProcess({ conversationId, canvasId: canvas, messageId: assistantMessage.id,
+            signal, animate: intent === 'animate' || intent === 'record-motion', record });
+          content = result.content;
+          call = result.call;
+          if (call) await upsertChatToolCall(call);
+        }
+        signal.throwIfAborted();
+        patchMessage(assistantMessage.id, message => finalizeChatMessageState({ ...message, content,
+          toolCalls: call ? [...message.toolCalls, call] : message.toolCalls }, 'completed'), true);
+        updateConversationBusy(conversationId, false);
+        return true;
+      }
+      if (desktopRoute && rhinoFollowUp && !bound) throw new Error('没有找到这段对话原来绑定的 Rhino 工作件，已停止操作。');
+      if (desktopRoute && modelEngine === 'rhino' && !prepareCanvasRhino)
+        throw new Error('尚未取得原生 Rhino 访问权限。没有通过桌面操作或其他软件执行。');
       if (canPromptBeforeDispatch && !prepareCanvasRhino && desktopChat && chatModeling) {
         const request = rhinoUserRequest(userMessage.content);
         const setup = desktopSetupKind(request);
@@ -5045,6 +5154,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         prepareCanvasRhino = undefined;
       }
       preparation.signal.throwIfAborted();
+      if (freshRetry?.newRhinoDraft && !prepareCanvasRhino) {
+        throw new Error('无法在新对话中创建 Rhino 独立草稿。请检查 Rhino 连接和工作区权限。');
+      }
       if (manualRhinoBuild && !prepareDesktopRhino
         && await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning) !== 'read_only') {
         throw new Error('当前聊天未接入 Rhino 建模服务，无法创建 Rhino 草稿。请在桌面聊天或画布中重试。');
@@ -5084,7 +5196,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               throw new Error('当前工作区与上次建模提交的对象清单不符，无法接续交付。请打开原工作件。');
             }
           }
-          const explicitExport = asIs || requestsRhino3dmExport(userMessage.content);
+          const explicitExport = desktopRoute === 'inspect' ? false : asIs || requestsRhino3dmExport(userMessage.content);
           const deliverSavedModel = savedFileRequest && continuation?.useExistingWorkspace && !!target.exportModel;
           canvasRhinoTurnsRef.current.set(conversationId, {
             messageId: assistantMessage.id, panelDraft: Boolean(preparePanelDraft), allowEmptyResult: target.allowEmptyResult,
@@ -5094,7 +5206,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             deliverSavedModel, acceptedCurrentResult,
             exportExistingDraft: target.hasExistingRevision && (explicitExport || !!pendingDelivery?.exportExisting
               || requiresRhinoContinuationWrite(userMessage.content)),
-            exportModel: forbidsRhinoExport(userMessage.content) || inheritedExportForbidden || pendingDelivery?.allowExport === false ? undefined : target.exportModel,
+            exportModel: desktopRoute === 'inspect' || forbidsRhinoExport(userMessage.content) || inheritedExportForbidden || pendingDelivery?.allowExport === false ? undefined : target.exportModel,
             release: target.release,
           });
           rhinoSceneContext = target.context;
@@ -5141,7 +5253,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const explicitPage = sourceEligible ? resolveChatPublicPageSourceTurn(userMessage, contextHistory) : null;
       const anchor = sourceEligible && explicitPage?.kind !== 'read' && publicPageFollowupAnchor(userMessage.content, conversationId, contextHistory);
       const pageTurn = anchor ? { kind: 'reuse' as const, requestText: userMessage.content, snapshot: publicPageCache.get(conversationId, anchor) } : explicitPage;
-      if (pageTurn && await reviewSpecialRoute('public-page')) {
+      if (pageTurn && (desktopRoute ? desktopRoute === 'public-page' : await reviewSpecialRoute('public-page'))) {
         preparation.signal.throwIfAborted();
         const requestId = resumeRequestId || createChatId('chat-request');
         const active: ActiveChatRequest = { requestId, conversationId, messageId: assistantMessage.id, streamed: false, streamedContent: false, streamedReasoning: false };
@@ -5394,7 +5506,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       preparation.signal.throwIfAborted();
       await runDshSession(conversationId,assistantMessage.id,userMessage.content,requestModel,providerMessages,executionSource,canvasId,
         freshRetry?.scope,getTurnKnowledgeFiles(turnSkills),!replacement || replacement.isLatest, automation?.account ?? resume?.accountId, visionResolver, preparedContext,
-        freshRetry ? contextMessages : undefined, greeting, resume);
+        freshRetry ? contextMessages : undefined, greeting, resume, desktopRoute);
       optionsRef.current.onWalletSettlementComplete?.();
       return true;
     } catch (error) {
@@ -5487,6 +5599,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     createConversation,
     recordConversationReply,
     getConversationMessages,
+    classifyRequest,
     reviewRequestRoute,
     confirmAndApplyFullPermission,
     maybeSummarize,
@@ -5627,8 +5740,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (activeConversationIdRef.current !== conversationId) return false;
       const scope = action.kind === 'agent-creation' ? action : requestedAgent ? 'agent-creation' : action.kind;
       const replace = replaceFailedReply ? { id: assistant.id, createdAt: assistant.createdAt, isLatest } : undefined;
+      const newRhinoDraft = 'confirmation' in action && action.confirmation === 'rhino-new-draft';
       return await sendMessage(user.content, [], undefined, undefined, undefined,
-        desktop ? 'desktop' : 'rhino', conversationId, { user, scope, replace });
+        desktop ? 'desktop' : 'rhino', conversationId, { user, scope, replace, newRhinoDraft });
     } catch (error) {
       optionsRef.current.onNotice?.(`重新生成失败：${visibleChatRequestError(error)}`);
       return false;

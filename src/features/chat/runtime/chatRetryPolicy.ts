@@ -4,6 +4,7 @@ import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatMessage, t
 import { isChatImageCreationTool } from '../tools/canvasImageApproval';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { CREATE_DSH_PLUGIN, isInternalPluginRepair, UNSAVED_PLUGIN_DRAFT } from '../tools/chatPluginDraft';
+import { isCanvasRhinoModelingRequest, isRhinoModelingContinuation, isSelectedRhinoBuildRequest, requestsRhinoRefinement, selectsOpenRhinoDocument } from '../../rhino/rhinoRequestIntent';
 
 export const readOnlyRetryTools = new Set([READ_CHAT_ATTACHMENT, SEARCH_CHAT_AGENT_KNOWLEDGE, 'web_search', 'web_fetch', 'search_github_skills', 'inspect_github_skill', 'list_workflows', 'canvas_get_context', 'app_get_context']);
 const pluginReadSteps = new Set(['search_tools', 'inspect_drawer_plugin_host', 'inspect_ui_reference', 'read_ui_design_guidance']);
@@ -12,7 +13,7 @@ const terminalRead = (call: ChatToolCall) => (readOnlyRetryTools.has(call.toolNa
   && ['completed', 'error', 'cancelled'].includes(call.status);
 
 export type AgentCreationRetry = { kind: 'agent-creation'; name: string; draft: Record<string, unknown> };
-export type ChatRetryConfirmation = 'upstream' | 'tool-effects';
+export type ChatRetryConfirmation = 'upstream' | 'tool-effects' | 'rhino-new-draft';
 export type ChatRetryScope = 'regenerate' | 'canvas-image' | 'read-only' | 'agent-creation' | 'plugin-draft' | AgentCreationRetry;
 type RetryAction = { kind: 'regenerate' | 'canvas-image'; confirmation?: ChatRetryConfirmation }
   | { kind: 'read-only' | 'plugin-draft' } | AgentCreationRetry;
@@ -80,6 +81,16 @@ function fullyDeliveredImageCall(call: ChatToolCall) {
   return images.length === Number(receipt.requestedCount ?? args.count ?? 1);
 }
 
+// A native launch failure can leave a pending spawn in this workspace. Only
+// offer a new draft for the local, pre-dispatch failure and a standalone brief.
+function unconfirmedRhinoLaunch(assistant: ChatMessage, user: ChatMessage) {
+  return assistant.status === 'error' && !assistant.dshTurnId && !assistant.toolCalls.length
+    && assistant.thinkingSteps?.some(step => step.id === assistant.id + ':thinking:rhino-connection' && step.status === 'error')
+    && /^(?:请求未完成[：:]\s*)?RHINO_OUTCOME_UNKNOWN:\s*Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。本轮未派发建模，当前对话不会重复启动。/.test(assistant.content)
+    && !selectsOpenRhinoDocument(user.content) && !isRhinoModelingContinuation(user.content) && !requestsRhinoRefinement(user.content)
+    && (isCanvasRhinoModelingRequest(user.content) || isSelectedRhinoBuildRequest(user.content));
+}
+
 export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessage, desktop: boolean, pluginAuthoring = desktop, canvasImageId?: string) {
   let action = getChatRetryAction(assistant, desktop, pluginAuthoring);
   if (!action) return;
@@ -109,8 +120,10 @@ export function getChatRetryContext(history: ChatMessage[], assistant: ChatMessa
   if (action.kind === 'agent-creation' && !requestedAgent) action = { kind: 'regenerate' };
   // Replacing a reply deletes its tool rows. Keep the receipts and file links
   // when an earlier attempt may already have changed something.
-  const preserveAttempt = action.kind === 'regenerate' && assistant.toolCalls.some(call =>
-    !terminalRead(call) && !pluginReadSteps.has(call.toolName));
+  const newDraft = desktop && action.kind === 'regenerate' && unconfirmedRhinoLaunch(assistant, user);
+  if (newDraft) action = { kind: 'regenerate', confirmation: 'rhino-new-draft' };
+  const preserveAttempt = newDraft || (action.kind === 'regenerate' && assistant.toolCalls.some(call =>
+    !terminalRead(call) && !pluginReadSteps.has(call.toolName)));
   const replaceFailedReply = action.kind !== 'canvas-image' && !preserveAttempt
     && (assistant.status === 'error' || assistant.content === UNSAVED_PLUGIN_DRAFT);
   return { action, user, requestedAgent, replaceFailedReply, isLatest };

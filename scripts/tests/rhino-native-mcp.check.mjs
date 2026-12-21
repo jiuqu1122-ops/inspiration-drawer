@@ -45,6 +45,121 @@ async function setup(t, config = {}) {
 async function draft(t, config) { const f = await setup(t, config); const spawned = await f.api.spawnDraft('spawn-1'); assert.equal(spawned.outcome, 'completed'); return { ...f, target: spawned.target, birthProof: spawned.birthProof }; }
 
 const inspection = target => ({ operationId: 'inspect', target, name: 'run_python', args: { script: 'print("Fixture API response")' } });
+
+const stagedProof = { objectCount: 2, stageCount: 2, animated: false, restored: true, frames: 2 };
+async function playbackFixture(t, { proof = stagedProof, stdout, ...flags } = {}) {
+  const lookupBlock = JSON.stringify({ payload: { stdout: stdout ?? 'DRAWER_PROCESS_REPLAY_V1 ' + JSON.stringify(proof) + '\n', stderr: '' } });
+  const { api, calls, directory } = await setup(t, {
+    mode: 'live', count: 2, repairCase: true, emptyScript: true, lookupBlock, ...flags,
+  });
+  const handle = createRhinoNativeMcpHandler(async () => api);
+  const request = fields => handle({ id: 'test', operation: 'rhino_native_mcp', conversationId: 'test', sessionKey: 'bound', ...fields },
+    { directory, conversationKey: 'test' });
+  assert.equal((await request({ action: 'create', mode: 'live', routerPath: process.execPath, workingDirectory: directory })).outcome, 'completed');
+  const [slot] = (await request({ action: 'listSlots' })).slots;
+  const { target } = await request({ action: 'bindTarget', target: { ...slot, owned: false, transport: 'official-mcp' } });
+  assert.ok(target);
+  const offset = (await calls()).length;
+  return { target, play: args => request({ action: 'playback', target, animate: false, record: false, ...args }),
+    probes: async () => (await calls()).slice(offset) };
+}
+
+test('private playback captures only the pinned viewport, comparing geometry without checkpointing or saving', async t => {
+  const send = t.mock.method(StdioClientTransport.prototype, 'send');
+  const proof = { ...stagedProof, animated: true, frames: 61, images: Array(61).fill('/9j/2Q==') };
+  const stdout = 'DRAWER_PROCESS_REPLAY_V1 {"objectCount": 2, "stageCount": 2, "animated": true, "restored": true, "frames": 61, "images": '
+    + JSON.stringify(proof.images) + '}\n';
+  const { target, play, probes } = await playbackFixture(t, { stdout });
+  const receipt = await play({ animate: true, record: true });
+  assert.equal(receipt.outcome, 'completed', JSON.stringify(receipt.error));
+  assert.equal(receipt.geometryUnchanged, true);
+  assert.deepEqual(receipt.target, target);
+  assert.deepEqual(receipt.proof, proof);
+  assert.equal(receipt.checkpoint, undefined);
+  const calls = await probes();
+  assert.deepEqual(calls.map(c => c.kind), ['list_slots', 'identity', 'snapshot', 'user-script', 'list_slots', 'identity', 'snapshot']);
+  assert.ok(calls.every(c => c.kind === 'list_slots' || c.slot === target.slotId));
+  const commands = send.mock.calls.map(c => c.arguments[0]?.params?.arguments?.script).filter(s => s?.includes('DRAWER_PROCESS_REPLAY_V1'));
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0].includes('Process.GetCurrentProcess().Id != ' + target.pid));
+  assert.ok(commands[0].includes('.Ticks) != ' + target.processToken));
+  assert.ok(commands[0].includes('__rhino_doc__.RuntimeSerialNumber != ' + target.documentId));
+  assert.match(commands[0], /__DRAWER_ANIMATE__ = True\r?\n__DRAWER_RECORD__ = True/u);
+  assert.match(commands[0], /view\.CaptureToBitmap\(/u);
+});
+
+test('private playback supports a single escaped stdout layer from older routers', async t => {
+  const line = 'DRAWER_PROCESS_REPLAY_V1 ' + JSON.stringify(stagedProof) + '\n';
+  const { play } = await playbackFixture(t, {
+    escapedStdout: true, stdout: JSON.stringify(line).slice(1, -1).replaceAll('\\"', '\\u0022'),
+  });
+  assert.deepEqual((await play()).proof, stagedProof);
+});
+
+test('private playback denies script injection and mismatched bindings before any tool runs', async t => {
+  const { target, play, probes } = await playbackFixture(t);
+  for (const args of [
+    { script: 'print("not allowed")' }, { args: { script: 'other' } }, { path: 'somewhere.mp4' },
+    { animate: 'True' }, { record: 1 }, { sessionKey: 'other' },
+    ...[{ pid: target.pid + 1 }, { documentId: target.documentId + 1 }, { processToken: '638000000000000000' },
+      { slotId: 'another' }, { port: target.port + 1 }, { owned: true }].map(change => ({ target: { ...target, ...change } })),
+  ]) {
+    const receipt = await play(args);
+    assert.equal(receipt.outcome, 'rejected');
+    assert.equal(receipt.toolsNotDispatched, true);
+  }
+  assert.deepEqual(await probes(), []);
+  assert.deepEqual((await play()).proof, stagedProof);
+});
+
+test('private playback stops before dispatch if the document changed or a fresh geometry probe is absent', async t => {
+  for (const flags of [{ changeDocumentAtBind: true }, { errorSnapshot: true }, { duplicateSnapshot: true }]) {
+    const { play, probes } = await playbackFixture(t, flags);
+    const receipt = await play();
+    assert.equal(receipt.error.code, 'RHINO_PLAYBACK_UNAVAILABLE');
+    assert.equal(receipt.toolsNotDispatched, true);
+    assert.ok((await probes()).every(c => ['list_slots', 'identity', 'snapshot'].includes(c.kind)));
+  }
+});
+
+test('private playback does not certify changed geometry, a lost binding, missing proof or invalid captures', async t => {
+  for (const flags of [
+    { changeSnapshot: 2 }, { drift: true }, { badSnapshot: 2 }, { dirtyAfter: true },
+    { stdout: 'No marker' }, { proof: { restored: true } }, { proof: { ...stagedProof, restored: false } },
+    { proof: { ...stagedProof, objectCount: 3 } }, { proof: { ...stagedProof, frames: 1 } },
+    { record: true, proof: { ...stagedProof, images: ['one'] } },
+    { animate: true, proof: { ...stagedProof, animated: true, frames: 60 } },
+  ]) {
+    const { play, probes } = await playbackFixture(t, flags);
+    const receipt = await play({ animate: !!flags.animate, record: !!flags.record });
+    assert.equal(receipt.error?.code, 'RHINO_PLAYBACK_UNVERIFIED', JSON.stringify(flags));
+    assert.equal(receipt.toolsNotDispatched, false);
+    assert.equal(receipt.proof, undefined);
+    assert.equal((await probes()).filter(c => c.kind === 'user-script').length, 1);
+    assert.ok((await probes()).every(c => ['list_slots', 'identity', 'snapshot', 'user-script'].includes(c.kind)));
+  }
+});
+
+test('private playback keeps zero-frame explanations for missing hinges and too few visible objects', async t => {
+  for (const animate of [true, false]) {
+    const proof = { ...stagedProof, frames: 0, ...(animate ? {} : { objectCount: 1, stageCount: 1 }) };
+    const { play } = await playbackFixture(t, { proof });
+    assert.deepEqual((await play({ animate, record: true })).proof, proof);
+  }
+});
+
+test('private playback cannot bypass or clear the lock for a dispatched write without a terminal receipt', async t => {
+  const { api, target, calls } = await draft(t, { dropWrite: true, timeout: 200 });
+  const write = { operationId: 'pending', target, name: 'make_surface' };
+  assert.equal((await api.call(write)).outcome, 'unknown');
+  const offset = (await calls()).length;
+  const playback = await api.playback(target, true, false);
+  assert.equal(playback.error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+  assert.equal(playback.blockedOperationId, write.operationId);
+  assert.equal((await api.call({ ...write, operationId: 'next' })).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+  assert.equal((await calls()).length, offset);
+});
+
 const rimScript = 'add_part(rg.Brep.CreateFromTorus(rg.Torus(rg.Plane.WorldXY, 8, 0.4)), "Rim")';
 async function partialDraft(t, config = {}) {
   const f = await draft(t, { repairCase: true, geometryFailure: true, ...config });

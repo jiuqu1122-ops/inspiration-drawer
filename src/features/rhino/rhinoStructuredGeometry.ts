@@ -7,13 +7,21 @@ const coordinate = z.number().min(-100_000).max(100_000);
 const length = z.number().min(0.05).max(100_000);
 const xyz = z.array(coordinate).length(3);
 const profile = z.array(xyz).min(3).max(80);
+const labelChars = /^[\p{L}\p{M}\p{N} ._()（）+·-]+$/u;
 const label = z.string().trim().min(1).max(100)
-  .refine(value => /^[\p{L}\p{M}\p{N} ._()（）+·-]+$/u.test(value), '名称仅支持文字、数字、空格、圆括号和简单分隔符');
+  .refine(value => labelChars.test(value), '名称仅支持文字、数字、空格、圆括号和简单分隔符');
+const layerSegments = (value: string) => value.split(/\/|::/).map(segment => segment.replace(/^ +| +$/g, ''));
+const layer = z.string().min(1).max(100).refine(value => {
+  if (value.length > 100) return false;
+  const segments = layerSegments(value);
+  return segments.length <= 4 && segments.every(s => labelChars.test(s) && !/^\.+$/.test(s));
+}, '图层名可用 / 或 :: 分隔最多 4 段，各段须为非空名称，不能包含路径或控制字符')
+  .describe('One label or up to 4 nonempty labels separated by / or ::. Stored as one flat layer joined by ·. No paths.');
 const operations = ['box', 'cylinder', 'sphere', 'extrude', 'loft', 'revolve', 'difference', 'union'] as const;
 const part = z.strictObject({
   operation: z.enum(operations),
   name: label.optional(),
-  layer: label.optional(),
+  layer: layer.optional(),
   color: z.string().regex(/^#[\da-fA-F]{6}$/).optional(),
   origin: xyz.optional().describe('Base corner of box, cylinder base center, sphere center or point on revolution axis. Default [0,0,0].'),
   axis: xyz.optional().describe('Direction for box/cylinder/revolve. Default +Z.'),
@@ -112,8 +120,21 @@ export function buildStructuredRhinoScript(input: unknown): string {
   const steps: Part[] = operation === 'batch' ? parts! : [{ operation, ...parameters }];
   const issues: string[] = [];
   const names = new Set<string>(), available = new Set<string>();
+  const layers = new Map<string, string>();
   steps.forEach((step, index) => {
     validatePart(step, index, available, issues);
+    // Layer.Add creates a single label. Keep equivalent hierarchies together,
+    // but never merge an explicitly named flat layer with a different hierarchy.
+    if (step.layer) {
+      const segments = layerSegments(step.layer);
+      const flat = segments.join('·'), key = flat.normalize().toLowerCase();
+      const source = segments.join('::').normalize().toLowerCase();
+      if (layers.has(key) && layers.get(key) !== source) {
+        issues.push(`Rhino 参数错误 parts.${index}.layer · 与另一图层合并后的名称冲突，请使用不同的图层名`);
+      }
+      layers.set(key, source);
+      step.layer = flat;
+    }
     const name = step.name ?? step.operation;
     if (names.has(name.toLowerCase())) issues.push(`parts[${index}] 零件名重复「${name}」`);
     names.add(name.toLowerCase());

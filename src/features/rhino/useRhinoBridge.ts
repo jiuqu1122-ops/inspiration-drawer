@@ -113,9 +113,9 @@ export function shouldForkRhinoTarget(conversationId: string, canvasId: string, 
 }
 
 export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string, userText: string, continuation?: RhinoContinuation) {
-  const explicitOpenDocument = selectsOpenRhinoDocument(userText);
+  const explicitOpenDocument = continuation?.targetMode ? continuation.targetMode === 'live' : selectsOpenRhinoDocument(userText);
   const requestedMajor = requestedRhinoMajor(userText) ?? (explicitOpenDocument ? undefined : continuation?.requestedMajor);
-  const separateDraft = requestsIndependentRhinoDraft(userText);
+  const separateDraft = continuation?.targetMode ? !continuation.useExistingWorkspace && continuation.targetMode === 'draft' : requestsIndependentRhinoDraft(userText);
   const boundLive = hasOfficialRhinoWorkspace(conversationId, canvasId, 'live');
   if (separateDraft && explicitOpenDocument)
     return Promise.reject(new Error('同时指定了独立草稿和当前 Rhino 文档。请指定一个建模目标，未执行建模。'));
@@ -124,7 +124,7 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
   if (explicitOpenDocument && isPanelDraft(conversationId, canvasId))
     return Promise.reject(new Error('这段对话绑定独立 Rhino 草稿。请新建对话并指定当前文档，原草稿和对象记录会保留。'));
   if (explicitOpenDocument || boundLive)
-    return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'live', requestedMajor });
+    return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'live', requestedMajor, ...(continuation?.targetMode && { useExistingWorkspace: continuation.useExistingWorkspace, inspectOnly: continuation.inspectOnly }) });
   if (hasHeadlessRhinoWorkspace(conversationId, canvasId) && !hasOfficialRhinoWorkspace(conversationId, canvasId)) {
     if (continuation?.useExistingWorkspace && (requestsSavedRhinoFile(userText) || keepsRhinoGeometryUnchanged(userText)))
       return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor, userText, true, {legacyReadOnly:true});
@@ -132,7 +132,7 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
   }
   if (isExplicitGhComponentsRequest(userText))
     return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
-  return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'draft', requestedMajor, useExistingWorkspace: continuation?.useExistingWorkspace }).then(target => {
+  return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'draft', requestedMajor, useExistingWorkspace: continuation?.useExistingWorkspace, ...(continuation?.inspectOnly && { inspectOnly: true }) }).then(target => {
     rememberPanelDraft(conversationId); return target;
   });
 }

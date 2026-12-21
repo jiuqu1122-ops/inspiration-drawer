@@ -15,6 +15,27 @@ function retry(toolCalls: ChatToolCall[], imageId: string | undefined, status: C
 }
 
 describe('interrupted desktop chat', () => {
+  it('only offers a new Rhino draft for a local failed launch with no dispatched tools', () => {
+    const user: ChatMessage = { id: 'brief', conversationId: 'chat', role: 'user', content: '用 Rhino 9 建模一个盒子',
+      createdAt: 1, status: 'completed', attachments: [], toolCalls: [] };
+    const failed: ChatMessage = { ...user, id: 'reply', role: 'assistant', status: 'error', createdAt: 2,
+      content: '请求未完成：RHINO_OUTCOME_UNKNOWN: Rhino 已返回启动回执，但未能确认新实例和空白文档的身份。本轮未派发建模，当前对话不会重复启动。',
+      thinkingSteps: [{ id: 'reply:thinking:rhino-connection', type: 'context', status: 'error', title: '正在连接 Rhino 文档' }] };
+    const context = (message = failed, brief = user, desktop = true) => getChatRetryContext([brief, message], message, desktop);
+    expect(context()).toMatchObject({ action: { kind: 'regenerate', confirmation: 'rhino-new-draft' }, replaceFailedReply: false });
+    for (const other of [
+      context({ ...failed, thinkingSteps: [] }),
+      context({ ...failed, dshTurnId: 'dispatched' }),
+      context({ ...failed, content: '请求未完成：RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效' }),
+      context({ ...failed, content: '请求未完成：RHINO_OUTCOME_UNKNOWN: Rhino 启动超时或提前退出。' }),
+      context(failed, { ...user, content: '在当前 Rhino 文档建模一个盒子' }),
+      context(failed, { ...user, content: '继续' }),
+      context(failed, user, false),
+    ]) expect(other).toMatchObject({ action: { kind: 'regenerate' }, replaceFailedReply: true });
+    const write = { ...call('rhino_native_run_python', { error: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED' }), status: 'error' as const };
+    expect(context({ ...failed, toolCalls: [write] })?.action).toEqual({ kind: 'regenerate' });
+  });
+
   it('distinguishes an already billed operation from a failed model request', () => {
     const calls = [{ ...call('create_layered_psd', { chargedCredits: 40 }), status: 'error' as const }];
     expect(retry(calls, undefined, 'error')).toMatchObject({

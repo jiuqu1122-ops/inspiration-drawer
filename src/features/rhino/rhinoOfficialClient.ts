@@ -7,6 +7,7 @@ import { classifyOfficialRhinoFailure, nativePythonFailure, UNSAFE_DIAGNOSTIC_LA
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoInspectionFailure } from './rhinoInspectionFailure';
 import { buildOfficialRhinoAgentInstruction } from './rhinoOfficialAgent';
+import { checkpointExplanation } from './rhinoWriteFollowUp';
 import { lockRhinoCanvas, registerRhinoNativeTools, type RhinoNativeTool } from './rhinoProtocol';
 import { isRhinoClosedSolidRequest, isRhinoDocumentWriteRequest, selectedRhinoDocumentName } from './rhinoRequestIntent';
 import { isConfirmedRhinoScriptFailure, RhinoNativeMcpToolError, rhinoExecutableScriptCode } from './rhinoScriptPreflight';
@@ -29,6 +30,7 @@ type DraftRepair = {
   verifiedCount?: number;
 };
 type Session = { workspaceId: string; canvasId: string; mode: Mode; accountId: string; target: OfficialTarget; tools: RhinoNativeTool[]; unknown: boolean;
+  inspection?: { reason?: string; before?: number; after?: number; current?: number; listed?: number };
   supportsRepair: boolean;
   supportsEmptyRetry: boolean;
   emptyRetryLayerCount?: number;
@@ -66,6 +68,33 @@ export function hasOfficialRhinoWorkspace(conversation: string, canvas: string, 
   const saved = session?.canvasId === canvas ? session : savedWorkspace(conversation, canvas);
   return Boolean(saved && (!mode || saved.mode === mode));
 }
+/** Inspect only the original native scope. Never prepare or create a document during a status check. */
+export async function reviewOfficialRhinoState(conversationId: string, canvasId: string) {
+  const saved = savedWorkspace(conversationId, canvasId);
+  if (!saved || !validAccount(saved.accountId)) return;
+  const state = await request(conversationId, { workspaceId: saved.workspaceId, accountId: saved.accountId }, { action: 'reviewState' });
+  if (state.mode !== saved.mode || typeof state.pending !== 'boolean' || typeof state.checkpointUnconfirmed !== 'boolean') return;
+  const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+  return {
+    live: count(state.liveObjectCount), before: count(state.beforeObjectCount), after: count(state.afterObjectCount),
+    readback: count(state.readbackObjectCount), pending: state.pending, checkpoint: state.checkpointUnconfirmed,
+    file: state.checkpointUnconfirmed && typeof state.fileState === 'string' ? state.fileState : undefined,
+    actual: count(state.actualBytes), reported: count(state.reportedBytes),
+  };
+}
+/** Only the native host selects a viewport and supplies the display program. */
+export async function playOfficialRhinoWorkspace(conversationId: string, canvasId: string, animate: boolean, record: boolean) {
+  const saved = savedWorkspace(conversationId, canvasId);
+  if (!saved || !validAccount(saved.accountId))
+    throw new Error('未找到原对话的 Rhino 绑定。请在原建模对话中操作。');
+  if (active.has(conversationId)) throw new Error('这段 Rhino 对话已有任务在运行。');
+  const unlock = lockRhinoCanvas(`rhino-official:${conversationId}:${saved.workspaceId}`);
+  try {
+    return await request(conversationId, { workspaceId: saved.workspaceId, accountId: saved.accountId },
+      { action: 'playback', animate, record });
+  } finally { unlock(); }
+}
+
 export const hasOfficialRhinoTurn = (conversation: string) => active.has(conversation);
 export function awaitingDraftAppend(conversationId?: string, messageId?: string) {
   const partial = conversationId ? active.get(conversationId)?.partialWrite : undefined;
@@ -149,7 +178,7 @@ function request(conversationId: string, session: Pick<Session, 'workspaceId' | 
 }
 
 export async function prepareOfficialRhinoTurn(conversationId: string, canvasId: string, userText: string,
-  options: { mode: Mode; requestedMajor?: 8 | 9; useExistingWorkspace?: boolean }) {
+  options: { mode: Mode; requestedMajor?: 8 | 9; useExistingWorkspace?: boolean; inspectOnly?: boolean }) {
   if (active.has(conversationId)) throw new Error('这段 Rhino 对话已有任务在运行。');
   const saved = savedWorkspace(conversationId, canvasId);
   if (saved && saved.mode !== options.mode) throw new Error('请使用新对话切换 Rhino 建模目标，原工作件会保留。');
@@ -188,7 +217,8 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
     rememberWorkspace(key, { workspaceId, mode: options.mode, accountId: result.accountId });
     if (result.requiresFullPermission === true && (isRhinoDocumentWriteRequest(userText) || options.mode === 'draft' && !options.useExistingWorkspace))
       throw new FullPermissionRequired('在 Rhino 中运行建模脚本需要完全权限，当前还没有执行建模。');
-    const tools = modelTools(result.tools, options.mode);
+    const tools = modelTools(result.tools, options.mode).filter(tool => !options.inspectOnly
+      || (tool.readOnly && !tool.destructive && !!tool.rawName && (diagnosisTools.has(tool.rawName) || tool.rawName === 'get_viewport_image')));
     if (!tools.length) throw new Error('目标 Rhino 没有开放可用的官方 MCP 工具。');
     const identity = data(data(result.context).identity);
     // On resume a zero count alone is not enough. Native proves the same
@@ -433,15 +463,47 @@ function viewportParameterError(reply: Data, target: OfficialTarget) {
   });
 }
 
+// Match Native diagnostic_read exactly. A read-only catalog hint alone does
+// not authorize a viewport capture or a graph operation during an unknown write.
+const diagnosisTools = new Set(['get_context', 'list_objects', 'get_selection']);
+function inspectionOnly(session: Session) {
+  const facts = session.inspection;
+  return [
+    facts?.reason || '原操作尚未确认。',
+    facts?.before !== undefined && facts.after !== undefined && `写入前 ${facts.before} 个对象，写入后 ${facts.after} 个对象。`,
+    facts?.current !== undefined && `检查时文档有 ${facts.current} 个对象。`,
+    facts?.listed !== undefined && `对象列表本页返回 ${facts.listed} 项。`,
+    '只允许检查 get_context、list_objects、get_selection。请根据已有结果说明情况，不再请求视口截图或重跑建模。',
+  ].filter(Boolean).join('');
+}
+
+function rememberInspection(session: Session, raw: string, content: string) {
+  if (raw !== 'get_context' && raw !== 'list_objects') return;
+  let envelope: Data;
+  try { envelope = data(JSON.parse(content)); } catch { return; }
+  const payload = data(envelope.payload), document = data(payload.document);
+  if ([envelope, payload, document].some(value => value.error || value.isError
+    || value.documentId !== undefined && value.documentId !== session.target.documentId)) return;
+  const facts = session.inspection ??= {};
+  if (raw === 'get_context' && typeof document.objectCount === 'number' && Number.isSafeInteger(document.objectCount)
+    && document.objectCount >= 0) facts.current = document.objectCount;
+  if (raw === 'list_objects' && Array.isArray(payload.objects) && payload.count === payload.objects.length)
+    facts.listed = payload.objects.length;
+}
+
 export async function executeOfficialRhinoTool(conversationId: string, canvasId: string, name: string, args: Data, context: ChatToolExecutionContext): Promise<Data> {
   const session = active.get(conversationId);
   if (!session || session.canvasId !== canvasId) throw new Error('官方 Rhino 工具没有匹配的会话和画布。');
   const tool = session.tools.find(tool => tool.name === name);
   if (!tool?.rawName) throw new Error('该工具不在当前文档的官方 MCP 目录中。');
+  if (session.unknown && (!tool.readOnly || tool.destructive || !diagnosisTools.has(tool.rawName))) {
+    // A locally rejected preview must not look like another uncertain write.
+    const prefix = tool.readOnly ? '' : 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: ';
+    throw Object.assign(new Error(prefix + '本次请求未发送。' + inspectionOnly(session)), { dispatched: false });
+  }
   const validation = validateRhinoNativeArguments(tool, args);
   if (!validation.valid) throw new Error(validation.message);
   if (!context.toolCallId) throw new Error('官方 Rhino 工具缺少本轮执行标识，操作未发送。');
-  if (session.unknown && !tool.readOnly) throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: 原操作尚未确认，本回合只允许检查。');
   context.signal?.throwIfAborted();
   const partial = session.partialWrite;
   const repair = partial?.messageId === context.messageId ? partial.repair : undefined;
@@ -515,8 +577,21 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     });
   }
   if (reply.outcome === 'unknown') {
-    if (!tool.readOnly) session.unknown = true;
-    throw new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: ' + errorMessage(reply.error, 'Rhino 已接收操作，但结果尚未确认。'));
+    const reason = errorMessage(reply.error, 'Rhino 已接收操作，但结果尚未确认。');
+    const detail = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: ' + reason;
+    if (!tool.readOnly) {
+      session.unknown = true;
+      if (reply.target && reply.toolOutcome === 'completed' && !reply.inspectionFailed && !reply.writeBlocked
+        && !reply.cancelled && !reply.reusedCompletedReceipt && data(reply.error).code === 'RHINO_CHECKPOINT_UNCONFIRMED') {
+        session.inspection ??= {
+          reason: checkpointExplanation(detail) ? '3DM 保存校验未通过。' + reason + (reason.endsWith('。') ? '' : '。') : '3DM 保存校验未通过。',
+          before: snapshot(reply.beforeSnapshot, session.target)?.objectCount,
+          after: snapshot(reply.afterSnapshot, session.target)?.objectCount,
+        };
+      }
+    }
+    // Preserve the original diagnostic verbatim for follow-up questions.
+    throw new Error(detail);
   }
   if (!session.unknown && reply.target) {
     const inspection = RhinoInspectionFailure.fromReply(reply, data(reply.error).code, tool.readOnly);
@@ -684,7 +759,12 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
         ...(empty && { verifiedEmptyDraft: true }) };
     }
   }
+  if (session.unknown && diagnosisTools.has(tool.rawName) && !reply.error && !reply.reusedCompletedReceipt
+    && !reply.resultOmitted && !reply.inspectionFailed && !reply.cancelled && !context.signal?.aborted) {
+    rememberInspection(session, tool.rawName, observation.content);
+  }
   return { ...observation, officialMcp: true, officialTarget: session.target, operationId: reply.operationId,
+    ...(session.unknown && { inspectionOnly: inspectionOnly(session) }),
     ...(simplified && { viewportRetry: { reason: 'camera_arguments', usedDefaultFraming: true } }),
     ...(repairOf && { repairOf, repairVerified: true }),
     ...(emptyRetryOf && { emptyRetryOf, emptyRetryVerified: true }),

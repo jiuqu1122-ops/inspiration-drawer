@@ -131,16 +131,26 @@ try:
     if str(doc.Path or '') != source_path:
         raise RuntimeError('The checkpoint changed the source document path despite copy-only options.')
     doc.Modified = source_modified
-    os.replace(temporary, target)
+    # Hash the validated copy before publishing. Count the bytes fed to the
+    # digest on the same handle, never a second lookup of the working path.
     sha = hashlib.sha256()
-    with open(target, 'rb') as stream:
+    byte_count = 0
+    with open(temporary, 'rb') as stream:
+        initial = os.fstat(stream.fileno())
         while True:
             chunk = stream.read(1048576)
             if not chunk:
                 break
+            byte_count += len(chunk)
+            if byte_count > initial.st_size:
+                raise RuntimeError('Checkpoint file changed during hashing.')
             sha.update(chunk)
+        final = os.fstat(stream.fileno())
+        if byte_count != initial.st_size or byte_count != final.st_size or initial.st_mtime_ns != final.st_mtime_ns:
+            raise RuntimeError('Checkpoint file changed during hashing.')
+    os.replace(temporary, target)
     facts = {'files': [{'id': sha.hexdigest(), 'name': 'working.3dm', 'path': target, 'format': '3dm',
-        'mimeType': 'model/vnd.rhino', 'size': os.path.getsize(target)}],
+        'mimeType': 'model/vnd.rhino', 'size': byte_count}],
         'readback': {'verified': True, 'objectCount': len(restored), 'units': units, 'objects': inventory},
         'sourceState': {'pid': pid, 'processToken': process_token, 'documentId': document_id,
             'pathBefore': source_path, 'pathAfter': str(doc.Path or ''),

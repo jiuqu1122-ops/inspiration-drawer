@@ -53,6 +53,10 @@ fn safe_tool(name: &str) -> &'static str {
         "local_project.run",
         "local_project.mkdir",
         "local_computer",
+        "desktop_control",
+        "search_tools",
+        "load_workspace_dependencies",
+        "todo_write",
         "read_attachment",
         "read_chat_attachment",
         "import_attachment",
@@ -65,9 +69,21 @@ fn safe_tool(name: &str) -> &'static str {
         "view_image",
         "read_media",
         "generate_image",
+        "generate_video",
+        "local_video",
+        "enhance_video",
+        "interpolate_video",
+        "rhino_native_playback",
+        "rhino_native_get_context",
+        "rhino_native_list_objects",
+        "rhino_native_get_selection",
+        "rhino_native_snapshot_document_geometry",
         "rhino_native_run_python",
         "rhino_native_run_csharp",
+        "rhino_native_run_command",
         "rhino_native_get_viewport_image",
+        "rhino_live_document_export",
+        "rhino_headless_export",
         "rhino_review_viewport",
         "blender_review_render",
         "mcp__blender__execute_blender_code",
@@ -79,7 +95,69 @@ fn safe_tool(name: &str) -> &'static str {
         .unwrap_or("other")
 }
 
+fn playback_failure(text: &str) -> Option<&'static str> {
+    [
+        "RHINO_PLAYBACK_UNAVAILABLE",
+        "RHINO_PLAYBACK_UNVERIFIED",
+        "RHINO_PLAYBACK_ENCODE_FAILED",
+    ]
+    .into_iter()
+    .find(|&code| text.contains(code))
+}
+
+// The official client wraps the checkpoint message in an Error and drops the
+// router's code. Keep only fixed categories, never paths, sizes or script text.
+fn rhino_failure(text: &str) -> Option<&'static str> {
+    if let Some(code) = playback_failure(text) {
+        return Some(code);
+    }
+    if text.contains("RHINO_OUTCOME_UNKNOWN:") && text.contains("启动") {
+        return Some("RHINO_STARTUP_UNCONFIRMED");
+    }
+    if text.contains("Rhino 草稿文件为 ") && text.contains(" MiB 上限") {
+        return Some("RHINO_CHECKPOINT_TOO_LARGE");
+    }
+    [
+        (
+            "只允许检查 get_context、list_objects、get_selection",
+            "RHINO_INSPECTION_ONLY",
+        ),
+        ("未收到有效的 Rhino 视口图片", "RHINO_VIEWPORT_UNVERIFIED"),
+        ("Rhino 工具回执的文档身份不匹配", "RHINO_TARGET_MISMATCH"),
+        ("Rhino 草稿文件为 0 字节", "RHINO_CHECKPOINT_EMPTY"),
+        ("Rhino 保存文件大小无效", "RHINO_CHECKPOINT_SIZE_INVALID"),
+        (
+            "Rhino 草稿回执中的文件大小缺失或无效",
+            "RHINO_CHECKPOINT_SIZE_INVALID",
+        ),
+        ("Rhino 草稿大小不一致", "RHINO_CHECKPOINT_SIZE_MISMATCH"),
+        (
+            "Rhino 保存文件 SHA256 不匹配",
+            "RHINO_CHECKPOINT_HASH_MISMATCH",
+        ),
+        ("Rhino 保存", "RHINO_CHECKPOINT_UNCONFIRMED"),
+        (
+            "RHINO_NATIVE_OUTCOME_UNCONFIRMED:",
+            "RHINO_NATIVE_OUTCOME_UNCONFIRMED",
+        ),
+        ("RHINO_OUTCOME_UNKNOWN:", "RHINO_OUTCOME_UNKNOWN"),
+    ]
+    .into_iter()
+    .find_map(|(marker, code)| text.contains(marker).then_some(code))
+}
+
 fn classify(text: &str, tool: Option<&str>) -> &'static str {
+    // Startup can fail before the first tool call exists.
+    if tool.is_none() && text.contains("RHINO_") {
+        if let Some(code) = rhino_failure(text) {
+            return code;
+        }
+    }
+    // Match the app's own partial delivery report without retaining the
+    // missing item names (they can contain opaque storage identifiers).
+    if tool.is_none() && text.contains("未交付：") && text.contains("已完成结果保留") {
+        return "FILE_DELIVERY_PARTIAL";
+    }
     for (marker, code) in [
         ("模型容量查询暂时不可用", "MODEL_CONTEXT_NETWORK"),
         ("模型容量回执读取中断", "MODEL_CONTEXT_NETWORK"),
@@ -94,6 +172,9 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
             "NATIVE_EXECUTION_OUTCOME_UNKNOWN",
         ),
         ("RHINO_TARGET_LOST", "RHINO_TARGET_LOST"),
+        ("AMBIGUOUS_WINDOW", "AMBIGUOUS_WINDOW"),
+        ("FOREGROUND_REQUIRED", "FOREGROUND_REQUIRED"),
+        ("FOREGROUND_DENIED", "FOREGROUND_DENIED"),
         ("SetNamedSecurityInfoW", "SANDBOX_ACL_FAILED"),
         ("本地沙盒准备失败", "SANDBOX_PREPARATION_FAILED"),
         ("SANDBOX_PREPARATION_FAILED", "SANDBOX_PREPARATION_FAILED"),
@@ -106,6 +187,10 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
         ("Access is denied", "ACCESS_DENIED"),
         ("Invalid deliverable file list", "INVALID_DELIVERABLE_LIST"),
         ("交付验证失败", "DELIVERY_VERIFICATION_FAILED"),
+        ("没有有效的视频轨道", "VIDEO_TRACK_INVALID"),
+        ("没找到渲染出的 MP4", "VIDEO_OUTPUT_MISSING"),
+        ("先运行并确认本轮渲染命令成功", "VIDEO_RENDER_NOT_CONFIRMED"),
+        ("没有收到可播放的本地视频回执", "VIDEO_RECEIPT_MISSING"),
         ("原文件修改未完成", "REVISION_INCOMPLETE"),
         ("积分不足", "INSUFFICIENT_CREDITS"),
         ("超时", "TIMEOUT"),
@@ -116,6 +201,8 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
     }
     match tool {
         Some("import_attachment") => "ATTACHMENT_IMPORT_FAILED",
+        Some("local_video") => "LOCAL_VIDEO_FAILED",
+        Some("generate_video") => "VIDEO_GENERATION_FAILED",
         Some("present") => "FILE_DELIVERY_FAILED",
         Some("run_command" | "job_output" | "local_project.run") => "COMMAND_FAILED",
         Some(_) => "TOOL_FAILED",
@@ -132,7 +219,41 @@ fn tool_event(out: &mut Value, tool: &str, raw: &[u8]) {
         .or_else(|| data["stderr"]["text"].as_str())
         .or_else(|| data.as_str())
         .unwrap_or("");
-    let kind = if data["timedOut"] == true {
+    let diagnostic = match tool {
+        name if name.starts_with("rhino_") => {
+            if data["kind"] == "rhino_native_argument_validation" && data["dispatched"] == false {
+                Some(
+                    if detail.contains(".layer · ") || detail.contains("Rhino 参数错误 layer · ")
+                    {
+                        "RHINO_LAYER_INVALID"
+                    } else {
+                        "RHINO_ARGUMENT_INVALID"
+                    },
+                )
+            } else {
+                rhino_failure(detail)
+                    .or_else(|| data["code"].as_str().and_then(rhino_failure))
+                    .or_else(|| {
+                        (data["outcomeUnknown"] == true)
+                            .then_some("RHINO_NATIVE_OUTCOME_UNCONFIRMED")
+                    })
+            }
+        }
+        "todo_write" | "finish_task" => match data["kind"].as_str() {
+            Some("awaiting_file_delivery") => Some("FILE_DELIVERY_PENDING"),
+            Some("runtime_verification") => Some("DELIVERY_VERIFICATION_FAILED"),
+            Some("awaiting_rhino_model_repair") => Some("RHINO_REPAIR_PENDING"),
+            _ => None,
+        },
+        "local_video" => {
+            playback_failure(detail).or_else(|| data["code"].as_str().and_then(playback_failure))
+        }
+        "generate_video" if data["kind"] == "local_video_fallback" => Some("LOCAL_VIDEO_FALLBACK"),
+        _ => None,
+    };
+    let kind = if let Some(code) = diagnostic {
+        code
+    } else if data["timedOut"] == true {
         "TIMEOUT"
     } else if data["outcomeUnknown"] == true {
         "NATIVE_EXECUTION_OUTCOME_UNKNOWN"
@@ -243,6 +364,151 @@ mod tests {
         assert_eq!(events[2]["code"], "MODEL_CONTEXT_NETWORK");
         assert_eq!(events[2]["turn"], 1);
         assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn classifies_rhino_failures_without_exporting_details() {
+        let db = database();
+        db.execute_batch(r#"INSERT INTO chat_messages VALUES
+            ('spawn','assistant','error',103,'请求未完成：RHINO_OUTCOME_UNKNOWN: Rhino 启动超时或提前退出，private');
+            INSERT INTO chat_tool_calls VALUES
+            ('ok','rhino_native_run_python','error',104,NULL,'{"kind":"rhino_native_argument_validation","stage":"input_validation","dispatched":false,"error":"Rhino 参数错误 parts.0.layer · 名称仅支持文字、数字、空格、圆括号和简单分隔符\nRhino 参数错误 parts.2.layer · private","inputSchema":{"private":true}}'),
+            ('ok','rhino_native_run_python','error',105,NULL,'{"error":"Error: RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效"}'),
+            ('ok','rhino_native_run_python','error',106,NULL,'{"error":"Error: RHINO_NATIVE_OUTCOME_UNCONFIRMED: private","outcomeUnknown":true}'),
+            ('ok','write','error',107,NULL,'{"error":"RHINO_NATIVE_OUTCOME_UNCONFIRMED: private"}');"#).unwrap();
+        let events = collect(&db, 103).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["code"], "TOOL_FAILED");
+        assert_eq!(events[1]["code"], "RHINO_NATIVE_OUTCOME_UNCONFIRMED");
+        assert_eq!(events[2]["code"], "RHINO_CHECKPOINT_SIZE_INVALID");
+        assert_eq!(events[3]["code"], "RHINO_LAYER_INVALID");
+        assert_eq!(events[3]["dispatched"], false);
+        assert_eq!(events[4]["code"], "RHINO_STARTUP_UNCONFIRMED");
+        assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn distinguishes_partial_delivery_from_viewport_and_playback_failures() {
+        let db = database();
+        db.execute_batch(r#"INSERT INTO chat_messages VALUES
+          ('clip','assistant','error',110,'**部分生成完成** 已保留 1 个可下载文件。未交付：private.mp4。已完成结果保留；没有自动重新发起付费任务。');
+          INSERT INTO chat_tool_calls VALUES
+          ('clip','todo_write','error',111,NULL,'{"kind":"awaiting_file_delivery","inputs":["private.mp4"],"dispatched":false}'),
+          ('clip','rhino_native_get_viewport_image','error',112,NULL,'{"error":"RHINO_OUTCOME_UNKNOWN: 原操作或保存结果尚未确认。private"}'),
+          ('clip','rhino_native_get_viewport_image','error',113,NULL,'{"error":"本次请求未发送。private。只允许检查 get_context、list_objects、get_selection。","dispatched":false}'),
+          ('clip','rhino_native_playback','error',114,NULL,'{"code":"RHINO_PLAYBACK_UNAVAILABLE","error":"private"}'),
+          ('clip','rhino_native_playback','error',115,NULL,'{"error":"Error: RHINO_PLAYBACK_UNVERIFIED: private"}'),
+          ('clip','local_video','error',116,NULL,'{"code":"RHINO_PLAYBACK_ENCODE_FAILED","error":"private"}'),
+          ('clip','rhino_native_private','error',117,NULL,'{"error":"RHINO_PLAYBACK_UNVERIFIED: private"}');"#).unwrap();
+        let events = collect(&db, 110).unwrap();
+        assert_eq!(events.len(), 8);
+        for (event, (tool, code)) in events.iter().zip([
+            ("other", "TOOL_FAILED"),
+            ("local_video", "RHINO_PLAYBACK_ENCODE_FAILED"),
+            ("rhino_native_playback", "RHINO_PLAYBACK_UNVERIFIED"),
+            ("rhino_native_playback", "RHINO_PLAYBACK_UNAVAILABLE"),
+            ("rhino_native_get_viewport_image", "RHINO_INSPECTION_ONLY"),
+            ("rhino_native_get_viewport_image", "RHINO_OUTCOME_UNKNOWN"),
+            ("todo_write", "FILE_DELIVERY_PENDING"),
+        ]) {
+            assert_eq!(event["tool"], tool);
+            assert_eq!(event["code"], code);
+        }
+        assert_eq!(events[7]["code"], "FILE_DELIVERY_PARTIAL");
+        assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn exports_only_known_media_and_inspection_tool_names() {
+        for tool in [
+            "rhino_native_get_context",
+            "rhino_native_list_objects",
+            "rhino_native_get_selection",
+            "load_workspace_dependencies",
+            "desktop_control",
+            "search_tools",
+            "generate_video",
+            "local_video",
+        ] {
+            assert_eq!(safe_tool(tool), tool);
+        }
+        for (tool, data, code) in [
+            (
+                "desktop_control",
+                json!({"error":"FOREGROUND_REQUIRED：private"}),
+                "FOREGROUND_REQUIRED",
+            ),
+            (
+                "local_video",
+                json!({"error":"先运行并确认本轮渲染命令成功，再提交实际 MP4 文件的相对路径。"}),
+                "VIDEO_RENDER_NOT_CONFIRMED",
+            ),
+            (
+                "generate_video",
+                json!({"kind":"local_video_fallback"}),
+                "LOCAL_VIDEO_FALLBACK",
+            ),
+            (
+                "local_video",
+                json!({"error":"这个 MP4 没有有效的视频轨道，请检查渲染和编码是否完成。"}),
+                "VIDEO_TRACK_INVALID",
+            ),
+            (
+                "finish_task",
+                json!({"kind":"runtime_verification"}),
+                "DELIVERY_VERIFICATION_FAILED",
+            ),
+        ] {
+            let mut event = json!({});
+            tool_event(&mut event, tool, data.to_string().as_bytes());
+            assert_eq!(event, json!({"tool": tool, "code": code}));
+        }
+    }
+
+    #[test]
+    fn distinguishes_rhino_checkpoint_failures() {
+        for (reason, expected) in [
+            (
+                "Rhino 草稿文件为 0 字节，请检查磁盘剩余空间。",
+                "RHINO_CHECKPOINT_EMPTY",
+            ),
+            (
+                "Rhino 草稿文件为 134217729 字节，超过 128 MiB 上限。",
+                "RHINO_CHECKPOINT_TOO_LARGE",
+            ),
+            (
+                "Rhino 草稿回执中的文件大小缺失或无效，磁盘文件为 3 字节。",
+                "RHINO_CHECKPOINT_SIZE_INVALID",
+            ),
+            (
+                "Rhino 草稿大小不一致，回执为 4 字节，磁盘文件为 3 字节。",
+                "RHINO_CHECKPOINT_SIZE_MISMATCH",
+            ),
+            (
+                "Rhino 保存文件 SHA256 不匹配",
+                "RHINO_CHECKPOINT_HASH_MISMATCH",
+            ),
+            (
+                "Rhino 保存路径不是本会话工作件",
+                "RHINO_CHECKPOINT_UNCONFIRMED",
+            ),
+        ] {
+            let raw = json!({
+                "error": format!("Error: RHINO_NATIVE_OUTCOME_UNCONFIRMED: {reason}"),
+                "outcomeUnknown": true, "code": "NATIVE_EXECUTION_OUTCOME_UNKNOWN",
+                "path": "D:/private/file.3dm"
+            });
+            let mut event = json!({});
+            tool_event(
+                &mut event,
+                "rhino_native_run_python",
+                raw.to_string().as_bytes(),
+            );
+            assert_eq!(
+                event,
+                json!({"tool":"rhino_native_run_python","code": expected})
+            );
+        }
     }
 
     #[test]

@@ -64,6 +64,42 @@ describe('strictly local Rhino script corrections', () => {
     scriptExecuted: false, dispatched: false, documentChanged: false, error: 'invalid API', ...overrides,
   });
   const changed = () => call(python, { script: 'doc.Objects.AddBrep(part)' });
+  it('reports an unconfirmed save after correcting local layer names and permits inspection only', () => {
+    const geometry = (layer: string) => ({ geometry: { parts: [{ layer }, { layer: '底座' }, { layer }] } });
+    const invalid = call(python, geometry('主体/饰面'), 'error', {
+      kind: 'rhino_native_argument_validation', stage: 'input_validation', toolName: python, correctionTool: python,
+      dispatched: false, scriptExecuted: false, documentChanged: false, error: 'parts.0.layer、parts.2.layer 含斜杠',
+    });
+    const corrected = geometry('主体_饰面');
+    const failed = call(python, corrected, 'error', { error: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效' });
+    const context = call('rhino_native_get_context', {}, 'completed', native);
+    expect(final([invalid, context]).reason).toContain('parts.0.layer');
+    expect(guard([invalid], call(python, corrected)).allow).toBe(true);
+    expect(guard([invalid, failed], call(context.toolName)).allow).toBe(true);
+    const calls = [invalid, failed, context];
+    const result = final(calls);
+    expect(result.canClaimCompleted).toBe(false);
+    expect(result.reason).toContain('保存 3DM 草稿');
+    expect(result.reason).toContain('文件大小');
+    expect(result.reason).toContain('可能已写入');
+    expect(result.reason).not.toMatch(/尚未修正|parts\.\d\.layer/);
+    expect(pendingRhinoModelRepair(turn(calls))).toBeUndefined();
+    for (const retry of [call(python, corrected), changed()]) {
+      expect(guard(calls, retry)).toMatchObject({ allow: false, reason: result.reason });
+    }
+  });
+  it('does not let a read, local denial, reused receipt or earlier turn supersede a local rejection', () => {
+    const error = 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效';
+    const invalid = rejected('oldApi()');
+    for (const other of [
+      call('rhino_native_get_context', {}, 'error', { error }),
+      call(python, {}, 'error', { error, dispatched: false }),
+      call(python, {}, 'error', { error, reusedCompletedReceipt: true }),
+      { ...call(python, {}, 'error', { error }), messageId: 'previous' },
+    ]) {
+      expect(final([invalid, other]).reason).toContain('invalid API');
+    }
+  });
   it('offers a final changed script only after two distinct local rejections, then requires a verified write', () => {
     const pair = [rejected('oldApi()'), rejected('otherApi()')];
     const checked = call('rhino_native_get_context', {}, 'completed', native);
