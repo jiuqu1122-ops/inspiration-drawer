@@ -8,7 +8,7 @@ mod legacy;
 #[path = "rhino_headless_archive.rs"]
 mod archive;
 #[cfg(windows)]
-pub(crate) use archive::{prefer_rhino9, render_archive};
+pub(crate) use archive::{prefer_rhino9, render_archive, render_studio};
 #[cfg(windows)]
 pub(crate) use windows_host::installed_system as installed_rhino_system;
 

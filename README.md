@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **10.1.22**
+当前构建版本 **11.1.0**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v10.1.22/Inspiration.Drawer_10.1.22_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v10.1.22)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.0/Inspiration.Drawer_11.1.0_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.0)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 11.1.0 更新
+
+工具出错后，模型可结合已有回执继续排查。Rhino 支持带材质的渲染预览和本机 Blender 效果图。KeyShot 预置连接支持文件通信，长时间渲染时会分段查询同一个任务。[查看 11.1.0 更新说明](docs/releases/11.1.0.md)
 
 ## 10.1.22 更新
 

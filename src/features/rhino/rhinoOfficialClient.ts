@@ -36,11 +36,12 @@ type Session = { workspaceId: string; canvasId: string; mode: Mode; accountId: s
   supportsEmptyRetry: boolean;
   emptyRetryLayerCount?: number;
   simplifiedViewport?: boolean;
+  viewRequest?: symbol;
   framingRevision?: symbol;
   framing?: { messageId: string; box: Data };
   partialWrite?: { messageId: string; evidence: PartialWriteEvidence; diagnostic?: string; repair?: DraftRepair } };
 const active = new Map<string, Session>();
-type Workspace = { workspaceId: string; mode: Mode; accountId?: string };
+type Workspace = { workspaceId: string; mode: Mode; accountId?: string; pendingLaunch?: boolean };
 const workspaces = new Map<string, Workspace>();
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const validAccount = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
@@ -58,7 +59,8 @@ function savedWorkspace(conversation: string, canvas: string): Workspace | undef
     const saved = data(JSON.parse(localStorage.getItem(key) || 'null'));
     if (typeof saved.workspaceId === 'string' && uuid.test(saved.workspaceId) && (saved.mode === 'draft' || saved.mode === 'live')) {
       const workspace: Workspace = { workspaceId: saved.workspaceId, mode: saved.mode,
-        ...(validAccount(saved.accountId) && { accountId: saved.accountId }) };
+        ...(validAccount(saved.accountId) && { accountId: saved.accountId }),
+        ...(saved.pendingLaunch === true && { pendingLaunch: true }) };
       workspaces.set(key, workspace);
       return workspace;
     }
@@ -69,6 +71,19 @@ export function hasOfficialRhinoWorkspace(conversation: string, canvas: string, 
   const saved = session?.canvasId === canvas ? session : savedWorkspace(conversation, canvas);
   return Boolean(saved && (!mode || saved.mode === mode));
 }
+// A workspace key by itself does not prove Rhino created a document. A cached
+// hint only schedules a read. Native must attest the exact failed operation.
+export async function inspectOfficialRhinoStartup(conversationId: string, canvasId: string, checkLegacy = false) {
+  const saved = savedWorkspace(conversationId, canvasId);
+  if (saved?.mode !== 'draft' || (!saved.pendingLaunch && !checkLegacy) || !validAccount(saved.accountId)) return;
+  const state = await request(conversationId, { workspaceId: saved.workspaceId, accountId: saved.accountId }, { action: 'inspect' });
+  if (state.accountId !== saved.accountId || state.mode !== 'draft' || state.closed !== false || state.target !== null
+    || state.hasExistingRevision !== false || (data(state.pending).action !== 'spawnDraft' && !(state.direct3dmAvailable === true && state.pending === null))
+    || typeof state.startupFailure !== 'string' || !state.startupFailure.startsWith('RHINO_OUTCOME_UNKNOWN:')) return;
+  return { workspaceId: saved.workspaceId, reason: state.startupFailure,
+    ...(state.direct3dmAvailable === true && { directAccount: saved.accountId }) };
+}
+
 /** Inspect only the original native scope. Never prepare or create a document during a status check. */
 export async function reviewOfficialRhinoState(conversationId: string, canvasId: string) {
   const saved = savedWorkspace(conversationId, canvasId);
@@ -187,9 +202,18 @@ function request(conversationId: string, session: Pick<Session, 'workspaceId' | 
 }
 
 export async function prepareOfficialRhinoTurn(conversationId: string, canvasId: string, userText: string,
-  options: { mode: Mode; requestedMajor?: 8 | 9; useExistingWorkspace?: boolean; inspectOnly?: boolean }) {
+  options: { mode: Mode; requestedMajor?: 8 | 9; useExistingWorkspace?: boolean; inspectOnly?: boolean; restartFrom?: string }) {
   if (active.has(conversationId)) throw new Error('这段 Rhino 对话已有任务在运行。');
-  const saved = savedWorkspace(conversationId, canvasId);
+  const previous = savedWorkspace(conversationId, canvasId);
+  if (options.restartFrom !== undefined) {
+    // Confirmation applies to one failed launch, never to a write or a later target.
+    if (options.mode !== 'draft' || options.useExistingWorkspace || options.inspectOnly
+      || !previous || previous.workspaceId !== options.restartFrom
+      || !(await inspectOfficialRhinoStartup(conversationId, canvasId, true))
+      || previous !== savedWorkspace(conversationId, canvasId) || active.has(conversationId))
+      throw new Error('Rhino 启动记录已变化，已停止重试。');
+  }
+  const saved = options.restartFrom ? undefined : previous;
   if (saved && saved.mode !== options.mode) throw new Error('请使用新对话切换 Rhino 建模目标，原工作件会保留。');
   if (options.useExistingWorkspace && !saved) throw new Error('找不到此对话的官方 Rhino 工作件，请打开原对话。');
   const workspaceId = saved?.workspaceId || crypto.randomUUID();
@@ -198,7 +222,7 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
   try {
     const key = workspaceKey(conversationId, canvasId);
     const result = await invoke<Data>('desktop_rhino_official_mcp', { conversationId, workspaceId,
-      ...(saved?.accountId && { expectedAccountId: saved.accountId }),
+      ...(previous?.accountId && { expectedAccountId: previous.accountId }),
       request: { action: 'prepare', mode: options.mode, ...(options.requestedMajor && { requestedMajor: options.requestedMajor }),
         ...(selectedRhinoDocumentName(userText) && { documentName: selectedRhinoDocumentName(userText) }),
         useExistingWorkspace: !!saved || options.useExistingWorkspace === true } }).catch(async error => {
@@ -206,9 +230,12 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
       // catalog failed. Inspect only the original ID, never dispatch another prepare.
       if (!saved) {
         const state = await invoke<Data>('desktop_rhino_official_mcp', { conversationId, workspaceId,
+          ...(previous?.accountId && { expectedAccountId: previous.accountId }),
           request: { action: 'inspect' } }).catch(() => undefined);
-        if (state?.mode === options.mode && validAccount(state.accountId) && (state.target || state.pending))
-          rememberWorkspace(key, { workspaceId, mode: options.mode, accountId: state.accountId });
+        if (state?.mode === options.mode && validAccount(state.accountId) && (state.target || state.pending || state.direct3dmAvailable === true)
+          && (!previous?.accountId || state.accountId === previous.accountId))
+          rememberWorkspace(key, { workspaceId, mode: options.mode, accountId: state.accountId,
+            ...(!state.target && (data(state.pending).action === 'spawnDraft' || state.direct3dmAvailable === true) && { pendingLaunch: true }) });
       }
       if (options.mode === 'live' && (error === '操作当前 Rhino 文档需要完全权限'
         || error instanceof Error && error.message === '操作当前 Rhino 文档需要完全权限')) {
@@ -216,7 +243,7 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
       }
       throw error;
     });
-    if (!validAccount(result.accountId) || (saved?.accountId && result.accountId !== saved.accountId) || result.mode !== options.mode)
+    if (!validAccount(result.accountId) || (previous?.accountId && result.accountId !== previous.accountId) || result.mode !== options.mode)
       throw new Error('官方 Rhino MCP 返回的账户或目标类型不匹配。');
     const target = validateTarget(result.target, options.mode);
     if (options.requestedMajor && Number(target.version.split('.')[0]) !== options.requestedMajor)
@@ -453,6 +480,62 @@ function supportsAssemblyBox(tool: RhinoNativeTool, args: Data, userText: string
     && !/\b(?:requires?|must|only|unless|ignored|if zoom|when zoom)\b|zoom\s*[:=]/i.test(docs);
 }
 
+// Some official catalogs mark this tool as writable because applying a
+// display mode changes the viewport. Only the host-owned draft may opt in.
+function draftDisplayModes(tool: RhinoNativeTool, session: Session, args: Data) {
+  if (session.mode !== 'draft' || !session.target.owned || session.unknown || tool.destructive
+    || tool.rawName !== 'get_viewport_image' || tool.transport !== 'official-mcp'
+    || (hasField(args, 'displayMode') && String(args.displayMode).toLowerCase() !== 'shaded')) return;
+  const schema = data(data(tool.inputSchema?.properties).displayMode);
+  if (schema.const || schema.pattern || schema.oneOf || schema.anyOf || schema.$ref
+    || (schema.type !== 'string' && !(Array.isArray(schema.type) && schema.type.includes('string')))) return;
+  const modes = schema.enum;
+  if (modes === undefined) return { shaded: 'Shaded', rendered: 'Rendered' };
+  if (!Array.isArray(modes)) return;
+  const option = (name: string) => modes.find(mode => typeof mode === 'string' && mode.toLowerCase() === name);
+  const shaded = option('shaded'), rendered = option('rendered');
+  if (shaded && rendered) return { shaded, rendered };
+}
+
+function cleanViewport(reply: Data, target: OfficialTarget) {
+  const result = data(reply.result), structured = data(result.structuredContent);
+  return reply.outcome === 'completed' && sameTarget(target, data(reply.target))
+    && !reply.cancelled && !reply.inspectionFailed && !reply.writeBlocked && !reply.outcomeUnknown
+    && !reply.reusedCompletedReceipt && !reply.resultOmitted && !reply.error
+    && !result.isError && !result.error && !structured.isError && !structured.error && Array.isArray(result.content);
+}
+
+async function optionalRenderedImage(send: (id: string, args: Data) => Promise<Data>, args: Data,
+  session: Session, current: () => boolean, signal?: AbortSignal) {
+  const frame = async () => {
+    if (!current()) return;
+    const reply = await send('viewport-' + crypto.randomUUID(), args);
+    if (!current() || !cleanViewport(reply, session.target)) return;
+    const blocks = viewportBlocks(data(reply.result).content as Block[]);
+    const images = blocks.filter(block => block.type === 'image');
+    if (images.length === 1) return images[0];
+  };
+  try {
+    // Changing display mode is asynchronous. The first capture can still be
+    // the previous back buffer; accept only a fresh frame after redraw.
+    if (!await frame() || !current()) return;
+    await new Promise<void>(resolve => {
+      function done() {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      }
+      const timer = setTimeout(done, 350);
+      signal?.addEventListener('abort', done, { once: true });
+    });
+    return await frame();
+  } catch {
+    // This optional observation cannot invalidate the first frame or block
+    // the independent, host-verified model export.
+    return;
+  }
+}
+
 // Only a confirmed argument failure can trigger a second local capture.
 // A failed connection, missing identity, or uncertain result is never replayed.
 function viewportParameterError(reply: Data, target: OfficialTarget) {
@@ -510,6 +593,8 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     const prefix = tool.readOnly ? '' : 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: ';
     throw Object.assign(new Error(prefix + '本次请求未发送。' + inspectionOnly(session)), { dispatched: false });
   }
+  const modes = draftDisplayModes(tool, session, args);
+  if (modes) args = { ...args, displayMode: modes.shaded };
   const validation = validateRhinoNativeArguments(tool, args);
   if (!validation.valid) throw new Error(validation.message);
   if (!context.toolCallId) throw new Error('官方 Rhino 工具缺少本轮执行标识，操作未发送。');
@@ -534,15 +619,18 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   const send = (callId: string, params: Data) => request(conversationId, session, {
     action: 'call', callId, name: tool.rawName, args: params, ...(repairOf && { repairOf }), ...(emptyRetryOf && { emptyRetryOf }),
   });
-  const canSimplify = tool.rawName === 'get_viewport_image' && tool.readOnly && !tool.destructive
+  const viewport = tool.rawName === 'get_viewport_image';
+  const viewRequest = session.viewRequest = Symbol();
+  const draftView = !!modes;
+  const canSimplify = viewport && tool.readOnly && !tool.destructive
     && !session.unknown && !session.simplifiedViewport && !repairOf
     && !/(?:不要|禁止|不用|无需|别)(?:再|自动)?(?:重试|修复|继续|补做)|失败就停|仅执行一次|\b(?:do not retry|stop on failure)\b/iu.test(context.userText);
-  const revision = tool.rawName === 'get_viewport_image' && tool.readOnly ? undefined : Symbol();
+  const revision = viewport && (tool.readOnly || draftView) ? undefined : Symbol();
   if (revision) {
     session.framingRevision = revision;
     session.framing = undefined;
   }
-  if (canSimplify && session.framing && session.framing.messageId === context.messageId
+  if ((canSimplify || draftView) && session.framing && session.framing.messageId === context.messageId
     && supportsAssemblyBox(tool, args, context.userText)) {
     const framed = { ...args, ...session.framing.box };
     if (validateRhinoNativeArguments(tool, framed).valid) args = framed;
@@ -572,7 +660,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     else throw new Error('未收到 Rhino 回执。');
   }
   catch (error) {
-    if (!tool.readOnly) session.unknown = true;
+    if (!tool.readOnly && !draftView) session.unknown = true;
     if (simplified && !context.signal?.aborted)
       throw new Error('RHINO_VIEWPORT_RETRY_EXHAUSTED: 简化视口参数后仍未取得截图。' + String(error).slice(0, 400));
     throw error;
@@ -627,7 +715,6 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   // The installed official router wraps viewport MCP blocks in a JSON text
   // block. Decode that documented result shape only for this exact tool;
   // arbitrary Python stdout is never promoted to a visual observation.
-  const viewport = tool.rawName === 'get_viewport_image';
   const blocks = viewport ? viewportBlocks(originalBlocks) : originalBlocks;
   const before = snapshot(reply.beforeSnapshot, session.target), after = snapshot(reply.afterSnapshot, session.target);
   const geometryVerification = before && after
@@ -731,6 +818,18 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
   }
   const observedBlocks = viewport ? blocks.map(block => block.type === 'text' && block.text
     ? { ...block, text: String(withoutViewportPixels(block.text)) } : block) : blocks;
+  const shaded = observedBlocks.filter(block => block.type === 'image');
+  if (modes && !repair && !partial && shaded.length === 1 && cleanViewport(reply, session.target)) {
+    const current = () => !context.signal?.aborted && !session.unknown && active.get(conversationId) === session
+      && session.viewRequest === viewRequest;
+    const params = { ...(simplified ? fallback : args), displayMode: modes.rendered };
+    const rendered = await optionalRenderedImage(send, params, session, current, context.signal);
+    context.signal?.throwIfAborted();
+    assertSession(conversationId, session);
+    if (current() && rendered?.data && rendered.data.replace(/\s/g, '') !== shaded[0].data?.replace(/\s/g, '')) {
+      observedBlocks.push(rendered, { type: 'text', text: 'Rhino viewport order: Shaded, Rendered.' });
+    }
+  }
   const observation = rhinoToolObservation(name, observedBlocks, session.target.documentId);
   if (viewport && !observation.viewportImageCount)
     throw new RhinoNativeMcpToolError((simplified ? 'RHINO_VIEWPORT_RETRY_EXHAUSTED: ' : '') + '未收到有效的 Rhino 视口图片，尚未核验外观。');

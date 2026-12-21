@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readJsonLines } from './features/json-lines.mjs';
-import { installKeyshotScripts, keyshotEntry, seedKeyshot } from './features/keyshot.mjs';
+import { hasLocalKeyshotScript, installKeyshotScripts, isPresetKeyshot, keyshotEntry, probePresetKeyshot, seedKeyshot } from './features/keyshot.mjs';
 import { newMcpConnection } from './features/mcp-connect.mjs';
 import { createFigmaConnector } from './features/figma-connector.mjs';
 import { execFile } from 'node:child_process';
@@ -1098,7 +1098,13 @@ async function operate(request, mcpSignal) {
     case 'bundle_remove': return plugins.removeBundle(request.name);
     case 'plugin_reload': return ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
     case 'mcp_list': return mcpStatus(mcp);
-    case 'mcp_keyshot_status': return Boolean(await keyshotEntry(runtime));
+    case 'mcp_keyshot_status': {
+      const available = Boolean(await keyshotEntry(runtime));
+      if (request.describePreset !== true) return available;
+      const preset = available && await isPresetKeyshot(runtime, mcpOverlay, mcp, { allowDisabled: true }).catch(() => false);
+      const localScript = preset && await hasLocalKeyshotScript(runtime).catch(() => false);
+      return { available, preset, ...(localScript && { localScript }) };
+    }
     case 'mcp_keyshot_scripts': return installKeyshotScripts(runtime, request.directory);
     case 'mcp_config': return JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers || {};
     case 'mcp_save': case 'mcp_entry': case 'mcp_connect': {
@@ -1148,9 +1154,15 @@ async function operate(request, mcpSignal) {
         message: cleanupPending ? '测试连接尚未确认关闭，请查看服务器状态，勿重复启动。'
           : probe.ok ? '工具列表已读取，尚未验证业务操作。新增工具会在下一轮对话加载。' : '连接未通过，请在 MCP 服务器页核对状态。' };
     }
-    case 'mcp_probe': return probeMcp({ getManager: () => ctx.mcpManager,
-      settled: () => ctx.hmr.runExclusive(async () => {}), name: request.name,
-      entry: mcp.config.servers.get()[request.name] });
+    case 'mcp_probe': {
+      if (Object.hasOwn(request, 'verifyApplication')) {
+        return ctx.hmr.runExclusive(() => probePresetKeyshot(request, runtime, mcpOverlay, ctx.mcpManager,
+          name => configuredMcpTool(ctx, name)));
+      }
+      return probeMcp({ getManager: () => ctx.mcpManager,
+        settled: () => ctx.hmr.runExclusive(async () => {}), name: request.name,
+        entry: mcp.config.servers.get()[request.name] });
+    }
     case 'mcp_restart': return mcp.restart(request.name);
     case 'mcp_reference': {
       const { source, action, value, library, section, category } = request;
@@ -1192,8 +1204,19 @@ async function operate(request, mcpSignal) {
       const all = ctx.tools.getAll().filter(tool => configuredMcpTool(ctx, tool.name) === tool
         && (!resourceTools.has(tool.name) || servers.length > 0));
       const selected = all.filter(tool => request.referenceOnly !== true || referenceMcpAllowed(ctx, tool.name));
+      const waitName = 'mcp__keyshot__wait_for_render';
+      const managedWait = selected.some(tool => tool.name === waitName)
+        && await isPresetKeyshot(runtime, mcpOverlay, ctx.mcpManager).catch(() => false);
       const tools = selected.map(tool => {
         const schema = projectToolSchema(tool, true);
+        if (tool.name === waitName && schema.parameters?.properties?.timeout_s && schema.parameters.properties.job_id) {
+          // A custom launcher keeps its original behavior. Advise short reads only,
+          // without granting it the trusted preset's automatic polling privileges.
+          const guide = managedWait ? '软件会自动分段等待，可省略 timeout_s。'
+            : '自定义连接请用 timeout_s=15 短时查询，以免单次请求超时。';
+          return { ...schema, description: [schema.description, guide
+            + '若返回 en_cours，渲染仍在进行。继续等待同一个 job_id，完成后核实文件，不要重复提交 render_image。'].join('\n') };
+        }
         if (!resourceTools.has(tool.name)) return schema;
         const { parameters } = schema;
         return { ...schema, parameters: { ...parameters, properties: { ...parameters.properties,
@@ -1238,7 +1261,15 @@ async function operate(request, mcpSignal) {
           }
         }
       }
-      return await callMcp(tool, request.args || {}, mcpSignal);
+      const presetKeyshot = request.name.startsWith('mcp__keyshot__')
+        && await isPresetKeyshot(runtime, mcpOverlay, ctx.mcpManager).catch(() => false);
+      if (request.name.startsWith('mcp__keyshot__') && configuredMcpTool(ctx, request.name) !== tool) {
+        throw mcpError(Object.assign(new Error('KeyShot 配置已变化，请重新核对连接。'), { code: 'MCP_SERVER_UNAVAILABLE' }));
+      }
+      return await callMcp(tool, request.args || {}, mcpSignal, { presetKeyshot,
+        stillPreset: async () => await isPresetKeyshot(runtime, mcpOverlay, ctx.mcpManager).catch(() => false)
+          && configuredMcpTool(ctx, request.name) === tool,
+      });
     }
     default: throw new Error('无效的 Harness 操作');
   }

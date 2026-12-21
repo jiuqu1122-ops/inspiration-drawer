@@ -18,37 +18,17 @@ internal static partial class BackgroundRhinoModel
         for (var partIndex = 0; partIndex < parts.Length; partIndex++)
         {
             var part = parts[partIndex];
-            var meshes = part.Shape switch
+            VisitPartMeshes(part, parameters, archive, mesh =>
             {
-                Brep brep => archive ? RenderMeshes(brep, parameters) : Mesh.CreateFromBrep(brep, parameters),
-                SubD subd when Mesh.CreateFromSubD(subd, 2) is { } mesh => [mesh],
-                Mesh savedMesh => [archive ? savedMesh : savedMesh.DuplicateMesh()],
-                Extrusion extrusion => MeshExtrusion(extrusion, parameters, archive),
-                Surface surface when archive => MeshSurface(surface, parameters),
-                _ => null,
-            };
-            var start = triangles.Count;
-            try
-            {
-                foreach (var mesh in meshes ?? [])
+                var before = triangles.Count;
+                var smooth = rendered && mesh.Normals.Count == mesh.Vertices.Count;
+                foreach (var f in mesh.Faces)
                 {
-                    if (mesh == null || mesh.Faces.Count == 0 || (archive && !mesh.IsValid)) throw new InvalidOperationException($"Incomplete preview mesh for {part.Id}.");
-                    var before = triangles.Count;
-                    var smooth = rendered && mesh.Normals.Count == mesh.Vertices.Count;
-                    foreach (var f in mesh.Faces)
-                    {
-                        Add(mesh, smooth, f.A, f.B, f.C);
-                        if (f.IsQuad) Add(mesh, smooth, f.A, f.C, f.D);
-                    }
-                    if (archive && triangles.Count == before) throw new InvalidOperationException($"No drawable triangles in a face of {part.Id}.");
+                    Add(mesh, smooth, f.A, f.B, f.C);
+                    if (f.IsQuad) Add(mesh, smooth, f.A, f.C, f.D);
                 }
-            }
-            finally
-            {
-                if (meshes != null) foreach (var mesh in meshes)
-                    if (!ReferenceEquals(mesh, part.Shape)) mesh?.Dispose();
-            }
-            if (start == triangles.Count) throw new InvalidOperationException($"No drawable preview geometry for {part.Id}.");
+                return triangles.Count - before;
+            });
 
             void Add(Mesh mesh, bool smooth, int ia, int ib, int ic)
             {
@@ -72,6 +52,36 @@ internal static partial class BackgroundRhinoModel
             }
         }
         return rendered ? RenderModel(triangles) : RenderReviewSheet(triangles, unit);
+    }
+
+    private static void VisitPartMeshes(ReviewPart part, MeshingParameters parameters, bool archive, Func<Mesh, int> append)
+    {
+        var meshes = part.Shape switch
+        {
+            Brep brep => archive ? RenderMeshes(brep, parameters) : Mesh.CreateFromBrep(brep, parameters),
+            SubD subd when Mesh.CreateFromSubD(subd, 2) is { } mesh => [mesh],
+            Mesh savedMesh => [archive ? savedMesh : savedMesh.DuplicateMesh()],
+            Extrusion extrusion => MeshExtrusion(extrusion, parameters, archive),
+            Surface surface when archive => MeshSurface(surface, parameters),
+            _ => null,
+        };
+        var total = 0;
+        try
+        {
+            foreach (var mesh in meshes ?? [])
+            {
+                if (mesh == null || mesh.Faces.Count == 0 || (archive && !mesh.IsValid)) throw new InvalidOperationException($"Incomplete preview mesh for {part.Id}.");
+                var count = append(mesh);
+                if (archive && count == 0) throw new InvalidOperationException($"No drawable triangles in a face of {part.Id}.");
+                total += count;
+            }
+        }
+        finally
+        {
+            if (meshes != null) foreach (var mesh in meshes)
+                if (!ReferenceEquals(mesh, part.Shape)) mesh?.Dispose();
+        }
+        if (total == 0) throw new InvalidOperationException($"No drawable preview geometry for {part.Id}.");
     }
 
     private static Mesh[]? MeshExtrusion(Extrusion extrusion, MeshingParameters parameters, bool archive)

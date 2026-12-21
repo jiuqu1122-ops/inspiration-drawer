@@ -3,14 +3,14 @@ import { Buffer } from 'node:buffer';
 import { tmpdir } from 'node:os';
 import process from 'node:process';
 import { test } from 'node:test';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { createRequire } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { checkpointScript, IDENTITY_SCRIPT, snapshotProgram } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
+import { checkpointScript, IDENTITY_SCRIPT, snapshotProgram, verifyCheckpointScript } from '../../src-tauri/harness-host/features/rhino-native-checkpoint.mjs';
 import { buildRhinoRepairPlan, inspectRhinoRepairScript } from '../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
 import { repairScript } from '../../src-tauri/harness-host/features/rhino-native-repair.mjs';
 import { boundRhinoNativeReply, createRhinoNativeMcp, createRhinoNativeMcpHandler } from '../../src-tauri/harness-host/features/rhino-native-mcp.mjs';
@@ -745,7 +745,8 @@ async function savedModelCase(t, dirty = true, repairCase = false) {
     return request;
   };
   const baseline = (await calls()).length;
-  return { api, binding, restart, probes: async () => (await calls()).slice(baseline) };
+  const { id, size } = write.checkpoint.files[0];
+  return { api, binding, directory, restart, expectedFile: { id, size }, probes: async () => (await calls()).slice(baseline) };
 }
 
 test('nonempty draft restart checks the exact saved model on its final granted endpoint with read-only probes', async t => {
@@ -767,12 +768,195 @@ test('nonempty draft restart checks the exact saved model on its final granted e
   assert.equal((await fresh(binding)).outcome, 'rejected');
   assert.deepEqual((await probes()).map(c => c.kind), ['list_slots', 'identity', 'snapshot', 'list_slots', 'identity']);
   assert.equal((await fresh({ action: 'identity', target })).outcome, 'completed');
-  for (const field of ['savedEmptyDraft', 'savedModelDraft']) {
+  for (const field of ['savedEmptyDraft', 'savedModelDraft', 'recoverMismatchedCheckpoint', 'verifyPublishedFile', 'verifyDeliveryPath', 'verifiedDeliveryPath']) {
     const screened = await fresh({ action: 'call', target, operationId: 'spoof-' + field, name: 'run_python',
       args: { script: 'print(1)', [field]: savedModelDraft } });
     assert.equal(screened.error.code, 'RHINO_MCP_INVALID_ARGUMENTS');
   }
   assert.ok((await probes()).every(c => !c.slot || c.slot === target.slotId));
+});
+
+test('a mismatched checkpoint can be rechecked on the original router and re-saved once without replaying the model', async t => {
+  const { api, target, birthProof, calls, transport } = await draft(t, { exportProof: true, repairCase: true });
+  const written = await api.call(inspection(target));
+  const proof = { target, snapshot: written.afterSnapshot, documentModified: false, recoverMismatchedCheckpoint: true };
+  const rebind = (birth = birthProof, evidence = proof) => api.bindTarget(target, undefined, birth, '1', undefined, evidence);
+  const start = (await calls()).length;
+  const recoveryScripts = [];
+  const send = transport.send.bind(transport);
+  transport.send = (frame, ...rest) => {
+    const script = frame.params?.arguments?.script;
+    if (script?.includes('DRAWER_RHINO_CHECKPOINT_V1')) recoveryScripts.push(script);
+    return send(frame, ...rest);
+  };
+  assert.equal((await api.checkpoint(target, 'early', undefined, true)).outcome, 'rejected');
+  assert.equal((await rebind({ ...birthProof, baselinePids: [999] })).outcome, 'rejected');
+  assert.equal((await rebind(birthProof, { ...proof, documentModified: true })).outcome, 'rejected');
+  const rebound = await rebind();
+  assert.equal(rebound.resumedModelDraft, true);
+  assert.equal(rebound.recoveredMismatchedCheckpoint, true);
+  assert.equal((await api.checkpoint(target, 'unguarded')).outcome, 'rejected');
+  const receipt = await api.checkpoint(target, 'recover', undefined, true);
+  assert.equal(receipt.recoveredMismatchedCheckpoint, true);
+  assert.equal(receipt.readback.verified, true);
+  assert.deepEqual(receipt.afterSnapshot, proof.snapshot);
+  assert.deepEqual(await api.checkpoint(target, 'recover', undefined, true), receipt);
+  assert.equal((await api.checkpoint(target, 'recover', undefined, false)).error.code, 'RHINO_MCP_OPERATION_ID_CONFLICT');
+  assert.equal((await api.checkpoint(target, 'more', undefined, true)).outcome, 'rejected');
+  const phases = (await calls()).slice(start).map(c => c.kind);
+  assert.ok(phases.every(k => ['identity', 'list_slots', 'snapshot', 'checkpoint'].includes(k)));
+  assert.equal(phases.filter(k => k === 'checkpoint').length, 1);
+  assert.equal(recoveryScripts.length, 1);
+  assert.match(recoveryScripts[0], /_guard_draft\(\)\nif bool\(_doc\.Modified\) != False[\s\S]*doc\.Write3dmFile/);
+  assert.doesNotMatch(recoveryScripts[0], /Fixture API response/);
+});
+
+test('guarded recovery needs matching private flags, a fresh model baseline and a post-save readback', async t => {
+  const { binding, restart, probes } = await savedModelCase(t, true, true);
+  const proof = { ...binding.savedModelDraft, recoverMismatchedCheckpoint: true };
+  const rebind = { ...binding, savedModelDraft: proof };
+  const save = { action: 'checkpoint', target: binding.target, operationId: 'restore', recoverMismatchedCheckpoint: true };
+  const request = await restart({ exportProof: true });
+  for (const change of [{ recoverMismatchedCheckpoint: 1 }, { recoverMismatchedCheckpoint: false }, { legacyOmittedIds: [] }, { verifyOnly: 'yes' }]) {
+    assert.equal((await request({ ...binding, savedModelDraft: { ...proof, ...change } })).outcome, 'rejected');
+  }
+  assert.equal((await request({ ...save, action: 'exportModel' })).outcome, 'rejected');
+  assert.equal((await request({ ...save, recoverMismatchedCheckpoint: 'true' })).outcome, 'rejected');
+  assert.equal((await request(rebind)).recoveredMismatchedCheckpoint, true);
+  const saved = await request(save);
+  assert.equal(saved.recoveredMismatchedCheckpoint, true);
+  assert.deepEqual(saved.afterSnapshot, proof.snapshot);
+  for (const [flags, writes] of [[{ changeSnapshot: 2 }, 0], [{ badSnapshot: 2 }, 0],
+    [{ changeSnapshot: 3 }, 1], [{ exportReadObject: { name: 'wrong' } }, 1], [{ failCheckpoint: true }, 1]]) {
+    const fresh = await restart({ exportProof: true, ...flags });
+    assert.equal((await fresh(rebind)).recoveredMismatchedCheckpoint, true);
+    const start = (await probes()).length;
+    const result = await fresh(save);
+    assert.equal(result.recoveredMismatchedCheckpoint, undefined);
+    assert.equal(result.afterSnapshot, undefined);
+    assert.deepEqual(await fresh(save), result);
+    const phases = (await probes()).slice(start).map(c => c.kind);
+    assert.ok(phases.every(k => ['identity', 'list_slots', 'snapshot', 'checkpoint'].includes(k)));
+    assert.equal(phases.filter(k => k === 'checkpoint').length, writes, JSON.stringify(flags));
+  }
+});
+
+test('reconciling an exact file digest is read only and does not reserve or block a later ordinary export', async t => {
+  const { binding, restart, probes } = await savedModelCase(t);
+  const request = await restart({ exportProof: true });
+  const savedModelDraft = { ...binding.savedModelDraft, verifyOnly: true };
+  assert.equal((await request({ ...binding, savedModelDraft })).outcome, 'rejected');
+  const result = await request({ ...binding, savedModelDraft: { ...savedModelDraft, recoverMismatchedCheckpoint: true } });
+  assert.equal(result.recoveredMismatchedCheckpoint, true);
+  assert.equal(result.resumedModelDraft, true);
+  const action = { action: 'checkpoint', target: binding.target, operationId: 'extra', recoverMismatchedCheckpoint: true };
+  assert.equal((await request(action)).outcome, 'rejected');
+  assert.ok((await probes()).every(c => ['list_slots', 'identity', 'snapshot'].includes(c.kind)));
+  const receipt = await request({ action: 'exportModel', target: binding.target, operationId: 'user-export' });
+  assert.equal(receipt.readback.verified, true);
+  assert.equal(receipt.recoveredMismatchedCheckpoint, undefined);
+  assert.equal((await probes()).filter(c => c.kind === 'checkpoint').length, 1);
+});
+
+test('a protected file can be reopened by Rhino on its original router without issuing another save', async t => {
+  const { api, target, calls, birthProof } = await draft(t, { repairCase: true, exportProof: true });
+  const built = await api.call(inspection(target));
+  const { size, id } = built.files[0];
+  const proof = { target, snapshot: built.afterSnapshot, documentModified: false, recoverMismatchedCheckpoint: true,
+    verifyOnly: true, verifyPublishedFile: { size, id } };
+  const offset = (await calls()).length;
+  const bound = await api.bindTarget(target, undefined, birthProof, '1', undefined, proof);
+  assert.equal(bound.recoveredMismatchedCheckpoint, true);
+  assert.equal(bound.publishedReadback?.publishedVerified, true);
+  assert.deepEqual(bound.publishedReadback, built.readback);
+  assert.deepEqual(bound.publishedFile, proof.verifyPublishedFile);
+  assert.equal((await api.checkpoint(target, 'unnecessary', undefined, true)).outcome, 'rejected');
+  assert.deepEqual((await calls()).slice(offset).map(c => c.kind),
+    ['list_slots', 'identity', 'snapshot', 'list_slots', 'identity', 'verify-published', 'snapshot', 'list_slots', 'identity']);
+});
+
+test('published checks require native readback, stable geometry, exact digest and exact length even with a 4096-byte difference', async t => {
+  const { binding, expectedFile, restart, probes } = await savedModelCase(t, true, true);
+  const verify = (verifyPublishedFile, verifyOnly = false) => ({ ...binding, savedModelDraft: {
+    ...binding.savedModelDraft, recoverMismatchedCheckpoint: true, verifyPublishedFile, ...(verifyOnly && { verifyOnly }),
+  } });
+  const attempted = { action: 'checkpoint', operationId: 'extra', target: binding.target, recoverMismatchedCheckpoint: true };
+  const request = await restart({ exportProof: true });
+  for (const invalid of [null, {}, { size: 0 }, { size: 2 ** 30 }, { id: 'A'.repeat(64) }, { path: 'somewhere' }]) {
+    const proof = invalid && Object.keys(invalid).length ? { ...expectedFile, ...invalid } : invalid;
+    assert.equal((await request(verify(proof))).outcome, 'rejected');
+  }
+  assert.deepEqual(await probes(), []);
+  const matched = await request(verify(expectedFile));
+  assert.equal(matched.publishedReadback.publishedVerified, true);
+  assert.deepEqual(matched.publishedFile, expectedFile);
+  assert.equal((await request(attempted)).outcome, 'rejected');
+  for (const [flags, change] of [[{ noPublishedProof: true }, {}], [{ exportReadObject: { name: 'changed' } }, {}],
+    [{ changeSnapshot: 2 }, {}], [{ badCheckpointIdentity: true }, {}], [{ failCheckpoint: true }, {}],
+    [{}, { id: 'a'.repeat(64) }], [{}, { size: expectedFile.size + 4096 }]]) {
+    const fresh = await restart({ exportProof: true, ...flags });
+    const response = await fresh(verify({ ...expectedFile, ...change }, true));
+    assert.equal(response.publishedReadback, undefined);
+    assert.equal(response.publishedFile, undefined);
+    assert.equal((await fresh(attempted)).outcome, 'rejected');
+  }
+  assert.ok((await probes()).every(c => ['identity', 'snapshot', 'list_slots', 'verify-published'].includes(c.kind)));
+  const historical = await restart({ exportProof: true });
+  const unverified = await historical(verify({ ...expectedFile, id: 'a'.repeat(64) }));
+  assert.equal(unverified.recoveredMismatchedCheckpoint, true);
+  assert.equal(unverified.publishedFile, undefined);
+  const refreshed = await historical(attempted);
+  assert.equal(refreshed.recoveredMismatchedCheckpoint, true);
+  assert.equal((await probes()).filter(c => c.kind === 'checkpoint').length, 1);
+});
+
+test('delivery verification reads only the final conversation copy, preserving both files and the bound document', async t => {
+  const { binding, directory, expectedFile, restart, probes } = await savedModelCase(t, true, true);
+  const conversationId = 'fixture';
+  const folder = join(directory, "产品 John's", 'chat', conversationId, 'rhino-official', 'current-1');
+  const deliveryPath = join(folder, 'a'.repeat(32) + '.3dm');
+  const workingPath = join(directory, 'working.3dm');
+  await mkdir(folder, { recursive: true });
+  const original = await readFile(workingPath);
+  await writeFile(deliveryPath, original);
+  const request = await restart({ exportProof: true, deliveryPath });
+  const verify = (changes = {}) => ({ ...binding, conversationId, savedModelDraft: {
+    ...binding.savedModelDraft, recoverMismatchedCheckpoint: true, verifyOnly: true,
+    verifyPublishedFile: expectedFile, verifyDeliveryPath: deliveryPath, ...changes,
+  } });
+  for (const invalid of [null, '', 'working.3dm', workingPath, deliveryPath + '.tmp',
+    deliveryPath.replace('rhino-official', 'other-folder'), deliveryPath.replace('current-1', '..'),
+    deliveryPath.replace('current-1', 'drive:part'), deliveryPath.replace('current-1', 'bad\npath')]) {
+    assert.equal((await request(verify({ verifyDeliveryPath: invalid }))).outcome, 'rejected');
+  }
+  for (const bad of [{ verifyPublishedFile: null }, { verifyOnly: false }, { recoverMismatchedCheckpoint: false }]) {
+    assert.equal((await request(verify(bad))).outcome, 'rejected');
+  }
+  assert.equal((await request({ ...verify(), conversationId: 'another' })).outcome, 'rejected');
+  assert.equal((await request({ ...binding, verifyDeliveryPath: deliveryPath })).outcome, 'rejected');
+  assert.deepEqual(await probes(), []);
+  const checked = await request(verify());
+  assert.equal(checked.outcome, 'completed', JSON.stringify(checked.error));
+  assert.equal(checked.recoveredMismatchedCheckpoint, true);
+  assert.equal(checked.verifiedDeliveryPath, deliveryPath);
+  assert.deepEqual(checked.publishedFile, expectedFile);
+  assert.equal(checked.publishedReadback.publishedVerified, true);
+  assert.deepEqual(checked.target, binding.target);
+  assert.equal(checked.sessionKey, '1');
+  assert.deepEqual(await readFile(deliveryPath), original);
+  for (const flags of [{ receiptPath: workingPath }, { exportReadObject: { name: 'other part' } },
+    { noPublishedProof: true }, { changeSnapshot: 2 }]) {
+    const other = await restart({ exportProof: true, deliveryPath, ...flags });
+    const response = await other(verify());
+    assert.equal(response.outcome, 'rejected');
+    assert.equal(response.verifiedDeliveryPath, undefined);
+    assert.equal(response.publishedFile, undefined);
+  }
+  // A matching working checkpoint must never vouch for a changed delivery.
+  await writeFile(deliveryPath, Buffer.alloc(original.length, 0));
+  assert.equal((await request(verify())).error.code, 'RHINO_MCP_DELIVERY_UNVERIFIED');
+  assert.deepEqual(await readFile(workingPath), original);
+  assert.ok((await probes()).every(c => ['identity', 'snapshot', 'list_slots', 'verify-published'].includes(c.kind)));
 });
 
 test('model resume rejects conflicting, stale and incomplete Native proofs even with the same object count', async t => {
@@ -1170,6 +1354,46 @@ test('new draft requires a fresh process, exact identity and empty document; nev
   assert.equal((await calls()).filter(c => c.kind === 'spawn_slot').length, 1);
   assert.equal((await calls()).some(c => c.kind === 'close_slot'), false);
 });
+test('startup timeout reports only known router stages and never replays a failed spawn', async t => {
+  const windowMessage = 'Rhino 9 (pid 4321) is running but never created a main window.';
+  const listenerMessage = 'Rhino 9 (pid 4321) has a main window but did not bind port 9000 within 120s.';
+  for (const [message, stage] of [
+    ['Rhino 9 (pid 4321) exited with code 1 before binding port 9000. Possible causes: startup crash.', 'exited_before_bind'],
+    [windowMessage, 'window_not_ready'],
+    [listenerMessage, 'listener_not_ready'],
+    ["Slot 'sample' was already being launched by another router but never became ready within 120s.", 'concurrent_launch'],
+    ["Slot 'sample' waited 120s for a sibling Rhino 9 to become ready but none did.", 'concurrent_launch'],
+    ['Rhino 9 did not bind port 9000.', undefined],
+    ['Rhino 9 was still starting before binding port 9000.', undefined],
+    [windowMessage + ' ' + listenerMessage, undefined],
+    [listenerMessage + 'x'.repeat(16 * 1024), undefined],
+    [{ detail: windowMessage }, undefined],
+  ]) {
+    const { api, calls, transport } = await setup(t, { startupTimeout: true });
+    const receive = transport.onmessage;
+    transport.onmessage = frame => {
+      const block = frame.result?.content?.[0];
+      if (block?.type === 'text' && block.text.includes('startup_timeout')) {
+        block.text = JSON.stringify({ error: { code: 'startup_timeout', message,
+          crashReportPath: 'D:/Private/CrashReport.txt', pid: 4321 }, privateNote: 'do-not-forward' });
+      }
+      receive(frame);
+    };
+    const receipt = await api.spawnDraft('pending');
+    assert.equal(receipt.outcome, 'unknown');
+    assert.equal(receipt.receivedTerminalReceipt, true);
+    assert.equal(receipt.spawnFailure, 'startup_timeout');
+    assert.equal(receipt.spawnDiagnostic, stage);
+    assert.equal(receipt.resultOmitted, true);
+    assert.equal(receipt.result, undefined);
+    assert.match(receipt.resultHash, /^[a-f0-9]{64}$/u);
+    assert.doesNotMatch(JSON.stringify(receipt), /Private|CrashReport|do-not-forward|main window|binding port|another router|sibling Rhino/);
+    assert.deepEqual(await api.spawnDraft('pending'), receipt);
+    assert.equal((await api.spawnDraft('retry')).error.code, 'RHINO_MCP_UNRESOLVED_WRITE');
+    assert.deepEqual((await calls()).map(c => c.name), ['list_slots', 'spawn_slot']);
+  }
+});
+
 test('preparation distinguishes router list failure, startup timeout and read-only document checks', async t => {
   const session = async flags => {
     const { api, calls } = await setup(t, flags);
@@ -1186,6 +1410,8 @@ test('preparation distinguishes router list failure, startup timeout and read-on
   const timeout = await session({ startupTimeout: true });
   assert.equal(timeout.spawn.outcome, 'unknown');
   assert.equal(timeout.spawn.spawnFailure, 'startup_timeout');
+  assert.equal(timeout.spawn.spawnDiagnostic, undefined);
+  assert.ok(!JSON.stringify(timeout.spawn).includes('Private'));
   assert.equal((await timeout.request('spawnDraft', { operationId: 'retry' })).outcome, 'rejected');
   assert.equal((await timeout.calls()).filter(call => call.name === 'spawn_slot').length, 1);
   assert.ok(!timeout.spawn.error.message.includes('Private'));
@@ -1409,9 +1635,11 @@ test('identity, snapshots and saved copies include hidden, locked and block geom
   const mirror = await readFile(new URL('../../src/features/rhino/modeling/document_geometry_snapshot.py', import.meta.url), 'utf8');
   assert.equal(snapshotProgram.replaceAll('\r\n', '\n'), mirror.replaceAll('\r\n', '\n'));
   const checkpoint = checkpointScript('.', 'inventory', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
+  const verify = verifyCheckpointScript('.', { pid: 7301, documentId: 7, processToken: '638000000000000001' });
+  assert.doesNotMatch(verify, /Write3dmFile|FileWriteOptions|File\.Replace|os\.(?:remove|rename|replace)|doc\.Modified\s*=/u);
   const probe = fileURLToPath(new URL('./fixtures/rhino-native-inventory.py', import.meta.url));
   const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', probe], {
-    input: JSON.stringify([IDENTITY_SCRIPT, snapshotProgram, checkpoint]), encoding: 'utf8', windowsHide: true, timeout: 10000,
+    input: JSON.stringify([IDENTITY_SCRIPT, snapshotProgram, checkpoint, verify]), encoding: 'utf8', windowsHide: true, timeout: 10000,
   });
   if (result.error?.code === 'ENOENT') return t.skip('Python unavailable for isolated Rhino inventory test');
   assert.equal(result.status, 0, result.stderr);

@@ -1,6 +1,6 @@
 import { describeSavedChatPlugin } from '../tools/chatPluginDraft';
 import { interruptedSearchSources, searchArchiveText } from './chatSearchArchive';
-import { workArchiveText } from './chatWorkArchive';
+import { hasInterruptedWork, workArchiveText } from './chatWorkArchive';
 import { GITHUB_SKILL_CONTEXT_BUDGET } from '../skills/githubSkillClient';
 import { buildDesignMemoryContextMessage, buildDesignMemoryStatusMessage, DESIGN_MEMORY_CONTEXT_RULE, DESKTOP_MEMORY_CONTEXT_RULE } from '../../designMemory/context';
 import type { DesignMemorySnapshot } from '../../designMemory/storage';
@@ -358,6 +358,8 @@ export const buildChatContext = async (input: {
   const latestIndex = input.messages.findIndex(message => message.id === input.latestUserMessage.id);
   const priorMessages = input.messages.slice(0, latestIndex < 0 ? input.messages.length : latestIndex);
   const conversationId = input.latestUserMessage.conversationId;
+  const previousReply = [...priorMessages].reverse()
+    .find(message => message.conversationId === conversationId && message.role === 'assistant');
   const summaryIndex = input.summary?.throughMessageId
     ? input.messages.findIndex(message => message.id === input.summary?.throughMessageId)
     : -1;
@@ -391,7 +393,10 @@ export const buildChatContext = async (input: {
   const skillTokens = skills.reduce((total, skill) => total + estimateChatTokens(skill.instructions), 0);
   // More room for dialogue must not bring older tool arguments, scripts or
   // unabridged results back into scope. Keep their original replay window.
-  const archiveTokens = archivedSearch ? estimateChatTokens(archivedSearch) : 0;
+  // Keep room for the last interrupted turn even when an old tool exchange or
+  // a long user prompt would otherwise consume the entire history allowance.
+  const workReserve = previousReply && hasInterruptedWork(previousReply) ? 420 : 0;
+  const archiveTokens = (archivedSearch ? estimateChatTokens(archivedSearch) : 0) + workReserve;
   const historyAllowance = (limit: number) => Math.max(4_000, limit - skillTokens - memoryTokens) - archiveTokens;
   const replayBudget = historyAllowance(budget.recentMessagesBudget);
   let historyBudget = replayBudget;
@@ -483,13 +488,11 @@ export const buildChatContext = async (input: {
   const projected = projectedHistory.reverse().flat();
   providerMessages.push(...projected);
   const replayed = new Set(projected.filter(row => row.role === 'tool').map(row => row.tool_call_id));
-  const work = workArchiveText(priorMessages, conversationId, Math.min(remaining, 1_200), replayed);
+  const work = workArchiveText(priorMessages, conversationId, Math.min(remaining + workReserve, 1_200), replayed);
   if (work) addData({ role: 'user', content: work }, 'conversation', {
     id: 'prior-work-receipts', revision: String(input.latestUserMessage.createdAt), kind: 'conversation-log', trust: 'data',
   });
   // Keep the last delivery identifiable even when a summary covers its reply.
-  const previousReply = [...priorMessages].reverse()
-    .find(message => message.conversationId === input.latestUserMessage.conversationId && message.role === 'assistant');
   const savedPlugins = previousReply?.toolCalls.map(describeSavedChatPlugin).filter(Boolean).slice(-8);
   if (savedPlugins?.length) {
     providerMessages.push({

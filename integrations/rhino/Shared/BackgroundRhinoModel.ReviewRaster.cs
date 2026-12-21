@@ -16,16 +16,26 @@ internal static partial class BackgroundRhinoModel
         return Color.FromArgb(Channel(color.R), Channel(color.G), Channel(color.B)).ToArgb();
     }
 
+    private const double StudioSin = .42;
+    private static readonly double StudioCos = Math.Sqrt(1 - StudioSin * StudioSin);
+
     // Matte studio lighting for the chat card. Keep review colors and the four
     // technical projections independent of this presentation view.
     internal static int StudioColor(Color color, double nx, double ny, double nz)
     {
-        var light = Math.Abs(-.30 * nx - .74 * ny + .60 * nz);
-        var softbox = Math.Pow(Math.Abs(.12 * nx - .88 * ny + .46 * nz), 24);
-        var rim = Math.Pow(Math.Abs(.95 * nx + .18 * ny + .25 * nz), 10);
-        var diffuse = .54 + .53 * light;
-        var reflected = 7 + 43 * softbox + 26 * rim;
-        int Channel(byte c) => (int)Math.Clamp(c * diffuse + reflected, 0, 255);
+        var right = .8 * nx + .6 * ny;
+        var toward = .6 * nx - .8 * ny;
+        var facing = StudioCos * toward + StudioSin * nz;
+        // Two-sided surfaces and opposite winding should see the same studio.
+        if (facing < 0) (right, toward, nz) = (-right, -toward, -nz);
+        var light = Math.Clamp(-.55 * right + .46 * toward + .70 * nz, 0, 1);
+        var sky = Math.Max(0, nz);
+        var softbox = Math.Pow(Math.Clamp(-.38 * right + .66 * toward + .647 * nz, 0, 1), 22);
+        var rim = Math.Pow(Math.Clamp(.92 * right + .25 * toward + .30 * nz, 0, 1), 24);
+        var fresnel = Math.Pow(1 - Math.Min(1, Math.Abs(facing)), 4);
+        var diffuse = .60 + .46 * light + .10 * sky;
+        var reflected = 6 + 25 * light + 12 * sky + 84 * softbox + 63 * rim + 42 * fresnel;
+        int Channel(byte c) => (int)Math.Clamp(c * diffuse + reflected * (1 - .003 * c), 0, 255);
         return Color.FromArgb(Channel(color.R), Channel(color.G), Channel(color.B)).ToArgb();
     }
 
@@ -39,7 +49,7 @@ internal static partial class BackgroundRhinoModel
         ReviewView.Right => new(p.Y, -p.Z, p.X),
         ReviewView.Top   => new(p.X, -p.Y, p.Z),
         ReviewView.Studio => new(.8 * p.X + .6 * p.Y,
-            .28 * (.6 * p.X - .8 * p.Y) - .96 * p.Z, .96 * (.6 * p.X - .8 * p.Y) + .28 * p.Z),
+            StudioSin * (.6 * p.X - .8 * p.Y) - StudioCos * p.Z, StudioCos * (.6 * p.X - .8 * p.Y) + StudioSin * p.Z),
         _ => new((p.X + p.Y) / Math.Sqrt(2), (p.X - p.Y - 2 * p.Z) / Math.Sqrt(6), (p.X - p.Y + p.Z) / Math.Sqrt(3)),
     };
 
@@ -84,10 +94,11 @@ internal static partial class BackgroundRhinoModel
     {
         if (scene.Count == 0) throw new InvalidOperationException("There is no visible geometry to render.");
         // Render at twice the delivered size to keep fine edges legible at card scale.
-        using var image = RenderView(scene, ReviewView.Studio, out _, 2048, 1720, 108);
+        using var image = RenderView(scene, ReviewView.Studio, out _, 2048, 1720, 154);
         using var output = new Bitmap(image.Width / 2, image.Height / 2, PixelFormat.Format24bppRgb);
         using (var g = Graphics.FromImage(output))
         {
+            g.Clear(Color.White);
             g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
             g.DrawImage(image, 0, 0, output.Width, output.Height);
@@ -106,23 +117,25 @@ internal static partial class BackgroundRhinoModel
     private static Bitmap RenderView(IReadOnlyList<ReviewTriangle> scene, ReviewView view, out double pixelsPerMm,
         int width = TileWidth, int height = TileHeight, int padding = Padding)
     {
-        double left = double.PositiveInfinity, right = double.NegativeInfinity, top = left, bottom = right;
+        double left = double.PositiveInfinity, right = double.NegativeInfinity, top = left, bottom = right, floor = left;
         foreach (var t in scene) { Include(t.A); Include(t.B); Include(t.C); }
         void Include(ReviewPoint vertex)
         {
             var p = Project(view, vertex);
             left = Math.Min(left, p.X); right = Math.Max(right, p.X);
             top = Math.Min(top, p.Y); bottom = Math.Max(bottom, p.Y);
+            floor = Math.Min(floor, vertex.Z);
         }
         // Fit the whole assembly once per view (never zoom each part separately).
         var dx = right - left; var dy = bottom - top;
         var scale = Math.Min((width - 2 * padding) / dx, (height - 2 * padding) / dy);
         if (!double.IsFinite(scale) || scale <= 0) throw new InvalidOperationException("Invalid projected model extents.");
         pixelsPerMm = scale;
+        var centerY = view == ReviewView.Studio ? height * .48 : height / 2.0;
         ReviewPoint Pixel(ReviewPoint v)
         {
             var p = Project(view, v);
-            return new(((p.X - left) - dx / 2) * scale + width / 2.0, ((p.Y - top) - dy / 2) * scale + height / 2.0, p.Z);
+            return new(((p.X - left) - dx / 2) * scale + width / 2.0, ((p.Y - top) - dy / 2) * scale + centerY, p.Z);
         }
         var pixels = new int[width * height];
         Array.Fill(pixels, Color.FromArgb(240, 243, 245).ToArgb());
@@ -130,11 +143,16 @@ internal static partial class BackgroundRhinoModel
         Array.Fill(depth, double.NegativeInfinity);
         var owners = new int[pixels.Length];
         foreach (var t in scene) Rasterize(Pixel(t.A), Pixel(t.B), Pixel(t.C), t, pixels, depth, owners, width);
-        // A mating seam should remain legible even for two coplanar parts of identical color.
-        for (var i = width; i < pixels.Length; ++i)
-            if (owners[i] != 0 && ((owners[i - 1] != 0 && owners[i] != owners[i - 1]) ||
-                (owners[i - width] != 0 && owners[i] != owners[i - width])))
-                pixels[i] = (pixels[i] & 0xfefefe) >> 1;
+        if (view == ReviewView.Studio)
+            CompositeStudio(scene, pixels, depth, owners, width, height, scale, floor, Pixel);
+        else
+        {
+            // A mating seam should remain legible even for two coplanar parts of identical color.
+            for (var i = width; i < pixels.Length; ++i)
+                if (owners[i] != 0 && ((owners[i - 1] != 0 && owners[i] != owners[i - 1]) ||
+                    (owners[i - width] != 0 && owners[i] != owners[i - width])))
+                    pixels[i] = (pixels[i] & 0xfefefe) >> 1;
+        }
         var tile = new Bitmap(width, height, PixelFormat.Format32bppRgb);
         var bits = tile.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, tile.PixelFormat);
         try { Marshal.Copy(pixels, 0, bits.Scan0, pixels.Length); }
@@ -142,9 +160,118 @@ internal static partial class BackgroundRhinoModel
         return tile;
     }
 
+    private static void CompositeStudio(IReadOnlyList<ReviewTriangle> scene, int[] pixels, double[] depth, int[] owners,
+        int width, int height, double scale, double floor, Func<ReviewPoint, ReviewPoint> pixel)
+    {
+        // At delivery resolution, project the actual mesh onto its lowest Z plane.
+        // The lowest occluder dominates contact; elevated parts cast softer shadows.
+        int w = width / 2, h = height / 2;
+        var heights = new double[w * h];
+        var shadow = new float[w * h];
+        var mask = new float[w * h];
+        var scratch = new float[w * h];
+        void ProjectShadow(double skew)
+        {
+            Array.Fill(heights, double.NegativeInfinity);
+            ReviewPoint Ground(ReviewPoint v)
+            {
+                var p = pixel(v);
+                var z = (v.Z - floor) * scale * .5;
+                return new(p.X * .5 + skew * z, p.Y * .5 + (StudioCos - skew * StudioSin) * z, -z);
+            }
+            foreach (var t in scene) Rasterize(Ground(t.A), Ground(t.B), Ground(t.C), t, null, heights, null, w);
+        }
+        void AddShadow(double falloff, int radius, float weight)
+        {
+            for (var i = 0; i < mask.Length; ++i) mask[i] = (float)Math.Exp(heights[i] / falloff);
+            Soften(radius);
+            for (var i = 0; i < mask.Length; ++i) shadow[i] += weight * mask[i];
+        }
+        void Soften(int radius, int passes = 3)
+        {
+            // Separable box filters approximate a Gaussian in linear time.
+            for (var pass = 0; pass < passes; ++pass)
+            {
+                Blur(mask, scratch, w, h);
+                Blur(scratch, mask, h, w);
+            }
+            void Blur(float[] input, float[] transpose, int cols, int rows)
+            {
+                for (var y = 0; y < rows; ++y)
+                {
+                    double sum = 0;
+                    for (var x = -radius; x < cols; ++x)
+                    {
+                        if (x + radius < cols) sum += input[y * cols + x + radius];
+                        if (x > radius) sum -= input[y * cols + x - radius - 1];
+                        if (x >= 0) transpose[x * rows + y] = (float)(sum / (2 * radius + 1));
+                    }
+                }
+            }
+        }
+        ProjectShadow(0);
+        AddShadow(22, 4, .43f);
+        AddShadow(68, 16, .24f);
+        ProjectShadow(.39);
+        AddShadow(240, 32, .24f);
+
+        // Opposite slopes cancel on planes and darken recessed joints. Stagger
+        // the directions of neighboring samples to avoid bands around edges.
+        var samples = new (int offset, double ratio)[16, 12];
+        for (var phase = 0; phase < 16; ++phase)
+        for (var k = 0; k < 12; ++k)
+        {
+            var angle = phase * Math.PI / 16 + k * 2.4;
+            var radius = 3 + .74 * k * k;
+            var dx = (int)Math.Round(Math.Cos(angle) * radius);
+            var dy = (int)Math.Round(Math.Sin(angle) * radius);
+            samples[phase, k] = (dy * width + dx, scale / radius);
+        }
+        Array.Clear(mask);
+        for (var y = 48; y < h - 48; ++y)
+        for (var x = 48; x < w - 48; ++x)
+        {
+            var i = 2 * (y * width + x);
+            if (owners[i] == 0) continue;
+            var phase = (x * 7 + y * 3) % 16;
+            double occlusion = 0;
+            for (var k = 0; k < 12; ++k)
+            {
+                var (offset, ratio) = samples[phase, k];
+                if (owners[i + offset] == 0 || owners[i - offset] == 0) continue;
+                var a = (depth[i + offset] - depth[i]) * ratio;
+                var b = (depth[i - offset] - depth[i]) * ratio;
+                occlusion += Math.Max(0, Slope(a) + Slope(b));
+                static double Slope(double z) => z / Math.Sqrt(1 + z * z) / (1 + .08 * Math.Abs(z));
+            }
+            mask[y * w + x] = (float)(occlusion * .038);
+        }
+        Soften(2, 2);
+        for (var y = 0; y < height; ++y)
+        for (var x = 0; x < width; ++x)
+        {
+            var i = y * width + x;
+            var u = (double)x / width;
+            var v = (double)y / height;
+            if (owners[i] == 0)
+            {
+                var shade = shadow[y / 2 * w + x / 2];
+                var white = 255 - 5 * v - 5 * (u - .35) * (u - .35);
+                pixels[i] = ((int)(white - 220 * shade) << 16) | ((int)(white - 211 * shade) << 8)
+                    | (int)(white - 199 * shade);
+                continue;
+            }
+            var brightness = 1.13 - .15 * u - .11 * v - mask[y / 2 * w + x / 2];
+            if ((owners[i - 1] != 0 && owners[i] != owners[i - 1]) ||
+                (owners[i - width] != 0 && owners[i] != owners[i - width])) brightness *= .85;
+            int Channel(int shift) => Math.Clamp((int)(.5 + brightness * ((pixels[i] >> shift) & 255)), 0, 255);
+            pixels[i] = (Channel(16) << 16) | (Channel(8) << 8) | Channel(0);
+        }
+    }
+
     // Orthographic scan conversion with per-pixel depth. Average face sorting misorders long
     // overlapping faces and can hide precisely the insert / housing offsets under review.
-    private static void Rasterize(ReviewPoint a, ReviewPoint b, ReviewPoint c, ReviewTriangle face, int[] pixels, double[] depth, int[] owners, int width)
+    private static void Rasterize(ReviewPoint a, ReviewPoint b, ReviewPoint c, ReviewTriangle face, int[]? pixels, double[] depth, int[]? owners, int width)
     {
         // Keep the original vertex order for the lighting interpolation, before
         // ordering by screen Y for scan conversion. Flat faces use a constant.
@@ -169,14 +296,16 @@ internal static partial class BackgroundRhinoModel
             new(p.X + (q.X - p.X) * f, p.Y + (q.Y - p.Y) * f, p.Z + (q.Z - p.Z) * f);
         void Plot(int x, int y, double z)
         {
-            var index = y * width + x; // Fit guarantees all samples stay inside the padding.
+            var index = y * width + x;
             if (z <= depth[index]) return;
             depth[index] = z;
+            if (pixels == null || owners == null) return;
             pixels[index] = smooth ? Shade(x - origin.X, y - origin.Y) : face.Argb;
             owners[index] = face.Part;
         }
         if (Math.Abs(area) < 1e-7)
         {
+            if (pixels == null) return;
             // A planar part viewed edge-on is a line, not an empty tile. Preserve nearest depth.
             Line(a, b); Line(b, c); Line(c, a);
             void Line(ReviewPoint p, ReviewPoint q)
@@ -190,13 +319,15 @@ internal static partial class BackgroundRhinoModel
             }
             return;
         }
-        for (var y = (int)Math.Ceiling(a.Y); y < c.Y; ++y)
+        // The shadow pass can extend outside the fitted camera rectangle.
+        var height = depth.Length / width;
+        for (var y = (int)Math.Clamp(Math.Ceiling(a.Y), 0, height); y < c.Y && y < height; ++y)
         {
             var p = Lerp(a, c, (y - a.Y) / (c.Y - a.Y));
             var q = y < b.Y ? Lerp(a, b, (y - a.Y) / (b.Y - a.Y)) : Lerp(b, c, (y - b.Y) / (c.Y - b.Y));
             if (q.X < p.X) (p, q) = (q, p);
             var span = q.X - p.X;
-            for (var x = (int)Math.Ceiling(p.X); x <= q.X; ++x)
+            for (var x = (int)Math.Clamp(Math.Ceiling(p.X), 0, width); x <= q.X && x < width; ++x)
                 Plot(x, y, span > 0 ? p.Z + (q.Z - p.Z) * ((x - p.X) / span) : Math.Max(p.Z, q.Z));
         }
     }

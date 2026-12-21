@@ -1,5 +1,5 @@
-// A write can finish before an old visible-only enumeration rejects the saved
-// archive. Reconcile only this case. Never invoke the original modeling tool.
+// Recover only a proved inventory omission or a size conflict after a
+// completed tool call. Neither recovery can dispatch the original operation.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -8,8 +8,21 @@ pub(super) struct Plan {
     digest: String,
     receipt: Value,
     expected: Value,
-    omitted: Vec<String>,
+    recovery: Recovery,
     files: RecoveryFiles,
+}
+
+enum Recovery {
+    Omitted(Vec<String>),
+    Size {
+        signature: (u64, String),
+        same_hash: bool,
+    },
+}
+
+pub(super) enum Step {
+    Verified(Value),
+    Save(Value),
 }
 
 // A native save replaces working.3dm before its final probe and journal commit.
@@ -40,6 +53,44 @@ fn pinned_copy(path: &Path, expected: &(u64, String), source: Option<&mut File>)
 }
 
 impl RecoveryFiles {
+    fn size_mismatch(
+        directory: &Path,
+        pending: &Value,
+        receipt: &Value,
+    ) -> Option<(Self, Recovery)> {
+        let (path, file) = checkpoint_file(directory, receipt).ok()?;
+        let pinned = paths::lock_revision_parent(path.parent()?, false).ok()?;
+        let mut current = paths::open_result_file(&path).ok()?;
+        let signature = model_signature(&mut current).ok()?;
+        let actual = signature.0;
+        let reported = file["size"].as_u64()?;
+        let claimed = file["id"].as_str()?;
+        let reason = if actual == reported {
+            "Rhino 保存文件 SHA256 不匹配".to_owned()
+        } else {
+            format!("Rhino 草稿大小不一致，回执为 {reported} 字节，磁盘文件为 {actual} 字节。")
+        };
+        if actual == reported && signature.1 == claimed
+            || !(1..=MAX_MODEL_BYTES).contains(&reported)
+            || !sha256_id(claimed)
+            || pending["reason"] != reason
+            || receipt["error"]["message"] != reason
+        {
+            return None;
+        }
+        let same_hash = signature.1 == claimed;
+        Some((
+            Self {
+                current: Some(current),
+                _pinned: pinned,
+            },
+            Recovery::Size {
+                signature,
+                same_hash,
+            },
+        ))
+    }
+
     fn prepare(directory: &Path, operation: &str, digest: &str, prior: &Value) -> Option<Self> {
         let (working, file) = checkpoint_file(directory, prior).ok()?;
         let parent = working.parent()?;
@@ -73,6 +124,353 @@ impl RecoveryFiles {
             _pinned: pinned,
         })
     }
+}
+
+fn sha256_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// The host journals the completed call, then replaces its receipt if the
+// independently opened working file fails validation. Check both facts.
+fn original_completion(store: &Store, id: &str, digest: &str) -> Option<()> {
+    let mut events = store
+        .db
+        .prepare("SELECT value FROM events WHERE operation_id=?1 ORDER BY seq LIMIT 4")
+        .ok()?;
+    let history = events
+        .query_map([id], |row| row.get::<_, String>(0))
+        .ok()?
+        .map(|row| serde_json::from_str::<Value>(&row.ok()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if !sha256_id(id.strip_prefix("call-")?)
+        || !sha256_id(digest)
+        || history.len() != 3
+        || history[1]["digest"] != digest
+        || history[1]["outcome"] != "completed"
+        || !history[0]["receiptSha256"].is_null()
+    {
+        return None;
+    }
+    // Preserve raw decimal spellings (notably volumes) across upgrades.
+    let completed: String = store.db.query_row(
+        "SELECT json_set(json_remove(receipt,'$.error','$.adapterOutcome'),
+            '$.outcome','completed','$.checkpoint.outcome','completed') FROM operations WHERE id=?1",
+        [id], |row| row.get(0)).ok()?;
+    (history[1]["receiptSha256"] == hash(&completed)).then_some(())
+}
+
+// The snapshot rounds coordinates and volume to six decimals. Match the
+// adapter's independent 3DM readback at the same precision, once per ID.
+fn complete_inventory(target: &Value, snapshot: &Value, cp: &Value) -> Option<()> {
+    let source = &cp["sourceState"];
+    if cp["mode"] != "draft"
+        || cp["target"] != *target
+        || !cp["error"].is_null()
+        || cp["result"]["isError"] == true
+        || [
+            "checkpointFailed",
+            "checkpointNotDispatched",
+            "inspectionFailed",
+            "writeBlocked",
+            "cancelled",
+            "outcomeUnknown",
+            "resultOmitted",
+            "reusedCompletedReceipt",
+        ]
+        .iter()
+        .any(|field| cp[*field] == true)
+        || source["pid"] != target["pid"]
+        || source["processToken"] != target["processToken"]
+        || source["documentId"] != target["documentId"]
+        || source["pathPreserved"] != true
+        || source["pathBefore"] != ""
+        || source["pathAfter"] != ""
+        || source["modifiedPreserved"] != true
+        || source["modifiedBefore"] != true
+        || source["modifiedAfter"] != true
+    {
+        return None;
+    }
+    full_readback(target, snapshot, &cp["readback"])
+}
+
+fn full_readback(target: &Value, snapshot: &Value, read: &Value) -> Option<()> {
+    let objects = snapshot["objects"].as_array()?;
+    let inventory = read["objects"].as_array()?;
+    if read["verified"] != true
+        || snapshot["documentId"] != target["documentId"]
+        || snapshot["version"] != 1
+        || snapshot["readOnly"] != true
+        || snapshot["documentChanged"] != false
+        || !valid_id(snapshot["units"].as_str()?)
+        || snapshot["units"] != read["units"]
+        || snapshot["tolerance"].as_f64()? <= 0.0
+        || objects.is_empty()
+        || objects.len() > 5000
+        || objects.len() != inventory.len()
+        || read["objectCount"] != objects.len()
+        || snapshot["objectCount"] != objects.len()
+    {
+        return None;
+    }
+    let mut by_id = BTreeMap::new();
+    for item in inventory {
+        if item["valid"] != true || by_id.insert(item["id"].as_str()?, item).is_some() {
+            return None;
+        }
+    }
+    for obj in objects {
+        let id = obj["id"].as_str()?;
+        let item = by_id.remove(id)?;
+        let kind = item["type"].as_str()?;
+        if !valid_id(id)
+            || !valid_id(kind)
+            || obj["valid"] != true
+            || obj["isValid"] == false
+            || obj["fingerprint"].as_str()?.trim().is_empty()
+            || obj["name"].as_str()? != item["name"].as_str()?
+            || obj["geometryType"] != format!("Rhino.Geometry.{kind}")
+        {
+            return None;
+        }
+        for field in ["min", "max"] {
+            let a = obj[field].as_array()?;
+            let b = item[field].as_array()?;
+            if a.len() != 3 || b.len() != 3 {
+                return None;
+            }
+            for (x, y) in a.iter().zip(b) {
+                if (x.as_f64()? - y.as_f64()?).abs() > 1e-6 {
+                    return None;
+                }
+            }
+        }
+        if kind == "Brep" {
+            let solid = obj["isSolid"].as_bool()?;
+            if item["closed"] != solid
+                || solid && (item["volume"].as_f64()?.abs() - obj["volume"].as_f64()?).abs() > 1e-6
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn file_view(file: &Value) -> Value {
+    json!({"id": file["id"], "size": file["size"]})
+}
+
+fn binding_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> Option<()> {
+    let target = scope.target.as_ref()?;
+    let identity = &bound["identity"];
+    target_valid(target, Some(identity), "draft", scope.major).ok()?;
+    (bound["outcome"] == "completed"
+        && bound["mode"] == "draft"
+        && bound["sessionKey"] == scope.session_key
+        && bound["target"] == *target
+        && bound["birthProof"] == *scope.origin_spawn.as_ref()?
+        && bound["error"].is_null()
+        && bound["recoveredMismatchedCheckpoint"] == true
+        && bound["resumedModelDraft"] == true
+        && identity["documentPath"] == ""
+        && identity["documentModified"] == true
+        && identity["objectCount"] == snapshot["objectCount"])
+        .then_some(())
+}
+
+// A file filter can expose distinct streams to Rhino and the host. It is
+// never enough to observe a size delta. Require the exact original digest
+// from Rhino on the pinned final path, plus a second independent read of
+// the host stream and the full inventory. Only the latter stream is used
+// for future native copies, exports and on-disk validation.
+fn published_proof(
+    scope: &Scope,
+    snapshot: &Value,
+    cp: &Value,
+    bound: &Value,
+    current: &mut File,
+    signature: &(u64, String),
+) -> Option<Value> {
+    binding_matches(scope, snapshot, bound)?;
+    let native = file_view(&cp["files"][0]);
+    if bound["publishedFile"] != native
+        || bound["publishedReadback"]["publishedVerified"] != true
+        || native["id"] == signature.1
+        || !sha256_id(native["id"].as_str()?)
+        || !(1..=MAX_MODEL_BYTES).contains(&native["size"].as_u64()?)
+        || model_signature(current).ok()? != *signature
+    {
+        return None;
+    }
+    let mut proof = cp.clone();
+    proof["readback"] = bound["publishedReadback"].clone();
+    complete_inventory(scope.target.as_ref()?, snapshot, &proof)?;
+    proof["rhinoFileView"] = native;
+    proof["files"][0]["size"] = json!(signature.0);
+    proof["files"][0]["id"] = json!(signature.1);
+    proof["hostFileView"] = file_view(&proof["files"][0]);
+    Some(proof)
+}
+
+// A later bind may consume an existing pair only. Do not reinterpret a
+// changed host file, a missing proof or a different native digest as a new
+// representation of the previous save.
+pub(super) fn resume_view(cp: &Value, proof: &mut Value) -> Option<()> {
+    if cp.get("hostFileView").is_none() && cp.get("rhinoFileView").is_none() {
+        return Some(());
+    }
+    let native = &cp["rhinoFileView"];
+    let host = &cp["hostFileView"];
+    if *host != file_view(&cp["files"][0])
+        || native["id"] == host["id"]
+        || !sha256_id(native["id"].as_str()?)
+        || *native != file_view(native)
+        || !(1..=MAX_MODEL_BYTES).contains(&native["size"].as_u64()?)
+        || cp["readback"]["publishedVerified"] != true
+    {
+        return None;
+    }
+    complete_inventory(&cp["target"], &proof["snapshot"], cp)?;
+    proof["recoverMismatchedCheckpoint"] = json!(true);
+    proof["verifyOnly"] = json!(true);
+    proof["verifyPublishedFile"] = native.clone();
+    Some(())
+}
+
+pub(super) fn resume_verified(scope: &Scope, model: &Value, bound: &Value) -> bool {
+    if let Some(view) = model.get("verifyPublishedFile") {
+        let read = &bound["publishedReadback"];
+        return binding_matches(scope, &model["snapshot"], bound).is_some()
+            && bound["publishedFile"] == *view
+            && read["publishedVerified"] == true
+            && full_readback(&bound["target"], &model["snapshot"], read).is_some();
+    }
+    true
+}
+
+// A still-running Rhino can outlive the chat router. For a protected
+// checkpoint, resume only through both original views, even on a warm
+// connection. Never substitute the latest desktop window or a new session.
+pub(super) fn pinned_resume(
+    directory: &Path,
+    scope: &Scope,
+    store: &Store,
+    lease: &TargetLease,
+) -> Result<Option<(Value, File)>, String> {
+    if scope.mode != "draft" || !scope.has_checkpoint || scope.pending.is_some() {
+        return Ok(None);
+    }
+    let paired = store.db.query_row(
+        "SELECT coalesce(json_type(receipt,'$.checkpoint.hostFileView'),
+                         json_type(receipt,'$.checkpoint.rhinoFileView'),
+                         json_type(receipt,'$.hostFileView'),json_type(receipt,'$.rhinoFileView'),
+                         (SELECT json_type(value,'$.draftExportDigest') FROM events WHERE operation_id=o.id ORDER BY seq DESC LIMIT 1))
+            IS NOT NULL FROM operations o WHERE receipt IS NULL OR json_type(receipt,'$.checkpoint') IS NOT NULL
+            OR json_type(receipt,'$.files') IS NOT NULL OR json_type(receipt,'$.beforeSnapshot') IS NOT NULL
+            OR id GLOB 'export-*' ORDER BY rowid DESC LIMIT 1",
+        [], |row| row.get::<_, bool>(0)).optional().map_err(|_| UNKNOWN)?.unwrap_or(false);
+    if !paired {
+        return Ok(None);
+    }
+    let (resume, file) = saved_model_binding(directory, scope, store, lease).ok_or(UNKNOWN)?;
+    if !resume["savedModelDraft"]["verifyPublishedFile"].is_object() {
+        return Err(UNKNOWN.into());
+    }
+    Ok(Some((resume, file)))
+}
+
+pub(super) async fn resume_pinned(
+    app: &AppHandle,
+    runtime: &AgentRuntimeState,
+    scope: &Scope,
+    (request, _file): (Value, File),
+) -> Result<Value, String> {
+    if !crate::commands::license::cached_cloud_account_key_matches(&scope.account_id) {
+        return Err(UNKNOWN.into());
+    }
+    let bound = send(app, runtime, scope, request.clone()).await?;
+    if !resume_verified(scope, &request["savedModelDraft"], &bound)
+        || !crate::commands::license::cached_cloud_account_key_matches(&scope.account_id)
+    {
+        return Err(UNKNOWN.into());
+    }
+    Ok(bound)
+}
+
+// New writes, exports and guarded re-checkpoints can be settled immediately
+// despite different file views, with no additional save or model mutation.
+pub(super) async fn reconcile_published(
+    app: &AppHandle,
+    runtime: &AgentRuntimeState,
+    directory: &Path,
+    scope: &Scope,
+    receipt: &mut Value,
+) -> Option<File> {
+    let target = scope.target.as_ref()?;
+    let birth = scope.origin_spawn.as_ref()?;
+    let nested = receipt.get("checkpoint").is_some();
+    let cp = if nested {
+        &receipt["checkpoint"]
+    } else {
+        &*receipt
+    };
+    let snapshot = &receipt["afterSnapshot"];
+    if scope.mode != "draft"
+        || scope.closed
+        || receipt["outcome"] != "completed"
+        || receipt["target"] != *target
+        || receipt["sessionKey"] != scope.session_key
+        || cp["outcome"] != "completed"
+        || cp["readback"]["publishedVerified"] != true
+        || cp["files"] != receipt["files"]
+        || cp["readback"] != receipt["readback"]
+        || !receipt["error"].is_null()
+        || receipt["writeBlocked"] == true
+        || receipt["inspectionFailed"] == true
+        || receipt["cancelled"] == true
+        || cp.get("hostFileView").is_some()
+        || cp.get("rhinoFileView").is_some()
+        || (nested
+            && (receipt["toolOutcome"] != "completed"
+                || cp["operationId"] != format!("{}:checkpoint", receipt["operationId"].as_str()?)))
+    {
+        return None;
+    }
+    let (path, file) = checkpoint_file(directory, cp).ok()?;
+    let _pinned = paths::lock_revision_parent(path.parent()?, false).ok()?;
+    let mut current = paths::open_result_file(&path).ok()?;
+    let signature = model_signature(&mut current).ok()?;
+    if file["size"] == signature.0 && file["id"] == signature.1 {
+        return None;
+    }
+    complete_inventory(target, snapshot, cp)?;
+    if !crate::commands::license::cached_cloud_account_key_matches(&scope.account_id) {
+        return None;
+    }
+    if !sha256_id(file["id"].as_str()?) || !(1..=MAX_MODEL_BYTES).contains(&file["size"].as_u64()?)
+    {
+        return None;
+    }
+    let request = json!({"action":"bindTarget","target":target,"originSpawn":birth,
+        "savedModelDraft":{"target":target,"documentModified":true,"snapshot":snapshot,
+        "recoverMismatchedCheckpoint":true,"verifyOnly":true,"verifyPublishedFile":file_view(file)}});
+    let bound = send(app, runtime, scope, request).await.ok()?;
+    if !crate::commands::license::cached_cloud_account_key_matches(&scope.account_id) {
+        return None;
+    }
+    let proof = published_proof(scope, snapshot, cp, &bound, &mut current, &signature)?;
+    if nested {
+        receipt["readback"] = proof["readback"].clone();
+        receipt["files"] = proof["files"].clone();
+        receipt["checkpoint"] = proof;
+    } else {
+        *receipt = proof;
+    }
+    Some(current)
 }
 
 fn payload(reply: &Value) -> Option<Value> {
@@ -201,7 +599,7 @@ impl Plan {
         store: &Store,
         lease: &TargetLease,
     ) -> Option<Self> {
-        let spawn = draft_origin(scope, store, lease)?;
+        let spawn = matching_draft_origin(scope, store, lease)?;
         let target = &spawn["target"];
         let pending = scope.pending.as_ref()?;
         let owner = lease.store.load().ok()??.pending?;
@@ -259,12 +657,8 @@ impl Plan {
                     || data["error"]["code"] != "RHINO_CHECKPOINT_UNCONFIRMED"
                     || data["afterSnapshot"]["documentId"] != target["documentId"]
                     || cp["outcome"] != "unknown"
-                    || cp["checkpointFailed"] != true
                     || cp["target"] != *target
                     || cp["operationId"] != format!("{id}:checkpoint")
-                    || cp["error"]["code"] != "RHINO_MCP_CHECKPOINT_FAILED"
-                    || payload(cp)?["message"]
-                        != "Checkpoint units or object count changed during readback."
                     || !payload(&data)?["error"].is_null()
                 {
                     return None;
@@ -281,6 +675,39 @@ impl Plan {
             }
         }
         let receipt = receipt?;
+        let cp = &receipt["checkpoint"];
+        if cp["checkpointFailed"] != true {
+            if receipt["files"] != cp["files"]
+                || receipt["readback"] != cp["readback"]
+                || receipt["resultOmitted"] == true
+                || receipt["reusedCompletedReceipt"] == true
+                || lease.store.load().ok()??.has_checkpoint != scope.has_checkpoint
+                || spawn["birthProof"]["v"] != 1
+                || receipt["beforeSnapshot"]["documentId"] != target["documentId"]
+                || !payload(&receipt)?.is_object()
+            {
+                return None;
+            }
+            original_completion(store, id, digest)?;
+            let expected = receipt["afterSnapshot"].clone();
+            complete_inventory(target, &expected, cp)?;
+            let (files, recovery) = RecoveryFiles::size_mismatch(directory, pending, &receipt)?;
+            return Some(Self {
+                id: id.into(),
+                digest: digest.into(),
+                receipt,
+                expected,
+                recovery,
+                files,
+            });
+        }
+        if !scope.has_checkpoint
+            || cp["error"]["code"] != "RHINO_MCP_CHECKPOINT_FAILED"
+            || payload(cp)?["message"]
+                != "Checkpoint units or object count changed during readback."
+        {
+            return None;
+        }
         let prev: String = store.db.query_row(
             "SELECT receipt FROM operations WHERE rowid < (SELECT rowid FROM operations WHERE id=?1)
              AND (receipt IS NULL OR json_type(receipt,'$.beforeSnapshot') IS NOT NULL OR json_type(receipt,'$.files') IS NOT NULL)
@@ -304,18 +731,38 @@ impl Plan {
             digest: digest.into(),
             receipt,
             expected,
-            omitted,
+            recovery: Recovery::Omitted(omitted),
             files,
         })
     }
 
-    pub(super) fn binding(&self, scope: &Scope) -> Value {
-        json!({"action":"bindTarget","target":scope.target,"originSpawn":scope.origin_spawn,
-            "savedModelDraft":{"target":scope.target,"documentModified":true,"snapshot":self.expected,
-                "legacyOmittedIds":self.omitted}})
+    pub(super) fn size_mismatch(&self) -> bool {
+        matches!(self.recovery, Recovery::Size { .. })
     }
 
-    pub(super) fn checkpoint(&mut self, scope: &Scope, bound: &Value) -> Option<Value> {
+    pub(super) fn binding(&self, scope: &Scope) -> Value {
+        let mut proof =
+            json!({"target":scope.target,"documentModified":true,"snapshot":self.expected});
+        match &self.recovery {
+            Recovery::Omitted(ids) => proof["legacyOmittedIds"] = json!(ids),
+            Recovery::Size { same_hash, .. } => {
+                proof["recoverMismatchedCheckpoint"] = json!(true);
+                if *same_hash {
+                    proof["verifyOnly"] = json!(true);
+                } else {
+                    proof["verifyPublishedFile"] = file_view(&self.receipt["files"][0]);
+                }
+            }
+        }
+        json!({"action":"bindTarget","target":scope.target,"originSpawn":scope.origin_spawn,"savedModelDraft":proof})
+    }
+
+    pub(super) fn checkpoint(
+        &mut self,
+        directory: &Path,
+        scope: &Scope,
+        bound: &Value,
+    ) -> Option<Step> {
         let identity = &bound["identity"];
         if bound["outcome"] != "completed"
             || bound["resumedModelDraft"] != true
@@ -327,12 +774,54 @@ impl Plan {
         {
             return None;
         }
+        let mut request = json!({"action":"checkpoint","target":scope.target,"operationId":format!("{}:checkpoint",self.id)});
+        if let Recovery::Size {
+            signature,
+            same_hash,
+        } = &self.recovery
+        {
+            binding_matches(scope, &self.expected, bound)?;
+            if !*same_hash
+                && (bound.get("publishedFile").is_some()
+                    || bound.get("publishedReadback").is_some())
+            {
+                let mut proof = published_proof(
+                    scope,
+                    &self.expected,
+                    &self.receipt["checkpoint"],
+                    bound,
+                    self.files.current.as_mut()?,
+                    signature,
+                )?;
+                proof["outcome"] = json!("completed");
+                proof["sessionKey"] = json!(scope.session_key);
+                proof["afterSnapshot"] = self.expected.clone();
+                return Some(Step::Verified(proof));
+            }
+            if *same_hash {
+                // The original digest covers every byte. Correct only the
+                // inconsistent length and retain the file lock through commit.
+                let mut proof = self.receipt["checkpoint"].clone();
+                proof["files"][0]["size"] = json!(signature.0);
+                proof["outcome"] = json!("completed");
+                proof["sessionKey"] = json!(scope.session_key);
+                proof["afterSnapshot"] = self.expected.clone();
+                return Some(Step::Verified(proof));
+            }
+            // Conflicting bytes are never promoted. Keep an immutable,
+            // independently verified copy before permitting a guarded save.
+            let copy = directory
+                .join("workpiece")
+                .join(format!("~c{:.20}.3dm", signature.1));
+            self.files
+                ._pinned
+                .push(pinned_copy(&copy, signature, self.files.current.as_mut())?);
+            request["recoverMismatchedCheckpoint"] = json!(true);
+        }
         // Keep the parent and immutable copies pinned through settle, releasing
         // only the workpiece which the native save needs to replace.
         drop(self.files.current.take());
-        Some(
-            json!({"action":"checkpoint","target":scope.target,"operationId":format!("{}:checkpoint",self.id)}),
-        )
+        Some(Step::Save(request))
     }
 
     pub(super) fn settle(
@@ -345,6 +834,31 @@ impl Plan {
     ) -> Result<(), String> {
         let source = &saved["sourceState"];
         let target = &self.receipt["target"];
+        let (omitted, resaved) = match &self.recovery {
+            Recovery::Omitted(ids) => (ids.as_slice(), true),
+            Recovery::Size {
+                signature,
+                same_hash,
+            } => {
+                let resaved = self.files.current.is_none();
+                if complete_inventory(target, &self.expected, &saved).is_none()
+                    || resaved
+                        && (*same_hash
+                            || saved["recoveredMismatchedCheckpoint"] != true
+                            || saved["readback"]["publishedVerified"] != true)
+                    || !resaved
+                        && (saved["files"][0]["id"] != signature.1
+                            || saved["files"][0]["size"] != signature.0
+                            || !*same_hash
+                                && (saved["rhinoFileView"] != file_view(&self.receipt["files"][0])
+                                    || saved["hostFileView"] != file_view(&saved["files"][0])
+                                    || saved["readback"]["publishedVerified"] != true))
+                {
+                    return Err(UNKNOWN.into());
+                }
+                (&[][..], resaved)
+            }
+        };
         if saved["outcome"] != "completed"
             || saved["target"] != *target
             || saved["mode"] != "draft"
@@ -364,20 +878,30 @@ impl Plan {
             || source["modifiedAfter"] != true
             || saved["readback"]["objectCount"] != self.expected["objectCount"]
             || saved["readback"]["units"] != self.expected["units"]
-            || !reconciles(&self.expected, &self.omitted, &saved["afterSnapshot"])
+            || !reconciles(&self.expected, omitted, &saved["afterSnapshot"])
         {
             return Err(UNKNOWN.into());
         }
         let _file = verify_checkpoint(directory, &saved)?;
         let receipt = &mut self.receipt;
         receipt["checkpointReconciliation"] = json!({"priorError":receipt["error"],"priorCheckpoint":receipt["checkpoint"],
-            "priorSnapshot":receipt["afterSnapshot"],"originalPending":scope.pending,"saved":true,"replayed":false});
+            "priorSnapshot":receipt["afterSnapshot"],"originalPending":scope.pending,"saved":resaved,"replayed":false});
+        if let Recovery::Size {
+            signature,
+            same_hash,
+        } = &self.recovery
+        {
+            receipt["checkpointReconciliation"]["sizeMismatch"] = json!({
+                "originalBytes":signature.0,"originalSha256":signature.1,"sameDigest":same_hash
+            });
+        }
         receipt.as_object_mut().ok_or(UNKNOWN)?.remove("error");
         receipt["outcome"] = json!("completed");
         for key in ["readback", "files", "afterSnapshot"] {
             receipt[key] = saved[key].clone();
         }
         receipt["checkpoint"] = saved;
+        scope.has_checkpoint = true;
         scope.pending = None;
         store.save(scope, Some((&self.id, &self.digest, Some(receipt))))?;
         lease.settle(scope, &self.id)

@@ -1186,6 +1186,15 @@ pub async fn desktop_harness_capability(
     // Keep the validated attachment snapshot alive while DSH inspects and installs it.
     let _plugin_snapshot;
     match operation.as_str() {
+        "mcp_probe" if request.get("verifyApplication").is_some() => {
+            // Opt-in, unscoped settings probe only. The host also verifies the
+            // current bundled runtime and owns both empty-argument reads.
+            if conversation_id.is_some()
+                || request != json!({"operation":"mcp_probe", "name":"keyshot", "verifyApplication":true})
+            {
+                return Err("仅支持在设置中测试预置 KeyShot 的应用与场景连接。".into());
+            }
+        }
         "rhino_native_mcp" | "rhino_native_mcp_cancel" => {
             return Err("Rhino 官方 MCP 只能通过原生文档绑定调用".into());
         }

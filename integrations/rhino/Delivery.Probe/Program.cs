@@ -68,6 +68,17 @@ using (var render = new Bitmap(renderStream))
     }
     Check(gradient.Count > 50, "interpolate lighting across a triangle even when its vertices are reordered");
 }
+using (var modelStream = new MemoryStream(RenderModel(boxes)))
+using (var model = new Bitmap(modelStream))
+{
+    Check(model.GetPixel(10, 10).R >= 248, "light seamless product background");
+    // At the bottom of this fitted assembly there are only floor pixels.
+    var floor = Enumerable.Range(0, model.Width).Select(x => model.GetPixel(x, model.Height - 86).R).ToArray();
+    Check(floor.Max() - floor.Min() >= 10 && floor.Distinct().Count() >= 10, "soft geometry-dependent floor shadows");
+    var key = Color.FromArgb(StudioColor(Color.Black, 0, -1, 0));
+    var fill = Color.FromArgb(StudioColor(Color.Black, 1, 0, 0));
+    Check(key.R > fill.R + 10 && fill.GetBrightness() < .2, "black material retains shape and dark tone");
+}
 try { RenderModel([]); throw new Exception("empty scene accepted as rendered preview"); }
 catch (InvalidOperationException) { }
 if (args.Length == 1) File.WriteAllBytes(args[0], png);

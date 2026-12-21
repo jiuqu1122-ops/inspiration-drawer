@@ -1,9 +1,27 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { mcpProbeSummary, mcpStateDiagnostic } from './mcpDiagnostics';
-import { WorkbenchMcpSettings } from './WorkbenchMcpSettings';
+import { McpConnectionDetails, WorkbenchMcpSettings } from './WorkbenchMcpSettings';
 
 describe('MCP connection diagnostics', () => {
+  it.each(['connected', 'ready'])('distinguishes a %s bundled MCP service from KeyShot application communication', state => {
+    const html = renderToStaticMarkup(<McpConnectionDetails builtin state={state} toolCount={33} />);
+    expect(html).toContain('MCP 服务可用 · 33 个工具');
+    expect(html).toContain('与 KeyShot 应用的通信尚未核实');
+    expect(html).toContain('MCP start');
+    expect(html).not.toContain('已连接');
+  });
+  it('retains disabled and failure states and leaves other server labels unchanged', () => {
+    const disabled = renderToStaticMarkup(<McpConnectionDetails builtin state="disabled" />);
+    expect(disabled).toContain('MCP 服务 · 已停用');
+    expect(disabled).not.toContain('服务可用');
+    const failed = renderToStaticMarkup(<McpConnectionDetails builtin state="failed" />);
+    expect(failed).toContain('MCP 服务 · 连接失败');
+    const other = renderToStaticMarkup(<McpConnectionDetails builtin={false} state="ready" toolCount={33}
+      entry={{ transport: 'stdio', command: 'C:\\Tools\\custom.exe' }} />);
+    expect(other).toContain('本地进程 · custom.exe · 已连接 · 33 个工具');
+    expect(other).not.toContain('KeyShot');
+  });
   it('retains startup failure stage and real SDK code instead of a generic failed message', () => {
     const text = mcpProbeSummary({ ok: false, stage: 'preflight', code: 'MCP_COMMAND_NOT_FOUND', message: '找不到本地 MCP 启动程序。' });
     expect(text).toContain('启动检查'); expect(text).toContain('MCP_COMMAND_NOT_FOUND'); expect(text).toContain('找不到');

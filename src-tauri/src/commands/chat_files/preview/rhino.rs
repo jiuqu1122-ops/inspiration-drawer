@@ -20,6 +20,8 @@ pub enum PreviewView {
     #[default]
     Sheet,
     Render,
+    Product,
+    Exploded,
 }
 
 fn session_component(value: &str) -> bool {
@@ -122,7 +124,9 @@ fn prepare_preview(
     // Old sheets can be wireframes. Never reuse one as an opaque model render.
     let key = match view {
         PreviewView::Sheet => key,
-        PreviewView::Render => format!("render-v1-{key}"),
+        PreviewView::Render => format!("render-v2-{key}"),
+        PreviewView::Product => format!("cycles-product-v1-{key}"),
+        PreviewView::Exploded => format!("cycles-exploded-v1-{key}"),
     };
     let use_nine = crate::rhino_headless::prefer_rhino9(&bytes);
     // An earlier desktop may have cached an 8-rendered image for a v90 file.
@@ -230,6 +234,9 @@ pub async fn chat_rhino_model_preview(
             let _permit = permit;
             let view = view.unwrap_or_default();
             prepare_preview(&roots, &cache, &conversation_id, &path, view, |dir, use_nine| {
+                if matches!(view, PreviewView::Product | PreviewView::Exploded) {
+                    return crate::rhino_headless::render_studio(&app, dir, use_nine, matches!(view, PreviewView::Exploded));
+                }
                 crate::rhino_headless::render_archive(
                     &app,
                     dir,

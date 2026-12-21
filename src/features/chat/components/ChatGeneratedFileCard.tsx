@@ -184,9 +184,10 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     {busy === 'install' && <p className="chat-file-attachment__saved" role="status">正在安装插件…</p>}
     {installed && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{installed}</p>}
     {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}
-    {format === '3dm' && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
-      path={file.path} previewPath={file.previewPath} conversationId={conversationId} onPreview={onPreviewMedia} />}
-    {format === 'glb' && <ChatGlbPreview key={file.path} file={file} />}
+    {format === '3dm' && file.directPlan === undefined && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
+      path={file.path} previewPath={file.previewPath} studioView={file.studioView} conversationId={conversationId} onPreview={onPreviewMedia} />}
+    {(format === 'glb' || (format === '3dm' && file.directPlan !== undefined)) &&
+      <ChatGlbPreview key={file.path} file={file} directPlan={format === '3dm' ? file.directPlan : undefined} />}
     {mediaSource && !mediaFailed && (mediaKind === 'video'
       ? <video className="chat-file-attachment__media" src={mediaSource} controls preload={rhinoRecording ? 'metadata' : 'none'} aria-label={`播放视频：${file.name}`} onError={() => setMediaFailed(true)} />
       : <audio className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放音频：${file.name}`} onError={() => setMediaFailed(true)} />)}

@@ -18,15 +18,10 @@ print("DRAWER_RHINO_IDENTITY_V1 " + json.dumps({
     "documentName": str(__rhino_doc__.Name or ""), "documentPath": str(__rhino_doc__.Path or ""),
     "documentModified": bool(__rhino_doc__.Modified)}))`;
 
-// Native chooses the working directory. No model argument is interpolated here.
-export function checkpointScript(directory, suffix, binding) {
-  const target = join(directory, 'working.3dm');
-  // The account- and conversation-scoped directory can already occupy 230
-  // characters. Keep Rhino's temporary file beside the destination for an
-  // atomic replacement, without passing a 275-character path to Write3dmFile.
-  const temporary = join(directory, `~${suffix.slice(0, 12)}.3dm`);
-  return `import json, os, hashlib, math
-from Rhino.FileIO import File3dm, FileWriteOptions
+// Native chooses the path. Only the read-only verifier can target a delivery.
+function checkpointPrelude(target, binding) {
+  return `import json, os, hashlib, math, stat
+from Rhino.FileIO import File3dm
 from Rhino.Geometry import GeometryBase, Brep, VolumeMassProperties
 from System.Diagnostics import Process
 doc = __rhino_doc__
@@ -42,10 +37,34 @@ ${inventoryProgram}
 source_path = str(doc.Path or '')
 source_modified = bool(doc.Modified)
 target = ${JSON.stringify(target)}
-temporary = ${JSON.stringify(temporary)}
-if os.path.lexists(temporary):
-    raise RuntimeError('Another checkpoint already occupies this temporary filename.')
-archive = None
+originals = list(_id_doc_objects(doc))
+original_ids = {str(item.Id) for item in originals}
+if len(original_ids) != len(originals) or len(originals) != _id_doc_count(doc):
+    raise RuntimeError('The model object inventory is incomplete or contains duplicate IDs.')
+units = str(doc.ModelUnitSystem)
+# Read through the same file handle used to measure the file. A cached
+# directory entry (or a filesystem allocation size) is not a byte count.
+def checkpoint_signature(path):
+    sha = hashlib.sha256()
+    byte_count = 0
+    with open(path, 'rb') as stream:
+        initial = os.fstat(stream.fileno())
+        if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_size <= 0:
+            raise RuntimeError('The checkpoint must be a nonempty regular file.')
+        while True:
+            chunk = stream.read(1048576)
+            if not chunk:
+                break
+            byte_count += len(chunk)
+            if byte_count > initial.st_size:
+                raise RuntimeError('Checkpoint file changed during hashing.')
+            sha.update(chunk)
+        final = os.fstat(stream.fileno())
+        if (byte_count != initial.st_size or byte_count != final.st_size
+                or initial.st_mtime_ns != final.st_mtime_ns or final.st_nlink != 1
+                or not os.path.samestat(final, os.lstat(path))):
+            raise RuntimeError('Checkpoint file changed during hashing.')
+    return (byte_count, sha.hexdigest(), final.st_dev, final.st_ino)
 # Saving a 3DM can compact layer and material tables after edits. Index
 # equality is neither necessary nor sufficient to identify the same entry.
 def same_component(source, saved, old, new, allow_unassigned=False):
@@ -57,26 +76,8 @@ def same_component(source, saved, old, new, allow_unassigned=False):
                 and str(first.Id) not in ('', 'None', '00000000-0000-0000-0000-000000000000'))
     except (IndexError, KeyError):
         return False
-try:
-    options = FileWriteOptions()
-    options.FileVersion = 8
-    options.SuppressDialogBoxes = True
-    options.WriteUserData = True
-    options.UpdateDocumentPath = False
-    options.WriteSelectedObjectsOnly = False
-    options.WriteGeometryOnly = False
-    options.SuppressAllInput = True
-    originals = list(_id_doc_objects(doc))
-    original_ids = {str(item.Id) for item in originals}
-    if len(original_ids) != len(originals) or len(originals) != _id_doc_count(doc):
-        raise RuntimeError('The model object inventory is incomplete or contains duplicate IDs.')
-    if not doc.Write3dmFile(temporary, options):
-        raise RuntimeError('The independent Rhino checkpoint could not be written.')
-    archive = File3dm.Read(temporary)
-    if archive is None:
-        raise RuntimeError('The independent checkpoint could not be read back.')
+def verified_inventory(archive):
     restored = list(archive.Objects)
-    units = str(doc.ModelUnitSystem)
     if str(archive.Settings.ModelUnitSystem) != units:
         raise RuntimeError('Checkpoint units changed during readback.')
     by_id = {str(item.Attributes.ObjectId): item for item in restored}
@@ -126,43 +127,102 @@ try:
             'valid': bool(geometry.IsValid), 'closed': closed, 'bounds': bounds,
             'min': bounds['min'] if bounds else None, 'max': bounds['max'] if bounds else None,
             'volume': volume, 'volumeUnavailableReason': reason})
-    archive.Dispose()
-    archive = None
-    if str(doc.Path or '') != source_path:
-        raise RuntimeError('The checkpoint changed the source document path despite copy-only options.')
-    doc.Modified = source_modified
-    # Hash the validated copy before publishing. Count the bytes fed to the
-    # digest on the same handle, never a second lookup of the working path.
-    sha = hashlib.sha256()
-    byte_count = 0
-    with open(temporary, 'rb') as stream:
-        initial = os.fstat(stream.fileno())
-        while True:
-            chunk = stream.read(1048576)
-            if not chunk:
-                break
-            byte_count += len(chunk)
-            if byte_count > initial.st_size:
-                raise RuntimeError('Checkpoint file changed during hashing.')
-            sha.update(chunk)
-        final = os.fstat(stream.fileno())
-        if byte_count != initial.st_size or byte_count != final.st_size or initial.st_mtime_ns != final.st_mtime_ns:
-            raise RuntimeError('Checkpoint file changed during hashing.')
-    os.replace(temporary, target)
-    facts = {'files': [{'id': sha.hexdigest(), 'name': 'working.3dm', 'path': target, 'format': '3dm',
-        'mimeType': 'model/vnd.rhino', 'size': byte_count}],
-        'readback': {'verified': True, 'objectCount': len(restored), 'units': units, 'objects': inventory},
+    return inventory
+def read_verified_checkpoint(path, expected=None):
+    signature = checkpoint_signature(path)
+    if expected is not None and signature != expected:
+        raise RuntimeError('Checkpoint file changed during publication.')
+    archive = File3dm.Read(path)
+    if archive is None:
+        raise RuntimeError('The independent checkpoint could not be read back.')
+    try:
+        inventory = verified_inventory(archive)
+    finally:
+        archive.Dispose()
+    if checkpoint_signature(path) != signature:
+        raise RuntimeError('Checkpoint file changed during native readback.')
+    return signature, inventory
+def checkpoint_receipt(published, inventory):
+    if (int(doc.RuntimeSerialNumber) != document_id or str(doc.ModelUnitSystem) != units
+            or str(doc.Path or '') != source_path or bool(doc.Modified) != source_modified
+            or _id_doc_count(doc) != len(originals) or {str(item.Id) for item in _id_doc_objects(doc)} != original_ids):
+        raise RuntimeError('The bound document changed during checkpoint verification.')
+    facts = {'files': [{'id': published[1], 'name': os.path.basename(target), 'path': target, 'format': '3dm',
+        'mimeType': 'model/vnd.rhino', 'size': published[0]}],
+        'readback': {'verified': True, 'publishedVerified': True, 'objectCount': len(inventory), 'units': units, 'objects': inventory},
         'sourceState': {'pid': pid, 'processToken': process_token, 'documentId': document_id,
             'pathBefore': source_path, 'pathAfter': str(doc.Path or ''),
             'modifiedBefore': source_modified, 'modifiedAfter': bool(doc.Modified),
             'pathPreserved': str(doc.Path or '') == source_path, 'modifiedPreserved': bool(doc.Modified) == source_modified}}
-    print('${CHECKPOINT_PREFIX}' + json.dumps(facts, allow_nan=False))
+    return '${CHECKPOINT_PREFIX}' + json.dumps(facts, allow_nan=False)
+`;
+}
+
+// A historical receipt can be checked against the bound live document
+// without granting the script a file write or a document modification.
+export function verifyCheckpointScript(directory, binding, deliveryPath) {
+  return `${checkpointPrelude(deliveryPath ?? join(directory, 'working.3dm'), binding)}
+published, inventory = read_verified_checkpoint(target)
+print(checkpoint_receipt(published, inventory))
+`;
+}
+
+export function checkpointScript(directory, suffix, binding) {
+  // The account- and conversation-scoped directory can already occupy 230
+  // characters. Keep the temporary file and backup beside the destination.
+  const temporary = join(directory, `~${suffix.slice(0, 12)}.3dm`);
+  return `${checkpointPrelude(join(directory, 'working.3dm'), binding)}
+from Rhino.FileIO import FileWriteOptions
+temporary = ${JSON.stringify(temporary)}
+if os.path.lexists(temporary):
+    raise RuntimeError('Another checkpoint already occupies this temporary filename.')
+moved = False
+try:
+    options = FileWriteOptions()
+    try:
+        options.FileVersion = 8
+        options.SuppressDialogBoxes = True
+        options.WriteUserData = True
+        options.UpdateDocumentPath = False
+        options.WriteSelectedObjectsOnly = False
+        options.WriteGeometryOnly = False
+        options.SuppressAllInput = True
+        if not doc.Write3dmFile(temporary, options):
+            raise RuntimeError('The independent Rhino checkpoint could not be written.')
+    finally:
+        options.Dispose()
+    staged, _ = read_verified_checkpoint(temporary)
+    if str(doc.Path or '') != source_path:
+        raise RuntimeError('The checkpoint changed the source document path despite copy-only options.')
+    doc.Modified = source_modified
+    # Keep the prior copy through publication. If a filter or another writer
+    # changes the published bytes, never certify them or overwrite them again.
+    backup = temporary + '.bak'
+    replacing = os.path.lexists(target)
+    if replacing:
+        from System.IO import File
+        prior = os.lstat(target)
+        if not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1:
+            raise RuntimeError('The previous checkpoint is not a regular working file.')
+        if os.path.lexists(backup):
+            raise RuntimeError('Another checkpoint occupies the backup filename.')
+        File.Replace(temporary, target, backup)
+    else:
+        os.rename(temporary, target)
+    moved = True
+    published, inventory = read_verified_checkpoint(target, staged)
+    receipt = checkpoint_receipt(published, inventory)
+    if replacing:
+        retained = os.lstat(backup)
+        if (not os.path.samestat(prior, retained) or prior.st_size != retained.st_size
+                or prior.st_mtime_ns != retained.st_mtime_ns):
+            raise RuntimeError('The previous checkpoint changed during publication.')
+        os.remove(backup)
+    print(receipt)
 finally:
     if bool(doc.Modified) != source_modified:
         doc.Modified = source_modified
-    if archive is not None:
-        archive.Dispose()
-    if os.path.exists(temporary):
+    if not moved and os.path.exists(temporary):
         os.remove(temporary)
 `;
 }

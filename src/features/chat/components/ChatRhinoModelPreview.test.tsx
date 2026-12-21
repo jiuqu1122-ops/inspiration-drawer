@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => 'asset:' + path }));
-vi.mock('lucide-react', () => ({ Box: () => null, Grid2x2: () => null }));
+vi.mock('lucide-react', () => ({ Box: () => null, Camera: () => null, Grid2x2: () => null, Layers: () => null }));
 
 // Mount real React effects in the Node test runner, with only the host nodes
 // and events used by this card. IPC promises can resolve in either order.
@@ -33,6 +33,7 @@ class NodeFixture extends EventTarget {
 
 const conversationId = 'owner', path = 'D:/archive/Body.3dm';
 const poster = 'D:/archive/sheet.png', rendered = 'D:/cache/render.png';
+const product = 'D:/cache/product.png', exploded = 'D:/cache/exploded.png';
 const onPreview = vi.fn(), command = 'chat_rhino_model_preview';
 const ipc = vi.mocked(invoke);
 let host: NodeFixture, root: Root;
@@ -56,8 +57,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const mount = (previewPath?: string, owner = conversationId) => act(async () => root.render(<StrictMode>
-  <ChatRhinoModelPreview path={path} conversationId={owner} previewPath={previewPath} onPreview={onPreview} />
+const mount = (previewPath?: string, owner = conversationId, studioView?: 'product' | 'exploded') => act(async () => root.render(<StrictMode>
+  <ChatRhinoModelPreview path={path} conversationId={owner} previewPath={previewPath} studioView={studioView} onPreview={onPreview} />
 </StrictMode>));
 const find = (tag: string) => host.all().find(node => node.tagName === tag);
 const status = () => host.all().find(node => node.attributes.role === 'status')?.textContent;
@@ -166,9 +167,78 @@ describe('Rhino model card', () => {
     expect(ipc).toHaveBeenCalledTimes(3);
   });
   it('shows the legacy poster without requesting a render outside a conversation', async () => {
-    await mount(poster, '');
+    await mount(poster, '', 'product');
     expect(ipc).not.toHaveBeenCalled();
     expect(status()).toBeUndefined();
     expect(find('IMG')?.src).toBe('asset:' + poster);
+  });
+  it.each(['product', 'exploded'] as const)('automatically loads only the requested %s studio image', async studioView => {
+    const done = defer();
+    const file = studioView === 'product' ? product : exploded;
+    await mount(poster, conversationId, studioView);
+    expect(ipc).toHaveBeenCalledExactlyOnceWith(command, {conversationId, path, view: studioView});
+    expect(status()).toContain('Blender');
+    expect(find('IMG')?.src).toBe('asset:' + poster);
+    await done(file);
+    expect(status()).toBeUndefined();
+    expect(find('IMG')?.src).toBe('asset:' + file);
+    await click('放大预览 Body.3dm');
+    expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({path: file}), [expect.objectContaining({path: file})]);
+  });
+  it('keeps old cards local until explicitly requested, and reuses each studio job across switches', async () => {
+    ipc.mockResolvedValueOnce(rendered);
+    const complete = defer();
+    ipc.mockResolvedValueOnce(exploded);
+    await mount();
+    expect(ipc).toHaveBeenCalledExactlyOnceWith(command, {conversationId, path, view: 'render'});
+    await click('效果图');
+    expect(ipc).toHaveBeenNthCalledWith(2, command, {conversationId, path, view: 'product'});
+    expect(find('IMG')?.src).toBe('asset:' + rendered);
+    await click('爆炸图');
+    expect(ipc).toHaveBeenNthCalledWith(3, command, {conversationId, path, view: 'exploded'});
+    await complete(product);
+    expect(find('IMG')?.src).toBe('asset:' + exploded);
+    await click('效果图');
+    expect(find('IMG')?.src).toBe('asset:' + product);
+    await click('爆炸图');
+    expect(find('IMG')?.src).toBe('asset:' + exploded);
+    expect(ipc).toHaveBeenCalledTimes(3);
+  });
+  it('reports missing Blender while showing the local render, then retries only the requested view', async () => {
+    ipc.mockRejectedValueOnce('没有找到已安装的 Blender，仍可使用本地模型预览。')
+      .mockResolvedValueOnce(rendered).mockResolvedValueOnce(product);
+    await mount(poster, conversationId, 'product');
+    expect(ipc).toHaveBeenNthCalledWith(2, command, {conversationId, path, view: 'render'});
+    expect(status()).toContain('未找到 Blender');
+    expect(status()).toContain('已显示渲染预览');
+    expect(find('IMG')?.src).toBe('asset:' + rendered);
+    await click('重新加载效果图');
+    expect(ipc).toHaveBeenNthCalledWith(3, command, {conversationId, path, view: 'product'});
+    expect(find('IMG')?.src).toBe('asset:' + product);
+    expect(status()).toBeUndefined();
+    expect(ipc).toHaveBeenCalledTimes(3);
+  });
+  it('falls back from a broken exploded image to render and then sheet, without requesting product', async () => {
+    ipc.mockResolvedValueOnce(exploded).mockRejectedValueOnce('render unavailable').mockResolvedValueOnce(poster);
+    await mount(undefined, conversationId, 'exploded');
+    await broken();
+    expect(ipc).toHaveBeenNthCalledWith(2, command, {conversationId, path, view: 'render'});
+    expect(ipc).toHaveBeenNthCalledWith(3, command, {conversationId, path});
+    expect(status()).toContain('爆炸图生成失败');
+    expect(status()).toContain('已显示四视图');
+    expect(find('IMG')?.src).toBe('asset:' + poster);
+    expect(ipc).toHaveBeenCalledTimes(3);
+  });
+  it('stops after every fallback fails and allows a manual retry even for null results', async () => {
+    ipc.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(exploded);
+    await mount(undefined, conversationId, 'exploded');
+    expect(ipc).toHaveBeenCalledTimes(3);
+    expect(find('IMG')).toBeUndefined();
+    expect(status()).toContain('爆炸图生成失败');
+    expect(status()).not.toContain('已显示');
+    await click('重新加载模型预览');
+    expect(ipc).toHaveBeenNthCalledWith(4, command, {conversationId, path, view: 'exploded'});
+    expect(find('IMG')?.src).toBe('asset:' + exploded);
+    expect(ipc).toHaveBeenCalledTimes(4);
   });
 });

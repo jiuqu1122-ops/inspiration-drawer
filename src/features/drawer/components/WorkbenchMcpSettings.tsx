@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useRef, useState } from 'react';
 import { mcpProbeSummary, mcpStateDiagnostic, type McpProbeResult, type McpServerState } from './mcpDiagnostics';
+import { keyshotInstallSummary, keyshotLocalGuide, keyshotProbeSummary, type KeyshotInstall, type KeyshotPackage, type KeyshotProbe } from './keyshotSettings';
 
 import { editServer, figmaUrl, formEntry, newServer, type Draft, type Entry, type Servers } from './mcpServerForm';
 type ServerState = McpServerState;
@@ -31,9 +32,23 @@ const formatConnection = (entry?: Entry) => {
   try { return `HTTP · ${new URL(entry.url ?? '').hostname}`; } catch { return 'HTTP · 未设置地址'; }
 };
 
+export function McpConnectionDetails({ builtin, entry, state, toolCount, hasResult, localScript }: {
+  builtin: boolean; entry?: Entry; state: string; toolCount?: number; hasResult?: boolean; localScript?: boolean;
+}) {
+  const label = stateLabels[state] ?? state;
+  const service = state === 'connected' || state === 'ready' ? 'MCP 服务可用' : 'MCP 服务 · ' + label;
+  return <>
+    <p>{builtin ? '1.1.1 · ' + service : formatConnection(entry) + ' · ' + label}
+      {toolCount !== undefined ? ` · ${toolCount} 个工具` : ''}</p>
+    {builtin && !hasResult && <p>与 KeyShot 应用的通信尚未核实。首次使用请将连接脚本安装到 KeyShot 资源目录的 Scripts 文件夹。
+      {localScript ? keyshotLocalGuide : '请到 KeyShot 脚本控制台运行 MCP start。升级后若保留了旧版，请先运行 MCP stop，再运行 MCP start - Drawer。'}</p>}
+  </>;
+}
+
 export function WorkbenchMcpSettings() {
   const [servers, setServers] = useState<Servers>({});
-  const [hasKeyshot, setHasKeyshot] = useState(false);
+  const [keyshot, setKeyshot] = useState<KeyshotPackage | boolean>(false);
+  const hasKeyshot = typeof keyshot === 'boolean' ? keyshot : keyshot.available;
   const [states, setStates] = useState<ServerState[]>([]);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState<Draft>();
@@ -46,8 +61,8 @@ export function WorkbenchMcpSettings() {
   const refreshStatus = async () => setStates(await request<ServerState[]>('mcp_list'));
   const refresh = async () => {
     const [config, next, bundled] = await Promise.all([request<Servers>('mcp_config'), request<ServerState[]>('mcp_list'),
-      request<boolean>('mcp_keyshot_status').catch(() => false)]);
-    setHasKeyshot(bundled === true);
+      request<KeyshotPackage | boolean>('mcp_keyshot_status', { describePreset: true }).catch(() => false)]);
+    setKeyshot(bundled);
     setServers(config); setStates(next);
   };
   const run = async (key: string, action: () => Promise<void>) => {
@@ -93,7 +108,7 @@ export function WorkbenchMcpSettings() {
   const fieldTitle = local ? '环境变量' : '请求头';
   const willStart = local && draft?.entry.enabled !== false;
   return <div className="workbench-mcp">
-    <p>连接测试只检查服务器与工具列表。工作区和只读会话仅提供获准的 ColorKit、CMF 查询工具；其他 MCP 工具需要会话完全权限，连接成功不会自动扩大权限。</p>
+    <p>连接测试检查服务器与工具列表。点击已启用的预置 KeyShot 测试按钮还会只读检查应用和场景，设置页只显示测试结果。工作区和只读会话仅提供获准的 ColorKit、CMF 查询工具。其他 MCP 工具需要会话完全权限，连接成功不会自动扩大权限。</p>
     <div className="workbench-harness-settings__form">
       <label className="workbench-field"><input aria-label="搜索 MCP 服务器" placeholder="搜索服务器" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <button type="button" className="workbench-control workbench-control--primary" disabled={Boolean(busy)}
@@ -174,12 +189,15 @@ export function WorkbenchMcpSettings() {
         const runtime = statusByName.get(name);
         const diagnostic = mcpStateDiagnostic(states.find(row => row.name === name));
         const state = entry?.enabled === false ? 'disabled' : runtime?.state ?? 'disconnected';
+        // Older hosts only return availability. Retain their display without enabling new probes.
         const builtin = name === 'keyshot' && hasKeyshot && entry?.transport === 'stdio'
-          && /[\\/]ks[\\/]launch\.py$/i.test(entry.args?.[3] ?? '');
+          && (typeof keyshot === 'boolean' ? /[\\/]ks[\\/]launch\.py$/i.test(entry.args?.[3] ?? '') : keyshot.preset);
+        const verifyApplication = builtin && typeof keyshot !== 'boolean' && entry.enabled !== false;
+        const localScript = builtin && typeof keyshot !== 'boolean' && keyshot.localScript === true;
         return <div key={name} className="workbench-settings__row">
-          <div><h4>{builtin ? 'KeyShot MCP · 预置' : name}</h4><p>{builtin ? '1.1.1 · MCP 服务' : formatConnection(entry)} · {stateLabels[state] ?? state}
-            {runtime?.toolCount !== undefined ? ` · ${runtime.toolCount} 个工具` : ''}</p>
-            {builtin && <p>首次使用请将连接脚本装入 KeyShot 资源目录的 Scripts 文件夹，再到 KeyShot 的脚本控制台运行 MCP start。服务连接成功只表示工具可用。</p>}
+          <div><h4>{builtin ? 'KeyShot MCP · 预置' : name}</h4>
+            <McpConnectionDetails builtin={builtin} entry={entry} state={state} toolCount={runtime?.toolCount}
+              hasResult={Boolean(testResults[name])} localScript={localScript} />
             {diagnostic && <p role="status">{diagnostic}</p>}
             {testResults[name] && <p role="status">{testResults[name]}</p>}</div>
           <div className="workbench-harness-settings__form">
@@ -187,15 +205,19 @@ export function WorkbenchMcpSettings() {
               const { open } = await import('@tauri-apps/plugin-dialog');
               const directory = await open({ directory: true, multiple: false, title: '选择 KeyShot 资源目录下的 Scripts 文件夹' });
               if (typeof directory !== 'string') return;
-              const { copied } = await request<{ copied: number }>('mcp_keyshot_scripts', { directory });
-              setTestResults(previous => ({ ...previous, [name]: (copied ? '已安装连接脚本。' : '连接脚本已是预置版本。') + '请在 KeyShot 的脚本控制台运行 MCP start。' }));
+              const result = await request<KeyshotInstall>('mcp_keyshot_scripts', { directory });
+              setTestResults(previous => ({ ...previous, [name]: keyshotInstallSummary(result) }));
             })}>安装连接脚本</button>}
             <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
               try {
-                const probe = await request<McpProbeResult>('mcp_probe', { name });
-                setTestResults(previous => ({ ...previous, [name]: mcpProbeSummary(probe) }));
+                setTestResults(previous => ({ ...previous, [name]: '' }));
+                const summary = verifyApplication
+                  ? keyshotProbeSummary(await request<KeyshotProbe>('mcp_probe', { name, verifyApplication: true }), localScript)
+                  : (builtin ? 'MCP 服务' : '') + mcpProbeSummary(await request<McpProbeResult>('mcp_probe', { name }));
+                setTestResults(previous => ({ ...previous, [name]: summary }));
               } finally { await refreshStatus(); }
-            })}>{entry?.transport === 'stdio' && entry.enabled === false ? '启动并测试' : '测试连接'}</button>
+            })}>{entry?.transport === 'stdio' && entry.enabled === false ? (builtin ? '启动并测试 MCP 服务' : '启动并测试')
+              : (verifyApplication ? '测试服务、应用和场景' : '测试连接')}</button>
             {entry && <>
               <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => setDraft(editServer(name, entry))}>编辑</button>
               <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
@@ -203,6 +225,7 @@ export function WorkbenchMcpSettings() {
                 await update(name, { ...entry, enabled });
               })}>{entry.enabled === false ? (entry.transport === 'stdio' ? '启用并启动' : '启用') : '停用'}</button>
               <button type="button" className="workbench-control" disabled={Boolean(busy) || entry.enabled === false} onClick={() => void run(name, async () => {
+                setTestResults(previous => ({ ...previous, [name]: '' }));
                 await request('mcp_restart', { name }); await refreshStatus();
               })}>重连</button>
               <button type="button" className="workbench-control" disabled={Boolean(busy)} onClick={() => void run(name, async () => {
@@ -221,6 +244,7 @@ export function WorkbenchMcpSettings() {
         const removed = Object.keys(advanced.expected).filter(name => !Object.prototype.hasOwnProperty.call(updated, name));
         if (!await confirm((removed.length ? `将移除 ${removed.join('、')}。\n` : '') + '应用这份配置？启用的 stdio 服务会在本机启动进程。', { title: '保存 MCP 设置' })) return;
         await request('mcp_save', { servers: updated, expectedServers: advanced.expected });
+        setTestResults({});
         await refresh(); setAdvanced({ text: JSON.stringify(updated, null, 2), expected: updated }); setNotice('已应用服务器配置。');
       }); }}>
         <p>这里会替换整份服务器列表。只添加一台请使用上方表单。</p>

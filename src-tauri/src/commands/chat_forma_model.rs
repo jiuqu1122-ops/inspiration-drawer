@@ -1,6 +1,8 @@
 //! Local Forma-Pipe models. A nonempty revision directory is the commit record.
 mod engine;
 mod blend_export;
+#[cfg(windows)]
+pub(crate) use blend_export::installed_blender;
 pub mod save_as;
 #[path = "../forma_cli_install.rs"]
 mod forma_cli_install;

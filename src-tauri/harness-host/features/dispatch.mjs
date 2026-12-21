@@ -37,7 +37,9 @@ export async function dispatchLocalFeature(request, dataDir, signal) {
       (scope === 'optional-project' && hasRoot && !validRoot) ||
       ((scope === 'conversation' || scope === 'automation' || scope === 'design-memory') && hasRoot)) throw new Error('无效的项目绑定');
   if (!Object.hasOwn(handlers, feature)) throw new Error('本地 Harness 能力不可用');
-  const run = await handlers[feature]();
+  const run = privateRhino && request.action === 'direct3dm'
+    ? (await import('./rhino-direct-worker.mjs')).runDirect3dm
+    : await handlers[feature]();
   const directory = join(dataDir, 'local-features', feature);
   const context = { signal, directory, conversationKey: createHash('sha256').update(id).digest('hex') };
   if (feature === 'office' && request.operation === 'product_office_execute') {

@@ -4,6 +4,7 @@ import { estimateChatTokens } from './chatContextBudget';
 import { buildChatContext, buildSummaryRequestMessages } from './chatContextBuilder';
 import { chatRuntimeTaskState, composeChatRuntimeTurn, type PreparedChatRuntimeContext } from './chatRuntimeContext';
 import { isChatSummaryTurn } from './chatSearchArchive';
+import { upsertChatThinkingStep } from '../runtime/chatThinkingRuntime';
 import { workArchiveText } from './chatWorkArchive';
 
 const message = (id: string, role: ChatMessage['role'], content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -24,6 +25,70 @@ const write = call('write', { path: 'src/app.ts', after: 'SECRET_SOURCE' });
 const failed = call('run_command', { stderr: 'SECRET_ERROR' }, { status: 'error' });
 
 describe('bounded work history', () => {
+  it.each(['mcp__keyshot__keyshot_status', 'mcp__blender__get_scene_info', 'mcp__studio__submit'])(
+    'keeps unknown %s receipts and the visible follow-up question as data without replay or credentials', async name => {
+      const uncertain = call(name, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true,
+        error: 'MCP_TIMEOUT: REQUEST_TIMEOUT SECRET_ERROR', files: [{ path: 'private.pdf' }] }, { status: 'error' });
+      const reply = upsertChatThinkingStep(message('reply', 'assistant', [
+        '未收到应用回执。', 'Authorization: Bearer SECRET_CREDENTIAL', 'api_key=SECRET_KEY',
+        'https://internal/report?sig=SECRET_PARAM', 'C:\\private\\file.bip', '密码为 SECRET_PWD',
+        '请附上应用连接状态截图。',
+      ].join('\n'), { status: 'error', toolCalls: [uncertain] }), 'interruption',
+      { type: 'context', title: '分析', status: 'completed', detail: 'SECRET_DETAIL' });
+      expect(isChatSummaryTurn(reply)).toBe(true);
+      const summary = { conversationId: 'thread', throughMessageId: reply.id, summary: '查询场景', updatedAt: 120 };
+      const question = { ...latest, content: '就是这张' };
+      const taskState = chatRuntimeTaskState({ goal: '', userText: question.content, userMessageId: question.id, calls: [] });
+      const payloads = [buildSummaryRequestMessages(null, [reply])[1].content];
+      for (const compacted of [undefined, summary]) {
+        let manifest!: PreparedChatRuntimeContext['manifest'];
+        const messages = await buildChatContext({ messages: [message('first', 'user', 'a'.repeat(55_000)), reply, question],
+          latestUserMessage: question, summary: compacted, onContextManifest: value => { manifest = value; },
+          runtimeContext: { taskState, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } } });
+        const turn = await composeChatRuntimeTurn({ messages, tools: [], taskState, conversationId: 'thread', runId: 'run',
+          maxTokens: 24_000, prepared: { messages, manifest } });
+        const receipt = turn.manifest.sources.find(source => source.source.id === 'prior-work-receipts');
+        expect(receipt?.source.trust).toBe('data');
+        expect(receipt?.included).toBe(true);
+        expect(turn.messages.some(row => row.role === 'tool' || row.tool_calls)).toBe(false);
+        expect(turn.messages[turn.messages.length - 1]).toEqual({ role: 'user', content: question.content });
+        payloads.push(turn.messages.map(row => row.content).join('\n'));
+      }
+      for (const body of payloads) {
+        expect(body).toContain('"tool":"' + name + '","status":"unknown","outcomeUnknown":true,"timedOut":true');
+        expect(body).toContain('先只读核对');
+        expect(body).toContain('请附上应用连接状态截图');
+        expect(body).not.toMatch(/SECRET_|private|internal/);
+      }
+    });
+
+  it('keeps confirmed tool-free explanations and omits raw failure text or unrelated receipts', () => {
+    const explanation = upsertChatThinkingStep(message('reply', 'assistant', '还未连接文档。请提供提示截图。', {
+      status: 'error', toolCalls: [],
+    }), 'interruption', { type: 'context', title: '分析', status: 'completed' });
+    expect(isChatSummaryTurn(explanation)).toBe(true);
+    expect(workArchiveText([explanation], 'thread', 500)).toContain('请提供提示截图');
+    const unknown = call('mcp__studio__submit', { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }, { status: 'error' });
+    const failed = upsertChatThinkingStep({ ...explanation, content: 'SECRET_TRANSPORT', toolCalls: [unknown,
+      call('mcp__other__render', { file: 'SECRET_PRIVATE.mp4' }), { ...unknown, toolName: 'mcp__invalid name' },
+      { ...unknown, toolName: 'mcp__other__test', messageId: 'unrelated' }] },
+    'interruption', { type: 'context', title: '分析', status: 'error' });
+    const body = workArchiveText([failed], 'thread', 500);
+    expect(body).toContain('"outcomeUnknown":true');
+    expect(body).not.toMatch(/SECRET_|mcp__other|invalid name|timedOut/);
+  });
+
+  it('prioritizes the unknown write over a large explanation and later cancelled calls', () => {
+    const cancelled = Array.from({ length: 18 }, (_, i) => call('rhino_step_' + i, {}, { status: 'cancelled' }));
+    const reply = upsertChatThinkingStep(message('reply', 'assistant', '回执待确认。'.repeat(200), {
+      status: 'error', toolCalls: [call('mcp__studio__write', { outcomeUnknown: true }, { status: 'error' }), ...cancelled],
+    }), 'interruption', { type: 'context', title: '分析', status: 'completed' });
+    const text = workArchiveText([reply], 'thread', 110);
+    expect(estimateChatTokens(text)).toBeLessThanOrEqual(110);
+    expect(text).toContain('"tool":"mcp__studio__write","status":"unknown"');
+    expect(text).not.toContain('assistantExplanation');
+  });
+
   it('keeps all eight presented file names in the next turn without disclosing private paths', () => {
     const files = Array.from({ length: 8 }, (_, i) => ({ path: 'C:/private/report-' + (i + 1) + '.pdf' }));
     const reply = message('reply', 'assistant', '', { toolCalls: [call('present', { files })] });

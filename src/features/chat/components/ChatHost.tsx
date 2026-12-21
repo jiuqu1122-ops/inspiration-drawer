@@ -105,8 +105,10 @@ export function ChatHost({
   const [imageMaskAttachmentId, setImageMaskAttachmentId] = useState('');
   const effectiveImageQuality = imageQualities.includes(imageQuality) ? imageQuality : imageQualities[0] || '';
   const [permissionCards, setPermissionCards] = useState<Record<string, NonNullable<ChatViewProps['permissionCard']>>>({});
-  const confirmPermission: NonNullable<UseChatRuntimeOptions['confirmFullPermission']> = (reason, conversationId, signal) =>
-    new Promise(resolve => {
+  const requestDecision = (
+    conversationId: string, signal: AbortSignal, kind: 'permission' | 'rhino-restart', reason: string,
+  ) =>
+    new Promise<boolean>(resolve => {
       if (signal.aborted) return resolve(false);
       const finish = (approved: boolean) => {
         signal.removeEventListener('abort', cancel);
@@ -120,7 +122,8 @@ export function ChatHost({
       };
       const cancel = () => finish(false);
       signal.addEventListener('abort', cancel, { once: true });
-      setPermissionCards(cards => ({ ...cards, [conversationId]: { conversationId, reason, resolve: finish } }));
+      setPermissionCards(cards => ({ ...cards, [conversationId]: { kind, conversationId, reason, resolve: finish } }));
+      if (kind !== 'permission') return;
       // Notify once per request, never on a re-render or when revisiting the chat.
       // Keep the task, conversation and permission decision inside the app.
       if (isTauri() && /Windows/i.test(navigator.userAgent) && globalThis.Notification?.permission !== 'denied') {
@@ -130,6 +133,10 @@ export function ChatHost({
         }).catch(() => { /* The in-app prompt remains usable without a system notification. */ });
       }
     });
+  const confirmPermission: NonNullable<UseChatRuntimeOptions['confirmFullPermission']> = (reason, conversationId, signal) =>
+    requestDecision(conversationId, signal, 'permission', reason);
+  const confirmRhinoRestart = (conversationId: string, signal: AbortSignal) =>
+    requestDecision(conversationId, signal, 'rhino-restart', '上次启动时未发送建模任务。原启动记录会保留，可能仍有一个空白的 Rhino 进程在运行。');
   const runtimeOptions: UseChatRuntimeOptions = {
     model,
     modelOptions: viewProps.modelOptions,
@@ -172,6 +179,7 @@ export function ChatHost({
   const runtime = useChatRuntime({
     ...runtimeOptions,
     confirmFullPermission: viewProps.workbench || inCanvas ? confirmPermission : undefined,
+    confirmRhinoRestart,
     productProfile: productProfile ?? (inCanvas ? 'canvas' : 'chat'),
     conversationScope: inCanvas ? 'canvas' : 'desktop',
     resumeVisible: resolvedVisible && Boolean(account && model.trim()) && !viewProps.modelOptionsLoading,

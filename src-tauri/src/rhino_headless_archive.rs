@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use std::{fs::File, io::Write, path::Path, time::Duration};
 use tauri::{AppHandle, Manager};
 
+#[path = "rhino_studio.rs"]
+mod studio;
+pub(crate) use studio::render_studio;
+
 const PREVIEW: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"drawer/previewArchive"}"#;
 // Use a distinct method so an older worker cannot return a wireframe as a render.
 const RENDER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"drawer/renderArchive"}"#;
