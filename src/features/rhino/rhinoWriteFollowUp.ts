@@ -44,6 +44,13 @@ export function pendingRhinoWrite(history: readonly ChatMessage[], conversationI
 export function checkpointExplanation(detail: string) {
   if (!detail.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED:')) return;
   const reason = detail.slice('RHINO_NATIVE_OUTCOME_UNCONFIRMED:'.length).trim();
+  // Mirror only the bounded messages produced by checkpoint_failure_reason.
+  const object = /^Rhino 草稿重读时，第 ([1-9][0-9]{0,3}) 个对象（(?:Brep|SubD|Mesh|NurbsSurface|Extrusion|NurbsCurve|Point|Surface|Curve|PolyCurve|PolylineCurve)）的几何与原文档不一致。$/.exec(reason);
+  if ((object && Number(object[1]) <= 5000)
+    || /^Rhino 草稿重读时，(?:几何|几何类型|模型单位|对象名称|对象图层|对象材质)与原文档不一致。$/.test(reason)
+    || /^Rhino 无法(?:写入|重新读取)独立的 3DM 草稿。$/.test(reason)) {
+    return '保存 3DM 草稿时未通过校验。' + reason;
+  }
   const size = /^Rhino 草稿(?:文件为 \d+ 字节，(?:请检查磁盘剩余空间|超过 \d+ MiB 上限)|回执中的文件大小缺失或无效，磁盘文件为 \d+ 字节|大小不一致，回执为 \d+ 字节，磁盘文件为 \d+ 字节)。$/.test(reason);
   return size ? '保存 3DM 草稿时未通过校验。' + reason
     : reason === 'Rhino 保存文件大小无效' ? '保存 3DM 草稿时文件大小校验未通过。可能是文件为空、超过 128 MiB，或保存回执和实际文件大小不一致。'
@@ -79,8 +86,8 @@ export function describeRhinoReview(state: RhinoReview) {
 }
 
 export function explainRhinoWrite(detail: string, state?: RhinoReview) {
-  const specific = state?.checkpoint && state.file ? undefined : checkpointExplanation(detail);
+  const specific = state?.checkpoint && state.file && state.file !== 'unavailable' ? undefined : checkpointExplanation(detail);
   const status = specific ?? (state ? '' : '上次 Rhino 操作的写入结果还没核实，部分对象可能已经创建。');
-  const facts = state ? describeRhinoReview(specific ? { ...state, checkpoint: false, pending: false } : state) : '';
+  const facts = state ? describeRhinoReview(specific && !state.file ? { ...state, checkpoint: false, pending: false } : state) : '';
   return [facts, status, '为避免创建重复对象，本次没有重跑脚本。请保留原文档和草稿。后台建模不需要把 Rhino 窗口切到前台。'].filter(Boolean).join('\n\n');
 }

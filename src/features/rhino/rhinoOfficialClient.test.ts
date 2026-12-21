@@ -334,17 +334,19 @@ describe('official Rhino conversation admission and native receipts', () => {
     invoke.mockResolvedValueOnce({ outcome: 'unknown', error: 'connection lost after dispatch' });
     await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'x' }, ctx())).rejects.toThrow('RHINO_NATIVE_OUTCOME_UNCONFIRMED');
     await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'changed' }, ctx('call-2'))).rejects.toThrow('只允许检查');
-    invoke.mockResolvedValueOnce({ outcome: 'completed', target, result: { content: [{ type: 'text', text: 'current state' }] } });
-    await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('read'));
+    const modelSettings = { units: 'Millimeters', absoluteTolerance: 0.01, angleToleranceDegrees: 1 };
+    invoke.mockResolvedValueOnce({ outcome: 'completed', target, result: { modelSettings, content: [{ type: 'text', text: 'current state' }] } });
+    const read = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_get_context', {}, ctx('read'));
+    expect(read.modelSettings).toEqual(modelSettings);
     expect(invoke.mock.calls.filter(([, payload]) => payload.request.name === 'run_python')).toHaveLength(1);
   });
-  it('keeps the original checkpoint error and blocks repeated viewport calls locally after diagnostic reads', async () => {
+  it.each(['Rhino 保存文件大小无效', 'Rhino 草稿重读时，第 2 个对象（Brep）的几何与原文档不一致。'])(
+    'keeps the checkpoint error %s and blocks repeated viewport calls locally after diagnostic reads', async message => {
     const extraReads = ['list_objects', 'get_selection', 'g1_search_components'].map(name => ({
       name, inputSchema: { type: 'object' }, annotations: { readOnlyHint: true },
     }));
     invoke.mockResolvedValueOnce({ ...prepareResult(), tools: [...rawTools, ...extraReads] });
     const turn = await prepare();
-    const message = 'Rhino 保存文件大小无效';
     const execute = (raw: string, id: string) => executeOfficialRhinoTool(conversationId, 'canvas-one',
       'rhino_native_' + raw, raw === 'run_python' ? { script: 'build()' } : {}, ctx(id));
     invoke.mockResolvedValueOnce({ outcome: 'unknown', mode: 'draft', target, toolOutcome: 'completed',
@@ -606,6 +608,36 @@ describe('official Rhino conversation admission and native receipts', () => {
       checkpoint: { ...checkpoint, readback, sourceState: { ...checkpoint.sourceState, modifiedBefore: true, modifiedAfter: true } },
       result: { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message } }) }] } };
   }
+  it('keeps the measured Rhino 9 curved solid discrepancy diagnostic separate from repair authority', async () => {
+    const message = "'NurbsSurface' object has no attribute 'DuplicateSurface'";
+    const failure = unchangedDraft(message);
+    const shell = { ...part, geometryType: 'Rhino.Geometry.Brep', bboxValid: true, name: 'shell',
+      min: [-80,-82.40522,0], max: [80,68.75,71.050453], volume: 641028.35892 };
+    const live = { ...snapshot([shell]), objects: [shell], tolerance: 0.001 };
+    const read = { ...live, verified: true, publishedVerified: true, objects: [{
+      ...shell, type: 'Brep', closed: true, volume: 641028.3589199103, max: [80,68.75,71.05055242989948] }] };
+    const original = { ...failure, beforeSnapshot: live, afterSnapshot: structuredClone(live),
+      readback: read, checkpoint: { ...failure.checkpoint, readback: structuredClone(read) } };
+    const run = async (patch?: (r: typeof original) => void) => {
+      const reply = structuredClone(original);
+      patch?.(reply);
+      conversationId = 'curved-shell-' + ++sequence;
+      invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1 }).mockResolvedValueOnce(reply);
+      await prepare();
+      return executeScript('s.ToNurbsSurface().DuplicateSurface()', 'failed').catch(e => e);
+    };
+    const error = await run();
+    expect(error).toMatchObject({ message: expect.stringContaining('DuplicateSurface'),
+      draftBoundsCheck: { absoluteTolerance: 0.001, comparisonTolerance: 0.001, maxBoundsDelta: expect.closeTo(0.00009942989948, 10) },
+      geometryVerification: { status: 'no_geometry_change', unchangedDraftTarget: target, writeFailed: true } });
+    for (const patch of [
+      (r: typeof original) => { r.readback.objects[0].volume += 1; },
+      (r: typeof original) => { r.readback.publishedVerified = false; },
+      (r: typeof original) => { r.beforeSnapshot.tolerance = r.afterSnapshot.tolerance = 0.00001; },
+      (r: typeof original) => { r.afterSnapshot.objects[0].max[2] += 0.00001; },
+      (r: typeof original) => { r.beforeSnapshot.tolerance = r.afterSnapshot.tolerance = 0.05; r.checkpoint.readback.objects[0].max[2] += 0.002; },
+    ]) expect(await run(patch)).not.toHaveProperty('geometryVerification.unchangedDraftTarget');
+  });
   function mixedDraft() {
     const base = unchangedDraft('list index out of range');
     const inventory = ['NurbsCurve', 'Brep', 'NurbsSurface', 'Mesh', 'SubD'].map((type, i) => ({
@@ -820,10 +852,10 @@ describe('official Rhino conversation admission and native receipts', () => {
     }
   });
   it.each([
-    [{ geometry: { operation: 'loft', roundedRectangleSections: [0, 1].map(z => ({ center: [0,0,z], width: 8, depth: 6, radius: 3 })) } }, '2 × radius'],
-    [{ geometry: { operation: 'cylinder', height: 4 } }, 'radius'],
-    [{ geometry: { operation: 'box', size: [-3,1,4] } }, 'size'],
-    [{ geometry: { operation: 'extrude', points: [[0,0,0],[0,2,0],[2,0,0]], vector: [0,0,0] } }, 'vector'],
+    [{ geometry: { operation: 'loft', sections: [] } }, 'script'],
+    [{ geometry: { operation: 'cylinder', height: 4 } }, 'script'],
+    [{ geometry: { operation: 'box', size: [3,1,4] } }, 'script'],
+    [{ geometry: { operation: 'extrude' }, script: 'build()' }, 'script'],
     [{ inspectMethods: ['NotAnExpression()'] }, 'inspectMethods'],
   ] as const)('keeps a locally rejected input separate from the pending edit (%j)', async (args, hint) => {
     invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce(emptyDraftFailure()).mockResolvedValueOnce(readContext(0));
@@ -841,7 +873,7 @@ describe('official Rhino conversation admission and native receipts', () => {
     const rejected = { ...pythonCall('input'), argumentsJson: JSON.stringify(args), status: 'error' as const, resultJson: JSON.stringify(rejection) };
     const checked = [failed, read, rejected];
     const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true });
-    const fixed = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ geometry: { operation: 'box', size: [3,1,4] } }) };
+    const fixed = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ script: 'rebuild()' }) };
     const replay = { ...pythonCall('repeat'), argumentsJson: rejected.argumentsJson };
     expect(dshRhinoTerminalRecoveryIssue(scope(checked))).toBeUndefined();
     expect(pendingRhinoModelRepair(scope(checked))).toMatchObject({ automatic: true, instruction: expect.stringContaining(hint) });

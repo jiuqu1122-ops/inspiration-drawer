@@ -1169,9 +1169,69 @@ mod host {
         }
     }
 
+    // Only the bound, host-generated checkpoint can explain a missing proof.
+    // Never forward script stdout, arbitrary exception text or file paths.
+    fn checkpoint_failure_reason(reply: &Value) -> Option<String> {
+        let id = reply["operationId"].as_str().filter(|id| valid_id(id))?;
+        if reply["outcome"] != "completed" || !reply["target"].is_object() {
+            return None;
+        }
+        let cp = if id.starts_with("export-") && reply["checkpoint"].is_null() {
+            reply
+        } else {
+            let cp = &reply["checkpoint"];
+            if cp["operationId"] != format!("{id}:checkpoint") || cp["target"] != reply["target"] {
+                return None;
+            }
+            cp
+        };
+        if cp["outcome"] != "completed" || cp["toolOutcome"] != "completed"
+            || cp["checkpointFailed"] != true || cp["error"]["code"] != "RHINO_MCP_CHECKPOINT_FAILED"
+        {
+            return None;
+        }
+        let [block] = cp["receipt"]["content"].as_array()?.as_slice() else { return None };
+        let text = block["text"].as_str()?;
+        if block["type"] != "text" || text.len() > 2048 {
+            return None;
+        }
+        let body: Value = serde_json::from_str(text).ok()?;
+        if body["payload"]["error"] != "Failed" {
+            return None;
+        }
+        const DIFFERENT: &str = "Native checkpoint geometry differs from the bound document.";
+        let message = body["payload"]["message"].as_str()?;
+        let issue = match message {
+            DIFFERENT => "几何",
+            "A checkpoint geometry type changed during readback." => "几何类型",
+            "Checkpoint units changed during readback." => "模型单位",
+            "Checkpoint object attributes changed during readback (name)." => "对象名称",
+            "Checkpoint object attributes changed during readback (layer)." => "对象图层",
+            "Checkpoint object attributes changed during readback (material)." => "对象材质",
+            "The independent Rhino checkpoint could not be written." =>
+                return Some("Rhino 无法写入独立的 3DM 草稿。".into()),
+            "The independent checkpoint could not be read back." =>
+                return Some("Rhino 无法重新读取独立的 3DM 草稿。".into()),
+            _ => {
+                let (number, kind) = message.strip_prefix(DIFFERENT)?.strip_prefix(" Object #")?
+                    .strip_suffix(").")?.split_once(" (")?;
+                let index = number.parse::<u16>().ok()?;
+                if !(1..=5000).contains(&index) || number != index.to_string()
+                    || !matches!(kind, "Brep" | "SubD" | "Mesh" | "NurbsSurface" | "Extrusion"
+                        | "NurbsCurve" | "Point" | "Surface" | "Curve" | "PolyCurve" | "PolylineCurve")
+                {
+                    return None;
+                }
+                return Some(format!("Rhino 草稿重读时，第 {index} 个对象（{kind}）的几何与原文档不一致。"));
+            }
+        };
+        Some(format!("Rhino 草稿重读时，{issue}与原文档不一致。"))
+    }
+
     fn checkpoint_file<'a>(directory: &Path, reply: &'a Value) -> Result<(PathBuf, &'a Value), String> {
         if reply["readback"]["verified"] != true {
-            return Err("Rhino 保存缺少实际 3DM 重读证据".into());
+            return Err(checkpoint_failure_reason(reply)
+                .unwrap_or_else(|| "Rhino 保存缺少实际 3DM 重读证据".into()));
         }
         let files = reply["files"]
             .as_array()
@@ -3853,6 +3913,45 @@ mod host {
             let alias = temp.path().join("linked.sqlite3");
             fs::hard_link(file, alias).unwrap();
             assert!(Store::open(directory).is_err());
+        }
+        #[test]
+        fn checkpoint_file_reports_only_bound_native_failures() {
+            const DIFFERENT: &str = "Native checkpoint geometry differs from the bound document.";
+            const UNKNOWN_REASON: &str = "Rhino 保存缺少实际 3DM 重读证据";
+            let make = |message: &str| {
+                let body = json!({"payload":{"error":"Failed","message":message}});
+                json!({"operationId":"call-test","target":target(),"outcome":"completed",
+                    "toolOutcome":"completed","checkpoint":{
+                        "operationId":"call-test:checkpoint","target":target(),"outcome":"completed",
+                        "checkpointFailed":true,"toolOutcome":"completed",
+                        "error":{"code":"RHINO_MCP_CHECKPOINT_FAILED"},
+                        "receipt":{"content":[{"type":"text","text":body.to_string()}]}
+                    }})
+            };
+            let error = |reply: &Value| verify_checkpoint(Path::new("."), reply).unwrap_err();
+            assert_eq!(error(&make(DIFFERENT)), "Rhino 草稿重读时，几何与原文档不一致。");
+            let reply = make(&format!("{DIFFERENT} Object #2 (Brep)."));
+            assert_eq!(error(&reply), "Rhino 草稿重读时，第 2 个对象（Brep）的几何与原文档不一致。");
+            let mut export = make("Checkpoint object attributes changed during readback (material).")["checkpoint"].clone();
+            export["operationId"] = json!("export-test");
+            assert_eq!(error(&export), "Rhino 草稿重读时，对象材质与原文档不一致。");
+            for tail in [" Object #2 (Brep). private", " Object #2 (private).", " Object #0 (Brep).",
+                " Object #5001 (Mesh).", " Object #02 (SubD).", " Object #2 (Brep).\n"] {
+                assert_eq!(error(&make(&format!("{DIFFERENT}{tail}"))), UNKNOWN_REASON);
+            }
+            for (path, value) in [
+                ("/checkpoint/operationId", json!("another:checkpoint")),
+                ("/checkpoint/target/documentId", json!(99)),
+                ("/checkpoint/error/code", json!("RHINO_MCP_CHECKPOINT_UNVERIFIED")),
+                ("/checkpoint/checkpointFailed", json!(false)),
+                ("/checkpoint/toolOutcome", json!("unknown")),
+                ("/checkpoint/receipt/content/0/text", json!("private")),
+                ("/checkpoint/receipt/content/0/type", json!("image")),
+            ] {
+                let mut changed = reply.clone();
+                *changed.pointer_mut(path).unwrap() = value;
+                assert_eq!(error(&changed), UNKNOWN_REASON);
+            }
         }
         #[test]
         fn checkpoint_file_reports_disk_and_receipt_size_errors_separately() {

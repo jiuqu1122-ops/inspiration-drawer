@@ -20,6 +20,17 @@ export function isLocalRhinoScriptRejection(call: ChatToolCall, r: Record<string
     && !r.documentWriteWasDispatched && !r.writeFailed && r.code !== 'NATIVE_EXECUTION_OUTCOME_UNKNOWN';
 }
 
+/** Scope only local script corrections to a verified draft revision. Keep the
+ * full history for duplicate detection, unresolved writes and read budgets. */
+export function rhinoScriptCorrectionWindow(calls: ChatToolCall[], isVerifiedWrite: (call: ChatToolCall) => boolean) {
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const call = calls[i];
+    if (call.status === 'completed' && /^rhino_native_run_(?:python|csharp)$/.test(call.toolName)
+      && isVerifiedWrite(call)) return calls.slice(i + 1);
+  }
+  return calls;
+}
+
 /** Tracks the narrowly-scoped GH reflection fallback without inferring success from text. */
 export const rhinoGhReflectionRecoveryState = (calls: ChatToolCall[], continuationIssued = false): RhinoGhReflectionRecoveryState => {
   let rejectionIndex = -1;

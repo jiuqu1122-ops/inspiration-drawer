@@ -194,7 +194,7 @@ type ChatThinkingStepPatch,
 } from './chatThinkingRuntime';
 import { getChatToolLabel, getChatToolStepTitle } from '../tools/chatToolLabels';
 import { validateRhinoNativeArguments } from '../../rhino/rhinoWorkflow';
-import { resolveRhinoInputs } from '../../rhino/rhinoOfficialInputs';
+import { canonicalRhinoScriptArguments, resolveRhinoInputs } from '../../rhino/rhinoOfficialInputs';
 import { completedRhinoWriteReceipt,headlessGeometryRejection,RHINO_HEADLESS_GEOMETRY_REJECTION,RHINO_RUNTIME_COMPATIBILITY_REJECTION,RhinoNativeArgumentError,RhinoNativeScriptPreflightError,RhinoNativeRuntimeCompatibilityError,rhinoArgumentRejection } from '../../rhino/rhinoArgumentRecovery';
 import { getRhinoNativeTool } from '../../rhino/rhinoProtocol';
 import {
@@ -2110,6 +2110,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               error: String(error), ...(error instanceof FileOutputConflict ? {deliveryConflict:true} : {}),
               ...(error instanceof RhinoDocumentGeometryWriteError ? { geometryVerification: error.geometryVerification } : {}),
               ...(officialFailure && 'partialWriteEvidence' in officialFailure ? { partialWriteEvidence: officialFailure.partialWriteEvidence } : {}),
+              ...(officialFailure && 'draftBoundsCheck' in officialFailure ? { draftBoundsCheck: officialFailure.draftBoundsCheck } : {}),
               ...(officialFailure && 'officialTargetMismatch' in officialFailure ? { officialTargetMismatch: officialFailure.officialTargetMismatch } : {}),
             });
           call.completedAt = Date.now();
@@ -2302,6 +2303,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let fullPermissionAsked = false;
     let retriedPresentation = false;
     let retriedRhino = false;
+    const resumedRhinoSteps = new Set<string>();
+    // The bound assessment belongs to this assistant turn, like activeCalls.
+    // Only fresh viewport pixels can authorize a new assessment in each request.
+    let referenceReview: DshRhinoTurn['referenceReview'];
     let retriedForma = false;
     let resumedPluginRepair = false;
     let replayEdits: ChatToolCall | undefined;
@@ -2314,7 +2319,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const hasReferenceImage = Array.isArray(userContent) && userContent.some(part => part?.type === 'image_url');
       const references = Array.isArray(userContent) ? userContent.filter(p => p?.type === 'image_url') : [];
       const reviewableReferences = references.length > 0 && references.every(p => reviewableRhinoImage(p.image_url?.url));
-      let referenceReview: DshRhinoTurn['referenceReview'];
       let canRefine = false;
       let visualDelivery: DshRhinoVisualDelivery | undefined;
       let lastCapture: { delivery: DshRhinoVisualDelivery; images: string[] } | undefined;
@@ -2380,7 +2384,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const presentationText = prior.target ? null : resolvePresentationTurnText(userText, history);
       const unboundRhinoResume = !rhino && resumesRhinoTask(userText) && modelEngine === 'rhino';
       activeRequest.verifyContentBeforeDisplay = !!(rhino || unboundRhinoResume || formaDemand || documentGoal || presentationText || isChatFileDeliveryRequest(userText));
-      const deliveryFor = (calls: ChatToolCall[], finalText: string) => {
+      const deliveryFor = (calls: ChatToolCall[], finalText: string, rhinoAccepted: boolean) => {
         if (unboundRhinoResume && claimsRhinoFileDelivery(finalText)
           && !calls.some(c => getGeneratedFilesFromToolCall(c).some(f => f.format === '3dm'))) {
           return { incomplete: true, content: '本轮没有可核实的 3DM 交付文件。' };
@@ -2389,8 +2393,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const exportTarget = currentUserText === userText ? prior.target : undefined;
         const visibleCalls = rhino && referenceReview
           ? calls.filter(c => !rhino.isSupersededRhinoReviewRejection(rhinoTurn(), c)) : calls;
+        // releaseCanvasRhinoTurn exports the bound document after DSH finishes.
+        // A verified native checkpoint can defer that format, never certify the file.
+        const native3dmExportPending = !!(rhinoAccepted && rhino && !exportTarget && !controller.signal.aborted
+          && boundTurn?.messageId === assistantMessageId && canvasRhinoTurnsRef.current.get(conversationId) === boundTurn
+          && boundTurn.exportModel && boundTurn.officialDocumentId && hasOfficialRhinoBuild(calls)
+          && rhino.savedOfficialDraftCount(calls, conversationId, boundTurn.officialDocumentId));
         const delivery = summarizeCompletedVisibleToolCalls(visibleCalls, currentUserText, true, { documentGoal, presentationText, finalText,
-          mediaCopies: verifier.presentedMediaCopies(),
+          mediaCopies: verifier.presentedMediaCopies(), native3dmExportPending,
           ...(exportTarget && { requiredFileFormats: [exportTarget], convertingExisting: true }) });
         if (delivery?.incomplete && productProfile === 'chat' && !rhino && !modelEngine && !formaDemand && !documentGoal && !presentationText) {
           const content = workspaceAttachmentNotice(calls, currentUserText, history, normalizeVisibleChatText(groundMediaClaims(finalText)));
@@ -2454,7 +2464,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (productIssue) return productIssue;
         const assessment = rhino?.assessDshRhinoFinal(rhinoTurn());
         if (assessment && !assessment.canClaimCompleted) return assessment.reason;
-        const delivery = deliveryFor(recorded, answer);
+        const delivery = deliveryFor(recorded, answer, !!assessment?.applies);
         return delivery?.incomplete ? delivery.content : videoDeliveryIssue(recorded);
       };
       await validateDesignMemoryMessages(messages);
@@ -2528,18 +2538,34 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (!greeting && mcpDiagnostics.length) patchThinkingStep(assistantMessageId, 'mcp-discovery', { type: 'context', title: 'MCP 连接与权限状态',
         status: 'completed', detail: mcpDiagnostics.join('\n') });
       const hasOfficePlugin = productProfile === 'chat' || (productProfile === 'canvas' && canvasId && isDshCanvasPluginEnabled(canvasId, 'dsh-office'));
-      const useOfficialWorkspace = executionSource === 'desktop' && !readingRetry;
+      const nativePython = rhino && getRhinoNativeTool('rhino_native_run_python', conversationId);
+      // A bound modeling turn may use the same permission-checked project
+      // tools as chat for intermediate calculations. Document edits and
+      // delivery still need the official Rhino target and its receipts.
+      const draftWorkspace = !!boundTurn?.officialDocumentId && boundTurn.messageId === assistantMessageId
+        && productProfile === 'chat' && nativePython?.transport === 'official-mcp' && nativePython.targetMode === 'draft'
+        && (route === 'draft' || route === 'edit' || route === 'resume')
+        && !readingRetry && !prefs.planning && permission === 'full' && !boundTurn.deliverSavedModel
+        && !boundTurn.acceptedCurrentResult && !keepsRhinoGeometryUnchanged(rhinoScope);
+      const useOfficialWorkspace = (executionSource === 'desktop' || draftWorkspace) && !readingRetry;
       const supportsVision = preparedContext?.budgetAdmission?.supportsVision ?? messages.some(message =>
         message.role === 'user' && Array.isArray(message.content) && message.content.some(part => part?.type === 'image_url'));
       const allowImageReview = productProfile === 'chat' && !retryScope && !prefs.planning && permission !== 'read_only'
         && !imageRecipe && supportsVision;
-      const [office, projectSkill, pluginTools] = await Promise.all([
+      const [workspaceCatalog, projectSkill, pluginTools] = await Promise.all([
         useOfficialWorkspace && hasOfficePlugin ? discoverDshOfficeTools(conversationId, permission, preparedContext?.budgetAdmission?.accountId, allowImageReview) : undefined,
         executionSource === 'desktop' && !readingRetry && productProfile ? discoverDshProjectSkill(conversationId) : undefined,
         executionSource === 'desktop' && !readingRetry && !imageRecipe && productProfile
           && (permission === 'full' || (permission === 'workspace' && productProfile === 'chat'))
           ? discoverDshInstalledPluginTools(conversationId, { profile: productProfile, canvasId, userText }) : [],
       ]);
+      const office = draftWorkspace && workspaceCatalog ? {
+        ...workspaceCatalog,
+        tools: workspaceCatalog.tools.filter(t => [
+          'load_workspace_dependencies', 'import_attachment', 'read', 'write', 'edit', 'run_command',
+          'read_image', 'view_image', 'job_list', 'job_output', 'job_kill',
+        ].includes(t.function.name)),
+      } : workspaceCatalog;
       const officeTools = office?.tools || [];
       const working = prior.working && prior.working.revision === (prior.working.version ? projectSkill?.projectRevision : office?.projectRevision)
         ? prior.working : undefined;
@@ -2794,14 +2820,17 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         && offered.has('rhino_native_get_viewport_image')
         && rhino.pendingOfficialRhinoReview({ ...rhinoTurn(), calls });
       const shouldResumeRhino = (answer: string, calls = [...activeCalls.values()]) => {
-        if (!rhino || retriedRhino || readingRetry || permission === 'read_only' || prefs.planning
+        if (!rhino || readingRetry || permission === 'read_only' || prefs.planning
           || !isRhinoDocumentWriteRequest(rhinoScope) || keepsRhinoGeometryUnchanged(rhinoScope) || declinesRepair(userText)
           || receivedSteering.length || steering.pending.size
           || !tools.some(tool => getRhinoNativeTool(tool.function.name, conversationId)?.readOnly === false)) return false;
         const repair = officialRhino && rhino.pendingRhinoModelRepair({ ...rhinoTurn(), calls });
-        if (repair && (repair.partial || repair.automatic)) return !calls.some(c => ['pending','running','awaiting-approval','declined','cancelled'].includes(c.status));
+        if (repair && (repair.partial || repair.automatic)) return !resumedRhinoSteps.has(repair.failedCallId)
+          && !calls.some(c => ['pending','running','awaiting-approval','declined','cancelled'].includes(c.status));
         if (clarifyingRhino(answer) || rhinoWorkOnHold(answer)) return false;
-        if (!repair && missingRhinoReview(calls)) return true;
+        const review = !repair && missingRhinoReview(calls);
+        if (review) return !resumedRhinoSteps.has(review.failedCallId);
+        if (retriedRhino) return false;
         if (calls.every(call => call.status === 'completed' && call.toolName === SEARCH_TOOLS)) return needsReceiptForReply(answer);
         // A script can be an API probe or an in-memory experiment. Rely on
         // host geometry evidence and a bound inspection, never on its name.
@@ -2812,6 +2841,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (call.status === 'error') return !!repair && call.id === repair.failedCallId;
           if (call.status !== 'completed') return false;
           if (hasRhinoSkill && call.toolName === RHINO_MODELING_SKILL_RESOURCE_TOOL) return true;
+          if (draftWorkspace && rhino.completedDraftWorkspaceStep(call)) return true;
           if ([SEARCH_TOOLS, 'web_search', 'web_fetch', 'read_chat_attachment'].includes(call.toolName)) return true;
           const native = getRhinoNativeTool(call.toolName, conversationId);
           const result = parseArguments(call.resultJson || '{}');
@@ -2892,6 +2922,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       const instructions = [
         conversationFacts,
+        draftWorkspace && offered.has('run_command') && '可按需要在本轮工作区内计算、查看参考图、试验候选几何并比较投影。先核对实际可用的依赖。计算错误可按回执调整后继续，保留有效中间结果。工作区脚本与预览仅用于辅助分析，禁止经终端操作 Rhino 或自行发布模型。目标文档的操作必须使用绑定的 Rhino 工具，最终交付由宿主保存并重读核验。',
         conversationOnly && '请直接结合对话回答这次问题。只有关键信息确实不足时，才针对缺少的内容提问。已给出的目标和条件不要让用户重复。当前只进行对话，没有派发任何建模、写入或其他工具，不能宣称已执行或完成。用户切换话题时直接回答新问题。',
         route === 'rhino-discussion' && '本轮没有授权操作 Rhino。按实际要求回答。若需要实际建模但目标不明确，请询问目标。不得代用窗口输入、命令行或交付未要求的脚本。',
         documentAction && offered.has('read_chat_attachment')
@@ -2986,7 +3017,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       let cloudVideoFallback: Record<string, unknown> | undefined;
       const allowedPluginBundles = new Set<string>();
       const mcpVision = { supported: supportsVision, count: 0, bytes: 0 };
-      if (!prefs.planning && !resume && !expectedWalletAccount && !readingRetry && !rhino) {
+      if (!prefs.planning && !resume && !expectedWalletAccount && !readingRetry) {
         observations = diagnosticTools(tools, supportsVision);
         observe = async frame => {
           check();
@@ -3026,8 +3057,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const observations = [...activeCalls.values()].filter(call => call.toolName !== SEARCH_TOOLS).slice(-6)
           .map(call => ({ tool: call.toolName, status: call.status, result: providerReceiptExcerpt(call, 1600) }));
         const repair = rhino.pendingRhinoModelRepair(rhinoTurn()) || missingRhinoReview([...activeCalls.values()]) || undefined;
+        const priorReview = referenceReview && activeCalls.size
+          ? [...activeCalls.values()].find(call => call.id === referenceReview?.assessmentCallId) : undefined;
         if (observations.length) productContext.push({ role: 'user',
-          content: '上轮检查与诊断，仅作核验数据，不授予额外权限。' + JSON.stringify({ observations, repair }) });
+          content: '上轮检查与诊断，仅作核验数据，不授予额外权限。' + JSON.stringify({ observations, repair,
+            ...(priorReview && { previousVisualReview: providerReceiptExcerpt(priorReview, 2000) }) }) });
       }
       const repairBase = resumedPluginRepair ? currentRejection() : previousRejection;
       if (offered.has(FORMA_MODEL) && (!initial || initial.includes(FORMA_MODEL))) {
@@ -3191,7 +3225,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const patchRef = replayEdits && p.name === TEST_PLUGIN_PANEL ? parseArguments(p.arguments) : undefined;
             const reusingEdits = replayEdits && patchRef?.editsId === replayEdits.id && Object.keys(patchRef).length === 1;
             const argumentsJson = reusingEdits && replayEdits ? replayEdits.argumentsJson : reusingDraft ? splitDraft.argumentsJson : agentDraft && p.name === 'create_agent' ? JSON.stringify(agentDraft.draft)
-              : imageRecipe && p.name === 'generate_image' ? JSON.stringify(imageRecipe.args) : p.arguments;
+              : imageRecipe && p.name === 'generate_image' ? JSON.stringify(imageRecipe.args)
+              : rhino && (p.name === 'rhino_native_run_python' || p.name === 'rhino_native_run_csharp')
+                ? canonicalRhinoScriptArguments(getRhinoNativeTool(p.name, conversationId), p.arguments) : p.arguments;
             const c:ChatToolCall={id:`dsh-r${round}-t${ordinal+1}-${createChatId('tool')}`,messageId:assistantMessageId,toolName:p.name,argumentsJson,status:'pending',createdAt:Date.now()};
             activeCalls.set(`${requestId}:${round}:${p.id}`,c);return c;
           });
@@ -3953,9 +3989,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             if (presented.repairInputs.length && mayRepairFiles(previous) && !workspaceAttachmentNotice(previous, currentUserText, history, summary)) {
               return requestMissingFiles(presented.repairInputs);
             }
-            const delivery = deliveryFor(previous, summary);
             const rhinoState = rhinoTurn();
             const assessment = rhino?.assessDshRhinoFinal(rhinoState);
+            const delivery = deliveryFor(previous, summary, !!assessment?.applies && assessment.canClaimCompleted);
             const videoIssue = videoDeliveryIssue(previous);
             const partialWebRead = previous.some(c => c.status === 'error' && isPublicWebRead(c.toolName))
               && collectReadRecovery(previous)?.previews.some(page => page.preview);
@@ -3983,6 +4019,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               return requested.length > 0 && requested.every(name => typeof name === 'string' && name.trim() && seen.has(name.trim().replace(/\\/g, '/')));
             };
             const failure = previous.filter((c, index) => c.status !== 'completed' && !rhino?.isSupersededRhinoReviewRejection(rhinoState, c)
+              && !(draftWorkspace && rhino?.hasReplacedDraftCalculation(rhinoState, c))
               && !reviewedBlenderFiles(c, index)
               && !(c.status === 'error' && rhino?.hasVerifiedRhinoScriptRepair(rhinoState, c.id))
               && !assessment?.nonBlockingViewportIds?.includes(c.id)
@@ -4514,11 +4551,47 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return;
       }
       const savedPlugin = authoredPluginResponse();
-      const incompleteReason = checkFinalContent(result.content);
-      if (shouldResumeRhino(result.content)) return 'resume-rhino' as const;
+      let incompleteReason = checkFinalContent(result.content);
+      if (rhino && shouldResumeRhino(result.content)) {
+        // A new verified failure, inspection or revision may warrant another
+        // request. Never spend a second continuation on the same pending step.
+        const step = rhino.pendingRhinoModelRepair(rhinoTurn()) || missingRhinoReview([...activeCalls.values()]);
+        if (step) resumedRhinoSteps.add(step.failedCallId);
+        return 'resume-rhino' as const;
+      }
       if (shouldResumeForma(result.content)) return 'resume-forma' as const;
       if (shouldResumePlugin(result.content)) return 'resume-plugin' as const;
       if (shouldResumePresentation(result.content)) return 'resume-presentation' as const;
+      // A blocked write is not a reason to discard diagnosis. The host keeps
+      // the incomplete status and the original binding. Only the authorized
+      // observation tools can be offered on this last, non-mutating pass.
+      if (officialRhino && incompleteReason?.includes('无法确认') && !resume && !expectedWalletAccount
+        && !readingRetry && !prefs.planning && !controller.signal.aborted) {
+        const steps = [...activeCalls.values()];
+        const failed = [...steps].reverse().find(c => c.status === 'error'
+          && /^rhino_native_run_(python|csharp|command)$/.test(c.toolName)
+          && parseArguments(c.resultJson || '{}').dispatched !== false);
+        if (failed && !steps.some(s => ['cancelled','declined','awaiting-approval'].includes(s.status))) {
+          const failure = parseArguments(failed.resultJson || '{}');
+          const read = steps.slice(steps.indexOf(failed) + 1).reverse()
+            .find(c => c.toolName === 'rhino_native_get_context' && c.status === 'completed');
+          const context = parseArguments(read?.resultJson || '{}');
+          const envelope = typeof context.content === 'string' ? parseChatToolResult(context.content) : undefined;
+          const payload = envelope && typeof envelope === 'object' && 'payload' in envelope ? envelope.payload : undefined;
+          const doc = payload && typeof payload === 'object' && 'document' in payload ? payload.document : undefined;
+          const diagnosis = await interruptedReply({
+            conversationId, messageId: assistantMessageId, request: currentUserText, model: requestModel,
+            history: turnHistory(), signal: controller.signal, steps, currentInput: originalInput, supplements: receivedSteering,
+            tools: observations, read: observe, account: preparedContext?.budgetAdmission?.accountId,
+            effort: preparedContext?.reasoningEffort,
+            facts: JSON.stringify({ issue: publicFailureDetail(incompleteReason), draftBoundsCheck: failure.draftBoundsCheck,
+              modelSettings: context.modelSettings, objectCount: doc && typeof doc === 'object' && 'objectCount' in doc
+                && typeof doc.objectCount === 'number' ? doc.objectCount : undefined }),
+          }).catch(() => undefined);
+          check();
+          if (diagnosis) incompleteReason += '\n\n' + diagnosis;
+        }
+      }
       if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
       const finalReview = rhino?.assessDshRhinoFinal(rhinoTurn());
@@ -4561,7 +4634,15 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       requestId = nextStepId();
       steering.requestId = activeRequest.requestId = requestId;
       patchThinkingStep(assistantMessageId,recovery,{type:'context',title:retriedForma ? '继续本地三维建模' : retriedRhino ? '继续执行 Rhino 建模' : replayEdits ? '重新提交插件复测修改' : resumedPluginRepair ? '按校验诊断修复插件' : '继续生成 PPTX 文件',status:'completed'});
-      await runPermissionPhase();
+      let next = await runPermissionPhase();
+      while (next === 'resume-rhino') {
+        check();
+        retriedRhino = true;
+        requestId = nextStepId();
+        steering.requestId = activeRequest.requestId = requestId;
+        patchThinkingStep(assistantMessageId, requestId, { type: 'context', title: '根据新回执继续修正 Rhino 模型', status: 'completed' });
+        next = await runPermissionPhase();
+      }
     };
     try {
       try {

@@ -405,13 +405,13 @@ function verifiedDraftCheckpoint(session: Session, reply: Data) {
 // Unchanged geometry can include reference curves, open surfaces, meshes or SubD.
 // The checkpoint program verifies geometry equality but measures volume only for
 // closed Breps. This proof is exclusively for inspection after a script error.
-function verifiedUnchangedDraft(session: Session, reply: Data, before: DocumentGeometrySnapshot, after: DocumentGeometrySnapshot) {
+type DraftBoundsCheck = { units: 'Millimeters'; absoluteTolerance: number; maxBoundsDelta: number; comparisonTolerance: number };
+function verifiedUnchangedDraft(session: Session, reply: Data, before: DocumentGeometrySnapshot, after: DocumentGeometrySnapshot,
+  report?: (check: DraftBoundsCheck) => void) {
   if (!verifiedDraftCheckpoint(session, reply) || !after.objectCount || before.objectCount !== after.objectCount
     || !before.units || before.units !== after.units || !(before.tolerance > 0) || before.tolerance !== after.tolerance) return false;
   const originals = new Map(before.objects.map(p => [p.id, p]));
   const point = (v: unknown): v is number[] => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
-  // Snapshot coordinates are rounded to six decimal places. File readback retains doubles.
-  const samePoint = (a: unknown, b: unknown) => point(a) && point(b) && a.every((v, i) => Math.abs(v - b[i]) <= 1e-6);
   for (const item of after.objects) {
     const { id, geometryType, fingerprint, min, max } = item;
     if (typeof id !== 'string' || !uuid.test(id) || id === '00000000-0000-0000-0000-000000000000'
@@ -425,8 +425,23 @@ function verifiedUnchangedDraft(session: Session, reply: Data, before: DocumentG
     && new Set(read.objects.map(p => p?.id)).size === originals.size && read.objects.every(p => {
       const original = originals.get(p?.id);
       if (!original || p.valid !== true || original.name !== p.name
-        || !samePoint(original.min, p.min) || !samePoint(original.max, p.max)
         || (p.type === undefined ? original.geometryType !== p.geometryType : original.geometryType !== 'Rhino.Geometry.' + p.type)) return false;
+      // The live snapshots must match exactly. A serialized curved Brep may
+      // recompute slightly different extrema even after native GeometryEquals.
+      // Use at most one micron only for a verified, volume-matched 3DM solid.
+      const tolerance = read.publishedVerified === true && after.units === 'Millimeters'
+        && Number.isFinite(after.tolerance) && p.type === 'Brep' && p.closed === true
+        && typeof original.volume === 'number' && Number.isFinite(original.volume)
+        && Number.isFinite(p.volume) && Math.abs(p.volume - original.volume) <= 1e-6
+        ? Math.max(1e-6, Math.min(0.001, after.tolerance)) : 1e-6;
+      if (!point(original.min) || !point(original.max) || !point(p.min) || !point(p.max)
+        || p.min.some((v: number, i: number) => v > p.max[i])) return false;
+      const delta = Math.max(...original.min.map((v, i) => Math.abs(v - p.min[i])),
+        ...original.max.map((v, i) => Math.abs(v - p.max[i])));
+      if (delta > 1e-6 && after.units === 'Millimeters' && Number.isFinite(after.tolerance) && Number.isFinite(delta)) {
+        report?.({ units: 'Millimeters', absoluteTolerance: after.tolerance, maxBoundsDelta: delta, comparisonTolerance: tolerance });
+      }
+      if (delta > tolerance) return false;
       if (original.geometryType !== 'Rhino.Geometry.Brep') return true;
       return original.isValid === true && typeof original.isSolid === 'boolean' && p.closed === original.isSolid
         && (!p.closed || original.solidOrientation === 'Outward' && Number.isFinite(p.volume) && p.volume > 0);
@@ -777,8 +792,12 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     }
     const emptyDraft = canCheckDraft && (!reply.emptyGeometryVerified || layerProof && session.emptyRetryLayerCount === undefined)
       && verifiedEmptyDraft(session, reply, before, after);
+    let boundsCheck: DraftBoundsCheck | undefined;
     const unchanged = emptyDraft || (canCheckDraft && !reply.emptyGeometryVerified && !reply.emptyDraftUnchanged
-      && before && after && verifiedUnchangedDraft(session, reply, before, after));
+      && before && after && verifiedUnchangedDraft(session, reply, before, after, check => {
+        if (!boundsCheck || check.maxBoundsDelta > check.comparisonTolerance || check.maxBoundsDelta > boundsCheck.maxBoundsDelta)
+          boundsCheck = check;
+      }));
     const failureError = geometryVerification && !session.unknown && (unchanged || isConfirmedRhinoScriptFailure(error))
       ? new RhinoDocumentGeometryWriteError(error, { ...geometryVerification, writeFailed: true,
         documentWriteWasDispatched: true, ...(emptyDraft ? { verifiedEmptyDraft: true } : {}),
@@ -804,6 +823,9 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
         ...(canAppend && { repair: { original: after, readIds: new Set<string>() } }) };
       Object.assign(failureError, { partialWriteEvidence: { ...evidence } });
     }
+    // Diagnostic numbers alone never authorize a write. Keep them separate
+    // from the proof, including when the file disagrees with the live draft.
+    if (boundsCheck) Object.assign(failureError, { draftBoundsCheck: boundsCheck });
     throw failureError;
   }
   if (repairOf && repair) {
@@ -872,6 +894,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     rememberInspection(session, tool.rawName, observation.content);
   }
   return { ...observation, officialMcp: true, officialTarget: session.target, operationId: reply.operationId,
+    ...(tool.rawName === 'get_context' && result.modelSettings ? { modelSettings: result.modelSettings } : {}),
     ...(session.unknown && { inspectionOnly: inspectionOnly(session) }),
     ...(simplified && { viewportRetry: { reason: 'camera_arguments', usedDefaultFraming: true } }),
     ...(repairOf && { repairOf, repairVerified: true }),

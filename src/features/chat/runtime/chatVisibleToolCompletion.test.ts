@@ -25,6 +25,15 @@ const call = (
 });
 
 describe('Rhino native completion display', () => {
+  it('does not treat auxiliary workspace scripts as outstanding deliveries during verified native export', () => {
+    const write = call('write', 'completed', { source: 'dsh-native', nativeTool: 'write', path: 'C:/work/analysis.py' });
+    const pending = { native3dmExportPending: true, finalText: '已完成建模，交付 3DM 文件。' };
+    const ask = '用 Rhino 按图建模，交付 3DM。';
+    expect(summarizeCompletedVisibleToolCalls([write], ask, true, pending)).toBeNull();
+    expect(summarizeCompletedVisibleToolCalls([write], ask, true)?.incomplete).toBe(true);
+    expect(summarizeCompletedVisibleToolCalls([write], ask + '还需交付 PDF 文件。', true, pending)?.incomplete).toBe(true);
+    expect(summarizeCompletedVisibleToolCalls([{ ...write, status: 'error' }], ask, true, pending)?.incomplete).toBe(true);
+  });
   const progress = '\u6b63\u5728\u5efa\u7acb\u7f51\u683c... \u6309 Esc \u53d6\u6d88';
 
   it('replaces the screenshot progress line with a clear success receipt', () => {

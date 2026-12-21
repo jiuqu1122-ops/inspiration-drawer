@@ -84,6 +84,11 @@ export const validateRhinoNativeArguments = (
     const invalid = officialRhinoPrivateFields(tool.rawName).filter(key => Object.prototype.hasOwnProperty.call(args, key));
     if (invalid.length) return {valid: false, invalid,
       message: '工具参数不能修改原生进程、文档绑定或保存路径。请移除 ' + invalid.join('、') + ' 后重试。操作未发送。'};
+    // Some official catalogs supply only a description, without a JSON type.
+    if (['run_python', 'run_csharp'].includes(tool.rawName) && 'script' in args
+      && (typeof args.script !== 'string' || !args.script.trim())) {
+      return { valid: false, invalid: ['script'], message: 'script 必须是非空的源代码字符串，例如 {"script":"..."}。参数未发送，修正格式后继续。' };
+    }
     if (Object.prototype.hasOwnProperty.call(args, 'target')) {
       const point = args.target;
       if (!point || typeof point !== 'object' || Array.isArray(point) || Object.keys(point).length !== 3

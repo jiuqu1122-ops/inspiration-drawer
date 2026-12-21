@@ -419,6 +419,16 @@ describe('conservative RayShoot overload coordinate preflight',()=>{
 
 
 describe('nonuniform Scale overload preflight',()=>{
+ it('distinguishes the nested plane from the separate analytic sphere deformation check', () => {
+  const script = [
+   'import Rhino.Geometry as rg',
+   's=rg.Sphere(rg.Point3d(x,y,z),r).ToBrep()',
+   'xf=rg.Transform.Scale(rg.Plane(rg.Point3d(x,y,z),rg.Vector3d.XAxis,rg.Vector3d.YAxis),1.25,0.72,0.42)',
+   'if not s.Transform(xf) or not s.IsValid: raise Exception("pad transform invalid")',
+  ].join('\n');
+  expect(inspectRhinoScript(python, script)).toMatchObject([{ code: 'rhino_analytic_brep_deformation', line: 4 }]);
+  expect(inspectRhinoScript(python, script.replace('if not s.Transform', 'assert s.MakeDeformable()\nif not s.Transform'))).toEqual([]);
+ });
  it('uses the outer constructor for a plane with a point origin in the shaver script',()=>{
   const pivot = 'rg.Plane(rg.Point3d(x,y,z),rg.Vector3d.XAxis,rg.Vector3d.YAxis)';
   for (const script of [
@@ -585,6 +595,34 @@ it.each([
   expect(inspectRhinoScript(python, script)).toContainEqual(expect.objectContaining({
     code: 'rhino_python_enum_member_case', instruction: expect.stringContaining(correction),
   }));
+});
+
+it('flags nonexistent RhinoCommon loft modes before dispatch without changing other Smooth members', () => {
+  for (const script of ['import Rhino.Geometry as rg\nmode = rg.LoftType.Smooth',
+    'from Rhino.Geometry import LoftType as Mode\nmode = getattr(Mode, "Smooth")']) {
+    expect(inspectRhinoScript(python, script)).toContainEqual(expect.objectContaining({
+      code: 'rhino_python_invalid_loft_type', line: 2, instruction: expect.stringContaining('LoftType.Normal'),
+    }));
+  }
+  expect(inspectRhinoScript(python, 'import Rhino.Geometry as rg\nother = rg.SubDEdgeTag.Smooth\nmode = rg.LoftType.Normal')).toEqual([]);
+  expect(inspectRhinoScript(python, 'from other import LoftType\nmode = LoftType.Smooth')).toEqual([]);
+});
+
+it('explains missing CurveKnotStyle.Periodic without rejecting valid periodic choices or guarded lookups', () => {
+  for (const script of [
+    'import Rhino.Geometry as rg\nc=rg.Curve.CreateInterpolatedCurve(pts,3,rg.CurveKnotStyle.Periodic)',
+    'from Rhino.Geometry import CurveKnotStyle as Knots\nmode = getattr(Knots, "Periodic")',
+  ]) {
+    expect(inspectRhinoScript(python, script)).toMatchObject([{
+      code: 'rhino_python_invalid_curve_knot_style', line: 2, instruction: expect.stringContaining('CurveKnotStyle.UniformPeriodic'),
+    }]);
+  }
+  for (const mode of ['UniformPeriodic', 'ChordPeriodic', 'ChordSquareRootPeriodic']) {
+    expect(inspectRhinoScript(python, 'import Rhino.Geometry as rg\nmode = rg.CurveKnotStyle.' + mode)).toEqual([]);
+  }
+  expect(inspectRhinoScript(python, 'from other import CurveKnotStyle\nmode = CurveKnotStyle.Periodic')).toEqual([]);
+  expect(inspectRhinoScript(python, 'import Rhino.Geometry as rg\nmode = getattr(rg.CurveKnotStyle, "Periodic", None)')).toEqual([]);
+  expect(rhinoScriptFailureExplanation("type object 'CurveKnotStyle' has no attribute 'Periodic'")).toContain('CurveKnotStyle.UniformPeriodic');
 });
 
 it('leaves guarded lookups and non-Rhino enum bindings alone', () => {

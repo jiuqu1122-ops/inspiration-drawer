@@ -72,6 +72,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     return rpc(frame.id, raw({ closed: true }));
   }
   if (name === 'get_context' && config.changeDocumentAtContext) documentId++;
+  if (name === 'get_context' && config.changeUnitsAtContext) config.modelSettings.units = 'Meters';
   if (name === 'get_context' && config.memberFailure) return rpc(frame.id, raw({ document: {
     objectCount: count, layerCount: count && config.addedLayer ? 8 : 7,
   } }));
@@ -89,6 +90,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   if (kind === 'identity') return rpc(frame.id, scriptResult('DRAWER_RHINO_IDENTITY_V1 ' + JSON.stringify({
     pid: slot.pid, processToken, processStartTimeUtcTicks: processToken, documentId, objectCount: count,
+    modelSettings: args.script.includes('ModelAngleToleranceRadians') ? config.modelSettings : undefined,
     documentName: 'Fixture', documentPath: config.documentPath ?? '',
     documentModified: args.script.includes('__rhino_doc__.Modified') && !config.missingModified && (!config.legacyProbe || snapshotCount >= 2)
       ? config.dirty === true || (snapshotCount > 0 && config.dirtyAfter === true) : undefined,
@@ -99,8 +101,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const objects = inventory();
     if (config.changeSnapshot === snapshotCount) objects[0].fingerprint = 'same-bounds-different-geometry';
     const bad = config.badSnapshot === snapshotCount;
-    const tolerance = snapshotCount > 1 && config.changeTolerance ? 0.02 : 0.01;
-    const snapshot = JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: 'Millimeters', tolerance, readOnly: true, documentChanged: false });
+    const tolerance = snapshotCount > 1 && config.changeTolerance ? 0.02 : (config.snapshotTolerance ?? 0.01);
+    const snapshot = JSON.stringify({ version: 1, documentId: bad ? 88 : documentId, objectCount: objects.length, objects, units: config.snapshotUnits ?? 'Millimeters', tolerance, readOnly: true, documentChanged: false });
     const result = scriptResult('INSPIRATION_DOCUMENT_GEOMETRY_V1:' + (config.signedZero ? snapshot.replace('"min":[0,', '"min":[-0.0,') : snapshot));
     if (config.errorSnapshot) result.isError = true;
     if (config.duplicateSnapshot) result.content.push(result.content[0]);
@@ -141,7 +143,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (config.staleRepairReadback && count === 2) objects.pop();
     if (config.openRepairReadback && count === 2) objects[1].closed = false;
     if (config.zeroRepairReadback && count === 2) objects[1].volume = 0;
-    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path: config.receiptPath ?? path, name: basename(path), size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, publishedVerified: !config.noPublishedProof, objectCount: objects.length, units: 'Millimeters', objects } })));
+    return rpc(frame.id, scriptResult('DRAWER_RHINO_CHECKPOINT_V1 ' + JSON.stringify({ sourceState, files: [{ id: createHash('sha256').update(bytes).digest('hex'), path: config.receiptPath ?? path, name: basename(path), size: bytes.length, format: '3dm', mimeType: 'model/vnd.rhino' }], readback: { verified: true, publishedVerified: !config.noPublishedProof, objectCount: objects.length, units: config.snapshotUnits ?? 'Millimeters', objects } })));
   }
   if (name === 'make_surface' || kind === 'user-script') {
     if (config.writeDelayMs) await new Promise(resolve => setTimeout(resolve, config.writeDelayMs));

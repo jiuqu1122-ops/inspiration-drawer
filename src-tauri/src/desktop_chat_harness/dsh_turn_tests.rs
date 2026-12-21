@@ -3140,6 +3140,31 @@ fn office_activation_uses_successful_skill_identity_and_only_authorized_tools() 
 }
 
 #[test]
+fn official_rhino_first_round_uses_only_bound_modeling_tools_and_defers_grasshopper() {
+    let make = |name: &str| json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}});
+    let core = [SEARCH_TOOLS, "rhino_native_get_context", "rhino_native_list_objects",
+        "rhino_read_modeling_skill_resource", "rhino_native_run_python", "rhino_native_run_csharp",
+        "rhino_native_run_command", "rhino_native_get_viewport_image", "rhino_assess_reference_view"];
+    let gh = "rhino_native_g1_search_components";
+    let catalog: Vec<_> = core.into_iter().chain([gh]).map(make).collect();
+    // The official bound route omits initialTools. Check what goes to the model,
+    // not just which definitions were registered with the local worker.
+    let mut active = initial_definitions(&catalog, None, &HashSet::new());
+    assert_eq!(active.iter().filter_map(tool_name).collect::<Vec<_>>(), core);
+    let mut result = receipt("rhino-tools", &["search"]);
+    result.tool_calls[0].name = SEARCH_TOOLS.into();
+    let rows = json!({"tools":[{"name":gh},{"name":"rhino_native_drawer_subd_build"}]});
+    let messages = [json!({"role":"tool","tool_call_id":"search","content":rows.to_string()})];
+    select_search_results(&catalog, &result, &messages, &mut active);
+    assert_eq!(active, catalog);
+
+    let inspection = &catalog[..3];
+    assert_eq!(initial_definitions(inspection, None, &HashSet::new()), inspection);
+    let scoped = HashSet::from(["rhino_native_get_context".to_owned()]);
+    assert_eq!(initial_definitions(&catalog, Some(&scoped), &HashSet::new()), catalog[..2]);
+}
+
+#[test]
 fn repeated_skill_searches_preserve_bound_rhino_tools() {
     let make = |name| json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}});
     let core = ["rhino_native_get_context", "rhino_native_headless_build", "rhino_review_viewport", "rhino_assess_reference_view"];

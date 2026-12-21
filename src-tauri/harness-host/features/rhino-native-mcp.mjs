@@ -206,6 +206,13 @@ function payload(raw) {
   if (envelope) return envelope.payload;
   throw new Error('Official Rhino MCP returned an invalid result envelope.');
 }
+function checkedModelSettings(settings) {
+  const { units, absoluteTolerance, angleToleranceRadians } = settings ?? {};
+  const angleToleranceDegrees = angleToleranceRadians * (180 / Math.PI);
+  if (!validId(units) || ![absoluteTolerance, angleToleranceRadians, angleToleranceDegrees]
+    .every(n => Number.isFinite(n) && n > 0)) return null;
+  return { units, absoluteTolerance, angleToleranceRadians, angleToleranceDegrees };
+}
 function identityFrom(raw) {
   checkPythonProbe(raw);
   for (const value of jsonBlocks(raw)) {
@@ -215,7 +222,11 @@ function identityFrom(raw) {
       let identity;
       try { identity = JSON.parse(line.slice(IDENTITY_PREFIX.length)); } catch { continue; }
       if (integer(identity.pid) && validToken(identity.processStartTimeUtcTicks) && identity.processToken === identity.processStartTimeUtcTicks
-        && integer(identity.documentId) && Number.isSafeInteger(identity.objectCount) && identity.objectCount >= 0) return identity;
+        && integer(identity.documentId) && Number.isSafeInteger(identity.objectCount) && identity.objectCount >= 0) {
+        // Keep mutable modeling settings out of the persistent binding.
+        const { modelSettings, ...binding } = identity;
+        return { identity: binding, modelSettings: checkedModelSettings(modelSettings) };
+      }
     }
   }
   throw new Error('The fixed Rhino identity probe did not confirm its document.');
@@ -276,17 +287,21 @@ function savedModelMatches(snapshot, saved, identity) {
     || snapshot.objectCount !== identity.objectCount || !validId(snapshot.units)
     || !Number.isFinite(snapshot.tolerance) || snapshot.tolerance <= 0) return false;
   const byId = new Map(saved.readback.objects.map(item => [item.id, item]));
-  // The fixed snapshot rounds coordinates to six decimals; the 3DM reader
-  // returns doubles. The two live snapshots themselves must be identical.
-  const samePoint = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === 3 && b.length === 3
-    && a.every((value, i) => Number.isFinite(value) && Number.isFinite(b[i]) && Math.abs(value - b[i]) <= 1e-6);
+  // A reopened curved Brep can have slightly different extrema even after
+  // native geometry equality. Only compare file bounds with this allowance.
+  // Live snapshots and fingerprints still require exact equality.
+  const samePoint = (a, b, epsilon) => Array.isArray(a) && Array.isArray(b) && a.length === 3 && b.length === 3
+    && a.every((value, i) => Number.isFinite(value) && Number.isFinite(b[i]) && Math.abs(value - b[i]) <= epsilon);
   return byId.size === snapshot.objectCount && snapshot.objects.every(obj => {
     const item = byId.get(obj.id);
+    const epsilon = saved.readback.publishedVerified === true && snapshot.units === 'Millimeters'
+      && item?.type === 'Brep' && item.closed === true && item.volume > 0 && obj.volume > 0
+      ? Math.max(1e-6, Math.min(0.001, snapshot.tolerance)) : 1e-6;
     return item?.valid === true && obj.valid === true && obj.isValid !== false && typeof obj.fingerprint === 'string' && obj.fingerprint.trim()
       && typeof obj.name === 'string' && item.name === obj.name && validId(item.type) && obj.geometryType === 'Rhino.Geometry.' + item.type
       && (item.type !== 'Brep' || typeof obj.isSolid === 'boolean' && item.closed === obj.isSolid
         && (!item.closed || Number.isFinite(item.volume) && Number.isFinite(obj.volume) && Math.abs(Math.abs(item.volume) - obj.volume) <= 1e-6))
-      && samePoint(obj.min, item.min) && samePoint(obj.max, item.max);
+      && samePoint(obj.min, item.min, epsilon) && samePoint(obj.max, item.max, epsilon);
   });
 }
 function boundedResult(result) {
@@ -321,6 +336,11 @@ export function boundRhinoNativeReply(value) {
 }
 function businessTool(tool) {
   const copy = structuredClone(tool);
+  if (copy.name === 'get_context') {
+    copy.description = 'Read the bound document. modelSettings provides units, absoluteTolerance in model units, '
+      + 'angleToleranceRadians and angleToleranceDegrees when available. Use this instead of running a script to inspect units or tolerances. '
+      + (copy.description ?? '');
+  }
   if (copy.inputSchema?.properties) for (const key of ROUTING_FIELDS) delete copy.inputSchema.properties[key];
   if (Array.isArray(copy.inputSchema?.required)) copy.inputSchema.required = copy.inputSchema.required.filter(key => !ROUTING_FIELDS.has(key));
   return copy;
@@ -437,7 +457,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
     for (const slot of slots) {
       if (!identities) { visible.push(slot); continue; }
       try {
-        const identity = identityFrom(await invoke('run_python', { script: IDENTITY_SCRIPT, slot: slot.slotId }, signal));
+        const { identity } = identityFrom(await invoke('run_python', { script: IDENTITY_SCRIPT, slot: slot.slotId }, signal));
         visible.push(identity.pid === slot.pid ? { ...slot, ...identity, identity } : { ...slot, identityAvailable: false });
       } catch { visible.push({ ...slot, identityAvailable: false }); }
     }
@@ -451,11 +471,11 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       || (resumingModel && (listed.resultOmitted || listed.result?.isError || listed.slots.filter(item => item.slotId === target.slotId).length !== 1)))
       throw new RhinoProbeError('RHINO_MCP_ENDPOINT_CHANGED', 'The pinned Rhino slot, process, version or endpoint changed.');
     const result = await invoke('run_python', { script: IDENTITY_SCRIPT, slot: target.slotId }, signal);
-    const identity = identityFrom(result);
+    const { identity, modelSettings } = identityFrom(result);
     if (identity.pid !== target.pid || (target.processToken != null && identity.processToken !== target.processToken)
       || (target.documentId != null && identity.documentId !== target.documentId))
       throw new RhinoProbeError('RHINO_MCP_DOCUMENT_CHANGED', 'The pinned Rhino document or process changed.');
-    return { slot, identity, result };
+    return { slot, identity, modelSettings, result };
   }
   async function workingFileAbsent() {
     try { await lstat(resolve(workingDirectory, 'working.3dm')); return false; }
@@ -506,7 +526,7 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
           phase = 'probe_unavailable';
           const result = await invoke('run_python', { script: IDENTITY_SCRIPT, slot: row.slotId }, probe);
           check(probe);
-          const identity = identityFrom(result);
+          const { identity } = identityFrom(result);
           if (!singleModelProbe(result, IDENTITY_PREFIX) || identity.pid !== proof.pid
             || (proof.processToken && identity.processToken !== proof.processToken)
             || (documentId && identity.documentId !== documentId)) throw conflict();
@@ -805,10 +825,11 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         try { plan = buildRhinoRepairPlan(args.script); }
         catch (error) { return reject('RHINO_MCP_INVALID_REPAIR_PLAN', error.message, { operationId, target }); }
       }
-      let beforeSnapshot, beforeIdentity, emptyCandidate = false, noWorkingFile = false, materialCandidate = false;
+      let beforeSnapshot, beforeIdentity, beforeSettings, emptyCandidate = false, noWorkingFile = false, materialCandidate = false;
       try {
         const first = await readIdentity(target, signal);
         beforeIdentity = first.identity;
+        if (name === 'get_context' && singleModelProbe(first.result, IDENTITY_PREFIX)) beforeSettings = first.modelSettings;
         if (!readOnly) {
           const raw = await invoke('run_python', { script: snapshotProgram, slot: target.slotId }, signal);
           beforeSnapshot = snapshotFrom(raw, target.documentId);
@@ -857,6 +878,13 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       try {
         const checked = await readIdentity(target, signal);
         afterIdentity = checked.identity;
+        if (name === 'get_context') {
+          // Preserve the router's original text blocks for native verification.
+          // Never supply guessed units or combine two different readings.
+          const stable = beforeSettings && singleModelProbe(checked.result, IDENTITY_PREFIX)
+            && isDeepStrictEqual(beforeSettings, checked.modelSettings);
+          result = { ...result, modelSettings: stable ? beforeSettings : null };
+        }
         if (!readOnly) {
           const birth = births.get(target.pid);
           const script = materialCandidate && birth?.pregrant === false && birth.processToken === target.processToken
