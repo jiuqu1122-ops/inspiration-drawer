@@ -95,6 +95,7 @@ const nativeCalls = (name: string) => argsFor('desktop_harness_capability').filt
 let directory: string, root: Root | undefined, hook: ReturnType<typeof useChatRuntime>;
 let replyGate: ReturnType<typeof deferred<void>> | undefined;
 let summaryGate: ReturnType<typeof deferred<void>> | undefined;
+let desktopIntent: ReturnType<typeof deferred<Turn>> | undefined;
 let canvasTarget: string | undefined, workspacePath: string | null;
 let mcpNames: string[];
 let projectSkillCatalog: Array<{ name: string; description: string; provider: string }>;
@@ -156,7 +157,7 @@ beforeEach(async () => {
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
   nativeObservationPending.clear();
   routeVision = undefined;
-  summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined;
+  summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined; desktopIntent = undefined;
   canvasTarget = undefined; workspacePath = null;
   nativePermission = 'workspace'; mcpNames = [];
   mcpTransportUnknown = false;
@@ -210,7 +211,8 @@ beforeEach(async () => {
         const t: Turn = { ...args as Pick<Turn, 'conversationId' | 'request' | 'events'>, native: deferred<ChatProviderResult>() };
         if (t.request.requestId.startsWith('chat-intent-')) {
           expect(t.request.tools).toEqual([]);
-          queueMicrotask(() => finish(t, 1, 'specialized'));
+          if (desktopIntent) desktopIntent.resolve(t);
+          else queueMicrotask(() => finish(t, 1, 'specialized'));
           return t.native.promise;
         }
         turns.push(t);
@@ -527,7 +529,8 @@ beforeEach(async () => {
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
   function Probe({ profile, observePicker }: { profile: 'chat' | 'canvas'; observePicker?: Parameters<typeof renderRuntime>[1] }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
-      prepareCanvasRhinoTurn: withRhinoBridge ? prepareRhino : undefined,
+      prepareCanvasRhinoTurn: withRhinoBridge || desktopIntent ? prepareRhino : undefined,
+      ...(desktopIntent && { conversationScope: 'desktop', rhinoCanvasId: 'default' }),
       productProfile: profile, resumeVisible: true, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
         const nodeId = await insertImage(media, origin); if (nodeId) actualCanvasNodes.set(nodeId, { id: nodeId, inputs: [] }); return nodeId;
       }, confirmFullPermission });
@@ -591,6 +594,101 @@ async function waitForPermissionHandoff(original: Turn) {
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
+  async function submitWhileClassifying(text = '如何整理设计稿？') {
+    const gate = deferred<Turn>();
+    desktopIntent = gate;
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId;
+    const accepted = vi.fn();
+    let done!: Promise<boolean>;
+    await act(async () => {
+      done = hook.sendMessage(text, [], undefined, accepted);
+      await gate.promise;
+    });
+    const intent = await gate.promise;
+    // The visible draft must not reappear in the classifier's history.
+    expect(JSON.stringify(intent.request.messages).split(text)).toHaveLength(2);
+    expect(hook.busy).toBe(true);
+    expect(hook.isConversationStoppable(conversationId)).toBe(true);
+    expect(hook.messages).toMatchObject([
+      { conversationId, role: 'user', content: text, status: 'completed' },
+      { conversationId, role: 'assistant', status: 'streaming' },
+    ]);
+    // The route may still require a separate document conversation.
+    expect(messages.size).toBe(0);
+    expect(accepted).not.toHaveBeenCalled();
+    expect(turns).toHaveLength(0);
+    return { conversationId, text, intent, done, accepted };
+  }
+
+  it('shows the submitted pair during desktop classification, restores it after switching, and saves it once', async () => {
+    const { conversationId, text, intent, done, accepted } = await submitWhileClassifying();
+    const previewIds = hook.messages.map(message => message.id);
+    await act(async () => { await hook.newConversation(); });
+    expect(hook.activeConversationId).not.toBe(conversationId);
+    expect(hook.messages).toHaveLength(0);
+    await act(async () => { await hook.selectConversation(conversationId); });
+    expect(hook.messages.map(message => message.id)).toEqual(previewIds);
+    expect(hook.messages[1].status).toBe('streaming');
+    await act(async () => {
+      finish(intent, 1, 'general');
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+    });
+    expect(hook.messages).toHaveLength(2);
+    expect(accepted).toHaveBeenCalledExactlyOnceWith({ conversationId, assistantMessageId: hook.messages[1].id });
+    expect(turns[0].conversationId).toBe(conversationId);
+    await complete({ t: turns[0], done }, 1, '按项目和版本归档。');
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect([...messages.values()]).toMatchObject([
+      { conversationId, role: 'user', content: text },
+      { conversationId, role: 'assistant', status: 'completed' },
+    ]);
+    expect(hook.messages.map(message => message.id)).toEqual([...messages.keys()]);
+    expect(hook.busy).toBe(false);
+  });
+
+  it.each(['error', 'cancelled'] as const)('settles one visible and durable pair when desktop classification ends with %s', async status => {
+    const { conversationId, text, intent, done } = await submitWhileClassifying();
+    await act(async () => {
+      if (status === 'cancelled') await hook.stop();
+      intent.native.reject(new Error(status === 'cancelled' ? 'Agent 请求已取消' : 'HTTP 503 fixture offline'));
+      await done;
+    });
+    expect(hook.messages).toMatchObject([
+      { conversationId, role: 'user', content: text, status: 'completed' },
+      { conversationId, role: 'assistant', status, content: expect.stringMatching(/\S/) },
+    ]);
+    expect([...messages.values()]).toMatchObject(hook.messages.map(({ id, role, status, content }) => ({ id, role, status, content })));
+    expect(hook.busy).toBe(false);
+    expect(hook.isConversationStoppable(conversationId)).toBe(false);
+    expect(turns).toHaveLength(0);
+    expect(prepareRhino).not.toHaveBeenCalled();
+  });
+
+  it('keeps the desktop classification preview stable and ignores a late Rhino decision after stop', async () => {
+    const { conversationId, intent, done } = await submitWhileClassifying('用犀牛给我做一只带转轴的盒子');
+    const previewIds = hook.messages.map(message => message.id);
+    const second = deferred<Turn>();
+    desktopIntent = second;
+    await act(async () => {
+      finish(intent, 1, 'cad');
+      await second.promise;
+    });
+    const target = await second.promise;
+    expect(hook.messages.map(message => message.id)).toEqual(previewIds);
+    expect(messages.size).toBe(0);
+    await act(async () => {
+      await hook.stop();
+      finish(target, 1, 'draft');
+      await done;
+    });
+    expect(hook.messages.map(message => message.id)).toEqual([...messages.keys()]);
+    expect(persisted(conversationId)).toMatchObject([{ status: 'cancelled' }]);
+    expect(hook.busy).toBe(false);
+    expect(turns).toHaveLength(0);
+    expect(prepareRhino).not.toHaveBeenCalled();
+  });
+
   it('applies the last selected model to new chats without rewriting earlier conversations', async () => {
     await renderRuntime('chat');
     const first = hook.activeConversationId;

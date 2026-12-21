@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
@@ -396,38 +397,59 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       || child.slotId !== proof.originalSlotId || child.port !== proof.originalPort) return;
     return { ...proof };
   }
+  // spawn_slot starts Rhino only once. The panel can publish its listener
+  // before RhinoCode and the empty document are ready. Only retry fixed
+  // read-only probes, with no fallback to an existing process or open file.
   async function stabilizeBirth(proof, signal, expectedDocumentId) {
-    let previous, documentId = expectedDocumentId, processToken = proof.processToken, nugetFailure;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      check(signal);
-      const rows = (await listSlots(signal)).slots.filter(item => item.pid === proof.pid && item.version === proof.version);
-      const candidates = [];
-      for (const row of rows.slice(0, 8)) {
-        try {
-          const checked = await readIdentity({ ...row, ...(documentId ? { documentId } : {}), ...(processToken ? { processToken } : {}) }, signal);
-          if (checked.identity.objectCount === 0) candidates.push({ target: { transport: 'official-mcp', slotId: row.slotId, pid: row.pid, port: row.port, processToken: checked.identity.processToken, documentId: checked.identity.documentId, version: row.version, owned: true }, ...checked });
-        } catch (error) {
-          if (error instanceof RhinoProbeError && error.code === NUGET_UNAVAILABLE) nugetFailure = error;
-        }
+    const timeout = AbortSignal.timeout(45_000);
+    const probe = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let previous, documentId = expectedDocumentId, phase = 'slot_missing';
+    const conflict = () => new RhinoProbeError('identity_conflict', 'The new Rhino process or document identity conflicts with its launch receipt.');
+    // Cap attempts as well as wall time, including in tests with short delays.
+    for (let attempt = 0; attempt < 48 && !probe.aborted; attempt++) {
+      try {
+        check(probe);
+        phase = 'slot_missing';
+        const listed = await listSlots(probe);
+        if (listed.result?.isError || listed.resultOmitted) throw new Error();
+        const rows = listed.slots.filter(item => item.pid === proof.pid);
+        const [row] = rows;
+        if (rows.length > 1 || listed.slots.some(item => item.slotId === proof.originalSlotId && item.pid !== proof.pid)) throw conflict();
+        if (row) {
+          if (row.version !== proof.version || !validId(row.slotId) || !integer(row.port) || row.port > 65535
+            || listed.slots.some(item => item !== row && (item.slotId === row.slotId || item.port === row.port))) throw conflict();
+          // A port may change after the first verified identity (Rhino 9
+          // panel restart). PID alone cannot authorize a different endpoint.
+          if (!proof.processToken && (row.slotId !== proof.originalSlotId || row.port !== proof.originalPort)) throw conflict();
+          phase = 'probe_unavailable';
+          const result = await invoke('run_python', { script: IDENTITY_SCRIPT, slot: row.slotId }, probe);
+          check(probe);
+          const identity = identityFrom(result);
+          if (!singleModelProbe(result, IDENTITY_PREFIX) || identity.pid !== proof.pid
+            || (proof.processToken && identity.processToken !== proof.processToken)
+            || (documentId && identity.documentId !== documentId)) throw conflict();
+          if (identity.objectCount !== 0) throw new RhinoProbeError('document_occupied', 'The new Rhino document is not empty.');
+          proof.processToken ??= identity.processToken;
+          documentId ??= identity.documentId;
+          const target = { transport: 'official-mcp', slotId: row.slotId, pid: row.pid, port: row.port,
+            processToken: proof.processToken, documentId, version: row.version, owned: true };
+          if (sameTarget(target, previous)) return { target, slot: row, identity, result };
+          previous = target;
+          phase = 'endpoint_unstable';
+        } else previous = undefined;
+      } catch (error) {
+        if (error instanceof RhinoProbeError) throw error;
+        // During cold start list_slots can briefly fail or a probe may
+        // return no identity. Require two fresh successes after any gap.
+        previous = undefined;
       }
-      if (candidates.length && new Set(candidates.map(item => item.identity.documentId)).size === 1) {
-        const selected = candidates.find(item => item.target.slotId === proof.originalSlotId) ?? candidates[0];
-        documentId ??= selected.identity.documentId;
-        processToken ??= selected.identity.processToken;
-        proof.processToken ??= processToken;
-        const key = canonical(selected.target);
-        if (key === previous) return selected;
-        previous = key;
-      } else previous = undefined;
-      // Older panel plug-ins run _MCPStart on first idle, after _MCPSpawn
-      // succeeds. Allow the listener to settle before granting a draft.
-      // A moved port must pass both probes again with the SAME process and
-      // document. Never re-route an already granted write.
-      const pause = previous && version === '9' ? 1600 : 350;
-      if (attempt < 5) await new Promise(resolve => setTimeout(resolve, options.bootstrapDelayMs ?? pause));
+      if (attempt < 47 && !probe.aborted) {
+        const pause = previous && version === '9' ? 1600 : Math.min(1000, 350 + 150 * attempt);
+        try { await delay(options.bootstrapDelayMs ?? pause, undefined, { signal: probe }); }
+        catch (error) { if (!probe.aborted) throw error; }
+      }
     }
-    if (nugetFailure) throw nugetFailure;
-    throw new Error('The newly spawned empty document did not reach a stable same-process endpoint.');
+    throw new RhinoProbeError(phase, 'The newly spawned empty document did not reach a stable same-process endpoint.');
   }
   // Native either reconciles a rejected empty save, or holds the verified
   // checkpoint file and supplies the originally granted, stable target.
@@ -575,11 +597,15 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       check(signal);
       if (mode !== 'draft') return reject('RHINO_MCP_LIVE_SPAWN_FORBIDDEN', 'Live sessions never create an implicit Rhino target.');
       if (unknown) return blocked();
-      const before = (await listSlots(signal)).slots;
-      signal?.throwIfAborted();
+      // Native allows 180s for the whole request, including the router's
+      // 120s launch timeout. Keep time to return the single launch receipt.
+      const deadline = AbortSignal.timeout(170_000);
+      const startup = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const before = (await listSlots(startup)).slots;
+      startup.throwIfAborted();
       let target, result, birthProof;
       try {
-        result = await invoke('spawn_slot', { version }, signal);
+        result = await invoke('spawn_slot', { version }, startup);
         const problem = jsonBlocks(result).find(value => value.error?.code)?.error;
         if (problem?.code === 'rhino_not_installed') return reject('RHINO_MCP_RHINO_NOT_INSTALLED', 'The requested Rhino installation could not be located.', { operationId, ...boundedResult(result) });
         // An official startup timeout can leave a launched process. Never turn
@@ -587,20 +613,24 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
         if (problem) return { ...markUnknown(operationId, undefined, result),
           spawnFailure: problem.code === 'startup_timeout' ? 'startup_timeout' : 'launch_unconfirmed' };
         const child = payload(result);
-        if (!child || !validId(child.slotId) || !integer(child.pid) || !integer(child.port) || child.port > 65535 || child.adopted !== false || child.version !== version
+        if (result.isError || !child || !validId(child.slotId) || !integer(child.pid) || !integer(child.port) || child.port > 65535 || child.adopted !== false || child.version !== version
           || before.some(item => item.pid === child.pid)) return markUnknown(operationId, undefined, result);
         target = { transport: 'official-mcp', slotId: child.slotId, pid: child.pid, port: child.port, owned: true, version: child.version };
         birthProof = { v: 1, scopeHash, spawnOperationId: operationId, pid: child.pid, version: child.version, originalSlotId: child.slotId, originalPort: child.port, baselinePids: before.map(item => item.pid).filter(integer), pregrant: true, receipt: result };
         births.set(child.pid, birthProof);
         // A fresh PID is not proof of an empty document (templates/startup scripts exist).
-        const checked = await stabilizeBirth(birthProof, signal);
+        const checked = await stabilizeBirth(birthProof, startup);
         target = checked.target;
         births.set(target.pid, { ...birthProof, pregrant: false });
         bindings.set(target.slotId, target);
         return completed({ operationId, target, identity: checked.identity, birthProof: { ...birthProof, pregrant: false }, ...boundedResult(result) });
-      } catch (error) { return { ...markUnknown(operationId, target, result), ...(birthProof ? { birthProof } : {}),
-        spawnFailure: error instanceof RhinoProbeError && error.code === NUGET_UNAVAILABLE ? 'nuget_unavailable'
-          : birthProof ? 'identity_unconfirmed' : 'launch_unconfirmed' }; }
+      } catch (error) {
+        const reason = error instanceof RhinoProbeError ? error.code : undefined;
+        return { ...markUnknown(operationId, target, result), ...(birthProof ? { birthProof } : {}),
+          spawnFailure: reason === NUGET_UNAVAILABLE ? 'nuget_unavailable'
+            : birthProof ? 'identity_unconfirmed' : 'launch_unconfirmed',
+          ...(birthProof && reason && reason !== NUGET_UNAVAILABLE ? { spawnDiagnostic: reason } : {}) };
+      }
     });
   }
   async function checkedLayerCount(target, snapshot, signal) {
