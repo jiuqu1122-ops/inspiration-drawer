@@ -99,6 +99,9 @@ describe('desktop tool discovery and review', () => {
     const official = desktopTurnTools([project(['run']), stub('read_image')]);
     expect(official[0].function.description).toContain('read_image');
     expect(official[0].function.description).not.toContain('view_image');
+    for (const tool of [result[2], official[1]]) {
+      expect(tool.function.description).toMatch(/当前对话工作区或已授权项目.*之前轮次.*相对路径/);
+    }
     expect(source[1].function.description).toBe('Workspace');
     expect(searchChatTools(source, { query: '并行审查' }).tools[0].name).toBe('delegate_team');
     expect(searchChatTools(source, { query: '窗口截图' }).tools[0].name).toBe('desktop_control');

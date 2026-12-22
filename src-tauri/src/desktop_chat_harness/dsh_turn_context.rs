@@ -605,10 +605,16 @@ fn side_files(path: &Path) -> Result<Vec<File>, String> {
 pub(crate) fn preview_workspace(
     root: &Path, account: &str, conversation: &str, request: &str,
 ) -> Result<std::path::PathBuf, String> {
-    const DENIED: &str = "无法确认图片所属会话和账户";
     let runtime = json!({"version":2, "root":root, "accountId":account,
         "conversationId":conversation, "runId":request});
-    let domain = resources::existing_collaboration_directory(&runtime)
+    read_image_context(&runtime, |_, directory| Ok(directory.join("workspace")))
+}
+
+fn read_image_context<T>(
+    runtime: &Value, read: impl FnOnce(&Connection, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    const DENIED: &str = "无法确认图片所属会话和账户";
+    let domain = resources::existing_collaboration_directory(runtime)
         .map_err(|_| DENIED)?.ok_or(DENIED)?;
     let path = domain.directory.join("native-context.sqlite3");
     let _file = resources::collaboration_file(&path, false).map_err(|_| DENIED)?;
@@ -622,10 +628,10 @@ pub(crate) fn preview_workspace(
         "SELECT (SELECT COUNT(*)=1 FROM native_context_metadata)
          AND EXISTS(SELECT 1 FROM native_context_metadata WHERE version=1 AND session_id=?1)
          AND EXISTS(SELECT 1 FROM native_context_requests WHERE request_id=?2)",
-        params![domain.session_id,request], |row| row.get(0),
+        params![domain.session_id,domain.run_id], |row| row.get(0),
     ).map_err(|_| DENIED)?;
     if !verified { return Err(DENIED.into()); }
-    Ok(domain.directory.join("workspace"))
+    read(&database, &domain.directory)
 }
 
 fn with_journal<T>(
@@ -820,6 +826,36 @@ fn with_journal<T>(
         }
     }
 }
+// Only native-verified exports are entered here. Store neither paths, command
+// output nor pixels. The journal is already scoped to an account and chat.
+pub(super) fn remember_image_exports(runtime: &Value, exports: &[(String, String)]) -> Result<(), String> {
+    const FAILED: &str = "无法记录图片来源";
+    if exports.is_empty() { return Ok(()); }
+    let id = runtime["runId"].as_str().ok_or(FAILED)?;
+    with_journal(runtime, id, |db| {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS native_image_exports (
+            path_hash TEXT UNIQUE NOT NULL, content_hash TEXT NOT NULL, request_id TEXT NOT NULL
+        )").map_err(|_| FAILED)?;
+        for (path, digest) in exports {
+            db.execute("INSERT OR REPLACE INTO native_image_exports(path_hash,content_hash,request_id)
+                SELECT ?1,?2,request_id FROM native_context_requests WHERE request_id=?3",
+                params![path,digest,id]).map_err(|_| FAILED)?;
+        }
+        db.execute("DELETE FROM native_image_exports WHERE rowid IN (
+            SELECT rowid FROM native_image_exports ORDER BY rowid DESC LIMIT -1 OFFSET 512
+        )", []).map_err(|_| FAILED)?;
+        Ok(())
+    })
+}
+
+pub(super) fn image_export_digest(runtime: &Value, path: &str) -> Option<String> {
+    read_image_context(runtime, |db, _| {
+        db.query_row("SELECT content_hash FROM native_image_exports
+            JOIN native_context_requests USING(request_id) WHERE path_hash=?1",
+            [path], |row| row.get(0)).map_err(|_| "未找到本对话的图片记录".into())
+    }).ok()
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

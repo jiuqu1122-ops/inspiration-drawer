@@ -415,7 +415,7 @@ pub async fn desktop_harness_local_tool(
         active.remove(&request_id);
     }
     if let (Some(hash), Some(root), Ok(receipt)) = (project_run, root.as_deref(), &result) {
-        dsh_turn::present::record(&app, &conversation_id, root, &hash, receipt);
+        dsh_turn::present::record(&app, &conversation_id, root, &hash, receipt).await;
     }
     if project_write {
         if let (Some(root), Ok(receipt)) = (root.as_deref(), &mut result) {
@@ -1257,7 +1257,8 @@ pub async fn desktop_harness_capability(
                         }
                         let account = automation_account_key(&app).await?;
                         let project = bound_project(&app, &state, &id)?;
-                        let unbound_full = project.is_none() && permission == HarnessPermission::Full;
+                        let project_bound = project.is_some();
+                        let unbound_full = !project_bound && permission == HarnessPermission::Full;
                         let root = match project {
                             Some(root) => root,
                             None => dsh_turn::authoring_directory(&app, &account, &id)?,
@@ -1281,7 +1282,7 @@ pub async fn desktop_harness_capability(
                         }
                         request["inputRoots"] = json!([]);
                         if operation == "product_office_execute" && matches!(request["name"].as_str(), Some("read_image" | "view_image")) {
-                            present_guards = dsh_turn::document::authorize_image(&app, document_binding.as_ref(), &account, &root, unbound_full, &mut request)?;
+                            present_guards = dsh_turn::document::authorize_image(&app, document_binding.as_ref(), &account, &root, project_bound, unbound_full, &mut request)?;
                         }
                         if operation == "product_office_execute" && request["name"] == "import_attachment" {
                             let identity = request["args"].as_object().filter(|args| args.len() == 1)

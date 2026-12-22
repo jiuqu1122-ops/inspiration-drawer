@@ -136,7 +136,7 @@ fn retain_output(runs: &mut std::collections::VecDeque<Run>, run: Run) {
     runs.push_back(run);
 }
 
-pub(crate) fn record(app: &AppHandle, session: &str, root: &Path, hash: &str, receipt: &Value) {
+pub(crate) async fn record(app: &AppHandle, session: &str, root: &Path, hash: &str, receipt: &Value) {
     let finished = SystemTime::now();
     let Some(stdout) = successful_output(receipt) else {
         return;
@@ -147,34 +147,30 @@ pub(crate) fn record(app: &AppHandle, session: &str, root: &Path, hash: &str, re
     let Some(stdout) = output_evidence(root, stdout) else {
         return;
     };
-    let registry = turns(app);
-    let Ok(mut ledger) = registry.0.lock() else {
-        return;
+    let (run, runtime) = {
+        let registry = turns(app);
+        let Ok(mut ledger) = registry.0.lock() else { return };
+        let Some(live) = ledger.active.values_mut().find(|t| t.session == session) else { return };
+        let Some(runtime) = live.runtime.as_ref() else { return };
+        if *live.cancel.borrow() { return; }
+        let Some(started) = live.pending.values().find_map(|target| match target {
+            Some(ObservationTarget::ProjectRun { args_hash, started }) if args_hash == hash => Some(*started),
+            _ => None,
+        }) else { return };
+        let run = Run { started, finished, stdout };
+        retain_output(&mut live.project_outputs, run.clone());
+        (run, runtime.clone())
     };
-    let Some(live) = ledger.active.values_mut().find(|t| t.session == session) else {
-        return;
-    };
-    if live.runtime.is_none() || *live.cancel.borrow() {
-        return;
-    }
-    let Some(started) = live.pending.values().find_map(|target| match target {
-        Some(ObservationTarget::ProjectRun { args_hash, started }) if args_hash == hash => {
-            Some(*started)
-        }
-        _ => None,
-    }) else {
-        return;
-    };
-    // The evidence is private to this turn. Checks without output paths must
-    // not evict the export command before a long task reaches present.
-    retain_output(
-        &mut live.project_outputs,
-        Run {
-            started,
-            finished,
-            stdout,
-        },
-    );
+    // Do not hold the turn lock while inspecting files. An unavailable cache
+    // must not convert an already completed command into a retryable failure.
+    if !run.stdout.lines().any(|line| image_output_path(line).is_some()) { return; }
+    let Ok(mut excluded) = crate::result_storage::chat_roots(app) else { return };
+    excluded.push(crate::get_user_data_dir(app));
+    let home = root.to_owned();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let exports = image_exports(&home, &run, &excluded);
+        context::remember_image_exports(&runtime, &exports)
+    }).await;
 }
 
 fn pending(live: &Active, account: &str, request: &Value) -> Option<Vec<Run>> {
@@ -250,18 +246,14 @@ fn listed(run: &Run, path: &str, byte_count: Option<u64>) -> bool {
     })
 }
 
-fn pin(
-    home: &Path,
-    input: &str,
-    runs: &[Run],
-    excluded: &[PathBuf],
-) -> Option<(PathBuf, Vec<File>)> {
+/// Resolve against the trusted root before touching disk. Windows path casing
+/// may differ in model arguments, so reconstruct the prefix from the binding.
+pub(super) fn scoped_path(root: &Path, input: &str) -> Option<PathBuf> {
+    let root = paths::absolute(root).ok()?;
     let path = if Path::new(input).is_absolute() {
         let absolute = paths::absolute(Path::new(input)).ok()?;
-        // Windows accepts a differently cased drive and profile. Compare full
-        // components and reopen under the actual home, never a sibling prefix.
         let mut tail = absolute.components();
-        for part in home.components() {
+        for part in root.components() {
             if !tail
                 .next()?
                 .as_os_str()
@@ -270,17 +262,15 @@ fn pin(
                 return None;
             }
         }
-        home.join(tail.as_path())
+        root.join(tail.as_path())
     } else {
         let relative = input
             .strip_prefix("./")
             .or_else(|| input.strip_prefix(".\\"))
             .unwrap_or(input);
-        home.join(paths::relative(relative).ok()?)
+        root.join(paths::relative(relative).ok()?)
     };
-    let relative = path.strip_prefix(home).ok()?;
-    // A command launched at home may export a file directly there. Keep the
-    // same exact-path and same-command proof as for a subdirectory.
+    let relative = path.strip_prefix(&root).ok()?;
     if relative.as_os_str().is_empty()
         || relative.iter().any(|s| {
             let name = s.to_string_lossy().to_ascii_lowercase();
@@ -292,10 +282,10 @@ fn pin(
     {
         return None;
     }
-    let requested = path.to_str()?.to_ascii_lowercase();
-    if !runs.iter().any(|run| listed(run, &requested, None)) {
-        return None;
-    }
+    Some(path)
+}
+
+pub(super) fn pin_regular(path: PathBuf, excluded: &[PathBuf]) -> Option<(PathBuf, Vec<File>)> {
     // Lock from the drive through the file until the sidecar finishes copying.
     // Require the long spelling too, so 8.3 aliases cannot bypass exclusions.
     let mut held = paths::lock_directories(path.parent()?, false).ok()?;
@@ -315,29 +305,41 @@ fn pin(
             return None;
         }
     }
-    let modified = metadata.modified().ok()?;
-    if !metadata.is_file()
-        || metadata.len() == 0
-        || !runs.iter().any(|run| {
-            run.started <= modified
-                && modified <= run.finished
-                && listed(run, &requested, Some(metadata.len()))
-        })
-    {
+    if !metadata.is_file() {
         return None;
     }
     held.push(file);
     Some((path, held))
 }
 
+fn pin(
+    home: &Path,
+    input: &str,
+    runs: &[Run],
+    excluded: &[PathBuf],
+) -> Option<(PathBuf, Vec<File>)> {
+    let path = scoped_path(home, input)?;
+    let requested = path.to_str()?.to_ascii_lowercase();
+    if !runs.iter().any(|run| listed(run, &requested, None)) {
+        return None;
+    }
+    let pinned = pin_regular(path, excluded)?;
+    let metadata = pinned.1.last()?.metadata().ok()?;
+    let modified = metadata.modified().ok()?;
+    (metadata.len() > 0 && runs.iter().any(|run| {
+        run.started <= modified && modified <= run.finished
+            && listed(run, &requested, Some(metadata.len()))
+    })).then_some(pinned)
+}
+
 fn path_under(path: &Path, root: &Path) -> bool {
-    let Some(root) = root.to_str() else {
+    let Ok(root) = paths::absolute(root) else {
         return true;
     };
     let Some(path) = path.to_str() else {
         return true;
     };
-    Path::new(&path.to_lowercase()).starts_with(root.to_lowercase())
+    Path::new(&path.to_lowercase()).starts_with(root.to_string_lossy().to_lowercase())
 }
 
 /// For an unbound, full-access run, reuse the exact same stdout, timestamp,
@@ -351,6 +353,74 @@ pub(super) fn pin_home_output(
     let mut excluded = crate::result_storage::chat_roots(app).ok()?;
     excluded.push(crate::get_user_data_dir(app));
     pin(&home, input, runs, &excluded)
+}
+
+// Only inspect explicit image output lines. pin() still requires a successful
+// native command, its exact output path, and a write during that same command.
+fn image_output_path(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("saved: ")
+        .or_else(|| line.split_once("| saved: ").map(|(_, path)| path))
+        .unwrap_or(line).trim();
+    let path = match line.rsplit_once(char::is_whitespace) {
+        Some((prefix, size)) if size.parse::<u64>().is_ok() => prefix.trim_end(),
+        _ => line,
+    }.trim_matches(['"', '\'']);
+    // Match the same whitespace-delimited prefix accepted by listed(), e.g.
+    // a renderer writing "Output C:\...\preview.png" to stdout.
+    let start = path.as_bytes().windows(3).enumerate().find_map(|(i, part)| {
+        (part[0].is_ascii_alphabetic() && &part[1..] == b":\\"
+            && (i == 0 || path.as_bytes()[i-1].is_ascii_whitespace())).then_some(i)
+    })?;
+    let path = &path[start..];
+    let file = Path::new(path);
+    (file.is_absolute() && matches!(file.extension()?.to_str()?, "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .then_some(path)
+}
+
+fn image_path_hash(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(hex::encode(Sha256::digest(path.to_str()?.to_ascii_lowercase())))
+}
+
+fn image_digest(mut file: &File) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let len = file.metadata().ok()?.len();
+    if !(1..=16 * 1024 * 1024).contains(&len) { return None; }
+    let mut hash = Sha256::new();
+    let read = std::io::copy(&mut file, &mut hash).ok()?;
+    (read == len).then(|| hex::encode(hash.finalize()))
+}
+
+fn image_exports(home: &Path, run: &Run, excluded: &[PathBuf]) -> Vec<(String, String)> {
+    // Bound the extra IO for a command that lists an entire directory.
+    let mut remaining = 64 * 1024 * 1024u64;
+    run.stdout.lines().filter_map(image_output_path).take(64).filter_map(|input| {
+        let (path, held) = pin(home, input, std::slice::from_ref(run), excluded)?;
+        let file = held.last()?;
+        let size = file.metadata().ok()?.len();
+        if size > remaining || size > 16 * 1024 * 1024 { return None; }
+        remaining -= size;
+        Some((image_path_hash(&path)?, image_digest(file)?))
+    }).collect()
+}
+
+fn previous_home_image(
+    home: &Path, input: &str, excluded: &[PathBuf], runtime: &Value,
+) -> Option<(PathBuf, Vec<File>)> {
+    let path = scoped_path(home, input)?;
+    let expected = context::image_export_digest(runtime, &image_path_hash(&path)?)?;
+    let pinned = pin_regular(path, excluded)?;
+    (image_digest(pinned.1.last()?)? == expected).then_some(pinned)
+}
+
+pub(super) fn pin_home_image(
+    app: &AppHandle, input: &str, runs: &[Run], runtime: &Value,
+) -> Option<(PathBuf, Vec<File>)> {
+    let home = app.path().home_dir().ok()?;
+    let mut excluded = crate::result_storage::chat_roots(app).ok()?;
+    excluded.push(crate::get_user_data_dir(app));
+    pin(&home, input, runs, &excluded)
+        .or_else(|| previous_home_image(&home, input, &excluded, runtime))
 }
 
 pub(crate) fn bind(
@@ -451,6 +521,48 @@ mod tests {
             wrong[field] = bad;
             assert!(successful_output(&wrong).is_none());
         }
+    }
+
+    #[test]
+    fn home_images_need_a_matching_export_account_conversation_and_unchanged_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = paths::absolute(&dir.path().canonicalize().unwrap()).unwrap();
+        let file = home.join("预览 IMAGE.png");
+        fs::write(&file, b"first").unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let line = format!("OUTPUT {}\n{}", file.display(), home.join("missing.png").display());
+        let run = Run { started: modified, finished: modified, stdout: output_evidence(&home, &line).unwrap() };
+        let exports = image_exports(&home, &run, &[]);
+        assert_eq!(exports.len(), 1);
+        assert!(image_exports(&home, &run, std::slice::from_ref(&home)).is_empty());
+        let mut old = run.clone();
+        old.started += std::time::Duration::from_secs(1);
+        assert!(image_exports(&home, &old, &[]).is_empty());
+
+        let runtime = json!({"version":2,"root":home.join("dsh-runtime-v2"),"accountId":"a".repeat(64),
+            "conversationId":"chat-1","runId":"one"});
+        let messages = vec![json!({"role":"user","content":"preview"})];
+        let hash = context::hash_messages(&messages);
+        let manifest = json!({"version":1,"hashAlgorithm":"typed-json-v1","initial":{"version":1,
+            "revision":"b".repeat(64),"budget":{},"sources":[],"compression":{}},
+            "initialMessagesHash":hash,"protectedMessagesHash":hash,"protection":"unchanged"});
+        let input = file.to_str().unwrap();
+        context::record_manifest(&runtime, "one", &manifest, &messages).unwrap();
+        context::remember_image_exports(&runtime, &exports).unwrap();
+        let mut later = runtime.clone();
+        later["runId"] = json!("two");
+        context::record_manifest(&later, "two", &manifest, &messages).unwrap();
+        assert!(previous_home_image(&home, input, &[], &later).is_some());
+        assert!(previous_home_image(&home, "预览 IMAGE.png", &[], &later).is_some());
+        assert!(previous_home_image(&home, input, std::slice::from_ref(&home), &later).is_none());
+        for (field, value) in [("accountId", json!("b".repeat(64))), ("conversationId", json!("chat-2"))] {
+            let mut other = later.clone();
+            other[field] = value;
+            assert!(previous_home_image(&home, input, &[], &other).is_none());
+        }
+        // Even the same name and size are insufficient for an external file.
+        fs::write(&file, b"other").unwrap();
+        assert!(previous_home_image(&home, input, &[], &later).is_none());
     }
 
     #[test]

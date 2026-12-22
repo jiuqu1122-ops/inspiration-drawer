@@ -102,6 +102,9 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
       if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
     }
+    if (name === 'read_image' || name === 'view_image') {
+      hints.push('可直接查看当前对话工作区或已授权项目中的图片，包括之前轮次保存的图片。优先使用工作区相对路径。');
+    }
     if (name === 'present') {
       hints.push('正文内嵌本地预览图时，先在本轮' + (image ? '用 ' + image + ' 读取该图片，或' : '') + '用 present 单独提交图片并使用回执路径。仅交付 ZIP 不能代替图片回执。');
       hints.push('参数为 {"files":[{"path":"已核实的成品路径"}]}。每项必须有 path，不能只写说明。仅提交用户要求的成品，勿用原件、脚本或修复工具代替成品。');
@@ -127,7 +130,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       if (names.has('import_attachment')) hints.push('此处不能直接套用 import_attachment 的相对路径。回到原生工作区处理导入副本。');
       hints.push(commandRetry);
       hints.push('制作成品时按用户要求的范围验证实际使用流程，覆盖关键状态和容易失败的边界。能安全修复的已知问题，修复后复测。构建成功只说明构建通过。');
-      if (image) hints.push('有视觉输出时，用 ' + image + ' 查看本轮实际截图或渲染，核对布局、可读性和交互状态。未能查看时说明限制。');
+      if (image) hints.push('有视觉输出时，用 ' + image + ' 查看实际截图或渲染，核对布局、可读性和交互状态。未能查看时说明限制。');
     }
     if (!hints.length) return tool;
     return { ...tool, function: { ...tool.function, description: [description, ...hints].join('\n') } };
