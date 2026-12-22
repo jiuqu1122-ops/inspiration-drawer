@@ -1,4 +1,5 @@
 import { HTML_DESIGN_CAPTURE_SCRIPT } from './htmlDesignCapture';
+import { HTML_PREVIEW_STORAGE_SCRIPT } from './htmlPreviewStorage';
 import { MAX_CHAT_HTML_LENGTH } from './chatHtmlArtifacts';
 
 // No same-origin permission, external scripts, fetch, frames, forms, plugins,
@@ -21,6 +22,7 @@ export function buildChatHtmlPreviewDocument(source: string): string {
     if (link && !(link.getAttribute('href') || '').startsWith('#')) event.preventDefault();
   }, true);
   document.addEventListener('submit', function(event) { event.preventDefault(); }, true);
+  ${HTML_PREVIEW_STORAGE_SCRIPT}
   ${HTML_DESIGN_CAPTURE_SCRIPT}
   </script></head><body>${source}</body></html>`;
 }
