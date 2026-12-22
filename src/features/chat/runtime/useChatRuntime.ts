@@ -186,6 +186,7 @@ import { inspectGeminiPseudoToolText } from './geminiPseudoToolText';
 import { repeatedGhLoopFailureAfterCorrection } from './rhinoGhFailureGuard';
 import {
 appendChatStreamBuffers,
+chatSteeringStepKey,
 createStreamingAssistantState,
 finalizeChatMessageState,
 upsertChatThinkingStep,
@@ -323,6 +324,7 @@ type PendingApprovalRun = {
 
 type DshSupplement = {
   text: string;
+  createdAt: number;
   attachments: ChatAttachment[];
   parts?: unknown[];
   applied: () => void;
@@ -3117,10 +3119,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           return { id, ...entry };
         });
         const receivedAt = Date.now();
-        const additions = entries.map(({ id, text, attachments }, index): ChatMessage => {
+        const additions = entries.map(({ id, text, attachments, createdAt }): ChatMessage => {
           steering.pending.delete(id);
           return { id: `chat-user-steering-${id}`, conversationId, role: 'user', content: text,
-            status: 'completed', createdAt: receivedAt + index, attachments, toolCalls: [] };
+            status: 'completed', createdAt, attachments, toolCalls: [] };
         });
         // Only an admitted user supplement can return an automatic repair
         // to ordinary work. Keep all pinned targets, approvals and conflicts.
@@ -3133,7 +3135,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           setMessages(messagesRef.current);
         }
         entries.forEach(entry => entry.applied());
-        patchThinkingStep(assistantMessageId, `steering-${round}`, { type: 'context', title: '已插入追加需求', status: 'completed' });
+        // A long tool can finish and report progress between send and admission.
+        // Anchor each supplement to its own receipt, not to the draft timestamp.
+        patchMessage(assistantMessageId, reply => additions.reduce((message, entry) =>
+          upsertChatThinkingStep(message, chatSteeringStepKey(entry.id), {
+            type: 'context', title: '已插入追加需求', status: 'completed',
+          }, receivedAt), reply));
         for (const message of additions) {
           try {
             await upsertChatMessage(message);
@@ -4765,11 +4772,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
   const insertIntoActiveTurn = useCallback(async (
     conversationId: string, messageId: string, text: string, applied: () => void, pendingAttachments: PendingChatAttachment[] = [],
+    createdAt = Date.now(),
   ) => {
     const steering = dshSteering.current.get(conversationId);
     if (!steering || activeConversationIdRef.current !== conversationId || steering.pending.has(messageId)) return false;
     const content = text.trim() || '请查看附件。';
-    const createdAt = Date.now();
     const latestUserMessage: ChatMessage = {
       id: `chat-user-steering-${messageId}`, conversationId, role: 'user', content,
       createdAt, status: 'completed', toolCalls: [], attachments: [],
@@ -4791,7 +4798,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (Array.isArray(userContent)) parts = userContent;
       }
       if (dshSteering.current.get(conversationId) !== steering) return false;
-      const entry: DshSupplement = { text: content, attachments: latestUserMessage.attachments, parts, applied };
+      const entry: DshSupplement = { text: content, createdAt, attachments: latestUserMessage.attachments, parts, applied };
       steering.pending.set(messageId, entry);
       if (await submitDshSteering(conversationId, steering.requestId, messageId, content, parts)) {
         entry.accepted = true;

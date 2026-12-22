@@ -1477,6 +1477,58 @@ fn assistant_message(result: &AgentOpenAiChatResult) -> Value {
     message
 }
 
+// Provider requests are stateless. Keep the user's words in place, but say
+// which supplements are fresh. A tool-only reply is not a public update, and
+// even a visible update need not have answered every open question.
+#[derive(Default)]
+struct SteeringHistory {
+    fresh: usize,
+    delivered: bool,
+    visible_since_delivery: bool,
+    first_updates: HashSet<String>,
+}
+
+impl SteeringHistory {
+    // Provider-only hint. Never evict an image, displace an exchange, or use
+    // a new request just to include it. Keep the approved prefix cacheable.
+    fn add_guidance(&self, request: &mut AgentOpenAiChatRequest, trace: &context::CompressionTrace) -> bool {
+        if !self.delivered || request.messages.len() >= MAX_HISTORY_MESSAGES { return false; }
+        // Do not interpolate any model text, user content or tool data here.
+        let timing = if self.fresh > 0 {
+            format!("本次仅末尾 {} 条用户补充是新增消息。", self.fresh)
+        } else if self.visible_since_delivery {
+            "无新增用户补充。上次补充后已有助手发言。".into()
+        } else {
+            "无新增用户补充。上次补充后尚无助手公开回复。".into()
+        };
+        let note = json!({"role":"system","content":format!(
+            "{timing}继续处理仍有效的要求和未答的问题。汇报进度时优先说明新变化，用户再次提问时正常回答。")});
+        if !trace.fits_extra(&note) { return false; }
+        request.messages.insert(trace.protected_messages, note);
+        if check_history(request).is_err() {
+            request.messages.remove(trace.protected_messages);
+            return false;
+        }
+        true
+    }
+
+    fn settled(&mut self, result: &AgentOpenAiChatResult) {
+        if self.fresh > 0 {
+            self.delivered = true;
+            self.fresh = 0;
+            self.visible_since_delivery = false;
+        }
+        if self.delivered && !self.visible_since_delivery && has_visible_chat_provider_content(&result.content) {
+            self.visible_since_delivery = true;
+            // Plain assistant text is already protected. Tool batches are
+            // compactable, so remember the first visible one by native ID.
+            if let Some(call) = result.tool_calls.first() {
+                self.first_updates.insert(call.id.clone());
+            }
+        }
+    }
+}
+
 // Combine older tool exchanges for the wallet's message limit while retaining
 // their arguments and receipts as data. Compress the newest batch too if needed.
 // Separate screenshot/viewport messages always keep their original contents.
@@ -2280,6 +2332,7 @@ where
     let original = std::mem::take(&mut request.messages);
     let mut outcome_facts = HashMap::new();
     let mut progress = progress::Progress::default();
+    let mut steering_history = SteeringHistory::default();
     let mut rhino_captures = VecDeque::new();
     let mut observations = Vec::<usize>::new();
     let mut round = 0u32;
@@ -2341,6 +2394,7 @@ where
                 steering_ids.extend(pending.into_iter().map(|(id, _)| id));
             }
         }
+        steering_history.fresh += steering_ids.len();
         if !steering_ids.is_empty() {
             progress = progress::Progress::default();
         } else if let Some(advice) = progress.advice() {
@@ -2349,8 +2403,9 @@ where
         }
         let mut provider_observations = observations.clone();
         let trace = if turn.runtime.is_some() {
-            let trace = context::check_or_compact(&mut next_request.messages, continuation_start,
-                &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts)?;
+            let trace = context::check_or_compact_with_updates(&mut next_request.messages, continuation_start,
+                &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts,
+                &steering_history.first_updates)?;
             for index in provider_observations.iter_mut().chain(rhino_captures.iter_mut()) {
                 *index = trace.continuation_position(*index);
             }
@@ -2365,12 +2420,13 @@ where
                 else { format!("追加需求超过本轮上下文容量，本轮已停止。{reason}") }
             })?;
         if let (Some(runtime), Some(mut trace)) = (&turn.runtime, trace) {
-            if omitted != 0 { trace.record_image_omissions(&next_request.messages, omitted); }
-            context::record_model_context_with_capacity(runtime, &turn.id, round, &next_request.messages, &trace, turn.context_capacity.as_ref())?;
             // Persisted full receipts remain unchanged. Keep only the admitted
             // continuation in memory, including every protected steering message.
             request.messages = next_request.messages[continuation_start..].to_vec();
             observations = provider_observations;
+            let noted = restored.is_empty() && steering_history.add_guidance(&mut next_request, &trace);
+            if omitted != 0 || noted { trace.record_projection(&next_request.messages, omitted); }
+            context::record_model_context_with_capacity(runtime, &turn.id, round, &next_request.messages, &trace, turn.context_capacity.as_ref())?;
         }
         // Recover at the transport boundary only. A replacement must match the
         // rejected request and fit the normal wallet limits; never drop an image.
@@ -2475,6 +2531,8 @@ where
             frame,
         )
         .await?;
+        // A rejected/failed provider attempt must not age the question on retry.
+        steering_history.settled(&result);
         if round == 1 { turn.recovered_steering.clear(); }
         if continue_with_steering {
             request.messages.push(json!({"role":"assistant","content":result.content}));

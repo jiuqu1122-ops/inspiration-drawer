@@ -11,6 +11,7 @@ import { getChatToolLabel } from '../tools/chatToolLabels';
 import { ChatImageCheckGroup, checkedImages, type CheckedImages } from './ChatImageCheckGroup';
 import { ChatMarkdown } from './ChatMarkdown';
 import { publicStageProgress } from '../runtime/chatStageProgress';
+import { chatSteeringStepId } from '../runtime/chatThinkingRuntime';
 
 function internalTraceCall(call: ChatToolCall) {
   if (isInternalPluginRepair(call) || isPluginAdaptationPreflight(call) || isProjectPluginReview(call)) return true;
@@ -103,21 +104,60 @@ function RoutineGroup({ items }: { items: RoutineItem[] }) {
   </li>;
 }
 
-export function ChatToolCallList({ message }: { message: ChatMessage }) {
+export type TraceSupplement = { id: string; time: number; element: React.ReactNode };
+
+// Public text only. A tool receipt or reasoning excerpt is never a reply.
+// A supplement may be sent while the previous answer is still in flight.
+// Use the admission boundary for matching and the send time for display.
+function dialogueSteps(message: ChatMessage, steps: ChatThinkingStep[], supplements: TraceSupplement[], compact: boolean) {
+  const progress = steps.flatMap((step, index) => {
+    if (step.type !== 'progress') return [];
+    const text = publicStageProgress(step.detail || '');
+    if (!text) return [];
+    return [{ index, text, time: step.startedAt ?? message.createdAt, step }];
+  });
+  const keep = new Set<number>();
+  if (compact && supplements.length) {
+    const opening = progress[0];
+    if (opening && opening.time < supplements[0].time) keep.add(opening.index);
+    for (const item of supplements) {
+      const marker = chatSteeringStepId(message.id, item.id);
+      const boundary = steps.findIndex(step => step.id === marker);
+      const reply = progress.find(part => boundary >= 0 ? part.index > boundary : part.time >= item.time);
+      if (reply) keep.add(reply.index);
+    }
+  }
+  return [
+    ...supplements.map(item => ({ key: `user:${item.id}`, time: item.time, phase: true, element: item.element })),
+    ...progress.filter(part => !compact || keep.has(part.index)).map(({ step, time, text }) => ({
+      key: `step:${step.id}`, time, phase: true,
+      element: <div className="chat-trace__phase" aria-label="模型进展说明"><ChatMarkdown content={text} /></div>,
+    })),
+  ];
+}
+
+export function ChatToolCallList({ message, supplements = [], compact = false }: {
+  message: ChatMessage;
+  supplements?: TraceSupplement[];
+  compact?: boolean;
+}) {
+  if (compact) {
+    const dialogue = dialogueSteps(message, message.thinkingSteps || [], supplements, true);
+    return <ol className="chat-turn-dialogue__summary" aria-label="任务对话">
+      {dialogue.sort((a, b) => a.time - b.time).map(item => <li key={item.key}>{item.element}</li>)}
+    </ol>;
+  }
   const hiddenSteps = new Set(message.toolCalls.filter(internalTraceCall)
     .map(call => `${message.id}:thinking:tool-${call.id}`));
   const steps = (message.thinkingSteps ?? []).filter(step => !hiddenSteps.has(step.id));
   const calls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
   const hasSummaries = steps.some(step => step.id.startsWith(`${message.id}:thinking:model-summary-`));
   const events: (TraceItem & { time: number; phase: boolean; images?: CheckedImages; routine?: Routine })[] = [
-    ...steps.filter(step => calls.length ? step.type === 'progress' || step.id.endsWith(':public-page-read') || step.id.endsWith(':project-plugin-review') || step.type === 'attachment'
-      : !hasSummaries || step.id !== `${message.id}:thinking:reasoning`)
-      .flatMap(step => {
-        if (step.type !== 'progress') return [{ key: `step:${step.id}`, time: step.startedAt ?? 0, phase: false, element: <Step step={step} /> }];
-        const commentary = publicStageProgress(step.detail || '');
-        return commentary ? [{ key: `step:${step.id}`, time: step.startedAt ?? message.createdAt, phase: true,
-          element: <div className="chat-trace__phase" aria-label="模型进展说明"><ChatMarkdown content={commentary} /></div> }] : [];
-      }),
+    ...dialogueSteps(message, steps, supplements, false),
+    ...steps.filter(step => step.type !== 'progress' && !step.id.startsWith(`${message.id}:thinking:steering-`) && (calls.length
+      ? step.id.endsWith(':public-page-read') || step.id.endsWith(':project-plugin-review') || step.type === 'attachment'
+      : !hasSummaries || step.id !== `${message.id}:thinking:reasoning`))
+      .map(step => ({ key: `step:${step.id}`, time: step.startedAt ?? 0, phase: false, element: <Step step={step} /> })),
     ...calls.map(call => {
       const images = checkedImages(call);
       // Older renders may have file receipts but no native preview metadata.

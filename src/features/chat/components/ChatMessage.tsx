@@ -21,6 +21,7 @@ import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import type { ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatMarkdown } from './ChatMarkdown';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
+import type { TraceSupplement } from './ChatToolCallList';
 import { ChatTaskPlan } from './ChatTaskPlan';
 import { deliveredFiles } from '../runtime/chatDeliveryLedger';
 import { partialDeliveryText } from '../runtime/chatPartialDelivery';
@@ -110,6 +111,7 @@ function ChatMessageText({ content }: { content: string }) {
 
 export const ChatMessage = memo(function ChatMessage({
   message: storedMessage,
+  supplements,
   reconnectLabel,
   userText,
   onRetry,
@@ -122,6 +124,7 @@ export const ChatMessage = memo(function ChatMessage({
   onPreviewDocument,
 }: {
   message: ChatMessageType;
+  supplements?: TraceSupplement[];
   reconnectLabel?: string;
   userText?: string;
   onRetry?: (messageId: string) => void;
@@ -177,7 +180,13 @@ export const ChatMessage = memo(function ChatMessage({
   const renderChecks = checks.length > 0 && <ChatBlenderPreviews inspection media={checks} message={message} onPreview={onPreviewMedia} />;
   const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
   const interrupted = message.role === 'assistant' && message.status === 'error';
-  return (
+  const trace = message.role === 'assistant' && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel}
+    renderChecks={renderChecks} supplements={supplements} />;
+  const panel = interrupted
+    ? <RhinoPreviewsInMessageBody.Provider value={!!rhinoReview}>{trace}</RhinoPreviewsInMessageBody.Provider>
+    : trace;
+  return <>
+    {supplements && <div className="chat-turn-dialogue">{panel}</div>}
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
@@ -195,8 +204,7 @@ export const ChatMessage = memo(function ChatMessage({
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
-        {message.role === 'assistant' && !interrupted && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel}
-          renderChecks={renderChecks} />}
+        {!supplements && !interrupted && panel}
         {!rhinoReview && message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
         {generated.map(media => (
@@ -228,9 +236,7 @@ export const ChatMessage = memo(function ChatMessage({
         ) : interrupted && !normalizeVisibleChatText(message.content) && (
           <p className="chat-message__status">本轮没有返回最终答复。</p>
         )}
-        {interrupted && <RhinoPreviewsInMessageBody.Provider value={!!rhinoReview}>
-          <ChatThinkingPanel message={message} renderChecks={renderChecks} />
-        </RhinoPreviewsInMessageBody.Provider>}
+        {!supplements && interrupted && panel}
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className={interrupted ? 'chat-message__actions chat-message__actions--error' : 'chat-message__actions'}>
             {message.content.trim() && <ChatCopyButton text={message.content} kind="assistant" />}
@@ -245,5 +251,5 @@ export const ChatMessage = memo(function ChatMessage({
         {message.content.trim() && <ChatCopyButton text={message.content} kind="user" />}
       </div>}
     </article>
-  );
+  </>;
 });

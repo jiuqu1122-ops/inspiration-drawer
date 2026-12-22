@@ -3,6 +3,7 @@ import { Fragment, useLayoutEffect, useRef } from 'react';
 import type { WorkflowResultCardData } from '../../agentModel';
 import { WorkflowResultCard } from '../../../components/WorkflowResultCard';
 import type { ChatGeneratedMedia, ChatMessage as ChatMessageType } from '../model/chatTypes';
+import { chatDisplayRows, isChatSupplement } from '../model/chatTurnOrder';
 import { failedPublicPageAddress } from '../runtime/chatPublicPageSource';
 import { ChatMessage } from './ChatMessage';
 import type { ChatDocumentSource } from './ChatDocumentPreview';
@@ -50,12 +51,14 @@ export function ChatMessageList({
   const wasVisibleRef = useRef(false);
   const stickToBottomRef = useRef(true);
   const lastMessage = messages[messages.length - 1];
+  const rows = chatDisplayRows(messages);
   const workflowProgressId = workflowResult
     ? `${workflowResult.workflowNodeId}:${workflowResult.status}:${workflowResult.completedSteps}:${workflowResult.completedAt}`
     : '';
   const messageRenderSignature = lastMessage
     ? [
       lastMessage.id,
+      rows[rows.length - 1]?.supplements?.map(item => item.id).join(',') || '',
       lastMessage.status,
       lastMessage.content.length,
       lastMessage.reasoning?.length || 0,
@@ -119,10 +122,15 @@ export function ChatMessageList({
             <ArrowDown size={12} className="rotate-180" />{loadingOlder ? '正在加载' : '加载更早消息'}
           </button>
         )}
-        {messages.map(message => {
+        {rows.map(({ message, supplements }) => {
           if (message.role === 'user') {
-            userText = message.id.startsWith('chat-user-steering-') && userConversationId === message.conversationId
+            userText = isChatSupplement(message) && userConversationId === message.conversationId
               ? userText + '\n\n' + message.content : message.content;
+            userConversationId = message.conversationId;
+          }
+          if (supplements) {
+            const priorText = userConversationId === message.conversationId ? userText : '';
+            userText = [priorText, ...supplements.map(item => item.content)].filter(Boolean).join('\n\n');
             userConversationId = message.conversationId;
           }
           const failedPage = onOpenBrowser ? failedPublicPageAddress(message) : undefined;
@@ -130,6 +138,10 @@ export function ChatMessageList({
             <Fragment key={message.id}>
             <ChatMessage
               message={message}
+              supplements={supplements?.map(item => ({
+                id: item.id, time: item.createdAt,
+                element: <ChatMessage message={item} onPreviewMedia={onPreviewMedia} />,
+              }))}
               reconnectLabel={reconnectLabels?.get(message.id)}
               userText={message.role === 'assistant' && userConversationId === message.conversationId ? userText : undefined}
               onRetry={onRetry}
