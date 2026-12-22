@@ -403,6 +403,15 @@ const normalizeUsage = (value?: Record<string, unknown>): import('../model/chatT
 
 const trimConversationTitle = firstRequestTitle;
 
+// A failed native receipt is authoritative. Keep the model's diagnostic prose,
+// never links, scripts or a conflicting claim of delivery or successful edits.
+function rhinoFailureExplanation(reason: string, answer: string) {
+  const prose = publicStageProgress(normalizeVisibleChatText(answer));
+  const claim = /已(?:经)?.{0,16}(?:修|改|建|做|写|更新|解决|恢复|生成|完成|保存|导出|交付|处理|通过)|(?:修改|创建|解决|修复|做好|建好|完成|生成|写入|保存|导出)了|成功|搞定|完工|就绪|一致|通过验收|附件|下载|\.3dm\b|\b(?:done|success(?:ful(?:ly)?)?|completed|finished|built|created|updated|changed|fixed|repaired|resolved|verified|passed|saved|exported|delivered|ready|matches|download|attached)\b/iu;
+  return prose.split('\n').filter(line => !claim.test(line.replace(/[*_~\x60]/gu, ''))
+    && !reason.includes(line)).map(publicFailureDetail).filter(Boolean).join('\n');
+}
+
 function canonicalToolArguments(raw:string) {
   try { return JSON.stringify(JSON.parse(raw), (_k,v:unknown)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0)):v); } catch { return raw; }
 }
@@ -3317,7 +3326,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const call = activeCalls.get(`${requestId}:${frame.round}:${frame.callId}`);
           if (!call || call.status !== 'pending') throw new Error('未派发工具与当前调用不匹配。');
           call.status = 'error'; call.completedAt = Date.now();
-          call.resultJson = JSON.stringify({ notDispatched: true, reason, error: '先前操作结果未确认，本调用没有派发。可以继续对话或重新生成。' });
+          call.resultJson = JSON.stringify({ notDispatched: true, reason, error: reason === 'resource_blocked'
+            ? '本批操作未能取得所需资源，本次调用没有派发。'
+            : '先前操作结果未确认，本调用没有派发。可以继续对话或重新生成。' });
           await upsertChatToolCall(call);
           patchMessage(assistantMessageId, message => ({ ...message, toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }), true);
           patchThinkingStep(assistantMessageId, `tool-${call.id}`, { type: 'tool', title: getChatToolStepTitle(call.toolName, 'error'), status: 'error' });
@@ -4243,9 +4254,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                     instruction: '尚未收到新视口。请重取当前工作件的视口，收到图像后再评审。' } };
                 }
               }
-              const terminalIssue = rhino?.dshRhinoTerminalRecoveryIssue(rhinoTurn());
-              if (terminalIssue) endAtReceipt('error', terminalIssue);
-              const advice = rhino?.getDshRhinoReceiptAdvice(rhinoTurn(), call);
+              // A write restriction applies to the document, not to the model turn.
+              // Preserve the original tool error and let the model use other allowed tools.
+              const writeIssue = rhino?.dshRhinoTerminalRecoveryIssue(rhinoTurn());
+              const advice = writeIssue
+                ? { instruction: writeIssue + ' 本次写入受限。请利用已有结果和可用的只读工具继续分析，不要重放未确认的操作。',
+                    nextTools: ['rhino_native_get_context', 'rhino_native_list_objects'].filter(name => offered.has(name)) }
+                : rhino?.getDshRhinoReceiptAdvice(rhinoTurn(), call);
               if (advice && receipt.output && typeof receipt.output === 'object' && !Array.isArray(receipt.output)) {
                 receipt = { ...receipt, output: { ...receipt.output, verificationAdvice: advice } };
               }
@@ -4562,6 +4577,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (shouldResumeForma(result.content)) return 'resume-forma' as const;
       if (shouldResumePlugin(result.content)) return 'resume-plugin' as const;
       if (shouldResumePresentation(result.content)) return 'resume-presentation' as const;
+      const finalReview = rhino?.assessDshRhinoFinal(rhinoTurn());
+      let diagnosisText = '';
+      if (incompleteReason && finalReview?.reason === incompleteReason
+        && [...activeCalls.values()].some(c => c.status === 'error' && c.toolName.startsWith('rhino_native_'))) {
+        const inspected = inspectAnswer(result.content);
+        if (!inspected.detected) diagnosisText = rhinoFailureExplanation(incompleteReason, inspected.visibleText);
+      }
       // A blocked write is not a reason to discard diagnosis. The host keeps
       // the incomplete status and the original binding. Only the authorized
       // observation tools can be offered on this last, non-mutating pass.
@@ -4589,12 +4611,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 && typeof doc.objectCount === 'number' ? doc.objectCount : undefined }),
           }).catch(() => undefined);
           check();
-          if (diagnosis) incompleteReason += '\n\n' + diagnosis;
+          if (diagnosis) diagnosisText = rhinoFailureExplanation(incompleteReason, diagnosis) || diagnosisText;
         }
       }
+      if (incompleteReason && diagnosisText) incompleteReason += '\n\n' + diagnosisText;
       if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
-      const finalReview = rhino?.assessDshRhinoFinal(rhinoTurn());
       const reviewSummary = finalReview?.reviewSummary;
       if (!incompleteReason && boundTurn?.messageId === assistantMessageId && finalReview?.reviewedExistingDraft) {
         const review = [...activeCalls.values()].find(call => call.id === referenceReview?.assessmentCallId);

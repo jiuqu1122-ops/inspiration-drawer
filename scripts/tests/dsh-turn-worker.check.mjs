@@ -433,7 +433,7 @@ test('only the top-level native outcome flag classifies uncertainty; business ou
   });
 });
 
-test('native zero-dispatch resource evidence drains peers and stops later tools without claiming an unknown execution', opts, async t => {
+test('legacy zero-dispatch resource evidence drains peers and stops later tools without claiming an unknown execution', opts, async t => {
   const p = peer(t);
   await p.start({ tools: [definition('app_get_context'), definition('save')],
     toolPolicies: { version: 1, maxParallel: 4, tools: [{ name: 'app_get_context', readOnly: true, concurrencySafe: true }] } });
@@ -451,11 +451,30 @@ test('native zero-dispatch resource evidence drains peers and stops later tools 
   assert(!p.frames.some(frame => frame.type === 'provider' && frame.round > 1));
 });
 
+test('typed resource admission errors allow the model to replan with the original tools after native skips this batch', opts, async t => {
+  const p = peer(t);
+  await p.start({ tools: [definition('inspect'), definition('save')] });
+  const first = call('blocked', 'inspect'), skipped = call('dependent', 'save');
+  p.send(result(1, batch(first, skipped)));
+  for (const [c, code] of [[first, 'RESOURCE_OUTCOME_UNKNOWN'], [skipped, 'RESOURCE_BATCH_SKIPPED']]) {
+    await p.expect(tool(1, c));
+    const output = { notDispatched: true, reason: 'resource_blocked', code, error: 'No grant was issued.' };
+    p.send({ ...receipt(1, c.id, output, true), outcome: 'not_dispatched' });
+  }
+  await p.expect(provider(2));
+  const revised = call('new-decision', 'save');
+  p.send(result(2, batch(revised))); await p.expect(tool(2, revised));
+  p.send(receipt(2, revised.id, 'confirmed'));
+  await p.expect(provider(3)); p.send(result(3, answer())); await p.success(3);
+});
+
 test('native not-dispatched classification rejects success, extra fields and unverified reasons', opts, async t => {
   for (const [label, output, isError] of [
     ['success', { notDispatched: true, reason: 'resource_blocked' }, false],
     ['extra authority', { notDispatched: true, reason: 'resource_blocked', approved: true }, true],
     ['unverified reason', { notDispatched: true, reason: 'model-said-so' }, true],
+    ['unverified code', { notDispatched: true, reason: 'resource_blocked', code: 'OTHER', error: 'skip' }, true],
+    ['unknown cannot replan', { notDispatched: true, reason: 'prior_unknown', code: 'RESOURCE_LOCK_TIMEOUT', error: 'skip' }, true],
   ]) await t.test(label, async t => {
     const p = peer(t); await p.start(); const c = call('bad-zero-proof');
     p.send(result(1, batch(c))); await p.expect(tool(1, c));

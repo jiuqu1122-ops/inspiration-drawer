@@ -653,6 +653,80 @@ describe('official Rhino conversation admission and native receipts', () => {
     return { ...base, beforeSnapshot: snapshot(objects), afterSnapshot: snapshot([...objects].reverse()),
       readback, checkpoint: { ...base.checkpoint, readback: structuredClone(readback) } };
   }
+  const liveTarget = { ...target, owned: false };
+  function unchangedLive(message = 'Custom evaluator returned an unexpected value') {
+    const { beforeSnapshot, afterSnapshot, readback, checkpoint, operationId } = structuredClone(mixedDraft());
+    return { target: liveTarget, mode: 'live', outcome: 'completed', toolOutcome: 'completed', operationId,
+      beforeSnapshot, afterSnapshot, readback, checkpoint: { ...checkpoint, mode: 'live', target: liveTarget },
+      result: { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message } }) }] } };
+  }
+  async function runLiveFailure(reply: object, cancel = false, language = 'python') {
+    conversationId = 'live-proof-' + ++sequence;
+    const controller = new AbortController();
+    const tools = [...rawTools, { ...rawTools[0], name: 'run_csharp' }];
+    invoke.mockResolvedValueOnce({ ...prepareResult(), mode: 'live', target: liveTarget, tools })
+      .mockImplementationOnce(async () => {
+        if (cancel) controller.abort();
+        return reply;
+      });
+    await prepare({ mode: 'live' });
+    return executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_' + language,
+      { script: 'inspect()' }, { ...ctx('inspect'), signal: controller.signal }).catch(error => error);
+  }
+  it.each(['python', 'csharp'])('preserves live %s geometry evidence for a short official error without a traceback', async language => {
+    const failure = unchangedLive(language === 'python' ? "'Curve' object has no attribute 'Measure'" : undefined);
+    const error = await runLiveFailure(failure, false, language);
+    expect(error).toMatchObject({ name: 'RhinoDocumentGeometryWriteError', geometryVerification: {
+      status: 'no_geometry_change', unchangedLiveTarget: liveTarget, documentChanged: false, documentId: liveTarget.documentId,
+      unchangedCount: failure.beforeSnapshot.objectCount, writeFailed: true, documentWriteWasDispatched: true } });
+    expect(error).not.toHaveProperty('geometryVerification.unchangedDraftTarget');
+    expect(error).not.toHaveProperty('partialWriteEvidence');
+    const failed = { ...pythonCall('inspect', error), toolName: 'rhino_native_run_' + language,
+      argumentsJson: JSON.stringify({ script: 'inspect()' }) };
+    const direct = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ script: 'correct_geometry()' }) };
+    const turn = { ...failureTurn([failed, direct]), fullAccess: true };
+    expect(guardDshRhinoTool(turn, direct).allow).toBe(true);
+    expect(guardDshRhinoTool({ ...turn, fullAccess: false }, direct).allow).toBe(false);
+    expect(guardDshRhinoTool({ ...turn, userText: '只检查模型，不要修改' }, direct).allow).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('keeps live probe evidence independent of any owned draft and retains partial changes separately', async () => {
+    const live = { ...unchangedLive(), checkpoint: undefined, readback: undefined };
+    expect(await runLiveFailure(live)).toMatchObject({ geometryVerification: { unchangedLiveTarget: liveTarget } });
+    const changed = structuredClone(live.afterSnapshot);
+    changed.objects[0] = { ...changed.objects[0], fingerprint: 'changed' };
+    const partial = await runLiveFailure({ ...live, afterSnapshot: changed });
+    expect(partial).toMatchObject({ partialWriteEvidence: { changedCount: 1, documentId: 42 } });
+    expect(partial).not.toHaveProperty('geometryVerification');
+    conversationId = 'unverified-draft-' + ++sequence;
+    invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1 })
+      .mockResolvedValueOnce({ ...live, target, mode: 'draft' });
+    await prepare();
+    await expect(executeScript('inspect()', 'fail')).rejects.not.toHaveProperty('geometryVerification');
+  });
+  it('does not turn conflicting, incomplete or ambiguous live probes into an unchanged model', async () => {
+    const r = unchangedLive(), after = r.afterSnapshot, first = after.objects[0];
+    const altered = (changes: object) => ({ ...after, objects: [{ ...first, ...changes }, ...after.objects.slice(1)] });
+    for (const patch of [
+      { mode: 'draft' }, { target: { ...liveTarget, pid: target.pid + 1 } }, { outcome: 'unknown' },
+      { toolOutcome: 'unknown' }, { operationId: '' }, { cancelled: true }, { resultOmitted: true }, { writeBlocked: true },
+      { inspectionFailed: true }, { reusedCompletedReceipt: true }, { outcomeUnknown: true }, { error: 'timeout' },
+      { beforeSnapshot: undefined }, { afterSnapshot: { ...after, documentId: 71 } }, { afterSnapshot: { ...after, truncated: true } },
+      { afterSnapshot: { ...after, objectCount: 1 } }, { afterSnapshot: { ...after, units: 'Inches' } },
+      { afterSnapshot: { ...after, tolerance: 0.02 } }, { afterSnapshot: altered({ hidden: true }) },
+      { afterSnapshot: altered(after.objects[1]) }, { afterSnapshot: altered({ min: [1,2,3] }) },
+      { beforeSnapshot: altered({ fingerprint: ' ' }), afterSnapshot: altered({ fingerprint: ' ' }) },
+      { checkpoint: { ...r.checkpoint, target } }, { checkpoint: { ...r.checkpoint, outcome: 'unknown' } },
+      { checkpoint: { ...r.checkpoint, checkpointFailed: true } }, { readback: { ...r.readback, verified: false } },
+      { result: unchangedLive('connection lost').result }, { result: { ...r.result, structuredContent: { error: 'timeout' } } },
+      { result: { content: [...r.result.content, { type: 'text', text: 'extra' }] } },
+    ]) {
+      const error = await runLiveFailure({ ...r, ...patch });
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toHaveProperty('geometryVerification');
+    }
+    expect(await runLiveFailure(r, true)).not.toHaveProperty('geometryVerification');
+  });
   it('accepts a fresh inspection of unchanged curves, open Breps, surfaces, meshes and SubD without assuming solid volume', async () => {
     const failure = mixedDraft();
     invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1 })
@@ -667,11 +741,11 @@ describe('official Rhino conversation admission and native receipts', () => {
     const read = { ...pythonCall('check'), status: 'completed' as const, toolName, argumentsJson: '{}', resultJson: JSON.stringify(result) };
     const fix = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ script: 'changed_build()' }) };
     const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true, resumedRevisionId: 'draft' });
-    expect(guardDshRhinoTool(scope([failed, fix]), fix).allow).toBe(false);
+    expect(guardDshRhinoTool(scope([failed, fix]), fix).allow).toBe(true);
     expect(guardDshRhinoTool(scope([failed, read, fix]), fix).allow).toBe(true);
     expect(assessDshRhinoFinal(scope([failed, read])).canClaimCompleted).toBe(false);
   });
-  it('accepts an unfiltered complete list with explicit options, and requests context for partial pages', async () => {
+  it('allows optional partial pages after native proof but rejects contradictory inventories', async () => {
     const failure = mixedDraft(), list = 'rhino_native_list_objects';
     invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion:1, tools:[...rawTools,
       {name:'list_objects', inputSchema:{type:'object'}, annotations:{readOnlyHint:true}}] })
@@ -692,9 +766,10 @@ describe('official Rhino conversation admission and native receipts', () => {
     expect(guardDshRhinoTool(scope([page(),fix]),fix)).toMatchObject({allow:true});
     for (const limited of [page({limit:2}), page({includeHidden:false}), page({offset:1}), page({layer:'a'}),
       page({}, {truncated:true,objects:objects.slice(0,2),count:2})]) {
-      expect(canFix(limited)).toBe(false);
+      expect(canFix(limited)).toBe(true);
       expect(dshRhinoTerminalRecoveryIssue(scope([limited]))).toBeUndefined();
-      expect(pendingRhinoModelRepair(scope([limited]))?.nextTools).toEqual([toolName]);
+      expect(pendingRhinoModelRepair(scope([limited]))?.nextTools).toContain(fix.toolName);
+      expect(assessDshRhinoFinal(scope([limited])).canClaimCompleted).toBe(false);
       expect(canFix(limited,read)).toBe(true);
     }
     for (const inconsistent of [page({},{count:4}), page({}, {totalCount:6}), page({}, {objects:objects.slice(1)}),
@@ -760,7 +835,13 @@ describe('official Rhino conversation admission and native receipts', () => {
     const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true, resumedRevisionId: 'draft' });
     const guard = (calls: ChatToolCall[], fullAccess = true) =>
       guardDshRhinoTool({ ...scope([...calls, candidate]), fullAccess }, candidate).allow;
-    expect(guard([failed])).toBe(false);
+    expect(guard([failed])).toBe(true);
+    expect(guard([failed], false)).toBe(false);
+    const initialReceipt = JSON.parse(failed.resultJson!);
+    for (const flag of ['outcomeUnknown', 'cancelled', 'resultOmitted', 'reusedCompletedReceipt', 'officialTargetMismatch']) {
+      const invalid = { ...failed, resultJson: JSON.stringify({ ...initialReceipt, [flag]: true }) };
+      expect(guard([invalid]), flag).toBe(false);
+    }
     const inspect = async (id: string): Promise<ChatToolCall> => {
       const toolName = 'rhino_native_get_context';
       invoke.mockResolvedValueOnce(readContext(1));
@@ -779,20 +860,23 @@ describe('official Rhino conversation admission and native receipts', () => {
     invoke.mockResolvedValueOnce({ ...failure, afterSnapshot: snapshot([{ ...part, fingerprint: 'shape-two' }]),
       result: { content: [{ type: 'text', text: 'fixed' }] } });
     const fixed = await execute('fix()', 'retry');
-    const repaired = [...checked, { ...candidate, status: 'completed' as const, resultJson: JSON.stringify(fixed) }];
-    const phases = [[failed], checked, repaired].map(calls => pendingRhinoModelRepair(scope(calls)));
-    expect(new Set(phases.map(step => step?.failedCallId)).size).toBe(3);
-    expect(phases[2]).toMatchObject({ nextTools: ['rhino_native_get_context'], automatic: true });
-    expect(assessDshRhinoFinal(scope(repaired)).canClaimCompleted).toBe(false);
+    const corrected = { ...candidate, status: 'completed' as const, resultJson: JSON.stringify(fixed) };
     const reread = await inspect('verify');
-    expect(pendingRhinoModelRepair(scope([...repaired, reread]))).toBeUndefined();
-    expect(assessDshRhinoFinal(scope([...repaired, reread]))).toMatchObject({ canClaimCompleted: true });
-    const early = { ...candidate, id: 'before-inspection' };
-    const guardResult = guardDshRhinoTool(scope([failed, early]), early);
-    if (guardResult.allow) throw new Error('Expected live inspection first');
-    const skipped = { ...early, status: 'error' as const, resultJson: JSON.stringify(guardResult.receipt) };
+    for (const history of [[failed], checked]) {
+      const repaired = [...history, corrected];
+      expect(pendingRhinoModelRepair(scope(history))).toMatchObject({ failedCallId: failed.id, nextTools: [candidate.toolName] });
+      expect(pendingRhinoModelRepair(scope(repaired))).toMatchObject({ nextTools: ['rhino_native_get_context'], automatic: true });
+      expect(assessDshRhinoFinal(scope(repaired)).canClaimCompleted).toBe(false);
+      const stale = { ...reread, resultJson: reread.resultJson!.replace(target.processToken, '638000000000000001') };
+      expect(assessDshRhinoFinal(scope([...repaired, stale])).canClaimCompleted).toBe(false);
+      expect(pendingRhinoModelRepair(scope([...repaired, reread]))).toBeUndefined();
+      expect(assessDshRhinoFinal(scope([...repaired, reread]))).toMatchObject({ canClaimCompleted: true });
+    }
+    // Existing conversations can still contain the older mandatory inspection guard.
+    const skipped = { ...candidate, id: 'before-inspection', status: 'error' as const,
+      resultJson: JSON.stringify({ kind: 'dsh_rhino_guard', dispatched: false, awaitingDraftReadFor: failed.id }) };
     expect(assessDshRhinoFinal(scope([failed, skipped, inventory])).canClaimCompleted).toBe(false);
-    expect(assessDshRhinoFinal(scope([failed, skipped, inventory, repaired[2], reread])).canClaimCompleted).toBe(true);
+    expect(assessDshRhinoFinal(scope([failed, skipped, inventory, corrected, reread])).canClaimCompleted).toBe(true);
   });
   it.each(['rhino_native_run_python', 'rhino_native_run_csharp'])('checks for a caught failure with no geometry change in %s', async toolName => {
     const text = JSON.stringify({ payload: { stdout: 'validation stopped at section 3' } });
@@ -812,7 +896,7 @@ describe('official Rhino conversation admission and native receipts', () => {
       argumentsJson: '{}', status: 'completed', resultJson: JSON.stringify(inspection) };
     const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true });
     const edit = { ...pythonCall('correction'), argumentsJson: JSON.stringify({ script: 'doc.Objects.AddMesh(fixed)' }) };
-    expect(guardDshRhinoTool(scope([failed, edit]), edit).allow).toBe(false);
+    expect(guardDshRhinoTool(scope([failed, edit]), edit).allow).toBe(true);
     expect(pendingRhinoModelRepair(scope([failed, read]))?.instruction).toContain('脚本输出');
     expect(guardDshRhinoTool(scope([failed, read, edit]), edit).allow).toBe(true);
     expect(assessDshRhinoFinal(scope([failed, read])).canClaimCompleted).toBe(false);
@@ -880,7 +964,7 @@ describe('official Rhino conversation admission and native receipts', () => {
     expect(guardDshRhinoTool(scope([...checked, fixed]), fixed).allow).toBe(true);
     expect(guardDshRhinoTool(scope([...checked, replay]), replay).allow).toBe(false);
     expect(assessDshRhinoFinal(scope(checked)).canClaimCompleted).toBe(false);
-    expect(guardDshRhinoTool(scope([failed, rejected, fixed]), fixed).allow).toBe(false);
+    expect(guardDshRhinoTool(scope([failed, rejected, fixed]), fixed).allow).toBe(true);
     for (const flag of ['dispatched','scriptExecuted','documentChanged','cancelled','outcomeUnknown']) {
       const unsafe = { ...rejected, resultJson: JSON.stringify({ ...rejection, [flag]: true }) };
       expect(guardDshRhinoTool(scope([failed, read, unsafe, fixed]), fixed).allow).toBe(false);
@@ -911,11 +995,11 @@ describe('official Rhino conversation admission and native receipts', () => {
     expect(pendingRhinoModelRepair(checked)).toMatchObject({ automatic: true, nextTools: [toolName, 'rhino_native_run_python'] });
     expect(guardDshRhinoTool({ ...checked, calls: [failed, read, fix] }, fix).allow).toBe(true);
     const alternate = { ...pythonCall('changed'), argumentsJson: JSON.stringify({ script: 'verify_profile()' }) };
-    expect(guardDshRhinoTool({ ...checked, calls: [failed, alternate] }, alternate).allow).toBe(false);
+    expect(guardDshRhinoTool({ ...checked, calls: [failed, alternate] }, alternate).allow).toBe(true);
     expect(guardDshRhinoTool({ ...checked, calls: [failed, read, alternate] }, alternate).allow).toBe(true);
   });
   it.each(["'NoneType' object has no attribute 'IsValid'", "name 'Brep' is not defined", 'division by zero'])(
-    'allows a changed correction in a verified clean empty draft after a fresh inventory (%s)', async message => {
+    'allows a changed correction in a verified clean empty draft with or without another read (%s)', async message => {
       const text = JSON.stringify({ payload: { error: 'Failed', message } }).replace(/'/g, '\\u0027');
       invoke.mockResolvedValueOnce({ ...prepareResult(), emptyRetryVersion: 1 })
         .mockResolvedValueOnce({ ...emptyDraftFailure(), result: { content: [{ type: 'text', text }] } })
@@ -933,7 +1017,7 @@ describe('official Rhino conversation admission and native receipts', () => {
       const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true, hasReferenceImage: true });
       const checked = [failed, read];
       const turn = scope([...checked, fix]);
-      expect(guardDshRhinoTool(scope([failed, fix]), fix).allow).toBe(false);
+      expect(guardDshRhinoTool(scope([failed, fix]), fix).allow).toBe(true);
       expect(guardDshRhinoTool({ ...turn, fullAccess: false }, fix).allow).toBe(false);
       expect(guardDshRhinoTool({ ...turn, officialDocumentId: 43 }, fix).allow).toBe(false);
       expect(guardDshRhinoTool({ ...turn, userText: '只检查模型，不要修改' }, fix).allow).toBe(false);

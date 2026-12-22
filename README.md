@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **11.1.1**
+当前构建版本 **11.1.2**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.1/Inspiration.Drawer_11.1.1_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.1)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.2/Inspiration.Drawer_11.1.2_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.2)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 11.1.2 更新
+
+工具未派发或 Rhino 脚本报错后，模型可以根据执行回执选择下一步。修复了部分只读查询失败后同一轮建模无法继续的问题。[查看 11.1.2 更新说明](docs/releases/11.1.2.md)
 
 ## 11.1.1 更新
 

@@ -20,17 +20,6 @@ export function isLocalRhinoScriptRejection(call: ChatToolCall, r: Record<string
     && !r.documentWriteWasDispatched && !r.writeFailed && r.code !== 'NATIVE_EXECUTION_OUTCOME_UNKNOWN';
 }
 
-/** Scope only local script corrections to a verified draft revision. Keep the
- * full history for duplicate detection, unresolved writes and read budgets. */
-export function rhinoScriptCorrectionWindow(calls: ChatToolCall[], isVerifiedWrite: (call: ChatToolCall) => boolean) {
-  for (let i = calls.length - 1; i >= 0; i--) {
-    const call = calls[i];
-    if (call.status === 'completed' && /^rhino_native_run_(?:python|csharp)$/.test(call.toolName)
-      && isVerifiedWrite(call)) return calls.slice(i + 1);
-  }
-  return calls;
-}
-
 /** Tracks the narrowly-scoped GH reflection fallback without inferring success from text. */
 export const rhinoGhReflectionRecoveryState = (calls: ChatToolCall[], continuationIssued = false): RhinoGhReflectionRecoveryState => {
   let rejectionIndex = -1;
@@ -99,23 +88,6 @@ export const rhinoArgumentRepairCount = (calls: ChatToolCall[], toolName?: strin
   } catch { return false; }
 }).length;
 
-export function headlessGeometryRepairExhausted(calls: ChatToolCall[], toolName: string) {
-  let total = 0;
-  let consecutive = 0;
-  for (const call of calls) {
-    if (call.toolName !== toolName) continue;
-    try {
-      const receipt = JSON.parse(call.resultJson || '{}');
-      if (call.status === 'completed' && receipt.committed === true && !receipt.reusedCompletedReceipt) consecutive = 0;
-      if (receipt.kind === RHINO_HEADLESS_GEOMETRY_REJECTION && receipt.documentChanged === false) {
-        total++;
-        consecutive++;
-      }
-    } catch { /* Unknown receipts cannot authorize retries or reset the budget. */ }
-  }
-  return consecutive >= 2 || total >= 6;
-}
-
 export const headlessGeometryRejection = (toolName: string, error: Error & { dispatched: boolean; reason?: 'removal_not_authorized' | 'ineffective_transform' | 'conflicting_preserve_ids' }, args: Record<string, unknown>) => ({
   kind: RHINO_HEADLESS_GEOMETRY_REJECTION,
   correctionTool: toolName,
@@ -139,23 +111,6 @@ export const headlessGeometryRejection = (toolName: string, error: Error & { dis
   } : { instruction: 'The trusted Rhino kernel rejected this geometry without saving a change to the working document. Correct the failed part using its original name and the zero-based vertex, edge and face indices in the diagnostic. Keep previously committed objects.' }),
 });
 
-/** Independent read searches do not share an unresolved repair chain once a real
- * successful call intervenes. Keep a total cap; writes retain the old strict budget.
- */
-export function rhinoArgumentRepairExhausted(calls: ChatToolCall[], tool: RhinoNativeTool, writeLimit = 1): boolean {
-  if (!tool.readOnly) return rhinoArgumentRepairCount(calls, tool.name) >= writeLimit;
-  if (rhinoArgumentRepairCount(calls, tool.name) >= 4) return true;
-  let chain: ChatToolCall[] = [];
-  for (const call of calls) {
-    if (call.toolName !== tool.name) continue;
-    if (call.status === 'completed') {
-      try { if (JSON.parse(call.resultJson || '{}').reusedCompletedReceipt) continue; } catch { /* Keep actual completed read receipts. */ }
-      chain = [];
-    } else chain.push(call);
-  }
-  return rhinoArgumentRepairCount(chain, tool.name) >= 1;
-}
-
 export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => ({
   correctionTool: error instanceof RhinoNativeArgumentError ? error.correctionTool ?? tool.name : undefined,
   kind: error instanceof RhinoNativeScriptPreflightError ? RHINO_SCRIPT_PREFLIGHT_REJECTION : RHINO_ARGUMENT_REJECTION,
@@ -169,12 +124,12 @@ export const rhinoArgumentRejection = (tool: RhinoNativeTool, error: Error) => (
   instruction: tool.name === 'rhino_native_headless_build'
     ? 'No geometry was written. Inspect the current inventory, omit unused optional fields, and send only the arguments required for the intended operation. For Boolean difference create any missing cutter as a separate solid first, then use the confirmed subject and cutter IDs in order. Verify the cut before continuing with other features.'
     : error instanceof RhinoNativeScriptPreflightError && error.correctionTool === tool.name
-      ? 'The local checker did not send or execute this script. Follow verificationAdvice for the remaining correction budget. Fix all listed issues together. Never repeat a script, replay completed work or retry an uncertain write.'
+      ? 'The local checker did not send or execute this script. Use the diagnostic to decide how to adapt the next step. Never repeat a script, replay completed work or retry an uncertain write.'
       : 'Local validation rejected the input before dispatch. Correct all related arguments using the offered tool schema and the specific error. Keep the chosen input variant when possible. Never repeat a completed write or retry an uncertain dispatch.',
 });
 
 export const rhinoArgumentRepairInstruction = (toolName: string) => (
-  `A typed Rhino preflight/runtime compatibility check rejected ${toolName}. Read its exact receipt to distinguish local script/type validation from a host startup failure. Follow correctionTool and the remaining allowance in the exact tool receipt; do not repeat the rejected arguments unchanged or any previously completed write. Continue from successful receipts and verify the final document before reporting completion.`
+  `A typed Rhino preflight/runtime compatibility check rejected ${toolName}. Read its exact receipt to distinguish local script/type validation from a host startup failure. Use the diagnostic and available tools to choose the next step. Do not repeat the rejected arguments unchanged or any previously completed write. Continue from successful receipts and verify the final document before reporting completion.`
 );
 
 const canonical = (value: unknown): string => {
