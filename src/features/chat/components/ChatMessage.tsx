@@ -24,7 +24,7 @@ import { ChatThinkingPanel } from './ChatThinkingPanel';
 import type { TraceSupplement } from './ChatToolCallList';
 import { ChatTaskPlan } from './ChatTaskPlan';
 import { deliveredFiles } from '../runtime/chatDeliveryLedger';
-import { partialDeliveryText } from '../runtime/chatPartialDelivery';
+import { historicalDeliveryAnswer, partialDeliveryText } from '../runtime/chatPartialDelivery';
 import { fileCardKey, getGeneratedMediaFromToolCall, getPublishedVideoFiles, parseChatToolResult, type ChatGeneratedFile, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
@@ -138,7 +138,7 @@ export const ChatMessage = memo(function ChatMessage({
 }) {
   // Historical records may predate runtime filtering. Use a display copy for
   // Markdown, per-message copy, progress and reasoning excerpts alike.
-  const { message, interruption, rhinoReview } = useMemo(() => {
+  const { message, interruption, rhinoReview, historicalAnswer } = useMemo(() => {
     if (storedMessage.role !== 'assistant') return { message: storedMessage };
     const phase = storedMessage.status === 'streaming' ? 'stream' : 'final';
     const inspect = (text: string) => inspectGeminiPseudoToolText(text, { phase, userText });
@@ -169,7 +169,9 @@ export const ChatMessage = memo(function ChatMessage({
         return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
       }),
     };
-    return { message, interruption, rhinoReview };
+    const historicalAnswer = !rhinoReview && !interruption && content === storedMessage.content
+      ? historicalDeliveryAnswer(storedMessage) : undefined;
+    return { message, interruption, rhinoReview, historicalAnswer };
   }, [storedMessage, userText]);
   const { generated, generatedFiles, recordings } = messageDeliveries(message, !!rhinoReview);
   const blenderPreviews = useBlenderPreviews(message);
@@ -190,6 +192,11 @@ export const ChatMessage = memo(function ChatMessage({
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
+        {historicalAnswer && (
+          <div className="chat-message__text">
+            <strong>此前模型答复，附件以实际文件卡为准</strong>{'\n'}{historicalAnswer}
+          </div>
+        )}
         {message.content && (
           message.role === 'assistant' && rhinoReview?.committed
             ? <div className="chat-message__text">{message.content}</div>

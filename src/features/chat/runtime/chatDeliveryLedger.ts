@@ -115,6 +115,16 @@ function scanPresent(calls: readonly DeliveryCall[], superseded?: ReadonlyMap<st
 export function presentDeliveryState(calls: readonly DeliveryCall[], mediaCopies?: ReadonlyMap<string, string>) {
   return scanPresent(calls, undefined, mediaCopies).state;
 }
+
+// Project just the display names of a turn's reconciled native snapshots.
+// Multiple snapshots of one input identify a single file for follow-ups.
+export function presentDeliveryHistory(calls: readonly DeliveryCall[]) {
+  const { files, state } = scanPresent(calls, supersededNativeFiles(calls));
+  const sources = new Map<string, string>();
+  for (const [path, file] of files) sources.set(file.sourcePath ?? path, receiptName(file));
+  return { delivered: [...sources.values()], unconfirmedAttempts: state.missing };
+}
+
 function requiresNamedReceipt(name: string) { return name === 'create_file' || name === 'create_svg'; }
 export const fileHasReceipt = (call: DeliveryCall) => call.toolName === 'present'
   ? scanPresent([call]).files.size > 0 : filesOf(call).length > 0;

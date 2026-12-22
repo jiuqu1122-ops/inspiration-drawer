@@ -24,7 +24,106 @@ const scene = call('mcp__blender__get_scene_info', { objectCount: 4, file: 'C:\\
 const write = call('write', { path: 'src/app.ts', after: 'SECRET_SOURCE' });
 const failed = call('run_command', { stderr: 'SECRET_ERROR' }, { status: 'error' });
 
+function present(id: string, names: string[], delivered: string[]) {
+  const file = (name: string) => 'C:/private/' + name;
+  const blocked = names.filter(name => !delivered.includes(name));
+  return call('present', {
+    source: 'dsh-native', nativeTool: 'present',
+    ...(delivered.length ? { files: delivered.map(name => ({ name, path: '/private/outputs/' + id + '/' + name, sourcePath: file(name) })) }
+      : { error: 'INTERNAL_TRANSPORT', stderr: 'Command dropped.' }),
+    ...(delivered.length && blocked.length ? { partial: true, unavailableInputs: blocked.map(file) } : {}),
+  }, { id, status: delivered.length ? 'completed' : 'error', argumentsJson: JSON.stringify({ files: names.map(name => ({ path: file(name) })) }) });
+}
+
 describe('bounded work history', () => {
+  it('quotes a matching historical finish only as filtered assistant prose and prefers a retained answer', async () => {
+    const content = '未交付：all.pdf。已完成结果保留；没有自动重新发起付费任务。';
+    const finish = call('finish_task', { summary: content, incomplete: true }, {
+      argumentsJson: JSON.stringify({ summary: '先前已核对样本。\nstdout: RAW_TEXT\n[详情](https://example.org)' }),
+    });
+    const reply = message('reply', 'assistant', content, { status: 'error', toolCalls: [present('one', ['p.pdf'], ['p.pdf']), finish] });
+    const history = await buildChatContext({ messages: [reply, latest], latestUserMessage: latest });
+    const body = history.map(row => row.content).join('\n');
+    expect(body).toContain('"assistantExplanation":"先前已核对样本。"');
+    expect(body).toContain('未经核验');
+    expect(body).toContain('"deliveredCount":1');
+    expect(body).not.toMatch(/finish_task|RAW_TEXT|example\.org|all\.pdf/);
+    const updated = upsertChatThinkingStep(reply, 'delivery-answer', {
+      type: 'context', status: 'completed', title: '已保留答复', detail: '更新后的答复。',
+    });
+    const archive = workArchiveText([updated], 'thread', 420);
+    expect(archive).toContain('更新后的答复');
+    expect(archive).not.toContain('先前已核对样本');
+    expect(workArchiveText([{ ...reply, content: '其他终态' }], 'thread', 420)).not.toContain('先前已核对样本');
+  });
+
+  it('reconciles a long interrupted delivery across summary and both DSH budgets without replaying the work', async () => {
+    const parts = Array.from({ length: 7 }, (_, i) => 'part-' + (i + 1) + '.zip');
+    const calls = [
+      call('mcp__studio__write', { outcomeUnknown: true }, { status: 'error' }),
+      present('original', ['bundle.zip'], []),
+      present('batch', parts, parts.slice(0, 6)),
+      present('retry', [parts[6]], [parts[6]]),
+      present('duplicate', [parts[0]], [parts[0]]),
+      ...Array.from({ length: 331 }, (_, i) => call('run_command', { exitCode: 0, stdout: 'RAW_STDOUT' }, { id: 'cmd-' + i })),
+    ];
+    let reply = message('reply', 'assistant', 'RAW_TRANSPORT', { status: 'error', toolCalls: calls });
+    reply = upsertChatThinkingStep(reply, 'progress-stage-1', {
+      type: 'progress', status: 'completed', title: '任务进展', detail: '检查完环境后已运行计算。\nC:/private/test.exe\nstdout: RAW_OUTPUT',
+    });
+    reply = upsertChatThinkingStep(reply, 'delivery-answer', {
+      type: 'context', status: 'completed', title: '说明', detail: '模型的最终说明。\napi_key=HIDDEN\nhttps://example.invalid/data\n~~~\nrun raw code\n~~~',
+    });
+    const question = { ...latest, content: '上次做了哪些工作？' };
+    const taskState = chatRuntimeTaskState({ goal: '', userText: question.content, calls: [] });
+    const payloads = [buildSummaryRequestMessages(null, [reply])[1].content];
+    const saved = { conversationId: 'thread', throughMessageId: reply.id, summary: '摘要未记录工具', updatedAt: 120 };
+    for (const summary of [undefined, saved]) {
+      let manifest!: PreparedChatRuntimeContext['manifest'];
+      const messages = await buildChatContext({ messages: [message('old', 'user', '字'.repeat(50_000)), reply, question],
+        latestUserMessage: question, summary, onContextManifest: value => { manifest = value; },
+        runtimeContext: { taskState, reservedTokens: 12_096, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } } });
+      const turn = await composeChatRuntimeTurn({ messages, tools: [], taskState, conversationId: 'thread', runId: 'run',
+        maxTokens: 24_000, prepared: { messages, manifest } });
+      for (const budgeted of [manifest, turn.manifest]) {
+        expect(budgeted.budget.estimatedTokens).toBeLessThanOrEqual(budgeted.budget.usableTokens);
+        expect(budgeted.sources.find(source => source.source.id === 'prior-work-receipts'))
+          .toMatchObject({ included: true, layer: 'task', source: { trust: 'data' } });
+      }
+      expect(turn.messages.some(row => row.role === 'tool' || row.tool_calls)).toBe(false);
+      expect(turn.messages[turn.messages.length - 1].content).toBe(question.content);
+      payloads.push(turn.messages.map(row => row.content).join('\n'));
+    }
+    for (const body of payloads) {
+      expect(body).toContain('"outcomeUnknown":true');
+      expect(body).toContain('"deliveredCount":7');
+      expect(body).toContain('"unconfirmedAttempts":["bundle.zip"]');
+      for (const name of parts) expect(body.split(name)).toHaveLength(2);
+      expect(body).toContain('模型的最终说明');
+      expect(body).toContain('检查完环境后已运行计算');
+      expect(body).toContain('未经核验');
+      expect(body).not.toMatch(/private|RAW_|SECRET_|INTERNAL_|HIDDEN|run raw code|example\.invalid/);
+    }
+  });
+
+  it('uses only recent completed public updates when an older failed turn has no retained final answer', () => {
+    let reply = message('reply', 'assistant', 'RAW_TRANSPORT', { status: 'error', reasoning: 'PRIVATE_REASONING', toolCalls: [
+      present('blocked', ['token-HIDDEN.zip'], []), present('complete', ['notes.txt'], ['notes.txt']),
+      { ...present('wrong-owner', ['other.txt'], ['other.txt']), messageId: 'other' },
+    ] });
+    for (const [index, detail] of ['过期记录', '第一项进度', '第二项进度', '第三项进度', '第三项进度', '密码 HIDDEN', '待确认'].entries()) {
+      reply = upsertChatThinkingStep(reply, 'progress-job-' + index, {
+        type: 'progress', status: index === 6 ? 'running' : 'completed', title: '任务进展', detail,
+      });
+    }
+    const body = workArchiveText([reply], 'thread', 420);
+    expect(estimateChatTokens(body)).toBeLessThanOrEqual(420);
+    expect(body.match(/assistantProgress/g)).toHaveLength(3);
+    expect(body).toContain('第三项进度');
+    expect(body).toContain('notes.txt');
+    expect(body).not.toMatch(/other\.txt|RAW_|过期记录|待确认|HIDDEN|PRIVATE_/);
+  });
+
   it.each(['mcp__keyshot__keyshot_status', 'mcp__blender__get_scene_info', 'mcp__studio__submit'])(
     'keeps unknown %s receipts and the visible follow-up question as data without replay or credentials', async name => {
       const uncertain = call(name, { code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true,

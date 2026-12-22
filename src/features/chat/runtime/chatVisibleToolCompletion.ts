@@ -22,6 +22,8 @@ export type ChatVisibleToolCompletion = {
   mediaCount: number;
   fileCount: number;
   incomplete?: boolean;
+  /** Separate receipt status for a real final answer. Recovery without a final still uses content. */
+  fileNotice?: string;
 };
 
 /** Goals resolved for this turn only. History may establish a requirement, never supply its receipt. */
@@ -55,6 +57,8 @@ function deliveryRequestText(text: string) {
     .map(s => s.replace(/[。；;！？!?]$/, '')).join('\n');
 }
 
+const deliveryClaim = /已(?:经)?(?:为[你您]|成功|全部)?(?:生成|制作|完成|创建|保存|导出|交付|附上)|(?:请|可)(?:直接|点击)?下载|\b(?:i(?:['’]ve| have)? (?:created|saved|attached|exported)|(?:file|document|deck) is ready|ready for download|download here)\b/i;
+
 // A terminal prose answer to a delivery request needs evidence regardless of its phrasing.
 // A clarification, example or refusal can stand alone. If the reply separately claims a
 // successful delivery, that claim still needs a receipt.
@@ -66,7 +70,14 @@ export function needsReceiptForReply(text: string) {
     || /(?:未能|尚未|无法|不能|没有|不支持|做不到|未生成|未创建|请(?:先)?(?:确认|选择|补充|说明|提供)|\b(?:cannot|can['’]t|unable to|not|please (?:clarify|confirm|specify))\b)/i.test(s);
   const assertions = sentences.filter(s => !dialogue(s));
   if (assertions.length === sentences.length) return assertions.length > 0;
-  return assertions.some(s => /已(?:经)?(?:为[你您]|成功|全部)?(?:生成|制作|完成|创建|保存|导出|交付|附上)|(?:请|可)(?:直接|点击)?下载|\b(?:i(?:['’]ve| have)? (?:created|saved|attached|exported)|(?:file|document|deck) is ready|ready for download|download here)\b/i.test(s));
+  return assertions.some(s => deliveryClaim.test(s));
+}
+
+// A bare success announcement cannot supersede the ledger. Preserve a
+// substantive reply intact, including its discussion of individual files.
+function onlyDeliveryClaim(text = '') {
+  const clauses = text.split(/[，,。！？!?；;\n]|(?<=\.)\s+/).map(s => s.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every(s => s.length <= 48 && !/[\d:：]/.test(s) && deliveryClaim.test(s));
 }
 
 // Only a direct output operand can bind a lone filename. The ledger handles lists and counts.
@@ -270,8 +281,15 @@ export const summarizeCompletedVisibleToolCalls = (
     fileCount: files.length, mediaCount: media.length,
     content: '**已生成文件**\n\n' + parts.join('、') + '已生成，结果已保留。',
   };
+  const fileNotice = files.length && missing.size && partial.length === 1 && !onlyDeliveryClaim(context.finalText)
+    ? ['**附件核对** 已确认 ' + files.length + ' 个文件，请以实际文件卡为准。',
+      missing.size ? '未确认交付：' + [...missing].slice(0, 8).map(name =>
+        '「' + name.slice(0, 120).replace(/\p{Cc}/gu, ' ').replace(/[\\*<>\x60[\]]/gu, '\\$&') + '」'
+      ).join('、') + (missing.size > 8 ? '等 ' + missing.size + ' 个文件' : '') + '。' : '',
+    ].filter(Boolean).join('') : undefined;
   return {
     ...(partial.length ? { incomplete: true } : {}),
+    ...(fileNotice && { fileNotice }),
     content: partial.length ? '**部分生成完成**\n\n' + (files.length ? `已保留 ${files.length} 个可下载文件。` : '') + partial.join('；') + '。已完成结果保留；没有自动重新发起付费任务。' : '**生成完成**\n\n' + parts.join('、') + '已生成，结果已保留。',
     mediaCount: media.length,
     fileCount: files.length,

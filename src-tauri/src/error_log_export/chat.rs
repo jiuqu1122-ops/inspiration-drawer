@@ -174,7 +174,10 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
     }
     // Match the app's own partial delivery report without retaining the
     // missing item names (they can contain opaque storage identifiers).
-    if tool.is_none() && text.contains("未交付：") && text.contains("已完成结果保留") {
+    if tool.is_none()
+        && ((text.contains("未交付：") && text.contains("已完成结果保留"))
+            || (text.contains("**附件核对** 已确认 ") && text.contains("请以实际文件卡为准。")))
+    {
         return "FILE_DELIVERY_PARTIAL";
     }
     for (marker, code) in [
@@ -523,6 +526,11 @@ mod tests {
             assert_eq!(events[0]["code"], code);
             assert!(!events[0].to_string().contains("private"));
         }
+    }
+
+    #[test]
+    fn classifies_partial_delivery_alongside_the_answer() {
+        assert_eq!(classify("复核完成。\n\n**附件核对** 已确认 2 个文件，请以实际文件卡为准。未确认交付：「old.zip」。", None), "FILE_DELIVERY_PARTIAL");
     }
 
     #[test]

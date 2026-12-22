@@ -20,6 +20,10 @@ const maxOutput = 128 * 1024 * 1024;
 const maxImages = 20;
 const maxImageBytes = 16 * 1024 * 1024; // Native preview reader per-PNG limit.
 const maxPresentedBytes = 512 * 1024 * 1024;
+// These containers are copied as opaque bytes. Never use this budget to open,
+// decode or extract an archive, Office document, preview or other input.
+const streamedArchives = new Set(['zip', '7z', 'rar', 'tar', 'tgz', 'gz']);
+const mib = bytes => bytes / (1024 * 1024);
 const tools = ['present', 'document_convert', 'document_recalculate', 'document_render', ...authoringNames];
 const aliases = Object.freeze({ office_convert: 'document_convert', office_recalculate: 'document_recalculate', office_render: 'document_render' });
 const readonly = new Set(['read', 'load_workspace_dependencies', 'document_render', 'present']);
@@ -350,7 +354,9 @@ function boundedParameters(name, parameters) {
   const { files, pages, sheet } = schema.properties;
   if (name === 'present') {
     files.maxItems = maxFiles;
-    files.description = `Present up to ${maxFiles} deliverables per call. Split larger sets across calls and omit files already delivered.`;
+    files.description = `Present up to ${maxFiles} deliverables and ${mib(maxPresentedBytes)} MiB total per call. `
+      + `Each file may be up to ${mib(maxInput)} MiB, or ${mib(maxPresentedBytes)} MiB for ${[...streamedArchives].join(', ')}, exe and recognized audio/video. `
+      + 'Split larger sets across calls and omit files already delivered.';
   } else {
     pages.maxItems = maxImages;
     pages.description = `Select up to ${maxImages} distinct one-based pages or slides per call. For an unknown length, start with [1] and use pageCount for subsequent batches. Spreadsheets use sheet and range.`;
@@ -436,11 +442,21 @@ const nonemptyFormats = new Set([
   '3dm', '3dmx', 'blend', 'c4d', 'step', 'stp', 'iges', 'igs', 'glb', 'gltf', 'obj', 'stl', 'fbx', 'dwg', 'dxf', '3mf', 'usd', 'usda', 'usdc', 'usdz',
   'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg', 'avif', 'tif', 'tiff', 'psd', 'ico', 'heic', 'exr',
   'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'weba',
-  'pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'ods', 'odt', 'odp', 'zip', '7z', 'rar', 'tar', 'tgz', 'gz', 'exe', 'msi',
+  'pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'ods', 'odt', 'odp', ...streamedArchives, 'exe', 'msi',
 ]);
 function requireContent(absolute, length) {
   if (length === 0 && nonemptyFormats.has(path.extname(absolute).slice(1).toLowerCase())) {
     throw new UnavailableInput('文件为空，无法交付。');
+  }
+}
+
+const batchCapacityMessage = '本批文件总容量超过 ' + mib(maxPresentedBytes) + ' MiB。请分批调用 present，仅补交缺项。';
+function checkPresentationSize(absolute, mediaType, length) {
+  const ext = path.extname(absolute).slice(1).toLowerCase();
+  const streamed = streamedArchives.has(ext) || ext === 'exe' || /^(?:audio|video)\//.test(mediaType);
+  const limit = streamed ? maxPresentedBytes : maxInput;
+  if (length > limit) {
+    throw new UnavailableInput('文件容量为 ' + length + ' 字节，超过单文件上限 ' + mib(limit) + ' MiB。请分包或减小文件后仅补交缺项。');
   }
 }
 
@@ -449,23 +465,45 @@ function requireContent(absolute, length) {
 async function presentationInputs(request, workspace, scopes, signal) {
   const inputs = request.args.files;
   if (inputs.length === 1) return { files: inputs, unavailableInputs: [] };
-  const files = [], unavailableInputs = [];
-  let firstFailure;
+  // Match readEntry's cache exactly. Multiple descriptions for one input
+  // share one snapshot and cannot be both admitted and unavailable.
+  const probes = new Map();
   for (const file of inputs) {
     signal.throwIfAborted();
+    if (probes.has(file.path)) continue;
     try {
       const absolute = await presentedPath(file.path, request, workspace, scopes, signal);
-      await withPath(absolute, signal, false, (_os, _handle, length) => requireContent(absolute, length));
-      files.push(file);
+      const size = await withPath(absolute, signal, false, async (os, handle, length) => {
+        requireContent(absolute, length);
+        if (length > maxInput) {
+          const mediaType = presentedMediaType(absolute, await os.read(handle, 128));
+          checkPresentationSize(absolute, mediaType, length);
+        }
+        return length;
+      });
+      probes.set(file.path, { size });
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof UnavailableInput)) throw error;
-      firstFailure ??= error;
-      unavailableInputs.push(file.path);
+      probes.set(file.path, { reason: error.message });
     }
   }
-  if (!files.length) throw firstFailure;
-  return { files, unavailableInputs };
+  // Keep as many attachments as possible, then preserve the caller's order
+  // for the SDK receipt, descriptions and per-input diagnostics.
+  let remaining = maxPresentedBytes;
+  for (const entry of [...probes.values()].filter(item => !item.reason).sort((a, b) => a.size - b.size)) {
+    if (entry.size > remaining) entry.reason = batchCapacityMessage;
+    else remaining -= entry.size;
+  }
+  const files = inputs.filter(file => !probes.get(file.path).reason);
+  const unavailableInputs = inputs.filter(file => probes.get(file.path).reason).map(file => file.path);
+  const unavailableReasons = unavailableInputs.map(input => probes.get(input).reason);
+  if (!files.length) {
+    // Preserve the original uniform path rejection used for safe repair.
+    if (unavailableReasons.every(reason => reason === unavailableReasons[0])) throw new UnavailableInput(unavailableReasons[0]);
+    throw new UnavailableInput(unavailableReasons.map((reason, i) => 'files[' + i + '] ' + reason).join('\n'));
+  }
+  return { files, unavailableInputs, unavailableReasons };
 }
 
 async function execute(request, workspace, scope, productId, signal, deliveryScope, readableScopes) {
@@ -505,15 +543,14 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
       let data, size, header, previewHash;
       if (name === 'present') {
         const ext = path.extname(absolute).toLowerCase();
-        // Probe and copy through the same pinned handle. Large media never
-        // enters snapshot/readFile, and all files share one bounded call budget.
+        // Probe and copy through the same pinned handle. Large files never
+        // enter snapshot/readFile, and all files share one bounded call budget.
         size = await withPath(absolute, signal, false, async (os, handle, length) => {
           requireContent(absolute, length);
           header = await os.read(handle, Math.min(length, 128));
           const mediaType = presentedMediaType(absolute, header);
-          const large = ext === '.exe' || /^(?:audio|video)\//.test(mediaType);
-          const limit = Math.min(remaining, large ? maxPresentedBytes : maxInput);
-          if (length > limit) throw new Error('文件超过本次文件卡容量限制。');
+          checkPresentationSize(absolute, mediaType, length);
+          if (length > remaining) throw new UnavailableInput(batchCapacityMessage);
           if ((/^image\/(?:png|jpeg|webp|gif)$/.test(mediaType) && length <= 16 * 1024 * 1024)
             || (['.html', '.htm'].includes(ext) && length <= 2_000_000)) {
             previewHash = createHash('sha256').update(header);
@@ -558,7 +595,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
         fs, workingDirectory: fs.workingDirectory, agents: { turnBoundaryOf: () => ({ openTurnStartSeq: 1, lastTurn: round }) },
         on(event, listener) { handlers.set(event, listener); },
       }, { maxFiles });
-      const { files: inputs, unavailableInputs } = await presentationInputs(request, workspace, readableScopes, signal);
+      const { files: inputs, unavailableInputs, unavailableReasons } = await presentationInputs(request, workspace, readableScopes, signal);
       const value = await definitions.get(name).execute({ files: inputs }, exec);
       signal.throwIfAborted();
       handlers.get('tools/result')(exec, { isError: false });
@@ -596,7 +633,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
       signal.throwIfAborted();
       complete = true;
       return { turn: value.turn, files, delivery: { type: 'deliverables/presented', data: delivery },
-        ...(unavailableInputs.length && { partial: true, unavailableInputs }) };
+        ...(unavailableInputs.length && { partial: true, unavailableInputs, unavailableReasons }) };
     }
 
     const runtime = await officeRuntime();

@@ -35,6 +35,23 @@ const answer = (...toolCalls: ChatToolCall[]): Message => ({
 });
 const cards = (html: string) => Array.from(html.matchAll(/aria-label="生成文件：([^"]+)"/g), match => match[1]).sort();
 
+it('shows a recovered legacy answer as escaped non-interactive text above the unchanged partial report', () => {
+  const content = '已保留附件「deck.pptx」。\n\n未交付：full.pdf。已完成结果保留；没有自动重新发起付费任务。';
+  const summary = '分析 **结果** A < B [资料](https://example.org) 。';
+  const finish = { ...receipt('finish_task', 7, { summary }, {}), resultJson: JSON.stringify({ summary: content, incomplete: true }) };
+  const file = present([{ name: 'deck.pptx', path: 'output/deck.pptx', sourcePath: deck, bytes: 2048 }]);
+  const message: Message = { ...answer(file, finish), status: 'error', content };
+  const html = renderToStaticMarkup(<ChatMessage message={message} />);
+  expect(html).toContain('此前模型答复，附件以实际文件卡为准');
+  expect(html).toContain('分析 **结果** A &lt; B [资料](https://example.org)');
+  expect(html).not.toContain('href="https://example.org');
+  expect(html).toContain('未交付：full.pdf');
+  expect(html.indexOf('此前模型答复')).toBeLessThan(html.indexOf('未交付：full.pdf'));
+  expect(cards(html)).toEqual(['deck.pptx']);
+  expect(message.content).toBe(content);
+  expect(renderToStaticMarkup(<ChatMessage message={{ ...message, status: 'completed' }} />)).not.toContain('此前模型答复');
+});
+
 describe('document deliveries in completed replies', () => {
   it('shows one presentation and one presented PDF, without the intermediate conversion or page captures', () => {
     const message = answer(render, convert, present([
