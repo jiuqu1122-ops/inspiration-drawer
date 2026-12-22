@@ -472,6 +472,28 @@ describe('official MCP reference review', () => {
   const image = (props: object = {}, view = 'perspective') => call(viewport, { view }, 'completed',
     { ...native, officialMcp: true, officialTarget: target, viewportImageCount: 1, ...props });
   const modeling = { ...options('draft'), hasReferenceImage: false, fullAccess: true, userText: '调用犀牛9帮我建模一个充电宝，要有设计感一点' };
+  it('allows a build after a verified empty draft query without treating the query as a save or a build', () => {
+    const checkpoint = { outcome: 'not_required', reason: 'unchanged_empty_draft', beforeModified: false, afterModified: false };
+    const proof = { version: 1, structuralOnly: true, documentId: 12, status: 'no_geometry_change',
+      documentChanged: false, beforeObjectCount: 0, afterObjectCount: 0, addedCount: 0, changedCount: 0, deletedCount: 0 };
+    const query = (props: object = {}, args: object = { inspectMethods: ['Brep.JoinBreps'] }) =>
+      call(python, args, 'completed', { ...native, officialMcp: true, officialTarget: target, operationId: 'inspect',
+        checkpoint, geometryVerification: proof, ...props });
+    for (const probe of [query(), query({}, { script: 'print(sc.doc.ModelAbsoluteTolerance)' })]) {
+      expect(guard([probe], edit(), modeling).allow).toBe(true);
+      expect(assessDshRhinoFinal(turn([probe], modeling)).canClaimCompleted).toBe(false);
+      expect(guard([probe], edit(), { ...modeling, officialDocumentId: 14 }).allow).toBe(false);
+    }
+    for (const bad of [
+      query({ checkpoint: { ...checkpoint, afterModified: true } }),
+      query({ checkpoint: { ...checkpoint, reason: 'unknown' } }),
+      query({ checkpoint: { ...checkpoint, checkpointFailed: true } }),
+      query({ geometryVerification: { ...proof, beforeObjectCount: 1, afterObjectCount: 1 } }),
+      query({ geometryVerification: { ...proof, addedCount: 1 } }),
+      query({ officialTarget: { ...target, owned: false } }), query({ outcomeUnknown: true }),
+      query({}, { script: 'sc.doc.Objects.AddPoint(1, 2, 3)' }),
+    ]) expect(guard([bad], edit(), modeling).allow).toBe(false);
+  });
   it.each([5, 37])('lets the model adapt after repeated verified errors with %i live objects', count => {
     const live = { ...target, owned: false }, flags = { ...modeling, ...options('live'), hasReferenceImage: false };
     const unchanged = { ...geometryVerification, status: 'no_geometry_change', writeFailed: true, documentWriteWasDispatched: true,

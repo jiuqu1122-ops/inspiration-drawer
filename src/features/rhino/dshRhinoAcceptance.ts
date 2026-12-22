@@ -26,7 +26,7 @@ import { buildWebSearchTurnInstruction } from '../chat/runtime/chatTurnPolicy';
 import { failedIntermediateStep } from '../chat/runtime/chatToolRecovery';
 import { getRhinoNativeWorkflowPhase } from './rhinoWorkflow';
 import { buildOfficialRhinoAgentInstruction, buildRhinoPanelAgentInstruction } from './rhinoOfficialAgent';
-import { emptyDraftCorrectionIssue, officialPartialWrite, sameOfficialRhinoTarget } from './rhinoOfficialClient';
+import { emptyDraftCorrectionIssue, isUnmodifiedEmptyCheckpoint, officialPartialWrite, sameOfficialRhinoTarget } from './rhinoOfficialClient';
 import { hasOfficialRhinoBuild } from './rhinoPendingDelivery';
 import { capturedRhinoView, describeRhinoViews, missingRhinoViews, requestedRhinoViews } from './rhinoRequestedViews';
 import { inspectRhinoRepairScript, RHINO_REPAIR_INSTRUCTION } from '../../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
@@ -297,6 +297,20 @@ function inspectionIssue(call: ChatToolCall) {
 }
 const incomplete = (call: ChatToolCall) => `${call.toolName} 尚缺少有效的原生验收回执，无法确认完成。`;
 
+// The native host skips the first checkpoint when its two independent
+// snapshots prove an empty draft stayed untouched. This is never a save.
+function unchangedEmptyDraftQuery(turn: DshRhinoTurn, call: ChatToolCall) {
+  if (call.toolName !== draftScript || !(verifiedGeometryQuery(call) || verifiedEmptyDraftFailure(call))) return false;
+  const r = receipt(call), cp = record(r.checkpoint), target = record(r.officialTarget), proof = record(r.geometryVerification);
+  const tool = getRhinoNativeTool(call.toolName, turn.conversationId);
+  return tool?.transport === 'official-mcp' && tool.targetMode === 'draft'
+    && target.owned === true && target.documentId === turn.officialDocumentId && target.documentId === r.documentId
+    && sameOfficialRhinoTarget(target, target) && typeof r.operationId === 'string' && !!r.operationId
+    && isUnmodifiedEmptyCheckpoint(cp) && !r.files && !r.readback
+    && proof.beforeObjectCount === 0 && proof.afterObjectCount === 0
+    && proof.addedCount === 0 && proof.changedCount === 0 && proof.deletedCount === 0;
+}
+
 // A later preflight error cannot repair an earlier uncertain write or a
 // checkpoint for a different session. Only check metadata the host actually sent.
 function inconsistentScriptResult(turn: DshRhinoTurn, call: ChatToolCall) {
@@ -308,10 +322,11 @@ function inconsistentScriptResult(turn: DshRhinoTurn, call: ChatToolCall) {
     || positive(turn.officialDocumentId) && r.documentId !== turn.officialDocumentId
     || proof.status === 'no_geometry_change' && (proof.documentChanged || proof.addedCount || proof.changedCount
       || proof.deletedCount || proof.beforeObjectCount !== proof.afterObjectCount)
-    || r.checkpoint !== undefined && (checkpoint.outcome !== 'completed' || checkpoint.error || checkpoint.cancelled
+    || r.checkpoint !== undefined && (checkpoint.error || checkpoint.cancelled
       || checkpoint.checkpointFailed || checkpoint.outcomeUnknown || checkpoint.reusedCompletedReceipt || checkpoint.resultOmitted
-      || !sameOfficialRhinoTarget(r.officialTarget, checkpoint.target)
-      || !r.operationId || checkpoint.operationId !== r.operationId + ':checkpoint'));
+      || (checkpoint.outcome === 'not_required' ? !unchangedEmptyDraftQuery(turn, call)
+        : checkpoint.outcome !== 'completed' || !sameOfficialRhinoTarget(r.officialTarget, checkpoint.target)
+          || !r.operationId || checkpoint.operationId !== r.operationId + ':checkpoint')));
 }
 
 function structuralProof(turn: DshRhinoTurn, call: ChatToolCall) {
@@ -868,13 +883,13 @@ function inspectionOptions(turn: DshRhinoTurn, failed: ChatToolCall) {
 
 function scriptFailureSummary(call: ChatToolCall, inspected = false) {
   if (record(receipt(call).geometryVerification).attemptedMutationUnchanged === true)
-    return '脚本已返回，但前后快照和文件回读确认几何没有变化。请查看脚本输出，定位提前退出或未写入的步骤。'
+    return '脚本已返回，但前后快照确认几何没有变化。请查看脚本输出，定位提前退出或未写入的步骤。'
       + '先在内存中检查构造结果、闭合性和朝向，再仅补做缺失部分。';
   if (verifiedEmptyDraftFailure(call)) {
     const detail = readableRhinoMcpFailure(receipt(call));
     const hint = detail.includes("'NoneType' object has no attribute 'IsValid'")
       ? '构造返回了空值。逐步检查返回值和数组元素，先判空再访问 IsValid，记录失败步骤和索引。' : '';
-    return detail + '\n' + hint + '前后检查和 3DM 回读均为 0 个对象，尚无可导出的模型。';
+    return detail + '\n' + hint + '前后检查均为 0 个对象，尚无可导出的模型。';
   }
   if (confirmedScriptTarget(call)?.owned === false) return readableRhinoMcpFailure(receipt(call)).replace(/。$/, '')
     + '。同一 Rhino 文档的前后快照确认对象几何未变。';
