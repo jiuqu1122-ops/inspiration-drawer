@@ -2395,7 +2395,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const presentationText = prior.target ? null : resolvePresentationTurnText(userText, history);
       const unboundRhinoResume = !rhino && resumesRhinoTask(userText) && modelEngine === 'rhino';
       activeRequest.verifyContentBeforeDisplay = !!(rhino || unboundRhinoResume || formaDemand || documentGoal || presentationText || isChatFileDeliveryRequest(userText));
-      const deliveryFor = (calls: ChatToolCall[], finalText: string, rhinoAccepted: boolean) => {
+      const deliveryFor = (calls: ChatToolCall[], finalText: string, rhinoAccepted: boolean):
+        { content: string; incomplete?: boolean; answer?: string } | null | undefined => {
         if (unboundRhinoResume && claimsRhinoFileDelivery(finalText)
           && !calls.some(c => getGeneratedFilesFromToolCall(c).some(f => f.format === '3dm'))) {
           return { incomplete: true, content: '本轮没有可核实的 3DM 交付文件。' };
@@ -2417,6 +2418,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const content = workspaceAttachmentNotice(calls, currentUserText, history, normalizeVisibleChatText(groundMediaClaims(finalText)));
           if (content) return { ...delivery, content };
         }
+        // A failed attachment attempt is evidence about that file, not a replacement
+        // for the model's analysis. Do not reuse unfinished streaming text here.
+        if (delivery?.incomplete && delivery.fileNotice && finalText.trim()) {
+          const inspected = inspectGeminiPseudoToolText(finalText, { phase: 'final', userText: currentUserText });
+          const answer = !inspected.detected && normalizeVisibleChatText(groundMediaClaims(inspected.visibleText)).trim();
+          if (answer) return { incomplete: true, answer, content: answer + '\n\n' + delivery.fileNotice };
+        }
         return delivery;
       };
       const isLocalVideoFallback = (call: ChatToolCall) => call.toolName === 'generate_video'
@@ -2431,7 +2439,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       const clarifyingRhino = (answer: string) => !!rhino && !needsReceiptForReply(answer)
         && rhino.isRhinoClarification(rhinoTurn(), answer);
-      const checkFinalContent = (answer: string) => {
+      const checkFinalContent = (answer: string, retainAnswer?: (text: string) => void) => {
         const recorded = [...activeCalls.values()];
         const revisionFailure = revisionIssue(recorded, answer);
         if (revisionFailure) return revisionFailure;
@@ -2451,6 +2459,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           // Only retire the earlier report when every recorded script failure was repaired.
           if (!rhino || localReport.pendingRhinoReview !== true || !rhino.assessDshRhinoFinal(turn).canClaimCompleted
             || !Array.isArray(pending) || !pending.every(id => typeof id === 'string' && rhino.hasVerifiedRhinoScriptRepair(turn, id))) {
+            if (typeof localReport.deliveryAnswer === 'string') retainAnswer?.(localReport.deliveryAnswer);
             return String(localReport.summary);
           }
         }
@@ -2476,6 +2485,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const assessment = rhino?.assessDshRhinoFinal(rhinoTurn());
         if (assessment && !assessment.canClaimCompleted) return assessment.reason;
         const delivery = deliveryFor(recorded, answer, !!assessment?.applies);
+        if (delivery?.answer) retainAnswer?.(delivery.answer);
         return delivery?.incomplete ? delivery.content : videoDeliveryIssue(recorded);
       };
       await validateDesignMemoryMessages(messages);
@@ -4063,7 +4073,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               : assessment?.reviewSummary ?? authoredPluginResponse() ?? groundMediaClaims(summary.trim()));
             const incomplete = Boolean(projectReviewIncomplete || productIssue || videoIssue || delivery?.incomplete
               || (assessment && !assessment.canClaimCompleted) || failure.length);
-            const visibleReport = partialDeliveryText({ id: assistantMessageId, role: 'assistant',
+            const deliveryAnswer = report === delivery?.content ? delivery.answer : undefined;
+            const visibleReport = deliveryAnswer ? report : partialDeliveryText({ id: assistantMessageId, role: 'assistant',
               status: incomplete ? 'error' : 'completed', toolCalls: previous, content: report }).slice(0, 4000);
             call.status = 'completed';
             call.completedAt = Date.now();
@@ -4072,6 +4083,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               && !videoIssue && !delivery?.incomplete && pendingScripts.every(c => c.status === 'error'
                 && (c.toolName === 'rhino_native_run_python' || c.toolName === 'rhino_native_run_csharp'));
             call.resultJson = JSON.stringify({ summary: visibleReport, incomplete,
+              ...(deliveryAnswer && { deliveryAnswer }),
               ...(pendingRhinoReview && { pendingRhinoReview: true }),
               ...(pendingRhinoReview && pendingScripts.length && { pendingRhinoScriptIds: pendingScripts.map(c => c.id) }) });
             await upsertChatToolCall(call);
@@ -4573,7 +4585,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return;
       }
       const savedPlugin = authoredPluginResponse();
-      let incompleteReason = checkFinalContent(result.content);
+      let deliveryAnswer = '';
+      let incompleteReason = checkFinalContent(result.content, text => { deliveryAnswer = text; });
       if (rhino && shouldResumeRhino(result.content)) {
         // A new verified failure, inspection or revision may warrant another
         // request. Never spend a second continuation on the same pending step.
@@ -4629,7 +4642,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const review = [...activeCalls.values()].find(call => call.id === referenceReview?.assessmentCallId);
         boundTurn.reviewedExistingDraft = parseArguments(review?.resultJson || '{}').status === 'needs_improvement';
       }
-      patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,content:incompleteReason || reviewSummary || savedPlugin || normalizeVisibleChatText(groundMediaClaims(result.content))},incompleteReason ? 'error' : 'completed'),true);
+      patchMessage(assistantMessageId, message => {
+        const updated = deliveryAnswer ? upsertChatThinkingStep(message, 'delivery-answer', {
+          type: 'context', title: '已保留模型答复', status: 'completed',
+          detail: deliveryAnswer.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''),
+        }) : message;
+        return finalizeChatMessageState({ ...updated, content: incompleteReason || reviewSummary || savedPlugin
+          || normalizeVisibleChatText(groundMediaClaims(result.content)) }, incompleteReason ? 'error' : 'completed');
+      }, true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
     };
     const runUntilSettled = async () => {

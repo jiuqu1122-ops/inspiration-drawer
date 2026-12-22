@@ -173,6 +173,10 @@ pub(super) struct ToolOutcomeFact {
     pub is_error: bool,
     pub reason: Option<String>,
     pub artifact_refs: Vec<Value>,
+    #[serde(default)]
+    pub partial_delivery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_count: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,6 +184,8 @@ pub(super) struct CompressedCall {
     pub call_id: String,
     pub tool_name: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_count: Option<usize>,
     pub reason: Option<String>,
     pub arguments_sha256: String,
     pub result_sha256: String,
@@ -366,10 +372,14 @@ fn closed_batches(
                 classified = false;
                 continue;
             };
+            // Match the operation to the native call, never just a field in
+            // arbitrary tool output. Failed and uncertain receipts stay errors.
+            let partial = name == "present" && !fact.is_error && fact.partial_delivery;
             archived.push(CompressedCall {
                 call_id: id.into(),
                 tool_name: name.into(),
-                status: if fact.is_error { "failed" } else { "succeeded" }.into(),
+                status: if fact.is_error { "failed" } else if partial { "partial" } else { "succeeded" }.into(),
+                unavailable_count: if partial { fact.unavailable_count } else { None },
                 reason: fact.reason.clone(),
                 arguments_sha256: sha(arguments.as_bytes()),
                 result_sha256: hash_json(result),
@@ -450,17 +460,28 @@ fn archive_prefix(
             end = batches[next].end;
             next += 1;
         }
-        let calls: Vec<_> = batches[first..next].iter().flat_map(|b| b.calls.iter().cloned()).collect();
+        let mut calls: Vec<_> = batches[first..next].iter().flat_map(|b| b.calls.iter().cloned()).collect();
         first = next;
         let span = &messages[start..end];
         let source_hash = hash_messages(span);
-        let outcomes: Vec<_> = calls.iter().map(|call| {
+        let outcomes: Vec<_> = calls.iter_mut().map(|call| {
             let mut item = json!({"callId":call.call_id,"toolName":call.tool_name,"status":call.status});
+            if let Some(count) = call.unavailable_count {
+                item["unavailableCount"] = json!(count);
+            }
             if let Some(reason) = &call.reason {
                 item["reason"] = json!(reason);
             }
             if !call.artifact_refs.is_empty() {
                 item["artifactRefs"] = json!(call.artifact_refs);
+            }
+            if call.tool_name == "present" {
+                // The model needs the delivered references in this run. The
+                // compression journal only needs digests, not local paths.
+                for reference in &mut call.artifact_refs {
+                    *reference = json!({"sha256":hash_json(reference)});
+                }
+                call.reason = None;
             }
             item
         }).collect();
@@ -488,7 +509,8 @@ fn archive_prefix(
         // At most one excerpt per compaction. Never displace a complete recent
         // batch or immediately trigger another compaction just to add a preview.
         if next == batches.len() {
-            if let Some(preview) = large_result_preview(span) {
+            if let Some(preview) = large_result_preview(span)
+                .filter(|p| !calls.iter().any(|c| c.tool_name == "present" && p["callId"] == c.call_id)) {
                 archive["untrustedResultPreview"] = preview;
                 let rich = encode(&archive);
                 let rich_cost = message_tokens(std::slice::from_ref(&rich));
@@ -1075,6 +1097,8 @@ mod tests {
     fn fact(failed: bool) -> ToolOutcomeFact {
         ToolOutcomeFact {
             is_error: failed,
+            partial_delivery: false,
+            unavailable_count: None,
             reason: failed.then(|| "Native receipt: readback failed".into()),
             artifact_refs: vec![
                 json!({"artifactId":"verified-file","path":"saved.3dm","revision":2}),
@@ -1378,6 +1402,63 @@ mod tests {
         assert_eq!(audit.calls[0].result_sha256, hash_json(&before[1]));
         assert_eq!(audit.summary_message_hash, hash_json(&messages[0]));
         assert_eq!(audit.source_messages_hash, hash_messages(&before));
+    }
+
+    #[test]
+    fn compacted_native_present_keeps_partial_count_and_delivered_refs_out_of_the_log() {
+        let output = json!({
+            "source":"dsh-native", "nativeTool":"present", "partial":true,
+            "files":[{"path":"D:/private/kept.zip"}],
+            "unavailableInputs":["D:/private/absent.zip","D:/private/oversize.zip"],
+            "details":"x".repeat(70_000)
+        });
+        let mut messages = batch("deliver", output.clone());
+        messages[0]["tool_calls"][0]["function"]["name"] = json!("present");
+        let fact = super::super::tool_outcome_fact(false, &json!(output.to_string()));
+        let facts = HashMap::from([("deliver".into(), fact)]);
+        let trace = check_or_compact(&mut messages, 0, &[], 9_000, 512, &facts).unwrap();
+        let content = messages[0]["content"].as_str().unwrap();
+        let archive: Value = serde_json::from_str(content.strip_prefix(ARCHIVE_PREFIX).unwrap()).unwrap();
+        let call = &archive["calls"][0];
+        assert_eq!(call["status"], "partial");
+        assert_eq!(call["unavailableCount"], 2);
+        assert_eq!(call["artifactRefs"], json!([{"reference":"D:/private/kept.zip"}]));
+        assert!(!content.contains("absent.zip") && !content.contains("oversize.zip"));
+        let audit = &trace.compressed_batches[0].calls[0];
+        assert_eq!(audit.status, "partial");
+        assert_eq!(audit.unavailable_count, Some(2));
+        assert_eq!(audit.artifact_refs[0]["sha256"], hash_json(&call["artifactRefs"][0]));
+        assert!(!serde_json::to_string(&trace).unwrap().contains("D:/private"));
+    }
+
+    #[test]
+    fn partial_flag_cannot_override_errors_or_reclassify_unrelated_calls() {
+        for (tool, source, failed, partial, expected) in [
+            ("present", "dsh-native", true, true, "failed"),
+            ("present", "dsh-native", false, false, "succeeded"),
+            ("present", "external", false, true, "succeeded"),
+            ("read", "dsh-native", false, true, "succeeded"),
+        ] {
+            let output = json!({
+                "source":source, "nativeTool":"present", "partial":partial,
+                "error":"D:/private/failed.zip unavailable", "unavailableInputs":["missing.zip"],
+                "details":"x".repeat(50_000)
+            });
+            let mut messages = batch("delivery", output.clone());
+            messages[0]["tool_calls"][0]["function"]["name"] = json!(tool);
+            let facts = HashMap::from([("delivery".into(), super::super::tool_outcome_fact(failed, &output))]);
+            let trace = check_or_compact(&mut messages, 0, &[], 9_000, 512, &facts).unwrap();
+            let archive: Value = serde_json::from_str(
+                messages[0]["content"].as_str().unwrap().strip_prefix(ARCHIVE_PREFIX).unwrap(),
+            ).unwrap();
+            let call = &archive["calls"][0];
+            assert_eq!(call["status"], expected);
+            assert!(call.get("unavailableCount").is_none());
+            if failed {
+                assert_eq!(call["reason"], output["error"]);
+                assert!(!serde_json::to_string(&trace).unwrap().contains("D:/private"));
+            }
+        }
     }
 
     #[test]

@@ -395,7 +395,8 @@ export const buildChatContext = async (input: {
   // unabridged results back into scope. Keep their original replay window.
   // Keep room for the last interrupted turn even when an old tool exchange or
   // a long user prompt would otherwise consume the entire history allowance.
-  const workReserve = previousReply && hasInterruptedWork(previousReply) ? 420 : 0;
+  const interrupted = previousReply && hasInterruptedWork(previousReply);
+  const workReserve = interrupted ? previousReply.status === 'error' ? 960 : 420 : 0;
   const archiveTokens = (archivedSearch ? estimateChatTokens(archivedSearch) : 0) + workReserve;
   const historyAllowance = (limit: number) => Math.max(4_000, limit - skillTokens - memoryTokens) - archiveTokens;
   const replayBudget = historyAllowance(budget.recentMessagesBudget);
@@ -489,7 +490,9 @@ export const buildChatContext = async (input: {
   providerMessages.push(...projected);
   const replayed = new Set(projected.filter(row => row.role === 'tool').map(row => row.tool_call_id));
   const work = workArchiveText(priorMessages, conversationId, Math.min(remaining + workReserve, 1_200), replayed);
-  if (work) addData({ role: 'user', content: work }, 'conversation', {
+  // Keep an interrupted task's short evidence ahead of optional history in
+  // both budget passes. It stays droppable if the latest request needs room.
+  if (work) addData({ role: 'user', content: work }, interrupted ? 'task' : 'conversation', {
     id: 'prior-work-receipts', revision: String(input.latestUserMessage.createdAt), kind: 'conversation-log', trust: 'data',
   });
   // Keep the last delivery identifiable even when a summary covers its reply.

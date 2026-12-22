@@ -2,12 +2,40 @@ import {
   getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, isSuccessfulFileResult, parseChatToolResult, receiptName,
   type ChatMessage, type ChatToolCall,
 } from '../model/chatTypes';
-import { deliveredFiles } from './chatDeliveryLedger';
+import { deliveredFiles, presentDeliveryHistory } from './chatDeliveryLedger';
+import { createChatThinkingStepId } from './chatThinkingRuntime';
+import { normalizeVisibleChatText } from './chatVisibleText';
+import { inspectGeminiPseudoToolText } from './geminiPseudoToolText';
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const label = (name: string) => '「' + name.slice(0, 160).replace(/\p{Cc}/gu, ' ').replace(/[\\*<>\x60[\]]/gu, '\\$&') + '」';
 const rhinoExport = (c: ChatToolCall) => c.toolName === 'rhino_headless_export' || c.toolName === 'rhino_live_document_export';
+
+// Old clients replaced a final answer with a partial file report. Only the
+// exact terminal exchange can pair those two texts. The recovered prose is
+// for display and quoted history only, never another receipt or a retry.
+export function historicalDeliveryAnswer(message: ChatMessage) {
+  if (message.role !== 'assistant' || message.status !== 'error' || !message.content.includes('未交付：')
+    || !message.content.includes('已完成结果保留') || message.thinkingSteps?.some(step =>
+      step.id === createChatThinkingStepId(message.id, 'delivery-answer')
+      || step.id === createChatThinkingStepId(message.id, 'interruption'))) return;
+  const calls = message.toolCalls;
+  const final = calls[calls.length - 1];
+  if (final?.toolName !== 'finish_task' || final.status !== 'completed'
+    || calls.some(call => call.messageId !== message.id || rhinoExport(call)
+      || ['rhino_assess_reference_view', 'rhino_reference_fidelity_assessment'].includes(call.toolName))) return;
+  const report = parseChatToolResult(final.resultJson);
+  if (!record(report) || Object.keys(report).length !== 2 || report.incomplete !== true || report.summary !== message.content) return;
+  const args = parseChatToolResult(final.argumentsJson);
+  if (!record(args) || Object.keys(args).length !== 1 || typeof args.summary !== 'string' || args.summary.length > 4000) return;
+  const answer = normalizeVisibleChatText(args.summary);
+  if (!answer || message.content.includes(answer) || inspectGeminiPseudoToolText(answer, { phase: 'final' }).detected
+    || /call:default_api:|<\/?(?:tool_call|function_call|invoke)\b|["'](?:tool_calls?|function_call)["']\s*:|[\u202a-\u202e\u2066-\u2069]/iu.test(answer)
+    || /\\|(?<!https?:)\/\/|(?:^|[^\w/])\/(?![/\s])|\.\.\/|(?:file|sandbox|data):|\.env\b|\.ssh\b|\.aws\b|\.git\/|\.(?:pem|pfx|key)\b/iu.test(answer)
+    || /bearer|authorization|cookie|password|passwd|token|secret|api[ _-]?key|credential|密码|密钥|令牌|凭证|口令|[\w-]{28,}/iu.test(answer)) return;
+  if (presentDeliveryHistory(calls).delivered.length) return answer;
+}
 
 // The model can finish well before a native save. Do not persist transient
 // progress or replace the terminal status used by recovery and cancellation.
@@ -119,8 +147,10 @@ function inventory(calls: ChatToolCall[], result: Record<string, unknown>, read:
 
 /** Use the same per-message ledger as the cards. This is display text only,
  * never evidence that a task succeeded or that a failed write can be retried. */
-export function partialDeliveryText(message: Pick<ChatMessage, 'id' | 'role' | 'status' | 'toolCalls' | 'content'>, content = message.content) {
+export function partialDeliveryText(message: Pick<ChatMessage, 'id' | 'role' | 'status' | 'toolCalls' | 'content' | 'thinkingSteps'>, content = message.content) {
   if (message.role !== 'assistant' || (message.status !== 'error' && message.status !== 'cancelled')) return content;
+  if (message.thinkingSteps?.some(step => step.id === createChatThinkingStepId(message.id, 'delivery-answer')
+    && step.type === 'context' && step.status === 'completed')) return content;
   return deliveryReport(message, content);
 }
 

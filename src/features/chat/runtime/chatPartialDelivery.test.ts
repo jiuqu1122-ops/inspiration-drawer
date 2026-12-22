@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { ChatMessage, ChatToolCall } from '../model/chatTypes';
-import { partialDeliveryText, withDeliveryProgress } from './chatPartialDelivery';
+import { historicalDeliveryAnswer, partialDeliveryText, withDeliveryProgress } from './chatPartialDelivery';
+import { upsertChatThinkingStep } from './chatThinkingRuntime';
 
 const output = (id: string, toolName: string, result: object): ChatToolCall => ({
   id, toolName, messageId: 'reply', status: 'completed', createdAt: 1, argumentsJson: '{}', resultJson: JSON.stringify(result),
@@ -11,6 +12,43 @@ const answer = (toolCalls: ChatToolCall[], content = '渲染超时。'): ChatMes
 const model = { name: '外壳.3dm', path: 'C:/fixture/design.3dm', format: '3dm' };
 const draft = (readback: object) => output('archive', 'rhino_headless_export',
   { draft: true, readback, files: [model], target: { documentId: 6 } });
+
+it('pairs only the old terminal partial report with its original answer and a confirmed native file', () => {
+  const content = '已保留附件「part.pdf」。\n\n未交付：all.pdf。已完成结果保留；没有自动重新发起付费任务。';
+  const summary = '已整理数据，建议进一步检验。';
+  const present = output('file', 'present', { source: 'dsh-native', nativeTool: 'present',
+    files: [{ name: 'part.pdf', path: 'output/part.pdf', sourcePath: 'work/part.pdf' }] });
+  const finish = { ...output('end', 'finish_task', { incomplete: true, summary: content }),
+    argumentsJson: JSON.stringify({ summary }) };
+  const message = answer([present, finish], content);
+  const original = JSON.stringify(message);
+  expect(historicalDeliveryAnswer(message)).toBe(summary);
+  expect(JSON.stringify(message)).toBe(original);
+  const changed = (patch: Partial<ChatToolCall>) => answer([present, { ...finish, ...patch }], content);
+  for (const invalid of [
+    { ...message, role: 'user' as const }, { ...message, status: 'completed' as const },
+    { ...message, status: 'cancelled' as const }, { ...message, content: content + '。' },
+    answer([finish], content), answer([finish, present], content),
+    answer([{ ...present, messageId: 'other' }, finish], content),
+    answer([{ ...present, status: 'error' }, finish], content),
+    answer([{ ...present, resultJson: '{"files":[{"path":"part.pdf"}]}' }, finish], content),
+    answer([present, draft({ verified: true }), finish], content),
+    changed({ toolName: 'write' }), changed({ messageId: 'other' }), changed({ status: 'error' }),
+    changed({ resultJson: JSON.stringify({ summary: content, incomplete: false }) }),
+    changed({ resultJson: JSON.stringify({ summary: content, incomplete: true, pendingRhinoReview: true }) }),
+    changed({ argumentsJson: JSON.stringify({ summary, command: 'other' }) }),
+    upsertChatThinkingStep(message, 'delivery-answer', { type: 'context', status: 'completed', title: '已保留答复', detail: '新答复' }),
+    upsertChatThinkingStep(message, 'interruption', { type: 'context', status: 'completed', title: '其他错误' }),
+  ]) expect(historicalDeliveryAnswer(invalid)).toBeUndefined();
+  for (const text of ['', ' \u200b', '文'.repeat(4001), 'call:default_api:web_search {"query":"test"}',
+    '<tool_call>write', '请看 C:\\private\\app', '请看 /Users/alice/notes', '查看 .env', 'api_key=HIDDEN', '密钥 HIDDEN']) {
+    expect(historicalDeliveryAnswer(changed({ argumentsJson: JSON.stringify({ summary: text }) }))).toBeUndefined();
+  }
+  for (const text of ['已完成结果保留', '未交付：all.pdf']) {
+    const end = { ...finish, resultJson: JSON.stringify({ summary: text, incomplete: true }) };
+    expect(historicalDeliveryAnswer(answer([present, end], text))).toBeUndefined();
+  }
+});
 
 it('shows the actual export phase without overwriting stored results or another active session', () => {
   const message = answer([], '之前的验收提示');

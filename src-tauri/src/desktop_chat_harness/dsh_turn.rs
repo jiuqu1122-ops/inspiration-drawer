@@ -1603,8 +1603,8 @@ enum ToolBatch {
     Finish(String),
 }
 
-// Result fields are untrusted data. Only the separately admitted receipt flag
-// determines status; paths remain references and never become verification proof.
+// Result fields cannot override the separately admitted error flag. An
+// otherwise successful native presentation can still have missing inputs.
 fn tool_outcome_fact(is_error: bool, output: &Value) -> context::ToolOutcomeFact {
     fn bounded(text: &str, limit: usize) -> String {
         text.chars().take(limit).collect()
@@ -1628,7 +1628,12 @@ fn tool_outcome_fact(is_error: bool, output: &Value) -> context::ToolOutcomeFact
         }
         if artifact_refs.len() == 16 { break; }
     }
-    context::ToolOutcomeFact { is_error, reason, artifact_refs }
+    let partial_delivery = !is_error && data["source"] == "dsh-native"
+        && data["nativeTool"] == "present" && data["partial"] == true;
+    let unavailable_count = data["unavailableInputs"].as_array()
+        .filter(|items| partial_delivery && !items.is_empty() && items.iter().all(Value::is_string))
+        .map(Vec::len);
+    context::ToolOutcomeFact { is_error, reason, artifact_refs, partial_delivery, unavailable_count }
 }
 
 fn resource_scope(turn: &Turn<'_>) -> Result<Option<(PathBuf, String)>, String> {

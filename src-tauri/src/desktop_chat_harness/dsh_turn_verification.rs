@@ -16,6 +16,7 @@ use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tokio::io::AsyncWriteExt;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_STREAMED_BYTES: u64 = 512 * 1024 * 1024;
 
 // The SDK echoes the relative argument in a local_project write receipt. Pin the
 // host-selected root at dispatch so a later project/permission change cannot
@@ -739,21 +740,49 @@ fn gltf_valid(bytes: &[u8], format: &str) -> Option<bool> {
     Some(true)
 }
 
-fn file_evidence(reference: &str, file: &mut File, format: &str, kind: &str) -> Result<Value, String> {
-    let info = file.metadata().map_err(|_| "无法读取产物状态")?;
-    if kind != "image" && media_format(format) && info.is_file() && info.len() <= 512*1024*1024 {
-        file.seek(SeekFrom::Start(0)).map_err(|_| "无法读取媒体")?;
-        let mut hash=Sha256::new(); let mut count=0u64; let mut buffer=[0u8;65536];
-        loop { let size=file.read(&mut buffer).map_err(|_|"媒体验收读取失败")?; if size==0 {break;}
-            count+=size as u64; if count>512*1024*1024 {return Err("媒体超过验收容量".into());} hash.update(&buffer[..size]); }
-        if count!=info.len() {return Err("媒体在验收中发生变化".into());}
-        return Ok(json!({"reference":reference,"observedRevision":hex::encode(hash.finalize()),"exists":true,"readable":true,"format":format}));
+fn stream_artifact(kind: &str, format: &str, size: u64) -> Result<bool, String> {
+    // Archives only need a nonempty, readable file and a revision. Do not
+    // inflate members or treat a ZIP-based Office document as an archive.
+    let archive = kind == "file" && matches!(format, "zip" | "7z" | "rar" | "tar" | "tgz" | "gz");
+    if archive && size == 0 {
+        return Err("归档文件为空".into());
     }
-    if !info.is_file() || info.len() > MAX_BYTES {
+    let stream = archive || (kind != "image" && media_format(format));
+    let limit = if stream { MAX_STREAMED_BYTES } else { MAX_BYTES };
+    if size > limit {
         return Err("产物超过本次只读验收容量".into());
     }
-    let mut bytes = Vec::new();
+    Ok(stream)
+}
+
+fn file_evidence(reference: &str, file: &mut File, format: &str, kind: &str) -> Result<Value, String> {
+    let info = file.metadata().map_err(|_| "无法读取产物状态")?;
+    if !info.is_file() {
+        return Err("产物不是常规文件".into());
+    }
+    let stream = stream_artifact(kind, format, info.len())?;
     file.seek(SeekFrom::Start(0)).map_err(|_| "无法读取产物")?;
+    if stream {
+        let mut hash = Sha256::new();
+        let mut count = 0u64;
+        let mut buffer = [0u8; 65_536];
+        loop {
+            let size = file.read(&mut buffer).map_err(|_| "产物读取未完成")?;
+            if size == 0 {
+                break;
+            }
+            count += size as u64;
+            if count > info.len() {
+                return Err("产物在验收中发生变化".into());
+            }
+            hash.update(&buffer[..size]);
+        }
+        if count != info.len() {
+            return Err("产物在验收中发生变化".into());
+        }
+        return Ok(json!({"reference":reference,"observedRevision":hex::encode(hash.finalize()),"exists":true,"readable":true,"format":format}));
+    }
+    let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "产物读取未完成")?;
@@ -1198,6 +1227,42 @@ mod tests {
         assert!(artifact_format(Path::new("output.json"), Some("txt")).is_err());
         assert!(artifact_format(Path::new("output"), Some("pdf")).is_err());
     }
+    #[test]
+    fn archive_delivery_streams_through_512_mib_without_raising_decoder_limits() {
+        let limit = 512 * 1024 * 1024;
+        for name in ["A.ZIP", "A.7Z", "A.rar", "A.tar", "A.TgZ", "A.tar.gz"] {
+            let format = artifact_format(Path::new(name), None).unwrap();
+            assert!(stream_artifact("file", &format, MAX_BYTES + 1).unwrap());
+            assert!(stream_artifact("file", &format, limit).unwrap());
+            assert!(stream_artifact("file", &format, limit + 1).is_err());
+            assert!(stream_artifact("file", &format, 0).is_err());
+            assert!(stream_artifact("image", &format, MAX_BYTES + 1).is_err());
+        }
+        for format in ["xlsx", "pptx", "docx", "pdf", "png", "json", "bin"] {
+            assert!(!stream_artifact("file", format, MAX_BYTES).unwrap());
+            assert!(stream_artifact("file", format, MAX_BYTES + 1).is_err());
+        }
+        assert!(stream_artifact("video", "mp4", limit).unwrap());
+        assert!(stream_artifact("video", "mp4", limit + 1).is_err());
+    }
+
+    #[test]
+    fn archive_evidence_hashes_all_chunks_without_claiming_member_validation() {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        archive.start_file("example.bin", options).unwrap();
+        archive.write_all(&vec![7; 150_000]).unwrap();
+        let bytes = archive.finish().unwrap().into_inner();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let actual = file_evidence("example.zip", &mut file, "zip", "file").unwrap();
+        assert_eq!(actual["observedRevision"], hex::encode(Sha256::digest(&bytes)));
+        assert_eq!(actual["readable"], true);
+        assert!(actual.get("parsed").is_none());
+    }
+
     #[test]
     fn parser_rejects_malformed_artifacts_and_hashes_actual_bytes() {
         assert!(!xml_valid(b"<root><unclosed>"));

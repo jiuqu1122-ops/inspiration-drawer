@@ -998,6 +998,50 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('present')).toHaveLength(2);
   });
 
+  it.each(['reply', 'finish_task'])('preserves %s analysis and its receipt warning when a smaller attachment follows a refused archive', async end => {
+    nativePermission = 'full'; workspacePath = directory;
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const request = args?.request as { name?: string; args?: { files?: { path: string }[] } } | undefined;
+      if (cmd === 'desktop_harness_capability' && request?.name === 'present' && request.args?.files?.[0]?.path === 'full.zip') {
+        throw new Error('文件容量超过单文件上限。');
+      }
+      return previous(cmd, args);
+    });
+    await renderRuntime('chat');
+    const turn = await start('核对数据，给我总结和报告。');
+    await toolReply(turn.t, 1, call('first', 'present', { files: [{ path: 'full.zip' }] }), true);
+    await toolReply(turn.t, 2, call('write-report', 'write', txt('report.txt', '结果为 1.28')));
+    await toolReply(turn.t, 3, call('present-report', 'present', { files: [{ path: 'report.txt' }] }));
+    const summary = '复核结果为 1.28。' + (end === 'finish_task' ? '测量记录。'.repeat(790) : '') + '详细数据见附件。';
+    if (end === 'finish_task') {
+      const result = await toolReply(turn.t, 4, call('finish', end, { summary })) as { summary: string };
+      await act(async () => {
+        turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 4, summary: result.summary });
+        turn.t.native.resolve({ requestId: providerId(turn.t, 4), content: result.summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+        await turn.done;
+      });
+    } else {
+      await act(async () => { finish(turn.t, 4, summary); await turn.done; });
+    }
+    const message = persisted(turn.t.conversationId)[0];
+    expect(message.content).toContain(summary);
+    expect(message.content.match(/附件核对/g)).toHaveLength(1);
+    expect(message.content).toContain('未确认交付：「full.zip」');
+    expect(message.status).toBe('error');
+    expect(message.thinkingSteps).toContainEqual(expect.objectContaining({ id: message.id + ':thinking:delivery-answer', detail: summary }));
+    expect(message.toolCalls.flatMap(getGeneratedFilesFromToolCall).map(file => file.name)).toEqual(['report.txt']);
+    expect(nativeCalls('present')).toHaveLength(2);
+    expect(nativeCalls('write')).toHaveLength(1);
+    expect(turns).toHaveLength(1);
+    const follow = await start('给我总结一下。');
+    const context = JSON.stringify(follow.t.request.messages);
+    expect(context).toContain('详细数据见附件。');
+    expect(context).toContain('report.txt');
+    expect(context).toContain('full.zip');
+    await act(async () => { finish(follow.t, 1, '已概括。'); await follow.done; });
+  });
+
   it('requests just one same-turn correction for a rejected present before finish without replaying the build', async () => {
     nativePermission = 'full'; workspacePath = directory;
     await renderRuntime('chat');
