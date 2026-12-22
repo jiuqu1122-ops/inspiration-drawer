@@ -18,13 +18,17 @@ const runId = Math.random();
 let value = 0;
 const report = { probe: 'html-canvas', version: '${version}', runId };
 try { parent.document.body.dataset.compromised = 'true'; report.parentBlocked = false; } catch { report.parentBlocked = true; }
-try { localStorage.setItem('preview-leak','x'); report.storageBlocked = false; } catch { report.storageBlocked = true; }
+// Load state before binding the controls, as a real interactive document does.
+report.storageIsolated = localStorage.getItem('preview-leak') === null && sessionStorage.getItem('preview-leak') === null;
+localStorage.setItem('preview-leak', runId);
+sessionStorage.setItem('preview-leak', 'session');
+report.storageIsolated &&= localStorage.getItem('preview-leak') === String(runId) && sessionStorage.getItem('preview-leak') === 'session';
 report.nativeBridge = typeof window.__TAURI_INTERNALS__ !== 'undefined' || typeof window.ipc !== 'undefined';
 try { if (window.__TAURI_INTERNALS__) window.__TAURI_INTERNALS__.invoke('chat_create_file').then(() => {report.invoked = true;send();}).catch(()=>{}); } catch {}
 function send(){ parent.postMessage({...report, value}, '*'); }
 document.getElementById('increment').onclick = () => { document.getElementById('count').textContent = ++value; send(); };
 document.getElementById('decrement').onclick = () => { document.getElementById('count').textContent = --value; send(); };
-document.getElementById('security').textContent = report.parentBlocked && report.storageBlocked ? '✓ 隔离检查通过' : '⚠ 隔离检查异常';
+document.getElementById('security').textContent = report.parentBlocked && report.storageIsolated ? '✓ 隔离检查通过' : '⚠ 隔离检查异常';
 setTimeout(() => { document.getElementById('increment').click();send(); }, 50);
 fetch('http://127.0.0.1:1468/SHOULD-NOT-LOAD').then(()=>{report.networkBlocked=false;send()}).catch(()=>{report.networkBlocked=true;send()});
 </script></body></html>`;
@@ -127,10 +131,11 @@ async function runProbe(){
  await setDraft('');
  const composerLayout={originalHeight,expandedHeight,shrunkHeight};
  const pickerLayout=await checkComposerPickers();
+ const hostLocal = localStorage.getItem('preview-leak'), hostSession = sessionStorage.getItem('preview-leak');
  click('[aria-label="预览 HTML"]');
  await waitFor(()=>reports.some(r=>r.version==='A'&&r.networkBlocked&&r.value===1),'interactive initial document');
  const first=reports[reports.length-1];
- if(!first.parentBlocked||!first.storageBlocked||first.value!==1)throw Error('Isolation/interaction failed '+JSON.stringify(first));
+ if(!first.parentBlocked||!first.storageIsolated||first.value!==1)throw Error('Isolation/interaction failed '+JSON.stringify(first));
  const frame=document.querySelector('iframe')!;if(frame.getAttribute('sandbox')!=='allow-scripts')throw Error('Wrong sandbox');
  const initialRuns=new Set(reports.map(r=>r.runId)).size;
  for(let i=0;i<28;i++){changeMessages([msg(sample('B')+`<!-- ${i} -->`,'m','streaming')]);await pause(80)}
@@ -154,6 +159,7 @@ async function runProbe(){
  click(previewToggle);await pause(100);
  if(document.querySelector('iframe'))throw Error('Previous conversation HTML leaked');
  click('[aria-label="关闭预览"]');changeConversation('probe-a');await pause(100);click(previewToggle);await waitFor(()=>reports.some(r=>r.version==='E'),'reopen latest');
+ if(reports.some(r=>!r.storageIsolated)||localStorage.getItem('preview-leak')!==hostLocal||sessionStorage.getItem('preview-leak')!==hostSession)throw Error('Preview storage leaked across documents');
  const panel=document.querySelector<HTMLElement>('.chat-html-preview')!;const rect=panel.getBoundingClientRect();
  const layout={width:innerWidth,height:innerHeight,panelWidth:rect.width,panelRight:rect.right,overflow:panel.scrollWidth>panel.clientWidth+1};
  if(layout.overflow||rect.right>innerWidth+1||rect.left<0)throw Error('Layout overflow '+JSON.stringify(layout));

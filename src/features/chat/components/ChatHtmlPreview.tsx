@@ -182,7 +182,7 @@ export function ChatHtmlPreview({ artifacts, selectedId, followLatest, conversat
       {artifact?.prototype && <div className="chat-html-preview__prototype-info">{artifact.prototype.screens.length} 个页面 · {artifact.prototype.interactions.length} 个交互 · 预览交互保留 · 导出可编辑图层<span>{SKETCH_EXPORT_NOTICE}<br />{SKETCH_EXPORT_LIMITATIONS}</span></div>}
       {captureNotice && <div className="chat-html-preview__prototype-info" role="status">{captureNotice}</div>}
       {error && <div className="chat-html-preview__error" role="alert">{error}</div>}
-      <footer className="chat-html-preview__footer"><span>{key && !native?.source ? 'HTML 预览' : artifact?.streaming ? '生成中 · 每秒更新' : !live ? '自动刷新已暂停' : '可直接点击页面进行交互'}</span><span title="预览脚本与应用隔离，不能访问本地文件、MCP 或联网 API。外部资源可能无法显示。">隔离预览 · 仅内联资源</span></footer>
+      <footer className="chat-html-preview__footer"><span>{key && !native?.source ? 'HTML 预览' : artifact?.streaming ? '生成中 · 每秒更新' : !live ? '自动刷新已暂停' : '可直接点击页面进行交互'}</span><span title="预览数据仅临时保存，刷新或关闭后清空。预览脚本与应用隔离，不能访问本地文件、MCP 或联网 API。外部资源可能无法显示。">隔离预览 · 仅内联资源</span></footer>
     </section>
   );
   return docked ? panel : createPortal(panel, document.body);
