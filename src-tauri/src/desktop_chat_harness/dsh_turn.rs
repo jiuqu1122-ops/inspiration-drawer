@@ -1607,15 +1607,32 @@ impl Drop for CancelResourceWaits {
     fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
 }
 
+// Only native admission failures before grant_product_tool prove zero dispatch.
+// Keep lock paths, owner identities and raw journal errors out of model history.
+fn resource_denial(error: Option<&str>) -> Value {
+    let (code, detail) = match error {
+        Some(e) if e.starts_with("RESOURCE_LOCK_TIMEOUT:") =>
+            ("RESOURCE_LOCK_TIMEOUT", "资源仍被占用，等待获取资源锁超时。"),
+        Some(e) if e.starts_with("RESOURCE_OUTCOME_UNKNOWN:") =>
+            ("RESOURCE_OUTCOME_UNKNOWN", "同一资源有先前操作尚未确认，不能重放该操作。"),
+        Some(_) => ("RESOURCE_LOCK_INVALID", "无法验证资源锁或登记执行记录。"),
+        None => ("RESOURCE_BATCH_SKIPPED", "本批前序调用未取得资源，后续调用已跳过。"),
+    };
+    json!({"notDispatched":true,"reason":"resource_blocked","code":code,
+        "error": format!("{detail}本次调用没有派发。请根据已有结果调整方案，不要直接重复本批操作。")})
+}
+
 async fn skip_product_tool<W: AsyncWrite + Unpin>(turn: &mut Turn<'_>, round: u32,
-    call: &crate::agent::OpenAiToolCallResult, reason: &str, typed_outcome: bool, input: &mut W,
-    emit: &mut impl FnMut(Value) -> Result<(), String>) -> Result<String, String> {
-    let output = json!({"notDispatched":true,"reason":reason});
+    call: &crate::agent::OpenAiToolCallResult, output: Value, typed_outcome: bool, input: &mut W,
+    emit: &mut impl FnMut(Value) -> Result<(), String>,
+    facts: &mut HashMap<String, context::ToolOutcomeFact>) -> Result<String, String> {
+    let reason = &output["reason"];
     emit(json!({"type":"tool_skipped","requestId":turn.id,"round":round,"callId":call.id,"name":call.name,"arguments":call.arguments,"reason":reason}))?;
     let mut frame = json!({"type":"tool_result","requestId":turn.id,"round":round,"callId":call.id,"output":output,"isError":true});
     if typed_outcome { frame["outcome"] = json!("not_dispatched"); }
     write_frame(input, &mut turn.cancel, frame).await?;
-    Ok(output.to_string())
+    facts.insert(call.id.clone(), tool_outcome_fact(true, &output));
+    Ok(json!({"isError":true,"output":output}).to_string())
 }
 
 async fn collect_tools<W, P, Fut>(
@@ -1663,6 +1680,10 @@ where
     let mut locks = futures_util::stream::FuturesUnordered::<Pin<Box<dyn Future<Output = LockResult> + Send>>>::new();
     let mut guards = HashMap::<String, resources::ResourceGuard>::new();
     let mut unknown = false;
+    // A known denial skips only the rest of THIS batch. A new model decision
+    // must go through normal admission again, including any prior quarantine.
+    let mut admission_blocked = false;
+    let prior_unknown = || json!({"notDispatched":true,"reason":"prior_unknown"});
     while outputs.len() < result.tool_calls.len() {
         let budget = if issued.len() > outputs.len() {
             TOOL_TIMEOUT
@@ -1720,8 +1741,10 @@ where
                 if !issued.insert(call.id.clone()) {
                     return Err(BAD_FRAME.into());
                 }
-                if unknown && resources::policy(&call.name) != resources::ResourceMode::Shared {
-                    let content = skip_product_tool(turn, round, call, "prior_unknown", true, input, emit).await?;
+                let uncertain_peer = unknown && resources::policy(&call.name) != resources::ResourceMode::Shared;
+                if uncertain_peer || admission_blocked {
+                    let denial = if uncertain_peer { prior_unknown() } else { resource_denial(None) };
+                    let content = skip_product_tool(turn, round, call, denial, true, input, emit, &mut facts).await?;
                     outputs.insert(call.id.clone(), (content, Vec::new()));
                     continue;
                 }
@@ -1736,7 +1759,9 @@ where
                     let owner = resources::ResourceOwner { account_id: account.clone(), conversation_id: turn.session.clone(), run_id: turn.id.clone(), call_id: call.id.clone() };
                     let name = call.name.clone(); let arguments = call.arguments.clone(); let cancel = cancellation.0.clone(); let id = call.id.clone();
                     locks.push(Box::pin(async move {
-                        let guard = resources::acquire(root, owner, name, arguments, TOOL_TIMEOUT, cancel, independent_turn).await;
+                        // Leave room for the journal check and a typed denial before the outer tool deadline.
+                        let lock_budget = TOOL_TIMEOUT.saturating_sub(Duration::from_secs(10));
+                        let guard = resources::acquire(root, owner, name, arguments, lock_budget, cancel, independent_turn).await;
                         (id, guard)
                     }));
                 } else { grant_product_tool(turn, round, call, emit, false)?; }
@@ -1744,29 +1769,35 @@ where
             Event::Acquired(acquired) => {
                 let (id, acquired) = acquired;
                 let call = calls.get(id.as_str()).ok_or(BAD_FRAME)?;
-                let mut guard = match acquired {
+                let uncertain_peer = unknown && resources::policy(&call.name) != resources::ResourceMode::Shared;
+                if uncertain_peer || admission_blocked {
+                    let denial = if uncertain_peer { prior_unknown() } else { resource_denial(None) };
+                    let content = skip_product_tool(turn, round, call, denial, true, input, emit, &mut facts).await?;
+                    outputs.insert(id, (content, Vec::new()));
+                    continue;
+                }
+                let guard = match acquired.and_then(|mut guard| {
+                    guard.mark_dispatched()?;
+                    Ok(guard)
+                }) {
                     Ok(guard) => guard,
-                    Err(_) => {
-                        unknown = true;
-                        let content = skip_product_tool(turn, round, call, "resource_blocked", true, input, emit).await?;
+                    Err(error) => {
+                        if error.starts_with("RESOURCE_LOCK_CANCELLED:") { return Err(STOPPED.into()); }
+                        admission_blocked = true;
+                        let denial = resource_denial(Some(&error));
+                        let content = skip_product_tool(turn, round, call, denial, true, input, emit, &mut facts).await?;
                         outputs.insert(id, (content, Vec::new()));
                         continue;
                     }
                 };
-                if unknown && guard.mode() != resources::ResourceMode::Shared {
-                    let content = skip_product_tool(turn, round, call, "prior_unknown", true, input, emit).await?;
-                    outputs.insert(id, (content, Vec::new()));
-                    continue;
-                }
                 let parallel = guard.mode() == resources::ResourceMode::Shared;
-                guard.mark_dispatched()?;
                 if guards.insert(id, guard).is_some() { return Err(BAD_FRAME.into()); }
                 grant_product_tool(turn, round, call, emit, parallel)?;
             }
             Event::Worker(WorkerFrame::ToolNotDispatched { call_id, name, arguments, reason, .. }) => {
                 let call = calls.get(call_id.as_str()).filter(|call| call.name == name && call.arguments == arguments).ok_or(BAD_FRAME)?;
                 if !unknown || reason != "prior_unknown" || !issued.insert(call_id.clone()) { return Err(BAD_FRAME.into()); }
-                let content = skip_product_tool(turn, round, call, "prior_unknown", false, input, emit).await?;
+                let content = skip_product_tool(turn, round, call, prior_unknown(), false, input, emit, &mut facts).await?;
                 outputs.insert(call_id, (content, Vec::new()));
             }
             Event::Reply(mut reply) => {

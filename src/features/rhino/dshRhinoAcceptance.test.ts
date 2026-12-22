@@ -100,7 +100,7 @@ describe('strictly local Rhino script corrections', () => {
       expect(final([invalid, other]).reason).toContain('invalid API');
     }
   });
-  it('offers a final changed script only after two distinct local rejections, then requires a verified write', () => {
+  it('keeps offering changed scripts after independent local rejections and requires a verified write', () => {
     const pair = [rejected('oldApi()'), rejected('otherApi()')];
     const checked = call('rhino_native_get_context', {}, 'completed', native);
     expect(guard([checked, ...pair], changed()).allow).toBe(true);
@@ -108,8 +108,11 @@ describe('strictly local Rhino script corrections', () => {
     expect(final(pair).canClaimCompleted).toBe(false);
     expect(final([...pair, written()]).canClaimCompleted).toBe(true);
     const third = rejected('thirdApi()');
-    expect(guard([...pair, third], changed()).allow).toBe(false);
-    expect(getDshRhinoReceiptAdvice(turn([...pair, third]), third)?.nextTools).toEqual([]);
+    const many = [...pair, third, ...Array.from({length: 6}, (_, i) => rejected('probe(' + i + ')'))];
+    expect(guard(many, changed()).allow).toBe(true);
+    expect(guard(many, call(python, {script: 'probe(2)'})).allow).toBe(false);
+    expect(getDshRhinoReceiptAdvice(turn(many), many[many.length - 1])?.nextTools).toEqual([python]);
+    expect(final(many).canClaimCompleted).toBe(false);
   });
   it('does not treat optional arguments, whitespace, comments or replaying the first script as changes', () => {
     const first = rejected('oldApi()'), second = rejected('otherApi()');
@@ -117,7 +120,7 @@ describe('strictly local Rhino script corrections', () => {
     expect(guard([first], same).allow).toBe(false);
     expect(guard([first, second], same).allow).toBe(false);
     expect(guard([first, second], call(python, { script: 'otherApi()', timeout: 50 })).allow).toBe(false);
-    expect(guard([first, rejected('oldApi( )')], changed()).allow).toBe(false);
+    expect(guard([first, rejected('oldApi( )')], changed()).allow).toBe(true);
     expect(guard([first, second], call(python, { script: '# no code' })).allow).toBe(false);
   });
   it.each([
@@ -126,14 +129,14 @@ describe('strictly local Rhino script corrections', () => {
     { scriptExecuted: true }, { scriptExecuted: undefined }, { outcomeUnknown: true }, { cancelled: true },
     { error: 'RHINO_NATIVE_OUTCOME_UNCONFIRMED: timeout' }, { geometryVerification: { writeFailed: true } },
     { partialWriteEvidence: {} }, { correctionTool: read }, { reusedCompletedReceipt: true },
-  ])('keeps the existing ceiling when either receipt is not purely local: %j', override => {
+  ])('does not infer non-dispatch from an inconsistent receipt: %j', override => {
     expect(guard([rejected('oldApi()', override), rejected('otherApi()')], changed()).allow).toBe(false);
     expect(guard([rejected('oldApi()'), rejected('otherApi()', override)], changed()).allow).toBe(false);
   });
-  it('does not extend a chain separated by another call, or following an actual write', () => {
+  it('allows changes after inspection or work on another part', () => {
     const first = rejected('oldApi()'), second = rejected('otherApi()');
-    expect(guard([first, call('rhino_native_get_context', {}, 'completed', native), second], changed()).allow).toBe(false);
-    expect(guard([written(), first, second], call(python, { script: 'buildOtherPart()' })).allow).toBe(false);
+    expect(guard([first, call('rhino_native_get_context', {}, 'completed', native), second], changed()).allow).toBe(true);
+    expect(guard([written(), first, second], call(python, { script: 'buildOtherPart()' })).allow).toBe(true);
   });
 });
 
@@ -469,6 +472,27 @@ describe('official MCP reference review', () => {
   const image = (props: object = {}, view = 'perspective') => call(viewport, { view }, 'completed',
     { ...native, officialMcp: true, officialTarget: target, viewportImageCount: 1, ...props });
   const modeling = { ...options('draft'), hasReferenceImage: false, fullAccess: true, userText: '调用犀牛9帮我建模一个充电宝，要有设计感一点' };
+  it.each([5, 37])('lets the model adapt after repeated verified errors with %i live objects', count => {
+    const live = { ...target, owned: false }, flags = { ...modeling, ...options('live'), hasReferenceImage: false };
+    const unchanged = { ...geometryVerification, status: 'no_geometry_change', writeFailed: true, documentWriteWasDispatched: true,
+      documentChanged: false, beforeObjectCount: count, afterObjectCount: count, addedCount: 0, changedCount: 0,
+      deletedCount: 0, unchangedCount: count, unchangedLiveTarget: live };
+    const failures = Array.from({length: 7}, (_, i) => call(python, { script: 'inspect' + i + '()' }, 'error',
+      { error: 'AttributeError: missing property', geometryVerification: unchanged }));
+    expect(guard(failures, edit(), flags).allow).toBe(true);
+    expect(guard(failures, call(python, {script:'inspect1()'}), flags).allow).toBe(false);
+    expect(guard(failures, edit(), { ...flags, officialDocumentId: 42 }).allow).toBe(false);
+    const changed = call(python, { script: 'add_detail()' }, 'completed', {
+      ...native, officialMcp: true, officialTarget: live,
+      geometryVerification: { ...geometryVerification, beforeObjectCount: count, afterObjectCount: count + 1, unchangedCount: count },
+    });
+    const checked = call('rhino_native_get_context', {}, 'completed', { ...native, officialMcp: true, officialTarget: live,
+      content: JSON.stringify({payload: {document: {objectCount: count + 1}}}) });
+    expect(hasVerifiedRhinoScriptRepair(turn([...failures, changed], flags), failures[0].id)).toBe(false);
+    expect(hasVerifiedRhinoScriptRepair(turn([...failures, changed, checked], flags), failures[0].id)).toBe(true);
+    const noProof = call(python, { script: 'inspect()' }, 'error', { error: 'AttributeError: missing property' });
+    expect(guard([noProof, checked], edit(), flags).allow).toBe(false);
+  });
   describe('resuming an owned draft after a missing API member', () => {
     const scope = { ...modeling, userText: '继续修改本对话的模型，保留已有零件。', resumedRevisionId: 'original' };
     const list = 'rhino_native_list_objects', context = 'rhino_native_get_context';
@@ -489,7 +513,7 @@ describe('official MCP reference review', () => {
     it('uses a complete list, then requires a fresh bound count after a filtered post-edit read', () => {
       const first = failed(), before = [first, page()];
       expect(guard(before, edit(), scope).allow).toBe(true);
-      expect(pendingRhinoModelRepair(turn(before, scope))?.instruction).toContain('getattr');
+      expect(pendingRhinoModelRepair(turn(before, scope))?.instruction).toContain('查询实际接口');
       expect(guard(before, call(python, JSON.parse(first.argumentsJson)), scope).allow).toBe(false);
       const after = [...before, repaired(), page({layer: 'Housing'})];
       expect(dshRhinoTerminalRecoveryIssue(turn(after, scope))).toBeUndefined();
@@ -501,16 +525,16 @@ describe('official MCP reference review', () => {
       expect(hasVerifiedRhinoScriptRepair(turn([...after, checked()], scope), first.id)).toBe(true);
       expect(hasVerifiedRhinoScriptRepair(turn([...after, checked(2)], scope), first.id)).toBe(false);
     });
-    it('funnels successive filtered pages into a single context request and disregards old-turn diagnostics', () => {
+    it('keeps a verified recovery available across filtered pages without restarting it', () => {
       const old = { ...failed(), messageId: 'previous' };
       const before = [old, failed(), page({includeLocked: false}), page({offset: 1})];
       const step = pendingRhinoModelRepair(turn(before, scope));
-      expect(step).toMatchObject({automatic: true, nextTools: [context]});
-      expect(step?.failedCallId).not.toBe(pendingRhinoModelRepair(turn(before.slice(0, 2), scope))?.failedCallId);
+      expect(step).toMatchObject({automatic: true, nextTools: [python]});
+      expect(step?.failedCallId).toBe(pendingRhinoModelRepair(turn(before.slice(0, 2), scope))?.failedCallId);
       expect(step?.failedCallId).toBe(pendingRhinoModelRepair(turn(before.slice(0, 3), scope))?.failedCallId);
       const info = getDshRhinoReceiptAdvice(turn(before, scope), before[3]);
-      expect(info?.nextTools).toEqual([context]);
-      expect(guard(before, edit(), scope).allow).toBe(false);
+      expect(info?.nextTools).toContain(python);
+      expect(guard(before, edit(), scope).allow).toBe(true);
       expect(guard([...before, checked()], edit(), scope).allow).toBe(true);
       expect(guard([...before, checked()], edit(), {...scope, fullAccess: false}).allow).toBe(false);
       expect(guard([...before, checked()], edit(), {...scope, userText: '只检查，不要修改模型。'}).allow).toBe(false);
@@ -523,7 +547,7 @@ describe('official MCP reference review', () => {
         expect(guard(before, edit(), scope).allow, JSON.stringify(bad)).toBe(false);
       }
       const partial = page({layer: 'Assembly'});
-      expect(guard([failed(), partial, repaired(), checked()], edit(), scope).allow).toBe(false);
+      expect(guard([failed(), partial, repaired(), checked()], edit(), scope).allow).toBe(true);
       expect(guard([failed(), checked(), checked(2)], edit(), scope).allow).toBe(false);
     });
   });
@@ -606,7 +630,7 @@ describe('official MCP reference review', () => {
     expect(final([verified(), failedView(), image({reusedCompletedReceipt: true})], modeling).canClaimCompleted).toBe(false);
     expect(final([verified(), failedView('RHINO_VIEWPORT_RETRY_EXHAUSTED')], modeling).reviewSummary).toContain('外观尚未核验');
   });
-  it('guides a single changed-argument retry and honors the transport retry budget', () => {
+  it('accepts changed viewport parameters after failed reads but never treats an uncertain target as available', () => {
     const failure = failedView();
     const advice = getDshRhinoReceiptAdvice(turn([failure], modeling),failure);
     expect(advice?.nextTools).toEqual([viewport]);
@@ -616,9 +640,11 @@ describe('official MCP reference review', () => {
     expect(guard([failure], call(viewport, JSON.parse(failure.argumentsJson)), modeling).allow).toBe(false);
     const exhausted = failedView('RHINO_VIEWPORT_RETRY_EXHAUSTED');
     for (const prior of [[exhausted], [failure, failedView()]]) {
-      expect(guard(prior, retry, modeling).allow).toBe(false);
-      expect(getDshRhinoReceiptAdvice(turn(prior, modeling),prior[prior.length - 1])?.nextTools).toEqual([]);
+      expect(guard(prior, retry, modeling).allow).toBe(true);
+      expect(guard(prior, call(viewport, JSON.parse(failure.argumentsJson)), modeling).allow).toBe(false);
+      expect(getDshRhinoReceiptAdvice(turn(prior, modeling),prior[prior.length - 1])?.nextTools).toEqual([viewport]);
     }
+    expect(guard([failedView('RHINO_NATIVE_OUTCOME_UNCONFIRMED: timeout')], retry, modeling).allow).toBe(false);
   });
   const assess = (prior: ChatToolCall[], image: ChatToolCall, flags: Partial<DshRhinoTurn>, refine = false) => {
     const candidate = call(DSH_RHINO_VISUAL_REVIEW_TOOL, refine
@@ -655,11 +681,12 @@ describe('official MCP reference review', () => {
       expect(guard(calls, call(python, { script }), checked).allow).toBe(false);
     const last = preflight('secondScale()');
     expect(guard([...calls, last], edit(), checked).allow).toBe(true);
-    expect(guard([...calls, last, preflight('thirdScale()')], edit(), checked).allow).toBe(false);
+    expect(guard([...calls, last, preflight('thirdScale()')], edit(), checked).allow).toBe(true);
   });
-  it('does not renew local correction attempts from a read, ambiguous save or unrelated draft', () => {
+  it('allows inspection but never lets a local rejection mask an ambiguous save or unrelated draft', () => {
     const first = preflight('oldApi()'), last = preflight('wrongScale()');
-    for (const between of [image(), verified({ reusedCompletedReceipt:true }), verified({ outcomeUnknown:true }),
+    expect(guard([first, image(), last], edit(), modeling).allow).toBe(true);
+    for (const between of [verified({ reusedCompletedReceipt:true }), verified({ outcomeUnknown:true }),
       verified({ checkpoint:{ ...draft, outcome:'unknown' } }), verified({ officialTarget:{ ...target, pid:4444 } }),
       verified({ documentId:13 }), verified({ geometryVerification:{ ...geometryVerification, status:'no_geometry_change', documentChanged:false } })]) {
       const prior = [first, between, last];

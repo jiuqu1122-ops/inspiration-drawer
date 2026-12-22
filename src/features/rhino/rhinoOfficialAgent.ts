@@ -5,6 +5,7 @@
 export function buildOfficialRhinoAgentInstruction(mode: 'draft' | 'live') {
   return [
     'RHINO_OFFICIAL_AGENT_V1: Work through the discovered official Rhino MCP catalog and its exact schemas.',
+    'Choose how to continue from each tool receipt. If input validation prevented dispatch or the host verified unchanged geometry, adapt your method, inspect APIs, or test a new approach. Account for possible non-geometry changes. Keep the original goal and verified work. Never infer an unchanged document solely from an object count.',
     mode === 'draft'
       ? 'The host has assigned a separate Rhino process and document to this conversation. Work only in this isolated draft.'
       : 'The user selected an existing Rhino document. Work only in the document pinned by the host.',

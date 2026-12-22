@@ -115,22 +115,24 @@ beforeEach(()=>{
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 const explanation = { content:'来自模型的说明。', toolCalls:[] };
-const expectRhinoFailureDiagnosis = (originalRounds: number, failedTool: string, question: string) => {
-  expect(h.requests).toHaveLength(originalRounds + 1);
+const expectRhinoFailureDiagnosis = (originalRounds: number, failedTool: string, question: string, extraRounds = 0) => {
+  expect(h.requests).toHaveLength(originalRounds + 1 + extraRounds);
   const diagnostic = h.requests[originalRounds];
   const turns = h.invoke.mock.calls.filter(([cmd, args]) =>
     cmd === 'desktop_dsh_turn' && !args.request.requestId.startsWith('chat-intent-')).map(([, args]) => args);
-  expect(turns).toHaveLength(2);
-  expect(turns[1].conversationId).toBe(turns[0].conversationId);
-  expect(diagnostic.requestId).toBe(turns[1].request.requestId);
-  expect(diagnostic.requestId).not.toBe(turns[0].request.requestId);
+  expect(turns).toHaveLength(1);
+  expect(diagnostic.requestId).toBe(turns[0].request.requestId + '.dsh-r' + (originalRounds + 1));
   expect(diagnostic.model).toBe(h.requests[0].model);
-  expect(diagnostic.tools).toEqual([]);
-  expect(diagnostic.messages.at(-1)).toMatchObject({ role: 'user', content: question });
-  const evidence = JSON.parse(diagnostic.messages[1].content);
-  expect(evidence.steps.at(-1)).toMatchObject({ tool: failedTool, status: 'error', detail: expect.any(String) });
+  expect(diagnostic.tools.length).toBeGreaterThan(0);
+  expect(diagnostic.messages).toContainEqual(expect.objectContaining({ role: 'user', content: question }));
+  const failedCall = diagnostic.messages.at(-2).tool_calls.at(-1);
+  expect(failedCall.function.name).toBe(failedTool);
+  const receipt = diagnostic.messages.at(-1);
+  expect(receipt).toMatchObject({ role: 'tool', tool_call_id: failedCall.id });
+  expect(JSON.parse(receipt.content)).toMatchObject({ isError: true });
   expect(last().status).toBe('error');
-  return JSON.stringify(evidence);
+  return diagnostic.messages.filter((item: { role: string }) => item.role === 'tool')
+    .map((item: { content: string }) => item.content).join('\n') as string;
 };
 const expectConversationOnly = () => {
   expect(last()).toMatchObject({ status:'completed', ...explanation });
@@ -388,6 +390,88 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
     });
     return { runtime, requests };
   };
+
+  it.each(['direct', 'inspect first', 'second correction', 'missing probe', 'conflicting inspection', 'replay', 'stale verification'])(
+    'returns a short live script failure to the model and checks its chosen correction (%s)', async scenario => {
+      const { runtime } = setupDesktop();
+      const transport = h.invoke.getMockImplementation()!;
+      const target = { transport: 'official-mcp', slotId: 'pinned', pid: 123, port: 10501, documentId: 12,
+        processToken: '638000000000000000', owned: false, version: '9' };
+      const objects = [bodyPart, wingPart].map((part, i) => ({ ...part, geometryType: 'Rhino.Geometry.Brep',
+        fingerprint: part.id, bboxValid: true, min: [0, 0, i], max: [10, 12, i + 1], isBrep: true,
+        isValid: true, isSolid: true, solidOrientation: 'Outward' }));
+      const initial = { ...beforeWrite, objects, objectCount: objects.length };
+      const updated = { ...initial, objects: [objects[0], { ...objects[1], fingerprint: 'revised', max: [10, 14, 2] }] };
+      const diagnostic = "'Brep' object has no attribute 'GetNakedEdges'";
+      const probe = 'print(geometry.GetNakedEdges())';
+      const interim = scenario === 'second correction' ? ['edges = geometry.DuplicateNakedEdgeCurves()'] : [];
+      const repair = 'edges = geometry.DuplicateNakedEdgeCurves(True, True)\ndoc.Objects.Replace(part_id, revised)';
+      const scripts: string[] = [];
+      const actions: string[] = [];
+      const result = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify({ payload }) }] });
+      h.invoke.mockImplementation(async (command, args) => {
+        if (command !== 'desktop_rhino_official_mcp') return transport(command, args);
+        const request = args.request;
+        if (request.action === 'prepare') {
+          expect(request.mode).toBe('live');
+          return { target, mode: 'live', accountId: 'a'.repeat(64), context: { identity: { documentId: 12, objectCount: 2 } },
+            tools: [
+              { name: 'run_python', inputSchema: { type: 'object', properties: { script: { type: 'string' } } } },
+              { name: 'get_context', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+            ] };
+        }
+        const base = { target, mode: 'live', outcome: 'completed', operationId: 'native-' + request.callId };
+        actions.push(request.name ?? request.action);
+        if (request.name === 'get_context') {
+          const conflict = scripts.length === 1 ? scenario === 'conflicting inspection' : scenario === 'stale verification';
+          return { ...base, result: result({ document: { objectCount: conflict ? 1 : 2 } }) };
+        }
+        if (request.name !== 'run_python') throw Error('Unexpected native dispatch');
+        scripts.push(request.args.script);
+        const failed = scripts.length <= 1 + interim.length;
+        const afterSnapshot = failed ? scenario === 'missing probe' ? undefined : initial : updated;
+        return { ...base, toolOutcome: 'completed', beforeSnapshot: initial, afterSnapshot,
+          result: result(failed ? { error: 'Failed', message: scripts.length === 1 ? diagnostic : 'Missing two arguments' } : { stdout: 'revised' }) };
+      });
+      const inspect = scenario === 'inspect first' || scenario === 'missing probe' || scenario === 'conflicting inspection';
+      const blocked = ['missing probe', 'conflicting inspection', 'replay'].includes(scenario);
+      intentReplies.push('live');
+      h.replies.push(call('probe', { script: probe }, 'rhino_native_run_python'));
+      if (inspect) h.replies.push(call('inspect', {}, 'rhino_native_get_context'));
+      if (interim.length) h.replies.push(call('interim', { script: interim[0] }, 'rhino_native_run_python'));
+      h.replies.push(call('fix', { script: scenario === 'replay' ? probe : repair }, 'rhino_native_run_python'));
+      if (!blocked) h.replies.push(call('verify', {}, 'rhino_native_get_context'));
+      h.replies.push({ content: '已修改。', toolCalls: [] }, explanation);
+      await runtime.sendMessage('在当前打开的 Rhino 文档里修改支架，保留底座，不要导出文件。');
+      const answer = last();
+      expect(scripts, answer.content).toEqual(blocked ? [probe] : [probe, ...interim, repair]);
+      expect(actions).toEqual(['run_python', ...(inspect ? ['get_context'] : []),
+        ...interim.map(() => 'run_python'), ...(!blocked ? ['run_python', 'get_context'] : [])]);
+      if (interim.length) {
+        const second = h.requests[2].messages.at(-1);
+        expect(second).toMatchObject({ role: 'tool', tool_call_id: 'interim' });
+        expect(JSON.parse(second.content)).toMatchObject({ isError: true,
+          output: { error: expect.any(String), geometryVerification: { writeFailed: true,
+            unchangedLiveTarget: target, status: 'no_geometry_change', documentChanged: false, unchangedCount: 2 } } });
+      }
+      const received = JSON.parse(h.requests[1].messages.at(-1).content).output;
+      expect(received.error).toContain(diagnostic);
+      if (scenario === 'missing probe') expect(received).not.toHaveProperty('geometryVerification');
+      else expect(received.geometryVerification).toMatchObject({ status: 'no_geometry_change', unchangedLiveTarget: target,
+        unchangedCount: 2, writeFailed: true, documentChanged: false });
+      expect(answer.status, answer.content).toBe(blocked || scenario === 'stale verification' ? 'error' : 'completed');
+      if (answer.status === 'error') expect(answer.content).not.toContain('已修改。');
+      const correction = answer.toolCalls.filter(c => c.toolName === 'rhino_native_run_python')[1 + interim.length];
+      if (blocked) {
+        expect(JSON.parse(correction.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
+      } else if (scenario !== 'stale verification') {
+        expect(JSON.parse(correction.resultJson!)).toMatchObject({ officialTarget: target,
+          geometryVerification: { status: 'passed', changedCount: 1, unchangedCount: 1 } });
+        expect(h.invoke.mock.calls.filter(([command, args]) => command === 'desktop_dsh_turn'
+          && !args.request.requestId.startsWith('chat-intent-'))).toHaveLength(1);
+        expect(answer.content).not.toContain('无法确认');
+      }
+    });
 
   it('uses project-scoped calculations in an authorized independent draft without treating them as a Rhino write', async () => {
     const { runtime, requests } = setupDesktop();
@@ -910,7 +994,7 @@ describe('fresh desktop Rhino target admission',()=>{
   ['RHINO_MCP_DOCUMENT_CHANGED', '文档已切换', false],
   ['RHINO_MCP_INSPECTION_FAILED', '只读查询已返回', false],
   ['RHINO_MCP_DOCUMENT_CHANGED', '文档已切换', true],
- ] as const)('preserves official inspection failure %s (%s) across a tool-free diagnosis, attempted retry=%s', async (code, reason, retry) => {
+ ] as const)('returns official inspection failure %s (%s) inside the same turn, attempted retry=%s', async (code, reason, retry) => {
   const transport = h.invoke.getMockImplementation()!;
   const target = { transport: 'official-mcp', slotId: 's', pid: 123, port: 10501, documentId: 42,
    processToken: '638000000000000000', owned: true, version: '9' };
@@ -938,18 +1022,23 @@ describe('fresh desktop Rhino target admission',()=>{
   });
   h.replies.push(read ? call('read', {}, 'rhino_native_get_context')
    : call('build', { script: 'build()' }, 'rhino_native_run_python'),
-   retry ? call('retry', {}, 'rhino_native_get_context') : explanation);
+   ...(retry ? [call('retry', {}, 'rhino_native_get_context')] : []), explanation);
   const question = '帮我调用犀牛9建模一百个随机球体';
   await runtime.sendMessage(question);
   const result = last();
-  const evidence = expectRhinoFailureDiagnosis(1, read ? 'rhino_native_get_context' : 'rhino_native_run_python', question);
+  const evidence = expectRhinoFailureDiagnosis(1, read ? 'rhino_native_get_context' : 'rhino_native_run_python', question, retry ? 1 : 0);
   expect(evidence).toContain(reason);
   expect(evidence).not.toContain('raw diagnostic');
   if (!read) expect(evidence).toContain('建模操作未派发');
-  if (!retry) expect(result.content).toContain(explanation.content);
+  expect(result.content).toContain(explanation.content);
   expect(result.content).toContain(reason);
   expect(result.content).not.toMatch(/无法确认.*写入结果|raw diagnostic/);
   if (!read) expect(result.content).toContain('建模操作未派发');
+  if (retry) {
+    const retried = h.requests[2].messages.at(-1);
+    expect(retried).toMatchObject({ role: 'tool', tool_call_id: 'retry' });
+    expect(JSON.parse(retried.content)).toMatchObject({ isError: true, output: { dispatched: false } });
+  }
   expect(dispatched).toEqual([read ? 'get_context' : 'run_python']);
   expect(JSON.parse(result.toolCalls[0].resultJson!)).toMatchObject({ code, dispatched: read, toolsNotDispatched: !read });
  });
@@ -1302,8 +1391,11 @@ describe('DSH Rhino receipt handoff in the Chat runtime', () => {
   const exportModel=vi.fn(async()=>({readback:{verified:true,objectCount:1},files:[{format:'3dm',path:'D:/results/official.3dm',name:'Rhino-model.3dm'}]}));
   const runtime=setup(undefined,{conversationScope:'desktop',
     prepareCanvasRhinoTurn:async()=>({context:'{}',documentName:'MCP',exportModel,release:vi.fn()})});
-  executed.mockResolvedValueOnce({...writeReceipt,officialMcp:true,officialTarget:{transport:'official-mcp',owned,documentId:12},
-    checkpoint:{outcome:'completed',readback:{verified,objectCount:1}}});
+  const target = { transport: 'official-mcp', slotId: 's', pid: 123, port: 10501, documentId: 12,
+    processToken: '638000000000000000', owned, version: '9' };
+  const operationId = 'native-build';
+  executed.mockResolvedValueOnce({...writeReceipt,officialMcp:true,officialTarget:target,operationId,
+    checkpoint:{target,operationId:operationId + ':checkpoint',outcome:'completed',readback:{verified,objectCount:1}}});
   const content = deliver ? '主体按 1.8 mm 壁厚建模。附件已导出 [盒子](D:/guessed.3dm)。间隙需要实测。' : '完成。';
   h.replies.push(call('build',{script:'__rhino_doc__.Objects.AddBrep(part)'},'rhino_native_run_python'),{content,toolCalls:[]});
   await runtime.sendMessage('用 Rhino '+prompt+'一个盒子');
@@ -1823,7 +1915,7 @@ describe('bounded recovery after a structured GH solve failure',()=>{
   expect(JSON.stringify(h.requests[1].messages)).toContain('Guid');
   expect(last().status).toBe('completed');
  });
- it('stops after the single corrective solve if that solve still fails',async()=>{
+ it('returns a failed corrective solve to the model for diagnosis in the same turn',async()=>{
   h.replies.push(
    call('solve-first',{},'rhino_native_g1_solve_graph'),
    call('graph-diagnose',{},'rhino_native_g1_get_canvas_graph'),
@@ -1932,7 +2024,10 @@ describe('local Rhino API preflight corrects the reported ObjectTable failure be
   expect(executed).toHaveBeenCalledOnce();
   expect(executed).toHaveBeenCalledWith(python, expect.objectContaining({script: corrected}), expect.anything());
   expect(last().toolCalls.map(tool => tool.status)).toEqual(['error', 'error', 'completed']);
-  expect(JSON.stringify(h.requests[2].messages)).toContain('还可修正最后一次');
+  expect(JSON.parse(h.requests[2].messages.at(-1).content)).toMatchObject({ isError: true, output: {
+    kind: 'rhino_native_script_preflight', dispatched: false, documentChanged: false, scriptExecuted: false,
+    correctionTool: python, issues: [{ code: 'rhino_python_enum_none', line: 2 }],
+  } });
   expect(last().status).toBe('completed');
  });
  it('rejects FindByObjectName before sending it to Rhino, then lets the model repair with FindByFilter once',async()=>{
@@ -2084,6 +2179,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
    h.replies.push(run({script}, 'construct-' + index));
   }
   if(success) h.replies.push(inventory('verify'),{content:'已验证盒身。',toolCalls:[]});
+  else h.replies.push(explanation);
   const inventoryReceipt = {source:'rhino',documentId:12,content:JSON.stringify({documentId:12,objects:[]})};
   let attempts=0;
   executed.mockImplementation(async name=>{
@@ -2147,7 +2243,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   expect(last().status).toBe('error');
   expect(last().content).toContain('尚未成功检查');
  });
- it('stops if live inspection fails, without allowing a correction',async()=>{
+ it('returns live inspection failure to the model without dispatching a correction',async()=>{
   h.replies.push(run({script:'bad()'}),inspect(),explanation);
   executed.mockRejectedValueOnce(confirmedWriteFailure('remote failure')).mockRejectedValueOnce(Error('cannot read the bound document'));
   await request();
@@ -2168,7 +2264,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   expect(last().content).toContain('定向修正');
   expect(last().status).toBe('error');
  });
- it('stops after one corrective write failure without another recovery cycle',async()=>{
+ it('returns a corrective write failure for model diagnosis without automatic replay',async()=>{
   h.replies.push(run({script:'bad()'}),inspect(),run({script:'fixed()'},'fix'),explanation);
   executed.mockImplementation(async(name:string)=>{if(name==='rhino_native_run_python')throw confirmedWriteFailure('still invalid');return name === 'rhino_native_run_python' ? writeReceipt : graphReadReceipt;});
   await request();
@@ -2181,11 +2277,23 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
  it('does not mark a diagnosis without live inspection as complete',async()=>{
   h.replies.push(run({script:'bad()'}),{content:'I think I fixed it.',toolCalls:[]});executed.mockRejectedValue(confirmedWriteFailure('remote failure'));
   await request();expect(last().status).toBe('error');expect(last().content).toContain('尚未成功检查');
+  expect(last().content).not.toContain('I think I fixed it.');
+ });
+ it('shows the diagnosis with the failure while suppressing premature success claims and unverified artifacts', async () => {
+  h.replies.push(run({script:'bad()'}), inspect(), {
+    content: '已修改。The model is finished.\n请核对原文档的单位。\n[下载附件](sandbox:/tmp/model.3dm)\n```python\nbuild()\n```',toolCalls:[],
+  });
+  executed.mockRejectedValueOnce(confirmedWriteFailure('remote failure')).mockRejectedValueOnce(Error('cannot read the bound document'));
+  await request();
+  expect(last().status).toBe('error');
+  expect(last().content).toContain('remote failure');
+  expect(last().content).toContain('请核对原文档的单位。');
+  expect(last().content).not.toMatch(/已修改|finished|下载附件|model\.3dm|build\(\)/);
  });
 });
 
 
-it('uses read-only discovery after inspection without spending the one correction',async()=>{
+it('allows read-only discovery between inspection and correction',async()=>{
  h.replies.push(call('failed',{script:'bad()'},'rhino_native_run_python'),call('inspect',{},'rhino_native_g1_get_canvas_graph'),call('discover',{query:'exact required component'}),call('fix',{script:'fixed()'},'rhino_native_run_python'),call('verify',{},'rhino_native_g1_get_canvas_graph'),{content:'Verified',toolCalls:[]});
  executed.mockImplementation(async(name:string)=>{if(name==='rhino_native_run_python'&&executed.mock.calls.filter(([n])=>n===name).length===1)throw confirmedWriteFailure('bad member');return name === 'rhino_native_run_python' ? writeReceipt : graphReadReceipt;});
  await setup().sendMessage('Create this with Python',[],undefined,undefined,undefined,'rhino');

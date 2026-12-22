@@ -402,24 +402,63 @@ function verifiedDraftCheckpoint(session: Session, reply: Data) {
     && source.modifiedPreserved === true && typeof source.modifiedBefore === 'boolean' && source.modifiedBefore === source.modifiedAfter;
 }
 
+const finitePoint = (v: unknown): v is number[] => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+
+// The native snapshot parser has already checked the document serial, count
+// and unique IDs. Compare every object, including attributes outside the fingerprint.
+function matchingInventory(before: DocumentGeometrySnapshot, after: DocumentGeometrySnapshot) {
+  if (before.objectCount !== after.objectCount || typeof before.units !== 'string' || !before.units.trim()
+    || before.units !== after.units || !Number.isFinite(before.tolerance) || before.tolerance <= 0
+    || before.tolerance !== after.tolerance) return;
+  const originals = new Map(before.objects.map(p => [p.id, p]));
+  for (const item of after.objects) {
+    const { id, geometryType, fingerprint, min, max } = item;
+    if (typeof id !== 'string' || !uuid.test(id) || id === '00000000-0000-0000-0000-000000000000'
+      || typeof geometryType !== 'string' || !/^Rhino\.Geometry\.\w+$/.test(geometryType)
+      || typeof fingerprint !== 'string' || !fingerprint.trim() || item.valid !== true || item.isValid === false
+      || item.bboxValid !== true || !finitePoint(min) || !finitePoint(max) || min.some((v, i) => v > max[i])
+      || JSON.stringify(originals.get(id)) !== JSON.stringify(item)) return;
+  }
+  return originals;
+}
+
+// Live sessions have no owned draft or draft repair lease. Independent host
+// probes can establish unchanged geometry, never absence of other side effects.
+function verifiedUnchangedLive(session: Session, reply: Data, before: DocumentGeometrySnapshot, after: DocumentGeometrySnapshot) {
+  const clean = (r: Data) => r.mode === 'live' && r.outcome === 'completed' && sameTarget(session.target, data(r.target))
+    && !r.error && !r.cancelled && !r.outcomeUnknown && !r.resultOmitted && !r.reusedCompletedReceipt
+    && !r.inspectionFailed && !r.writeBlocked && !r.checkpointFailed && !r.officialTargetMismatch;
+  if (session.mode !== 'live' || session.target.owned || session.unknown || !clean(reply)
+    || reply.toolOutcome !== 'completed' || typeof reply.operationId !== 'string' || !reply.operationId.trim()
+    || reply.emptyDraftUnchanged || reply.emptyGeometryVerified || reply.partialWriteEvidence
+    || [before, after].some(s => data(s).truncated || data(s).resultOmitted || data(s).error)) return false;
+  const originals = matchingInventory(before, after);
+  if (!originals) return false;
+  const cp = data(reply.checkpoint);
+  if (reply.checkpoint !== undefined && (!clean(cp) || cp.operationId !== reply.operationId + ':checkpoint')) return false;
+  const source = data(cp.sourceState);
+  if (cp.sourceState !== undefined && (source.pid !== session.target.pid || source.processToken !== session.target.processToken
+    || source.documentId !== session.target.documentId || source.pathPreserved !== true || source.modifiedPreserved !== true
+    || source.pathBefore !== source.pathAfter || source.modifiedBefore !== source.modifiedAfter)) return false;
+  return [cp.readback, reply.readback].every(value => {
+    if (value === undefined) return true;
+    const read = data(value);
+    return read.verified === true && read.units === after.units && read.objectCount === after.objectCount
+      && Array.isArray(read.objects) && read.objects.length === originals.size
+      && new Set(read.objects.map(item => item?.id)).size === originals.size
+      && read.objects.every(item => item?.valid === true && originals.has(item.id));
+  });
+}
+
 // Unchanged geometry can include reference curves, open surfaces, meshes or SubD.
 // The checkpoint program verifies geometry equality but measures volume only for
 // closed Breps. This proof is exclusively for inspection after a script error.
 type DraftBoundsCheck = { units: 'Millimeters'; absoluteTolerance: number; maxBoundsDelta: number; comparisonTolerance: number };
 function verifiedUnchangedDraft(session: Session, reply: Data, before: DocumentGeometrySnapshot, after: DocumentGeometrySnapshot,
   report?: (check: DraftBoundsCheck) => void) {
-  if (!verifiedDraftCheckpoint(session, reply) || !after.objectCount || before.objectCount !== after.objectCount
-    || !before.units || before.units !== after.units || !(before.tolerance > 0) || before.tolerance !== after.tolerance) return false;
-  const originals = new Map(before.objects.map(p => [p.id, p]));
-  const point = (v: unknown): v is number[] => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
-  for (const item of after.objects) {
-    const { id, geometryType, fingerprint, min, max } = item;
-    if (typeof id !== 'string' || !uuid.test(id) || id === '00000000-0000-0000-0000-000000000000'
-      || typeof geometryType !== 'string' || !/^Rhino\.Geometry\.\w+$/.test(geometryType)
-      || typeof fingerprint !== 'string' || !fingerprint.trim() || item.valid !== true || item.isValid === false
-      || item.bboxValid !== true || !point(min) || !point(max) || min.some((v, i) => v > max[i])
-      || JSON.stringify(originals.get(id)) !== JSON.stringify(item)) return false;
-  }
+  if (!verifiedDraftCheckpoint(session, reply) || !after.objectCount) return false;
+  const originals = matchingInventory(before, after);
+  if (!originals) return false;
   const validRead = (read: Data) => read.verified === true && read.units === after.units && read.objectCount === after.objectCount
     && Array.isArray(read.objects) && read.objects.length === originals.size
     && new Set(read.objects.map(p => p?.id)).size === originals.size && read.objects.every(p => {
@@ -434,7 +473,7 @@ function verifiedUnchangedDraft(session: Session, reply: Data, before: DocumentG
         && typeof original.volume === 'number' && Number.isFinite(original.volume)
         && Number.isFinite(p.volume) && Math.abs(p.volume - original.volume) <= 1e-6
         ? Math.max(1e-6, Math.min(0.001, after.tolerance)) : 1e-6;
-      if (!point(original.min) || !point(original.max) || !point(p.min) || !point(p.max)
+      if (!finitePoint(original.min) || !finitePoint(original.max) || !finitePoint(p.min) || !finitePoint(p.max)
         || p.min.some((v: number, i: number) => v > p.max[i])) return false;
       const delta = Math.max(...original.min.map((v, i) => Math.abs(v - p.min[i])),
         ...original.max.map((v, i) => Math.abs(v - p.max[i])));
@@ -798,9 +837,14 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
         if (!boundsCheck || check.maxBoundsDelta > check.comparisonTolerance || check.maxBoundsDelta > boundsCheck.maxBoundsDelta)
           boundsCheck = check;
       }));
-    const failureError = geometryVerification && !session.unknown && (unchanged || isConfirmedRhinoScriptFailure(error))
+    const traceback = isConfirmedRhinoScriptFailure(error);
+    const liveUnchanged = session.mode === 'live' && geometryVerification?.status === 'no_geometry_change';
+    const verifiedLive = liveUnchanged && !partial && !tool.readOnly && !context.signal?.aborted
+      && (diagnostic || traceback) && before && after && verifiedUnchangedLive(session, reply, before, after);
+    const failureError = geometryVerification && !session.unknown && (liveUnchanged ? verifiedLive : unchanged || traceback)
       ? new RhinoDocumentGeometryWriteError(error, { ...geometryVerification, writeFailed: true,
         documentWriteWasDispatched: true, ...(emptyDraft ? { verifiedEmptyDraft: true } : {}),
+        ...(verifiedLive ? { unchangedLiveTarget: session.target } : {}),
         ...(unchanged ? { unchangedDraftTarget: session.target } : {}) }) : error;
     // The two independent document probes can show changes even if MCP has no traceback.
     // Keep these counts separate from geometryVerification, which controls acceptance and repairs.

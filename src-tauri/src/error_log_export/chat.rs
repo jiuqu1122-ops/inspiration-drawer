@@ -81,10 +81,13 @@ fn safe_tool(name: &str) -> &'static str {
         "rhino_native_run_python",
         "rhino_native_run_csharp",
         "rhino_native_run_command",
+        "rhino_native_headless_build",
         "rhino_native_get_viewport_image",
         "rhino_live_document_export",
         "rhino_headless_export",
         "rhino_review_viewport",
+        "rhino_assess_reference_view",
+        "rhino_read_modeling_skill_resource",
         "blender_review_render",
         "mcp__blender__execute_blender_code",
     ];
@@ -226,6 +229,48 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
     }
 }
 
+// Use only fixed categories and typed flags. Even a verified geometry snapshot
+// says nothing about changes to layers, materials or other side effects.
+fn rhino_receipt(out: &mut Value, tool: &str, data: &Value) -> Option<&'static str> {
+    let proof = &data["geometryVerification"];
+    for key in ["scriptExecuted", "documentChanged"] {
+        if let Some(flag) = data[key].as_bool() {
+            out[key] = json!(flag);
+        }
+    }
+    for key in ["writeFailed", "documentWriteWasDispatched", "documentChanged"] {
+        if let Some(flag) = proof[key].as_bool() {
+            out[key] = json!(flag);
+        }
+    }
+    match data["kind"].as_str() {
+        Some("dsh_rhino_guard") => return Some("RHINO_GUARD_REJECTED"),
+        Some("rhino_native_script_preflight") => return Some("RHINO_SCRIPT_PREFLIGHT_REJECTED"),
+        _ => {}
+    }
+    if !matches!(tool, "rhino_native_run_python" | "rhino_native_run_csharp" | "rhino_native_run_command")
+        || !data.is_object()
+    {
+        return None;
+    }
+    if data["partialWriteEvidence"].is_object() {
+        out["hasPartialWriteEvidence"] = json!(true);
+    }
+    if proof["version"] == 1 && proof["structuralOnly"] == true
+        && proof["writeFailed"] == true && proof["documentWriteWasDispatched"] == true
+        && data["partialWriteEvidence"].is_null() && data["resultOmitted"] != true
+        && data["officialTargetMismatch"] != true && data["cancelled"] != true
+    {
+        if proof["status"] == "no_geometry_change" && proof["documentChanged"] == false {
+            return Some("RHINO_SCRIPT_GEOMETRY_UNCHANGED");
+        }
+        if proof["documentChanged"] == true {
+            return Some("RHINO_SCRIPT_GEOMETRY_CHANGED");
+        }
+    }
+    Some("RHINO_SCRIPT_GEOMETRY_UNVERIFIED")
+}
+
 fn tool_event(out: &mut Value, tool: &str, raw: &[u8]) {
     let data = serde_json::from_slice::<Value>(raw).unwrap_or_default();
     let detail = data["error"]
@@ -281,6 +326,12 @@ fn tool_event(out: &mut Value, tool: &str, raw: &[u8]) {
         "SANDBOX_PREPARATION_FAILED"
     } else {
         classify(detail, Some(tool))
+    };
+    let kind = if tool.starts_with("rhino_") {
+        let fallback = rhino_receipt(out, tool, &data);
+        if kind == "TOOL_FAILED" { fallback.unwrap_or(kind) } else { kind }
+    } else {
+        kind
     };
     out["code"] = json!(kind);
     out["tool"] = json!(tool);
@@ -401,6 +452,56 @@ mod tests {
         assert_eq!(events[3]["dispatched"], false);
         assert_eq!(events[4]["code"], "RHINO_STARTUP_TIMEOUT");
         assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn exports_rhino_rejection_and_snapshot_flags_without_payloads() {
+        let db = database();
+        db.execute_batch(r#"INSERT INTO chat_tool_calls VALUES
+            ('ok','rhino_assess_reference_view','error',101,NULL,'{"kind":"dsh_rhino_guard","error":"private","reviewGuardRevision":"private","dispatched":false}'),
+            ('ok','rhino_native_run_csharp','error',102,NULL,'{"kind":"rhino_native_script_preflight","scriptExecuted":false,"dispatched":false,"documentChanged":false,"error":"private","issues":[{"api":"private","instruction":"private"}]}'),
+            ('ok','rhino_native_run_python','error',103,NULL,'{"error":"private","script":"private","geometryVerification":{"version":1,"structuralOnly":true,"status":"no_geometry_change","writeFailed":true,"documentWriteWasDispatched":true,"documentChanged":false,"documentId":987654,"unchangedDraftTarget":{"path":"D:/private","account":"private"}}}'),
+            ('ok','rhino_native_run_python','error',104,NULL,'{"error":"private","geometryVerification":{"status":"inspection_failed","error":"private","documentChanged":"private","writeFailed":true}}'),
+            ('ok','rhino_native_run_python','error',105,NULL,'{"error":"private","scriptExecuted":"private","documentChanged":"private"}');"#).unwrap();
+        let events = collect(&db, 101).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["code"], "RHINO_SCRIPT_GEOMETRY_UNVERIFIED");
+        assert!(events[0].get("documentChanged").is_none());
+        assert_eq!(events[1]["code"], "RHINO_SCRIPT_GEOMETRY_UNVERIFIED");
+        assert_eq!(events[1]["writeFailed"], true);
+        assert_eq!(events[2]["code"], "RHINO_SCRIPT_GEOMETRY_UNCHANGED");
+        assert_eq!(events[2]["documentWriteWasDispatched"], true);
+        assert_eq!(events[2]["documentChanged"], false);
+        assert_eq!(events[3]["code"], "RHINO_SCRIPT_PREFLIGHT_REJECTED");
+        assert_eq!(events[3]["scriptExecuted"], false);
+        assert_eq!(events[4]["code"], "RHINO_GUARD_REJECTED");
+        assert_eq!(events[4]["dispatched"], false);
+        let report = json!(events).to_string();
+        assert!(!report.contains("private") && !report.contains("987654"));
+    }
+
+    #[test]
+    fn rhino_receipt_fallback_respects_specific_errors_and_partial_writes() {
+        let mut data = json!({"kind":"dsh_rhino_guard", "error":"Rhino 草稿文件为 0 字节"});
+        let event = |tool, data: &Value| {
+            let mut out = json!({});
+            tool_event(&mut out, tool, data.to_string().as_bytes());
+            out
+        };
+        let python = "rhino_native_run_python";
+        assert_eq!(event(python, &data)["code"], "RHINO_CHECKPOINT_EMPTY");
+        assert_eq!(event("write", &data)["code"], "TOOL_FAILED");
+        data = json!({"error":"private", "geometryVerification":{
+            "version":1,"structuralOnly":true,"status":"no_geometry_change",
+            "writeFailed":true,"documentWriteWasDispatched":true,"documentChanged":false
+        }});
+        data["partialWriteEvidence"] = json!({"id":"private"});
+        let partial = event(python, &data);
+        assert_eq!(partial["code"], "RHINO_SCRIPT_GEOMETRY_UNVERIFIED");
+        assert_eq!(partial["hasPartialWriteEvidence"], true);
+        assert!(!partial.to_string().contains("private"));
+        data["outcomeUnknown"] = json!(true);
+        assert_eq!(event(python, &data)["code"], "RHINO_NATIVE_OUTCOME_UNCONFIRMED");
     }
 
     #[test]

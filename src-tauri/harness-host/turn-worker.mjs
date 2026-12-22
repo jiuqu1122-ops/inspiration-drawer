@@ -720,9 +720,19 @@ class WalletAdapter extends LlmAdapter {
       && frame.isError && frame.outcome === undefined, 'Invalid native environment stop');
     check(frame.outcome === undefined || ['unknown', 'not_dispatched'].includes(frame.outcome) && frame.isError === true, 'Invalid native tool outcome classification');
     if (frame.outcome === 'not_dispatched') {
-      check(record(frame.output) && Object.keys(frame.output).length === 2 && frame.output.notDispatched === true
-        && ['prior_unknown', 'resource_blocked'].includes(frame.output.reason), 'Invalid native zero-dispatch proof');
-      this.blockedAdmissions.add(active.call.id);
+      const output = frame.output;
+      check(record(output) && output.notDispatched === true
+        && ['prior_unknown', 'resource_blocked'].includes(output.reason), 'Invalid native zero-dispatch proof');
+      if (Object.keys(output).length === 2) {
+        // Legacy acknowledgements and genuinely uncertain prior actions still require reconciliation.
+        this.blockedAdmissions.add(active.call.id);
+      } else {
+        // Native skips all unissued peers in this batch. Only a fresh model
+        // decision can request another grant, and native checks the lock again.
+        check(Object.keys(output).length === 4 && output.reason === 'resource_blocked'
+          && ['RESOURCE_LOCK_TIMEOUT', 'RESOURCE_LOCK_INVALID', 'RESOURCE_OUTCOME_UNKNOWN', 'RESOURCE_BATCH_SKIPPED'].includes(output.code)
+          && typeof output.error === 'string' && output.error.length <= 240 && visible(output.error), 'Invalid native zero-dispatch proof');
+      }
     }
     if (active.notDispatched) check(frame.isError && (frame.outcome === undefined || frame.outcome === 'not_dispatched') && record(frame.output)
       && Object.keys(frame.output).length === 2 && frame.output.notDispatched === true && frame.output.reason === 'prior_unknown', 'Invalid native zero-dispatch acknowledgement');

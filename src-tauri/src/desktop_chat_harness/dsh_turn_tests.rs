@@ -460,6 +460,101 @@ fn steering_reaches_the_next_native_round_as_a_user_message_once() {
 }
 
 #[test]
+fn resource_admission_denial_reaches_the_model_without_replaying_or_clearing_prior_writes() {
+    tauri::async_runtime::block_on(async {
+        let profile = TestProfile::create();
+        let root = profile.0.join("dsh-runtime-v2");
+        let account = "a".repeat(64);
+        let owner = resources::ResourceOwner { account_id: account.clone(), conversation_id: SESSION.into(),
+            run_id: "old-run".into(), call_id: "private-old-call".into() };
+        let mut guard = resources::acquire(root.clone(), owner.clone(), "save".into(), "{}".into(),
+            Duration::ZERO, Arc::new(AtomicBool::new(false)), false).await.unwrap();
+        guard.mark_dispatched().unwrap();
+        drop(guard); // Dispatched without a final receipt. Keep its durable intent.
+        let runtime = json!({"version":2, "root":root, "accountId":account, "conversationId":SESSION, "runId":ROOT});
+        let book = Turns::default();
+        let mut turn = book.begin_with_runtime(SESSION, ROOT, Some(runtime)).unwrap();
+        let (host, child) = duplex(64 * 1024);
+        let (stdout, mut stdin) = split(host);
+        let (reader, output) = split(child);
+        let mut peer = Peer { input: BufReader::new(reader).lines(), output };
+        let mut calls = 0;
+        let mut skipped = Vec::new();
+        let mut dispatched = Vec::new();
+        let driver = drive(&mut turn, initial(), worker_frames(stdout), &mut stdin, |req| {
+            calls += 1;
+            match calls {
+                1 => ready(Ok(receipt(&req.request_id, &["blocked", "dependent"]))),
+                2 => {
+                    let errors: Vec<Value> = req.messages.iter().filter(|m| m["role"] == "tool")
+                        .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap()).collect();
+                    assert_eq!(errors.len(), 2);
+                    assert!(errors.iter().all(|e| e["isError"] == true && e["output"]["notDispatched"] == true));
+                    assert_eq!(errors[0]["output"]["code"], "RESOURCE_OUTCOME_UNKNOWN");
+                    assert_eq!(errors[1]["output"]["code"], "RESOURCE_BATCH_SKIPPED");
+                    assert!(!format!("{errors:?}").contains("private-old-call"));
+                    let blockers = resources::inspect_blockers(&root, &account).unwrap();
+                    assert_eq!(blockers["own"].as_array().unwrap().len(), 1);
+                    // Simulate independent verification before a NEW model-selected action.
+                    assert!(resources::resolve_quarantine(&root, &owner, Duration::ZERO, &AtomicBool::new(false)).unwrap());
+                    ready(Ok(receipt(&req.request_id, &["new-action"])))
+                }
+                3 => ready(Ok(receipt(&req.request_id, &[]))),
+                _ => panic!("unexpected model request"),
+            }
+        }, |_| panic!("unexpected cancellation"), |event| {
+            if event["type"] == "tool_skipped" {
+                assert_eq!(event["reason"], "resource_blocked");
+                skipped.push(event["callId"].clone());
+            } else if event["type"] == "tool" {
+                dispatched.push(event["callId"].clone());
+                let mut result = reply("new-action", json!("verified"), false);
+                result.round = 2;
+                book.deliver(SESSION, ROOT, result)?;
+            }
+            Ok(())
+        });
+        let worker = async {
+            peer.recv("start").await;
+            peer.model(1).await;
+            for id in ["blocked", "dependent"] {
+                peer.send(tool(id)).await;
+                let denial = peer.recv("tool_result").await;
+                assert_eq!(denial["outcome"], "not_dispatched");
+                assert_eq!(denial["isError"], true);
+                assert_eq!(denial["output"]["reason"], "resource_blocked");
+            }
+            peer.model(2).await;
+            let mut next = tool("new-action");
+            next["round"] = json!(2);
+            peer.send(next).await;
+            assert_eq!(peer.recv("tool_result").await["output"], "verified");
+            peer.model(3).await;
+            peer.send(packet("done", 3)).await;
+        };
+        timeout(Duration::from_secs(5), join(driver, worker)).await.unwrap().0.unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(skipped, ["blocked", "dependent"]);
+        assert_eq!(dispatched, ["new-action"]);
+    });
+}
+
+#[test]
+fn resource_admission_denial_uses_only_bounded_native_diagnostics() {
+    for (error, code) in [
+        ("RESOURCE_LOCK_TIMEOUT: private", "RESOURCE_LOCK_TIMEOUT"),
+        ("RESOURCE_OUTCOME_UNKNOWN: private", "RESOURCE_OUTCOME_UNKNOWN"),
+        ("invalid journal private", "RESOURCE_LOCK_INVALID"),
+    ] {
+        let output = resource_denial(Some(error));
+        assert_eq!(output["code"], code);
+        assert!(!output.to_string().contains("private"));
+        assert_eq!(output["notDispatched"], true);
+        assert!(output["error"].as_str().unwrap().chars().count() <= 240);
+    }
+}
+
+#[test]
 fn sandbox_environment_failure_drains_the_known_receipt_without_another_provider_call() {
     const CALL: &str = "blocked-command";
     tauri::async_runtime::block_on(async {
