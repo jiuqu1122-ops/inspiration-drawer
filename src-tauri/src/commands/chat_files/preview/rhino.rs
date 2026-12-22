@@ -32,41 +32,51 @@ fn session_component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn below_path(path: &Path, root: &Path) -> bool {
+    let mut components = path.iter();
+    root.iter().all(|part| components.next().is_some_and(|p| p.eq_ignore_ascii_case(part)))
+}
+
 struct ModelRoots {
     generated: PathBuf,
     other_generated: Vec<PathBuf>,
     private_workdir: PathBuf,
+    private_office: PathBuf,
+    delivery: Option<(String, PathBuf)>,
     project: Option<PathBuf>,
 }
 
 impl ModelRoots {
+    fn generated_root(&self, path: &Path) -> Option<&PathBuf> {
+        std::iter::once(&self.generated)
+            .chain(&self.other_generated)
+            .filter(|root| below_path(path, root))
+            .max_by_key(|root| root.components().count())
+    }
+
+    fn is_delivery_path(&self, path: &Path) -> bool {
+        below_path(path, &self.private_office)
+            || self.generated_root(path).is_some_and(|root| below_path(path, &root.join("office")))
+    }
+
     fn allows(&self, conversation: &str, path: &Path) -> bool {
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("3dm"))
-        {
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("3dm")) {
             return false;
         }
-        // A broad project binding cannot grant another conversation's managed files.
-        let below = |root: &Path| {
-            let mut components = path.iter();
-            root.iter().all(|part| {
-                components
-                    .next()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(part))
-            })
-        };
-        if let Some(root) = std::iter::once(&self.generated)
-            .chain(&self.other_generated)
-            .filter(|root| below(root))
-            .max_by_key(|root| root.components().count())
-        {
-            return session_component(conversation)
-                && path
-                    .iter()
-                    .nth(root.iter().count())
-                    .is_some_and(|id| id == conversation);
+        // Deliveries live under an account + conversation hash, not a session
+        // directory. Authorize only the exact receipted file, including when
+        // checking its resolved path or when a project contains the result root.
+        if let Some((session, file)) = &self.delivery {
+            return session == conversation && path == file;
         }
+        if self.is_delivery_path(path) {
+            return false;
+        }
+        if let Some(root) = self.generated_root(path) {
+            return session_component(conversation)
+                && path.iter().nth(root.iter().count()).is_some_and(|id| id == conversation);
+        }
+        let below = |root: &Path| below_path(path, root);
         if self.private_workdir.parent().is_some_and(below) {
             return below(&self.private_workdir);
         }
@@ -217,12 +227,21 @@ pub async fn chat_rhino_model_preview(
             state,
             conversation_id.clone(),
         )?;
-        let roots = ModelRoots {
+        let mut roots = ModelRoots {
             generated: paths::absolute(&crate::result_storage::default_chat_root(&app)?)?,
             other_generated: crate::result_storage::chat_roots(&app)?.iter()
                 .map(|root| paths::absolute(root)).collect::<Result<_, _>>()?,
             private_workdir: paths::absolute(&private)?,
+            private_office: paths::absolute(&crate::get_user_data_dir(&app).join("harness/local-features/office"))?,
+            delivery: None,
             project: project.and_then(|p| paths::absolute(&p).ok()),
+        };
+        let Ok(path) = paths::absolute(&path) else { return Ok(None) };
+        let account = if roots.is_delivery_path(&path) {
+            Some(desktop_harness::automation_account_key(&app).await
+                .map_err(|_| "请登录文件所属的钱包账户后预览")?)
+        } else {
+            None
         };
         let cache = app
             .path()
@@ -232,8 +251,14 @@ pub async fn chat_rhino_model_preview(
         let permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
             let _permit = permit;
+            if let Some(account) = account.as_deref() {
+                if !super::super::is_native_delivered_file(&app, &conversation_id, account, &path)? {
+                    return Ok(None);
+                }
+                roots.delivery = Some((conversation_id.clone(), path.clone()));
+            }
             let view = view.unwrap_or_default();
-            prepare_preview(&roots, &cache, &conversation_id, &path, view, |dir, use_nine| {
+            let result = prepare_preview(&roots, &cache, &conversation_id, &path, view, |dir, use_nine| {
                 if matches!(view, PreviewView::Product | PreviewView::Exploded) {
                     return crate::rhino_headless::render_studio(&app, dir, use_nine, matches!(view, PreviewView::Exploded));
                 }
@@ -243,7 +268,11 @@ pub async fn chat_rhino_model_preview(
                     use_nine,
                     matches!(view, PreviewView::Render),
                 )
-            })
+            })?;
+            if account.as_deref().is_some_and(|key| !crate::commands::license::cached_cloud_account_key_matches(key)) {
+                return Err("钱包账户已切换，模型预览已停止".into());
+            }
+            Ok(result)
         })
         .await
         .map_err(|e| e.to_string())?
