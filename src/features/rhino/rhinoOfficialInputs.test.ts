@@ -66,7 +66,9 @@ describe('official Rhino Python input variants', () => {
 
   it('finds nested intersection methods and non-callable properties without executing them', () => {
     const inspectMethods = ['Intersection.CurveBrep', 'Mesh.SolidOrientation', 'Brep.CreateFromLoft', 'Brep.Unknown',
-      'Layer.Name', 'Layer.Unknown', 'Layer.OptionalProperty', 'ObjectTable.ModifyAttributes'];
+      'Layer.Name', 'Layer.Unknown', 'Layer.OptionalProperty', 'ObjectTable.ModifyAttributes',
+      'Rhino.Geometry.Brep.CreateFromLoft', 'Rhino.Geometry.Intersect.Intersection.CurveBrep',
+      'DocObjects.Tables.ObjectTable.ModifyAttributes', 'Rhino.DocObjects.Layer.Name'];
     const { script } = resolveRhinoInputs(native, { inspectMethods });
     const fixture = `
 import sys, types
@@ -122,6 +124,10 @@ exec(compile(sys.stdin.read(), "<query>", "exec"))
       'Layer.Unknown': 'unavailable',
       'Layer.OptionalProperty': 'unavailable',
       'ObjectTable.ModifyAttributes': 'Boolean ModifyAttributes(...)',
+      'Rhino.Geometry.Brep.CreateFromLoft': 'Brep[] CreateFromLoft(...)',
+      'Rhino.Geometry.Intersect.Intersection.CurveBrep': 'Boolean CurveBrep(...)',
+      'DocObjects.Tables.ObjectTable.ModifyAttributes': 'Boolean ModifyAttributes(...)',
+      'Rhino.DocObjects.Layer.Name': 'String Name',
     });
   });
 });

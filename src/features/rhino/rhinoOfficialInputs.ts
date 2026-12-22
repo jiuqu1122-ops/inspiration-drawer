@@ -2,7 +2,8 @@ import type { RhinoNativeTool } from './rhinoProtocol';
 import { RhinoNativeArgumentError } from './rhinoArgumentRecovery';
 
 type Data = Record<string, unknown>;
-const method = /^[A-Z][A-Za-z0-9]{0,63}\.[A-Z][A-Za-z0-9]{0,63}$/;
+const method = /^(?:(?:Rhino\.)?(?:Geometry(?:\.Intersect)?|DocObjects(?:\.Tables)?)\.)?[A-Z][A-Za-z0-9]{0,63}\.[A-Z][A-Za-z0-9]{0,63}$/;
+const inspectionLimit = 16;
 const python = 'rhino_native_run_python';
 
 const SCRIPT_GUIDANCE =
@@ -37,7 +38,7 @@ export function withRhinoInputs<T extends {function:{name:string}}>(offered: T, 
     parameters: { ...fields, properties: { ...(schema.properties as Data),
       script: { ...(schema.properties as { script: Data }).script, type: 'string', minLength: 1,
         description: 'Python source as one plain string. No nested code or script object.' },
-      inspectMethods: { type: 'array', items: { type: 'string', pattern: method.source }, minItems: 1, maxItems: 8,
+      inspectMethods: { type: 'array', items: { type: 'string', pattern: method.source }, minItems: 1, maxItems: inspectionLimit,
         description: 'Read public Rhino.Geometry and Rhino.DocObjects signatures and properties, e.g. Brep.CreateFromLoft, Intersection.CurveBrep or Layer.Name. No expressions or arguments.' },
     } },
   } };
@@ -59,9 +60,9 @@ export function canonicalRhinoScriptArguments(tool: RhinoNativeTool | undefined,
 // Fixed query, no eval or method invocation. Missing types/members produce data,
 // so an unavailable overload never becomes a failed, potentially mutating script.
 function inspectMethods(value: unknown) {
-  if (!Array.isArray(value) || !value.length || value.length > 8
+  if (!Array.isArray(value) || !value.length || value.length > inspectionLimit
     || value.some(item => typeof item !== 'string' || !method.test(item))) {
-    throw new RhinoNativeArgumentError('inspectMethods 须提供 1 至 8 个 Rhino.Geometry 或 Rhino.DocObjects 类型的公开成员名，如 Brep.CreateFromLoft 或 Layer.Name。');
+    throw new RhinoNativeArgumentError('inspectMethods 每批可查询 1 至 ' + inspectionLimit + ' 个公开成员，请分批查询。接受 Type.Member 或 Rhino.Geometry、Rhino.DocObjects 下的完整名称。');
   }
   return [
     'import Rhino.Geometry as rg',
@@ -69,9 +70,14 @@ function inspectMethods(value: unknown) {
     '_info = {}',
     'for _key in ' + JSON.stringify(value) + ':',
     '    try:',
-    '        _type, _member = _key.split(".")',
-    '        if _type == "Intersection":',
+    '        _parts = _key.split(".")',
+    '        _type, _member = _parts[-2:]',
+    '        _scope = ".".join(_parts[:-2]).replace("Rhino.", "")',
+    '        if _type == "Intersection" and _scope in ("", "Geometry.Intersect"):',
     '            from Rhino.Geometry.Intersect import Intersection as _owner',
+    '        elif _scope:',
+    '            import Rhino.DocObjects as rd',
+    '            _owner = getattr({"Geometry": rg, "DocObjects": rd, "DocObjects.Tables": getattr(rd, "Tables", None)}.get(_scope), _type, None)',
     '        else:',
     '            _owner = getattr(rg, _type, None)',
     '            if _owner is None:',

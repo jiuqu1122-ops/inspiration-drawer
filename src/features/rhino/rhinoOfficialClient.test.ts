@@ -1160,18 +1160,42 @@ describe('official Rhino conversation admission and native receipts', () => {
     await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'other()' }, ctx('next'))).rejects.toThrow('只允许检查');
     expect(invoke).toHaveBeenCalledTimes(2);
   });
-  it('never turns a constructor error into a repair permit, even with a verified unchanged draft', async () => {
+  it('lets the model correct a constructor error only after verifying the unchanged draft', async () => {
     const failure = emptyDraftFailure();
     failure.result.content[0].text = JSON.stringify({ payload: { error: 'Failed',
       message: 'Rhino.Geometry.Circle value cannot be converted to Rhino.Geometry.Plane in method Void .ctor(Rhino.Geometry.Plane, Double, Double)' } });
     invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce(failure);
     await prepare();
     const error = await executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'build()' }, ctx()).catch(e => e);
-    expect(error).toMatchObject({ name: 'RhinoNativeMcpToolError', message: expect.stringContaining('需要平面（Plane）') });
-    expect(error).not.toHaveProperty('geometryVerification');
+    expect(error).toMatchObject({ message: expect.stringContaining('需要平面（Plane）'),
+      geometryVerification: { verifiedEmptyDraft: true, unchangedDraftTarget: target } });
     expect(error).not.toHaveProperty('partialWriteEvidence');
     const failed = pythonCall('call-1', error);
     expect(pendingRhinoModelRepair(failureTurn([failed]))).toBeUndefined();
+    const fix = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ script: 'use_verified_plane()' }) };
+    const scope = { ...failureTurn([failed, fix]), fullAccess: true };
+    expect(guardDshRhinoTool(scope, fix).allow).toBe(true);
+    expect(guardDshRhinoTool({ ...scope, officialDocumentId: 43 }, fix).allow).toBe(false);
+    invoke.mockResolvedValueOnce({ ...failure, checkpoint: undefined });
+    await expect(executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'test()' }, ctx('missing-proof')))
+      .rejects.not.toHaveProperty('geometryVerification.unchangedDraftTarget');
+  });
+  it('lets the model change its approach after a script failure in an independently verified untouched empty draft', async () => {
+    const reply = { ...emptyDraftFailure(), readback: undefined, emptyDraftUnchanged: undefined,
+      checkpoint: { outcome: 'not_required', reason: 'unchanged_empty_draft', beforeModified: false, afterModified: false },
+      result: { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message: 'Inconsistent local solution' } }) }] } };
+    invoke.mockResolvedValueOnce(prepareResult()).mockResolvedValueOnce(reply);
+    await prepare();
+    const run = (id: string) => executeOfficialRhinoTool(conversationId, 'canvas-one', 'rhino_native_run_python', { script: 'build()' }, ctx(id));
+    const error = await run('call-1').catch(e => e);
+    expect(error).toMatchObject({ geometryVerification: { verifiedEmptyDraft: true, unchangedDraftTarget: target } });
+    const failed = pythonCall('call-1', error);
+    const fix = { ...pythonCall('fix'), argumentsJson: JSON.stringify({ script: 'recompute()' }) };
+    const scope = { ...failureTurn([failed, fix]), fullAccess: true };
+    expect(guardDshRhinoTool(scope, fix).allow).toBe(true);
+    expect(guardDshRhinoTool(scope, pythonCall('fix')).allow).toBe(false);
+    invoke.mockResolvedValueOnce({ ...reply, checkpoint: { ...reply.checkpoint, afterModified: true } });
+    await expect(run('changed')).rejects.not.toHaveProperty('geometryVerification.unchangedDraftTarget');
   });
   it('does not accept a terminal success without its bound document identity', async () => {
     invoke.mockResolvedValueOnce(prepareResult()); await prepare();

@@ -320,16 +320,30 @@ function snapshot(value: unknown, target: OfficialTarget): DocumentGeometrySnaps
   return record as DocumentGeometrySnapshot;
 }
 
-// A short router error has no traceback. Only the host's independent probes
-// and Native-verified checkpoint can establish an empty workpiece. Zero geometry
-// does not mean the script left layer metadata or the document dirty flag alone.
+// Match the host's explicit no-save result. A zero object count alone
+// cannot establish that the layer metadata and dirty flag stayed unchanged.
+export function isUnmodifiedEmptyCheckpoint(value: unknown) {
+  const cp = data(value);
+  return cp.outcome === 'not_required' && cp.reason === 'unchanged_empty_draft'
+    && cp.beforeModified === false && cp.afterModified === false
+    && !cp.error && !cp.checkpointFailed && !cp.outcomeUnknown && !cp.cancelled && !cp.reusedCompletedReceipt
+    && !cp.resultOmitted && !cp.writeBlocked && !cp.inspectionFailed && !cp.files && !cp.readback;
+}
+
 function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeometrySnapshot, after?: DocumentGeometrySnapshot,
   geometryOnly = false) {
+  const content = data(reply.result).content;
+  const skipped = !geometryOnly && isUnmodifiedEmptyCheckpoint(reply.checkpoint)
+    && !reply.readback && !reply.files && !reply.emptyGeometryVerified && !reply.emptyDraftUnchanged
+    && !reply.partialWriteEvidence && !reply.officialTargetMismatch
+    && !data(reply.beforeSnapshot).truncated && !data(reply.afterSnapshot).truncated
+    && reply.outcome === 'completed' && !reply.outcomeUnknown && Array.isArray(content) && content.length > 0;
   if (session.mode !== 'draft' || !session.target.owned || session.unknown || reply.mode !== 'draft'
-    || reply.toolOutcome !== 'completed' || (geometryOnly ? reply.emptyGeometryVerified : reply.emptyDraftUnchanged) !== true
+    || reply.toolOutcome !== 'completed' || (!skipped && (geometryOnly ? reply.emptyGeometryVerified : reply.emptyDraftUnchanged) !== true)
     || reply.error || reply.resultOmitted || reply.reusedCompletedReceipt || reply.cancelled || reply.checkpointFailed
     || reply.inspectionFailed || reply.writeBlocked || !before || !after || before.objectCount !== 0 || after.objectCount !== 0
     || !before.units || before.units !== after.units || !(before.tolerance > 0) || before.tolerance !== after.tolerance) return false;
+  if (skipped) return typeof reply.operationId === 'string' && !!reply.operationId;
   const cp = data(reply.checkpoint), source = data(cp.sourceState);
   const emptyReadback = (read: Data) => read.verified === true && read.units === before.units
     && read.objectCount === 0 && Array.isArray(read.objects) && read.objects.length === 0;
@@ -816,7 +830,10 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     const layerProof = !csharp && diagnostic?.kind === 'lookup' && session.supportsEmptyRetry
       && (session.emptyRetryLayerCount === undefined || session.emptyRetryLayerCount === layers)
       && Number.isSafeInteger(layers) && Number(layers) > 0 && verifiedEmptyDraft(session, reply, before, after, true);
-    const canCheckDraft = !partial && !tool.readOnly && !context.signal?.aborted && diagnostic && diagnostic.kind !== 'constructor'
+    // Native document observations, not the vocabulary of the exception,
+    // determine whether the model can try a changed construction.
+    const traceback = isConfirmedRhinoScriptFailure(error);
+    const canCheckDraft = !partial && !tool.readOnly && !context.signal?.aborted && (diagnostic || traceback)
       && geometryVerification?.status === 'no_geometry_change';
     const missing = canCheckDraft && layerProof && !reply.emptyDraftUnchanged
       && missingOfficialLookup(result, originalBlocks, args.script);
@@ -837,7 +854,6 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
         if (!boundsCheck || check.maxBoundsDelta > check.comparisonTolerance || check.maxBoundsDelta > boundsCheck.maxBoundsDelta)
           boundsCheck = check;
       }));
-    const traceback = isConfirmedRhinoScriptFailure(error);
     const liveUnchanged = session.mode === 'live' && geometryVerification?.status === 'no_geometry_change';
     const verifiedLive = liveUnchanged && !partial && !tool.readOnly && !context.signal?.aborted
       && (diagnostic || traceback) && before && after && verifiedUnchangedLive(session, reply, before, after);
