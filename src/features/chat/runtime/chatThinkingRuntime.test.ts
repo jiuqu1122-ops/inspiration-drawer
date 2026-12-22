@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
 import {
   appendChatStreamBuffers,
+  chatSteeringStepId,
+  chatSteeringStepKey,
   createStreamingAssistantState,
   finalizeChatMessageState,
   formatChatDuration,
@@ -36,6 +38,38 @@ describe('Chat thinking runtime', () => {
       '阶段 0', ...Array.from({ length: 63 }, (_, i) => '阶段 ' + (17 + i)),
     ]);
     expect(steps[steps.length - 4]?.detail).toBe('阶段 79');
+  });
+
+  it('keeps admitted supplements and their first replies in order within both limits even with equal timestamps', () => {
+    let state = streamingMessage();
+    const progress = (n: number) => {
+      state = upsertChatThinkingStep(state, 'progress-' + n, {
+        type: 'progress', title: '任务进展', detail: '阶段 ' + n, status: 'completed',
+      }, 1_200);
+    };
+    const received = (n: number) => {
+      state = upsertChatThinkingStep(state, chatSteeringStepKey('chat-user-steering-' + n), {
+        type: 'context', title: '已插入追加需求', status: 'completed',
+      }, 1_200);
+    };
+    progress(0);
+    progress(1);
+    received(1);
+    received(2);
+    progress(2);
+    progress(3);
+    received(3);
+    for (let n = 4; n < 100; n++) {
+      state = upsertChatThinkingStep(state, 'receipt-' + n, { type: 'context', title: '回执', status: 'completed' }, 1_200);
+      progress(n);
+    }
+    const steps = state.thinkingSteps!;
+    expect(steps.filter(step => step.type !== 'progress')).toHaveLength(24);
+    expect(steps.filter(step => step.type === 'progress')).toHaveLength(64);
+    const marker = (n: number) => chatSteeringStepId(state.id, 'chat-user-steering-' + n);
+    expect(steps.slice(0, 6).map(step => step.detail ?? step.id))
+      .toEqual(['阶段 0', marker(1), marker(2), '阶段 2', marker(3), '阶段 4']);
+    expect(steps[steps.length - 1]?.detail).toBe('阶段 99');
   });
 
   it('batches and appends interleaved reasoning and answer deltas independently', () => {

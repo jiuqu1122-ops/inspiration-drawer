@@ -7,7 +7,7 @@ import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { getChatToolLabel } from '../tools/chatToolLabels';
 import { ChatMarkdown } from './ChatMarkdown';
 import { readToolAction, shortText } from './chatToolActivity';
-import { ChatToolCallList, visibleTraceCalls } from './ChatToolCallList';
+import { ChatToolCallList, visibleTraceCalls, type TraceSupplement } from './ChatToolCallList';
 import './chatTrace.css';
 
 export const DrawerChatStatusPhrases = createContext<readonly string[]>([]);
@@ -48,8 +48,9 @@ function resultStatus(last?: ChatToolCall) {
   }
 }
 
-export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, renderChecks }: {
+export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, renderChecks, supplements }: {
   message: ChatMessage;
+  supplements?: TraceSupplement[];
   reconnectLabel?: string;
   renderChecks?: ReactNode;
 }) {
@@ -69,13 +70,15 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
   // A live toggle must not pin the execution log open on the finished answer.
   const scope = JSON.stringify([message.id, message.generationStartedAt, live]);
   const expanded = choice?.scope === scope ? choice.open
-    : live && calls.length > 0 && (!renderChecks || active?.status === 'awaiting-approval');
+    : live && (calls.length > 0 || !!supplements) && (!renderChecks || active?.status === 'awaiting-approval');
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [live]);
-  if (message.role !== 'assistant' || (!live && !calls.length && !message.reasoning?.trim() && !message.thinkingSteps?.length)) return null;
+  const hasTrace = !!(live || calls.length || message.reasoning?.trim() || message.thinkingSteps?.length);
+  if (message.role !== 'assistant') return null;
+  if (!hasTrace) return supplements ? <ChatToolCallList message={message} supplements={supplements} compact /> : null;
   const duration = message.generationCompletedAt || live ? formatChatDuration(message.generationStartedAt || message.createdAt, message.generationCompletedAt, now) : '';
   const reconnect = live ? reconnectLabel : undefined;
   const title = reconnect || (active ? toolStatus(active)
@@ -99,14 +102,15 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
       {duration && <span className="chat-trace__time">{duration}</span>}
       <ChevronDown size={13} className="chat-trace__chevron" aria-hidden="true" />
     </button>
-    <div id={panelId} hidden={!expanded}>{expanded && <><ChatThinkingDetails message={message} />{renderChecks}</>}</div>
+    <div id={panelId} hidden={!expanded}>{expanded && <><ChatThinkingDetails message={message} supplements={supplements} />{renderChecks}</>}</div>
+    {!expanded && supplements && <ChatToolCallList message={message} supplements={supplements} compact />}
   </section>;
 });
 
-export function ChatThinkingDetails({ message }: { message: ChatMessage }) {
+export function ChatThinkingDetails({ message, supplements }: { message: ChatMessage; supplements?: TraceSupplement[] }) {
   // Some providers stream adjacent bold headings without a paragraph break.
   const summary = message.reasoning?.trim().replace(/(\*\*[^*\n]{1,180}\*\*)(?=\*\*[^*\s])/g, '$1\n\n');
-  return <><ChatToolCallList message={message} />
+  return <><ChatToolCallList message={message} supplements={supplements} />
     {summary && <details className="chat-trace__summary-text"><summary>上游公开推理摘要</summary><ChatMarkdown content={summary} /></details>}
   </>;
 }

@@ -4006,35 +4006,53 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(t, 1, call('file', 'write', txt('existing.txt', 'written once')));
     const applied = vi.fn();
     const text = '接下来只总结，不生成第二个文件。';
-    expect(await hook.insertIntoActiveTurn(t.conversationId, 'supplement', text, applied)).toBe(true);
+    const sentAt = Date.now();
+    expect(await hook.insertIntoActiveTurn(t.conversationId, 'supplement', text, applied, [], sentAt)).toBe(true);
     expect(argsFor('desktop_dsh_steer')).toEqual([{ ...scope(t), messageId: 'supplement', text }]);
     expect(applied).not.toHaveBeenCalled();
     expect(messages.has('chat-user-steering-supplement')).toBe(false);
     const imageApplied = vi.fn();
     const image: PendingChatAttachment = { id: 'late-image', type: 'image', path: 'C:/fixture/late.png' };
-    expect(await hook.insertIntoActiveTurn(t.conversationId, 'with-image', '以这张图为准。', imageApplied, [image])).toBe(true);
+    const imageSentAt = Date.now();
+    expect(await hook.insertIntoActiveTurn(t.conversationId, 'with-image', '以这张图为准。', imageApplied, [image], imageSentAt)).toBe(true);
     expect(argsFor('desktop_dsh_steer')[1]).toMatchObject({
       ...scope(t), messageId: 'with-image', parts: expect.arrayContaining([
         { type: 'text', text: '以这张图为准。' },
         { type: 'image_url', image_url: { url: png, detail: 'auto' } },
       ]),
     });
+    // Round 2 was in flight before these messages reached the model.
+    await toolReply(t, 2, call('find-read', 'search_tools', { query: 'read' }), false, '我会核对刚写入的文件。');
+    const markers = () => persisted(t.conversationId)[0].thinkingSteps!.filter(step => step.id.includes(':thinking:steering-applied:'));
+    expect(markers()).toEqual([]);
+    const admittedAt = Date.now();
     await act(async () => {
-      t.events.onmessage({ type: 'steering', ...scope(t), round: 2, ids: ['supplement', 'with-image'] });
-      finish(t, 2, '这是摘要。');
+      t.events.onmessage({ type: 'steering', ...scope(t), round: 3, ids: ['supplement', 'with-image'] });
+      finish(t, 3, '这是摘要。');
       await done;
     });
     expect(applied).toHaveBeenCalledOnce();
     expect(imageApplied).toHaveBeenCalledOnce();
-    expect(hook.messages.find(message => message.id === 'chat-user-steering-with-image')?.attachments).toMatchObject([image]);
-    expect(messages.get('chat-user-steering-supplement')).toMatchObject({ conversationId: t.conversationId, content: text, role: 'user' });
+    expect(hook.messages.find(message => message.id === 'chat-user-steering-with-image')).toMatchObject({ attachments: [image], createdAt: imageSentAt });
+    expect(messages.get('chat-user-steering-supplement')).toMatchObject({ conversationId: t.conversationId, content: text, role: 'user', createdAt: sentAt });
+    const reply = persisted(t.conversationId)[0];
+    expect(markers().map(step => step.id)).toEqual(['supplement', 'with-image'].map(id =>
+      `${reply.id}:thinking:steering-applied:chat-user-steering-${id}`));
+    for (const marker of markers()) {
+      expect(marker).toMatchObject({ type: 'context', status: 'completed' });
+      expect(marker.startedAt).toBeGreaterThanOrEqual(admittedAt);
+      expect(marker.detail).toBeUndefined();
+    }
+    expect(reply.thinkingSteps!.filter(step => step.type === 'progress' || markers().includes(step)).map(step => step.type))
+      .toEqual(['progress', 'context', 'context']);
     expect(hook.messages.filter(message => message.content === text)).toHaveLength(1);
     expect(nativeCalls('write')).toHaveLength(1); expect(argsFor('chat_create_file')).toHaveLength(0);
     expect(turns).toHaveLength(1);
-    expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
+    expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2), providerId(t, 3)]);
 
     const followup = await start('这是什么情况？', [{ id: 'screenshot', type: 'image', path: 'C:/fixture/error.png' }]);
     const rows = followup.t.request.messages;
+    expect(JSON.stringify(rows)).not.toContain('steering-applied:');
     const supplement = rows.findIndex(row => String(row.content).includes(text));
     const withImage = rows.findIndex(row => String(row.content).includes('以这张图为准。'));
     const response = rows.findIndex(row => row.content === '这是摘要。');

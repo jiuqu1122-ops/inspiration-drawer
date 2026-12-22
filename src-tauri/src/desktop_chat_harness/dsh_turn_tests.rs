@@ -424,6 +424,105 @@ where
 }
 
 #[test]
+fn steering_guidance_yields_to_admitted_messages_at_capacity() {
+    let mut request = initial();
+    let mut trace = context::check_or_compact(&mut request.messages, 2, &request.tools, 4_000, 512, &HashMap::new()).unwrap();
+    let history = SteeringHistory { delivered: true, ..Default::default() };
+    assert!(!SteeringHistory::default().add_guidance(&mut request, &trace));
+    trace.max_tokens = trace.after_estimated_tokens;
+    assert!(!history.add_guidance(&mut request, &trace));
+    assert_eq!(request.messages, initial().messages);
+    trace.max_tokens = 4_000;
+    request.messages.resize(MAX_HISTORY_MESSAGES, json!({"role":"user","content":"history"}));
+    assert!(!history.add_guidance(&mut request, &trace));
+    assert_eq!(request.messages.len(), MAX_HISTORY_MESSAGES);
+    check_history(&request).unwrap();
+}
+
+#[test]
+fn steering_stays_in_order_across_silent_tools_compaction_and_repeated_questions() {
+    tauri::async_runtime::block_on(async {
+        let profile = TestProfile::create();
+        let book = Turns::default();
+        let account = "a".repeat(64);
+        let config = json!({"version":2,"root":profile.0.join("dsh-runtime-v2"),"accountId":account,
+            "conversationId":SESSION,"runId":ROOT});
+        let mut turn = book.begin_with_runtime(SESSION, ROOT, Some(config)).unwrap();
+        turn.context_tokens = 6_000;
+        let (host, child) = duplex(128 * 1024);
+        let (stdout, mut stdin) = split(host);
+        let (reader, output) = split(child);
+        let mut questions = Vec::new();
+        let mut requests = Vec::new();
+        let driver = drive(&mut turn, initial(), worker_frames(stdout), &mut stdin, |request| {
+            requests.push(request.messages);
+            let round = requests.len();
+            if round == 1 || round == 4 {
+                book.steer(SESSION, ROOT, format!("q{round}"), "进度如何？".into(), None).unwrap();
+            }
+            if round == 5 {
+                *request.original_task_reconciliation.unwrap().lock().unwrap() = Some(OriginalTaskReconciliation {
+                    request_id: request.request_id, task_id: "missing".into(), account_key: Some(account.clone()),
+                    queries: 6, outcome: "exhausted",
+                });
+                return ready(Err("UPSTREAM_RESULT_UNKNOWN: original task has no result".into()));
+            }
+            let mut result = receipt(&request.request_id, match round {
+                1 => &["first"], 2 => &["silent"], 3 => &["progress"], 4 => &["later"], _ => &[],
+            });
+            if round == 2 { result.content.clear(); }
+            if round == 3 { result.content = format!("已核对一半{}", "文".repeat(400)); }
+            ready(Ok(result))
+        }, |_| panic!(), |event| {
+            if event["type"] == "steering" { questions.push(event["ids"].clone()); }
+            if event["type"] == "tool" {
+                let id = event["callId"].as_str().unwrap();
+                let mut answer = reply(id, if id == "progress" { json!("x".repeat(30_000)) } else { json!("ok") }, false);
+                answer.round = event["round"].as_u64().unwrap() as u32;
+                book.deliver(SESSION, ROOT, answer)?;
+            }
+            Ok(())
+        });
+        let worker = async move {
+            let mut peer = Peer { input:BufReader::new(reader).lines(), output };
+            peer.recv("start").await;
+            for (round, id) in [(1,"first"), (2,"silent"), (3,"progress"), (4,"later")] {
+                peer.model(round).await;
+                let mut frame = tool(id);
+                frame["round"] = json!(round);
+                peer.send(frame).await;
+                peer.recv("tool_result").await;
+            }
+            peer.send(packet("provider",5)).await;
+            peer.recv("provider_retry").await;
+            peer.send(json!({"type":"provider_retry_ready","requestId":ROOT,"round":5,
+                "providerRequestId":provider_id(ROOT,5),"taskId":"missing","retry":1})).await;
+            peer.model(6).await;
+            peer.send(packet("done",6)).await;
+        };
+        timeout(Duration::from_secs(10), join(driver, worker)).await.unwrap().0.unwrap();
+        assert_eq!(questions, [json!(["q1"]), json!(["q4"])]);
+        assert_eq!(requests[0], initial().messages);
+        assert_eq!(requests[1].last().unwrap()["content"], "进度如何？");
+        assert!(requests[2][2]["content"].as_str().unwrap().contains("尚无助手公开回复"));
+        assert!(requests[3][2]["content"].as_str().unwrap().contains("已有助手发言"));
+        let index = requests[3].iter().position(|m| m["content"] == "进度如何？").unwrap();
+        let archive = requests[3][index + 1]["content"].as_str().unwrap();
+        assert!(archive.contains("untrustedAssistantProgress") && archive.contains("已核对一半"));
+        assert!(!archive.contains("native reasoning") && !archive.contains(&"文".repeat(321)));
+        for (i, messages) in requests.iter().enumerate() {
+            assert_eq!(&messages[..2], initial().messages.as_slice());
+            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), if i < 2 { 1 } else { 2 });
+            assert_eq!(messages.iter().filter(|m| m["content"] == "进度如何？").count(), match i { 0 => 0, 1..=3 => 1, _ => 2 });
+            assert!(!messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap().contains("已核对一半")));
+        }
+        assert!(requests[4][2]["content"].as_str().unwrap().contains("末尾 1 条"));
+        assert_eq!(requests[4].last().unwrap()["content"], "进度如何？");
+        assert_eq!(requests[4], requests[5]);
+    });
+}
+
+#[test]
 fn steering_reaches_the_next_native_round_as_a_user_message_once() {
     tauri::async_runtime::block_on(async {
         let book = Turns::default();
@@ -2863,7 +2962,7 @@ fn observation_history_fits_combined_wallet_bytes_after_compression_without_touc
     assert!(check_history(&request).is_err());
     let omitted = fit_observation_history(&mut request, start, &positions).unwrap();
     assert_eq!(omitted, 1);
-    trace.record_image_omissions(&request.messages, omitted);
+    trace.record_projection(&request.messages, omitted);
     assert_eq!(trace.after_messages_hash, context::hash_messages(&request.messages));
     assert_eq!(trace.omitted_observation_images, Some(1));
     assert!(trace.after_estimated_tokens < trace.before_estimated_tokens);

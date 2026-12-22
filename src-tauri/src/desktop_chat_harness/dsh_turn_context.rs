@@ -224,8 +224,12 @@ impl CompressionTrace {
         index - removed
     }
 
-    pub(super) fn record_image_omissions(&mut self, messages: &[Value], count: usize) {
-        self.omitted_observation_images = Some(count);
+    pub(super) fn fits_extra(&self, message: &Value) -> bool {
+        message_tokens(std::slice::from_ref(message)) <= self.max_tokens.saturating_sub(self.after_estimated_tokens)
+    }
+
+    pub(super) fn record_projection(&mut self, messages: &[Value], omitted: usize) {
+        self.omitted_observation_images = (omitted > 0).then_some(omitted);
         self.after_estimated_tokens = total_tokens(messages, self.tools_tokens, self.reserved_output);
         self.after_messages_hash = hash_messages(messages);
     }
@@ -426,12 +430,13 @@ fn large_result_preview(messages: &[Value]) -> Option<Value> {
 
 // Group only the chosen prefix. Never span steering, observations, previous
 // archives or a batch missing a native fact. Keep per-call hashes in the audit
-// trace; the provider needs the outcomes, not old assistant promises or digests.
+// trace. A quoted public update is conversational history, never status evidence.
 fn archive_prefix(
     messages: &[Value],
     batches: &[ClosedBatch],
     before: usize,
     pressure: usize,
+    first_updates: Option<&HashSet<String>>,
 ) -> (usize, usize, Vec<(CompressedBatch, Value)>) {
     let mut tokens = before;
     let mut count = messages.len();
@@ -461,6 +466,18 @@ fn archive_prefix(
         }).collect();
         let mut archive = json!({"version":1,"source":"native-tool-receipts","hashAlgorithm":"typed-json-v1",
             "sourceMessagesHash":source_hash,"calls":outcomes});
+        // There can be at most one such update in a contiguous span: a new
+        // user supplement breaks it. Never quote reasoning or tool output.
+        if let Some(text) = first_updates.and_then(|ids| span.iter().find_map(|message| {
+            if message["role"] != "assistant"
+                || !ids.contains(message["tool_calls"][0]["id"].as_str()?) { return None; }
+            message["content"].as_str()
+        })) {
+            let mut chars = text.trim().chars();
+            let mut excerpt: String = chars.by_ref().take(320).collect();
+            if chars.next().is_some() { excerpt.push('…'); }
+            archive["untrustedAssistantProgress"] = json!(excerpt);
+        }
         let encode = |data: &Value| json!({"role":"user","content":format!("{ARCHIVE_PREFIX}{data}")});
         let original = message_tokens(span);
         let mut summary = encode(&archive);
@@ -503,6 +520,18 @@ pub(super) fn check_or_compact(
     max_tokens: usize,
     reserved_output: usize,
     facts: &HashMap<String, ToolOutcomeFact>,
+) -> Result<CompressionTrace, String> {
+    check_or_compact_with_updates(messages, continuation_start, tools, max_tokens, reserved_output, facts, &HashSet::new())
+}
+
+pub(super) fn check_or_compact_with_updates(
+    messages: &mut Vec<Value>,
+    continuation_start: usize,
+    tools: &[Value],
+    max_tokens: usize,
+    reserved_output: usize,
+    facts: &HashMap<String, ToolOutcomeFact>,
+    first_updates: &HashSet<String>,
 ) -> Result<CompressionTrace, String> {
     if continuation_start > messages.len()
         || max_tokens == 0
@@ -547,8 +576,13 @@ pub(super) fn check_or_compact(
     // Try plans without cloning protected images or editing the live history.
     let keep = recent_start(messages, &candidates, capacity);
     let plan = (keep..=candidates.len()).find_map(|cut| {
-        let (tokens, count, plan) = archive_prefix(messages, &candidates[..cut], before, pressure);
-        (tokens <= max_tokens && count <= MAX_MESSAGES).then_some(plan)
+        let try_plan = |updates| {
+            let (tokens, count, plan) = archive_prefix(messages, &candidates[..cut], before, pressure, updates);
+            (tokens <= max_tokens && count <= MAX_MESSAGES).then_some(plan)
+        };
+        // A progress excerpt must never cost another retained exchange.
+        if first_updates.is_empty() { try_plan(None) }
+        else { try_plan(Some(first_updates)).or_else(|| try_plan(None)) }
     }).ok_or_else(|| BUDGET_ERROR.to_owned())?;
     let mut compacted = messages.clone();
     let mut batches = Vec::new();

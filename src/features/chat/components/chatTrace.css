@@ -19,6 +19,9 @@
 .chat-trace__phase .chat-markdown { font-size: inherit; line-height: inherit; }
 .chat-trace__phase .chat-markdown > :first-child { margin-top: 0; }
 .chat-trace__phase .chat-markdown > :last-child { margin-bottom: 0; }
+.chat-turn-dialogue { max-width: var(--chat-thread-max, 680px); min-width: 0; margin: 0 auto 12px; }
+.chat-turn-dialogue__summary { list-style: none; margin: 0; padding: 0; }
+.chat-turn-dialogue .chat-message--user { margin: 14px auto 6px; }
 .chat-trace__event { display: flex; align-items: baseline; gap: 8px; min-height: 29px; padding: 4px 0; }
 .chat-trace__event > svg { flex: none; align-self: flex-start; margin-top: 3px; stroke-width: 1.6; }
 .chat-trace__event > div { min-width: 0; overflow-wrap: anywhere; }

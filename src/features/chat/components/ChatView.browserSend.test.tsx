@@ -342,10 +342,11 @@ describe('real ChatView.send + ChatComposer busy routing', () => {
     for (const text of ['修改颜色', '保留尺寸']) {
       type(text, history);
       h.composer!.onSend();
-      const [, id] = h.insert.mock.calls[supplements.length];
-      supplements.push({ ...user(text), id: `chat-user-steering-${id}` });
+      const [, id, , , , createdAt] = h.insert.mock.calls[supplements.length];
+      supplements.push({ ...user(text), id: `chat-user-steering-${id}`, createdAt });
       render(true, history);
       expect(h.messages!.messages.map(row => row.id)).toEqual([original, ...supplements, progress].map(row => row.id));
+      expect(h.messages!.messages[supplements.length].createdAt).toBe(createdAt);
       await Promise.resolve();
     }
     const applied = [...history, ...supplements];
@@ -382,7 +383,7 @@ describe('real ChatView.send + ChatComposer busy routing', () => {
     const text = '把按钮改成蓝色';
     expect(type(text, [])).toContain('title="追加到当前任务"');
     h.composer!.onSend();
-    expect(h.insert).toHaveBeenCalledExactlyOnceWith('A', expect.any(String), text, expect.any(Function));
+    expect(h.insert).toHaveBeenCalledExactlyOnceWith('A', expect.any(String), text, expect.any(Function), [], expect.any(Number));
     expect(render(true)).toContain('1 条追加需求将在下一步插入');
     if (applied) h.insert.mock.calls[0][3]();
     await Promise.resolve();

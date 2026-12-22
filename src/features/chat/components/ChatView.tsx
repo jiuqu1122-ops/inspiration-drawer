@@ -777,14 +777,13 @@ export const ChatView = memo(function ChatView({
       // A browser request needs its own tool-free source read, never a steering message in a desktop run.
       if (canSteerDraft && await runtime.appendToActiveTurn(nextRequirement)) return;
       const id = crypto.randomUUID();
+      const createdAt = Date.now();
       const inserting = Boolean(canInsertDraft && browser.kind === 'none');
       setQueuedTurns(current => [...current, { id, conversationId, sourceAnchor, text: content.trim(), draft: content !== input ? input : undefined,
-        attachments: composerAttachments, model: effectiveModel, createdAt: Date.now(), inserting: inserting ? 'submitting' : undefined }]);
+        attachments: composerAttachments, model: effectiveModel, createdAt, inserting: inserting ? 'submitting' : undefined }]);
       if (inserting) {
         const applied = () => setQueuedTurns(current => current.filter(turn => turn.id !== id));
-        const submission = composerAttachments.length
-          ? runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied, composerAttachments)
-          : runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied);
+        const submission = runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied, composerAttachments, createdAt);
         void submission.then(accepted => {
           setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: accepted ? 'native' : undefined } : turn));
         }).catch(() => {

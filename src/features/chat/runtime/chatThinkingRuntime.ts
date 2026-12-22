@@ -7,15 +7,37 @@ import type {
 
 const STEP_LIMIT = 24;
 const PROGRESS_LIMIT = 64;
+// The native driver admits at most 12 supplements per request. Keep these
+// boundaries inside the existing limit even across a long sequence of tools.
+const STEERING_LIMIT = 12;
+
+export const chatSteeringStepKey = (supplementMessageId: string) => `steering-applied:${supplementMessageId}`;
+export const chatSteeringStepId = (assistantMessageId: string, supplementMessageId: string) =>
+  createChatThinkingStepId(assistantMessageId, chatSteeringStepKey(supplementMessageId));
 
 // Tool and provider bookkeeping can produce several events per public update.
-// Keep the opening update and the most recent milestones independently of that churn.
-function boundThinkingSteps(steps: NonNullable<ChatMessage['thinkingSteps']>) {
+// Keep the opening update, the first response after each admitted supplement
+// and the most recent milestones. Several supplements may share one response.
+function boundThinkingSteps(messageId: string, steps: NonNullable<ChatMessage['thinkingSteps']>) {
   if (steps.length <= STEP_LIMIT) return steps;
   const milestones = steps.filter(step => step.type === 'progress');
   const other = steps.filter(step => step.type !== 'progress');
   if (other.length <= STEP_LIMIT && milestones.length <= PROGRESS_LIMIT) return steps;
-  const retained = new Set([...other.slice(-STEP_LIMIT), milestones[0], ...milestones.slice(1 - PROGRESS_LIMIT)]);
+  const prefix = chatSteeringStepId(messageId, '');
+  const boundaries = new Set(other.filter(step => step.id.startsWith(prefix)).slice(-STEERING_LIMIT));
+  const replies = new Set<typeof steps[number]>();
+  let keepNext = true;
+  for (const step of steps) {
+    if (boundaries.has(step)) keepNext = true;
+    if (keepNext && step.type === 'progress') {
+      replies.add(step);
+      keepNext = false;
+    }
+  }
+  const retained = new Set([
+    ...boundaries, ...other.filter(step => !step.id.startsWith(prefix)).slice(boundaries.size - STEP_LIMIT),
+    ...replies, ...milestones.filter(step => !replies.has(step)).slice(replies.size - PROGRESS_LIMIT),
+  ]);
   return steps.filter(step => retained.has(step));
 }
 const TERMINAL_STEP_STATUSES = new Set<ChatThinkingStepStatus>([
@@ -72,7 +94,7 @@ export const upsertChatThinkingStep = (
         ?? (TERMINAL_STEP_STATUSES.has(status) ? current.completedAt || now : current.completedAt),
     };
   }
-  return { ...message, thinkingSteps: boundThinkingSteps(steps) };
+  return { ...message, thinkingSteps: boundThinkingSteps(message.id, steps) };
 };
 
 export const finishChatThinkingSteps = (
