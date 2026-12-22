@@ -878,7 +878,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const previous = ipc.getMockImplementation()!;
     ipc.mockImplementation(async (cmd, args) => {
       const request = args?.request as { name?: string } | undefined;
-      if (cmd === 'desktop_harness_capability' && request?.name === 'read_image') throw new Error('只可查看本轮生成的工作区图片。');
+      if (cmd === 'desktop_harness_capability' && request?.name === 'read_image') throw new Error('图片未通过工作区路径校验。');
       return previous(cmd, args);
     });
     await renderRuntime('chat');

@@ -61,8 +61,8 @@ it('labels actual review, edit and team work without exposing prompts or edited 
     ['local_project', { operation: 'replace', path: 'src/index.ts', newText: 'PRIVATE' }, '修改文件 src/index.ts'],
     ['local_project', { operation: 'insert', path: 'report.py', newText: 'PRIVATE' }, '插入内容 report.py'],
     ['search_tools', { query: '并行审查' }, '检索可用工具 · 并行审查'],
-    ['read_image', { file_path: 'C:/PRIVATE/tablet.png' }, 'tablet.png'],
-    ['view_image', { input: 'C:/PRIVATE/preview.png' }, 'preview.png'],
+    ['read_image', { file_path: 'C:/PRIVATE/tablet.png' }, '查看图片 · tablet.png'],
+    ['view_image', { input: 'C:/PRIVATE/preview.png' }, '查看图片 · preview.png'],
     ['subagent', { description: '核对数据', prompt: 'PRIVATE' }, '委派子智能体 · 核对数据'],
     ['delegate_team', { tasks: [{ name: 'data', prompt: 'PRIVATE' }, { name: 'review' }] }, 'data、review'],
   ] as const) {

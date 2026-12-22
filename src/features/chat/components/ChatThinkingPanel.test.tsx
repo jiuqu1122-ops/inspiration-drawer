@@ -109,7 +109,8 @@ describe('ChatThinkingPanel', () => {
   it.each([
     ['blender_review_render', '正在查看 Blender 渲染图', '正在分析 Blender 渲染图'],
     ['rhino_native_get_viewport_image', '正在查看 Rhino 视口', '正在分析 Rhino 视口图'],
-    ['view_image', '正在查看本轮生成的图片', '正在分析图片'],
+    ['read_image', '正在查看图片', '正在分析图片'],
+    ['view_image', '正在查看图片', '正在分析图片'],
   ])('shows %s activity before and after the tool runs, and retires it on completion', (toolName, running, reviewing) => {
     const current = message();
     current.toolCalls.push({ id: 'tool', messageId: current.id, toolName, argumentsJson: '{}', status: 'running', createdAt: 1_300 });

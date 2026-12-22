@@ -1,4 +1,4 @@
-import { Check, ChevronDown, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
+import { Check, ChevronDown, Clock3, FileText, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { getGeneratedFilesFromToolCall, isDocumentPreview, parseChatToolResult, type ChatMessage, type ChatThinkingStep, type ChatToolCall } from '../model/chatTypes';
 import { CHAT_TASK_PLAN_TOOL } from '../tools/chatTaskPlan';
 import { isInternalPluginRepair, latestRejectedPluginDraft } from '../tools/chatPluginDraft';
@@ -35,15 +35,17 @@ function Step({ step }: { step: ChatThinkingStep }) {
   </div>;
 }
 
-const repeatable = new Set(['run_command', 'read_chat_attachment', 'import_attachment', 'read',
+const routineTools = new Set(['run_command', 'read_chat_attachment', 'import_attachment', 'read', 'write', 'edit',
   'load_workspace_dependencies', 'search_tools', 'job_list', 'job_output']);
 
-// Only routine successful receipts may be folded. Never infer a group from
-// display text: extension tools, questions and approvals need their own rows.
-function repeatLabel(call: ChatToolCall) {
+type Routine = { label: string; jobId?: string; pending?: boolean };
+
+// Classify by operation, not by display text. Unknown tools, questions,
+// previews and actions needing attention keep their own rows.
+function routineReceipt(call: ChatToolCall): Routine | undefined {
   if (call.status !== 'completed') return;
   let label: string | undefined;
-  if (repeatable.has(call.toolName)) label = getChatToolLabel(call.toolName);
+  if (routineTools.has(call.toolName)) label = getChatToolLabel(call.toolName);
   else if (call.toolName === 'local_project' || call.toolName === 'local_computer') {
     const op = readFields(call.argumentsJson).operation;
     if (op === 'read' || op === 'read_text') label = '读取文件';
@@ -53,13 +55,53 @@ function repeatLabel(call: ChatToolCall) {
   if (!label || (call.resultJson?.length ?? 0) > 512 * 1024) return;
   const result = readFields(call.resultJson);
   if (receiptFailed(call, result) || result.error || result.ok === false || result.timedOut || result.aborted
-    || result.pending || result.commandFailed || (call.toolName === 'job_output' && asFields(result.job).status !== 'completed')
+    || result.commandFailed || result.requiresConfirmation
     || result.cancelled || result.outcomeUnknown || result.imageCount || result.requiresApproval
     || (typeof result.exitCode === 'number' && result.exitCode !== 0)) return;
-  return label;
+  // A poll can be complete while the actual job is still running.
+  if (call.toolName === 'job_output') {
+    const job = asFields(result.job);
+    if (!['running', 'stopping', 'completed'].includes(String(job.status))
+      || job.error || (typeof job.exitCode === 'number' && job.exitCode !== 0)) return;
+    const pending = result.pending === true || job.status === 'running' || job.status === 'stopping';
+    return { label, pending, jobId: typeof job.id === 'string' ? job.id : call.id };
+  }
+  if (result.pending) {
+    if (call.toolName !== 'run_command' || typeof result.jobId !== 'string' || !result.jobId) return;
+    return { label, jobId: result.jobId, pending: true };
+  }
+  return { label };
 }
 
 type TraceItem = { key: string; element: React.ReactNode };
+type RoutineItem = TraceItem & { routine: Routine };
+
+function RoutineGroup({ items }: { items: RoutineItem[] }) {
+  const counts = new Map<string, number>();
+  const pending = new Set<string>();
+  for (const { routine: { label, jobId, pending: active } } of items) {
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+    if (jobId) {
+      if (active) pending.add(jobId);
+      else pending.delete(jobId);
+    }
+  }
+  const mixed = counts.size > 1;
+  const title = [...counts].map(([label, count]) => mixed && count > 1 ? `${label} ${count} 次` : label).join(' · ');
+  const Icon = pending.size ? Clock3 : Check;
+  return <li className="chat-trace__group">
+    <details>
+      <summary className="chat-trace__toggle">
+        <Icon size={14} aria-hidden="true" />
+        <span className="chat-trace__title" title={title}>{title}</span>
+        <span className="chat-trace__time">{items.length} {mixed ? '步' : '次'}{pending.size > 0 && ' · 当时仍在运行'}</span>
+        <ChevronDown className="chat-trace__chevron" size={13} aria-hidden="true" />
+      </summary>
+      <ol className="chat-trace__steps">{items.map(item =>
+        <li className="chat-trace__item" key={item.key}>{item.element}</li>)}</ol>
+    </details>
+  </li>;
+}
 
 export function ChatToolCallList({ message }: { message: ChatMessage }) {
   const hiddenSteps = new Set(message.toolCalls.filter(internalTraceCall)
@@ -67,7 +109,7 @@ export function ChatToolCallList({ message }: { message: ChatMessage }) {
   const steps = (message.thinkingSteps ?? []).filter(step => !hiddenSteps.has(step.id));
   const calls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
   const hasSummaries = steps.some(step => step.id.startsWith(`${message.id}:thinking:model-summary-`));
-  const events: (TraceItem & { time: number; phase: boolean; images?: CheckedImages; repeat?: string })[] = [
+  const events: (TraceItem & { time: number; phase: boolean; images?: CheckedImages; routine?: Routine })[] = [
     ...steps.filter(step => calls.length ? step.type === 'progress' || step.id.endsWith(':public-page-read') || step.id.endsWith(':project-plugin-review') || step.type === 'attachment'
       : !hasSummaries || step.id !== `${message.id}:thinking:reasoning`)
       .flatMap(step => {
@@ -80,7 +122,7 @@ export function ChatToolCallList({ message }: { message: ChatMessage }) {
       const images = checkedImages(call);
       // Older renders may have file receipts but no native preview metadata.
       const legacyPages = !images && isDocumentPreview(call.toolName) ? getGeneratedFilesFromToolCall(call) : [];
-      return { key: `call:${call.id}`, time: call.createdAt, phase: false, images, repeat: images ? undefined : repeatLabel(call), element: <>
+      return { key: `call:${call.id}`, time: call.createdAt, phase: false, images, routine: images ? undefined : routineReceipt(call), element: <>
         <ChatToolCallCard call={call} />
         {legacyPages.length > 0 && <details><summary>查看渲染页（{legacyPages.length}）</summary>
           {legacyPages.map(file => <ChatGeneratedFileCard key={file.id} file={file} conversationId={message.conversationId} />)}
@@ -90,29 +132,17 @@ export function ChatToolCallList({ message }: { message: ChatMessage }) {
   ].sort((a, b) => a.time - b.time || Number(b.phase) - Number(a.phase));
   if (!events.length) return null;
   // Group adjacent events only, preserving the full timeline and all receipts.
-  const rows: (TraceItem & { images?: CheckedImages[]; repeat?: string; items?: TraceItem[] })[] = [];
+  const rows: (TraceItem & { images?: CheckedImages[]; items?: RoutineItem[] })[] = [];
   for (const event of events) {
-    const { images, repeat } = event;
+    const { images, routine, key, element } = event;
     const previous = rows[rows.length - 1];
     if (images && previous?.images) previous.images.push(images);
-    else if (repeat && previous?.repeat === repeat) {
-      previous.items ??= [{ key: previous.key, element: previous.element }];
-      previous.items.push(event);
-    } else rows.push({ key: event.key, element: event.element, repeat, images: images ? [images] : undefined });
+    else if (routine && previous?.items) previous.items.push({ key, element, routine });
+    else rows.push({ key, element, images: images ? [images] : undefined, items: routine ? [{ key, element, routine }] : undefined });
   }
   return <ol className="chat-trace__steps" aria-label="执行步骤">
-    {rows.map(row => row.items
-      ? <li className="chat-trace__group" key={row.key}>
-        <details>
-          <summary className="chat-trace__toggle">
-            <Check size={14} aria-hidden="true" /><span className="chat-trace__title">{row.repeat}</span>
-            <span className="chat-trace__time">{row.items.length} 次</span>
-            <ChevronDown className="chat-trace__chevron" size={13} aria-hidden="true" />
-          </summary>
-          <ol className="chat-trace__steps">{row.items.map(item =>
-            <li className="chat-trace__item" key={item.key}>{item.element}</li>)}</ol>
-        </details>
-      </li>
+    {rows.map(row => row.items && row.items.length > 1
+      ? <RoutineGroup key={row.key} items={row.items} />
       : <li className="chat-trace__item" key={row.key}>{row.images
         ? <ChatImageCheckGroup items={row.images} conversationId={message.conversationId} /> : row.element}</li>)}
   </ol>;

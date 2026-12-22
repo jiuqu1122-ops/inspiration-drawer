@@ -209,7 +209,6 @@ struct ToolReply {
 
 struct Active {
     session: String,
-    started: std::time::SystemTime,
     review_model: Option<String>,
     runtime: Option<Value>,
     cancel: watch::Sender<bool>,
@@ -367,7 +366,6 @@ impl Turns {
             id.into(),
             Active {
                 session: session.into(),
-                started: std::time::SystemTime::now(),
                 review_model: None,
                 runtime: runtime.clone(),
                 cancel: cancel_tx,

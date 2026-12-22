@@ -58,7 +58,8 @@ export async function imageReviewCatalog(request) {
   return withImageReader(request, tmpdir(), ({ name, description, parameters }) => {
     const fields = structuredClone(parameters);
     fields.additionalProperties = false;
-    fields.properties.file_path.description += ' Use a workspace image written this turn (up to 16 MiB). For unbound Full access local_project run, save in a project subfolder under home and print its absolute path alone on a line in the same successful command.';
+    fields.properties.file_path.description += ' Prefer a path relative to the current conversation workspace or authorized project. Images from earlier turns are supported there (up to 16 MiB).'
+      + ' Outside the workspace, Full access with no project requires a verified export under the user home directory. Print its absolute path alone on a line in the command that saves it.';
     return [{ name, description, parameters: fields, provider: 'dsh-native', requiredLevel: 'read' }];
   });
 }

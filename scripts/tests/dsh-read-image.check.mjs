@@ -2,7 +2,7 @@
 // to exercise the same SDK and DLL resolution as the staged features host.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { link, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -20,7 +20,10 @@ test('only the official read_image schema is offered to authorized vision turns'
   assert.deepEqual(tools[0].parameters.required, ['file_path']);
   assert.equal(tools[0].parameters.additionalProperties, false);
   assert.equal(tools[0].parameters.properties.file_path.type, 'string');
-  assert.match(tools[0].parameters.properties.file_path.description, /absolute path/);
+  const pathHint = tools[0].parameters.properties.file_path.description;
+  assert.match(pathHint, /conversation workspace or authorized project.*earlier turns/);
+  assert.match(pathHint, /Full access with no project.*verified export.*absolute path/);
+  assert.doesNotMatch(pathHint, /written this turn/);
   for (const disabled of [{ sandboxMode: 'read-only' }, { supportsImages: false }, { supportsImages: undefined }]) {
     assert.deepEqual(await imageReviewCatalog({ ...base, ...disabled }), []);
   }
@@ -64,6 +67,11 @@ test('SDK read_image returns real, bounded, metadata-free pixels and deletes tra
       const metadata = await sharp(data).metadata();
       assert.equal(metadata.exif, undefined);
       assert.deepEqual([metadata.width, metadata.height], [1800, 900]);
+      // A later turn can inspect the same on-disk bytes without touching the file.
+      await utimes(trustedInput, 1_600_000_000, 1_600_000_000);
+      const later = await execute({ round: 2, callId: 'revisit-preview' });
+      assert.equal(later.sourceSha256, result.sourceSha256);
+      assert.equal(later.nativeObservation, result.nativeObservation);
       const [r, g, b] = await sharp(data).resize(1).raw().toBuffer();
       assert.ok(Math.abs(r - 36) <= 4 && Math.abs(g - 166) <= 4 && Math.abs(b - 152) <= 4);
       const alias = await execute({ name: 'view_image', args: { input: file } });

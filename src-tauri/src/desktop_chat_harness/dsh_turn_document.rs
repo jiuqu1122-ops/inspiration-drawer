@@ -1,6 +1,6 @@
 //! Render observations originate in the admitted native document request. The
 //! renderer can retrieve them once, but cannot select a pathname or forge pixels.
-use super::{context, turns, ObservationTarget, Turns, BAD_FRAME, NOT_PENDING, STOPPED};
+use super::{context, present, turns, ObservationTarget, Turns, BAD_FRAME, NOT_PENDING, STOPPED};
 use base64::Engine;
 use screenshots::image::{self, ImageFormat};
 use serde_json::Value;
@@ -9,9 +9,8 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 pub(super) struct Capture {
     images: Option<Vec<String>>,
@@ -130,33 +129,11 @@ fn encode_png(bytes: Vec<u8>, batch_size: usize) -> Result<String, String> {
     Err("图片超过本次视觉读取容量".into())
 }
 
-fn workspace_image(root: &Path, input: &str, started: SystemTime) -> Option<(PathBuf, Vec<File>)> {
-    use crate::commands::chat_files::preview::paths;
-    let root = paths::absolute(root).ok()?;
-    let path = if Path::new(input).is_absolute() {
-        paths::absolute(Path::new(input)).ok()?
-    } else {
-        let relative = input.strip_prefix("./").or_else(|| input.strip_prefix(".\\")).unwrap_or(input);
-        root.join(paths::relative(relative).ok()?)
-    };
-    // Check lexically before touching disk. No UNC, traversal, hidden files,
-    // links or reparse points. Old project images are not task screenshots.
-    let relative = path.strip_prefix(&root).ok()?;
-    if relative.iter().any(|part| {
-        let name = part.to_string_lossy();
-        name.starts_with('.') || name.eq_ignore_ascii_case("AppData")
-    }) {
-        return None;
-    }
-    let mut held = paths::lock_directories(path.parent()?, false).ok()?;
-    let file = paths::open_result_file(&path).ok()?;
-    let canonical = paths::absolute(&path.canonicalize().ok()?).ok()?;
-    if !canonical.to_str()?.eq_ignore_ascii_case(path.to_str()?) {
-        return None;
-    }
-    let modified = file.metadata().ok()?.modified().ok()?;
-    held.push(file);
-    (started <= modified && modified <= SystemTime::now()).then_some((path, held))
+/// Authoring roots are bound to the current account and conversation, or an
+/// explicitly selected project. File age is not evidence of access in either.
+fn workspace_image(root: &Path, input: &str, excluded: &[PathBuf]) -> Option<(PathBuf, Vec<File>)> {
+    let path = present::scoped_path(root, input)?;
+    present::pin_regular(path, excluded)
 }
 
 fn is_image_review(tool: &str) -> bool {
@@ -190,6 +167,7 @@ pub(crate) fn authorize_image(
     binding: Option<&Binding>,
     account: &str,
     root: &Path,
+    project_bound: bool,
     unbound_full: bool,
     request: &mut Value,
 ) -> Result<Vec<File>, String> {
@@ -197,17 +175,48 @@ pub(crate) fn authorize_image(
         && request["name"] == b.tool && b.account == account).ok_or(NOT_PENDING)?;
     let input = binding.input.as_str();
     if request["supportsImages"] != true || request["args"].as_object().is_none_or(|a| a.len() != 1)
-        || input.is_empty() || input.len() > 3072 || input.starts_with(['\\', '/'])
+        || input.is_empty() || input.len() > 3072
+        || (input.starts_with(['\\', '/']) && !input.starts_with(r"\\?\"))
     {
-        return Err("请只提供本轮工作区中生成的图片路径".into());
+        return Err("请提供当前对话工作区或已授权项目中的单张图片路径".into());
     }
-    let (started, runs, model) = turns(app).scoped(&binding.session, &binding.run, |live| {
+    let (home, model) = turns(app).scoped(&binding.session, &binding.run, |live| {
         let model = live.review_model.clone().ok_or("本次会话未启用图片检查")?;
-        Ok((live.started, live.project_outputs.iter().cloned().collect::<Vec<_>>(), model))
+        let home = if unbound_full {
+            let runtime = live.runtime.as_ref().ok_or(NOT_PENDING)?;
+            Some((live.project_outputs.iter().cloned().collect::<Vec<_>>(), runtime.clone()))
+        } else { None };
+        Ok((home, model))
     })?;
-    let (path, guards) = workspace_image(root, input, started)
-        .or_else(|| if unbound_full { super::present::pin_home_output(app, input, &runs) } else { None })
-        .ok_or("只可查看本轮生成的工作区图片。完全权限且未绑定项目时，可保存在用户主目录或其子目录，并在生成图片的同一条命令中单独输出绝对路径。")?;
+    // A broad project (e.g. a drive) may contain private app and chat data.
+    // Never authorize those through the project's directory grant.
+    let mut excluded = Vec::new();
+    if project_bound {
+        excluded = crate::result_storage::chat_roots(app)?;
+        excluded.push(crate::get_user_data_dir(app));
+        excluded.push(app.path().app_local_data_dir().map_err(|_| "无法确认应用数据目录")?);
+    }
+    let mut pinned = workspace_image(root, input, &excluded);
+    if pinned.is_none() && Path::new(input).is_absolute() {
+        if project_bound {
+            let private = super::authoring_directory(app, account, &binding.session)?;
+            pinned = workspace_image(&private, input, &[]);
+        }
+        if pinned.is_none() {
+            let path = crate::commands::chat_files::preview::paths::absolute(Path::new(input))?;
+            if crate::commands::chat_files::is_native_delivered_file(app, &binding.session, account, &path)? {
+                pinned = present::pin_regular(path, &[]);
+            }
+        }
+    }
+    if let (None, Some((runs, runtime))) = (&pinned, home) {
+        pinned = present::pin_home_image(app, input, &runs, &runtime);
+    }
+    let (path, guards) = pinned.ok_or(if unbound_full {
+        "未找到可读取的图片。请核对当前对话工作区的相对路径，或使用本对话已验证的交付路径。主目录中的图片需由生成命令另起一行输出绝对路径。"
+    } else {
+        "未找到可读取的图片。请核对当前对话工作区、已授权项目中的路径或本对话已验证的交付路径。"
+    })?;
     if guards.last().and_then(|f| f.metadata().ok()).is_none_or(|m| !(1..=16 * 1024 * 1024).contains(&m.len())) {
         return Err("请提供 16 MiB 以内的非空图片".into());
     }
@@ -471,7 +480,7 @@ mod tests {
     }
     #[test]
     #[cfg(windows)]
-    fn workspace_preview_reads_only_current_regular_outputs_and_matches_sdk_digest() {
+    fn workspace_preview_reads_older_regular_images_and_matches_sdk_digest() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let input = "预览 01.png";
@@ -481,8 +490,9 @@ mod tests {
         image.write_to(&mut data, ImageFormat::Png).unwrap();
         let bytes = data.into_inner();
         std::fs::write(&path, &bytes).unwrap();
-        let start = path.metadata().unwrap().modified().unwrap();
-        let (pinned, guards) = workspace_image(&root, input, start).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)).unwrap();
+        let (pinned, guards) = workspace_image(&root, input, &[]).unwrap();
         assert_eq!(pinned.canonicalize().unwrap(), path);
         assert!(guards.len() >= 2);
         drop(guards);
@@ -495,12 +505,43 @@ mod tests {
         assert!(review_pixels(&receipt, &json!("forged")).is_err());
         receipt["image"]["attachmentId"] = json!("forged");
         assert!(review_pixels(&receipt, &data).is_err());
-        assert!(workspace_image(&root, input, start + std::time::Duration::from_secs(2)).is_none());
-        assert!(workspace_image(&root, "../private.png", start).is_none());
-        assert!(workspace_image(&root, r"\\server\share\x.png", start).is_none());
-        assert!(workspace_image(&root, "AppData/private.png", start).is_none());
+        let absolute = crate::display_local_path(&path).to_ascii_uppercase().replace('\\', "/");
+        assert!(workspace_image(&root, &absolute, &[]).is_some());
+        assert!(workspace_image(&root, "./预览 01.png", &[]).is_some());
+        for bad in ["../private.png", r"\\server\share\x.png", "AppData/private.png", "a.png:stream", ".private/hidden.png"] {
+            assert!(workspace_image(&root, bad, &[]).is_none());
+        }
         std::fs::hard_link(&path, root.join("alias.png")).unwrap();
-        assert!(workspace_image(&root, "alias.png", start).is_none());
+        assert!(workspace_image(&root, "alias.png", &[]).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn previous_workspace_images_follow_the_account_and_conversation_not_a_parent_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("private");
+        let workspace = |owner: char, session: &str| super::super::authoring_directory_in(
+            app.clone(), &owner.to_string().repeat(64), session,
+        ).unwrap();
+        let work = workspace('a', "chat-1");
+        let image = work.join("preview.png");
+        std::fs::write(&image, b"workspace file").unwrap();
+        let input = crate::display_local_path(&image);
+        let next_turn = workspace('a', "chat-1");
+        assert!(workspace_image(&next_turn, &input, &[]).is_some());
+        assert!(workspace_image(&next_turn, "preview.png", &[]).is_some());
+        for other in [workspace('a', "chat-2"), workspace('b', "chat-1")] {
+            assert!(workspace_image(&other, &input, &[]).is_none());
+            assert!(workspace_image(&other, "preview.png", &[]).is_none());
+        }
+        let results = temp.path().join("saved");
+        std::fs::create_dir(&results).unwrap();
+        std::fs::write(results.join("other.png"), b"private").unwrap();
+        std::fs::write(temp.path().join("public.png"), b"project").unwrap();
+        let excluded = [app, results];
+        assert!(workspace_image(temp.path(), &input, &excluded).is_none());
+        assert!(workspace_image(temp.path(), "saved/other.png", &excluded).is_none());
+        assert!(workspace_image(temp.path(), "public.png", &excluded).is_some());
     }
     #[test]
     fn capture_binds_arguments_account_one_use_and_exact_native_pixels() {

@@ -12,29 +12,72 @@ const call = (n: number, status: ChatToolCall['status'] = 'completed'): ChatTool
 });
 
 const trace = (calls: ChatToolCall[], status: ChatMessage['status'] = 'completed') => renderToStaticMarkup(<ChatThinkingPanel message={{ ...base, toolCalls: calls, status }} />);
+const groupSummaries = (html: string) => (html.match(/<li class="chat-trace__group"><details>.*?<\/summary>/g) ?? [])
+  .map(summary => summary.replace(/<[^>]*>/g, ''));
+const poll = (n: number, status = 'running', id = 'transfer') => ({
+  ...call(n), toolName: 'job_output', argumentsJson: JSON.stringify({ job_id: id }),
+  resultJson: JSON.stringify({ pending: status === 'running', job: { id, status } }),
+});
 
 describe('共享的对话执行记录', () => {
-  it('默认折叠连续同类成功步骤并完整保留逐条详情和顺序', () => {
+  it('默认折叠连续成功步骤，混合工具按类别计数并完整保留逐条详情和顺序', () => {
     const command = (i: number) => ({ ...call(i), toolName: 'run_command', resultJson: '{"exitCode":0}' });
     const attachment = (i: number) => ({ ...call(i), toolName: 'read_chat_attachment',
       resultJson: JSON.stringify({ fileName: `附件${i}.pdf` }) });
     const message = { ...base, toolCalls: [command(1), command(2), command(3), attachment(4), attachment(5)].reverse() };
     const html = renderToStaticMarkup(<ChatThinkingDetails message={message} />);
-    const groups = html.match(/<li class="chat-trace__group"><details>.*?<\/summary>/g) ?? [];
-    expect(groups).toHaveLength(2);
-    expect(groups[0]).toMatch(/运行文件制作命令.*3 次/);
-    expect(groups[1]).toMatch(/读取附件.*2 次/);
+    expect(groupSummaries(html)).toEqual([expect.stringMatching(/运行文件制作命令 3 次.*读取附件 2 次.*5 步/)]);
+    expect(groupSummaries(trace([attachment(1), attachment(2)], 'streaming'))).toEqual([expect.stringMatching(/读取附件.*2 次/)]);
     expect(html.indexOf('附件4.pdf')).toBeLessThan(html.indexOf('附件5.pdf'));
     expect(html.match(/class="chat-tool-receipt__label"/g)).toHaveLength(5);
     expect(trace(message.toolCalls)).toContain('执行记录 · 5 步');
     expect(trace([...message.toolCalls, call(6, 'running')], 'streaming')).toContain('file6.txt');
   });
 
+  it('流式过程中按进度说明分段折叠读文件、依赖、命令和轮询，末尾单步仍然可见', () => {
+    const read = (n: number) => ({ ...call(n), toolName: 'read' });
+    const deps = (n: number) => ({ ...call(n), toolName: 'load_workspace_dependencies' });
+    const run = (n: number) => ({ ...call(n), toolName: 'run_command', resultJson: '{"exitCode":0}' });
+    const launch = { ...run(3), resultJson: '{"kind":"background","pending":true,"jobId":"transfer"}' };
+    const message: ChatMessage = { ...base, status: 'streaming', toolCalls: [
+      read(1), deps(2), launch, read(4), read(5), poll(6), poll(7), poll(8), run(9),
+      poll(10), poll(11), run(12),
+      poll(13), poll(14), run(15), deps(16), run(17),
+      poll(18),
+    ], thinkingSteps: [1, 10, 13, 18].map(n => ({
+      id: 'phase-' + n, type: 'progress', title: '进度', detail: `核对进度 ${n}。`, status: 'completed', startedAt: 1_000 + n,
+    })) };
+    const html = renderToStaticMarkup(<ChatThinkingPanel message={message} />);
+    const groups = groupSummaries(html);
+    expect(groups).toHaveLength(3);
+    expect(groups[0]).toMatch(/读取工作区文件 3 次.*读取原生文件依赖.*运行文件制作命令 2 次.*查看后台任务输出 3 次.*9 步/);
+    expect(groups[1]).toMatch(/查看后台任务输出 2 次.*运行文件制作命令.*3 步/);
+    expect(groups[2]).toMatch(/查看后台任务输出 2 次.*运行文件制作命令 2 次.*读取原生文件依赖.*5 步/);
+    const phases = html.split('aria-label="模型进展说明"');
+    expect(phases).toHaveLength(5);
+    expect(phases.slice(1).map(phase => groupSummaries(phase).length)).toEqual([1, 1, 1, 0]);
+    expect(phases[4]).toContain('查看后台任务输出');
+    expect(html.match(/class="chat-tool-receipt__label"/g)).toHaveLength(18);
+  });
+
+  it('合并已完成的轮询并区分仍在运行和已完成的后台任务', () => {
+    const polling = [poll(1), poll(2), poll(3)];
+    expect(groupSummaries(trace(polling, 'streaming'))).toEqual([expect.stringMatching(/查看后台任务输出.*3 次.*仍在运行/)]);
+    const done = groupSummaries(trace([...polling, poll(4, 'completed')], 'streaming'));
+    expect(done).toHaveLength(1);
+    expect(done[0]).toContain('4 次');
+    expect(done[0]).not.toContain('仍在运行');
+    expect(groupSummaries(trace([...polling, poll(4, 'completed', 'other')], 'streaming'))[0]).toContain('仍在运行');
+  });
+
   it('提问、审批、失败、运行中、模型进展和图片均隔开前后两次命令', () => {
     const command = (i: number) => ({ ...call(i), toolName: 'run_command', resultJson: '{"exitCode":0}' });
     const image = { ...call(2), toolName: 'read_image',
       resultJson: '{"source":"dsh-native","nativeTool":"read_image","operation":"image_view","imageCount":1}' };
-    for (const boundary of [call(2, 'awaiting-approval'), call(2, 'error'), call(2, 'running'), call(2, 'cancelled'),
+    for (const boundary of [call(2, 'awaiting-approval'), call(2, 'error'), call(2, 'running'), call(2, 'cancelled'), call(2, 'pending'),
+      poll(2, 'failed'), poll(2, 'killed'), { ...poll(2), status: 'running' as const },
+      { ...poll(2), resultJson: '{"job":{}}' },
+      { ...poll(2), resultJson: '{"job":{"status":"completed","exitCode":1}}' },
       { ...call(2), toolName: 'ask_user_question' }, { ...command(2), resultJson: '{"exitCode":1}' },
       { ...command(2), resultJson: '{"pending":true}' }, { ...command(2), resultJson: '{"outcomeUnknown":true}' }, image]) {
       const html = trace([command(1), boundary, command(3)], 'streaming');

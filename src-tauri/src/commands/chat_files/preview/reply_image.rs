@@ -1,6 +1,7 @@
 //! Receipt-backed local image and HTML previews. Never trust renderer-supplied
 //! scope, tool metadata, or file contents.
 use super::{paths, reveal, PREVIEWS};
+use super::super::native_delivery;
 use crate::agent::{desktop_harness, AgentRuntimeState};
 use base64::Engine;
 use desktop_harness::{dsh_turn, HarnessPermission};
@@ -473,7 +474,7 @@ async fn load_preview(
             if proof.archive.is_some() && !reveal::below(&item, &workspace) {
                 return Err(DENIED.into());
             }
-            super::super::native_delivery::candidate(
+            native_delivery::candidate(
                 proof.archive.as_deref().unwrap_or(&item),
                 &owner,
                 &conversation_id,
@@ -481,10 +482,14 @@ async fn load_preview(
                 &office,
             )?
             .ok_or(DENIED)?;
-        } else if reveal::below(&item, &office)
-            || roots.iter().any(|r| reveal::below(&item, r))
-            || !(reveal::below(&item, &workspace)
-                || reveal::work_item(&item, &work, &private, &data, unbound_full))
+        } else if reveal::below(&item, &office) || roots.iter().any(|r| reveal::below(&item, r)) {
+            // A later read_image call may refer to a file delivered by an
+            // earlier message. Require both receipts and check the read digest.
+            if proof.digest.is_none() || !verified_delivery(&db, &item, &owner, &conversation_id, &roots, &office)? {
+                return Err(DENIED.into());
+            }
+        } else if !(reveal::below(&item, &workspace)
+            || reveal::work_item(&item, &work, &private, &data, unbound_full))
         {
             return Err(DENIED.into());
         }
@@ -496,6 +501,13 @@ async fn load_preview(
         return Err(DENIED.into());
     }
     Ok(result)
+}
+
+fn verified_delivery(
+    db: &Connection, path: &Path, owner: &str, conversation: &str, roots: &[PathBuf], office: &Path,
+) -> Result<bool, String> {
+    Ok(native_delivery::candidate(path, owner, conversation, roots, office)?.is_some()
+        && native_delivery::receipt(db, conversation, path)?)
 }
 
 #[cfg(all(test, windows))]
@@ -611,6 +623,23 @@ mod tests {
         proof.dimensions = Some((380, 330));
         proof.end = 4;
         assert!(preview(&path, &proof).is_err());
+    }
+
+    #[test]
+    fn previously_delivered_images_require_the_original_scope_and_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let office = temp.path().join("office");
+        let owner = "a".repeat(64);
+        let path = office.join(native_delivery::scope(&owner, "chat").unwrap())
+            .join("artifact-Ab3tY0/0ec8e906-aeba-4e1f-9cf3-81ea095d3342/preview.png");
+        let db = fixture("present", json!({}), json!({"source":"dsh-native",
+            "nativeTool":"present","files":[{"path":path}]}));
+        assert!(verified_delivery(&db, &path, &owner, "chat", &[], &office).unwrap());
+        assert!(!verified_delivery(&db, &path, &owner, "other", &[], &office).unwrap());
+        assert!(!verified_delivery(&db, &path, &"b".repeat(64), "chat", &[], &office).unwrap());
+        assert!(!verified_delivery(&db, &path.with_file_name("other.png"), &owner, "chat", &[], &office).unwrap());
+        db.execute("UPDATE chat_tool_calls SET status='error'", []).unwrap();
+        assert!(!verified_delivery(&db, &path, &owner, "chat", &[], &office).unwrap());
     }
 
     #[test]
