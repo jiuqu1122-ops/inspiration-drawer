@@ -1,4 +1,5 @@
 import type { Link, PhrasingContent, Root, RootContent } from 'mdast';
+import type { Processor } from 'unified';
 import type { ChatGeneratedFile } from '../model/chatTypes';
 
 const extension = /\.(?:blend|3dm|step|stp|iges|igs|obj|fbx|stl|3mf|glb|gltf|c4d|skp|fcstd|usd[acz]?)$/i;
@@ -68,8 +69,36 @@ const folderName = /[^\s<>:"|?*，。；！？、,;!)\]】）']{1,3072}/;
 const proseEnd = /(?=$|[\s，。；！？、,;!?)\]】）"']|\.(?:\s|$))/;
 const inProse = new RegExp(proseStart.source + '(?:' + fileName.source + '|' + folderName.source + ')' + proseEnd.source, 'gi');
 
+// CommonMark consumes the separator in e.g. C:\work\.cache before link and
+// text nodes reach the transformer. Restore it at escape time, when we can
+// still distinguish a literal dot from an escaped dot and a doubled slash.
+const windowsPathTail = /(?:^(?:file:\/\/\/|\/)|(?<![\w/\\:%]))(?:[a-z]:|%LOCALAPPDATA%|%USERPROFILE%|\.)(?:\\[^\\/<>"|?*:\r\n]+)*$/i;
+
 // Work on Markdown nodes so samples in code blocks and external URLs stay intact.
-export function remarkReplyFileLinks(options?: { excludeRhinoPreviews: string[]; files?: ReplyFile[] }) {
+export function remarkReplyFileLinks(this: Processor, options?: { excludeRhinoPreviews: string[]; files?: ReplyFile[] }) {
+  (this.data().fromMarkdownExtensions ??= []).push({
+    enter: {
+      characterEscapeValue(token) {
+        const text = this.stack[this.stack.length - 1];
+        const punctuation = this.sliceSerialize(token);
+        if (text.type !== 'text' || punctuation === '\\' || punctuation === '/' || unsafe.test(punctuation)) return;
+        const prefix = windowsPathTail.exec(text.value.slice(-3072))?.[0];
+        if (!prefix) return;
+        // Link destinations have their own buffer. In running text an earlier
+        // filename must not change how subsequent Markdown escapes are read.
+        if (this.stack[this.stack.length - 2]?.type !== 'fragment'
+          && /[，。；！？、]|\.[a-z0-9]{1,16}\s|\s$/i.test(prefix)) return;
+        // In part\(v2\).3dm both parentheses are Markdown escapes.
+        // A separator before a directory like \(old)\ stays literal.
+        if (punctuation === ')' && /[^\\/:]\\\([^\\()]*$/.test(prefix)) {
+          const open = text.value.lastIndexOf('\\(');
+          text.value = text.value.slice(0, open) + text.value.slice(open + 1);
+          return;
+        }
+        text.value += '\\';
+      },
+    },
+  });
   const excluded = new Set(options?.excludeRhinoPreviews.map(pathKey));
   const previews = new Map<string, string>();
   const files = options?.files?.filter(file => drive.test(file.path) && localPath(file.path) === file.path);

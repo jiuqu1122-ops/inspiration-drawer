@@ -4,6 +4,49 @@ import { ChatMarkdown } from './ChatMarkdown';
 import { replyPathFromLink } from './chatModelFileLinks';
 
 describe('ChatMarkdown', () => {
+  it('keeps the Windows directory separator before punctuation in model links, references and prose', () => {
+    const path = 'E:\\projects\\.builds\\生成结果 局部验收\\chat\\office\\scope\\artifact-abc\\id\\文件.3dm';
+    const content = ['[模型](<' + path + '>)', '另存为 ' + path + '。', '[参考][model]', '[model]: <' + path + '>'].join('\n\n');
+    const render = (withReceipt: boolean) => renderToStaticMarkup(
+      <ChatMarkdown content={content} messageId="m" conversationId="c"
+        files={withReceipt ? [{ name: '文件.3dm', path }] : undefined} filePaths={withReceipt ? [path] : []} />);
+    for (const withReceipt of [true, false]) {
+      const html = render(withReceipt);
+      expect(Array.from(html.matchAll(/href="([^"]+)"/g), m => replyPathFromLink(m[1])))
+        .toEqual(Array(3).fill({ path, model: true }));
+      expect(html.match(/class="chat-rhino-preview"/g) ?? []).toHaveLength(withReceipt ? 0 : 1);
+    }
+  });
+
+  it('resolves image and non-model file paths while keeping Markdown escapes outside Windows paths', () => {
+    const image = 'D:\\.work\\_art\\screen.png';
+    const sourcePath = 'D:\\.work\\(old)\\report.txt';
+    const file = { name: 'report.txt', path: 'E:\\copies\\report.txt', sourcePath };
+    const content = ['![画面](<' + image + '>)', '[报告](<' + sourcePath + '>)',
+      '[双斜线](C:\\\\folder\\\\.config\\\\report.txt)', '[网页](https://example.org/a\\.b)',
+      '\\*普通文字\\*', '[越界](<C:\\work\\..\\file.3dm>)', '~~~\n' + image + '\n~~~'].join('\n\n');
+    const html = renderToStaticMarkup(<ChatMarkdown content={content} messageId="m" conversationId="c" files={[file]} />);
+    expect(Array.from(html.matchAll(/href="(#reveal-[^"]+)"/g), m => replyPathFromLink(m[1])?.path))
+      .toEqual([image, file.path, 'C:\\folder\\.config\\report.txt']);
+    expect(html).toContain('href="https://example.org/a.b"');
+    expect(html).toContain('*普通文字*');
+    expect(html).toContain('<code class="chat-markdown__code">' + image);
+  });
+
+  it('keeps paired Markdown escapes in a Windows filename distinct from a directory starting with a parenthesis', () => {
+    const content = '[零件](C:\\work\\.drafts\\part\\(v2\\).3dm) [备份](<C:\\work\\(old)\\part.3dm>)';
+    const html = renderToStaticMarkup(<ChatMarkdown content={content} messageId="m" conversationId="c" />);
+    expect(Array.from(html.matchAll(/href="(#reveal-model=[^"]+)"/g), m => replyPathFromLink(m[1])?.path))
+      .toEqual(['C:\\work\\.drafts\\part(v2).3dm', 'C:\\work\\(old)\\part.3dm']);
+  });
+
+  it('does not carry path handling over to escaped prose or remote URLs', () => {
+    const content = '保存到 C:\\out\\.data\\模型.3dm 后查看 \\_说明\\_。\\[注\\] [远程](https://example.org/a\\.b)';
+    const html = renderToStaticMarkup(<ChatMarkdown content={content} messageId="m" conversationId="c" />);
+    expect(html).toContain('后查看 _说明_。[注]');
+    expect(html).toContain('href="https://example.org/a.b"');
+  });
+
   it('routes Windows inline screenshots through scoped file receipts only for completed replies', () => {
     const content = '![运行效果](<C:\\Users\\Me\\项目 A\\preview.png>)';
     const html = renderToStaticMarkup(<ChatMarkdown messageId="m" conversationId="c" content={content} />);

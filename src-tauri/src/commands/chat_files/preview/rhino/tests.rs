@@ -5,6 +5,8 @@ fn roots(base: &Path) -> ModelRoots {
         generated: base.join("generated/chat"),
         other_generated: vec![base.join("作品/chat")],
         private_workdir: base.join("harness/working-directories/session-a"),
+        private_office: base.join("harness/local-features/office"),
+        delivery: None,
         project: Some(base.join("project")),
     }
 }
@@ -39,6 +41,46 @@ fn accepts_only_the_requested_sessions_local_model_roots() {
         temp.path().with_file_name("peer").join("other.3dm"),
     ] {
         assert!(!roots.allows("chat-a", &denied), "{denied:?}");
+    }
+}
+
+#[test]
+fn native_model_previews_require_exact_delivery_even_when_cached_or_inside_a_project() {
+    use crate::commands::chat_files::native_delivery;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join(".results with spaces");
+    let mut roots = roots(&base);
+    roots.project = Some(base.clone());
+    let account = "a".repeat(64);
+    let scope = native_delivery::scope(&account, "chat-a").unwrap();
+    let cache = base.join("cache");
+    let registered = [roots.generated.clone(), roots.other_generated[0].clone()];
+    for dir in [
+        registered[0].join("office"),
+        registered[1].join("office"),
+        roots.private_office.clone(),
+    ] {
+        let file = dir.join(&scope)
+            .join("artifact-AA443x/88888888-8844-4444-aacc-eeeeeeeeeeee/预览.3dm");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"3D Geometry File Format   80").unwrap();
+        let preview = |roots: &ModelRoots, session: &str| {
+            prepare_preview(roots, &cache, session, &file, PreviewView::Render, |dir, _| {
+                assert!(dir.join("snapshot.3dm").is_file());
+                Ok(resvg::tiny_skia::Pixmap::new(2, 2).unwrap().encode_png().unwrap())
+            }).unwrap()
+        };
+        assert!(preview(&roots, "chat-a").is_none());
+        assert!(preview(&roots, "office").is_none());
+        let candidate = native_delivery::candidate(
+            &file, &account, "chat-a", &registered, &roots.private_office,
+        ).unwrap().unwrap();
+        roots.delivery = Some(("chat-a".into(), candidate));
+        assert!(preview(&roots, "chat-a").unwrap().is_file());
+        assert!(!roots.allows("chat-a", &file.with_file_name("other.3dm")));
+        assert!(preview(&roots, "chat-b").is_none());
+        roots.delivery = None;
+        assert!(preview(&roots, "chat-a").is_none());
     }
 }
 
