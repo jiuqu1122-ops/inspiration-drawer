@@ -805,7 +805,7 @@ describe('official Rhino conversation admission and native receipts', () => {
       expect(error).not.toHaveProperty('geometryVerification.unchangedDraftTarget');
     }
   });
-  it('does not extend append-only repair to partially written curves or meshes', async () => {
+  it('reports partially written geometry to the model without assuming completion or replaying the script', async () => {
     const failure = mixedDraft();
     invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1 }).mockResolvedValueOnce({
       ...failure, beforeSnapshot: snapshot([]), result: { ...failure.result, isError: true },
@@ -814,9 +814,48 @@ describe('official Rhino conversation admission and native receipts', () => {
     const error = await executeScript('build()', 'partial').catch(e => e);
     expect(error).toMatchObject({ partialWriteEvidence: { addedCount: 5 } });
     expect(error).not.toHaveProperty('geometryVerification.unchangedDraftTarget');
-    expect(pendingRhinoModelRepair({ ...failureTurn([pythonCall('partial', error)]), fullAccess: true })).toBeUndefined();
+    const failed = pythonCall('partial', error);
+    const scope = { ...failureTurn([failed]), fullAccess: true };
+    expect(pendingRhinoModelRepair(scope)).toMatchObject({ automatic: true, instruction: expect.stringContaining('新增 5 个') });
+    expect(assessDshRhinoFinal(scope).canClaimCompleted).toBe(false);
+    const retry = pythonCall('retry');
+    expect(guardDshRhinoTool({ ...scope, calls: [failed, retry] }, retry).allow).toBe(false);
+    const changed = { ...retry, argumentsJson: JSON.stringify({ script: 'adapt()' }) };
+    expect(guardDshRhinoTool({ ...scope, calls: [failed, changed] }, changed).allow).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+  it('allows model-led recovery without a snapshot but needs a verified changed write and a fresh read to finish', async () => {
+    const draft = unchangedDraft('');
+    invoke.mockResolvedValueOnce({ ...prepareResult(), partialRepairVersion: 1 })
+      .mockResolvedValueOnce({ ...draft, afterSnapshot: undefined });
+    await prepare();
+    const error = await executeScript('build()', 'initial').catch(e => e);
+    expect(error).not.toHaveProperty('geometryVerification');
+    expect(error).toMatchObject({ terminalScriptFailure: { target, toolCallId: 'initial', documentState: 'unverified' } });
+    const failed = pythonCall('initial', error);
+    const scope = (calls: ChatToolCall[]) => ({ ...failureTurn(calls), fullAccess: true });
+    const candidate = { ...pythonCall('retry'), argumentsJson: JSON.stringify({ script: 'adapt()' }) };
+    const turn = scope([failed, candidate]);
+    expect(pendingRhinoModelRepair(scope([failed]))).toMatchObject({ automatic: true, instruction: expect.stringContaining('尚未核实') });
+    expect(guardDshRhinoTool(turn, candidate).allow).toBe(true);
+    for (const patch of [{ fullAccess: false }, { officialDocumentId: 43 }, { userText: '只检查模型，不要修改' },
+      { calls: [pythonCall('other', error), candidate] }, { calls: [pythonCall('initial', { ...error, outcomeUnknown: true }), candidate] }])
+      expect(guardDshRhinoTool({ ...turn, ...patch }, candidate).allow).toBe(false);
+    expect(assessDshRhinoFinal(scope([failed])).canClaimCompleted).toBe(false);
+    invoke.mockResolvedValueOnce({ ...draft, afterSnapshot: snapshot([{ ...part, fingerprint: 'new' }]),
+      result: { content: [{ type: 'text', text: 'fixed' }] } }).mockResolvedValueOnce(readContext(1));
+    const result = await executeScript('adapt()', 'retry');
+    const corrected = { ...candidate, status: 'completed' as const, resultJson: JSON.stringify(result) };
+    expect(assessDshRhinoFinal(scope([failed, corrected])).canClaimCompleted).toBe(false);
+    const toolName = 'rhino_native_get_context';
+    const read = await executeOfficialRhinoTool(conversationId, 'canvas-one', toolName, {}, ctx('check'));
+    const inventory = { ...corrected, id: 'check', toolName, argumentsJson: '{}', resultJson: JSON.stringify(read) };
+    const done = scope([failed, corrected, inventory]);
+    expect(hasVerifiedRhinoScriptRepair(done, failed.id)).toBe(true);
+    expect(assessDshRhinoFinal(done).canClaimCompleted).toBe(true);
   });
   it.each([
+    ['', '没有附上异常说明'],
     ['Missing front sample 6.900 74.000', '采样未命中'],
     ['AssertionError: client-specific seam continuity', '分步检查'],
     ['list index out of range', '超出范围'],
@@ -1084,7 +1123,7 @@ describe('official Rhino conversation admission and native receipts', () => {
     for (const patch of [
       { toolOutcome: 'unknown' }, { writeBlocked: true }, { inspectionFailed: true }, { resultOmitted: true },
       { checkpointFailed: true }, { emptyGeometryVerified: true }, { reusedCompletedReceipt: true }, { cancelled: true },
-      ...['timeout', 'connection lost', '结果未知', 'user cancelled', 'pending', 'private token=abc', ''].map(message => ({
+      ...['timeout', 'connection lost', '结果未知', 'user cancelled', 'pending', 'private token=abc'].map(message => ({
         result: { content: [{ type: 'text', text: JSON.stringify({ payload: { error: 'Failed', message } }) }] },
       })),
       { emptyDraftUnchanged: undefined }, { mode: 'live' }, { beforeSnapshot: undefined }, { afterSnapshot: snapshot([part]) },

@@ -391,7 +391,7 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
     return { runtime, requests };
   };
 
-  it.each(['direct', 'inspect first', 'second correction', 'missing probe', 'conflicting inspection', 'replay', 'stale verification'])(
+  it.each(['direct', 'inspect first', 'second correction', 'missing probe', 'blank error', 'partial write', 'conflicting inspection', 'replay', 'stale verification'])(
     'returns a short live script failure to the model and checks its chosen correction (%s)', async scenario => {
       const { runtime } = setupDesktop();
       const transport = h.invoke.getMockImplementation()!;
@@ -402,7 +402,9 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
         isValid: true, isSolid: true, solidOrientation: 'Outward' }));
       const initial = { ...beforeWrite, objects, objectCount: objects.length };
       const updated = { ...initial, objects: [objects[0], { ...objects[1], fingerprint: 'revised', max: [10, 14, 2] }] };
-      const diagnostic = "'Brep' object has no attribute 'GetNakedEdges'";
+      const diagnostic = scenario === 'blank error' ? '' : "'Brep' object has no attribute 'GetNakedEdges'";
+      const intermediate = scenario === 'partial write'
+        ? { ...initial, objects: [objects[0], { ...objects[1], fingerprint: 'partial' }] } : initial;
       const probe = 'print(geometry.GetNakedEdges())';
       const interim = scenario === 'second correction' ? ['edges = geometry.DuplicateNakedEdgeCurves()'] : [];
       const repair = 'edges = geometry.DuplicateNakedEdgeCurves(True, True)\ndoc.Objects.Replace(part_id, revised)';
@@ -429,12 +431,12 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
         if (request.name !== 'run_python') throw Error('Unexpected native dispatch');
         scripts.push(request.args.script);
         const failed = scripts.length <= 1 + interim.length;
-        const afterSnapshot = failed ? scenario === 'missing probe' ? undefined : initial : updated;
-        return { ...base, toolOutcome: 'completed', beforeSnapshot: initial, afterSnapshot,
+        const afterSnapshot = failed ? scenario === 'missing probe' ? undefined : intermediate : updated;
+        return { ...base, toolOutcome: 'completed', beforeSnapshot: failed ? initial : intermediate, afterSnapshot,
           result: result(failed ? { error: 'Failed', message: scripts.length === 1 ? diagnostic : 'Missing two arguments' } : { stdout: 'revised' }) };
       });
       const inspect = scenario === 'inspect first' || scenario === 'missing probe' || scenario === 'conflicting inspection';
-      const blocked = ['missing probe', 'conflicting inspection', 'replay'].includes(scenario);
+      const blocked = ['conflicting inspection', 'replay'].includes(scenario);
       intentReplies.push('live');
       h.replies.push(call('probe', { script: probe }, 'rhino_native_run_python'));
       if (inspect) h.replies.push(call('inspect', {}, 'rhino_native_get_context'));
@@ -455,8 +457,14 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
             unchangedLiveTarget: target, status: 'no_geometry_change', documentChanged: false, unchangedCount: 2 } } });
       }
       const received = JSON.parse(h.requests[1].messages.at(-1).content).output;
-      expect(received.error).toContain(diagnostic);
-      if (scenario === 'missing probe') expect(received).not.toHaveProperty('geometryVerification');
+      expect(received.error).toContain(diagnostic || '没有附上异常说明');
+      if (scenario === 'missing probe' || scenario === 'partial write') {
+        expect(received).not.toHaveProperty('geometryVerification');
+        const failed = answer.toolCalls.find(c => c.toolName === 'rhino_native_run_python');
+        expect(received.terminalScriptFailure).toMatchObject({ toolCallId: failed?.id, target,
+          documentState: scenario === 'missing probe' ? 'unverified' : 'changed' });
+        if (scenario === 'partial write') expect(received.terminalScriptFailure.changedCount).toBe(1);
+      }
       else expect(received.geometryVerification).toMatchObject({ status: 'no_geometry_change', unchangedLiveTarget: target,
         unchangedCount: 2, writeFailed: true, documentChanged: false });
       expect(answer.status, answer.content).toBe(blocked || scenario === 'stale verification' ? 'error' : 'completed');
