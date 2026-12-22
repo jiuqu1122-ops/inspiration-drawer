@@ -4,7 +4,7 @@ import type { ChatToolExecutionContext } from '../chat/model/chatTypes';
 import type { RhinoMotionPlan } from './rhinoMotionPlan';
 import { rhinoNativeFunctionName } from './rhinoClient';
 import { compareDocumentGeometrySnapshots, hasExplicitRhinoGeometryMutation, RhinoDocumentGeometryWriteError, type DocumentGeometrySnapshot } from './rhinoDocumentGeometry';
-import { classifyOfficialRhinoFailure, nativePythonFailure, UNSAFE_DIAGNOSTIC_LABEL } from './rhinoErrorDiagnostic';
+import { classifyOfficialRhinoFailure, hasOfficialScriptFailure, nativePythonFailure, UNSAFE_DIAGNOSTIC_LABEL } from './rhinoErrorDiagnostic';
 import { rhinoToolObservation } from './rhinoGhSafety';
 import { RhinoInspectionFailure } from './rhinoInspectionFailure';
 import { buildOfficialRhinoAgentInstruction } from './rhinoOfficialAgent';
@@ -147,6 +147,10 @@ export function sameOfficialRhinoTarget(left: unknown, right: unknown) {
   try {
     return sameTarget(validateTarget(left, data(left).owned === true ? 'draft' : 'live'), data(right));
   } catch { return false; }
+}
+export function activeRhinoScriptTarget(conversationId: string, value: unknown) {
+  const session = active.get(conversationId);
+  if (session && !session.unknown && sameTarget(session.target, data(value))) return session.target;
 }
 /** A stored tool result alone cannot vouch for its origin or process lifetime. */
 export function officialPartialWrite(conversationId: string, messageId: string, toolCallId: string, saved: unknown) {
@@ -340,7 +344,7 @@ function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeom
     && reply.outcome === 'completed' && !reply.outcomeUnknown && Array.isArray(content) && content.length > 0;
   if (session.mode !== 'draft' || !session.target.owned || session.unknown || reply.mode !== 'draft'
     || reply.toolOutcome !== 'completed' || (!skipped && (geometryOnly ? reply.emptyGeometryVerified : reply.emptyDraftUnchanged) !== true)
-    || reply.error || reply.resultOmitted || reply.reusedCompletedReceipt || reply.cancelled || reply.checkpointFailed
+    || reply.error || reply.resultOmitted || reply.reusedCompletedReceipt || reply.cancelled || reply.checkpointFailed || reply.outcomeUnknown
     || reply.inspectionFailed || reply.writeBlocked || !before || !after || before.objectCount !== 0 || after.objectCount !== 0
     || !before.units || before.units !== after.units || !(before.tolerance > 0) || before.tolerance !== after.tolerance) return false;
   if (skipped) return typeof reply.operationId === 'string' && !!reply.operationId;
@@ -349,6 +353,7 @@ function verifiedEmptyDraft(session: Session, reply: Data, before?: DocumentGeom
     && read.objectCount === 0 && Array.isArray(read.objects) && read.objects.length === 0;
   return typeof reply.operationId === 'string' && !!reply.operationId && cp.operationId === reply.operationId + ':checkpoint'
     && cp.outcome === 'completed' && cp.mode === 'draft' && !cp.checkpointFailed && !cp.error && !cp.resultOmitted
+    && !cp.outcomeUnknown && !cp.cancelled && !cp.reusedCompletedReceipt && !cp.inspectionFailed && !cp.writeBlocked
     && sameTarget(session.target, data(cp.target)) && source.pid === session.target.pid
     && source.processToken === session.target.processToken && source.documentId === session.target.documentId
     && source.pathPreserved === true && source.pathBefore === '' && source.pathAfter === ''
@@ -407,7 +412,8 @@ export function emptyDraftCorrectionIssue(script: unknown, member?: string, miss
 function verifiedDraftCheckpoint(session: Session, reply: Data) {
   const cp = data(reply.checkpoint), source = data(cp.sourceState);
   return session.supportsRepair && reply.mode === 'draft' && reply.toolOutcome === 'completed' && !reply.reusedCompletedReceipt
-    && !reply.cancelled && !reply.checkpointFailed && !cp.cancelled && !cp.reusedCompletedReceipt && !cp.inspectionFailed && !cp.writeBlocked
+    && !reply.outcomeUnknown && !cp.outcomeUnknown && !reply.cancelled && !reply.checkpointFailed
+    && !cp.cancelled && !cp.reusedCompletedReceipt && !cp.inspectionFailed && !cp.writeBlocked
     && !reply.error && !reply.resultOmitted && !reply.inspectionFailed && !reply.writeBlocked && !session.unknown
     && typeof reply.operationId === 'string' && !!reply.operationId && cp.operationId === reply.operationId + ':checkpoint'
     && cp.mode === 'draft' && cp.outcome === 'completed' && !cp.error && !cp.checkpointFailed && !cp.resultOmitted
@@ -823,7 +829,10 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
       && Object.keys(result).every(key => key === 'content' || key === 'isError')
       && (result.isError === undefined || result.isError === true);
     const diagnostic = isolated ? classifyOfficialRhinoFailure(originalBlocks) : undefined;
-    const error = new RhinoNativeMcpToolError(diagnostic?.detail ?? failure);
+    const scriptFailed = isolated && hasOfficialScriptFailure(originalBlocks);
+    const error = new RhinoNativeMcpToolError(diagnostic?.detail ?? (scriptFailed
+      ? 'Rhino 明确返回脚本执行失败，没有附上异常说明。请结合文档核验结果，在内存中分步检查构造和断言，记录失败位置、输入和返回值，再调整脚本。'
+      : failure));
     const layers = reply.emptyGeometryLayerCount;
     // The host can prove both clean identity and zero geometry for a lookup
     // error. Reserve the one-shot layer-preserving append for layer-only drafts.
@@ -833,7 +842,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     // Native document observations, not the vocabulary of the exception,
     // determine whether the model can try a changed construction.
     const traceback = isConfirmedRhinoScriptFailure(error);
-    const canCheckDraft = !partial && !tool.readOnly && !context.signal?.aborted && (diagnostic || traceback)
+    const canCheckDraft = !partial && !tool.readOnly && !context.signal?.aborted && (scriptFailed || traceback)
       && geometryVerification?.status === 'no_geometry_change';
     const missing = canCheckDraft && layerProof && !reply.emptyDraftUnchanged
       && missingOfficialLookup(result, originalBlocks, args.script);
@@ -856,7 +865,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
       }));
     const liveUnchanged = session.mode === 'live' && geometryVerification?.status === 'no_geometry_change';
     const verifiedLive = liveUnchanged && !partial && !tool.readOnly && !context.signal?.aborted
-      && (diagnostic || traceback) && before && after && verifiedUnchangedLive(session, reply, before, after);
+      && (scriptFailed || traceback) && before && after && verifiedUnchangedLive(session, reply, before, after);
     const failureError = geometryVerification && !session.unknown && (liveUnchanged ? verifiedLive : unchanged || traceback)
       ? new RhinoDocumentGeometryWriteError(error, { ...geometryVerification, writeFailed: true,
         documentWriteWasDispatched: true, ...(emptyDraft ? { verifiedEmptyDraft: true } : {}),
@@ -886,6 +895,27 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     // Diagnostic numbers alone never authorize a write. Keep them separate
     // from the proof, including when the file disagrees with the live draft.
     if (boundsCheck) Object.assign(failureError, { draftBoundsCheck: boundsCheck });
+    // The native operation has ended even when its effect cannot be proved.
+    // Bind this fact to the call, independently of the script's error text.
+    // Never promote it to geometryVerification or an append-only permit.
+    if ((name === 'rhino_native_run_python' || csharp) && !tool.readOnly && !unchanged && !verifiedLive
+      && !session.unknown && !repair && !session.partialWrite?.repair && !context.signal?.aborted
+      && reply.mode === session.mode && reply.toolOutcome === 'completed' && typeof reply.operationId === 'string'
+      && reply.operationId.trim() && !reply.error && !reply.cancelled && !reply.outcomeUnknown
+      && !reply.resultOmitted && !reply.reusedCompletedReceipt && !reply.checkpointFailed
+      && (!reply.checkpoint || session.mode === 'draft' && isUnmodifiedEmptyCheckpoint(checkpoint)
+        || checkpoint.outcome === 'completed'
+        && checkpoint.operationId === reply.operationId + ':checkpoint' && sameTarget(session.target, data(checkpoint.target))
+        && !checkpoint.error && !checkpoint.outcomeUnknown && !checkpoint.cancelled && !checkpoint.checkpointFailed
+        && !checkpoint.inspectionFailed && !checkpoint.writeBlocked && !checkpoint.resultOmitted && !checkpoint.reusedCompletedReceipt)) {
+      Object.assign(failureError, { terminalScriptFailure: {
+        version: 1, toolCallId: context.toolCallId, target: session.target,
+        documentState: geometryVerification?.documentChanged ? 'changed' : 'unverified',
+        beforeObjectCount: before?.objectCount, afterObjectCount: after?.objectCount,
+        addedCount: geometryVerification?.addedCount, changedCount: geometryVerification?.changedCount,
+        deletedCount: geometryVerification?.deletedCount,
+      } });
+    }
     throw failureError;
   }
   if (repairOf && repair) {

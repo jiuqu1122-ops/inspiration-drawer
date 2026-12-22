@@ -2121,6 +2121,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               error: String(error), ...(error instanceof FileOutputConflict ? {deliveryConflict:true} : {}),
               ...(error instanceof RhinoDocumentGeometryWriteError ? { geometryVerification: error.geometryVerification } : {}),
               ...(officialFailure && 'partialWriteEvidence' in officialFailure ? { partialWriteEvidence: officialFailure.partialWriteEvidence } : {}),
+              ...(officialFailure && 'terminalScriptFailure' in officialFailure ? { terminalScriptFailure: officialFailure.terminalScriptFailure } : {}),
               ...(officialFailure && 'draftBoundsCheck' in officialFailure ? { draftBoundsCheck: officialFailure.draftBoundsCheck } : {}),
               ...(officialFailure && 'officialTargetMismatch' in officialFailure ? { officialTargetMismatch: officialFailure.officialTargetMismatch } : {}),
             });
@@ -4627,6 +4628,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             tools: observations, read: observe, account: preparedContext?.budgetAdmission?.accountId,
             effort: preparedContext?.reasoningEffort,
             facts: JSON.stringify({ issue: publicFailureDetail(incompleteReason), draftBoundsCheck: failure.draftBoundsCheck,
+              priorRhinoContextRead: read?.toolName, diagnosticScope: '当前为最后的诊断阶段，工具列表仅限此阶段。请结合已有回执说明实际执行过的检查和仍缺少的证据。',
               modelSettings: context.modelSettings, objectCount: doc && typeof doc === 'object' && 'objectCount' in doc
                 && typeof doc.objectCount === 'number' ? doc.objectCount : undefined }),
           }).catch(() => undefined);

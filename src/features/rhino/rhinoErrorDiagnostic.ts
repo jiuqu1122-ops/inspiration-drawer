@@ -111,12 +111,18 @@ function officialFailureMessage(content: ReadonlyArray<{ type: string; text?: st
     const envelope = JSON.parse(block.text);
     const payload = envelope?.payload;
     if (payload?.error !== 'Failed' || Object.keys(envelope).length !== 1 || Object.keys(payload).length !== 2) return;
-    if (typeof payload.message === 'string' && payload.message.length <= 512 && payload.message.trim()
+    if (typeof payload.message === 'string' && payload.message.length <= 512
       && !/^\s*(?:[[{]|(?:failed|error|exception|null|undefined)\s*$)/i.test(payload.message)
       && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(payload.message)
       && !uncertainDiagnostic.test(payload.message) && !indeterminateFailure.test(payload.message) && !transportFailure.test(payload.message)
-      && !UNSAFE_DIAGNOSTIC_LABEL.test(payload.message)) return payload.message;
+      && !UNSAFE_DIAGNOSTIC_LABEL.test(payload.message)) return payload.message.trim();
   } catch { /* A malformed envelope provides no trusted diagnostic. */ }
+}
+
+// A terminal Failed envelope can carry no printable exception (e.g. a
+// Python assertion). Never use its text as evidence of a document change.
+export function hasOfficialScriptFailure(content: ReadonlyArray<{ type: string; text?: string }>) {
+  return officialFailureMessage(content) !== undefined;
 }
 
 function geometryDiagnostic(message?: string) {
