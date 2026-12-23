@@ -1291,7 +1291,10 @@ mod host {
         Ok(input)
     }
     fn verify_checkpoint(directory: &Path, reply: &Value) -> Result<File, String> {
-        check_checkpoint(directory, reply).map_err(|error| match error {
+        check_checkpoint(directory, reply).map_err(checkpoint_message)
+    }
+    fn checkpoint_message(error: CheckpointError) -> String {
+        match error {
             CheckpointError::Unavailable(reason) => reason,
             CheckpointError::Empty => "Rhino 草稿文件为 0 字节，请检查磁盘剩余空间。".into(),
             CheckpointError::Oversize(length) => format!(
@@ -1304,7 +1307,7 @@ mod host {
                 "Rhino 草稿大小不一致，回执为 {reported} 字节，磁盘文件为 {actual} 字节。"
             ),
             CheckpointError::HashMismatch => "Rhino 保存文件 SHA256 不匹配".into(),
-        })
+        }
     }
     // The launch port may have changed during bootstrap. Match the final
     // granted endpoint in both journals and the original spawn receipt.
@@ -1360,7 +1363,7 @@ mod host {
              OR id GLOB 'export-*'
              ORDER BY rowid DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).ok()?;
         let mut saved: Value = serde_json::from_str(&raw).ok()?;
-        if saved["checkpoint"].get("hostFileView").is_some() || saved["checkpoint"].get("rhinoFileView").is_some() {
+        if saved.get("checkpointWarning").is_some() || saved["checkpoint"].get("hostFileView").is_some() || saved["checkpoint"].get("rhinoFileView").is_some() {
             let text: String = store.db.query_row(
                 "SELECT value FROM events WHERE operation_id=?1 ORDER BY seq DESC LIMIT 1",
                 [&id], |row| row.get(0)).ok()?;
@@ -1871,7 +1874,15 @@ mod host {
         if pending["operationId"] != id || pending["digest"] != digest || pending["action"] != "exportModel" {
             return Err(UNKNOWN.into());
         }
-        let input = verify_checkpoint(directory, &reply)?;
+        let input = match check_checkpoint(directory, &reply) {
+            Ok(file) => file,
+            Err(error) => {
+                if inventory_recovery::retain_live(directory, scope, store, lease, id, digest, &mut reply, &error)? {
+                    return Err(format!("{} 交付文件未核实。原文档仍可继续建模，不要重放已执行的脚本。", checkpoint_message(error)));
+                }
+                return Err(checkpoint_message(error));
+            }
+        };
         let count = reply["readback"]["objectCount"].as_u64().ok_or(UNKNOWN)?;
         // Only the local copy remains. An empty but verified checkpoint or a
         // destination error must not quarantine subsequent modeling commands.
@@ -2220,6 +2231,7 @@ mod host {
                 ],
             )?;
             let mut prepare_lease = None;
+            let mut live_revision = false;
             let mut recovery = None;
             let mut inventory = None;
             let reply = if let Some(target) = &scope.target {
@@ -2243,7 +2255,17 @@ mod host {
                         return Err(UNKNOWN.into());
                     }
                 }
-                let mut bound = if let Some(pinned) = inventory_recovery::pinned_resume(&directory,&scope,&store,&lease)? {
+                let mut bound = if let Some(request) = inventory_recovery::live_binding(&scope, &store, &lease) {
+                    if !continuing || permission != HarnessPermission::Full || expected.as_deref() != Some(&account) {
+                        return Err(UNKNOWN.into());
+                    }
+                    let bound = send(&app, &runtime, &scope, request.clone()).await?;
+                    if !inventory_recovery::live_matches(&scope, &request["savedModelDraft"]["snapshot"], &bound) {
+                        return Err(prepare_failure(true, &bound));
+                    }
+                    live_revision = true;
+                    bound
+                } else if let Some(pinned) = inventory_recovery::pinned_resume(&directory,&scope,&store,&lease)? {
                     if !continuing || permission != HarnessPermission::Full || expected.as_deref() != Some(&account) {
                         return Err(UNKNOWN.into());
                     }
@@ -2386,18 +2408,21 @@ mod host {
                 if plan.size_mismatch() && !crate::commands::license::cached_cloud_account_key_matches(&account) {
                     return Err(UNKNOWN.into());
                 }
-                let saved = match plan.checkpoint(&directory, &scope, &reply).ok_or(UNKNOWN)? {
-                    inventory_recovery::Step::Verified(proof) => proof,
-                    inventory_recovery::Step::Save(check) => {
-                        let mut saved = send(&app, &runtime, &scope, check).await?;
-                        let _ = inventory_recovery::reconcile_published(
-                            &app, &runtime, &directory, &scope, &mut saved,
-                        ).await;
-                        saved
-                    }
-                };
-                plan.settle(&directory, &mut scope, &mut store,
-                    prepare_lease.as_mut().ok_or(UNKNOWN)?, saved)?;
+                let lease = prepare_lease.as_mut().ok_or(UNKNOWN)?;
+                live_revision = plan.resume_live_only(&directory, &mut scope, &mut store, lease, &reply)?;
+                if !live_revision {
+                    let saved = match plan.checkpoint(&directory, &scope, &reply).ok_or(UNKNOWN)? {
+                        inventory_recovery::Step::Verified(proof) => proof,
+                        inventory_recovery::Step::Save(check) => {
+                            let mut saved = send(&app, &runtime, &scope, check).await?;
+                            let _ = inventory_recovery::reconcile_published(
+                                &app, &runtime, &directory, &scope, &mut saved,
+                            ).await;
+                            saved
+                        }
+                    };
+                    plan.settle(&directory, &mut scope, &mut store, lease, saved)?;
+                }
             }
             scope.target = Some(reply["target"].clone());
             scope.pending = None;
@@ -2414,6 +2439,10 @@ mod host {
             let catalog = send(&app, &runtime, &scope, json!({"action":"catalog"})).await?;
             let view = catalog_view(&catalog, permission)?;
             let mut prepared = json!({"accountId":account,"mode":scope.mode,"target":scope.target,"tools":view["tools"],"disabledTools":view["disabledTools"],"requiresFullPermission":view["requiresFullPermission"],"context":{"identity":reply["identity"],"rawContext":context["result"]},"hasExistingRevision":scope.has_checkpoint,"legacyReadOnly":false});
+            if live_revision {
+                prepared["hasExistingRevision"] = json!(true);
+                prepared["context"]["checkpointWarning"] = json!("原文档已重新核对，之前的文件副本未通过校验。保留已有对象，继续未完成的工作，交付前重新核验文件。");
+            }
             if repair_available(&catalog, &scope, permission) {
                 prepared["partialRepairVersion"] = json!(1);
                 if catalog["emptyRetryVersion"] == 1 {
@@ -2508,7 +2537,7 @@ mod host {
                 store.save(&scope, Some((&id, &digest, Some(&reply))))?;
                 return Ok(reply);
             }
-            let reply = mutation(
+            let mut reply = mutation(
                 &app,
                 &runtime,
                 &mut store,
@@ -2536,7 +2565,14 @@ mod host {
             {
                 // The adapter checkpoints in the same operation. A missing proof
                 // remains blocked, even though the tool's own receipt is retained.
-                if let Err(error) = verify_checkpoint(&directory, &reply) {
+                if let Err(problem) = check_checkpoint(&directory, &reply) {
+                    if permission == HarnessPermission::Full && repair_of.is_none()
+                        && inventory_recovery::retain_live(&directory, &mut scope, &mut store,
+                            &mut target_lease, &id, &digest, &mut reply, &problem)?
+                    {
+                        return Ok(reply);
+                    }
+                    let error = checkpoint_message(problem);
                     scope.pending =
                         Some(json!({"operationId":id,"action":"checkpoint","name":name,"digest":digest,"reason":error}));
                     let mut unconfirmed = reply.clone();
@@ -3119,6 +3155,9 @@ mod host {
             assert!(!eligible(&scope(), &probe));
         }
         fn size_conflict(root: &Path, same_hash: bool, prior: bool, same_length: bool) -> (Scope, Store, TargetLease, Value, Value) {
+            file_views(root, same_hash, prior, same_length, false)
+        }
+        fn file_views(root: &Path, same_hash: bool, prior: bool, same_length: bool, published: bool) -> (Scope, Store, TargetLease, Value, Value) {
             let dir = root.join("session");
             fs::create_dir_all(dir.join("workpiece")).unwrap();
             let path = dir.join("workpiece/working.3dm");
@@ -3153,6 +3192,7 @@ mod host {
             reply["files"] = json!([{"path":path,"size":reported,"id":claimed,"format":"3dm"}]);
             reply["readback"] = json!({"verified":true,"objectCount":1,"objects":[{"id":"part","name":"rim",
                 "type":"Mesh","valid":true,"min":[0,0,0],"max":[1.0000002,2,3]}],"units":"Millimeters"});
+            if published { reply["readback"]["publishedVerified"] = json!(true); }
             reply["checkpoint"] = json!({"operationId":format!("{id}:checkpoint"),"outcome":"completed","mode":"draft",
                 "target":target(),"files":reply["files"],"readback":reply["readback"],
                 "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,"pathPreserved":true,
@@ -3172,6 +3212,35 @@ mod host {
             (owner,db,lease,reply,bound)
         }
 
+        #[test]
+        fn unverified_file_keeps_the_bound_live_model_editable_without_certifying_a_delivery() {
+            for same_length in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("session");
+                let (mut owner, mut db, mut lease, old, bound) = file_views(temp.path(),false,true,same_length,true);
+                let mut plan = inventory_recovery::Plan::load(&dir,&owner,&db,&lease).unwrap();
+                assert_eq!(plan.binding(&owner)["savedModelDraft"]["verifyOnly"],true);
+                let mut wrong = bound.clone();
+                wrong["target"]["documentId"] = json!(99);
+                assert!(!plan.resume_live_only(&dir,&mut owner,&mut db,&mut lease,&wrong).unwrap());
+                assert!(owner.pending.is_some());
+                assert!(plan.resume_live_only(&dir,&mut owner,&mut db,&mut lease,&bound).unwrap());
+                assert!(owner.pending.is_none() && !owner.has_checkpoint);
+                assert!(lease.store.load().unwrap().unwrap().pending.is_none());
+                assert!(saved_model_binding(&dir,&owner,&db,&lease).is_none());
+                let live = inventory_recovery::live_binding(&owner,&db,&lease).unwrap();
+                assert_eq!(live["savedModelDraft"]["snapshot"],old["afterSnapshot"]);
+                assert_eq!(live["savedModelDraft"]["verifyOnly"],true);
+                assert!(live["savedModelDraft"].get("verifyPublishedFile").is_none());
+                let receipt = db.receipt(old["operationId"].as_str().unwrap(),&hash("request")).unwrap().unwrap();
+                assert_eq!(receipt["checkpointWarning"]["hostVerified"],false);
+                assert!(receipt.get("files").is_none() && receipt["checkpoint"].get("files").is_none());
+                assert!(verify_checkpoint(&dir,&receipt).is_err());
+                assert_eq!(fs::read_dir(dir.join("workpiece")).unwrap().count(),2);
+                owner.pending = Some(json!({"action":"call","operationId":"next"}));
+                lease.begin(&owner).unwrap();
+            }
+        }
         #[test]
         fn size_mismatch_verifies_same_digest_in_place_or_guards_one_new_checkpoint_only() {
             use inventory_recovery::{Plan, Step};
