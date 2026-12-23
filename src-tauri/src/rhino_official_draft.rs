@@ -1838,13 +1838,19 @@ mod host {
 
     fn repair_evidence(directory: &Path, scope: &Scope, store: &Store, lease: &TargetLease,
         original: &str, script: &str, empty_retry: bool) -> Option<Value> {
-        settled_draft(scope, store, lease)?;
         let target = scope.target.as_ref()?;
         let id = format!("call-{}", hash(original));
         let (failed, _) = checked_failure_history(store, target, &id, Some(script), empty_retry)?;
         let snapshot = repair_snapshot(&failed, target, &id, empty_retry)?;
-        // Release the read handle before the adapter replaces working.3dm.
-        drop(verify_checkpoint(directory, &failed).ok()?);
+        if failed["checkpointWarning"]["hostVerified"] == false {
+            // The adapter checks the snapshot again immediately before applying
+            // a changed script. An unverified file cannot supply this proof.
+            let binding = inventory_recovery::live_binding(scope, store, lease)?;
+            if binding["savedModelDraft"]["snapshot"] != *snapshot { return None; }
+        } else {
+            settled_draft(scope, store, lease)?;
+            drop(verify_checkpoint(directory, &failed).ok()?);
+        }
         let mut evidence = json!({"operationId":id,"snapshot":snapshot});
         if empty_retry { evidence["layerCount"] = failed["emptyGeometryLayerCount"].clone(); }
         Some(evidence)
@@ -2260,7 +2266,7 @@ mod host {
                         return Err(UNKNOWN.into());
                     }
                     let bound = send(&app, &runtime, &scope, request.clone()).await?;
-                    if !inventory_recovery::live_matches(&scope, &request["savedModelDraft"]["snapshot"], &bound) {
+                    if !inventory_recovery::live_matches(&scope, &request["savedModelDraft"], &bound) {
                         return Err(prepare_failure(true, &bound));
                     }
                     live_revision = true;
@@ -2441,6 +2447,7 @@ mod host {
             let mut prepared = json!({"accountId":account,"mode":scope.mode,"target":scope.target,"tools":view["tools"],"disabledTools":view["disabledTools"],"requiresFullPermission":view["requiresFullPermission"],"context":{"identity":reply["identity"],"rawContext":context["result"]},"hasExistingRevision":scope.has_checkpoint,"legacyReadOnly":false});
             if live_revision {
                 prepared["hasExistingRevision"] = json!(true);
+                prepared["verifiedLiveDraft"] = json!(true);
                 prepared["context"]["checkpointWarning"] = json!("原文档已重新核对，之前的文件副本未通过校验。保留已有对象，继续未完成的工作，交付前重新核验文件。");
             }
             if repair_available(&catalog, &scope, permission) {
@@ -2566,7 +2573,7 @@ mod host {
                 // The adapter checkpoints in the same operation. A missing proof
                 // remains blocked, even though the tool's own receipt is retained.
                 if let Err(problem) = check_checkpoint(&directory, &reply) {
-                    if permission == HarnessPermission::Full && repair_of.is_none()
+                    if permission == HarnessPermission::Full
                         && inventory_recovery::retain_live(&directory, &mut scope, &mut store,
                             &mut target_lease, &id, &digest, &mut reply, &problem)?
                     {
@@ -3158,6 +3165,9 @@ mod host {
             file_views(root, same_hash, prior, same_length, false)
         }
         fn file_views(root: &Path, same_hash: bool, prior: bool, same_length: bool, published: bool) -> (Scope, Store, TargetLease, Value, Value) {
+            file_views_with(root, same_hash, prior, same_length, published, None)
+        }
+        fn file_views_with(root: &Path, same_hash: bool, prior: bool, same_length: bool, published: bool, empty: Option<(bool,bool)>) -> (Scope, Store, TargetLease, Value, Value) {
             let dir = root.join("session");
             fs::create_dir_all(dir.join("workpiece")).unwrap();
             let path = dir.join("workpiece/working.3dm");
@@ -3197,7 +3207,23 @@ mod host {
                 "target":target(),"files":reply["files"],"readback":reply["readback"],
                 "sourceState":{"pid":123,"processToken":target()["processToken"],"documentId":42,"pathPreserved":true,
                     "modifiedBefore":true,"modifiedAfter":true,"modifiedPreserved":true,"pathBefore":"","pathAfter":""}});
+            if let Some((modified, failed)) = empty {
+                reply["afterSnapshot"] = reply["beforeSnapshot"].clone();
+                reply["readback"]["objectCount"] = json!(0);
+                reply["readback"]["objects"] = json!([]);
+                reply["checkpoint"]["readback"] = reply["readback"].clone();
+                reply["checkpoint"]["sourceState"]["modifiedBefore"] = json!(modified);
+                reply["checkpoint"]["sourceState"]["modifiedAfter"] = json!(modified);
+                if failed {
+                    reply["result"] = empty_member_failure(&id)["result"].clone();
+                    reply["emptyGeometryLayerCount"] = json!(7);
+                    reply["emptyGeometryVerified"] = json!(true);
+                }
+            }
             record_mutation_reply(&mut db, &mut owner, &id, &digest, &reply).unwrap();
+            if empty.is_some() && !prior {
+                return (owner,db,lease,reply,Value::Null);
+            }
             let reason = verify_checkpoint(&dir,&reply).unwrap_err();
             owner.pending = Some(json!({"action":"checkpoint","operationId":id,"name":"run_python","digest":digest,"reason":reason}));
             reply["adapterOutcome"] = json!("completed");
@@ -3212,6 +3238,61 @@ mod host {
             (owner,db,lease,reply,bound)
         }
 
+        #[test]
+        fn live_draft_continues_after_zero_geometry_checkpoint_and_preserves_script_error() {
+            for (modified, failed, same_length) in [(true,true,false),(true,false,true),(false,false,false)] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("session");
+                let (mut owner, mut db, mut lease, mut reply, _) =
+                    file_views_with(temp.path(),false,false,same_length,true,Some((modified,failed)));
+                let id = reply["operationId"].as_str().unwrap().to_owned();
+                let error = check_checkpoint(&dir,&reply).unwrap_err();
+                let result = reply["result"].clone();
+                let mut wrong = reply.clone();
+                wrong["checkpoint"]["sourceState"]["modifiedAfter"] = json!(!modified);
+                assert!(!inventory_recovery::retain_live(&dir,&mut owner,&mut db,&mut lease,&id,&hash("request"),&mut wrong,&error).unwrap());
+                assert!(inventory_recovery::retain_live(&dir,&mut owner,&mut db,&mut lease,&id,&hash("request"),&mut reply,&error).unwrap());
+                assert_eq!(reply["result"],result);
+                assert_eq!(reply["outcome"],"completed");
+                assert_eq!(reply["checkpointWarning"]["hostVerified"],false);
+                assert!(verify_checkpoint(&dir,&reply).is_err());
+                assert!(owner.pending.is_none() && !owner.has_checkpoint);
+                let binding = inventory_recovery::live_binding(&owner,&db,&lease).unwrap();
+                assert_eq!(binding["savedModelDraft"]["documentModified"],modified);
+                assert_eq!(binding["savedModelDraft"]["snapshot"]["objectCount"],0);
+                assert!(binding["savedModelDraft"].get("verifyPublishedFile").is_none());
+                if failed {
+                    let read = json!({"action":"call","operationId":"read","name":"get_context","args":{}});
+                    db.save_event(&owner,Some(("read","readkey",None)),Some(JournalFact::Dispatch(&read))).unwrap();
+                    let result = json!({"operationId":"read","target":target(),"outcome":"completed","result":{"content":[
+                        {"type":"text","text":r#"{"payload":{"document":{"objectCount":0,"layerCount":7}}}"#}]}});
+                    db.save(&owner,Some(("read","readkey",Some(&result)))).unwrap();
+                    assert!(repair_evidence(&dir,&owner,&db,&lease,"model","create()",true).is_none());
+                    assert!(repair_evidence(&dir,&owner,&db,&lease,"model","revised()",true).is_some());
+                }
+                owner.pending = Some(json!({"action":"call","operationId":"next"}));
+                lease.begin(&owner).unwrap();
+            }
+        }
+        #[test]
+        fn prior_checkpoint_conflict_rebinds_empty_document_without_resaving() {
+            for (modified, failed) in [(true,true),(false,false)] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("session");
+                let (mut owner, mut db, mut lease, _, mut bound) =
+                    file_views_with(temp.path(),false,true,false,false,Some((modified,failed)));
+                let mut plan = inventory_recovery::Plan::load(&dir,&owner,&db,&lease).unwrap();
+                let proof = plan.binding(&owner)["savedModelDraft"].clone();
+                assert_eq!(proof["verifyOnly"],true);
+                assert_eq!(proof["documentModified"],modified);
+                assert!(proof.get("verifyPublishedFile").is_none());
+                assert!(!plan.resume_live_only(&dir,&mut owner,&mut db,&mut lease,&bound).unwrap());
+                bound["identity"]["objectCount"] = json!(0);
+                bound["identity"]["documentModified"] = json!(modified);
+                assert!(plan.resume_live_only(&dir,&mut owner,&mut db,&mut lease,&bound).unwrap());
+                assert!(owner.pending.is_none() && !owner.has_checkpoint);
+            }
+        }
         #[test]
         fn unverified_file_keeps_the_bound_live_model_editable_without_certifying_a_delivery() {
             for same_length in [true, false] {

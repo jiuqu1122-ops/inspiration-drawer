@@ -274,6 +274,7 @@ export type UseChatRuntimeOptions = {
     modelingInstruction?: string;
     allowEmptyResult?: boolean;
     hasExistingRevision?: boolean;
+    verifiedEmptyBinding?: boolean;
     officialDocumentId?: number;
     exportModel?: (mode?: 'draft') => Promise<Record<string, unknown>>;
     release: () => void;
@@ -5560,7 +5561,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             return connect();
           });
           if (continuation?.useExistingWorkspace && target.hasExistingRevision === false
-            && (pendingDelivery?.readOnly || requestsRhinoRefinement(scopeText ?? userMessage.content))) {
+            && (pendingDelivery?.readOnly || (!target.verifiedEmptyBinding && requestsRhinoRefinement(scopeText ?? userMessage.content)))) {
             target.release();
             throw new Error('没有找到可复核或修改的原工作件。请打开此会话和画布对应的 Rhino 模型。');
           }

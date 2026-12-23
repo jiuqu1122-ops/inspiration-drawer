@@ -577,6 +577,26 @@ const emptyMemberDraft = {
   emptyScript: true, dirtyAfter: true, repairCase: true,
   memberFailure: "type object 'Brep' has no attribute 'CreateFromExtrusion'",
 };
+test('read-only rebind after an empty checkpoint conflict supports the same and a restarted router', async t => {
+  const { api, target, birthProof, connect } = await draft(t, emptyMemberDraft);
+  const failed = await api.call(inspection(target));
+  assert.equal(failed.afterSnapshot.objectCount, 0);
+  const proof = { target, snapshot: failed.afterSnapshot, documentModified: true, recoverMismatchedCheckpoint: true, verifyOnly: true };
+  const rebind = (router, change = {}) => router.bindTarget(target, undefined, birthProof, '1', undefined, { ...proof, ...change });
+  assert.equal((await rebind(api, { documentModified: false })).outcome, 'rejected');
+  assert.equal((await rebind(api, { verifyPublishedFile: { id: 'd'.repeat(64), size: 900 } })).outcome, 'rejected');
+  assert.equal((await rebind(api)).resumedModelDraft, true);
+  const fresh = await connect({ ...emptyMemberDraft, alreadySpawned: true, pid: target.pid, port: target.port,
+    processToken: target.processToken, dirty: true });
+  const bound = await rebind(fresh);
+  assert.equal(bound.recoveredMismatchedCheckpoint, true);
+  assert.equal(bound.identity.objectCount, 0);
+  assert.equal(bound.publishedFile, undefined);
+  assert.equal((await fresh.checkpoint(target, 'unsafe', undefined, true)).outcome, 'rejected');
+  const context = await fresh.call({ operationId: 'read', target, name: 'get_context', args: {} });
+  assert.equal(JSON.parse(context.result.content[0].text).payload.document.layerCount, 7);
+});
+
 test('terminal member failure can leave layers but no geometry, then one guarded corrected script can rebuild', async t => {
   const { api, target, calls } = await draft(t, emptyMemberDraft);
   assert.equal((await api.catalog()).emptyRetryVersion, 1);

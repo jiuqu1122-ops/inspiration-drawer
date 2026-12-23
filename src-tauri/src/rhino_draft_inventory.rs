@@ -345,14 +345,18 @@ fn live_snapshot<'a>(scope: &Scope, id: &str, reply: &'a Value) -> Option<&'a Va
         || source["pathBefore"] != ""
         || source["pathAfter"] != ""
         || source["modifiedPreserved"] != true
-        || source["modifiedBefore"] != true
-        || source["modifiedAfter"] != true
+        || !source["modifiedBefore"].is_boolean()
+        || source["modifiedAfter"] != source["modifiedBefore"]
         || snapshot["documentId"] != target["documentId"]
         || snapshot["version"] != 1
         || snapshot["readOnly"] != true
         || snapshot["documentChanged"] != false
         || snapshot["objectCount"] != objects.len()
-        || objects.is_empty()
+        // The snapshot describes what exists, not what is deliverable.
+        // A failed construction or a layer edit may leave no geometry.
+        || !cp["readback"]["objects"].as_array().is_some_and(|rows| rows.len() == objects.len())
+        || !snapshot["units"].as_str().is_some_and(valid_id)
+        || !snapshot["tolerance"].as_f64().is_some_and(|v| v > 0.0)
         || objects.len() > 5000
         || objects.iter().any(|o| {
             o["valid"] != true || !o["fingerprint"].as_str().is_some_and(|s| !s.is_empty())
@@ -401,11 +405,11 @@ pub(super) fn retain_live(
     // Preserve the conflicting representation before a later edit can
     // replace working.3dm. This private copy is never a delivery.
     let copy = path.with_file_name(format!("~c{:.20}.3dm", signature.1));
-    let Some(_backup) = pinned_copy(&copy, &signature, Some(&mut current)) else {
-        return Ok(false);
-    };
+    // File filters may also transform the private backup. Its digest
+    // cannot determine whether a completed document operation ran.
+    let backup = pinned_copy(&copy, &signature, Some(&mut current));
     let warning = json!({"code":"RHINO_CHECKPOINT_FILE_UNVERIFIED","reportedBytes":file["size"],
-        "hostBytes":signature.0,"hostVerified":false});
+        "hostBytes":signature.0,"hostVerified":false,"backupVerified":backup.is_some()});
     reply["checkpointWarning"] = warning;
     reply.as_object_mut().unwrap().remove("files");
     if let Some(cp) = reply["checkpoint"].as_object_mut() {
@@ -434,18 +438,32 @@ pub(super) fn live_binding(scope: &Scope, store: &Store, lease: &TargetLease) ->
     }
     let spawn = matching_draft_origin(scope, store, lease)?;
     let snapshot = live_snapshot(scope, &id, &reply)?;
+    let cp = if id.starts_with("call-") {
+        &reply["checkpoint"]
+    } else {
+        &reply
+    };
     Some(
         json!({"action":"bindTarget","target":scope.target,"originSpawn":spawn["birthProof"],
-        "savedModelDraft":{"target":scope.target,"snapshot":snapshot,"documentModified":true,
+        "savedModelDraft":{"target":scope.target,"snapshot":snapshot,"documentModified":cp["sourceState"]["modifiedAfter"],
         "verifyOnly":true,"recoverMismatchedCheckpoint":true}}),
     )
 }
 
-pub(super) fn live_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> bool {
-    binding_matches(scope, snapshot, bound).is_some()
+pub(super) fn live_matches(scope: &Scope, proof: &Value, bound: &Value) -> bool {
+    matches_original(scope, &proof["snapshot"], &proof["documentModified"], bound).is_some()
 }
 
 fn binding_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> Option<()> {
+    matches_original(scope, snapshot, &Value::Bool(true), bound)
+}
+
+fn matches_original(
+    scope: &Scope,
+    snapshot: &Value,
+    modified: &Value,
+    bound: &Value,
+) -> Option<()> {
     let target = scope.target.as_ref()?;
     let identity = &bound["identity"];
     target_valid(target, Some(identity), "draft", scope.major).ok()?;
@@ -458,7 +476,8 @@ fn binding_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> Option<()>
         && bound["recoveredMismatchedCheckpoint"] == true
         && bound["resumedModelDraft"] == true
         && identity["documentPath"] == ""
-        && identity["documentModified"] == true
+        && modified.is_boolean()
+        && identity["documentModified"] == *modified
         && identity["objectCount"] == snapshot["objectCount"])
         .then_some(())
 }
@@ -849,7 +868,7 @@ impl Plan {
                     || cp["outcome"] != "unknown"
                     || cp["target"] != *target
                     || cp["operationId"] != format!("{id}:checkpoint")
-                    || !payload(&data)?["error"].is_null()
+                    || cp["checkpointFailed"] == true && !payload(&data)?["error"].is_null()
                 {
                     return None;
                 }
@@ -874,7 +893,6 @@ impl Plan {
                 || lease.store.load().ok()??.has_checkpoint != scope.has_checkpoint
                 || spawn["birthProof"]["v"] != 1
                 || receipt["beforeSnapshot"]["documentId"] != target["documentId"]
-                || !payload(&receipt)?.is_object()
             {
                 return None;
             }
@@ -885,9 +903,6 @@ impl Plan {
                 // comparing the file failed. Only the live model may resume.
                 let original = native_completion(&receipt)?;
                 live_snapshot(scope, id, &original)?;
-                if cp["readback"]["publishedVerified"] != true {
-                    return None;
-                }
             }
             let (files, recovery) = RecoveryFiles::size_mismatch(directory, pending, &receipt)?;
             return Some(Self {
@@ -946,16 +961,21 @@ impl Plan {
         lease: &mut TargetLease,
         bound: &Value,
     ) -> Result<bool, String> {
-        if !matches!(
-            self.recovery,
-            Recovery::Size {
-                same_hash: false,
-                ..
-            }
-        ) || self.receipt["readback"]["publishedVerified"] != true
+        let Recovery::Size { same_hash, .. } = &self.recovery else {
+            return Ok(false);
+        };
+        let may_reconcile_file =
+            *same_hash || self.receipt["readback"]["publishedVerified"] != true;
+        if (may_reconcile_file && !self.live_only())
             || bound.get("publishedFile").is_some()
             || bound.get("publishedReadback").is_some()
-            || !live_matches(scope, &self.expected, bound)
+            || matches_original(
+                scope,
+                &self.expected,
+                &self.receipt["checkpoint"]["sourceState"]["modifiedAfter"],
+                bound,
+            )
+            .is_none()
         {
             return Ok(false);
         }
@@ -978,6 +998,16 @@ impl Plan {
         Ok(true)
     }
 
+    fn live_only(&self) -> bool {
+        complete_inventory(
+            &self.receipt["target"],
+            &self.expected,
+            &self.receipt["checkpoint"],
+        )
+        .is_none()
+            || !payload(&self.receipt).is_some_and(|p| p.is_object() && p["error"].is_null())
+    }
+
     pub(super) fn binding(&self, scope: &Scope) -> Value {
         let mut proof =
             json!({"target":scope.target,"documentModified":true,"snapshot":self.expected});
@@ -985,17 +1015,14 @@ impl Plan {
             Recovery::Omitted(ids) => proof["legacyOmittedIds"] = json!(ids),
             Recovery::Size { same_hash, .. } => {
                 proof["recoverMismatchedCheckpoint"] = json!(true);
-                if *same_hash || self.receipt["readback"]["publishedVerified"] == true {
+                proof["documentModified"] =
+                    self.receipt["checkpoint"]["sourceState"]["modifiedAfter"].clone();
+                let live_only = self.live_only();
+                if live_only || *same_hash || self.receipt["readback"]["publishedVerified"] == true
+                {
                     proof["verifyOnly"] = json!(true);
                 }
-                if !*same_hash
-                    && complete_inventory(
-                        &self.receipt["target"],
-                        &self.expected,
-                        &self.receipt["checkpoint"],
-                    )
-                    .is_some()
-                {
+                if !*same_hash && !live_only {
                     proof["verifyPublishedFile"] = file_view(&self.receipt["files"][0]);
                 }
             }
@@ -1010,7 +1037,8 @@ impl Plan {
         bound: &Value,
     ) -> Option<Step> {
         let identity = &bound["identity"];
-        if bound["outcome"] != "completed"
+        if self.size_mismatch() && self.live_only()
+            || bound["outcome"] != "completed"
             || bound["resumedModelDraft"] != true
             || bound.get("target") != scope.target.as_ref()
             || scope.origin_spawn.as_ref() != bound.get("birthProof")
