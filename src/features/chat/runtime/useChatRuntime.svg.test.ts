@@ -47,6 +47,35 @@ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const last=()=>[...h.messages.values()].filter(message=>message.role==='assistant').slice(-1)[0]!;
 const attachment={id:'reference-image',type:'image' as const,path:'C:/private/logo.png',mimeType:'image/png'};
 describe('multi-turn Chat vision requests', () => {
+  it('uses the existing decision to select one historical result or none for both vision and image tools', async () => {
+    let seq = 0;
+    const executeTool = vi.fn(async () => ({ media: [{ id: 'output-' + ++seq, type: 'image', path: 'C:/result/' + seq + '.png' }] }));
+    const resolveAttachmentUrl = vi.fn(async (image: {id:string}) => 'https://vision.example.test/' + image.id + '.png');
+    const runtime = useChatRuntime({ model:'fixture', productProfile:'chat', conversationScope:'desktop', rhinoCanvasId:'default',
+      runtimeContextTokens:128000, approvalMode:'auto', executeTool, resolveAttachmentUrl });
+    const send = async (text:string, decision:string, prompt:string, upload = false) => {
+      resolveAttachmentUrl.mockClear();
+      if (decision) h.replies.push({ content:decision, toolCalls:[] });
+      h.replies.push({content:'', toolCalls:[{
+        id:'draw-' + seq, name:'generate_image', arguments:JSON.stringify({prompt}),
+      }]}, {content:'已生成。',toolCalls:[]});
+      await runtime.sendMessage(text, upload ? [attachment] : []);
+      expect(last().status, last().content).toBe('completed');
+      expect(h.replies).toHaveLength(0);
+      return resolveAttachmentUrl.mock.calls.map(([image])=>image.id);
+    };
+    expect(await send('参考附件生成图片', '', 'original composition', true)).toEqual([attachment.id]);
+    expect(await send('改成蓝色', 'general|images=2', 'blue variation')).toEqual(['output-1']);
+    expect(executeTool).toHaveBeenLastCalledWith('generate_image',expect.objectContaining({referenceImages:['C:/result/1.png']}),expect.anything());
+    expect(await send('这套也生成一下，按这段新说明画一张晴天的海报', 'general|images=0', 'new composition')).toEqual([]);
+    expect(last().visionGeneratedIds).toEqual([]);
+    expect(executeTool).toHaveBeenCalledTimes(3);
+    expect(executeTool).toHaveBeenLastCalledWith('generate_image',expect.not.objectContaining({referenceImages:expect.any(Array)}),expect.anything());
+    expect(h.requests).toHaveLength(8);
+    expect(JSON.stringify(h.requests[5].messages)).toContain('historyImages');
+    expect(JSON.stringify(h.requests[5].messages)).not.toMatch(/image_url|private|output-1/);
+    expect(JSON.stringify(h.requests[6].messages)).not.toMatch(/original composition|blue variation|output-1|output-2|reference-image/);
+  });
   it('carries original and generated pixels through text follow-ups and identifies a newly uploaded comparison', async () => {
     const executeTool = vi.fn(async () => ({ media: [{ id: 'revision', type: 'image', path: 'C:/results/revision.png' }] }));
     const runtime = useChatRuntime({

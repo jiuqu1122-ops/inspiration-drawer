@@ -1180,7 +1180,7 @@ export function completedDraftWorkspaceStep(call: ChatToolCall) {
     || r.resultOmitted || r.commandFailed || r.executionConfirmedStopped === false) return false;
   if (call.toolName === 'run_command') return r.kind === 'foreground' && r.exitCode === 0 && r.signal == null
     && typeof r.cwd === 'string' && !!r.cwd && !record(r.sandbox).denied && !record(r.sandbox).runnerFailed;
-  return ['load_workspace_dependencies', 'import_attachment', 'read', 'write', 'edit', 'read_image', 'view_image'].includes(call.toolName);
+  return ['load_workspace_dependencies', 'import_attachment', 'inspect_cad', 'read', 'write', 'edit', 'read_image', 'view_image'].includes(call.toolName);
 }
 
 // Retain the failed call in history. A later calculation may change command

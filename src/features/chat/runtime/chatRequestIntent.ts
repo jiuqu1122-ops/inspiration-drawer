@@ -19,7 +19,22 @@ export type DesktopContext = {
   hasModelFile?: boolean;
   selectedRhinoSkill: boolean;
   attachments: string[];
+  historyImages?: { index: number; source: 'upload' | 'generated'; text: string }[];
 };
+// Optional, bounded indexes into this turn's own image catalog. Untrusted
+// output can never supply paths or IDs, change permissions or select a tool.
+export function parseImageDecision(value: string, candidates: readonly string[]) {
+  if (candidates.length) {
+    const match = /^([^|]+)\|images=(0|[1-9](?:,[1-9]){0,8})$/i.exec(value.trim());
+    if (match && parseDesktopDecision(match[1])) {
+      const indices = match[2] === '0' ? [] : match[2].split(',').map(Number);
+      if (indices.every(index => index <= candidates.length))
+        return { action: match[1], images: [...new Set(indices.map(index => candidates[index - 1]))] };
+      return { action: match[1] };
+    }
+  }
+  return { action: value };
+}
 export function parseDesktopRoute(value: string): DesktopRoute | undefined {
   return desktopRoutes.find(route => route === value.trim().toLowerCase());
 }
@@ -94,6 +109,9 @@ export function buildChatRequestIntentMessages(route: IntentRoute, input: string
       route === 'rhino-target' ? '只输出一个动作标识，可按上述规则带展示后缀。' + desktopRoutes.filter(name => !['cad', 'blender', 'forma', 'public-page'].includes(name)).join('、') :
       route === 'desktop' ? '只输出下列一个动作标识，可按上述规则带展示后缀。' + desktopRoutes.join('、') :
       '只输出 specialized 或 general。符合上面的专用条件时输出 specialized，其他情况或不明确时输出 general。',
+      ...(route === 'desktop' && context?.historyImages?.length ? [
+        '动作标识后追加 |images=0 或 |images=1,3 这样的后缀。只选择本轮确实需要查看的 historyImages 序号，当前上传的图片会自动提供。独立新任务、给出了完整的新内容、只沿用数量或格式、只需看文字时选 0。承接上次结果时仅选对应的成品，要求参考原件、对比时再选相应原图。不要默认全选。',
+      ] : []),
     ].join('\n'),
   }, {
     role: 'user',

@@ -1,6 +1,14 @@
 import { expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
-import { buildChatRequestIntentMessages, parseDesktopDecision, parseDesktopRoute } from './chatRequestIntent';
+import { buildChatRequestIntentMessages, parseDesktopDecision, parseDesktopRoute, parseImageDecision } from './chatRequestIntent';
+
+it('resolves optional image choices only from real candidates and preserves the requested action', () => {
+  const ids = ['one', 'two', 'three'];
+  expect(parseImageDecision('general|images=0', ids)).toEqual({ action:'general', images:[] });
+  expect(parseImageDecision('draft+product|images=2,1,2', ids)).toEqual({ action:'draft+product', images:['two','one'] });
+  for (const value of ['review', 'general|images=4', 'general|images=C:/private.png', 'run|images=2', 'general|images=0,2'])
+    expect(parseImageDecision(value, ids).images).toBeUndefined();
+});
 
 it('only allows one studio suffix on actions that deliver a model', () => {
   expect(parseDesktopDecision(' DRAFT+PRODUCT\n')).toEqual({ route:'draft', studio:'product' });

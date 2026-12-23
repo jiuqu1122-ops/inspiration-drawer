@@ -1492,10 +1492,10 @@ impl SteeringHistory {
     // Provider-only hint. Never evict an image, displace an exchange, or use
     // a new request just to include it. Keep the approved prefix cacheable.
     fn add_guidance(&self, request: &mut AgentOpenAiChatRequest, trace: &context::CompressionTrace) -> bool {
-        if !self.delivered || request.messages.len() >= MAX_HISTORY_MESSAGES { return false; }
+        if (!self.delivered && self.fresh == 0) || request.messages.len() >= MAX_HISTORY_MESSAGES { return false; }
         // Do not interpolate any model text, user content or tool data here.
         let timing = if self.fresh > 0 {
-            format!("本次仅末尾 {} 条用户补充是新增消息。", self.fresh)
+            format!("本次仅末尾 {} 条用户补充是新增消息。优先回应新问题，能直接回答的先简短答复，再继续仍适用的任务。用户改了要求或叫停时按最新要求处理。", self.fresh)
         } else if self.visible_since_delivery {
             "无新增用户补充。上次补充后已有助手发言。".into()
         } else {
@@ -2845,6 +2845,12 @@ pub async fn desktop_dsh_turn(
     let mut child = turn.start_worker(directory, &runtime).await?;
     let mut input = child.stdin.take().ok_or("无法打开 DSH 输入")?;
     let output = child.stdout.take().ok_or("无法读取 DSH 输出")?;
+    // The session and its journal now exist. The UI can safely submit messages
+    // queued during preparation without racing admission of this request.
+    if request.usage_context.as_deref() == Some("chat") {
+        events.send(json!({"type":"steering_ready","requestId":turn.id,"round":1}))
+            .map_err(|_| "DSH 会话窗口已关闭".to_owned())?;
+    }
     drive(
         &mut turn,
         request,

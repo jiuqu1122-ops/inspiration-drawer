@@ -14,12 +14,13 @@ export function createRhinoDshWorkerTransport({forward, fallback}) {
     const send = frame => input.write(JSON.stringify({...frame,requestId})+'\n');
     let stop;
     const stopped = new Promise((_, reject) => {stop = () => reject(new Error('cancelled'));});
-    const session = {conversationId,stop};
+    const session = {conversationId,stop,steering:[]};
     active.set(requestId,session);
     const history = [];
     const images = [];
     let result, localSummary;
     try {
+      if (request.usageContext === 'chat') events.onmessage({type:'steering_ready',requestId,conversationId,round:1});
       send({type:'start',sessionId:conversationId,model,messages,tools});
       for await (const line of lines) {
         const frame = JSON.parse(line), {round} = frame;
@@ -47,12 +48,17 @@ export function createRhinoDshWorkerTransport({forward, fallback}) {
             if (!Number.isInteger(i) || i < 0 || i >= messages.length) throw Error('Unknown context slot');
             return messages[i];
           });
+          const steering = session.steering.splice(0);
+          if (steering.length) {
+            history.push(...steering.map(({content}) => ({role:'user',content})));
+            events.onmessage({type:'steering',requestId,conversationId,round,ids:steering.map(item => item.id)});
+          }
           const supplied = await Promise.race([forward(globalThis.structuredClone({...request,requestId:id,messages:[...approved,...history]})),stopped]);
           result = {...supplied,requestId:id};
           events.onmessage({type:'round',requestId,conversationId,round,result:globalThis.structuredClone(result)});
           if (supplied.toolCalls.length) history.push({role:'assistant',content:supplied.content || null,
             tool_calls:supplied.toolCalls.map(c => ({id:c.id,type:'function',function:{name:c.name,arguments:c.arguments}}))});
-          send({type:'result',round,result:supplied});
+          send({type:'result',round,result:supplied,...(steering.length && {steering})});
         } else if (frame.type === 'tool') {
           const original = result.toolCalls.find(c => c.id === frame.callId);
           if (!original || original.name !== frame.name || original.arguments !== frame.arguments) throw Error('Unsettled tool handoff');
@@ -81,6 +87,11 @@ export function createRhinoDshWorkerTransport({forward, fallback}) {
   return {async invoke(command,args={}) {
     if (command === 'desktop_dsh_turn') return drive(args);
     const session = active.get(args.requestId);
+    if (command === 'desktop_dsh_steer') {
+      if (!session || session.conversationId !== args.conversationId) throw Error('Wrong steering session');
+      session.steering.push({id:args.messageId,content:args.parts ?? args.text});
+      return;
+    }
     if (command === 'desktop_dsh_cancel') {
       if (session?.conversationId === args.conversationId) session.stop();
       return;

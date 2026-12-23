@@ -119,7 +119,14 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     if (name === 'collect_web_images' && names.has('import_attachment')) {
       hints.push('使用 import_attachment 将所选 images 中的 id 作为 attachmentId 导入，按返回的 path 核对图中对象。使用时保留 pageUrl 并注明出处，交付前核对实际展示效果。');
     }
-    if (includeIndex && name === 'search_tools' && discovery.length) hints.push('按名称检索可用能力：' + discovery.join('，') + '。');
+    if (name === 'search_tools') {
+      const core = ['local_computer', 'local_project', 'desktop_control', 'run_command', 'read', 'write', 'read_chat_attachment',
+        'import_attachment', 'inspect_cad', 'read_image', 'web_search', 'skill', 'connect_mcp_server', 'request_full_permission'];
+      const index = includeIndex ? discovery : core.filter(key => names.has(key));
+      const mcpCount = [...names].filter(key => key.startsWith('mcp__')).length;
+      if (index.length) hints.push('按名称检索可用能力：' + index.join('，') + '。');
+      if (!includeIndex && mcpCount) hints.push('另有 ' + mcpCount + ' 个 MCP 工具，可按服务名检索。');
+    }
     if (name === 'local_computer' && Array.isArray(operation) && operation.includes('run_command')) hints.push(commandRetry);
     if (names.has('present') && (name === 'local_project' && Array.isArray(operation) && operation.includes('run')
       || name === 'local_computer' && Array.isArray(operation) && operation.includes('run_command'))) {

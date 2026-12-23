@@ -504,6 +504,7 @@ fn steering_stays_in_order_across_silent_tools_compaction_and_repeated_questions
         assert_eq!(questions, [json!(["q1"]), json!(["q4"])]);
         assert_eq!(requests[0], initial().messages);
         assert_eq!(requests[1].last().unwrap()["content"], "进度如何？");
+        assert!(requests[1][2]["content"].as_str().unwrap().contains("优先回应新问题"));
         assert!(requests[2][2]["content"].as_str().unwrap().contains("尚无助手公开回复"));
         assert!(requests[3][2]["content"].as_str().unwrap().contains("已有助手发言"));
         let index = requests[3].iter().position(|m| m["content"] == "进度如何？").unwrap();
@@ -512,7 +513,7 @@ fn steering_stays_in_order_across_silent_tools_compaction_and_repeated_questions
         assert!(!archive.contains("native reasoning") && !archive.contains(&"文".repeat(321)));
         for (i, messages) in requests.iter().enumerate() {
             assert_eq!(&messages[..2], initial().messages.as_slice());
-            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), if i < 2 { 1 } else { 2 });
+            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), if i == 0 { 1 } else { 2 });
             assert_eq!(messages.iter().filter(|m| m["content"] == "进度如何？").count(), match i { 0 => 0, 1..=3 => 1, _ => 2 });
             assert!(!messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap().contains("已核对一半")));
         }

@@ -84,7 +84,8 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
     || result.aborted || result.cancelled || result.reusedCompletedReceipt || result.signal != null
     || /prior_unknown|OUTCOME_UNKNOWN|RESULT_UNKNOWN|OUTCOME_UNCONFIRMED|IPC_RESPONSE_LOST|RPC_CONNECTION_LOST|结果未确认|结果未知/iu.test(error)) return stop(doNotReplay);
   if (name.startsWith('mcp__') && result.dispatched === undefined && !result.denied && !result.permissionDenied
-    && /MCP_(?:READ_FAILED|TOOL_ERROR|SERVER_UNAVAILABLE)/u.test(error)) {
+    && !result.confirmationRequired && !result.requiresFullPermission && !result.paid && !result.externalWrite && !blocked.test(error)
+    && (result.isError === true || /MCP_(?:READ_FAILED|TOOL_ERROR|SERVER_UNAVAILABLE)/u.test(error))) {
     if ((name === 'mcp__keyshot__wait_for_render' || name === 'mcp__keyshot__render_status')
       && /MCP_READ_FAILED/u.test(error) && typeof args.job_id === 'string' && /^[a-f0-9]{8}$/u.test(args.job_id)) {
       return { kind: 'inspect_read', instruction: '进度查询未成功。用 render_status 核对任务 ' + args.job_id

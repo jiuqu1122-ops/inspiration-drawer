@@ -8,8 +8,7 @@ function receipt(call: ChatToolCall) {
   try { return JSON.parse(call.resultJson || '{}') ?? {}; } catch { return {}; }
 }
 
-// Only a standalone greeting can lose the search entry point. All other free
-// text (including ordinary conversation) can discover any available capability.
+// A standalone greeting skips historical material, but retains tool discovery.
 export function standaloneGreeting(user: ChatMessage, history: readonly ChatMessage[]) {
   if (user.attachments.length || !/^(?:hi|hey|hello|你好|您好|嗨|哈[罗喽啰]|早上好|下午好|晚上好)[!！。.~～\s]*$/iu.test(user.content.trim())) return false;
   let checkedPlan = false;

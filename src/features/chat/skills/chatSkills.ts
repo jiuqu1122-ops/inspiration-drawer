@@ -179,6 +179,12 @@ export const selectChatSkill = (conversationId: string, skillId: string | null) 
 
 const canvasSkillKey = (canvasId: string) => `${CANVAS_SELECTION_PREFIX}${canvasId}`;
 const canvasSkillIds = (value: string | string[] | undefined) => typeof value === 'string' ? [value] : value ?? [];
+// Check persisted IDs, including selections not yet hydrated after a restart.
+export function needsInstalledSkillMetadata(conversationId: string, canvasId?: string) {
+  const selections = loadSelections();
+  return !!selections[conversationId] || !!(canvasId && canvasSkillIds(selections[canvasSkillKey(canvasId)]).length)
+    || isChatAutoMatchEnabled();
+}
 export const getCanvasInstalledChatSkills = (canvasId: string): ChatSkill[] => {
   if (!canvasId) return [];
   const ids = canvasSkillIds(loadSelections()[canvasSkillKey(canvasId)]);

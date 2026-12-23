@@ -309,7 +309,7 @@ describe('turn loading', () => {
     expect(harness.requests).toHaveLength(1);
     await runtime.sendMessage('做评审 PPT');
     const [first, second] = turns();
-    expect(first.initialTools).toEqual([]);
+    expect(first.initialTools).toEqual(['search_tools']);
     expect(first.contextManifest.initial.sources.filter((row: any) => row.included).some((row: any) => ['skill', 'project'].includes(row.layer))).toBe(false);
     expect(second.initialTools).toEqual(expect.arrayContaining(['skill', 'write', 'present', 'document_render']));
     expect(second.initialTools.some((name: string) => /rhino|photoshop|blender|video/.test(name))).toBe(false);
@@ -334,7 +334,7 @@ describe('turn loading', () => {
     const frames = turns();
     expect(new Set(frames.map(t => t.conversationId)).size).toBe(1);
     expect(new Set(frames.map(t => t.request.model))).toEqual(new Set(['gpt-6.3-astra']));
-    expect(frames[3].initialTools).toEqual([]);
+    expect(frames[3].initialTools).toEqual(['search_tools']);
     expect(frames[4].initialTools).toEqual(['search_tools']);
     expect(frames[4].request.messages.some((m: any) => JSON.stringify(m).includes(source.path))).toBe(true);
     expect(harness.requests).toHaveLength(7);
