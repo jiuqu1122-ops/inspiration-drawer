@@ -1,7 +1,8 @@
 param(
   [string]$Cache = (Join-Path $PSScriptRoot '../src-tauri/target/media-runtime-downloads'),
   [string]$SevenZip = '7z.exe',
-  [string]$ReleaseDirectory
+  [string]$ReleaseDirectory,
+  [string]$MediaOutput = (Join-Path $PSScriptRoot '../src-tauri/target/harness-media-v1/media-runtime')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,12 +26,35 @@ try {
   }
   if ((Get-Item -LiteralPath $installer).Length -ne $platform.size -or
       (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $platform.sha256) { throw 'Installer verification failed' }
-  $entries = $assets.models | ForEach-Object { "h\media-runtime\models\$($_.name)" }
-  & $SevenZip e -y "-o$($work.FullName)" $installer @entries
+  # Preserve paths, including the complete FFmpeg distribution. The source
+  # manifest pins the unpacked files even when the original archive expires.
+  & $SevenZip x -y "-o$($work.FullName)" $installer 'h\media-runtime\*'
   if ($LASTEXITCODE -ne 0) { throw 'Could not extract archived media' }
+  $extracted = Join-Path $work.FullName 'h/media-runtime'
+  $verify = Join-Path $PSScriptRoot 'build-harness-media-runtime.mjs'
+  $check = @'
+import { pathToFileURL } from 'node:url';
+const { verifyHarnessMediaRuntime } = await import(pathToFileURL(process.argv[1]));
+await verifyHarnessMediaRuntime(process.argv[2]);
+'@
+  if (!(Test-Path -LiteralPath $MediaOutput)) {
+    & node --input-type=module -e $check $verify $extracted
+    if ($LASTEXITCODE -eq 0) {
+      $target = [IO.Path]::GetFullPath($MediaOutput)
+      $parent = [IO.Path]::GetDirectoryName($target)
+      New-Item -ItemType Directory -Path $parent -Force | Out-Null
+      $stage = Join-Path $parent ('media-cache-' + [guid]::NewGuid())
+      Copy-Item -LiteralPath $extracted -Destination $stage -Recurse
+      [IO.Directory]::Move($stage, $target)
+      Write-Output "Verified complete media runtime from $($index.version)"
+      return
+    }
+    Write-Warning 'Media runtime changed. Reusing only matching model files.'
+    $global:LASTEXITCODE = 0
+  }
   New-Item -ItemType Directory -Path $Cache -Force | Out-Null
   foreach ($model in $assets.models) {
-    $file = Join-Path $work.FullName $model.name
+    $file = Join-Path $extracted "models/$($model.name)"
     if ((Test-Path -LiteralPath $file -PathType Leaf) -and
         (Get-Item -LiteralPath $file).Length -eq $model.bytes -and
         (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $model.sha256) {
