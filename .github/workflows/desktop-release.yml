@@ -56,6 +56,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Reuse verified media from the previous Windows release
+        shell: pwsh
+        run: |
+          try { ./scripts/restore-release-media.ps1 }
+          catch { Write-Warning "Media cache unavailable. Using pinned downloads. $_" }
+          exit 0
+
       - name: Build and check the bundled Harness runtime
         shell: pwsh
         run: |
