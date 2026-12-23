@@ -514,7 +514,7 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
     expect(last().status, last().content).toBe('completed');
   });
 
-  it('can resume an older interrupted save in the same workspace after the user explains the file issue', async () => {
+  it.each([0, 1])('can resume an older interrupted save in the same workspace with %i objects', async count => {
     const { runtime, requests } = setupDesktop();
     const transport = h.invoke.getMockImplementation()!;
     h.invoke.mockImplementation(async (cmd, args) => {
@@ -522,13 +522,16 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
       if (cmd !== 'desktop_rhino_official_mcp') return result;
       const { request } = args;
       if (request.action === 'prepare' && request.useExistingWorkspace) return {
-        ...result, hasExistingRevision: true, context: { identity: { documentId: 12, objectCount: 1 } },
+        ...result, hasExistingRevision: true, verifiedLiveDraft: true, context: {
+          identity: { documentId: 12, objectCount: count }, checkpointWarning: '副本未核验，原文档已重新核对。' },
       };
       if (request.name !== 'run_python') return result;
       if (requests.filter(r => r.name === 'run_python').length === 1) return {
-        ...result, outcome: 'unknown', error: { code: 'RHINO_CHECKPOINT_UNCONFIRMED',
+        ...result, afterSnapshot: count ? result.afterSnapshot : result.beforeSnapshot,
+        outcome: 'unknown', error: { code: 'RHINO_CHECKPOINT_UNCONFIRMED',
           message: 'Rhino 草稿大小不一致，回执为 910 字节，磁盘文件为 1783 字节。' },
       };
+      if (!count) return result;
       const previous = result.afterSnapshot;
       return { ...result, beforeSnapshot: previous,
         afterSnapshot: { ...previous, objects: [{ ...previous.objects[0], fingerprint: 'updated' }] } };
@@ -539,13 +542,14 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
     await runtime.sendMessage('在犀牛独立草稿建一个曲面模型。');
     const workspace = native()[0].workspaceId;
     expect(last().status).toBe('error');
-    h.replies.push(call('refine', { script: 'doc.Objects.Replace(part, revised)' }, 'rhino_native_run_python'),
+    const script = count ? 'doc.Objects.Replace(part, revised)' : 'doc.Objects.AddBrep(revised)';
+    h.replies.push(call('refine', { script }, 'rhino_native_run_python'),
       { content: '已更新。', toolCalls: [] });
-    await runtime.sendMessage('文件大小不同是公司的加密导致的，接着做就行。');
+    await runtime.sendMessage(count ? '文件大小不同是公司的加密导致的，接着做就行。' : '继续做啊');
     expect(requests.filter(r => r.action === 'prepare').map(r => r.useExistingWorkspace)).toEqual([false, true]);
     expect(native().every(a => a.workspaceId === workspace)).toBe(true);
     expect(requests.filter(r => r.name === 'run_python').map(r => r.args)).toEqual([
-      { script: 'doc.Objects.AddBrep(body)' }, { script: 'doc.Objects.Replace(part, revised)' }]);
+      { script: 'doc.Objects.AddBrep(body)' }, { script }]);
     expect(last().status, last().content).toBe('completed');
   });
 
@@ -2435,14 +2439,16 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   const inlinePng = (pixels: string) => `data:image/png;base64,${pixels}`;
   const headlessRevision = 'plugin:9:' + 'a'.repeat(64);
   it.each(['review', 'same-batch', 'older-view', 'repeat', 'stop', 'no-preview', 'no-tool', 'premature-write', 'refine', 'empty-geometry', 'corrected-preflight',
-    'resume with error screenshot', 'resume named edit after clarification', 'resume after script failures', 'resume after reviewed script failures', 'empty draft trial',
+    'resume with error screenshot', 'resume named edit after clarification', 'resume after script failures', 'resume after reviewed script failures', 'empty draft trial', 'empty encrypted draft',
     'deliver as-is after a review', 'deliver as-is short request',
     'C# to Python', 'C# to Python early review', 'C# to Python unverified', 'C# to Python resumed', 'draft verifier unavailable', 'draft changed'] as const)(
     'requires one read-only official reference check before accepting an early finish (%s)', async scenario => {
       const transport = h.invoke.getMockImplementation()!;
       const verificationIssue = scenario === 'draft verifier unavailable' || scenario === 'draft changed';
       const noReminder = ['stop', 'no-preview', 'no-tool'].includes(scenario) || verificationIssue;
-      const empty = scenario === 'empty-geometry';
+      const fileConflict = scenario === 'empty encrypted draft'
+        ? { checkpointWarning: { code: 'RHINO_CHECKPOINT_FILE_UNVERIFIED', hostVerified: false, reportedBytes: 4200, hostBytes: 4901 } } : undefined;
+      const empty = scenario === 'empty-geometry' || !!fileConflict;
       const trial = scenario === 'empty draft trial';
       const crossLanguage = scenario.startsWith('C# to Python');
       const earlyReview = scenario === 'C# to Python early review';
@@ -2509,7 +2515,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
               : request.args.script === 'sample_panel()' ? 'Missing front sample 6.900 74.000'
               : 'Rhino.DocObjects.ObjectAttributes value cannot be converted to System.Boolean in method Boolean Replace(System.Guid, Rhino.Geometry.Brep, Boolean)';
             return { ...base, toolOutcome: 'completed', beforeSnapshot, afterSnapshot: snapshot, readback,
-              ...(empty && { emptyGeometryVerified: true, emptyGeometryLayerCount: 7 }),
+              ...fileConflict, ...(empty && { emptyGeometryVerified: true, emptyGeometryLayerCount: 7 }),
               ...(trial && { emptyDraftUnchanged: true }),
               result: result({ error: 'Failed', message }),
               checkpoint: { ...base, operationId: base.operationId + ':checkpoint', readback, sourceState: {
@@ -2526,7 +2532,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
             fingerprint: request.callId, isSolid: true, isValid: true, solidOrientation: 'Outward', bboxValid: true, min: [-10,-4,-3], max: [10,4,3] }] };
           const readback = { ...snapshot, verified: true };
           return { ...base, toolOutcome: 'completed', beforeSnapshot, afterSnapshot: snapshot, readback,
-            ...(empty && { emptyRetryVerified: true, emptyGeometryLayerCount: 7 }),
+            ...fileConflict, ...(empty && { emptyRetryVerified: true, emptyGeometryLayerCount: 7 }),
             checkpoint: { ...base, operationId: base.operationId + ':checkpoint', readback },
             result: { content: [{ type: 'text', text: 'body created' }] } };
         }
@@ -2706,6 +2712,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         geometryVerification: { emptyGeometryVerified: true, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
         partialWriteEvidence: { missingType: 'Brep', missingMember: 'CreateFromExtrusion', emptyGeometryLayerCount: 7 },
       });
+      if (fileConflict) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject(fileConflict);
       if (trial) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject({
         geometryVerification: { verifiedEmptyDraft: true, unchangedDraftTarget: target, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
       });

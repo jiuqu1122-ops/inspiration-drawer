@@ -628,7 +628,10 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
       return reject('RHINO_MCP_OWNERSHIP_UNPROVEN', 'The original model draft or its birth receipt does not match this router.');
     }
     const changed = () => reject('RHINO_MCP_DRAFT_CHANGED', 'The live model no longer matches the verified draft.');
-    if (typeof saved.documentModified !== 'boolean' || !integer(saved.snapshot?.objectCount)
+    // A read-only rebind can verify zero objects. It never certifies a file
+    // or seeds a save/export baseline from an empty document.
+    const emptyLive = recover && saved.verifyOnly === true && !file && saved.snapshot?.objectCount === 0;
+    if (typeof saved.documentModified !== 'boolean' || (!emptyLive && !integer(saved.snapshot?.objectCount))
       || saved.snapshot.documentId !== target.documentId) return changed();
     const first = await readIdentity(target, signal, true);
     if (!singleModelProbe(first.result, IDENTITY_PREFIX) || first.identity.documentPath !== '' || first.identity.documentModified !== saved.documentModified
@@ -679,7 +682,8 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
     // Retain the live numbers (including signed zero) for live-to-live checks.
     // A byte-for-byte match with only a stale length needs read-only journal
     // reconciliation. It grants no checkpoint recovery and leaves export usable.
-    rememberModel(target, checked.identity, live, recover && !saved.verifyOnly && !published);
+    if (emptyLive) exportBaseline = undefined;
+    else rememberModel(target, checked.identity, live, recover && !saved.verifyOnly && !published);
     return completed({ target, identity: checked.identity, birthProof: birth, resumedModelDraft: true,
       ...(recover && { recoveredMismatchedCheckpoint: true }), ...published, ...boundedResult(checked.result) });
   }

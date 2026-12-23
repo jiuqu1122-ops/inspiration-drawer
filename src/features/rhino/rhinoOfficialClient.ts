@@ -288,6 +288,8 @@ export async function prepareOfficialRhinoTurn(conversationId: string, canvasId:
       documentName: options.mode === 'draft' ? `官方 Rhino ${target.version} 独立草稿`
         : String(identity.documentName || data(result.context).documentName || '已指定的 Rhino 文档'),
       modelingInstruction: buildOfficialRhinoAgentInstruction(options.mode),
+      verifiedEmptyBinding: !!saved && options.mode === 'draft' && result.verifiedLiveDraft === true
+        && identity.documentId === target.documentId && identity.objectCount === 0,
       hasExistingRevision,
       exportModel: async (_mode?: 'draft'): Promise<Data> => {
         assertSession(conversationId, current);
@@ -858,7 +860,8 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
       session.partialWrite = { messageId: context.messageId, evidence, diagnostic: failure,
         repair: { original: after, readIds: new Set<string>() } };
       throw Object.assign(new RhinoDocumentGeometryWriteError(error, { ...geometryVerification, writeFailed: true,
-        documentWriteWasDispatched: true, emptyGeometryVerified: true }), { partialWriteEvidence: { ...evidence } });
+        documentWriteWasDispatched: true, emptyGeometryVerified: true }), { partialWriteEvidence: { ...evidence },
+        ...(checkpointWarning && { checkpointWarning }) });
     }
     const emptyDraft = canCheckDraft && (!reply.emptyGeometryVerified || layerProof && session.emptyRetryLayerCount === undefined)
       && verifiedEmptyDraft(session, reply, before, after);
