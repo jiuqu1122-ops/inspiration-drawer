@@ -56,6 +56,7 @@ export type DshTurnOptions = {
   onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
   /** Native has durably closed a failed or unknown attempt. This does not acknowledge a wallet receipt. */
   onProviderRetry?: (round: number, nextProviderRequestId: string, code?: 'CHAT_REFERENCE_MISSING') => Promise<void> | void;
+  onSteeringReady?: () => void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
   /** A live host restriction (e.g. an offline supplement) may narrow the original offer. */
@@ -530,7 +531,7 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, autoResumeRunId, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, autoResumeRunId, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteeringReady, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
   if (autoResumeRunId && (!expectedWalletAccount || expectedWalletAccount !== expectedContextAccountKey || autoResumeRunId === request.requestId)) {
     throw new Error('无法确认中断任务的账户或请求编号，本次未继续。');
   }
@@ -710,13 +711,20 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           || activeToolCallbacks || inFlightTools.size || grantedLocalCalls.size) throw protocolError('invalid provider retry during tool execution');
         receipts.checkProviderRetryBoundary();
       }
+      let steeringReady = false;
       async function receive(frame: unknown) {
         if (!record(frame) || 'observationImages' in frame || frame.requestId !== requestId || ('conversationId' in frame && frame.conversationId !== conversationId)
           || typeof frame.round !== 'number' || !Number.isSafeInteger(frame.round) || frame.round < 1) {
           throw protocolError('invalid event scope or round');
         }
         const round = frame.round;
-        if (frame.type === 'provider_retry') {
+        if (frame.type === 'steering_ready') {
+          if (round !== 1 || usageContext !== 'chat') throw protocolError('invalid steering readiness');
+          if (steeringReady) return;
+          if (receipts.nextRound !== 1) throw protocolError('late steering readiness');
+          steeringReady = true;
+          onSteeringReady?.();
+        } else if (frame.type === 'provider_retry') {
           checkProviderRetry(frame);
           const code = receipts.acceptProviderRetry(round, frame.retry);
           const nextId = nativeProviderId(requestId, round + 1);

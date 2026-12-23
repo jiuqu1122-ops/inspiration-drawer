@@ -508,8 +508,22 @@ export const ChatView = memo(function ChatView({
   const [pendingModels, setPendingModels] = useState(() => new Map<string, string>());
   const pendingModel = pendingModels.get(sessionId);
   const [queuedTurns, setQueuedTurns] = useState<{ id: string; conversationId: string; text: string; draft?: string; sourceAnchor?: string;
-    attachments: PendingChatAttachment[]; model: string; createdAt: number; inserting?: 'submitting' | 'native'; paused?: boolean }[]>([]);
+    attachments: PendingChatAttachment[]; model: string; createdAt: number; waitingFor?: string; inserting?: 'submitting' | 'native'; paused?: boolean }[]>([]);
   const drainingTurns = useRef(new Set<string>());
+  const submitting = useRef(new Set<string>());
+  const submitInsertion = useCallback((turn: typeof queuedTurns[number]) => {
+    const { id, conversationId, text, attachments, createdAt } = turn;
+    if (submitting.current.has(id)) return;
+    submitting.current.add(id);
+    const applied = () => setQueuedTurns(current => current.filter(item => item.id !== id));
+    const settled = (accepted: boolean, paused = false) => {
+      submitting.current.delete(id);
+      setQueuedTurns(current => current.map(item => item.id === id ? { ...item, waitingFor: undefined,
+        inserting: accepted ? 'native' : undefined, paused: paused || item.paused } : item));
+    };
+    void runtime.insertIntoActiveTurn(conversationId, id, text, applied, attachments, createdAt)
+      .then(accepted => settled(accepted), () => settled(false, true));
+  }, [runtime.insertIntoActiveTurn]);
   const pauseQueue = useCallback((conversationId: string) => {
     setQueuedTurns(current => current.map(turn => turn.conversationId === conversationId ? { ...turn, paused: true } : turn));
   }, []);
@@ -667,13 +681,13 @@ export const ChatView = memo(function ChatView({
     setQueuedTurns(current => current.filter(item => item.id !== draft.id));
   };
   const queuedCount = activeQueue.length;
-  const insertingCount = activeQueue.filter(turn => turn.inserting).length;
+  const insertingCount = activeQueue.filter(turn => turn.inserting || turn.waitingFor).length;
   const visibleMessages = useMemo(() => {
     const existing = new Set(runtime.messages.map(message => message.id));
     const additions: ChatMessage[] = [];
     for (const turn of queuedTurns) {
       const id = `chat-user-steering-${turn.id}`;
-      if (!turn.inserting || turn.conversationId !== runtime.activeConversationId || existing.has(id)) continue;
+      if ((!turn.inserting && (!turn.waitingFor || turn.paused)) || turn.conversationId !== runtime.activeConversationId || existing.has(id)) continue;
       additions.push({
         id, conversationId: turn.conversationId, role: 'user', content: turn.text || '请查看附件。',
         status: 'completed', createdAt: turn.createdAt, toolCalls: [],
@@ -682,9 +696,22 @@ export const ChatView = memo(function ChatView({
     }
     return chatTurnOrder([...runtime.messages, ...additions]);
   }, [queuedTurns, runtime.activeConversationId, runtime.messages]);
+  const streamingId = [...runtime.messages].reverse().find(m =>
+    m.conversationId === sessionId && m.role === 'assistant' && m.status === 'streaming')?.id;
   useEffect(() => {
-    if (runtime.busy || runtime.canInsertIntoActiveTurn || runtime.loading || drainingTurns.current.has(sessionId)) return;
+    if (runtime.loading) return;
     const pending = queuedTurns.filter(item => item.conversationId === sessionId && !item.paused);
+    // Bind early messages to this assistant only. Drain in order when the native
+    // session opens, including messages typed while an attachment was uploading.
+    if (runtime.canInsertIntoActiveTurn && streamingId && !pendingModel) {
+      const next = pending.find(item => item.inserting !== 'native');
+      if (next?.waitingFor === streamingId && !next.inserting && next.model === effectiveModel) {
+        setQueuedTurns(current => current.map(item => item.id === next.id ? { ...item, inserting: 'submitting' } : item));
+        submitInsertion(next);
+      }
+      return;
+    }
+    if (runtime.busy || runtime.canInsertIntoActiveTurn || drainingTurns.current.has(sessionId)) return;
     const turn = pending[0];
     if (!turn || pending.some(item => item.inserting === 'submitting')) return;
     const reply = [...runtime.messages].reverse().find(item => item.conversationId === sessionId && item.role === 'assistant');
@@ -712,16 +739,18 @@ export const ChatView = memo(function ChatView({
       }
     };
     void dispatch().catch(error => { if (activeConversationIdRef.current === sessionId) setWorkspaceError(String(error)); });
-  }, [queuedTurns, sessionId, runtime.busy, runtime.canInsertIntoActiveTurn, runtime.loading, runtime.messages, runtime.sendMessage, pauseQueue]);
+  }, [queuedTurns, sessionId, runtime.busy, runtime.canInsertIntoActiveTurn, runtime.loading, runtime.messages, runtime.sendMessage, pauseQueue,
+    streamingId, submitInsertion, pendingModel, effectiveModel]);
   const standaloneDraft = useMemo(() => input.trim() ? standaloneBrowserDraft(input, sessionId, runtime.messages) : null,
     [input, sessionId, runtime.messages]);
   const sourceAnchor = !inCanvas && !composerAttachments.length && (!standaloneDraft || standaloneDraft.kind === 'clarify')
     ? publicPageFollowupAnchor(input, sessionId, runtime.messages) : undefined;
   const canSteerDraft = runtime.canAppendToActiveTurn && !sourceAnchor && !standaloneDraft && !queuedCount && !composerAttachments.length
     && !pendingModel;
-  const canInsertDraft = runtime.canInsertIntoActiveTurn && !sourceAnchor && !standaloneDraft
-    && activeQueue.every(turn => turn.inserting === 'native')
-    && !pendingModel && new TextEncoder().encode(input.trim()).length <= 12_000;
+  const insertionEligible = !sourceAnchor && !standaloneDraft && !pendingModel && new TextEncoder().encode(input.trim()).length <= 12_000;
+  const canInsertDraft = runtime.canInsertIntoActiveTurn && insertionEligible && activeQueue.every(turn => turn.inserting === 'native');
+  const canWaitForTurn = runtime.busy && !!streamingId && insertionEligible
+    && activeQueue.every(turn => turn.inserting || turn.waitingFor === streamingId);
   const send = async (skipSuggestion = false, targetConversationId?: string) => {
     if (attachmentImports.has(sessionId)) return;
     let sourceConversationId = targetConversationId || sessionId;
@@ -779,17 +808,11 @@ export const ChatView = memo(function ChatView({
       const id = crypto.randomUUID();
       const createdAt = Date.now();
       const inserting = Boolean(canInsertDraft && browser.kind === 'none');
-      setQueuedTurns(current => [...current, { id, conversationId, sourceAnchor, text: content.trim(), draft: content !== input ? input : undefined,
-        attachments: composerAttachments, model: effectiveModel, createdAt, inserting: inserting ? 'submitting' : undefined }]);
-      if (inserting) {
-        const applied = () => setQueuedTurns(current => current.filter(turn => turn.id !== id));
-        const submission = runtime.insertIntoActiveTurn(conversationId, id, nextRequirement, applied, composerAttachments, createdAt);
-        void submission.then(accepted => {
-          setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: accepted ? 'native' : undefined } : turn));
-        }).catch(() => {
-          setQueuedTurns(current => current.map(turn => turn.id === id ? { ...turn, inserting: undefined, paused: true } : turn));
-        });
-      }
+      const waitingFor = !inserting && canWaitForTurn && browser.kind === 'none' ? streamingId : undefined;
+      const queued = { id, conversationId, sourceAnchor, text: content.trim(), draft: content !== input ? input : undefined,
+        attachments: composerAttachments, model: effectiveModel, createdAt, waitingFor, inserting: inserting ? 'submitting' as const : undefined };
+      setQueuedTurns(current => [...current, queued]);
+      if (inserting) submitInsertion(queued);
       if (activeConversationIdRef.current === conversationId) {
         setAttachments([]);
         const usedSelection = composerAttachments.filter(item => selectionAttachmentIds.has(item.id));
@@ -1562,7 +1585,7 @@ export const ChatView = memo(function ChatView({
             onSend={() => void send()}
             onStop={stopCurrentTurn}
             busy={runtime.busy || runtime.canInsertIntoActiveTurn}
-            canAppendToActiveTurn={canSteerDraft || canInsertDraft}
+            canAppendToActiveTurn={canSteerDraft || canInsertDraft || canWaitForTurn}
             stoppable={runtime.stoppable}
             model={effectiveModel}
             reasoningConversationId={nativeChat && visible ? sessionId : undefined}

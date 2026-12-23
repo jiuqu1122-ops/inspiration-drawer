@@ -4,10 +4,10 @@ import type { DshProductToolDefinition } from './dshProductRegistry';
 export const SEARCH_TOOLS = 'search_tools';
 export const searchToolsDefinition: DshProductToolDefinition = { type: 'function', function: {
   name: SEARCH_TOOLS,
-  description: 'Search available tools by keyword, server, plugin or several exact function names in one query. Use * to browse. Matches become callable next round. Search again by name if needed.',
+  description: 'Only if a needed tool is missing, find it by keyword, server, exact name or *. Page with nextOffset. Matches load next round.',
   parameters: { type: 'object', additionalProperties: false, required: ['query'], properties: {
-    query: { type: 'string', minLength: 1, description: 'Keywords, space-separated tool names, or *.' },
-    offset: { type: 'integer', minimum: 0, description: 'Use nextOffset to see more matches for the same query.' },
+    query: { type: 'string', minLength: 1 },
+    offset: { type: 'integer', minimum: 0 },
   } },
 } };
 
@@ -30,7 +30,10 @@ const searchTerms = new Map([
   ['rhino_native_get_viewport_image', '犀牛建模 rhino mcp 视口截图 模型预览'],
   ['load_workspace_dependencies', 'word docx ppt pptx powerpoint excel xlsx office 文档制作 工作区依赖'],
   ['skill', '项目技能 用户技能 本地技能 技能目录'],
-  ['desktop_control', '窗口截图 界面检查 交互测试 截屏'],
+  ['desktop_control', '窗口截图 界面检查 交互测试 截屏 桌面控制 应用列表 窗口列表'],
+  ['local_computer', '本机文件 进程 系统信息 启动应用 打开软件 PowerShell'],
+  ['local_project', '项目文件 工作区 终端 PowerShell'],
+  ['request_full_permission', '申请完全权限 访问受限 MCP 窗口操作'],
   ['document_render', '文档预览 页面检查 页面渲染'],
   ['subagent', '子智能体 独立审查 交叉检查 评审 生成草稿 文件检索'],
   ['fork_subagent', '子智能体 带上下文审查'],
@@ -51,7 +54,7 @@ export function mentionedTools(text: string, available: ReadonlySet<string>) {
   });
 }
 
-export function searchChatTools(tools: DshProductToolDefinition[], input: Record<string, unknown>) {
+export function searchChatTools(tools: DshProductToolDefinition[], input: Record<string, unknown>, restrictedMcp: readonly string[] = []) {
   if (typeof input.query !== 'string' || !input.query.trim() || Object.keys(input).some(key => !['query', 'offset'].includes(key))
     || (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || Number(input.offset) < 0))) {
     throw new Error('请输入工具名称或任务关键词；翻页时可传入非负整数 offset。');
@@ -85,8 +88,19 @@ export function searchChatTools(tools: DshProductToolDefinition[], input: Record
   const namesOnly = exact && exact === requested.size && /^[\w.:\s,、，-]+$/.test(query);
   const pageSize = namesOnly && start === 0 ? Math.min(24, exact) : Math.max(6, Math.min(24, exact));
   const rows = matches.slice(start, start + pageSize).map(({ name, description }) => ({ name, description }));
-  return { tools: rows, total: matches.length, nextOffset: start + rows.length < matches.length ? start + rows.length : null,
+  // Only tools[] can be activated by the native host. The separate list is
+  // informational and never contains schemas, endpoints or server descriptions.
+  const exactRestricted = restrictedMcp.filter(name => requested.has(name.toLowerCase()) && !catalog.has(name));
+  const restricted = exactRestricted.length ? exactRestricted : restrictedMcp.filter(name => !catalog.has(name)
+    && (query === '*' || query === 'mcp' || words.some(word => word !== 'mcp' && name.toLowerCase().includes(word))));
+  const restrictedPage = restricted.slice(start, start + pageSize);
+  const permissionTool = 'request_full_permission';
+  if (restrictedPage.length && catalog.has(permissionTool) && !rows.some(tool => tool.name === permissionTool)) {
+    rows.push({name: permissionTool, description: '仅在当前任务确需时申请完全权限'});
+  }
+  return { tools: rows, total: matches.length, nextOffset: start + pageSize < Math.max(matches.length, restricted.length) ? start + pageSize : null,
+    ...(restrictedPage.length ? { requiresFullPermission: restrictedPage, permissionTool } : {}),
     // The host activates only tools[]. Keep suggestions separate on a miss.
-    ...(!matches.length && catalog.size ? { availableTools: [...catalog.keys()].slice(0, 32), availableTotal: catalog.size,
+    ...(!matches.length && !restricted.length && catalog.size ? { availableTools: [...catalog.keys()].slice(0, 32), availableTotal: catalog.size,
       hint: 'Search by exact name or use * with nextOffset to browse.' } : {}) };
 }

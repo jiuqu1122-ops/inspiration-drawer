@@ -332,6 +332,26 @@ it('adds Explorer clipboard paths as removable Chat attachments and sends the or
 });
 
 describe('real ChatView.send + ChatComposer busy routing', () => {
+  it('moves a preparation-time question to the same assistant as soon as native accepts insertions', async () => {
+    const progress: ChatMessage = { ...user('正在准备'), role: 'assistant', status: 'streaming' };
+    h.steer.mockResolvedValueOnce(false);
+    type('现在进行到哪了？', [progress]);
+    h.composer!.onSend();
+    await Promise.resolve();
+    render(true, [progress]);
+    expect(h.messages!.messages.map(row => row.content)).toEqual(['现在进行到哪了？', '正在准备']);
+    expect(h.insert).not.toHaveBeenCalled();
+    h.nativeInsertion = true;
+    render(true, [progress]); h.drain!();
+    expect(h.insert).toHaveBeenCalledExactlyOnceWith('A', expect.any(String), '现在进行到哪了？', expect.any(Function), [], expect.any(Number));
+    await Promise.resolve();
+    render(true, [progress]); h.drain!();
+    expect(h.insert).toHaveBeenCalledOnce();
+    h.insert.mock.calls[0][3]();
+    render(false); h.drain!();
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
   it('places successive supplements above live progress immediately and keeps that order across receipts and reload', async () => {
     h.nativeInsertion = true;
     h.insert.mockResolvedValue(true);
@@ -426,6 +446,25 @@ describe('real ChatView.send + ChatComposer busy routing', () => {
     expect(render(false, [finished])).toContain('取回草稿');
     expect(h.composer!.value).toBe('新草稿');
     expect(render(false, [], 'B')).not.toContain('取回草稿');
+  });
+
+  it('submits a second question in order while the same assistant is still running', async () => {
+    h.nativeInsertion = true;
+    const progress: ChatMessage = { ...user('执行中'), role: 'assistant', status: 'streaming' };
+    let accept!: (ok: boolean) => void;
+    h.insert.mockReturnValueOnce(new Promise<boolean>(resolve => { accept = resolve; }));
+    type('第一条', [progress]); h.composer!.onSend();
+    type('第二条', [progress]); h.composer!.onSend();
+    render(true, [progress]); h.drain!();
+    expect(h.insert).toHaveBeenCalledOnce();
+    accept(true);
+    await Promise.resolve();
+    render(true, [progress]); h.drain!();
+    expect(h.insert.mock.calls.map(call => call[2])).toEqual(['第一条', '第二条']);
+    await Promise.resolve();
+    for (const call of h.insert.mock.calls) call[3]();
+    render(false); h.drain!();
+    expect(h.send).not.toHaveBeenCalled();
   });
 
   it('keeps later directions behind a pending native submission instead of overtaking it', async () => {

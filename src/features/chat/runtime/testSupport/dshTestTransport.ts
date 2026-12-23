@@ -51,6 +51,7 @@ export function createDshTestTransport(options: {
     const turn: Turn = { ...scope, stop };
     active.set(requestId, turn);
     try {
+      if (request.usageContext === 'chat') events.onmessage({ type: 'steering_ready', ...scope, round: 1 });
       const messages = structuredClone(request.messages);
       const offered = new Set(request.tools.map(t => (t.function as { name: string }).name));
       const ids = new Set<string>();

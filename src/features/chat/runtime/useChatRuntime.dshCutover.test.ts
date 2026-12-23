@@ -216,6 +216,7 @@ beforeEach(async () => {
           return t.native.promise;
         }
         turns.push(t);
+        if (t.request.usageContext === 'chat') t.events.onmessage({ type: 'steering_ready', ...scope(t), round: 1 });
         if (simulateSandboxProviderContinuation) sandboxProviderCalls++;
         return t.native.promise;
       }
@@ -609,7 +610,7 @@ async function waitForPermissionHandoff(original: Turn) {
 }
 
 describe('desktop DSH cutover: mounted product hook at the native boundary', () => {
-  async function submitWhileClassifying(text = '如何整理设计稿？') {
+  async function submitWhileClassifying(text = '如何整理 Blender 设计稿？') {
     const gate = deferred<Turn>();
     desktopIntent = gate;
     await renderRuntime('chat');
@@ -662,13 +663,13 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.busy).toBe(false);
   });
 
-  it('keeps one durable pair and gets a tool-free answer when desktop classification is unavailable', async () => {
+  it('keeps one durable pair and preserves discovery when desktop classification is unavailable', async () => {
     const { conversationId, text, intent, done, accepted } = await submitWhileClassifying();
     await act(async () => {
       intent.native.reject(new Error('HTTP 503 fixture offline'));
       await vi.waitFor(() => expect(turns).toHaveLength(1), { timeout: 3500 });
     });
-    expect(turns[0].request.tools ?? []).toHaveLength(0);
+    expect(turns[0].request.tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'search_tools' }) }));
     expect(JSON.stringify(turns[0].request.messages)).toContain(text);
     const answer = '建议按项目和版本归档。';
     await complete({ t: turns[0], done }, 1, answer);
@@ -2446,7 +2447,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await renderRuntime('chat');
     const turn = await start('检查当前工作件。');
     const result = await toolReply(turn.t, 1, call('verify', mcpNames[0], {}), true);
-    expect(result).toMatchObject({ isError: true, failureGuidance: { kind: 'stop' } });
+    expect(result).toMatchObject({ isError: true, failureGuidance: { kind: 'inspect_read' } });
     await act(async () => { finish(turn.t, 2, '工作件检查未通过。'); await turn.done; });
     expect(persisted(turn.t.conversationId)[0].toolCalls[0].status).toBe('error');
     expect(turns).toHaveLength(1);
@@ -2630,6 +2631,23 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       await complete(turn, 3, '保持当前权限。');
     }
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a restricted MCP beyond the first 32 entries and never dispatches it on lookup', async () => {
+    const name = 'mcp__fixture__lookup';
+    mcpNames = [...Array.from({length: 40}, (_, index) => 'mcp__fixture__read_' + index), name];
+    await renderRuntime('chat');
+    const turn = await start('查一下当前能用的服务。');
+    const catalogCalls = () => argsFor('desktop_harness_capability').filter(a => (a.request as {operation: string}).operation === 'mcp_catalog_tools');
+    expect(catalogCalls()).toHaveLength(0);
+    const result = await toolReply(turn.t, 1, call('directory', 'search_tools', { query: name }));
+    expect(catalogCalls()).toHaveLength(1);
+    expect(result).toMatchObject({requiresFullPermission: [name], permissionTool: 'request_full_permission',
+      tools: expect.arrayContaining([expect.objectContaining({name:'request_full_permission'})])});
+    expect(JSON.stringify(turn.t.request.tools)).not.toContain(name);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(argsFor('desktop_harness_capability').some(row => (row.request as {operation: string}).operation === 'mcp_call')).toBe(false);
+    await complete(turn, 2, '服务已配置，调用需申请权限。');
   });
 
   it.each([true, false])('continues the original message after approval and respects refusal (%s)', async approved => {
@@ -4066,7 +4084,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       ]),
     });
     // Round 2 was in flight before these messages reached the model.
-    await toolReply(t, 2, call('find-read', 'search_tools', { query: 'read' }), false, '我会核对刚写入的文件。');
+    expect(await toolReply(t, 2, call('obsolete', 'write', txt('obsolete.txt', 'never write')), true, '我会核对刚写入的文件。'))
+      .toMatchObject({ kind: 'pending_steering', dispatched: false });
+    expect(nativeCalls('write')).toHaveLength(1);
     const markers = () => persisted(t.conversationId)[0].thinkingSteps!.filter(step => step.id.includes(':thinking:steering-applied:'));
     expect(markers()).toEqual([]);
     const admittedAt = Date.now();
@@ -4112,9 +4132,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(rows[rows.length - 1]).toMatchObject({ role: 'user', content: expect.arrayContaining([
       { type: 'text', text: '这是什么情况？' },
       { type: 'text', text: '图片附件 1\nattachmentId: screenshot' },
-      { type: 'text', text: '历史图片附件 1\nattachmentId: late-image' },
-      { type: 'text', text: expect.stringContaining('本轮新附图片 1 张') },
+      expect.objectContaining({ type: 'image_url' }),
     ]) });
+    expect(JSON.stringify(rows[rows.length - 1])).not.toContain('late-image');
     await act(async () => { finish(followup.t, 1, '已解释截图。'); await followup.done; });
     expect(nativeCalls('write')).toHaveLength(1);
   });

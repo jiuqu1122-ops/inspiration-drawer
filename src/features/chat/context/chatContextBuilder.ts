@@ -477,7 +477,14 @@ export const buildChatContext = async (input: {
       ? { ...message, content: `${message.content}\n[当时上传的图片：${ids.join('、')}]` }
       : message;
     const rows: Array<Record<string, unknown>> = [];
-    const used = appendMessageForContext(rows, withImageReferences, replayable ? toolBudget : 0);
+    // Old tool discovery is stale. Keep the conversation and unsuccessful work,
+    // but do not replay prompts and reference IDs for unrelated image outputs.
+    const priorTurn = message.role === 'assistant' && input.visionAttachments && message.status === 'completed'
+      ? { ...withImageReferences, toolCalls: message.toolCalls.filter(call => call.status !== 'completed'
+        || (call.toolName !== 'search_tools' && (!['generate_image', 'generate_image_variants', 'edit_image'].includes(call.toolName)
+          || input.visionAttachments?.some(image => image.messageId === message.id)))) }
+      : withImageReferences;
+    const used = appendMessageForContext(rows, priorTurn, replayable ? toolBudget : 0);
     if (isChatSupplement(message) && rows.length) {
       provenance.set(rows[0], { layer: 'conversation', source: { kind: 'conversation-log',
         id: message.id, revision: String(message.createdAt), trust: 'data' } });

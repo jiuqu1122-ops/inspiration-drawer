@@ -160,7 +160,17 @@ describe('historical Chat image attachments', () => {
   it('does not attach historical images to an unrelated new topic', () => {
     const source = message('message-1', '分析图片', ['C:\\a.png'], 1);
     const latest = message('message-2', '帮我写一段会议总结', [], 2);
-    expect(selectChatImageAttachments([source, latest], latest.content).attachments).toEqual([]);
+    expect(selectChatImageAttachments([source, latest], latest.content)).toMatchObject({attachments:[],visionAttachments:[]});
+  });
+
+  it('never restores old pixels for an independent task or drops a fresh image when no history is requested', () => {
+    const source = message('source','原件',['a.png','b.png'],1);
+    const next = message('next','这次也做两张，做好以后再看。',[],2);
+    expect(selectChatImageAttachments([source,next], next.content, [])).toMatchObject({attachments:[],visionAttachments:[]});
+    const fresh = message('fresh','分析一下',['new.png'],3);
+    expect(selectChatImageAttachments([source,next,fresh], fresh.content, []).visionAttachments).toEqual(fresh.attachments);
+    const reset = message('reset','忽略之前的图片',[],2);
+    expect(selectChatImageAttachments([source,reset,fresh], fresh.content, ['source-attachment-1']).visionAttachments).toEqual(fresh.attachments);
   });
 
   it.each([

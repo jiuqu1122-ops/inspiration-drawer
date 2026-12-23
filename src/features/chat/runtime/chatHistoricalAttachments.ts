@@ -43,7 +43,7 @@ export function imageAttachments(message: ChatMessage): ChatVisionAttachment[] {
 
 // Retain the newest groups within the vision budget, in the order the user saw them.
 // The model can refer to any of these IDs; a tool's default inputs remain a single group.
-function collectTurnImages(messages: ChatMessage[]) {
+export function collectTurnImages(messages: ChatMessage[]) {
   const images: ChatVisionAttachment[] = [];
   const seen = new Set<string>();
   let newest: ChatMessage | undefined;
@@ -138,8 +138,7 @@ export const isHistoricalImageContinuation = (text: string) => {
     || isShortVisualFollowup(normalized)
     || isVisualRevisionFollowup(normalized)
     || isVisualEditFollowup(normalized)
-    || isVisualCreationIntent(normalized)
-    || isBatchPlanConfirmation(normalized);
+    || isVisualCreationIntent(normalized);
 };
 
 const followsBatchPlanRevision = (messages: ChatMessage[], currentUser: ChatMessage) => {
@@ -195,6 +194,7 @@ function resolveGeneratedTarget(turn: ChatMessage[], current: ChatMessage, image
 export const selectChatImageAttachments = (
   messages: ChatMessage[],
   currentUserText: string,
+  selectedHistoryIds?: readonly string[],
 ): ChatImageAttachmentSelection => {
   const chronological = [...messages].sort((left, right) => left.createdAt - right.createdAt);
   const currentUser = [...chronological].reverse().find(message => message.role === 'user');
@@ -204,8 +204,37 @@ export const selectChatImageAttachments = (
   const turn = chronological.slice(0, chronological.indexOf(currentUser) + 1)
     .filter(message => message.conversationId === currentUser.conversationId);
   const userMessages = turn.filter(message => message.role === 'user');
-  const { images: visionAttachments, newest: sourceMessage } = collectTurnImages(turn);
-  const currentImages = visionAttachments.filter(image => image.messageId === currentUser.id);
+  const { images, newest } = collectTurnImages(turn);
+  const currentImages = images.filter(image => image.messageId === currentUser.id);
+  if (!currentImages.length) {
+    const target = resolveGeneratedTarget(turn, currentUser, images);
+    if (target) return target;
+  }
+  const batch = followsBatchPlanRevision(turn, currentUser)
+    || (isBatchPlanConfirmation(currentUserText) && turn[turn.length - 2]?.toolCalls.some(call =>
+      call.toolName === 'batch_image_operation' && call.status === 'awaiting-approval'));
+  const continuation = batch || isHistoricalImageContinuation(currentUserText);
+  // Without an explicit model choice (older clients, image-only turns or a
+  // failed decision), use a focused fallback. Never send the whole gallery
+  // merely because there are still free image slots.
+  const compare = /(?:对比|比较|差别|区别|和.{0,6}比|[左右]边|这[两几些]张|\b(?:compare|both|difference)\b)/iu.test(currentUserText);
+  const reference = /(?:原图|参考图|上[一面]?张|之前的图|\b(?:original|previous|reference) (?:image|photo)\b)/iu.test(currentUserText);
+  const recent = new Set<string>();
+  if (compare || reference) {
+    for (const item of [...images].reverse()) {
+      if (item.messageId !== currentUser.id && (!reference || compare || !item.generated)) recent.add(item.messageId);
+      if (recent.size >= (compare ? 2 : 1)) break;
+    }
+  } else if (continuation && !currentImages.length && newest
+    && (batch || !isVisualCreationIntent(currentUserText) || HISTORICAL_IMAGE_CONTINUATION.test(currentUserText)
+      || HISTORICAL_VARIANT_EXECUTION.test(currentUserText) || isShortVisualFollowup(currentUserText)
+      || HISTORICAL_VISUAL_REFERENCE.test(currentUserText) || isVisualRevisionFollowup(currentUserText))) {
+    recent.add(newest.id);
+  }
+  const selected = selectedHistoryIds && !batch ? new Set(selectedHistoryIds) : undefined;
+  const visionAttachments = images.filter(image => image.messageId === currentUser.id
+    || (selected ? selected.has(image.id) : recent.has(image.messageId)));
+  const sourceMessage = turn.find(message => message.id === visionAttachments[visionAttachments.length - 1]?.messageId);
   if (currentImages.length > 0) {
     const recentUserContext = CURRENT_IMAGE_REFERENCE_ONLY.test(currentUserText.trim())
       ? userMessages
@@ -222,9 +251,7 @@ export const selectChatImageAttachments = (
       toolIntentText: [...recentUserContext, currentUserText.trim()].filter(Boolean).join('\n'),
     };
   }
-  const target = resolveGeneratedTarget(turn, currentUser, visionAttachments);
-  if (target) return target;
-  if (!sourceMessage || (!isHistoricalImageContinuation(currentUserText) && !followsBatchPlanRevision(turn, currentUser))) {
+  if (!sourceMessage || !continuation) {
     return { attachments: [], visionAttachments, reusedFromHistory: visionAttachments.length > 0, toolIntentText: currentUserText };
   }
   const toolIntentText = userMessages.filter(message => message.createdAt >= sourceMessage.createdAt)
