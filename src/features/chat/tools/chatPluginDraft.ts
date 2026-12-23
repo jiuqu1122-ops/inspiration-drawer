@@ -8,7 +8,6 @@ import { drawerBundlesChanged, moduleApiScopes, themeSlots, type ModuleApiScope,
 
 export const CREATE_DSH_PLUGIN = 'create_dsh_plugin';
 export const PLUGIN_DRAFT_REPAIR = 'plugin_draft_repair';
-export const MAX_PLUGIN_DRAFT_REPAIRS = 2;
 export const UNSAVED_PLUGIN_DRAFT = '这次还没生成可保存的插件包，现有插件未改动。';
 
 type DraftIssue = { section: 'draft' | 'source' | 'panel'; line?: number; message: string };

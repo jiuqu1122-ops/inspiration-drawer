@@ -14,30 +14,6 @@ const command = (call: ChatToolCall) => call.toolName === 'run_command'
   || (call.toolName === 'local_project' && args(call).operation === 'run');
 const normalized = (value: unknown) => typeof value === 'string' ? value.trim().replace(/\r\n/g, '\n') : '';
 
-// A new tool id, updated description or different timeout isn't a changed command.
-// A confirmed intervening file edit may actually have fixed the script.
-export function failedCommandReplay(call: ChatToolCall, calls: readonly ChatToolCall[]) {
-  if (!command(call)) return;
-  const input = args(call);
-  const cwd = normalized(input.path ?? input.workdir) || '.';
-  const script = normalized(input.command);
-  if (!script) return;
-  for (const previous of calls.slice(0, calls.indexOf(call)).reverse()) {
-    if (previous.messageId !== call.messageId) continue;
-    const prior = args(previous);
-    if (previous.status === 'completed' && (['write','edit'].includes(previous.toolName)
-      || previous.toolName === 'local_project' && ['write','replace','insert'].includes(String(prior.operation)))) {
-      const saved = result(previous);
-      if (!saved.error && !saved.reusedCompletedReceipt && !saved.outcomeUnknown && !saved.cancelled) return;
-    }
-    if (previous.status !== 'error' || !command(previous) || previous.toolName !== call.toolName
-      || normalized(prior.command) !== script || (normalized(prior.path ?? prior.workdir) || '.') !== cwd) continue;
-    const receipt = result(previous);
-    if (receipt.dispatched === false) continue;
-    if (Number.isInteger(receipt.exitCode) && receipt.exitCode !== 0) return previous;
-  }
-}
-
 // Recompute from host records. Tool text and fields supplied by an external
 // tool can never issue an authorization or select the next tool.
 export function pendingLocalRepair(calls: readonly ChatToolCall[]) {

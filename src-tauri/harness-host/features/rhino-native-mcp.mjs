@@ -903,8 +903,12 @@ export async function createRhinoNativeMcp(options, dependencies = {}) {
             && singleModelProbe(checked.result, IDENTITY_PREFIX) && singleModelProbe(raw, SNAPSHOT_PREFIX);
         }
       } catch {
-        if (!readOnly) markUnknown(operationId, target);
-        return { ...completed({ operationId, target, toolOutcome: 'completed', inspectionFailed: true, writeBlocked: !readOnly,
+        // A failed geometry probe after a terminal reply and an identity check is
+        // not an outstanding document mutation. Keep the failed observation.
+        const settled = !readOnly && !!afterIdentity && !signal?.aborted && !plan && !emptyRetry;
+        if (!readOnly && !settled) markUnknown(operationId, target);
+        return { ...completed({ operationId, target, toolOutcome: 'completed', inspectionFailed: true, writeBlocked: !readOnly && !settled,
+          ...(settled ? { postIdentityVerified: true } : {}),
           ...(beforeSnapshot ? { beforeSnapshot } : {}), ...boundedResult(result),
           error: { code: 'RHINO_MCP_INSPECTION_FAILED', message: 'The tool returned a terminal receipt, but the post-operation inspection did not complete. Do not replay it or claim geometry verification.' } }), ...(!readOnly ? { outcome: 'unknown' } : {}) };
       }

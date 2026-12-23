@@ -207,22 +207,17 @@ function presentWrittenFiles(calls: ChatProviderToolCall[]) {
 
 describe('actual main Runtime verification gate', () => {
   const diagnosis = { content: '核验未通过。已保留原文件。', toolCalls: [] };
-  const expectReadOnlyDiagnosis = (rounds: number, originalTurns = 1) => {
+  const expectContinuedDiagnosis = (rounds: number, originalTurns = 1) => {
     expect(provider).toHaveBeenCalledTimes(rounds + 1);
     const request = provider.mock.calls[rounds][0];
     const turns = ipc.invoke.mock.calls.filter(([command]) => command === 'desktop_dsh_turn').map(([, args]) => args);
-    expect(turns).toHaveLength(originalTurns + 1);
-    expect(turns[originalTurns].request.requestId).toBe(request.requestId);
-    expect(turns[originalTurns].conversationId).toBe(turns[0].conversationId);
-    expect(turns.slice(0, -1).map(turn => turn.request.requestId)).not.toContain(request.requestId);
+    expect(turns).toHaveLength(originalTurns);
+    expect(turns[originalTurns - 1].conversationId).toBe(turns[0].conversationId);
     expect(request.model).toBe(provider.mock.calls[0][0].model);
-    const receipt = JSON.parse(String(request.messages[1].content));
-    expect(receipt.observation).toContain('验证失败');
-    expect(request.tools).toEqual([]);
+    expect(request.tools.length).toBeGreaterThan(0);
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error');
-    expect(assistant.content).toContain(receipt.observation);
-    expect(assistant.content).toContain(diagnosis.content);
+    expect(assistant.content).toContain('验证失败');
     expect(otherTool).not.toHaveBeenCalled();
   };
 
@@ -405,7 +400,7 @@ describe('actual main Runtime verification gate', () => {
     expect(attemptedNames()).toEqual(['bad.svg', 'good.svg']);
     expect(await readFile(join(directory, 'bad.svg'), 'utf8')).toBe(mode === 'external' ? 'user edit' : '<svg>');
     expect(await readFile(join(directory, 'good.svg'), 'utf8')).toBe('<svg>original</svg>');
-    expectReadOnlyDiagnosis(3);
+    expectContinuedDiagnosis(3);
   });
 
   it('returns only one automatic repair request for an unchanged host failure with the original goal', async () => {
@@ -414,7 +409,7 @@ describe('actual main Runtime verification gate', () => {
       .mockImplementationOnce(request => {
         expect(JSON.stringify(request.messages)).toContain('readable');
         expect(JSON.stringify(request.messages)).toContain('请生成 report.svg');
-        expect(JSON.stringify(request.messages)).toContain('更新任务计划');
+        expect(JSON.stringify(request.messages)).toContain('选择检查和修复方法');
         return { content: falseClaim, toolCalls: [] };
       });
     await verificationRuntime().sendMessage('请生成 report.svg。');
@@ -448,7 +443,7 @@ describe('actual main Runtime verification gate', () => {
     expect(provider).toHaveBeenCalledTimes(2); expect(nativeCreate).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['finish_task', 'reply'])('bounds search batches after a rejected %s, before the next tool dispatch', async ending => {
+  it.each(['finish_task', 'reply'])('allows more than two diagnostic steps after a rejected %s', async ending => {
     verificationMode = 'failed';
     provider.mockReturnValueOnce({ content: '', toolCalls: presentWrittenFiles([create('write', file('report.svg', 'txt', '<svg/>'))]) })
       .mockReturnValueOnce(ending === 'finish_task' ? { content: '', toolCalls: [finish(falseClaim)] } : { content: falseClaim, toolCalls: [] });
@@ -459,9 +454,8 @@ describe('actual main Runtime verification gate', () => {
     await verificationRuntime().sendMessage('请生成 report.svg。');
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
-    expect(assistant.toolCalls.filter(c => c.toolName === 'search_tools' && c.status === 'completed')).toHaveLength(2);
-    // A rejected final text already closed its DSH turn before the bounded repair.
-    expectReadOnlyDiagnosis(5, ending === 'reply' ? 2 : 1);
+    expect(assistant.toolCalls.filter(c => c.toolName === 'search_tools' && c.status === 'completed')).toHaveLength(3);
+    expectContinuedDiagnosis(5, ending === 'reply' ? 2 : 1);
     expect(nativeCreate).toHaveBeenCalledTimes(1);
     expect(ipc.invoke.mock.calls.filter(([command]) => command === 'agent_ack_wallet_task').map(([, args]) => args.requestId))
       .toEqual(provider.mock.calls.map(([request]) => request.requestId));
@@ -477,7 +471,7 @@ describe('actual main Runtime verification gate', () => {
     await verificationRuntime().sendMessage('请生成 report.svg。');
     const assistant = [...messages.values()].filter(m => m.role === 'assistant').pop()!;
     expect(assistant.status).toBe('error'); expect(assistant.content).toContain('验证失败');
-    expectReadOnlyDiagnosis(2);
+    expectContinuedDiagnosis(2);
     expect(nativeCreate).toHaveBeenCalledTimes(1);
     expect(await readFile(join(directory, original.fileName), 'utf8')).toBe(original.content);
     expect(ipc.invoke.mock.calls.some(([command, args]) => command === 'desktop_harness_capability'

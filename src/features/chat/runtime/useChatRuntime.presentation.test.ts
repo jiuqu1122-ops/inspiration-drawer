@@ -435,21 +435,23 @@ describe('Rhino geometry success followed by failed view cleanup (synthetic IPC)
     return {source:'rhino',documentId:7,content:'synthetic modeling receipt',...(verified?{geometryVerification:compareDocumentGeometrySnapshots(before,{...before,objectCount:objects.length,objects})}:{})};
    }
    if(name==='rhino_native_zoom_to_layer')throw new Error('No matching native MCP document');
-   throw new Error('Must not dispatch tools after failed view call');
+   throw new Error('Save failed independently');
   });
   harness.replies.push({content:'',toolCalls:[{id:'fixture-build',name:'rhino_native_run_python',arguments:JSON.stringify({script:'print(1)'})},{id:'fixture-zoom',name:'rhino_native_zoom_to_layer',arguments:JSON.stringify({layer:'Synthetic'})},{id:'fixture-save',name:'rhino_native_save_doc',arguments:'{}'}]},
     textReply('缩放到目标图层未完成。'));
   await runtime.sendMessage('帮我建一个桌面摄像头',[],undefined,undefined,undefined,'rhino');
   const assistant=lastAssistant();
-  expect(executed()).toEqual(['rhino_native_run_python','rhino_native_zoom_to_layer']);
+  expect(executed()).toEqual(['rhino_native_run_python','rhino_native_zoom_to_layer','rhino_native_save_doc']);
   expect(assistant.toolCalls.map(c => [c.toolName, c.status])).toEqual([
     ['rhino_native_run_python','completed'], ['rhino_native_zoom_to_layer','error'], ['rhino_native_save_doc','error'],
   ]);
   expect(assistant.toolCalls[1].resultJson).toContain('No matching native MCP document');
-  expect(JSON.parse(assistant.toolCalls[2].resultJson!)).toMatchObject({kind:'dsh_rhino_guard',dispatched:false});
-  expect(assistant.status).toBe('error');
-  if(verified){expect(JSON.parse(assistant.toolCalls[0].resultJson!)).toMatchObject({geometryVerification:{status:'passed',addedCount:12}});expect(assistant.content).toContain('模型几何已写入，并通过结构检查');expect(assistant.content).toContain('缩放到目标图层');}
-  else{expect(assistant.status).toBe('error');expect(assistant.content).not.toContain('模型几何已写入，并通过结构检查');}
+  expect(assistant.toolCalls[2].resultJson).toContain('Save failed independently');
+  expect(assistant.status).toBe('completed');
+  expect(assistant.content).toBe('缩放到目标图层未完成。');
+  const receipt = JSON.parse(assistant.toolCalls[0].resultJson!);
+  if (verified) expect(receipt.geometryVerification).toMatchObject({status:'passed',addedCount:12});
+  else expect(receipt).not.toHaveProperty('geometryVerification');
  });
 });
 

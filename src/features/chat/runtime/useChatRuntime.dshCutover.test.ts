@@ -16,7 +16,7 @@ import { DROWM_SKILL_ID, selectChatSkill } from '../skills/chatSkills';
 import { useChatReasoning } from '../components/ChatReasoningPicker';
 import { hasReasoningPreference, readChatModelBudget, reasoningPreference, saveReasoningPreference } from './chatReasoning';
 import { rememberChatModel } from './chatModelSelection';
-import { MAX_PLUGIN_DRAFT_REPAIRS, PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
+import { PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
 import { listChatMessages, writeActiveChatConversationId } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
@@ -104,7 +104,6 @@ let mcpDiscoveryState: 'restricted' | 'configuration' | 'failed' | undefined;
 let workspaceSandboxUnavailable: boolean | string;
 let nativePermission: 'read_only' | 'workspace' | 'full';
 let nativeCommandResult: Record<string, unknown> | Error | undefined;
-let simulateSandboxProviderContinuation = false, sandboxProviderCalls = 0;
 let documentObservationAvailable: boolean;
 let routeVision: boolean | undefined;
 let webSearchAvailable: boolean;
@@ -166,7 +165,6 @@ beforeEach(async () => {
   previewAvailable = true; withRhinoBridge = false; prepareRhino.mockClear();
   artifactReadbackFailure = false;
   nativeCommandResult = undefined;
-  simulateSandboxProviderContinuation = false; sandboxProviderCalls = 0;
   documentObservationAvailable = true;
   const writtenFiles = new Map<string, string>();
   const modelSources = new Map<string, string[]>();
@@ -217,21 +215,10 @@ beforeEach(async () => {
         }
         turns.push(t);
         if (t.request.usageContext === 'chat') t.events.onmessage({ type: 'steering_ready', ...scope(t), round: 1 });
-        if (simulateSandboxProviderContinuation) sandboxProviderCalls++;
         return t.native.promise;
       }
       case 'desktop_dsh_tool_result': {
         nativeObservationPending.delete(nativeObservationKey(String(args.conversationId), Number(args.round), String(args.callId)));
-        if (simulateSandboxProviderContinuation) {
-          const turn = turns.find(t => t.request.requestId === args.requestId);
-          if (args.stopAfterReceipt === 'sandbox_environment') {
-            expect(args.isError).toBe(true); expect(args).not.toHaveProperty('outcome');
-            queueMicrotask(() => turn!.native.reject(new Error('SANDBOX_ENVIRONMENT_BLOCKED: 本地沙盒准备失败，命令未运行；已停止当前任务，修复环境后再试')));
-          } else {
-            sandboxProviderCalls++;
-            queueMicrotask(() => turn!.native.reject(new Error('fixture: another provider request began after the failed receipt')));
-          }
-        }
         return replyGate?.promise;
       }
       case 'desktop_runtime_document_observation': {
@@ -1306,7 +1293,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('chat_create_file')).toHaveLength(0);
   });
 
-  it.each(['timedOut', 'aborted', 'native-transport'] as const)('isolates Native run_command %s from the model diagnosis and forbids writes', async kind => {
+  it.each(['timedOut', 'aborted', 'native-transport'] as const)('keeps Native run_command %s open for inspection without replay or a false success', async kind => {
     await renderRuntime('chat');
     nativeCommandResult = kind === 'native-transport' ? new Error('NATIVE_EXECUTION_OUTCOME_UNKNOWN: Native reply lost')
       : { cwd: directory, kind: 'foreground', exitCode: null, timedOut: kind === 'timedOut', aborted: kind === 'aborted',
@@ -1316,15 +1303,19 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const result = await toolReply(turn.t, 1, call('native-command', 'run_command', { command: 'python build.py', description: 'Build report' }), true);
     expect(result).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
     expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'native-command')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await diagnose(turn, () => toolRound(turn.t, 2, call('forbidden-next-write', 'write', txt('duplicate.txt', 'must not run'))));
+    await toolReply(turn.t, 2, call('inspect-missing', 'read', { file_path: 'duplicate.txt' }), true);
+    await act(async () => { finish(turn.t, 3, '检查不到目标文件。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0].content).toContain('仍未确认');
+    expect(persisted(turn.t.conversationId)[0].content).toContain('检查不到目标文件');
     expect(nativeCalls('run_command')).toHaveLength(1); expect(nativeCalls('write')).toHaveLength(0);
-    expect(ackIds()).toEqual([turn.t.request.requestId, turns[1].request.requestId]);
+    expect(turns).toHaveLength(1);
+    expect(ackIds()).toEqual([1, 2, 3].map(round => providerId(turn.t, round)));
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
     expect(confirmFullPermission).not.toHaveBeenCalled();
     expect(await fileNames()).toHaveLength(0);
   });
 
-  it('only allows diagnosis after a search followed by an unknown native execution', async () => {
+  it('returns to diagnosis if the runtime disconnects after a lost command receipt', async () => {
     nativePermission = 'full';
     searchResponses.push({ results: [{ title: 'fixture', url: 'https://example.com/fixture', content: '可读取的资料。' }] });
     await renderRuntime('canvas');
@@ -1434,13 +1425,13 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(await toolReply(turn.t, 2, call('early', 'finish_task', { summary: '已经完成。' }), true))
       .toMatchObject({ kind: 'awaiting_local_repair' });
     expect(await toolReply(turn.t, 3, call('again', 'run_command', { ...buildCommand, description: 'Try again' }), true))
-      .toMatchObject({ kind: 'same_failed_command', dispatched: false });
-    expect(nativeCalls('run_command')).toHaveLength(1);
+      .toMatchObject({ failureGuidance: { diagnosis: 'python_import' } });
+    expect(nativeCalls('run_command')).toHaveLength(2);
     await toolReply(turn.t, 4, call('fix', 'write', txt('build.py', 'print("fixed")')));
     nativeCommandResult = undefined;
     await toolReply(turn.t, 5, call('check', 'run_command', buildCommand));
     const answer = await complete(turn, 6, '已修改脚本并通过检查。');
-    expect(nativeCalls('run_command')).toHaveLength(2);
+    expect(nativeCalls('run_command')).toHaveLength(3);
     expect(answer.toolCalls[0].resultJson).toContain('python_import');
     expect(hook.pendingToolApproval).toBeFalsy();
   });
@@ -1508,7 +1499,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(nativeCalls('run_command')).toHaveLength(2);
   });
 
-  it.each(['coded-exception', 'legacy-exception', 'invalid-temp', 'native-receipt'] as const)('settles Native sandbox %s failure and stops after permission refusal without another provider request', async kind => {
+  it.each(['coded-exception', 'legacy-exception', 'invalid-temp', 'native-receipt'] as const)('returns Native sandbox %s failure and lets the model use file tools', async kind => {
     await renderRuntime('chat');
     const diagnostic = 'sandbox-local: windows-acl temp directory ACL grant: Win32 5. The command did not run; check workspace and temp permissions.';
     nativeCommandResult = kind === 'native-receipt'
@@ -1516,28 +1507,26 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       : kind === 'invalid-temp'
         ? new Error('SANDBOX_INVALID_TEMP_ROOT: sandbox-local: windows-acl temp root must be outside the workspace. The command did not run.')
         : new Error(`${kind === 'coded-exception' ? 'SANDBOX_PREPARATION_FAILED: ' : ''}${diagnostic}`);
-    simulateSandboxProviderContinuation = true;
     const turn = await start('执行脚本检查实际文件。');
     const result = await toolReply(turn.t, 1, call('sandbox-preflight', 'run_command', { command: 'python build.py', description: 'Inspect actual file' }), true);
-    await act(async () => { await turn.done; });
-    expect(sandboxProviderCalls).toBe(1);
-    expect(argsFor('desktop_dsh_tool_result')).toMatchObject([{ stopAfterReceipt: 'sandbox_environment', isError: true }]);
+    expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('stopAfterReceipt');
     expect(result).toMatchObject({ source: 'dsh-native', nativeTool: 'run_command', dispatched: false,
       code: kind === 'invalid-temp' ? 'SANDBOX_INVALID_TEMP_ROOT' : 'SANDBOX_PREPARATION_FAILED', environmentBlocked: true });
     expect(result).not.toHaveProperty('outcomeUnknown');
     expect(JSON.stringify(result)).toContain('The command did not run');
-    expect([...toolRows.values()].find(row => row.toolName === 'run_command')).toMatchObject({ status: 'error', resultJson: JSON.stringify(result) });
-    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('修复环境后再试') });
+    expect([...toolRows.values()].find(row => row.toolName === 'run_command')).toMatchObject({ status: 'error' });
+    await toolReply(turn.t, 2, call('inspect', 'read', { file_path: 'build.py' }), true);
+    await act(async () => { finish(turn.t, 3, '脚本没有找到，命令未运行。'); await turn.done; });
+    expect(nativeCalls('read')).toHaveLength(1);
     expect(nativeCalls('run_command')).toHaveLength(1);
     expect(turns).toHaveLength(1);
     expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
-    expect(confirmFullPermission).toHaveBeenCalledTimes(1);
-    expect(confirmFullPermission.mock.calls[0][0]).toContain('命令没有执行');
-    expect(ackIds()).toEqual([providerId(turn.t, 1)]);
+    expect(confirmFullPermission).not.toHaveBeenCalled();
+    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2), providerId(turn.t, 3)]);
     expect(nativePermission).toBe('workspace');
     if (kind === 'coded-exception') {
       // A fresh user request after the environment is fixed is still admitted.
-      nativeCommandResult = undefined; simulateSandboxProviderContinuation = false;
+      nativeCommandResult = undefined;
       const retry = await start('环境已修好，重新运行检查。');
       await toolReply(retry.t, 1, call('sandbox-fixed', 'run_command', { command: 'python build.py', description: 'Retry after environment repair' }));
       await act(async () => { finish(retry.t, 2, '检查已完成。'); await retry.done; });
@@ -1548,7 +1537,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     }
   });
 
-  it('waits for the Native sandbox stop and approval, then resumes the same task without replaying successful writes', async () => {
+  it('lets the model request permission after an environment failure without replaying successful writes', async () => {
     const decision = deferred<boolean>();
     confirmFullPermission.mockReturnValue(decision.promise);
     await renderRuntime('chat');
@@ -1557,18 +1546,18 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await toolReply(turn.t, 1, call('save', 'write', txt('build.py', 'print(42)')));
     nativeCommandResult = new Error('SANDBOX_PREPARATION_FAILED: Windows ACL grant failed, command did not run');
     await toolReply(turn.t, 2, call('blocked', 'run_command', buildCommand), true);
-    expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'blocked')).toMatchObject({ stopAfterReceipt: 'sandbox_environment', isError: true });
+    expect(argsFor('desktop_dsh_tool_result').find(r => r.callId === 'blocked')).not.toHaveProperty('stopAfterReceipt');
     expect(confirmFullPermission).not.toHaveBeenCalled();
     await act(async () => {
-      turn.t.native.reject(new Error('SANDBOX_ENVIRONMENT_BLOCKED: command did not run'));
+      toolRound(turn.t, 3, call('permission', 'request_full_permission', { reason: '运行用户指定的脚本需要本机命令。' }));
       await vi.waitFor(() => expect(confirmFullPermission).toHaveBeenCalledTimes(1), { timeout: 3_000 });
       expect(nativePermission).toBe('workspace');
       expect(turns).toHaveLength(1);
       expect(nativeCalls('run_command')).toHaveLength(1);
       nativeCommandResult = undefined;
       decision.resolve(true);
-      await vi.waitFor(() => expect(turns).toHaveLength(2));
     });
+    await waitForPermissionHandoff(turn.t);
     const resumed = turns[1];
     expect(nativePermission).toBe('full');
     expect(resumed.conversationId).toBe(turn.t.conversationId);
@@ -1579,11 +1568,11 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(context).toContain('write');
     await toolReply(resumed, 1, call('run-once', 'run_command', buildCommand));
     await complete({ ...turn, t: resumed }, 2, '脚本已运行。');
-    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(1);
     expect(nativeCalls('write')).toHaveLength(1);
     expect(nativeCalls('run_command')).toHaveLength(2);
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
-    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2), providerId(resumed, 1), providerId(resumed, 2)]);
+    expect(ackIds()).toEqual([providerId(turn.t, 1), providerId(turn.t, 2), providerId(turn.t, 3), providerId(resumed, 1), providerId(resumed, 2)]);
     expect(persisted(turn.t.conversationId)).toHaveLength(1);
   });
 
@@ -1759,7 +1748,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const output = await toolReply(turn.t, 2, call('timed-command', 'local_project', { operation: 'run', command: '__fixture_timeout' }), true);
     expect(output).toMatchObject({ timedOut: true, exitCode: null });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'timed-command')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await diagnose(turn, () => finish(turn.t, 3, '原操作结果尚未确认，请先查询。'));
+    await act(async () => { finish(turn.t, 3, '原操作结果尚未确认，请先查询。'); await turn.done; });
+    expect(turns).toHaveLength(1);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -1782,7 +1772,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const output = await toolReply(turn.t, 2, call('lost-ssh', 'local_project', { operation: 'ssh', command: '__fixture_lost_reply', ssh: { host: 'fixture.invalid' } }), true);
     expect(output).toMatchObject({ code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN', outcomeUnknown: true });
     expect(argsFor('desktop_dsh_tool_result').find(row => row.callId === 'lost-ssh')).toMatchObject({ isError: true, outcome: 'unknown' });
-    await diagnose(turn, () => finish(turn.t, 3, '原渠道结果未知，没有重新发送命令。'));
+    await act(async () => { finish(turn.t, 3, '原渠道结果未知，没有重新发送命令。'); await turn.done; });
+    expect(turns).toHaveLength(1);
     expect(persisted(turn.t.conversationId)[0].status).toBe('error');
   });
 
@@ -2474,7 +2465,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const turn = await start('帮我安装 dsh-figma-mcp@1.0.0');
     const name = 'plugin_manager';
     expect(JSON.stringify(turn.t.request.tools)).toContain(name);
-    expect(JSON.stringify(turn.t.request.tools)).not.toContain('connect_mcp_server');
+    expect(JSON.stringify(turn.t.request.tools)).toContain('connect_mcp_server');
     expect(await toolReply(turn.t, 1, call('list', name, { action: 'list_bundles' }))).toMatchObject({ bundles: [] });
     expect(await toolReply(turn.t, 2, call('install', name, { action: 'install_bundle', target: 'dsh-figma-mcp@1.0.0' })))
       .toMatchObject({ application: 'applied' });
@@ -2511,7 +2502,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     mcpNames.push(name);
     await renderRuntime('chat');
     const turn = await start('请用 Blender MCP 查看场景。');
-    expect(JSON.stringify(turn.t.request.tools)).not.toContain('connect_mcp_server');
+    expect(JSON.stringify(turn.t.request.tools)).toContain('connect_mcp_server');
     expect(JSON.stringify(turn.t.request.messages)).toContain('启动命令返回后，限时等待并重试只读探测');
     expect(turn.t.request.tools.length).toBeGreaterThan(100); // Local IPC catalog, narrowed by Rust before billing.
     const search = (id: string, round: number, query: string, offset = 0) =>
@@ -2605,7 +2596,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 6, '已交付 index.html。');
   });
 
-  it.each([true, false])('asks once after a Windows sandbox startup failure and honors approval %s', async approved => {
+  it.each([true, false])('lets the model ask once after a Windows sandbox startup failure and honors approval %s', async approved => {
     workspacePath = directory;
     workspaceSandboxUnavailable = true;
     const decision = deferred<boolean>();
@@ -2613,8 +2604,11 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await renderRuntime('chat');
     const turn = await start('读取已安装插件包的清单。');
     const command = { operation: 'run', command: 'Get-Content package.json' };
+    const failure = await toolReply(turn.t, 1, call('sandbox-startup', 'local_project', command), true);
+    expect(failure).toMatchObject({ dispatched: false, environmentBlocked: true });
+    expect(confirmFullPermission).not.toHaveBeenCalled();
     await act(async () => {
-      toolRound(turn.t, 1, call('sandbox-startup', 'local_project', command));
+      toolRound(turn.t, 2, call('permission', 'request_full_permission', { reason: '需要执行本机命令。' }));
       await vi.waitFor(() => expect(confirmFullPermission).toHaveBeenCalledTimes(1));
       expect(nativePermission).toBe('workspace');
       decision.resolve(approved);
@@ -2626,9 +2620,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       expect(argsFor('desktop_harness_local_tool')).toHaveLength(2);
       await complete({ ...turn, t: turns[1] }, 2, '已完成。');
     } else {
-      await toolReply(turn.t, 2, call('retry-denied', 'local_project', command), true);
+      await toolReply(turn.t, 3, call('retry-denied', 'local_project', command), true);
       expect(argsFor('desktop_harness_local_tool')).toHaveLength(1);
-      await complete(turn, 3, '保持当前权限。');
+      await complete(turn, 4, '保持当前权限。');
     }
     expect(confirmFullPermission).toHaveBeenCalledTimes(1);
   });
@@ -3003,10 +2997,10 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const draft = { name: 'annotation-fixture', description: 'An annotation plugin',
       panel: { title: '标注', source: 'function Panel() {\nreturn @\n}' } };
     const missingName = await toolReply(turn.t, 1, call('invalid-draft', 'create_dsh_plugin', { ...draft, name: '' }), true);
-    expect(missingName).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR, section: 'draft', remainingRepairs: 2 });
+    expect(missingName).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR, section: 'draft' });
     expect(hook.pendingToolApproval).toBeNull();
     const syntax = await toolReply(turn.t, 2, call('invalid-panel', 'create_dsh_plugin', draft), true);
-    expect(syntax).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR, section: 'panel', line: 2, remainingRepairs: 1 });
+    expect(syntax).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR, section: 'panel', line: 2 });
     expect(hook.pendingToolApproval).toBeNull();
     const finishEarly = await toolReply(turn.t, 3, call('early-finish', 'finish_task', { summary: '结束' }), true);
     expect(finishEarly).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR });
@@ -3045,31 +3039,27 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
-  it('ends with a plain delivery outcome when automatic plugin repair is exhausted', async () => {
+  it('keeps returning plugin diagnostics beyond two errors and saves only the corrected draft', async () => {
     await renderRuntime('chat');
     const turn = await start('请为灵感抽屉创建一个标注插件。');
     const draft = { name: 'annotation-fixture', description: 'An annotation plugin',
       panel: { title: '标注', source: 'function Panel() {\nreturn @\n}' } };
-    for (let round = 1; round <= MAX_PLUGIN_DRAFT_REPAIRS; round++) {
-      await toolReply(turn.t, round, call('invalid-' + round, 'create_dsh_plugin', draft), true);
+    for (let round = 1; round <= 4; round++) {
+      const feedback = await toolReply(turn.t, round, call('invalid-' + round, 'create_dsh_plugin', draft), true);
+      expect(feedback).toMatchObject({ kind: PLUGIN_DRAFT_REPAIR, section: 'panel', line: 2 });
+      expect(feedback).not.toHaveProperty('remainingRepairs');
     }
-    const lastRound = MAX_PLUGIN_DRAFT_REPAIRS + 1;
-    await act(async () => {
-      toolRound(turn.t, lastRound, call('invalid-last', 'create_dsh_plugin', draft));
-      await vi.waitFor(() => expect(argsFor('desktop_dsh_cancel')).toContainEqual(scope(turn.t)));
-      turn.t.native.reject(new Error('DSH stopped'));
-      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3500 });
-      expect(turns[1].request.tools).toEqual([]);
-      finish(turns[1], 1, '界面校验错误，源码需要修正。');
-      await turn.done;
-    });
-    const assistant = persisted(turn.t.conversationId)[0];
-    expect(assistant.status).toBe('error');
-    expect(assistant.content).toContain('插件界面第 2 行未通过校验');
-    expect(assistant.content).toContain('Invalid or unexpected token');
-    expect(visibleTraceCalls(assistant.toolCalls, true).map(call => call.toolName)).toEqual(['create_dsh_plugin']);
     expect(execute).not.toHaveBeenCalled();
-    expect(hook.pendingToolApproval).toBeNull();
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    await act(async () => {
+      toolRound(turn.t, 5, call('fixed', 'create_dsh_plugin', { ...draft,
+        panel: { ...draft.panel, source: 'function Panel() { return null; }' } }));
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.status === 'awaiting-approval')).toBe(true));
+    });
+    await act(async () => { await hook.resolveToolApproval(hook.pendingToolApproval!.id, true); });
+    await act(async () => { finish(turn.t, 6, '完成'); await turn.done; });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(persisted(turn.t.conversationId)[0].content).toContain('已保存插件包');
   });
 
   it('resumes one premature final from the rejected source and keeps the reason on a follow-up', async () => {

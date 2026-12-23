@@ -104,10 +104,6 @@ function assessEvidence(target: RuntimeVerificationTarget, evidence: unknown): R
     checks.push(check('3dm_readback', evidence.readbackVerified), check('readback_revision', typeof evidence.readbackRevision === 'string'
       ? evidence.readbackRevision === target.revision : undefined));
     if (target.kind === 'file' || target.purpose === 'final') checks.push(check('geometry_valid', evidence.geometryValid));
-    if (target.kind === 'rhino' && target.purpose === 'final') {
-      checks.push(check('business_acceptance', evidence.businessAccepted),
-        check('acceptance_revision', typeof evidence.acceptanceRevision === 'string' ? evidence.acceptanceRevision === target.revision : undefined));
-    }
   }
   return checks;
 }
@@ -121,7 +117,6 @@ function report(scope: VerificationScope, target: RuntimeVerificationTarget, che
 
 /** The finish gate reads this private ledger, never reports supplied by a model.
  * Revisions and in-flight generations prevent a late old readback authorizing a newer artifact.
- * Business adapters (notably Rhino) keep their existing visual/revision/15-round policies.
  */
 export class RuntimeVerificationSession {
   private readonly scope: VerificationScope;

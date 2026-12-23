@@ -1589,7 +1589,10 @@ fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize
     messages.splice(first..first, [assistant, archive]);
 }
 fn tool_content(reply: &ToolReply) -> String {
-    if reply.is_error {
+    if reply.outcome.as_deref() == Some("unknown") {
+        json!({"isError":true, "outcome":"unknown", "output":&reply.output,
+            "guidance":"操作已发出，结果尚未确认。不要重放或声称成功。可读取现场核对、继续独立工作，并说明未确认项。"}).to_string()
+    } else if reply.is_error {
         json!({"isError":true, "output":&reply.output}).to_string()
     } else if let Value::String(text) = &reply.output {
         text.clone()
@@ -2072,7 +2075,8 @@ where
             Event::Worker(_) => return Err(BAD_FRAME.into()),
         }
     }
-    if unknown { return Err("操作的结果尚未确认。可以继续提问或重新生成，系统不会自动重放该操作。".into()); }
+    // Only a durable native scope can protect the next step against replay.
+    if unknown && scope.is_none() { return Err("操作的结果尚未确认，无法安全恢复执行。".into()); }
     let mut messages = vec![assistant_message(result)];
     // Concurrent tools may finish in either order; history follows the native
     // assistant's order, never the child's projection or completion timing.

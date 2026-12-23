@@ -668,6 +668,18 @@ fn acquire_blocking(
     if existing.len() >= MAX_RECORDS {
         return Err(fail(INVALID, "resource intent capacity reached"));
     }
+    // This is separate from parallel scheduling. Only native read operations
+    // may inspect an unresolved mutation, under the normal OS lock and ACLs.
+    let inspection = mode == ResourceMode::Shared || match name.as_str() {
+        "search_tools" | "read" | "read_media" | "read_image" | "view_image" | "job_output"
+        | "web_search" | "web_fetch" | "skill" | "finish_task" => true,
+        "local_project" | "local_computer" | "desktop_control" => {
+            let input = serde_json::from_str::<Value>(&args).unwrap_or_default();
+            matches!(input["operation"].as_str(), Some("list" | "inspect" | "read" | "read_text"
+                | "volumes" | "get_capabilities" | "list_apps" | "list_windows" | "observe" | "screenshot" | "list_actions"))
+        }
+        _ => false,
+    };
     if existing.iter().any(|row| {
         // The OS lock is held above, so an incompatible live guard cannot
         // overlap. A stale intent is still evidence, never a command to replay.
@@ -675,6 +687,12 @@ fn acquire_blocking(
         // old receipt or authorizing automation / another account to do so.
         if independent_turn && row.owner.account_id == owner.account_id
             && row.owner.run_id != owner.run_id
+        {
+            return false;
+        }
+        if inspection && row.owner.account_id == owner.account_id
+            && row.owner.conversation_id == owner.conversation_id && row.owner.run_id == owner.run_id
+            && row.owner.call_id != owner.call_id
         {
             return false;
         }
@@ -1045,8 +1063,12 @@ mod tests {
         let mut unknown = acquire_now(&root, "unknown", "desktop_control").unwrap();
         unknown.mark_dispatched().unwrap();
         drop(unknown);
+        acquire_now(&root, "inspect", "canvas_get_context").unwrap().settle().unwrap();
+        assert_eq!(inspect_quarantine(&root, &"a".repeat(64), "conversation").unwrap().len(), 1);
         for tool in [
-            "canvas_get_context",
+            "desktop_control",
+            "run_command",
+            "write",
             "canvas_add_text",
             "rhino_native_run_python",
         ] {

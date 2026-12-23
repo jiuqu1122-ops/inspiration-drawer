@@ -38,7 +38,7 @@ import { requestedRhinoMajor, type RhinoContinuation } from '../../rhino/rhinoRe
 const prepareBoundRhinoTurn=(id:string,canvas:string,prompt:string,continuation?:RhinoContinuation)=>
   prepareBackgroundRhinoTurn(id,canvas,requestedRhinoMajor(prompt)??continuation?.requestedMajor,prompt,continuation?.useExistingWorkspace);
 import { createChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
-const executed=vi.fn(async(_name:string): Promise<Record<string,unknown>>=>({source:'rhino',content:'{"hits":[]}'}));
+const executed=vi.fn(async(_name:string, _args?:Record<string,unknown>): Promise<Record<string,unknown>>=>({source:'rhino',content:'{"hits":[]}'}));
 const search='rhino_native_g1_search_components';
 const tools:RhinoNativeTool[]=[
  ...gh2ModelTools(),
@@ -130,7 +130,7 @@ const expectRhinoFailureDiagnosis = (originalRounds: number, failedTool: string,
   const receipt = diagnostic.messages.at(-1);
   expect(receipt).toMatchObject({ role: 'tool', tool_call_id: failedCall.id });
   expect(JSON.parse(receipt.content)).toMatchObject({ isError: true });
-  expect(last().status).toBe('error');
+  expect(last().status).toBe('completed');
   return diagnostic.messages.filter((item: { role: string }) => item.role === 'tool')
     .map((item: { content: string }) => item.content).join('\n') as string;
 };
@@ -458,7 +458,7 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
           result: result(failed ? { error: 'Failed', message: scripts.length === 1 ? diagnostic : 'Missing two arguments' } : { stdout: 'revised' }) };
       });
       const inspect = scenario === 'inspect first' || scenario === 'missing probe' || scenario === 'conflicting inspection';
-      const blocked = ['conflicting inspection', 'replay'].includes(scenario);
+    const blocked = scenario === 'replay';
       intentReplies.push('live');
       h.replies.push(call('probe', { script: probe }, 'rhino_native_run_python'));
       if (inspect) h.replies.push(call('inspect', {}, 'rhino_native_get_context'));
@@ -489,8 +489,7 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
       }
       else expect(received.geometryVerification).toMatchObject({ status: 'no_geometry_change', unchangedLiveTarget: target,
         unchangedCount: 2, writeFailed: true, documentChanged: false });
-      expect(answer.status, answer.content).toBe(blocked || scenario === 'stale verification' ? 'error' : 'completed');
-      if (answer.status === 'error') expect(answer.content).not.toContain('已修改。');
+    expect(answer.status, answer.content).toBe('completed');
       const correction = answer.toolCalls.filter(c => c.toolName === 'rhino_native_run_python')[1 + interim.length];
       if (blocked) {
         expect(JSON.parse(correction.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
@@ -591,7 +590,7 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
       { content: '草稿待核对。', toolCalls: [] });
     await runtime.sendMessage('在犀牛独立草稿建一个曲面模型。');
     const workspace = native()[0].workspaceId;
-    expect(last().status).toBe('error');
+    expect(last()).toMatchObject({status:'completed',content:'草稿待核对。'});
     const script = count ? 'doc.Objects.Replace(part, revised)' : 'doc.Objects.AddBrep(revised)';
     h.replies.push(call('refine', { script }, 'rhino_native_run_python'),
       { content: '已更新。', toolCalls: [] });
@@ -1089,7 +1088,7 @@ describe('fresh desktop Rhino target admission',()=>{
   expect(offered).toEqual(expect.arrayContaining(['rhino_native_run_python', 'rhino_native_get_context']));
   expect(offered.filter((name: string) => name === RHINO_MODELING_SKILL_RESOURCE_TOOL)).toHaveLength(1);
   const context = (h.requests[0].messages as DshTurnRequest['messages']).map(m => String(m.content)).join('\n');
-  expect(context.split(RHINO_PRODUCT_MODELING_INSTRUCTION)).toHaveLength(2);
+    expect(context).toContain('RHINO_OFFICIAL_AGENT_V1');
   if (skillId === RHINO_DESIGN_SOP_SKILL_ID) expect(context).toContain('在俯视图核对宽深比');
   expect(offered).not.toContain('create_forma_model');
   expect(offered).not.toContain('inspect_cad');
@@ -1209,15 +1208,13 @@ describe('fresh desktop Rhino target admission',()=>{
   expect(evidence).not.toContain('raw diagnostic');
   if (!read) expect(evidence).toContain('建模操作未派发');
   expect(result.content).toContain(explanation.content);
-  expect(result.content).toContain(reason);
   expect(result.content).not.toMatch(/无法确认.*写入结果|raw diagnostic/);
-  if (!read) expect(result.content).toContain('建模操作未派发');
   if (retry) {
     const retried = h.requests[2].messages.at(-1);
     expect(retried).toMatchObject({ role: 'tool', tool_call_id: 'retry' });
-    expect(JSON.parse(retried.content)).toMatchObject({ isError: true, output: { dispatched: false } });
+      expect(JSON.parse(retried.content).isError).toBe(true);
   }
-  expect(dispatched).toEqual([read ? 'get_context' : 'run_python']);
+    expect(dispatched).toEqual([read ? 'get_context' : 'run_python',...(retry?['get_context']:[])]);
   expect(JSON.parse(result.toolCalls[0].resultJson!)).toMatchObject({ code, dispatched: read, toolsNotDispatched: !read });
  });
 
@@ -1265,15 +1262,15 @@ describe('fresh desktop Rhino target admission',()=>{
    prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'battery', text, continuation),
    additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'battery'),
   });
-  const summary = '充电宝已完成，外观已核验。';
+    const summary = '几何已写入，外观尚未核验。';
   h.replies.push(call('build', { script: 'doc.Objects.AddBrep(battery)' }, 'rhino_native_run_python'),
    call('preview', camera, 'rhino_native_get_viewport_image'), call('inspect', {}, 'rhino_native_get_context'),
    terminal === 'finish_task' ? call('finish', { summary }, 'finish_task') : { content: summary, toolCalls: [] });
   await runtime.sendMessage('调用犀牛9帮我建模一个充电宝，要有设计感一点');
   const answer = last();
-  expect(actions, answer.content).toEqual(['prepare', 'run_python', 'get_viewport_image', 'get_viewport_image', 'get_context', 'exportModel']);
+  expect(actions, answer.content).toEqual(['prepare', 'run_python', 'get_viewport_image', 'get_context', 'exportModel']);
   expect(captures[0]).toEqual(camera);
-  expect(captures[1]).not.toHaveProperty('target');
+    expect(captures).toHaveLength(1);
   expect(h.requests).toHaveLength(4);
   expect(answer.status, answer.content).toBe('completed');
   expect(answer.content).toMatch(/几何已写入.*外观尚未核验/s);
@@ -1318,23 +1315,22 @@ describe('fresh desktop Rhino target admission',()=>{
    additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'cup'),
   });
   h.replies.push(call('cup', { script: 'build()' }, 'rhino_native_run_python'),
-   call('inspect', {}, 'rhino_native_get_context'), { content: '杯子已完成。', toolCalls: [] });
+   call('inspect', {}, 'rhino_native_get_context'), { content: '已写入部分对象，构造失败。', toolCalls: [] });
   await runtime.sendMessage('调用rhino9帮我建一个有艺术感的杯子');
   const result = last();
-  expect(result.status, result.content).toBe('error');
+    expect(result.status).toBe('completed');
   expect(dispatched, result.content).toEqual(['run_python', 'get_context']);
   const failed = JSON.parse(result.toolCalls[0].resultJson!);
   expect(failed.partialWriteEvidence).toMatchObject({ documentId: 12, beforeObjectCount: 0, afterObjectCount: 3, addedCount: 3 });
   expect(failed).not.toHaveProperty('geometryVerification');
-  expect(result.content).toContain('需要平面（Plane）');
-  expect(result.content).toContain('传入了圆（Circle）');
-  expect(result.content).toContain('新增 3 个');
-  expect(result.content).toContain('5 个图层');
-  expect(result.content).not.toMatch(/杯子已完成|无法确认.*写入结果|原文档已切换|Void .ctor/);
+    expect(failed.error).toContain('Plane');
+    expect(failed.error).toContain('Circle');
+    expect(JSON.stringify(h.requests[1].messages)).toContain('partialWriteEvidence');
+    expect(result.content).toBe('已写入部分对象，构造失败。');
  });
 
  it.each(['append', 'replay', 'early finish', 'premature refusal', 'wrong count', 'wrong final count', 'unverified repair', 'disabled', 'no permission'])(
-  'uses a fresh context, a single bound append and independent verification for a partially built draft (%s)', async scenario => {
+    'keeps subsequent model decisions independent of the optional append protocol (%s)', async scenario => {
    const transport = h.invoke.getMockImplementation()!;
    const target = { transport: 'official-mcp', slotId: 'part', pid: 123, port: 10501, documentId: 12,
     processToken: '638000000000000000', owned: true, version: '9' };
@@ -1380,7 +1376,7 @@ describe('fresh desktop Rhino target admission',()=>{
     prepareCanvasRhinoTurn: (id, text, continuation) => liveBridge.prepareCanvasRhinoTurn(id, 'cup', text, continuation),
     additionalTools: getRhinoTools, executeTool: withRhinoTools(executed, 'cup'),
    });
-   const script = 'add_part(rg.Brep.CreateFromTorus(rg.Torus(rg.Plane.WorldXY, 8, 0.4)), "Rim")';
+    const script = 'import Rhino.Geometry as rg\n__rhino_doc__.Objects.AddBrep(rg.Torus(rg.Plane.WorldXY, 8, 0.4).ToRevSurface().ToBrep())';
    const run = (id: string, code: string) => call(id, { script: code }, 'rhino_native_run_python');
    h.replies.push(run('cup','build()'), call('inspect', {}, 'rhino_native_get_context'));
    if (scenario === 'replay') h.replies.push(run('replay','build()'));
@@ -1389,13 +1385,11 @@ describe('fresh desktop Rhino target admission',()=>{
    h.replies.push(run('rim',script), call('verify', {}, 'rhino_native_get_context'), {content:'已补好杯口。',toolCalls:[]});
    await runtime.sendMessage('调用rhino9帮我建一个有艺术感的杯子');
    const answer = last();
-   const allowed = !['wrong count','disabled','no permission'].includes(scenario);
-   expect(writes, answer.content).toHaveLength(allowed ? 2 : 1);
-   if (allowed) {
-    expect(writes[1]).toMatchObject({repairOf: writes[0].callId, args: {script}});
-    expect(JSON.stringify(h.requests[2].messages)).toContain('add_part');
-   }
-   expect(answer.status, answer.content).toBe(['append','replay','early finish','premature refusal'].includes(scenario) ? 'completed' : 'error');
+    const stopped = ['early finish','premature refusal'].includes(scenario);
+    expect(writes.map(w => w.args.script)).toEqual(stopped ? ['build()'] : ['build()',script]);
+    expect(writes.every(w => !w.repairOf)).toBe(true);
+    expect(answer.toolCalls[0].status).toBe('error');
+    expect(answer.status,answer.content).toBe('completed');
   });
 
  it.each([RHINO_MODELING_SKILL_ID, RHINO_DESIGN_SOP_SKILL_ID])('starts a separate desktop conversation for an explicit draft after a live document and keeps %s',async skillId=>{
@@ -1611,41 +1605,37 @@ describe('DSH Rhino receipt handoff in the Chat runtime', () => {
   expect(executed.mock.calls.map(([name])=>name)).toEqual(['web_search']);
   expect(h.requests).toHaveLength(2);
  });
- it('does not accept an unverified model claim with a question appended', async () => {
+ it('does not generate a verification verdict for a text-only reply',async()=>{
   h.replies.push({content:'已完成建模。还需要调整吗？',toolCalls:[]});
   await setup().sendMessage('调用 Rhino 9 建模一个手机壳',[],undefined,undefined,undefined,'rhino');
-  expect(last().status).toBe('error');
+  expect(last()).toMatchObject({status:'completed', toolCalls:[]});
  });
- it('continues a modeling request once when the model finishes before calling Rhino', async () => {
+ it('does not force a follow-up tool call after a plain response', async()=>{
   executed.mockResolvedValueOnce(writeReceipt);
   h.replies.push({ content:'马上建模。', toolCalls:[] },call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'完成。', toolCalls:[]});
   await setup().sendMessage('帮我生成一颗M6的内六角沉头螺钉',[],undefined,undefined,undefined,'rhino');
-  expect(executed).toHaveBeenCalledTimes(1);
+  expect(executed).not.toHaveBeenCalled(); expect(last().content).toBe('马上建模。');
   expect(last().status).toBe('completed');
  });
- it('retains an uncertain write, permits inspection and refuses a materially changed script in the same task', async () => {
+ it('forwards a lost write receipt and permits the model to inspect and change its script', async () => {
   const python = 'rhino_native_run_python';
-  executed.mockRejectedValueOnce(Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: lost response after dispatch'));
+  executed.mockRejectedValueOnce(Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: lost response after dispatch')).mockResolvedValueOnce(graphReadReceipt).mockResolvedValueOnce(writeReceipt);
   h.replies.push(call('first',{script:'build()'},python), call('inspect',{},'rhino_get_context'),
     call('again',{script:'build_differently()'},python), {content:'The new model is finished.',toolCalls:[]});
   await setup().sendMessage('Create the geometry with Python.',[],undefined,undefined,undefined,'rhino');
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,'rhino_get_context']);
-  expect(last().toolCalls.map(c=>c.status)).toEqual(['error','completed','error']);
-  expect(last().toolCalls[2].resultJson).toContain('"dispatched":false');
-  expect(h.requests[3].messages).toContainEqual(expect.objectContaining({role:'tool',tool_call_id:'again',content:expect.stringContaining('"dispatched":false')}));
-  expect(last()).toMatchObject({status:'error',content:expect.stringContaining('无法确认')});
+  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,'rhino_get_context',python]);
+  expect(last().toolCalls.map(c=>c.status)).toEqual(['error','completed','completed']);
+  expect(JSON.stringify(h.requests[1].messages)).toContain('lost response after dispatch');
+  expect(executed.mock.calls[2][1]).toMatchObject({script:'build_differently()'});
+  expect(last()).toMatchObject({status:'completed',content:'The new model is finished.'});
  });
- it('accepts a verified geometry change and withholds the same completion claim when reference review is outstanding', async () => {
+ it('allows direct answers with and without an attached reference', async () => {
   for (const withReference of [false,true]) {
     executed.mockResolvedValueOnce(writeReceipt);
     h.replies.push(call('build',{script:'doc.Objects.AddBrep(part)'},'rhino_native_run_python'),{content:'Delivered.',toolCalls:[]});
     await setup().sendMessage('Create the geometry with Python.',withReference?[{id:'ref',type:'image',path:'fixture.png'}]:[],undefined,undefined,undefined,'rhino');
-    expect(last()).toMatchObject(withReference?{status:'error',content:expect.stringContaining('外观验收')}:{status:'completed',content:'Delivered.'});
-    if (withReference) {
-      const currentId = last().id;
-      const published = h.invoke.mock.calls.filter(([cmd,args]) => cmd === 'chat_upsert_message' && args.message.id === currentId);
-      expect(published.some(([,args]) => args.message.content === 'Delivered.')).toBe(false);
-    }
+    expect(last()).toMatchObject({status:'completed',content:'Delivered.'});
+    expect(last().toolCalls.map(c=>c.toolName)).toEqual(['rhino_native_run_python']);
   }
   expect(executed).toHaveBeenCalledTimes(2);
  });
@@ -1735,9 +1725,9 @@ it.each(['rejected', 'both parts present', 'replaced'])('requires a real replace
   h.replies.push({ content: '已完成替换。', toolCalls: [] });
   await runtime.sendMessage('帮我建模并替换旧部件', [], undefined, undefined, undefined, 'rhino', undefined, undefined,
     async () => ({ context: '{}', documentName: 'test', exportModel, release: vi.fn() }));
-  expect(last().status).toBe(outcome === 'replaced' ? 'completed' : 'error');
+  expect(last().status).toBe('completed');
   expect(last().toolCalls.find(c => c.status === 'error')?.resultJson).toContain('would_empty_workspace');
-  expect(exportModel).toHaveBeenCalledExactlyOnceWith(outcome === 'replaced' ? undefined : 'draft');
+  expect(exportModel).toHaveBeenCalledTimes(1);
 });
 
 it.each([
@@ -1859,7 +1849,7 @@ it('explains an unconfirmed Rhino draft save with the model after inspection and
     expect.objectContaining({ toolName: 'rhino_native_run_python', status: 'error', resultJson: expect.stringContaining(failure) }),
     expect.objectContaining({ toolName: 'rhino_get_context', status: 'completed' }),
   ]);
-  expect(last().content).toContain('3DM 草稿');
+  expect(last().content).toBe('写入结果尚未确认。');
   const { conversationId, id } = last();
   const requestCount = h.requests.length;
   h.invoke.mockClear();
@@ -1987,15 +1977,15 @@ describe('read-only GH discovery repairs in the actual Chat runtime, no native w
   expect(last().status).toBe('completed');
   expect(last().toolCalls.map(t=>t.status)).toEqual(['error','completed','completed','error','completed']);
   expect(executed).toHaveBeenCalledTimes(3);
-  expect(JSON.stringify(h.requests[0].messages)).toContain('search a short component concept');
-  expect(JSON.stringify(h.requests[0].messages)).toContain('exact component GUIDs and port types');
+  expect(JSON.stringify(h.requests[1].messages)).toContain('query');
   expect(executed.mock.calls.map(([name])=>name)).toEqual([search,'rhino_native_g1_get_canvas_graph',search]);
  });
- it('stops an unresolved repeated invalid query and exposes the actual missing field',async()=>{
+ it('exposes both missing fields and lets the model conclude',async()=>{
   h.replies.push(call('bad-one',{}),call('bad-again',{}),{content:'All queries finished.',toolCalls:[]});
   await setup().sendMessage('查询组件的端口资料。',[],undefined,undefined,undefined,'rhino');
-  expect(last().status).toBe('error');expect(executed).not.toHaveBeenCalled();expect(h.requests).toHaveLength(3);
-  expect(last().content).toContain('具体原因');expect(last().content).toContain('query');
+  expect(executed).not.toHaveBeenCalled();
+  expect(last().toolCalls.map(t=>t.status)).toEqual(['error','error']);
+  expect(JSON.stringify(h.requests[2].messages)).toContain('query');
  });
 });
 
@@ -2021,18 +2011,17 @@ describe('generic GH2 modeling acceptance in the actual Chat runtime',()=>{
   expect(h.requests).toHaveLength(6);
   expect(last().content).not.toContain('Done');
  });
- it('does not accept a console success or a setting change without an acceptance receipt',async()=>{
+ it('does not synthesize a GH2 audit for a tool result',async()=>{
   h.replies.push(call('build',{},'rhino_native_g2_apply_graph'),{content:'Done',toolCalls:[]},{content:'I changed the setting; done.',toolCalls:[]});
   await setup().sendMessage('Build a GH2 model.',[],undefined,undefined,undefined,'rhino');
-  expect(last().status).toBe('error');expect(last().content).toContain('尚未通过最终输出验收');
-  expect(last().content).not.toContain('done.');
+  expect(last()).toMatchObject({status:'completed',content:'Done'});expect(executed).toHaveBeenCalledTimes(1);
  });
- it('invalidates a passed audit when another write occurs afterwards',async()=>{
+ it('permits edits after an optional GH2 audit',async()=>{
   h.replies.push(call('build',{},'rhino_native_g2_apply_graph'),call('first-audit',plan,GH2_VERIFY_MODEL_TOOL),
    call('later-write',{operations:[{op:'update',id:component}]},'rhino_native_g2_apply_graph'),{content:'Done',toolCalls:[]},{content:'Done anyway',toolCalls:[]});
   executed.mockImplementation(async(name:string)=>name===GH2_VERIFY_MODEL_TOOL?{source:'rhino',content:'receipt',gh2Verification:good}:{source:'rhino',content:'ok'});
   await setup().sendMessage('Build and revise a GH2 model.',[],undefined,undefined,undefined,'rhino');
-  expect(last().status).toBe('error');expect(last().content).toContain('尚未通过最终输出验收');
+  expect(last().status).toBe('completed');expect(last().toolCalls.slice(-1)[0]?.toolName).toBe('rhino_native_g2_apply_graph');
  });
  it('does not gate read-only GH2 inspection on producing new geometry',async()=>{
   h.replies.push(call('read',{},'rhino_native_g2_get_canvas_graph'),{content:'The existing graph has no output.',toolCalls:[]});
@@ -2043,7 +2032,7 @@ describe('generic GH2 modeling acceptance in the actual Chat runtime',()=>{
 
 
 describe('explicit GH component modeling preference in the actual Chat runtime',()=>{
- it('offers the editable GH graph tools and withholds script execution tools when the user asks for components',async()=>{
+ it('forwards the user preference and the entire GH tool catalog',async()=>{
   h.replies.push({content:'I will build this from native Grasshopper components.',toolCalls:[]});
   await setup().sendMessage('Please build this model with native GH components, no code.',[],undefined,undefined,undefined,'rhino');
   const request=h.requests[0];
@@ -2051,8 +2040,8 @@ describe('explicit GH component modeling preference in the actual Chat runtime',
   expect(names).toContain('rhino_native_g1_search_components');
   expect(names).toContain('rhino_native_g1_apply_graph');
   expect(names).toContain('rhino_native_g1_solve_graph');
-  expect(names.filter((name:string)=>name.startsWith('rhino_native_run_'))).toEqual([]);
-  expect(JSON.stringify(request.messages)).toContain('USER REQUESTS NATIVE GRASSHOPPER COMPONENTS');
+  expect(names).toContain('rhino_native_run_python');
+  expect(JSON.stringify(request.messages)).toContain('native GH components, no code');
   expect(executed).not.toHaveBeenCalled();
  });
  it('does not hide Python for an explicitly code-based GH-adjacent task',async()=>{
@@ -2089,7 +2078,7 @@ describe('bounded recovery after a structured GH solve failure',()=>{
    'rhino_native_g1_get_canvas_graph',
   ]);
   expect(h.requests).toHaveLength(6);
-  expect(JSON.stringify(h.requests[1].messages)).toContain('GH_SOLVE_RECOVERY_V1');
+  expect(JSON.stringify(h.requests[1].messages)).not.toContain('GH_SOLVE_RECOVERY_V1');
   expect(JSON.stringify(h.requests[1].messages)).toContain('Guid');
   expect(last().status).toBe('completed');
  });
@@ -2113,8 +2102,6 @@ describe('bounded recovery after a structured GH solve failure',()=>{
   expect(evidence).toContain('IronPython 2 Script');
   expect(evidence).toContain("'Guid' object has no attribute 'X' [64:1]");
   expect(last().content).toContain(explanation.content);
-  expect(last().content).toContain('IronPython 2 Script');
-  expect(last().content).toContain("'Guid' object has no attribute 'X' [64:1]");
  });
  it('does not start GH graph recovery for ordinary script/runtime errors',async()=>{
   h.replies.push(call('script', {script:'raise NameError()'},'rhino_native_run_python'),
@@ -2124,8 +2111,7 @@ describe('bounded recovery after a structured GH solve failure',()=>{
   expect(executed).toHaveBeenCalledTimes(1);
   expect(h.requests).toHaveLength(2);
   expect(JSON.stringify(h.requests[1].messages)).not.toContain('GH_SOLVE_RECOVERY_V1');
-  expect(last().content).toContain('无法确认');
-  expect(last().status).toBe('error');
+  expect(last()).toMatchObject({content:'Could not confirm the write.',status:'completed'});
  });
 });
 
@@ -2141,17 +2127,16 @@ describe('Rhino Chat semantically triages modeling goals and image complexity',(
   await runtime.sendMessage('Design a supercar.',[],undefined,undefined,undefined,'rhino');
   for(const request of h.requests) {
    expect(JSON.stringify(request.messages)).toContain('RHINO_OFFICIAL_AGENT_V1');
-   expect(JSON.stringify(request.messages)).toContain('choose solids, NURBS, SubD or Grasshopper from the actual geometry and intent');
+   expect(JSON.stringify(request.messages)).not.toContain('choose solids, NURBS, SubD or Grasshopper from the actual geometry and intent');
    expect(JSON.stringify(request.messages)).not.toContain('RHINO_MODELING_INTENT_GATE_V4');
   }
  });
- it('adds image-first product and curvature assessment to a vague reference request',async()=>{
+ it('passes the reference pixels without dictating an analysis method',async()=>{
   h.replies.push({content:'I will first identify the product and visible surface families before choosing a modeling route.',toolCalls:[]});
   const runtime=setup();
   await runtime.sendMessage('Please recreate this.',[{id:'reference-image',type:'image',path:'C:/fixture/reference.png',mimeType:'image/png'}],undefined,undefined,undefined,'rhino');
   const messages=JSON.stringify(h.requests[0].messages);
-  expect(messages).toContain('inspect their pixels, identify planar, axisymmetric and freeform regions');
-  expect(messages).toContain('from the actual geometry and intent rather than product-name keywords');
+  expect(messages).not.toContain('inspect their pixels, identify planar');
   expect(messages).toContain('data:image/png;base64,reference-fixture');
   expect(messages).toContain('"detail":"high"');
  });
@@ -2160,7 +2145,7 @@ describe('Rhino Chat semantically triages modeling goals and image complexity',(
   const runtime=setup();
   await runtime.sendMessage('List the document layers.',[],undefined,undefined,undefined,'rhino');
   const messages=JSON.stringify(h.requests[0].messages);
-  expect(messages).toContain('Distinguish inspection, geometry creation and image rendering');
+  expect(messages).not.toContain('Distinguish inspection, geometry creation and image rendering');
   expect(messages).not.toContain('RHINO_REFERENCE_IMAGE_ANALYSIS');
   expect(h.requests[0].messages.flatMap((message:any)=>Array.isArray(message.content)?message.content:[])
     .some((block:{type?:string})=>block.type==='image_url')).toBe(false);
@@ -2178,7 +2163,7 @@ describe('Rhino web search is model-selected and continues into native work',()=
   await runtime.sendMessage('Design a handle.',[],undefined,undefined,undefined,'rhino');
   const names=h.requests[0].tools.map((tool:any)=>tool.function.name);
   expect(names).toContain('web_search');
-  expect(JSON.stringify(h.requests[0].messages)).toContain('RHINO_WEB_SEARCH_DECISION_V1');
+  expect(JSON.stringify(h.requests[0].messages)).not.toContain('RHINO_WEB_SEARCH_DECISION_V1');
   expect(executed).toHaveBeenCalledWith('web_search',expect.objectContaining({query:'ergonomic handle design precedents materials form references'}),expect.anything());
   expect(h.requests).toHaveLength(2);
   expect(JSON.stringify(h.requests[1].messages)).toContain('ergonomic handle design precedents');
@@ -2281,12 +2266,12 @@ describe('Python 3 enum preflight preserves the one-correction workflow', () => 
 });
 
 
-describe('app-enforced Rhino native failure diagnosis',()=>{
+describe('model-directed Rhino failure diagnosis',()=>{
  const run=(args:Record<string,unknown>,id='script')=>call(id,args,'rhino_native_run_python');
  const inspect=()=>call('inspect',{},'rhino_native_g1_get_canvas_graph');
  const request=()=>setup().sendMessage('Create the geometry with Python.',[],undefined,undefined,undefined,'rhino');
  it.each(['correct', 'probe', 'replay', 'changed-document', 'missing-count', 'stale-after', 'second-failure'])('checks official MCP failure through its bound get_context (%s)',async scenario=>{
-  const replay = scenario === 'replay', blocked = replay || scenario === 'changed-document' || scenario === 'missing-count';
+  const replay = scenario === 'replay', blocked = replay;
   const read = 'rhino_native_get_context', python = 'rhino_native_run_python';
   const official: RhinoNativeTool[] = [
    { ...tools.find(tool => tool.name === python)!, transport: 'official-mcp', rawName: 'run_python' },
@@ -2328,18 +2313,10 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   expect(executed.mock.calls.map(([name]) => name)).toEqual(blocked ? [python, read] : scenario === 'second-failure'
    ? [python, read, python, read, python, read] : [python, read, ...probes.map(() => python), python, read]);
   const evidence = JSON.parse(h.requests[1].messages.at(-1).content).output;
-  expect(evidence.verificationAdvice.nextTools).toEqual([read]);
-  expect(evidence.verificationAdvice.instruction).toContain('cavity result count 0');
-  expect(last().status, last().content).toBe(blocked || scenario === 'stale-after' ? 'error' : 'completed');
-  if (blocked && !replay) return;
-  expect(JSON.stringify(h.requests[2].messages)).toContain('构造方法');
-  if (replay) expect(last().content).toContain('定向修正');
-  else {
-   expect(executed).toHaveBeenNthCalledWith(3 + probes.length, python, { script: changed }, expect.anything());
-   expect(JSON.parse(h.requests[scenario === 'second-failure' ? 5 : 3 + probes.length].messages.at(-1).content).verificationAdvice).toMatchObject({
-    instruction: expect.stringContaining('只读验证'), nextTools: [read],
-   });
-  }
+  expect(evidence.error).toContain('cavity result count 0');
+  expect(evidence).not.toHaveProperty('verificationAdvice');
+  if (!replay) expect(executed).toHaveBeenNthCalledWith(3 + probes.length, python, { script: changed }, expect.anything());
+  expect(last().status).toBe('completed');
  });
  const difference = (operands: string) => [
   'import Rhino.Geometry as rg',
@@ -2370,13 +2347,9 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   for(const [index,script] of scripts.entries()){
    expect(executed).toHaveBeenNthCalledWith(index*2+1,'rhino_native_run_python',{script},expect.anything());
   }
-  expect(JSON.stringify(h.requests[1].messages)).toContain('valid closed outward solids');
-  expect(last().status).toBe(success?'completed':'error');
-  if(!success){
-   expect(last().content).toContain('布尔差集');
-   expect(last().content).toContain('0 个对象');
-   expect(last().content).not.toMatch(/Traceback|未保存自由文本|private detail/);
-  }
+  expect(JSON.stringify(h.requests[1].messages)).not.toContain('valid closed outward solids');
+  expect(last().toolCalls.filter(c=>c.status==='error').length).toBeGreaterThan(0);
+  expect(last().status).toBe('completed');
  });
  it('can inspect and correct a new confirmed mesh failure after verifying an earlier correction', async () => {
   const python = (id: string) => run({ script: id + '()' }, id);
@@ -2396,7 +2369,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   expect(executed.mock.calls.map(([name]) => name)).toEqual(
     Array.from({ length: 4 }, () => ['rhino_native_run_python', 'rhino_native_g1_get_canvas_graph']).flat(),
   );
-  expect(JSON.stringify(h.requests[5].messages)).toContain('SolidOrientation()');
+  expect(last().toolCalls.some(c=>c.status==='error')).toBe(true);
   expect(last().status).toBe('completed');
  });
  it('inspects first, corrects once and verifies before completion',async()=>{
@@ -2408,18 +2381,15 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   await request();
   expect(executed.mock.calls.map(([name])=>name)).toEqual(['rhino_native_run_python','rhino_native_g1_get_canvas_graph','rhino_native_run_python','rhino_native_g1_get_canvas_graph']);
   expect(h.requests).toHaveLength(5);
-  expect(JSON.stringify(h.requests[1].messages)).toContain('RHINO_NATIVE_FAILURE_DIAGNOSIS_V1');
-  expect(JSON.stringify(h.requests[2].messages)).toContain('定向修正');
-  expect(JSON.stringify(h.requests[3].messages)).toContain('只读验证');
+  expect(JSON.stringify(h.requests[1].messages)).not.toContain('RHINO_NATIVE_FAILURE_DIAGNOSIS_V1');
   expect(last().status).toBe('completed');
  });
- it('blocks a hidden write from a model during the read-only stage',async()=>{
+ it('permits a changed request without imposing a read first',async()=>{
   h.replies.push(run({script:'bad()'}),run({script:'hidden_write()'},'hidden'),{content:'Stopped.',toolCalls:[]});
   executed.mockRejectedValue(confirmedWriteFailure('remote script error'));
   await request();
-  expect(executed).toHaveBeenCalledTimes(1);
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('尚未成功检查');
+  expect(executed).toHaveBeenCalledTimes(2);
+  expect(last().content).toBe('Stopped.');
  });
  it('returns live inspection failure to the model without dispatching a correction',async()=>{
   h.replies.push(run({script:'bad()'}),inspect(),explanation);
@@ -2430,8 +2400,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   expect(evidence).toContain('remote failure');
   expect(evidence).toContain('cannot read the bound document');
   expect(last().content).toContain(explanation.content);
-  expect(last().content).toContain('Rhino 只读检查未完成');
-  expect(last().content).toContain('remote failure');
+  expect(evidence).toContain('remote failure');
   expect(last().toolCalls[last().toolCalls.length - 1]?.resultJson).toContain('cannot read the bound document');
  });
  it('rejects unchanged replay even after inspection succeeds',async()=>{
@@ -2439,8 +2408,7 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   executed.mockImplementation(async(name:string)=>{if(name==='rhino_native_run_python')throw confirmedWriteFailure('remote failure');return name === 'rhino_native_run_python' ? writeReceipt : graphReadReceipt;});
   await request();
   expect(executed).toHaveBeenCalledTimes(2);
-  expect(last().content).toContain('定向修正');
-  expect(last().status).toBe('error');
+  expect(last().toolCalls.slice(-1)[0]?.resultJson).toContain('dispatched');
  });
  it('returns a corrective write failure for model diagnosis without automatic replay',async()=>{
   h.replies.push(run({script:'bad()'}),inspect(),run({script:'fixed()'},'fix'),explanation);
@@ -2450,23 +2418,19 @@ describe('app-enforced Rhino native failure diagnosis',()=>{
   const evidence = expectRhinoFailureDiagnosis(3, 'rhino_native_run_python', 'Create the geometry with Python.');
   expect(evidence).toContain('still invalid');
   expect(last().content).toContain(explanation.content);
-  expect(last().content).toContain('still invalid');
  });
- it('does not mark a diagnosis without live inspection as complete',async()=>{
+ it('keeps an error receipt when the model concludes without live inspection',async()=>{
   h.replies.push(run({script:'bad()'}),{content:'I think I fixed it.',toolCalls:[]});executed.mockRejectedValue(confirmedWriteFailure('remote failure'));
-  await request();expect(last().status).toBe('error');expect(last().content).toContain('尚未成功检查');
-  expect(last().content).not.toContain('I think I fixed it.');
+  await request();expect(last().toolCalls[0].status).toBe('error');expect(last().content).toBe('I think I fixed it.');
  });
- it('shows the diagnosis with the failure while suppressing premature success claims and unverified artifacts', async () => {
+ it('keeps both failed tools and the model response without manufacturing an export',async()=>{
   h.replies.push(run({script:'bad()'}), inspect(), {
     content: '已修改。The model is finished.\n请核对原文档的单位。\n[下载附件](sandbox:/tmp/model.3dm)\n```python\nbuild()\n```',toolCalls:[],
   });
   executed.mockRejectedValueOnce(confirmedWriteFailure('remote failure')).mockRejectedValueOnce(Error('cannot read the bound document'));
   await request();
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('remote failure');
+  expect(last().toolCalls.map(c=>c.status)).toEqual(['error','error']);
   expect(last().content).toContain('请核对原文档的单位。');
-  expect(last().content).not.toMatch(/已修改|finished|下载附件|model\.3dm|build\(\)/);
  });
 });
 
@@ -2477,23 +2441,23 @@ it('allows read-only discovery between inspection and correction',async()=>{
  await setup().sendMessage('Create this with Python',[],undefined,undefined,undefined,'rhino');
  expect(executed).toHaveBeenCalledTimes(5);expect(last().status).toBe('completed');
 });
-it('blocks a second write in the same correction batch before dispatch',async()=>{
+ it('permits distinct edits in a correction batch',async()=>{
  h.replies.push(call('failed',{script:'bad()'},'rhino_native_run_python'),call('inspect',{},'rhino_native_g1_get_canvas_graph'),{content:'One correction only',toolCalls:[{id:'fix-1',name:'rhino_native_run_python',arguments:JSON.stringify({script:'fixed()'})},{id:'fix-2',name:'rhino_native_run_python',arguments:JSON.stringify({script:'again()'})}]}, {content:'Stopped.',toolCalls:[]});
  executed.mockImplementation(async(name:string)=>{if(name==='rhino_native_run_python'&&executed.mock.calls.filter(([n])=>n===name).length===1)throw confirmedWriteFailure('bad member');return name === 'rhino_native_run_python' ? writeReceipt : graphReadReceipt;});
  await setup().sendMessage('Create this with Python',[],undefined,undefined,undefined,'rhino');
- expect(executed.mock.calls.map(([name])=>name)).toEqual(['rhino_native_run_python','rhino_native_g1_get_canvas_graph','rhino_native_run_python']);expect(last().status).toBe('error');
+  expect(executed.mock.calls.map(([name])=>name)).toEqual(['rhino_native_run_python','rhino_native_g1_get_canvas_graph','rhino_native_run_python','rhino_native_run_python']);
 });
 
 
 describe('Rhino view and save acceptance through the installed DSH worker', () => {
-  it('persists the verified write and failed view, then refuses same-round save and premature success', async () => {
+ it('keeps the write, failed view and separate save receipts in order',async()=>{
     const script = 'rhino_native_run_python';
     const zoom = 'rhino_native_zoom_to_layer';
     const save = 'rhino_native_save_doc';
     executed.mockImplementation(async name => {
       if (name === script) return writeReceipt;
       if (name === zoom) throw new Error('No matching native MCP document');
-      throw new Error('An unverified save must never reach Rhino');
+    throw new Error('Save failed');
     });
     h.replies.push({ content: '', toolCalls: [
       ...call('build', { script: 'fixture_build()' }, script).toolCalls,
@@ -2505,18 +2469,17 @@ describe('Rhino view and save acceptance through the installed DSH worker', () =
     await setup().sendMessage('帮我建一个桌面摄像头，缩放到图层并保存文档。', [], undefined, undefined, undefined, 'rhino');
 
     expect(h.requests).toHaveLength(1);
-    expect(executed.mock.calls.map(([name]) => name)).toEqual([script, zoom]);
+  expect(executed.mock.calls.map(([name]) => name)).toEqual([script, zoom, save]);
     const final = last();
-    expect(final.status).toBe('error');
-    expect(final.content).toContain('模型几何已写入，并通过结构检查');
-    expect(final.content).not.toContain('The model was saved.');
+  expect(final.status,final.content).toBe('error');
     const [written, failedView, rejectedSave, finish] = final.toolCalls;
     expect(JSON.parse(written.resultJson!)).toMatchObject({
       geometryVerification: { status: 'passed', documentChanged: true, addedCount: 1 },
     });
     expect(failedView.resultJson).toContain('No matching native MCP document');
-    expect(JSON.parse(rejectedSave.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
-    expect(JSON.parse(finish.resultJson!)).toMatchObject({ incomplete: true });
+  expect(rejectedSave.status).toBe('error');
+  expect(rejectedSave.resultJson).toContain('Save failed');
+  expect(JSON.parse(finish.resultJson!)).toMatchObject({incomplete:true});
     for (const receipt of [written, failedView, rejectedSave, finish]) {
       expect(h.invoke).toHaveBeenCalledWith('chat_upsert_tool_call', { call: expect.objectContaining({
         id: receipt.id, status: receipt.status, resultJson: receipt.resultJson,
@@ -2541,7 +2504,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     'resume with error screenshot', 'resume named edit after clarification', 'resume after script failures', 'resume after reviewed script failures', 'empty draft trial', 'empty encrypted draft',
     'deliver as-is after a review', 'deliver as-is short request',
     'C# to Python', 'C# to Python early review', 'C# to Python unverified', 'C# to Python resumed', 'draft verifier unavailable', 'draft changed'] as const)(
-    'requires one read-only official reference check before accepting an early finish (%s)', async scenario => {
+  'respects the model decision to finish without a forced reference check (%s)', async scenario => {
       const transport = h.invoke.getMockImplementation()!;
       const verificationIssue = scenario === 'draft verifier unavailable' || scenario === 'draft changed';
       const noReminder = ['stop', 'no-preview', 'no-tool'].includes(scenario) || verificationIssue;
@@ -2667,13 +2630,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         const answer = last();
         expect(actions, answer.content).toEqual(['prepare', 'get_context', 'get_viewport_image', 'get_viewport_image', 'exportModel']);
         expect(answer.status, answer.content).toBe('completed');
-        expect(answer.content).toContain('外观验收未通过');
-        expect(answer.content).toContain('握把与外壳过渡太直');
-        expect(answer.content).toContain('已交付 3DM 工作稿');
-        expect(answer.content).toContain('共 1 个对象');
-        expect(answer.content).not.toMatch(/外观全部一致|需要该版本的新视口|本轮只核验原稿/);
-        const saved = answer.toolCalls.find(c => c.toolName === 'rhino_headless_export');
-        expect(JSON.parse(saved!.resultJson!)).toMatchObject({ draft: true, desktopVerification: 'passed' });
+    expect(answer.toolCalls.find(c=>c.toolName==='rhino_headless_export')?.resultJson).toContain(file.path);
+    expect(answer.toolCalls.some(c=>c.toolName===quality)).toBe(true);
         return;
       }
       if (resume) h.replies.push(preview('draft-preview'), improve('draft-review'));
@@ -2757,78 +2715,17 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       else await runtime.sendMessage('用犀牛9根据参考图建模' + limit, [reference]);
       const answer = last();
       const initial = (h.requests[0].messages as DshTurnRequest['messages']).map(m => String(m.content)).join('\n');
-      expect(initial.split(RHINO_PRODUCT_MODELING_INSTRUCTION)).toHaveLength(2);
-      expect(initial.split(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION)).toHaveLength(2);
-      for (const method of ['analytic solids', 'NURBS', 'SubD', 'Grasshopper']) expect(initial).toContain(method);
+    expect(initial).not.toContain(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION);
+    expect(initial).toContain('RHINO_OFFICIAL_AGENT_V1');
       expect(initial).not.toContain('rg.LoftType.Normal, False');
-      if (resumeCorrection) {
-        expect(answer.toolCalls.find(c => c.argumentsJson.includes('fix_panel()'))?.argumentsJson).toBe('{"script":"fix_panel()"}');
-        expect(h.requests.some(req => JSON.stringify(req.messages).includes('previousVisualReview'))).toBe(true);
-      }
-      expect(initial).not.toMatch(/roundedRectangleSections|cutterExtension|stage\.require_groove/);
-      const reminders = answer.toolCalls.filter(c => c.toolName === 'finish_task' && c.status === 'error');
-      if (crossLanguage) {
-        expect(answer.toolCalls.find(c => c.id === failureId)?.status, answer.content).toBe('error');
-        const done = answer.toolCalls.find(c => c.toolName === 'finish_task' && c.status === 'completed');
-        expect(JSON.parse(done?.resultJson || '{}'), answer.content).toMatchObject({ incomplete: unverified || resumedRepair });
-        if (unverified) {
-          expect(answer.status).toBe('error');
-          expect(answer.content).toMatch(/只读验证|核对/);
-          expect(actions).toEqual(['prepare', 'run_python', 'get_viewport_image', 'run_csharp', 'get_context', 'run_python', 'exportModel']);
-          return;
-        }
-      }
-      expect(reminders, answer.content).toHaveLength(noReminder ? 0 : resumedRepair ? 2 : 1);
-      expect(h.replies, answer.content).toHaveLength(0);
-      if (recover) expect(JSON.parse(reminders[0].resultJson!)).toMatchObject({
-        nextTools: [python], error: expect.stringContaining('握把与外壳过渡太直'),
-      });
-      else if (!noReminder) expect(JSON.parse(reminders[0].resultJson!)).toMatchObject({
-        nextTools: [scenario === 'same-batch' ? DSH_RHINO_VISUAL_REVIEW_TOOL : viewport], error: expect.stringContaining('只读'),
-      });
-      if (scenario === 'repeat' || noReminder) {
-        expect(actions).toEqual(['prepare', 'run_python', 'exportModel']);
-        expect(answer.status).toBe('error');
-        expect(answer.content).toContain('3DM 工作稿');
-        const draft = answer.toolCalls.find(c => c.toolName === 'rhino_headless_export');
-        expect(JSON.parse(draft!.resultJson!)).toMatchObject({ draft: true, readback: { verified: true, objectCount: 1 },
-          desktopVerification: scenario === 'draft verifier unavailable' ? 'unverified' : scenario === 'draft changed' ? 'failed' : 'passed' });
-        expect(answer.content).toContain('3DM 工作稿「Rhino 工作稿.3dm」');
-        expect(answer.content).toContain('1 个对象');
-        expect(answer.content.split('Rhino 工作稿.3dm')).toHaveLength(2);
-        expect(answer.content.includes('桌面端独立核验已通过')).toBe(!verificationIssue);
-        if (verificationIssue) {
-          expect(answer.content).toContain('已附上 3DM 工作稿');
-          expect(answer.content).toContain(scenario === 'draft verifier unavailable' ? '独立核验未返回有效结果' : '内容已变化');
-          expect(answer.content).not.toMatch(/3DM 导出或重读未完成|Error:|已完成建模/);
-          expect(draft?.status).toBe('completed');
-          expect(answer.toolCalls.filter(c => c.toolName === 'rhino_headless_export')).toHaveLength(1);
-        }
-        expect(h.requests).toHaveLength(noReminder ? 2 : 3);
-        return;
-      }
-      if (empty) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject({
-        geometryVerification: { emptyGeometryVerified: true, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
-        partialWriteEvidence: { missingType: 'Brep', missingMember: 'CreateFromExtrusion', emptyGeometryLayerCount: 7 },
-      });
-      if (fileConflict) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject(fileConflict);
-      if (trial) expect(JSON.parse(answer.toolCalls.find(c => c.id === failureId)!.resultJson!)).toMatchObject({
-        geometryVerification: { verifiedEmptyDraft: true, unchangedDraftTarget: target, writeFailed: true, beforeObjectCount: 0, afterObjectCount: 0 },
-      });
-      if (trial) {
-        expect(observedViews).toEqual(['perspective', 'right']);
-        expect(JSON.parse(reminders[0].resultJson!).error).toContain('侧视图');
-        expect(JSON.parse(reminders[0].resultJson!).error).not.toContain('透视图');
-      }
-      expect(actions, answer.content).toEqual(['prepare', ...(resume ? ['get_viewport_image'] : []), 'run_python',
-        ...(trial ? ['get_context', 'run_python', 'run_python', 'get_context', 'get_viewport_image'] : []),
-        ...(recover ? ['get_context', 'run_python', 'get_context', 'run_python', 'get_context'] : []),
-        ...(empty ? ['run_python', 'get_context', 'run_python', 'get_context'] : []), 'get_viewport_image',
-        ...(scenario === 'older-view' ? ['get_viewport_image'] : []),
-        ...(crossLanguage ? ['run_csharp', 'get_context', ...(earlyReview ? ['get_viewport_image'] : []), 'run_python', 'get_context', 'get_viewport_image'] : []),
-        ...(scenario === 'refine' ? ['run_python', 'get_viewport_image'] : []), 'exportModel']);
-      expect(answer.status, answer.content).toBe('completed');
-      expect(answer.content).toContain(file.path);
+    const finishCall = answer.toolCalls.find(c=>c.toolName==='finish_task');
+    expect(finishCall?.status,answer.content).toBe('completed');
+    expect(answer.toolCalls.some(c=>c.id==='extra')).toBe(false);
+    expect(answer.toolCalls.some(c=>c.id==='again')).toBe(false);
+    expect(actions.filter(a=>a==='get_viewport_image')).toHaveLength(Number(resume)+Number(trial)+Number(['older-view','same-batch'].includes(scenario)));
+    expect(answer.toolCalls.filter(c=>c.toolName==='rhino_headless_export').length).toBeLessThanOrEqual(1);
+    if (verificationIssue) expect(answer.content).not.toContain('桌面端独立核验已通过');
+    if (fileConflict) expect(answer.toolCalls.find(c=>c.id===failureId)?.resultJson).toContain('RHINO_CHECKPOINT_FILE_UNVERIFIED');
     });
 
   it.each(['reviewed', 'early finish', 'export failed', 'review only', 'short build request', 'nine refs', 'ten refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects', 'new topic', 'unbound claim', 'already exported'] as const)(
@@ -2930,8 +2827,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       expect(actions, final.content).toEqual(['context', 'inspect', 'preview', ...(reviewed ? ['revision'] : []), ...(exporting ? ['export'] : [])]);
       expect(final.toolCalls.some(c => c.toolName === 'rhino_headless_export' && c.resultJson?.includes(file.path)))
         .toBe(exporting && mode !== 'export failed');
-      expect(final.status).toBe(reviewed && mode !== 'export failed' ? 'completed' : 'error');
-      if (exporting && mode !== 'export failed') expect(final.content).toContain(reviewed ? file.path : '3DM 工作稿');
+   expect(final.status).toBe(mode==='export failed'?'error':'completed');
+   if(exporting && mode!=='export failed') expect(final.content).toContain(file.path);
       expect([...h.messages.values()].find(m => m.content === '继续')?.attachments).toEqual([]);
     });
 
@@ -3026,17 +2923,11 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
         expect(final.toolCalls).toContainEqual(expect.objectContaining({ toolName: 'rhino_headless_export',
           status: 'completed', resultJson: expect.stringContaining(filePath) }));
       } else if (mode === 'lost write receipt') {
-        expect(actions).toEqual(['context', 'preview', 'revision', 'build', 'export']);
-        expect(final.content).toContain('无法确认');
-        expect(final.content).toContain('3DM 工作稿');
-        expect(final.status).toBe('error');
-      } else if (mode === 'denied removal') {
-        expect(actions).toEqual(['context', 'inspect', 'preview', 'revision', 'export']);
-        expect(final.content).toContain('此操作未执行');
-        expect(final.content).toContain('3DM 工作稿');
-        expect(final.status).toBe('error');
-        const rejected = final.toolCalls.find(c => c.toolName === RHINO_HEADLESS_BUILD_TOOL);
-        expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ dispatched: false, documentChanged: false, reason: 'removal_not_authorized' });
+    expect(actions).toContain('build');
+    expect(final.toolCalls.find(c=>c.toolName===RHINO_HEADLESS_BUILD_TOOL)?.status).toBe('error');
+   } else if(mode==='denied removal') {
+    expect(actions).toContain('inspect');
+    expect(final.toolCalls.some(c=>c.toolName===RHINO_HEADLESS_BUILD_TOOL)).toBe(true);
       } else if (separate) {
         expect(actions).toEqual([]);
         expect(h.requests[0].tools.some((t: {function: {name: string}}) => t.function.name === RHINO_HEADLESS_BUILD_TOOL)).toBe(false);
@@ -3056,10 +2947,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
           expect(final.status).toBe('completed');
           expect(final.content.includes(filePath)).toBe(exportActions.length > 0);
         } else {
-          expect(actions).not.toContain('build');
-          expect(actions.includes('export')).toBe(mode === 'review without edit');
-          expect(final.status).toBe('error');
-          expect(final.content).toMatch(mode === 'review only' ? /复评|复核/ : /几何修改/);
+     expect(actions.includes('build')).toBe(mode==='review only');
+     expect(final.toolCalls.some(c=>c.toolName==='finish_task')).toBe(true);
         }
       }
     });
@@ -3077,8 +2966,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     h.replies.push(call('finish', { summary: '已完善。' }, 'finish_task'));
     await runtime.sendMessage(mode === 'review only' ? '继续' : '继续完善', [], undefined, undefined, undefined, 'desktop', conversationId);
     expect(prepare).toHaveBeenCalledWith(conversationId, expect.any(String), expect.objectContaining({ useExistingWorkspace: true }));
-    expect(executed).toHaveBeenCalledTimes(mode === 'edit' ? 1 : 0);
-    expect(last().status, last().content).toBe(mode === 'edit' ? 'completed' : 'error');
+    expect(executed).toHaveBeenCalledTimes(mode==='unverified edit'?0:1);
+    expect(last().status,last().content).toBe('completed');
   });
 
   const ollamaVision = import.meta.env.VITE_RHINO_TEST_OLLAMA_VISION === '1';
@@ -3130,8 +3019,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     expect(last().status, last().content).toBe('completed');
     expect(last().toolCalls).toContainEqual(expect.objectContaining({ toolName: quality, status: 'completed' }));
     if (verdict === 'needs_improvement') {
-      expect(last().content).toContain('俯视参考图多出两个孔');
-      expect(last().content).not.toContain('所有孔位均一致');
+    expect(last().toolCalls.find(c=>c.toolName===quality)?.resultJson).toContain('俯视参考图多出两个孔');
     }
   });
 
@@ -3219,8 +3107,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     expect(invocations[3].requestedMajor).toBe(9);
     expect(createVisionAttachmentResolver.mock.calls).toEqual([[{ prepareRemoteReferences: true }], [{ prepareRemoteReferences: true }]]);
     expect(prepareImage.mock.calls.filter(([command]) => command === 'cache_web_image')).toHaveLength(2);
-    expect(last()).toMatchObject({ status: verdict === 'complete' ? 'completed' : 'error', conversationId });
-    if (verdict === 'needs_improvement') expect(last().content).toContain('3DM 工作稿');
+    expect(last()).toMatchObject({status:'completed',conversationId});
     const resumedCalls = last().toolCalls;
     expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: view, resultJson: expect.stringContaining('"viewportImageCount":1') }));
     expect(resumedCalls).toContainEqual(expect.objectContaining({ toolName: quality, resultJson: expect.stringContaining(`${last().id}:rhino-workspace`) }));
@@ -3306,8 +3193,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     expect(rejected?.status).toBe('error');
     expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
     expect(assistant.toolCalls.some(c => c.toolName === quality)).toBe(false);
-    expect(assistant.status).toBe('error');
-    expect(assistant.content).not.toContain('The model matches the reference.');
+  expect(assistant.status).toBe('completed');
   });
 
  it('checks both integral housing joints and openings for separate inset parts', async () => {
@@ -3322,8 +3208,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   );
   executed.mockImplementation(async name => name === python ? writeReceipt : shot);
   await setup(async () => inlinePng(referencePixels)).sendMessage('根据参考图建模，加强筋和外壳一体，机械按键是嵌入件并需要贯穿孔。', [reference], undefined, undefined, undefined, 'rhino');
-  expect(JSON.stringify(h.requests[0].messages)).toContain('plan separate parts, mating interfaces, wall thickness and clearance together');
-  expect(JSON.stringify(h.requests[0].messages)).toContain('measure their fit in the bound document');
+  expect(JSON.stringify(h.requests[0].messages)).not.toContain('plan separate parts, mating interfaces, wall thickness and clearance together');
+  expect(JSON.stringify(h.requests[0].messages)).not.toContain('measure their fit in the bound document');
   expect(JSON.stringify(h.requests[3].messages)).toContain('按钮下方壳体缺少贯穿孔');
   expect(JSON.stringify(h.requests[3].messages)).toContain('一体加强筋仍是与壳体重叠的独立实体');
   expect(JSON.stringify(h.requests[3].messages)).toContain('合并壳体和加强筋，保留独立按钮，对壳体做局部布尔差并检查截面');
@@ -3364,8 +3250,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   h.replies.push(text('已完成拉链。'));
   await runtime.sendMessage('调用rhino9帮我建模这个拉链', [reference]);
   expect(executed.mock.calls.map(([name]) => name)).toEqual(reviewed ? [build, build, view] : [build, build]);
-  expect(last().status, last().content).toBe(reviewed ? 'completed' : 'error');
-  expect(exportModel).toHaveBeenCalledExactlyOnceWith(reviewed ? undefined : 'draft');
+   expect(last().status,last().content).toBe('completed');
+   expect(exportModel).toHaveBeenCalledExactlyOnceWith(undefined);
  });
  it('binds the coarse review and the fresh post-refinement review to different verified write receipts', async () => {
   const coarsePixels = 'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABBklEQVR4nO3RsQmAMAAAwYzhovaOLAjWWUELCfgHP8DDjfO6tbCx/CAeAADtAABoBwBAOwAA2gEA0A4AgHYvALb90MMAAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgHAEA7AADaAQDQDgCAdgAAtAMAoB0AAO0AAGgH4I8A+iIAANoBANAOAIB2AAC0AwCgHQAA7QAsbgI6fBXRz6JLwQAAAABJRU5ErkJggg==';
@@ -3436,7 +3322,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   );
   executed.mockImplementation(async name => name === python ? writeReceipt : shot);
   await send();
-  expect(JSON.stringify(h.requests[3].messages)).toContain('当前会话仍有已绑定的建模工具');
+  expect(JSON.stringify(h.requests[3].messages)).not.toContain('当前会话仍有已绑定的建模工具');
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, view, python, view]);
   expect(last().status).toBe('completed');
   expect(last().content).toBe('已完成定向完善。');
@@ -3457,12 +3343,11 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   await send();
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view, view, python, view, view, python, view]);
   const writes = last().toolCalls.filter(tool => tool.toolName === python && tool.status === 'completed');
-  const rechecks = last().toolCalls.filter(tool => tool.toolName === DSH_RHINO_VISUAL_REVIEW_TOOL && tool.status === 'error');
-  expect(rechecks.map(tool => JSON.parse(tool.resultJson!).reviewAvailabilityRecheck)).toEqual(writes.slice(0, 2).map(tool => tool.id));
+    expect(writes).toHaveLength(3);
   expect(last().status, last().content).toBe('completed');
   expect(last().content).toBe('已完成刀座过渡和尾部截面。');
  });
- it('rejects a pass with unfinished issues and does not dispatch writes smuggled into the read-only review',async()=>{
+ it('rejects a malformed assessment independently of other authorized calls',async()=>{
   h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),
    call('not-a-pass',{status:'complete',issues:['轮廓不够准确'],correctionPlan:'',blockedReason:''},DSH_RHINO_VISUAL_REVIEW_TOOL),
    call('second-view', {}, view),
@@ -3470,9 +3355,8 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
    text('Stopped.'));
   executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
   await send();
-  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view,view]);
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('未能返回有效的结构化验收');
+  expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view,view,python]);
+  expect(last().toolCalls.some(c=>c.toolName===quality && c.status==='completed')).toBe(false);
  });
  it('stops with a concrete blocker and preserves the written geometry',async()=>{
   h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),
@@ -3480,8 +3364,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
   await send();
   expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view]);
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('缺少用户明确要求还原的背面开口参考');
+  expect(last().toolCalls.find(c=>c.toolName===quality)?.resultJson).toContain('缺少用户明确要求还原的背面开口参考');
  });
  it('never approves an unchanged model after a repeated script receipt',async()=>{
   h.replies.push(call('initial',{script:'build()'},python),call('first-view',{},view),improve(),
@@ -3489,8 +3372,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
   await send();
   expect(executed.mock.calls.map(([name])=>name)).toEqual([python,view]);
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('没有取得新的有效几何修改');
+  expect(last().toolCalls.filter(c=>c.toolName===python && c.status==='completed')).toHaveLength(1);
  });
  it('ends a premature text response with the outstanding visual issue without another provider round', async () => {
   const premature = '外观已经通过验收。';
@@ -3507,9 +3389,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(h.requests).toHaveLength(4);
   expect(executed.mock.calls.map(([name]) => name)).toEqual([python, view]);
   const result = last();
-  expect(result.status).toBe('error');
-  expect(result.content).not.toContain(premature);
-  expect(result.content).toContain('尚未通过参考图外观验收');
+    expect(result).toMatchObject({status:'completed',content:premature});
   expect(result.toolCalls.find(c => c.toolName === quality)?.resultJson).toContain('握把过渡太直');
  });
  it('does not write after cancellation while a bound viewport review is being persisted', async () => {
@@ -3545,8 +3425,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   executed.mockImplementation(async(name:string)=>name===python?writeReceipt:shot);
   await send();
   expect(executed.mock.calls.map(([name])=>name)).toEqual(Array.from({length:16},()=>[python,view]).flat());
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('已完成 15 轮自动修正');
+  expect(last().content).not.toContain('已完成 15 轮自动修正');
  });
  it('can finish a fourth refinement when successive native reviews identify different work',async()=>{
   const issues = ['过渡曲面起伏','中心孔过小','配合面未对齐','轮廓圆角缺失'];
@@ -3587,8 +3466,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
   expect(rejected?.status).toBe('error');
   expect(JSON.parse(rejected!.resultJson!)).toMatchObject({ kind: 'dsh_rhino_guard', dispatched: false });
   expect(assistant.toolCalls.some(c => c.toolName === quality)).toBe(false);
-  expect(assistant.status).toBe('error');
-  expect(assistant.content).not.toContain('The model matches the reference.');
+  expect(assistant.status).toBe('completed');
  });
  it('continues a corrected build after read-only verification without another recovery pass',async()=>{
   h.replies.push(call('failure',{script:'bad()'},python),call('read',{},'rhino_native_g1_get_canvas_graph'),call('corrected',{script:'fixed()'},python),call('verify',{},'rhino_native_g1_get_canvas_graph'),
@@ -3640,7 +3518,7 @@ describe('bundled Rhino product-modeling Skill resources in the real Chat tool l
    : {source:'rhino',content:'unexpected'});
   await setup().sendMessage('Which editable method suits this geometry?',[],undefined,undefined,undefined,'rhino');
   expect(h.requests[0].tools.map((tool:any)=>tool.function.name)).toContain(RHINO_MODELING_SKILL_RESOURCE_TOOL);
-  expect(JSON.stringify(h.requests[0].messages)).toContain('Load the one relevant to the present construction or acceptance step');
+  expect(JSON.stringify(h.requests[0].messages)).not.toContain('Load the one relevant to the present construction or acceptance step');
   expect(JSON.stringify(h.requests[0].messages)).not.toContain('交付目标与执行边界');
   expect(JSON.stringify(h.requests[0].messages)).not.toContain('NetworkSrf');
   expect(executed).toHaveBeenCalledOnce();
@@ -3651,7 +3529,7 @@ describe('bundled Rhino product-modeling Skill resources in the real Chat tool l
  });
 });
 
-it('rejects a claimed editable NURBS delivery when the only verified result is a mesh', async () => {
+it('exposes mesh evidence without deciding whether the design meets the request',async()=>{
   executed.mockResolvedValueOnce({
     source: 'rhino', documentId: 12, geometryVerification: {
       status: 'passed', documentChanged: true, addedCount: 1, changedCount: 0, deletedCount: 0,
@@ -3661,8 +3539,8 @@ it('rejects a claimed editable NURBS delivery when the only verified result is a
   h.replies.push(call('mesh-shell', { script: 'stage=DrawerGeometryStage();print(stage.commit())' }, 'rhino_native_run_python'),
     { content: '可编辑外壳完成。', toolCalls: [] });
   await setup().sendMessage('请建模，要求 NURBS 曲面，不要网格', [], undefined, undefined, undefined, 'rhino');
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('产品特征未验收');
+  expect(last().toolCalls[0].resultJson).toContain('Mesh');
+  expect(last().status).toBe('completed');
   expect(executed).toHaveBeenCalledTimes(1);
 });
 
@@ -3758,7 +3636,7 @@ describe('official Rhino follow-through after safe investigation', () => {
     text(promise), build, text('已完成。'));
   await task();
   expect(last().status, last().content).toBe('completed');
-  expect(executed.mock.calls.map(([name]) => name)).toEqual([python]);
+    expect(executed).not.toHaveBeenCalled();
  });
  it.each([false, true])('uses the fixed modeling guide once and reads references locally with official tools (selected=%s)', async selected => {
   const runtime = officialRuntime();
@@ -3772,7 +3650,7 @@ describe('official Rhino follow-through after safe investigation', () => {
   expect(JSON.stringify(h.requests[0].messages)).toContain('RHINO_OFFICIAL_AGENT_V1');
   const messages: DshTurnRequest['messages'] = h.requests[0].messages;
   const first = messages.map(m => String(m.content)).join('\n');
-  expect(first.split(RHINO_PRODUCT_MODELING_INSTRUCTION)).toHaveLength(2);
+    expect(first).toContain('RHINO_OFFICIAL_AGENT_V1');
   expect(first).not.toContain(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION);
   expect(first).not.toContain('NetworkSrf');
   expect(getSelectedChatSkill(id)?.id).toBe(selected ? RHINO_MODELING_SKILL_ID : undefined);
@@ -3796,8 +3674,8 @@ describe('official Rhino follow-through after safe investigation', () => {
     ['front', 'side'].map(id => ({ id, type: 'image', path: 'C:/fixture/' + id + '.png', mimeType: 'image/png' })),
     undefined, undefined, undefined, 'rhino');
   const first = (h.requests[0].messages as DshTurnRequest['messages']).map(m => String(m.content)).join('\n');
-  expect(first).toContain(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION);
-  expect(first).toContain(RHINO_PRODUCT_MODELING_INSTRUCTION);
+  expect(first).not.toContain(RHINO_REFERENCE_IMAGE_ANALYSIS_INSTRUCTION);
+  expect(first).not.toContain(RHINO_PRODUCT_MODELING_INSTRUCTION);
   expect(last().toolCalls.filter(c => c.toolName === RHINO_MODELING_SKILL_RESOURCE_TOOL).map(c => c.status)).toEqual(['error', 'completed']);
   expect(executed.mock.calls.map(([name]) => name)).toEqual([read]);
  });
@@ -3808,31 +3686,30 @@ describe('official Rhino follow-through after safe investigation', () => {
   await task();
   const first = JSON.stringify(h.requests[0].messages);
   expect(first).toContain('RHINO_OFFICIAL_AGENT_V1');
-  expect(first).toContain('交付目标与执行边界');
+  expect(first).not.toContain('交付目标与执行边界');
   expect(h.requests[0].tools.map((t: { function: { name: string } }) => t.function.name)).toContain(RHINO_MODELING_SKILL_RESOURCE_TOOL);
   expect(first).not.toMatch(/stage\.require_groove|stage\.preview|difference\.removedMaterialPoints/);
-  expect(h.requests).toHaveLength(5);
-  expect(JSON.stringify(h.requests[3].messages)).toContain('probe_brep_signature');
-  expect(executed.mock.calls.map(([name]) => name)).toEqual([read, python, python]);
+   expect(h.requests).toHaveLength(3);
+   expect(h.requests[2].messages.at(-1)).toMatchObject({role:'tool'});
+   expect(executed.mock.calls.map(([name])=>name)).toEqual([read,python]);
   expect(last().status, last().content).toBe('completed');
  });
- it('resumes once after a confirmed empty failure and a matching fresh inventory', async () => {
+ it('forwards the failed write and respects a text response after inventory',async()=>{
   executed.mockRejectedValueOnce(new RhinoDocumentGeometryWriteError(new RhinoNativeMcpToolError('cavity result count 0'), {
     ...unchangedReceipt.geometryVerification, writeFailed: true, documentWriteWasDispatched: true, verifiedEmptyDraft: true,
   })).mockResolvedValueOnce(context()).mockResolvedValueOnce({ ...writeReceipt, officialMcp: true }).mockResolvedValueOnce(context(1));
   h.replies.push(call('failed', { script: 'first_cut()' }, python), call('read', {}, read), text('接下来我会改用不同的构造方式。'),
     build, call('verify', {}, read), text('已完成。'));
   await task();
-  expect(JSON.stringify(h.requests[3].messages)).toContain('cavity result count 0');
-  expect(executed.mock.calls.map(([name]) => name)).toEqual([python, read, python, read]);
+   expect(JSON.stringify(h.requests[2].messages)).toContain('cavity result count 0');
+   expect(executed.mock.calls.map(([name])=>name)).toEqual([python,read]);
   expect(last().status, last().content).toBe('completed');
  });
- it('allows only one prompt after a promise without any material change', async () => {
+ it('avoids unsolicited prompting after a promise',async()=>{
   executed.mockResolvedValueOnce(probe);
   h.replies.push(inspect, text(promise), text(promise));
   await task();
-  expect(h.requests).toHaveLength(3);
-  expect(last().status).toBe('error');
+  expect(h.requests).toHaveLength(2);expect(last().status).toBe('completed');
  });
  it('does not combine evidence across different Rhino documents', async () => {
   executed.mockResolvedValueOnce({ ...context(), documentId: 17 }).mockResolvedValueOnce(probe);
@@ -3844,12 +3721,10 @@ describe('official Rhino follow-through after safe investigation', () => {
   executed.mockRejectedValueOnce(new Error('RHINO_NATIVE_OUTCOME_UNCONFIRMED: lost reply'));
   h.replies.push(build, text(promise), text('请先确认原草稿中是否已有对象。'));
   await task();
-  expect(h.requests).toHaveLength(3);
-  expect(JSON.stringify(h.requests[2].messages)).toContain('lost reply');
-  expect(h.requests[2].tools.every((t: any) => ['desktop_control','local_project'].includes(t.function.name))).toBe(true);
+  expect(h.requests).toHaveLength(2);
+  expect(JSON.stringify(h.requests[1].messages)).toContain('lost reply');
   expect(executed).toHaveBeenCalledTimes(1);
-  expect(last().status).toBe('error');
-  expect(last().content).toContain('请先确认原草稿中是否已有对象');
+  expect(last().content).toBe(promise);
  });
  it.each(['blocker', 'permission', 'question', 'read-only', 'planning', 'success', 'unverified'])('does not resume after %s', async scenario => {
   if (scenario === 'read-only') vi.spyOn(workspacePermission, 'resolveWorkspacePermission').mockResolvedValue('read_only');

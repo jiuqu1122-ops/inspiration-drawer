@@ -395,7 +395,7 @@ test('official subagent and team parallel metadata cannot bypass the native safe
   assert(!p.frames.some(frame => frame.type === 'child_provider'));
 });
 
-test('an unknown native outcome drains issued reads, acknowledges zero-dispatch calls and blocks the next model request', opts, async t => {
+test('an unknown native outcome drains issued reads, acknowledges zero-dispatch calls and lets the model inspect on a fresh step', opts, async t => {
   const p = peer(t);
   await p.start({ tools: [definition('app_get_context'), definition('save'), definition('finish_task')],
     toolPolicies: { version: 1, maxParallel: 4, tools: [{ name: 'app_get_context', readOnly: true, concurrencySafe: true }] } });
@@ -406,14 +406,18 @@ test('an unknown native outcome drains issued reads, acknowledges zero-dispatch 
   p.send({ ...receipt(1, reads[1].id, { error: 'The native effect outcome is unknown' }, true), outcome: 'unknown' });
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(p.frames.filter(frame => frame.type === 'tool').length, 4);
-  assert(!p.frames.some(frame => frame.type === 'error'), 'In-flight receipts must be drained before stopping');
+  assert(!p.frames.some(frame => frame.type === 'error'), 'In-flight receipts must be drained before replanning');
   for (const c of [reads[3], reads[0], reads[2]]) p.send(receipt(1, c.id, c.id));
   for (const c of [reads[4], write, finish]) {
     await p.expect({ type: 'tool_not_dispatched', round: 1, callId: c.id, name: c.name, arguments: c.arguments, reason: 'prior_unknown' });
     p.send(receipt(1, c.id, { notDispatched: true, reason: 'prior_unknown' }, true));
   }
-  await p.error(/RUNTIME_RECONCILIATION_REQUIRED/);
-  assert(!p.frames.some(frame => frame.type === 'provider' && frame.round > 1));
+  await p.expect({ ...provider(2), repeatThreshold: 5 });
+  const inspect = call('independent-read', 'app_get_context');
+  p.send(result(2, batch(inspect)));
+  await p.expect(tool(2, inspect));
+  p.send(receipt(2, inspect.id, { verified: true }));
+  await p.expect(provider(3)); p.send(result(3, answer())); await p.success(3);
 });
 
 test('only the top-level native outcome flag classifies uncertainty; business output remains data', opts, async t => {

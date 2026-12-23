@@ -5,12 +5,8 @@ import { validateSvgToolArguments } from './chatSvgTool';
 import { proposeLayeredPsd } from './chatLayeredPsd';
 import { isGithubSkillTool, mayUseGithubSkillTool, validateGithubSkillTool } from '../skills/githubSkillTools';
 import { parsePrototype } from '../prototypes/prototypeSchema';
-import { assertGeometryCorrection } from '../../rhino/rhinoGeometryRecovery';
 import { assertRhinoScriptPreflight } from '../../rhino/rhinoRuntime';
-import { awaitingDraftAppend } from '../../rhino/rhinoOfficialClient';
 import { resolveRhinoInputs } from '../../rhino/rhinoOfficialInputs';
-import { inspectRhinoRepairScript } from '../../../../src-tauri/harness-host/features/rhino-native-repair-plan.mjs';
-import { assertSafePlanarRoute, SAFE_PROFILE_TOOL } from '../../rhino/rhinoSafeModeling';
 import { RhinoNativeArgumentError } from '../../rhino/rhinoArgumentRecovery';
 import { evaluateLegacyActionPermission } from '../../appAgent/commands/permissionGate';
 import type { LegacyAgentAction } from '../../appAgent/commands/commandTypes';
@@ -276,14 +272,7 @@ export const routeChatToolCall = async (input: {
   if (isRhinoNativeTool(name, input.context.conversationId)) {
     const native = getRhinoNativeTool(name, input.context.conversationId)!;
     const nativeArgs = resolveRhinoInputs(native, input.args);
-    assertSafePlanarRoute(name, nativeArgs, isRhinoNativeTool(SAFE_PROFILE_TOOL, input.context.conversationId), input.context.userText);
-    if (name === SAFE_PROFILE_TOOL) assertGeometryCorrection(input.args, input.context.recentMessages.flatMap(message => message.id === input.context.messageId ? message.toolCalls : []).filter(call => call.status !== 'running' && call.status !== 'pending'));
-    if (native.transport === 'official-mcp' && name === 'rhino_native_run_python'
-      && awaitingDraftAppend(input.context.conversationId, input.context.messageId)) {
-      // The append interpreter supplies rg and math and rejects import statements.
-      const invalid = inspectRhinoRepairScript(nativeArgs.script);
-      if (invalid) throw new RhinoNativeArgumentError(invalid);
-    } else assertRhinoScriptPreflight(name, nativeArgs);
+    assertRhinoScriptPreflight(name, nativeArgs);
     const validation = validateRhinoNativeArguments(native, nativeArgs);
     if (!validation.valid) throw new RhinoNativeArgumentError(validation.message);
     const permission = {
