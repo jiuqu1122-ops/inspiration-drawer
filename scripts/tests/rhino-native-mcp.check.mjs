@@ -1772,8 +1772,12 @@ test('post-inspection failure retains completed tool receipt and cannot replay i
   const result = await api.call({ operationId: 'make', target, name: 'make_surface' });
   assert.equal(result.outcome, 'unknown'); assert.equal(result.toolOutcome, 'completed'); assert.equal(result.inspectionFailed, true);
   assert.equal(result.result.content[0].text, 'Native surface created');
-  assert.equal((await api.call({ operationId: 'next', target, name: 'make_surface' })).outcome, 'rejected');
+  assert.equal(result.postIdentityVerified, true);
+  assert.equal(result.writeBlocked, false);
+  assert.deepEqual(await api.call({ operationId: 'make', target, name: 'make_surface' }), result);
   assert.equal((await calls()).filter(c => c.name === 'make_surface').length, 1);
+  const changed = await api.call({ operationId: 'next', target, name: 'run_python', args: { script: 'correct()' } });
+  assert.equal(changed.outcome, 'completed');
 });
 test('checkpoint unknown preserves the completed tool receipt and blocks later writes', async t => {
   const { api, target } = await draft(t, { dropCheckpoint: true, timeout: 150 });

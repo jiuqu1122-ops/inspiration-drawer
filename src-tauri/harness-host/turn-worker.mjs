@@ -514,12 +514,16 @@ class WalletAdapter extends LlmAdapter {
 
   async *providerRound(signal, contextSlots) {
     const { port, limits } = this;
-    check(!this.batchBlocked, 'RUNTIME_RECONCILIATION_REQUIRED: A tool outcome or native resource admission requires reconciliation before continuing');
+    // Drain the old batch before asking for a new decision. The native journal
+    // still protects the unresolved effect on subsequent admissions.
+    check(!this.blockedAdmissions.size || this.unknownOutcomes.size > 0, 'RUNTIME_RECONCILIATION_REQUIRED: Native resource admission requires reconciliation');
     const steered = this.steeringPending;
     const retrying = this.retryResume === true;
     this.retryResume = false;
     this.steeringPending = false;
     check(this.round === 0 || steered || retrying || (this.calls.length > 0 && this.committed === this.calls.length && this.activeByDsh.size === 0), 'Missing native tool receipts');
+    this.unknownOutcomes.clear();
+    this.blockedAdmissions.clear();
     const lastSummary = this.finishSummary;
     this.finishSummary = undefined;
     await this.flushSession?.();

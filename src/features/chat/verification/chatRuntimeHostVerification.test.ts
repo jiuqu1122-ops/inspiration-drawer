@@ -184,15 +184,14 @@ it.each([
   expect(gate.blockers[0].checks).toContainEqual(expect.objectContaining({ name: check, status: 'failed' }));
 });
 
-it('requires native 3dm parsing and the existing Rhino business acceptance for final, retaining draft policy', async () => {
+it('checks the exported 3dm without a separate design verdict', async () => {
   const dependencies = deps(); dependencies.artifact = async target => ({ reference: target.reference, observedRevision: 'file-sha', exists: true, readable: true,
-    readbackVerified: true, readbackRevision: 'file-sha', geometryValid: true });
-  dependencies.rhinoAcceptance = async () => false;
+    format: target.format, parsed: true, decodable: true, readbackVerified: true, readbackRevision: 'file-sha', geometryValid: true });
   const final = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
-  expect((await final.verifyForFinish([call('rhino_headless_export', { readback: { verified: true }, files: [{ path: 'C:/out.3dm', format: '3dm' }] })], undefined, signal())).canClaimCompleted).toBe(false);
+  expect((await final.verifyForFinish([call('rhino_headless_export', { readback: { verified: true }, files: [{ path: 'C:/out.3dm', format: '3dm' }] })], undefined, signal())).canClaimCompleted).toBe(true);
   const bound = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
   const gate = await bound.verifyForFinish([archiveReceipt], undefined, signal());
-  expect(gate.blockers[0].checks).toContainEqual(expect.objectContaining({ name: 'business_acceptance', status: 'failed' }));
+  expect(gate.canClaimCompleted).toBe(true);
   const draft = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
   expect((await draft.verifyForFinish([call('rhino_headless_export', { draft: true, readback: { verified: true }, files: [{ path: 'C:/out.3dm', format: '3dm' }] })], undefined, signal())).canClaimCompleted).toBe(true);
 });

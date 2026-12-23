@@ -18,7 +18,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../utils/canvasImageData';
 import { useEffect, useRef } from 'react';
 import { selectedChatImageReferences, selectionToChatAttachments } from '../chat/attachments/chatSelectionAttachments';
-import { isExplicitGhComponentsRequest, isRhinoExplicitRenderedCaptureRequest, keepsRhinoGeometryUnchanged, requestedRhinoMajor, requestsSavedRhinoFile, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation } from './rhinoRequestIntent';
+import { isRhinoExplicitRenderedCaptureRequest, keepsRhinoGeometryUnchanged, requestedRhinoMajor, requestsSavedRhinoFile, rhinoUserRequest, selectsOpenRhinoDocument, type RhinoContinuation } from './rhinoRequestIntent';
 import { resolveDirectVisualTool } from '../chat/tools/chatToolDefinitions';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../chat/context/chatVisualIntent';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatExecutionSource, type ChatMessage, type ChatToolExecutor, type PendingChatAttachment } from '../chat/model/chatTypes';
@@ -130,8 +130,6 @@ export function prepareCanvasRhinoTurn(conversationId: string, canvasId: string,
       return prepareBackgroundRhinoTurn(conversationId, canvasId, requestedMajor, userText, true, {legacyReadOnly:true});
     return Promise.reject(new Error(LEGACY_RHINO_READ_ONLY_NOTICE));
   }
-  if (isExplicitGhComponentsRequest(userText))
-    return Promise.reject(new Error('后台建模可交付 3DM 实体。要编辑 Grasshopper 原生组件，请在目标 Rhino 文档中发送此请求。'));
   return prepareOfficialRhinoTurn(conversationId, canvasId, userText, { mode: 'draft', requestedMajor, useExistingWorkspace: continuation?.useExistingWorkspace, ...(continuation?.restartFrom && { restartFrom: continuation.restartFrom }), ...(continuation?.inspectOnly && { inspectOnly: true }) }).then(target => {
     rememberPanelDraft(conversationId); return target;
   });
@@ -178,9 +176,6 @@ export function withRhinoTools(execute: ChatToolExecutor, canvasId: string): Cha
     if (binding) assertRhinoCanvas(binding, canvasId);
     if (isRhinoNativeTool(name, context.conversationId)) {
       if (!binding?.native) throw new Error('\u5f53\u524d Rhino \u6587\u6863\u6ca1\u6709\u552f\u4e00\u5339\u914d\u7684\u539f\u751f MCP \u8fde\u63a5\uff1b\u8bf7\u5148\u5728 Rhino \u6267\u884c MCPStart');
-      if (isExplicitGhComponentsRequest(context.userText) && /^rhino_native_run_(?:python|csharp|command)$/.test(name)) {
-        throw new Error('This turn explicitly requests native Grasshopper components; script/command substitutions are disabled. Inspect the GH graph and continue with native component tools.');
-      }
       assertRhinoScriptPreflight(name, args);
       const release = lockRhinoCanvas(`rhino-native:${context.conversationId}:${context.messageId}:${name}`);
       try {
@@ -725,7 +720,6 @@ export function useRhinoBridge(options: {
           // Independent drafts have their own working.3dm. Skip native discovery, active-document reads,
           // viewport capture and live write tools entirely; reuse the chat runtime's guarded export/release.
           if (command.kind === 'send' && (command.modelingTarget === 'draft' || command.modelingTarget === undefined && isPanelDraft(conversationId, live.canvasId))) {
-            if (isExplicitGhComponentsRequest(userRequest)) throw new Error('独立 3DM 草稿不能交付原生 GH 组件；请切换到当前文档。');
             const local = await saveRhinoLocalImages(command, args => invoke<string>('save_dropped_file', args));
             const images = [...local, ...(command.includeCanvasSelection ? selectedAttachments : [])];
             if (images.length > 6) throw new Error('本地和画布参考图合计最多 6 张。');

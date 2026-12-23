@@ -6,17 +6,8 @@ const method = /^(?:(?:Rhino\.)?(?:Geometry(?:\.Intersect)?|DocObjects(?:\.Table
 const inspectionLimit = 16;
 const python = 'rhino_native_run_python';
 
-const SCRIPT_GUIDANCE =
-  'For API lookup use {"inspectMethods":["Brep.CreateFromLoft","Intersection.CurveBrep","Mesh.SolidOrientation","Layer.Name"]}. This only reads signatures and never builds parts. '
-  + 'Use explicit import Rhino.Geometry as rg and qualified types such as rg.Brep in scripts. Never rely on import *. '
-  + 'Layer, ObjectAttributes and ObjectColorSource belong to Rhino.DocObjects. Set attributes before adding objects or update an existing ID with doc.Objects.ModifyAttributes(id, attrs, True). '
-  + 'For an open-ended loft through closed sections use closed=False, then check and cap planar ends. Check for null and validate each part in memory before adding it. '
-  + 'If a construction fails before adding any solids, adjust the failed dimensions or profile and check the new receipt. Preserve correct parts. If a reviewed main shape is wrong, validate its replacement in memory and replace the affected shape within the authorized scope.';
-
 export const OFFICIAL_SCRIPT_GUIDANCE =
-  'Use run_python with a single script string for RhinoCommon modeling or inspectMethods to check signatures. Choose the method for each part from the actual constraints. '
-  + 'Compare candidate geometry in memory before committing. For images, estimate the reference camera and project samples at multiple sections. Compare contour spans and gaps in the same frame, adjust the candidate, then check fresh Rhino views. Do not invent measurements when the camera or scale is unknown. '
-  + SCRIPT_GUIDANCE;
+  'Use script for Python source or inspectMethods for optional read-only RhinoCommon signature lookup.';
 
 // Extend only the model-facing schema. The live MCP catalog and target remain
 // untouched. All variants pass through the same permission and dispatch path.

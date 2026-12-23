@@ -177,7 +177,7 @@ describe('Chat 分层 PSD', () => {
     expect(commands()).not.toContain('submit_cloud_canvas_layer');
   });
 
-  it.each(['仅解释', '再次请求付费拆分'])('拆分成功但写入失败时显示实际扣费和原请求，不自动重做，诊断阶段%s', async mode => {
+  it.each(['仅解释', '再次请求付费拆分'])('拆分成功但写入失败时显示实际扣费和原请求，不自动重做，同一轮%s', async mode => {
     const diagnosis = '请先核对保存位置的可用空间。';
     h.model.mockResolvedValueOnce({ content: '', toolCalls: [proposal] })
       .mockResolvedValueOnce({ content: diagnosis, toolCalls: mode === '仅解释' ? [] : [{ ...proposal, id: 'paid-replay' }] });
@@ -197,12 +197,15 @@ describe('Chat 分层 PSD', () => {
     expect(getGeneratedFilesFromToolCall(assistant().toolCalls[0])).toEqual([]);
     expect(commands().filter(key => key === 'submit_cloud_canvas_layer')).toHaveLength(1);
     expect(count('chat_save_layered_psd')).toBe(1);
-    expect(h.model.mock.calls.map(([, round]) => round)).toEqual([1, 1]);
+    expect(h.model.mock.calls.map(([, round]) => round)).toEqual(mode === '仅解释' ? [1, 2] : [1, 2, 3]);
     const [original, diagnostic] = h.model.mock.calls.map(([request]) => request);
-    expect(diagnostic.requestId).not.toBe(original.requestId);
+    expect(count('desktop_dsh_turn')).toBe(1);
     expect(diagnostic.model).toBe(original.model);
-    expect(diagnostic.tools).toEqual([]);
-    const evidence = JSON.stringify(diagnostic.messages);
+    expect(diagnostic.tools.length).toBeGreaterThan(0);
+    const receipts = h.invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_dsh_tool_result').map(([, args]) => args);
+    expect(receipts[0].output).toMatchObject({ paidActionDispatched: true });
+    if (mode !== '仅解释') expect(receipts[1].output).toMatchObject({ dispatched: false, previousCallId: expect.any(String) });
+    const evidence = JSON.stringify([diagnostic.messages, receipts[0].output]);
     expect(evidence).toContain('磁盘空间不足');
     expect(evidence).toContain('实扣 40 积分');
     expect(evidence).toContain('导出分层 PSD');

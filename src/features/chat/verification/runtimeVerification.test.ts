@@ -81,15 +81,13 @@ describe('host-backed Runtime verification and finish gate', () => {
     expect((await passed.verify(target)).status).toBe('passed');
   });
 
-  it('keeps Rhino draft/readback distinct from final business acceptance at the current revision', async () => {
+  it('checks the actual 3DM revision independently of any design verdict', async () => {
     const target: RuntimeVerificationTarget = { id: 'rhino', kind: 'rhino', purpose: 'final', revision: 'geometry-r3', reference: '/output.3dm' };
-    const base = evidence(target, { readbackVerified: true, readbackRevision: 'geometry-r3', geometryValid: true, businessAccepted: true, acceptanceRevision: 'geometry-r2' });
+    const base = evidence(target, { readbackVerified: true, readbackRevision: 'geometry-r2', geometryValid: true });
     const session = new RuntimeVerificationSession(scope, { rhino: async () => base });
-    expect((await session.verify(target)).checks).toContainEqual({ name: 'acceptance_revision', status: 'failed', code: 'CHECK_FAILED' });
-    const draft = { ...target, purpose: 'draft' as const };
-    expect((await session.verify(draft)).status).toBe('passed');
+    expect((await session.verify(target)).checks).toContainEqual({ name: 'readback_revision', status: 'failed', code: 'CHECK_FAILED' });
     expect(session.assessFinish([target]).canClaimCompleted).toBe(false);
-    const accepted = new RuntimeVerificationSession(scope, { rhino: async () => ({ ...base, acceptanceRevision: 'geometry-r3' }) });
+    const accepted = new RuntimeVerificationSession(scope, { rhino: async () => ({ ...base, readbackRevision: 'geometry-r3' }) });
     expect((await accepted.verify(target)).status).toBe('passed');
   });
 

@@ -264,7 +264,7 @@ fn four_audited_reads_overlap_out_of_order_failure_is_retained_and_writes_are_ba
 }
 
 #[test]
-fn unknown_mutation_is_durable_skips_unissued_writes_and_never_calls_the_next_provider() {
+fn unknown_mutation_skips_unissued_writes_but_allows_a_fresh_inspection() {
     tauri::async_runtime::block_on(async {
         let temp = tempfile::tempdir().unwrap();
         let runtime = scope(temp.path());
@@ -281,11 +281,21 @@ fn unknown_mutation_is_durable_skips_unissued_writes_and_never_calls_the_next_pr
         let observed = calls.clone();
         let driver = drive(
             &mut turn,
-            initial(&["canvas_add_text"]),
+            initial(&["canvas_add_text", "read"]),
             worker_frames(output),
             &mut input,
             move |request| {
-                observed.fetch_add(1, Ordering::SeqCst);
+                let index = observed.fetch_add(1, Ordering::SeqCst);
+                if index == 1 {
+                    let tools: Vec<_> = request.messages.iter().filter(|m| m["role"] == "tool").collect();
+                    assert_eq!(tools.len(), 2);
+                    let actual: Value = serde_json::from_str(tools[0]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(actual["outcome"], "unknown");
+                    assert_eq!(actual["output"]["mark"], "uncertain");
+                    assert!(tools[1]["content"].as_str().unwrap().contains("prior_unknown"));
+                    return ready(Ok(receipt(&request.request_id, &[("inspect", "read")])));
+                }
+                if index == 2 { return ready(Ok(receipt(&request.request_id, &[]))); }
                 ready(Ok(receipt(
                     &request.request_id,
                     &[
@@ -319,12 +329,19 @@ fn unknown_mutation_is_durable_skips_unissued_writes_and_never_calls_the_next_pr
             let event = events.recv().await.unwrap();
             assert_eq!(event["type"], "tool_skipped");
             assert_eq!(event["reason"], "prior_unknown");
+            peer.model(2).await;
+            peer.send(json!({"type":"tool","round":2,"callId":"inspect","name":"read","arguments":"{}"})).await;
+            assert_eq!(grant(&mut events).await["callId"], "inspect");
+            registry.deliver(CONVERSATION, ID, ToolReply { round: 2, ..reply("inspect", false, false) }).unwrap();
+            peer.recv("tool_result").await;
+            peer.model(3).await;
+            peer.send(json!({"type":"done","round":3})).await;
         };
         let (outcome, ()) = timeout(Duration::from_secs(10), join(driver, worker))
             .await
             .unwrap();
-        assert!(outcome.unwrap_err().contains("尚未确认"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         let records = resources::inspect_quarantine(&root, &"a".repeat(64), CONVERSATION).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].owner.call_id, "uncertain");

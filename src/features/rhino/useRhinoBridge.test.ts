@@ -997,14 +997,18 @@ describe('GH bake write verification is not suppressed by Grasshopper imports',(
 
 
 describe('explicit GH component preference prevents silent script substitution',()=>{
- it('refuses a run_python call and leaves the graph untouched when the user explicitly requested components',async()=>{
+ it('keeps scripts available alongside a native components preference and reports document changes',async()=>{
   const nativeBinding={tools:[{name:'rhino_native_run_python',rawName:'run_python',description:'Python write',inputSchema:{type:'object'},readOnly:false,destructive:true,workflowPhase:'write'}]};
   mocks.discoverNative.mockResolvedValueOnce(nativeBinding as any);
   const {runtime}=setup({content:'you use GH components, not code'});await settle();
   registerRhinoNativeTools(runtime.activeConversationId,nativeBinding.tools as any);
+  const before={version:1,documentId:12,units:'Millimeters',tolerance:0.01,objectCount:0,objects:[],documentChanged:false,readOnly:true};
+  const after={...before,objectCount:1,objects:[{id:'mesh-baked',type:'Mesh',geometryType:'Rhino.Geometry.Mesh',valid:true,isValid:true,isMesh:true,isBrep:false,isClosed:false,isSolid:false,solidOrientation:'None',fingerprint:'crc-mesh'}]};let snapshots=0;
+  mocks.call.mockClear();mocks.call.mockImplementation(async(_binding,name)=>name==='rhino_native_snapshot_document_geometry'?[{type:'text',text:JSON.stringify({stdout:'INSPIRATION_DOCUMENT_GEOMETRY_V1:'+JSON.stringify(snapshots++?after:before),stderr:''})}]:[{type:'text',text:'{"stdout":"baked","stderr":""}'}]);
   const execute=vi.fn();
-  await expect(withRhinoTools(execute,'canvas-one')('rhino_native_run_python',{script:'doc.Objects.AddMesh(mesh)'},{executionSource:'rhino',conversationId:runtime.activeConversationId,messageId:'component-only',userText:'you use GH components, not code',recentMessages:[]})).rejects.toThrow('explicitly requests native Grasshopper components');
-  expect(mocks.call).not.toHaveBeenCalledWith(expect.anything(),'rhino_native_run_python',expect.anything());expect(execute).not.toHaveBeenCalled();
+  await expect(withRhinoTools(execute,'canvas-one')('rhino_native_run_python',{script:'doc.Objects.AddMesh(mesh)'},{executionSource:'rhino',conversationId:runtime.activeConversationId,messageId:'component-only',userText:'you use GH components, not code',recentMessages:[]})).resolves.toMatchObject({geometryVerification:{addedCount:1}});
+  expect(mocks.call).toHaveBeenCalledWith(expect.anything(),'rhino_native_run_python',{script:'doc.Objects.AddMesh(mesh)'});
+  expect(execute).not.toHaveBeenCalled();
  });
 });
 

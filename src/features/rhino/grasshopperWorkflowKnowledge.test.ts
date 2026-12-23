@@ -35,15 +35,15 @@ describe('grounded, general Grasshopper workflow rather than a pattern-specific 
   for (const query of ['Loft', 'Divide Curve', 'Move', 'Graph Mapper', 'Boundary Surfaces', 'Join Curves']) {
     const invalid = { query: [query] };
     prior.push(rejected('invalid-' + query, invalid));
-    expect(guard(prior, call('repeat-' + query, invalid)).allow).toBe(false);
+    expect(guard(prior, call('repeat-' + query, invalid)).allow).toBe(true);
     expect(guard(prior, call('repair-' + query, { query })).allow).toBe(true);
     prior.push(call('success-' + query, { query }, 'completed', { hits: [] }));
   }
  });
- it('allows changed arguments even after consecutive local rejections and blocks unchanged input after an unrelated read', () => {
+ it('leaves query validation to the tool even after other read errors', () => {
   const prior = [rejected('missing', {}), rejected('list', { query: ['Loft'] }), rejected('number', { query: 42 }),
     call('canvas', {}, 'completed', { components: [] }, canvas.name)];
-  expect(guard(prior, call('unchanged', { query: 42 })).allow).toBe(false);
+  expect(guard(prior, call('unchanged', { query: 42 })).allow).toBe(true);
   expect(guard(prior, call('corrected', { query: 'Loft' })).allow).toBe(true);
  });
  it('does not let a read correction replay a completed graph write', () => {

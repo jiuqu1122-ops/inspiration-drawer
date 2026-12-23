@@ -806,6 +806,29 @@ mod host {
         }
         Ok(reply)
     }
+    // A terminal tool receipt can outlive its failed geometry or file check.
+    // Only trust the private adapter envelope, never the script's result body.
+    fn settled_unverified_call(reply: &Value, target: &Value, id: &str) -> bool {
+        if reply["target"] != *target || reply["operationId"] != id
+            || reply["toolOutcome"] != "completed" || reply["cancelled"] == true
+            || reply["writeBlocked"] == true || reply["reusedCompletedReceipt"] == true
+        {
+            return false;
+        }
+        if reply["outcome"] == "unknown" {
+            return reply["postIdentityVerified"] == true && reply["inspectionFailed"] == true
+                && reply["writeBlocked"] == false && reply["checkpoint"].is_null()
+                && reply["error"]["code"] == "RHINO_MCP_INSPECTION_FAILED";
+        }
+        let saved = &reply["checkpoint"];
+        reply["outcome"] == "completed" && reply["inspectionFailed"] != true
+            && reply["afterSnapshot"]["documentId"] == target["documentId"]
+            && saved["target"] == *target && saved["outcome"] == "completed"
+            && saved["operationId"] == format!("{id}:checkpoint")
+            && saved["cancelled"] != true && saved["outcomeUnknown"] != true
+            && saved["writeBlocked"] != true && saved["inspectionFailed"] != true
+    }
+
     fn record_mutation_reply(
         store: &mut Store, scope: &mut Scope, id: &str, digest: &str, reply: &Value,
     ) -> Result<(), String> {
@@ -2555,6 +2578,15 @@ mod host {
                 Some(&mut target_lease),
             )
             .await?;
+            if repair_of.is_none() && reply["outcome"] == "unknown"
+                && settled_unverified_call(&reply, &target, &id)
+            {
+                scope.has_checkpoint = false;
+                scope.pending = None;
+                store.save(&scope, Some((&id, &digest, Some(&reply))))?;
+                target_lease.settle(&scope, &id)?;
+                return Ok(reply);
+            }
             if reply["outcome"] == "completed"
                 && (reply["writeBlocked"] == true || reply["inspectionFailed"] == true
                     || repair_of.is_some() && !verified_repair_reply(&reply, &id, &target, empty_retry))
@@ -2570,8 +2602,7 @@ mod host {
             if reply["outcome"] == "completed" && !geometry_read(name) && scope.mode == "draft"
                 && !checkpoint_not_required(&directory, &scope, name, &id, &reply)
             {
-                // The adapter checkpoints in the same operation. A missing proof
-                // remains blocked, even though the tool's own receipt is retained.
+                // An invalid copy must not become a verified checkpoint.
                 if let Err(problem) = check_checkpoint(&directory, &reply) {
                     if permission == HarnessPermission::Full
                         && inventory_recovery::retain_live(&directory, &mut scope, &mut store,
@@ -2580,8 +2611,13 @@ mod host {
                         return Ok(reply);
                     }
                     let error = checkpoint_message(problem);
-                    scope.pending =
-                        Some(json!({"operationId":id,"action":"checkpoint","name":name,"digest":digest,"reason":error}));
+                    let settled = repair_of.is_none() && settled_unverified_call(&reply, &target, &id);
+                    if settled {
+                        scope.has_checkpoint = false;
+                        scope.pending = None;
+                    } else {
+                        scope.pending = Some(json!({"operationId":id,"action":"checkpoint","name":name,"digest":digest,"reason":error}));
+                    }
                     let mut unconfirmed = reply.clone();
                     unconfirmed["adapterOutcome"] = json!("completed");
                     unconfirmed["outcome"] = json!("unknown");
@@ -2593,6 +2629,9 @@ mod host {
                     unconfirmed["error"] =
                         json!({"code":"RHINO_CHECKPOINT_UNCONFIRMED","message":error});
                     store.save(&scope, Some((&id, &digest, Some(&unconfirmed))))?;
+                    if settled {
+                        target_lease.settle(&scope, &id)?;
+                    }
                     return Ok(unconfirmed);
                 }
                 scope.has_checkpoint = true;
@@ -2712,6 +2751,31 @@ mod host {
         fn target() -> Value {
             json!({"transport":"official-mcp","slotId":"fixture-owl","pid":123,"port":9000,"documentId":42,"processToken":"638000000000000000","owned":true,"version":"9"})
         }
+        #[test]
+        fn settled_unverified_call_requires_a_terminal_tool_and_bound_document() {
+            let mut reply = empty_probe();
+            reply["checkpoint"] = json!({"outcome":"completed","operationId":"call-probe:checkpoint","target":target()});
+            let settled = |value: &Value| settled_unverified_call(value, &target(), "call-probe");
+            assert!(settled(&reply));
+            reply["checkpoint"]["outcome"] = json!("unknown");
+            assert!(!settled(&reply));
+            reply["checkpoint"] = Value::Null;
+            reply["outcome"] = json!("unknown");
+            reply["inspectionFailed"] = json!(true);
+            reply["writeBlocked"] = json!(false);
+            reply["error"] = json!({"code":"RHINO_MCP_INSPECTION_FAILED"});
+            reply["result"]["postIdentityVerified"] = json!(true);
+            assert!(!settled(&reply));
+            reply["postIdentityVerified"] = json!(true);
+            assert!(settled(&reply));
+            for (key, value) in [("target", json!({})), ("toolOutcome", json!("unknown")),
+                ("operationId", json!("wrong")), ("cancelled", json!(true)), ("writeBlocked", json!(true))] {
+                let mut changed = reply.clone();
+                changed[key] = value;
+                assert!(!settled(&changed));
+            }
+        }
+
         fn empty_probe() -> Value {
             let snapshot = json!({"documentId":42,"objectCount":0,"objects":[],"version":1,
                 "documentChanged":false,"readOnly":true,"units":"Millimeters","tolerance":0.001});

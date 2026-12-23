@@ -46,8 +46,6 @@ export type ChatRuntimeVerificationDependencies = {
   artifact: (candidate: Candidate, expectedRevision: string | undefined, signal: AbortSignal) => Promise<unknown>;
   canvas: (canvasId: string, signal: AbortSignal, nodeIds: readonly string[]) => Promise<unknown>;
   workflow: (workflowId: string, signal: AbortSignal) => Promise<unknown>;
-  /** Must include the existing business guard and a fresh scene revision check. */
-  rhinoAcceptance?: (signal: AbortSignal) => Promise<boolean>;
 };
 
 // The agent receives the real read/write/test receipts. Only product-specific
@@ -207,7 +205,7 @@ export function trustedProductExceptionUnknown(name: string, args: Record<string
 type VerificationHost = { executeTool: ChatToolExecutor; getActiveCanvasId?: () => string | undefined };
 export function nativeChatRuntimeVerification(input: { conversationId: string; canvasId?: string; runId: string;
   recentMessages: () => Parameters<ChatToolExecutor>[2]['recentMessages'];
-  rhinoAcceptance?: ChatRuntimeVerificationDependencies['rhinoAcceptance'] } &
+} &
   (VerificationHost | { hostRef: { readonly current: VerificationHost } })): ChatRuntimeVerificationDependencies {
   // Keep the admitted identity pinned, but use the latest host bindings after
   // each render. The pre-save executor closes over the old workflow catalog.
@@ -247,7 +245,6 @@ export function nativeChatRuntimeVerification(input: { conversationId: string; c
       }
       throw new Error('Workflow readback exceeds the verification bound');
     },
-    rhinoAcceptance: input.rhinoAcceptance,
   };
 }
 
@@ -282,7 +279,6 @@ export class ChatRuntimeHostVerification {
   }
 
   async assertCurrentScope() { await this.assertScope(); }
-  setRhinoAcceptance(probe: ChatRuntimeVerificationDependencies['rhinoAcceptance']) { this.deps.rhinoAcceptance = probe; }
 
   /** Pair a stored file with a single, byte-identical generated media source.
    * Only this run's independently pinned host digests are eligible. The normal
@@ -344,11 +340,6 @@ export class ChatRuntimeHostVerification {
       evidence = { reference: candidate.reference, observedRevision, workflowId: raw.workflowId, nodeIds, edgeIds, valid };
     } else {
       evidence = await this.deps.artifact(candidate, candidate.revision, signal);
-      if (candidate.kind === 'rhino' && candidate.purpose === 'final' && record(evidence)) {
-        const accepted = await this.deps.rhinoAcceptance?.(signal);
-        evidence = { ...evidence, ...(accepted !== undefined && { businessAccepted: accepted,
-          ...(accepted && typeof evidence.observedRevision === 'string' && { acceptanceRevision: evidence.observedRevision }) }) };
-      }
     }
     signal.throwIfAborted(); await this.assertScope();
     return evidence;
@@ -399,11 +390,6 @@ export class ChatRuntimeHostVerification {
   async record(calls: readonly ChatToolCall[], canvasId: string | undefined, signal: AbortSignal, failedConversions?: ReadonlyMap<string, string>) {
     for (const candidate of chatRuntimeDeliveryCandidates(calls, canvasId)) {
       if (this.seen.has(candidate.id)) continue;
-      // A bound modeling turn cannot sidestep scene acceptance via present.
-      if (candidate.kind === 'file' && candidate.format === '3dm' && candidate.fileId && this.deps.rhinoAcceptance) {
-        candidate.kind = 'rhino';
-        candidate.purpose = 'final';
-      }
       if (candidate.agentFile) {
         this.seen.add(candidate.id);
         this.agentFileId = candidate.id;
@@ -439,6 +425,8 @@ export class ChatRuntimeHostVerification {
   async verifyForFinish(calls: readonly ChatToolCall[], canvasId: string | undefined, signal: AbortSignal): Promise<Gate> {
     await this.record(calls, canvasId, signal);
     const unknown = calls.filter(call => {
+      // A Rhino call is an observation. Exported files are verified separately against their current revision.
+      if (call.toolName.startsWith('rhino_native_')) return false;
       if (call.status !== 'error' && call.status !== 'completed') return false;
       const args = parseChatToolResult(call.argumentsJson); const output = parseChatToolResult(call.resultJson);
       if (call.status === 'completed' && workflowDraftReceipt(call.toolName, args, output, canvasId) === 'incomplete') return true;
