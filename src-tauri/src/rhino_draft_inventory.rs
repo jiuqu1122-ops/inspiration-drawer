@@ -236,6 +236,21 @@ fn full_readback(target: &Value, snapshot: &Value, read: &Value) -> Option<()> {
         {
             return None;
         }
+        // Match savedModelMatches in the MCP adapter. Rhino has independently
+        // re-opened the final file and compared its geometry. Re-measuring
+        // extrema of a curved solid can still drift within document tolerance.
+        let epsilon = if read["publishedVerified"] == true
+            && snapshot["units"] == "Millimeters"
+            && kind == "Brep"
+            && item["closed"] == true
+            && obj["isSolid"] == true
+            && item["volume"].as_f64()? > 0.0
+            && obj["volume"].as_f64()? > 0.0
+        {
+            snapshot["tolerance"].as_f64()?.clamp(1e-6, 0.001)
+        } else {
+            1e-6
+        };
         for field in ["min", "max"] {
             let a = obj[field].as_array()?;
             let b = item[field].as_array()?;
@@ -243,7 +258,7 @@ fn full_readback(target: &Value, snapshot: &Value, read: &Value) -> Option<()> {
                 return None;
             }
             for (x, y) in a.iter().zip(b) {
-                if (x.as_f64()? - y.as_f64()?).abs() > 1e-6 {
+                if (x.as_f64()? - y.as_f64()?).abs() > epsilon {
                     return None;
                 }
             }
@@ -260,8 +275,174 @@ fn full_readback(target: &Value, snapshot: &Value, read: &Value) -> Option<()> {
     Some(())
 }
 
+#[test]
+fn published_solid_bounds_use_document_precision_only_for_the_reopened_file() {
+    let target = json!({"documentId":1});
+    let mut part = json!({"id":"solid","name":"surface","valid":true,"isSolid":true,
+        "fingerprint":"original","geometryType":"Rhino.Geometry.Brep","volume":321.0,
+        "min":[0,0,0],"max":[9,7,6]});
+    let mut snapshot = json!({"objects":[part],"readOnly":true,"documentChanged":false,
+        "documentId":1,"units":"Millimeters","objectCount":1,"tolerance":0.001,"version":1});
+    part["type"] = json!("Brep");
+    part["closed"] = json!(true);
+    part["max"][2] = json!(6.00012);
+    let mut read = json!({"verified":true,"publishedVerified":true,"units":"Millimeters","objects":[part],"objectCount":1});
+    assert!(full_readback(&target, &snapshot, &read).is_some());
+    snapshot["tolerance"] = json!(0.00001);
+    assert!(full_readback(&target, &snapshot, &read).is_none());
+    snapshot["tolerance"] = json!(0.1);
+    read["publishedVerified"] = json!(false);
+    assert!(full_readback(&target, &snapshot, &read).is_none());
+    read["publishedVerified"] = json!(true);
+    read["objects"][0]["max"][2] = json!(6.002);
+    assert!(full_readback(&target, &snapshot, &read).is_none());
+}
+
 fn file_view(file: &Value) -> Value {
     json!({"id": file["id"], "size": file["size"]})
+}
+
+// A completed native operation and a failed host file check are different
+// facts. Retain the live endpoint and snapshot, never publish the suspect
+// bytes or let an older checkpoint stand in for the current revision.
+fn live_snapshot<'a>(scope: &Scope, id: &str, reply: &'a Value) -> Option<&'a Value> {
+    let target = scope.target.as_ref()?;
+    let nested = id.starts_with("call-");
+    let cp = if nested { &reply["checkpoint"] } else { reply };
+    let snapshot = &reply["afterSnapshot"];
+    let source = &cp["sourceState"];
+    let objects = snapshot["objects"].as_array()?;
+    if scope.mode != "draft"
+        || scope.closed
+        || target["owned"] != true
+        || reply["operationId"] != id
+        || reply["sessionKey"] != scope.session_key
+        || (!nested && !id.starts_with("export-"))
+        || nested
+            && (reply["toolOutcome"] != "completed"
+                || cp["operationId"] != format!("{id}:checkpoint"))
+        || [reply, cp].iter().any(|r| {
+            r["outcome"] != "completed"
+                || r["target"] != *target
+                || r["mode"] != "draft"
+                || !r["error"].is_null()
+                || r["cancelled"] == true
+                || r["outcomeUnknown"] == true
+                || r["inspectionFailed"] == true
+                || r["writeBlocked"] == true
+                || r["checkpointFailed"] == true
+                || r["reusedCompletedReceipt"] == true
+                || r["resultOmitted"] == true
+        })
+        || cp["readback"] != reply["readback"]
+        || cp["readback"]["verified"] != true
+        || cp["readback"]["objectCount"] != objects.len()
+        || cp["readback"]["units"] != snapshot["units"]
+        || source["pid"] != target["pid"]
+        || source["processToken"] != target["processToken"]
+        || source["documentId"] != target["documentId"]
+        || source["pathPreserved"] != true
+        || source["pathBefore"] != ""
+        || source["pathAfter"] != ""
+        || source["modifiedPreserved"] != true
+        || source["modifiedBefore"] != true
+        || source["modifiedAfter"] != true
+        || snapshot["documentId"] != target["documentId"]
+        || snapshot["version"] != 1
+        || snapshot["readOnly"] != true
+        || snapshot["documentChanged"] != false
+        || snapshot["objectCount"] != objects.len()
+        || objects.is_empty()
+        || objects.len() > 5000
+        || objects.iter().any(|o| {
+            o["valid"] != true || !o["fingerprint"].as_str().is_some_and(|s| !s.is_empty())
+        })
+    {
+        return None;
+    }
+    Some(snapshot)
+}
+
+pub(super) fn retain_live(
+    directory: &Path,
+    scope: &mut Scope,
+    store: &mut Store,
+    lease: &mut TargetLease,
+    id: &str,
+    digest: &str,
+    reply: &mut Value,
+    error: &CheckpointError,
+) -> Result<bool, String> {
+    if !matches!(
+        error,
+        CheckpointError::SizeMismatch { .. } | CheckpointError::HashMismatch
+    ) || live_snapshot(scope, id, reply).is_none()
+        || matching_draft_origin(scope, store, lease).is_none()
+        || !scope
+            .pending
+            .as_ref()
+            .is_some_and(|p| p["operationId"] == id && p["digest"] == digest)
+    {
+        return Ok(false);
+    }
+    let (path, file) = checkpoint_file(directory, reply)?;
+    if !file["id"].as_str().is_some_and(sha256_id)
+        || !file["size"]
+            .as_u64()
+            .is_some_and(|v| (1..=MAX_MODEL_BYTES).contains(&v))
+    {
+        return Ok(false);
+    }
+    let _dirs = paths::lock_revision_parent(path.parent().ok_or(UNKNOWN)?, false)?;
+    let mut current = paths::open_result_file(&path)?;
+    let Ok(signature) = model_signature(&mut current) else {
+        return Ok(false);
+    };
+    // Preserve the conflicting representation before a later edit can
+    // replace working.3dm. This private copy is never a delivery.
+    let copy = path.with_file_name(format!("~c{:.20}.3dm", signature.1));
+    let Some(_backup) = pinned_copy(&copy, &signature, Some(&mut current)) else {
+        return Ok(false);
+    };
+    let warning = json!({"code":"RHINO_CHECKPOINT_FILE_UNVERIFIED","reportedBytes":file["size"],
+        "hostBytes":signature.0,"hostVerified":false});
+    reply["checkpointWarning"] = warning;
+    reply.as_object_mut().unwrap().remove("files");
+    if let Some(cp) = reply["checkpoint"].as_object_mut() {
+        cp.remove("files");
+        cp.insert("hostVerified".into(), json!(false));
+    }
+    scope.has_checkpoint = false;
+    scope.pending = None;
+    store.save(scope, Some((id, digest, Some(reply))))?;
+    lease.settle(scope, id)?;
+    Ok(true)
+}
+
+// Only rebind the living original. Never load an unverified file, adopt
+// another document or play back the model's script.
+pub(super) fn live_binding(scope: &Scope, store: &Store, lease: &TargetLease) -> Option<Value> {
+    if scope.has_checkpoint
+        || scope.pending.is_some()
+        || lease.store.load().ok()??.pending.is_some()
+    {
+        return None;
+    }
+    let (id, reply) = latest_draft_checkpoint(store)?;
+    if reply["checkpointWarning"]["hostVerified"] != false {
+        return None;
+    }
+    let spawn = matching_draft_origin(scope, store, lease)?;
+    let snapshot = live_snapshot(scope, &id, &reply)?;
+    Some(
+        json!({"action":"bindTarget","target":scope.target,"originSpawn":spawn["birthProof"],
+        "savedModelDraft":{"target":scope.target,"snapshot":snapshot,"documentModified":true,
+        "verifyOnly":true,"recoverMismatchedCheckpoint":true}}),
+    )
+}
+
+pub(super) fn live_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> bool {
+    binding_matches(scope, snapshot, bound).is_some()
 }
 
 fn binding_matches(scope: &Scope, snapshot: &Value, bound: &Value) -> Option<()> {
@@ -592,6 +773,15 @@ fn reconciles(expected: &Value, omitted: &[String], live: &Value) -> bool {
     state == *expected
 }
 
+fn native_completion(receipt: &Value) -> Option<Value> {
+    let mut original = receipt.clone();
+    original.as_object_mut()?.remove("error");
+    original.as_object_mut()?.remove("adapterOutcome");
+    original["outcome"] = json!("completed");
+    original["checkpoint"]["outcome"] = json!("completed");
+    Some(original)
+}
+
 impl Plan {
     pub(super) fn load(
         directory: &Path,
@@ -690,7 +880,15 @@ impl Plan {
             }
             original_completion(store, id, digest)?;
             let expected = receipt["afterSnapshot"].clone();
-            complete_inventory(target, &expected, cp)?;
+            if complete_inventory(target, &expected, cp).is_none() {
+                // Older clients put a completed script in quarantine when
+                // comparing the file failed. Only the live model may resume.
+                let original = native_completion(&receipt)?;
+                live_snapshot(scope, id, &original)?;
+                if cp["readback"]["publishedVerified"] != true {
+                    return None;
+                }
+            }
             let (files, recovery) = RecoveryFiles::size_mismatch(directory, pending, &receipt)?;
             return Some(Self {
                 id: id.into(),
@@ -740,6 +938,46 @@ impl Plan {
         matches!(self.recovery, Recovery::Size { .. })
     }
 
+    pub(super) fn resume_live_only(
+        &mut self,
+        directory: &Path,
+        scope: &mut Scope,
+        store: &mut Store,
+        lease: &mut TargetLease,
+        bound: &Value,
+    ) -> Result<bool, String> {
+        if !matches!(
+            self.recovery,
+            Recovery::Size {
+                same_hash: false,
+                ..
+            }
+        ) || self.receipt["readback"]["publishedVerified"] != true
+            || bound.get("publishedFile").is_some()
+            || bound.get("publishedReadback").is_some()
+            || !live_matches(scope, &self.expected, bound)
+        {
+            return Ok(false);
+        }
+        let mut original = native_completion(&self.receipt).ok_or(UNKNOWN)?;
+        let problem = check_checkpoint(directory, &original)
+            .err()
+            .ok_or(UNKNOWN)?;
+        if !retain_live(
+            directory,
+            scope,
+            store,
+            lease,
+            &self.id,
+            &self.digest,
+            &mut original,
+            &problem,
+        )? {
+            return Err(UNKNOWN.into());
+        }
+        Ok(true)
+    }
+
     pub(super) fn binding(&self, scope: &Scope) -> Value {
         let mut proof =
             json!({"target":scope.target,"documentModified":true,"snapshot":self.expected});
@@ -747,9 +985,17 @@ impl Plan {
             Recovery::Omitted(ids) => proof["legacyOmittedIds"] = json!(ids),
             Recovery::Size { same_hash, .. } => {
                 proof["recoverMismatchedCheckpoint"] = json!(true);
-                if *same_hash {
+                if *same_hash || self.receipt["readback"]["publishedVerified"] == true {
                     proof["verifyOnly"] = json!(true);
-                } else {
+                }
+                if !*same_hash
+                    && complete_inventory(
+                        &self.receipt["target"],
+                        &self.expected,
+                        &self.receipt["checkpoint"],
+                    )
+                    .is_some()
+                {
                     proof["verifyPublishedFile"] = file_view(&self.receipt["files"][0]);
                 }
             }
@@ -781,6 +1027,11 @@ impl Plan {
         } = &self.recovery
         {
             binding_matches(scope, &self.expected, bound)?;
+            complete_inventory(
+                &self.receipt["target"],
+                &self.expected,
+                &self.receipt["checkpoint"],
+            )?;
             if !*same_hash
                 && (bound.get("publishedFile").is_some()
                     || bound.get("publishedReadback").is_some())

@@ -514,6 +514,73 @@ describe('desktop semantic admission on a fresh Rhino conversation', () => {
     expect(last().status, last().content).toBe('completed');
   });
 
+  it('can resume an older interrupted save in the same workspace after the user explains the file issue', async () => {
+    const { runtime, requests } = setupDesktop();
+    const transport = h.invoke.getMockImplementation()!;
+    h.invoke.mockImplementation(async (cmd, args) => {
+      const result = await transport(cmd, args);
+      if (cmd !== 'desktop_rhino_official_mcp') return result;
+      const { request } = args;
+      if (request.action === 'prepare' && request.useExistingWorkspace) return {
+        ...result, hasExistingRevision: true, context: { identity: { documentId: 12, objectCount: 1 } },
+      };
+      if (request.name !== 'run_python') return result;
+      if (requests.filter(r => r.name === 'run_python').length === 1) return {
+        ...result, outcome: 'unknown', error: { code: 'RHINO_CHECKPOINT_UNCONFIRMED',
+          message: 'Rhino 草稿大小不一致，回执为 910 字节，磁盘文件为 1783 字节。' },
+      };
+      const previous = result.afterSnapshot;
+      return { ...result, beforeSnapshot: previous,
+        afterSnapshot: { ...previous, objects: [{ ...previous.objects[0], fingerprint: 'updated' }] } };
+    });
+    intentReplies.push('draft', 'review', 'resume');
+    h.replies.push(call('original', { script: 'doc.Objects.AddBrep(body)' }, 'rhino_native_run_python'),
+      { content: '草稿待核对。', toolCalls: [] });
+    await runtime.sendMessage('在犀牛独立草稿建一个曲面模型。');
+    const workspace = native()[0].workspaceId;
+    expect(last().status).toBe('error');
+    h.replies.push(call('refine', { script: 'doc.Objects.Replace(part, revised)' }, 'rhino_native_run_python'),
+      { content: '已更新。', toolCalls: [] });
+    await runtime.sendMessage('文件大小不同是公司的加密导致的，接着做就行。');
+    expect(requests.filter(r => r.action === 'prepare').map(r => r.useExistingWorkspace)).toEqual([false, true]);
+    expect(native().every(a => a.workspaceId === workspace)).toBe(true);
+    expect(requests.filter(r => r.name === 'run_python').map(r => r.args)).toEqual([
+      { script: 'doc.Objects.AddBrep(body)' }, { script: 'doc.Objects.Replace(part, revised)' }]);
+    expect(last().status, last().content).toBe('completed');
+  });
+
+  it.each([true, false])('returns file verification warnings to the model, allows the next edit and independently checks export (%s)', async verified => {
+    const { runtime, requests } = setupDesktop();
+    const transport = h.invoke.getMockImplementation()!;
+    h.invoke.mockImplementation(async (cmd, args) => {
+      const result = await transport(cmd, args);
+      if (cmd !== 'desktop_rhino_official_mcp') return result;
+      if (args.request.name === 'run_python') {
+        const edit = requests.filter(r => r.name === 'run_python').length === 2;
+        const previous = result.afterSnapshot;
+        const after = edit ? { ...previous, objects: [{ ...previous.objects[0], fingerprint: 'refined' }] } : previous;
+        return { ...result, beforeSnapshot: edit ? previous : result.beforeSnapshot, afterSnapshot: after,
+          checkpoint: { ...result.checkpoint, hostVerified: false },
+          checkpointWarning: { code: 'RHINO_CHECKPOINT_FILE_UNVERIFIED', hostVerified: false, reportedBytes: 901, hostBytes: 2800 } };
+      }
+      if (args.request.action === 'exportModel' && !verified) throw Error('未核实交付副本');
+      return result;
+    });
+    intentReplies.push('draft');
+    h.replies.push(call('build', { script: 'doc.Objects.AddBrep(body)' }, 'rhino_native_run_python'),
+      call('adapt', { script: 'doc.Objects.Replace(part, revised)' }, 'rhino_native_run_python'),
+      { content: '已经修改。', toolCalls: [] });
+    await runtime.sendMessage('在犀牛独立草稿做一个曲面模型，交付 3dm。');
+    expect(JSON.parse(h.requests[1].messages.at(-1).content)).toMatchObject({
+      checkpointWarning: { hostVerified: false, reportedBytes: 901, hostBytes: 2800, message: expect.stringContaining('继续任务') },
+      geometryVerification: { addedCount: 1 } });
+    expect(requests.filter(r => r.name === 'run_python').map(r => r.args)).toEqual([
+      { script: 'doc.Objects.AddBrep(body)' }, { script: 'doc.Objects.Replace(part, revised)' }]);
+    expect(requests.filter(r => r.action === 'exportModel')).toHaveLength(1);
+    expect(last().status, last().content).toBe(verified ? 'completed' : 'error');
+    expect(deliveredFiles(last().toolCalls)).toHaveLength(verified ? 1 : 0);
+  });
+
   it.each(['reply', 'finish_task', 'file request', 'no exporter', 'export failed', 'also STL', 'named output'] as const)(
     'waits for the native 3DM export after a verified Rhino build (%s)', async scenario => {
       const { runtime, requests } = setupDesktop();

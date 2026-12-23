@@ -2122,6 +2122,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               ...(error instanceof RhinoDocumentGeometryWriteError ? { geometryVerification: error.geometryVerification } : {}),
               ...(officialFailure && 'partialWriteEvidence' in officialFailure ? { partialWriteEvidence: officialFailure.partialWriteEvidence } : {}),
               ...(officialFailure && 'terminalScriptFailure' in officialFailure ? { terminalScriptFailure: officialFailure.terminalScriptFailure } : {}),
+              ...(officialFailure && 'checkpointWarning' in officialFailure ? { checkpointWarning: officialFailure.checkpointWarning } : {}),
               ...(officialFailure && 'draftBoundsCheck' in officialFailure ? { draftBoundsCheck: officialFailure.draftBoundsCheck } : {}),
               ...(officialFailure && 'officialTargetMismatch' in officialFailure ? { officialTargetMismatch: officialFailure.officialTargetMismatch } : {}),
             });
@@ -4966,6 +4967,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const retried = replacement && history.find(m => m.id === replacement.id);
         startup = recentRhinoStartup(prior, id) ?? (retried ? failedRhinoLaunch(retried) : undefined);
         const context: DesktopContext = { binding, selectedRhinoSkill: !!manualRhino, attachments: previewAttachments.map(a => a.type) };
+        if (binding === 'draft' && pendingRhinoWrite(prior, id)) context.priorWriteIssue = true;
         // A pending launch has a workspace ID but no document. Query only
         // the original read-only journal, including failures saved by 10.1.22.
         const pending = binding === 'draft' ? await inspectOfficialRhinoStartup(id, canvas,
@@ -5028,6 +5030,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const checked = await decide('rhino-target');
           desktopRoute = ['cad', 'public-page', 'blender', 'forma'].includes(checked) ? 'clarify'
             : checked === 'general' && rhinoReference ? 'rhino-discussion' : checked;
+        } else if (!startup && context.priorWriteIssue && (desktopRoute === 'review' || desktopRoute === 'general')) {
+          // A mixed explanation and continuation may be mistaken for a status
+          // question. Reconsider the bound document only, never open a new one.
+          const checked = await decide('rhino-target');
+          if (['resume', 'edit', 'inspect', 'review', 'save'].includes(checked)) desktopRoute = checked;
+          else studioView = undefined;
         }
         if (context.startupFailure) {
           if (previous && pending?.directAccount && (desktopRoute === 'edit' || desktopRoute === 'resume')
@@ -5418,7 +5426,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             type: 'context', title: facts ? '核对 Rhino 操作记录' : '没有可核实的 Rhino 文档记录',
             status: facts ? 'completed' : 'error',
           });
-          conversationFacts = facts ? '以下为宿主核实的 Rhino 状态。区分已有几何和文件保存状态，勿推断未经核实的结论。\n' + facts
+          conversationFacts = facts ? '以下为宿主核实的 Rhino 状态。区分已有几何和文件保存状态。这是仅查询状态的回合，不能从本轮的工具列表推断建模工具不可用或连接已断开。无需切换前台。\n' + facts
             : '宿主没有可核实的 Rhino 文档状态。未切换文档、未重跑建模。结合用户问题与此前实际结果回答，不能把缺少记录解释为模型为空。';
         }
       }

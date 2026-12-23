@@ -14,6 +14,7 @@ export type DesktopRoute = typeof desktopRoutes[number];
 export type DesktopContext = {
   binding: 'draft' | 'live' | 'none';
   startupFailure?: RhinoStartupCode;
+  priorWriteIssue?: boolean;
   directModel?: boolean;
   hasModelFile?: boolean;
   selectedRhinoSkill: boolean;
@@ -42,7 +43,8 @@ const nativeTargetCriteria = [
   '用户重述清楚的建模目标、补充要求或明确要求重试时，即使上次连接失败也能判断其建模意图。若有 startupFailure 且承接上次任务选 resume。未提供尺寸、未选工作区、过去失败或没有现成文档均不单独构成需要澄清的理由。',
   '用户希望用 Rhino 建出新的实体、装配、模型或可编辑 3DM 时，默认选 draft。即使只指定软件和成品、没有指定任何文档，或该软件已经运行，仍选 draft。不能交给 general 或 cad 去尝试桌面操作或编写代用脚本。',
   '用户明确要操作已打开且尚未绑定的文档才选 live。已有绑定且需求承接原模型时沿用原件，即使还未命名。另起独立模型才选 draft。继续未完成建模选 resume，变更原有几何选 edit。',
-  '关心结果是否存在、保存进度、对象数量或前次执行异常选 review。深入读取原文档、分析尺寸或查看几何选 inspect。只交付已有版本的 3DM 副本选 save，明确接受当前状态作为最终文件才选 accept。要改完再交付仍选 edit。',
+  '仅询问结果是否存在、保存进度、对象数量或前次执行异常选 review。深入读取原文档、分析尺寸或查看几何选 inspect。只交付已有版本的 3DM 副本选 save，明确接受当前状态作为最终文件才选 accept。要改完再交付仍选 edit。',
+  'context.priorWriteIssue 表示之前已绑定的 Rhino 文档有操作或保存异常。按当前意图判断，说明原因同时要求继续做选 resume，不能把历史错误当作用户要求停止。仅追问连接状态或错误原因选 review，无关请求选 general。',
   '请根据用户希望看到的内容判断 Rhino 演示类型。看形成过程、零件依次出现或装配次序用 replay。让已有模型或部件连续运动、平移、旋转、开合或多组联动用 animate，可同时转动和移动。永久改变零件位置选 edit。明确要求录像时对应 record-steps、record-motion。这四项都默认将原模型视口录制成聊天中能直接播放的视频，用户无需指定文件格式。不要用通用视频工具。',
   '结合模型结构、前文和纠正理解省略的请求。礼貌问句可能是操作请求。对可开合的产品，用户希望看它动起来时优先演示机构动作；明确要建模过程时展示分步装配。仅在明确要求只现场演示或禁止录像时才选 viewport-steps（分步）或 viewport-motion（运动）。',
   'Rhino 交付的展示方式也由你决定。需要体现外观、配色、材质和成品质感的产品设计，主动在动作后加 +product。拆解结构、零件分层或装配关系是重点时加 +exploded。两种展示均由软件调用本机 Blender Cycles 渲染实际交付文件，不修改原件。无需用户点名渲染器。只做几何检查、要求仅用 Rhino、只需文件或不需要效果图时不加后缀。',

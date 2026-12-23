@@ -823,6 +823,11 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     }
     repair.verifiedCount = after.objectCount;
   }
+  const fileWarning = data(reply.checkpointWarning);
+  const checkpointWarning = fileWarning.code === 'RHINO_CHECKPOINT_FILE_UNVERIFIED' && fileWarning.hostVerified === false
+    ? { code: fileWarning.code, hostVerified: false, reportedBytes: fileWarning.reportedBytes, hostBytes: fileWarning.hostBytes,
+        message: '原文档仍可操作。3DM 副本的磁盘数据与 Rhino 回执不一致，文件尚未核验。请根据实际对象和脚本结果继续任务，保留已有工作，不要重放脚本或宣称文件已交付。' }
+    : undefined;
   if (failure) {
     if (failure.startsWith('RHINO_NATIVE_OUTCOME_UNCONFIRMED:')) session.unknown = true;
     const isolated = (name === 'rhino_native_run_python' || csharp) && !session.unknown
@@ -895,6 +900,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     // Diagnostic numbers alone never authorize a write. Keep them separate
     // from the proof, including when the file disagrees with the live draft.
     if (boundsCheck) Object.assign(failureError, { draftBoundsCheck: boundsCheck });
+    if (checkpointWarning) Object.assign(failureError, { checkpointWarning });
     // The native operation has ended even when its effect cannot be proved.
     // Bind this fact to the call, independently of the script's error text.
     // Never promote it to geometryVerification or an append-only permit.
@@ -984,6 +990,7 @@ export async function executeOfficialRhinoTool(conversationId: string, canvasId:
     rememberInspection(session, tool.rawName, observation.content);
   }
   return { ...observation, officialMcp: true, officialTarget: session.target, operationId: reply.operationId,
+    ...(checkpointWarning && { checkpointWarning }),
     ...(tool.rawName === 'get_context' && result.modelSettings ? { modelSettings: result.modelSettings } : {}),
     ...(session.unknown && { inspectionOnly: inspectionOnly(session) }),
     ...(simplified && { viewportRetry: { reason: 'camera_arguments', usedDefaultFraming: true } }),
