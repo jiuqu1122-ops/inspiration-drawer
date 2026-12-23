@@ -34,11 +34,12 @@ try {
   $verify = Join-Path $PSScriptRoot 'build-harness-media-runtime.mjs'
   $check = @'
 import { pathToFileURL } from 'node:url';
-const { verifyHarnessMediaRuntime } = await import(pathToFileURL(process.argv[1]));
-await verifyHarnessMediaRuntime(process.argv[2]);
+// The imported module runs its build CLI if argv[1] is the module path.
+const { verifyHarnessMediaRuntime } = await import(pathToFileURL(process.argv[2]));
+await verifyHarnessMediaRuntime(process.argv[1]);
 '@
   if (!(Test-Path -LiteralPath $MediaOutput)) {
-    & node --input-type=module -e $check $verify $extracted
+    & node --input-type=module -e $check $extracted $verify
     if ($LASTEXITCODE -eq 0) {
       $target = [IO.Path]::GetFullPath($MediaOutput)
       $parent = [IO.Path]::GetDirectoryName($target)
