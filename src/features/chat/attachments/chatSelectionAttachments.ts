@@ -3,8 +3,7 @@ import type { PendingChatAttachment } from '../model/chatTypes';
 
 export const selectedChatImageReferences = (items: AgentCanvasSelectionItem[]) => items
   .flatMap(item => item.references || [])
-  .filter(reference => reference.mediaType === 'image' && Boolean(reference.path || reference.source))
-  .slice(0, 6);
+  .filter(reference => reference.mediaType === 'image' && Boolean(reference.path || reference.source));
 
 export const selectionToChatAttachments = (items: AgentCanvasSelectionItem[]): PendingChatAttachment[] => selectedChatImageReferences(items)
   .map(reference => ({

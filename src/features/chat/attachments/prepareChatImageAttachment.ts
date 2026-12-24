@@ -3,10 +3,8 @@ import { blobToDataUrl } from '../../../utils/canvasImageData';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { chatLocalAssetUrl } from './chatLocalAssetUrl';
 
-export async function prepareChatImageAttachment(attachment: PendingChatAttachment) {
-  if (attachment.type !== 'image') return attachment;
-  const source = attachment.path.trim();
-  if (!source || !/^(?:https?:|data:|blob:|asset:)/i.test(source)) return attachment;
+async function localImagePath(source: string) {
+  if (!/^(?:https?:|data:|blob:|asset:)/i.test(source)) return source;
   let localPath = '';
   const asset = chatLocalAssetUrl(source);
   if (!asset && /^https?:\/\//i.test(source)) {
@@ -32,5 +30,33 @@ export async function prepareChatImageAttachment(attachment: PendingChatAttachme
       dataUrl,
     });
   }
-  return { ...attachment, path: localPath, thumbnailPath: localPath };
+  return localPath;
+}
+
+export async function prepareChatImageAttachment(attachment: PendingChatAttachment) {
+  if (attachment.type !== 'image') return attachment;
+  let metadata: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(attachment.metadataJson || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) metadata = parsed;
+  } catch { /* Older canvas items may have no structured metadata. */ }
+  const prepare = async (source: string) => {
+    const path = await localImagePath(source);
+    const { fileVersion } = await invoke<{ fileVersion: { totalBytes: number } }>(
+      'chat_file_attachment_metadata', { path, imageSource: true },
+    );
+    if (!Number.isSafeInteger(fileVersion?.totalBytes) || fileVersion.totalBytes < 0) {
+      throw new Error('无法读取原图大小，请重新添加图片。');
+    }
+    return { ...attachment, path, ...(path !== attachment.path && { thumbnailPath: path }),
+      metadataJson: JSON.stringify({ ...metadata, fileVersion }) };
+  };
+  const source = attachment.path.trim();
+  try {
+    return await prepare(source);
+  } catch (error) {
+    const fallback = typeof metadata.canvasImageSource === 'string' && metadata.canvasImageSource.trim();
+    if (!fallback || fallback === source) throw error;
+    return prepare(fallback);
+  }
 }

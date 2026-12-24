@@ -1419,6 +1419,37 @@
   background: var(--chat-soft);
 }
 
+.chat-markdown__svg-modes {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ui-radius-control);
+  background: var(--chat-soft);
+}
+
+.chat-markdown__svg-modes button[aria-pressed="true"] {
+  color: var(--chat-text);
+  background: var(--chat-sidebar);
+  box-shadow: 0 1px 2px var(--chat-border);
+}
+
+.chat-markdown__svg {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  background: white;
+  cursor: zoom-in;
+}
+
+.chat-markdown__svg img {
+  display: block;
+  width: 100%;
+  max-height: min(420px, 55vh);
+  object-fit: contain;
+}
+
 .chat-markdown__code-block pre {
   max-width: 100%;
   overflow: auto;

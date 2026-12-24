@@ -1,7 +1,9 @@
-import { MAX_CHAT_LOCAL_FILE_BYTES } from './chatLocalFileAttachments';
 import { describe, expect, it, vi } from 'vitest';
 import {
   assertChatLocalFileSize,
+  checkChatImages,
+  prepareMessageAttachments,
+  MAX_CHAT_IMAGE_BYTES,
   chatLocalAttachmentName,
   createDroppedChatAttachment,
   createPendingChatAttachments,
@@ -17,14 +19,51 @@ import {
 import type { PendingChatAttachment } from '../model/chatTypes';
 
 describe('chat local file attachments', () => {
-  it('keeps dropped Markdown and ordinary JSON as files and accepts exactly 30 MiB', () => {
+  it('keeps dropped Markdown and ordinary JSON as files without a byte quota', () => {
     const markdown = createDroppedChatAttachment(new File(['# 设计 brief'], '设计.md', { type: 'text/markdown' }));
     expect(markdown.type).toBe('file');
     expect(markdown.droppedFile).toBeInstanceOf(File);
     expect(chatLocalAttachmentName(markdown)).toBe('设计.md');
     expect(getChatAttachmentType('/tmp/data.json')).toBe('file');
-    expect(() => assertChatLocalFileSize(MAX_CHAT_LOCAL_FILE_BYTES, '设计.md')).not.toThrow();
-    expect(() => assertChatLocalFileSize(MAX_CHAT_LOCAL_FILE_BYTES + 1, '设计.md')).toThrow('30 MB');
+    expect(() => assertChatLocalFileSize(5 * 1024 ** 3, '设计.md')).not.toThrow();
+  });
+  it('counts only images and rejects the whole message at 21 instead of dropping attachments', async () => {
+    const files = createPendingChatAttachments(Array.from({ length: 25 }, (_, i) => '/tmp/' + i + '.txt'));
+    const images = createPendingChatAttachments(Array.from({ length: 21 }, (_, i) => '/tmp/' + i + '.png'));
+    const prepare = vi.fn(async (item: PendingChatAttachment) => item);
+    expect(files).toHaveLength(25);
+    expect(images).toHaveLength(21);
+    await expect(prepareMessageAttachments([...files, ...images], prepare)).rejects.toThrow('20 张');
+    expect(prepare).not.toHaveBeenCalled();
+    await expect(prepareMessageAttachments([...files, ...images.slice(1)], prepare)).resolves.toHaveLength(45);
+  });
+  it('checks exact single and combined source bytes including images identified during preparation', async () => {
+    const max = 50 * 1024 ** 2;
+    expect(MAX_CHAT_IMAGE_BYTES).toBe(max);
+    expect(() => assertChatLocalFileSize(max, 'photo.JPG')).not.toThrow();
+    expect(() => assertChatLocalFileSize(max + 1, 'photo.JPG')).toThrow('50 MiB');
+    const image = (size: number): PendingChatAttachment => ({
+      id: 'image', path: '/tmp/file.png', type: 'image', metadataJson: JSON.stringify({ fileVersion: { totalBytes: size } }),
+    });
+    const images = Array.from({ length: 4 }, () => image(max));
+    expect(() => checkChatImages(images)).not.toThrow();
+    expect(() => checkChatImages([image(max + 1)])).toThrow('50 MiB');
+    const mixed = [...images, { ...image(1), type: 'file' }];
+    expect(() => checkChatImages(mixed)).not.toThrow();
+    await expect(prepareMessageAttachments(mixed, async item => ({ ...item, type: 'image' }))).rejects.toThrow('200 MiB');
+  });
+  it('prepares every item in order with at most two in flight and propagates errors', async () => {
+    const items = createPendingChatAttachments(Array.from({ length: 9 }, (_, i) => '/tmp/' + i + '.bin'));
+    let active = 0, peak = 0;
+    const result = await prepareMessageAttachments(items, async item => {
+      peak = Math.max(++active, peak);
+      await Promise.resolve();
+      active--;
+      return item;
+    });
+    expect(peak).toBe(2);
+    expect(result).toEqual(items);
+    await expect(prepareMessageAttachments(items, async () => { throw new Error('read failed'); })).rejects.toThrow('read failed');
   });
   it('supports common image, workflow, text, office and PDF extensions', () => {
     const generic = createPendingChatAttachments(['/tmp/plugin.tgz', '/tmp/README', '/tmp/project.custom'], [], 8);

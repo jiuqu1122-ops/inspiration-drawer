@@ -115,6 +115,40 @@ test('Edge renders local Markdown images only from a completed assistant reply a
   const image = local.locator('img');
   const expected = [];
 
+  await t.test('SVG code and preview switch independently, zoom and copy the original source', async () => {
+    const svg = '<svg viewBox="0 0 100 40"><rect width="100" height="40" fill="#2874d2"/></svg>';
+    const fence = '~~~svg\n' + svg + '\n~~~';
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { async writeText(text) { globalThis.copied = text; } },
+    }));
+    await render('svg', fence + '\n\n' + fence);
+    const blocks = page.locator('.chat-markdown__code-block');
+    const first = blocks.first();
+    const preview = first.getByRole('button', { name: '预览', exact: true });
+    const code = first.getByRole('button', { name: '代码', exact: true });
+    await preview.waitFor();
+    assert.equal(await blocks.count(), 2);
+    assert.equal(await preview.getAttribute('aria-pressed'), 'true');
+    await first.locator('img').evaluate(img => img.decode());
+    await first.getByRole('button', { name: '复制代码' }).click();
+    assert.equal(await page.evaluate(() => globalThis.copied), svg);
+    await code.click();
+    await first.locator('pre').waitFor();
+    assert.equal((await first.locator('pre').textContent()).trim(), svg);
+    assert.equal(await code.getAttribute('aria-pressed'), 'true');
+    assert.equal(await blocks.nth(1).locator('img').count(), 1);
+    await preview.click();
+    await first.getByRole('button', { name: '放大预览 SVG' }).click();
+    const dialog = page.getByRole('dialog', { name: 'SVG 矢量图预览' });
+    await dialog.locator('img').waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    await render('broken-svg', '~~~svg\n<svg><path></svg>\n~~~');
+    await first.locator('pre').waitFor();
+    assert.equal(await first.locator('img').count(), 0);
+    assert.deepEqual(await calls(), []);
+  });
+
   await t.test('streaming, failed, user, document, external and invalid paths never invoke the reader', async () => {
     for (const [role, status] of [['assistant', 'error'], ['user', 'completed'], ['document', 'completed'], ['assistant', 'streaming']]) {
       const id = role + status;

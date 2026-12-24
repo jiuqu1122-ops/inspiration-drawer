@@ -118,7 +118,8 @@ test('the official catalog exposes only admitted tools and official file-referen
   const files = images.tools.find(tool => tool.name === 'present').parameters.properties.files;
   assert.equal(files.type, 'array');
   assert.equal(files.maxItems, 8);
-  assert.match(files.description, /512 MiB total.*128 MiB.*zip/);
+  assert.match(files.description, /up to 8 deliverables per call/);
+  assert.doesNotMatch(files.description, /MiB/);
   assert.doesNotMatch(files.description, /at most 4/);
   assert.equal(images.tools.find(tool => tool.name === 'document_render').parameters.properties.pages.maxItems, 20);
 });
@@ -329,7 +330,7 @@ test('official present rejects empty model, media and container files while pres
   assert.deepEqual(result.files.map(file => [file.name, file.bytes]), files.map(file => [file.path, 0]));
 });
 
-test('official present rejects wholly unavailable batches and cancellation but keeps safe files beside oversized inputs', options, async t => {
+test('official present rejects unavailable batches and cancellation but keeps large valid inputs', options, async t => {
   const { root, execute, context, directory, conversationKey } = await setup(t);
   const empty = { path: 'empty.mov' }, missing = { path: 'missing.zip' }, valid = { path: 'notes.txt' };
   await writeFile(join(root, empty.path), '');
@@ -343,14 +344,13 @@ test('official present rejects wholly unavailable batches and cancellation but k
   await assert.rejects(execute('present', { files: [missing, valid] }, {}, { ...context, signal: controller.signal }), /cancelled batch/);
   const large = await open(join(root, 'too-large.bin'), 'wx');
   try { await large.truncate(128 * 1024 * 1024 + 1); } finally { await large.close(); }
-  await assert.rejects(present([{ path: 'too-large.bin' }]), /容量.*128 MiB.*分包/);
   assert.deepEqual(await readdir(join(directory, conversationKey)), []);
   const partial = await present([empty, valid, { path: 'too-large.bin' }, missing]);
-  assert.deepEqual(partial.unavailableInputs, [empty.path, 'too-large.bin', missing.path]);
+  assert.deepEqual(partial.unavailableInputs, [empty.path, missing.path]);
   assert.match(partial.unavailableReasons[0], /文件为空/);
-  assert.match(partial.unavailableReasons[1], /128 MiB.*分包/);
-  assert.match(partial.unavailableReasons[2], /requires a regular file/);
-  assert.deepEqual(partial.files.map(file => file.name), [valid.path]);
+  assert.match(partial.unavailableReasons[1], /requires a regular file/);
+  assert.deepEqual(partial.files.map(file => file.name), [valid.path, 'too-large.bin']);
+  assert.equal((await stat(partial.files[1].path)).size, 128 * 1024 * 1024 + 1);
 });
 
 test('a later conversion reads the delivered presentation even after the working copy changes', options, async t => {
@@ -513,13 +513,13 @@ test('streams a 357 MiB ZIP without expanding it, preserves the digest and keeps
   assert.deepEqual(duplicate.files.map(item => item.path), [file.path, file.path]);
   const office = await open(join(root, 'large.docx'), 'wx');
   try { await office.writeFile('PK\x03\x04'); await office.truncate(size); } finally { await office.close(); }
-  await assert.rejects(execute('present', { files: [{ path: 'large.docx' }] }), /容量.*128 MiB/);
-  const tooLarge = await open(join(root, 'too-large.zip'), 'wx');
-  try { await tooLarge.truncate(512 * 1024 * 1024 + 1); } finally { await tooLarge.close(); }
-  await assert.rejects(execute('present', { files: [{ path: 'too-large.zip' }] }), /容量.*512 MiB.*分包/);
+  const [doc] = (await execute('present', { files: [{ path: 'large.docx' }] })).files;
+  assert.equal(doc.bytes, size);
+  assert.equal(doc.embeddedImageCount, undefined);
+  await assert.rejects(execute('document_render', { input: 'large.docx', pages: [1] }, { supportsImages: true }), /byte limit/);
 });
 
-test('streams media larger than Office inputs while keeping unknown binary and per-call limits', options, async t => {
+test('streams media and unknown binary files without applying a batch or single-file byte quota', options, async t => {
   const { root, execute } = await setup(t);
   const size = 129 * 1024 * 1024;
   const header = Buffer.alloc(44); header.write('RIFF'); header.writeUInt32LE(size-8,4); header.write('WAVEfmt ',8);
@@ -542,16 +542,16 @@ test('streams media larger than Office inputs while keeping unknown binary and p
     try { await handle.writeFile(header); await handle.truncate(size); } finally { await handle.close(); }
     multiple.push({path:name});
   }
-  await writeFile(join(root, 'notes.txt'), 'keep even when earlier large files exhaust the batch');
+  await writeFile(join(root, 'notes.txt'), 'keep after several large files');
   const mixed = await execute('present', { files: [...multiple, { path: 'notes.txt' }] });
-  assert.equal(mixed.partial, true);
-  assert.deepEqual(mixed.files.map(item => item.name), ['long-0.wav', 'long-1.wav', 'long-2.wav', 'notes.txt']);
-  assert.deepEqual(mixed.unavailableInputs, ['long-3.wav']);
-  assert.match(mixed.unavailableReasons[0], /512 MiB.*分批.*补交/);
+  assert.equal(mixed.partial, undefined);
+  assert.deepEqual(mixed.files.map(item => item.name), [...multiple.map(item => item.path), 'notes.txt']);
   assert.equal((await stat(file.path)).size,size);
   const binary = await open(join(root,'fake.mp4'),'wx');
-  try { await binary.writeFile('This is not a media container'); await binary.truncate(size); } finally { await binary.close(); }
-  await assert.rejects(execute('present',{files:[{path:'fake.mp4'}]}),/容量/);
+  const binarySize = 512 * 1024 * 1024 + 1;
+  try { await binary.writeFile('This is not a media container'); await binary.truncate(binarySize); } finally { await binary.close(); }
+  const [opaque] = (await execute('present',{files:[{path:'fake.mp4'}]})).files;
+  assert.equal((await stat(opaque.path)).size, binarySize);
 });
 
 test('normal Office dispatch uses the last valid settings backup when the primary is damaged', options, async t => {

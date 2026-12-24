@@ -16,7 +16,6 @@ use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tokio::io::AsyncWriteExt;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_STREAMED_BYTES: u64 = 512 * 1024 * 1024;
 
 // The SDK echoes the relative argument in a local_project write receipt. Pin the
 // host-selected root at dispatch so a later project/permission change cannot
@@ -747,12 +746,8 @@ fn stream_artifact(kind: &str, format: &str, size: u64) -> Result<bool, String> 
     if archive && size == 0 {
         return Err("归档文件为空".into());
     }
-    let stream = archive || (kind != "image" && media_format(format));
-    let limit = if stream { MAX_STREAMED_BYTES } else { MAX_BYTES };
-    if size > limit {
-        return Err("产物超过本次只读验收容量".into());
-    }
-    Ok(stream)
+    // Decoder budgets never prevent us from verifying the file's bytes.
+    Ok(size > MAX_BYTES || archive || (kind != "image" && media_format(format)))
 }
 
 fn file_evidence(reference: &str, file: &mut File, format: &str, kind: &str) -> Result<Value, String> {
@@ -1228,22 +1223,23 @@ mod tests {
         assert!(artifact_format(Path::new("output"), Some("pdf")).is_err());
     }
     #[test]
-    fn archive_delivery_streams_through_512_mib_without_raising_decoder_limits() {
+    fn large_deliveries_stream_without_raising_decoder_limits() {
         let limit = 512 * 1024 * 1024;
         for name in ["A.ZIP", "A.7Z", "A.rar", "A.tar", "A.TgZ", "A.tar.gz"] {
             let format = artifact_format(Path::new(name), None).unwrap();
             assert!(stream_artifact("file", &format, MAX_BYTES + 1).unwrap());
             assert!(stream_artifact("file", &format, limit).unwrap());
-            assert!(stream_artifact("file", &format, limit + 1).is_err());
+            assert!(stream_artifact("file", &format, limit + 1).unwrap());
             assert!(stream_artifact("file", &format, 0).is_err());
-            assert!(stream_artifact("image", &format, MAX_BYTES + 1).is_err());
+            assert!(stream_artifact("image", &format, MAX_BYTES + 1).unwrap());
         }
         for format in ["xlsx", "pptx", "docx", "pdf", "png", "json", "bin"] {
             assert!(!stream_artifact("file", format, MAX_BYTES).unwrap());
-            assert!(stream_artifact("file", format, MAX_BYTES + 1).is_err());
+            assert!(stream_artifact("file", format, MAX_BYTES + 1).unwrap());
+            assert!(stream_artifact("file", format, 5_u64 << 30).unwrap());
         }
         assert!(stream_artifact("video", "mp4", limit).unwrap());
-        assert!(stream_artifact("video", "mp4", limit + 1).is_err());
+        assert!(stream_artifact("video", "mp4", limit + 1).unwrap());
     }
 
     #[test]

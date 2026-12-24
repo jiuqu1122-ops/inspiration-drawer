@@ -103,6 +103,7 @@ let mcpTransportUnknown: boolean;
 let mcpDiscoveryState: 'restricted' | 'configuration' | 'failed' | undefined;
 let workspaceSandboxUnavailable: boolean | string;
 let nativePermission: 'read_only' | 'workspace' | 'full';
+let gifModelAvailable: boolean;
 let nativeCommandResult: Record<string, unknown> | Error | undefined;
 let documentObservationAvailable: boolean;
 let routeVision: boolean | undefined;
@@ -159,6 +160,7 @@ beforeEach(async () => {
   summaries.clear(); root = undefined; summaryGate = undefined; replyGate = undefined; storageGate = undefined; desktopIntent = undefined;
   canvasTarget = undefined; workspacePath = null;
   nativePermission = 'workspace'; mcpNames = [];
+  gifModelAvailable = false;
   mcpTransportUnknown = false;
   mcpDiscoveryState = undefined;
   projectSkillCatalog = [];
@@ -518,6 +520,7 @@ beforeEach(async () => {
   const container = Object.assign(new EventTarget(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', ownerDocument: doc, namespaceURI: 'http://www.w3.org/1999/xhtml' });
   function Probe({ profile, observePicker }: { profile: 'chat' | 'canvas'; observePicker?: Parameters<typeof renderRuntime>[1] }) {
     hook = useChatRuntime({ model: 'fixture', approvalMode: 'auto', executeTool: execute, resolveAttachmentUrl: async () => png,
+      imageModelOptions: gifModelAvailable ? [{ value: 'motion', outputFormats: ['gif'] }] : undefined,
       prepareCanvasRhinoTurn: withRhinoBridge || desktopIntent ? prepareRhino : undefined,
       ...(desktopIntent && { conversationScope: 'desktop', rhinoCanvasId: 'default' }),
       productProfile: profile, resumeVisible: true, webSearchAvailable, getActiveCanvasId: () => canvasTarget, onGeneratedMediaReady: async (media, origin) => {
@@ -558,7 +561,7 @@ async function toolReply(t: Turn, round: number, tool: ChatProviderToolCall, isE
       row.toolName === tool.name && row.status === 'awaiting-approval')).toBeTruthy());
   });
   const pending = hook.pendingToolApproval;
-  if (pending && ['generate_image', 'generate_video'].includes(tool.name)) {
+  if (pending && ['generate_image', 'edit_image', 'generate_video'].includes(tool.name)) {
     expect(pending.toolName).toBe(tool.name);
     await act(async () => { await hook.resolveToolApproval(pending.id, await reviewChatApproval(t.conversationId, pending, true)); });
   }
@@ -3321,6 +3324,87 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(await find(2)).not.toMatchObject(match);
     expect(generateImage).not.toHaveBeenCalled();
     await complete(turn, 3, '尚未渲染。');
+  });
+
+  it('continues an image edit failure after lookup and accepts a native local alternative through finish_task', async () => {
+    gifModelAvailable = true;
+    await renderRuntime('chat');
+    generateImage.mockRejectedValueOnce(new Error('上游服务错误，格式不支持'));
+    const turn = await start('把现有素材做成 GIF 动图。', [{ id: 'still', path: 'source.png', type: 'image', mimeType: 'image/png' }]);
+    expect(JSON.stringify(turn.t.request.messages)).not.toContain('使用 generate_image 或 edit_image 交付 GIF');
+    const failed = await toolReply(turn.t, 1, call('cloud', 'edit_image', { prompt: '循环播放' }), true);
+    expect(failed).toMatchObject({ paidActionDispatched: true, error: expect.stringContaining('上游服务错误'),
+      failureGuidance: { kind: 'local_alternative' }, instruction: expect.stringContaining('本地') });
+    await toolReply(turn.t, 2, call('lookup', 'search_tools', { query: 'run_command' }));
+    expect(await toolReply(turn.t, 3, call('early', 'finish_task', { summary: '服务报错。' }), true))
+      .toMatchObject({ kind: 'awaiting_local_repair', tool: 'edit_image', targetFormat: 'gif' });
+    await toolReply(turn.t, 4, call('render', 'run_command', { command: 'python convert.py', description: '转换并检查帧数' }));
+    await toolReply(turn.t, 5, call('publish', 'present', { files: [{ path: 'C:/workspace/motion.gif' }] }));
+    const summary = '动图已转换并交付。';
+    expect(await toolReply(turn.t, 6, call('done', 'finish_task', { summary }))).toEqual({ summary });
+    await act(async () => {
+      turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 6, summary });
+      turn.t.native.resolve({ requestId: providerId(turn.t, 6), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+      await turn.done;
+    });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: summary });
+    expect(generateImage).toHaveBeenCalledOnce();
+    expect(nativeCalls('present')).toHaveLength(1);
+  });
+
+  it.each(['clip.gif', 'poster.png'])('recovers a missing model once with local tools and checks the target of %s', async path => {
+    await renderRuntime('chat');
+    const turn = await start('将已有视频转成 GIF 动图。');
+    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '循环播放' }), true))
+      .toMatchObject({ code: 'IMAGE_FORMAT_UNAVAILABLE', dispatched: false,
+        failureGuidance: { kind: 'local_alternative' }, error: expect.stringContaining('暂无可用') });
+    await toolReply(turn.t, 2, call('lookup', 'search_tools', { query: 'job_list' }));
+    await act(async () => {
+      finish(turn.t, 3, '请稍后重试。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3000 });
+    });
+    const resumed = turns[1];
+    const names = resumed.request.tools.map(t => (t.function as { name: string }).name);
+    expect(names).toEqual(expect.arrayContaining(['run_command', 'present']));
+    expect(names).not.toContain('generate_image');
+    expect(names).not.toContain('edit_image');
+    await toolReply(resumed, 1, call('render', 'run_command', { command: 'python convert.py', description: '转换并检查帧数' }));
+    await toolReply(resumed, 2, call('file', 'present', { files: [{ path: 'C:/workspace/' + path }] }));
+    await act(async () => { finish(resumed, 3, '已交付动图。'); await turn.done; });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject(path === 'clip.gif'
+      ? { status: 'completed', content: '已交付动图。' }
+      : { status: 'error', content: expect.stringContaining('还没有收到符合要求') });
+    expect(turns).toHaveLength(2);
+    expect(generateImage).not.toHaveBeenCalled();
+  });
+
+  it('retains the earlier still source when switching to a local alternative in the same request', async () => {
+    await renderRuntime('chat');
+    const turn = await start('先画一张静态图，再做成 GIF 动图。');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'base', type: 'image', path: 'C:/workspace/base.png' }] });
+    await toolReply(turn.t, 1, call('base', 'generate_image', { prompt: '静态底图', outputFormat: 'still' }));
+    expect(generateImage).toHaveBeenCalledWith('generate_image', expect.objectContaining({ outputFormat: 'still' }), expect.anything());
+    await toolReply(turn.t, 2, call('animate', 'edit_image', { prompt: '循环播放', outputFormat: 'gif' }), true);
+    await act(async () => {
+      finish(turn.t, 3, '没有可用的动图模型。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 3000 });
+    });
+    const resumed = turns[1];
+    expect(JSON.stringify(resumed.request.messages)).toContain('C:/workspace/base.png');
+    await toolReply(resumed, 1, call('render', 'run_command', { command: 'python animate.py', description: '生成动图' }));
+    await toolReply(resumed, 2, call('attach', 'present', { files: [{ path: 'C:/workspace/result.gif' }] }));
+    await complete({ t: resumed, done: turn.done }, 3, '已交付动图。');
+    expect(generateImage).toHaveBeenCalledOnce();
+  });
+
+  it('respects an explicit stop after an image failure', async () => {
+    await renderRuntime('chat');
+    const turn = await start('做成 GIF，失败就停。');
+    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '动图' }), true))
+      .toMatchObject({ failureGuidance: { kind: 'stop' } });
+    await act(async () => { finish(turn.t, 2, '当前没有可用模型。'); await turn.done; });
+    expect(turns).toHaveLength(1);
+    expect(generateImage).not.toHaveBeenCalled();
   });
 
   it('continues a terminal cloud video failure through local rendering and publishes the verified result', async () => {

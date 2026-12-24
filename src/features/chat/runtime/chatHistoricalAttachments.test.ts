@@ -70,11 +70,12 @@ describe('historical Chat image attachments', () => {
     expect(selectChatImageAttachments([original, generated, latest], latest.content).visionAttachments).toEqual(original.attachments);
   });
 
-  it('gives new uploads priority within the nine-image budget and preserves their input order', () => {
-    const older = message('old', '', Array.from({ length: 9 }, (_, i) => String(i)), 1);
+  it('gives new uploads priority within the 20-image budget and preserves their input order', () => {
+    const paths = Array.from({ length: 20 }, (_, i) => String(i));
+    const older = message('old', '', paths, 1);
     const latest = message('latest', '看看差别', ['new-a', 'new-b'], 2);
     const selection = selectChatImageAttachments([older, latest], latest.content);
-    expect(selection.visionAttachments.map(a => a.path)).toEqual(['0','1','2','3','4','5','6','new-a','new-b']);
+    expect(selection.visionAttachments.map(a => a.path)).toEqual([...paths.slice(0, 18), 'new-a', 'new-b']);
     expect(selection.attachments).toEqual(latest.attachments);
   });
 

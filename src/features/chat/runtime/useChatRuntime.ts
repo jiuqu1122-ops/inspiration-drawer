@@ -6,7 +6,7 @@ import { publicStageProgress } from './chatStageProgress';
 import { isNativeImageReview, saveMediaReadPreviews } from '../storage/mediaReadPreviews';
 import type { ChatFileContent } from '../attachments/chatFileContent';
 import { recoverChatFileImage } from '../attachments/chatFileImage';
-import { chatLocalAttachmentName } from '../attachments/chatLocalFileAttachments';
+import { chatLocalAttachmentName, prepareMessageAttachments } from '../attachments/chatLocalFileAttachments';
 import { nativeFileKind } from '../attachments/nativeFileKinds';
 import { invoke } from '@tauri-apps/api/core';
 import { DshPermissionChanged, observationImages as validateObservationImages, splitMcpObservation, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
@@ -150,8 +150,8 @@ import {
 normalizeImageVariants,
 resolveImageVariantToolRoute,
 } from '../tools/imageVariantNormalization';
-import { applyChatImageGenerationSettings, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
-import { isAnimatedGifRequest } from '../context/chatVisualIntent';
+import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
+import { defersVisualGeneration, isAnimatedGifRequest, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import {
 completedMediaToolIsMissingVisibleResult, missingMediaResultReason,
 groundGeneratedImageCanvasClaim,
@@ -165,7 +165,7 @@ import { appendRhinoVisibleProgress, incompleteRoundDetail, reserveWebSearchBatc
 import { isPublicWebRead, MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 import { failedIntermediateStep, hasProjectExecution, projectInterruption, readTransportFailure } from './chatToolRecovery';
 import { toolFailureGuidance } from './toolFailureGuidance';
-import { fileWorkWithoutShell, pendingImportRead, pendingLocalRepair, repairToolAllowed, workspaceFileHint } from './localTaskRepair';
+import { fileWorkWithoutShell, localMediaRepair, pendingImportRead, pendingLocalRepair, repairToolAllowed, workspaceFileHint } from './localTaskRepair';
 import { diagnosticTools, interruptedReply, type DiagnosticRead } from './chatInterruptedReply';
 import { latestStudioModel, renderStudioView } from './rhinoStudio';
 import { buildChatRequestIntentMessages, parseDesktopDecision, parseImageDecision, intentText, type StudioView, type DesktopContext, type DesktopRoute, type ChatSpecialRoute, type IntentRoute } from './chatRequestIntent';
@@ -306,7 +306,7 @@ type PendingApprovalRun = {
   selectedHistoryIds?: readonly string[];
   projectRevision?: string;
   assertResumeScope?: () => Promise<void>;
-  dsh: { settle:(result:DshToolResult)=>void; capture?: (call: ChatToolCall) => Promise<void>; signal:AbortSignal; dispatched:boolean; allowedPluginBundles:Set<string>; searchBatch?: ReturnType<typeof reserveWebSearchBatch>; mcpVision: { supported: boolean; count: number; bytes: number } };
+  dsh: { settle:(result:DshToolResult)=>void; capture?: (call: ChatToolCall) => Promise<void>; signal:AbortSignal; dispatched:boolean; allowLocalMedia?: boolean; allowedPluginBundles:Set<string>; searchBatch?: ReturnType<typeof reserveWebSearchBatch>; mcpVision: { supported: boolean; count: number; bytes: number } };
   conversationId: string;
   assistantMessageId: string;
   userText: string;
@@ -411,9 +411,9 @@ function canonicalToolArguments(raw:string) {
   try { return JSON.stringify(JSON.parse(raw), (_k,v:unknown)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a<b?-1:a>b?1:0)):v); } catch { return raw; }
 }
 
-function recordFailureGuidance(call: ChatToolCall, calls: readonly ChatToolCall[]) {
+function recordFailureGuidance(call: ChatToolCall, calls: readonly ChatToolCall[], allowLocalMedia = false) {
   if (call.status !== 'error' || !call.resultJson) return;
-  const guidance = toolFailureGuidance(call, calls);
+  const guidance = toolFailureGuidance(call, calls, allowLocalMedia);
   if (!guidance) return;
   const receipt = parseArguments(call.resultJson);
   if (!Object.keys(receipt).length) return;
@@ -1740,7 +1740,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const imageSettings = forceRhinoCanvasMask
               ? { ...optionsRef.current, imageMaskMode: 'on' as const, imageMaskAttachmentId: rhinoMaskAttachment?.id }
               : optionsRef.current;
-            if (isAnimatedGifRequest(run.userText)) args = { ...args, outputFormat: 'gif' };
+            if (args.outputFormat == null && isAnimatedGifRequest(run.userText)) args = { ...args, outputFormat: 'gif' };
             args = applyChatImageGenerationSettings(args, imageSettings);
             const maskAttachmentId = String(args.maskAttachmentId || '').trim();
             if (maskAttachmentId) {
@@ -2026,7 +2026,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             status: call.status,
           });
           if (call.status === 'error') recordFailureGuidance(call, getConversationMessages(run.conversationId)
-            .find(message => message.id === run.assistantMessageId)?.toolCalls ?? []);
+            .find(message => message.id === run.assistantMessageId)?.toolCalls ?? [], run.dsh.allowLocalMedia);
           await upsertChatToolCall(call);
           toolMessages.push({
             role: 'tool',
@@ -2058,6 +2058,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             ? { cancelled: true, error: '已停止执行此工具。' }
             : inspectionFailure ? inspectionFailure
             : readFailure ? readFailure
+            : error instanceof ImageOutputFormatUnavailable ? { code: 'IMAGE_FORMAT_UNAVAILABLE', dispatched: false, error: error.message }
             : isChatModelBusyError(error) ? { error: publicModelFailure(error) }
             : call.toolName === 'generate_video' && error instanceof ChatCloudVideoFailed
               && videoExecutionPreference(run.userText) !== 'cloud'
@@ -2084,8 +2085,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           call.completedAt = Date.now();
           if (hostOutcomeUnknown) call.resultJson = serializeChatToolResult({ ...parseArguments(call.resultJson || '{}'),
             outcomeUnknown: true, code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' });
-          if (call.status === 'error') recordFailureGuidance(call, getConversationMessages(run.conversationId)
-            .find(message => message.id === run.assistantMessageId)?.toolCalls ?? []);
+          if (call.status === 'error') {
+            const allowAlternative = run.dsh.allowLocalMedia && (run.dsh.dispatched || error instanceof ImageOutputFormatUnavailable);
+            recordFailureGuidance(call, getConversationMessages(run.conversationId)
+              .find(message => message.id === run.assistantMessageId)?.toolCalls ?? [], allowAlternative);
+          }
           if (!pluginRepair) patchThinkingStep(run.assistantMessageId, `tool-${call.id}`, {
             type: call.toolName === 'web_search' ? 'search' : 'tool',
             title: getChatToolStepTitle(call.toolName, call.status),
@@ -2385,6 +2389,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const recorded = [...activeCalls.values()];
         const revisionFailure = revisionIssue(recorded, answer);
         if (revisionFailure) return revisionFailure;
+        const mediaRepair = localMediaRepair(recorded, currentUserText);
+        if (mediaRepair && !mediaRepair.repaired && (localRepairRequested === mediaRepair.failed.id || needsReceiptForReply(answer))) {
+          return '还没有收到符合要求的图片文件。' + toolFailureReason(mediaRepair.failed);
+        }
         if (localRepairRequested) {
           const index = recorded.findIndex(c => c.id === localRepairRequested);
           if (index >= 0 && !recorded.slice(index + 1).some(c => c.status === 'completed'
@@ -2878,8 +2886,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         retriedPresentation && canDeliverPresentation ? '上一轮只有文字，还缺少文件。继续同一任务，检索实际可用的工具并继续。素材、价格和案例只能采用可核验的来源；若仍缺证据，报告具体缺项，不虚构或声称全部完成。' : '',
         offered.has('present') && (offered.has('generate_image') || offered.has('edit_image') || offered.has('generate_video'))
           && '成功生成的图片和视频已在对话中展示，无需再用 present 提交缓存路径。若用户还需要独立文件附件，在授权工作区保存副本后只交付副本，不重复生成。',
-        offered.has('generate_image') && isAnimatedGifRequest(userText)
-          ? '用户要的是 GIF 动图，使用 generate_image 或 edit_image 交付 GIF。通过 prompt 描述要动的主体、动作和循环方式，由宿主选择支持 GIF 的图片模型。只有工具返回动图后再确认完成。' : '',
+        canRenderLocally && offered.has('present')
+          && '处理媒体时先核对原素材和目标。已有素材能直接转换或加工时优先在本地完成，只有需要新内容时才考虑生成。根据实际能力选工具，交付前核对格式和内容，动图要检查帧数和时长。',
         offered.has(chatPluginInstallTool.function.name)
           ? '当前会话有可安装的 DSH 本地插件附件。用户确实要求安装且目标明确时调用 install_chat_plugin。多个文件无法从请求判定时请先问用户。只有工具返回已安装才确认。附件列表：' + JSON.stringify([...pluginAttachments.entries()]) : '',
         goalRound ? '本轮属于用户显式启动的会话目标推进。做可验证的下一步，最后调用 goal_progress 标明已完成、还可继续、或需要用户解除阻塞。最终用普通文字总结成果。' : '',
@@ -3032,11 +3040,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       // One reminder shared by finish_task and a premature text answer. No
       // transport retries and no replay of a producer on an ambiguous receipt.
       let localRepairRequested: string | undefined;
+      const canRepairLocally = () => (permission === 'full' || permission === 'workspace') && !prefs.planning && !readingRetry
+        && !userWantsChoices && !localRepairRequested && !nativeOutcomeUnknown && !productStop && !verificationRepair
+        && !projectReviewIncomplete && !rhino && !imageRecipe && !requestedDrawerPlugin && !formaDemand
+        && !receivedSteering.length && !steering.pending.size && !documentOnHold && !declinesRepair(currentUserText);
+      const localMediaAvailable = canRenderLocally && offered.has('present') && !retryScope
+        && !defersVisualGeneration(userText) && !isImagePromptTextRequest(userText);
       const remainingLocalStep = (calls: ChatToolCall[], answer: string) => {
-        if ((permission !== 'full' && permission !== 'workspace') || prefs.planning || readingRetry || userWantsChoices || localRepairRequested
-          || nativeOutcomeUnknown || productStop || verificationRepair || projectReviewIncomplete || rhino || imageRecipe
-          || requestedDrawerPlugin || formaDemand || receivedSteering.length || steering.pending.size
-          || documentOnHold || declinesRepair(currentUserText)) return;
+        if (!canRepairLocally()) return;
         if (attachmentTask?.action === 'edit' && offered.has('read')) {
           const delivery = offered.has('present') && pendingRevisionDelivery(calls, answer, attachmentTask.text);
           if (delivery) return delivery;
@@ -3045,6 +3056,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         const step = pendingLocalRepair(calls);
         if (step && (permission === 'full' || step.rejectedInput)) return step;
+        if (localMediaAvailable) return localMediaRepair(calls, currentUserText)?.step;
       };
       const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
       const callModel = async (input: typeof messages, roundTools: typeof tools, recovering = false) => {
@@ -3869,7 +3881,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               }
               return requested.length > 0 && requested.every(name => typeof name === 'string' && name.trim() && seen.has(name.trim().replace(/\\/g, '/')));
             };
+            const mediaRepair = localMediaRepair(previous, currentUserText);
             const failure = previous.filter((c, index) => c.status !== 'completed'
+              && !(mediaRepair?.repaired && c === mediaRepair.failed)
               && !(rhino && c.status === 'error' && (c.toolName.startsWith('rhino_') || draftWorkspace && failedIntermediateStep(c)))
               && !reviewedBlenderFiles(c, index)
               && !(index < deliveredAt && failedIntermediateStep(c))
@@ -4065,9 +4079,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 receipt = { ...receipt, output: cloudVideoFallback };
               }
               if (expensive && run.dsh.dispatched && receipt.isError && call.status === 'error' && !videoFallback) {
-              receipt = { ...receipt, output: { ...parseArguments(call.resultJson || '{}'),
-                ...(receipt.output && typeof receipt.output === 'object' ? receipt.output : { error: String(receipt.output) }),
-                paidActionDispatched: true, instruction: '此付费请求已经发出。不要重复计费。可查证状态、继续独立工作或采用免费方案，说明未完成项。' } };
+                const failure = parseArguments(call.resultJson || '{}');
+                const advice = run.dsh.allowLocalMedia && toolFailureGuidance(call, [], true);
+                receipt = { ...receipt, output: { ...failure,
+                  ...(receipt.output && typeof receipt.output === 'object' ? receipt.output : { error: String(receipt.output) }),
+                  paidActionDispatched: true, instruction: advice && advice.kind === 'local_alternative'
+                    ? '此付费请求已经发出。' + advice.instruction
+                    : '此付费请求已经发出。不要重复计费。可查证状态、继续独立工作或采用免费方案，说明未完成项。' } };
               }
               if (projectEvents && call.toolName === 'local_project') {
                 void projectEvents.observe(call, frame.round).then(checks => {
@@ -4083,7 +4101,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const run:PendingApprovalRun={conversationId,assistantMessageId,userText:currentUserText,executionSource,canvasId,requestModel,providerMessages:messages,assertResumeScope,
               selectedHistoryIds: receivedSteering.length ? undefined : selectedHistoryIds,
               projectRevision: projectSkill?.projectRevision,
-              calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,capture: completed => verifier.record([completed],canvasId,controller.signal),signal:controller.signal,dispatched:false,allowedPluginBundles,mcpVision,searchBatch}};
+              calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,capture: completed => verifier.record([completed],canvasId,controller.signal),signal:controller.signal,dispatched:false,allowLocalMedia:localMediaAvailable && canRepairLocally(),allowedPluginBundles,mcpVision,searchBatch}};
             void continueToolCalls(run).then(()=>{if(!controller.signal.aborted && call.status==='pending')reject(new Error('DSH 产品工具未返回执行结果'));},reject);
           });
         },
@@ -4402,7 +4420,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     };
     try {
       const prepare = optionsRef.current.prepareAttachment;
-      const prepared = prepare && pendingAttachments.length ? await Promise.all(pendingAttachments.map(prepare)) : pendingAttachments;
+      const prepared = await prepareMessageAttachments(pendingAttachments, prepare);
       latestUserMessage.attachments = prepared.map((attachment, index) => ({
         ...attachment, messageId: latestUserMessage.id, createdAt: attachment.createdAt || createdAt + index,
       }));
@@ -4730,9 +4748,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     updateConversationBusy(conversationId, true);
 
     let preparedAttachments = pendingAttachments;
-    if (optionsRef.current.prepareAttachment && pendingAttachments.length > 0) {
+    let retryAttachments: ChatAttachment[] | undefined;
+    if (pendingAttachments.length > 0 || freshRetry) {
       try {
-        preparedAttachments = await Promise.all(pendingAttachments.map(optionsRef.current.prepareAttachment));
+        preparedAttachments = await prepareMessageAttachments(pendingAttachments, optionsRef.current.prepareAttachment);
+        if (freshRetry) retryAttachments = await prepareMessageAttachments(freshRetry.user.attachments, recoverChatFileImage);
       } catch (error) {
         updateConversationBusy(conversationId, false);
         preparingTurns.current.delete(conversationId);
@@ -4741,7 +4761,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return false;
       }
     }
-    const retryAttachments = freshRetry ? await Promise.all(freshRetry.user.attachments.map(recoverChatFileImage)) : undefined;
     const attachments: ChatAttachment[] = (originalUser ? retryAttachments : undefined)
       ?? (retryAttachments ?? preparedAttachments).map((attachment, index) => ({
       ...attachment,

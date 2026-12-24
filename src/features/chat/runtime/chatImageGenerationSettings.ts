@@ -1,5 +1,7 @@
 export const CHAT_AUTO_IMAGE_SETTING = '__auto__';
 
+export class ImageOutputFormatUnavailable extends Error {}
+
 export type ChatImageModelSettingOption = {
   value: string;
   label?: string;
@@ -108,7 +110,7 @@ export const applyChatImageGenerationSettings = (
       : isAuto(requestedModel) || isAuto(configuredModel)
         ? chooseModel(prompt, options, maskMode === 'on')
         : configuredModel || undefined;
-  if (gifRequested && !selectedModel) throw new Error('当前账号暂无可用的 GIF 图片模型，请在模型中心启用支持 GIF 的图片渠道后刷新模型列表。');
+  if (gifRequested && !selectedModel) throw new ImageOutputFormatUnavailable('当前账号暂无可用的 GIF 图片模型，未提交生成请求。');
   if (isHistoricalLocalImageChoice(selectedModel)) {
     throw new Error('当前选择保留了旧 API 模型，请重新选择钱包模型后再运行');
   }

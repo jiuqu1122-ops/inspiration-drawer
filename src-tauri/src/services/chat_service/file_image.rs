@@ -2,12 +2,36 @@ use super::{confirm_version, open_attachment, AttachmentFileVersion};
 use screenshots::image::{self, ImageFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
-const MAX_BYTES: u64 = 30 * 1024 * 1024;
-const MAX_PIXELS: u64 = 40_000_000;
+const MAX_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_PIXELS: u64 = 64_000_000;
+const MAX_DIMENSION: u32 = 65_535;
 const CHANGED: &str = "图片附件已更改，请重新添加";
+
+fn allowed_dimensions(width: u32, height: u32) -> bool {
+    let pixels = u64::from(width) * u64::from(height);
+    (1..=MAX_PIXELS).contains(&pixels) && width.max(height) <= MAX_DIMENSION
+}
+
+// Inspect the encoded source before any full-size raster is allocated. SVG and
+// formats without an image header reader use their own decoder checks.
+pub(crate) fn image_source_version(path: &Path) -> Result<AttachmentFileVersion, String> {
+    let (file, version) = open_attachment(path, None)?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES {
+        return Err("单张图片不能超过 50 MiB。".into());
+    }
+    let reader = image::io::Reader::new(BufReader::new(&file))
+        .with_guessed_format().map_err(|e| e.to_string())?;
+    if let Ok((width, height)) = reader.into_dimensions() {
+        if !allowed_dimensions(width, height) {
+            return Err(format!("图片尺寸为 {width}×{height}，单张最多 6400 万像素，长边最多 65535 像素。"));
+        }
+    }
+    confirm_version(path, &file, &version)?;
+    Ok(version)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,8 +81,7 @@ fn read_candidate(path: &Path, version: &AttachmentFileVersion) -> Option<(Vec<u
     let (width, height) = image::io::Reader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
         .ok()?;
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels == 0 || pixels > MAX_PIXELS || width.max(height) > 32_768 {
+    if !allowed_dimensions(width, height) {
         return None;
     }
     Some((bytes, mime))
@@ -92,6 +115,21 @@ impl FileImage {
 mod tests {
     use super::*;
     use crate::services::chat_service::file_attachment_version;
+
+    #[test]
+    fn source_limits_apply_only_to_new_images() {
+        assert!(allowed_dimensions(8_000, 8_000));
+        assert!(allowed_dimensions(65_535, 1));
+        assert!(!allowed_dimensions(8_001, 8_000));
+        assert!(!allowed_dimensions(65_536, 1));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.png");
+        image::DynamicImage::new_rgb8(2, 2).save(&path).unwrap();
+        assert!(image_source_version(&path).is_ok());
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        assert!(image_source_version(&path).is_err());
+        assert!(file_attachment_version(&path).is_ok());
+    }
 
     #[test]
     fn extensionless_jpeg_requires_a_decodable_file_and_exact_content() {

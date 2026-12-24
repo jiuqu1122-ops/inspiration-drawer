@@ -17,10 +17,10 @@ describe('native CAD and media attachment routing', () => {
       expect(content.images).toBeUndefined();
     }
   });
-  it('uses bounded media sizes and keeps normal document limits', () => {
-    expect(() => assertChatLocalFileSize(129 * 1024 ** 2, 'movie.mp4')).not.toThrow();
-    expect(() => assertChatLocalFileSize(513 * 1024 ** 2, 'voice.wav')).toThrow(/512 MB/);
-    expect(() => assertChatLocalFileSize(31 * 1024 ** 2, 'report.docx')).toThrow(/30 MB/);
+  it('keeps decoder limits separate from attachment admission', () => {
+    for (const name of ['movie.mp4', 'voice.wav', 'report.docx', 'part.step', 'asset.bin']) {
+      expect(() => assertChatLocalFileSize(513 * 1024 ** 2, name)).not.toThrow();
+    }
     expect(nativeFileKind('movie.mp4.exe')).toBeUndefined();
     expect(nativeFileKind('E:/inputs/step')).toBeUndefined();
     expect(nativeFileKind('E:/inputs/.wav')).toBeUndefined();

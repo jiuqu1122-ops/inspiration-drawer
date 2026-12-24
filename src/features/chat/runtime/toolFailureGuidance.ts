@@ -1,4 +1,4 @@
-import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { isDshOfficeTool } from '../tools/dshWorkspaceTools';
 import { isLocalFileWriter } from './chatDeliveryLedger';
 import { failedIntermediateStep, isRecoverableRead } from './chatToolRecovery';
@@ -23,7 +23,7 @@ const commandHints = {
   command: '根据退出诊断检查命令参数、工作目录和环境依赖。',
 };
 type Guidance = {
-  kind: 'fix_input' | 'inspect_output' | 'inspect_read' | 'stop';
+  kind: 'fix_input' | 'inspect_output' | 'inspect_read' | 'local_alternative' | 'stop';
   instruction: string;
   diagnosis?: keyof typeof commandHints;
 };
@@ -70,7 +70,7 @@ function exhausted(call: ChatToolCall, args: Fields, previous: readonly ChatTool
 }
 
 /** Advice only. Existing dispatch, permission, deduplication and verification gates still apply. */
-export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatToolCall[]): Guidance | undefined {
+export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatToolCall[], allowLocalMedia = false): Guidance | undefined {
   const name = call.toolName;
   if (dedicated.test(name) && name !== 'present') return;
   if (call.status === 'declined' || call.status === 'cancelled') return stop('操作已拒绝或取消。不要再次提交，保留已有进度。');
@@ -96,6 +96,15 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
   if (result.environmentBlocked || sandbox.denied || sandbox.runnerFailed || result.protected || result.permissionDenied
     || result.confirmationRequired || result.requiresFullPermission || result.deliveryConflict || result.denied
     || result.externalWrite || result.paid || result.chargedCredits && result.chargedCredits !== '0' || blocked.test(error)) return stop(constrained);
+
+  if (allowLocalMedia && (name === 'generate_image' || name === 'edit_image') && text(args.prompt).trim()
+    && Number(args.count ?? 1) === 1 && text(result.error).trim() && !result.partial && !result.succeeded
+    && !getGeneratedMediaFromToolCall(call).length && !result.timedOut && !result.jobId && !result.taskId
+    && !/timeout|timed out|network error|fetch failed|connection (?:lost|reset)|pending|in progress|超时|断开|处理中|排队中|未确认|请先确认|尚未选定|审核|安全策略|moderation|content policy/iu.test(error)) {
+    return { kind: 'local_alternative', instruction: '这次图片操作未产出成品。不要重复提交或改用其他付费请求。'
+      + '遵守用户对方法和素材的限制，检查已有素材和已授权的本地工具，必要时用 search_tools 查找。'
+      + '能满足原要求就直接换用独立的本地方法继续，核验实际内容和目标格式，用 present 交付成品。无法满足时说明缺项，不要用占位图代替。' };
+  }
 
   const command = name === 'run_command' || name === 'local_project' && args.operation === 'run'
     || name === 'local_computer' && args.operation === 'run_command';
