@@ -519,6 +519,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
           header = await os.read(handle, Math.min(length, 128));
           const mediaType = presentedMediaType(absolute, header);
           if ((/^image\/(?:png|jpeg|webp|gif)$/.test(mediaType) && length <= 16 * 1024 * 1024)
+            || (ext === '.svg' && length <= 8 * 1024 * 1024)
             || (['.html', '.htm'].includes(ext) && length <= 2_000_000)) {
             previewHash = createHash('sha256').update(header);
           }

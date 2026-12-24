@@ -314,6 +314,18 @@ fn packaged_image(path: &Path, archive: &Path, proof: &Receipt) -> Result<Vec<u8
 }
 
 fn preview(path: &Path, proof: &Receipt) -> Result<String, String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        if !proof.presented || proof.archive.is_some() {
+            return Err(DENIED.into());
+        }
+        let bytes = verified_bytes(path, proof, 8 * 1024 * 1024)?;
+        let png = dsh_turn::verification::render_svg(&bytes, 1600.0)
+            .ok_or("无法预览此 SVG 文件")?;
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        ));
+    }
     let format = image_format(path).ok_or(INVALID)?;
     let bytes = match &proof.archive {
         Some(archive) => packaged_image(path, archive, proof)?,
@@ -527,6 +539,35 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn svg_preview_renders_large_present_files_and_checks_legacy_and_current_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = paths::absolute(&temp.path().join("vector.SVG")).unwrap();
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"><path fill="red" d="M0 0H2000V1000H0Z"/><!--{}--></svg>"#,
+            "a".repeat(1_260_000)
+        );
+        fs::write(&path, &source).unwrap();
+        let db = fixture("present", json!({}), json!({"source":"dsh-native","nativeTool":"present",
+            "files":[{"path":path,"bytes":source.len(),"sha256":hex::encode(Sha256::digest(source.as_bytes()))}]}));
+        let mut proof = receipt(&db, "chat", "msg", &path, Some("first")).unwrap();
+        let url = preview(&path, &proof).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(url.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1600, 800));
+        assert_eq!(image.get_pixel(100, 100).0, [255, 0, 0, 255]);
+        fs::write(&path, source.replace("red", "tan")).unwrap();
+        assert!(preview(&path, &proof).is_err());
+        proof.digest = None;
+        assert!(preview(&path, &proof).is_ok());
+        proof.end = 2;
+        assert!(preview(&path, &proof).is_err());
+        proof.end = u64::MAX;
+        proof.presented = false;
+        assert!(preview(&path, &proof).is_err());
     }
 
     #[test]

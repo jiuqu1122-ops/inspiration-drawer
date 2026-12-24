@@ -603,29 +603,32 @@ fn decode_image(bytes: &[u8]) -> Result<(), ImageIssue> {
     image_dimensions((image.width(), image.height()))
 }
 fn svg_valid(bytes: &[u8]) -> bool {
+    render_svg(bytes, 4096.0).is_some_and(|png| decode_image(&png).is_ok())
+}
+
+pub(crate) fn render_svg(bytes: &[u8], max_edge: f32) -> Option<Vec<u8>> {
     if bytes.len() > 8 * 1024 * 1024 {
-        return false;
+        return None;
     }
-    let Some(elements) = xml_elements(bytes) else {
-        return false;
-    };
+    let elements = xml_elements(bytes)?;
     if elements.len() > 50_000 || !local_xml(&elements, "svg", &["http://www.w3.org/2000/svg"]) {
-        return false;
+        return None;
     }
     // Do not silently certify an empty rendering after dropping an inaccessible
     // image. External/nested raster resources require their own scoped verifier.
     if elements.iter().any(|element| {
         element.local == b"image" || element.local == b"foreignObject" || element.local == b"script"
     }) {
-        return false;
+        return None;
     }
     let mut options = resvg::usvg::Options::default();
+    if elements.iter().any(|element| element.local == b"text") {
+        options.fontdb_mut().load_system_fonts();
+    }
     options.resources_dir = None;
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
-    let Ok(tree) = resvg::usvg::Tree::from_data(bytes, &options) else {
-        return false;
-    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
     let size = tree.size();
     if !size.width().is_finite()
         || !size.height().is_finite()
@@ -634,20 +637,18 @@ fn svg_valid(bytes: &[u8]) -> bool {
         || size.width() > 8192.0
         || size.height() > 8192.0
     {
-        return false;
+        return None;
     }
-    let scale = (4096.0 / size.width().max(size.height())).min(1.0);
+    let scale = (max_edge / size.width().max(size.height())).min(1.0);
     let width = (size.width() * scale).ceil().max(1.0) as u32;
     let height = (size.height() * scale).ceil().max(1.0) as u32;
-    let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(width, height) else {
-        return false;
-    };
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
     resvg::render(
         &tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    pixmap.encode_png().is_ok_and(|png| decode_image(&png).is_ok())
+    pixmap.encode_png().ok()
 }
 
 fn glb_envelope(bytes: &[u8]) -> bool {

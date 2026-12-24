@@ -254,6 +254,32 @@ test('Edge renders local Markdown images only from a completed assistant reply a
       ['chat_reveal_reply_path', { conversationId, requestId, path }]);
     assert.deepEqual(await calls(), expected);
   });
+  await t.test('large delivered SVG previews use the verified copy and keep file actions on failure', async () => {
+    const path = 'D:/delivery/drawing.svg';
+    const show = id => page.evaluate(message => globalThis.renderMessage(message), {
+      id, content: '矢量图', role: 'assistant', status: 'completed', conversationId, createdAt: 1, attachments: [],
+      toolCalls: [{ id: 'vector', messageId: id, status: 'completed', toolName: 'present', createdAt: 2,
+        argumentsJson: '{}', resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present',
+          files: [{ path, name: 'drawing.svg', sourcePath: 'C:/project/drawing.svg', bytes: 1_260_000 }] }) }],
+    });
+    await show('large-svg');
+    const thumbnail = page.getByLabel('放大预览 SVG');
+    await thumbnail.click();
+    const modal = page.getByRole('dialog', { name: 'SVG 矢量图预览' });
+    assert.match(await modal.locator('img').getAttribute('src'), /^data:image\/png;base64,/);
+    await page.keyboard.press('Escape');
+    await page.getByTitle('预览 SVG 矢量图').click();
+    await modal.getByLabel('关闭 SVG 预览').click();
+    await show('denied');
+    await page.getByText('此 SVG 暂时无法预览。').waitFor();
+    assert.equal(await thumbnail.count(), 0);
+    await page.getByTitle('打开文件', { exact: true }).waitFor();
+    for (const messageId of ['large-svg', 'denied']) {
+      expected.push(['chat_preview_reply_image', { conversationId, messageId, callId: 'vector', path }]);
+    }
+    assert.deepEqual(await calls(), expected);
+  });
+
   await t.test('a large delivered HTML opens from either Markdown or its card and stays in a sandbox', async () => {
     await page.setViewportSize({ width: 1200, height: 840 });
     const path = 'D:/delivery/report.html';

@@ -73,7 +73,22 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   }, [file.path, mediaKind]);
   const canInstall = isPluginDraft && isChatPluginArchive(file);
   const installed = installation || file.pluginInstallation;
-  const svgUrl = useMemo(() => format === 'svg' ? svgPreviewDataUrl(file.svgSource) : undefined, [format, file.svgSource]);
+  const inlineSvg = useMemo(() => format === 'svg' ? svgPreviewDataUrl(file.svgSource) : undefined, [format, file.svgSource]);
+  const { messageId, callId } = file.svgReceipt ?? {};
+  const [thumbnail, setThumbnail] = useState<{ key: string; url?: string }>();
+  const svgKey = !inlineSvg && format === 'svg' && conversationId && messageId && callId
+    ? JSON.stringify([conversationId, messageId, callId, file.path]) : undefined;
+  useEffect(() => {
+    if (!svgKey) return;
+    let current = true;
+    void invoke<string>('chat_preview_reply_image', { conversationId, messageId, callId, path: file.path })
+      .then(url => {
+        if (current) setThumbnail({ key: svgKey, url: url.startsWith('data:image/png;base64,') ? url : undefined });
+      })
+      .catch(() => { if (current) setThumbnail({ key: svgKey }); });
+    return () => { current = false; };
+  }, [svgKey, conversationId, messageId, callId, file.path]);
+  const svgUrl = inlineSvg ?? (svgKey && thumbnail?.key === svgKey ? thumbnail.url : undefined);
   const FileIcon = ICONS[format] ?? FileText;
   const warnings = [...new Set(file.warnings?.map(s => s.trim()).filter(s => s && (!isSketch || s !== SKETCH_EXPORT_NOTICE)))];
   const notes = [...new Set([
@@ -183,7 +198,9 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     {formaRevision && busy === 'save' && <p className="chat-file-attachment__saved" role="status">正在另存为…</p>}
     {busy === 'install' && <p className="chat-file-attachment__saved" role="status">正在安装插件…</p>}
     {installed && <p className="chat-file-attachment__saved" role="status"><Check size={13} />{installed}</p>}
-    {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy" /></button>}
+    {svgUrl && <button type="button" className="chat-file-attachment__thumbnail" onClick={() => setSvgOpen(true)} aria-label="放大预览 SVG"><img src={svgUrl} alt={file.name} loading="lazy"
+      onError={() => { if (svgKey) setThumbnail({ key: svgKey }); }} /></button>}
+    {svgKey && thumbnail?.key === svgKey && !svgUrl && <p className="chat-file-attachment__saved" role="status">此 SVG 暂时无法预览。</p>}
     {format === '3dm' && file.directPlan === undefined && (file.previewPath || conversationId) && <ChatRhinoModelPreview key={file.path + (conversationId ?? '')}
       path={file.path} previewPath={file.previewPath} studioView={file.studioView} conversationId={conversationId} onPreview={onPreviewMedia} />}
     {(format === 'glb' || (format === '3dm' && file.directPlan !== undefined)) &&
@@ -193,6 +210,6 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
       : <audio className="chat-file-attachment__media" src={mediaSource} controls preload="none" aria-label={`播放音频：${file.name}`} onError={() => setMediaFailed(true)} />)}
     {rhinoRecording && (!mediaSource || mediaFailed) && <p className="chat-file-attachment__saved" role="status">聊天内无法播放此录像，可点“打开”使用系统播放器，或点“定位文件”检查原文件。</p>}
     {!rhinoRecording && mediaSource && mediaFailed && <p className="chat-file-attachment__saved" role="status">此文件暂无法在聊天中播放，可另存后用播放器打开。</p>}
-    {svgOpen && svgUrl && file.svgSource && <ChatSvgPreview name={file.name} source={file.svgSource} url={svgUrl} onClose={closeSvg} />}
+    {svgOpen && svgUrl && <ChatSvgPreview name={file.name} source={inlineSvg ? file.svgSource : undefined} url={svgUrl} onClose={closeSvg} />}
   </div>;
 }
