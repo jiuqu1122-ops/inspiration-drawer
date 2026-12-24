@@ -34,6 +34,7 @@ pub async fn chat_file_attachment_metadata(
     window: tauri::WebviewWindow,
     path: String,
     detect_image: Option<bool>,
+    image_source: Option<bool>,
     expected_version: Option<AttachmentFileVersion>,
 ) -> Result<ChatFileAttachmentMetadata, String> {
     if window.label() != "main" {
@@ -41,7 +42,11 @@ pub async fn chat_file_attachment_metadata(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let path = std::path::Path::new(&path);
-        let file_version = chat_service::file_attachment_version(path)?;
+        let file_version = if image_source == Some(true) {
+            chat_service::image_source_version(path)?
+        } else {
+            chat_service::file_attachment_version(path)?
+        };
         if expected_version.as_ref().is_some_and(|expected| expected != &file_version) {
             return Err("附件文件已更改，请重新上传".into());
         }

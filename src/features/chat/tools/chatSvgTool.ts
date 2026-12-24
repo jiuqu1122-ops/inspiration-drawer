@@ -49,6 +49,17 @@ export function svgPreviewDataUrl(source?: string) {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(source);
 }
 
+/** A code fence has no native file validation. Only open complete, standalone SVG as an image. */
+export function svgCodePreviewUrl(language: string, code: string) {
+  if (!/^(?:svg|xml|image\/svg\+xml)$/i.test(language) || code.length > MAX_CHAT_SVG_LENGTH) return;
+  const source = code.trim().replace(/^<\?xml\s+version=["']1\.0["'](?:\s+encoding=["']UTF-8["'])?\s*\?>\s*/i, '');
+  if (!/^<svg[\s>]/.test(source) || !/<\/svg\s*>$/.test(source) || /[\uD800-\uDFFF]/u.test(source)) return;
+  // Code examples often omit the namespace required by the standalone image decoder.
+  const standalone = /^<svg\b[^>]*\sxmlns\s*=/.test(source)
+    ? source : source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
+  return svgPreviewDataUrl(standalone);
+}
+
 /** Native validation failures are editable-source failures, not a reason to invent a link or raster fallback. */
 export function svgCreationFailure(error: unknown): Error {
   const detail = error instanceof Error ? error.message : String(error);

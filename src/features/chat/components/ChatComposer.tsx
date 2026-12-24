@@ -384,7 +384,7 @@ export function ChatComposer({
   );
   return (
     <>
-    {drawerPicker && <DrawerAssetWindow onClose={() => setDrawerPicker(false)} onPick={pickDrawerFiles} remaining={Math.max(0,6-attachments.length)}
+    {drawerPicker && <DrawerAssetWindow onClose={() => setDrawerPicker(false)} onPick={pickDrawerFiles} remaining={Infinity}
       canPick={item => !item.isDirectory && (item.type === 'text' ? !!item.content : !!drawerAttachmentSource(item) && !attachments.some(a => a.path === drawerAttachmentSource(item)))}/>}
     {workbench && workspaceContext}
     <div

@@ -4,6 +4,34 @@ import { ChatMarkdown } from './ChatMarkdown';
 import { replyPathFromLink } from './chatModelFileLinks';
 
 describe('ChatMarkdown', () => {
+  const fence = (code: string, lang = 'svg') => '~~~' + lang + '\n' + code + '\n~~~';
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900"><defs><linearGradient id="sky"/></defs><path fill="url(#sky)" d="M0 0h10v10z"/></svg>';
+  it('defaults standalone SVG fences to isolated images with independent view controls and original code copy', () => {
+    const html = renderToStaticMarkup(<ChatMarkdown content={[fence(svg), fence('<svg><rect/></svg>', 'XML')].join('\n\n')} />);
+    expect(html.match(/aria-label="SVG 显示方式"/g)).toHaveLength(2);
+    expect(html.match(/aria-pressed="true"/g)).toHaveLength(2);
+    expect(html.match(/aria-pressed="false"/g)).toHaveLength(2);
+    expect(html.match(/aria-label="复制代码"/g)).toHaveLength(2);
+    expect(html.match(/aria-label="放大预览 SVG"/g)).toHaveLength(2);
+    expect(html).toContain('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+    expect(html).not.toContain('<linearGradient');
+    expect(html).not.toContain('<pre>');
+  });
+  it.each(['<svg><circle/>', '<svg onload="bad()"></svg>', '<svg><script/></svg>',
+    '<svg><path fill="url(https://example.test/foo)"/></svg>', '<svg>' + 'a'.repeat(500_000) + '</svg>',
+    '<svg>\uD800</svg>', '<div><svg></svg></div>'])('keeps unsafe or incomplete SVG as copyable code (%#)', code => {
+    const html = renderToStaticMarkup(<ChatMarkdown content={fence(code)} />);
+    expect(html).toContain('<pre>');
+    expect(html).toContain('复制代码');
+    expect(html).not.toContain('data:image/svg+xml');
+  });
+  it('leaves HTML preview and non-SVG code rendering unchanged', () => {
+    const html = renderToStaticMarkup(<ChatMarkdown content={[fence(svg, 'html'), fence(svg, 'js')].join('\n\n')} onPreviewHtml={() => {}} />);
+    expect(html).toContain('预览 HTML');
+    expect(html.match(/<pre>/g)).toHaveLength(2);
+    expect(html).not.toContain('SVG 显示方式');
+  });
+
   it('keeps the Windows directory separator before punctuation in model links, references and prose', () => {
     const path = 'E:\\projects\\.builds\\生成结果 局部验收\\chat\\office\\scope\\artifact-abc\\id\\文件.3dm';
     const content = ['[模型](<' + path + '>)', '另存为 ' + path + '。', '[参考][model]', '[model]: <' + path + '>'].join('\n\n');

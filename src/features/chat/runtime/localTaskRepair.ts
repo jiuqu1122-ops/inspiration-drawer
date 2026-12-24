@@ -1,7 +1,9 @@
-import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { toolFailureGuidance } from './toolFailureGuidance';
 import { recentWorkspaceFiles, rejectedFileInput } from './nativeFileArguments';
 import { failedIntermediateStep } from './chatToolRecovery';
+import { presentDeliveryHistory } from './chatDeliveryLedger';
+import { isAnimatedGifRequest } from '../context/chatVisualIntent';
 
 const localTools = new Set(['run_command','local_project','local_computer','read','write','edit','inspect_cad','read_media',
   'read_image','view_image','document_convert','document_recalculate','document_render','import_attachment']);
@@ -13,6 +15,35 @@ const command = (call: ChatToolCall) => call.toolName === 'run_command'
   || (call.toolName === 'local_computer' && args(call).operation === 'run_command')
   || (call.toolName === 'local_project' && args(call).operation === 'run');
 const normalized = (value: unknown) => typeof value === 'string' ? value.trim().replace(/\r\n/g, '\n') : '';
+
+// A lookup after the failed operation is not a replacement output. Only
+// reconcile a single image request against later native file receipts.
+export function localMediaRepair(calls: readonly ChatToolCall[], request: string) {
+  const isImage = (c: ChatToolCall) => c.toolName === 'generate_image' || c.toolName === 'edit_image';
+  const failed = calls.find(c => isImage(c) && c.status === 'error');
+  if (!failed || record(result(failed).failureGuidance).kind !== 'local_alternative') return;
+  const guidance = toolFailureGuidance(failed, calls, true);
+  if (guidance?.kind !== 'local_alternative') return;
+  const later = calls.slice(calls.indexOf(failed) + 1);
+  if (later.some(isImage) || calls.some(c => c.messageId !== failed.messageId)) return;
+  const format = isAnimatedGifRequest(request) ? 'gif' : normalized(args(failed).outputFormat).toLowerCase();
+  const { delivered } = presentDeliveryHistory(later);
+  const repaired = delivered.some(name => format && format !== 'still'
+    ? name.toLowerCase().endsWith('.' + format) : /\.(?:png|jpe?g|webp|gif|avif|bmp|svg|tiff?)$/iu.test(name));
+  const canContinue = !repaired && calls.every(c => {
+    if (c === failed) return true;
+    const data = result(c);
+    return c.status === 'completed' && !data.outcomeUnknown && !data.pending && !data.cancelled && !data.denied
+      && !data.timedOut && !data.aborted && !data.partial && !data.error
+      && !['finish_task','ask_user_question','request_full_permission'].includes(c.toolName);
+  });
+  if (!canContinue) return { failed, repaired };
+  const sources = calls.filter(c => c.status === 'completed' && (isImage(c) || ['generate_video','local_video'].includes(c.toolName)))
+    .flatMap(getGeneratedMediaFromToolCall).slice(-8).map(({ id, type, path }) => ({ id, type, path }));
+  return { failed, repaired, step: { repairFor: failed.id, tool: failed.toolName, sources,
+    workspaceFiles: recentWorkspaceFiles(calls), instruction: guidance.instruction,
+    ...(format && format !== 'still' && { targetFormat: format }) } };
+}
 
 // Recompute from host records. Tool text and fields supplied by an external
 // tool can never issue an authorization or select the next tool.

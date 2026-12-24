@@ -2,10 +2,14 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { unzipSync, strFromU8 } from 'fflate';
 import type { MsDocBlock } from '@file-viewer/doc';
 import type { ChatAttachment } from '../model/chatTypes';
-import { assertChatLocalFileSize, chatLocalAttachmentName, getChatLocalFileExtension } from './chatLocalFileAttachments';
+import { chatLocalAttachmentName, getChatLocalFileExtension } from './chatLocalFileAttachments';
 import { nativeFileReadHint } from './nativeFileKinds';
 
 const MAX_OFFICE_EXPANDED_BYTES = 128 * 1024 * 1024;
+// This fallback parser buffers a whole document. Streaming storage and file tools do not.
+function checkPreviewSize(bytes: number, name: string) {
+  if (bytes > 50 * 1024 * 1024) throw new Error(`“${name}”超过完整预览大小，请使用附件 ID 分页读取或导入工作区。`);
+}
 const MAX_PDF_PAGES = 80;
 const MAX_PDF_PREVIEW_PAGES = 3;
 const MAX_EXTRACTED_CHARS = 180_000;
@@ -41,12 +45,12 @@ export const readChatLocalFile = async (path: string, name: string): Promise<Uin
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
-    assertChatLocalFileSize(Number(response.headers.get('content-length')), name);
+    checkPreviewSize(Number(response.headers.get('content-length')), name);
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) break;
       length += chunk.value.byteLength;
-      assertChatLocalFileSize(length, name);
+      checkPreviewSize(length, name);
       chunks.push(chunk.value);
     }
   } catch (error) {
@@ -176,7 +180,7 @@ async function readPdf(bytes: Uint8Array): Promise<ChatFileContent> {
 }
 
 export async function extractChatFileContent(bytes: Uint8Array, name: string): Promise<ChatFileContent> {
-  assertChatLocalFileSize(bytes.byteLength, name);
+  checkPreviewSize(bytes.byteLength, name);
   const extension = getChatLocalFileExtension(name);
   if (extension === 'pdf') return readPdf(bytes);
   if (['docx', 'pptx', 'odt', 'odp'].includes(extension)) return readOfficeXml(bytes, extension);

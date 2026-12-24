@@ -13,6 +13,21 @@ const guidance = (call: ChatToolCall, previous: ChatToolCall[] = []) => toolFail
 const invalid = { outcome: 'needs_adjustment', error: 'missing argument' };
 
 describe('bounded tool failure guidance', () => {
+  it.each([{ outcomeUnknown: true }, { partial: true }, { media: [{ path: 'partial.jpg' }] },
+    { cancelled: true }, { permissionDenied: true }, { pending: true }, { jobId: 'active' },
+    { chargedCredits: 3 }, { error: '请求超时' }, { error: 'content policy' }])(
+    'does not suggest a local alternative for a restricted or ambiguous image result %j', patch => {
+      const failed = failure('edit_image', { prompt: 'edit' }, { error: 'service failure', ...patch });
+      expect(toolFailureGuidance(failed, [], true)?.kind).toBe('stop');
+    });
+
+  it('only suggests independent local work for a single eligible image failure', () => {
+    const single = failure('generate_image', { prompt: 'preview' }, { error: 'unsupported output' });
+    expect(toolFailureGuidance(single, [])?.kind).toBe('stop');
+    expect(toolFailureGuidance(single, [], true)?.kind).toBe('local_alternative');
+    expect(toolFailureGuidance(failure('generate_image', { prompt: 'preview', count: 2 }, { error: 'failed' }), [], true)?.kind).toBe('stop');
+  });
+
   it.each([
     ['search_assets', {}, invalid],
     ['create_file', { fileName: 'notes' }, invalid],

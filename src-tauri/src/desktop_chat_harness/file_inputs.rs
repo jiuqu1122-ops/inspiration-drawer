@@ -12,7 +12,6 @@ use std::{fs::{self, File, OpenOptions}, io::{Read, Seek, Write}, path::{Path, P
 use tauri::AppHandle;
 use tokio::sync::watch;
 
-const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const COPY_UNCONFIRMED: &str = "附件工作副本未通过回读，请先核对当前工作区和原附件 ID";
 
 fn confirm_import(
@@ -48,7 +47,6 @@ fn copy_input(
     destination_root: &Path, identity: &str, cancelled: Option<watch::Receiver<bool>>,
 ) -> Result<Value,String> {
     let source_size = source.metadata().map_err(|_| "无法读取附件状态")?.len();
-    if source_size > MAX_INPUT_BYTES { return Err("附件超过 512 MiB 本地处理上限".into()); }
     let name = source_path.file_name().and_then(|name| name.to_str()).ok_or("附件名称无效")?;
     // Validate Windows names and ancestors using the same guarded native paths as delivery.
     let workspace = paths::absolute(destination_root)?;
@@ -68,7 +66,8 @@ fn copy_input(
             if cancelled.as_ref().is_some_and(|cancel| *cancel.borrow()) { return Err("任务已停止，附件未导入".to_string()); }
             let size = source.read(&mut buffer).map_err(|_| "无法读取附件")?;
             if size == 0 { break; }
-            count = count.checked_add(size as u64).filter(|count| *count <= MAX_INPUT_BYTES).ok_or("附件超过本地处理上限")?;
+            count = count.checked_add(size as u64).filter(|count| *count <= source_size)
+                .ok_or("附件在导入中发生变化，请重新上传")?;
             hash.update(&buffer[..size]); output.write_all(&buffer[..size]).map_err(|_| "附件副本写入失败")?;
         }
         chat_service::confirm_version(source_path,source,version)?;

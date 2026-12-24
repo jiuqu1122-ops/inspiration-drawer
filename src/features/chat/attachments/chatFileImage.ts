@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ChatAttachment, PendingChatAttachment } from '../model/chatTypes';
 import { isInlineChatAttachmentText, readableChatAttachmentName } from './chatAttachmentPages';
-import { chatLocalAttachmentName, MAX_CHAT_LOCAL_FILE_BYTES } from './chatLocalFileAttachments';
+import { chatLocalAttachmentName, MAX_CHAT_IMAGE_BYTES } from './chatLocalFileAttachments';
 
 type FileVersion = { totalBytes: number; modifiedAt?: [number, number] | null };
 type FileImage = { attachmentId: string; mimeType: string; fileVersion: FileVersion };
@@ -26,7 +26,7 @@ export function isChatFileImageCandidate(attachment: PendingChatAttachment) {
 }
 
 function matchesVersion(a: FileVersion, b?: FileVersion) {
-  return !!b && Number.isSafeInteger(a.totalBytes) && a.totalBytes > 0 && a.totalBytes <= MAX_CHAT_LOCAL_FILE_BYTES
+  return !!b && Number.isSafeInteger(a.totalBytes) && a.totalBytes > 0 && a.totalBytes <= MAX_CHAT_IMAGE_BYTES
     && a.totalBytes === b.totalBytes && a.modifiedAt?.[0] === b.modifiedAt?.[0]
     && a.modifiedAt?.[1] === b.modifiedAt?.[1];
 }
@@ -72,7 +72,7 @@ export async function recoverChatFileImage(attachment: ChatAttachment): Promise<
   const metadata = metadataFor(attachment);
   const version = metadata.fileVersion;
   if (!version || !Number.isInteger(version.totalBytes) || version.totalBytes < 16
-    || version.totalBytes > MAX_CHAT_LOCAL_FILE_BYTES || (!version.modifiedAt && !metadata.dshFile)) return attachment;
+    || version.totalBytes > MAX_CHAT_IMAGE_BYTES || (!version.modifiedAt && !metadata.dshFile)) return attachment;
   try {
     const { fileImage } = await invoke<Metadata>('chat_file_attachment_metadata', {
       path: attachment.path, detectImage: true, expectedVersion: version,

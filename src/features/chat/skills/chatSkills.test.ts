@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_CHAT_LOCAL_FILE_BYTES } from '../attachments/chatLocalFileAttachments';
+import { MAX_SKILL_IMPORT_BYTES } from './chatSkills';
 import { chatSkillToMarkdown, createChatSkill, getSelectedChatSkill, importChatSkillMarkdown, importSharedChatSkill, loadChatSkills, removeChatSkill, saveChatSkill, selectChatSkill, suggestChatSkill } from './chatSkills';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -42,7 +42,7 @@ print('external script')
 
   it('rejects empty or oversized imported skills', () => {
     expect(() => importChatSkillMarkdown('---\nname: empty\n---\n', 'SKILL.md')).toThrow();
-    expect(() => importChatSkillMarkdown('# Valid', 'SKILL.md', MAX_CHAT_LOCAL_FILE_BYTES + 1)).toThrow('30 MB');
+    expect(() => importChatSkillMarkdown('# Valid', 'SKILL.md', MAX_SKILL_IMPORT_BYTES + 1)).toThrow('30 MB');
   });
 
   it('imports Markdown above the former limit and keeps a bounded skill prompt', () => {

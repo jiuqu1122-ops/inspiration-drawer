@@ -12,7 +12,7 @@ import { chatDshFileReference, collectChatDocumentAttachments, READ_CHAT_ATTACHM
 import { compactChatToolResultForProvider, providerReceiptExcerpt, readChatSearchResultItem, serializeChatToolResult } from '../tools/chatToolResult';
 import { parseWorkflowAttachmentSnapshot } from '../attachments/chatWorkflowAttachments';
 import { excerptChatFileText, type ChatFileContent } from '../attachments/chatFileContent';
-import { chatLocalAttachmentName, MAX_CHAT_ATTACHMENTS } from '../attachments/chatLocalFileAttachments';
+import { chatLocalAttachmentName } from '../attachments/chatLocalFileAttachments';
 import { nativeFileReadHint } from '../attachments/nativeFileKinds';
 import type { ChatSkill } from '../skills/chatSkills';
 import { composeRuntimeContext, estimateRuntimeContextTokens, groupRuntimeConversation, selectedRuntimeSkillEntries, type RuntimeContextEntry, type RuntimeContextManifest,
@@ -247,7 +247,7 @@ const buildFileParts = async (input: {
   onNotice?: (message: string) => void;
   imageSlots: number;
 }) => {
-  const files = contextFiles(input.messages, input.latest).slice(0, MAX_CHAT_ATTACHMENTS);
+  const files = contextFiles(input.messages, input.latest);
   if (!files.length) return [];
   const parts: Array<Record<string, unknown>> = [];
   const notices: string[] = [];

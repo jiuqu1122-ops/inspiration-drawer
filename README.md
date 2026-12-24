@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **11.1.11**
+当前构建版本 **11.1.12**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.11/Inspiration.Drawer_11.1.11_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.11)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.12/Inspiration.Drawer_11.1.12_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.12)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 11.1.12 更新
+
+图片工具失败后，AI 可以在同一轮换用本地方法继续处理。聊天中的 SVG 默认显示预览，附件容量和大文件交付也有改进。[查看 11.1.12 更新说明](docs/releases/11.1.12.md)
 
 ## 11.1.11 更新
 

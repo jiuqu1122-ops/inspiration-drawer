@@ -2,7 +2,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { blobToDataUrl } from '../../../utils/canvasImageData';
 import { RHINO_MODELING_SKILL_RESOURCE_TOOL, RHINO_PRODUCT_MODELING_INSTRUCTION } from '../../rhino/rhinoProductModelingKnowledge';
 import { decodeChatText } from '../attachments/chatFileContent';
-import { assertChatLocalFileSize } from '../attachments/chatLocalFileAttachments';
 import { createChatId } from '../model/chatTypes';
 import { normalizeChatAgentKnowledgeFiles, type ChatAgentKnowledgeFile } from './chatAgentKnowledge';
 import drowmInstructions from './builtin/drowm/SKILL.md?raw';
@@ -31,6 +30,10 @@ const SELECTION_KEY = 'drawer_chat_skill_selection_v1';
 const CANVAS_SELECTION_PREFIX = 'canvas-skill:';
 export const CHAT_SKILLS_CHANGED_EVENT = 'drawer-chat-skills-changed';
 export const MAX_SHARED_SKILL_MARKDOWN_LENGTH = 40_000;
+export const MAX_SKILL_IMPORT_BYTES = 30 * 1024 * 1024;
+function checkSkillImportSize(bytes: number, name: string) {
+  if (bytes > MAX_SKILL_IMPORT_BYTES) throw new Error(`“${name}”超过 30 MB，请拆分后再添加。`);
+}
 export const MAX_CHAT_SKILL_INSTRUCTION_LENGTH = 16_000;
 const MAX_IMPORTED_BODY_LENGTH = 15_000;
 export const RHINO_MODELING_SKILL_ID = 'builtin:rhino-product-modeling';
@@ -236,7 +239,7 @@ const parseFrontmatter = (markdown: string) => {
 };
 
 export const importChatSkillMarkdown = (markdown: string, fileName: string, fileSize = new TextEncoder().encode(markdown).byteLength): ChatSkill => {
-  assertChatLocalFileSize(fileSize, fileName);
+  checkSkillImportSize(fileSize, fileName);
   const { metadata, body } = parseFrontmatter(markdown);
   if (!body) throw new Error('Markdown 文件没有可用的技能说明。');
   const sample = body.slice(0, MAX_IMPORTED_BODY_LENGTH * 2);
@@ -291,7 +294,7 @@ export const importChatSkillMarkdown = (markdown: string, fileName: string, file
 
 export async function importLocalChatSkillFile(file: File): Promise<ChatSkill> {
   if (!/\.(?:md|markdown)$/i.test(file.name)) throw new Error('请选择 Markdown 智能体文件。');
-  assertChatLocalFileSize(file.size, file.name);
+  checkSkillImportSize(file.size, file.name);
   const skill = importChatSkillMarkdown(decodeChatText(new Uint8Array(await file.arrayBuffer())), file.name, file.size);
   if (skill.conversionNotes.some(note => note.startsWith('内容较长'))) {
     skill.sourceMarkdownPath = await invoke<string>('save_dropped_file', {

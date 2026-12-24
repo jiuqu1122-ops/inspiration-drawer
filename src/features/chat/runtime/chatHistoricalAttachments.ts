@@ -1,4 +1,4 @@
-import { isChatSvg, MAX_CHAT_ATTACHMENTS } from '../attachments/chatLocalFileAttachments';
+import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { isChatFileImageCandidate, recoverChatFileImage } from '../attachments/chatFileImage';
 import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
@@ -117,7 +117,7 @@ export async function recoverReferencedFileImages(history: ChatMessage[], curren
     if (message.attachments.some(isChatFileImageCandidate)) {
       const attachments = [...message.attachments];
       let changed = false;
-      for (let j = 0; j < Math.min(attachments.length, MAX_CHAT_ATTACHMENTS); j++) {
+      for (let j = 0; j < attachments.length; j++) {
         const file = attachments[j];
         if (file.messageId !== message.id || !isChatFileImageCandidate(file)) continue;
         attachments[j] = await recoverChatFileImage(file);

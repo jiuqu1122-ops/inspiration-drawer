@@ -2,6 +2,7 @@ import type { BufferItem } from '../../../types';
 import type { PendingChatAttachment } from '../model/chatTypes';
 import { createChatId } from '../model/chatTypes';
 import { nativeFileKind } from './nativeFileKinds';
+import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 
 export const SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS = [
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif',
@@ -12,10 +13,8 @@ export const SUPPORTED_CHAT_LOCAL_FILE_EXTENSIONS = [
   'rb', 'php', 'sh', 'ps1', 'sql', 'jsonl', 'ipynb', 'rtf',
 ] as const;
 
-export const MAX_CHAT_LOCAL_FILE_BYTES = 30 * 1024 * 1024;
-export const MAX_CHAT_MEDIA_FILE_BYTES = 512 * 1024 * 1024;
-export const MAX_CHAT_CAD_FILE_BYTES = 128 * 1024 * 1024;
-export const MAX_CHAT_ATTACHMENTS = 6;
+export const MAX_CHAT_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_MESSAGE_IMAGE_BYTES = 200 * 1024 * 1024;
 export const CHAT_LOCAL_PATH_DROP_EVENT = 'inspiration-chat-local-path-drop';
 export type ChatLocalAttachmentType = 'image' | 'workflow' | 'file' | 'video' | 'audio';
 
@@ -119,11 +118,41 @@ export const chatLocalAttachmentName = (attachment: Pick<PendingChatAttachment, 
   return attachment.path.split(/[\\/]/).pop() || '附件';
 };
 
-export const assertChatLocalFileSize = (size: number, name: string) => {
-  const kind = nativeFileKind(name);
-  const limit = kind === 'video' || kind === 'audio' ? MAX_CHAT_MEDIA_FILE_BYTES : kind === 'cad' ? MAX_CHAT_CAD_FILE_BYTES : MAX_CHAT_LOCAL_FILE_BYTES;
-  if (size > limit) throw new Error(`“${name}”超过 ${limit / 1024 / 1024} MB，请拆分后再添加。`);
-};
+export function assertChatLocalFileSize(size: number, name: string) {
+  if (getChatAttachmentType(name) === 'image' && size > MAX_CHAT_IMAGE_BYTES) {
+    throw new Error(`“${name}”超过单张图片上限 50 MiB。`);
+  }
+}
+
+export function checkChatImages(items: readonly PendingChatAttachment[]) {
+  let count = 0;
+  let total = 0;
+  for (const item of items) {
+    if (item.type !== 'image') continue;
+    if (++count > MAX_CHAT_VISION_IMAGES) throw new Error(`每条消息最多添加 ${MAX_CHAT_VISION_IMAGES} 张图片。`);
+    let size = item.droppedFile?.size;
+    try { size ??= JSON.parse(item.metadataJson || '{}')?.fileVersion?.totalBytes; }
+    catch { /* Some older canvas attachments have no file metadata. */ }
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) continue;
+    if (size > MAX_CHAT_IMAGE_BYTES) throw new Error(`“${chatLocalAttachmentName(item)}”超过单张图片上限 50 MiB。`);
+    total += size;
+    if (total > MAX_MESSAGE_IMAGE_BYTES) throw new Error('每条消息的图片总大小不能超过 200 MiB。');
+  }
+}
+
+export async function prepareMessageAttachments<T extends PendingChatAttachment>(
+  items: T[], prepare?: (item: T) => Promise<T>,
+): Promise<T[]> {
+  checkChatImages(items);
+  if (!prepare) return items;
+  // Each file may start a native storage worker. Bound concurrency, not the batch.
+  const prepared: T[] = [];
+  for (let i = 0; i < items.length; i += 2) {
+    prepared.push(...await Promise.all(items.slice(i, i + 2).map(prepare)));
+  }
+  checkChatImages(prepared);
+  return prepared;
+}
 
 export const createDroppedChatAttachment = (file: File): PendingChatAttachment => {
   assertChatLocalFileSize(file.size, file.name);
@@ -166,7 +195,7 @@ export function createDrawerChatAttachments(items: BufferItem[], existing: Pendi
 export const createPendingChatAttachments = (
   paths: string[],
   existing: PendingChatAttachment[] = [],
-  maxCount = MAX_CHAT_ATTACHMENTS,
+  maxCount = Infinity,
 ): PendingChatAttachment[] => {
   const known = new Set(existing.map(item => item.path));
   const remaining = Math.max(0, maxCount - existing.length);

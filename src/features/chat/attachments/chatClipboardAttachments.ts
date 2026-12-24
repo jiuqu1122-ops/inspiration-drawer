@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { assertChatLocalFileSize } from './chatLocalFileAttachments';
 const chunkBytes = 512 * 1024;
 const imageExtensions = new Map([
   ['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/webp', 'webp'],
@@ -62,6 +63,7 @@ export async function saveChatAttachmentFiles(
     const name = file.name.trim() || (extension ? `剪贴板图片.${extension}` : '本地附件');
     const before = loaded;
     try {
+      assertChatLocalFileSize(file.size, name);
       paths.push(await streamAttachment(file, name, signal, bytes => {
         loaded += bytes;
         onProgress(loaded / total);

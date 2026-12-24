@@ -2728,7 +2728,7 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
     if (fileConflict) expect(answer.toolCalls.find(c=>c.id===failureId)?.resultJson).toContain('RHINO_CHECKPOINT_FILE_UNVERIFIED');
     });
 
-  it.each(['reviewed', 'early finish', 'export failed', 'review only', 'short build request', 'nine refs', 'ten refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects', 'new topic', 'unbound claim', 'already exported'] as const)(
+  it.each(['reviewed', 'early finish', 'export failed', 'review only', 'short build request', 'nine refs', 'ten refs', '20 refs', '21 refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects', 'new topic', 'unbound claim', 'already exported'] as const)(
     'resumes legacy three-image home Chat on bare 继续 (%s)', async mode => {
       const canvas = 'home-canvas';
       const workspace = '1ea58a27-350d-4552-b018-94e48b0c3ee1';
@@ -2761,10 +2761,11 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       localStorage.setItem(`rhino-headless-workspace:${conversationId}:${mode === 'other canvas' ? 'old-canvas' : canvas}`, workspace);
       const original = 'original-user';
       const ids = ['front', 'side', 'third'];
-      if (['nine refs', 'ten refs', 'inline budget'].includes(mode)) {
-        const count = mode === 'ten refs' ? 10 : 9;
-        while (ids.length < count) ids.push('ref-' + (ids.length + 1));
-      }
+      const counts: Partial<Record<typeof mode, number>> = {
+        'nine refs': 9, 'ten refs': 10, '20 refs': 20, '21 refs': 21, 'inline budget': 9,
+      };
+      const count = counts[mode] ?? ids.length;
+      while (ids.length < count) ids.push('ref-' + (ids.length + 1));
       const attachments = ids.map((id, index) => ({
         id, messageId: original, type: 'image', path: 'C:/fixture/' + id + '.png', createdAt: 10 + index,
       }));
@@ -2799,12 +2800,12 @@ describe('reference-modeling visual review in the actual Chat runtime',()=>{
       h.replies.push(call('finish', { summary: claim }, 'finish_task'));
       await runtime.sendMessage('继续', [], undefined, undefined, undefined, 'desktop', conversationId);
       const final = last();
-      if (['ten refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects'].includes(mode)) {
+      if (['21 refs', 'unreadable third', 'inline budget', 'other canvas', 'different objects'].includes(mode)) {
         expect(final.status).toBe('error');
-        const reason = { 'ten refs': '第 10 张起', 'unreadable third': '第 3 张', 'inline budget': '16 MiB', 'other canvas': '工作区', 'different objects': '对象清单不符' };
+        const reason = { '21 refs': '第 21 张起', 'unreadable third': '第 3 张', 'inline budget': '16 MiB', 'other canvas': '工作区', 'different objects': '对象清单不符' };
         expect(final.content).toContain(reason[mode as keyof typeof reason]);
         expect(h.requests).toHaveLength(0);
-        expect(actions.includes('export')).toBe(['ten refs', 'unreadable third', 'inline budget'].includes(mode));
+        expect(actions.includes('export')).toBe(['21 refs', 'unreadable third', 'inline budget'].includes(mode));
         return;
       }
       if (mode === 'unbound claim') {
