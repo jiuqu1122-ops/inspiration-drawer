@@ -102,7 +102,7 @@ describe('multi-turn Chat vision requests', () => {
     await send('嗯，谢谢。');
     const question = await send('左边那个是什么？');
     expect(imageUrls(question)).toEqual(['https://vision.example.test/reference-image.png', 'https://vision.example.test/revision.png']);
-    expect(question).toContainEqual({ type: 'text', text: '历史生成图 1\nattachmentId: revision' });
+    expect(question).toContainEqual({ type: 'text', text: '历史生成图 1\nattachmentId: revision\n来源消息（助手）："已看图。"' });
     const compare = await send('和这张比呢？', [{ ...attachment, id: 'comparison', path: 'C:/private/compare.png' }]);
     expect(imageUrls(compare)).toEqual([...imageUrls(question), 'https://vision.example.test/comparison.png']);
     expect(compare).toContainEqual({ type: 'text', text: '图片附件 1\nattachmentId: comparison' });

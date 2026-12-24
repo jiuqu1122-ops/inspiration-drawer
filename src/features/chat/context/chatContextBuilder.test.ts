@@ -540,6 +540,32 @@ describe('Chat context builder', () => {
     });
   });
 
+  it('keeps the originating conversation text beside each historical image reference', async () => {
+    const firstSource = message('message-1', 'user', '第一张是旧包装，请忽略');
+    const selectedSource = message('message-2', 'user', '第二组是最终包装参考，请沿用瓶身比例');
+    const latest = message('message-3', 'user', '按第二组的图继续做');
+    const context = await buildChatContext({
+      messages: [firstSource, selectedSource, latest],
+      latestUserMessage: latest,
+      visionAttachments: [{
+        id: 'attachment-final-package', messageId: selectedSource.id, type: 'image',
+        path: 'C:/images/final-package.png', createdAt: 2,
+      }],
+      visionSourceMessages: [selectedSource],
+      reusedVisionAttachments: true,
+      resolveAttachmentUrl: async () => 'https://vision.example.test/final-package.png',
+    });
+
+    const lastContent = context[context.length - 1]?.content;
+    expect(lastContent).toEqual([
+      { type: 'text', text: latest.content },
+      { type: 'text', text: '历史图片附件 1\nattachmentId: attachment-final-package\n来源消息（用户）："第二组是最终包装参考，请沿用瓶身比例"' },
+      { type: 'image_url', image_url: { url: 'https://vision.example.test/final-package.png', detail: 'auto' } },
+    ]);
+    expect(JSON.stringify(context)).not.toContain('C:/images/final-package.png');
+    expect(String((lastContent as Array<{ type: string; text?: string }>)[1]?.text)).not.toContain('第一张是旧包装');
+  });
+
   it('keeps a workflow snapshot when the vision selector has no image attachments', async () => {
     const latest = message('message-3', 'user', '请看看这个工作流', {
       attachments: [{
