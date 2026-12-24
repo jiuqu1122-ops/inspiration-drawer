@@ -255,6 +255,16 @@ test('present normalizes only explicit paths and leaves the original request unc
   }
 });
 
+test('present records a large SVG digest without embedding its source', options, async t => {
+  const { root, execute } = await setup(t);
+  const source = '<svg xmlns="http://www.w3.org/2000/svg"><!--' + 'a'.repeat(1_260_000) + '--></svg>';
+  await writeFile(join(root, 'diagram.svg'), source);
+  const result = await execute('present', { files: [{ path: 'diagram.svg' }] });
+  assert.equal(result.files[0].sha256, createHash('sha256').update(source).digest('hex'));
+  assert.equal(result.files[0].bytes, source.length);
+  assert.ok(JSON.stringify(result).length < 50_000);
+});
+
 test('official present rejects description-only batches before publishing any file and accepts a corrected retry', options, async t => {
   const { home, root, execute, directory } = await setup(t);
   const name = '结果.html';

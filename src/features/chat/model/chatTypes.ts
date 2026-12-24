@@ -83,6 +83,7 @@ export type ChatGeneratedFile = {
   size?: number;
   slideCount?: number;
   svgSource?: string;
+  svgReceipt?: { messageId: string; callId: string };
   warnings?: string[];
   pluginInstallation?: string;
 };
@@ -350,6 +351,9 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
         && 'installed' in parsed.installation && parsed.installation.installed === true
         && 'message' in parsed.installation && typeof parsed.installation.message === 'string' ? parsed.installation.message : undefined,
       svgSource: format?.toLowerCase() === 'svg' && typeof parsed.svgSource === 'string' ? parsed.svgSource : undefined,
+      ...(format?.toLowerCase() === 'svg' && call.toolName === 'present' && parsed.source === 'dsh-native'
+        && parsed.nativeTool === 'present' && call.messageId && call.id
+        && { svgReceipt: { messageId: call.messageId, callId: call.id } }),
       warnings: Array.isArray(parsed.warnings)
         ? parsed.warnings.filter((value): value is string => typeof value === 'string').slice(0, 8)
         : undefined,

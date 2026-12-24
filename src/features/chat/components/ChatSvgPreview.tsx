@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Copy, X } from 'lucide-react';
 import './chatSvgPreview.css';
-export function ChatSvgPreview({name,source,url,onClose}:{name?:string;source:string;url:string;onClose:()=>void}){
+export function ChatSvgPreview({name,source,url,onClose}:{name?:string;source?:string;url:string;onClose:()=>void}){
   const title = name || 'SVG 矢量图';
   const close=useRef<HTMLButtonElement>(null);const[copied,setCopied]=useState(false);
   useEffect(()=>{const previous=document.activeElement;close.current?.focus();const key=(e:KeyboardEvent)=>{if(e.key==='Escape'){e.stopPropagation();onClose();}};window.addEventListener('keydown',key,true);return()=>{window.removeEventListener('keydown',key,true);if(previous instanceof HTMLElement&&previous.isConnected)previous.focus();};},[onClose]);
@@ -12,9 +12,9 @@ export function ChatSvgPreview({name,source,url,onClose}:{name?:string;source:st
         <header>
           <span className="chat-svg-preview__filename" title={title} dir="auto">{title}</span>
           <div className="chat-svg-preview__actions">
-            <button type="button" onClick={() => void navigator.clipboard.writeText(source).then(() => setCopied(true)).catch(() => setCopied(false))}>
+            {source && <button type="button" onClick={() => void navigator.clipboard.writeText(source).then(() => setCopied(true)).catch(() => setCopied(false))}>
               <Copy size={13} />{copied ? '已复制' : '复制 SVG'}
-            </button>
+            </button>}
             <button type="button" ref={close} onClick={onClose} aria-label="关闭 SVG 预览"><X size={15} /></button>
           </div>
         </header>
