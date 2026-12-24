@@ -4933,7 +4933,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const nextMessages = replacement ? existingMessages.map(message => message.id === replacement.id ? assistantMessage : message)
       : [...existingMessages, userMessage, assistantMessage];
     const contextMessages = freshRetry ? [...contextHistory, userMessage, assistantMessage] : nextMessages;
-    const imageSelection = selectChatImageAttachments(withEarlierImageSources(conversationId, contextMessages), userMessage.content, selectedHistoryIds);
+    const imageHistoryMessages = withEarlierImageSources(conversationId, contextMessages);
+    const imageSelection = selectChatImageAttachments(imageHistoryMessages, userMessage.content, selectedHistoryIds);
     const diagnosticImages = continuation && diagnosticFollowUp ? rhinoReferenceImages(userMessage) : [];
     const currentRhinoImages = diagnosticImages.length ? [] : rhinoReferenceImages(userMessage);
     const continuationImages = currentRhinoImages.length ? currentRhinoImages
@@ -5496,6 +5497,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         visionDetail: executionSource === 'rhino' || requiredVisionAttachmentIds?.size ? 'high'
           : budgetAdmission?.supportsVision === false ? 'low' : undefined,
         visionAttachments: visionImages,
+        visionSourceMessages: imageHistoryMessages.filter(message => visionImages.some(image => image.messageId === message.id)),
         requiredVisionAttachmentIds,
         reusedVisionAttachments: continuation && executionSource === 'rhino'
           ? !currentRhinoImages.length && visionImages.length > 0 : imageSelection.reusedFromHistory,

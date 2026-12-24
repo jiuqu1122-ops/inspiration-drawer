@@ -140,6 +140,7 @@ const buildAttachmentContent = async (
   requiredVisionAttachmentIds?: ReadonlySet<string>,
   textAttachmentPaging = false,
   fileParts: Array<Record<string, unknown>> = [],
+  visionSourceMessages: readonly ChatMessage[] = [],
 ) => {
   if (attachments.length === 0 && fileParts.length === 0) return text;
   const parts: Array<Record<string, unknown>> = [{ type: 'text', text }, ...fileParts];
@@ -196,6 +197,7 @@ const buildAttachmentContent = async (
     parts.push({ type: 'text', text: '本轮已按上一轮展示的图号定位，请以随后的原图和 attachmentId 为准。' });
   }
   const counts = { '历史生成图': 0, '历史图片附件': 0, '图片附件': 0 };
+  const sourceMessages = new Map(visionSourceMessages.map(message => [message.id, message]));
   const currentCount = latestMessageId && !reusedFromHistory
     ? images.filter(image => !image.generated && image.messageId === latestMessageId).length : 0;
   if (currentCount && currentCount < images.length) {
@@ -206,7 +208,12 @@ const buildAttachmentContent = async (
     const url = typeof resolution === 'string' ? resolution : resolution?.url || '';
     const historical = reusedFromHistory || (latestMessageId !== undefined && attachment.messageId !== latestMessageId);
     const origin = attachment.generated ? '历史生成图' : historical ? '历史图片附件' : '图片附件';
-    const label = `${origin} ${attachment.generatedOrdinal ?? ++counts[origin]}\nattachmentId: ${attachment.id}`;
+    const source = historical ? sourceMessages.get(attachment.messageId) : undefined;
+    const sourceExcerpt = source?.content.trim().replace(/\s+/g, ' ').slice(0, 240);
+    const sourceLabel = source && sourceExcerpt
+      ? `\n来源消息（${source.role === 'user' ? '用户' : '助手'}）：${JSON.stringify(sourceExcerpt)}`
+      : '';
+    const label = `${origin} ${attachment.generatedOrdinal ?? ++counts[origin]}\nattachmentId: ${attachment.id}${sourceLabel}`;
     const oversizedInline = /^data:image\//i.test(url) && estimateDataUrlBytes(url) > MAX_INLINE_VISION_BYTES;
     if (oversizedInline || (!/^https:\/\//i.test(url) && !/^data:image\//i.test(url) && !isChatReferenceObjectKey(url))) {
       if (requiredVisionAttachmentIds?.has(attachment.id)) {
@@ -305,6 +312,8 @@ export const buildChatContext = async (input: {
   resolveFileAttachment?: (attachment: ChatAttachment) => Promise<ChatFileContent>;
   onFileAttachmentNotice?: (message: string) => void;
   visionAttachments?: ChatVisionAttachment[];
+  /** Original messages for selected historical images, including archived pages not in the visible transcript. */
+  visionSourceMessages?: readonly ChatMessage[];
   requiredVisionAttachmentIds?: ReadonlySet<string>;
   reusedVisionAttachments?: boolean;
   visionDetail?: 'low' | 'high' | 'auto';
@@ -341,6 +350,7 @@ export const buildChatContext = async (input: {
     input.requiredVisionAttachmentIds,
     input.textAttachmentPaging,
     fileParts,
+    input.visionSourceMessages ?? input.messages,
   );
   const snapshot = input.designMemoryRecall ? input.designMemoryRecall.snapshot : input.designMemory;
   const memoryMessage = buildDesignMemoryContextMessage(snapshot, input.compactMemoryContext);
