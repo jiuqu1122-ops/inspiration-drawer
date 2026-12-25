@@ -111,22 +111,39 @@ export async function earlierDocumentIndex(
   recent: readonly ChatMessage[], latest: ChatMessage,
   cursor: { beforeCreatedAt: number; beforeId?: string },
   read: (cursor: { beforeCreatedAt: number; beforeId?: string }) => Promise<ChatMessagePage>,
+  deliveries?: { visit(message: ChatMessage): boolean; finish(): void },
 ) {
-  if (!reference.test(latest.content) || reset.test(latest.content) || userFiles(latest, latest).length) return [];
+  if (reset.test(latest.content) || userFiles(latest, latest).length) return [];
   const explicitName = /\.[a-z][a-z0-9]{0,8}\b/iu.test(latest.content);
   const matches = (message: ChatMessage) => explicitName ? isNamed(message, latest) : userFiles(message, latest).length > 0;
-  if (recent.some(matches)) return [];
+  const known = reference.test(latest.content) && recent.some(matches);
+  let findDocument = reference.test(latest.content) && !known;
+  if (!findDocument && !deliveries) return [];
+  const documents: ChatMessage[] = [];
   const seen = new Set(recent.map(m => m.id));
   for (let n = 0; n < 8; n++) {
     const page = await read(cursor);
     for (const message of [...page.messages].reverse()) {
       if (seen.has(message.id) || message.conversationId !== latest.conversationId || message.createdAt >= latest.createdAt) continue;
-      if (matches(message)) return [{ ...message, content: '', toolCalls: [], attachments: userFiles(message, latest) }];
-      if (message.role === 'user' && reset.test(message.content)) return [];
+      seen.add(message.id);
+      if (message.role === 'user' && reset.test(message.content)) return documents;
+      if (findDocument && matches(message)) {
+        documents.push({ ...message, content: '', toolCalls: [], attachments: userFiles(message, latest) });
+        findDocument = false;
+      }
+      // Keep checking for a same-named output even after an attachment hit.
+      if (deliveries && !deliveries.visit(message)) deliveries = undefined;
+      if (!findDocument && !deliveries) return documents;
     }
-    if (!page.hasMore || page.nextBeforeCreatedAt == null
+    if (!page.hasMore) {
+      // A same-named upload and output still require the model to identify
+      // the intended one, even after reaching the first page.
+      if (!known && !documents.length) deliveries?.finish();
+      break;
+    }
+    if (page.nextBeforeCreatedAt == null
       || (page.nextBeforeCreatedAt === cursor.beforeCreatedAt && page.nextBeforeId === cursor.beforeId)) break;
     cursor = { beforeCreatedAt: page.nextBeforeCreatedAt, beforeId: page.nextBeforeId ?? undefined };
   }
-  return [];
+  return documents;
 }

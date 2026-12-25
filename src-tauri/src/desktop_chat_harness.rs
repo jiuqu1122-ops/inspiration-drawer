@@ -1164,8 +1164,10 @@ pub async fn desktop_harness_capability(
     let mut project_revision = None;
     let mut plugin_approval = None;
     let mut scoped_feature_account = None;
+    let mut history_account = None;
     let mut document_binding = None;
     let mut office_cancellation = None;
+    let mut office_steering = None;
     let mut native_file_tool = None;
     // Serialize admission through the complete pipe write, never through the
     // command's execution. A rebind can then interrupt even long foreground jobs.
@@ -1245,7 +1247,12 @@ pub async fn desktop_harness_capability(
                     let root = if office {
                         if operation == "product_office_execute" {
                             native_file_tool = request["name"].as_str().map(str::to_owned);
-                            office_cancellation = dsh_turn::session_cancellation(&app, &id)?;
+                            let interruptible = match native_file_tool.as_deref() {
+                                Some("run_command") => request["args"]["run_in_background"] != true,
+                                Some("job_output") => request["args"]["wait"] == true,
+                                _ => false,
+                            };
+                            (office_cancellation, office_steering) = dsh_turn::office_signals(&app, &id, interruptible)?;
                             if office_cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
                                 return Err("当前任务已停止，原生文件操作尚未开始".into());
                             }
@@ -1288,7 +1295,7 @@ pub async fn desktop_harness_capability(
                             let identity = request["args"].as_object().filter(|args| args.len() == 1)
                                 .and_then(|args| args.get("attachmentId")).and_then(Value::as_str)
                                 .ok_or(r#"导入参数仅接受 {"attachmentId":"本会话中的附件 ID"}，可使用历史轮次的 ID，无需提供源路径或目标目录。"#)?;
-                            let mut imported = file_inputs::import(&app,&id,identity,root.clone(),office_cancellation.clone()).await?;
+                            let mut imported = file_inputs::import(&app,&account,&id,identity,root.clone(),office_cancellation.clone()).await?;
                             if !crate::commands::license::cached_cloud_account_key_matches(&account) {
                                 return Err(native_execution_unknown("钱包账户已切换，附件副本回执停止转发"));
                             }
@@ -1316,7 +1323,7 @@ pub async fn desktop_harness_capability(
                                 file
                             } else if is_reference {
                                 let private = dsh_turn::authoring_directory(&app,&account,&id)?;
-                                let imported = file_inputs::import(&app,&id,input,private.clone(),office_cancellation.clone()).await?;
+                                let imported = file_inputs::import(&app,&account,&id,input,private.clone(),office_cancellation.clone()).await?;
                                 request["inputRoots"] = json!([private]);
                                 PathBuf::from(imported["path"].as_str().ok_or("附件副本缺少路径")?)
                             } else {
@@ -1372,6 +1379,13 @@ pub async fn desktop_harness_capability(
                     if let Some(root) = root {
                         request["root"] = json!(project_tool_path(root));
                     }
+                }
+                Some("conversation") if matches!(op, "session_history_search" | "session_project_transcript") => {
+                    // Bind history to the native identity, even if the UI supplied a stale owner.
+                    let owner = crate::commands::license::cached_cloud_account_key()
+                        .ok_or("请登录后读取会话历史。")?;
+                    request["accountId"] = json!(&owner);
+                    history_account = Some(owner);
                 }
                 Some("conversation") => (),
                 _ => return Err("无效的本地 Harness 能力范围".into()),
@@ -1633,15 +1647,20 @@ pub async fn desktop_harness_capability(
     let command_stop = if native_file_tool.as_deref() == Some("run_command") {
         office_cancellation.clone().map(|cancel| (Arc::downgrade(&capability_input), cancel))
     } else { None };
-    let response = capability_transport::wait_reply(reply,office_cancellation,
+    let steering_input = capability_input.clone();
+    let waiting = capability_transport::wait_reply(reply,office_cancellation,
         Duration::from_secs(budget),Duration::from_secs(10), || async {
             if operation == "product_office_execute" {
                 let _ = capability_transport::write_frame(capability_input,
                     json!({"id":format!("cancel-{id}"),"operation":"cancel_office_request","targetId":id}),Duration::from_secs(2)).await;
             }
-        }).await;
+        });
+    let response = capability_transport::release_on_steering(waiting, office_steering, steering_input, &id).await;
     if let Ok(mut entries) = requests.lock() { entries.remove(&id); }
     let reply = response?;
+    if history_account.as_deref().is_some_and(|owner| !crate::commands::license::cached_cloud_account_key_matches(owner)) {
+        return Err("账号已切换，请重新打开会话历史。".into());
+    }
     if let Some(gate) = command_scope {
         if Some(*gate.read().await) != admitted_generation {
             return Err(native_execution_unknown("工作区或权限已切换，旧命令回执已停止转发"));

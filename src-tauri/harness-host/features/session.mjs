@@ -12,10 +12,10 @@ import { titleProjectionDefinition } from '@deepseek-ai/dsh-session-title';
 const MAX_MESSAGES = 512;
 const MAX_TRANSCRIPT_BYTES = 192 * 1024;
 const tooLarge = () => new Error('这段对话超过正文投影上限（512 条或 192 KiB）。请用“导出完整会话日志”获取原始记录。');
-const fieldNames = ['id', 'operation', 'conversationId']; // id belongs to the stdio transport.
+const fieldNames = ['id', 'operation', 'conversationId', 'accountId']; // Native binds accountId before dispatch.
 const statuses = new Set(['completed', 'streaming', 'cancelled', 'error']);
 // Same desktop/archive scope as the workbench. Database keys are always bound, never paths.
-const desktopConversation = `FROM chat_conversations WHERE id = ? AND archived = 0
+const desktopConversation = `FROM chat_conversations WHERE id = ? AND account_key = ? AND archived = 0
   AND id NOT GLOB 'rhino-chat-conversation-*' AND title NOT GLOB 'Rhino 对话*'`;
 const visibleMessages = `FROM chat_messages WHERE conversation_id = ? AND role IN ('user', 'assistant') AND content != ''`;
 
@@ -62,8 +62,8 @@ function messageEvents(rows, firstSeq = 0) {
   });
 }
 
-async function searchHistory(db, id, query, signal) {
-  const chat = db.prepare(`SELECT title ${desktopConversation}`).get(id);
+async function searchHistory(db, id, accountId, query, signal) {
+  const chat = db.prepare(`SELECT title ${desktopConversation}`).get(id, accountId);
   if (!chat) return { matched: false };
   if (compileSessionTextFilter(query).test(chat.title)) return { matched: true };
   const filters = [{ kind: 'text', text: query }];
@@ -86,8 +86,8 @@ async function searchHistory(db, id, query, signal) {
   return { matched: rows.length > 0 && hit(rows) };
 }
 
-function readTranscript(db, id) {
-  const chat = db.prepare(`SELECT title, created_at AS createdAt ${desktopConversation}`).get(id);
+function readTranscript(db, id, accountId) {
+  const chat = db.prepare(`SELECT title, created_at AS createdAt ${desktopConversation}`).get(id, accountId);
   if (!chat) throw new Error('此会话不在可读取的工作台历史中。');
   // Size-gate individual bodies in SQLite before materializing them in JS. Reject, never export a silent prefix.
   const rows = db.prepare(`SELECT id, role, status, created_at AS time,
@@ -132,9 +132,10 @@ async function projectTranscript(id, { chat, messages }) {
 
 /** Read one native-bound Drawer conversation. Neither operation lists IDs or accepts caller-supplied history/paths. */
 export async function handleSession(request, { directory, signal }) {
-  const { operation, conversationId: id } = request ?? {};
+  const { operation, conversationId: id, accountId } = request ?? {};
   if (operation !== 'session_history_search' && operation !== 'session_project_transcript') throw new Error('不支持的会话历史操作');
   if (Object.keys(request).some(key => !fieldNames.includes(key) && !(key === 'query' && operation === 'session_history_search'))
+    || typeof accountId !== 'string' || !/^[a-f0-9]{64}$/u.test(accountId)
     || typeof id !== 'string' || !id.trim() || Buffer.byteLength(id) > 160 || /[\u0000-\u001f\u007f]/u.test(id)) {
     throw new Error('无效的会话历史请求');
   }
@@ -143,9 +144,9 @@ export async function handleSession(request, { directory, signal }) {
     if (typeof request.query !== 'string' || !request.query.trim() || [...request.query].length > 128) {
       throw new Error('请输入 1 至 128 个字符的搜索词。');
     }
-    return withLibrary(directory, db => searchHistory(db, id, request.query, signal));
+    return withLibrary(directory, db => searchHistory(db, id, accountId, request.query, signal));
   }
-  const snapshot = await withLibrary(directory, db => readTranscript(db, id));
+  const snapshot = await withLibrary(directory, db => readTranscript(db, id, accountId));
   signal?.throwIfAborted();
   return projectTranscript(id, snapshot);
 }

@@ -1,0 +1,66 @@
+.workbench-dialog.enterprise-dialog {
+  margin: auto;
+  width: min(750px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  pointer-events: auto;
+  padding: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+  overflow: auto;
+}
+.workbench-dialog.enterprise-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.enterprise-dialog::backdrop { background: rgb(18 18 20 / 27%); }
+.dark .enterprise-dialog::backdrop { background: rgb(0 0 0 / 38%); }
+.enterprise-dialog__header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--drawer-border-soft);
+}
+.enterprise-dialog__header button, .enterprise-dialog__choice > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px;
+  color: var(--drawer-muted);
+  border-radius: var(--ui-radius-control);
+}
+.enterprise-dialog__header button:hover { background: var(--surface-hover); }
+.enterprise-dialog svg { width: 15px; height: 15px; }
+.enterprise-dialog__body { display: grid; min-width: 0; min-height: 0; overflow: auto; gap: 15px; padding: 16px; }
+.enterprise-dialog__body :is(p, strong) { overflow-wrap: anywhere; }
+.enterprise-dialog__body p { color: var(--drawer-muted); }
+.enterprise-dialog__body strong { font-weight: 500; }
+.enterprise-dialog__body label { display: grid; gap: 6px; margin-top: 14px; }
+.enterprise-dialog__body input {
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--drawer-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--surface);
+  color: var(--foreground);
+}
+.enterprise-dialog__body input:focus-visible { outline: 1px solid var(--drawer-accent); }
+.enterprise-dialog__create input[type="password"]::-ms-reveal { display: none; }
+.enterprise-dialog__hint { margin-top: 5px; font-size: var(--workbench-meta); }
+.enterprise-dialog__body .enterprise-dialog__validation { margin-top: 10px; color: var(--foreground); }
+.enterprise-dialog__invite, .enterprise-dialog__choice, .enterprise-dialog__summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.enterprise-dialog__choice { border-top: 1px solid var(--drawer-border-soft); padding-top: 12px; }
+.enterprise-dialog__choice > div, .enterprise-dialog__invite input, .enterprise-dialog__summary strong { flex: 1; }
+.enterprise-dialog__invite input { flex-basis: 150px; }
+.enterprise-dialog__summary strong { font-size: var(--workbench-title); }
+.enterprise-dialog__summary b { font-weight: 500; margin-left: 4px; }
+.enterprise-dialog__scroll { min-width: 0; min-height: min(110px, 30vh); max-height: 50vh; overflow: auto; }
+.enterprise-dialog table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: right; white-space: nowrap; }
+.enterprise-dialog :is(td, th) { padding: 10px 7px; border-bottom: 1px solid var(--drawer-border-soft); }
+.enterprise-dialog th { position: sticky; top: 0; background: var(--surface-subtle); color: var(--drawer-muted); font-weight: 400; }
+.enterprise-dialog :is(th, td):first-child { text-align: left; }
+.enterprise-dialog td span { display: block; color: var(--drawer-muted); }
+.enterprise-dialog td button { padding-inline: 5px; color: var(--foreground); }
+.enterprise-dialog__scroll > p { padding: 24px 12px; text-align: center; }
+.enterprise-dialog__message { padding: 10px 16px; background: var(--surface-subtle); }
+.enterprise-dialog:has(.enterprise-dialog__choice), .enterprise-dialog:has(.enterprise-dialog__body label) { width: min(440px, calc(100vw - 32px)); }

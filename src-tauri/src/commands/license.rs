@@ -18,6 +18,8 @@ use crate::license::{
 
 const LICENSE_FILE_NAME: &str = "license.json";
 const CLOUD_API_BASE_URL: &str = "https://api.unmind.art";
+const ENTERPRISE_LOGIN: &str = "/v1/auth/enterprise/login";
+const ENTERPRISE_PANEL: &str = "/v1/enterprise";
 const WALLET_PROTOCOL_VERSION: &str = "1";
 const CLOUD_IMAGE_GENERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const EMAIL_SYNC_MAX_ATTEMPTS: usize = 4;
@@ -72,6 +74,15 @@ struct EmailVerificationRequest<'a> {
     legacy_license: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     invite_code: Option<&'a str>,
+    app_version: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnterpriseLoginRequest<'a> {
+    username: &'a str,
+    password: &'a str,
+    machine_id: &'a str,
     app_version: &'a str,
 }
 
@@ -177,6 +188,22 @@ pub(crate) fn cached_cloud_account_key() -> Option<String> {
 
 pub(crate) fn cached_cloud_account_key_matches(expected: &str) -> bool {
     cached_cloud_account_key().as_deref() == Some(expected)
+}
+
+// Serialize a pending history migration with login and logout. The callback
+// must not look up the cached identity again while the auth lock is held.
+pub(crate) fn with_history_account<T>(
+    expected: &str,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let changed = || "账号已切换，请重新加载对话列表。".to_string();
+    let _guard = CLOUD_AUTH_WRITE_LOCK.lock().map_err(|_| changed())?;
+    let cache = CLOUD_TOKEN_CACHE.get().ok_or_else(changed)?.lock().map_err(|_| changed())?;
+    if cached_account_key(cache.as_ref()).as_deref() != Some(expected) {
+        return Err(changed());
+    }
+    drop(cache);
+    action()
 }
 
 fn server_time(response: &reqwest::Response) -> Option<i64> {
@@ -335,6 +362,7 @@ mod cloud_token_tests {
 #[serde(rename_all = "camelCase")]
 struct CloudAccountResponse {
     user: CloudUserResponse,
+    enterprise: Option<serde_json::Value>,
     wallet: Option<CloudWalletSummary>,
     membership: Option<CloudMembershipSummary>,
     referral: Option<CloudReferralSummary>,
@@ -343,6 +371,7 @@ struct CloudAccountResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CloudUserResponse {
+    id: Option<String>,
     email: Option<String>,
     display_name: Option<String>,
 }
@@ -411,6 +440,10 @@ pub struct CloudWalletSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAccountSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enterprise: Option<serde_json::Value>,
     email: Option<String>,
     display_name: Option<String>,
     wallet: CloudWalletSummary,
@@ -1001,10 +1034,25 @@ fn validate_email(value: &str) -> Result<String, String> {
     Ok(email)
 }
 
+fn validate_enterprise_credentials(username: &str, password: &str) -> Result<String, String> {
+    let name = username.trim();
+    if !(3..=32).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid_request: 账号需以英文字母或数字开头，可含点、下划线或短横线，共 3–32 位".into());
+    }
+    // Match the browser and server's UTF-16 length without altering the password.
+    if !(8..=128).contains(&password.encode_utf16().count()) || password.trim().is_empty() {
+        return Err("invalid_request: 密码需为 8–128 位且不能全为空白".into());
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
 fn cloud_error(code: &str, fallback: &str) -> String {
     let localized_message = match code {
         "email_delivery_unavailable" => "验证码邮件服务尚未配置，请联系管理员",
         "invalid_email_code" => "验证码错误或已经过期",
+        "invalid_enterprise_credentials" => "子账号或密码错误",
         "email_code_reused" => "验证码已经使用，请重新获取",
         "automatic_license_unavailable" => "云端授权签发尚未开通，请联系管理员",
         "display_name_required" => "首次注册需要填写 2 到 32 个字符的用户名",
@@ -1275,6 +1323,7 @@ pub(crate) struct CloudRequestLogContext {
 enum CloudTransportPolicy {
     Standard,
     MusicPostNoRedirect,
+    CredentialsNoRedirect,
 }
 
 async fn send_cloud_request_with_clients_detailed<F>(
@@ -1421,6 +1470,8 @@ where
 
 fn cloud_operation(path: &str) -> &'static str {
     match path {
+        ENTERPRISE_LOGIN => "enterprise_login",
+        ENTERPRISE_PANEL => "enterprise_account",
         "/v1/auth/email/send-code" => "email_send_code",
         "/v1/auth/email/verify" => "email_verify",
         "/v1/auth/email/sync" => "account_sync",
@@ -1471,10 +1522,28 @@ where
     } else {
         CloudTransportPolicy::Standard
     };
-    let client_result = if policy == CloudTransportPolicy::MusicPostNoRedirect {
-        crate::build_music_post_http_clients_with_direct_fallback(Some(app_handle), None, timeout.as_secs().max(1))
-    } else {
-        crate::build_async_http_clients_with_direct_fallback(Some(app_handle), None, timeout.as_secs().max(1))
+    send_cloud_request_with_policy(app_handle, timeout, method, log_context, build, policy).await
+}
+
+async fn send_cloud_request_with_policy<F>(
+    app_handle: &tauri::AppHandle,
+    timeout: Duration,
+    method: &'static str,
+    log_context: Option<CloudRequestLogContext>,
+    build: F,
+    policy: CloudTransportPolicy,
+) -> Result<reqwest::Response, CloudTransportFailure>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    let seconds = timeout.as_secs().max(1);
+    let client_result = match policy {
+        CloudTransportPolicy::MusicPostNoRedirect =>
+            crate::build_music_post_http_clients_with_direct_fallback(Some(app_handle), None, seconds),
+        CloudTransportPolicy::CredentialsNoRedirect =>
+            crate::build_async_http_clients_with_direct_fallback_policy(Some(app_handle), None, seconds, false),
+        CloudTransportPolicy::Standard =>
+            crate::build_async_http_clients_with_direct_fallback(Some(app_handle), None, seconds),
     };
     let (configured, direct) = client_result
     .map_err(|_| {
@@ -1966,6 +2035,21 @@ mod cloud_transport_tests {
     }
 
     #[test]
+    fn credential_posts_do_not_follow_redirects() {
+        let client = crate::build_direct_async_http_client_with_redirects(4, false).unwrap();
+        let (url, _, server) = spawn_redirect_server();
+        let mut login_url = url::Url::parse(&url).unwrap();
+        login_url.set_path(super::ENTERPRISE_LOGIN);
+        let response = tauri::async_runtime::block_on(send_cloud_request_with_clients_detailed(
+            &[(client, false)], "POST", None,
+            &|client| client.post(login_url.clone()).body("fixture"),
+            None, CloudTransportPolicy::CredentialsNoRedirect,
+        )).unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn music_factory_cache_does_not_reuse_redirect_following_clients() {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
@@ -2164,6 +2248,59 @@ async fn post_cloud<T: for<'de> Deserialize<'de>>(
             .map(|time| time.saturating_add(body_started.elapsed().as_secs() as i64)),
     )
     .map_err(|_| "cloud_invalid_response: 授权服务器返回格式无效".to_string())
+}
+
+// Never surface an arbitrary response body or server-supplied error code from
+// endpoints receiving passwords, even if an upstream service echoes the request.
+fn enterprise_credential_error(status: reqwest::StatusCode, body: &str) -> String {
+    let parsed = serde_json::from_str::<CloudApiError>(body).ok();
+    let code = parsed.as_ref().and_then(|e| e.error.as_deref());
+    let message = parsed.as_ref().and_then(|e| e.message.as_deref());
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return cloud_error("rate_limit_exceeded", "");
+    }
+    match (code, message) {
+        (Some(name @ ("invalid_enterprise_credentials" | "account_disabled"
+            | "automatic_license_unavailable" | "license_expired" | "license_revoked")), _) =>
+            cloud_error(name, ""),
+        (Some("enterprise_error"), Some(reason @ ("该企业账号名已被使用，请更换账号名"
+            | "子账号名额已满，请联系平台调整上限" | "仅企业主可以管理子账号"))) =>
+            cloud_error("enterprise_error", reason),
+        (Some("invalid_request"), _) => "invalid_request: 请检查子账号、密码和显示名格式".into(),
+        _ if status == reqwest::StatusCode::UNAUTHORIZED => "account_unauthorized: 请重新登录".into(),
+        _ => format!("cloud_request_failed: 企业账号服务暂时不可用（HTTP {}）", status.as_u16()),
+    }
+}
+
+async fn post_enterprise_credentials<T: for<'de> Deserialize<'de>>(
+    app: &tauri::AppHandle,
+    token: Option<&str>,
+    body: &impl Serialize,
+) -> Result<T, String> {
+    let path = if token.is_some() { ENTERPRISE_PANEL } else { ENTERPRISE_LOGIN };
+    let response = send_cloud_request_with_policy(
+        app, Duration::from_secs(20), "POST", None,
+        |client| {
+            let request = client.post(format!("{CLOUD_API_BASE_URL}{path}"))
+                .header("x-client-version", env!("CARGO_PKG_VERSION"))
+                .header("x-wallet-protocol", WALLET_PROTOCOL_VERSION)
+                .json(body);
+            if let Some(token) = token { request.bearer_auth(token) } else { request }
+        },
+        CloudTransportPolicy::CredentialsNoRedirect,
+    ).await.map_err(|failure| failure.safe_message("POST"))?;
+    let status = response.status();
+    let server_time = server_time(&response);
+    let started = Instant::now();
+    let body = response.text().await.map_err(|err| {
+        observe_cloud_response_failure(app, status, cloud_operation(path), &err);
+        "cloud_invalid_response: 无法读取企业账号服务响应".to_string()
+    })?;
+    if !status.is_success() {
+        return Err(enterprise_credential_error(status, &body));
+    }
+    parse_auth_response(&body, server_time.map(|time| time.saturating_add(started.elapsed().as_secs() as i64)))
+        .map_err(|_| "cloud_invalid_response: 企业账号服务返回格式无效".to_string())
 }
 
 async fn post_cloud_email_sync_once(
@@ -2377,6 +2514,13 @@ fn summarize_cloud_account(
         .clone()
         .ok_or_else(|| "cloud_invalid_response: 当前账号没有钱包".to_string())?;
     Ok(CloudAccountSummary {
+        account_key: response.account.user.id.as_deref().filter(|id| !id.is_empty())
+            .map(|id| hex::encode(Sha256::digest(id.as_bytes()))),
+        enterprise: response.account.enterprise.clone().and_then(|mut data| {
+            let user_id = response.account.user.id.as_deref()?;
+            data.as_object_mut()?.insert("userId".into(), serde_json::Value::from(user_id));
+            Some(data)
+        }),
         email: response.account.user.email.clone(),
         display_name: response.account.user.display_name.clone(),
         wallet,
@@ -2658,6 +2802,15 @@ fn verify_and_save_cloud_license(
     fs::write(&target, &response.license)
         .map_err(|err| format!("io_error: 无法保存云端授权文件：{err}"))?;
     cache_cloud_access_token(response);
+    // Only a successful sync or login can select the upgrade account. Keep
+    // the login lock until this finishes, even when chat hasn't opened yet.
+    if let Some(subject) = cloud_account_subject(&response.access_token).filter(|s| !s.is_empty()) {
+        let key = hex::encode(Sha256::digest(subject.as_bytes()));
+        if crate::repositories::chat_repository::assign_upgrade_history(app_handle, &key).is_err() {
+            // Chat reads retry the transaction if the library was unavailable.
+            eprintln!("Deferred local chat history migration");
+        }
+    }
     crate::renderer_diagnostics::record(
         app_handle,
         "main",
@@ -2747,6 +2900,33 @@ pub async fn verify_email_registration(
 }
 
 #[tauri::command]
+pub async fn login_enterprise_account(
+    window: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+    username: String,
+    password: String,
+) -> Result<LicenseStatus, String> {
+    if window.label() != "main" {
+        return Err("子账号登录仅在主窗口可用".into());
+    }
+    let username = validate_enterprise_credentials(&username, &password)?;
+    let machine_id = current_machine_id().map_err(|err| format!("io_error: {err}"))?;
+    let response: EmailVerificationResponse = post_enterprise_credentials(
+        &app_handle,
+        None,
+        &EnterpriseLoginRequest {
+            username: &username,
+            password: &password,
+            machine_id: &machine_id,
+            app_version: env!("CARGO_PKG_VERSION"),
+        },
+    ).await?;
+    // Only the signed device receipt is persisted. Subsequent sessions reuse
+    // the same sync and token cache as other cloud accounts.
+    verify_and_save_cloud_license(&app_handle, machine_id, &response, None)
+}
+
+#[tauri::command]
 pub async fn sync_email_license(
     app_handle: tauri::AppHandle,
 ) -> Result<Option<LicenseStatus>, String> {
@@ -2798,6 +2978,44 @@ pub async fn get_cloud_account(
 ) -> Result<CloudAccountSummary, String> {
     let response = sync_cloud_account(&app_handle).await?;
     summarize_cloud_account(&response)
+}
+
+#[tauri::command]
+pub async fn enterprise_account(
+    window: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+    user_id: String,
+    action: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("企业额度仅在主窗口可用".into());
+    }
+    let token = cloud_access_token(&app_handle).await?;
+    if cloud_account_subject(&token).as_deref() != Some(user_id.as_str()) {
+        return Err("账号已切换，请重新打开企业管理。".into());
+    }
+    if let Some(mut body) = action {
+        if body.get("action").and_then(|a| a.as_str()) == Some("create") {
+            let username = validate_enterprise_credentials(
+                body.get("username").and_then(|s| s.as_str()).unwrap_or_default(),
+                body.get("password").and_then(|s| s.as_str()).unwrap_or_default(),
+            )?;
+            body["username"] = username.into();
+            #[derive(Deserialize)]
+            struct Created { ok: bool }
+            let created: Created = post_enterprise_credentials(&app_handle, Some(&token), &body).await?;
+            if !created.ok {
+                return Err("enterprise_error: 无法创建子账号，请刷新确认".into());
+            }
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        if body.get("password").is_some() {
+            return Err("invalid_request: 该操作不支持密码".into());
+        }
+        post_cloud_with_bearer(&app_handle, ENTERPRISE_PANEL, &token, &body).await
+    } else {
+        get_cloud_with_bearer(&app_handle, ENTERPRISE_PANEL, &token).await
+    }
 }
 
 #[tauri::command]
@@ -3397,6 +3615,73 @@ mod tests {
         );
         assert!(validate_display_name("a").is_err());
         assert!(validate_display_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn enterprise_username_is_canonical_but_the_password_is_verbatim() {
+        use super::{validate_enterprise_credentials, EnterpriseLoginRequest};
+        let password = "  Example 1  ";
+        let username = validate_enterprise_credentials(" QA.Team_2-a ", password).unwrap();
+        let request = EnterpriseLoginRequest {
+            username: &username, password, machine_id: "test-device", app_version: "test-app",
+        };
+        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::json!({
+            "username": "qa.team_2-a", "password": password, "machineId": "test-device", "appVersion": "test-app",
+        }));
+        for invalid in ["", "ab", ".bad", "abc@org", "x y", "姓名123", &"x".repeat(33)] {
+            assert!(validate_enterprise_credentials(invalid, password).is_err());
+        }
+        for invalid in ["1234567", "         ", &"x".repeat(129)] {
+            assert!(validate_enterprise_credentials("user_12", invalid).is_err());
+        }
+        assert!(validate_enterprise_credentials("1ab", "12345678").is_ok());
+    }
+
+    #[test]
+    fn enterprise_errors_never_echo_credentials_or_arbitrary_remote_messages() {
+        use reqwest::StatusCode;
+        use super::enterprise_credential_error;
+        for body in [
+            "password=private-fixture",
+            r#"{"error":"private-fixture","message":"private-fixture"}"#,
+            r#"{"error":"enterprise_error","message":"private-fixture"}"#,
+            r#"{"error":"invalid_enterprise_credentials","message":"private-fixture"}"#,
+        ] {
+            assert!(!enterprise_credential_error(StatusCode::BAD_REQUEST, body).contains("private-fixture"));
+        }
+        assert_eq!(
+            enterprise_credential_error(StatusCode::UNAUTHORIZED, r#"{"error":"invalid_enterprise_credentials"}"#),
+            "invalid_enterprise_credentials: 子账号或密码错误"
+        );
+        assert!(enterprise_credential_error(StatusCode::CONFLICT,
+            r#"{"error":"enterprise_error","message":"子账号名额已满，请联系平台调整上限"}"#).contains("名额已满"));
+        assert!(enterprise_credential_error(StatusCode::TOO_MANY_REQUESTS, "").contains("请求过于频繁"));
+    }
+
+    #[test]
+    fn enterprise_account_needs_no_email_for_login_or_device_sync() {
+        use super::{EmailVerificationResponse, LicensePayload, LicenseStatus, summarize_cloud_account};
+        let payload: LicensePayload = serde_json::from_value(serde_json::json!({
+            "license_id": "entdev_child_device", "machine_id":"device", "edition":"enterprise",
+            "customer":"设计师", "expire_at":"2030-01-01", "product":"Inspiration Drawer",
+        })).unwrap();
+        let status = LicenseStatus::from_payload("device".into(), payload);
+        assert!(status.valid && !status.needs_email_registration);
+        let response: EmailVerificationResponse = serde_json::from_value(serde_json::json!({
+            "license":"signed-device-receipt", "accessToken":"fixture-token",
+            "account": {
+                "user":{"id":"child","email":null,"displayName":"设计师"},
+                "wallet":{"availableCredits":"0","reservedCredits":"0","lifetimeGranted":"0","lifetimeConsumed":"0"},
+                "enterprise":{"username":"designer","selectedMemberId":"m","memberships":[{"id":"m"}]}
+            }
+        })).unwrap();
+        let account = serde_json::to_value(summarize_cloud_account(&response).unwrap()).unwrap();
+        assert!(account["email"].is_null());
+        assert_eq!(account["enterprise"]["username"], "designer");
+        assert_eq!(account["enterprise"]["userId"], "child");
+        assert_eq!(account["enterprise"]["selectedMemberId"], "m");
+        assert!(account.get("accessToken").is_none());
+        assert!(account.get("license").is_none());
     }
 
     #[test]

@@ -269,6 +269,9 @@ it('shows the scope of recorded requests and distinguishes partial counts from a
     tokensByRequest: { first, second }, settledCredits: '0.87' } }]);
   expect(total).toContain('2 次调用 · 合计');
   expect(total).toContain('已结算 0.87 积分');
+  expect(total).not.toContain('含生图');
+  const withImages = render(false, [{ ...base, usage: { settledCredits: '55.5968', imageCredits: '20' } }]);
+  expect(withImages).toContain('已结算 55.5968 积分（含生图 20 积分）');
   expect(total).toContain('缓存命中 50%');
   expect(total).toContain('120 输入 Token');
   expect(total).toContain('17 输出 Token');
@@ -407,6 +410,7 @@ describe('real ChatView.send + ChatComposer busy routing', () => {
     expect(render(true)).toContain('1 条追加需求将在下一步插入');
     if (applied) h.insert.mock.calls[0][3]();
     await Promise.resolve();
+    if (!applied) expect(render(true)).toContain('已收到 1 条补充，等待模型处理');
     render(false); h.drain!();
     expect(h.send).not.toHaveBeenCalled();
     const html = render(false, [user('设计应用')]);

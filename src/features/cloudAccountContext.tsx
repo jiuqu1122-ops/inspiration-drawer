@@ -3,6 +3,8 @@ import type { CloudAccountSummary } from '../types/license';
 
 type CloudAccountContextValue = {
   account: CloudAccountSummary | null;
+  chatAccountKey?: string | null;
+  retryChatAccount?: () => void;
   loading: boolean;
   scheduleQuotaRefresh: () => void;
 };

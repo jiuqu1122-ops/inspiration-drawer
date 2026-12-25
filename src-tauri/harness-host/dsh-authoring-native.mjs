@@ -17,10 +17,38 @@ import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import * as ShellEnv from '@deepseek-ai/dsh-shell-env';
 
 import { commandNames } from './features/authoring-jobs.mjs';
+import { currentWait } from './features/command-wait.mjs';
 import { localDrivePath } from './features/windows-drive-path.mjs';
 export { commandNames };
 export const authoringNames = Object.freeze(['load_workspace_dependencies', 'read', 'write', 'edit', ...commandNames]);
 const modes = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+class AuthoringShell extends BackgroundPwshExecutor {
+  async execute(spec) {
+    const process = await super.execute(spec);
+    const wait = currentWait.getStore();
+    // Publish the process to ToolPwsh before releasing the wait. Returning
+    // earlier would make the SDK treat startup as a timeout and kill the job.
+    if (wait) setImmediate(() => wait.started());
+    return process;
+  }
+}
+
+class AuthoringJobs extends LocalJobRegistry {
+  async wait(id, timeout, owner, signal) {
+    const wait = currentWait.getStore();
+    // A signal-less wait drains an explicit stop and must never be shortened.
+    if (!wait || !signal) return super.wait(id, timeout, owner, signal);
+    try {
+      return await super.wait(id, timeout, owner, AbortSignal.any([signal, wait.signal]));
+    } catch (error) {
+      if (!wait.signal.aborted || signal.aborted || error?.name !== 'AbortError') throw error;
+      // Use the SDK's ordinary timeout path: only the official tool reads
+      // incremental output, promotes a foreground process and owns its id.
+      return this.get(id, owner);
+    }
+  }
+}
 // ToolJobs exposes completed for every normal process exit, including nonzero.
 // Preserve its lifecycle status and supply the registry's actual exit code.
 // Do not echo megabytes of earlier inline scripts on every status check.
@@ -112,10 +140,10 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
       readLimit: 200, readMaxLineLength: 2000, readMaxBytes: 32000, readStreamMinSize: 1024 * 1024 });
     await ctx.plugin(Subprocess);
     await ctx.plugin(Sandbox);
-    await ctx.plugin(BackgroundPwshExecutor, { cwd: workspace, timeoutMs: 45_000, maxTimeoutMs: 600_000,
+    await ctx.plugin(AuthoringShell, { cwd: workspace, timeoutMs: 45_000, maxTimeoutMs: 600_000,
       maxOutputBytes: 32_000, maxSpillBytes: 32_000 });
     await ctx.plugin(ShellEnv, { dshHome: join(dirname(workspace), 'authoring-home') });
-    await ctx.plugin(LocalJobRegistry, { retainBytes: 32_000, settledRetainBytes: 16_000 });
+    await ctx.plugin(AuthoringJobs, { retainBytes: 32_000, settledRetainBytes: 16_000 });
     await ctx.plugin(ToolJobs, { completionDelivery: 'quiet' });
     await ctx.plugin(ToolPwsh, { enableRunInBackground: true, promoteOnTimeout: true });
     await ctx.plugin(Dependencies, { source: primaryRuntime });
@@ -160,6 +188,10 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
         }
         execution.signal.throwIfAborted();
         const result = await selected.get(name).execute(args, { ...execution, agent: undefined });
+        if (currentWait.getStore()?.signal.aborted &&
+            (result.kind === 'promoted' || (name === 'job_output' && ['running', 'stopping'].includes(result.job.status)))) {
+          result.releasedForInput = true;
+        }
         // Rust adds the native receipt binding to object results only.
         if (name === 'job_list') return { jobs: result.map(job => commandJob(job, ctx.jobs)) };
         if (name === 'job_output' || name === 'job_kill') return { ...result, job: commandJob(result.job, ctx.jobs) };

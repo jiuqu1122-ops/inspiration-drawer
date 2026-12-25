@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { getGeneratedFilesFromToolCall, getPublishedVideoFiles, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
 import { resolveDocumentGoal } from '../office/illustratedDocument';
 import { resolvePresentationTurnText } from '../presentations/presentationTurn';
+import { isChatFileDeliveryRequest } from '../presentations/chatPresentation';
 import { buildChatPublicPageSourceContext, verifiedPublicPageAnswer } from './chatPublicPageSource';
 import { finalizeOrphanedStreamingChatMessage, summarizeCompletedVisibleToolCalls, type ChatDeliveryContext } from './chatVisibleToolCompletion';
 
@@ -16,6 +17,25 @@ const finish = (text: string, calls: ChatToolCall[] = [], context: ChatDeliveryC
   summarizeCompletedVisibleToolCalls(calls, text, true, { finalText: claimed, ...context });
 
 describe('terminal file delivery requires receipts for the current request', () => {
+  const localBatch = '把这个文件里面的所有内部的图片上面都加入尺寸，尺寸统一成：17*20*0.5cm，所有的尺寸都是这个，在图片上面加入这个画尺寸的标注，但不要太影响图片里面的产品展示效果，全部做完后变成一个新的文件夹，但是还是要在这个文件目录下面';
+
+  it.each(['run_command', 'todo_write'])('keeps a local batch result after %s without requesting a chat attachment', tool => {
+    const result = finish(localBatch, [call(tool, { exitCode: 0 })], { finalText: '标注已完成，已保存到原目录下的「已标注」文件夹。' });
+    expect(result).toBeNull();
+    expect(isChatFileDeliveryRequest(localBatch)).toBe(false);
+  });
+
+  it.each(['需要一个新的文件夹', '全部保存到原文件夹下', '生成两个文件夹', '请输出两个文件夹', '要放到这个文件目录中'])('does not require receipts for a folder: %s', text => {
+    expect(finish(text, [call('run_command', { exitCode: 0 })], { finalText: '已完成，已保存到新文件夹。' })).toBeNull();
+    expect(isChatFileDeliveryRequest(text)).toBe(false);
+  });
+
+  it('still verifies explicit downloads and files alongside a folder destination', () => {
+    expect(finish(localBatch + '，另外给我可下载的文件')).toMatchObject({ incomplete: true });
+    expect(finish('请导出两个文件到原文件夹')).toMatchObject({ incomplete: true });
+    expect(finish('保存到文件夹后给我一个文件')).toMatchObject({ incomplete: true });
+  });
+
   it.each([
     ['出ppt', 'PPT 已经生成，可以下载。', 'pptx'],
     ['出ppt', '以下是逐页文字稿。', 'pptx'],

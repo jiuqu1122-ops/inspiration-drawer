@@ -89,6 +89,43 @@ it('reports a cache failure immediately and lets the original request be recover
   expect(submitLayer).not.toHaveBeenCalled();
 });
 
+it('keeps following an accepted job through transient missing lookups without resubmitting', async () => {
+  vi.useFakeTimers();
+  const id = 'canvas-layer-accepted';
+  vi.mocked(submitLayer).mockResolvedValue({ status: 'processing' });
+  const readyAt = Date.now() + 75_000;
+  vi.mocked(lookupLayer).mockImplementation(async () => {
+    if (Date.now() < readyAt) throw Error('layer_request_not_found');
+    return receipt;
+  });
+  const complete = vi.fn();
+  const pending = vi.fn();
+  const run = followLayerJob(id, async () => ({
+    operation: 'edit', image: 'input', prompt: 'edit', expectedCredits: '8', clientRequestId: id,
+  }), complete, pending);
+  await vi.advanceTimersByTimeAsync(80_000);
+  await run;
+  expect(complete).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(submitLayer).toHaveBeenCalledOnce();
+  expect(pending).not.toHaveBeenCalled();
+});
+
+it('keeps an unconfirmed lookup recoverable instead of treating it as a failed job', async () => {
+  vi.useFakeTimers();
+  vi.mocked(lookupLayer).mockRejectedValue(Error('layer_request_not_found'));
+  const complete = vi.fn();
+  const pending = vi.fn();
+  const run = followLayerJob('original', undefined, complete, pending);
+  await vi.advanceTimersByTimeAsync(65_000);
+  await run;
+  expect(complete).not.toHaveBeenCalled();
+  expect(pending).toHaveBeenCalledWith(expect.stringContaining('查询原请求'));
+  vi.mocked(lookupLayer).mockResolvedValue(receipt);
+  await followLayerJob('original', undefined, complete, pending);
+  expect(complete).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(submitLayer).not.toHaveBeenCalled();
+});
+
 it('refreshes the available balance when a failed task releases its reservation', async () => {
   const failed: LayerReceipt = { status: 'failed', message: 'download timeout' };
   vi.mocked(lookupLayer).mockResolvedValue(failed);

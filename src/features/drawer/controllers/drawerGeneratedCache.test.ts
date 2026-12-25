@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { addGeneratedImagesToDrawerImpl, persistFoldersSnapshotImpl } from './drawerCoreActions';
+import { addGeneratedImagesToDrawerImpl, ensureCanvasAiGeneratedFolderImpl, persistFoldersSnapshotImpl } from './drawerCoreActions';
+import { patchStoredGeneratedAsset } from '../../../hooks/useDrawerAssetCache';
+import { CHAT_GENERATED_FOLDER_ID } from '../../../utils/canvasGeneratedFolders';
 import type { CanvasImageItem } from '../../canvasModel';
-import type { BufferItem } from '../../../types';
+import type { BufferItem, Folder } from '../../../types';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset://${path}` }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
@@ -12,6 +14,49 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+it('persists a chat result independently of the canvas and reuses the download after switching folders', async () => {
+  const source = 'https://api.unmind.art/v1/ai/image-results/large.png';
+  const image: BufferItem = { id: 'large', type: 'image', content: 'image', createdAt: 1, url: source, sourceUrl: source };
+  let folders: Folder[] = [];
+  const foldersRef = { current: folders };
+  const saved = vi.fn(async (_items: BufferItem[]) => {});
+  const patch = vi.fn<NonNullable<Parameters<typeof addGeneratedImagesToDrawerImpl>[0]['patchGeneratedAsset']>>();
+  const ctx: Parameters<typeof addGeneratedImagesToDrawerImpl>[0] = {
+    GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS: [], activeCanvasIdRef: { current: 'canvas' },
+    canvasPanRef: { current: null }, isCanvasInteractingRef: { current: true }, isCanvasZoomingRef: { current: false },
+    generatedImageCachePendingIdsRef: { current: new Set() }, generatedImageCachePromisesRef: { current: new Map() },
+    webImageCacheDirRef: { current: '' }, ensureCanvasAiGeneratedFolder: (id, origin) => ensureCanvasAiGeneratedFolderImpl({
+      canvasesRef: { current: [] }, foldersRef, persistFoldersSnapshot: vi.fn(),
+      setFolders: updater => { folders = typeof updater === 'function' ? updater(folders) : updater; },
+    }, id, origin),
+    addGeneratedImagesToDrawer: vi.fn(), enqueueCanvasAiOutputThumbnailJob: vi.fn(),
+    setActiveFolderId: vi.fn(), setActiveTab: vi.fn(), updateCanvasItemsImmediate: vi.fn(),
+    updateDrawerItemsDeferred: vi.fn(), prependAssetsAndPersist: saved, patchGeneratedAsset: patch,
+  };
+  addGeneratedImagesToDrawerImpl(ctx, [image], { origin: 'chat', cachePath: Promise.resolve('large.png'), onOutputCachePatch: vi.fn() });
+  expect(folders.map(folder => folder.name)).toEqual(['AI生图', '对话生图']);
+  expect(saved).toHaveBeenCalledWith([{ ...image, folderId: CHAT_GENERATED_FOLDER_ID, isQuickAccess: false }]);
+  expect(ctx.setActiveFolderId).not.toHaveBeenCalled();
+  expect(ctx.setActiveTab).not.toHaveBeenCalled();
+  expect(ctx.updateDrawerItemsDeferred).not.toHaveBeenCalled();
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  expect(invoke).not.toHaveBeenCalled();
+  expect(patch).toHaveBeenCalledOnce();
+  const [id, matches, fields] = patch.mock.calls[0];
+  expect(fields).toMatchObject({ path: 'large.png', url: 'asset://large.png' });
+  expect(fields).not.toHaveProperty('name');
+  expect(fields).not.toHaveProperty('folderId');
+  vi.mocked(invoke).mockResolvedValueOnce({ ...image, folderId: 'moved', name: 'renamed' });
+  await patchStoredGeneratedAsset(id, matches, fields);
+  expect(invoke).toHaveBeenLastCalledWith('update_asset', { id, patch: { metadata: fields } });
+  vi.mocked(invoke).mockResolvedValueOnce(null).mockResolvedValueOnce({ ...image, sourceUrl: 'new-url' });
+  await patchStoredGeneratedAsset(id, matches, fields);
+  await patchStoredGeneratedAsset(id, matches, fields);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'update_asset')).toHaveLength(1);
+  vi.mocked(ctx.enqueueCanvasAiOutputThumbnailJob).mock.calls[0][0].onSettled?.({ thumbnail: 'thumb' });
+  expect(patch).toHaveBeenLastCalledWith(id, expect.any(Function), { thumbnail: 'thumb' });
+});
 
 it('keeps saving the folder tree and drops the stale cache priority when WebView storage is full', () => {
   const removeItem = vi.fn();

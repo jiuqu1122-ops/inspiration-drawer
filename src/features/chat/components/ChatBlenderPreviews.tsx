@@ -1,12 +1,55 @@
 import { ChevronRight, Images, ImageOff } from 'lucide-react';
 import { useState } from 'react';
 import { isModelFileName } from './chatModelFileLinks';
-import type { ChatGeneratedFile, ChatGeneratedMedia, ChatMessage } from '../model/chatTypes';
+import { parseChatToolResult, type ChatGeneratedFile, type ChatGeneratedMedia, type ChatMessage } from '../model/chatTypes';
 import { publicStageProgress } from '../runtime/chatStageProgress';
 import { generatedMediaSource } from './ChatGeneratedImageCard';
 
-export type BlenderPreview = ChatGeneratedMedia & { renderCallId?: string };
+export type BlenderPreview = ChatGeneratedMedia & { renderCallId?: string; sha256?: string };
 type PreviewHandler = (image: ChatGeneratedMedia, related: ChatGeneratedMedia[]) => void;
+
+// This is a wake-up signal only. Native reads the persisted receipts again,
+// validates the command, job and file before returning any preview.
+export function blenderPreviewReceipts({ id, role, toolCalls }: Pick<ChatMessage, 'id' | 'role' | 'toolCalls'>) {
+  const receipts: string[] = [];
+  let includeNative = false;
+  if (role !== 'assistant' || !toolCalls.some(c => c.toolName === 'local_project' || c.toolName === 'run_command')) {
+    return { receipts, includeNative };
+  }
+  const jobs = new Map<string, string>();
+  const logged = new Set<string>();
+  const completed = new Set<string>();
+  for (const call of toolCalls) {
+    if (call.messageId !== id || call.status !== 'completed' || !call.resultJson) continue;
+    if (call.toolName === 'job_output') {
+      const item = parseChatToolResult(call.resultJson) as { source?: string; nativeTool?: string; text?: string;
+        job?: { id?: string; status?: string; exitCode?: number }; commandFailed?: boolean; pending?: boolean } | null;
+      const jobId = item?.job?.id;
+      if (item?.source !== 'dsh-native' || item.nativeTool !== call.toolName || !jobId) continue;
+      if (typeof item.text === 'string' && item.text.includes('Saved: ')) logged.add(jobId);
+      if (!item.pending && !item.commandFailed && item.job?.status === 'completed' && item.job.exitCode === 0) completed.add(jobId);
+      continue;
+    }
+    if (!['run_command', 'local_project'].includes(call.toolName) || !/blender/i.test(call.argumentsJson)) continue;
+    const item = parseChatToolResult(call.resultJson) as { source?: string; nativeTool?: string; exitCode?: number;
+      kind?: string; jobId?: string } | null;
+    if (!item || (call.toolName === 'run_command' && (item.source !== 'dsh-native' || item.nativeTool !== call.toolName))) continue;
+    const saved = call.resultJson.includes('Saved: ');
+    if (call.toolName === 'run_command' && item.jobId && (item.kind === 'background' || item.kind === 'promoted')) {
+      jobs.set(item.jobId, call.id);
+      if (saved) logged.add(item.jobId);
+    } else if (saved && item.exitCode === 0) {
+      receipts.push(call.id);
+      if (call.toolName === 'run_command') includeNative = true;
+    }
+  }
+  for (const [jobId, callId] of jobs) {
+    if (!completed.has(jobId) || !logged.has(jobId)) continue;
+    receipts.push(callId);
+    includeNative = true;
+  }
+  return { receipts, includeNative };
+}
 
 const directions: Record<string, string> = {
   hero: '主视角', top: '俯视图', bottom: '仰视图', front: '正视图', side: '侧视图',

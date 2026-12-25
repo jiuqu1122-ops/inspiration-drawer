@@ -17,7 +17,8 @@ import './chatFileAttachment.css';
 
 const FORMATS: Record<string, string> = {
   file: '文件',
-  blend: 'Blender 工程', png: 'PNG 图片',
+  blend: 'Blender 工程', fbx: 'FBX 交换文件', c4d: 'Cinema 4D 工程', png: 'PNG 图片',
+  jpg: 'JPEG 图片', jpeg: 'JPEG 图片', webp: 'WebP 图片', gif: 'GIF 图片',
   exe: 'Windows 应用程序', psd: 'Photoshop 分层文件', '3dm': 'Rhino 模型', pptx: 'PowerPoint 演示文稿', sketch: 'Figma 可导入设计',
   zip: 'ZIP 压缩包', html: 'HTML 网页', htm: 'HTML 网页', svg: 'SVG 矢量图', txt: 'TXT', md: 'Markdown', markdown: 'Markdown',
   csv: 'CSV', json: 'JSON', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', glb: 'GLB 3D 模型', tgz: 'TAR.GZ 压缩包',
@@ -25,7 +26,7 @@ const FORMATS: Record<string, string> = {
   mp3: 'MP3 音频', wav: 'WAV 音频', flac: 'FLAC 音频', ogg: 'Ogg 媒体', m4a: 'M4A 音频',
 };
 const ICONS: Record<string, typeof FileText> = {
-  blend: Box,
+  blend: Box, fbx: Box, c4d: Box,
   exe: FileCode2, sketch: Gem, psd: Layers, svg: PenTool, '3dm': Box, pptx: Presentation, xlsx: FileSpreadsheet,
   csv: FileSpreadsheet, html: FileCode2, htm: FileCode2, json: FileCode2, tgz: Box, glb: Box,
 };
@@ -39,8 +40,10 @@ const sketchImport = '将 .sketch 文件拖入 Figma 文件列表即可导入，
 const sketchInteractionHint = '复杂交互请在 Figma 中重新连接。';
 type Action = 'open' | 'save' | 'folder' | 'install' | 'copy';
 
-export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia, rhinoRecording }: {
+export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conversationId, onPreviewMedia, rhinoRecording, hasPlayer, quickSave }: {
   file: ChatGeneratedFile;
+  hasPlayer?: boolean;
+  quickSave?: boolean;
   /** Viewport captures live in media storage, outside chat_copy_generated_file's scope. */
   rhinoRecording?: boolean;
   conversationId?: string;
@@ -68,9 +71,9 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   const isPluginDraft = format === 'tgz' && file.id.startsWith('plugin-draft-');
   const mediaKind = file.mimeType?.startsWith('video/') ? 'video' : file.mimeType?.startsWith('audio/') ? 'audio' : undefined;
   const mediaSource = useMemo(() => {
-    if (!mediaKind || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path)) return;
+    if (hasPlayer || !mediaKind || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path)) return;
     try { return convertFileSrc(file.path); } catch { return undefined; }
-  }, [file.path, mediaKind]);
+  }, [file.path, mediaKind, hasPlayer]);
   const canInstall = isPluginDraft && isChatPluginArchive(file);
   const installed = installation || file.pluginInstallation;
   const inlineSvg = useMemo(() => format === 'svg' ? svgPreviewDataUrl(file.svgSource) : undefined, [format, file.svgSource]);
@@ -166,6 +169,9 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
       <div className="chat-file-attachment__meta">
         <span>{info}</span>
         {localPath && <>
+          {quickSave && conversationId && !isSketch && !isPluginDraft && !formaRevision && !rhinoRecording &&
+            <button type="button" className="chat-file-attachment__location" title={'另存为 · ' + file.name}
+              disabled={!!busy} onClick={() => void run('save')}><Download size={12} aria-hidden="true" />另存为</button>}
           {primaryLabel !== '定位文件' && <button type="button" className="chat-file-attachment__location"
             title={'定位文件 · ' + file.path} disabled={!!busy} onClick={() => void run('folder')}>
             <FolderOpen size={12} aria-hidden="true" />定位文件</button>}

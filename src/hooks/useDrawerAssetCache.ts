@@ -4,11 +4,14 @@ import type { Dispatch, SetStateAction } from 'react';
 import {
   ASSET_WRITE_BATCH_SIZE,
   deleteAssetsInBatches,
+  getAssetById,
   MAX_DRAWER_ASSET_CACHE_SIZE,
+  updateAsset,
   updateAssetsBatch,
   upsertAssetsInBatches,
 } from '../services/assetsApi';
 import type { AssetBatchUpdate } from '../services/assetsApi';
+import { notifyCachedChatImage } from '../features/generatedImageCache';
 import type { BufferItem } from '../types';
 
 type AssetSnapshotEntry = {
@@ -107,6 +110,19 @@ export const collectRemovedDrawerAssetIds = (
   const nextIds = new Set(next.map(asset => asset.id));
   return previous.map(asset => asset.id).filter(id => !nextIds.has(id));
 };
+
+export type PatchGeneratedAsset = (
+  id: string,
+  matches: (asset: BufferItem) => boolean,
+  fields: Pick<BufferItem, 'path' | 'url' | 'sourceUrl' | 'originalUrl' | 'thumbnail'>,
+) => void;
+
+// Downloads can finish after the user moved to another page or deleted the item.
+export async function patchStoredGeneratedAsset(...[id, matches, fields]: Parameters<PatchGeneratedAsset>) {
+  const current = await getAssetById(id);
+  if (current && matches(current)) return updateAsset(id, { metadata: fields });
+  return null;
+}
 
 type UseDrawerAssetCacheOptions = {
   storageMode: 'initializing' | 'sqlite' | 'json';
@@ -226,6 +242,20 @@ export const useDrawerAssetCache = ({
     return persist;
   }, [mutateAssets, storageMode]);
 
+  const patchGeneratedAsset = useCallback<PatchGeneratedAsset>((id, matches, fields) => {
+    mutateAssets(previous => previous.map(asset => asset.id === id && matches(asset)
+      ? { ...asset, ...fields } : asset));
+    if (storageMode !== 'sqlite') return;
+    persistenceQueueRef.current = persistenceQueueRef.current.then(async () => {
+      if (pendingRemovedAssetIdsRef.current.has(id)) return;
+      const updated = await patchStoredGeneratedAsset(id, matches, fields);
+      if (updated) {
+        notifyCachedChatImage(updated);
+        onPersistedRef.current?.();
+      }
+    }).catch(error => onErrorRef.current?.(error));
+  }, [mutateAssets, storageMode]);
+
   useEffect(() => {
     if (mutationRevision === 0) return;
     const previous = baselineRef.current;
@@ -287,5 +317,6 @@ export const useDrawerAssetCache = ({
     appendAssetsFromQuery,
     updateAssetsFromQuery,
     prependAssetsAndPersist,
+    patchGeneratedAsset,
   };
 };

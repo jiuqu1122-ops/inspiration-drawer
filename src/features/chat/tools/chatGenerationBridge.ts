@@ -1,6 +1,7 @@
 import type { CanvasAiGeneratedOutput, CanvasImageItem } from '../../canvasModel';
 import { parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { ChatCloudVideoFailed, imageOnlyVideoModel } from './chatLocalVideo';
+import { ChatImagePendingError } from './chatImageOutputOperation';
 import { createChatId } from '../model/chatTypes';
 
 type ChatMediaToolName = 'generate_image' | 'edit_image' | 'generate_video';
@@ -12,6 +13,7 @@ type GeneratorRunOptions = {
   getLatestTarget: () => CanvasImageItem;
   showResultToast: boolean;
   clientRequestId: string;
+  origin: 'chat';
   preferLocalImageOutputs: boolean;
   preferLocalMediaOutputs: boolean;
 };
@@ -104,17 +106,22 @@ export const runChatMediaGeneration = async (input: {
       ai: latestTarget.ai ? { ...latestTarget.ai, ...patch } : latestTarget.ai,
     };
   };
+  const clientRequestId = createChatId(`chat-${mediaType}`);
   const outputs = await input.runGenerator(latestTarget, {
     sourceItems: () => [...input.sourceItems(), ...referenceItems],
     updateAi: patchTarget,
     forceUpdateAi: patchTarget,
     getLatestTarget: () => latestTarget,
     showResultToast: false,
-    clientRequestId: createChatId(`chat-${mediaType}`),
+    clientRequestId,
+    origin: 'chat',
     preferLocalImageOutputs: mediaType === 'image',
     preferLocalMediaOutputs: mediaType === 'video',
   });
   if (outputs.length === 0) {
+    if (mediaType === 'image' && latestTarget.ai?.status === 'recovery') {
+      throw new ChatImagePendingError(latestTarget.ai.imageClientRequestId || clientRequestId, latestTarget.ai.error);
+    }
     if (mediaType === 'video' && latestTarget.ai?.status === 'error') {
       throw new ChatCloudVideoFailed(latestTarget.ai.error || '云视频生成已结束，未生成可用视频。');
     }

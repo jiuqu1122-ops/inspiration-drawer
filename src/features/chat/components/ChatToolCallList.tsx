@@ -109,7 +109,7 @@ export type TraceSupplement = { id: string; time: number; element: React.ReactNo
 // Public text only. A tool receipt or reasoning excerpt is never a reply.
 // A supplement may be sent while the previous answer is still in flight.
 // Use the admission boundary for matching and the send time for display.
-function dialogueSteps(message: ChatMessage, steps: ChatThinkingStep[], supplements: TraceSupplement[], compact: boolean) {
+function dialogueSteps(message: ChatMessage, steps: ChatThinkingStep[], supplements: TraceSupplement[], compact: boolean, showLatest = false) {
   const progress = steps.flatMap((step, index) => {
     if (step.type !== 'progress') return [];
     const text = publicStageProgress(step.detail || '');
@@ -117,6 +117,7 @@ function dialogueSteps(message: ChatMessage, steps: ChatThinkingStep[], suppleme
     return [{ index, text, time: step.startedAt ?? message.createdAt, step }];
   });
   const keep = new Set<number>();
+  if (compact && showLatest && progress.length) keep.add(progress[progress.length - 1].index);
   if (compact && supplements.length) {
     const opening = progress[0];
     if (opening && opening.time < supplements[0].time) keep.add(opening.index);
@@ -136,13 +137,15 @@ function dialogueSteps(message: ChatMessage, steps: ChatThinkingStep[], suppleme
   ];
 }
 
-export function ChatToolCallList({ message, supplements = [], compact = false }: {
+export function ChatToolCallList({ message, supplements = [], compact = false, showLatest = false }: {
   message: ChatMessage;
   supplements?: TraceSupplement[];
   compact?: boolean;
+  showLatest?: boolean;
 }) {
   if (compact) {
-    const dialogue = dialogueSteps(message, message.thinkingSteps || [], supplements, true);
+    const dialogue = dialogueSteps(message, message.thinkingSteps || [], supplements, true, showLatest);
+    if (!dialogue.length) return null;
     return <ol className="chat-turn-dialogue__summary" aria-label="任务对话">
       {dialogue.sort((a, b) => a.time - b.time).map(item => <li key={item.key}>{item.element}</li>)}
     </ol>;

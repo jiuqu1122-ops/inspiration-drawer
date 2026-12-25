@@ -4,7 +4,7 @@ import { saveResultAs as save } from '../../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { generatedMediaSource } from './ChatGeneratedImageCard';
+import { generatedMediaSource, useCachedChatImage } from './ChatGeneratedImageCard';
 
 const zoomPresets = [50, 100, 150, 200];
 
@@ -26,7 +26,7 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const index = images.findIndex(image => image.id === selectedId);
-  const image = images[index];
+  const image = useCachedChatImage(images[index]);
   const intrinsic = imageSize?.id === image?.id ? imageSize : undefined;
   const fitWindow = zoom === 'fit';
   let imageStyle: CSSProperties | undefined;
@@ -126,6 +126,12 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
     setSaving(true);
     setError('');
     try {
+      if (image.originalFile) {
+        const { conversationId, path: sourcePath } = image.originalFile;
+        const destinationPath = await save({ defaultPath: image.name || sourcePath.split(/[\\/]/).pop() || '图片' });
+        if (destinationPath) await invoke('chat_copy_generated_file', { conversationId, sourcePath, destinationPath });
+        return;
+      }
       const response = await fetch(generatedMediaSource(image, true));
       if (!response.ok) throw new Error('无法读取原图');
       const blob = await response.blob();
@@ -204,13 +210,16 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
             stageRef.current!.scrollTo(start.left + start.x - event.clientX, start.top + start.y - event.clientY);
           }}
           onLostPointerCapture={() => { pan.current = null; }}
-          onLoad={event => { const element = event.currentTarget; setImageSize({ id: image.id, width: element.naturalWidth, height: element.naturalHeight }); }}
+          onLoad={event => { const element = event.currentTarget; setError(''); setImageSize({ id: image.id, width: element.naturalWidth, height: element.naturalHeight }); }}
           onError={() => setError('无法加载原图')} />}
       </div>
     </div>
     <footer className="chat-image-gallery__footer">
       {error && <span role="status">{error}</span>}
-      {image && <button type="button" className="workbench-control workbench-control--outlined" onClick={() => { onClose(); onEdit(image); }}><ImagePlus />继续编辑</button>}
+      {image && <button type="button" className="workbench-control workbench-control--outlined" onClick={() => {
+        onClose();
+        onEdit(image.originalFile ? { ...image, path: image.originalFile.path } : image);
+      }}><ImagePlus />继续编辑</button>}
     </footer>
   </dialog>;
 }

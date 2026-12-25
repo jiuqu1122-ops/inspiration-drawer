@@ -82,22 +82,22 @@ function CheckedPage({ conversationId, call, page }: { conversationId: string; c
   </div>;
 }
 
-export function ChatImageCheckGroup({ items, conversationId }: { items: CheckedImages[]; conversationId: string }) {
+export function ChatImageCheckGroup({ items, conversationId, stage = false }: { items: CheckedImages[]; conversationId: string; stage?: boolean }) {
   const [details, setDetails] = useState(false);
   const pages = items.flatMap(({ call, pages }) => pages.map(page => ({ call, page })));
   // Parallel reads can settle out of order. Sort one numbered series for display
   // only, preserving the chronological calls and the position of unrelated images.
   const series = pages.map(({ page }) => /^(.*?)(\d+)(\.[a-z0-9]+)$/i.exec(page.label));
   const first = series[0];
-  if (first && series.every(match => match && match[1] === first[1] && match[3] === first[3])
+  if (!stage && first && series.every(match => match && match[1] === first[1] && match[3] === first[3])
     && new Set(pages.map(({ page }) => page.label)).size === pages.length) {
     pages.sort((a, b) => a.page.label.localeCompare(b.page.label, 'en', { numeric: true }));
   }
   const size = pages[0]?.page.size;
-  return <section className="chat-image-check" data-canvas-edit-control="true" aria-label="图片检查">
-    <header><Check size={14} aria-hidden="true" />已查看 {pages.length} 张图片
+  return <section className={stage ? 'chat-image-check chat-image-check--stage' : 'chat-image-check'} data-canvas-edit-control="true" aria-label={stage ? '阶段预览' : '图片检查'}>
+    <header><Check size={14} aria-hidden="true" />{stage ? '阶段预览' : `已查看 ${pages.length} 张图片`}
       {size && pages.every(item => item.page.size === size) && <small>{size}</small>}
-      <button type="button" aria-expanded={details} onClick={() => setDetails(v => !v)}>{details ? '收起详情' : '调用详情'}</button>
+      {!stage && <button type="button" aria-expanded={details} onClick={() => setDetails(v => !v)}>{details ? '收起详情' : '调用详情'}</button>}
     </header>
     <div className="chat-image-check__grid">{pages.map(({ call, page }) =>
       <CheckedPage key={JSON.stringify([conversationId, call.messageId, call.id, page.index, page.path])}

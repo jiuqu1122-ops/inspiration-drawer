@@ -261,7 +261,7 @@ function ResultCard({ scope, item }: { scope: Record<string, any>; item: CanvasI
     {result.status !== 'success' ? <div className={`flex h-full flex-col items-center justify-center gap-2 p-3 text-center text-xs ${group ? 'canvas-layer-group__preview' : ''}`}>
       <span>{result.message || (result.status === 'processing' ? '正在处理' : '任务失败')}
         {result.status === 'processing' && ` · ${formatCanvasWorkingElapsed(item.item.createdAt, scope.canvasWorkingTimerTick)}`}</span>
-      {result.status === 'processing' && result.message && <button type="button" className={button} onPointerDown={event => event.stopPropagation()}
+      {result.requestId && (result.status === 'failed' || result.message) && <button type="button" className={button} onPointerDown={event => event.stopPropagation()}
         onClick={() => scope.resumeCanvasLayerOperation(item)}>查询原请求</button>}
     </div> : group && open ? <div ref={viewport} className="canvas-layer-group__preview relative w-full overflow-hidden" style={{ touchAction: 'none' }}
       tabIndex={0} aria-label="拖动所选图层，方向键微调，按住 Shift 每次移动 10 像素"

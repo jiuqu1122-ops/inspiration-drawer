@@ -1,3 +1,44 @@
+import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+
+const imageLink = /!\[[^\]\r\n]*\]\(\s*(?:<([^<>\r\n]+)>|([^()\r\n]+))\s*\)/g;
+const pathKey = (path: string) => path.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+
+// Only the call ID crosses into public progress metadata. The image still
+// comes from the original observation or the digest-checked native reader.
+export function stageImageReceipt(call: ChatToolCall, messageId: string) {
+  if (call.messageId !== messageId || call.status !== 'completed'
+    || (call.toolName !== 'read_image' && call.toolName !== 'view_image')) return;
+  const data = parseChatToolResult(call.resultJson) as Record<string, unknown> | undefined;
+  const args = parseChatToolResult(call.argumentsJson) as Record<string, unknown> | undefined;
+  if (!data || data.source !== 'dsh-native' || data.nativeTool !== call.toolName || data.operation !== 'image_view'
+    || data.error || data.outcomeUnknown || data.imageCount !== 1 || typeof data.sourcePath !== 'string'
+    || typeof data.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(data.sourceSha256)
+    || typeof data.sourceInput !== 'string' || data.sourceInput !== args?.[call.toolName === 'read_image' ? 'file_path' : 'input']) return;
+  return { path: data.sourcePath, input: data.sourceInput, sha256: data.sourceSha256 };
+}
+
+export function stageImageCallIds(text: string, messageId: string, calls: Iterable<ChatToolCall>) {
+  if (text.length > 12_000 || !text.includes('![')) return [];
+  const prose = text.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`/g, '');
+  const links = new Set<string>();
+  for (const match of prose.matchAll(imageLink)) {
+    const path = pathKey((match[1] || match[2]).trim());
+    if (!/^(?:[a-z][a-z0-9+.-]+:|\/\/)|(?:^|\/)\.\.(?:\/|$)/i.test(path) && /\.(?:png|jpe?g|webp)$/i.test(path)) links.add(path);
+    if (links.size === 4) break;
+  }
+  if (!links.size) return [];
+  const resolved = new Map<string, string>();
+  for (const call of calls) {
+    const receipt = stageImageReceipt(call, messageId);
+    if (!receipt) continue;
+    for (const name of [receipt.input, receipt.path]) {
+      const key = pathKey(name);
+      if (links.has(key)) resolved.set(key, call.id);
+    }
+  }
+  return [...new Set([...links].flatMap(key => resolved.get(key) ?? []))];
+}
+
 /** Public model commentary before tools, never a delivery receipt or private reasoning. */
 export function publicStageProgress(value: string): string {
   if (value.length > 12_000) return ''; // A file body is not an execution-stage caption.
@@ -6,6 +47,7 @@ export function publicStageProgress(value: string): string {
   const prose = value
     .replace(/^The selected model cannot continue this conversation\.\s*Please select a different model, or start a new conversation, or rewind the current conversation to an earlier point and try a different approach\.\s*(?=\S)/u, '')
     .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, '')
+    .replace(imageLink, '')
     .replace(/!\[[^\]]*\]\([^\n)]*\)/g, '')
     .replace(/\[([^\]]*)\]\([^\n)]*\)/g, '$1')
     .replace(/(?:https?:\/\/|file:\/\/|sandbox:|data:)[^\s<>，。；！？)\]]*/gi, '')

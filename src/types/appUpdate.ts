@@ -17,8 +17,8 @@ export type AppUpdateProgress = {
   progress?: number;
 };
 
-export type AppUpdateInstallResult = {
+export type AppUpdateResult = {
   available: boolean;
-  version?: string | null;
-  installed: boolean;
+  version: string;
+  prepared: boolean;
 };

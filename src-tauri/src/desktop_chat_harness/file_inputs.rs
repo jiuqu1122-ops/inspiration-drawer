@@ -157,25 +157,40 @@ fn import_collected_image(
 }
 
 pub(super) async fn import(
-    app: &AppHandle, conversation: &str, identity: &str, destination: PathBuf,
+    app: &AppHandle, account: &str, conversation: &str, identity: &str, destination: PathBuf,
     cancelled: Option<watch::Receiver<bool>>,
 ) -> Result<Value,String> {
     if identity.is_empty() || identity.len() > 256 || identity.chars().any(char::is_control) {
         return Err("请使用当前会话的附件 ID".into());
     }
     let app = app.clone(); let conversation = conversation.to_owned(); let identity = identity.to_owned();
+    let account = account.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
         let attachments = Connection::open_with_flags(database_path(&app), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| "无法读取本会话的附件记录")?;
-        match chat_service::open_user_media_attachment(attachments,&conversation,&identity) {
+        if !crate::repositories::chat_repository::owns_chat(&attachments, &conversation)?
+            || !crate::commands::license::cached_cloud_account_key_matches(&account)
+        {
+            return Err("当前账号无法使用这条对话的附件。".into());
+        }
+        let imported = match chat_service::open_user_media_attachment(attachments,&conversation,&identity) {
             Ok((path,mut source,version)) => copy_input(&path,&mut source,&version,&destination,&identity,cancelled),
             Err(error) => {
                 let db = Connection::open_with_flags(database_path(&app), OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(|_| "无法读取本会话的网络图片回执")?;
+                if !crate::repositories::chat_repository::owns_chat(&db, &conversation)?
+                    || !crate::commands::license::cached_cloud_account_key_matches(&account)
+                {
+                    return Err("当前账号无法使用这条对话的附件。".into());
+                }
                 import_collected_image(&db, &conversation, &identity, &crate::read_web_image_cache_dir(&app),
                     &destination, cancelled)?.ok_or(error)
             }
+        };
+        if !crate::commands::license::cached_cloud_account_key_matches(&account) {
+            return Err("账号已切换，请重新打开当前会话。".into());
         }
+        imported
     }).await.map_err(|_| "附件导入未完成")?
 }
 
@@ -196,8 +211,8 @@ mod tests {
         let db = Connection::open(&database).unwrap();
         crate::db::schema::ensure_schema(&db).unwrap();
         db.execute_batch(
-            "INSERT INTO chat_conversations(id,title,model,created_at,updated_at)
-                 VALUES ('room','test','model',1,2),('unrelated','test','model',1,2);
+            "INSERT INTO chat_conversations(id,title,model,created_at,updated_at,account_key)
+                 VALUES ('room','test','model',1,2,'test-account'),('unrelated','test','model',1,2,'test-account');
              INSERT INTO chat_messages(id,conversation_id,role,status,created_at)
                  VALUES ('initial','room','user','completed',1),('later','room','user','completed',2);"
         ).unwrap();

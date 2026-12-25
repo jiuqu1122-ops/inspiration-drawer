@@ -204,7 +204,19 @@ Function FinishHarnessRuntime
   !insertmacro RequireHarnessFile "worker.mjs"
   !insertmacro RequireHarnessFile "turn-worker.mjs"
   StrCmp $HarnessRetiredNode "" done
+  ; The worker can still have its executable mapped briefly while exiting.
+  ; Give Windows time to release it before deferring deletion until reboot.
+  StrCpy $2 10
+  retry_delete:
+    ClearErrors
+    Delete "$HarnessRetiredNode"
+    IfErrors 0 retired
+    Sleep 100
+    IntOp $2 $2 - 1
+    IntCmp $2 0 defer_delete defer_delete retry_delete
+  defer_delete:
   Delete /REBOOTOK "$HarnessRetiredNode"
+  retired:
   StrCpy $HarnessRetiredNode ""
   ClearErrors
   Goto done

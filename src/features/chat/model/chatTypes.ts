@@ -26,6 +26,7 @@ export type ChatThinkingStep = {
   type: ChatThinkingStepType;
   title: string;
   detail?: string;
+  previewCallIds?: string[];
   status: ChatThinkingStepStatus;
   startedAt?: number;
   completedAt?: number;
@@ -64,6 +65,8 @@ export type ChatGeneratedMedia = {
   assetId?: string;
   prompt?: string;
   name?: string;
+  /** The gallery receives a decoded thumbnail. Save the verified original via the file-copy command. */
+  originalFile?: { conversationId: string; path: string };
 };
 
 export type ChatGeneratedFile = {
@@ -84,6 +87,7 @@ export type ChatGeneratedFile = {
   slideCount?: number;
   svgSource?: string;
   svgReceipt?: { messageId: string; callId: string };
+  imageReceipt?: { messageId: string; callId: string; sha256?: string };
   warnings?: string[];
   pluginInstallation?: string;
 };
@@ -156,6 +160,9 @@ export type ChatTokenCounts = {
 export type ChatUsage = ChatTokenCounts & {
   settledCredits?: string;
   charges?: Record<string, string>;
+  /** Image wallet receipts use the client request ID, independent of LLM calls and output count. */
+  imageCharges?: Record<string, string>;
+  imageCredits?: string;
   /** Native provider request IDs, independent of the wallet's settlement IDs. An empty row means no counts were reported. */
   tokensByRequest?: Record<string, ChatTokenCounts>;
   raw?: Record<string, unknown>;
@@ -188,6 +195,7 @@ export type ChatToolExecutionContext = {
   preparedPluginDraftRoot?: string;
   installPluginDraft?: boolean;
   signal?: AbortSignal;
+  onImageCharge?: (clientRequestId: string, credits: string) => void;
   onProgress?: (value: unknown) => void | Promise<void>;
 };
 
@@ -354,6 +362,10 @@ export const getGeneratedFilesFromToolCall = (call: ChatToolCall): ChatGenerated
       ...(format?.toLowerCase() === 'svg' && call.toolName === 'present' && parsed.source === 'dsh-native'
         && parsed.nativeTool === 'present' && call.messageId && call.id
         && { svgReceipt: { messageId: call.messageId, callId: call.id } }),
+      ...(call.toolName === 'present' && parsed.source === 'dsh-native' && parsed.nativeTool === 'present'
+        && call.messageId && call.id && /^[a-z]:[\\/].+\.(?:png|jpe?g|webp|gif)$/i.test(path)
+        && { imageReceipt: { messageId: call.messageId, callId: call.id,
+          sha256: typeof file.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(file.sha256) ? file.sha256.toLowerCase() : undefined } }),
       warnings: Array.isArray(parsed.warnings)
         ? parsed.warnings.filter((value): value is string => typeof value === 'string').slice(0, 8)
         : undefined,

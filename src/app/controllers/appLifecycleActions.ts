@@ -552,24 +552,27 @@ export const requestEmailCodeImpl = async (ctx: Pick<appLifecycleActionContext, 
 export const refreshCloudAccountImpl = async (ctx: Pick<appLifecycleActionContext, 'cloudAccountRefreshFlightRef' | 'formatLicenseCommandError' | 'refreshLicenseStatus' | 'setCloudAccount' | 'setCloudAccountSyncError' | 'setIsCloudAccountLoading' | 'showToast'>, silent: boolean = false) => {
   const { cloudAccountRefreshFlightRef, formatLicenseCommandError, refreshLicenseStatus, setCloudAccount, setCloudAccountSyncError, setIsCloudAccountLoading, showToast } = ctx;
     if (!cloudAccountRefreshFlightRef.current) {
-      cloudAccountRefreshFlightRef.current = createSingleFlight(async () => {
+      const flight = createSingleFlight<CloudAccountSummary>(async () => {
         setIsCloudAccountLoading(true);
         setCloudAccountSyncError(null);
         try {
           const account = await invoke<CloudAccountSummary>('get_cloud_account');
+          if (cloudAccountRefreshFlightRef.current !== flight) throw new Error('账号已切换');
           setCloudAccount(account);
           writeCachedCloudAccount(account);
           await refreshLicenseStatus(true);
           return account;
         } catch (err) {
+          if (cloudAccountRefreshFlightRef.current !== flight) throw err;
           const message = formatLicenseCommandError(err);
           setCloudAccountSyncError(message);
           console.error('读取云端账户失败，保留最近一次成功钱包数据:', err);
           throw err;
         } finally {
-          setIsCloudAccountLoading(false);
+          if (cloudAccountRefreshFlightRef.current === flight) setIsCloudAccountLoading(false);
         }
       });
+      cloudAccountRefreshFlightRef.current = flight;
     }
     try {
       const account = await cloudAccountRefreshFlightRef.current();
@@ -582,13 +585,13 @@ export const refreshCloudAccountImpl = async (ctx: Pick<appLifecycleActionContex
 
 };
 
-export const confirmCloudAccountLogoutImpl = (ctx: Pick<appLifecycleActionContext, 'canvasAgent' | 'closeConfirmDialog' | 'formatLicenseCommandError' | 'isCloudAccountLoggingOut' | 'setCanvasAiCloudImageModels' | 'setCloudAccount' | 'setConfirmDialog' | 'setCreditRedemptionCode' | 'setCreditRedemptionError' | 'setEmailChallengeId' | 'setEmailRegistrationError' | 'setEmailVerificationCode' | 'setIsCloudAccountLoggingOut' | 'setLicenseStatus' | 'setRegistrationDisplayName' | 'setRegistrationEmail' | 'setShowCreditUsage' | 'showToast'>) => {
+export const confirmCloudAccountLogoutImpl = (ctx: Pick<appLifecycleActionContext, 'canvasAgent' | 'closeConfirmDialog' | 'cloudAccountRefreshFlightRef' | 'formatLicenseCommandError' | 'isCloudAccountLoggingOut' | 'setCanvasAiCloudImageModels' | 'setCloudAccount' | 'setConfirmDialog' | 'setCreditRedemptionCode' | 'setCreditRedemptionError' | 'setEmailChallengeId' | 'setEmailRegistrationError' | 'setEmailVerificationCode' | 'setIsCloudAccountLoading' | 'setIsCloudAccountLoggingOut' | 'setLicenseStatus' | 'setRegistrationDisplayName' | 'setRegistrationEmail' | 'setShowCreditUsage' | 'showToast'>) => {
   const { canvasAgent, closeConfirmDialog, formatLicenseCommandError, isCloudAccountLoggingOut, setCanvasAiCloudImageModels, setCloudAccount, setConfirmDialog, setCreditRedemptionCode, setCreditRedemptionError, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsCloudAccountLoggingOut, setLicenseStatus, setRegistrationDisplayName, setRegistrationEmail, setShowCreditUsage, showToast } = ctx;
     if (isCloudAccountLoggingOut) return;
     setConfirmDialog({
       isOpen: true,
       title: '退出登录？',
-      message: '退出后会移除本机保存的账户授权，并返回邮箱登录界面。抽屉中的素材和本地设置不会被删除。',
+      message: '退出后会移除本机保存的账户授权，并返回登录界面。抽屉中的素材和本地设置不会被删除。',
       onConfirm: () => {},
       actions: [
         {
@@ -599,6 +602,8 @@ export const confirmCloudAccountLogoutImpl = (ctx: Pick<appLifecycleActionContex
             setIsCloudAccountLoggingOut(true);
             try {
               const nextStatus = await invoke<LicenseStatus>('remove_license');
+              ctx.cloudAccountRefreshFlightRef.current = null;
+              ctx.setIsCloudAccountLoading(false);
               setLicenseStatus(nextStatus);
               setCloudAccount(null);
               clearCachedCloudAccount();
@@ -651,7 +656,7 @@ export const redeemCloudCreditsImpl = async (ctx: Pick<appLifecycleActionContext
 
 };
 
-export const verifyEmailAccountImpl = async (ctx: Pick<appLifecycleActionContext, 'emailChallengeId' | 'emailVerificationCode' | 'formatLicenseCommandError' | 'refreshCloudAccount' | 'registrationDisplayName' | 'registrationEmail' | 'setEmailChallengeId' | 'setEmailRegistrationError' | 'setEmailVerificationCode' | 'setIsEmailVerifying' | 'setLicenseStatus' | 'showToast'> & { registrationInviteCode: string }) => {
+export const verifyEmailAccountImpl = async (ctx: Pick<appLifecycleActionContext, 'cloudAccountRefreshFlightRef' | 'setCloudAccount' | 'emailChallengeId' | 'emailVerificationCode' | 'formatLicenseCommandError' | 'refreshCloudAccount' | 'registrationDisplayName' | 'registrationEmail' | 'setEmailChallengeId' | 'setEmailRegistrationError' | 'setEmailVerificationCode' | 'setIsEmailVerifying' | 'setLicenseStatus' | 'showToast'> & { registrationInviteCode: string }) => {
   const { emailChallengeId, emailVerificationCode, formatLicenseCommandError, refreshCloudAccount, registrationDisplayName, registrationEmail, registrationInviteCode, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsEmailVerifying, setLicenseStatus, showToast } = ctx;
     const email = registrationEmail.trim().toLowerCase();
     const displayName = registrationDisplayName.trim();
@@ -679,6 +684,9 @@ export const verifyEmailAccountImpl = async (ctx: Pick<appLifecycleActionContext
         displayName: displayName || null,
         inviteCode: registrationInviteCode.trim() || null,
       });
+      ctx.cloudAccountRefreshFlightRef.current = null;
+      clearCachedCloudAccount();
+      ctx.setCloudAccount(null);
       setLicenseStatus(nextStatus);
       setEmailVerificationCode('');
       setEmailChallengeId('');
@@ -692,6 +700,45 @@ export const verifyEmailAccountImpl = async (ctx: Pick<appLifecycleActionContext
     }
 
 };
+
+export async function loginEnterpriseAccountImpl(ctx: Pick<appLifecycleActionContext,
+  'cloudAccountRefreshFlightRef' | 'formatLicenseCommandError' | 'refreshCloudAccount' | 'setCloudAccount'
+  | 'setEmailChallengeId' | 'setEmailRegistrationError' | 'setEmailVerificationCode' | 'setIsEmailVerifying'
+  | 'setLicenseStatus' | 'showToast'>, username: string, password: string) {
+  const name = username.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/.test(name)) {
+    ctx.setEmailRegistrationError('请输入 3–32 位账号，以英文字母或数字开头，可含点、下划线或短横线。');
+    return;
+  }
+  if (password.length < 8 || password.length > 128 || !password.trim()) {
+    ctx.setEmailRegistrationError('密码需要 8–128 位，不能全为空白。');
+    return;
+  }
+  ctx.setIsEmailVerifying(true);
+  ctx.setEmailRegistrationError('');
+  try {
+    const status = await invoke<LicenseStatus>('login_enterprise_account', { username: name.toLowerCase(), password });
+    // A startup refresh for a previous identity must not populate the new session's balance.
+    ctx.cloudAccountRefreshFlightRef.current = null;
+    clearCachedCloudAccount();
+    ctx.setCloudAccount(null);
+    ctx.setLicenseStatus(status);
+    ctx.setEmailChallengeId('');
+    ctx.setEmailVerificationCode('');
+    try {
+      await ctx.refreshCloudAccount(true);
+      ctx.showToast('子账号登录成功');
+    } catch {
+      ctx.showToast('已登录，暂时无法同步额度，请稍后刷新');
+    }
+  } catch (error) {
+    // Let the native login command supply a sanitized message. Never log the credentials.
+    const message = ctx.formatLicenseCommandError(error);
+    ctx.setEmailRegistrationError(message.includes(password) ? '子账号登录失败，请稍后重试' : message);
+  } finally {
+    ctx.setIsEmailVerifying(false);
+  }
+}
 
 export const chooseWebImageCacheDirImpl = async (ctx: Pick<appLifecycleActionContext, 'setWebImageCacheDir' | 'showToast' | 'webImageCacheDirRef'>) => {
   const { setWebImageCacheDir, showToast, webImageCacheDirRef } = ctx;

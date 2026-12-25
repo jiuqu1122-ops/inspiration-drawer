@@ -1,6 +1,7 @@
 import type { PendingChatAttachment } from '../model/chatTypes';
+import { chatAccountStorageKey } from '../storage/chatAccountScope';
 
-const keyFor = (conversationId: string) => `inspiration-chat-workflow-draft:${conversationId}`;
+const keyFor = (conversationId: string) => chatAccountStorageKey(`inspiration-chat-workflow-draft:${conversationId}`);
 
 export const loadChatWorkflowDraft = (conversationId: string): PendingChatAttachment[] => {
   if (!conversationId || typeof localStorage === 'undefined') return [];

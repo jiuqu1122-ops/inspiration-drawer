@@ -213,11 +213,25 @@ struct AppUpdateProgress {
 }
 
 #[derive(serde::Serialize)]
-struct AppUpdateInstallResult {
+struct AppUpdateResult {
     available: bool,
-    version: Option<String>,
-    installed: bool,
+    version: String,
+    prepared: bool,
 }
+
+// The process owns the signed update and its expected digest. The renderer
+// can request a restart, but cannot supply its own installer.
+struct PreparedAppUpdate {
+    version: String,
+    update: tauri_plugin_updater::Update,
+    manager: update_cache::UpdateCacheManager,
+    path: PathBuf,
+    sha256: String,
+    size: u64,
+}
+
+static PENDING_UPDATE: tokio::sync::Mutex<Option<PreparedAppUpdate>> =
+    tokio::sync::Mutex::const_new(None);
 
 #[derive(serde::Serialize)]
 struct LocalMediaMetadata {
@@ -2020,6 +2034,26 @@ mod ai_image_result_url_tests {
         server.join().expect("HTTPS server");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn publishes_a_download_after_a_brief_windows_file_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("layer.download.tmp");
+        let output = dir.path().join("layer.png");
+        fs::write(&source, b"saved layer").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&source).unwrap();
+        assert_eq!(fs::rename(&source, &output).unwrap_err().raw_os_error(), Some(32));
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(45));
+            drop(lock);
+        });
+        super::rename_download(&source, &output).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"saved layer");
+        assert!(!source.exists());
+    }
+
     fn assert_redirected_image_download(status: &'static str, label: &str) {
         let (base_url, server) = spawn_https_server(|address| {
             vec![
@@ -2396,6 +2430,21 @@ fn download_url_to_file_with_timeout(
     }
 }
 
+fn rename_download(source: &Path, dest: &Path) -> std::io::Result<()> {
+    // A scanner can briefly deny delete sharing just after the download closes.
+    // Retry only the local rename, without requesting the image again.
+    #[cfg(windows)]
+    for delay_ms in [20, 40, 80, 160, 320] {
+        match fs::rename(source, dest) {
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(source, dest)
+}
+
 fn download_url_to_file_with_client(
     client: &Client,
     url: &str,
@@ -2438,9 +2487,9 @@ fn download_url_to_file_with_client(
     }
 
     let commit_result = if options.atomic_write {
-        fs::rename(&tmp_path, out_path)
+        rename_download(&tmp_path, out_path)
     } else {
-        fs::rename(&tmp_path, out_path).or_else(|_| {
+        rename_download(&tmp_path, out_path).or_else(|_| {
             fs::copy(&tmp_path, out_path).map(|_| ())?;
             fs::remove_file(&tmp_path)
         })
@@ -3794,14 +3843,27 @@ async fn download_app_update_from_source(
 }
 
 #[tauri::command]
-async fn check_and_install_app_update_mirrors(
+async fn prepare_app_update(
+    window: WebviewWindow,
+    check_only: bool,
     app_handle: tauri::AppHandle,
     progress_id: String,
     check_timeout_ms: Option<u64>,
     download_timeout_ms: Option<u64>,
-) -> Result<AppUpdateInstallResult, String> {
+) -> Result<AppUpdateResult, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口更新".into());
+    }
     // Stop before manifest access, cache changes, downloads or installer startup.
     app_update_manifest_endpoints_from_config(app_handle.config())?;
+    let mut pending = PENDING_UPDATE.try_lock().map_err(|_| "正在处理更新")?;
+    if let Some(ready) = pending.as_ref() {
+        return Ok(AppUpdateResult {
+            available: true,
+            version: ready.version.clone(),
+            prepared: true,
+        });
+    }
     let progress_id = if progress_id.trim().is_empty() {
         "app-update".to_string()
     } else {
@@ -3937,11 +3999,12 @@ async fn check_and_install_app_update_mirrors(
             None,
             None,
         );
-        return Ok(AppUpdateInstallResult {
-            available: false,
-            version: Some(version),
-            installed: false,
-        });
+        return Ok(AppUpdateResult { available: false, version, prepared: false });
+    }
+    // Periodic checks are informational only. Never download or exit a running
+    // application until the user requests each step.
+    if check_only {
+        return Ok(AppUpdateResult { available: true, version, prepared: false });
     }
 
     let expected_sha256 = extract_app_update_sha256(&raw_json).ok_or_else(|| {
@@ -4021,42 +4084,11 @@ async fn check_and_install_app_update_mirrors(
         None,
     );
 
-    let mut update_cache_manager = match update_cache::manager_for_app(&app_handle) {
-        Ok(mut manager) => {
-            if let Err(error) = manager.clear_active_package() {
-                eprintln!(
-                    "[update-cache] clear stale active package before download failed: {error}"
-                );
-            }
-            if let Err(error) = manager.clear_active_installer_dir() {
-                eprintln!(
-                    "[update-cache] clear stale installer directory before download failed: {error}"
-                );
-            }
-            manager.cleanup_update_cache(None);
-            Some(manager)
-        }
-        Err(error) => {
-            eprintln!("[update-cache] initialization before download failed: {error}");
-            None
-        }
-    };
-    let update_package_path = update_cache_manager.as_mut().and_then(|manager| {
-        let package_path = manager.package_path(&version);
-        match manager.register_downloaded_package(&package_path) {
-            Ok(()) => {
-                eprintln!(
-                    "[update-cache] reserved managed update package {}",
-                    package_path.display()
-                );
-                Some(package_path)
-            }
-            Err(error) => {
-                eprintln!("[update-cache] register active update package failed: {error}");
-                None
-            }
-        }
-    });
+    let mut manager = update_cache::manager_for_app(&app_handle)
+        .map_err(|_| "无法创建更新缓存，请检查磁盘空间和写入权限")?;
+    manager.clear_active_package()?;
+    manager.clear_active_installer_dir()?;
+    manager.cleanup_update_cache(None);
 
     let mut failures = Vec::new();
     for (index, source) in sources.iter().enumerate() {
@@ -4102,16 +4134,6 @@ async fn check_and_install_app_update_mirrors(
         .await
         {
             Ok((source_update, bytes)) => {
-                if let (Some(manager), Some(package_path)) =
-                    (update_cache_manager.as_ref(), update_package_path.as_ref())
-                {
-                    if let Err(error) = manager.store_downloaded_package(package_path, &bytes) {
-                        eprintln!(
-                            "[update-cache] store downloaded update package failed; continuing with verified in-memory package: {error}"
-                        );
-                    }
-                }
-
                 if let Some(expected_size) = expected_size {
                     if bytes.len() as u64 != expected_size {
                         let message = format!(
@@ -4188,127 +4210,32 @@ async fn check_and_install_app_update_mirrors(
                     Some(source.url.as_str()),
                     None,
                 );
-                emit_app_update_progress_detail(
-                    &app_handle,
-                    &progress_id,
-                    "installing",
-                    "更新包校验通过，正在安装",
-                    Some(&version),
-                    Some(source),
-                    bytes.len() as u64,
-                    expected_size.unwrap_or(bytes.len() as u64),
-                    Some("自定义多源 updater"),
-                    Some(&manifest_endpoint),
-                    Some(manifest_probe.status_code),
-                    Some(&current_version),
-                    Some(true),
-                    Some(source.url.as_str()),
-                    None,
-                );
-                eprintln!(
-                    "[app-update] installing update {version} from {}",
-                    source.name
-                );
-                let installer_temp_dir = if let (Some(manager), Some(package_path)) =
-                    (update_cache_manager.as_mut(), update_package_path.as_ref())
-                {
-                    // Tauri's Windows updater exits this process after starting the installer,
-                    // so persist cleanup intent before calling install.
-                    if let Err(error) =
-                        manager.mark_package_for_cleanup(package_path, Some(&version))
-                    {
-                        eprintln!(
-                            "[update-cache] mark install-ready package for cleanup failed: {error}"
-                        );
-                    }
-                    match manager.prepare_installer_temp_dir(&version) {
-                        Ok(path) => Some(path),
-                        Err(error) => {
-                            eprintln!(
-                                "[update-cache] prepare managed installer directory failed; continuing with Tauri default temp directory: {error}"
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let _installer_temp_guard = installer_temp_dir.as_deref().and_then(|path| {
-                    let Some(manager) = update_cache_manager.as_mut() else {
-                        return None;
-                    };
-                    match manager.record_installer_temp_environment() {
-                        Ok(()) => Some(update_cache::override_installer_temp_dir(path)),
-                        Err(error) => {
-                            eprintln!(
-                                "[update-cache] record installer temp environment failed; continuing without temp redirect: {error}"
-                            );
-                            None
-                        }
-                    }
-                });
-                if let Err(err) = source_update.install(bytes) {
-                    let message = format!("安装更新失败: {err}");
-                    eprintln!("[app-update] {message}");
-                    emit_app_update_progress_detail(
-                        &app_handle,
-                        &progress_id,
-                        "install-failed",
-                        &message,
-                        Some(&version),
-                        Some(source),
-                        0,
-                        expected_size.unwrap_or(0),
-                        Some("自定义多源 updater"),
-                        Some(&manifest_endpoint),
-                        Some(manifest_probe.status_code),
-                        Some(&current_version),
-                        Some(true),
-                        Some(source.url.as_str()),
-                        Some(&err.to_string()),
-                    );
-                    if let Some(manager) = update_cache_manager.as_mut() {
-                        if let Err(error) = manager.clear_active_package() {
-                            eprintln!(
-                                "[update-cache] clear failed install active package failed: {error}"
-                            );
-                        }
-                        if let Err(error) = manager.clear_active_installer_dir() {
-                            eprintln!(
-                                "[update-cache] clear failed installer directory failed: {error}"
-                            );
-                        }
-                        if let Err(error) = manager.clear_installer_temp_environment_record() {
-                            eprintln!(
-                                "[update-cache] clear failed installer environment record failed: {error}"
-                            );
-                        }
+                let path = manager.package_path(&version);
+                let size = bytes.len() as u64;
+                let saved = tauri::async_runtime::spawn_blocking(move || {
+                    manager.register_downloaded_package(&path)?;
+                    if let Err(error) = manager.store_downloaded_package(&path, &bytes) {
+                        let _ = manager.clear_active_package();
                         manager.cleanup_update_cache(None);
+                        return Err(error);
                     }
-                    return Err(message);
-                }
-
-                if let Some(manager) = update_cache_manager.as_mut() {
-                    if let Err(error) = manager.clear_active_package() {
-                        eprintln!("[update-cache] clear installed active package failed: {error}");
-                    }
-                    if let Err(error) = manager.clear_active_installer_dir() {
-                        eprintln!(
-                            "[update-cache] clear installed active installer directory failed: {error}"
-                        );
-                    }
-                    if let Err(error) = manager.clear_installer_temp_environment_record() {
-                        eprintln!(
-                            "[update-cache] clear installed environment record failed: {error}"
-                        );
-                    }
-                }
-
-                return Ok(AppUpdateInstallResult {
-                    available: true,
-                    version: Some(version),
-                    installed: true,
+                    Ok::<_, String>((manager, path))
+                })
+                .await
+                .map_err(|_| "更新包保存失败")?
+                .map_err(|error| {
+                    eprintln!("[update-cache] staging failed: {error}");
+                    "无法保存更新包，请检查磁盘空间和写入权限"
+                })?;
+                *pending = Some(PreparedAppUpdate {
+                    version: version.clone(),
+                    update: source_update,
+                    manager: saved.0,
+                    path: saved.1,
+                    sha256: actual_sha256,
+                    size,
                 });
+                return Ok(AppUpdateResult { available: true, version, prepared: true });
             }
             Err(err) => {
                 let message = format!("更新源 {} 失败: {err}", source.name);
@@ -4335,13 +4262,6 @@ async fn check_and_install_app_update_mirrors(
         }
     }
 
-    if let Some(manager) = update_cache_manager.as_mut() {
-        if let Err(error) = manager.clear_active_package() {
-            eprintln!("[update-cache] clear abandoned active package failed: {error}");
-        }
-        manager.cleanup_update_cache(None);
-    }
-
     Err(format!(
         "所有更新源均下载失败，已取消安装。\n{}",
         failures
@@ -4350,6 +4270,44 @@ async fn check_and_install_app_update_mirrors(
             .collect::<Vec<_>>()
             .join("\n")
     ))
+}
+
+#[tauri::command]
+async fn install_prepared_app_update(
+    window: WebviewWindow,
+    app_handle: tauri::AppHandle,
+    version: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在主窗口更新".into());
+    }
+    app_update_manifest_endpoints_from_config(app_handle.config())?;
+    let mut pending = PENDING_UPDATE.try_lock().map_err(|_| "正在处理更新")?;
+    if pending.as_ref().map(|p| p.version.as_str()) != Some(version.as_str()) {
+        return Err("请重新检查更新".into());
+    }
+    let ready = pending.take().ok_or("请重新检查更新")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let PreparedAppUpdate { update, mut manager, path, sha256, size, version } = ready;
+        let install = (|| {
+            let bytes = manager.read_prepared_package(&path, size, &sha256)?;
+            let dir = manager.prepare_installer_temp_dir(&version)?;
+            manager.record_installer_temp_environment()?;
+            // On Windows the updater exits this process and NSIS restarts it.
+            // Keep cleanup intent on disk before handing off to the installer.
+            manager.mark_package_for_cleanup(&path, Some(&version))?;
+            let _guard = update_cache::override_installer_temp_dir(&dir);
+            update.install(bytes).map_err(|err| format!("安装更新失败: {err}"))
+        })();
+        // Reached on a failed handoff, or a platform that returns after install.
+        let _ = manager.clear_active_package();
+        let _ = manager.clear_active_installer_dir();
+        let _ = manager.clear_installer_temp_environment_record();
+        manager.cleanup_update_cache(None);
+        install
+    })
+    .await
+    .map_err(|_| "安装更新失败")?
 }
 
 fn emit_rife_engine_progress(
@@ -11718,7 +11676,7 @@ fn cache_web_image_impl(
         if let Some(mime_ext) = content_type.as_deref().and_then(media_ext_from_mime) {
             let next_path = replace_media_extension(&out_path, mime_ext);
             if next_path != out_path {
-                if let Err(error) = fs::rename(&out_path, &next_path) {
+                if let Err(error) = rename_download(&out_path, &next_path) {
                     let _ = fs::remove_file(&out_path);
                     return Err(error.to_string());
                 }
@@ -16685,7 +16643,8 @@ fn main() {
             get_mobile_pair_url,
             open_file,
             get_video_thumb,
-            check_and_install_app_update_mirrors,
+            prepare_app_update,
+            install_prepared_app_update,
             path_kind,
             collect_drop_media_paths,
             read_canvas_template_json,
@@ -16709,8 +16668,10 @@ fn main() {
             commands::license::get_license_status,
             commands::license::request_email_verification,
             commands::license::verify_email_registration,
+            commands::license::login_enterprise_account,
             commands::license::sync_email_license,
             commands::license::get_cloud_account,
+            commands::license::enterprise_account,
             commands::license::create_cloud_recharge_session,
             commands::license::bind_cloud_referral,
             commands::license::get_cloud_credit_usage,

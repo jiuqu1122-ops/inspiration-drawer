@@ -79,6 +79,7 @@ import {
 readCachedCloudAccount
 } from './features/cloudAccountSync';
 import { CloudAccountProvider } from './features/cloudAccountContext';
+import { getChatAccountScope, setChatAccountScope } from './features/chat/storage/chatAccountScope';
 import { modelPriceList } from './features/settings/modelPriceList';
 import { CREDIT_RECHARGE_OPEN_EVENT } from './features/recharge/CreditRechargeOverlay';
 import {
@@ -87,6 +88,7 @@ setCloudAccountQuotaRefreshHandler
 } from './features/cloudAccountQuotaRefresh';
 import type { SceneAnalysisV1 } from './features/three/model/threeSceneAnalysisTypes';
 import type { SceneSpecV1 } from './features/three/model/threeSceneTypes';
+import { AppUpdatePanel } from './components/AppUpdatePanel';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import {
 CANVAS_AI_CUSTOM_PROMPTS_STORAGE_KEY,
@@ -280,7 +282,7 @@ const sortCanvasesNewestFirst = (items: CanvasRecord[]) => (
 import { AppDialogHost } from './app/components/AppDialogHost';
 import { AppPrimaryOverlays } from './app/components/AppPrimaryOverlays';
 import { AccountLoginDialog } from './app/components/AccountLoginDialog';
-import { applyFloatingNoteDestroyImpl,beginFloatingTextUndoImpl,chooseWebImageCacheDirImpl,closeFloatingNoteByLabelImpl,confirmCloudAccountLogoutImpl,createBlankFloatingNoteImpl,createFloatingNoteImpl,enforceAntiTouchClosedImpl,focusFloatingNoteImpl,getCanvasAiUnifiedImageModelValueImpl,getLatestFileCacheDirImpl,handleDrawerCardWheelImpl,pushDrawerUndoSnapshotImpl,redeemCloudCreditsImpl,refreshCloudAccountImpl,refreshLicenseStatusImpl,requestEmailCodeImpl,resetWebImageCacheDirImpl,restoreDrawerUndoSnapshotImpl,setCanvasInteractionActiveImpl,setExternalDragActiveImpl,takeDrawerUndoSnapshotImpl,updateDrawerItemsDeferredImpl,verifyEmailAccountImpl } from './app/controllers/appLifecycleActions';
+import { applyFloatingNoteDestroyImpl,beginFloatingTextUndoImpl,chooseWebImageCacheDirImpl,closeFloatingNoteByLabelImpl,confirmCloudAccountLogoutImpl,createBlankFloatingNoteImpl,createFloatingNoteImpl,enforceAntiTouchClosedImpl,focusFloatingNoteImpl,getCanvasAiUnifiedImageModelValueImpl,getLatestFileCacheDirImpl,handleDrawerCardWheelImpl,loginEnterpriseAccountImpl,pushDrawerUndoSnapshotImpl,redeemCloudCreditsImpl,refreshCloudAccountImpl,refreshLicenseStatusImpl,requestEmailCodeImpl,resetWebImageCacheDirImpl,restoreDrawerUndoSnapshotImpl,setCanvasInteractionActiveImpl,setExternalDragActiveImpl,takeDrawerUndoSnapshotImpl,updateDrawerItemsDeferredImpl,verifyEmailAccountImpl } from './app/controllers/appLifecycleActions';
 import { runAppLifecycleEffect01,runAppLifecycleEffect03,runAppLifecycleEffect04,runAppLifecycleEffect05,runAppLifecycleEffect06,runAppLifecycleEffect07,runAppLifecycleEffect08,runAppLifecycleEffect09,runAppLifecycleEffect10,runAppLifecycleEffect11,runAppLifecycleEffect12,runAppLifecycleEffect13,runAppLifecycleEffect14,runAppLifecycleEffect15,runAppLifecycleEffect16,runAppLifecycleEffect17,runAppLifecycleEffect19,runAppLifecycleEffect21 } from './app/controllers/appLifecycleEffects';
 import {
 AI_CLASSIFICATION_DIMENSIONS,
@@ -429,6 +431,7 @@ import { isReferenceUploadErrorText,sanitizeReferenceUploadError } from './featu
 import {
 } from './features/visionAnalysisConfig';
 import { useDrawerAssetCache } from './hooks/useDrawerAssetCache';
+import type { GeneratedImageDrawerOptions } from './features/generatedImageCache';
 import {
 listAssets,
 updateAsset
@@ -684,6 +687,7 @@ function MainApp() {
     appendAssetsFromQuery,
     updateAssetsFromQuery,
     prependAssetsAndPersist,
+    patchGeneratedAsset,
   } = useDrawerAssetCache({
     storageMode: assetStorageMode,
     onPersisted: () => setAssetStatsRevision(revision => revision + 1),
@@ -1489,6 +1493,10 @@ function MainApp() {
   const [virtualDropJobs, setVirtualDropJobs] = useState<VirtualDropUiJob[]>([]);
   const {
     appVersion,
+    updateStore,
+    updateAction,
+    restartToUpdate,
+    dismissUpdate,
     checkAndInstallAppUpdate,
     handleAppUpdatePromptClick,
     isCheckingAppUpdate,
@@ -1646,7 +1654,17 @@ function MainApp() {
   const [emailRegistrationError, setEmailRegistrationError] = useState('');
   const [isEmailCodeSending, setIsEmailCodeSending] = useState(false);
   const [isEmailVerifying, setIsEmailVerifying] = useState(false);
-  const [cloudAccount, setCloudAccount] = useState<CloudAccountSummary | null>(() => readCachedCloudAccount());
+  const [cloudAccount, setCloudAccount] = useState<CloudAccountSummary | null>(() => {
+    // A wallet snapshot can paint the balance but cannot select a chat owner.
+    const cached = readCachedCloudAccount();
+    return cached ? { ...cached, accountKey: undefined } : null;
+  });
+  const isLicenseUnlocked = licenseStatus?.valid === true && licenseStatus.needs_email_registration !== true;
+  const chatAccountKey = isLicenseUnlocked ? cloudAccount?.accountKey || null : null;
+  useLayoutEffect(() => {
+    setChatAccountScope(chatAccountKey);
+    return () => setChatAccountScope(null);
+  }, [chatAccountKey]);
   const [isCloudAccountLoading, setIsCloudAccountLoading] = useState(false);
   const [cloudAccountSyncError, setCloudAccountSyncError] = useState<string | null>(null);
   const cloudAccountRefreshFlightRef = useRef<(() => Promise<CloudAccountSummary>) | null>(null);
@@ -1659,7 +1677,7 @@ function MainApp() {
   const {
     items: creditUsageItems, availableCredits: creditUsageAvailable, error: creditUsageError,
     loading: isCreditUsageLoading, refresh: loadCloudCreditUsage,
-  } = useCloudCreditUsage(showCreditUsage, cloudAccount?.email ?? null, formatLicenseCommandError);
+  } = useCloudCreditUsage(showCreditUsage, cloudAccount?.email ?? cloudAccount?.enterprise?.userId ?? null, formatLicenseCommandError);
   const licenseGateActiveRef = useRef(true);
 
   const [shortcut, setShortcut] = useState('Alt+G');
@@ -1765,9 +1783,12 @@ function MainApp() {
   }), [loadCloudCreditUsage]);
   const cloudAccountContextValue = useMemo(() => ({
     account: cloudAccount,
+    chatAccountKey,
+    retryChatAccount: isLicenseUnlocked && !chatAccountKey
+      ? () => { void refreshCloudAccountRef.current(true).catch(() => {}); } : undefined,
     loading: isCloudAccountLoading,
     scheduleQuotaRefresh: scheduleCloudAccountQuotaRefresh,
-  }), [cloudAccount, isCloudAccountLoading]);
+  }), [chatAccountKey, cloudAccount, isCloudAccountLoading, isLicenseUnlocked]);
 
   const openCloudCreditUsage = () => setShowCreditUsage(true);
   const canLoadPrices = appWindow.label === 'main' && !!cloudAccount;
@@ -1775,11 +1796,11 @@ function MainApp() {
     if (canLoadPrices) void modelPriceList.start();
   }, [canLoadPrices]);
 
-  const confirmCloudAccountLogout = () => { return confirmCloudAccountLogoutImpl({ canvasAgent, closeConfirmDialog, formatLicenseCommandError, isCloudAccountLoggingOut, setCanvasAiCloudImageModels, setCloudAccount, setConfirmDialog, setCreditRedemptionCode, setCreditRedemptionError, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsCloudAccountLoggingOut, setLicenseStatus, setRegistrationDisplayName, setRegistrationEmail, setShowCreditUsage, showToast }); };
+  const confirmCloudAccountLogout = () => { return confirmCloudAccountLogoutImpl({ canvasAgent, closeConfirmDialog, cloudAccountRefreshFlightRef, formatLicenseCommandError, isCloudAccountLoggingOut, setCanvasAiCloudImageModels, setCloudAccount, setConfirmDialog, setCreditRedemptionCode, setCreditRedemptionError, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsCloudAccountLoading, setIsCloudAccountLoggingOut, setLicenseStatus, setRegistrationDisplayName, setRegistrationEmail, setShowCreditUsage, showToast }); };
 
   const redeemCloudCredits = async () => { return redeemCloudCreditsImpl({ creditRedemptionCode, formatLicenseCommandError, setCloudAccount, setCreditRedemptionCode, setCreditRedemptionError, setIsRedeemingCredits, showToast }); };
 
-  const verifyEmailAccount = async () => { return verifyEmailAccountImpl({ emailChallengeId, emailVerificationCode, formatLicenseCommandError, refreshCloudAccount, registrationDisplayName, registrationEmail, registrationInviteCode, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsEmailVerifying, setLicenseStatus, showToast }); };
+  const verifyEmailAccount = async () => { return verifyEmailAccountImpl({ cloudAccountRefreshFlightRef, setCloudAccount, emailChallengeId, emailVerificationCode, formatLicenseCommandError, refreshCloudAccount, registrationDisplayName, registrationEmail, registrationInviteCode, setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsEmailVerifying, setLicenseStatus, showToast }); };
   const textInputDialogResolverRef = useRef<((value: string | null) => void) | null>(null);
   const textInputDialogInputRef = useRef<HTMLInputElement | null>(null);
   const [textInputDialog, setTextInputDialog] = useState<TextInputDialogState>({
@@ -2466,22 +2487,14 @@ function MainApp() {
 
   const renderCalendarEvent = (event: CalendarScheduleEvent) => { return renderCalendarEventImpl({ deleteCalendarScheduleItem, focusFloatingNote, getCalendarTagName, patchCalendarScheduleItem }, event); };
 
-  const ensureCanvasAiGeneratedFolder = (canvasId?: string | null) => { return ensureCanvasAiGeneratedFolderImpl({ canvasesRef, foldersRef, persistFoldersSnapshot, setFolders }, canvasId); };
+  const ensureCanvasAiGeneratedFolder = (canvasId?: string | null, origin?: 'canvas' | 'chat') => { return ensureCanvasAiGeneratedFolderImpl({ canvasesRef, foldersRef, persistFoldersSnapshot, setFolders }, canvasId, origin); };
 
   const ensureAiGeneratedVideoFolder = () => { return ensureAiGeneratedVideoFolderImpl({ AI_GENERATED_VIDEO_FOLDER_COLOR, AI_GENERATED_VIDEO_FOLDER_ID, AI_GENERATED_VIDEO_FOLDER_NAME, foldersRef, insertDrawerFolderAtTop, persistFoldersSnapshot, setFolders }); };
 
   const addGeneratedImagesToDrawer = (
     generatedItems: BufferItem[],
-    options?: {
-      canvasId?: string;
-      onOutputCachePatch?: (
-        outputId: string,
-        matchSources: string[],
-        patch: Partial<CanvasAiGeneratedOutput>
-      ) => void;
-      canvasOutputClientRequestId?: string;
-    }
-  ) => { return addGeneratedImagesToDrawerImpl({ GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS, activeCanvasIdRef, addGeneratedImagesToDrawer, canvasPanRef, enqueueCanvasAiOutputThumbnailJob, ensureCanvasAiGeneratedFolder, generatedImageCachePendingIdsRef, generatedImageCachePromisesRef, isCanvasInteractingRef, isCanvasZoomingRef, setActiveFolderId, setActiveTab, updateCanvasItemsImmediate, updateDrawerItemsDeferred, webImageCacheDirRef }, generatedItems, options); };
+    options?: GeneratedImageDrawerOptions,
+  ) => { return addGeneratedImagesToDrawerImpl({ GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS, activeCanvasIdRef, addGeneratedImagesToDrawer, canvasPanRef, enqueueCanvasAiOutputThumbnailJob, ensureCanvasAiGeneratedFolder, generatedImageCachePendingIdsRef, generatedImageCachePromisesRef, isCanvasInteractingRef, isCanvasZoomingRef, setActiveFolderId, setActiveTab, updateCanvasItemsImmediate, updateDrawerItemsDeferred, webImageCacheDirRef, prependAssetsAndPersist, patchGeneratedAsset }, generatedItems, options); };
 
   const addGeneratedVideosToDrawer = (generatedItems: BufferItem[]) => { return addGeneratedVideosToDrawerImpl({ ensureAiGeneratedVideoFolder, setActiveFolderId, setActiveTab, updateDrawerItemsDeferred }, generatedItems); };
 
@@ -2987,7 +3000,10 @@ function MainApp() {
 
   const loadCanvasItems = async (canvasId: string, options: { knownEmpty?: boolean } = {}) => { finishCanvasPromptEditing(); return loadCanvasItemsImpl({ applyCanvasScaleStyles, cancelCanvasImageSourceUpgradeQueue, canvasImageSourceCacheRef, canvasImageUpgradeFailedRef, canvasItemsRef, canvasLastSyncedNodesSignatureRef, canvasPreviewSourceIdsRef, canvasScaleRef, canvasSelectionImageSourceFrameRef, canvasSelectionImageSourceIdsRef, canvasSessionItemsRef, canvasSizeRef, canvasViewportRef, clearCanvasUndoStack, getActiveCanvasRunNodeIds, getCanvasNodesPersistSignature, hideCanvasSelectionOverlay, isCanvasModeRef, pendingCanvasFusionRoleRef, scheduleCanvasFocusNearestContentIfViewportEmpty, setCanvasConnectionDraft, setCanvasContextMenu, setCanvasInputActionDraft, setCanvasInputMenuForId, setCanvasInputPickTargetId, setCanvasItems, setCanvasSize, setCanvasViewport, updateCanvasSelection, waitForCanvasBackgroundPatches }, canvasId, options); };
 
-  const saveCurrentCanvasBeforeSwitch = async () => { finishCanvasPromptEditing(); return saveCurrentCanvasBeforeSwitchImpl({ activeCanvasIdRef, buildCanvasPersistedState, canvasInteractionChangedNodeIdsRef, canvasLastSyncedNodesSignatureRef, canvasPatchSavePendingIdsRef, canvasPatchSaveTimerRef, canvasPersistSaveTimerRef, canvasSessionItemsRef, enqueueCanvasBackgroundWrite, getCanvasNodesPersistSignature, waitForCanvasBackgroundPatches }); };
+  const saveCurrentCanvasBeforeSwitch = async (mode: 'switch' | 'restart' = 'switch') => {
+    finishCanvasPromptEditing();
+    return saveCurrentCanvasBeforeSwitchImpl({ activeCanvasIdRef, buildCanvasPersistedState, canvasInteractionChangedNodeIdsRef, canvasLastSyncedNodesSignatureRef, canvasPatchSavePendingIdsRef, canvasPatchSaveTimerRef, canvasPersistSaveTimerRef, canvasSessionItemsRef, enqueueCanvasBackgroundWrite, getCanvasNodesPersistSignature, waitForCanvasBackgroundPatches }, mode);
+  };
 
   const makeCanvasNodeId = (seed: string, kind = 'node') => {
     const scope = activeCanvasIdRef.current || DEFAULT_CANVAS_ID;
@@ -4355,8 +4371,10 @@ function MainApp() {
       toastLabel?: string;
       clientRequestId?: string;
       requireLocalImageOutputs?: boolean;
+      origin?: 'chat' | 'canvas';
       preferLocalImageOutputs?: boolean;
       preferLocalMediaOutputs?: boolean;
+      onImageCharge?: ChatToolExecutionContext['onImageCharge'];
       persistWalletVideoOutputs?: (outputs: CanvasAiGeneratedOutput[]) => Promise<void>;
       signal?: AbortSignal;
     }
@@ -5655,6 +5673,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
 
   const canvasAgent = useCanvasAgentBridge({ activeFolderIdStateRef, activeTabRef, activeWorkflowDraftRef, addDrawerMediaItemToCanvas, addWebImageUrl, analyzeDrawerInspirationWithLlm, appendCanvasItems, appWindow, assetStorageMode, AUTO_INSPIRATION_ANALYSIS_ENABLED, buildAgentCalendarEvents, buildCanvasAgentSelectedItems, buildCanvasAiGeneratorNode, buildCanvasEnhancementNode, buildCanvasFrameInterpolationNode, buildCanvasImageFusionNode, buildCanvasWorkflowModuleNode, buildCanvasWorkflowSaveDraftFromSelection, CALENDAR_NEW_NOTE_TARGET, calendarEvents, calendarMonth, calendarSelectedDate, calendarTagFilter, calendarTargetNoteLabel, canvasAiPromptPresets, canvasAiProvider, canvasItemsRef, canvasScaleRef, canvasSelectedIdsRef, canvasSurfaceRef, canvasTextAreaRefs, canvasWorkflowTemplates, connectCanvasItems, createAssetId, createCanvasTextItemFromContent, createDrawerMediaCanvasNode, createFloatingNote, createTextOrUrlItem, createWorkflowAttachmentImageCanvasNode, deleteCalendarScheduleItem, drawerAgentSelectedItems, drawerOrganizationPlansRef, duplicateCanvasItems, ensureCalendarScheduleNote, enterCanvasMode, fitCanvasViewToItems, foldersRef, generateCanvasAiGeneratorNode, generateCanvasWorkflowModuleNode, getCanvasDropPosition, getCanvasItemsBounds, getSelectedCanvasAiInputIds, getSelectedCanvasImageFusionInputIds, getSelectedEnhancementInputIds, getSelectedFrameInterpolationInputIds, handleDeleteFolder, handleOpenTextInput, handleTogglePin, insertDrawerFolderAtTop, inspirationAnalysisJobsRef, isCanvasModeRef, isPinnedRef, itemsRef, jumpCalendarToday, leaveCanvasToDrawer, makeCanvasNodeId, openSelectedImagePreview, openSelectedVideoPreview, organizeCanvasItems, patchCalendarScheduleItem, persistFoldersSnapshot, prepareCanvasAgentVisualReferences, pushCanvasUndoSnapshot, pushDrawerUndoSnapshot, removeCanvasConnection, removeCanvasItemsByIds, removeDrawerItemsFromDrawer, retrieveDrawerInspirationCandidates, runCanvasTextAgentNode: (targetId: string) => runCanvasTextAgentNode(targetId), runSelectedCanvasWorkflowModules, scheduleCanvasFocusItemById, searchQuery, selectedIds, setActiveFolderId, setActiveTab, setAssetStatsRevision, setCalendarMonth, setCalendarSelectedDate, setCalendarTargetNoteLabel, setCustomCanvasAiPromptPresets, setCustomCanvasWorkflows, setDrawerState, setFolders, setIsDrawerAgentOpen, setIsOpen, setIsPinned, setIsSearchActive, setIsSelectMode, setItems, setQuickAccessItems, setSearchQuery, setSelectedIds, setShowSettings, setShowTextInput, showToast, startDrawerInspirationAnalysisBatch, stateRef, syncCalendarScheduleSnapshot, undoLastCanvasChange, undoLastDrawerChange, updateCanvasAiGeneratorData, updateCanvasItemsImmediate, updateCanvasNodesForPreset, updateCanvasSelection, updateCanvasTextItem, zoomCanvasAt });
   workflowResultPublisherRef.current = (result) => {
+    if (!chatAccountKey || chatAccountKey !== getChatAccountScope()) return;
     setCanvasWorkflowProgress(result);
     canvasAgent.appendWorkflowResult(result);
   };
@@ -5769,6 +5788,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
       runGenerator: (target, options) => {
         if (toolName !== 'generate_video') return runCanvasAiGeneratorTarget(target, {
           ...options, canvasId: execution?.canvasId, signal: execution?.signal,
+          onImageCharge: execution?.onImageCharge,
         });
         const { onProgress, toolCallId, signal } = execution ?? {};
         if (!onProgress || !toolCallId) throw new Error('视频任务缺少可保存的工具记录');
@@ -5871,7 +5891,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     profileKey: string;
     promise: Promise<string[]>;
   } | null>(null);
-  const agentModelsProfileKey = cloudAccount ? cloudAccount.email || 'wallet' : '';
+  const agentModelsProfileKey = cloudAccount ? cloudAccount.email || cloudAccount.enterprise?.userId || 'wallet' : '';
 
   const refreshAgentModels = useCallback((force = false): Promise<string[]> => {
     if (!agentModelsProfileKey) return Promise.resolve([]);
@@ -6341,7 +6361,6 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
   const canvasWorkflowEditingTemplate = canvasWorkflowTemplates.find(item => item.id === canvasWorkflowEditingId) || null;
   const canvasWorkflowEditingNodeCount = canvasWorkflowEditingTemplate?.nodes.length || 0;
   const canvasWorkflowEditingAiCount = canvasWorkflowEditingTemplate?.nodes.filter(node => node.ai?.type === 'image-generator').length || 0;
-  const isLicenseUnlocked = licenseStatus?.valid === true && licenseStatus.needs_email_registration !== true;
   const isLicenseGateActive = !isLicenseUnlocked;
   licenseGateActiveRef.current = isLicenseGateActive;
   const openCanvasFromNotification = useEventCallback(async () => {
@@ -6530,6 +6549,12 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
         // 把全局拖拽接管挂在最外层
     >
       <AppToastHost />
+      {isMainDrawerWindow && isOpen && <AppUpdatePanel store={updateStore}
+        onUpdate={() => void checkAndInstallAppUpdate()}
+        onRestart={() => void restartToUpdate(async () => {
+          if (isCanvasMode) await saveCurrentCanvasBeforeSwitch('restart');
+        })}
+        onDismiss={dismissUpdate} />}
 
 <AppPrimaryOverlays
   scope={{ handleFloatingLayerPointerLeave, addInspirationSpaceShareAndReturnToCanvas, cancelVirtualDropJob, confirmSnip, deleteDrawerFolders, folderContextMenu, folders, formatVirtualDropBytes, getFolderActionIds, handleOpenFolderModal, inspirationSpaceTemplateOptions, isCreditRechargeOpen, isInspirationSpaceOpen, isMouseDown, keepDrawerOpenByPointer, LazyInspirationSpaceWindow, loadInspirationSpaceDrawerImages, openMoveExistingFolderModal, prepareInspirationSpaceTemplate, readInspirationSpaceDrawerImage, refreshCloudAccount, selection, setActiveFolderId, setEditingFolderId, setFolderContextMenu, setIsCreditRechargeOpen, setIsInspirationSpaceOpen, setRenameValue, setSelection, snipMode, startPos, virtualDropJobs }}
@@ -6556,11 +6581,17 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
     onClearError={() => setEmailRegistrationError('')}
     onSend={requestEmailCode}
     onVerify={verifyEmailAccount}
+    onEnterpriseLogin={(username, password) => loginEnterpriseAccountImpl({
+      cloudAccountRefreshFlightRef, formatLicenseCommandError, refreshCloudAccount, setCloudAccount,
+      setEmailChallengeId, setEmailRegistrationError, setEmailVerificationCode, setIsEmailVerifying,
+      setLicenseStatus, showToast,
+    }, username, password)}
     onRetry={() => void refreshLicenseStatus(true)}
   />
 )}
 
 <DrawerShell
+  updateAction={updateAction}
   getActiveCanvasId={getActiveCanvasId}
   assetStorageMode={assetStorageMode}
   openCanvasById={async id => {

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { chatAccountStorageKey } from './chatAccountScope';
 
 const storageKey = 'drawer_chat_workbench_history';
 export type HistorySection = 'projects' | 'recent' | 'pinned';
@@ -23,17 +24,21 @@ const defaults: HistoryPreferences = {
   unread: [], manualOrder: {}, recentOrder: 'updated', projectOrder: 'updated', hidden: [],
 };
 const listeners = new Set<() => void>();
-let value: HistoryPreferences | undefined;
+const preferences = new Map<string, HistoryPreferences>();
 
 export function readChatHistoryPreferences(): HistoryPreferences {
-  if (value) return value;
+  const key = chatAccountStorageKey(storageKey);
+  const cached = preferences.get(key);
+  if (cached) return cached;
+  let value = defaults;
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
+    const saved = JSON.parse(localStorage.getItem(key) || 'null');
     if (saved && Array.isArray(saved.pinned) && Array.isArray(saved.projects) && saved.assignment) {
-      return value = { ...defaults, ...saved };
+      value = { ...defaults, ...saved };
     }
   } catch { /* Start with defaults when preferences are unavailable. */ }
-  return value = defaults;
+  preferences.set(key, value);
+  return value;
 }
 
 function subscribe(listener: () => void) {
@@ -46,8 +51,10 @@ export function useChatHistoryPreferences() {
 }
 
 export function updateChatHistoryPreferences(update: (current: HistoryPreferences) => HistoryPreferences) {
-  value = update(readChatHistoryPreferences());
-  try { localStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* Retain the preference for this window. */ }
+  const key = chatAccountStorageKey(storageKey);
+  const value = update(readChatHistoryPreferences());
+  preferences.set(key, value);
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Retain the preference for this window. */ }
   listeners.forEach(listener => listener());
 }
 

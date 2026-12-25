@@ -70,7 +70,7 @@ export const isCanvasAiLookupGatewayLimitError = (error: unknown) => (
 export const getCanvasAiLookupRetryDelay = (error?: unknown) => (
   isCanvasAiLookupGatewayLimitError(error)
     ? 300_000
-    : /unauthorized|invalid.token|HTTP\s*[:：]?\s*(?:401|429)\b/i.test(lookupErrorMessage(error))
+    : /unauthorized|invalid.token|rate_limit_exceeded|HTTP\s*[:：]?\s*(?:401|429)\b/i.test(lookupErrorMessage(error))
     ? 60_000
     : 8_000
 );

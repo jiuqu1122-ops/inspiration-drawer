@@ -79,10 +79,10 @@ describe('Chat generation bridge', () => {
     await expect(runChatMediaGeneration({
       toolName: 'edit_image', args: { prompt: '调整颜色' }, sourceItems: () => [], buildGeneratorNode: generatorNode,
       runGenerator: async (_target, options) => {
-        options.updateAi({ status: 'recovery', error: '原任务结果待确认。请求 ID：test-request' });
+        options.updateAi({ status: 'recovery', imageClientRequestId: 'test-request', error: '原任务结果待确认。请求 ID：test-request' });
         return [];
       },
-    })).rejects.toThrow('test-request');
+    })).rejects.toMatchObject({ clientRequestId: 'test-request', message: expect.stringContaining('test-request') });
   });
 
   it('passes resolution, ratio and quality selections into the actual image generator', async () => {

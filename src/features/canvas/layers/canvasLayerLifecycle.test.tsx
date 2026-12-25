@@ -27,6 +27,29 @@ const snapshot = (items: CanvasImageItem[]): CanvasUndoSnapshot => ({
 });
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+it('recovers a legacy failed split in place by looking up only its original request', async () => {
+  let node = pending('split');
+  node.layerResult = { ...node.layerResult!, status: 'failed', message: '服务端未登记此请求，请重新运行' };
+  const ctx: CanvasLayerContext = { append: vi.fn(), undo: vi.fn(), toast: vi.fn(), read: vi.fn(), cacheImage: vi.fn(),
+    getItems: () => [node], canvasId: () => 'canvas',
+    update: (_, __, apply) => { node = apply(node); } };
+  observeCanvasLayerRun(ctx, 'canvas', node);
+  expect(node.layerResult).toMatchObject({ status: 'processing', requestId: 'original', message: undefined });
+  expect(followLayerJob).toHaveBeenCalledExactlyOnceWith('original', undefined, expect.any(Function), expect.any(Function));
+  const pixels = { width: 300, height: 200, alpha: true, transparent: true };
+  await vi.mocked(followLayerJob).mock.calls[0][2]({ status: 'success', chargedCredits: '24',
+    imageBilling: { creditsPerOutputImage: '12', imageCount: 2 }, result: {
+      operation: 'split', ...pixels, base: { ...pixels, asset: 0 },
+      layers: [{ ...pixels, id: 'top', name: 'top', order: 0, opacity: 1, x: 0, y: 0, asset: 1 }],
+      assets: ['https://example.test/base.png', 'https://example.test/top.png'],
+    } });
+  expect(node).toMatchObject({ id: 'result', x: 10, y: 20, width: 300, height: 200,
+    layerResult: { status: 'success', requestId: 'original', chargedCredits: '24', imageBilling: { imageCount: 2 },
+      group: { layers: [{ id: 'top', path: 'https://example.test/top.png' }] } } });
+  expect(ctx.append).not.toHaveBeenCalled();
+  expect(ctx.read).not.toHaveBeenCalled();
+});
+
 it.each(['apply', 'failed', 'replaced'] as const)('settles the existing receipt after local split alignment (%s)', async mode => {
   const src = 'http://asset.localhost/cat.png';
   const node = pending('split');
@@ -105,6 +128,7 @@ it.each(['split', 'edit'] as const)('ticks both %s cards from the persisted star
   vi.advanceTimersByTime(1000);
   expect(setTick).toHaveBeenCalledTimes(3);
   for (const card of [operation, failed]) expect(renderToStaticMarkup(<CanvasLayerNode scope={scope} item={card} />)).not.toContain('9秒');
+  expect(renderToStaticMarkup(<CanvasLayerNode scope={scope} item={failed} />)).toContain('查询原请求');
   const idle = renderToStaticMarkup(<CanvasLayerNode scope={scope} item={operation} />);
   expect(idle).toContain('disabled:cursor-not-allowed');
   expect(idle).not.toContain('disabled:cursor-wait');

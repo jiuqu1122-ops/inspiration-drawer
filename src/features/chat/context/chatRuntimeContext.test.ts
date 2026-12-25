@@ -29,6 +29,17 @@ it('builds continuation facts from actual tool statuses and Todo receipts, not c
   expect(state.decisions.join()).toContain('不是验收证据');
   expect(state.completed.join()).not.toContain('模型声称完成');
 });
+it('retains an interrupted wait as one running job until a matching terminal receipt', () => {
+  const launched = call('run_command', 'completed', { source: 'dsh-native', nativeTool: 'run_command', jobId: 'pwsh-x', kind: 'promoted', pending: true });
+  const poll = (status: string) => ({ ...call('job_output', 'completed', { source: 'dsh-native', nativeTool: 'job_output',
+    job: { id: 'pwsh-x', status } }), argumentsJson: '{"job_id":"pwsh-x"}' });
+  const state = (...calls: ChatToolCall[]) => chatRuntimeTaskState({ goal: '', userText: '进度', calls: [launched, poll('running'), ...calls] });
+  expect(state().unfinished).toEqual(['jobId=pwsh-x · running']);
+  expect(state().completed).toEqual([]);
+  expect(state(poll('completed')).unfinished).toEqual([]);
+  expect(state(poll('failed')).failures[0].reason).toContain('failed');
+  expect(state({ ...poll('completed'), argumentsJson: '{"job_id":"other"}' }).unfinished).toHaveLength(1);
+});
 it('budgets the final host policies and actual tool schema together and versions the real journal', async () => {
   const taskState = chatRuntimeTaskState({ goal: '保留目标', userText: '保存', calls: [] });
   const input = { messages: [{ role: 'system', content: '宿主权限' }, { role: 'user', content: '按需项目资料' }, { role: 'user', content: '保存' }],
@@ -57,4 +68,23 @@ it('preserves a long real human request once and records trailing Native/project
   expect(composed.manifest.sources.find(entry => entry.entryId === 'runtime-observation:0')?.source).toMatchObject({ kind: 'host-observation', trust: 'data' });
   expect(composed.messages[composed.messages.length - 1].content).toBe(observation.content);
   await expect(composeChatRuntimeTurn({ ...input, humanMessages: [] })).rejects.toThrow('original user message identity');
+});
+
+it('keeps grouped delivery candidates optional, scoped as data, and separate from the latest user', async () => {
+  const message = { role: 'user', content: '地毯去掉' };
+  const source = { id: 'user', revision: 'r1', kind: 'conversation-log' as const, trust: 'user' as const };
+  const taskState = chatRuntimeTaskState({ goal: '', userText: message.content, calls: [] });
+  const input = { messages: [message], humanMessages: [{ message, source }], taskState, tools: [], conversationId: 'c', runId: 'r' };
+  const artifactCandidates = [{ messageId: 'last', files: [
+    { name: 'scene.blend', path: 'D:/delivery/scene.blend' }, { name: 'render.png', path: 'D:/delivery/render.png' },
+  ] }];
+  const withHistory = await composeChatRuntimeTurn({ ...input, artifactCandidates });
+  const entry = withHistory.manifest.sources.find(row => row.entryId === 'runtime:source-candidates')!;
+  expect(entry).toMatchObject({ included: true, layer: 'project', source: { kind: 'host-observation', trust: 'data' } });
+  expect(withHistory.messages[entry.messageIndexes[0]].content).toContain(JSON.stringify(artifactCandidates));
+  expect(withHistory.messages.slice(-1)[0]).toEqual(message);
+  const required = (await composeChatRuntimeTurn(input)).manifest.budget;
+  const limited = await composeChatRuntimeTurn({ ...input, artifactCandidates, maxTokens: required.estimatedTokens + required.reservedTokens });
+  expect(limited.manifest.compression.omittedEntryIds).toContain('runtime:source-candidates');
+  expect(limited.messages.slice(-1)[0]).toEqual(message);
 });

@@ -7,9 +7,14 @@ export function walletChargeUsage(value: unknown): ChatUsage | undefined {
   return mergeChatUsage(undefined, { charges: { [row.requestId]: row.credits } });
 }
 
-function settledAmount(charges: Record<string, string>) {
+export function imageChargeUsage(clientRequestId: string, credits: string): ChatUsage | undefined {
+  if (!clientRequestId || typeof credits !== 'string' || !/^\d{1,20}(?:\.\d{1,6})?$/.test(credits)) return undefined;
+  return { imageCharges: { [clientRequestId]: credits } };
+}
+
+function settledAmount(amounts: string[]) {
   let total = 0n;
-  for (const amount of Object.values(charges)) {
+  for (const amount of amounts) {
     const [whole, fraction = ''] = amount.split('.');
     total += BigInt(whole) * 1000000n + BigInt(fraction.padEnd(6, '0'));
   }
@@ -23,7 +28,13 @@ export function mergeChatUsage(previous?: ChatUsage, current?: ChatUsage, reques
   const usage = { ...previous, ...current };
   if (current?.charges) {
     usage.charges = { ...previous?.charges, ...current.charges };
-    usage.settledCredits = settledAmount(usage.charges);
+  }
+  if (current?.imageCharges) {
+    usage.imageCharges = { ...previous?.imageCharges, ...current.imageCharges };
+    usage.imageCredits = settledAmount(Object.values(usage.imageCharges));
+  }
+  if (current?.charges || current?.imageCharges) {
+    usage.settledCredits = settledAmount([...Object.values(usage.charges ?? {}), ...Object.values(usage.imageCharges ?? {})]);
   }
   if (!requestId) return usage;
   const row: ChatTokenCounts = { ...previous?.tokensByRequest?.[requestId] };

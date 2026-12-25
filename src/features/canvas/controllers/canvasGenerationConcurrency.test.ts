@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { generateCanvasAiProviderImages } from '../../canvasAiImage';
 import { runCanvasAiGeneratorTargetImpl } from './canvasGenerationActions';
 import { createCanvasAiOutputDraftsImpl } from './canvasMediaActions';
+import { createInspirationChatToolExecutor } from '../../chat/tools/inspirationChatToolExecutor';
+import { runChatMediaGeneration } from '../../chat/tools/chatGenerationBridge';
 import type { CanvasImageItem } from '../../canvasModel';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset://${path}` }));
@@ -55,6 +57,61 @@ function deferred<T>() {
 }
 
 describe('GPT Image client job concurrency', () => {
+  it('submits three same-turn Chat images before the first receipt and keeps delayed results in slot order', async () => {
+    const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+    vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+    const { ctx, target, prepareInputs } = fixture('gpt-image-2.5', 1, true);
+    const references = ['https://cdn.example/reference.png', 'https://cdn.example/product.png'];
+    prepareInputs.mockResolvedValue({ images: references, videos: [], audios: [], temporaryShareIds: [], usedRemoteFirst: true });
+    ctx.cacheCanvasGeneratedImageSource = vi.fn(async source => ({ sourceUrl: source, url: source, path: '' }));
+    const onImageCharge = vi.fn();
+    const requests: Array<{ clientRequestId: string; count: number; inputImages: string[] }> = [];
+    const posts = Array.from({ length: 3 }, () => deferred<{ images: string[]; chargedCredits: string }>());
+    const urls = posts.map((_, index) => 'https://cdn.example/output-' + index + '.png');
+    const receipt = (index: number) => ({ images: [urls[index]], chargedCredits: '5' });
+    const recovered: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const data = args as { request: typeof requests[number]; clientRequestId: string };
+      if (command === 'generate_cloud_images') return posts[requests.push(data.request) - 1].promise;
+      if (command === 'recover_cloud_image_generation') {
+        recovered.push(data.clientRequestId);
+        if (data.clientRequestId === requests[2].clientRequestId) return { status: 'succeeded', ...receipt(2) };
+      }
+      return { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+    });
+    const executor = createInspirationChatToolExecutor({
+      executeExistingTool: vi.fn(), listWorkflowDescriptors: () => [], searchWeb: vi.fn(), createFile: vi.fn(),
+      generateMedia: (toolName, args) => runChatMediaGeneration({
+        toolName, args, sourceItems: () => [],
+        buildGeneratorNode: (_pos, inputs) => ({ ...target, inputs, item: { ...target.item, content: '' } }),
+        runGenerator: (node, options) => runCanvasAiGeneratorTargetImpl(ctx, node, { ...options, onImageCharge }),
+      }),
+    });
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout, clearTimeout, performance: { now: () => 0 } });
+    try {
+      const batch = executor('generate_image', { count: 3, prompt: '三张竖版', referenceImages: references },
+        { conversationId: 'chat', messageId: 'reply', userText: '三张竖版', recentMessages: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requests).toHaveLength(3);
+      expect(new Set(requests.map(request => request.clientRequestId)).size).toBe(3);
+      for (const request of requests) expect(request).toMatchObject({ count: 1, inputImages: references });
+      posts[0].resolve(receipt(0));
+      await vi.advanceTimersByTimeAsync(1_500);
+      posts[1].resolve(receipt(1));
+      posts[2].resolve(receipt(2));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await batch).toMatchObject({ succeeded: 3, failed: 0, media: urls.map(url => ({ url })) });
+      expect(requests).toHaveLength(3);
+      expect(recovered.sort()).toEqual(requests.slice(1).map(request => request.clientRequestId).sort());
+      expect(onImageCharge).toHaveBeenCalledTimes(3);
+      expect(new Set(onImageCharge.mock.calls.map(([id]) => id))).toEqual(new Set(requests.map(r => r.clientRequestId)));
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['gpt-image-2', 'gpt-image-2.5', 'gpt-image-medium'])(
     'starts all six real %s slots before any finishes, with one request and receipt per job', async model => {
       const { target, ctx, updateAi } = fixture(model);

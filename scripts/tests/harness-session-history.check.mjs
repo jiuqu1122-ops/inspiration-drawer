@@ -15,8 +15,9 @@ import { handleSession } from '../../src-tauri/harness-host/features/session.mjs
 
 const modules = createRequire(new URL('../../src-tauri/harness-host/features/session.mjs', import.meta.url));
 const id = "旧会话/'007";
-const search = (conversationId, query) => ({ operation: 'session_history_search', conversationId, query });
-const project = conversationId => ({ operation: 'session_project_transcript', conversationId });
+const owner = 'a'.repeat(64);
+const search = (conversationId, query, accountId = owner) => ({ operation: 'session_history_search', conversationId, query, accountId });
+const project = (conversationId, accountId = owner) => ({ operation: 'session_project_transcript', conversationId, accountId });
 
 // The authoritative Drawer columns, not an upstream JSONL or a prebuilt query index.
 function fixture(t) {
@@ -29,12 +30,12 @@ function fixture(t) {
     for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(path + suffix, { force: true });
     rmdirSync(root); // Unexpected extra files (a profile, secondary ledger, etc.) must fail the smoke.
   });
-  db.exec(`CREATE TABLE chat_conversations (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, archived INTEGER);
+  db.exec(`CREATE TABLE chat_conversations (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, archived INTEGER, account_key TEXT);
     CREATE TABLE chat_messages (id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT, status TEXT, content TEXT, created_at INTEGER, metadata_json TEXT);
     CREATE INDEX by_chat ON chat_messages (conversation_id, created_at DESC, id DESC);`);
-  const insertChat = db.prepare('INSERT INTO chat_conversations VALUES (?, ?, 1, ?)');
+  const insertChat = db.prepare('INSERT INTO chat_conversations VALUES (?, ?, 1, ?, ?)');
   const insertMessage = db.prepare('INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const chat = (key = id, title = '玻璃工艺', archived = 0) => insertChat.run(key, title, archived);
+  const chat = (key = id, title = '玻璃工艺', archived = 0, account = owner) => insertChat.run(key, title, archived, account);
   const message = (key, time, role, text, owner = id, status = 'completed') =>
     insertMessage.run(key, owner, role, status, text, time, '{"reasoning":"非公开的推理"}');
   return { root, directory, path, db, chat, message, run: request => handleSession(request, { directory }) };
@@ -69,6 +70,28 @@ test('pinned real Cordis Store + Projection fold persisted IDs, title, and the o
   assert.equal(digest(), before);
   assert.deepEqual(readdirSync(f.root), ['library.db']);
   assert.equal(fetch.mock.callCount(), 0); assert.equal(socket.mock.callCount(), 0);
+});
+
+test('history and transcript stay within one account on a shared device', async t => {
+  const f = fixture(t), other = 'b'.repeat(64);
+  f.chat();
+  f.chat('second', '第二个账号', 0, other);
+  f.chat('old', '未归属', 0, null);
+  f.message('m1', 1, 'user', '账号一正文');
+  f.message('m2', 2, 'user', '账号二正文', 'second');
+  f.message('m3', 3, 'user', '旧版正文', 'old');
+  for (const [conversation, account, title] of [
+    [id, other, '玻璃工艺'], ['second', owner, '第二个账号'], ['old', owner, '未归属'], ['old', other, '未归属'],
+  ]) {
+    for (const query of [title, '正文']) assert.deepEqual(await f.run(search(conversation, query, account)), { matched: false });
+    await assert.rejects(f.run(project(conversation, account)), /不在可读取/);
+  }
+  assert.deepEqual(await f.run(search('second', '正文', other)), { matched: true });
+  assert.equal((await f.run(project('second', other))).messages[0].text, '账号二正文');
+  for (const accountId of [undefined, null, '']) {
+    await assert.rejects(f.run({ ...project(id), accountId }), /无效/);
+    await assert.rejects(f.run({ ...search(id, '正文'), accountId }), /无效/);
+  }
 });
 
 test('reads current SQLite commits including WAL changes, no projected corpus shared across requests or profiles', async t => {

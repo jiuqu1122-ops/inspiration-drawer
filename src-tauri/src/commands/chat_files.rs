@@ -21,6 +21,23 @@ pub use document::ChatDocumentImage;
 pub mod preview;
 mod native_delivery;
 
+fn open_owned_chat(
+    app: &tauri::AppHandle,
+    conversation_id: &str,
+    account: &str,
+) -> Result<rusqlite::Connection, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        crate::db::connection::database_path(app),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).map_err(|_| "无法读取当前会话。")?;
+    if !crate::repositories::chat_repository::owns_chat(&conn, conversation_id)?
+        || !crate::commands::license::cached_cloud_account_key_matches(account)
+    {
+        return Err("当前账号无法使用这条对话，请重新打开会话列表。".into());
+    }
+    Ok(conn)
+}
+
 /// Recognize only a current-account artifact with a completed Native delivery
 /// receipt; callers must not treat the whole private Office tree as readable.
 pub(crate) fn is_native_delivered_file(
@@ -658,9 +675,11 @@ pub async fn chat_create_file(
     app_handle: tauri::AppHandle,
     request: ChatCreateFileRequest,
 ) -> Result<ChatGeneratedFileResult, String> {
+    let account = crate::commands::license::cached_cloud_account_key();
     tauri::async_runtime::spawn_blocking(move || {
         create_file_in(&generated_root(&app_handle)?, &request, || {
-            crate::db::connection::open_connection(&app_handle)
+            let owner = account.as_deref().ok_or("请登录图片所属账号。")?;
+            open_owned_chat(&app_handle, &request.conversation_id, owner)
         })
     })
     .await

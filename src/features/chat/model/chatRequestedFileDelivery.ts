@@ -27,7 +27,7 @@ function outputClauses(text: string) {
 function statedMinimum(tails: string[]) {
   const words: Record<string, number> = { 两:2, 二:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9, 十:10, two:2, three:3, four:4, five:5, six:6, seven:7, eight:8, nine:9, ten:10 };
   return tails.reduce((largest, tail) => {
-    const match = tail.match(/^(?:为|成|以下|这|共|总共|总计|至少|一共|我|\s)*([1-9]\d?|两|二|三|四|五|六|七|八|九|十)\s*[个份]\s*(?:(?:可(?:以)?|独立|分别|下载|单独|不同|的)\s*)*(?:文件|文档|附件|成品)/i)
+    const match = tail.match(/^(?:为|成|以下|这|共|总共|总计|至少|一共|我|\s)*([1-9]\d?|两|二|三|四|五|六|七|八|九|十)\s*[个份]\s*(?:(?:可(?:以)?|独立|分别|下载|单独|不同|的)\s*)*(?:文件(?!\s*(?:夹|目录))|文档|附件|成品)/i)
       || tail.match(/^(?:at least\s+)?(two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+(?:(?:separate|distinct|downloadable|individual)\s+)*(?:files|documents|deliverables)\b/i);
     return match ? Math.max(largest, Number(match[1]) || words[match[1].toLowerCase()] || 0) : largest;
   }, 0);

@@ -2,6 +2,7 @@ import type { Folder } from '../types';
 
 export const AI_GENERATED_FOLDER_ID = 'ai_generated_images';
 export const AI_GENERATED_FOLDER_NAME = 'AI生图';
+export const CHAT_GENERATED_FOLDER_ID = `${AI_GENERATED_FOLDER_ID}:chat`;
 export const AI_GENERATED_FOLDER_COLOR = '#06b6d4';
 
 const CANVAS_GENERATED_FOLDER_ID_PREFIX = `${AI_GENERATED_FOLDER_ID}:canvas:`;
@@ -45,6 +46,7 @@ export const ensureCanvasGeneratedImageFolders = (
   folders: Folder[],
   canvasId?: string | null,
   canvasName?: string | null,
+  origin: 'canvas' | 'chat' = 'canvas',
 ) => {
   const existingRoot = folders.find(folder => folder.id === AI_GENERATED_FOLDER_ID)
     || folders.find(folder => !folder.parentId && folder.name === AI_GENERATED_FOLDER_NAME);
@@ -53,8 +55,8 @@ export const ensureCanvasGeneratedImageFolders = (
     name: AI_GENERATED_FOLDER_NAME,
     color: AI_GENERATED_FOLDER_COLOR,
   };
-  const folderId = getCanvasGeneratedImageFolderId(canvasId);
-  const folderName = getCanvasGeneratedImageFolderName(canvasName, canvasId);
+  const folderId = origin === 'chat' ? CHAT_GENERATED_FOLDER_ID : getCanvasGeneratedImageFolderId(canvasId);
+  const folderName = origin === 'chat' ? '对话生图' : getCanvasGeneratedImageFolderName(canvasName, canvasId);
   const existingCanvasFolder = folders.find(folder => folder.id === folderId);
 
   let nextFolders = folders;

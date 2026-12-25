@@ -407,12 +407,16 @@ pub async fn chat_preview_document(
     path: String,
 ) -> Result<DocumentPreview, String> {
     desktop_harness::validate_session(&window, &conversation_id)?;
+    let owner = crate::commands::license::cached_cloud_account_key()
+        .ok_or("请登录文件所属账号后预览。")?;
+    super::open_owned_chat(&app, &conversation_id, &owner)?;
     let account = desktop_harness::automation_account_key(&app).await.ok();
     let assert_account = || {
-        if account.as_deref().is_some_and(|account| !crate::commands::license::cached_cloud_account_key_matches(account)) {
+        if !crate::commands::license::cached_cloud_account_key_matches(&owner) {
             Err("钱包账户已切换，文档预览已停止".to_string())
         } else { Ok(()) }
     };
+    assert_account()?;
     let _capacity = PREVIEWS
         .try_acquire()
         .map_err(|_| "正在打开其他文档，请稍后再试")?;

@@ -1,4 +1,44 @@
 import type { BufferItem } from '../types';
+import type { CanvasAiGeneratedOutput } from './canvasModel';
+
+export type GeneratedImageDrawerOptions = {
+  canvasId?: string;
+  origin?: 'canvas' | 'chat';
+  cachePath?: Promise<string>;
+  onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void;
+  canvasOutputClientRequestId?: string;
+};
+
+const chatCacheListeners = new Map<string, Set<(asset: BufferItem) => void>>();
+
+export function subscribeToCachedChatImage(id: string, notify: (asset: BufferItem) => void) {
+  const listeners = chatCacheListeners.get(id) ?? new Set();
+  listeners.add(notify);
+  chatCacheListeners.set(id, listeners);
+  return () => {
+    listeners.delete(notify);
+    if (!listeners.size) chatCacheListeners.delete(id);
+  };
+}
+
+export function notifyCachedChatImage(asset: BufferItem) {
+  chatCacheListeners.get(asset.id)?.forEach(notify => notify(asset));
+}
+
+// The download continues even if Chat has already delivered the HTTPS result.
+export async function waitForChatImageCache<T>(cache: Promise<T>, remainingMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      cache,
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), Math.max(0, remainingMs));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export const getGeneratedImageCacheSource = (item: Partial<BufferItem>) => (
   item.sourceUrl

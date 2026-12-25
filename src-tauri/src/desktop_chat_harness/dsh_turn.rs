@@ -58,6 +58,8 @@ pub(crate) use context::preview_workspace;
 pub(crate) mod budget;
 #[path = "dsh_turn_document.rs"]
 pub(crate) mod document;
+#[path = "dsh_turn_generated.rs"]
+mod generated;
 #[path = "dsh_turn_present.rs"]
 pub(super) mod present;
 #[path = "dsh_turn_verification.rs"]
@@ -215,6 +217,7 @@ struct Active {
     replies: mpsc::UnboundedSender<ToolReply>,
     pending: HashMap<(u32, String), Option<ObservationTarget>>,
     document_observations: HashMap<String, document::Capture>,
+    generated_images: Vec<generated::Image>,
     project_outputs: VecDeque<present::Run>,
     document_image_count: usize,
     mcp_image_count: usize,
@@ -226,6 +229,7 @@ struct Active {
     rhino_reference_review: bool,
     image_bytes: usize,
     steering: Vec<(String, Value)>,
+    steering_wake: watch::Sender<()>,
     steering_closed: bool,
     steering_bytes: usize,
     steering_ids: HashSet<String>,
@@ -233,10 +237,18 @@ struct Active {
 }
 
 impl Active {
+    fn watch_steering(&self) -> watch::Receiver<()> {
+        let mut wake = self.steering_wake.subscribe();
+        // A supplement can arrive while this command is being admitted.
+        if !self.steering.is_empty() { wake.mark_changed(); }
+        wake
+    }
+
     fn stop(&mut self) {
         self.cancel.send_replace(true);
         self.pending.clear();
         self.document_observations.clear();
+        self.generated_images.clear();
     }
 }
 
@@ -274,6 +286,18 @@ pub(crate) fn session_cancellation(app: &AppHandle, session: &str) -> Result<Opt
     let turns = turns(app);
     let ledger = turns.0.lock().map_err(|_| STOPPED)?;
     Ok(ledger.active.values().find(|turn| turn.session == session).map(|turn| turn.cancel.subscribe()))
+}
+
+// Bind both signals to the same turn under one lock. Only the owning turn's
+// accepted user input may release this command's wait, never the process.
+pub(super) fn office_signals(app: &AppHandle, session: &str, interruptible: bool)
+    -> Result<(Option<watch::Receiver<bool>>, Option<watch::Receiver<()>>), String> {
+    let turns = turns(app);
+    let ledger = turns.0.lock().map_err(|_| STOPPED)?;
+    Ok(match ledger.active.values().find(|turn| turn.session == session) {
+        Some(turn) => (Some(turn.cancel.subscribe()), interruptible.then(|| turn.watch_steering())),
+        None => (None, None),
+    })
 }
 
 struct Turn<'a> {
@@ -372,6 +396,7 @@ impl Turns {
                 replies: reply_tx,
                 pending: HashMap::new(),
                 document_observations: HashMap::new(),
+                generated_images: Vec::new(),
                 project_outputs: VecDeque::new(),
                 document_image_count: 0,
                 mcp_image_count: 0,
@@ -383,6 +408,7 @@ impl Turns {
                 rhino_reference_review: false,
                 image_bytes: 0,
                 steering: Vec::new(),
+                steering_wake: watch::channel(()).0,
                 steering_closed: false,
                 steering_bytes: 0,
                 steering_ids: HashSet::new(),
@@ -462,6 +488,7 @@ impl Turns {
             live.steering_bytes += bytes;
             live.steering_ids.insert(message_id.clone());
             live.steering.push((message_id, content));
+            live.steering_wake.send_replace(());
             Ok(())
         })
     }
@@ -515,7 +542,7 @@ impl Turns {
                     }
                     Some(ObservationTarget::Document { input, .. }) => document::matches(live.document_observations.get(&reply.call_id), urls, &reply.output, &input),
                     Some(ObservationTarget::NativeFile { input, .. }) => document::matches(live.document_observations.get(&reply.call_id), urls, &reply.output, &input),
-                    Some(ObservationTarget::ProjectRun { .. } | ObservationTarget::Present { .. }) | None => false,
+                    Some(ObservationTarget::ProjectRun { .. } | ObservationTarget::Present { .. } | ObservationTarget::GeneratingImage) | None => false,
                 };
                 if !scoped || reply.is_error
                     || urls.len() > batch_limit
@@ -649,6 +676,7 @@ pub async fn desktop_dsh_tool_result(
 }
 
 enum ObservationTarget {
+    GeneratingImage,
     Mcp { name: String },
     ProjectRun { args_hash: String, started: std::time::SystemTime },
     Present { args_hash: String },
@@ -661,6 +689,9 @@ enum ObservationTarget {
 }
 
 fn observation_target(name: &str, arguments: &str) -> Option<ObservationTarget> {
+    if matches!(name, "generate_image" | "edit_image" | "generate_image_variants" | "batch_image_operation") {
+        return Some(ObservationTarget::GeneratingImage);
+    }
     if name == "read_mcp_resource" || name.strip_prefix("mcp__").is_some_and(|suffix|
         (1..=59).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
         return Some(ObservationTarget::Mcp { name: name.to_owned() });
@@ -1313,15 +1344,33 @@ fn request_history_size(request: &AgentOpenAiChatRequest, limit: usize) -> Resul
     )
 }
 
+// Keep each image group attached to its continuation offset through both
+// compaction paths. Never reconstruct a source from nearby user or tool text.
+#[derive(Clone)]
+struct ObservationBatch {
+    position: usize,
+    sources: Vec<(String, usize)>,
+}
+
+fn observation_label(id: &str, slot: usize) -> String {
+    if !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+    {
+        format!("callId={id}")
+    } else {
+        format!("tool #{}", slot + 1)
+    }
+}
+
 // The individual tool channels have separate quotas, but the wallet accepts one
 // combined JSON body. Only collect_tools registers these continuation positions.
 // A user message (including steering) can look identical and must never qualify.
 fn fit_observation_history(
     request: &mut AgentOpenAiChatRequest,
     continuation_start: usize,
-    positions: &[usize],
+    observations: &[ObservationBatch],
 ) -> Result<usize, String> {
-    if positions.is_empty() || request.messages.is_empty()
+    if observations.is_empty() || request.messages.is_empty()
         || request.messages.len() > MAX_HISTORY_MESSAGES || request.tools.len() > MAX_WALLET_TOOLS
     {
         return check_history(request).map(|_| 0);
@@ -1332,31 +1381,38 @@ fn fit_observation_history(
     }
     // Keep the position of each view in multi-image receipts. Measure the
     // actual encoded replacement and plan the changes before touching history.
-    let marker = json!({"type":"text","text":"[Tool image omitted for request size. Refer to the tool receipt.]"});
-    let marker_bytes = checked_size(&marker, MAX_HISTORY)?;
     let mut omitted = Vec::new();
-    'batches: for &position in positions {
-        let index = continuation_start.checked_add(position).ok_or(BAD_FRAME)?;
+    'batches: for batch in observations {
+        let index = continuation_start.checked_add(batch.position).ok_or(BAD_FRAME)?;
         let message = request.messages.get(index).ok_or(BAD_FRAME)?;
         let Some(content) = message["content"].as_array() else { continue }; // expired Rhino capture
         if message["role"] != "user" || message["content"][0]["text"] != OBSERVATION_SOURCE {
             return Err(BAD_FRAME.into());
         }
-        for (part, image) in content.iter().enumerate().skip(1) {
-            if image["type"] != "image_url" { continue; }
-            let saved = checked_size(image, MAX_HISTORY)?.saturating_sub(marker_bytes);
-            if saved == 0 { continue; }
-            omitted.push((index, part));
-            bytes = bytes.saturating_sub(saved);
-            if bytes <= MAX_HISTORY { break 'batches; }
+        let mut part = 0;
+        for (label, count) in &batch.sources {
+            for ordinal in 1..=*count {
+                // Prior markers still occupy their image's original slot.
+                part += 1;
+                let image = content.get(part).ok_or(BAD_FRAME)?;
+                if image["type"] != "image_url" { continue; }
+                let marker = json!({"type":"text","text":format!(
+                    "[Tool image omitted for request size. Refer to the tool receipt: {label}, image {ordinal}/{count}.]")});
+                let saved = checked_size(image, MAX_HISTORY)?.saturating_sub(checked_size(&marker, MAX_HISTORY)?);
+                if saved == 0 { continue; }
+                omitted.push((index, part, marker));
+                bytes = bytes.saturating_sub(saved);
+                if bytes <= MAX_HISTORY { break 'batches; }
+            }
         }
     }
     if bytes > MAX_HISTORY { return Err(TOO_LARGE.into()); }
-    for &(index, part) in &omitted {
-        request.messages[index]["content"][part] = marker.clone();
+    let count = omitted.len();
+    for (index, part, marker) in omitted {
+        request.messages[index]["content"][part] = marker;
     }
     check_history(request)?;
-    Ok(omitted.len())
+    Ok(count)
 }
 fn validate_usage(request: &AgentOpenAiChatRequest) -> Result<(), String> {
     let usage = request.usage_context.as_deref();
@@ -1532,7 +1588,7 @@ impl SteeringHistory {
 // Combine older tool exchanges for the wallet's message limit while retaining
 // their arguments and receipts as data. Compress the newest batch too if needed.
 // Separate screenshot/viewport messages always keep their original contents.
-fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize, positions: &mut [usize]) {
+fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize, observations: &mut [ObservationBatch]) {
     if messages.len() <= MAX_HISTORY_MESSAGES {
         return;
     }
@@ -1578,10 +1634,10 @@ fn consolidate_tool_history(messages: &mut Vec<Value>, continuation_start: usize
     let archive = json!({"role":"tool", "tool_call_id":id, "content":json!({"earlierToolResults":archive}).to_string()});
     // Only the provider copy is consolidated on this path. Keep the original
     // continuation offsets unchanged for the next round.
-    for index in positions {
-        let removed: usize = ranges.iter().filter(|range| range.end <= continuation_start + *index)
+    for batch in observations {
+        let removed: usize = ranges.iter().filter(|range| range.end <= continuation_start + batch.position)
             .map(|range| range.len()).sum();
-        *index -= removed.saturating_sub(2);
+        batch.position -= removed.saturating_sub(2);
     }
     for range in ranges.into_iter().rev() {
         messages.drain(range);
@@ -1602,7 +1658,7 @@ fn tool_content(reply: &ToolReply) -> String {
 }
 
 enum ToolBatch {
-    Continue { messages: Vec<Value>, has_observation: bool, rhino_capture: bool, facts: HashMap<String, context::ToolOutcomeFact> },
+    Continue { messages: Vec<Value>, sources: Vec<(String, usize)>, rhino_capture: bool, facts: HashMap<String, context::ToolOutcomeFact> },
     Finish(String),
 }
 
@@ -2081,12 +2137,14 @@ where
     // Concurrent tools may finish in either order; history follows the native
     // assistant's order, never the child's projection or completion timing.
     let mut views = Vec::new();
+    let mut sources = Vec::new();
     let mut rhino_only = true;
-    for call in &result.tool_calls {
+    for (slot, call) in result.tool_calls.iter().enumerate() {
         let (content, urls) = outputs.remove(&call.id).ok_or(BAD_FRAME)?;
         messages.push(json!({"role":"tool", "tool_call_id":call.id, "content":content}));
-        if !urls.is_empty() && !viewport_tool(&call.name) {
-            rhino_only = false;
+        if !urls.is_empty() {
+            sources.push((observation_label(&call.id, slot), urls.len()));
+            rhino_only &= viewport_tool(&call.name);
         }
         views.extend(urls);
     }
@@ -2101,7 +2159,7 @@ where
         );
         messages.push(json!({"role":"user","content":content}));
     }
-    Ok(ToolBatch::Continue { messages, has_observation, rhino_capture, facts })
+    Ok(ToolBatch::Continue { messages, sources, rhino_capture, facts })
 }
 
 // Only remember indices of images appended by native Rhino receipts. Original references,
@@ -2343,7 +2401,7 @@ where
     let mut progress = progress::Progress::default();
     let mut steering_history = SteeringHistory::default();
     let mut rhino_captures = VecDeque::new();
-    let mut observations = Vec::<usize>::new();
+    let mut observations = Vec::<ObservationBatch>::new();
     let mut round = 0u32;
     let mut provider_retries = 0u32;
     let mut restored = HashMap::new();
@@ -2415,7 +2473,7 @@ where
             let trace = context::check_or_compact_with_updates(&mut next_request.messages, continuation_start,
                 &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts,
                 &steering_history.first_updates)?;
-            for index in provider_observations.iter_mut().chain(rhino_captures.iter_mut()) {
+            for index in provider_observations.iter_mut().map(|batch| &mut batch.position).chain(rhino_captures.iter_mut()) {
                 *index = trace.continuation_position(*index);
             }
             Some(trace)
@@ -2566,7 +2624,7 @@ where
         )
         .await?
         {
-            ToolBatch::Continue { messages, has_observation, rhino_capture, facts } => {
+            ToolBatch::Continue { messages, sources, rhino_capture, facts } => {
                 progress.observe(&result, &messages, &facts);
                 outcome_facts.extend(facts);
                 if turn.runtime.is_some() && file_references.is_none() && offered.contains("present")
@@ -2581,8 +2639,8 @@ where
                     select_search_results(&catalog, &result, &messages, &mut request.tools);
                 }
                 request.messages.extend(messages);
-                if has_observation {
-                    observations.push(request.messages.len() - 1);
+                if !sources.is_empty() {
+                    observations.push(ObservationBatch { position: request.messages.len() - 1, sources });
                 }
                 if rhino_capture && rhino_reference_review {
                     remember_rhino_capture(&mut request.messages, &mut rhino_captures);

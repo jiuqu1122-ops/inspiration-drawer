@@ -382,7 +382,7 @@ fn image_path_hash(path: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(path.to_str()?.to_ascii_lowercase())))
 }
 
-fn image_digest(mut file: &File) -> Option<String> {
+pub(super) fn image_digest(mut file: &File) -> Option<String> {
     use sha2::{Digest, Sha256};
     let len = file.metadata().ok()?.len();
     if !(1..=16 * 1024 * 1024).contains(&len) { return None; }

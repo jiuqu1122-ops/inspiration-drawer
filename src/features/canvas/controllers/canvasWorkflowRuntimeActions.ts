@@ -620,10 +620,12 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
     }
 
     setCanvasChatVisibility(true);
+    // Keep the initiating account's publisher even if React switches users mid-run.
+    const publishToStartingAccount = workflowResultPublisherRef.current;
     const publishWorkflowStartup = (
       status: WorkflowResultCardData['status'],
       error?: string,
-    ) => workflowResultPublisherRef.current(buildWorkflowResultCardData({
+    ) => publishToStartingAccount(buildWorkflowResultCardData({
       workflowId: workflow.id,
       workflowNodeId: targetId,
       workflowName: workflow.label,
@@ -1066,7 +1068,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
           };
         }),
       });
-      workflowResultPublisherRef.current(result);
+      publishToStartingAccount(result);
       return result;
     };
     const publishWorkflowProgress = () => publishWorkflowResult(

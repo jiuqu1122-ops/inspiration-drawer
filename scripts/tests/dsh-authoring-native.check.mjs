@@ -360,6 +360,61 @@ test('Native private cancellation stops only the matching live authoring request
     assert.equal(await access(join(root, 'forbidden-after-cancel.txt')).then(() => true, () => false), false);
   });
 
+test('a user supplement releases foreground and job waits without replaying or killing the command',
+  { skip: !win, timeout: 35_000 }, async t => {
+    const { root, home, base } = await setup(t);
+    const child = spawn(process.execPath, [join(runtime, 'features-host.mjs'), join(home, 'features')],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+    const pending = new Map();
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', line => {
+      const frame = JSON.parse(line);
+      pending.get(frame.id)?.(frame);
+      pending.delete(frame.id);
+    });
+    t.after(async () => {
+      const stopped = child.exitCode === null && new Promise(resolve => child.once('exit', resolve));
+      child.stdin.end();
+      await stopped;
+      lines.close();
+    });
+    const send = frame => new Promise(resolve => {
+      pending.set(frame.id, resolve);
+      child.stdin.write(JSON.stringify(frame) + '\n');
+    });
+    const execute = (id, name, args) => send({ ...base, conversationId: 'steer-test', round: 1,
+      operation: 'product_office_execute', sandboxMode: 'danger-full-access', name, args, id, callId: id });
+    const release = targetId => send({ id: 'release-' + targetId, operation: 'release_office_wait', targetId });
+    // Send the wake before the first process has finished preparing. It must
+    // still return a real SDK id, with its original output cursor intact.
+    const running = execute('initial', 'run_command', { description: 'Keep a single process running until released',
+      command: "Add-Content runs.txt once; Write-Output 'started'; for ($i=0; $i -lt 160 -and !(Test-Path go.txt); $i++) { Start-Sleep -Milliseconds 100 }; if (!(Test-Path go.txt)) { exit 2 }; Write-Output 'finished'" });
+    assert.equal((await release('wrong')).result.released, false);
+    assert.equal((await release('initial')).result.released, true);
+    const initial = await running;
+    assert.equal(initial.result?.kind, 'promoted', JSON.stringify(initial));
+    assert.equal(initial.result.releasedForInput, true);
+    const args = { job_id: initial.result.jobId, wait: true };
+    const waiting = execute('wait', 'job_output', args);
+    for (let i = 0; i < 100; i++) {
+      if (await access(join(root, 'runs.txt')).then(() => true, () => false)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal((await release('initial')).result.released, false);
+    assert.equal((await release('wait')).result.released, true);
+    const partial = await waiting;
+    assert.equal(partial.result?.job.status, 'running', JSON.stringify(partial));
+    assert.equal(partial.result.releasedForInput, true);
+    await writeFile(join(root, 'go.txt'), 'go');
+    const end = await execute('finish', 'job_output', args);
+    assert.equal(end.result.job.status, 'completed');
+    assert.equal(end.result.job.exitCode, 0);
+    assert.equal(end.result.releasedForInput, undefined);
+    assert.equal((await readFile(join(root, 'runs.txt'), 'utf8')).trim(), 'once');
+    const outputs = initial.result.output + partial.result.text + end.result.text;
+    for (const word of ['started', 'finished']) assert.equal(outputs.split(word).length, 2, outputs);
+  });
+
 test('private command revocation drains waiting and detached calls without leaking output across a rebind',
   { skip: !win, timeout: 45_000 }, async t => {
     const { root, home, base } = await setup(t);

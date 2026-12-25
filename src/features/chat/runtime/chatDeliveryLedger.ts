@@ -237,14 +237,16 @@ function presentedConversions(calls: readonly DeliveryCall[], presented: Map<str
 }
 
 /** One assistant message at a time. Keep original calls intact for trace previews and file access. */
-export function deliveredFiles(calls: readonly ChatToolCall[]): ChatGeneratedFile[] {
+export function deliveredFiles(calls: readonly ChatToolCall[], options?: { verifyPresentInputs?: boolean }): ChatGeneratedFile[] {
   const superseded = supersededNativeFiles(calls);
+  const presented = options?.verifyPresentInputs ? scanPresent(calls, superseded).files : undefined;
   const replaced = calls.some(c => officeWriters.has(c.toolName))
-    ? presentedConversions(calls, scanPresent(calls, superseded).files) : undefined;
+    ? presentedConversions(calls, presented ?? scanPresent(calls, superseded).files) : undefined;
   const outputs = new Map<string, ChatGeneratedFile>();
   for (const call of calls) {
     if (isDocumentPreview(call.toolName)) continue;
     for (const file of getGeneratedFilesFromToolCall(call)) {
+      if (presented && call.toolName === 'present' && !presented.has(pathKey(file.path))) continue;
       if (superseded.get(file.id) === call) continue;
       if (officeWriters.has(call.toolName) && replaced?.has(pathKey(file.path))) continue;
       const path = /^(?:[a-z]:[\\/]|\\\\)/i.test(file.path) ? pathKey(file.path) : file.path;

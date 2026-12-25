@@ -20,6 +20,7 @@ import { PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
 import { listChatMessages, writeActiveChatConversationId } from '../storage/chatStorage';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
+import { ChatImagePendingError } from '../tools/chatImageOutputOperation';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { searchChatWeb } from '../tools/chatWebSearch';
 import * as workspaceTools from '../tools/dshWorkspaceTools';
@@ -104,7 +105,7 @@ let mcpDiscoveryState: 'restricted' | 'configuration' | 'failed' | undefined;
 let workspaceSandboxUnavailable: boolean | string;
 let nativePermission: 'read_only' | 'workspace' | 'full';
 let gifModelAvailable: boolean;
-let nativeCommandResult: Record<string, unknown> | Error | undefined;
+let nativeCommandResult: Record<string, unknown> | Promise<Record<string, unknown>> | Error | undefined;
 let documentObservationAvailable: boolean;
 let routeVision: boolean | undefined;
 let webSearchAvailable: boolean;
@@ -928,6 +929,28 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
+  it('keeps the image subtotal and the model total on the same saved reply', async () => {
+    generateImage.mockImplementationOnce(async (...args: unknown[]) => {
+      const context = args[2] as import('../model/chatTypes').ChatToolExecutionContext;
+      context.onImageCharge!('image-receipt', '20.000000');
+      context.onImageCharge!('image-receipt', '20.000000');
+      return { media: [{ id: 'a', type: 'image', path: 'C:/cache/1.png' }] };
+    });
+    await renderRuntime('chat');
+    const { t, done } = await start('生成一张海报');
+    await toolReply(t, 1, call('image', 'generate_image', { prompt: '海报' }));
+    expect(hook.usage).toMatchObject({ settledCredits: '20', imageCredits: '20' });
+    const result = { requestId: providerId(t, 2), content: '已生成海报。', toolCalls: [], finishReason: 'stop',
+      usage: { input_tokens: 120, output_tokens: 9, walletCharge: { requestId: 'ledger', credits: '35.5968' } } };
+    await act(async () => {
+      t.events.onmessage({ type: 'round', ...scope(t), round: 2, result });
+      t.native.resolve(result);
+      await done;
+    });
+    expect(persisted(t.conversationId)[0].usage).toMatchObject({ settledCredits: '55.5968', imageCredits: '20', inputTokens: 120,
+      imageCharges: { 'image-receipt': '20.000000' }, charges: { ledger: '35.5968' } });
+  });
+
   it('retains valid images when another original is invalid, with no automatic paid replay', async () => {
     const previous = ipc.getMockImplementation()!;
     ipc.mockImplementation(async (cmd, args) => {
@@ -1164,6 +1187,20 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(save).toHaveBeenCalledWith(expect.any(String), expect.any(String), [renderedPng], turn.t.conversationId, 'read_image');
     save.mockRestore();
     await complete(turn, 2, '已检查预览。');
+  });
+
+  it('uses only the local call ID for an explicitly linked work-in-progress image', async () => {
+    routeVision = true;
+    await renderRuntime('chat');
+    const turn = await start('检查生成图，给我看看阶段效果，再继续调整。');
+    await toolReply(turn.t, 1, call('stage-preview', 'read_image', { file_path: 'preview/tablet.png' }));
+    await toolReply(turn.t, 2, call('stage-review', 'read_image', { file_path: 'preview/side.png' }), false,
+      '检查布局。![预览](<preview/tablet.png>) ![其他](<preview/side.png>)');
+    const assistant = persisted(turn.t.conversationId)[0];
+    const step = assistant.thinkingSteps!.find(step => step.type === 'progress');
+    expect(step).toMatchObject({ detail: '检查布局。', previewCallIds: [assistant.toolCalls[0].id] });
+    expect(JSON.stringify(step)).not.toContain('.png');
+    await complete(turn, 3, '已检查预览。');
   });
 
   it('lets the model repair a missing preview and inspect a different local output in the very same turn', async () => {
@@ -1594,6 +1631,32 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
+  it.each(['reply', 'finish_task'])('lets the model resolve workspace errors and report the local output through %s', async end => {
+    nativePermission = 'full'; workspacePath = directory;
+    await renderRuntime('chat');
+    const turn = await start('请给我处理这些文件，把图片都加上 17*20*0.5cm 的尺寸标注，完成后放在原目录的新文件夹。');
+    const failure = await toolReply(turn.t, 1, call('missing', 'read', { file_path: 'output.log' }), true);
+    expect(failure).toMatchObject({ error: expect.stringContaining('not found') });
+    await toolReply(turn.t, 2, call('annotate', 'run_command', { command: 'python annotate.py', description: '批量标注' }));
+    const summary = '已保存到原目录下的「已标注」文件夹，原图保留。';
+    if (end === 'finish_task') {
+      expect(await toolReply(turn.t, 3, call('finish', end, { summary }))).toEqual({ summary });
+      await act(async () => {
+        turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round: 3, summary });
+        turn.t.native.resolve({ requestId: providerId(turn.t, 3), content: summary, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+        await turn.done;
+      });
+    } else {
+      await act(async () => { finish(turn.t, 3, summary); await turn.done; });
+    }
+    const answer = persisted(turn.t.conversationId)[0];
+    expect(answer).toMatchObject({ status: 'completed', content: summary });
+    expect(answer.toolCalls[0]).toMatchObject({ status: 'error', toolName: 'read' });
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    expect(nativeCalls('present')).toHaveLength(0);
+    expect(turns).toHaveLength(1);
+  });
+
   it('rechecks Native file permissions immediately before dispatch and never marks preflight refusal unknown', async () => {
     await renderRuntime('chat');
     const turn = await start('保存一份本地记录。');
@@ -1603,7 +1666,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('desktop_dsh_tool_result')[0]).not.toHaveProperty('outcome');
     expect(nativeCalls('write')).toHaveLength(0); expect(await fileNames()).toHaveLength(0);
     await act(async () => { finish(turn.t, 2, '权限已经变更，未执行文件写入。'); await turn.done; });
-    expect(persisted(turn.t.conversationId)[0].status).toBe('error');
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: '权限已经变更，未执行文件写入。' });
   });
 
   it('offers only Native read capabilities during planning, preserving present/render without authoring', async () => {
@@ -3326,6 +3389,41 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 3, '尚未渲染。');
   });
 
+  it('retains the model response, the delivered image and both pending receipts in a single Chat turn', async () => {
+    await renderRuntime('chat');
+    const turn = await start('画三张图片。');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'a', type: 'image', path: 'a.png' }] })
+      .mockRejectedValueOnce(new ChatImagePendingError('chat-image-b'))
+      .mockRejectedValueOnce(new ChatImagePendingError('chat-image-c'));
+    const receipt = await toolReply(turn.t, 1, call('images', 'generate_image', { prompt: '插画', count: 3 }));
+    expect(receipt).toMatchObject({ succeeded: 1, pendingCount: 2, failed: 0, media: [{ id: 'a' }],
+      pendingRequests: [{ clientRequestId: 'chat-image-b' }, { clientRequestId: 'chat-image-c' }] });
+    const answer = '已返回的第一张采用了俯视构图。';
+    await act(async () => { finish(turn.t, 2, answer); await turn.done; });
+    const [message] = persisted(turn.t.conversationId);
+    expect(message.content).toContain(answer);
+    expect(message.content).toContain('2 张待确认');
+    expect(message.content).not.toContain('失败或取消');
+    expect(generateImage).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['receipt', 'legacy'] as const)('returns the unresolved image %s to the model without starting another job', async source => {
+    await renderRuntime('chat');
+    const id = 'chat-image-unconfirmed';
+    generateImage.mockRejectedValueOnce(source === 'receipt' ? new ChatImagePendingError(id)
+      : new Error('原任务结果待确认。请求 ID：' + id));
+    const turn = await start('画一张猫图。');
+    const result = await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '猫' }), true);
+    expect(result).toMatchObject({ confirmationRequired: true, paidActionDispatched: true,
+      ...(source === 'receipt' ? { pendingRequests: [{ index: 0, clientRequestId: id }] } : { pending: true }),
+      error: expect.stringContaining(id), failureGuidance: { kind: 'inspect_read' },
+      instruction: expect.stringContaining('核对原请求') });
+    expect(JSON.stringify(result)).not.toContain('未产出成品');
+    await act(async () => { finish(turn.t, 2, '图片结果还在确认中。'); await turn.done; });
+    expect(turns).toHaveLength(1);
+    expect(generateImage).toHaveBeenCalledOnce();
+  });
+
   it('continues an image edit failure after lookup and accepts a native local alternative through finish_task', async () => {
     gifModelAvailable = true;
     await renderRuntime('chat');
@@ -4133,6 +4231,34 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
     expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
     expect(turns).toHaveLength(1);
+  });
+
+  it('handles a live supplement during a promoted command without cancelling or replaying it', async () => {
+    await renderRuntime('chat');
+    const { t, done } = await start('运行工程脚本并检查结果');
+    const applied = vi.fn();
+    const command = deferred<Record<string, unknown>>();
+    nativeCommandResult = command.promise;
+    await act(async () => {
+      toolRound(t, 1, call('long-command', 'run_command', buildCommand));
+      await vi.waitFor(() => expect(nativeCalls('run_command')).toHaveLength(1));
+      expect(await hook.insertIntoActiveTurn(t.conversationId, 'ask', '先说一下进度。', applied)).toBe(true);
+      command.resolve({ cwd: directory, kind: 'promoted', jobId: 'pwsh-abc', releasedForInput: true });
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toHaveLength(1));
+    });
+    expect(argsFor('desktop_dsh_tool_result')[0]).toMatchObject({ isError: false, output: {
+      jobId: 'pwsh-abc', pending: true, hint: expect.stringMatching(/原任务仍在后台.*先回应补充.*不要重复启动/),
+    } });
+    expect(applied).not.toHaveBeenCalled();
+    await act(async () => {
+      t.events.onmessage({ type: 'steering', ...scope(t), round: 2, ids: ['ask'] });
+      finish(t, 2, '脚本仍在后台执行。');
+      await done;
+    });
+    expect(applied).toHaveBeenCalledOnce();
+    expect(nativeCalls('run_command')).toHaveLength(1);
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(ackIds()).toEqual([providerId(t, 1), providerId(t, 2)]);
   });
 
   it('persists a live supplement only when the native round picks it up', async () => {

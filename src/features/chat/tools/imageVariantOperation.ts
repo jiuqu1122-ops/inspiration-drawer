@@ -1,4 +1,5 @@
 import type { ChatGeneratedMedia } from '../model/chatTypes';
+import { pendingImageReceipt, pendingImageRequests } from './chatImageOutputOperation';
 import {
   normalizeImageVariants,
   type ImageVariantSpec,
@@ -11,12 +12,13 @@ export type ImageVariantItemResult = {
   variantIndex: number;
   name: string;
   prompt: string;
-  status: 'completed' | 'error' | 'cancelled';
+  status: 'completed' | 'error' | 'cancelled' | 'pending';
+  clientRequestId?: string;
   media?: ChatGeneratedMedia[];
   error?: string;
 };
 
-export type ImageVariantOperationResult = {
+export type ImageVariantOperationResult = ReturnType<typeof pendingImageReceipt> & {
   ok: boolean;
   operation: 'generate_image_variants';
   sharedRequirements: string;
@@ -56,17 +58,24 @@ const buildResult = (
   total: number,
   results: ImageVariantItemResult[],
   cancelled: boolean,
-): ImageVariantOperationResult => ({
-  ok: results.some(result => result.status === 'completed') && !cancelled,
-  operation: 'generate_image_variants',
-  sharedRequirements,
-  total,
-  completed: results.length,
-  succeeded: results.filter(result => result.status === 'completed').length,
-  failed: results.filter(result => result.status === 'error').length,
-  cancelled,
-  results: [...results].sort((left, right) => left.variantIndex - right.variantIndex),
-});
+): ImageVariantOperationResult => {
+  const sorted = [...results].sort((left, right) => left.variantIndex - right.variantIndex);
+  const succeeded = results.filter(result => result.status === 'completed').length;
+  const pending = sorted.flatMap(result => result.status === 'pending' && result.clientRequestId
+    ? [{ index: result.variantIndex, clientRequestId: result.clientRequestId }] : []);
+  return {
+    ok: succeeded > 0 && !cancelled,
+    operation: 'generate_image_variants',
+    sharedRequirements,
+    total,
+    completed: results.length - pending.length,
+    succeeded,
+    failed: results.filter(result => result.status === 'error').length,
+    ...pendingImageReceipt(pending, succeeded > 0),
+    cancelled,
+    results: sorted,
+  };
+};
 
 export const executeImageVariantOperation = async (input: {
   args: Record<string, unknown>;
@@ -110,14 +119,11 @@ export const executeImageVariantOperation = async (input: {
         ...(String(input.args.resolution || '').trim() ? { resolution: String(input.args.resolution).trim() } : {}),
       }, variant, index);
       const media = cleanMedia(generated, prompt).slice(0, 1);
-      if (media.length === 0) throw new Error('图片生成没有返回可用结果');
-      results.push({
-        variantIndex: index,
-        name: variant.name,
-        prompt: variant.prompt,
-        status: 'completed',
-        media,
-      });
+      const [pending] = pendingImageRequests(generated);
+      if (!media.length && !pending) throw new Error('图片生成没有返回可用结果');
+      results.push({ variantIndex: index, name: variant.name, prompt: variant.prompt,
+        ...(pending ? { status: 'pending' as const, clientRequestId: pending.clientRequestId }
+          : { status: 'completed' as const, media }) });
     } catch (error) {
       results.push(input.signal?.aborted
         ? { variantIndex: index, name: variant.name, prompt: variant.prompt, status: 'cancelled' }

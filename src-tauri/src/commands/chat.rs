@@ -156,24 +156,31 @@ pub async fn chat_web_search(
 }
 
 #[tauri::command]
-pub fn chat_conversation_count(app_handle: tauri::AppHandle) -> Result<i64, String> {
-    crate::services::chat_service::conversation_count(app_handle)
+pub async fn chat_conversation_count(app_handle: tauri::AppHandle) -> Result<i64, String> {
+    let account = crate::commands::license::cached_cloud_account_key();
+    tauri::async_runtime::spawn_blocking(move || {
+        chat_service::conversation_count(app_handle, account.as_deref())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn chat_list_conversations(
+pub async fn chat_list_conversations(
     app_handle: tauri::AppHandle,
     options: ChatConversationListOptions,
 ) -> Result<Vec<ChatConversationRecord>, String> {
-    crate::services::chat_service::list_conversations(app_handle, options)
+    let account = crate::commands::license::cached_cloud_account_key();
+    tauri::async_runtime::spawn_blocking(move || {
+        chat_service::list_conversations(app_handle, options, account.as_deref())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub fn chat_upsert_conversation(
     app_handle: tauri::AppHandle,
     conversation: ChatConversationRecord,
+    expected_account_key: String,
 ) -> Result<ChatConversationRecord, String> {
-    crate::services::chat_service::upsert_conversation(app_handle, conversation)
+    crate::services::chat_service::upsert_conversation(app_handle, conversation, &expected_account_key)
 }
 
 #[tauri::command]
@@ -234,6 +241,7 @@ pub fn chat_upsert_summary(
 pub fn chat_migrate_legacy(
     app_handle: tauri::AppHandle,
     payload: LegacyChatMigrationPayload,
+    expected_account_key: String,
 ) -> Result<usize, String> {
-    crate::services::chat_service::migrate_legacy(app_handle, payload)
+    crate::services::chat_service::migrate_legacy(app_handle, payload, &expected_account_key)
 }

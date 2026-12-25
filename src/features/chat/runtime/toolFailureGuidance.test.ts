@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatToolCall } from '../model/chatTypes';
+import { localMediaRepair } from './localTaskRepair';
 import { toolFailureGuidance } from './toolFailureGuidance';
 
 function failure(toolName: string, args: object, result: object, id = 'one'): ChatToolCall {
@@ -13,6 +14,25 @@ const guidance = (call: ChatToolCall, previous: ChatToolCall[] = []) => toolFail
 const invalid = { outcome: 'needs_adjustment', error: 'missing argument' };
 
 describe('bounded tool failure guidance', () => {
+  it.each([
+    ['generate_image', { error: 'Error: 原任务结果待确认。请求 ID：chat-image-12345678' }],
+    ['edit_image', { error: 'IMAGE_TASK_RECOVERY_REQUIRED: 原任务结果待确认' }],
+    ['edit_image', { code: 'AMBIGUOUS_SUBMIT' }],
+    ['generate_image', { error: 'IMAGE_RESULT_PERSISTENCE_FAILED: result pending' }],
+    ['batch_image_operation', { pendingRequests: [{ index: 1, clientRequestId: 'chat-image-12345678' }] }],
+    ['generate_image_variants', { pendingRequests: [{ index: 0, clientRequestId: 'chat-image-12345678' }] }],
+  ] as const)('guides %s toward checking unresolved images without launching local repair %j', (name, result) => {
+    const failed = failure(name, { prompt: 'edit' }, {
+      error: '生成未完成', failureGuidance: { kind: 'local_alternative' }, ...result,
+    });
+    for (const allowLocal of [true, false]) {
+      const advice = toolFailureGuidance(failed, [], allowLocal);
+      expect(advice).toMatchObject({ kind: 'inspect_read', instruction: expect.stringContaining('核对原请求') });
+      expect(advice?.instruction).not.toMatch(/未产出成品|chat-image-12345678/);
+    }
+    expect(localMediaRepair([failed], '做一张图片')).toBeUndefined();
+  });
+
   it.each([{ outcomeUnknown: true }, { partial: true }, { media: [{ path: 'partial.jpg' }] },
     { cancelled: true }, { permissionDenied: true }, { pending: true }, { jobId: 'active' },
     { chargedCredits: 3 }, { error: '请求超时' }, { error: 'content policy' }])(

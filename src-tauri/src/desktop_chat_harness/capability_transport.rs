@@ -57,6 +57,25 @@ pub(super) async fn write_frame_with_cancel<W: AsyncWrite + Unpin + Send + 'stat
     Ok(())
 }
 
+// Keep waiting for the original receipt. A release is a private, best-effort
+// control frame, never an alternate receipt or a reason to replay a command.
+pub(super) async fn release_on_steering<W: AsyncWrite + Unpin + Send + 'static, F: Future>(
+    waiting: F, steering: Option<watch::Receiver<()>>, input: Arc<Mutex<W>>, target: &str,
+) -> F::Output {
+    let Some(mut steering) = steering else { return waiting.await; };
+    let release = async move {
+        if steering.changed().await.is_ok() {
+            let frame = serde_json::json!({"id":format!("release-{target}"),
+                "operation":"release_office_wait","targetId":target});
+            let _ = write_frame(input, frame, Duration::from_secs(2)).await;
+        }
+    };
+    match select(Box::pin(waiting), Box::pin(release)).await {
+        Either::Left((receipt, _)) => receipt,
+        Either::Right(((), remaining)) => remaining.await,
+    }
+}
+
 pub(super) async fn wait_reply<F, Fut>(
     reply: oneshot::Receiver<Value>, mut cancelled: Option<watch::Receiver<bool>>,
     budget: Duration, drain: Duration, cancel: F,
@@ -101,6 +120,26 @@ mod tests {
     use futures_util::future::join;
     use serde_json::json;
     use tokio::io::AsyncReadExt;
+    #[test]
+    fn steering_releases_only_the_target_wait_and_preserves_its_reply() {
+        tauri::async_runtime::block_on(async {
+            let (sender, receiver) = watch::channel(());
+            let (write, mut read) = tokio::io::duplex(512);
+            let input = Arc::new(Mutex::new(write));
+            let (ack, reply) = oneshot::channel();
+            let waiting = release_on_steering(reply, Some(receiver), input, "request-8");
+            let peer = async move {
+                sender.send_replace(());
+                let mut frame = String::new();
+                read.read_to_string(&mut frame).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(),
+                    json!({"id":"release-request-8","operation":"release_office_wait","targetId":"request-8"}));
+                ack.send("original-receipt").unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), join(waiting, peer)).await.unwrap();
+            assert_eq!(result.unwrap(), "original-receipt");
+        });
+    }
     #[test]
     fn detached_commands_stop_only_on_an_explicit_owner_stop() {
         tauri::async_runtime::block_on(async {

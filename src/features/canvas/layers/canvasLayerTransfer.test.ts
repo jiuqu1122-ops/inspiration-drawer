@@ -6,6 +6,7 @@ import { cacheLayerResult, normalizeLayerInput } from './canvasLayerAssets';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) }));
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
@@ -68,6 +69,23 @@ it('persists the original layer PNG through native file commands without a WebVi
     ['save_dropped_file', { fileName: 'edit-result-0.png', dataUrl: image, generatedResult: true }],
   ]);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('retries just the interrupted layer without downloading the base again', async () => {
+  vi.useFakeTimers();
+  vi.mocked(isTauri).mockReturnValue(true);
+  const cacheImage = vi.fn().mockResolvedValueOnce('base.png')
+    .mockRejectedValueOnce(new Error('connection reset')).mockResolvedValueOnce('top.png');
+  vi.mocked(invoke).mockResolvedValueOnce('data:image/png;base64,AAAA').mockResolvedValueOnce('saved-base.png')
+    .mockResolvedValueOnce('data:image/png;base64,BBBB').mockResolvedValueOnce('saved-top.png');
+  const assets = ['https://example.test/base', 'https://example.test/top'];
+  const dimensions = { width: 40, height: 40, alpha: true, transparent: true };
+  const result = cacheLayerResult({ operation: 'split', ...dimensions, assets, base: { asset: 0, ...dimensions },
+    layers: [{ ...dimensions, asset: 1, x: 0, y: 0, name: 'top', id: 'top', opacity: 1, order: 0 }],
+  }, 'existing', cacheImage);
+  await vi.runAllTimersAsync();
+  expect((await result).group?.layers[0].path).toBe('saved-top.png');
+  expect(cacheImage.mock.calls.map(args => args[0])).toEqual([assets[0], assets[1], assets[1]]);
 });
 
 function inputFixture(width: number, height: number, sizes: (number | null)[] = []) {

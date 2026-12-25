@@ -10,17 +10,16 @@ type Props = {
 
 // Only the native reader may authorize and decode a snapshot. A path in Markdown
 // alone grants neither asset URL access nor permission to open the original.
-export function ChatReplyImage({ path, src, alt, messageId, conversationId, requestId, onPreview }: Props) {
+export function useReplyImage(conversationId: string, messageId: string, path: string, callId?: string) {
   const container = useRef<HTMLSpanElement>(null);
   const [snapshot, setSnapshot] = useState<string | null>();
-  const title = alt || path.split(/[\\/]/).pop() || '图片';
   useEffect(() => {
     let alive = true;
     let started = false;
     const load = () => {
       if (started || !alive) return;
       started = true;
-      void invoke<string>('chat_preview_reply_image', { conversationId, messageId, path })
+      void invoke<string>('chat_preview_reply_image', { conversationId, messageId, path, ...(callId && { callId }) })
         .then(value => {
           if (alive) setSnapshot(/^data:image\/(?:png|jpeg|webp);base64,/.test(value) ? value : null);
         }).catch(() => { if (alive) setSnapshot(null); });
@@ -32,7 +31,13 @@ export function ChatReplyImage({ path, src, alt, messageId, conversationId, requ
     if (observer && container.current) observer.observe(container.current);
     else load();
     return () => { alive = false; observer?.disconnect(); };
-  }, [conversationId, messageId, path]);
+  }, [conversationId, messageId, path, callId]);
+  return { container, snapshot, setSnapshot };
+}
+
+export function ChatReplyImage({ path, src, alt, messageId, conversationId, requestId, onPreview }: Props) {
+  const { container, snapshot, setSnapshot } = useReplyImage(conversationId, messageId, path);
+  const title = alt || path.split(/[\\/]/).pop() || '图片';
   const image = snapshot && <img src={snapshot} alt={title} onError={() => setSnapshot(null)} />;
   return <span ref={container} className="chat-reply-image">
     {snapshot ? (onPreview ? <button type="button" aria-label={'放大查看 · ' + title} onClick={() => {

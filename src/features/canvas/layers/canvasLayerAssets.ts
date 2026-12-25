@@ -83,8 +83,18 @@ export async function cacheLayerResult(output: LayerOutput, name: string, cacheI
     if (!/^https?:\/\//.test(asset)) throw new Error('图层素材链接无效');
     if (!isTauri()) { paths.push(asset); continue; }
     const fileName = name + '-' + index;
-    const cachedPath = await cacheImage(asset, fileName + '.png');
-    if (!cachedPath) throw new Error('图层素材未保存到本地');
+    // Retry only the failed download. Earlier layers and the paid job stay intact.
+    let cachedPath = '';
+    for (let attempt = 0; ; attempt++) {
+      try {
+        cachedPath = await cacheImage(asset, fileName + '.png');
+        if (!cachedPath) throw new Error('图层素材未保存到本地');
+        break;
+      } catch (error) {
+        if (attempt >= 2) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+      }
+    }
     // Read through the native command and keep the original PNG in canvas storage.
     const dataUrl = await invoke<string>('read_local_image_data_url', { path: cachedPath });
     paths.push(await saveLayerPng(dataUrl, fileName));

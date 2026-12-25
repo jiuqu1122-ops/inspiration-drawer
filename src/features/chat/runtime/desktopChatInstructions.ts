@@ -54,7 +54,7 @@ const usage = new Map<string, string>([
   ['run_command', '退出码不能证明产物可用。' + commandRetry],
   ['job_output', '可先做独立步骤，再用 job_output(job_id, wait=true) 收取增量输出并核对终态，避免轮询或重复启动。'],
   ['blender_environment', '保留原工程。修改当前场景时核对实际连接的场景，交付前检查保存文件和渲染回执。'],
-  ['generate_image', '指定参考图时使用真实 attachmentId。多张参考融合或同一张拼版只算一幅。'],
+  ['generate_image', '指定参考图时使用真实 attachmentId。同一提示词需要多张候选时，一次传 count 可并发生成。图片数量按独立成品计算，同一张拼版只算一幅。'],
   ['batch_image_operation', '仅用于多张输入逐张处理。analysisSummary 是用户可见的任务摘要。'],
   ['add_to_canvas', '只有 canvasInsertion 的节点回执能证明插入成功。'],
   ['create_desktop_pet', '分别核对 saved 和 shown 回执。'],
@@ -86,6 +86,12 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    if (name === 'generate_image' && names.has('generate_image_variants')) {
+      hints.push('多种独立方案共用参考图时，可用 generate_image_variants 一次并发提交各方案。');
+    }
+    if (name === READ_CHAT_ATTACHMENT && image && names.has('import_attachment')) {
+      hints.push('本工具读取文件正文。查看图片附件可用 import_attachment 的副本路径调用 ' + image + '。');
+    }
     const operation = (parameters.properties as { operation?: { enum?: unknown } } | undefined)?.operation?.enum;
     if (name === 'import_attachment' && names.has('run_command')) {
       const authoring = ['read', 'edit', 'load_workspace_dependencies', 'write', 'run_command', 'present'].filter(key => names.has(key));
@@ -100,14 +106,20 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       hints.push("默认省略 workdir，直接在原生工作区执行。只有切到已核实的子目录时才填写 workdir。PowerShell 读取具体文件用 -LiteralPath 和正确引用的绝对路径。相对路径用 -LiteralPath (Join-Path $PWD '工作区相对路径')，避免目录中的方括号导致误匹配。");
       if (names.has('present')) hints.push('在命令实际工作目录中生成文件，用同一路径检查和交付。');
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
-      if (names.has('job_output')) hints.push('耗时任务返回 jobId 后用 job_output(job_id, wait=true) 核对终态。');
+      if (names.has('job_output')) hints.push('耗时操作可用 run_in_background=true，返回 jobId 后用 job_output(job_id, wait=true) 核对终态。用户追加消息可能提前结束等待，原任务仍可继续运行。');
+      if (image) hints.push('有视觉结果时，可用 ' + image + ' 查看已保存的阶段图，按实际效果调整。');
     }
     if (name === 'read_image' || name === 'view_image') {
       hints.push('可直接查看当前对话工作区或已授权项目中的图片，包括之前轮次保存的图片。优先使用工作区相对路径。');
+      hints.push('需要用户提前看阶段效果时，读取后在进度说明中用 ![预览](<读取时的图片路径>) 展示，核对效果后继续。');
+      if (['generate_image', 'edit_image', 'generate_image_variants', 'batch_image_operation'].some(key => names.has(key))) {
+        hints.push('核对本轮已经保存并验证的生成图时，可用该图回执中的 media.id 作为路径。');
+      }
     }
     if (name === 'present') {
-      hints.push('正文内嵌本地预览图时，先在本轮' + (image ? '用 ' + image + ' 读取该图片，或' : '') + '用 present 单独提交图片并使用回执路径。仅交付 ZIP 不能代替图片回执。');
-      hints.push('参数为 {"files":[{"path":"已核实的成品路径"}]}。每项必须有 path，不能只写说明。仅提交用户要求的成品，勿用原件、脚本或修复工具代替成品。');
+      hints.push('仅用 present 交付完整成品。正文内嵌成品图时使用本轮图片回执路径。仅交付 ZIP 不能代替图片回执。');
+      hints.push('参数为 {"files":[{"path":"已核实的成品路径"}]}。每项必须有 path，不能只写说明。多个相关成品可一起交付，每批最多 8 项，核对每项回执，只补缺项。勿用原件、脚本或修复工具代替成品。');
+      if (names.has('run_command')) hints.push('按用户需要交付可编辑工程，跨软件兼容性以实际导入结果为准。');
     }
     if (name === 'document_render' && names.has('present')) {
       hints.push('渲染页只在执行记录里预览。用 present 交付用户需要的成品，仅在用户要求导出页图时交付相应图片。');

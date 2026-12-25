@@ -100,8 +100,13 @@ export function startCanvasLayerRun(
 }
 
 export function observeCanvasLayerRun(ctx: CanvasLayerContext, canvasId: string, node: CanvasImageItem, create?: Parameters<typeof followLayerJob>[1]) {
-  if (!node.layerResult || node.layerResult.status !== 'processing') return;
+  if (!node.layerResult?.requestId || node.layerResult.status === 'success') return;
   const { requestId, mode } = node.layerResult;
+  if (!create && (node.layerResult.status === 'failed' || node.layerResult.message)) {
+    ctx.update(canvasId, node.id, item => item.layerResult?.requestId === requestId && item.layerResult.status !== 'success'
+      ? { ...item, layerResult: { ...item.layerResult, status: 'processing', message: undefined } } : item);
+  }
+  if (create && node.layerResult.status !== 'processing') return;
   const whilePending = (change: (item: CanvasImageItem) => CanvasImageItem) => (item: CanvasImageItem) =>
     item.layerResult?.requestId === requestId && item.layerResult.status === 'processing' ? change(item) : item;
   const settle = (change: (item: CanvasImageItem) => CanvasImageItem) => {

@@ -13,7 +13,7 @@ vi.mock('./DrawerInteractionOverlays', () => ({ DrawerInteractionOverlays: () =>
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => 'true' });
-  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal('navigator', { userAgent: 'Windows' });
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -24,13 +24,13 @@ it('shows the README usage section without rendering remote content or adjacent 
   expect(pluginUsageExcerpt('# Plugin\n```markdown\n## Usage\nnot a real heading\n```\n## Install\ninstall instructions')).toBe('');
 });
 
-function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
+function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true, overrides = {}) {
   return renderToStaticMarkup(
     <AppFontSizeProvider>
       <DrawerShell
         assetStorageMode="json"
         openCanvasById={async () => false}
-        scope={{ drawerAiAnalysisSummary: { total: 0 }, creditRedemptionCode: '', snipMode: { active: false }, isOpen: true, isMainWorkbenchActive }}
+        scope={{ drawerAiAnalysisSummary: { total: 0 }, creditRedemptionCode: '', snipMode: { active: false }, isOpen: true, isMainWorkbenchActive, ...overrides }}
         canvasItemsRef={{ current: [] }}
         home={{ active: !pluginsOpen, setActive: vi.fn() }}
         pluginsOpen={pluginsOpen}
@@ -44,6 +44,40 @@ function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true) {
     </AppFontSizeProvider>,
   );
 }
+
+describe('workbench window opacity', () => {
+  it.each([true, false])('keeps the shell opaque behind login (workbench=%s)', workbench => {
+    const html = renderDrawer(false, workbench, { isLicenseGateActive: true });
+    const shell = html.match(/<div data-drawer-shell="true"[^>]*>/)?.[0];
+    expect(shell).toMatch(/opacity:1[;"]/);
+    expect(shell).toContain('pointer-events:none');
+  });
+
+  it('hides the unlocked workbench while taking a screenshot', () => {
+    const html = renderDrawer(false, true, { isLicenseGateActive: false, snipMode: { active: true } });
+    expect(html).toMatch(/<div data-drawer-shell="true"[^>]*opacity:0[;"]/);
+  });
+});
+
+describe('enterprise settings and wallet', () => {
+  const wallet = { availableCredits: '100' };
+  const settings = (enterprise?: object) => renderDrawer(false, true, {
+    showSettings: true, activeSettingCategory: 'license', cloudAccount: { wallet, enterprise },
+  });
+  it('offers a management dialog in account settings only for owners', () => {
+    const owner = settings({ userId: 'owner', owner: { name: '设计部' }, memberships: [] });
+    expect(owner).toMatch(/<h3>账户<\/h3>.*?aria-haspopup="dialog".*?企业管理<\/button>/u);
+    expect(owner).not.toContain('data-low-balance');
+    expect(settings()).not.toMatch(/企业管理|企业额度与/u);
+  });
+  it('shows members the credit dialog and marks the active enterprise wallet', () => {
+    const member = settings({ userId: 'user', username: 'studio.user', selectedMemberId: 'member',
+      memberships: [{ id: 'member', joined: true, name: '设计部', availableCredits: '99' }] });
+    expect(member).toMatch(/<h3>账户<\/h3>.*?aria-haspopup="dialog".*?企业额度与明细<\/button>/u);
+    expect(member).not.toContain('企业管理');
+    expect(member.match(/data-low-balance="true"/g)).toHaveLength(1);
+  });
+});
 
 describe('rail menus over the native plugin window', () => {
   const trigger = { right: 49.5, top: 682, bottom: 718 };

@@ -184,6 +184,9 @@ pub(super) struct CompressedCall {
     pub call_id: String,
     pub tool_name: String,
     pub status: String,
+    // Only the model continuation needs a handle to the still-bound registry.
+    #[serde(skip)]
+    job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_count: Option<usize>,
     pub reason: Option<String>,
@@ -304,6 +307,51 @@ struct ClosedBatch {
     end: usize,
     calls: Vec<CompressedCall>,
 }
+
+// A successful tool call may have only handed off a process, read a delta or
+// requested cancellation. Keep that job's state at the time of each receipt.
+fn command_receipt(name: &str, arguments: &str, result: &Value) -> (&'static str, Option<String>) {
+    let unknown = ("unknown", None);
+    let Some(data) = result["content"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return unknown;
+    };
+    if data["source"] != "dsh-native" || data["nativeTool"] != name {
+        return unknown;
+    }
+    let valid_id = |id: &&str| !id.is_empty() && id.len() <= 256
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if name == "run_command" {
+        return match data["kind"].as_str() {
+            Some("background" | "promoted") if data["pending"] == true => data["jobId"].as_str()
+                .filter(valid_id).map_or(unknown, |id| ("running", Some(id.to_owned()))),
+            Some("foreground") if data["exitCode"] == 0 && data["pending"] != true
+                && data["timedOut"] != true && data["aborted"] != true => ("succeeded", None),
+            _ => unknown,
+        };
+    }
+    let job = &data["job"];
+    let Some(id) = job["id"].as_str().filter(valid_id) else { return unknown; };
+    if !serde_json::from_str::<Value>(arguments).is_ok_and(|args| args["job_id"] == id) {
+        return unknown;
+    }
+    let status = match job["status"].as_str() {
+        Some("running") if data["pending"] == true => "running",
+        Some("stopping") if data["pending"] == true => "stopping",
+        _ if data["pending"] != false => return unknown,
+        Some("killed") => "killed",
+        Some("failed") => "failed",
+        // The SDK also reports completed for a process with non-zero exit.
+        Some("completed") if data["commandFailed"] == true => "failed",
+        Some("completed") => match job["exitCode"].as_i64() {
+            Some(0) => "succeeded",
+            Some(_) => "failed",
+            None => "unknown",
+        },
+        _ => return unknown,
+    };
+    (status, Some(id.to_owned()))
+}
+
 fn closed_batches(
     messages: &[Value],
     start: usize,
@@ -375,10 +423,17 @@ fn closed_batches(
             // Match the operation to the native call, never just a field in
             // arbitrary tool output. Failed and uncertain receipts stay errors.
             let partial = name == "present" && !fact.is_error && fact.partial_delivery;
+            let (status, job_id) = match name {
+                _ if fact.is_error => ("failed", None),
+                _ if partial => ("partial", None),
+                "run_command" | "job_output" | "job_kill" => command_receipt(name, arguments, result),
+                _ => ("succeeded", None),
+            };
             archived.push(CompressedCall {
                 call_id: id.into(),
                 tool_name: name.into(),
-                status: if fact.is_error { "failed" } else if partial { "partial" } else { "succeeded" }.into(),
+                status: status.into(),
+                job_id,
                 unavailable_count: if partial { fact.unavailable_count } else { None },
                 reason: fact.reason.clone(),
                 arguments_sha256: sha(arguments.as_bytes()),
@@ -466,6 +521,9 @@ fn archive_prefix(
         let source_hash = hash_messages(span);
         let outcomes: Vec<_> = calls.iter_mut().map(|call| {
             let mut item = json!({"callId":call.call_id,"toolName":call.tool_name,"status":call.status});
+            if let Some(job_id) = call.job_id.take() {
+                item["jobId"] = json!(job_id);
+            }
             if let Some(count) = call.unavailable_count {
                 item["unavailableCount"] = json!(count);
             }
@@ -475,9 +533,9 @@ fn archive_prefix(
             if !call.artifact_refs.is_empty() {
                 item["artifactRefs"] = json!(call.artifact_refs);
             }
-            if call.tool_name == "present" {
-                // The model needs the delivered references in this run. The
-                // compression journal only needs digests, not local paths.
+            if matches!(call.tool_name.as_str(), "present" | "run_command" | "job_output" | "job_kill" | "job_list") {
+                // The compression journal needs digests, not local paths,
+                // command diagnostics or job IDs embedded in error text.
                 for reference in &mut call.artifact_refs {
                     *reference = json!({"sha256":hash_json(reference)});
                 }
@@ -1402,6 +1460,64 @@ mod tests {
         assert_eq!(audit.calls[0].result_sha256, hash_json(&before[1]));
         assert_eq!(audit.summary_message_hash, hash_json(&messages[0]));
         assert_eq!(audit.source_messages_hash, hash_messages(&before));
+    }
+
+    #[test]
+    fn compacted_command_preserves_background_handle_only_for_the_model() {
+        let id = "pwsh-0123456789abcdef";
+        for (name, mut output, failed, status) in [
+            ("run_command", json!({"kind":"promoted","pending":true,"jobId":id,"releasedForInput":true}), false, "running"),
+            ("run_command", json!({"kind":"background","pending":true,"jobId":id}), false, "running"),
+            ("job_output", json!({"job":{"id":id,"status":"running"},"pending":true,"releasedForInput":true}), false, "running"),
+            ("job_kill", json!({"job":{"id":id,"status":"stopping"},"pending":true}), false, "stopping"),
+            ("job_output", json!({"job":{"id":id,"status":"killed"},"pending":false}), false, "killed"),
+            ("job_output", json!({"job":{"id":id,"status":"failed"},"pending":false}), false, "failed"),
+            ("job_output", json!({"job":{"id":id,"status":"completed","exitCode":15},"pending":false}), false, "failed"),
+            ("job_output", json!({"job":{"id":id,"status":"completed","exitCode":0},"pending":false}), false, "succeeded"),
+            ("job_output", json!({"job":{"id":id,"status":"completed"},"pending":false}), false, "unknown"),
+            ("job_output", json!({"error":format!("unknown job {id}")}), true, "failed"),
+        ] {
+            output["source"] = json!("dsh-native");
+            output["nativeTool"] = json!(name);
+            output["text"] = json!("private output".repeat(3000));
+            let mut messages = batch("step", output.clone());
+            let args = if name == "run_command" { json!({"command":"run script"}) } else { json!({"job_id":id}) };
+            messages[0]["tool_calls"][0]["function"] = json!({"name":name,"arguments":args.to_string()});
+            let facts = HashMap::from([("step".into(), super::super::tool_outcome_fact(failed, &output))]);
+            let trace = check_or_compact(&mut messages, 0, &[], 9_000, 512, &facts).unwrap();
+            let archive: Value = serde_json::from_str(
+                messages[0]["content"].as_str().unwrap().strip_prefix(ARCHIVE_PREFIX).unwrap(),
+            ).unwrap();
+            let call = &archive["calls"][0];
+            assert_eq!(call["status"], status);
+            if failed {
+                assert!(call.get("jobId").is_none());
+                assert_eq!(call["reason"], output["error"]);
+            } else {
+                assert_eq!(call["jobId"], id);
+            }
+            let journal = serde_json::to_string(&trace).unwrap();
+            assert!(!journal.contains(id) && !journal.contains("private output"));
+        }
+    }
+
+    #[test]
+    fn compacted_job_status_requires_a_bound_native_receipt() {
+        let args = r#"{"job_id":"pwsh-abc"}"#;
+        let receipt = |output: Value| json!({"content":output.to_string()});
+        for (source, tool, id, pending) in [
+            ("external", "job_output", "pwsh-abc", false),
+            ("dsh-native", "job_kill", "pwsh-abc", false),
+            ("dsh-native", "job_output", "another-job", false),
+            ("dsh-native", "job_output", "pwsh-abc", true),
+        ] {
+            let result = receipt(json!({"source":source,"nativeTool":tool,"pending":pending,
+                "job":{"status":"completed","exitCode":0,"id":id}}));
+            assert_eq!(command_receipt("job_output", args, &result), ("unknown", None));
+        }
+        let invalid = receipt(json!({"source":"dsh-native","nativeTool":"run_command",
+            "kind":"promoted","pending":true,"jobId":"unrelated\nmessage"}));
+        assert_eq!(command_receipt("run_command", "{}", &invalid), ("unknown", None));
     }
 
     #[test]

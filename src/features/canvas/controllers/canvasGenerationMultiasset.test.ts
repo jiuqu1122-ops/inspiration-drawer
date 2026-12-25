@@ -317,6 +317,29 @@ it.each(['success', 'failure'])('does not let a late initial generation %s repla
   expect(ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(1);
 });
 
+it('reports one wallet settlement to Chat for a multi-asset image request', async () => {
+  const { ctx, target } = fixture();
+  const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+  vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command !== 'generate_cloud_images') throw new Error(String(command));
+    return { images: ['https://cdn.example/one.png', 'https://cdn.example/two.png'], chargedCredits: '19.123456' };
+  });
+  ctx.cacheCanvasGeneratedImageSource = vi.fn(async source => ({ sourceUrl: source, url: source, path: '' }));
+  ctx.createCanvasImagePreviewThumbnail = vi.fn(async () => '');
+  const onImageCharge = vi.fn();
+  const result = await runChatMediaGeneration({
+    toolName: 'generate_image', args: { prompt: '台灯效果图' }, sourceItems: () => [],
+    buildGeneratorNode: () => ({ ...target, item: { ...target.item, content: '' } }),
+    runGenerator: (node, options) => runCanvasAiGeneratorTargetImpl(ctx, node, { ...options, onImageCharge }),
+  });
+  expect(result.media).toHaveLength(2);
+  const [{ clientRequestId }] = vi.mocked(generateCanvasAiProviderImages).mock.calls[0];
+  expect(clientRequestId).toMatch(/^chat-image-/);
+  expect(onImageCharge).toHaveBeenCalledExactlyOnceWith(clientRequestId, '19.123456');
+  expect(result).not.toHaveProperty('chargedCredits');
+});
+
 it('keeps a cloud image available to the next chat edit when its local cache is unavailable', async () => {
   const { ctx, target } = fixture('single_asset');
   const firstUrl = 'https://cdn.example/chat-first.png';
@@ -349,6 +372,40 @@ it('keeps a cloud image available to the next chat edit when its local cache is 
   expect(editRequest.clientRequestId).not.toBe(firstRequest.clientRequestId);
   expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(2);
   expect(ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(2);
+});
+
+it('delivers an HTTPS chat batch on one deadline and hands each original download to the drawer', async () => {
+  const { ctx, target } = fixture();
+  const urls = ['https://cdn.example/large.png', 'https://cdn.example/second.png'];
+  vi.mocked(generateCanvasAiProviderImages).mockResolvedValue(urls);
+  const finish: Array<() => void> = [];
+  ctx.cacheCanvasGeneratedImageSource = vi.fn((source: string) => new Promise<{ sourceUrl: string; path: string; url: string }>(resolve => {
+    finish.push(() => resolve({ sourceUrl: source, url: 'asset://' + source, path: 'cached-' + urls.indexOf(source) }));
+  }));
+  ctx.createCanvasImagePreviewThumbnail = vi.fn();
+  vi.useFakeTimers();
+  try {
+    const generation = runChatMediaGeneration({
+      toolName: 'generate_image', args: { prompt: '一张图' }, sourceItems: () => [],
+      buildGeneratorNode: () => ({ ...target, item: { ...target.item, content: '' } }),
+      runGenerator: (node, options) => runCanvasAiGeneratorTargetImpl(ctx, node, options),
+    });
+    await vi.advanceTimersByTimeAsync(1510);
+    const result = await generation;
+    expect(result.media.map(image => image.url)).toEqual(urls);
+    expect(generateCanvasAiProviderImages).toHaveBeenCalledOnce();
+    expect(ctx.cacheCanvasGeneratedImageSource).toHaveBeenCalledTimes(2);
+    expect(ctx.createCanvasImagePreviewThumbnail).not.toHaveBeenCalled();
+    finish.forEach(done => done());
+    for (const [index, [[image], options]] of vi.mocked(ctx.addGeneratedImagesToDrawer).mock.calls.entries()) {
+      expect(image.id).toBe(result.media[index].assetId);
+      expect(options?.origin).toBe('chat');
+      await expect(options?.cachePath).resolves.toBe('cached-' + index);
+    }
+    expect(ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('creates a fresh receipt and output IDs for each completed generation', async () => {

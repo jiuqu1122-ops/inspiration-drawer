@@ -467,6 +467,11 @@ async fn load_preview(
         .map_err(|_| DENIED)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
             .map_err(|_| DENIED)?;
+        if !crate::repositories::chat_repository::owns_chat(&db, &conversation_id)?
+            || !crate::commands::license::cached_cloud_account_key_matches(&owner)
+        {
+            return Err(DENIED.into());
+        }
         // A trace thumbnail must never resolve to a newer render of the same filename.
         let proof = receipt(
             &db,

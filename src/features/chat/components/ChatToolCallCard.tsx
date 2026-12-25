@@ -1,5 +1,8 @@
 import { presentPathRejected, toolFailureReason } from '../model/chatFailureReason';
+import { chatCommandJob } from '../model/chatCommandJob';
 import { CREATE_DSH_PLUGIN } from '../tools/chatPluginDraft';
+import { isChatImageCreationTool } from '../tools/canvasImageApproval';
+import { pendingImageSummary } from '../tools/chatImageOutputOperation';
 import { Ban, Check, ChevronDown, Clock3, LoaderCircle, Minus, Pause, Square, SquareTerminal } from 'lucide-react';
 import { useId, useState } from 'react';
 import type { ChatToolCall } from '../model/chatTypes';
@@ -178,8 +181,11 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   // Ordinary successful calls may contain entire files or media. Only decode a
   // result when there is a known receipt to interpret; raw details stay lazy.
   const knowledgeSearch = call.toolName === 'search_agent_knowledge';
-  const result = command || call.status === 'error' || knowledgeSearch || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment', 'read_media', 'present'].includes(call.toolName)
+  const hasPendingImages = (call.status === 'completed' || call.status === 'error')
+    && isChatImageCreationTool(call.toolName) && displayedResult?.includes('"pendingRequests"');
+  const result = command || call.status === 'error' || knowledgeSearch || hasPendingImages || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment', 'read_media', 'present'].includes(call.toolName)
     ? readFields(displayedResult) : {};
+  const pendingImages = hasPendingImages ? pendingImageSummary(result) : '';
   const attempted = call.status === 'error' || receiptFailed(call, result);
   const search = attempted ? null : searchReceipt(call, result);
   const batch = attempted ? null : batchReceipt(call, result);
@@ -194,14 +200,17 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   const knowledgeSummary = knowledgeSearch && call.status === 'completed'
     ? [sources.length ? `找到 ${sources.length} 段资料` : '未找到相关段落', unavailable.length ? `${unavailable.length} 个文件不可读取` : ''].filter(Boolean).join(' · ')
     : '';
-  const state = attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
-  const summary = attempted ? ''
-    : search?.label || batch?.summary || psd || mediaRead?.summary || knowledgeSummary || attachmentSummary(call, result) || reviewSummary(call) || (state === 'completed' ? '' : STATUS[call.status]);
+  const job = chatCommandJob(call);
+  const jobNote = job?.state === 'stopping' ? '正在停止' : job?.state === 'killed' ? '已停止'
+    : job?.state === 'failed' ? '运行失败' : job?.pending ? (job.released ? '收到补充，任务转入后台' : '后台运行中') : '';
+  const state = pendingImages || jobNote ? 'notice' : attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
+  const summary = jobNote || pendingImages || (attempted ? ''
+    : search?.label || batch?.summary || psd || mediaRead?.summary || knowledgeSummary || attachmentSummary(call, result) || reviewSummary(call) || (state === 'completed' ? '' : STATUS[call.status]));
   const code = command && !attempted ? exitCode(result) : undefined;
   const ssh = attempted ? {} : asFields(result.ssh);
   const sshRoute = ssh.route === 'alternate' ? '已尝试备用线路' : '';
   const note = summary || (code === 0 && sshRoute ? '备用线路成功' : '');
-  const description = attempted ? actionLabel : `${actionLabel}，${summary || STATUS[call.status]}`;
+  const description = attempted && !pendingImages ? actionLabel : `${actionLabel}，${summary || STATUS[call.status]}`;
   const Icon = state === 'attempted' || state === 'notice' ? Minus : state === 'pending' ? Clock3
     : state === 'running' ? LoaderCircle : state === 'awaiting-approval' ? Pause : state === 'cancelled' ? Square
     : state === 'declined' ? Ban : command ? SquareTerminal : Check;

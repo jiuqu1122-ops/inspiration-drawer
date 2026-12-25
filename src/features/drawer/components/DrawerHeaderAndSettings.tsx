@@ -2,7 +2,7 @@ import { DrawerLibraryToolbar } from './DrawerLibraryToolbar';
 import { WorkbenchSearchDisclosure } from './WorkbenchSearchField';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import type { WorkbenchPage } from './WorkbenchRail';
-import { resolveWorkbenchSettingsSection, WorkbenchSettings, WorkbenchThemePicker, WorkbenchChatStatusPicker, type WorkbenchAppearance } from './WorkbenchSettings';
+import { resolveWorkbenchSettingsSection, WorkbenchSettings, WorkbenchThemePicker, WorkbenchChatStatusPicker, type WorkbenchAppearance, type EnterpriseSettingsAction } from './WorkbenchSettings';
 import { ResultDirectorySetting } from './ResultDirectorySetting';
 import { WorkbenchDesktopPetSettings } from './WorkbenchDesktopPetSettings';
 import { WorkbenchModuleSettings } from './WorkbenchModuleSettings';
@@ -38,7 +38,7 @@ export type DrawerHeaderAndSettingsScope = Record<string, any> & {
   setActiveSettingCategory: React.Dispatch<React.SetStateAction<string>>;
 };
 
-export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onImportMaterials, appearance, onOpenDrawerChat, onWriteIdea, notes, calendar, onOpenPlugins }: {
+export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onImportMaterials, appearance, onOpenDrawerChat, onWriteIdea, notes, calendar, onOpenPlugins, enterpriseAction }: {
   scope: DrawerHeaderAndSettingsScope;
   appearance: WorkbenchAppearance;
   onOpenDrawerChat: () => void;
@@ -46,6 +46,7 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
   workbenchChatActive: boolean;
   page: WorkbenchPage;
   onOpenPlugins?: () => void;
+  enterpriseAction?: EnterpriseSettingsAction;
   onImportMaterials: () => Promise<void>;
   notes: { create: () => void; closeAll: () => void; creating: boolean; count: number; shortcut: string };
   calendar: { filter: string; filters: ComponentProps<typeof RoundedSelect>['options']; setFilter: (value: string) => void; today: () => void };
@@ -63,7 +64,8 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
   void LICENSE_EDITION_LABELS;
   void LICENSE_STATE_LABELS;
 
-  const accountName = cloudAccount?.displayName || licenseStatus?.customer;
+  const enterpriseUsername = cloudAccount?.enterprise?.username;
+  const accountName = cloudAccount?.displayName || enterpriseUsername || licenseStatus?.customer;
   const membership = cloudAccount?.membership;
   const invite = cloudAccount?.referral;
   const redemptionCode = creditRedemptionCode.trim();
@@ -219,7 +221,7 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                       data-drawer-settings-panel="true"
                       className="workbench-settings-layer" onMouseDown={e => e.stopPropagation()}
                     >
-                      <WorkbenchSettings active={settingsSection} onChange={section => {
+                      <WorkbenchSettings active={settingsSection} enterpriseAction={enterpriseAction} onChange={section => {
                         if (section === 'harness-plugins' && onOpenPlugins) onOpenPlugins();
                         else setActiveSettingCategory(section);
                       }}
@@ -356,12 +358,13 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                                       </span>
                                       <div className="workbench-account__identity-text">
                                         <h4>{accountName || (isCloudAccountLoading ? '正在读取账号…' : '账号信息暂不可用')}</h4>
+                                        {enterpriseUsername && enterpriseUsername !== accountName && <p>{enterpriseUsername}</p>}
                                         {cloudAccount?.email && <p>{cloudAccount.email}</p>}
                                       </div>
                                     </div>
                                     {cloudAccount && (
                                       <div className="workbench-account__membership">
-                                        <span>{membership?.plan.name || '普通用户'}</span>
+                                        <span>{membership?.plan.name || (enterpriseUsername ? '企业子账号' : '普通用户')}</span>
                                         {membership?.expiresAt && (
                                           <p>有效期至 {new Date(membership.expiresAt).toLocaleDateString('zh-CN')}</p>
                                         )}
@@ -372,7 +375,7 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                                   <section className="workbench-account__wallet" aria-label="可用积分">
                                     <div className="workbench-account__balance" aria-busy={isCloudAccountLoading}>
                                       <div className="workbench-account__balance-heading">
-                                        <h4>可用积分</h4>
+                                        <h4>{cloudAccount?.enterprise ? '个人可用积分' : '可用积分'}</h4>
                                         <button type="button" className="workbench-account__button workbench-account__icon-button"
                                           onClick={() => void refreshCloudAccount()} disabled={isCloudAccountLoading} title="刷新账号额度" aria-label="刷新账号额度">
                                           <RefreshCw className={isCloudAccountLoading ? 'animate-spin' : undefined} />

@@ -50,6 +50,7 @@ export type ChatThinkingStepPatch = {
   type: ChatThinkingStepType;
   title: string;
   detail?: string;
+  previewCallIds?: string[];
   status?: ChatThinkingStepStatus;
   startedAt?: number;
   completedAt?: number;
@@ -75,6 +76,7 @@ export const upsertChatThinkingStep = (
       type: patch.type,
       title: patch.title,
       detail: patch.detail,
+      ...(patch.previewCallIds?.length && { previewCallIds: patch.previewCallIds }),
       status,
       startedAt: patch.startedAt ?? now,
       completedAt: patch.completedAt
@@ -88,6 +90,7 @@ export const upsertChatThinkingStep = (
       type: patch.type,
       title: patch.title,
       detail: patch.detail ?? current.detail,
+      ...(patch.previewCallIds && { previewCallIds: patch.previewCallIds }),
       status,
       startedAt: patch.startedAt ?? current.startedAt ?? now,
       completedAt: patch.completedAt

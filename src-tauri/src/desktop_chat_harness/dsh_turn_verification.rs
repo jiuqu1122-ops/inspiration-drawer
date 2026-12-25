@@ -1094,8 +1094,15 @@ pub async fn desktop_runtime_verify_artifact(
     let read_reference = reference.clone();
     let actual_format = extension.clone();
     let read_kind = kind.clone();
+    let generation = (kind == "image" && expected_revision.is_none())
+        .then(|| (app.clone(), account.clone(), conversation_id.clone(), canonical.clone()));
     let (mut evidence, _file_guard) = tauri::async_runtime::spawn_blocking(move || {
-        file_evidence(&read_reference, &mut file, &actual_format, &read_kind).map(|evidence| (evidence, file))
+        let evidence = file_evidence(&read_reference, &mut file, &actual_format, &read_kind)?;
+        // A missed optional review must never cause a paid generation to be replayed.
+        if let Some((app, account, session, path)) = generation {
+            let _ = super::generated::remember(&app, &account, &session, path, &evidence);
+        }
+        Ok::<_, String>((evidence, file))
     })
     .await
     .map_err(|_| "产物读取失败")??;
