@@ -205,6 +205,19 @@ mod windows {
         Ok(file)
     }
 
+    // Explorer selection only needs the item's identity. Keep the name pinned
+    // without reading the file or excluding a writer that already has it open.
+    pub(super) fn pin_for_reveal(path: &Path) -> Result<File, String> {
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(|_| INVALID_PATH)?;
+        check(&file, file.metadata().map_err(|_| INVALID_PATH)?.is_dir())?;
+        Ok(file)
+    }
+
     pub(super) fn snapshot(
         path: &Path,
         limit: u64,
@@ -245,6 +258,21 @@ pub(crate) fn open_result_file(path: &Path) -> Result<File, String> {
     return windows::open_regular(&absolute(path)?);
     #[cfg(not(windows))]
     return File::open(path).map_err(|e| e.to_string());
+}
+
+pub(super) fn pin_for_reveal(path: &Path) -> Result<Vec<File>, String> {
+    #[cfg(windows)]
+    {
+        let path = absolute(path)?;
+        let mut held = windows::open_directories(path.parent().ok_or(INVALID_PATH)?, false, None)?;
+        held.push(windows::pin_for_reveal(&path)?);
+        Ok(held)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(INVALID_PATH.into())
+    }
 }
 
 pub(crate) fn lock_directories(path: &Path, create: bool) -> Result<Vec<File>, String> {

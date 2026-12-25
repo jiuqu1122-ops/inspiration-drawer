@@ -304,6 +304,22 @@ test('Edge renders local Markdown images only from a completed assistant reply a
       ['chat_reveal_reply_path', { conversationId, requestId, path }]);
     assert.deepEqual(await calls(), expected);
   });
+  await t.test('file links in a table and a named folder link only request selection when clicked', async () => {
+    const folder = 'E:/Old Project/资料';
+    const paths = [folder + '/report.dat', folder + '/report.dat-wal'];
+    await render('historical-paths', '[所在目录](<' + folder + '>)\n\n| 文件 |\n| --- |\n' +
+      paths.map(path => '| [' + path.split('/').pop() + '](<' + path + '>) |').join('\n'));
+    const table = page.getByRole('table');
+    await table.waitFor();
+    assert.equal(await table.getByRole('link').count(), 2);
+    assert.deepEqual(await calls(), expected);
+    for (const path of [folder, ...paths]) {
+      const name = path === folder ? '所在目录' : path.split('/').pop();
+      await page.getByRole('link', { name, exact: true }).click();
+      expected.push(['chat_reveal_reply_path', { conversationId, path }]);
+      assert.deepEqual(await calls(), expected);
+    }
+  });
   await t.test('large delivered SVG previews use the verified copy and keep file actions on failure', async () => {
     const path = 'D:/delivery/drawing.svg';
     const show = id => page.evaluate(message => globalThis.renderMessage(message), {
