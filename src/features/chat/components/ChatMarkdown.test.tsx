@@ -25,6 +25,16 @@ describe('ChatMarkdown', () => {
     expect(html).toContain('复制代码');
     expect(html).not.toContain('data:image/svg+xml');
   });
+  it.each([
+    ['<svg><use href="https://example.test/shape.svg#x"/></svg>', '请检查图内引用'],
+    ['<svg><script/></svg>', '预览不支持的内容'],
+    ['<svg>' + '图'.repeat(170_000) + '</svg>', '超过 500 KB'],
+  ])('explains why a completed SVG is code-only (%#)', (code, reason) => {
+    const html = renderToStaticMarkup(<ChatMarkdown content={fence(code)} />);
+    expect(html).toContain(reason);
+    expect(html).toContain('复制代码');
+    expect(html).not.toContain('data:image/svg+xml');
+  });
   it('leaves HTML preview and non-SVG code rendering unchanged', () => {
     const html = renderToStaticMarkup(<ChatMarkdown content={[fence(svg, 'html'), fence(svg, 'js')].join('\n\n')} onPreviewHtml={() => {}} />);
     expect(html).toContain('预览 HTML');

@@ -145,7 +145,57 @@ test('Edge renders local Markdown images only from a completed assistant reply a
     await dialog.waitFor({ state: 'hidden' });
     await render('broken-svg', '~~~svg\n<svg><path></svg>\n~~~');
     await first.locator('pre').waitFor();
+    await first.getByText('SVG 图片加载失败', { exact: false }).waitFor();
     assert.equal(await first.locator('img').count(), 0);
+    assert.deepEqual(await calls(), []);
+  });
+
+  await t.test('SVG local copies render their pixels, including nested and legacy references', async () => {
+    const svg = [
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="120" height="80">',
+      '<defs><linearGradient id="color"><stop stop-color="#cc3333"/></linearGradient>',
+      '<rect id="tile" fill="url(#color)" width="10" height="10"/>',
+      '<g id="row">' + Array.from({ length: 12 }, (_, i) => '<use href="#tile" x="' + (10 * i) + '"/>').join('') + '</g></defs>',
+      Array.from({ length: 8 }, (_, i) => '<use xlink:href="#row" y="' + (10 * i) + '"/>').join(''),
+      '</svg>',
+    ].join('\n');
+    await render('local-refs', '~~~svg\n' + svg + '\n~~~');
+    const block = page.locator('.chat-markdown__code-block').first();
+    await block.getByRole('button', { name: '预览', exact: true, pressed: true }).waitFor();
+    const pixel = await block.locator('img').evaluate(async img => {
+      await img.decode();
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      return Array.from(ctx.getImageData(115, 75, 1, 1).data);
+    });
+    assert.deepEqual(pixel, [204, 51, 51, 255]);
+    await block.getByRole('button', { name: '代码', exact: true }).click();
+    assert.equal((await block.locator('pre').textContent()).trim(), svg);
+    assert.deepEqual(await calls(), []);
+  });
+
+  await t.test('SVG previews reject unsafe, cyclic, missing and excessively nested references with a visible reason', async () => {
+    const fanout = Array.from({ length: 18 }, (_, i) =>
+      '<g id="g' + (i + 1) + '">' + ('<use href="#g' + i + '"/>').repeat(2) + '</g>').join('');
+    const blocked = [
+      '<use href="https://example.test/asset.svg#tile"/>',
+      '<use href="&#104;ttps://example.test/asset.svg#tile"/>',
+      '<use href="file:///C:/asset.svg#tile"/>',
+      '<use href="data:image/svg+xml,abc"/>',
+      '<use href="#missing"/>',
+      '<use xml:base="https://example.test/" href="#g0"/>',
+      '<use href="#g0" xlink:href="https://example.test/asset.svg#tile"/>',
+      '<use href="#g0" onload="throw 1"/>',
+      '<g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g>',
+      '<defs>' + fanout + '</defs><use href="#g18"/>',
+    ];
+    const fences = blocked.map(body => '~~~svg\n<svg xmlns:xlink="http://www.w3.org/1999/xlink"><rect id="g0"/>' + body + '</svg>\n~~~');
+    await render('unsafe-refs', fences.join('\n\n'));
+    const blocks = page.locator('.chat-markdown__code-block');
+    await blocks.last().getByRole('status').waitFor();
+    assert.equal(await blocks.getByRole('status').count(), blocked.length);
+    assert.equal(await blocks.locator('pre').count(), blocked.length);
+    assert.equal(await blocks.locator('img').count(), 0);
     assert.deepEqual(await calls(), []);
   });
 
