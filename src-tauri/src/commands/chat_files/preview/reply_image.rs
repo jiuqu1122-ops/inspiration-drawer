@@ -451,7 +451,7 @@ async fn load_preview(
     if !Path::new(&path).is_absolute() {
         return Err(DENIED.into());
     }
-    let item = reveal::resolve(&path, &work, &work, false)?;
+    let item = reveal::resolve(&path, &work, None)?;
     let data = app.path().app_data_dir().map_err(|_| DENIED)?;
     let private = desktop_harness::conversation_execution_directory(&app, &conversation_id);
     let roots = crate::result_storage::chat_roots(&app)?;
