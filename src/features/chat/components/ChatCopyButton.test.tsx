@@ -50,7 +50,7 @@ async function mount(kind: ComponentProps<typeof ChatCopyButton>['kind'] = 'user
 it('puts the icon next to the user timestamp and omits it for an empty user message', () => {
   const message = { id: 'u', conversationId: 'c', createdAt: 1234, content: text, status: 'completed', role: 'user', attachments: [], toolCalls: [] } as const;
   const render = (content: string) => renderToStaticMarkup(<ChatMessage message={{ ...message, content, attachments: [], toolCalls: [] }} />);
-  expect(render(text)).toMatch(/chat-message__meta.*<time>.*<\/time>.*aria-label="复制消息"/s);
+  expect(render(text)).toMatch(/chat-message__meta.*<time [^>]*>\d{2}:\d{2}<\/time>.*aria-label="复制消息"/s);
   expect(render('  ')).not.toContain('复制消息');
 });
 

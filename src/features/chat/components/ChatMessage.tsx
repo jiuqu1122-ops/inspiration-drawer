@@ -10,13 +10,16 @@ import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } f
 import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
 import { RotateCcw, PanelsTopLeft } from 'lucide-react';
 import { ChatCopyButton } from './ChatCopyButton';
+import { chatClock, chatFullTime, chatSentDate } from './chatMessageTime';
 import { useChatLinkNavigation } from './chatLinkNavigation';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspaceLocation, recordedWorkspaceLocations } from './ChatWorkspaceLocation';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
-import { ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
+import { blenderPreviewReceipts, ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
+import { ChatDeliveryPreviews, deliveryPreviews } from './ChatDeliveryPreviews';
+import { ChatDeliveredFiles } from './ChatDeliveredFiles';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
 import type { ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatMarkdown } from './ChatMarkdown';
@@ -28,14 +31,15 @@ import { historicalDeliveryAnswer, partialDeliveryText } from '../runtime/chatPa
 import { fileCardKey, getGeneratedMediaFromToolCall, getPublishedVideoFiles, parseChatToolResult, type ChatGeneratedFile, type ChatGeneratedMedia, type ChatMessage as ChatMessageType } from '../model/chatTypes';
 
 const LINK_PATTERN = /\[([^\]]+)]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
-const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 const recordingKey = (path: string) => /^[a-z]:[\\/]/i.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path;
 
 function messageDeliveries(message: ChatMessageType, reviewing: boolean) {
   const recordings = new Map<string, ChatGeneratedFile>();
   const media = message.toolCalls.flatMap(call => {
-    if (reviewing && call.toolName.startsWith('rhino_')) return [];
+    // Native present already has file cards. A result mirror must not create
+    // a second media player or a paid regeneration action for a local file.
+    if (call.toolName === 'present' || (reviewing && call.toolName.startsWith('rhino_'))) return [];
     if (call.toolName === 'local_video' && (parseChatToolResult(call.resultJson) as { nativeRhino?: unknown })?.nativeRhino === true) {
       // Never offer paid media regeneration for a local viewport capture.
       const [file] = getPublishedVideoFiles(call);
@@ -55,17 +59,11 @@ function messageDeliveries(message: ChatMessageType, reviewing: boolean) {
 }
 
 function useBlenderPreviews(message: ChatMessageType) {
-  const { conversationId, id: messageId, role, toolCalls, dshTurnId } = message;
-  const receipts = role === 'assistant' ? toolCalls.filter(call => {
-    if ((call.toolName !== 'local_project' && call.toolName !== 'run_command')
-      || call.status !== 'completed' || !call.resultJson?.includes('Saved: ')) return false;
-    const result = parseChatToolResult(call.resultJson) as { exitCode?: number; source?: string; nativeTool?: string } | undefined;
-    return result?.exitCode === 0 && (call.toolName === 'local_project'
-      || (result.source === 'dsh-native' && result.nativeTool === 'run_command'));
-  }) : [];
-  const receiptKey = receipts.map(call => call.id).join('|');
-  const includeNative = receipts.some(call => call.toolName === 'run_command');
-  const turnKey = JSON.stringify([conversationId, messageId, dshTurnId, receiptKey]);
+  const { conversationId, id: messageId, dshTurnId, role, toolCalls } = message;
+  const { receipts, includeNative } = useMemo(() => blenderPreviewReceipts({ id: messageId, role, toolCalls }),
+    [messageId, role, toolCalls]);
+  const receiptKey = receipts.length ? JSON.stringify(receipts) : '';
+  const turnKey = JSON.stringify([conversationId, messageId, dshTurnId]);
   const [previews, setPreviews] = useState<{ turnKey: string; media: BlenderPreview[] }>();
   useEffect(() => {
     if (!receiptKey) return;
@@ -75,7 +73,9 @@ function useBlenderPreviews(message: ChatMessageType) {
       .catch(() => {});
     return () => { current = false; };
   }, [conversationId, messageId, turnKey, receiptKey, includeNative]);
-  return receiptKey && previews?.turnKey === turnKey ? previews.media : [];
+  // Keep the previous verified batch visible while the next one is loading.
+  return receiptKey && previews?.turnKey === turnKey
+    ? previews.media.filter(item => !item.renderCallId || receipts.includes(item.renderCallId)) : [];
 }
 
 function ChatMessageText({ content }: { content: string }) {
@@ -111,6 +111,8 @@ function ChatMessageText({ content }: { content: string }) {
 
 export const ChatMessage = memo(function ChatMessage({
   message: storedMessage,
+  dayHeading,
+  messageDay,
   supplements,
   reconnectLabel,
   userText,
@@ -124,6 +126,8 @@ export const ChatMessage = memo(function ChatMessage({
   onPreviewDocument,
 }: {
   message: ChatMessageType;
+  dayHeading?: string;
+  messageDay?: string;
   supplements?: TraceSupplement[];
   reconnectLabel?: string;
   userText?: string;
@@ -174,21 +178,31 @@ export const ChatMessage = memo(function ChatMessage({
     return { message, interruption, rhinoReview, historicalAnswer };
   }, [storedMessage, userText]);
   const { generated, generatedFiles, recordings } = messageDeliveries(message, !!rhinoReview);
+  const previews = deliveryPreviews(message, generatedFiles, generated);
   const blenderPreviews = useBlenderPreviews(message);
   const htmlArtifacts = getMessageHtmlArtifacts(message);
   const workspace = !recordings.size && !generatedFiles.length && !generated.length && !rhinoReview
     ? recordedWorkspaceLocations(message) : undefined;
   const { model, checks } = splitBlenderPreviews(message, generatedFiles, blenderPreviews);
-  const renderChecks = checks.length > 0 && <ChatBlenderPreviews inspection media={checks} message={message} onPreview={onPreviewMedia} />;
-  const sentTime = message.createdAt > 0 && Number.isFinite(new Date(message.createdAt).getTime()) ? messageTime.format(message.createdAt) : '';
+  const views = [...model, ...checks].filter(view => !view.sha256 || !previews.digests.has(view.sha256));
+  const displayRenders = views.length > 0 && (message.status === 'streaming'
+    || model.some(view => !view.sha256 || !previews.digests.has(view.sha256))
+    || (!generated.length && !recordings.size && !generatedFiles.length));
+  const renderChecks = !displayRenders && views.length > 0 &&
+    <ChatBlenderPreviews inspection media={views} message={message} onPreview={onPreviewMedia} />;
+  const sentDate = chatSentDate(message);
+  const sentTime = sentDate && <time dateTime={sentDate.toISOString()} title={chatFullTime(sentDate)}>
+    {messageDay && `${messageDay} `}{chatClock(sentDate)}
+  </time>;
   const interrupted = message.role === 'assistant' && message.status === 'error';
   const trace = message.role === 'assistant' && <ChatThinkingPanel message={message} reconnectLabel={reconnectLabel}
-    renderChecks={renderChecks} supplements={supplements} />;
+    renderChecks={renderChecks} hasPreview={displayRenders} supplements={supplements} />;
   const panel = interrupted
     ? <RhinoPreviewsInMessageBody.Provider value={!!rhinoReview}>{trace}</RhinoPreviewsInMessageBody.Provider>
     : trace;
   return <>
     {supplements && <div className="chat-turn-dialogue">{panel}</div>}
+    {dayHeading && sentDate && <time className="chat-day-heading" dateTime={sentDate.toISOString()}>{dayHeading}</time>}
     <article className={`chat-message chat-message--${message.role}`}>
       <div className={`chat-message__body ${message.attachments.length > 0 ? 'has-attachments' : ''}`}>
         <ChatAttachmentList attachments={message.attachments} onPreview={onPreviewMedia} compact />
@@ -204,10 +218,10 @@ export const ChatMessage = memo(function ChatMessage({
             ? <ChatMarkdown content={message.content} messageId={message.id} onPreviewHtml={onPreviewHtml}
                 conversationId={message.status === 'completed' ? message.conversationId : undefined}
                 requestId={message.dshTurnId} files={workspace?.files ?? generatedFiles} htmlArtifacts={htmlArtifacts}
-                filePaths={generatedFiles.map(file => file.path)} onPreviewMedia={onPreviewMedia} />
+                filePaths={generatedFiles.map(file => file.path)} previewedImages={previews.paths} onPreviewMedia={onPreviewMedia} />
             : <ChatMessageText content={message.content} />
         )}
-        {model.length > 0 && <ChatBlenderPreviews media={model} message={message} onPreview={onPreviewMedia} />}
+        {displayRenders && <ChatBlenderPreviews media={views} message={message} onPreview={onPreviewMedia} />}
         {onPreviewHtml && htmlArtifacts.filter(artifact => (artifact.id.endsWith(':document') || artifact.id.includes(':draft:'))).map(artifact => (
           <button type="button" key={artifact.id} className="chat-html-artifact-trigger" onClick={() => onPreviewHtml(artifact.id)}><PanelsTopLeft size={14} />{artifact.name}<span>预览</span></button>
         ))}
@@ -224,13 +238,17 @@ export const ChatMessage = memo(function ChatMessage({
             onPreview={onPreviewMedia}
           />
         ))}
-        {Array.from(recordings, ([key, file]) => <ChatGeneratedFileCard key={key} file={file} rhinoRecording />)}
-        {generatedFiles.map(file => {
-          const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
-          return <ChatGeneratedFileCard key={fileCardKey(file)} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}
-            onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
-            onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
-        })}
+        <ChatDeliveryPreviews items={previews.items} conversationId={message.conversationId} messageId={message.id} onPreview={onPreviewMedia} />
+        <ChatDeliveredFiles key={JSON.stringify([message.conversationId, message.id, message.generationStartedAt])} cards={[
+          ...Array.from(recordings, ([key, file]) => <ChatGeneratedFileCard key={key} file={file} rhinoRecording />),
+          ...generatedFiles.map(file => {
+            const artifact = htmlArtifacts.find(item => item.file?.id === file.id);
+            return <ChatGeneratedFileCard key={fileCardKey(file)} file={file} conversationId={message.conversationId} onPreviewMedia={onPreviewMedia}
+              quickSave={generatedFiles.length + recordings.size > 1} hasPlayer={file.mimeType?.startsWith('video/') && previews.mirrored(file, 'video')}
+              onPreview={onPreviewHtml && artifact ? () => onPreviewHtml(artifact.id) : undefined}
+              onPreviewDocument={onPreviewDocument && (source => onPreviewDocument(source, message.conversationId))} />;
+          }),
+        ]} />
         {workspace && <ChatWorkspaceLocation message={message} locations={workspace} />}
         {rhinoReview?.preview && <ChatRhinoStepPreview call={rhinoReview.preview} />}
         {interruption && 'networkRepair' in interruption && interruption.networkRepair ? (
@@ -249,12 +267,12 @@ export const ChatMessage = memo(function ChatMessage({
             {message.content.trim() && <ChatCopyButton text={message.content} kind="assistant" />}
             {onRetry && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
             {interrupted && <ErrorLogExport compact />}
-            {message.status !== 'streaming' && sentTime && <time>{sentTime}</time>}
+            {message.status !== 'streaming' && sentTime}
           </div>
         )}
       </div>
       {message.role === 'user' && (sentTime || message.content.trim()) && <div className="chat-message__meta">
-        {sentTime && <time>{sentTime}</time>}
+        {sentTime}
         {message.content.trim() && <ChatCopyButton text={message.content} kind="user" />}
       </div>}
     </article>

@@ -309,6 +309,10 @@
 .workbench-rail__button:hover { color: var(--foreground); background: var(--surface-hover); }
 .workbench-rail__button[aria-current="page"] { color: var(--drawer-accent); background: var(--drawer-accent-soft); }
 .workbench-rail__button:disabled { opacity: .55; }
+.workbench-rail__button svg[data-low-balance="true"] { color: var(--drawer-danger); }
+.workbench-rail__button[data-update-available="true"] { opacity: 1; }
+.workbench-rail__button[data-update-available="true"] svg circle { fill: #2563eb; stroke: #2563eb; }
+.workbench-rail__button[data-update-available="true"] svg path { stroke: white; stroke-width: 2; }
 .workbench-rail__avatar {
   display: grid;
   place-items: center;
@@ -1482,10 +1486,27 @@
 .workbench-login-dialog__header > svg { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--drawer-muted); stroke-width: 1.65; }
 .workbench-login-dialog__header h2 { margin: 0; font-size: var(--workbench-title); font-weight: var(--workbench-medium); }
 .workbench-login-dialog__header p { margin: 3px 0 0; color: var(--drawer-muted); font-size: var(--workbench-meta); overflow-wrap: anywhere; }
+.workbench-login-dialog__modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  margin-top: 12px;
+  padding: 3px;
+  background: var(--surface-subtle);
+  border-radius: var(--ui-radius-dialog-inner);
+}
+.workbench-login-dialog__modes .workbench-control { justify-content: center; min-width: 0; padding-inline: 3px; }
+.workbench-login-dialog__modes .workbench-control[aria-pressed="true"] {
+  color: var(--foreground);
+  background: var(--surface);
+  border-color: var(--drawer-border-soft);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+}
 .workbench-login-dialog__form, .workbench-login-dialog__authorization { display: grid; gap: 10px; margin-top: 12px; }
 .workbench-login-dialog__form label { display: grid; min-width: 0; gap: 4px; }
 .workbench-login-dialog__form label > span:first-child { padding-inline: 2px; font-weight: var(--workbench-medium); }
-.workbench-login-dialog .workbench-field { height: 34px; border-radius: var(--ui-radius-dialog-inner); background: var(--background); }
+.workbench-login-dialog .workbench-field { height: 34px; gap: 7px; border-radius: var(--ui-radius-dialog-inner); background: var(--background); }
+.workbench-login-dialog .workbench-field > svg { flex: none; width: 14px; height: 14px; stroke-width: 1.65; }
 .workbench-login-dialog__code input { font-variant-numeric: tabular-nums; letter-spacing: .14em; }
 .workbench-login-dialog__recipient { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 10px; padding: 2px 2px 2px 7px; border-radius: var(--ui-radius-dialog-inner); background: var(--surface-hover); }
 .workbench-login-dialog__recipient > svg { flex: none; width: 13px; height: 13px; color: var(--drawer-muted); }

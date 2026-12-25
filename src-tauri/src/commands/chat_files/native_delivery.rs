@@ -54,7 +54,7 @@ pub(super) fn authorized(
     roots: &[PathBuf], office: &Path,
 ) -> Result<Option<PathBuf>,String> {
     let Some(path) = candidate(source,account,conversation,roots,office)? else { return Ok(None); };
-    let connection = crate::db::connection::open_connection(app)?;
+    let connection = super::open_owned_chat(app, conversation, account)?;
     if !receipt(&connection,conversation,&path)? { return Err("没有此会话的原生文件交付回执".into()); }
     Ok(Some(path))
 }

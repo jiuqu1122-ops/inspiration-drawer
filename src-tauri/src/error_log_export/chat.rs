@@ -1,5 +1,5 @@
-//! Read only the supplied local chat database. Chat rows have no wallet owner
-//! column. Never join another profile's database or export message identifiers.
+//! Limit both event sources to the signed-in account before applying the cap.
+//! Never export message identifiers or unassigned legacy conversations.
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -10,11 +10,12 @@ use std::collections::HashMap;
 const EVENTS: &str = r#"
 WITH recent AS (
     SELECT m.created_at AS stamp, m.rowid AS turn, NULL AS call
-    FROM chat_messages m
+    FROM chat_messages m JOIN chat_conversations c ON c.id=m.conversation_id AND c.account_key=?2
     WHERE m.role='assistant' AND m.status='error' AND m.created_at >= ?1
     UNION ALL
     SELECT coalesce(t.completed_at,t.created_at), m.rowid, t.rowid
     FROM chat_tool_calls t JOIN chat_messages m ON m.id=t.message_id
+    JOIN chat_conversations c ON c.id=m.conversation_id AND c.account_key=?2
     WHERE m.role='assistant' AND coalesce(t.completed_at,t.created_at) >= ?1
       AND (t.status='error' OR (
         t.status='completed' AND t.tool_name IN
@@ -39,7 +40,8 @@ WITH recent AS (
 )
 SELECT r.stamp, r.turn, r.call IS NOT NULL, substr(t.tool_name,1,80),
        CASE WHEN r.call IS NULL THEN substr(CAST(m.content AS BLOB),1,8192)
-            ELSE substr(CAST(t.result_json AS BLOB),1,65536) END
+            ELSE substr(CAST(t.result_json AS BLOB),1,65536) END,
+       CASE WHEN t.completed_at >= t.created_at THEN t.completed_at - t.created_at END
 FROM recent r JOIN chat_messages m ON m.rowid=r.turn
 LEFT JOIN chat_tool_calls t ON t.rowid=r.call
 ORDER BY r.stamp DESC,r.turn DESC,r.call DESC
@@ -69,6 +71,9 @@ fn safe_tool(name: &str) -> &'static str {
         "view_image",
         "read_media",
         "generate_image",
+        "edit_image",
+        "generate_image_variants",
+        "batch_image_operation",
         "generate_video",
         "local_video",
         "enhance_video",
@@ -365,13 +370,13 @@ fn tool_event(out: &mut Value, tool: &str, raw: &[u8]) {
     }
 }
 
-pub(super) fn collect(conn: &Connection, since_ms: i64) -> Result<Vec<Value>, String> {
-    read(conn, since_ms).map_err(|_| "无法读取本机聊天错误记录".to_owned())
+pub(super) fn collect(conn: &Connection, since_ms: i64, account: &str) -> Result<Vec<Value>, String> {
+    read(conn, since_ms, account).map_err(|_| "无法读取本机聊天错误记录".to_owned())
 }
 
-fn read(conn: &Connection, since_ms: i64) -> rusqlite::Result<Vec<Value>> {
+fn read(conn: &Connection, since_ms: i64, account: &str) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(EVENTS)?;
-    let mut rows = stmt.query([since_ms])?;
+    let mut rows = stmt.query(rusqlite::params![since_ms, account])?;
     let mut events = Vec::new();
     let mut turns = HashMap::new();
     while let Some(row) = rows.next()? {
@@ -388,6 +393,9 @@ fn read(conn: &Connection, since_ms: i64) -> rusqlite::Result<Vec<Value>> {
             "source": if is_tool { "tool" } else { "chat" }, "turn": turn,
         });
         if is_tool {
+            if let Ok(duration_ms) = row.get::<_, i64>(5) {
+                out["durationMs"] = json!(duration_ms);
+            }
             tool_event(
                 &mut out,
                 safe_tool(row.get_ref(3)?.as_str().unwrap_or_default()),
@@ -407,12 +415,32 @@ mod tests {
 
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE chat_messages(id TEXT PRIMARY KEY, role TEXT,status TEXT,created_at INTEGER,content TEXT);
+        db.execute_batch("CREATE TABLE chat_conversations(id TEXT PRIMARY KEY, account_key TEXT);
+            INSERT INTO chat_conversations VALUES ('room','account-a');
+            CREATE TABLE chat_messages(id TEXT PRIMARY KEY, role TEXT,status TEXT,created_at INTEGER,content TEXT,conversation_id TEXT);
             CREATE TABLE chat_tool_calls(message_id TEXT,tool_name TEXT,status TEXT,created_at INTEGER,completed_at INTEGER,result_json TEXT);
-            INSERT INTO chat_messages VALUES ('private-id','assistant','error',100,'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用 private'),
-                ('user','user','error',120,'private'),('old','assistant','error',99,'private'),
-                ('ok','assistant','completed',101,'private');").unwrap();
+            INSERT INTO chat_messages VALUES ('private-id','assistant','error',100,'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用 private','room'),
+                ('user','user','error',120,'private','room'),('old','assistant','error',99,'private','room'),
+                ('ok','assistant','completed',101,'private','room');").unwrap();
         db
+    }
+
+    #[test]
+    fn filters_conversations_before_limiting_chat_and_tool_errors() {
+        let db = database();
+        db.execute_batch("INSERT INTO chat_conversations VALUES ('other','account-b'),('old-room',NULL);
+            INSERT INTO chat_messages VALUES ('other-msg','assistant','error',120,'secret','other'),
+                ('unassigned','assistant','error',121,'secret','old-room');
+            INSERT INTO chat_tool_calls VALUES ('ok','present','error',110,NULL,NULL),
+                ('unassigned','present','error',122,NULL,NULL);
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<205)
+            INSERT INTO chat_tool_calls SELECT 'other-msg','present','error',200+n,NULL,NULL FROM seq;").unwrap();
+        let events = collect(&db, 100, "account-a").unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["source"], "tool");
+        assert_eq!(events[1]["code"], "MODEL_CONTEXT_NETWORK");
+        assert_eq!(collect(&db, 100, "account-b").unwrap().len(), 200);
+        assert!(collect(&db, 100, "account-c").unwrap().is_empty());
     }
 
     #[test]
@@ -423,12 +451,12 @@ mod tests {
           ('private-id','private-plugin','error',102,NULL,'{"bytes":"private","path":"private"}'),
           ('user','present','error',105,NULL,'{}'),('ok','run_command','cancelled',110,NULL,'{}');
           PRAGMA query_only=ON;"#).unwrap();
-        let events = collect(&db, 100).unwrap();
+        let events = collect(&db, 100, "account-a").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(
             events[0],
             json!({"time":"1970-01-01T00:00:00.103Z","turn":1,"source":"tool",
-            "tool":"run_command","code":"SANDBOX_ACL_FAILED","win32":5,"dispatched":false})
+            "tool":"run_command","code":"SANDBOX_ACL_FAILED","win32":5,"dispatched":false,"durationMs":4})
         );
         assert_eq!(events[1]["tool"], "other");
         assert_eq!(events[2]["code"], "MODEL_CONTEXT_NETWORK");
@@ -437,16 +465,33 @@ mod tests {
     }
 
     #[test]
+    fn reports_known_image_tools_and_only_valid_call_durations() {
+        let db = database();
+        db.execute_batch(r#"INSERT INTO chat_tool_calls VALUES
+          ('ok','edit_image','error',150,1250,'{"error":"超时 private"}'),
+          ('ok','generate_image_variants','error',140,NULL,'{}'),
+          ('ok','batch_image_operation','error',140,130,'{}');"#).unwrap();
+        let events = collect(&db, 101, "account-a").unwrap();
+        assert_eq!(events[0]["tool"], "edit_image");
+        assert_eq!(events[0]["code"], "TIMEOUT");
+        assert_eq!(events[0]["durationMs"], 1100);
+        assert_eq!(events[1]["tool"], "generate_image_variants");
+        assert_eq!(events[2]["tool"], "batch_image_operation");
+        assert!(events[1..].iter().all(|event| event.get("durationMs").is_none()));
+        assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
     fn classifies_rhino_failures_without_exporting_details() {
         let db = database();
         db.execute_batch(r#"INSERT INTO chat_messages VALUES
-            ('spawn','assistant','error',103,'请求未完成：RHINO_OUTCOME_UNKNOWN: Rhino 启动超时或提前退出，private');
+            ('spawn','assistant','error',103,'请求未完成：RHINO_OUTCOME_UNKNOWN: Rhino 启动超时或提前退出，private','room');
             INSERT INTO chat_tool_calls VALUES
             ('ok','rhino_native_run_python','error',104,NULL,'{"kind":"rhino_native_argument_validation","stage":"input_validation","dispatched":false,"error":"Rhino 参数错误 parts.0.layer · 名称仅支持文字、数字、空格、圆括号和简单分隔符\nRhino 参数错误 parts.2.layer · private","inputSchema":{"private":true}}'),
             ('ok','rhino_native_run_python','error',105,NULL,'{"error":"Error: RHINO_NATIVE_OUTCOME_UNCONFIRMED: Rhino 保存文件大小无效"}'),
             ('ok','rhino_native_run_python','error',106,NULL,'{"error":"Error: RHINO_NATIVE_OUTCOME_UNCONFIRMED: private","outcomeUnknown":true}'),
             ('ok','write','error',107,NULL,'{"error":"RHINO_NATIVE_OUTCOME_UNCONFIRMED: private"}');"#).unwrap();
-        let events = collect(&db, 103).unwrap();
+        let events = collect(&db, 103, "account-a").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(events[0]["code"], "TOOL_FAILED");
         assert_eq!(events[1]["code"], "RHINO_NATIVE_OUTCOME_UNCONFIRMED");
@@ -466,7 +511,7 @@ mod tests {
             ('ok','rhino_native_run_python','error',103,NULL,'{"error":"private","script":"private","geometryVerification":{"version":1,"structuralOnly":true,"status":"no_geometry_change","writeFailed":true,"documentWriteWasDispatched":true,"documentChanged":false,"documentId":987654,"unchangedDraftTarget":{"path":"D:/private","account":"private"}}}'),
             ('ok','rhino_native_run_python','error',104,NULL,'{"error":"private","geometryVerification":{"status":"inspection_failed","error":"private","documentChanged":"private","writeFailed":true}}'),
             ('ok','rhino_native_run_python','error',105,NULL,'{"error":"private","scriptExecuted":"private","documentChanged":"private"}');"#).unwrap();
-        let events = collect(&db, 101).unwrap();
+        let events = collect(&db, 101, "account-a").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(events[0]["code"], "RHINO_SCRIPT_GEOMETRY_UNVERIFIED");
         assert!(events[0].get("documentChanged").is_none());
@@ -518,10 +563,10 @@ mod tests {
         ].into_iter().enumerate() {
             let text = format!("请求未完成：RHINO_OUTCOME_UNKNOWN: {detail}。本轮未派发建模，当前对话不会重复启动。private/path");
             db.execute(
-                "INSERT INTO chat_messages VALUES (?1,'assistant','error',?2,?3)",
+                "INSERT INTO chat_messages VALUES (?1,'assistant','error',?2,?3,'room')",
                 rusqlite::params![format!("private-{index}"), 500 + index as i64, text],
             ).unwrap();
-            let events = read(&db, 500 + index as i64).unwrap();
+            let events = read(&db, 500 + index as i64, "account-a").unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["code"], code);
             assert!(!events[0].to_string().contains("private"));
@@ -554,7 +599,7 @@ mod tests {
     fn distinguishes_partial_delivery_from_viewport_and_playback_failures() {
         let db = database();
         db.execute_batch(r#"INSERT INTO chat_messages VALUES
-          ('clip','assistant','error',110,'**部分生成完成** 已保留 1 个可下载文件。未交付：private.mp4。已完成结果保留；没有自动重新发起付费任务。');
+          ('clip','assistant','error',110,'**部分生成完成** 已保留 1 个可下载文件。未交付：private.mp4。已完成结果保留；没有自动重新发起付费任务。','room');
           INSERT INTO chat_tool_calls VALUES
           ('clip','todo_write','error',111,NULL,'{"kind":"awaiting_file_delivery","inputs":["private.mp4"],"dispatched":false}'),
           ('clip','rhino_native_get_viewport_image','error',112,NULL,'{"error":"RHINO_OUTCOME_UNKNOWN: 原操作或保存结果尚未确认。private"}'),
@@ -563,7 +608,7 @@ mod tests {
           ('clip','rhino_native_playback','error',115,NULL,'{"error":"Error: RHINO_PLAYBACK_UNVERIFIED: private"}'),
           ('clip','local_video','error',116,NULL,'{"code":"RHINO_PLAYBACK_ENCODE_FAILED","error":"private"}'),
           ('clip','rhino_native_private','error',117,NULL,'{"error":"RHINO_PLAYBACK_UNVERIFIED: private"}');"#).unwrap();
-        let events = collect(&db, 110).unwrap();
+        let events = collect(&db, 110, "account-a").unwrap();
         assert_eq!(events.len(), 8);
         for (event, (tool, code)) in events.iter().zip([
             ("other", "TOOL_FAILED"),
@@ -687,7 +732,7 @@ mod tests {
           ('ok','read','error',106,NULL,zeroblob(1000000));"#,
         )
         .unwrap();
-        let events = collect(&db, 101).unwrap();
+        let events = collect(&db, 101, "account-a").unwrap();
         assert_eq!(events.len(), 4);
         assert_eq!(events[0]["code"], "TOOL_FAILED");
         assert_eq!(events[1]["code"], "FILE_DELIVERY_FAILED");
@@ -700,7 +745,7 @@ mod tests {
         let db = database();
         db.execute_batch(r#"INSERT INTO chat_tool_calls VALUES
             ('ok','run_command','completed',105,NULL,'{"exitCode":0,"stdout":{"text":"ok"},"stderr":{"text":"Copy-Item: Cannot find path private"}}');"#).unwrap();
-        let events = collect(&db, 101).unwrap();
+        let events = collect(&db, 101, "account-a").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["code"], "PATH_NOT_FOUND");
         assert_eq!(events[0]["exitCode"], 0);
@@ -715,7 +760,7 @@ mod tests {
           INSERT INTO chat_tool_calls SELECT 'ok','present','error',n,NULL,NULL FROM seq;",
         )
         .unwrap();
-        let events = collect(&db, 0).unwrap();
+        let events = collect(&db, 0, "account-a").unwrap();
         assert_eq!(events.len(), 200);
         assert_eq!(events[0]["time"], "1970-01-01T00:00:00.250Z");
     }

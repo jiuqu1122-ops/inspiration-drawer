@@ -1,6 +1,7 @@
 import { readJsonLines } from './features/json-lines.mjs';
 import { resolve } from 'node:path';
 import { dispatchLocalFeature } from './features/dispatch.mjs';
+import { commandWait, currentWait } from './features/command-wait.mjs';
 import { cancelAuthoringJob, commandNames, commandOwner, disposeAuthoringJobs, revokeAuthoringJobs } from './features/authoring-jobs.mjs';
 
 // Separate from capabilities.mjs: no model provider, extensible profile,
@@ -23,6 +24,12 @@ incoming.on('line', line => {
   try { req = JSON.parse(line); } catch { return; }
   if (typeof req?.id !== 'string' || !req.id || req.id.length > 100) return;
   // Private Native control frame, deliberately absent from routes.json and the model catalog.
+  if (req.operation === 'release_office_wait') {
+    const wait = typeof req.targetId === 'string' ? active.get(req.targetId)?.wait : undefined;
+    wait?.release();
+    reply({ id: req.id, result: { released: !!wait } });
+    return;
+  }
   if (req.operation === 'cancel_office_request') {
     const target = typeof req.targetId === 'string' ? active.get(req.targetId) : undefined;
     if (target?.office) target.controller.abort(new Error('Native cancelled this file operation.'));
@@ -59,13 +66,13 @@ incoming.on('line', line => {
   const office = req.operation === 'product_office_execute';
   const owner = office && commandNames.includes(req.name) ? commandOwner(req) : undefined;
   if (owner && revocations.has(owner)) return reply({ id: req.id, error: 'Native command scope is changing.' });
-  const item = { controller, office, owner, rhino: req.operation === 'rhino_native_mcp' };
+  const item = { controller, office, owner, wait: office ? commandWait(req) : undefined, rhino: req.operation === 'rhino_native_mcp' };
   active.set(req.id, item);
   // Explicit Native cancellation still applies. EOF alone must let accepted
   // Rhino operations finish their readback and write evidence before teardown.
   usedRhino ||= item.rhino;
   const signal = item.rhino ? controller.signal : AbortSignal.any([lifetime.signal, controller.signal]);
-  item.done = dispatchLocalFeature(req, directory, signal)
+  item.done = currentWait.run(item.wait, () => dispatchLocalFeature(req, directory, signal))
     .then(value => reply({id:req.id, result:value ?? null}), e => {
       const code = office && req.name === 'run_command'
         && ['SANDBOX_PREPARATION_FAILED', 'SANDBOX_INVALID_TEMP_ROOT'].includes(e?.code) ? `${e.code}: ` : '';

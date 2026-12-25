@@ -6,6 +6,7 @@ import type { ChatGeneratedMedia, ChatMessage as ChatMessageType } from '../mode
 import { chatDisplayRows, isChatSupplement } from '../model/chatTurnOrder';
 import { failedPublicPageAddress } from '../runtime/chatPublicPageSource';
 import { ChatMessage } from './ChatMessage';
+import { chatDateLabels, useChatToday } from './chatMessageTime';
 import type { ChatDocumentSource } from './ChatDocumentPreview';
 
 export function ChatMessageList({
@@ -52,6 +53,7 @@ export function ChatMessageList({
   const stickToBottomRef = useRef(true);
   const lastMessage = messages[messages.length - 1];
   const rows = chatDisplayRows(messages);
+  const dateLabels = chatDateLabels(useChatToday(visible));
   const workflowProgressId = workflowResult
     ? `${workflowResult.workflowNodeId}:${workflowResult.status}:${workflowResult.completedSteps}:${workflowResult.completedAt}`
     : '';
@@ -134,14 +136,17 @@ export function ChatMessageList({
             userConversationId = message.conversationId;
           }
           const failedPage = onOpenBrowser ? failedPublicPageAddress(message) : undefined;
+          const notes = supplements?.map(item => ({
+            id: item.id, time: item.createdAt,
+            element: <ChatMessage message={item} {...dateLabels(item)} onPreviewMedia={onPreviewMedia} />,
+          }));
+          const lastNote = supplements?.[supplements.length - 1];
           return (
             <Fragment key={message.id}>
             <ChatMessage
               message={message}
-              supplements={supplements?.map(item => ({
-                id: item.id, time: item.createdAt,
-                element: <ChatMessage message={item} onPreviewMedia={onPreviewMedia} />,
-              }))}
+              {...dateLabels(message, lastNote?.createdAt)}
+              supplements={notes}
               reconnectLabel={reconnectLabels?.get(message.id)}
               userText={message.role === 'assistant' && userConversationId === message.conversationId ? userText : undefined}
               onRetry={onRetry}

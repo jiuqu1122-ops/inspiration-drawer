@@ -37,6 +37,7 @@ vi.mock('../../designMemory/sources', () => ({
   completeChatDesignSummaryMemory: vi.fn(async () => {}),
 }));
 import { useChatRuntime } from './useChatRuntime';
+import { setChatAccountScope } from '../storage/chatAccountScope';
 import { initialToolNames, priorWork, standaloneGreeting } from './turnToolLoading';
 import { summarizeCompletedVisibleToolCalls } from './chatVisibleToolCompletion';
 
@@ -52,6 +53,26 @@ const textReply = (content: string) => ({ content, toolCalls: [] });
 const lastAssistant = () => [...harness.messages.values()].filter(message => message.role === 'assistant').slice(-1)[0]!;
 const fileCards = () => lastAssistant().toolCalls.flatMap(getGeneratedFilesFromToolCall);
 const setupRuntime = () => useChatRuntime({ model: 'gpt-6.3-astra', approvalMode: 'auto', conversationScope: 'desktop', productProfile: 'chat', executeTool: harness.execute });
+
+it('discards a late new-chat reply and refuses work from the previous account', async () => {
+  setChatAccountScope('a');
+  try {
+    const previous = setupRuntime();
+    let finish!: () => void;
+    harness.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const slow = previous.newConversation('private');
+    setChatAccountScope('b');
+    const next = setupRuntime();
+    const mine = await next.newConversation('mine');
+    finish();
+    await expect(slow).rejects.toThrow('账号已切换');
+    expect(next.getConversationState().activeConversationId).toBe(mine.id);
+    await expect(previous.sendMessage('late')).resolves.toBe(false);
+    expect(harness.requests).toHaveLength(0);
+  } finally {
+    setChatAccountScope(null);
+  }
+});
 
 const probeEnabled = !!(globalThis as { process?: { env: Record<string, string> } }).process?.env.DRAWER_TURN_PROBE;
 const probePath = '../../../../scripts/tests/chatTurnProbe.mjs';
@@ -153,6 +174,50 @@ async function measure() {
 }
 
 describe('turn loading', () => {
+  it('finds a requested older project after reopening a paged conversation without replaying its old body or tools', async () => {
+    const runtime = setupRuntime();
+    const { id: conversationId } = await runtime.newConversation();
+    await runtime.newConversation();
+    const page = { id: 'recent-row', role: 'user', status: 'completed', content: '小结', createdAt: 99, attachments: [], toolCalls: [], conversationId };
+    const old = { ...page, id: 'old-reply', createdAt: 3, role: 'assistant', content: 'old message not for replay', toolCalls: [
+      { id: 'delivered', messageId: 'old-reply', toolName: 'present', argumentsJson: '{}', status: 'completed', createdAt: 4,
+        resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'present', files: [
+          { path: 'D:/snapshots/atrium.blend', name: 'atrium.blend' }, { path: 'D:/snapshots/other.png', name: 'other.png' },
+        ] }) },
+    ] };
+    const previous = harness.invoke.getMockImplementation()!;
+    harness.invoke.mockImplementation(async (command, args) => {
+      if (command === 'chat_list_messages' && args.options.conversationId === conversationId) return args.options.beforeCreatedAt
+        ? { messages: [old], hasMore: false }
+        : { messages: [page], hasMore: true, nextBeforeCreatedAt: 99, nextBeforeId: page.id };
+      return previous(command, args);
+    });
+    await runtime.selectConversation(conversationId);
+    harness.replies.push(textReply('先核对旧版。'), textReply('好的。'));
+    await runtime.sendMessage('修改之前的 atrium.blend');
+    const messages = JSON.stringify(turns()[0].request.messages);
+    expect(messages).toContain('D:/snapshots/atrium.blend');
+    expect(messages).not.toMatch(/other\.png|old message not for replay/);
+    expect(runtime.messagesForConversation(conversationId).find(message => message.id === old.id)).toBeUndefined();
+    await runtime.sendMessage('你好');
+    expect(JSON.stringify(turns()[1].request.messages)).not.toContain('D:/snapshots/atrium.blend');
+  });
+
+  it('supplies related project files to a follow-up as optional history, without running an action on the user’s behalf', async () => {
+    const runtime = setupRuntime();
+    const files = ['room.blend', 'scene.png', 'walkthrough.mp4', 'camera.fbx'].map(path => ({ path }));
+    harness.replies.push({ content: '', toolCalls: [{ id: 'batch', name: 'present', arguments: JSON.stringify({ files }) }] },
+      textReply('已交付。'), textReply('正在确认修改范围。'));
+    await runtime.sendMessage('交付项目文件');
+    expect(fileCards().map(file => file.name)).toEqual(files.map(file => file.path));
+    await runtime.sendMessage('把沙发换掉');
+    const messages = turns()[1].request.messages.filter((item: { content: unknown }) => String(item.content).includes('按回复从近到远分组'));
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe('user');
+    for (const file of files) expect(messages[0].content).toContain('C:/synthetic/' + file.path);
+    expect(nativeActions('present')).toHaveLength(1);
+    expect(nativeActions('run_command')).toHaveLength(0);
+  });
   it.each(['text', 'finish_task'])('recovers an already edited copy after a failed save-as instead of substituting a short rewrite (%s)', async end => {
     const runtime = setupRuntime();
     harness.permission = 'workspace';

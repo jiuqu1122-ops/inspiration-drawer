@@ -524,6 +524,27 @@ fn steering_stays_in_order_across_silent_tools_compaction_and_repeated_questions
 }
 
 #[test]
+fn only_new_accepted_input_wakes_the_owning_turn_waiters() {
+    let book = Turns::default();
+    let _turn = book.begin(SESSION, ROOT).unwrap();
+    let subscribe = || book.scoped(SESSION, ROOT, |live| Ok(live.watch_steering())).unwrap();
+    let mut early = subscribe();
+    assert!(book.steer("wrong", ROOT, "one".into(), "update".into(), None).is_err());
+    assert!(book.steer(SESSION, ROOT, "one".into(), " ".into(), None).is_err());
+    assert!(!early.has_changed().unwrap());
+    book.steer(SESSION, ROOT, "one".into(), "update".into(), None).unwrap();
+    assert!(early.has_changed().unwrap());
+    early.borrow_and_update();
+    assert!(subscribe().has_changed().unwrap());
+    book.scoped(SESSION, ROOT, |live| { live.steering.clear(); Ok(()) }).unwrap();
+    let next = subscribe();
+    book.steer(SESSION, ROOT, "one".into(), "update".into(), None).unwrap();
+    assert!(!next.has_changed().unwrap() && !early.has_changed().unwrap());
+    book.steer(SESSION, ROOT, "two".into(), "follow up".into(), None).unwrap();
+    assert!(next.has_changed().unwrap());
+}
+
+#[test]
 fn steering_reaches_the_next_native_round_as_a_user_message_once() {
     tauri::async_runtime::block_on(async {
         let book = Turns::default();
@@ -2950,18 +2971,26 @@ fn observation_history_fits_combined_wallet_bytes_after_compression_without_touc
     let call = |id: &str| json!({"role":"assistant","content":null,"tool_calls":[
         {"id":id,"type":"function","function":{"name":"inspect","arguments":"{}"}}]});
     let receipt = json!({"role":"tool","tool_call_id":"latest","content":"Preserve this receipt."});
+    let unusual_id = "not a simple identifier [extra text]";
+    let mut parallel = call("latest");
+    parallel["tool_calls"].as_array_mut().unwrap().push(call(unusual_id)["tool_calls"][0].clone());
     request.messages.extend([
         call("old"), json!({"role":"tool","tool_call_id":"old","content":"x".repeat(120_000)}),
-        view(2, 2_050_000), user.clone(), call("latest"), receipt.clone(), view(10, 2_050_000),
+        view(2, 2_050_000), user.clone(), parallel, receipt.clone(),
+        json!({"role":"tool","tool_call_id":unusual_id,"content":"Preserve the other receipt."}), view(10, 2_050_000),
     ]);
     let facts = HashMap::from([("old".to_owned(), tool_outcome_fact(false, &json!("ok")))]);
     let mut trace = context::check_or_compact(
         &mut request.messages, start, &request.tools, 40_000, 4096, &facts,
     ).unwrap();
-    let positions = [trace.continuation_position(2), trace.continuation_position(6)];
-    assert_eq!(positions, [1, 5]);
+    let observations = [
+        ObservationBatch { position: trace.continuation_position(2), sources: vec![(observation_label("old", 0), 2)] },
+        ObservationBatch { position: trace.continuation_position(7), sources: vec![
+            (observation_label("latest", 0), 1), (observation_label(unusual_id, 1), 9)] },
+    ];
+    assert_eq!(observations.each_ref().map(|batch| batch.position), [1, 6]);
     assert!(check_history(&request).is_err());
-    let omitted = fit_observation_history(&mut request, start, &positions).unwrap();
+    let omitted = fit_observation_history(&mut request, start, &observations).unwrap();
     assert_eq!(omitted, 1);
     trace.record_projection(&request.messages, omitted);
     assert_eq!(trace.after_messages_hash, context::hash_messages(&request.messages));
@@ -2971,9 +3000,22 @@ fn observation_history_fits_combined_wallet_bytes_after_compression_without_touc
     assert_eq!(request.messages[start + 2], user);
     assert_eq!(request.messages[start + 4], receipt);
     assert_eq!(request.messages[start + 1]["content"][1]["type"], "text");
+    assert!(request.messages[start + 1]["content"][1]["text"].as_str().unwrap().contains("callId=old, image 1/2"));
     assert_eq!(request.messages[start + 1]["content"][2]["type"], "image_url");
-    assert_eq!(request.messages[start + 5]["content"][10]["type"], "image_url");
-    assert_eq!(fit_observation_history(&mut request, start, &positions).unwrap(), 0);
+    assert_eq!(request.messages[start + 6]["content"][10]["type"], "image_url");
+    assert_eq!(fit_observation_history(&mut request, start, &observations).unwrap(), 0);
+
+    // A later round needs more room. Existing markers still count in their
+    // original call, and numbering restarts for each concurrent tool.
+    request.messages.push(view(2, 3_500_000));
+    assert_eq!(fit_observation_history(&mut request, start, &observations).unwrap(), 3);
+    assert!(request.messages[start + 1]["content"][2]["text"].as_str().unwrap().contains("callId=old, image 2/2"));
+    let parallel = &request.messages[start + 6]["content"];
+    assert!(parallel[1]["text"].as_str().unwrap().contains("callId=latest, image 1/1"));
+    assert!(parallel[2]["text"].as_str().unwrap().contains("tool #2, image 1/9"));
+    assert!(!parallel[2]["text"].as_str().unwrap().contains("extra text"));
+    assert_eq!(parallel[3]["type"], "image_url");
+    assert_eq!(request.messages[start + 2], user);
     check_history(&request).unwrap();
 }
 
@@ -2989,16 +3031,20 @@ fn observation_history_legacy_consolidation_preserves_positions_and_small_images
         request.messages.push(json!({"role":"tool","tool_call_id":id,"content":"ok"}));
         if i == 0 || i == 99 { request.messages.push(image.clone()); }
     }
-    let mut positions = [2, 201];
-    consolidate_tool_history(&mut request.messages, start, &mut positions);
+    let mut observations = [
+        ObservationBatch { position: 2, sources: vec![(observation_label("call0", 0), 1)] },
+        ObservationBatch { position: 201, sources: vec![(observation_label("call99", 0), 1)] },
+    ];
+    consolidate_tool_history(&mut request.messages, start, &mut observations);
     assert_eq!(request.messages.len(), MAX_HISTORY_MESSAGES);
+    let positions = observations.each_ref().map(|batch| batch.position);
     assert_eq!(positions, [2, 197]);
     let before = request.messages.clone();
-    assert_eq!(fit_observation_history(&mut request, start, &positions).unwrap(), 0);
+    assert_eq!(fit_observation_history(&mut request, start, &observations).unwrap(), 0);
     assert_eq!(request.messages, before);
     for position in positions { assert_eq!(request.messages[start + position], image); }
     request.tools = vec![request.tools[0].clone(); MAX_WALLET_TOOLS + 1];
-    assert!(fit_observation_history(&mut request, start, &positions).is_err());
+    assert!(fit_observation_history(&mut request, start, &observations).is_err());
     assert_eq!(request.messages, before);
 }
 

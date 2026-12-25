@@ -144,7 +144,7 @@
         "https://github.com/jiuqu1122-ops/inspiration-drawer/releases/latest/download/latest.json"
       ],
       "windows": {
-        "installMode": "passive"
+        "installMode": "quiet"
       }
     }
   }

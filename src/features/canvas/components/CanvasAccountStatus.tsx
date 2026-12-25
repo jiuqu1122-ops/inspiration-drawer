@@ -35,6 +35,7 @@ function formatMembershipQuotaAmount(quota: CloudMembershipQuota) {
 }
 
 export const getDisplayMembershipQuotas = (account: CloudAccountSummary | null) => {
+  if (account?.enterprise?.selectedMemberId) return [];
   const quotas = account?.membership?.quotas;
   if (!Array.isArray(quotas)) return [];
   return quotas.filter((quota): quota is CloudMembershipQuota => (
@@ -76,7 +77,8 @@ export function CanvasAccountStatus({
   const quotas = useMemo(() => getDisplayMembershipQuotas(cloudAccount), [cloudAccount]);
   const hasQuotas = quotas.length > 0;
   const showDetails = expanded && hasQuotas;
-  const credits = cloudAccount ? formatCreditAmount(cloudAccount.wallet.availableCredits) : '—';
+  const selected = cloudAccount?.enterprise?.memberships.find(m => m.id === cloudAccount.enterprise?.selectedMemberId);
+  const credits = cloudAccount ? formatCreditAmount(selected?.availableCredits ?? cloudAccount.wallet.availableCredits) : '—';
 
   useEffect(() => {
     if (!showDetails) return;
@@ -94,7 +96,7 @@ export function CanvasAccountStatus({
   const stopCanvasInteraction = (event: SyntheticEvent) => event.stopPropagation();
   const balance = (
     <>
-      <span className="canvas-account-status__label">积分</span>
+      <span className="canvas-account-status__label">{selected ? '企业积分' : '积分'}</span>
       <span className="canvas-account-status__credits">{credits}</span>
     </>
   );

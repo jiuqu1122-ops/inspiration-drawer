@@ -1,4 +1,5 @@
 import { deliveredRhinoFiles, liveDeliveryIntent } from './rhinoLiveDelivery';
+import { getChatAccountScope, chatAccountStorageKey } from '../chat/storage/chatAccountScope';
 import { saveResultAs } from '../settings/saveResultAs';
 import { readableRhinoMcpFailure } from './rhinoErrorDiagnostic';
 import { productRequest, requiresSampledRecess } from './rhinoProductTurn';
@@ -79,7 +80,10 @@ function persistedBinding(id: string): Pick<RhinoBinding, 'documentId' | 'canvas
 }
 
 const documentSessionKey = (instanceId: string, documentId: number, canvasId: string) => `${instanceId}:${documentId}:${encodeURIComponent(canvasId)}`;
-const documentConversationKey = (instanceId: string, documentId: number, canvasId: string) => `rhino-beta-document-conversation-v2:${documentSessionKey(instanceId, documentId, canvasId)}`;
+const documentConversationKey = (instanceId: string, documentId: number, canvasId: string) => {
+  const key = `rhino-beta-document-conversation-v2:${documentSessionKey(instanceId, documentId, canvasId)}`;
+  return getChatAccountScope() ? chatAccountStorageKey(key) : key;
+};
 function readDocumentConversationId(instanceId: string, documentId: number, canvasId: string) {
   try { return localStorage.getItem(documentConversationKey(instanceId, documentId, canvasId)) || ''; } catch { return ''; }
 }

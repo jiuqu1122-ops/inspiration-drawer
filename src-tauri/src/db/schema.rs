@@ -272,6 +272,10 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
 }
 
 fn ensure_chat_schema_migrations(conn: &Connection) -> Result<(), String> {
+    add_column_if_missing(conn, "chat_conversations", "account_key", "TEXT")
+        .map_err(|error| error.to_string())?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_chat_account_history ON chat_conversations(account_key, archived, updated_at DESC, id DESC);")
+        .map_err(|error| error.to_string())?;
     add_column_if_missing(conn, "chat_messages", "metadata_json", "TEXT")
 }
 

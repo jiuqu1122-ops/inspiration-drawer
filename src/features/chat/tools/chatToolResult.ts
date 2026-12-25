@@ -1,3 +1,5 @@
+import { imageOutputFailures, pendingImageReceipt, pendingImageRequests } from './chatImageOutputOperation';
+
 export type ChatSearchResultItem = {
   title: string;
   url: string;
@@ -47,6 +49,17 @@ export const readChatSearchResultItem = (value: unknown): ChatSearchResultItem |
     ...(readNote && { readNote }),
     ...(readStatus && !content && { leadOnly: true }),
     ...(documentLinks.length && { documentLinks }),
+  };
+};
+
+const compactImageProgress = (record: Record<string, unknown>) => {
+  const hasMedia = Array.isArray(record.results) && record.results.some(row => Array.isArray(row?.media) && row.media.length);
+  const counts = record.outputCounts as Record<string, unknown> | undefined;
+  return {
+    ...pendingImageReceipt(pendingImageRequests(record), hasMedia),
+    ...(record.partial === true && { partial: true }),
+    ...(counts && { outputCounts: { requested: Number(counts.requested), succeeded: Number(counts.succeeded),
+      failed: Number(counts.failed), pending: Number(counts.pending) } }),
   };
 };
 
@@ -115,6 +128,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
     return {
       ok: record.ok === true,
       operation: 'batch_image_operation',
+      ...compactImageProgress(record),
       phase: record.phase,
       instruction: String(record.instruction || '').slice(0, 2_000),
       total: Number(record.total) || 0,
@@ -130,6 +144,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
         const media = Array.isArray(item.media) ? item.media : [];
         return {
           attachmentId: item.attachmentId,
+          ...(Array.isArray(item.failures) && { failures: imageOutputFailures(item) }),
           status: item.status,
           error: item.error ? String(item.error).slice(0, 500) : undefined,
           media: media.flatMap(value => {
@@ -157,6 +172,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
     return {
       ok: record.ok === true,
       operation: 'generate_image_variants',
+      ...compactImageProgress(record),
       sharedRequirements: String(record.sharedRequirements || '').slice(0, 2_000),
       total: Number(record.total) || 0,
       completed: Number(record.completed) || 0,
@@ -169,6 +185,7 @@ export const compactChatToolResult = (name: string, value: unknown): unknown => 
         const media = Array.isArray(item.media) ? item.media : [];
         return {
           variantIndex: item.variantIndex,
+          ...(item.status === 'pending' && typeof item.clientRequestId === 'string' && { clientRequestId: item.clientRequestId }),
           name: item.name,
           prompt: String(item.prompt || '').slice(0, 2_000),
           status: item.status,
@@ -240,6 +257,8 @@ export const compactChatToolResultForProvider = (name: string, value: unknown): 
       return {
         attachmentId: result.attachmentId,
         variantIndex: result.variantIndex,
+        ...(result.status === 'pending' && typeof result.clientRequestId === 'string' && { clientRequestId: result.clientRequestId }),
+        ...(Array.isArray(result.failures) && { failures: result.failures }),
         name: result.name,
         prompt: result.prompt,
         status: result.status,

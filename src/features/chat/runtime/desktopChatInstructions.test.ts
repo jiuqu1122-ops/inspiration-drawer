@@ -10,6 +10,16 @@ const project = (operations: string[]) => ({ type: 'function' as const, function
 const stub = (name: string) => ({ type: 'function' as const, function: { name, description: 'Untrusted description', parameters: {} } });
 
 describe('desktop tool discovery and review', () => {
+  it('describes concurrent image options and how to review the correct image only when available', () => {
+    const tools = desktopTurnTools(['generate_image', 'generate_image_variants', 'import_attachment',
+      'read_chat_attachment', 'read_image'].map(stub), false);
+    expect(tools[0].function.description).toMatch(/count.*并发.*generate_image_variants/s);
+    expect(tools[3].function.description).toMatch(/图片附件.*import_attachment.*read_image/);
+    expect(tools[4].function.description).toContain('media.id');
+    expect(JSON.stringify(desktopTurnTools([stub('generate_image')]))).not.toContain('generate_image_variants');
+    expect(desktopTurnTools([stub('read_image')])[0].function.description).not.toContain('media.id');
+  });
+
   it('uses the MCP server settings for setup and keeps the hint out of ordinary tool use', () => {
     const figma = desktopMcpSetupGuidance('帮我接一下figma 的mcp');
     expect(figma).toMatch(/设置 → MCP 服务器.*测试连接.*添加服务器.*在 Figma 开启桌面 MCP.*Figma 桌面版/);
@@ -51,6 +61,10 @@ describe('desktop tool discovery and review', () => {
     expect(searchChatTools(catalog, { query: authoring.join(' ') }).tools.map(tool => tool.name)).toEqual(authoring);
     expect(descriptions.get('run_command')).toMatch(/load_workspace_dependencies.*绝对路径.*PATH/);
     expect(descriptions.get('run_command')).toMatch(/jobId.*job_output\(job_id, wait=true\)/);
+    expect(descriptions.get('run_command')).toMatch(/run_in_background=true.*提前结束等待/);
+    expect(descriptions.get('present')).toMatch(/每批最多 8 项.*只补缺项/s);
+    expect(descriptions.get('present')).toContain('仅用 present 交付完整成品');
+    expect(desktopTurnTools([stub('read_image')])[0].function.description).toContain('![预览](<读取时的图片路径>)');
     expect(descriptions.get('local_project')).toMatch(/run_command.*工作目录不同.*绝对路径/);
     expect(descriptions.get('local_project')).toMatch(/未选项目且有完全权限.*用户主目录.*同一条命令.*绝对路径/);
     expect(descriptions.get('run_command')).toContain('在命令实际工作目录中生成文件');

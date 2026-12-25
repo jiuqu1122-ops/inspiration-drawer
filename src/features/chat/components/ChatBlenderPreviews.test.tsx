@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../model/chatTypes';
-import { ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
+import { blenderPreviewReceipts, ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
 import { ChatThinkingPanel } from './ChatThinkingPanel';
 import { readChatInterruption } from './chatInterruption';
 
@@ -20,6 +20,27 @@ const render = (media = latest, fields: Partial<ChatMessage> = {}) => renderToSt
 const commentary = { id: 'public', type: 'progress', status: 'completed', title: '进展', detail: '我会检查**边缘轮廓**。' } as const;
 
 describe('Blender render previews', () => {
+  it.each(['background', 'promoted'])('wakes the native reader only on success, including consumed %s output', kind => {
+    const command = 'blender.exe -b scene.blend';
+    const stdout = "Saved: 'D:/renders/frame.png'";
+    const start = { id: 'launch', toolName: 'run_command', messageId: message.id, createdAt: 1,
+      argumentsJson: JSON.stringify({ command }), status: 'completed' as const,
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'run_command', kind, jobId: 'j',
+        ...(kind === 'promoted' && { output: stdout }) }) };
+    const poll = (pending: boolean, exitCode = 0, id = 'j') => ({ ...start, toolName: 'job_output',
+      argumentsJson: JSON.stringify({ job_id: id }), id: pending ? 'running' : 'done',
+      resultJson: JSON.stringify({ pending, source: 'dsh-native', nativeTool: 'job_output',
+        text: pending && kind === 'background' ? stdout : '', job: { id, status: pending ? 'running' : 'completed', exitCode } }) });
+    const running = [start, poll(true)];
+    expect(blenderPreviewReceipts({ ...message, toolCalls: running }).receipts).toEqual([]);
+    for (const final of [poll(false, 1), poll(false, 0, 'other'), { ...poll(false), messageId: 'other' }]) {
+      expect(blenderPreviewReceipts({ ...message, toolCalls: [...running, final] }).receipts).toEqual([]);
+    }
+    expect(blenderPreviewReceipts({ ...message, toolCalls: [poll(false), ...running, poll(false)] }))
+      .toEqual({ receipts: ['launch'], includeNative: true });
+    expect(blenderPreviewReceipts({ ...message, toolCalls: [{ ...start, argumentsJson: '{"command":"other"}' }, poll(false)] })
+      .receipts).toEqual([]);
+  });
   it('keeps only the latest model batch outside the trace, including projects from older local links', () => {
     const completed = { ...message, status: 'completed' as const };
     const renders = [...latest, ...previous];

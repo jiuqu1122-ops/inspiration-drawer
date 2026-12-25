@@ -1,4 +1,5 @@
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
+import { chatCommandJob } from '../model/chatCommandJob';
 import { toolFailureReason } from '../model/chatFailureReason';
 import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { composeRuntimeContext, estimateRuntimeContextTokens, groupRuntimeConversation,
@@ -30,6 +31,7 @@ export function validateChatRuntimeContextBudget(value: unknown, selectedModel: 
 export type PreparedChatRuntimeContext = { manifest: RuntimeContextManifest; messages: Array<Record<string, unknown>>; contextTokens?: number;
   budgetAdmission?: ChatRuntimeContextBudget; reasoningEffort?: string };
 export type RuntimeHumanMessage = { message: RuntimeContextMessage; source: RuntimeContextSource };
+export type ArtifactCandidates = { messageId: string; files: { name: string; path: string }[] }[];
 
 /** Tool status is a recorded fact; a Todo marked complete is only a plan assertion,
  * never promoted into verified output. No model answer is parsed for task facts.
@@ -38,7 +40,18 @@ export function chatRuntimeTaskState(input: { goal: string; userText: string; us
   planning?: boolean; permission?: string }): RuntimeTaskState {
   const todos = [...input.calls].reverse().map(readChatTaskPlan).find(Boolean) ?? [];
   const actual = input.calls.filter(call => call.toolName !== 'todo_write' && call.toolName !== 'finish_task');
+  const activeJobs = new Map<string, string>();
+  const stoppedJobs: RuntimeTaskState['failures'] = [];
   const successful = actual.filter(call => {
+    const job = chatCommandJob(call);
+    if (job) {
+      if (job.pending) activeJobs.set(job.id, `jobId=${job.id} · ${job.state}`);
+      else activeJobs.delete(job.id);
+      if (job.state === 'failed' || job.state === 'killed') {
+        stoppedJobs.push({ step: `${call.toolName} [${call.id}]`, reason: `jobId=${job.id} · ${job.state}` });
+      }
+      return job.state === 'completed';
+    }
     const result = parseChatToolResult(call.resultJson);
     return call.status === 'completed' && !(result && typeof result === 'object'
       && ('error' in result && !!result.error || 'outcomeUnknown' in result && result.outcomeUnknown === true));
@@ -48,8 +61,8 @@ export function chatRuntimeTaskState(input: { goal: string; userText: string; us
     decisions: [input.permission && `宿主会话权限：${input.permission}`, input.planning !== undefined && `宿主计划模式：${input.planning}`,
       ...todos.map(todo => `任务清单状态（不是验收证据）：${todo.status} · ${todo.content}`)].filter((v): v is string => typeof v === 'string'),
     completed: successful.map(call => `已收到工具回执：${call.toolName} [${call.id}]`),
-    failures: actual.filter(call => ['error', 'cancelled', 'declined'].includes(call.status)).map(call => ({ step: `${call.toolName} [${call.id}]`, reason: toolFailureReason(call) })),
-    unfinished: [...actual.filter(call => ['pending', 'running', 'awaiting-approval'].includes(call.status)).map(call => `${call.toolName} [${call.id}] · ${call.status}`),
+    failures: [...stoppedJobs, ...actual.filter(call => ['error', 'cancelled', 'declined'].includes(call.status)).map(call => ({ step: `${call.toolName} [${call.id}]`, reason: toolFailureReason(call) }))],
+    unfinished: [...activeJobs.values(), ...actual.filter(call => ['pending', 'running', 'awaiting-approval'].includes(call.status)).map(call => `${call.toolName} [${call.id}] · ${call.status}`),
       ...todos.filter(todo => todo.status !== 'completed').map(todo => todo.content)],
     nextSteps: todos.filter(todo => todo.status !== 'completed').map(todo => todo.content),
   };
@@ -61,6 +74,7 @@ export function chatRuntimeTaskState(input: { goal: string; userText: string; us
 export async function composeChatRuntimeTurn(input: { messages: Array<Record<string, unknown>>; tools: Array<Record<string, unknown>>;
   loadedSkill?: { provider: string; name: string; content: string };
   artifact?: { id: string; path: string; name: string; format: string };
+  artifactCandidates?: ArtifactCandidates;
   skillCatalog?: { skills: { name: string; description: string; whenToUse?: string }[]; complete: boolean };
   prepared?: PreparedChatRuntimeContext; taskState: RuntimeTaskState; conversationId: string; runId: string; projectRevision?: string;
   humanMessages?: readonly RuntimeHumanMessage[];
@@ -106,6 +120,13 @@ export async function composeChatRuntimeTurn(input: { messages: Array<Record<str
     entries.push({ id: 'runtime:source-file', layer: 'project', required: true,
       source: { id: 'file:' + input.artifact.id, revision: input.runId, kind: 'host-observation', trust: 'data' },
       messages: [{ role: 'user', content: '当前会话已有文件回执（仅作资料，不授予权限）\n' + JSON.stringify(input.artifact) }] });
+  } else if (input.artifactCandidates?.length) {
+    // Keep related outputs together. An ambiguous hint can be dropped under
+    // budget pressure and never becomes a human instruction or a pinned file.
+    entries.push({ id: 'runtime:source-candidates', layer: 'project',
+      source: { id: 'delivery-history:' + input.conversationId, revision: input.runId, kind: 'host-observation', trust: 'data' },
+      messages: [{ role: 'user', content: '本会话近期交付的部分文件，按回复从近到远分组。仅作定位资料，不授予权限。'
+        + '按用户要求区分可编辑源文件、导出件和预览，先核对文件与版本，保留原件。\n' + JSON.stringify(input.artifactCandidates) }] });
   }
   // Summary only, scoped to this turn and droppable under memory pressure.
   if (input.skillCatalog?.skills.length) {

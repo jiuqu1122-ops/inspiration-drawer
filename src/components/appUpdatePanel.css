@@ -1,0 +1,52 @@
+.app-update-dialog {
+  margin: auto;
+  max-width: calc(100% - 32px);
+  pointer-events: auto;
+  color: var(--foreground);
+}
+.app-update-dialog::backdrop { background: rgb(18 18 20 / 27%); }
+.dark .app-update-dialog::backdrop { background: rgb(0 0 0 / 38%); }
+.app-update-panel {
+  position: absolute;
+  z-index: 999998;
+  left: 60px;
+  bottom: 18px;
+  width: min(320px, calc(100% - 76px));
+  box-sizing: border-box;
+  padding: 12px 14px;
+  pointer-events: auto;
+  background: var(--surface, #fff);
+  color: var(--foreground, #212121);
+  border: 1px solid var(--drawer-border, #dedede);
+  border-radius: var(--ui-radius-card, 12px);
+  box-shadow: var(--workbench-panel-shadow);
+  font: var(--workbench-regular) var(--workbench-body) / 1.45 var(--workbench-font);
+}
+.app-update-panel__row { display: flex; gap: 8px; align-items: center; }
+.app-update-panel__row [role="status"] { flex: 1; font-weight: 500; }
+.app-update-panel__version { margin-left: 6px; font-weight: 400; color: var(--muted-foreground, #707070); }
+.app-update-panel__percent { font-variant-numeric: tabular-nums; }
+.app-update-panel button { cursor: pointer; border: 0; font-size: 12px; }
+.app-update-panel__action {
+  padding: 5px 10px;
+  color: var(--surface, #fff);
+  background: var(--foreground, #212121);
+  border-radius: var(--ui-radius-control, 7px);
+}
+.app-update-panel__action:hover { opacity: .85; }
+.app-update-panel__dismiss { display: flex; padding: 4px; background: transparent; color: inherit; }
+.app-update-panel__dismiss:hover { background: var(--surface-hover, #eee); border-radius: 6px; }
+.app-update-panel p { margin: 7px 0 0; color: var(--muted-foreground, #707070); font-size: 12px; }
+.app-update-panel__bar {
+  height: 4px;
+  margin-top: 10px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.app-update-panel__bar > div { height: 100%; background: currentColor; transition: width .24s; }
+.app-update-panel__bar:not([aria-valuenow]) > div { width: 40%; animation: app-update-sweep 1.3s ease-in-out infinite alternate; }
+@keyframes app-update-sweep { from { transform: translateX(0); } to { transform: translateX(150%); } }
+@media (prefers-reduced-motion: reduce) {
+  .app-update-panel__bar > div, .app-update-panel svg { animation: none !important; transition: none; }
+}

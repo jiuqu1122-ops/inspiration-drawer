@@ -6,6 +6,7 @@ import { formatCreditAmount } from '../../cloudCreditUsage';
 import { formatCompactChineseTokens, getDisplayMembershipQuotas } from '../../canvas/components/CanvasAccountStatus';
 
 import { ThemeView } from './WorkbenchThemeViews';
+import { enterpriseValidity, useEnterpriseClock } from './enterpriseValidity';
 
 type AccountAction = {
   label: string;
@@ -132,16 +133,30 @@ export function WorkbenchAccountMenu({ name, initial, membership, actions, onOpe
   </WorkbenchRailPopover>;
 }
 
-export function WorkbenchQuotaMenu({ account, onUsage, onOpen }: {
+export function WorkbenchQuotaMenu({ account, onUsage, onOpen, onEnterprise }: {
+  onEnterprise?: () => void;
   account: CloudAccountSummary | null;
   onUsage: () => void;
   onOpen: () => void;
 }) {
-  const balance = account ? formatCreditAmount(account.wallet.availableCredits) : '—';
+  const enterprise = account?.enterprise;
+  const selected = enterprise?.memberships.find(m => m.id === enterprise.selectedMemberId);
+  const company = selected ?? enterprise?.owner;
+  const term = enterpriseValidity(company, useEnterpriseClock([company]));
+  const available = selected?.availableCredits ?? account?.wallet.availableCredits;
+  const credits = available?.trim() ? Number(available) : NaN;
+  const lowBalance = Number.isFinite(credits) && credits < 100;
+  const rounded = Number.isFinite(credits) ? formatCreditAmount(available) : '—';
+  const balance = lowBalance && rounded === '100.00' ? available : rounded;
   const quotas = getDisplayMembershipQuotas(account);
-  return <WorkbenchRailPopover label="额度" title={'剩余积分 ' + balance} onOpen={onOpen} trigger={<Wallet aria-hidden="true" />}>
+  return <WorkbenchRailPopover label={lowBalance ? '额度，剩余积分不足 100' : '额度'}
+    title={'剩余积分 ' + balance} onOpen={onOpen}
+    trigger={<Wallet aria-hidden="true" data-low-balance={lowBalance || undefined} />}>
     {close => <>
-      <header className="workbench-quota-menu__source">{account?.membership?.plan?.name || '账户额度'}</header>
+      <header className="workbench-quota-menu__source">{selected ? selected.name + ' · 企业额度'
+        : enterprise ? '个人额度' : account?.membership?.plan?.name || '账户额度'}
+        {term.label && <div>企业账号{term.label}</div>}
+      </header>
       <dl className="workbench-quota-menu__rows">
         <div><dt>剩余积分</dt><dd>{balance}</dd></div>
         {quotas.map(quota => <div key={quota.canonicalModelId + quota.type + quota.period}>
@@ -150,8 +165,11 @@ export function WorkbenchQuotaMenu({ account, onUsage, onOpen }: {
         </div>)}
       </dl>
       <div className="workbench-account-menu__action" data-divider="true">
+        {enterprise && onEnterprise && <button type="button" onClick={() => { close(); onEnterprise(); }}>
+          <Wallet aria-hidden /><span>{enterprise.owner ? '企业管理' : enterprise.memberships.some(m => !m.joined) ? '查看企业邀请' : '切换额度与查看明细'}</span>
+        </button>}
         <button type="button" disabled={!account} onClick={() => { close(); onUsage(); }}>
-          <ChartNoAxesColumnIncreasing aria-hidden="true" /><span>管理用量</span>
+          <ChartNoAxesColumnIncreasing aria-hidden="true" /><span>{enterprise ? '个人用量' : '管理用量'}</span>
         </button>
       </div>
     </>}

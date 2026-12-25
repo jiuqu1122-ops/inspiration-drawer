@@ -1,4 +1,6 @@
 import { getGeneratedMediaFromToolCall, parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
+import { isChatImageCreationTool } from '../tools/canvasImageApproval';
+import { pendingImageNote, pendingImageRequests } from '../tools/chatImageOutputOperation';
 import { isDshOfficeTool } from '../tools/dshWorkspaceTools';
 import { isLocalFileWriter } from './chatDeliveryLedger';
 import { failedIntermediateStep, isRecoverableRead } from './chatToolRecovery';
@@ -8,6 +10,12 @@ type Fields = Record<string, unknown>;
 const fields = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown) => typeof value === 'string' ? value : '';
 const stream = (value: unknown) => text(fields(value) ? value.text : value).slice(-4096);
+
+// Older bridges threw a plain Error without the structured request list.
+// Do not infer a job ID or a successful submission from an arbitrary message.
+export const isPendingImageError = (error: unknown) =>
+  /^(?:Error:\s*)?(?:(?:IMAGE_TASK_RECOVERY_REQUIRED|AMBIGUOUS_SUBMIT|IMAGE_RESULT_PERSISTENCE_FAILED)\b|原任务结果待确认(?:[。.]|$))/iu
+    .test((error instanceof Error ? error.message : text(error)).trim());
 
 // Only fixed strings leave this module. Diagnostics can select a hint or narrow
 // recovery, never prove that a command stopped or that a write had no effect.
@@ -78,6 +86,10 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
   const args = parseChatToolResult(call.argumentsJson), result = parseChatToolResult(call.resultJson);
   if (name === 'present' && !rejectedFileInput(name, result)) return;
   if (!fields(args) || !fields(result)) return stop(doNotReplay);
+  if (isChatImageCreationTool(name) && (pendingImageRequests(result).length
+    || [result.code, result.error].some(isPendingImageError))) {
+    return { kind: 'inspect_read', instruction: pendingImageNote };
+  }
   const error = [result.code, result.error, result.reason, result.outcome].map(text).join(' ');
   const sandbox = fields(result.sandbox) ? result.sandbox : {};
   if (result.outcomeUnknown || result.outcome === 'unknown' || result.pending || result.resultOmitted

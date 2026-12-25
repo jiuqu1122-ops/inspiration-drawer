@@ -172,7 +172,7 @@ test('installer waits for its own app and releases only the locked bundled runti
   await unlink(join(app, 'h'));
   await rename(join(app, 'original'), join(app, 'h'));
   assert.equal(unrelated.proc.exitCode, null);
-  for (const args of [[], ['/P', '/R', '/UPDATE', '/ARGS'], ['/S', '/UPDATE']]) {
+  for (const args of [[], ['/P', '/R', '/UPDATE', '/ARGS'], ['/S', '/R', '/UPDATE', '/ARGS'], ['/S', '/UPDATE']]) {
     await rm(retired, { force: true });
     await copyFile(process.execPath, node);
     const old = await start(node, `

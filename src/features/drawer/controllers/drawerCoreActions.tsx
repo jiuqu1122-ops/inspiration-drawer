@@ -18,7 +18,8 @@ import { buildScheduleItemsFromText,formatScheduleDateLabel,getScheduleTextConte
 import { buildCanvasAiOutputLocalCachePatch,recoverCanvasAiNodeWithUsableResults,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
 import { type CanvasAiGeneratedOutput,type CanvasAiProvider,type CanvasImageItem } from '../../canvasModel';
 import { FLOATING_NOTE_LABELS,FLOATING_NOTE_SOURCE_BRIDGE_KEY,FOLDERS_CACHE_STORAGE_KEY,MAX_FLOATING_NOTE_COUNT,TEXT_FLOATING_NOTE_SIZES,floatingNoteStorageKey,getFolderTagIds,readFloatingNoteSnapshot,readOpenFloatingNoteLabels,rememberOpenFloatingNoteLabel } from '../../floatingNotes';
-import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain } from '../../generatedImageCache';
+import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
+import type { PatchGeneratedAsset } from '../../../hooks/useDrawerAssetCache';
 import { getStableAiImageResultSource,getStableAiVideoResultSource } from '../../aiImageResultRecovery';
 
 export type SystemNotificationOptions = { silent?: boolean; canvasId?: string };
@@ -60,8 +61,10 @@ type drawerCoreActionContext = {
   isCanvasInteractingRef: React.RefObject<boolean>;
   isCanvasZoomingRef: React.RefObject<boolean>;
   canvasPanRef: React.RefObject<{ pointerId: number; button: number; startClientX: number; startClientY: number; startScrollLeft: number; startScrollTop: number; } | null>;
-  addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: { canvasId?: string; onOutputCachePatch?: (outputId: string, matchSources: string[], patch: Partial<CanvasAiGeneratedOutput>) => void; canvasOutputClientRequestId?: string; }) => void;
-  ensureCanvasAiGeneratedFolder: (canvasId?: string | null) => string;
+  addGeneratedImagesToDrawer: (generatedItems: BufferItem[], options?: GeneratedImageDrawerOptions) => void;
+  ensureCanvasAiGeneratedFolder: (canvasId?: string | null, origin?: 'canvas' | 'chat') => string;
+  prependAssetsAndPersist?: (items: BufferItem[]) => Promise<void>;
+  patchGeneratedAsset?: PatchGeneratedAsset;
   activeCanvasIdRef: React.RefObject<string>;
   generatedImageCachePendingIdsRef: React.RefObject<Set<string>>;
   updateDrawerItemsDeferred: (updater: (previous: BufferItem[]) => BufferItem[]) => void;
@@ -436,7 +439,7 @@ export const renderCalendarEventImpl = (ctx: Pick<drawerCoreActionContext, 'dele
 
 };
 
-export const ensureCanvasAiGeneratedFolderImpl = (ctx: Pick<drawerCoreActionContext, 'canvasesRef' | 'foldersRef' | 'persistFoldersSnapshot' | 'setFolders'>, canvasId?: string | null) => {
+export const ensureCanvasAiGeneratedFolderImpl = (ctx: Pick<drawerCoreActionContext, 'canvasesRef' | 'foldersRef' | 'persistFoldersSnapshot' | 'setFolders'>, canvasId?: string | null, origin?: 'canvas' | 'chat') => {
   const { canvasesRef, foldersRef, persistFoldersSnapshot, setFolders } = ctx;
     const normalizedCanvasId = canvasId?.trim() || DEFAULT_CANVAS_ID;
     const canvasName = canvasesRef.current.find(canvas => canvas.id === normalizedCanvasId)?.name;
@@ -444,6 +447,7 @@ export const ensureCanvasAiGeneratedFolderImpl = (ctx: Pick<drawerCoreActionCont
       foldersRef.current,
       normalizedCanvasId,
       canvasName,
+      origin,
     );
     if (current.folders === foldersRef.current) return current.folderId;
 
@@ -453,6 +457,7 @@ export const ensureCanvasAiGeneratedFolderImpl = (ctx: Pick<drawerCoreActionCont
         prev,
         normalizedCanvasId,
         canvasName,
+        origin,
       );
       if (ensured.folders === prev) return prev;
       foldersRef.current = ensured.folders;
@@ -483,17 +488,10 @@ export const ensureAiGeneratedVideoFolderImpl = (ctx: Pick<drawerCoreActionConte
 
 };
 
-export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext, 'GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS' | 'activeCanvasIdRef' | 'addGeneratedImagesToDrawer' | 'canvasPanRef' | 'enqueueCanvasAiOutputThumbnailJob' | 'ensureCanvasAiGeneratedFolder' | 'generatedImageCachePendingIdsRef' | 'generatedImageCachePromisesRef' | 'isCanvasInteractingRef' | 'isCanvasZoomingRef' | 'setActiveFolderId' | 'setActiveTab' | 'updateCanvasItemsImmediate' | 'updateDrawerItemsDeferred' | 'webImageCacheDirRef'>, generatedItems: BufferItem[], options?: {
-      canvasId?: string;
-      onOutputCachePatch?: (
-        outputId: string,
-        matchSources: string[],
-        patch: Partial<CanvasAiGeneratedOutput>
-      ) => void;
-      canvasOutputClientRequestId?: string;
-    }) => {
+export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext, 'GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS' | 'activeCanvasIdRef' | 'addGeneratedImagesToDrawer' | 'canvasPanRef' | 'enqueueCanvasAiOutputThumbnailJob' | 'ensureCanvasAiGeneratedFolder' | 'generatedImageCachePendingIdsRef' | 'generatedImageCachePromisesRef' | 'isCanvasInteractingRef' | 'isCanvasZoomingRef' | 'setActiveFolderId' | 'setActiveTab' | 'updateCanvasItemsImmediate' | 'updateDrawerItemsDeferred' | 'webImageCacheDirRef' | 'prependAssetsAndPersist' | 'patchGeneratedAsset'>, generatedItems: BufferItem[], options?: GeneratedImageDrawerOptions) => {
   const { GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS, activeCanvasIdRef, addGeneratedImagesToDrawer, canvasPanRef, enqueueCanvasAiOutputThumbnailJob, ensureCanvasAiGeneratedFolder, generatedImageCachePendingIdsRef, generatedImageCachePromisesRef, isCanvasInteractingRef, isCanvasZoomingRef, setActiveFolderId, setActiveTab, updateCanvasItemsImmediate, updateDrawerItemsDeferred, webImageCacheDirRef } = ctx;
-    if (isCanvasInteractingRef.current || isCanvasZoomingRef.current || canvasPanRef.current) {
+    const fromChat = options?.origin === 'chat';
+    if (!fromChat && (isCanvasInteractingRef.current || isCanvasZoomingRef.current || canvasPanRef.current)) {
       window.setTimeout(() => addGeneratedImagesToDrawer(generatedItems, options), 180);
       return;
     }
@@ -502,6 +500,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
 
     const folderId = ensureCanvasAiGeneratedFolder(
       options?.canvasId || activeCanvasIdRef.current || DEFAULT_CANVAS_ID,
+      options?.origin,
     );
     const now = Date.now();
     const savedItems = cleanItems.map((item, index) => {
@@ -520,10 +519,14 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
         generatedImageCachePendingIdsRef.current.add(item.id);
       }
     });
-    updateDrawerItemsDeferred(prev => [
-      ...savedItems.filter(item => !prev.some(existing => existing.id === item.id)),
-      ...prev,
-    ]);
+    if (fromChat && ctx.prependAssetsAndPersist) {
+      void ctx.prependAssetsAndPersist(savedItems).catch(error => console.warn('对话生图入库失败:', error));
+    } else {
+      updateDrawerItemsDeferred(prev => [
+        ...savedItems.filter(item => !prev.some(existing => existing.id === item.id)),
+        ...prev,
+      ]);
+    }
     const latestCacheDir = (
       webImageCacheDirRef.current ||
       localStorage.getItem('drawer_web_image_cache_dir') ||
@@ -535,6 +538,11 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
         || getStableAiVideoResultSource(getGeneratedImageCacheSource(item))
         || getGeneratedImageCacheSource(item);
       if (!source) return;
+      const saveChatThumbnail = (path: string | undefined, thumbnail: string | undefined) => {
+        if (fromChat && path && thumbnail) {
+          ctx.patchGeneratedAsset?.(item.id, current => current.path === path, { thumbnail });
+        }
+      };
       const matchesCachedSource = (current: BufferItem) => {
         const raw = getGeneratedImageCacheSource(current);
         const currentSource = getStableAiImageResultSource(raw) || getStableAiVideoResultSource(raw) || raw;
@@ -551,6 +559,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
           drawerItemId: item.id,
           source: localPreviewSource,
           path: item.path,
+          onSettled: patch => saveChatThumbnail(item.path, patch.thumbnail),
         });
         return;
       }
@@ -606,7 +615,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
         throw lastError;
       };
 
-      const cachePromise = cacheGeneratedImage();
+      const cachePromise = options?.cachePath ?? cacheGeneratedImage();
       generatedImageCachePromisesRef.current.set(source, cachePromise);
       cachePromise
         .then((cachedPath) => {
@@ -628,9 +637,14 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
             sourceUrl: sourceIsDataImage ? undefined : source,
             originalUrl,
           } as BufferItem;
-          updateDrawerItemsDeferred(prev => prev.map(existing => matchesCachedSource(existing)
-            ? { ...existing, url: cachedItem.url, path: cachedItem.path, sourceUrl: cachedItem.sourceUrl, originalUrl: cachedItem.originalUrl }
-            : existing));
+          const fields = { url: cachedItem.url, path: cachedItem.path, sourceUrl: cachedItem.sourceUrl, originalUrl: cachedItem.originalUrl };
+          if (fromChat && ctx.patchGeneratedAsset) {
+            ctx.patchGeneratedAsset(item.id, matchesCachedSource, fields);
+          } else {
+            updateDrawerItemsDeferred(prev => prev.map(existing => matchesCachedSource(existing)
+              ? { ...existing, ...fields }
+              : existing));
+          }
           if (!options?.onOutputCachePatch) {
             updateCanvasItemsImmediate(prev => prev.map(canvasItem => (
               matchesCachedSource(canvasItem.item)
@@ -649,6 +663,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
             source: cachedUrl,
             path: cachedPath,
             onSettled: (patch) => {
+              saveChatThumbnail(cachedPath, patch.thumbnail);
               options?.onOutputCachePatch?.(item.id, matchSources, patch);
             },
           });
@@ -677,7 +692,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
         });
     });
 
-    if (savedIds.size > 0) {
+    if (!fromChat && savedIds.size > 0) {
       startTransition(() => {
         setActiveFolderId(folderId);
         setActiveTab('image');

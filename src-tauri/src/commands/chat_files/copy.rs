@@ -70,8 +70,7 @@ fn owned_source(path: &Path, roots: &[PathBuf], office: &Path, session: &str) ->
     }
 }
 
-fn historical_receipt(app: &tauri::AppHandle, session: &str, path: &Path) -> Result<bool, String> {
-    let connection = crate::db::connection::open_connection(app)?;
+fn historical_receipt(connection: &rusqlite::Connection, session: &str, path: &Path) -> Result<bool, String> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_messages m JOIN chat_tool_calls t ON t.message_id=m.id
            JOIN json_each(CASE WHEN json_valid(t.result_json) THEN t.result_json ELSE '{}' END, '$.files') f
@@ -174,11 +173,14 @@ pub async fn chat_copy_generated_file(
     if !window.fs_scope().is_allowed(&destination_path) {
         return Err("请通过另存为对话框选择保存位置。".into());
     }
-    // Legacy result files can still be saved offline. New native scopes require
-    // a currently authenticated account and its exact completed receipt.
+    // Offline copies still require a matching cached owner. Native receipts
+    // additionally require a currently authenticated account.
+    let admitted_account = crate::commands::license::cached_cloud_account_key()
+        .ok_or("请登录文件所属账号后另存。")?;
     let account = crate::agent::desktop_harness::automation_account_key(&app_handle).await.ok();
-    let admitted_account = account.clone();
+    let owner = admitted_account.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let conn = super::open_owned_chat(&app_handle, &conversation_id, &owner)?;
         let roots = crate::result_storage::chat_roots(&app_handle)?;
         let office = crate::get_user_data_dir(&app_handle).join("harness/local-features/office");
         let native = account.as_ref().map(|account|super::native_delivery::authorized(
@@ -189,15 +191,15 @@ pub async fn chat_copy_generated_file(
             &conversation_id,
             &source_path,
             &destination_path,
-            || historical_receipt(&app_handle, &conversation_id, &source_path),
+            || historical_receipt(&conn, &conversation_id, &source_path),
             native.as_deref(),
-            || account.as_deref().is_none_or(crate::commands::license::cached_cloud_account_key_matches),
+            || crate::commands::license::cached_cloud_account_key_matches(&owner),
         )?;
         Ok(destination_path)
     })
     .await
     .map_err(|e| e.to_string())?;
-    if admitted_account.as_deref().is_some_and(|account|!crate::commands::license::cached_cloud_account_key_matches(account)) {
+    if !crate::commands::license::cached_cloud_account_key_matches(&admitted_account) {
         return Err("钱包账户已切换，请在原账户核对另存结果".into());
     }
     result

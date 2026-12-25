@@ -23,9 +23,9 @@ const getItem = vi.fn((key: string) => key === 'drawer_ai_key' ? '旧密钥' : n
 beforeEach(() => vi.stubGlobal('localStorage', { getItem }));
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
-function renderSettings(category: string, code = '') {
+function renderSettings(category: string, code = '', identity: DrawerHeaderAndSettingsScope['cloudAccount'] = account) {
   const scope: DrawerHeaderAndSettingsScope = {
-    ...oldSettings, cloudAccount: account, licenseStatus: { valid: true, needs_email_registration: false },
+    ...oldSettings, cloudAccount: identity, licenseStatus: { valid: true, needs_email_registration: false },
     activeSettingCategory: category, showSettings: true, creditRedemptionCode: code,
     drawerAiAnalysisSummary: { total: 0 }, displayItems: [], items: [], TABS: [],
     setCanvasSearchCandidateLimit: vi.fn(), setActiveSettingCategory: vi.fn(),
@@ -51,6 +51,14 @@ describe('wallet-only desktop controls', () => {
         expect(html).toContain(label);
       }
     }
+  });
+
+  it('shows a member name, login and personal balance for an enterprise account without an email', () => {
+    const member = { ...account, email: null, displayName: '设计师', enterprise: { username: 'studio.alice' } };
+    const html = renderSettings('license', '', member);
+    for (const label of ['设计师', 'studio.alice', '企业子账号', '个人可用积分', '123', '退出登录']) expect(html).toContain(label);
+    expect(html).not.toContain(account.email);
+    expect(renderSettings('license', '', { ...member, displayName: null })).toContain('<h4>studio.alice</h4>');
   });
 
   it('accepts normal wallet vouchers and disables the retired short code', () => {
@@ -79,8 +87,11 @@ describe('wallet-only desktop controls', () => {
       checking={false} sending={false} verifying={false} codeSent={false} email="" code=""
       displayName="" inviteCode="" error="" onEmail={vi.fn()} onCode={vi.fn()} onDisplayName={vi.fn()}
       onInviteCode={vi.fn()} onChangeEmail={vi.fn()} onClearError={vi.fn()} onSend={vi.fn()} onVerify={vi.fn()} onRetry={vi.fn()}
+      onEnterpriseLogin={vi.fn()}
     />);
     expect(html).toContain('使用邮箱验证码继续');
+    expect(html).toContain('子账号登录');
+    expect(html).not.toContain('type="password"');
     expect(html).toContain('type="email"');
     expect(html).not.toMatch(forbiddenControls);
   });

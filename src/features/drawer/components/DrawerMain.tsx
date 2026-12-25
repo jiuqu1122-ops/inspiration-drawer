@@ -6,7 +6,7 @@ import type { ChatWorkbenchProps } from '../../chat/components/ChatView';
 import type { ChatHostProps } from '../../chat/components/ChatHost';
 import type { WorkbenchPage } from './WorkbenchRail';
 import { observeCanvasChatTop } from '../syncCanvasChatTop';
-import type { WorkbenchAppearance } from './WorkbenchSettings';
+import type { EnterpriseSettingsAction, WorkbenchAppearance } from './WorkbenchSettings';
 import type { AutomationEditorPreset } from '../drawerAutomation';
 
 
@@ -14,7 +14,7 @@ import type { AutomationEditorPreset } from '../drawerAutomation';
 
 export type DrawerMainScope = Record<string, any>;
 
-export function DrawerMain({ scope, canvasItemsRef, workbenchChat, page, onImportMaterials, pluginPage, toolPage, automationPage, cmfPage, openAutomation, appearance, onBrowserTarget, getActiveCanvasId, onOpenPlugins }: {
+export function DrawerMain({ scope, canvasItemsRef, workbenchChat, page, onImportMaterials, pluginPage, toolPage, automationPage, cmfPage, openAutomation, appearance, onBrowserTarget, getActiveCanvasId, onOpenPlugins, enterpriseAction }: {
   scope: DrawerMainScope;
   getActiveCanvasId?: ChatHostProps['getActiveCanvasId'];
   appearance: WorkbenchAppearance;
@@ -29,6 +29,7 @@ export function DrawerMain({ scope, canvasItemsRef, workbenchChat, page, onImpor
   openAutomation?: (preset: AutomationEditorPreset) => void;
   onBrowserTarget: (element: HTMLDivElement | null) => void;
   onOpenPlugins: () => void;
+  enterpriseAction?: EnterpriseSettingsAction;
 }) {
   const chromeRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -42,6 +43,7 @@ export function DrawerMain({ scope, canvasItemsRef, workbenchChat, page, onImpor
 <div data-drawer-chrome="true" ref={chromeRef} className="shrink-0">
 <DrawerHeaderAndSettings workbenchChatActive={workbenchChat.active} page={page} onImportMaterials={onImportMaterials} appearance={appearance}
   onOpenPlugins={onOpenPlugins}
+  enterpriseAction={enterpriseAction}
   onWriteIdea={scope.handleOpenTextInput}
   notes={{
     create: scope.createBlankFloatingNote,

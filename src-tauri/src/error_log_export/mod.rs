@@ -16,7 +16,10 @@ pub struct ExportReceipt {
     partial: bool,
 }
 
-fn chat_events(path: &Path, since: i64) -> Result<Vec<Value>, String> {
+fn chat_events(path: &Path, since: i64, account: Option<&str>) -> Result<Vec<Value>, String> {
+    let Some(account) = account.filter(|key| !key.is_empty()) else {
+        return Ok(Vec::new());
+    };
     if !path.try_exists().map_err(|_| "database")? {
         return Ok(Vec::new());
     }
@@ -25,11 +28,12 @@ fn chat_events(path: &Path, since: i64) -> Result<Vec<Value>, String> {
         .map_err(|_| "database")?;
     conn.busy_timeout(std::time::Duration::from_millis(800))
         .map_err(|_| "database")?;
-    chat::collect(&conn, since)
+    chat::collect(&conn, since, account)
 }
 
 fn report(
     db: &Path,
+    account: Option<&str>,
     logs: Option<&Path>,
     product: &str,
     version: &str,
@@ -37,7 +41,7 @@ fn report(
 ) -> (Value, ExportReceipt) {
     let start = now - Duration::days(7);
     let mut unavailable = Vec::new();
-    let mut events = chat_events(db, start.timestamp_millis()).unwrap_or_else(|_| {
+    let mut events = chat_events(db, start.timestamp_millis(), account).unwrap_or_else(|_| {
         unavailable.push("chat");
         Vec::new()
     });
@@ -91,6 +95,7 @@ pub async fn export_error_log(
     if window.label() != "main" {
         return Err("仅主窗口可导出错误日志。".into());
     }
+    let account = crate::commands::license::cached_cloud_account_key();
     tauri::async_runtime::spawn_blocking(move || {
         let name = format!(
             "灵感错误日志-{}.json",
@@ -124,11 +129,15 @@ pub async fn export_error_log(
         let info = app_handle.package_info();
         let (body, receipt) = report(
             &db,
+            account.as_deref(),
             logs.as_deref(),
             &info.name,
             &info.version.to_string(),
             Utc::now(),
         );
+        if crate::commands::license::cached_cloud_account_key() != account {
+            return Err("账号已切换，请重新导出错误日志。".into());
+        }
         save(&path, &body).map_err(|_| "无法保存错误日志，请选择可写位置和 .json 文件名。")?;
         Ok(Some(receipt))
     })
@@ -149,13 +158,15 @@ mod tests {
         let now = Utc::now();
         let stamp = now.timestamp_millis();
         let conn = Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE chat_messages (id TEXT, role TEXT, status TEXT, created_at INTEGER, content TEXT);
+        conn.execute_batch("CREATE TABLE chat_conversations (id TEXT PRIMARY KEY, account_key TEXT);
+            INSERT INTO chat_conversations VALUES ('private-chat','private-owner');
+            CREATE TABLE chat_messages (id TEXT, role TEXT, status TEXT, created_at INTEGER, content TEXT, conversation_id TEXT);
             CREATE TABLE chat_tool_calls(message_id TEXT,tool_name TEXT,status TEXT,created_at INTEGER,completed_at INTEGER,result_json TEXT);
             CREATE TABLE chat_attachments(message_id TEXT, path TEXT);
             INSERT INTO chat_attachments VALUES('private-msg','D:/private/upload.html');").unwrap();
         conn.execute(
             "INSERT INTO chat_messages VALUES ('private-msg','assistant','error',?1,
-            'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用 private-key')",
+            'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用 private-key','private-chat')",
             [stamp - 1],
         )
         .unwrap();
@@ -166,7 +177,12 @@ mod tests {
         let log = dir.path().join("renderer-diagnostics.jsonl");
         fs::write(&log, json!({"time":now,"event":"frontend_error",
             "details":{"errorName":"TypeError","line":17,"raw":"private-secret"},"windowLabel":"private-window"}).to_string()).unwrap();
-        let (body, receipt) = report(&db, Some(dir.path()), "Harness", "test", now);
+        for account in [None, Some(""), Some("other-owner")] {
+            let (body, receipt) = report(&db, account, Some(dir.path()), "Harness", "test", now);
+            assert_eq!(receipt.count, 1);
+            assert_eq!(body["events"][0]["code"], "frontend_error");
+        }
+        let (body, receipt) = report(&db, Some("private-owner"), Some(dir.path()), "Harness", "test", now);
         assert_eq!(receipt.count, 3);
         assert!(!receipt.partial);
         save(&file, &body).unwrap();
@@ -186,7 +202,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.db");
         let path = dir.path().join("错误日志 [1].json");
-        let (body, receipt) = report(&db, Some(dir.path()), "Harness", "test", Utc::now());
+        let (body, receipt) = report(&db, Some("owner"), Some(dir.path()), "Harness", "test", Utc::now());
         assert_eq!(receipt.count, 0);
         assert!(!receipt.partial);
         save(&path, &body).unwrap();
@@ -204,7 +220,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("private.db");
         fs::write(&db, b"private secret").unwrap();
-        let (body, receipt) = report(&db, None, "Harness", "test", Utc::now());
+        let (body, receipt) = report(&db, Some("owner"), None, "Harness", "test", Utc::now());
         assert!(receipt.partial);
         assert_eq!(body["unavailable"], json!(["chat", "renderer"]));
         assert!(!body.to_string().contains("private"));

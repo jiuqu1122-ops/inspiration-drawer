@@ -20,6 +20,33 @@ const poll = (n: number, status = 'running', id = 'transfer') => ({
 });
 
 describe('共享的对话执行记录', () => {
+  it('distinguishes handing off a command for a supplement from finishing it', () => {
+    const live = trace([{ ...call(1), toolName: 'run_command', resultJson: JSON.stringify({
+      source: 'dsh-native', nativeTool: 'run_command', kind: 'promoted', jobId: 'pwsh-abc', pending: true, releasedForInput: true,
+    }) }], 'streaming');
+    expect(live).toContain('收到补充，任务转入后台');
+  });
+
+  it('shows only explicitly linked, previously reviewed images in the collapsed live update', () => {
+    const read = { ...call(1), toolName: 'read_image', completedAt: 1002, argumentsJson: '{"file_path":"step.png"}',
+      resultJson: JSON.stringify({ source: 'dsh-native', nativeTool: 'read_image', imageCount: 1, operation: 'image_view',
+        sourceInput: 'step.png', sourcePath: 'D:/workspace/step.png', sourceSha256: 'b'.repeat(64) }) };
+    const message: ChatMessage = { ...base, status: 'streaming', content: '', toolCalls: [read, call(8, 'running')], thinkingSteps: [
+      { id: 'stage', type: 'progress', title: '进展', detail: '先看构图。', status: 'completed', startedAt: 1003, previewCallIds: [read.id] },
+      { id: 'stage2', type: 'progress', title: '进展', detail: '正在调整灯光。', status: 'completed', startedAt: 1007 },
+    ] };
+    const render = (m: ChatMessage) => renderToStaticMarkup(<ChatThinkingPanel message={m} />);
+    const html = render(message);
+    expect(html).toContain('aria-label="阶段预览"');
+    expect(html).toContain('正在调整灯光。');
+    expect(html).toContain('step.png');
+    expect(html).not.toMatch(/D:\/workspace|先看构图|file8\.txt/);
+    expect(render({ ...message, status: 'completed' })).not.toMatch(/阶段预览|正在调整灯光/);
+    expect(render({ ...message, toolCalls: [{ ...read, messageId: 'other' }] })).not.toContain('阶段预览');
+    expect(render({ ...message, toolCalls: [{ ...read, completedAt: 1005 }] })).not.toContain('阶段预览');
+    expect(render({ ...message, toolCalls: [read, call(9, 'awaiting-approval')] })).toContain('等待确认');
+  });
+
   it('默认折叠连续成功步骤，混合工具按类别计数并完整保留逐条详情和顺序', () => {
     const command = (i: number) => ({ ...call(i), toolName: 'run_command', resultJson: '{"exitCode":0}' });
     const attachment = (i: number) => ({ ...call(i), toolName: 'read_chat_attachment',

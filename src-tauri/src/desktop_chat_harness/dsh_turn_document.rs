@@ -180,13 +180,14 @@ pub(crate) fn authorize_image(
     {
         return Err("请提供当前对话工作区或已授权项目中的单张图片路径".into());
     }
-    let (home, model) = turns(app).scoped(&binding.session, &binding.run, |live| {
+    let (home, model, generated) = turns(app).scoped(&binding.session, &binding.run, |live| {
         let model = live.review_model.clone().ok_or("本次会话未启用图片检查")?;
         let home = if unbound_full {
             let runtime = live.runtime.as_ref().ok_or(NOT_PENDING)?;
             Some((live.project_outputs.iter().cloned().collect::<Vec<_>>(), runtime.clone()))
         } else { None };
-        Ok((home, model))
+        let generated = super::generated::resolve(&live.generated_images, input)?;
+        Ok((home, model, generated))
     })?;
     // A broad project (e.g. a drive) may contain private app and chat data.
     // Never authorize those through the project's directory grant.
@@ -197,6 +198,12 @@ pub(crate) fn authorize_image(
         excluded.push(app.path().app_local_data_dir().map_err(|_| "无法确认应用数据目录")?);
     }
     let mut pinned = workspace_image(root, input, &excluded);
+    if let Some(image) = generated {
+        if pinned.as_ref().is_some_and(|(path, _)| !image.same_path(path)) {
+            return Err("工作区与本轮生成图片的名称重复，请用图片的完整路径。".into());
+        }
+        pinned = Some(image.pin()?);
+    }
     if pinned.is_none() && Path::new(input).is_absolute() {
         if project_bound {
             let private = super::authoring_directory(app, account, &binding.session)?;

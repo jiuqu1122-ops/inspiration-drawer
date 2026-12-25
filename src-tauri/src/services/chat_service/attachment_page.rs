@@ -516,7 +516,9 @@ mod tests {
         fn database(path: &Path, version: &AttachmentFileVersion) -> Connection {
             let conn = Connection::open_in_memory().unwrap();
             conn.execute_batch(
-                "CREATE TABLE chat_messages(id TEXT, conversation_id TEXT, role TEXT, created_at INTEGER);
+                "CREATE TABLE chat_conversations(id TEXT, account_key TEXT);
+                 INSERT INTO chat_conversations VALUES ('original','test-account');
+                 CREATE TABLE chat_messages(id TEXT, conversation_id TEXT, role TEXT, created_at INTEGER);
                  CREATE TABLE chat_attachments(id TEXT, message_id TEXT, type TEXT, path TEXT, metadata_json TEXT, created_at INTEGER);
                  INSERT INTO chat_messages VALUES ('user-message','original','user',1),
                                                   ('assistant-message','original','assistant',2);",

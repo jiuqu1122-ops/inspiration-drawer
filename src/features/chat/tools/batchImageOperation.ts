@@ -1,4 +1,5 @@
 import type { ChatAttachment, ChatGeneratedMedia } from '../model/chatTypes';
+import { imageOutputFailures, pendingImageReceipt, pendingImageRequests, type PendingImageRequest } from './chatImageOutputOperation';
 
 export const BATCH_IMAGE_CONCURRENCY = 10;
 export const BATCH_IMAGE_MAX_CONCURRENCY = 10;
@@ -17,14 +18,16 @@ export type BatchImageOperationArgs = {
 
 export type BatchImageOperationItemResult = {
   attachmentId: string;
-  status: 'completed' | 'error' | 'cancelled';
+  status: 'completed' | 'error' | 'cancelled' | 'pending' | 'partial';
+  pendingRequests?: PendingImageRequest[];
+  failures?: Array<{ index: number; error: string }>;
   media?: ChatGeneratedMedia[];
   error?: string;
 };
 
 export type BatchImageOperationPhase = 'preparing' | 'generating' | 'completed' | 'cancelled';
 
-export type BatchImageOperationResult = {
+export type BatchImageOperationResult = ReturnType<typeof pendingImageReceipt> & {
   ok: boolean;
   operation: 'batch_image_operation';
   phase: BatchImageOperationPhase;
@@ -35,6 +38,7 @@ export type BatchImageOperationResult = {
   completed: number;
   succeeded: number;
   failed: number;
+  outputCounts?: { requested: number; succeeded: number; failed: number; pending: number };
   cancelled: boolean;
   results: BatchImageOperationItemResult[];
 };
@@ -101,6 +105,7 @@ export const selectBatchImageAttachments = (
 const buildResult = (
   instruction: string,
   total: number,
+  outputCount: number,
   values: Array<BatchImageOperationItemResult | undefined>,
   phase: BatchImageOperationPhase,
   started: number,
@@ -110,17 +115,25 @@ const buildResult = (
   const results = values.filter((value): value is BatchImageOperationItemResult => Boolean(value));
   const succeeded = results.filter(result => result.status === 'completed').length;
   const failed = results.filter(result => result.status === 'error').length;
+  const pending = results.flatMap(row => (row.pendingRequests ?? []).map(request => ({ ...request, attachmentId: row.attachmentId })));
+  const delivered = results.reduce((count, row) => count + (row.media?.length ?? 0), 0);
+  const failedOutputs = results.reduce((count, row) => count + (row.failures?.length ?? (row.status === 'error' ? outputCount : 0)), 0);
   return {
-    ok: succeeded > 0 && !cancelled,
+    ok: delivered > 0 && !cancelled,
     operation: 'batch_image_operation',
     phase,
     instruction,
     total,
     started,
     active,
-    completed: results.filter(result => result.status !== 'cancelled').length,
+    completed: results.filter(result => result.status !== 'cancelled' && !result.pendingRequests?.length).length,
     succeeded,
     failed,
+    ...pendingImageReceipt(pending, delivered > 0),
+    // The existing totals count input attachments. Keep independent output jobs in their own units.
+    ...(outputCount > 1 && { outputCounts: { requested: total * outputCount, succeeded: delivered,
+      failed: failedOutputs, pending: pending.length } }),
+    ...(results.some(row => row.status === 'partial') && { partial: true }),
     cancelled,
     results,
   };
@@ -161,6 +174,7 @@ export const executeBatchImageOperation = async (input: {
   await input.onProgress?.(buildResult(
     instruction,
     attachments.length,
+    outputCount,
     results,
     'preparing',
     started,
@@ -178,6 +192,7 @@ export const executeBatchImageOperation = async (input: {
       await input.onProgress?.(buildResult(
         instruction,
         attachments.length,
+        outputCount,
         results,
         'generating',
         started,
@@ -205,8 +220,16 @@ export const executeBatchImageOperation = async (input: {
           ...(String(input.args.resolution || '').trim() ? { resolution: String(input.args.resolution).trim() } : {}),
         }, attachment);
         const media = cleanMedia(generated, itemInstruction, attachment.id);
-        if (media.length === 0) throw new Error('图片生成没有返回可用结果');
-        results[index] = { attachmentId: attachment.id, status: 'completed', media };
+        const pending = pendingImageRequests(generated);
+        const failures = imageOutputFailures(generated);
+        if (!media.length && !pending.length && !failures.length) throw new Error('图片生成没有返回可用结果');
+        results[index] = {
+          attachmentId: attachment.id,
+          status: media.length ? (pending.length || failures.length ? 'partial' : 'completed') : pending.length ? 'pending' : 'error',
+          ...(media.length && { media }),
+          ...(pending.length && { pendingRequests: pending }),
+          ...(failures.length && { failures, error: failures[0].error }),
+        };
       } catch (error) {
         results[index] = input.signal?.aborted
           ? { attachmentId: attachment.id, status: 'cancelled' }
@@ -218,6 +241,7 @@ export const executeBatchImageOperation = async (input: {
       await input.onProgress?.(buildResult(
         instruction,
         attachments.length,
+        outputCount,
         results,
         cancelled ? 'cancelled' : finished ? 'completed' : 'generating',
         started,
@@ -237,6 +261,7 @@ export const executeBatchImageOperation = async (input: {
   const result = buildResult(
     instruction,
     attachments.length,
+    outputCount,
     results,
     cancelled ? 'cancelled' : 'completed',
     started,

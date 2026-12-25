@@ -18,6 +18,27 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('cloud image terminal failure delivery', () => {
+  it.each(['direct', 'lookup', 'recovery'])('reports a single image settlement on %s even if the POST arrives late', async source => {
+    const onImageCharge = vi.fn();
+    const receipt = { images: ['https://fixture.example/a.png', 'https://fixture.example/b.png'], chargedCredits: '20.000001' };
+    let finish!: () => void;
+    invoke.mockImplementation(async command => {
+      if (command === 'generate_cloud_images') return source === 'direct' ? receipt : new Promise(resolve => { finish = () => resolve(receipt); });
+      if (command === 'get_cloud_image_generation_by_request' && source === 'recovery') {
+        return { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+      }
+      return { ...receipt, status: 'succeeded' };
+    });
+    const result = generateCanvasAiProviderImages({ cloudWallet: true, provider: 'new-api', model: 'fixture',
+      prompt: 'fixture', clientRequestId: 'batch', count: 2, onImageCharge });
+    await vi.advanceTimersByTimeAsync(1_200);
+    await expect(result).resolves.toEqual(receipt.images);
+    expect(onImageCharge).toHaveBeenCalledExactlyOnceWith('batch', '20.000001');
+    if (source !== 'direct') finish();
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(onImageCharge).toHaveBeenCalledOnce();
+    expect(postCount()).toBe(1);
+  });
   it.each(['HTTP 408: 请求超时', 'HTTP 409: 该生图请求已经提交过'])('recovers the original receipt after %s', async error => {
     invoke.mockImplementation(async command => {
       if (command === 'generate_cloud_images') throw new Error(error);
@@ -62,14 +83,60 @@ describe('cloud image terminal failure delivery', () => {
     expect(postCount()).toBe(1); expect(getCount()).toBe(1);
   });
 
-  it('retains the original request when same-task recovery still needs manual reconciliation', async () => {
+  it('does not poll a generation refused up front by the wallet rate limit', async () => {
+    invoke.mockRejectedValue('rate_limit_exceeded: 请求过于频繁，请稍后再试');
+    await expect(generate()).rejects.toThrow('rate_limit_exceeded');
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(postCount()).toBe(1);
+    expect(getCount()).toBe(0);
+  });
+
+  it.each([['rate_limit_exceeded: 请求过于频繁，请稍后再试', 60_000], ['cloud_unavailable: 连接中断', 8_000]] as const)(
+    'backs off after %s when resuming the original task', async (error, delay) => {
+      let attempts = 0;
+      invoke.mockImplementation(async (command, args) => {
+        if (command === 'generate_cloud_images') throw new Error('IMAGE_TASK_RECOVERY_REQUIRED');
+        expect(args.clientRequestId).toBe('image-failure-fixture');
+        if (command === 'recover_cloud_image_generation') {
+          if (++attempts === 1) throw new Error(error);
+          return { status: 'succeeded', images: ['https://fixture.example/resumed.png'] };
+        }
+        return { status: 'processing', confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+      });
+      const result = generate();
+      await vi.advanceTimersByTimeAsync(1_200 + delay - 1);
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(result).resolves.toEqual(['https://fixture.example/resumed.png']);
+      expect(postCount()).toBe(1);
+      expect(getCount()).toBe(2);
+      expect(attempts).toBe(2);
+    });
+
+  it('keeps manual confirmation bounded when the original submission never answers', async () => {
     invoke.mockImplementation(async command => command === 'generate_cloud_images'
       ? new Promise(() => {}) : { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' });
     let failure: unknown; void generate().catch(error => { failure = error; });
     await vi.advanceTimersByTimeAsync(1_200);
-    expect((failure as Error).message).toContain('IMAGE_TASK_RECOVERY_REQUIRED');
+    expect(failure).toBeUndefined();
     await vi.advanceTimersByTimeAsync(180_000);
-    expect(postCount()).toBe(1); expect(getCount()).toBe(1);
+    expect((failure as Error).message).toContain('IMAGE_TASK_RECOVERY_REQUIRED');
+    expect(postCount()).toBe(1);
+    expect(invoke.mock.calls.filter(([name]) => name === 'recover_cloud_image_generation')).toHaveLength(1);
+  });
+
+  it('stops immediately on an explicitly unrecoverable receipt once the original POST has ended', async () => {
+    invoke.mockImplementation(async command => {
+      if (command === 'get_cloud_image_generation_by_request') {
+        return { status: 'processing', confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+      }
+      throw new Error('IMAGE_TASK_RECOVERY_REQUIRED: 原任务回执不完整');
+    });
+    const failure = expect(generate()).rejects.toThrow('IMAGE_TASK_RECOVERY_REQUIRED');
+    await vi.advanceTimersByTimeAsync(1_200);
+    await failure;
+    expect(postCount()).toBe(1);
+    expect(getCount()).toBe(1);
   });
 
   it('automatically resumes the original accepted provider task without another generation', async () => {

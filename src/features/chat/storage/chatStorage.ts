@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { chatAccountStorageKey, getChatAccountScope } from './chatAccountScope';
 import type {
   ChatAttachment,
   ChatConversation,
@@ -31,7 +32,7 @@ export const listArchivedChatConversations = (limit = 50, offset = 0) => (
 export const countChatConversations = () => invoke<number>('chat_conversation_count');
 
 export const upsertChatConversation = (conversation: ChatConversation) => (
-  invoke<ChatConversation>('chat_upsert_conversation', { conversation })
+  invoke<ChatConversation>('chat_upsert_conversation', { conversation, expectedAccountKey: getChatAccountScope() })
 );
 
 export const deleteChatConversation = async (id: string) => {
@@ -119,25 +120,51 @@ export const chatConversationInScope = (conversation: ChatConversation, scope: C
     || conversation.title.startsWith(LEGACY_RHINO_TITLE_PREFIX);
   return scope === (isRhino ? 'rhino' : 'desktop');
 };
-const activeConversationKey = (scope: ChatConversationScope = 'desktop') => scope === 'desktop' ? ACTIVE_CHAT_KEY : `${ACTIVE_CHAT_KEY}:${scope}`;
+const activeConversationKey = (scope: ChatConversationScope = 'desktop') =>
+  chatAccountStorageKey(scope === 'desktop' ? ACTIVE_CHAT_KEY : `${ACTIVE_CHAT_KEY}:${scope}`);
 export const readActiveChatConversationId = (scope: ChatConversationScope = 'desktop') => localStorage.getItem(activeConversationKey(scope)) || '';
 export const writeActiveChatConversationId = (id: string, scope: ChatConversationScope = 'desktop') => localStorage.setItem(activeConversationKey(scope), id);
 
-export const migrateLegacyAgentConversations = async (defaultModel = '') => {
-  if (localStorage.getItem(LEGACY_MIGRATION_MARKER) === 'completed') return 0;
-  if (await countChatConversations() > 0) {
-    localStorage.setItem(LEGACY_MIGRATION_MARKER, 'completed');
-    return 0;
+async function importLegacyChatHistory(expectedAccountKey: string, defaultModel: string) {
+  let migrated = 0;
+  for (const deviceWide of [false, true]) {
+    if (getChatAccountScope() !== expectedAccountKey) break;
+    const marker = deviceWide ? LEGACY_MIGRATION_MARKER : chatAccountStorageKey(LEGACY_MIGRATION_MARKER);
+    if (localStorage.getItem(marker) === 'completed') continue;
+    const raw = localStorage.getItem(deviceWide ? LEGACY_CONVERSATIONS_KEY : chatAccountStorageKey(LEGACY_CONVERSATIONS_KEY));
+    if (!raw) continue;
+    let records: unknown;
+    try { records = JSON.parse(raw); } catch { continue; }
+    if (!Array.isArray(records)) continue;
+    // The legacy canvas bridge creates this placeholder even on a fresh install.
+    const conversations = records.filter(record => typeof record?.id === 'string' && record.id.trim()
+      && !(record.title === '新对话' && Array.isArray(record.messages) && !record.messages.length));
+    if (conversations.length) {
+      const inserted = await invoke<number>('chat_migrate_legacy', {
+        payload: { conversations, defaultModel, ...(deviceWide ? { deviceWide } : {}) }, expectedAccountKey,
+      });
+      // A different account can receive zero while the upgrade owner still needs to import.
+      if (deviceWide && inserted === 0) continue;
+      migrated += inserted;
+    }
+    localStorage.setItem(marker, 'completed');
   }
-  const raw = localStorage.getItem(LEGACY_CONVERSATIONS_KEY);
-  if (!raw) {
-    localStorage.setItem(LEGACY_MIGRATION_MARKER, 'completed');
-    return 0;
-  }
-  let conversations: unknown;
-  try { conversations = JSON.parse(raw); } catch (_) { return 0; }
-  if (!Array.isArray(conversations)) return 0;
-  const migrated = await invoke<number>('chat_migrate_legacy', { payload: { conversations, defaultModel } });
-  localStorage.setItem(LEGACY_MIGRATION_MARKER, 'completed');
   return migrated;
+}
+
+// Drawer and canvas both mount during sign-in. Wait for the same import before listing chats.
+let legacyImport: { owner: string; promise: Promise<number> } | undefined;
+export const migrateLegacyAgentConversations = async (defaultModel = ''): Promise<number> => {
+  const owner = getChatAccountScope();
+  if (!owner) return 0;
+  if (legacyImport) {
+    if (legacyImport.owner === owner) return legacyImport.promise;
+    await legacyImport.promise.catch(() => {});
+    if (getChatAccountScope() !== owner) return 0;
+    return migrateLegacyAgentConversations(defaultModel);
+  }
+  const promise = importLegacyChatHistory(owner, defaultModel);
+  legacyImport = { owner, promise };
+  try { return await promise; }
+  finally { legacyImport = undefined; }
 };

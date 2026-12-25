@@ -20,13 +20,18 @@ export async function followLayerJob(requestId: string, create: (() => Promise<L
       await complete(receipt);
     };
     let submissionFinished = !create;
+    let registered = false;
     let terminal: LayerReceipt | undefined;
+    const submittedResult = () => terminal;
     let submissionError = '';
     if (create) {
       let request: LayerRequest;
       try { request = await create(); }
       catch (error) { await complete({ status: 'failed', message: message(error) }); return; }
-      void submitLayer(request).then(receipt => { if (receipt.status !== 'processing') terminal = receipt; })
+      void submitLayer(request).then(receipt => {
+        registered = true;
+        if (receipt.status !== 'processing') terminal = receipt;
+      })
         .catch(error => {
           submissionError = message(error);
           const priceError = 'layer_price_changed:';
@@ -46,14 +51,20 @@ export async function followLayerJob(requestId: string, create: (() => Promise<L
         try {
           receipt = await lookupLayer(requestId);
         } catch (error) {
-          if (message(error).includes('layer_request_not_found')) missing++;
-          if (submissionFinished && missing >= 3) {
-            await complete({ status: 'failed', message: submissionError || '服务端未登记此请求，请重新运行' });
+          // POST and GET may finish out of order. A missing lookup cannot
+          // invalidate an accepted job or a success that just arrived.
+          if (terminal) { await finish(terminal); return; }
+          missing = message(error).includes('layer_request_not_found') ? missing + 1 : 0;
+          if (!registered && submissionFinished && missing >= 3 && Date.now() - started >= 60_000) {
+            pending('暂未查到原任务，请查询原请求，避免重复扣费。' + submissionError);
             return;
           }
         }
         if (receipt) {
+          registered = true;
           missing = 0;
+          const submitted = submittedResult();
+          if (submitted?.status === 'success') { await finish(submitted); return; }
           if (receipt.status !== 'processing') { await finish(receipt); return; }
         }
       }

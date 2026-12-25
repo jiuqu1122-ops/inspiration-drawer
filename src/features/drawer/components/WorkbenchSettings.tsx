@@ -2,7 +2,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { setDrawerChatStatusPlugin, useDrawerChatStatusPlugin, useDrawerNativeExtensions } from '../drawerNativeExtensions';
 import { ThemeViewPicker } from './WorkbenchThemeViews';
 import { APP_DISPLAY_NAME } from '../../../app/appBrand';
-import { ArrowLeft, Cable, Database, Github, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, ReceiptText, Sun, Wallet, Wifi } from 'lucide-react';
+import { ArrowLeft, Building2, Cable, Database, Github, History, Keyboard, Laptop, LayoutList, PawPrint, Plug2, Puzzle, ReceiptText, Sun, Wallet, Wifi } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RoundedSelect } from '../../../components/RoundedSelect';
 import { WorkbenchHarnessSettings } from './WorkbenchHarnessSettings';
@@ -12,6 +12,7 @@ import { removeDrawerTheme, setDrawerVisualStyle, useDrawerVisualStyle } from '.
 
 export type WorkbenchTheme = 'light' | 'dark' | 'system';
 export type WorkbenchAppearance = { theme: WorkbenchTheme; onThemeChange: (theme: WorkbenchTheme) => void };
+export type EnterpriseSettingsAction = { label: string; run: () => void };
 
 const groups = [
   { title: '账户', items: [
@@ -93,7 +94,8 @@ export function resolveWorkbenchSettingsSection(id: string) {
   return sections.find(item => item.id === id) ?? sections.find(item => item.id === 'appearance')!;
 }
 
-export function WorkbenchSettings({ active, onChange, onClose, children }: {
+export function WorkbenchSettings({ active, onChange, onClose, children, enterpriseAction }: {
+  enterpriseAction?: EnterpriseSettingsAction;
   active: ReturnType<typeof resolveWorkbenchSettingsSection>;
   onChange: (value: string) => void;
   onClose: () => void;
@@ -115,6 +117,11 @@ export function WorkbenchSettings({ active, onChange, onClose, children }: {
                   <Icon size={16} />{title}
                 </button>
               ))}
+              {group.title === '账户' && enterpriseAction && (
+                <button type="button" aria-haspopup="dialog" onClick={enterpriseAction.run}>
+                  <Building2 size={16} aria-hidden="true" />{enterpriseAction.label}
+                </button>
+              )}
             </section>
           ))}
         </nav>

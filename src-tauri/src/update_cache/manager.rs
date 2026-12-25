@@ -2,7 +2,7 @@ use super::state::{InstallerTempEnvironment, UpdateCacheState};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -280,6 +280,31 @@ impl UpdateCacheManager {
             let _ = remove_existing_regular_file(&self.root, &partial_path);
         }
         write_result
+    }
+
+    // The digest and size come from the successfully signed download in this
+    // process. Never accept an installer path, bytes or hash from the webview.
+    pub fn read_prepared_package(
+        &self,
+        path: &Path,
+        expected_size: u64,
+        expected_hash: &str,
+    ) -> Result<Vec<u8>, String> {
+        let relative = self.path_to_relative(path)?;
+        validate_managed_package_relative_path(Path::new(&relative))?;
+        if self.state.active_package.as_deref() != Some(relative.as_str()) {
+            return Err("请重新下载更新包".into());
+        }
+        validate_write_target(&self.root, path)?;
+        let file = fs::File::open(path).map_err(|_| "更新包不可用，请重新下载")?;
+        let mut bytes = Vec::new();
+        file.take(expected_size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取更新包，请重新下载")?;
+        if bytes.len() as u64 != expected_size || crate::sha256_bytes_upper(&bytes) != expected_hash {
+            return Err("更新包校验失败，请重新下载".into());
+        }
+        Ok(bytes)
     }
 
     pub fn mark_package_for_cleanup(
@@ -1014,6 +1039,24 @@ mod tests {
             .store_downloaded_package(&path, b"signed updater bytes")
             .expect("store package");
         path
+    }
+
+    #[test]
+    fn prepared_package_must_match_the_active_verified_download_at_restart() {
+        let directory = TestDirectory::new("prepared-update");
+        let mut manager = UpdateCacheManager::new(directory.path().join("cache")).unwrap();
+        let path = create_package(&mut manager, "1.2.3");
+        let signed = b"signed updater bytes";
+        let size = signed.len() as u64;
+        let hash = crate::sha256_bytes_upper(signed);
+        assert_eq!(manager.read_prepared_package(&path, size, &hash).unwrap(), signed);
+        for changed in [b"alterd updater bytes".as_slice(), b"short", b"longer than the signed file"] {
+            fs::write(&path, changed).unwrap();
+            assert!(manager.read_prepared_package(&path, size, &hash).is_err());
+        }
+        fs::write(&path, signed).unwrap();
+        manager.clear_active_package().unwrap();
+        assert!(manager.read_prepared_package(&path, size, &hash).is_err());
     }
 
     fn create_legacy_updater_dir(root: &Path, version: &str, suffix: &str) -> PathBuf {

@@ -94,10 +94,10 @@ export function ChatHost({
   imageResolution,
   ...viewProps
 }: ChatHostProps) {
-  const { account, scheduleQuotaRefresh } = useCloudAccount();
+  const { account, chatAccountKey, scheduleQuotaRefresh } = useCloudAccount();
   const canvasChatVisible = useCanvasChatVisibility();
-  const canvasWorkflowResult = useCanvasWorkflowProgress();
-  const workflowConversationRequest = useCanvasWorkflowConversationRequest();
+  const canvasWorkflowResult = useCanvasWorkflowProgress(chatAccountKey);
+  const workflowConversationRequest = useCanvasWorkflowConversationRequest(chatAccountKey);
   const inCanvas = viewProps.variant === 'canvas';
   const resolvedVisible = visible && (!inCanvas || canvasChatVisible);
   const [imageQuality, setImageQuality] = useState('');
@@ -138,6 +138,7 @@ export function ChatHost({
   const confirmRhinoRestart = (conversationId: string, signal: AbortSignal) =>
     requestDecision(conversationId, signal, 'rhino-restart', '上次启动时未发送建模任务。原启动记录会保留，可能仍有一个空白的 Rhino 进程在运行。');
   const runtimeOptions: UseChatRuntimeOptions = {
+    chatAccountKey,
     model,
     modelOptions: viewProps.modelOptions,
     imageModel: runtimeImageModel || imageModel,
@@ -188,7 +189,8 @@ export function ChatHost({
     prepareCanvasRhinoTurn: (conversationId, text, continuation) => prepareCanvasRhinoTurn(conversationId, canvasId, text, continuation),
     shouldForkRhinoTarget: (conversationId, text) => shouldForkRhinoTarget(conversationId, canvasId, text),
   });
-  useDrawerAutomationRunner(!inCanvas && !runtime.loading && model.trim() && account ? account.email || 'wallet' : null, runtime.executeAutomationRun);
+  useDrawerAutomationRunner(!inCanvas && !runtime.loading && model.trim() && account
+    ? account.email || account.enterprise?.userId || 'wallet' : null, runtime.executeAutomationRun);
   const automationSelection = useAutomationConversation();
   const handledAutomationSelection = useRef(0);
   useEffect(() => {
@@ -214,11 +216,12 @@ export function ChatHost({
   useEffect(() => {
     if (!inCanvas || !resolvedVisible || runtime.loading || restoredWorkflowCanvasRef.current === canvasId) return;
     restoredWorkflowCanvasRef.current = canvasId;
-    const binding = getWorkflowChatBinding(canvasId);
+    const saved = getWorkflowChatBinding(canvasId);
+    const binding = saved && runtime.conversations.some(item => item.id === saved.conversationId) ? saved : undefined;
     setWorkflowConversationId(binding?.conversationId || '');
     setSavedWorkflowResult(binding?.result);
     activeWorkflowBindingRef.current = binding || null;
-    if (binding && !pendingMemorySelection && runtime.conversations.some(item => item.id === binding.conversationId)) {
+    if (binding && !pendingMemorySelection) {
       void runtime.selectConversation(binding.conversationId);
     }
   }, [canvasId, inCanvas, pendingMemorySelection, resolvedVisible, runtime.conversations, runtime.loading, runtime.selectConversation]);

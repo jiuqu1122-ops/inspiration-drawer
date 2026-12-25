@@ -1,6 +1,8 @@
 import { AnimatePresence,motion } from 'framer-motion';
-import { Check,Edit3,FolderPlus,Move,X } from 'lucide-react';
+import { Check,Edit3,FolderPlus,Move,RefreshCw,X } from 'lucide-react';
 import { ChatHost, type ChatHostProps } from '../../chat/components/ChatHost';
+import { useCloudAccount } from '../../cloudAccountContext';
+import { Fragment } from 'react';
 import type { ChatWorkbenchProps } from '../../chat/components/ChatView';
 import { CHAT_AUTO_IMAGE_SETTING } from '../../chat/runtime/chatImageGenerationSettings';
 import { getCanvasChatOffsetRight, setCanvasChatVisibility } from '../../chat/runtime/canvasChatVisibility';
@@ -23,6 +25,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
   canvasItemsRef: { current: CanvasImageItem[] };
 }) {
   const { activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addChatMediaToCanvas, agentModels, agentModelsLoading, buildCanvasAgentSelectedItems, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, closeFolderModal, commitQuickText, completeChatBatchCanvasGroup, createChatBatchCanvasGroup, createFolderAndMoveSelected, drawerAgentSelectedItems, executeChatTool, fillChatBatchCanvasSlot, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, handleAddFolder, handleCloseTextInput, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, isCanvasChromeHidden, isCanvasMode, isDrawerAgentOpen, isInvalidFolderMoveTarget, isMovingFolders, isShortcutReveal, lastSelectedDrawerItemIdRef, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, orderedFolderEntries, quickText, refreshAgentModels, selectedIds, setCanvasAgentSidebarWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setFolderMoveTargetId, setIsDrawerAgentOpen, setMoveFolderName, setNewFolderName, setQuickText, setSelectedIds, setShowMoveExistingFolderModal, setShowMoveFolderModal, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showToast, updateCanvasSelection } = scope;
+  const { chatAccountKey, loading, retryChatAccount } = useCloudAccount();
   const sharedChatProps = {
     canvasId: scope.activeCanvasId,
     getActiveCanvasId,
@@ -53,6 +56,7 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
   } satisfies Omit<ChatHostProps, 'variant' | 'visible' | 'onClose' | 'selectedItems'>;
   return (
     <>
+      {chatAccountKey && <Fragment key={chatAccountKey}>
       <ChatHost
         {...sharedChatProps}
         productProfile="chat"
@@ -95,6 +99,17 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
           snapshot: createWorkflowTemplateSnapshot(workflow, 'template'),
         }))}
       />
+      </Fragment>}
+      {!chatAccountKey && retryChatAccount && !isCanvasMode && !showTextInput && (workbenchChat.active || isDrawerAgentOpen) && (
+        <div role="status" className="absolute inset-0 flex items-center justify-center gap-3 text-sm text-stone-500 dark:text-stone-400">
+          {loading ? '正在确认聊天账号…' : <>
+            暂时无法确认聊天账号
+            <button type="button" className="workbench-control" onClick={retryChatAccount}>
+              <RefreshCw size={14} aria-hidden="true" /> 重试
+            </button>
+          </>}
+        </div>
+      )}
 
                 <AnimatePresence>
                   {showTextInput && (

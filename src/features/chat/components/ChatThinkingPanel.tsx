@@ -1,7 +1,8 @@
 import { ChevronDown, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { createContext, memo, type ReactNode, useContext, useEffect, useId, useState } from 'react';
 import type { ChatMessage, ChatToolCall } from '../model/chatTypes';
-import { publicStageProgress } from '../runtime/chatStageProgress';
+import { publicStageProgress, stageImageReceipt } from '../runtime/chatStageProgress';
+import { ChatImageCheckGroup, checkedImages } from './ChatImageCheckGroup';
 import { formatChatDuration } from '../runtime/chatThinkingRuntime';
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { getChatToolLabel } from '../tools/chatToolLabels';
@@ -48,11 +49,28 @@ function resultStatus(last?: ChatToolCall) {
   }
 }
 
-export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, renderChecks, supplements }: {
+// A normal inspection stays in the trace. A public image reference promotes
+// just that observation while the turn is live. Keep the original after finish.
+function latestStageImages(message: ChatMessage) {
+  const steps = message.thinkingSteps ?? [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.type !== 'progress' || step.status !== 'completed' || !Array.isArray(step.previewCallIds) || !step.previewCallIds.length) continue;
+    return step.previewCallIds.slice(0, 4).flatMap(id => {
+      const call = message.toolCalls.find(item => item.id === id);
+      if (!call || !stageImageReceipt(call, message.id) || !call.completedAt || call.completedAt > (step.startedAt ?? 0)) return [];
+      return checkedImages(call) ?? [];
+    });
+  }
+  return [];
+}
+
+export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reconnectLabel, renderChecks, hasPreview, supplements }: {
   message: ChatMessage;
   supplements?: TraceSupplement[];
   reconnectLabel?: string;
   renderChecks?: ReactNode;
+  hasPreview?: boolean;
 }) {
   const [choice, setChoice] = useState<{ scope: string; open: boolean }>();
   const [now, setNow] = useState(Date.now);
@@ -60,6 +78,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
   const phrases = useContext(DrawerChatStatusPhrases);
   const calls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
   const live = message.status === 'streaming';
+  const stageImages = live && !hasPreview ? latestStageImages(message) : [];
   const active = live ? calls.find(c => c.status === 'awaiting-approval') ?? [...calls].reverse().find(c => c.status === 'running' || c.status === 'pending') : undefined;
   const reading = live ? message.thinkingSteps?.find(s => s.id.endsWith(':public-page-read') && s.status === 'running') : undefined;
   const search = live ? message.thinkingSteps?.find(s => s.type === 'search' && s.status === 'running') : undefined;
@@ -70,7 +89,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
   // A live toggle must not pin the execution log open on the finished answer.
   const scope = JSON.stringify([message.id, message.generationStartedAt, live]);
   const expanded = choice?.scope === scope ? choice.open
-    : live && (calls.length > 0 || !!supplements) && (!renderChecks || active?.status === 'awaiting-approval');
+    : live && (calls.length > 0 || !!supplements) && ((!renderChecks && !hasPreview && !stageImages.length) || active?.status === 'awaiting-approval');
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
@@ -103,7 +122,8 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
       <ChevronDown size={13} className="chat-trace__chevron" aria-hidden="true" />
     </button>
     <div id={panelId} hidden={!expanded}>{expanded && <><ChatThinkingDetails message={message} supplements={supplements} />{renderChecks}</>}</div>
-    {!expanded && supplements && <ChatToolCallList message={message} supplements={supplements} compact />}
+    {!expanded && (supplements || (live && !hasPreview)) && <ChatToolCallList message={message} supplements={supplements} compact showLatest={live && !hasPreview} />}
+    {!expanded && stageImages.length > 0 && <ChatImageCheckGroup stage items={stageImages} conversationId={message.conversationId} />}
   </section>;
 });
 

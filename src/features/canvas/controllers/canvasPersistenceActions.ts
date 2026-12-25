@@ -1124,7 +1124,7 @@ export const loadCanvasItemsImpl = async (ctx: Pick<canvasPersistenceActionConte
 
 };
 
-export const saveCurrentCanvasBeforeSwitchImpl = async (ctx: Pick<canvasPersistenceActionContext, 'activeCanvasIdRef' | 'buildCanvasPersistedState' | 'canvasInteractionChangedNodeIdsRef' | 'canvasLastSyncedNodesSignatureRef' | 'canvasPatchSavePendingIdsRef' | 'canvasPatchSaveTimerRef' | 'canvasPersistSaveTimerRef' | 'canvasSessionItemsRef' | 'enqueueCanvasBackgroundWrite' | 'getCanvasNodesPersistSignature' | 'waitForCanvasBackgroundPatches'>) => {
+export const saveCurrentCanvasBeforeSwitchImpl = async (ctx: Pick<canvasPersistenceActionContext, 'activeCanvasIdRef' | 'buildCanvasPersistedState' | 'canvasInteractionChangedNodeIdsRef' | 'canvasLastSyncedNodesSignatureRef' | 'canvasPatchSavePendingIdsRef' | 'canvasPatchSaveTimerRef' | 'canvasPersistSaveTimerRef' | 'canvasSessionItemsRef' | 'enqueueCanvasBackgroundWrite' | 'getCanvasNodesPersistSignature' | 'waitForCanvasBackgroundPatches'>, mode: 'switch' | 'restart' = 'switch') => {
   const { activeCanvasIdRef, buildCanvasPersistedState, canvasInteractionChangedNodeIdsRef, canvasLastSyncedNodesSignatureRef, canvasPatchSavePendingIdsRef, canvasPatchSaveTimerRef, canvasPersistSaveTimerRef, canvasSessionItemsRef, enqueueCanvasBackgroundWrite, getCanvasNodesPersistSignature, waitForCanvasBackgroundPatches } = ctx;
     if (canvasPersistSaveTimerRef.current !== null) {
       window.clearTimeout(canvasPersistSaveTimerRef.current);
@@ -1144,9 +1144,15 @@ export const saveCurrentCanvasBeforeSwitchImpl = async (ctx: Pick<canvasPersiste
     const state = buildCanvasPersistedState();
     const currentCanvasId = activeCanvasIdRef.current || DEFAULT_CANVAS_ID;
     const nodesSignature = getCanvasNodesPersistSignature(state.items);
+    // A canvas switch can finish in the background. Restarting the process
+    // must wait for the snapshot and propagate a write error to the dialog.
+    const saveSnapshot = (snapshot: typeof state) => {
+      const write = invoke('save_canvas_state', { state: snapshot });
+      if (mode === 'restart') return write;
+      void write.catch(() => {});
+    };
     if (nodesSignature === canvasLastSyncedNodesSignatureRef.current) {
-      invoke('save_canvas_state', { state }).catch(() => {});
-      await waitForCanvasBackgroundPatches(currentCanvasId);
+      await Promise.all([saveSnapshot(state), waitForCanvasBackgroundPatches(currentCanvasId)]);
       return;
     }
     let latestItems = state.items;
@@ -1157,7 +1163,7 @@ export const saveCurrentCanvasBeforeSwitchImpl = async (ctx: Pick<canvasPersiste
     });
     const latestSignature = getCanvasNodesPersistSignature(latestItems);
     canvasLastSyncedNodesSignatureRef.current = latestSignature;
-    invoke('save_canvas_state', { state: { ...state, items: latestItems } }).catch(() => {});
+    await saveSnapshot({ ...state, items: latestItems });
 
 };
 

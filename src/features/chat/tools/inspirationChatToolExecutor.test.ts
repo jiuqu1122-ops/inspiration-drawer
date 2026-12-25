@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInspirationChatToolExecutor, resolveChatMediaCanvasInputIds } from './inspirationChatToolExecutor';
+import { ChatImagePendingError, pendingImageNote } from './chatImageOutputOperation';
+import { compactChatToolResult, compactChatToolResultForProvider } from './chatToolResult';
 import { getSelectedChatSkill, loadChatSkills } from '../skills/chatSkills';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -10,6 +12,78 @@ const context = {
   messageId: 'message-1',
   recentMessages: [],
 };
+
+describe('image generation receipts', () => {
+  const image = { media: [{ id: 'received', type: 'image', path: 'C:/fixture/image.png' }] };
+  function fixture() {
+    const generateMedia = vi.fn<() => Promise<unknown>>();
+    const executor = createInspirationChatToolExecutor({
+      executeExistingTool: vi.fn(), generateMedia, listWorkflowDescriptors: () => [], searchWeb: vi.fn(), createFile: vi.fn(),
+    });
+    return { generateMedia, executor };
+  }
+
+  it('keeps the original single request ID without changing ordinary errors', async () => {
+    const { generateMedia, executor } = fixture();
+    generateMedia.mockRejectedValueOnce(new ChatImagePendingError('job-A')).mockRejectedValueOnce(new Error('429 busy'));
+    await expect(executor('edit_image', {}, context)).resolves.toMatchObject({
+      partial: true, failed: 0, succeeded: 0, pendingCount: 1, error: expect.stringContaining('job-A'),
+      pendingRequests: [{ index: 0, clientRequestId: 'job-A' }],
+    });
+    await expect(executor('edit_image', {}, context)).rejects.toThrow('429 busy');
+    expect(generateMedia).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a delivered image and two unresolved IDs without topping up or marking either as failed', async () => {
+    const { generateMedia, executor } = fixture();
+    generateMedia.mockResolvedValueOnce(image)
+      .mockRejectedValueOnce(new ChatImagePendingError('job-B')).mockRejectedValueOnce(new ChatImagePendingError('job-C'));
+    const receipt = await executor('generate_image', { count: 3 }, context);
+    expect(generateMedia).toHaveBeenCalledTimes(3);
+    expect(receipt).toMatchObject({
+      ...image, requestedCount: 3, pendingCount: 2, failed: 0, succeeded: 1, failures: [], pendingNote: pendingImageNote,
+      pendingRequests: [{ index: 1, clientRequestId: 'job-B' }, { index: 2, clientRequestId: 'job-C' }],
+    });
+  });
+
+  it('preserves pending variant positions and actual failures through local and model compaction', async () => {
+    const { generateMedia, executor } = fixture();
+    generateMedia.mockRejectedValueOnce(new ChatImagePendingError('job-A')).mockResolvedValueOnce(image)
+      .mockRejectedValueOnce(new Error('rejected'));
+    const name = 'generate_image_variants';
+    const receipt = await executor(name, { variants: ['A', 'B', 'C'].map(name => ({ name, prompt: 'option ' + name })) }, context);
+    const provider = compactChatToolResultForProvider(name, compactChatToolResult(name, receipt));
+    expect(generateMedia).toHaveBeenCalledTimes(3);
+    expect(provider).toMatchObject({
+      succeeded: 1, failed: 1, pendingCount: 1, pendingNote: pendingImageNote, pendingRequests: [{ index: 0, clientRequestId: 'job-A' }],
+      results: [{ status: 'pending', variantIndex: 0 }, { status: 'completed', media: [{ id: 'received' }] }, { status: 'error', error: 'rejected' }],
+    });
+    expect(JSON.stringify(provider)).not.toContain('C:/fixture');
+  });
+
+  it('counts individual outputs within each attachment and preserves pending-only rows', async () => {
+    const { generateMedia, executor } = fixture();
+    generateMedia.mockResolvedValueOnce(image).mockRejectedValueOnce(new Error('rejected'))
+      .mockRejectedValueOnce(new ChatImagePendingError('job-C')).mockRejectedValueOnce(new ChatImagePendingError('job-D'));
+    const name = 'batch_image_operation';
+    const receipt = await executor(name, { instruction: 'edit', outputCountPerImage: 2 }, {
+      ...context, currentUserAttachments: ['A', 'B'].map(id => ({
+        id, type: 'image', messageId: 'user', path: 'C:/fixture/' + id + '.png', createdAt: 1,
+      })),
+    });
+    const provider = compactChatToolResultForProvider(name, compactChatToolResult(name, receipt));
+    expect(generateMedia).toHaveBeenCalledTimes(4);
+    expect(provider).toMatchObject({
+      outputCounts: { requested: 4, succeeded: 1, failed: 1, pending: 2 }, pendingCount: 2, pendingNote: pendingImageNote,
+      pendingRequests: [{ attachmentId: 'B', index: 0, clientRequestId: 'job-C' }, { attachmentId: 'B', index: 1, clientRequestId: 'job-D' }],
+      results: [
+        { attachmentId: 'A', status: 'partial', media: [{ id: 'received' }], failures: [{ index: 1, error: 'rejected' }] },
+        { attachmentId: 'B', status: 'pending' },
+      ],
+    });
+    expect(JSON.stringify(provider)).not.toContain('C:/fixture');
+  });
+});
 
 describe('inspiration Chat tool executor', () => {
   it('saves a naturally requested agent into the same library and can activate it', async () => {

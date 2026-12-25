@@ -1,8 +1,8 @@
 import { ChatPluginReplay, detachedPanelEdits, TEST_PLUGIN_PANEL, testPluginPanelTool } from '../tools/chatPluginReplay';
 import { PluginPanelParts, STAGE_PLUGIN_PANEL, stagePluginPanelTool } from '../tools/chatPluginPanelParts';
 import { presentPathRejected, publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
-import { latestChatUsageMessage, walletChargeUsage, mergeChatUsage } from './walletChargeUsage';
-import { publicStageProgress } from './chatStageProgress';
+import { latestChatUsageMessage, walletChargeUsage, imageChargeUsage, mergeChatUsage } from './walletChargeUsage';
+import { publicStageProgress, stageImageCallIds } from './chatStageProgress';
 import { isNativeImageReview, saveMediaReadPreviews } from '../storage/mediaReadPreviews';
 import type { ChatFileContent } from '../attachments/chatFileContent';
 import { recoverChatFileImage } from '../attachments/chatFileImage';
@@ -110,6 +110,7 @@ upsertChatSummary,
 upsertChatToolCall,
 writeActiveChatConversationId,
 } from '../storage/chatStorage';
+import { getChatAccountScope } from '../storage/chatAccountScope';
 import { buildChatContext,buildSummaryRequestMessages,RequiredChatVisionError } from '../context/chatContextBuilder';
 import { captureReasoningPreference, readChatModelBudget } from './chatReasoning';
 import { clearResumeBinding, readChatResume, readResumeBinding, recordInterruptedChat, sameResumePreferences,
@@ -164,12 +165,12 @@ summarizeCompletedVisibleToolCalls,
 import { appendRhinoVisibleProgress, incompleteRoundDetail, reserveWebSearchBatch } from './chatTurnPolicy';
 import { isPublicWebRead, MAX_WEB_SEARCH_QUERIES_PER_TURN } from '../tools/chatWebSearch';
 import { failedIntermediateStep, hasProjectExecution, projectInterruption, readTransportFailure } from './chatToolRecovery';
-import { toolFailureGuidance } from './toolFailureGuidance';
+import { isPendingImageError, toolFailureGuidance } from './toolFailureGuidance';
 import { fileWorkWithoutShell, localMediaRepair, pendingImportRead, pendingLocalRepair, repairToolAllowed, workspaceFileHint } from './localTaskRepair';
 import { diagnosticTools, interruptedReply, type DiagnosticRead } from './chatInterruptedReply';
 import { latestStudioModel, renderStudioView } from './rhinoStudio';
 import { buildChatRequestIntentMessages, parseDesktopDecision, parseImageDecision, intentText, type StudioView, type DesktopContext, type DesktopRoute, type ChatSpecialRoute, type IntentRoute } from './chatRequestIntent';
-import { addDiscoveries, initialToolNames, priorWork, standaloneGreeting, usesOffice } from './turnToolLoading';
+import { addDiscoveries, earlierDeliveryLookup, initialToolNames, priorWork, standaloneGreeting, usesOffice, type EarlierDeliveryIndex } from './turnToolLoading';
 import { desktopMcpSetupGuidance, desktopTurnTools, officialDesktopPolicy } from './desktopChatInstructions';
 import { connectMcpTool } from '../tools/chatMcpSetup';
 import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocalFileWriter,presentDeliveryState } from './chatDeliveryLedger';
@@ -240,6 +241,7 @@ export type ChatBatchCompletedPayload = {
 };
 
 export type UseChatRuntimeOptions = {
+  chatAccountKey?: string | null;
   /** Stable design project ID, shared by related sessions. Omit for strict conversation isolation. */
   designMemoryProjectId?: string | null;
   model: string;
@@ -570,6 +572,9 @@ const findAttachmentRole = (attachments: ChatAttachment[], role: string) => atta
 
 
 export function useChatRuntime(options: UseChatRuntimeOptions) {
+  const owner = useRef(options.chatAccountKey ?? getChatAccountScope());
+  const unmounted = useRef(false);
+  const currentSession = useCallback(() => !unmounted.current && getChatAccountScope() === owner.current, []);
   const uiReferenceReader = useRef<UiReferenceReader | undefined>(undefined);
   const registerUiReferenceReader = useCallback((reader: UiReferenceReader) => {
     uiReferenceReader.current = reader;
@@ -604,6 +609,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     cursor: { beforeCreatedAt: number; beforeId?: string };
     messages?: ChatMessage[];
     documentIndex?: ChatMessage[];
+    deliveryIndex?: EarlierDeliveryIndex;
   }>());
   const summaryRef = useRef(summary);
   const activeConversationIdRef = useRef(activeConversationId);
@@ -633,7 +639,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const rhinoTargetForks = useRef(new Set<string>());
   const dshTurns = useRef(new Map<string,AbortController>());
   const dshSteering = useRef(new Map<string, { requestId: string; resolveAttachmentUrl?: ChatVisionAttachmentResolver["resolve"]; pending: Map<string, DshSupplement> }>());
-  useEffect(()=>{const owned=dshTurns.current; return ()=>{for(const controller of owned.values())controller.abort();};},[]);
   const pendingApprovalsRef = useRef(new Map<string, PendingApprovalRun>());
   const activeToolMessagesRef = useRef(new Map<string, string>());
   const canvasRhinoTurnsRef = useRef(new Map<string, {
@@ -663,6 +668,26 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const messageWritesRef = useRef(new Map<string, Set<Promise<ChatMessage>>>());
   const modelUpdateVersionsRef = useRef(new Map<string, number>());
   const conversationLoadVersionRef = useRef(0);
+  // A host lives for one signed-in account. A late callback must stay invalid
+  // even if the same account signs in again before its response arrives.
+  useEffect(() => {
+    unmounted.current = false;
+    optionsRef.current = options;
+    return () => {
+      unmounted.current = true;
+      conversationLoadVersionRef.current++;
+      optionsRef.current = { ...optionsRef.current, onNotice: undefined, onWalletSettlementComplete: undefined,
+        onGeneratedMediaReady: undefined, onBatchStarted: undefined, onBatchMediaReady: undefined, onBatchCompleted: undefined };
+      for (const { controller } of preparingTurns.current.values()) controller.abort();
+      for (const controller of dshTurns.current.values()) controller.abort();
+      for (const { controller } of activeBatchRunsRef.current.values()) controller.abort();
+      for (const [id, request] of activeRequestsRef.current) {
+        interactions.stop(id);
+        if (!dshTurns.current.has(id)) void cancelChatCompletion(request.requestId).catch(() => {});
+      }
+      activeRequestsRef.current.clear();
+    };
+  }, [interactions]);
   if (!conversationPersistQueueRef.current) {
     conversationPersistQueueRef.current = createKeyedSerialTaskQueue();
   }
@@ -727,9 +752,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   const enqueueConversationPersist = useCallback((conversation: ChatConversation) => (
     conversationPersistQueueRef.current!(
       conversation.id,
-      () => upsertChatConversation(conversation),
+      () => currentSession() ? upsertChatConversation(conversation) : Promise.resolve(conversation),
     )
-  ), []);
+  ), [currentSession]);
 
   const applyConversationModel = useCallback(async (
     conversation: ChatConversation,
@@ -796,13 +821,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   }, [applyConversationModel, authoritativeModelOptions, conversations]);
 
   const persistMessageSoon = useCallback((message: ChatMessage, immediate = false) => {
+    if (!currentSession()) return;
     const existing = persistTimersRef.current.get(message.id);
     if (existing !== undefined) window.clearTimeout(existing);
     const persist = () => {
       persistTimersRef.current.delete(message.id);
       const writes = messageWritesRef.current;
       const pending = writes.get(message.id) || new Set<Promise<ChatMessage>>();
-      const operation = queueMessageWrite(message.id, () => upsertChatMessage(message));
+      const operation = queueMessageWrite(message.id, () => currentSession() ? upsertChatMessage(message) : Promise.resolve(message));
       pending.add(operation);
       writes.set(message.id, pending);
       void operation.catch(error => console.warn('保存 Chat 消息失败:', error)).finally(() => {
@@ -812,7 +838,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     };
     if (immediate) persist();
     else persistTimersRef.current.set(message.id, window.setTimeout(persist, 180));
-  }, [queueMessageWrite]);
+  }, [currentSession, queueMessageWrite]);
 
   const patchMessage = useCallback((messageId: string, updater: (message: ChatMessage) => ChatMessage, immediate = false) => {
     const currentMessage = messageCacheRef.current.get(messageId)
@@ -1043,7 +1069,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const baselineIds = new Set(projection.baseline.thinkingSteps?.map(step => step.id));
         const thinkingSteps = [...(projection.baseline.thinkingSteps || []).map(step => stable.get(step.id) ?? step),
           ...[...stable.values()].filter(step => !baselineIds.has(step.id))];
-        return { ...message, ...projection.baseline, thinkingSteps };
+        const usage = message.usage?.imageCharges
+          ? mergeChatUsage(projection.baseline.usage, { imageCharges: message.usage.imageCharges })
+          : projection.baseline.usage;
+        return { ...message, ...projection.baseline, usage, thinkingSteps };
       }, true);
     }
     active.originalTaskCheck = undefined;
@@ -1051,14 +1080,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   }, [patchMessage, setReconnectLabel]);
 
   const refreshConversations = useCallback(async (query = searchQuery) => {
+    if (!currentSession()) return [];
     const next = (await listChatConversations(query, 500, 0)).filter(conversation => chatConversationInScope(conversation, conversationScope));
+    if (!currentSession()) return [];
     conversationsRef.current = next;
     setConversations(next);
     return next;
-  }, [conversationScope, searchQuery]);
+  }, [conversationScope, currentSession, searchQuery]);
 
   const loadConversation = useCallback(async (conversationId: string) => {
-    if (!conversationId) return;
+    if (!conversationId || !currentSession()) return;
     const scopedConversation = conversationsRef.current.find(item => item.id === conversationId);
     if (!scopedConversation || !chatConversationInScope(scopedConversation, conversationScope)) {
       optionsRef.current.onNotice?.('???????? Chat ????????????');
@@ -1074,7 +1105,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         listChatMessages(conversationId, { limit: PAGE_SIZE }),
         getChatSummary(conversationId),
       ]);
-      if (conversationLoadVersionRef.current !== loadVersion || !conversationsRef.current.some(item => item.id === conversationId)) return;
+      if (!currentSession() || conversationLoadVersionRef.current !== loadVersion || !conversationsRef.current.some(item => item.id === conversationId)) return;
       // The user/assistant pair is visible before its two native writes finish.
       // Restore that same pair if the user returns during the writes.
       // The turn may also have finished while a stale SQLite snapshot was in flight.
@@ -1135,7 +1166,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         setLoading(false);
       }
     }
-  }, [cacheMessages, conversationScope, interactions, persistMessageSoon, syncActiveConversationActivity]);
+  }, [cacheMessages, conversationScope, currentSession, interactions, persistMessageSoon, syncActiveConversationActivity]);
 
   const createConversation = useCallback(async (
     model = optionsRef.current.productProfile === 'chat' && conversationScope === 'desktop'
@@ -1144,6 +1175,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     title = '新对话',
     forkedFrom?: string,
   ) => {
+    if (!currentSession()) throw new Error('账号已切换');
     const loadVersion = ++conversationLoadVersionRef.current;
     setLoading(false);
     const now = Date.now();
@@ -1169,7 +1201,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if ((mode === 'full' || mode === 'read_only') && await getWorkspacePermission(conversation.id, mode) !== mode)
           throw new Error('未能保留原对话的权限。');
       }
+      if (!currentSession()) throw new Error('账号已切换');
       await upsertChatConversation(conversation);
+      if (!currentSession()) throw new Error('账号已切换');
     }
     catch (error) { if (interactions.scopeFor(conversation.id)) interactions.select(activeConversationIdRef.current); throw error; }
     // Native bridges may consume the returned ID before React commits a render.
@@ -1190,14 +1224,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     setNextBeforeCreatedAt(undefined);
     syncActiveConversationActivity(conversation.id);
     return conversation;
-  }, [conversationScope, interactions, syncActiveConversationActivity]);
+  }, [conversationScope, currentSession, interactions, syncActiveConversationActivity]);
 
   useEffect(() => {
     let disposed = false;
     void (async () => {
       try {
         await migrateLegacyAgentConversations(optionsRef.current.model);
+        if (disposed || !currentSession()) return;
         let next = (await listChatConversations('', 500, 0)).filter(conversation => chatConversationInScope(conversation, conversationScope));
+        if (disposed || !currentSession()) return;
         const configuredModel = optionsRef.current.model.trim();
         if (configuredModel) {
           next = await Promise.all(next.map(conversation => (
@@ -1206,9 +1242,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               : conversation
           )));
         }
-        if (disposed) return;
+        if (disposed || !currentSession()) return;
         if (next.length === 0 && conversationScope !== 'canvas') {
           const created = await createConversation();
+          if (disposed || !currentSession()) return;
           next = [created];
         }
         conversationsRef.current = next;
@@ -1221,12 +1258,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const activeId = next.some(item => item.id === storedId) ? storedId : next[0].id;
         await loadConversation(activeId);
       } catch (error) {
+        if (disposed || !currentSession()) return;
         optionsRef.current.onNotice?.(`读取本地聊天失败：${String(error)}`);
         setLoading(false);
       }
     })();
     return () => { disposed = true; };
-  }, [conversationScope, createConversation, loadConversation]);
+  }, [conversationScope, createConversation, currentSession, loadConversation]);
 
   useEffect(() => {
     const unlisten = listen<Record<string, unknown>>('agent-openai-stream', event => {
@@ -1788,6 +1826,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 ? JSON.parse(call.resultJson).proposal?.pluginDraftRoot : undefined,
               installPluginDraft: approved && call.toolName === CREATE_DSH_PLUGIN && installPluginDraft,
               signal: batchController?.signal ?? run.dsh?.signal,
+              onImageCharge: (requestId, credits) => {
+                const charge = imageChargeUsage(requestId, credits);
+                if (charge) patchMessage(run.assistantMessageId, message => ({
+                  ...message, usage: mergeChatUsage(message.usage, charge),
+                }), true);
+              },
               onProgress: value => {
                 progressQueue = progressQueue.then(async () => {
                   call.resultJson = serializeChatToolResult(compactChatToolResult(call.toolName, value));
@@ -2059,6 +2103,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : inspectionFailure ? inspectionFailure
             : readFailure ? readFailure
             : error instanceof ImageOutputFormatUnavailable ? { code: 'IMAGE_FORMAT_UNAVAILABLE', dispatched: false, error: error.message }
+            : run.dsh.dispatched && (call.toolName === 'generate_image' || call.toolName === 'edit_image') && isPendingImageError(error)
+              ? { error: String(error), pending: true, confirmationRequired: true }
             : isChatModelBusyError(error) ? { error: publicModelFailure(error) }
             : call.toolName === 'generate_video' && error instanceof ChatCloudVideoFailed
               && videoExecutionPreference(run.userText) !== 'cloud'
@@ -2338,16 +2384,31 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       };
       const attached = !!currentUser?.attachments.length;
-      const prior = priorWork(history, conversationId, normalChat && !attached ? userText : '');
+      const prior = priorWork(history, conversationId, normalChat ? userText : '', attached,
+        olderImageHistoryRef.current.get(conversationId)?.deliveryIndex);
       const documentGoal = prior.target ? undefined : resolveDocumentGoal(userText, history, conversationId, assistantMessageId);
       const presentationText = prior.target ? null : resolvePresentationTurnText(userText, history);
       const unboundRhinoResume = !rhino && resumesRhinoTask(userText) && modelEngine === 'rhino';
-      activeRequest.verifyContentBeforeDisplay = !!(rhino || unboundRhinoResume || formaDemand || documentGoal || presentationText || isChatFileDeliveryRequest(userText));
+      activeRequest.verifyContentBeforeDisplay = !!(rhino || unboundRhinoResume || formaDemand || documentGoal || presentationText);
+      // A workspace operation and a chat attachment are separate actions. Only
+      // reconcile attachments when the model actually selected a delivery tool.
+      const modelHandlesWorkspace = (calls: ChatToolCall[]) =>
+        productProfile === 'chat' && !rhino && !modelEngine && !formaDemand && !documentGoal && !presentationText
+        && calls.some(c => isDshOfficeTool(c.toolName) || c.toolName === 'local_project' || c.toolName === 'local_computer')
+        && !prior.target && !calls.some(c => isLocalFileWriter(c.toolName)
+          || ['present', 'document_convert', 'document_recalculate'].includes(c.toolName)
+          || isChatGeneratedImageTool(c.toolName) || getGeneratedMediaFromToolCall(c).length > 0);
+      const permissionRefused = (c: ChatToolCall) => c.status === 'error' && isDshOfficeTool(c.toolName) && !isReadOnlyDshOfficeTool(c.toolName)
+        && parseArguments(c.resultJson || '{}').code === 'WORKSPACE_READ_ONLY';
       const deliveryFor = (calls: ChatToolCall[], finalText: string):
         { content: string; incomplete?: boolean; answer?: string } | null | undefined => {
         if (unboundRhinoResume && claimsRhinoFileDelivery(finalText)
           && !calls.some(c => getGeneratedFilesFromToolCall(c).some(f => f.format === '3dm'))) {
           return { incomplete: true, content: '本轮没有可核实的 3DM 交付文件。' };
+        }
+        if (modelHandlesWorkspace(calls) && finalText.trim()) {
+          if (calls.some(permissionRefused)) return { incomplete: true, content: normalizeVisibleChatText(groundMediaClaims(finalText)) };
+          return;
         }
         if (!documentGoal && !presentationText && (calls.some(call => call.toolName === CREATE_DSH_PLUGIN) || isAgentWorkspaceDelivery(calls))) return;
         const exportTarget = currentUserText === userText ? prior.target : undefined;
@@ -2366,10 +2427,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         // A failed attachment attempt is evidence about that file, not a replacement
         // for the model's analysis. Do not reuse unfinished streaming text here.
-        if (delivery?.incomplete && delivery.fileNotice && finalText.trim()) {
+        const notice = delivery?.fileNotice ?? delivery?.imageNotice;
+        if (delivery?.incomplete && notice && finalText.trim()) {
           const inspected = inspectGeminiPseudoToolText(finalText, { phase: 'final', userText: currentUserText });
           const answer = !inspected.detected && normalizeVisibleChatText(groundMediaClaims(inspected.visibleText)).trim();
-          if (answer) return { incomplete: true, answer, content: answer + '\n\n' + delivery.fileNotice };
+          if (answer) return { incomplete: true, answer, content: answer.includes(notice) ? answer : answer + '\n\n' + notice };
         }
         return delivery;
       };
@@ -2812,7 +2874,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const needs = { text: userText, prior, attachments: attached || hasReferenceImage || !!documentAction, office: !!(documentGoal || presentationText),
         cad: cadBuild || currentUser?.attachments.some(a => nativeFileKind(chatLocalAttachmentName(a)) === 'cad')
           || nativeFileKind(prior.file?.name ?? working?.path ?? '') === 'cad' || /\.(?:step|stp)\b/i.test(userText),
-        project: stagedPrototype || documentAction === 'edit' || isChatFileDeliveryRequest(userText), rhino: !!rhino || modelEngine === 'rhino',
+        project: stagedPrototype || documentAction === 'edit', rhino: !!rhino || modelEngine === 'rhino',
         blender: modelEngine === 'blender' || !!continuingBlender, model: formaRequested };
       const initial = scoped ? greeting ? [SEARCH_TOOLS] : initialToolNames(needs, offered) : undefined;
       if (pluginRevision?.canReplay && initial) for (const name of [TEST_PLUGIN_PANEL, CREATE_DSH_PLUGIN]) {
@@ -2845,14 +2907,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           && revisionHint + '普通文本修改无需启动终端或申请完全权限。工作区不包含父目录，交付目录由宿主管理。不要把交付目录或项目外的缓存当作当前工作目录。',
         needs.cad && !needs.rhino && !needs.blender && !tentative && offered.has('inspect_cad')
           && '先用 inspect_cad 读取 STEP/STP 原件。仅检查时不写入。修改附件时用 import_attachment 建立副本，按 load_workspace_dependencies 的 cadPython、cadRuntime 和 cadUsage 处理已有实体，保留原件，另存新版。装配件先检查结构和元数据，避免悄悄合并。对输出再次 inspect_cad 核实有效性、实体数、尺寸和体积变化，再用 present 交付。',
-        prior.file && '按上一版文件的回执路径读回，先核对最新内容，保留用户修改，按本次需求继续优化并验证新版。仅转换格式时直接转换源文件，勿重建或重复执行已完成的步骤。',
+        prior.file && '相关历史文件仅供定位。按本轮需求核对文件和版本。仅咨询时不改动，续改时保留原件和用户修改，另存并验证新版。仅转换格式时直接转换源文件，勿重建或重复执行已完成的步骤。',
         working && '上轮只写入了工作文件，尚未确认交付。先按回执读取当前内容，保留后续修改。使用最新读取的版本定向编辑，验证并按需交付新版。',
         pluginRevision && (pluginRevision.canReplay
           ? '继续优化上一版同名插件。先用 test_plugin_panel 复测原版，再用 edits 修改并复测。通过后用 create_dsh_plugin 和 panel.source="@tested-panel" 保存新版，版本由宿主生成。不要重新安装。'
           : '上版插件没有面板，目前无法用面板复测流程升级。不要新建同名插件或自动重装，请说明可以继续优化的部分。'),
         productProfile === 'chat' && executionSource === 'desktop' && !imageRecipe
           && officialDesktopPolicy(requestModel, offered, prefs.planning, !!(office?.fileReferences
-            && (documentGoal || presentationText || isChatFileDeliveryRequest(userText)))),
+            && (documentGoal || presentationText))),
         registry.instructions,
         '根据报错检查日志或已授权窗口，换方法继续并验证。结果不明先只读核实，不重放写入或付费操作。仅询问必要信息。',
         offered.has(SEARCH_TOOLS) && !imageRecipe && '能直接回答就直接回答。需要工具时自主选择，已有的直接用，缺少时再用 search_tools 检索。首批只展示部分能力，判断不可用前先核实。缺少非关键资料时说明假设并推进。',
@@ -3071,7 +3133,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const initialTools = initial === undefined ? undefined : [...activated].filter(name => enabledTools.some(t => t.function.name === name)).slice(0, 100);
         const projected = initialTools ? enabledTools.filter(t => initialTools.includes(t.function.name)) : enabledTools;
         const context = await composeChatRuntimeTurn({ messages: input, tools: projected, prepared: preparedContext,
-          loadedSkill, artifact: prior.file,
+          loadedSkill, artifact: prior.file, artifactCandidates: prior.candidates,
           skillCatalog: (!initial || (activated.has('skill') && !loadedSkill && !hasSelectedSkill)) && authorized.some(t => t.function.name === 'skill') && skillCatalog.length
             ? { skills: skillCatalog, complete: !!projectSkill?.complete && projectSkill.skills.length === skillCatalog.length } : undefined,
           humanMessages: runtimeHumanMessages,
@@ -3153,9 +3215,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const stageNote = rhino && calls.length ? normalizeVisibleChatText(inspected.visibleText).trim() : '';
           if (stageNote && rhinoProgress.length < 10 && !rhinoProgress.includes(stageNote.slice(0, 1000))) rhinoProgress.push(stageNote.slice(0, 1000));
           const isProgress = continuing || calls.length > 0;
-          if (isProgress && !recovering && !inspected.detected) {
-            latestProgress = publicStageProgress(normalizeVisibleChatText(inspected.visibleText)) || latestProgress;
-          }
+          const progressText = isProgress && !recovering && !inspected.detected ? normalizeVisibleChatText(inspected.visibleText) : '';
+          const previewCallIds = stageImageCallIds(progressText, assistantMessageId, activeCalls.values());
+          const progress = publicStageProgress(progressText);
+          if (progress) latestProgress = progress;
           const resume = !continuing && !calls.length && (shouldResumeForma(receipt.content) || shouldResumePresentation(receipt.content) || shouldResumePlugin(receipt.content) || !!remainingLocalStep([...activeCalls.values()], receipt.content));
           const content = incomplete || resume || continuing || recovering || inspected.detected || (!calls.length && finalVerification?.canClaimCompleted === false) ? '' : !calls.length ? checkFinalContent(receipt.content) ?? authoredPluginResponse() ?? visible
             : isProgress ? '' : visible;
@@ -3164,9 +3227,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const updated = { ...message, content, reasoning: reasoning || message.reasoning,
               ...(continuing && { reasoning: undefined, reasoningStatus: undefined, reasoningStartedAt: undefined, reasoningCompletedAt: undefined }),
               usage: mergeChatUsage(message.usage, usage, receipt.requestId), toolCalls: mergePresentationToolCalls(message.toolCalls, calls) };
-            const progress = isProgress && !recovering && !inspected.detected ? publicStageProgress(normalizeVisibleChatText(inspected.visibleText)) : '';
-            return progress
-              ? upsertChatThinkingStep(updated, `progress-${requestId}-${round}`, { type: 'progress', title: '任务进展', detail: progress,
+            return progress || previewCallIds.length
+              ? upsertChatThinkingStep(updated, `progress-${requestId}-${round}`, { type: 'progress', title: '任务进展', detail: progress, previewCallIds,
                 status: 'completed', startedAt: receivedAt, completedAt: receivedAt })
               : updated;
           }, true);
@@ -3529,7 +3591,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               } else {
                 if (!office || !office.tools.some(tool => tool.function.name === frame.name)) throw new Error('本轮未提供此原生文件工具。');
                 const currentPermission = await resolveWorkspacePermission(conversationId, readWorkspacePreferences(conversationId).planning);
-                if (currentPermission === 'read_only' && (!isReadOnlyDshOfficeTool(frame.name) || ['read_image', 'view_image'].includes(frame.name))) throw new Error('当前会话只允许读取，文件操作未执行。');
+                if (currentPermission === 'read_only' && (!isReadOnlyDshOfficeTool(frame.name) || ['read_image', 'view_image'].includes(frame.name))) {
+                  result = { code: 'WORKSPACE_READ_ONLY', dispatched: false };
+                  throw new Error('当前会话只允许读取，文件操作未执行。');
+                }
                 const officeArgs = frame.name === 'import_attachment'
                   ? documentToolArguments(frame.name, parseArguments(frame.arguments, true), conversationId, [...indexedDocuments, ...turnHistory()],
                     olderImageHistoryRef.current.has(conversationId))
@@ -3593,7 +3658,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 + (documentAction === 'edit' ? revisionHint : '保留原件。仅在用户要求修改时编辑工作副本。') };
             } else if (nativeDispatched && result.pending === true && result.source === 'dsh-native'
               && ['run_command', 'job_output', 'job_kill'].includes(frame.name)) {
-              modelOutput = { ...result, hint: '后台任务尚未完成。可继续独立步骤，需要结果时用 job_output(job_id, wait=true) 核对终态与输出。不要重复启动或提前宣称交付。' };
+              const handoff = result.releasedForInput === true
+                ? '用户有新补充，已结束等待，原任务仍在后台。先回应补充，再按新要求判断是否继续等待、调整后续步骤'
+                  + (offered.has('job_kill') ? '或用 job_kill 停止不再需要且可安全停止的任务。' : '。')
+                : '后台任务尚未完成。可继续独立步骤，';
+              modelOutput = { ...result, hint: handoff + '需要结果时用 job_output(job_id, wait=true) 核对终态与输出。不要重复启动或提前宣称交付。' };
             } else if (nativeDispatched && frame.name === 'job_output' && result.source === 'dsh-native' && result.commandFailed === true) {
               modelOutput = { ...result, hint: '已读取后台输出，命令执行失败。核对退出码、诊断和实际产物后修复。' };
             } else if (frame.name === 'read' && nativeDispatched && !nativeUnknown && call.status === 'error' && typeof result.error === 'string') {
@@ -3882,7 +3951,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               return requested.length > 0 && requested.every(name => typeof name === 'string' && name.trim() && seen.has(name.trim().replace(/\\/g, '/')));
             };
             const mediaRepair = localMediaRepair(previous, currentUserText);
+            const workspaceAnswer = modelHandlesWorkspace(previous);
             const failure = previous.filter((c, index) => c.status !== 'completed'
+              && !(workspaceAnswer && c.status === 'error' && (isDshOfficeTool(c.toolName) || c.toolName === 'local_project')
+                && !parseArguments(c.resultJson || '{}').outcomeUnknown)
               && !(mediaRepair?.repaired && c === mediaRepair.failed)
               && !(rhino && c.status === 'error' && (c.toolName.startsWith('rhino_') || draftWorkspace && failedIntermediateStep(c)))
               && !reviewedBlenderFiles(c, index)
@@ -4080,10 +4152,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               }
               if (expensive && run.dsh.dispatched && receipt.isError && call.status === 'error' && !videoFallback) {
                 const failure = parseArguments(call.resultJson || '{}');
-                const advice = run.dsh.allowLocalMedia && toolFailureGuidance(call, [], true);
+                const advice = toolFailureGuidance(call, [], run.dsh.allowLocalMedia);
                 receipt = { ...receipt, output: { ...failure,
                   ...(receipt.output && typeof receipt.output === 'object' ? receipt.output : { error: String(receipt.output) }),
-                  paidActionDispatched: true, instruction: advice && advice.kind === 'local_alternative'
+                  paidActionDispatched: true, instruction: isChatGeneratedImageTool(call.toolName) && advice?.kind === 'inspect_read'
+                    ? advice.instruction
+                    : advice?.kind === 'local_alternative'
                     ? '此付费请求已经发出。' + advice.instruction
                     : '此付费请求已经发出。不要重复计费。可查证状态、继续独立工作或采用免费方案，说明未完成项。' } };
               }
@@ -4492,6 +4566,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     automation?: Pick<AutomationRun, 'id' | 'account'>,
     resume?: ChatResume,
   ) => {
+    if (!currentSession()) return false;
     const text = content.trim();
     if (!text && pendingAttachments.length === 0 && !retry?.user.attachments.length) return false;
     const freshRetry = retry;
@@ -4500,6 +4575,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const canvasId = automation ? undefined : optionsRef.current.getActiveCanvasId?.();
     const prepareDesktopRhino = optionsRef.current.prepareCanvasRhinoTurn;
     if (executionSource === 'rhino') await ensureRhinoRuntimeLoaded();
+    if (!currentSession()) return false;
     let conversation = conversationsRef.current.find(item => item.id === (targetConversationId || activeConversationIdRef.current));
     if (conversation && (dshTurns.current.has(conversation.id) || canvasRhinoTurnsRef.current.has(conversation.id) || rhinoTargetForks.current.has(conversation.id))) return false;
     if (conversation && (
@@ -4699,6 +4775,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         desktopRoute = 'clarify';
       }
     }
+    if (!currentSession()) return false;
     if (conversation && executionSource === 'desktop' && !resumeRequestId && !automation && !resume
       && (retry?.newRhinoDraft || (!retry && (desktopRoute ? switchTarget : optionsRef.current.shouldForkRhinoTarget?.(conversation.id, text))))) {
       const originalConversationId = conversation.id;
@@ -4761,6 +4838,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return false;
       }
     }
+    if (!currentSession()) return false;
     const attachments: ChatAttachment[] = (originalUser ? retryAttachments : undefined)
       ?? (retryAttachments ?? preparedAttachments).map((attachment, index) => ({
       ...attachment,
@@ -4811,12 +4889,15 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const earlier = olderImageHistoryRef.current.get(conversationId);
     if (earlier) {
       earlier.documentIndex = [];
+      earlier.deliveryIndex = undefined;
       if (!automation && executionSource === 'desktop' && !preparation.signal.aborted) {
+        const deliveries = optionsRef.current.productProfile === 'chat' ? earlierDeliveryLookup(contextHistory, userMessage) : undefined;
+        earlier.deliveryIndex = deliveries?.index;
         try {
           earlier.documentIndex = await earlierDocumentIndex(contextHistory, userMessage, earlier.cursor, cursor => {
             preparation.signal.throwIfAborted();
             return listChatMessages(conversationId, { ...cursor, limit: PAGE_SIZE });
-          });
+          }, deliveries);
         } catch (error) {
           console.warn('读取更早的附件索引失败', error);
         }
@@ -4994,6 +5075,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
     }
     try {
+      if (!currentSession()) return false;
       if (replacement) {
         const timer = persistTimersRef.current.get(replacement.id);
         if (timer !== undefined) window.clearTimeout(timer);
@@ -5017,10 +5099,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       } else {
         await upsertChatMessage(userMessage);
+        if (!currentSession()) return false;
         await Promise.all(attachments.map(upsertChatAttachment));
+        if (!currentSession()) return false;
         await upsertChatMessage(assistantMessage);
       }
+      if (!currentSession()) return false;
       await recordConversationReply(userMessage, now + 1, text || '图片对话');
+      if (!currentSession()) return false;
       try {
         onAccepted?.({ conversationId, assistantMessageId: assistantMessage.id });
       } catch (error) {
@@ -5677,6 +5763,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     applyConversationModel,
     cacheMessages,
     createConversation,
+    currentSession,
     recordConversationReply,
     getConversationMessages,
     classifyRequest,
@@ -5832,7 +5919,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   }, [cacheMessages, sendMessage]);
 
   const executeAutomationRun = useCallback(async (run: AutomationRun): Promise<AutomationRunResult> => {
-    if (optionsRef.current.productProfile !== 'chat' || conversationScope !== 'desktop') return 'failed';
+    if (!currentSession() || optionsRef.current.productProfile !== 'chat' || conversationScope !== 'desktop') return 'failed';
     const id = run.conversationId;
     if (dshTurns.current.has(id) || busyConversationIdsRef.current.has(id) || pendingApprovalsRef.current.has(id)) return 'busy';
     let conversation = conversationsRef.current.find(item => item.id === id);
@@ -5850,7 +5937,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const status = messageCacheRef.current.get(messageId)?.status;
     if (!status && (dshTurns.current.has(id) || busyConversationIdsRef.current.has(id))) return 'busy';
     return status === 'completed' ? 'completed' : status === 'cancelled' ? 'cancelled' : 'failed';
-  }, [conversationScope, sendMessage]);
+  }, [conversationScope, currentSession, sendMessage]);
 
   const selectConversation = useCallback(async (id: string) => {
     if (id === activeConversationIdRef.current) {

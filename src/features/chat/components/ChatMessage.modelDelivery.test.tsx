@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { getGeneratedMediaFromToolCall, type ChatMessage as Message, type ChatToolCall } from '../model/chatTypes';
 import { deliveredFiles } from '../runtime/chatDeliveryLedger';
 import { ChatMessage } from './ChatMessage';
+import { deliveryPreviews } from './ChatDeliveryPreviews';
 import { rhinoStepPreviewCount } from './ChatRhinoStepPreview';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => 'asset:' + path }));
@@ -47,6 +48,55 @@ function renderWithMediaActions(...toolCalls: ChatToolCall[]) {
 }
 
 describe('model deliveries in completed replies', () => {
+  it('shows multi-batch pictures without inline duplicates and keeps every distinct downloadable file', () => {
+    const present = (id: string, files: object[]) => ({ ...receipt('present', { source: 'dsh-native', nativeTool: 'present', files }), id });
+    const image = (dir: string, digit: string) => ({ id: dir, path: 'D:/delivery/' + dir + '/render.png',
+      sourcePath: 'C:/work/' + dir + '/render.png', mediaType: 'image/png', bytes: 515, sha256: digit.repeat(64) });
+    const first = present('first', [image('a', 'a'), { path: 'D:/delivery/product.blend' }]);
+    const second = present('second', [image('b', 'b'), image('copy', 'a'), { path: 'D:/delivery/shot.fbx' },
+      { path: 'D:/delivery/project.c4d' }, { path: 'D:/delivery/shot.mp4', mediaType: 'video/mp4' }]);
+    const message: Message = { id: 'reply', role: 'assistant', status: 'streaming', conversationId: 'model', createdAt: 1,
+      content: '', attachments: [], toolCalls: [first, second] };
+    const previews = deliveryPreviews(message, deliveredFiles(message.toolCalls), []);
+    expect(previews.items.map(item => [item.callId, item.path])).toEqual([
+      ['first', 'D:/delivery/a/render.png'], ['second', 'D:/delivery/b/render.png'],
+    ]);
+    const live = renderToStaticMarkup(<ChatMessage message={message} />);
+    expect(live.match(/class="chat-delivery-previews__item"/g)).toHaveLength(2);
+    expect(live.match(/title="另存为 · /g)).toHaveLength(4);
+    expect(live.match(/title="定位文件 · /g)).toHaveLength(4);
+    expect(live).toContain('展开全部 7 个文件');
+    expect(live.match(/<video\b/g)).toHaveLength(1);
+    const modelCards = render(present('models', [{ path: 'D:/delivery/shot.fbx' }, { path: 'D:/delivery/project.c4d' }]));
+    expect(modelCards).toContain('Cinema 4D 工程');
+    expect(modelCards).toContain('FBX 交换文件');
+    expect(live).not.toMatch(/asset:D:\/delivery\/.*?render\.png"/);
+    const done = renderToStaticMarkup(<ChatMessage message={{ ...message, status: 'completed',
+      content: '![效果](<C:/work/a/render.png>)' }} />);
+    expect(done).toContain('#reveal-file=');
+    expect(done).not.toContain('chat-reply-image');
+    expect(done.match(/<video\b/g)).toHaveLength(1);
+    expect(done.match(/class="chat-delivery-previews__item"/g)).toHaveLength(2);
+  });
+  it('keeps the original video player and the published copy actions, without replaying media generation', () => {
+    const copy = receipt('present', { source: 'dsh-native', nativeTool: 'present',
+      files: [{ path: 'D:/delivery/shot.mp4', sourcePath: 'D:\\work\\shot.mp4', mediaType: 'video/mp4' }] });
+    const video = receipt('generate_video', { media: [{ type: 'video', path: 'D:/work/shot.mp4' }] });
+    const html = render(video, copy);
+    expect(html.match(/<video\b/g)).toHaveLength(1);
+    expect(html).toContain('定位文件 · D:/delivery/shot.mp4');
+  });
+  it('does not preview a photo from a stale, unrelated or rejected receipt', () => {
+    const files = [{ path: 'D:/output/image.jpg', bytes: 290 }];
+    const presented = { source: 'dsh-native', nativeTool: 'present', files };
+    for (const call of [
+      { ...receipt('present', presented), messageId: 'other' }, receipt('present', { files }),
+      receipt('present', { ...presented, outcomeUnknown: true }), receipt('present', { ...presented, cancelled: true }),
+      receipt('present', { ...presented, files: [{ path: 'D:/large.png', bytes: 16 * 1024 * 1024 + 1 }] }),
+      receipt('present', { ...presented, files: [{ path: 'https://example.org/photo.png' }] }),
+      receipt('read_image', { ...presented, nativeTool: 'read_image' }),
+    ]) expect(render(call)).not.toContain('chat-delivery-previews');
+  });
   it('plays a verified native Rhino recording once with direct file actions and no paid media retry', () => {
     const mirror = { ...clip, path: 'd:\\录像\\rhino-motion-1.mp4', mimeType: 'video/mp4' };
     const html = renderWithMediaActions(receipt('generate_video', { media: [mirror] }), recording,

@@ -682,6 +682,7 @@ export const ChatView = memo(function ChatView({
   };
   const queuedCount = activeQueue.length;
   const insertingCount = activeQueue.filter(turn => turn.inserting || turn.waitingFor).length;
+  const acceptedCount = activeQueue.filter(turn => turn.inserting === 'native').length;
   const visibleMessages = useMemo(() => {
     const existing = new Set(runtime.messages.map(message => message.id));
     const additions: ChatMessage[] = [];
@@ -1497,7 +1498,8 @@ export const ChatView = memo(function ChatView({
             <button type="button" onClick={() => runtime.resumePrompt?.(true)}>继续任务</button>
           </div>}
           {queuedCount > 0 && <p className="chat-composer-queue" role="status">{[
-            insertingCount > 0 && `${insertingCount} 条追加需求将在下一步插入`,
+            acceptedCount > 0 && `已收到 ${acceptedCount} 条补充，等待模型处理`,
+            insertingCount > acceptedCount && `${insertingCount - acceptedCount} 条追加需求将在下一步插入`,
             queuedCount > insertingCount && `${queuedCount - insertingCount} 条追加消息等待发送`,
           ].filter(Boolean).join(' · ')}</p>}
           {recoveringCount > 0 && <p className="chat-composer-queue" role="status">
@@ -1633,7 +1635,9 @@ export const ChatView = memo(function ChatView({
           {useWorkbenchStyle && !welcome && (latestAssistant || runtime.busy) && <div className="chat-workspace-usage" aria-label="Token 用量">
             {lastUsage ? <>
               {usageMessage !== latestAssistant && <span>上次记录</span>}
-              {lastUsage.settledCredits != null && <span title="这条回复的模型调用已结算积分，按服务端实际价格逐轮更新">已结算 {lastUsage.settledCredits} 积分</span>}
+              {lastUsage.settledCredits != null && <span title="这条回复的对话和生图费用合计，按服务端实际结算更新">
+                已结算 {lastUsage.settledCredits} 积分{lastUsage.imageCredits != null && `（含生图 ${lastUsage.imageCredits} 积分）`}
+              </span>}
               {usageScope && <span title={lastUsage.tokensByRequest
                 ? '按请求去重汇总本条回复和实际发生的子任务。输入含各次重复上下文，缺失的用量不估算。'
                 : '旧版仅保留最后一次返回的 Token 数，不能据此推算整条回复用量。'}>{usageScope}</span>}

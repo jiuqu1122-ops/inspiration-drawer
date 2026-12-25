@@ -32,6 +32,8 @@
 
 .chat-image-check__tile { min-width: 0; }
 .chat-image-check__tile:only-child { grid-column: 1 / -1; max-width: 216px; }
+.chat-image-check--stage .chat-image-check__grid { margin-left: 0; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
+.chat-image-check--stage .chat-image-check__tile:only-child { max-width: 460px; }
 
 .chat-image-check__thumb,
 .chat-image-check__empty {

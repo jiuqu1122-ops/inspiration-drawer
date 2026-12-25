@@ -78,7 +78,7 @@ export function WorkbenchWindowControls({ action, maximized }: { action: (action
   );
 }
 
-export function WorkbenchRail({ modules = workbenchModules, activeModule, page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, account, quotaAccount, onQuotaUsage, pinnedPlugins = [], registeredEntries = [], activePlugin, onOpenPlugin }: {
+export function WorkbenchRail({ modules = workbenchModules, activeModule, page, panel, docked, onPanelChange, onNavigate, onBrowser, renderPanel, settingsOpen, onSettings, onUpdate, checkingUpdate, updateAction, account, quotaAccount, onQuotaUsage, onEnterprise, pinnedPlugins = [], registeredEntries = [], activePlugin, onOpenPlugin }: {
   modules?: readonly (typeof workbenchModules[number])[];
   activeModule?: WorkbenchPanel;
   page: WorkbenchPage;
@@ -92,15 +92,18 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
   onSettings: () => void;
   onUpdate: () => void;
   checkingUpdate: boolean;
+  updateAction?: string | null;
   account: WorkbenchAccountMenuOptions;
   quotaAccount: CloudAccountSummary | null;
   onQuotaUsage: () => void;
+  onEnterprise?: () => void;
   pinnedPlugins?: WorkbenchPluginEntry[];
   registeredEntries?: { id: string; label: string; selected: boolean; run: () => void }[];
   activePlugin?: string | null;
   onOpenPlugin?: (id: string) => void;
 }) {
   const railRef = useRef<HTMLDivElement>(null);
+  const updateLabel = updateAction ?? (checkingUpdate ? '正在检查更新' : '检查更新');
   const panelRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const focusPanelRef = useRef(false);
@@ -212,8 +215,10 @@ export function WorkbenchRail({ modules = workbenchModules, activeModule, page, 
       </nav>
       <div className="workbench-rail__footer">
         <button type="button" className="workbench-rail__button" data-drawer-settings-toggle="true" aria-current={settingsOpen ? 'page' : undefined} onPointerEnter={() => onPanelChange(null)} onClick={onSettings} aria-label="设置" title="设置"><Settings /></button>
-        <button type="button" className="workbench-rail__button" onPointerEnter={() => onPanelChange(null)} onClick={onUpdate} disabled={checkingUpdate} aria-label={checkingUpdate ? '正在检查更新' : '检查更新'} title="检查更新"><CircleArrowDown /></button>
-        <WorkbenchQuotaMenu account={quotaAccount} onUsage={onQuotaUsage} onOpen={openFooterMenu} />
+        <button type="button" className="workbench-rail__button" data-update-available={!!updateAction}
+          onPointerEnter={() => onPanelChange(null)} onClick={onUpdate} disabled={checkingUpdate}
+          aria-label={updateLabel} title={updateLabel}><CircleArrowDown aria-hidden="true" /></button>
+        <WorkbenchQuotaMenu account={quotaAccount} onUsage={onQuotaUsage} onOpen={openFooterMenu} onEnterprise={onEnterprise} />
         <WorkbenchAccountMenu {...account} onOpen={openFooterMenu} />
       </div>
       </div>

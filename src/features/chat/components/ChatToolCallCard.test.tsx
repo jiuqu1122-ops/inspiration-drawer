@@ -34,6 +34,16 @@ const renderCard = (call = searchCall(), expanded = false, rawOpen = false) => {
 };
 beforeEach(() => { disclosure.initial = []; });
 
+it('shows unresolved outputs separately from failed images without exposing request IDs in the summary', () => {
+  const pendingRequests = [{ index: 1, clientRequestId: 'job-b' }, { index: 2, clientRequestId: 'job-c' }];
+  const rendered = renderCard(searchCall({ succeeded: 1, failed: 0, pendingRequests }, { toolName: 'generate_image' }));
+  expect(buttonText(rendered)).toContain('已生成 1 张 · 2 张待确认');
+  expect(rendered).not.toMatch(/job-b|job-c|失败|已完成/);
+  const batch = renderCard(searchCall({ succeeded: 0, failed: 0, pendingRequests,
+    outputCounts: { succeeded: 3, failed: 1 } }, { toolName: 'batch_image_operation' }));
+  expect(buttonText(batch)).toContain('已生成 3 张 · 2 张待确认 · 1 张失败');
+});
+
 it('distinguishes a rejected present attempt from a later local handoff', () => {
   const error = '请求未完成：Office requires a regular file inside the bound project or this conversation’s deliverables.';
   const failed = searchCall({ error }, { toolName: 'present', status: 'error' });

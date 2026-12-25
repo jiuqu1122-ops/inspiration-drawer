@@ -67,8 +67,9 @@ const isSafeExternalUrl = (value?: string) => {
   }
 };
 
-export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument, conversationId, requestId, filePaths = [], files, htmlArtifacts, onPreviewMedia }: {
+export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = '', onPreviewHtml, localDocument, conversationId, requestId, filePaths = [], files, htmlArtifacts, onPreviewMedia, previewedImages }: {
   requestId?: string; files?: ReplyFile[]; htmlArtifacts?: ChatHtmlArtifact[];
+  previewedImages?: ReadonlySet<string>;
   content: string; messageId?: string; onPreviewHtml?: (id: string) => void; localDocument?: boolean;
   conversationId?: string; filePaths?: string[]; onPreviewMedia?: (media: ChatGeneratedMedia, related?: ChatGeneratedMedia[]) => void;
 }) {
@@ -94,7 +95,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
     if (!localDocument && messageId && conversationId && local && !local.model) {
       // Some models use image Markdown for an interactive HTML "preview".
       // Never send HTML to the image decoder or render it in the host document.
-      if (/\.html?$/i.test(local.path)) return <ReplyFileLink path={local.path} href={String(src)}
+      if (/\.html?$/i.test(local.path) || previewedImages?.has(local.path)) return <ReplyFileLink path={local.path} href={String(src)}
         model={false} conversationId={conversationId} requestId={requestId} onPreviewHtml={previewFor(local.path)}>
         {alt || local.path.split(/[\\/]/).pop()}
       </ReplyFileLink>;
@@ -105,7 +106,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content, messageId = ''
     return !localDocument && typeof src === 'string' && isSafeExternalUrl(src)
       ? <img src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />
       : alt ? <span>{alt}</span> : null;
-  }, [localDocument, messageId, conversationId, requestId, onPreviewMedia, previewFor]);
+  }, [localDocument, messageId, conversationId, requestId, onPreviewMedia, previewFor, previewedImages]);
   return (
     <div className="chat-markdown">
       <ReactMarkdown

@@ -2,6 +2,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod history_ownership;
+pub(crate) use history_ownership::assign_upgrade_history;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConversationRecord {
@@ -184,20 +187,46 @@ pub struct ChatMessagePage {
 pub struct LegacyChatMigrationPayload {
     pub conversations: Vec<Value>,
     #[serde(default)]
+    pub device_wide: bool,
+    #[serde(default)]
     pub default_model: Option<String>,
 }
 
 pub struct ChatRepository {
     conn: Connection,
+    account: Option<String>,
     memory_notifier: Option<tauri::AppHandle>,
+}
+
+const WRONG_ACCOUNT: &str = "当前账号无法使用这条对话，请重新打开会话列表。";
+
+pub(crate) fn owns_chat(conn: &Connection, conversation_id: &str) -> Result<bool, String> {
+    let Some(account) = crate::commands::license::cached_cloud_account_key() else { return Ok(false) };
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM chat_conversations WHERE id=?1 AND account_key=?2)",
+        params![conversation_id, account], |row| row.get(0)).map_err(|e| e.to_string())
 }
 
 impl ChatRepository {
     pub fn new(conn: Connection) -> Self {
         Self {
             conn,
+            #[cfg(not(test))]
+            account: crate::commands::license::cached_cloud_account_key(),
+            #[cfg(test)]
+            account: Some("test-account".into()),
             memory_notifier: None,
         }
+    }
+
+    fn owner(&self) -> Result<&str, String> {
+        self.account.as_deref().ok_or_else(|| WRONG_ACCOUNT.to_owned())
+    }
+
+    pub(crate) fn check_owner(&self, expected: &str) -> Result<(), String> {
+        if self.owner()? != expected {
+            return Err(WRONG_ACCOUNT.into());
+        }
+        Ok(())
     }
 
     pub fn with_memory_notifier(mut self, app: tauri::AppHandle) -> Self {
@@ -219,7 +248,7 @@ impl ChatRepository {
 
     pub fn conversation_count(&self) -> Result<i64, String> {
         self.conn
-            .query_row("SELECT COUNT(*) FROM chat_conversations", [], |row| {
+            .query_row("SELECT COUNT(*) FROM chat_conversations WHERE account_key=?1", [&self.account], |row| {
                 row.get(0)
             })
             .map_err(|error| error.to_string())
@@ -247,7 +276,7 @@ impl ChatRepository {
                  WHERE conversation_id = chat_conversations.id AND role = 'user'
                  ORDER BY created_at ASC, id ASC LIMIT 1) AS first_user_message
             FROM chat_conversations
-            WHERE archived = ?1
+            WHERE archived = ?1 AND account_key = ?6
               AND (?2 = '' OR title LIKE ?3 ESCAPE '\')
             ORDER BY updated_at DESC, id DESC
             LIMIT ?4 OFFSET ?5
@@ -255,7 +284,7 @@ impl ChatRepository {
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
-            .query_map(params![archived, search, pattern, limit, offset], |row| {
+            .query_map(params![archived, search, pattern, limit, offset, self.account], |row| {
                 Ok(ChatConversationRecord {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -273,8 +302,8 @@ impl ChatRepository {
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<ChatConversationRecord>, String> {
         self.conn.query_row(
-            "SELECT id, title, model, created_at, updated_at, archived FROM chat_conversations WHERE id = ?1",
-            [id],
+            "SELECT id, title, model, created_at, updated_at, archived FROM chat_conversations WHERE id = ?1 AND account_key = ?2",
+            params![id, self.account],
             |row| Ok(ChatConversationRecord {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -296,15 +325,16 @@ impl ChatRepository {
             .conn
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        tx.execute(
+        let changed = tx.execute(
             r#"
-            INSERT INTO chat_conversations (id, title, model, created_at, updated_at, archived)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO chat_conversations (id, title, model, created_at, updated_at, archived, account_key)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 model = excluded.model,
                 updated_at = MAX(chat_conversations.updated_at, excluded.updated_at),
                 archived = excluded.archived
+            WHERE chat_conversations.account_key = excluded.account_key
             "#,
             params![
                 conversation.id,
@@ -313,9 +343,11 @@ impl ChatRepository {
                 conversation.created_at,
                 conversation.updated_at,
                 if conversation.archived { 1 } else { 0 },
+                self.owner()?,
             ],
         )
         .map_err(|error| error.to_string())?;
+        if changed != 1 { return Err(WRONG_ACCOUNT.into()); }
         let restored = if Self::supports_memory_id(&conversation.id) {
             crate::commands::design_memory::restore_source_in_transaction(
                 &tx,
@@ -337,7 +369,7 @@ impl ChatRepository {
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
         let changed = tx
-            .execute("DELETE FROM chat_conversations WHERE id = ?1", params![id])
+            .execute("DELETE FROM chat_conversations WHERE id = ?1 AND account_key=?2", params![id, self.owner()?])
             .map_err(|error| error.to_string())?;
         if changed > 0 && Self::supports_memory_id(id) {
             crate::commands::design_memory::invalidate_source_in_transaction(
@@ -365,6 +397,7 @@ impl ChatRepository {
             SELECT id, conversation_id, role, content, status, created_at, metadata_json
             FROM chat_messages
             WHERE conversation_id = ?1
+              AND EXISTS(SELECT 1 FROM chat_conversations WHERE id=?1 AND account_key=?5)
               AND (created_at < ?2 OR (?4 IS NOT NULL AND created_at = ?2 AND id < ?4))
             ORDER BY created_at DESC, id DESC
             LIMIT ?3
@@ -377,7 +410,8 @@ impl ChatRepository {
                     options.conversation_id,
                     before,
                     fetch_limit,
-                    options.before_id
+                    options.before_id,
+                    self.account
                 ],
                 |row| {
                     let metadata = row
@@ -434,15 +468,17 @@ impl ChatRepository {
         } else {
             Some(serde_json::to_string(&metadata).map_err(|error| error.to_string())?)
         };
-        self.conn
+        let changed = self.conn
             .execute(
                 r#"
             INSERT INTO chat_messages (id, conversation_id, role, content, status, created_at, metadata_json)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+            WHERE EXISTS(SELECT 1 FROM chat_conversations WHERE id=?2 AND account_key=?8)
             ON CONFLICT(id) DO UPDATE SET
                 content = excluded.content,
                 status = excluded.status,
                 metadata_json = excluded.metadata_json
+            WHERE chat_messages.conversation_id = excluded.conversation_id
             "#,
                 params![
                     message.id,
@@ -452,13 +488,15 @@ impl ChatRepository {
                     message.status,
                     message.created_at,
                     metadata_json,
+                    self.owner()?,
                 ],
             )
             .map_err(|error| error.to_string())?;
+        if changed != 1 { return Err(WRONG_ACCOUNT.into()); }
         self.conn
             .execute(
-                "UPDATE chat_conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
-                params![message.conversation_id, message.created_at],
+                "UPDATE chat_conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1 AND account_key=?3",
+                params![message.conversation_id, message.created_at, self.account],
             )
             .map_err(|error| error.to_string())?;
         Ok(message)
@@ -467,8 +505,9 @@ impl ChatRepository {
     pub fn replace_assistant_message(&self, message: ChatMessageRecord) -> Result<ChatMessageRecord, String> {
         let tx = self.conn.unchecked_transaction().map_err(|error| error.to_string())?;
         let existing: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1 AND conversation_id = ?2 AND role = 'assistant' AND status != 'streaming')",
-            params![message.id, message.conversation_id],
+            "SELECT EXISTS(SELECT 1 FROM chat_messages m JOIN chat_conversations c ON m.conversation_id=c.id
+             WHERE m.id = ?1 AND m.conversation_id = ?2 AND m.role = 'assistant' AND m.status != 'streaming' AND c.account_key=?3)",
+            params![message.id, message.conversation_id, self.owner()?],
             |row| row.get(0),
         ).map_err(|error| error.to_string())?;
         if !existing || message.role != "assistant" || message.status != "streaming" {
@@ -491,18 +530,22 @@ impl ChatRepository {
         &self,
         attachment: ChatAttachmentRecord,
     ) -> Result<ChatAttachmentRecord, String> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             r#"
             INSERT INTO chat_attachments (id, message_id, type, path, thumbnail_path, mime_type, metadata_json, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+            WHERE EXISTS(SELECT 1 FROM chat_messages m JOIN chat_conversations c ON c.id=m.conversation_id
+                         WHERE m.id=?2 AND c.account_key=?9)
             ON CONFLICT(id) DO UPDATE SET
                 path = excluded.path,
                 thumbnail_path = excluded.thumbnail_path,
                 mime_type = excluded.mime_type,
                 metadata_json = excluded.metadata_json
+            WHERE chat_attachments.message_id = excluded.message_id
             "#,
-            params![attachment.id, attachment.message_id, attachment.attachment_type, attachment.path, attachment.thumbnail_path, attachment.mime_type, attachment.metadata_json, attachment.created_at],
+            params![attachment.id, attachment.message_id, attachment.attachment_type, attachment.path, attachment.thumbnail_path, attachment.mime_type, attachment.metadata_json, attachment.created_at, self.owner()?],
         ).map_err(|error| error.to_string())?;
+        if changed != 1 { return Err(WRONG_ACCOUNT.into()); }
         Ok(attachment)
     }
 
@@ -517,11 +560,12 @@ impl ChatRepository {
                  FROM chat_attachments a
                  JOIN chat_messages m ON m.id = a.message_id
                  WHERE m.conversation_id = ?2 AND m.role = 'user' AND a.type = 'file'
+                   AND EXISTS(SELECT 1 FROM chat_conversations WHERE id=?2 AND account_key=?3)
                    AND (a.id = ?1 OR (?1 GLOB 'sha256:*' AND
                      json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.dshFile.attachmentId') = ?1))
                  ORDER BY (a.id = ?1) DESC, m.created_at DESC, a.created_at DESC, a.id DESC
                  LIMIT 1",
-                params![attachment_id, conversation_id],
+                params![attachment_id, conversation_id, self.account],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -531,31 +575,37 @@ impl ChatRepository {
     pub fn find_user_media_attachment(&self, conversation_id: &str, attachment_id: &str) -> Result<Option<(String,Option<String>)>,String> {
         self.conn.query_row("SELECT a.path,a.metadata_json FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id
             WHERE m.conversation_id=?2 AND m.role='user' AND a.type IN ('file','video','audio','image')
+            AND EXISTS(SELECT 1 FROM chat_conversations WHERE id=?2 AND account_key=?3)
             AND (a.id=?1 OR (?1 GLOB 'sha256:*' AND json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END,'$.dshFile.attachmentId')=?1))
             ORDER BY (a.id=?1) DESC,m.created_at DESC,a.created_at DESC,a.id DESC LIMIT 1",
-            params![attachment_id,conversation_id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|error|error.to_string())
+            params![attachment_id,conversation_id,self.account],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|error|error.to_string())
     }
 
     pub fn upsert_tool_call(&self, call: ChatToolCallRecord) -> Result<ChatToolCallRecord, String> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             r#"
             INSERT INTO chat_tool_calls (id, message_id, tool_name, arguments_json, result_json, status, created_at, completed_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+            WHERE EXISTS(SELECT 1 FROM chat_messages m JOIN chat_conversations c ON c.id=m.conversation_id
+                         WHERE m.id=?2 AND c.account_key=?9)
             ON CONFLICT(id) DO UPDATE SET
                 arguments_json = excluded.arguments_json,
                 result_json = excluded.result_json,
                 status = excluded.status,
                 completed_at = excluded.completed_at
+            WHERE chat_tool_calls.message_id = excluded.message_id
             "#,
-            params![call.id, call.message_id, call.tool_name, call.arguments_json, call.result_json, call.status, call.created_at, call.completed_at],
+            params![call.id, call.message_id, call.tool_name, call.arguments_json, call.result_json, call.status, call.created_at, call.completed_at, self.owner()?],
         ).map_err(|error| error.to_string())?;
+        if changed != 1 { return Err(WRONG_ACCOUNT.into()); }
         Ok(call)
     }
 
     pub fn get_summary(&self, conversation_id: &str) -> Result<Option<ChatSummaryRecord>, String> {
         let summary = self.conn.query_row(
-            "SELECT conversation_id, summary, through_message_id, updated_at FROM chat_summaries WHERE conversation_id = ?1",
-            params![conversation_id],
+            "SELECT conversation_id, summary, through_message_id, updated_at FROM chat_summaries WHERE conversation_id = ?1
+             AND EXISTS(SELECT 1 FROM chat_conversations WHERE id=?1 AND account_key=?2)",
+            params![conversation_id, self.account],
             |row| Ok(ChatSummaryRecord {
                 conversation_id: row.get(0)?,
                 summary: row.get(1)?,
@@ -604,11 +654,12 @@ impl ChatRepository {
     }
 
     pub fn upsert_summary(&self, summary: ChatSummaryRecord) -> Result<ChatSummaryRecord, String> {
-        self.conn
+        let changed = self.conn
             .execute(
                 r#"
             INSERT INTO chat_summaries (conversation_id, summary, through_message_id, updated_at)
-            VALUES (?1, ?2, ?3, ?4)
+            SELECT ?1, ?2, ?3, ?4
+            WHERE EXISTS(SELECT 1 FROM chat_conversations WHERE id=?1 AND account_key=?5)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 summary = excluded.summary,
                 through_message_id = excluded.through_message_id,
@@ -618,19 +669,27 @@ impl ChatRepository {
                     summary.conversation_id,
                     summary.summary,
                     summary.through_message_id,
-                    summary.updated_at
+                    summary.updated_at,
+                    self.owner()?
                 ],
             )
             .map_err(|error| error.to_string())?;
+        if changed != 1 { return Err(WRONG_ACCOUNT.into()); }
         self.with_interrupted_search_sources(summary)
     }
 
     pub fn migrate_legacy(&mut self, payload: LegacyChatMigrationPayload) -> Result<usize, String> {
-        if self.conversation_count()? > 0 {
+        self.owner()?;
+        if !payload.device_wide && self.conversation_count()? > 0 {
             return Ok(0);
         }
         crate::commands::design_memory::ensure_memory_schema(&self.conn)?;
         let tx = self.conn.transaction().map_err(|error| error.to_string())?;
+        if payload.device_wide && !history_ownership::begin_device_import(
+            &tx, self.account.as_deref().ok_or_else(|| WRONG_ACCOUNT.to_owned())?,
+        ).map_err(|e| e.to_string())? {
+            return Ok(0);
+        }
         let mut restored = false;
         let mut inserted = 0usize;
         let default_model = payload.default_model.unwrap_or_default();
@@ -661,9 +720,10 @@ impl ChatRepository {
                 .and_then(Value::as_i64)
                 .unwrap_or(created_at);
             let created = tx.execute(
-                "INSERT OR IGNORE INTO chat_conversations (id, title, model, created_at, updated_at, archived) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                params![id, title, model, created_at, updated_at],
+                "INSERT OR IGNORE INTO chat_conversations (id, title, model, created_at, updated_at, archived, account_key) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                params![id, title, model, created_at, updated_at, self.account],
             ).map_err(|error| error.to_string())?;
+            if created == 0 { continue; }
             if created > 0 && Self::supports_memory_id(id) {
                 restored |= crate::commands::design_memory::restore_source_in_transaction(
                     &tx,
@@ -833,6 +893,97 @@ mod tests {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
         }
+    }
+
+    #[test]
+    fn account_switch_isolates_history_and_prevents_reparenting() {
+        let mut repo = repository();
+        repo.account = Some("alice".into());
+        let id = "conversation-1";
+        let list = |archived| ChatConversationListOptions {
+            archived: Some(archived), search: Some("通用聊天".into()), limit: None, offset: None,
+        };
+        let page = || ChatMessageListOptions {
+            conversation_id: id.into(), before_created_at: None, before_id: None, limit: None,
+        };
+        repo.upsert_conversation(conversation()).unwrap();
+        repo.upsert_conversation(ChatConversationRecord {
+            id: "old".into(), archived: true, ..conversation()
+        }).unwrap();
+        repo.upsert_message(ChatMessageRecord {
+            role: "user".into(), ..message("question", 1)
+        }).unwrap();
+        repo.upsert_message(message("answer", 2)).unwrap();
+        let upload = ChatAttachmentRecord {
+            id: "upload".into(), message_id: "question".into(), attachment_type: "file".into(),
+            path: "alice.txt".into(), thumbnail_path: None, metadata_json: None, mime_type: None, created_at: 1,
+        };
+        let tool = ChatToolCallRecord {
+            id: "tool".into(), message_id: "answer".into(), tool_name: "read".into(),
+            arguments_json: "{}".into(), result_json: Some("{}".into()), status: "completed".into(),
+            created_at: 2, completed_at: Some(3),
+        };
+        let summary = ChatSummaryRecord {
+            conversation_id: id.into(), summary: "alice".into(), through_message_id: None, updated_at: 3,
+            interrupted_search_sources: vec![],
+        };
+        repo.upsert_attachment(upload.clone()).unwrap();
+        repo.upsert_tool_call(tool.clone()).unwrap();
+        repo.upsert_summary(summary.clone()).unwrap();
+        repo.account = Some("bob".into());
+        assert!(repo.check_owner("alice").is_err());
+        assert!(repo.check_owner("bob").is_ok());
+        assert_eq!(repo.conversation_count().unwrap(), 0);
+        assert!(repo.list_conversations(list(true)).unwrap().is_empty());
+        assert!(repo.list_conversations(list(false)).unwrap().is_empty());
+        assert!(repo.get_conversation(id).unwrap().is_none());
+        assert!(repo.list_messages(page()).unwrap().messages.is_empty());
+        assert!(repo.get_summary(id).unwrap().is_none());
+        assert!(repo.find_user_file_attachment(id, "upload").unwrap().is_none());
+        assert!(!repo.delete_conversation(id).unwrap());
+        assert!(repo.upsert_conversation(conversation()).is_err());
+        assert!(repo.upsert_message(message("injected", 5)).is_err());
+        assert!(repo.replace_assistant_message(message("answer", 2)).is_err());
+        assert!(repo.upsert_attachment(upload.clone()).is_err());
+        assert!(repo.upsert_tool_call(tool.clone()).is_err());
+        assert!(repo.upsert_summary(summary).is_err());
+        repo.upsert_conversation(ChatConversationRecord { id: "bob-chat".into(), ..conversation() }).unwrap();
+        let other = ChatMessageRecord { conversation_id: "bob-chat".into(), ..message("bob-msg", 4) };
+        repo.upsert_message(other.clone()).unwrap();
+        assert!(repo.upsert_message(ChatMessageRecord { id: "answer".into(), ..other }).is_err());
+        assert!(repo.upsert_attachment(ChatAttachmentRecord { message_id: "bob-msg".into(), ..upload }).is_err());
+        assert!(repo.upsert_tool_call(ChatToolCallRecord { message_id: "bob-msg".into(), ..tool }).is_err());
+
+        repo.account = Some("alice".into());
+        assert_eq!(repo.conversation_count().unwrap(), 2);
+        assert_eq!(repo.list_conversations(list(true)).unwrap()[0].id, "old");
+        assert_eq!(repo.list_conversations(list(false)).unwrap()[0].id, id);
+        assert_eq!(repo.get_summary(id).unwrap().unwrap().summary, "alice");
+        let restored = repo.list_messages(page()).unwrap().messages;
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].attachments[0].path, "alice.txt");
+        assert_eq!(restored[1].tool_calls[0].id, "tool");
+        assert!(repo.delete_conversation(id).unwrap());
+    }
+
+    #[test]
+    fn ordinary_crud_cannot_claim_history_before_authenticated_migration() {
+        let mut repo = repository();
+        repo.conn.execute("INSERT INTO chat_conversations (id,title,model,created_at,updated_at,archived)
+            VALUES ('conversation-1','legacy','old',1,1,0)", []).unwrap();
+        for owner in [None, Some("alice"), Some("bob")] {
+            repo.account = owner.map(str::to_owned);
+            assert_eq!(repo.conversation_count().unwrap(), 0);
+            assert!(repo.get_conversation("conversation-1").unwrap().is_none());
+            assert!(repo.upsert_conversation(conversation()).is_err());
+            assert!(!repo.delete_conversation("conversation-1").unwrap_or(false));
+            if owner.is_none() {
+                assert!(repo.check_owner("").is_err());
+                assert!(repo.upsert_conversation(ChatConversationRecord { id: "new".into(), ..conversation() }).is_err());
+            }
+        }
+        assert_eq!(repo.conn.query_row("SELECT title FROM chat_conversations WHERE account_key IS NULL", [],
+            |row| row.get::<_, String>(0)).unwrap(), "legacy");
     }
 
     #[test]
@@ -1315,7 +1466,7 @@ mod design_memory_lifecycle_tests {
         let repo = repository();
         repo.conn
             .execute(
-                "INSERT INTO chat_conversations VALUES ('a','synthetic','test',1,1,0)",
+                "INSERT INTO chat_conversations VALUES ('a','synthetic','test',1,1,0,'test-account')",
                 [],
             )
             .unwrap();
@@ -1413,6 +1564,7 @@ mod design_memory_lifecycle_tests {
         seed_memory(&repo.conn, "a");
         repo.delete_conversation("a").unwrap();
         assert_eq!(repo.migrate_legacy(LegacyChatMigrationPayload {
+            device_wide: false,
             conversations: vec![serde_json::json!({"id":"a","title":"synthetic","messages":[{"id":"legacy","role":"user","content":"synthetic"}]})],
             default_model: Some("test".into()),
         }).unwrap(), 1);
@@ -1428,6 +1580,7 @@ mod design_memory_lifecycle_tests {
         repo.conn.execute_batch("CREATE TRIGGER fail_legacy BEFORE INSERT ON chat_messages BEGIN SELECT RAISE(ABORT,'synthetic message failure'); END;").unwrap();
         assert!(repo
             .migrate_legacy(LegacyChatMigrationPayload {
+                device_wide: false,
                 conversations: vec![
                     serde_json::json!({"id":"a","messages":[{"role":"user","content":"synthetic"}]})
                 ],

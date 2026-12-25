@@ -46,7 +46,21 @@ export type CloudMembershipQuota = {
   resetAt: string;
 };
 
+/** Older wallet servers omit both fields. An explicit null means no expiry. */
+export type EnterpriseValidity = {
+  expiresAt?: string | null;
+  expired?: boolean;
+};
+
 export type CloudAccountSummary = {
+  accountKey?: string;
+  enterprise?: {
+    userId: string;
+    username?: string | null;
+    owner: ({ name: string } & EnterpriseValidity) | null;
+    selectedMemberId: string | null;
+    memberships: ({ id: string; name: string; joined: boolean; availableCredits: string; reservedCredits: string } & EnterpriseValidity)[];
+  };
   email?: string | null;
   displayName?: string | null;
   wallet: CloudWalletSummary;

@@ -1,5 +1,7 @@
 import { publicFailureDetail, toolFailureReason } from '../model/chatFailureReason';
 import { getChatToolLabel } from '../tools/chatToolLabels';
+import { isChatImageCreationTool } from '../tools/canvasImageApproval';
+import { pendingImageSummary } from '../tools/chatImageOutputOperation';
 import { illustratedFileWasWritten, documentNotDelivered, resolveDocumentGoal, type DocumentGoal } from '../office/illustratedDocument';
 import { isDeliveryFilename } from '../model/chatRequestedFileDelivery';
 import { isChatFileDeliveryRequest, isChatPresentationRequest } from '../presentations/chatPresentation';
@@ -24,6 +26,7 @@ export type ChatVisibleToolCompletion = {
   incomplete?: boolean;
   /** Separate receipt status for a real final answer. Recovery without a final still uses content. */
   fileNotice?: string;
+  imageNotice?: string;
 };
 
 /** Goals resolved for this turn only. History may establish a requirement, never supply its receipt. */
@@ -267,9 +270,17 @@ export const summarizeCompletedVisibleToolCalls = (
     videoCount > 0 ? `${videoCount} 个视频` : '',
     files.length > 0 ? `${files.length} 个文件` : '',
   ].filter(Boolean);
+  const pendingImages: string[] = [];
   const partial = completedCalls.flatMap(call => {
     try {
       const record = JSON.parse(call.resultJson || '{}');
+      if (isChatImageCreationTool(call.toolName) && record.partial === true) {
+        const pending = pendingImageSummary(record);
+        if (pending) {
+          pendingImages.push(pending);
+          return [pending];
+        }
+      }
       return record.partial === true && Number(record.requestedCount) > 0
         ? [record.succeeded + '/' + record.requestedCount + ' 张（部分任务失败或取消）'] : [];
     } catch { return []; }
@@ -290,6 +301,8 @@ export const summarizeCompletedVisibleToolCalls = (
   return {
     ...(partial.length ? { incomplete: true } : {}),
     ...(fileNotice && { fileNotice }),
+    ...(pendingImages.length && pendingImages.length === partial.length && !missingFile
+      && { imageNotice: pendingImages.join('；') + '。' }),
     content: partial.length ? '**部分生成完成**\n\n' + (files.length ? `已保留 ${files.length} 个可下载文件。` : '') + partial.join('；') + '。已完成结果保留；没有自动重新发起付费任务。' : '**生成完成**\n\n' + parts.join('、') + '已生成，结果已保留。',
     mediaCount: media.length,
     fileCount: files.length,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { version as bundledVersion } from '../../package.json';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
@@ -6,7 +6,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 
-import type { AppUpdateInstallResult, AppUpdateProgress } from '../types/appUpdate';
+import type { AppUpdateResult, AppUpdateProgress } from '../types/appUpdate';
+import { createAppUpdateStore } from './appUpdateState';
 import { getLocalDateKey } from '../features/calendarModel';
 
 const APP_UPDATE_PROMPT_SHOWN_DATE_STORAGE_KEY = 'drawer_app_update_prompt_shown_date';
@@ -22,7 +23,11 @@ type UseAppUpdateOptions = {
   showToast: (message: string) => void;
 };
 
-export const formatAppUpdateErrorMessage = (_error: unknown) => '网络错误';
+export const formatAppUpdateErrorMessage = (error: unknown) => {
+  if (/磁盘空间|保存更新包|更新缓存/.test(String(error))) return '无法保存更新包，请检查磁盘空间和写入权限。';
+  if (/校验失败|文件大小不匹配|signature|SHA256/i.test(String(error))) return '更新包校验失败，请重新下载。';
+  return '网络错误';
+};
 
 export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOptions) => {
   const updatesEnabled = isAppUpdateEnabled();
@@ -34,6 +39,8 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
     return true;
   };
 
+  const [updateStore] = useState(createAppUpdateStore);
+  const updateAction = useSyncExternalStore(updateStore.subscribe, updateStore.getAction, updateStore.getAction);
   const [appVersion, setAppVersion] = useState(bundledVersion);
   const [isCheckingAppUpdate, setIsCheckingAppUpdate] = useState(false);
   const isCheckingAppUpdateRef = useRef(false);
@@ -54,123 +61,77 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
       if (!options.silent) showToast('当前为内部测试包，已关闭在线更新');
       return;
     }
-    if (isCheckingAppUpdateRef.current) {
-      if (!options.silent) showToast('正在检查更新...');
+    const current = updateStore.getCurrent();
+    if (current?.stage === 'ready' || isCheckingAppUpdateRef.current) {
+      if (!options.silent && current) updateStore.show(current);
       return;
     }
 
     isCheckingAppUpdateRef.current = true;
     setIsCheckingAppUpdate(true);
     const progressId = `app-update-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    let unlistenAppUpdateProgress: (() => void) | undefined;
+    let unlisten: (() => void) | undefined;
     try {
-      if (!options.silent) showToast('正在检查更新...');
-      let lastToastAt = 0;
-      let lastSource = '';
-      unlistenAppUpdateProgress = await listen<AppUpdateProgress>('app-update-progress', (event) => {
-        const progress = event.payload;
-        if (progress?.progressId !== progressId) return;
-        console.info('[app-update]', {
-          updaterKind: progress.updaterKind,
-          stage: progress.stage,
-          message: progress.message,
-          manifestEndpoint: progress.manifestEndpoint,
-          statusCode: progress.statusCode,
-          version: progress.version,
-          currentVersion: progress.currentVersion,
-          available: progress.available,
-          sourceName: progress.sourceName,
-          sourceUrl: progress.sourceUrl,
-          selectedUrl: progress.selectedUrl,
-          errorMessage: progress.errorMessage,
-          loaded: progress.loaded,
-          total: progress.total,
-          progress: progress.progress,
+      if (!options.silent) {
+        updateStore.show({ stage: 'checking', version: current?.version });
+        unlisten = await listen<AppUpdateProgress>('app-update-progress', ({ payload }) => {
+          if (payload?.progressId === progressId) updateStore.progress(payload);
         });
-        const source = progress.sourceName || '';
-        const version = progress.version || '';
-
-        if (progress.stage === 'found') {
-          showToast(version ? `发现新版本 ${version}，准备下载更新` : '发现新版本，准备下载更新');
-          return;
-        }
-
-        if (progress.stage === 'source-started') {
-          lastSource = source;
-          showToast('正在准备下载更新');
-          return;
-        }
-
-        if (progress.stage === 'downloading') {
-          const total = Number(progress.total || 0);
-          const loaded = Number(progress.loaded || 0);
-          const now = Date.now();
-          if (source !== lastSource || now - lastToastAt > 1200 || (total > 0 && loaded >= total)) {
-            lastToastAt = now;
-            lastSource = source;
-            showToast(total > 0
-              ? `正在下载 ${Math.min(99, Math.round((loaded / total) * 100))}%`
-              : `正在下载更新包`);
-          }
-          return;
-        }
-
-        if (progress.stage === 'download-finished') {
-          showToast('下载完成，正在校验');
-          return;
-        }
-
-        if (progress.stage === 'sha256-verified') {
-          showToast('更新包校验通过');
-          return;
-        }
-
-        if (progress.stage === 'installing') {
-          showToast('更新包校验通过，正在安装');
-          return;
-        }
-
-        if (progress.stage === 'source-failed') {
-          console.warn('[app-update] source failed:', {
-            sourceName: progress.sourceName,
-            sourceUrl: progress.sourceUrl,
-            message: progress.message,
-            errorMessage: progress.errorMessage,
-          });
-        }
-      });
-
-      const result = await invoke<AppUpdateInstallResult>('check_and_install_app_update_mirrors', {
+      }
+      const result = await invoke<AppUpdateResult>('prepare_app_update', {
         progressId,
+        checkOnly: !!options.silent,
         checkTimeoutMs: 8000,
-        // The native updater applies this to the whole installer, including the bundled runtimes.
         downloadTimeoutMs: 15 * 60_000,
       });
-
       if (!result.available) {
+        updateStore.show(null);
         if (options.hidePromptWhenUpToDate) setShowAppUpdatePromptArrow(false);
         if (!options.silent) showToast('当前已是最新版本');
         return;
       }
-
-      if (!result.installed) return;
-      setShowAppUpdatePromptArrow(false);
-      showToast('更新已安装，准备重启');
-
-      window.setTimeout(() => {
-        void relaunch().catch(err => {
-          console.warn('relaunch after update failed:', err);
-          showToast('更新已安装，请手动重启应用');
-        });
-      }, 900);
+      updateStore.show({ stage: result.prepared ? 'ready' : 'available', version: result.version }, !options.silent);
+      setShowAppUpdatePromptArrow(true);
     } catch (err) {
-      console.warn('检查更新失败:', err);
-      if (!options.silent) showToast(formatAppUpdateErrorMessage(err));
+      if (!options.silent) updateStore.show({ stage: 'error', version: updateStore.getCurrent()?.version, message: formatAppUpdateErrorMessage(err) });
     } finally {
-      unlistenAppUpdateProgress?.();
+      unlisten?.();
       isCheckingAppUpdateRef.current = false;
       setIsCheckingAppUpdate(false);
     }
+  };
+
+  const restartToUpdate = async (saveWork: () => Promise<void>) => {
+    const ready = updateStore.getCurrent();
+    if (!updatesEnabled || !isMainDrawerWindow || isCheckingAppUpdateRef.current
+      || ready?.stage !== 'ready' || !ready.version) return;
+    isCheckingAppUpdateRef.current = true;
+    setIsCheckingAppUpdate(true);
+    updateStore.show({ stage: 'installing', version: ready.version });
+    try {
+      try {
+        await saveWork();
+      } catch {
+        updateStore.show({ ...ready, message: '工作未能保存，已暂停重启。请保存后再试。' });
+        return;
+      }
+      // Windows hands off to the signed installer, exits and restarts via /R.
+      // Relaunch here only on platforms where installation returns to the app.
+      await invoke('install_prepared_app_update', { version: ready.version });
+      updateStore.show(null);
+      await relaunch().catch(() => showToast('更新已安装，请手动重启应用'));
+    } catch {
+      updateStore.show({ stage: 'error', version: ready.version, message: '无法安装已下载的更新，请重新检查更新。' });
+    } finally {
+      isCheckingAppUpdateRef.current = false;
+      setIsCheckingAppUpdate(false);
+    }
+  };
+
+  const dismissUpdate = () => {
+    updateStore.hide();
+    // Keep the entry available to reopen a background download.
+    setIsCheckingAppUpdate(false);
   };
 
   useEffect(() => {
@@ -205,10 +166,6 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
   const handleAppUpdatePromptClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
-    if (isCheckingAppUpdate) {
-      showToast('正在检查更新...');
-      return;
-    }
     void checkAndInstallAppUpdate({ hidePromptWhenUpToDate: true });
   };
 
@@ -218,6 +175,10 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
 
   return {
     appVersion,
+    updateStore,
+    updateAction,
+    dismissUpdate,
+    restartToUpdate,
     checkAndInstallAppUpdate,
     handleAppUpdatePromptClick,
     isCheckingAppUpdate,

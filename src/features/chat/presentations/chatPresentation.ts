@@ -152,7 +152,7 @@ export const isChatPresentationExportRequest = (text: string) => isChatPresentat
 
 // Follow-ups need not repeat the file format; the provider still sees the history.
 export const isChatFileDeliveryRequest = (text: string) => text.split(/[，,。；;！？!?\n]/).some(part => (
-  /(?:给我|发我|提供|导出|下载|保存|需要|想要|我要|要|做成|改成).{0,20}(?:可下载(?:的)?(?:文件|版本)?|文件)|\b(?:give|send|provide|export|save|download|make)\b.{0,60}\b(?:downloadable|files?)\b/i.test(part)
+  /(?:给我|发我|提供|导出|下载|保存|需要|想要|我要|要|做成|改成).{0,20}(?:可下载(?:的)?(?:文件|版本)?|文件(?!\s*(?:夹|目录)))|\b(?:give|send|provide|export|save|download|make)\b.{0,60}\b(?:downloadable|files?)\b/i.test(part)
   && !/^(?:(?:请|please)\s*)?(?:不要|不用|无需|不需要|先别|先不|don['’]t\b|do not\b)/i.test(part.trim())
 ));
 
