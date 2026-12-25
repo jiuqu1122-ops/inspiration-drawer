@@ -1433,6 +1433,13 @@
   box-shadow: 0 1px 2px var(--chat-border);
 }
 
+.chat-markdown__svg-notice {
+  padding: 6px 10px;
+  color: var(--chat-text-soft);
+  border-bottom: 1px solid var(--chat-border);
+  font-size: 11px;
+}
+
 .chat-markdown__svg {
   display: grid;
   place-items: center;

@@ -32,32 +32,83 @@ export function validateSvgToolArguments(args: Record<string, unknown>) {
   }
 }
 
+const localReferenceTags = new Set(['use', 'linearGradient', 'radialGradient', 'pattern', 'textPath']);
+
+/** Inspect references in detached XML. Never mount nodes or fetch a missing target. */
+function hasSafeSvgReferences(source: string) {
+  if (typeof DOMParser === 'undefined') return false;
+  const doc = new DOMParser().parseFromString(source, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (root.localName !== 'svg' || doc.querySelector('parsererror')) return false;
+
+  const references = new Map<Element, Element[]>();
+  for (const element of doc.getElementsByTagName('*')) {
+    if (element.namespaceURI !== 'http://www.w3.org/2000/svg' || element.prefix || element.hasAttribute('xml:base')) return false;
+    for (const attr of element.attributes) {
+      if (attr.localName !== 'href') continue;
+      if (!localReferenceTags.has(element.localName)
+        || (attr.namespaceURI !== null && attr.namespaceURI !== 'http://www.w3.org/1999/xlink')
+        || !/^#[\p{L}\p{N}_.:-]+$/u.test(attr.value)) return false;
+      const target = doc.getElementById(attr.value.slice(1));
+      if (!target) return false;
+      references.set(element, [...(references.get(element) ?? []), target]);
+    }
+    if (element.localName === 'use' && !references.has(element)) return false;
+  }
+
+  // A small input can otherwise expand into a very large tree through nested copies.
+  let remaining = 100_000;
+  const visiting = new Set<Element>();
+  function visit(element: Element, depth: number): boolean {
+    if (--remaining < 0 || depth > 128 || visiting.has(element)) return false;
+    visiting.add(element);
+    for (const child of element.children) if (!visit(child, depth + 1)) return false;
+    for (const target of references.get(element) ?? []) if (!visit(target, depth + 1)) return false;
+    visiting.delete(element);
+    return true;
+  }
+  return visit(root, 0);
+}
+
+type SvgPreview = { url: string; notice?: never } | { url?: never; notice: string };
+const tooLarge = { notice: 'SVG 超过 500 KB，无法在对话中预览。' };
+const unsupported = { notice: '此 SVG 含有预览不支持的内容，如脚本、样式或外部资源。' };
+
 /** Image-only preview: never insert untrusted XML into the application DOM. Native validation is authoritative. */
-export function svgPreviewDataUrl(source?: string) {
+function inspectSvgPreview(source: string): SvgPreview {
   source = source?.replace(/^\s*<\?xml\s+version=["']1\.0["'](?:\s+encoding=["']UTF-8["'])?\s*\?>/i, '');
-  if (!source || new TextEncoder().encode(source).length > MAX_CHAT_SVG_LENGTH || !/<svg[\s>]/i.test(source)
-    || /<(?:script|foreignObject|image|feImage|use|style|iframe|object|animate\w*|set|a|audio|video)\b|<!DOCTYPE|<\?|\s(?:on[a-z]+|href|[\w-]+:href|style)\s*=/i.test(source)) return undefined;
+  if (new TextEncoder().encode(source).length > MAX_CHAT_SVG_LENGTH) return tooLarge;
+  if (!/<svg[\s>]/i.test(source) || /[\uD800-\uDFFF]/u.test(source)) return { notice: 'SVG 格式有误，无法预览。' };
+  if (/<(?:script|foreignObject|image|feImage|style|iframe|object|animate\w*|set|a|audio|video)\b|<!DOCTYPE|<\?|\s(?:on[a-z]+|xml:base|style)\s*=/i.test(source)) return unsupported;
+  if (/(?:<use\b|[\s:]href\s*=)/i.test(source) && !hasSafeSvgReferences(source)) {
+    return { notice: '无法预览此 SVG，请检查图内引用是否存在、是否循环或指向外部文件。' };
+  }
   // Decode only to validate local url() references. Keep the exact original source in the exported file.
   const references = source.replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_match, hex: string, decimal: string) => {
     const code = parseInt(hex || decimal, hex ? 16 : 10);
     return code <= 0x10ffff ? String.fromCodePoint(code) : '';
   }).replace(/&quot;/g, '"').replace(/&apos;/g, "'");
-  if (references.includes('\\')) return undefined;
+  if (references.includes('\\')) return unsupported;
   for (const match of references.matchAll(/url\(([^)]*)\)/gi)) {
-    if (!/^\s*(?:#[\w-]+|"#[\w-]+"|'#[\w-]+')\s*$/.test(match[1])) return undefined;
+    if (!/^\s*(?:#[\w-]+|"#[\w-]+"|'#[\w-]+')\s*$/.test(match[1])) return unsupported;
   }
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(source);
+  return { url: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(source) };
+}
+
+export function svgPreviewDataUrl(source?: string) {
+  return source ? inspectSvgPreview(source).url : undefined;
 }
 
 /** A code fence has no native file validation. Only open complete, standalone SVG as an image. */
-export function svgCodePreviewUrl(language: string, code: string) {
-  if (!/^(?:svg|xml|image\/svg\+xml)$/i.test(language) || code.length > MAX_CHAT_SVG_LENGTH) return;
+export function svgCodePreview(language: string, code: string): SvgPreview | undefined {
+  if (!/^(?:svg|xml|image\/svg\+xml)$/i.test(language)) return;
   const source = code.trim().replace(/^<\?xml\s+version=["']1\.0["'](?:\s+encoding=["']UTF-8["'])?\s*\?>\s*/i, '');
-  if (!/^<svg[\s>]/.test(source) || !/<\/svg\s*>$/.test(source) || /[\uD800-\uDFFF]/u.test(source)) return;
+  if (!/^<svg[\s>]/.test(source) || !/<\/svg\s*>$/.test(source)) return;
+  if (code.length > MAX_CHAT_SVG_LENGTH) return tooLarge;
   // Code examples often omit the namespace required by the standalone image decoder.
   const standalone = /^<svg\b[^>]*\sxmlns\s*=/.test(source)
     ? source : source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
-  return svgPreviewDataUrl(standalone);
+  return inspectSvgPreview(standalone);
 }
 
 /** Native validation failures are editable-source failures, not a reason to invent a link or raster fallback. */
