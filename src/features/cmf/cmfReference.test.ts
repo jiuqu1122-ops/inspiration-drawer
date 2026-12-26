@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { needsSampling, normalizeReferenceHex, readCmfCategories, readCmfEntry, readCmfSearch, readColorMatches } from './cmfReference';
+import { colorCode, needsSampling, normalizeReferenceHex, readCmfCategories, readCmfEntry, readCmfSearch, readColorMatches, readColorSearch } from './cmfReference';
 
 describe('CMF reference tool results', () => {
+  it('keeps coated and uncoated swatches distinct in search and nearest results', () => {
+    const base = { id: 'pantone:186C', library: 'pantone', code: '186', hex: '#C8102E', suffix: 'C' };
+    const items = [base, { ...base, id: 'pantone:186U', suffix: 'U' }, null, { ...base, suffix: {} }, { ...base, hex: 'bad' }];
+    expect(readColorSearch(JSON.stringify({ items })).map(colorCode)).toEqual(['PANTONE 186 C', 'PANTONE 186 U']);
+    expect(colorCode(readColorMatches(JSON.stringify({ results: [{ color: base, distance: { de2000: 0 } }] }))[0])).toBe('PANTONE 186 C');
+    expect(() => readColorSearch('{}')).toThrow();
+  });
+
   it('parses categories, search results and linked terms from the knowledge service', () => {
     expect([...readCmfCategories('共 82 个词条：\n- material（材料）: 10\n- finishing（表面处理）: 9')])
       .toEqual([['material', 10], ['finishing', 9]]);

@@ -1297,9 +1297,10 @@ async fn stream_wallet_task(
                                     !crate::commands::license::cached_cloud_account_key_matches(expected)) {
                                     return Err("钱包账户已切换，已停止原 Runtime 的事件转发；原请求仍保留供对账".into());
                                 }
-                                // A failed unknown receipt is not a model result. Query its
-                                // original task before allowing the Node projection to fail.
+                                // Native handles these failures. A generic worker error would
+                                // race the terminal code or interrupt original-task recovery.
                                 if task_reconcile::unknown_event(&event) || task_events::reference_rejection(&event)
+                                    || task_events::partial_response_failure(&event)
                                     || task_events::wallet_credit_failure(&event).is_some() {return Ok(());}
                                 if let Some(sender) = forward {
                                     // A stopped Node reader cannot discard the wallet's late final receipt.
@@ -2026,8 +2027,19 @@ fn emit_chat_stream_error(app_handle: &tauri::AppHandle, request_id: &str, error
 pub async fn agent_openai_chat(
     app_handle: tauri::AppHandle,
     state: State<'_, AgentRuntimeState>,
-    request: AgentOpenAiChatRequest,
+    mut request: AgentOpenAiChatRequest,
+    expected_account_key: Option<String>,
 ) -> Result<AgentOpenAiChatResult, String> {
+    // Capture the authenticated identity before image preparation or an offline
+    // wait. The UI can reject a stale selection, never choose the bearer.
+    if request.request_id.starts_with("cmf-annotation-") {
+        let active = crate::commands::license::cached_cloud_account_key()
+            .ok_or("cloud_account_required: 请先登录")?;
+        if expected_account_key.as_deref() != Some(active.as_str()) {
+            return Err("cloud_account_changed: 账号已切换，请确认后重试。".into());
+        }
+        request.expected_wallet_account_key = Some(active);
+    }
     run_model_provider_request(app_handle, state, request).await
 }
 

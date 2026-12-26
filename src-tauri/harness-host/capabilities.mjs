@@ -9,12 +9,13 @@ import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { isSeq, parseDocument } from 'yaml';
 import { assertBundlePlatform, boot, composeEntries, createRuntimeResolution, evaluatePluginCompatibility, loadProfileDirectory, PluginPackages, readProfilePatches } from '@deepseek-ai/dsh-app-boot';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
-import { Config as McpClientConfig } from '@deepseek-ai/dsh-mcp-client';
+import { McpClientConfig, referenceServerConfigured } from './features/mcp-reference-client.mjs';
 import { callMcp, mcpError, mcpErrorPayload, mcpStatus, probeMcp } from './features/mcp-diagnostics.mjs';
 import { blenderEndpoint, ensureBlenderConnection } from './features/blender-connection.mjs';
 import { resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local';
@@ -661,13 +662,10 @@ function configuredMcpTool(ctx, name) {
 }
 
 const referenceMcp = {
-  colorkit: { path: 'color', tools: ['list_libraries', 'nearest_colors', 'nearest_colors_batch', 'get_color',
+  colorkit: { tools: ['list_libraries', 'nearest_colors', 'nearest_colors_batch', 'get_color',
     'search_colors', 'convert_color', 'compare_colors', 'color_harmonies'] },
-  'cmf-kb': { path: 'cmf', tools: ['cmf_list_types', 'cmf_search', 'cmf_get_entry'] },
+  'cmf-kb': { tools: ['cmf_list_types', 'cmf_search', 'cmf_get_entry'] },
 };
-const referenceEndpoint = source => `https://color.samw39.space/mcp/${referenceMcp[source].path}/`;
-const referenceServerConfigured = (config, source) => config?.transport === 'streamable-http'
-  && config.url === referenceEndpoint(source) && config.enabled !== false;
 
 function referenceMcpAllowed(ctx, name) {
   const servers = ctx.mcpManager.config.servers.get();
@@ -1170,13 +1168,34 @@ async function operate(request, mcpSignal) {
       if (!isColor && source !== 'cmf-kb') throw new Error('参考资料来源无效。');
       const config = (JSON.parse(await readFile(mcpOverlay, 'utf8'))[0]?.config?.servers ?? {})[source];
       if (!referenceServerConfigured(config, source)) throw new Error('请先到「设置 → MCP 服务器」添加并启用此服务。');
-      const tools = isColor ? { libraries: 'list_libraries', nearest: 'nearest_colors' }
+      const tools = isColor ? { libraries: 'list_libraries', nearest: 'nearest_colors', colorSearch: 'search_colors',
+        pantoneBatch: 'nearest_colors_batch' }
         : { types: 'cmf_list_types', search: 'cmf_search', entry: 'cmf_get_entry' };
-      if (!Object.hasOwn(tools, action)) throw new Error('参考资料操作无效。');
+      if (typeof action !== 'string' || !Object.hasOwn(tools, action)) throw new Error('参考资料操作无效。');
       let args = {};
+      if (action === 'pantoneBatch') {
+        if (Object.keys(request).some(key => !['id', 'operation', 'source', 'action', 'colors', 'section'].includes(key))) {
+          throw new Error('批量匹配仅接受颜色列表和 PANTONE 色库分区。');
+        }
+        const { colors } = request;
+        if (!Array.isArray(colors) || colors.length < 1 || colors.length > 32
+          || !colors.every(color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color))) {
+          throw new Error('请提供 1 至 32 个 #RRGGBB 格式的颜色。');
+        }
+        if (typeof section !== 'string' || section.length > 160 || !/^PANTONE \S/u.test(section)
+          || section !== section.trim() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(section)) {
+          throw new Error('PANTONE 色库分区无效。');
+        }
+        args = { colors, k: 2, metric: 'de2000', libraries: ['pantone'], sections: [section] };
+      } else if (isColor && action !== 'libraries') {
+        if (library !== undefined && (typeof library !== 'string' || !/^[\w-]{1,48}$/u.test(library))) throw new Error('色库无效。');
+      }
+      if (action === 'colorSearch') {
+        if (typeof value !== 'string' || !value.trim() || value.length > 120 || value.includes('\0')) throw new Error('请输入色号或色名。');
+        args = { query: value.trim(), limit: 24, ...(library && { library }) };
+      }
       if (action === 'nearest') {
         if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error('请输入 6 位 HEX 颜色。');
-        if (library !== undefined && (typeof library !== 'string' || !/^[\w-]{1,48}$/u.test(library))) throw new Error('色库无效。');
         if (section !== undefined && (!library || typeof section !== 'string' || !section.trim() || section.length > 160 || section.includes('\0'))) {
           throw new Error('色库分区无效。');
         }
@@ -1193,9 +1212,18 @@ async function operate(request, mcpSignal) {
         if (typeof value !== 'string' || !/^[\w-]{1,80}$/.test(value)) throw new Error('词条编号无效。');
         args = { id: value };
       }
-      const tool = configuredMcpTool(ctx, `mcp__${source}__${tools[action]}`);
-      if (!tool) throw new Error('服务尚未连接，请在设置里测试连接。');
-      return await tool.execute(args, { signal: AbortSignal.timeout(25_000) });
+      // The connection probe and the managed client finish independently on startup.
+      const name = `mcp__${source}__${tools[action]}`;
+      const signal = AbortSignal.timeout(25_000);
+      let tool = configuredMcpTool(ctx, name);
+      for (let i = 0; !tool && i < 70; i++) {
+        const state = mcp.list().find(server => server.name === source)?.status.state;
+        if (state !== 'connecting' && state !== 'connected') break;
+        await delay(100, undefined, { signal });
+        tool = configuredMcpTool(ctx, name);
+      }
+      if (!tool || !referenceMcpAllowed(ctx, name)) throw new Error('服务尚未连接，请在设置里测试连接。');
+      return await tool.execute(args, { signal });
     }
     case 'mcp_catalog_tools':
     case 'mcp_tools': {

@@ -4,6 +4,12 @@ import { buildCmfCsv } from './cmfExport';
 import { cmfCalloutLayout, cmfCalloutStyle } from './cmfCalloutLayout';
 
 describe('CMF projects', () => {
+  it('round trips optional cover information without requiring it on old projects', () => {
+    const project = { ...newCmfProject(), documentInfo: { revision: 'B2', designer: '李', reviewer: '陈', date: '2026-12-25' } };
+    expect(readCmfProject(JSON.stringify(project))).toEqual(project);
+    expect(() => readCmfProject(JSON.stringify({ ...project, documentInfo: { designer: {} } }))).toThrow('图纸信息无效');
+  });
+
   it('preserves quoted BOM fields and reuses matching materials across parts', () => {
     const [header, ...rows] = parseCmfCsv('\uFEFFPart No,Part Name,Color,Material,Finish\r\n001,"前盖, 上",#e6e6e6,ABS,磨砂\r\n002,后盖,#e6e6e6,ABS,磨砂');
     const mapping = inferCmfBomMapping(header);
@@ -14,7 +20,7 @@ describe('CMF projects', () => {
     expect(imported.materials).toHaveLength(1);
     expect(updated.parts[0]).toMatchObject({ id: imported.parts[0].id, name: '面板' });
     expect(updated.parts.map(part => part.materialId)).toEqual([imported.materials[0].id, imported.materials[0].id]);
-    expect(parseCmfCsv(new TextDecoder().decode(buildCmfCsv(updated)))[1]).toEqual(['001', '面板', '#e6e6e6', 'ABS', '磨砂', '']);
+    expect(parseCmfCsv(new TextDecoder().decode(buildCmfCsv(updated)))[1]).toEqual(['001', '面板', '#e6e6e6', 'ABS', '磨砂', '', '', '']);
     expect(readCmfProject(JSON.stringify(updated))).toEqual(updated);
   });
 

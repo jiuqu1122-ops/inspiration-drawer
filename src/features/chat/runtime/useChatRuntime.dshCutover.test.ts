@@ -11,6 +11,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
+import { trackChatImageCache } from '../../generatedImageCache';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
 import { DROWM_SKILL_ID, selectChatSkill } from '../skills/chatSkills';
 import { useChatReasoning } from '../components/ChatReasoningPicker';
@@ -925,6 +926,38 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const probes = argsFor('desktop_runtime_verify_artifact');
     expect(probes.length).toBeGreaterThanOrEqual(2);
     expect(probes.every(row => row.reference === path && row.kind === 'image')).toBe(true);
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(turns).toHaveLength(1);
+  });
+
+  it.each(['drawer', 'pending'])('verifies the matching saved original for a remote image receipt (%s)', async source => {
+    const path = 'C:/素材库/生成结果/海报.png';
+    const url = 'https://api.unmind.art/v1/ai/image-results/generated.png';
+    const id = 'generated-asset';
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_asset_by_id' && args?.id === id) return { id, type: 'image', path };
+      return previous(cmd, args);
+    });
+    let ready!: (path: string) => void;
+    const cache = new Promise<string>(resolve => { ready = resolve; });
+    if (source === 'pending') trackChatImageCache(id, url, cache);
+    generateImage.mockResolvedValueOnce({ media: [{ id, assetId: id, type: 'image', url, thumbnail: 'thumb.jpg' }] });
+    await renderRuntime('chat');
+    const turn = await start('生成一张海报');
+    const reply = toolReply(turn.t, 1, call('image', 'generate_image', { prompt: '海报' }));
+    if (source === 'pending') {
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.status === 'completed' && row.resultJson?.includes(url))).toBe(true));
+      expect(argsFor('desktop_runtime_verify_artifact')).toHaveLength(0);
+      ready(path);
+    }
+    await reply;
+    const assistant = await complete(turn, 2, '已生成海报。');
+    expect(JSON.parse(assistant.toolCalls[0].resultJson!)).toMatchObject({ media: [{ path, url, assetId: id }] });
+    const probes = argsFor('desktop_runtime_verify_artifact');
+    expect(probes.length).toBeGreaterThanOrEqual(2);
+    expect(probes.every(row => row.reference === path && row.kind === 'image')).toBe(true);
+    expect(argsFor('get_asset_by_id')).toHaveLength(source === 'pending' ? 0 : 1);
     expect(generateImage).toHaveBeenCalledTimes(1);
     expect(turns).toHaveLength(1);
   });
@@ -2036,6 +2069,24 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
+  it('keeps visible partial text without acknowledging or replaying an interrupted response', async () => {
+    const turn = await start('Hello');
+    const error = 'UPSTREAM_PARTIAL_RESPONSE：private-channel-42 HTTP 503';
+    await act(async () => {
+      emitStream(providerId(turn.t, 1), { kind: 'content_delta', delta: '这是已经显示的部分。' });
+      emitStream(providerId(turn.t, 1), { kind: 'error', error });
+      turn.t.native.reject(new Error(error));
+      await turn.done;
+    });
+    const [message] = persisted(turn.t.conversationId);
+    expect(message).toMatchObject({ status: 'error', content: expect.stringContaining('这是已经显示的部分。') });
+    expect(message.content).toContain('模型回复中断，未自动重试');
+    expect(JSON.stringify(message)).not.toMatch(/private-channel-42|UPSTREAM_RESULT_UNKNOWN|正在查询原任务/);
+    expect(hook.reconnectLabels.size).toBe(0);
+    expect(ackIds()).toEqual([]);
+    expect(turns).toHaveLength(1);
+  });
+
   it('retains the exhausted original-task check count without starting a renderer model request', async () => {
     const turn = await start('Hello');
     await act(async () => {
@@ -2169,7 +2220,10 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(turns).toHaveLength(1);
   });
 
-  it('does not synthesize a new renderer model request after ASCII unknown with saved read evidence and a failed tool', async () => {
+  it.each([
+    ['UPSTREAM_RESULT_UNKNOWN: original task remains unknown', 'UPSTREAM_RESULT_UNKNOWN'],
+    ['UPSTREAM_PARTIAL_RESPONSE: connection reset', '模型回复中断，未自动重试'],
+  ])('does not synthesize a new model request with saved evidence and a failed tool after %s', async (error, expected) => {
     await renderRuntime('chat');
     const file: PendingChatAttachment = { id: 'research-notes', type: 'file', path: 'C:/fixture/notes.txt', mimeType: 'text/plain' };
     const turn = await start('分析这份记录，再核对公开来源。', [file]);
@@ -2186,13 +2240,15 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       return boundary(cmd, args);
     });
     await act(async () => {
-      emitStream(providerId(turn.t, 4), { kind: 'status', stage: 'checking_original', retryAttempt: 6, retryLimit: 6, taskId: 'unconfirmed-task' });
-      turn.t.native.reject(new Error('UPSTREAM_RESULT_UNKNOWN: original task remains unknown'));
+      if (error.startsWith('UPSTREAM_RESULT_UNKNOWN')) {
+        emitStream(providerId(turn.t, 4), { kind: 'status', stage: 'checking_original', retryAttempt: 6, retryLimit: 6, taskId: 'unconfirmed-task' });
+      }
+      turn.t.native.reject(new Error(error));
       await turn.done;
     });
     const modelInvocations = argsFor('desktop_dsh_turn').filter(args => !String((args.request as DshTurnRequest).requestId).startsWith('chat-intent-'));
     expect(modelInvocations).toHaveLength(1);
-    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining('UPSTREAM_RESULT_UNKNOWN') });
+    expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'error', content: expect.stringContaining(expected) });
     expect(argsFor('chat_read_attachment_page')).toHaveLength(4);
   });
 

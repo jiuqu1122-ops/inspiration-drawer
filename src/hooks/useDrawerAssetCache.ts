@@ -11,7 +11,7 @@ import {
   upsertAssetsInBatches,
 } from '../services/assetsApi';
 import type { AssetBatchUpdate } from '../services/assetsApi';
-import { notifyCachedChatImage } from '../features/generatedImageCache';
+import { notifyCachedChatImage, subscribeToChatImageRestores } from '../features/generatedImageCache';
 import type { BufferItem } from '../types';
 
 type AssetSnapshotEntry = {
@@ -255,6 +255,8 @@ export const useDrawerAssetCache = ({
       }
     }).catch(error => onErrorRef.current?.(error));
   }, [mutateAssets, storageMode]);
+
+  useEffect(() => subscribeToChatImageRestores(patchGeneratedAsset), [patchGeneratedAsset]);
 
   useEffect(() => {
     if (mutationRevision === 0) return;

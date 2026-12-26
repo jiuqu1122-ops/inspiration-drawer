@@ -1192,15 +1192,11 @@
   user-select: text;
 }
 
-.chat-message__text a {
-  color: var(--chat-accent);
-  text-decoration: underline;
-  text-decoration-color: rgb(37 99 235 / 0.32);
-  text-underline-offset: 2px;
-}
-
-.chat-message__text a:hover {
-  text-decoration-color: currentColor;
+.chat-message__text a,
+.chat-markdown a,
+.chat-tool-receipt__details a {
+  color: light-dark(#185abd, #85bdff);
+  text-decoration: none;
 }
 
 .chat-markdown {
@@ -1316,22 +1312,13 @@
 }
 
 .chat-markdown a {
-  color: var(--chat-accent);
   font-weight: 550;
-  text-decoration: underline;
-  text-decoration-color: rgb(37 99 235 / 0.34);
-  text-underline-offset: 2px;
-}
-
-.chat-markdown a:hover {
-  text-decoration-color: currentColor;
 }
 
 .chat-markdown a.chat-reply-file-link {
   display: inline-block;
   max-width: 100%;
   overflow-wrap: anywhere;
-  color: light-dark(#185abd, #85bdff);
 }
 
 .chat-reply-image {
@@ -1368,10 +1355,6 @@
 .chat-reply-image small {
   margin-inline-start: .65em;
   opacity: .72;
-}
-
-.drawer-theme[data-theme-chat="true"] .chat-markdown a.chat-reply-file-link {
-  color: var(--chat-accent);
 }
 
 .chat-reply-file-link > svg {

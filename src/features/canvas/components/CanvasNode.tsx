@@ -36,6 +36,9 @@ import { buildCanvasNodeViewModel, shouldShowCanvasWalletVideoCapabilityWarning 
 import { findAiCatalogModel,getAiCatalogModels,getDefaultAiCatalogModelId,getImageAspectRatioOptionsForResolution,hasServerAiCatalog,normalizeCapabilityOption,normalizeImageAspectRatioOption,normalizeVideoAspectRatioSelection,normalizeVideoDurationSelection,resolveEffectiveImageResolution,resolveEffectiveVideoResolution,resolveImageModelCapabilities,resolveVideoModelCapabilities } from '../../aiModelCapabilities';
 import { ImageRuleSwitchPanel } from './ImageRuleSwitchPanel';
 import { CanvasStableImage } from './CanvasStableImage';
+import { CanvasOutputImage } from './CanvasOutputImage';
+import { canvasImageResultSource } from '../canvasOutputCache';
+import { getCanvasAiOutputForAction } from '../../../utils/canvasWorkflowRuntime';
 import { CanvasLayerNode } from '../layers/CanvasLayerNode';
 import { isCanvasAiPromptResizeHandleTarget } from '../canvasAiPromptResize';
 import type { BufferItem } from '../../../types';
@@ -1164,8 +1167,14 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                             }}
                                           >
                                             {canvasAiVisibleOutputs.map((output, outputIndex) => {
-                                              const outputSource = getCanvasAiOutputDisplaySource(output);
-                                              const outputPreviewSource = getCanvasAiOutputThumbnailSource(output);
+                                              const resolveResult = () => canvasImageResultSource(
+                                                getCanvasAiOutputForAction(canvasItem, output, outputIndex),
+                                              );
+                                              const resultSource = output.status === 'success' && !output.path
+                                                && (output.cacheStatus === 'failed' || !output.url) && output.assetType !== 'audio'
+                                                ? resolveResult() : null;
+                                              const outputSource = getCanvasAiOutputDisplaySource(output) || resultSource || '';
+                                              const outputPreviewSource = getCanvasAiOutputThumbnailSource(output) || outputSource;
                                               const outputPreviewItem = createCanvasAiOutputBufferItem(canvasItem, output, outputIndex);
                                               const outputGalleryIndex = outputPreviewItem
                                                 ? canvasAiImagePreviewGallery.findIndex(item => item.id === outputPreviewItem.id)
@@ -1331,21 +1340,12 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                       onDragStart={preventCanvasNativeDrag}
                                                     />
                                                   ) : outputPreviewSource ? (
-                                                    <img
-                                                      src={outputPreviewSource}
-                                                      alt={outputLabel}
-                                                      loading="lazy"
-                                                      decoding="async"
-                                                      referrerPolicy="no-referrer"
-                                                      className="h-full w-full object-contain transition-opacity duration-200"
-                                                      draggable={false}
+                                                    <CanvasOutputImage
+                                                      preview={outputPreviewSource}
+                                                      display={outputSource}
+                                                      resolveResult={resolveResult}
+                                                      label={outputLabel}
                                                       onDragStart={preventCanvasNativeDrag}
-                                                      onLoad={(event) => {
-                                                        event.currentTarget.style.opacity = '1';
-                                                      }}
-                                                      onError={(event) => {
-                                                        event.currentTarget.style.opacity = '0';
-                                                      }}
                                                     />
                                                   ) : (
                                                     <span className="flex h-full w-full flex-col items-center justify-center gap-1 px-2">
@@ -1379,7 +1379,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                   )}
                                                   {didOutputImageCacheFail && !output.path && !isOutputError && (
                                                     <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 rounded-md bg-amber-50/94 px-2.5 py-1.5 text-[9px] font-black text-amber-800 shadow-sm ring-1 ring-amber-950/[0.08] backdrop-blur-md dark:bg-amber-950/86 dark:text-amber-100 dark:ring-amber-100/[0.1]">
-                                                      本地保存失败，正在重试；远程预览保留
+                                                      {resultSource ? '图片已生成，正在重试保存原图' : '图片尚未保存到本地'}
                                                     </div>
                                                   )}
                                                 </div>

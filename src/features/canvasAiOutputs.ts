@@ -22,6 +22,7 @@ export const getCanvasItemDisplaySource = (item: BufferItem) => (
 export const getCanvasAiOutputDisplaySource = (output?: CanvasAiGeneratedOutput | null) => (
   (output?.path ? convertFileSrc(output.path) : '')
   || output?.url
+  || (output?.status === 'success' && output.sourceUrl)
   || ''
 );
 

@@ -2,18 +2,20 @@ import { isTauri } from '@tauri-apps/api/core';
 import { saveResultAs as save } from '../settings/saveResultAs';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import type { Layer } from 'ag-psd';
-import { loadLayerImage, makeLayerCanvas } from '../canvas/layers/canvasLayerAssets';
+import { checkLayerCanvasSize, loadLayerImage, makeLayerCanvas } from '../canvas/layers/canvasLayerAssets';
 import { type CmfProject, type CmfView } from './cmfProject';
 import { pngResolution, psdResolution } from './cmfResolution';
 import { contrastInk } from './cmfSheetOptions';
 import { cmfCalloutLayout, cmfCalloutStyle } from './cmfCalloutLayout';
+import { drawCmfDimensions } from './cmfDimensionLayout';
+import { cmfOverlayRect } from './cmfOverlays';
 
 function rgb(hex: string) {
   return { r: parseInt(hex.slice(1,3),16), g: parseInt(hex.slice(3,5),16), b: parseInt(hex.slice(5,7),16) };
 }
 
 export async function saveCmfFile(name: string, extension: string, bytes: Uint8Array) {
-  const filename = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120) + '.' + extension;
+  const filename = name.replace(/[<>:"/\\|?*\p{Cc}]/gu, '_').slice(0, 120) + '.' + extension;
   if (isTauri()) {
     const path = await save({ defaultPath: filename, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
     if (!path) return false;
@@ -30,16 +32,26 @@ export async function saveCmfFile(name: string, extension: string, bytes: Uint8A
 export function buildCmfCsv(project: CmfProject) {
   const quote = (value: string) => '"' + (/^[=+\-@\t\r\n]/.test(value) ? "'" : '') + value.replace(/"/g, '""') + '"';
   const materials = new Map(project.materials.map(item => [item.id, item]));
-  const rows = [['部件编号', '部件名称', '颜色', '材质', '工艺', '已标注视图'], ...project.parts.map(part => {
+  const rows = [['部件编号', '部件名称', '颜色', '材质', '工艺', '已标注视图', 'HEX', '备注'], ...project.parts.map(part => {
     const match = materials.get(part.materialId ?? '');
     return [part.code, part.name, match?.color ?? '', match?.material ?? '', match?.finish ?? '',
-      project.views.filter(view => view.marks.some(mark => mark.partId === part.id)).map(view => view.name).join('、')];
+      project.views.filter(view => view.marks.some(mark => mark.partId === part.id)).map(view => view.name).join('、'),
+      match?.hex ?? '', part.note ?? ''];
   })];
   return new TextEncoder().encode('\uFEFF' + rows.map(row => row.map(quote).join(',')).join('\r\n'));
 }
 
-export async function buildCmfSheet(project: CmfProject, view: CmfView, format: 'png' | 'psd') {
-  const picture = await loadLayerImage(view.image);
+function photoPixels(picture: HTMLImageElement, width: number, height: number) {
+  const { canvas, context } = makeLayerCanvas(width, height);
+  try {
+    context.drawImage(picture, 0, 0, width, height);
+    return context.getImageData(0, 0, width, height);
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+export async function buildCmfSheet(project: CmfProject, view: CmfView, format: 'png' | 'psd' | 'jpeg' | 'overlay') {
   const layout = cmfCalloutLayout(project, view);
   const { image, cards } = layout;
   const style = cmfCalloutStyle;
@@ -47,26 +59,51 @@ export async function buildCmfSheet(project: CmfProject, view: CmfView, format: 
   const px = (value: number) => Math.round(value * scale);
   const [width, height] = layout.pixels ?? [Math.ceil(layout.width * scale), Math.ceil(layout.height * scale)];
   if (Math.min(width,height) < 24 || Math.min(image.width,image.height) * scale < 1 || scale < .11) throw new Error("图纸像素太小，请提高尺寸或 DPI。");
+  const layered = format === 'psd';
+  const imageLeft = px(image.x), imageTop = px(image.y), imageWidth = px(image.width), imageHeight = px(image.height);
+  // 'overlay' is the transparent annotation-only PNG. It never decodes photographs.
+  const overlays = format === 'overlay' ? [] : (view.overlays ?? [])
+    .filter(layer => layered || (!layer.hidden && layer.opacity > 0))
+    .map(layer => {
+      const rect = cmfOverlayRect(layout, layer);
+      const w = Math.max(1, px(rect.width)), h = Math.max(1, px(rect.height));
+      return { layer, w, h, left: Math.min(px(rect.x), width - w), top: Math.min(px(rect.y), height - h) };
+    });
+  // PSD retains the scaled pixels of hidden layers as well as visible ones.
   const masks = cards.filter(({ mark }) => mark.mask).length;
-  if (width * height > 28_000_000 || cards.length > 50 || (format === 'psd' && masks * view.width * view.height > 100_000_000)) {
+  const extraPixels = masks * Math.max(view.width * view.height, imageWidth * imageHeight)
+    + overlays.reduce((sum, { w, h }) => sum + w * h, 0);
+  if (width * height > 28_000_000 || cards.length > 50 || (layered && extraPixels > 100_000_000)) {
     throw new Error('当前视图导出过大，请缩小产品图或拆成多个视图。');
   }
+  if (layered) for (const { w, h } of overlays) checkLayerCanvasSize(w, h);
   const { canvas, context } = makeLayerCanvas(width, height);
-  context.fillStyle = layout.options.background;
-  context.fillRect(0, 0, width, height);
   const children: Layer[] = [];
-  const layered = format === 'psd';
-  if (layered) children.push({ name: '图纸底色', imageData: context.getImageData(0, 0, width, height) });
-  const imageLeft = px(image.x), imageTop = px(image.y), imageWidth = px(image.width), imageHeight = px(image.height);
-  context.drawImage(picture, imageLeft, imageTop, imageWidth, imageHeight);
   let original: ImageData | undefined;
-  if (layered) {
-    const photo = makeLayerCanvas(imageWidth, imageHeight);
-    photo.context.drawImage(picture, 0, 0, imageWidth, imageHeight);
-    original = photo.context.getImageData(0, 0, imageWidth, imageHeight);
-    children.push({ name: '产品原图', left: imageLeft, top: imageTop, imageData: original });
+  if (format !== 'overlay') {
+    const picture = await loadLayerImage(view.image);
+    context.fillStyle = layout.options.background;
+    context.fillRect(0, 0, width, height);
+    if (layered) children.push({ name: '图纸底色', imageData: context.getImageData(0, 0, width, height) });
+    context.drawImage(picture, imageLeft, imageTop, imageWidth, imageHeight);
+    if (layered) {
+      original = photoPixels(picture, imageWidth, imageHeight);
+      children.push({ name: '产品原图', left: imageLeft, top: imageTop, imageData: original });
+    }
+    for (const { layer, left, top, w, h } of overlays) {
+      const asset = await loadLayerImage(layer.image);
+      const opacity = layer.opacity / 100;
+      if (!layer.hidden && opacity > 0) {
+        context.save();
+        context.globalAlpha = opacity;
+        context.drawImage(asset, left, top, w, h);
+        context.restore();
+      }
+      if (layered) children.push({ name: layer.name, left, top, opacity, hidden: layer.hidden,
+        imageData: photoPixels(asset, w, h) });
+    }
   }
-  for (const { part, mark, anchor, guide: route, card, badge, rows, swatch, line, stroke, ink, w, h, textScale, notes, style: spec } of cards) {
+  for (const { part, mark, anchor, guide: route, card, badge, labels, swatch, line, stroke, ink, w, h, textScale, style: spec } of cards) {
     const xs = route.points.map(point => point.x);
     const ys = route.points.map(point => point.y);
     const left = px(Math.min(...xs) - 7), top = px(Math.min(...ys) - 11);
@@ -135,11 +172,7 @@ export async function buildCmfSheet(project: CmfProject, view: CmfView, format: 
     }
     const lines = [
       { text: badge || !spec.numbered ? part.name || '未命名部件' : `${part.code}  ${part.name || '未命名部件'}`, x: style.padding, y: 25, fontSize: 13 },
-      ...rows.flatMap((value, index) => [
-        { text: 'CMF'[index], x: style.padding, y: 47 + index * style.rowHeight, fontSize: 10 },
-        { text: value, x: index === 0 && swatch ? 43 : 28, y: 47 + index * style.rowHeight, fontSize: 12 },
-      ]),
-      ...notes.map((note,i)=>({text:note,x:style.padding,y:98+i*15,fontSize:10})),
+      ...labels,
     ];
     for (const { text, x, y, fontSize } of lines) {
       const labelWidth = w / textScale - x - style.padding;
@@ -172,10 +205,25 @@ export async function buildCmfSheet(project: CmfProject, view: CmfView, format: 
     }
     if (layered) children.push({ name: `${part.code} ${part.name}`, children: group });
   }
+  if (view.dimensions?.length) {
+    const layer = layered ? makeLayerCanvas(width, height) : undefined;
+    drawCmfDimensions(layer?.context ?? context, layout, view.dimensions, scale);
+    if (layer) {
+      context.drawImage(layer.canvas, 0, 0);
+      children.push({ name: '尺寸标注', imageData: layer.context.getImageData(0, 0, width, height) });
+    }
+  }
   if (layered) {
     const { writePsdUint8Array } = await import('ag-psd');
-    return writePsdUint8Array({ width, height, children, imageResources: psdResolution(layout.options.dpi), imageData: context.getImageData(0, 0, width, height) }, { trimImageData: false });
+    const imageData = context.getImageData(0, 0, width, height);
+    canvas.width = canvas.height = 0;
+    return writePsdUint8Array({ width, height, children, imageResources: psdResolution(layout.options.dpi), imageData }, { trimImageData: false });
   }
-  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(result => result ? resolve(result) : reject(new Error('PNG 导出失败。')), 'image/png'));
-  return pngResolution(new Uint8Array(await blob.arrayBuffer()),layout.options.dpi);
+  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(
+    result => result ? resolve(result) : reject(new Error(`${format.toUpperCase()} 导出失败。`)),
+    format === 'jpeg' ? 'image/jpeg' : 'image/png', format === 'jpeg' ? .94 : undefined,
+  ));
+  canvas.width = canvas.height = 0;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return format === 'jpeg' ? bytes : pngResolution(bytes, layout.options.dpi);
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { directGeneratedImageUrl, pendingChatImageCache, trackChatImageCache } from './generatedImageCache';
 import {
   getAutoRecoverableAiImageResultSource,
   getAutoRecoverableAiMediaResultSource,
@@ -8,6 +9,32 @@ import {
 } from './aiImageResultRecovery';
 
 describe('AI image result recovery source', () => {
+  it('only shares the active download for the matching asset and image, including signed URLs', async () => {
+    const source = 'https://api.unmind.art/v1/ai/image-results/chat.png';
+    let finish!: (path: string) => void;
+    trackChatImageCache('asset', source, new Promise<string>(resolve => { finish = resolve; }));
+    const old = pendingChatImageCache('asset', 'https://cos.example/generated-images/chat.png?expired');
+    expect(pendingChatImageCache('asset', source + '.other')).toBeUndefined();
+    expect(pendingChatImageCache('other', source)).toBeUndefined();
+    let fail!: () => void;
+    trackChatImageCache('asset', source, new Promise<string>((_, reject) => { fail = () => reject(new Error('offline')); }));
+    finish('local.png');
+    expect(await old).toBe('local.png');
+    const latest = pendingChatImageCache('asset', source);
+    fail();
+    expect(await latest).toBe('');
+    expect(pendingChatImageCache('asset', source)).toBeUndefined();
+  });
+  it('requests a direct copy of the same image without forwarding expired signatures', () => {
+    const expected = 'https://api.unmind.art/v1/ai/image-results/abc.png?delivery=direct';
+    expect(directGeneratedImageUrl('https://bucket.cos.ap-singapore.myqcloud.com/generated-images/abc.png?sign=old')).toBe(expected);
+    expect(directGeneratedImageUrl('https://api.unmind.art/v1/ai/image-results/abc.png?redirect=0')).toBe(expected);
+    expect(directGeneratedImageUrl(expected)).toBe(expected);
+    for (const url of ['https://api.unmind.art/v1/ai/video-results/abc.mp4', 'https://example.org/abc.png',
+      'https://example.org/generated-images/a%2Fabc.png', 'file:///tmp/abc.png', undefined]) {
+      expect(directGeneratedImageUrl(url)).toBe('');
+    }
+  });
   it('normalizes a wallet result URL and removes stale query parameters', () => {
     expect(getStableAiImageResultSource(
       'https://api.unmind.art/v1/ai/image-results/abc.png?redirect=0',

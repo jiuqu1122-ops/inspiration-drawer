@@ -23,6 +23,8 @@ type UseAppUpdateOptions = {
   showToast: (message: string) => void;
 };
 
+type CheckOptions = { silent?: boolean; hidePromptWhenUpToDate?: boolean };
+
 export const formatAppUpdateErrorMessage = (error: unknown) => {
   if (/磁盘空间|保存更新包|更新缓存/.test(String(error))) return '无法保存更新包，请检查磁盘空间和写入权限。';
   if (/校验失败|文件大小不匹配|signature|SHA256/i.test(String(error))) return '更新包校验失败，请重新下载。';
@@ -55,15 +57,21 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
       });
   }, []);
 
-  const checkAndInstallAppUpdate = async (options: { silent?: boolean; hidePromptWhenUpToDate?: boolean } = {}) => {
+  const prepareAppUpdate = async (options: CheckOptions, expectedVersion?: string) => {
     if (!isMainDrawerWindow) return;
     if (!updatesEnabled) {
       if (!options.silent) showToast('当前为内部测试包，已关闭在线更新');
       return;
     }
     const current = updateStore.getCurrent();
+    // A scheduled check must not hide or replace the release being reviewed.
+    if (options.silent && updateStore.getSnapshot()) return;
     if (current?.stage === 'ready' || isCheckingAppUpdateRef.current) {
       if (!options.silent && current) updateStore.show(current);
+      return;
+    }
+    if (!options.silent && !expectedVersion && current?.stage === 'available') {
+      updateStore.show(current);
       return;
     }
 
@@ -72,15 +80,16 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
     const progressId = `app-update-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let unlisten: (() => void) | undefined;
     try {
-      if (!options.silent) {
-        updateStore.show({ stage: 'checking', version: current?.version });
+      if (!options.silent) updateStore.show({ stage: 'checking', version: current?.version });
+      if (expectedVersion) {
         unlisten = await listen<AppUpdateProgress>('app-update-progress', ({ payload }) => {
           if (payload?.progressId === progressId) updateStore.progress(payload);
         });
       }
       const result = await invoke<AppUpdateResult>('prepare_app_update', {
         progressId,
-        checkOnly: !!options.silent,
+        checkOnly: !expectedVersion,
+        expectedVersion,
         checkTimeoutMs: 8000,
         downloadTimeoutMs: 15 * 60_000,
       });
@@ -90,7 +99,16 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
         if (!options.silent) showToast('当前已是最新版本');
         return;
       }
-      updateStore.show({ stage: result.prepared ? 'ready' : 'available', version: result.version }, !options.silent);
+      const reveal = !options.silent && (result.prepared || !!updateStore.getSnapshot());
+      if (result.prepared) {
+        updateStore.show({ stage: 'ready', version: result.version }, reveal);
+      } else {
+        updateStore.show({
+          stage: 'available', version: result.version, notes: result.notes,
+          message: expectedVersion && expectedVersion !== result.version
+            ? '可用版本已变更，请查看新的更新内容后再确认下载。' : undefined,
+        }, reveal);
+      }
       setShowAppUpdatePromptArrow(true);
     } catch (err) {
       if (!options.silent) updateStore.show({ stage: 'error', version: updateStore.getCurrent()?.version, message: formatAppUpdateErrorMessage(err) });
@@ -99,6 +117,14 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
       isCheckingAppUpdateRef.current = false;
       setIsCheckingAppUpdate(false);
     }
+  };
+
+  const checkAndInstallAppUpdate = (options: CheckOptions = {}) => prepareAppUpdate(options);
+
+  const confirmUpdateDownload = async (version: string) => {
+    const view = updateStore.getSnapshot();
+    if (!version || view?.stage !== 'available' || view.version !== version) return;
+    await prepareAppUpdate({}, version);
   };
 
   const restartToUpdate = async (saveWork: () => Promise<void>) => {
@@ -179,6 +205,7 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
     updateAction,
     dismissUpdate,
     restartToUpdate,
+    confirmUpdateDownload,
     checkAndInstallAppUpdate,
     handleAppUpdatePromptClick,
     isCheckingAppUpdate,

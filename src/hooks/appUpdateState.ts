@@ -3,6 +3,7 @@ import type { AppUpdateProgress } from '../types/appUpdate';
 export type UpdateView = {
   stage: 'checking' | 'available' | 'downloading' | 'verifying' | 'saving' | 'ready' | 'installing' | 'error';
   version?: string;
+  notes?: string | null;
   percent?: number;
   message?: string;
 };
@@ -27,7 +28,9 @@ export function createAppUpdateStore() {
       if (!current?.version) return null;
       if (current.stage === 'ready' || current.stage === 'installing') return '更新已就绪，点击查看';
       if (current.stage === 'downloading' || current.stage === 'verifying' || current.stage === 'saving') return '查看更新进度';
-      return '下载更新';
+      if (current.stage === 'checking') return '正在检查更新';
+      if (current.stage === 'error') return '重新检查更新';
+      return '查看更新内容';
     },
     hide() { visible = false; notify(); },
     show(view: UpdateView | null, reveal = true) { current = view; visible = !!view && reveal; notify(); },

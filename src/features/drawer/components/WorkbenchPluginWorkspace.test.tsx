@@ -45,6 +45,16 @@ function renderDrawer(pluginsOpen: boolean, isMainWorkbenchActive = true, overri
   );
 }
 
+describe('chat history sidebar', () => {
+  it.each([null, 'false', 'true'])('starts docked independently of the saved sidebar preference (%s)', saved => {
+    vi.stubGlobal('localStorage', { getItem: (key: string) => key === 'drawer_workbench_sidebar_open' ? saved : null });
+    const html = renderDrawer(false);
+    expect(html).toMatch(/class="workbench-titlebar__toggle"[^>]*aria-label="折叠侧栏"[^>]*aria-expanded="true"/u);
+    expect(html).toMatch(/id="workbench-panel"[^>]*data-docked="true" data-panel="chat"/u);
+    expect(html).toContain('class="workbench-panel__chat"');
+  });
+});
+
 describe('workbench window opacity', () => {
   it.each([true, false])('keeps the shell opaque behind login (workbench=%s)', workbench => {
     const html = renderDrawer(false, workbench, { isLicenseGateActive: true });

@@ -8,7 +8,7 @@ type Reply = {
 };
 
 export async function fetchCmfReference(source: Source, action: string, args: {
-  value?: string; library?: string; section?: string; category?: string;
+  value?: string; library?: string; section?: string; category?: string; colors?: string[];
 } = {}) {
   const reply = await invoke<Reply>('desktop_harness_capability', {
     request: { operation: 'mcp_reference', source, action, ...args },
@@ -22,14 +22,20 @@ export async function fetchCmfReference(source: Source, action: string, args: {
 
 export type ColorLibrary = { id: string; display: string; sections?: { name: string; count: number }[] };
 export type ColorMatch = {
-  color: { id: string; library: string; code: string; hex: string; hex_source?: string; section?: string; display_name?: string };
-  distance: { de2000: number };
+  color: { id: string; library: string; code: string; suffix?: string | null; hex: string; hex_source?: string; section?: string; display_name?: string };
+  distance?: { de2000: number };
 };
 export const normalizeReferenceHex = (value: string) => {
   const hex = value.trim().replace(/^#/, '');
   return /^[\da-f]{6}$/i.test(hex) ? '#' + hex.toUpperCase() : '';
 };
-export const colorCode = ({ color }: ColorMatch) => `${color.library.toUpperCase()} ${color.code}`;
+export function colorCode({ color }: ColorMatch) {
+  const library = color.library.toUpperCase();
+  const code = color.code.trim();
+  const suffix = color.suffix?.trim();
+  const fullCode = suffix && !code.toLowerCase().endsWith(suffix.toLowerCase()) ? `${code} ${suffix}` : code;
+  return fullCode.toUpperCase().startsWith(library + ' ') ? fullCode : `${library} ${fullCode}`;
+}
 export const colorSource = (value?: string) => ({ official: '官方数据', measured: '实测数据', estimated: '估算色值' }[value ?? ''] ?? value);
 
 export function readColorLibraries(text: string) {
@@ -40,11 +46,22 @@ export function readColorLibraries(text: string) {
   }));
 }
 
+function usableColor(color: ColorMatch['color']) {
+  return typeof color?.hex === 'string' && /^#[\da-f]{6}$/i.test(color.hex)
+    && typeof color.library === 'string' && !!color.library.trim() && typeof color.code === 'string' && !!color.code.trim()
+    && [color.suffix, color.section, color.hex_source, color.display_name].every(field => field == null || typeof field === 'string');
+}
+
+export function readColorSearch(text: string): ColorMatch[] {
+  const { items } = JSON.parse(text) as { items?: ColorMatch['color'][] };
+  if (!Array.isArray(items)) throw new Error('未能读取色卡搜索结果。');
+  return items.filter(usableColor).map(color => ({ color }));
+}
+
 export function readColorMatches(text: string) {
   const { results } = JSON.parse(text) as { results?: ColorMatch[] };
   if (!Array.isArray(results)) throw new Error('未能读取匹配色卡。');
-  return results.filter(item => typeof item?.color?.hex === 'string' && /^#[\da-f]{6}$/i.test(item.color.hex)
-    && typeof item.color.library === 'string' && typeof item.color.code === 'string' && Number.isFinite(item.distance?.de2000));
+  return results.filter(item => usableColor(item?.color) && Number.isFinite(item.distance?.de2000));
 }
 
 export const cmfReferenceCategories = {

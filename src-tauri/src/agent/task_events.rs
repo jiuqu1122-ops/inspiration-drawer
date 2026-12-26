@@ -254,6 +254,12 @@ pub(super) fn reference_rejection(event: &Value) -> bool {
         && event["payload"]["billingStatus"] == "released" && event["payload"]["upstreamOutcome"] == "failed"
 }
 
+const PARTIAL_RESPONSE: &str = "UPSTREAM_PARTIAL_RESPONSE";
+
+pub(super) fn partial_response_failure(event: &Value) -> bool {
+    event["type"] == "task.failed" && event["payload"]["error"]["code"] == PARTIAL_RESPONSE
+}
+
 // Wallet-owned error codes only. A provider quota, HTTP 402 or untrusted
 // error text cannot establish anything about this user's credits.
 pub(super) fn wallet_credit_failure(event: &Value) -> Option<&'static str> {
@@ -315,9 +321,14 @@ where
                     let detail = event["payload"]["error"]["message"]
                         .as_str()
                         .unwrap_or("后台任务未完成");
-                    let detail=if super::task_reconcile::unknown_event(&event) {
+                    let detail = if partial_response_failure(&event) {
+                        // Match the terminal GET error format. The original task is finished.
+                        format!("{PARTIAL_RESPONSE}：{detail}")
+                    } else if super::task_reconcile::unknown_event(&event) {
                         format!("UPSTREAM_RESULT_UNKNOWN: {detail}")
-                    } else if detail.trim_start().to_ascii_uppercase().starts_with("INSUFFICIENT_CREDITS") {
+                    } else if detail.trim_start().starts_with(PARTIAL_RESPONSE)
+                        || detail.trim_start().to_ascii_uppercase().starts_with("INSUFFICIENT_CREDITS")
+                    {
                         format!("TASK_FAILED: {detail}")
                     } else {detail.to_owned()};
                     return Ok(StreamEnd::Failed(detail));
@@ -599,6 +610,33 @@ mod tests {
         }
         event["type"] = json!("task.status");
         assert_eq!(wallet_credit_failure(&event), None);
+    }
+
+    #[test]
+    fn partial_response_is_terminal_on_both_sse_and_get_without_retry_proof() {
+        use super::super::{task_reconcile, WalletTaskStatus};
+        let error = json!({"code":"UPSTREAM_PARTIAL_RESPONSE","message":"连接中断"});
+        let task: WalletTaskStatus = serde_json::from_value(json!({
+            "taskId":"task","requestId":"request","status":"failed","error":error
+        })).unwrap();
+        assert!(!task_reconcile::unknown(&task));
+        let failure = task.error.unwrap();
+        let body = wire(1, "block.start", json!({"blockIndex":0,"kind":"text"}))
+            + &wire(2, "text.delta", json!({"blockIndex":0,"text":"partial"}))
+            + &wire(3, "task.failed", json!({"error":error,"billingStatus":"released","upstreamOutcome":"failed"}));
+        let response = tauri::http::Response::new(body).into();
+        let mut cursor = EventCursor::new("task");
+        let end = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+            .block_on(consume_response(response, &mut cursor, || false, |event, _| async move {
+                assert!(!task_reconcile::unknown_event(&event));
+                assert_eq!(partial_response_failure(&event), event["type"] == "task.failed");
+                Ok(())
+            })).unwrap();
+        assert_eq!(end, StreamEnd::Failed(format!("{}：{}", failure.code, failure.message)));
+        assert!(cursor.content_streamed);
+        assert!(!partial_response_failure(&json!({"type":"task.failed","payload":{"error":{
+            "code":"UPSTREAM_UNAVAILABLE","message":"UPSTREAM_PARTIAL_RESPONSE"
+        }}})));
     }
 
     #[test]

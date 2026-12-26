@@ -1,0 +1,49 @@
+.cmf-sheet[data-measuring="true"] .cmf-spec-card:disabled { opacity: 1; pointer-events: none; }
+.cmf-sheet .cmf-dim-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  user-select: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.cmf-dim-layer .cmf-dim-edit { pointer-events: painted; cursor: pointer; }
+.cmf-dim-layer .cmf-dim-drag, .cmf-dim-layer .cmf-dim-grip {
+  pointer-events: painted;
+  cursor: grab;
+  touch-action: none;
+}
+.cmf-dim-layer :is(.cmf-dim-drag, .cmf-dim-grip):active { cursor: grabbing; }
+.cmf-dim-layer .cmf-dim-origin, .cmf-dim-layer .cmf-dim-grip {
+  fill: #11699e;
+  stroke: white;
+  stroke-width: 3;
+}
+.cmf-dim-controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 49px;
+  padding: 8px 12px;
+  gap: 6px;
+  border-top: 1px solid var(--cmf-line);
+  background: var(--cmf-panel);
+}
+.cmf-dim-controls .cmf-mode-hint { margin-right: auto; }
+.cmf-workbench .cmf-dim-controls label { display: flex; align-items: center; }
+.cmf-workbench .cmf-dim-controls :is(input, select) { box-sizing: border-box; background: var(--cmf-recess); }
+.cmf-workbench .cmf-dim-controls input.cmf-dim-value { width: 11ch; font-variant-numeric: tabular-nums; }
+.cmf-workbench .cmf-dim-controls input[aria-invalid="true"] { border-color: var(--destructive, #ab342f); }
+.cmf-dim-controls p[role="alert"] { color: var(--destructive, #ab342f); font-size: .85em; }
+.cmf-dim-controls .cmf-dim-offset { flex: 1; min-width: 120px; margin-inline: 6px; }
+.cmf-workbench .cmf-dim-controls input[type="range"] {
+  width: auto;
+  flex: 1;
+  padding: 0;
+  margin: 0;
+  cursor: ew-resize;
+  accent-color: var(--cmf-accent);
+}

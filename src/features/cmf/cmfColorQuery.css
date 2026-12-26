@@ -1,0 +1,102 @@
+.cmf-color .cmf-reference__controls form { gap: 8px; }
+.cmf-color .cmf-reference__hex { margin-top: -4px; }
+.cmf-color__mode {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  margin-bottom: 4px;
+  background: var(--cmf-panel);
+  border: 1px solid var(--cmf-line);
+  border-radius: 9px;
+}
+.cmf-color__mode button { min-height: 28px; padding: 2px; font-size: .92em; }
+.cmf-color__mode button[aria-pressed="true"] { background: var(--cmf-selected); font-weight: 620; }
+.cmf-color__pick { display: flex; flex-wrap: wrap; gap: 4px; }
+.cmf-color__pick button {
+  color: var(--cmf-quiet);
+  font-size: .88em;
+  padding: 2px 4px;
+  min-height: 24px;
+}
+.cmf-color .cmf-color__original { border-color: var(--cmf-line); margin-top: 5px; }
+.cmf-color__original i, .cmf-color__comparison i {
+  display: block;
+  flex: none;
+  border: 1px solid var(--cmf-line);
+  border-radius: 4px;
+  width: 16px;
+  height: 16px;
+}
+.cmf-color__comparison { display: flex; gap: 10px; flex-wrap: wrap; }
+.cmf-color__comparison > div { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 130px; }
+.cmf-color__comparison i { width: 36%; height: 45px; border-radius: 6px; }
+.cmf-color__comparison span { font-weight: 590; overflow-wrap: anywhere; }
+.cmf-color__comparison code { display: block; font-size: .88em; font-weight: 400; color: var(--cmf-quiet); }
+.cmf-color .cmf-reference__actions { border-top: 0; border-bottom: 1px solid var(--cmf-line); padding: 10px 0; }
+.cmf-color .cmf-reference__matches b { display: block; overflow-wrap: anywhere; }
+.cmf-color .cmf-reference__matches button { gap: 6px; }
+.cmf-color .cmf-reference__matches li { min-width: 0; }
+.cmf-color__status { font-size: .92em; overflow-wrap: anywhere; }
+.cmf-sampler { --sampler-height: clamp(145px, 23dvh, 210px); margin-bottom: 14px; }
+.cmf-sampler__bar { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; margin-bottom: 8px; }
+.cmf-sampler__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 124px;
+  overflow: hidden;
+  border: 1px solid var(--cmf-line);
+  border-radius: 8px;
+}
+.cmf-sampler__stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--sampler-height);
+  background: var(--cmf-recess);
+  overflow: hidden;
+}
+.cmf-sampler__stage button.cmf-sampler__image {
+  position: relative;
+  border: none;
+  background: transparent;
+  width: 100%;
+  padding: 0;
+  min-height: 0;
+  border-radius: 0;
+  cursor: crosshair;
+  outline-offset: -2px;
+}
+.cmf-sampler__image img { display: block; width: 100%; height: auto; user-select: none; }
+.cmf-sampler__image i, .cmf-sampler__loupe > div::after {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 9px;
+  height: 9px;
+  border: 1px solid #fff;
+  box-shadow: 0 0 0 1px #16181b;
+  pointer-events: none;
+}
+.cmf-sampler__image i { border-radius: 50%; }
+.cmf-sampler__loupe {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 6px;
+  border-left: 1px solid var(--cmf-line);
+  color: var(--cmf-quiet);
+}
+.cmf-sampler__loupe > div { position: relative; border: 1px solid var(--cmf-line); border-radius: 6px; overflow: hidden; }
+.cmf-sampler__loupe > div::after { content: ""; top: 50%; left: 50%; width: calc(100% / 11); height: calc(100% / 11); }
+.cmf-sampler__loupe canvas { width: 99px; height: 99px; image-rendering: pixelated; }
+.cmf-sampler__loupe code { color: var(--cmf-ink); font-size: .9em; }
+@container (max-width: 790px) {
+  .cmf-color .cmf-reference__matches { grid-template-columns: minmax(0, 1fr); }
+  .cmf-sampler__body { grid-template-columns: minmax(0, 1fr) 86px; }
+  .cmf-sampler__loupe canvas { width: 66px; height: 66px; }
+}
+@container (max-width: 480px) {
+  .cmf-reference .cmf-reference__header { padding: 7px; gap: 2px; }
+  .cmf-reference .cmf-reference__header button { padding-inline: 5px; gap: 3px; font-size: .9em; }
+  .cmf-reference__header > button svg { display: none; }
+  .cmf-color .cmf-reference__controls { padding: 10px 14px; }
+  .cmf-color .cmf-reference__controls form { gap: 5px; }
+}

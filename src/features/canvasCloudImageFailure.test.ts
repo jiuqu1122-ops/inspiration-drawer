@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke, convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => true }));
 import { generateCanvasAiProviderImages } from './canvasAiImage';
+import { setChatAccountScope } from './chat/storage/chatAccountScope';
 
-const generate = () => generateCanvasAiProviderImages({
+const generate = (canReplayMissingImage?: () => boolean) => generateCanvasAiProviderImages({
   cloudWallet: true, provider: 'new-api', model: 'seedream-5.0-pro', prompt: 'fixture',
-  clientRequestId: 'image-failure-fixture', count: 1,
+  clientRequestId: 'image-failure-fixture', count: 1, canReplayMissingImage,
 });
 const postCount = () => invoke.mock.calls.filter(call => call[0] === 'generate_cloud_images').length;
 const getCount = () => invoke.mock.calls.filter(call => call[0] === 'get_cloud_image_generation_by_request').length;
@@ -15,9 +16,68 @@ beforeEach(() => {
   vi.useFakeTimers(); vi.stubGlobal('window', { setTimeout, clearTimeout }); invoke.mockReset();
   vi.spyOn(console, 'info').mockImplementation(() => {});
 });
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { setChatAccountScope(null); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('cloud image terminal failure delivery', () => {
+  it('does not start a second recovery window after the server exhausted all channels', async () => {
+    invoke.mockRejectedValue('image_channel_failed: Bad Gateway');
+    await expect(generate()).rejects.toThrow(/^生成失败$/);
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(getCount()).toBe(0);
+    expect(postCount()).toBe(1);
+  });
+
+  it('resubmits a lost POST only after three missing receipts, using the original account and payload', async () => {
+    setChatAccountScope('owner');
+    invoke.mockImplementation(async (command, args) => {
+      expect(args.expectedAccountKey).toBe('owner');
+      if (command === 'generate_cloud_images') {
+        if (postCount() === 1) throw new Error('cloud_unavailable: connection lost');
+        return { images: ['retried.png'] };
+      }
+      throw new Error('image_request_not_found: HTTP 404');
+    });
+    const result = generate();
+    await vi.advanceTimersByTimeAsync(6_199);
+    expect(postCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toEqual(['retried.png']);
+    expect(getCount()).toBe(3);
+    const requests = invoke.mock.calls.filter(([command]) => command === 'generate_cloud_images');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+  });
+
+  it.each(['missing', 'no identity', 'switched', 'accepted', 'observed', 'replaced'])(
+    'never loops or replays paid or cross-account requests (%s)', async kind => {
+      if (kind !== 'no identity') setChatAccountScope('owner');
+      invoke.mockImplementation(async command => {
+        if (command === 'generate_cloud_images') {
+          throw new Error(kind === 'accepted' ? 'duplicate_request' : 'HTTP 502');
+        }
+        if (kind === 'switched') setChatAccountScope('other');
+        if (kind === 'observed' && getCount() === 1) return { status: 'processing', images: [] };
+        throw new Error('image_request_not_found: 没有找到对应的生图任务');
+      });
+      const result = expect(generate(() => kind !== 'replaced')).rejects.toThrow(/^生成失败$/);
+      await vi.advanceTimersByTimeAsync(180_000);
+      await result;
+      expect(postCount()).toBe(kind === 'missing' ? 2 : 1);
+      expect(getCount()).toBe(kind === 'missing' ? 6 : kind === 'observed' ? 4 : 3);
+    });
+
+  it('does not replay while a slow POST can still deliver a result', async () => {
+    setChatAccountScope('owner');
+    invoke.mockImplementation(async command => {
+      if (command === 'generate_cloud_images') return new Promise(resolve => setTimeout(() => resolve({ images: ['late.png'] }), 20_000));
+      throw new Error('image_request_not_found');
+    });
+    const result = generate();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(result).resolves.toEqual(['late.png']);
+    expect(postCount()).toBe(1);
+  });
+
   it.each(['direct', 'lookup', 'recovery'])('reports a single image settlement on %s even if the POST arrives late', async source => {
     const onImageCharge = vi.fn();
     const receipt = { images: ['https://fixture.example/a.png', 'https://fixture.example/b.png'], chargedCredits: '20.000001' };
@@ -132,7 +192,7 @@ describe('cloud image terminal failure delivery', () => {
       }
       throw new Error('IMAGE_TASK_RECOVERY_REQUIRED: 原任务回执不完整');
     });
-    const failure = expect(generate()).rejects.toThrow('IMAGE_TASK_RECOVERY_REQUIRED');
+    const failure = expect(generate()).rejects.toThrow(/^生成失败$/);
     await vi.advanceTimersByTimeAsync(1_200);
     await failure;
     expect(postCount()).toBe(1);

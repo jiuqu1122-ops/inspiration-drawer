@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { saveResultAs as save } from '../features/settings/saveResultAs';
+import { manualSaveError, saveOriginalImageAs } from '../features/manualImageDownload';
 import {
   imageSourceToPngDataUrl,
   writeImageSourceToClipboard,
@@ -516,19 +517,18 @@ function BufferItemCard({
   const handleSaveFile = async (e: React.MouseEvent | any) => {
     e.preventDefault(); e.stopPropagation();
     try {
-      const isImage = item.type === 'image';
+      if (item.type === 'image') {
+        if (await saveOriginalImageAs(item, { onFetching: () => showToast('正在获取原图…') })) showToast('保存成功');
+        return;
+      }
       const isText = item.type === 'text';
-      const defaultName = isImage
-        ? (item.name || `图片_${Date.now()}.png`)
-        : isText
+      const defaultName = isText
           ? `${item.name || '文本片段'}_${Date.now()}.txt`
           : (item.name || `文件_${Date.now()}`);
 
       const savePath = await save({
         defaultPath: defaultName,
-        filters: isImage
-          ? [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }]
-          : isText
+        filters: isText
             ? [{ name: 'Text', extensions: ['txt'] }]
             : [{ name: 'All Files', extensions: ['*'] }]
       });
@@ -543,8 +543,7 @@ function BufferItemCard({
       });
       showToast('💾 保存成功');
     } catch (err) {
-      console.error('另存为失败:', err);
-      showToast('❌ 保存失败');
+      showToast(manualSaveError(err));
     }
   };
 

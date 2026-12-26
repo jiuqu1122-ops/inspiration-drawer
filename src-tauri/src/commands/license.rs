@@ -171,10 +171,20 @@ pub(crate) fn cloud_tokens_same_account(original: &str, current: &str) -> bool {
 }
 
 fn cached_account_key(cached: Option<&CachedCloudToken>) -> Option<String> {
-    let subject = cached
-        .and_then(|cached| cloud_account_subject(&cached.value))
-        .filter(|subject| !subject.is_empty())?;
+    cloud_token_account_key(&cached?.value)
+}
+
+fn cloud_token_account_key(token: &str) -> Option<String> {
+    let subject = cloud_account_subject(token).filter(|subject| !subject.is_empty())?;
     Some(hex::encode(Sha256::digest(subject.as_bytes())))
+}
+
+// Bind each retry to the exact bearer used for the request, including after a token refresh.
+fn check_image_account(token: &str, expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some() && cloud_token_account_key(token).as_deref() != expected {
+        return Err("cloud_account_changed: 账号已更改，请确认登录账号后重试".to_string());
+    }
+    Ok(())
 }
 
 /// Identity gate for an already admitted Runtime. No network, disk read or token
@@ -230,6 +240,16 @@ fn parse_auth_response<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod cloud_token_tests {
     use super::*;
+    #[test]
+    fn image_retry_uses_original_account_after_token_refresh() {
+        let original = cloud_token_account_key(&jwt("owner", 10, 20)).unwrap();
+        let expected = Some(original.as_str());
+        assert!(check_image_account(&jwt("owner", 20, 30), expected).is_ok());
+        assert!(check_image_account(&jwt("other", 20, 30), expected).is_err());
+        assert!(check_image_account("unknown", expected).is_err());
+        assert!(check_image_account("unknown", None).is_ok());
+    }
+
     fn jwt(sub: &str, issued: i64, expires: i64) -> String {
         format!(
             "header.{}.signature",
@@ -3127,6 +3147,7 @@ pub async fn get_cloud_music_generation_by_request(app_handle: tauri::AppHandle,
 pub async fn generate_cloud_images(
     app_handle: tauri::AppHandle,
     mut request: CloudImageGenerationRequest,
+    expected_account_key: Option<String>,
 ) -> Result<CloudImageGenerationResult, String> {
     let command_started_at = Instant::now();
     let client_request_id = request.client_request_id.trim();
@@ -3187,6 +3208,7 @@ pub async fn generate_cloud_images(
     }
 
     let access_token = cloud_access_token(&app_handle).await?;
+    check_image_account(&access_token, expected_account_key.as_deref())?;
     let token_ready_at = Instant::now();
     let result = post_cloud_with_bearer_timeout::<CloudImageGenerationResult>(
         &app_handle,
@@ -3262,6 +3284,7 @@ pub async fn get_cloud_canvas_layer(app_handle: tauri::AppHandle, request_id: St
 pub async fn get_cloud_image_generation_by_request(
     app_handle: tauri::AppHandle,
     client_request_id: String,
+    expected_account_key: Option<String>,
 ) -> Result<CloudImageGenerationLookup, String> {
     let client_request_id = client_request_id.trim();
     if client_request_id.len() < 8
@@ -3284,6 +3307,7 @@ pub async fn get_cloud_image_generation_by_request(
     };
     tokio::time::sleep(delay).await;
     let access_token = cloud_access_token(&app_handle).await?;
+    check_image_account(&access_token, expected_account_key.as_deref())?;
     let encoded_request_id =
         url::form_urlencoded::byte_serialize(client_request_id.as_bytes()).collect::<String>();
     get_cloud_with_bearer::<CloudImageGenerationLookup>(
@@ -3298,6 +3322,7 @@ pub async fn get_cloud_image_generation_by_request(
 pub async fn recover_cloud_image_generation(
     app_handle: tauri::AppHandle,
     client_request_id: String,
+    expected_account_key: Option<String>,
 ) -> Result<CloudImageGenerationLookup, String> {
     let client_request_id = client_request_id.trim();
     if client_request_id.len() < 8 || client_request_id.len() > 128
@@ -3306,6 +3331,7 @@ pub async fn recover_cloud_image_generation(
         return Err("invalid_request: 生图请求 ID 无效".to_string());
     }
     let access_token = cloud_access_token(&app_handle).await?;
+    check_image_account(&access_token, expected_account_key.as_deref())?;
     let encoded = url::form_urlencoded::byte_serialize(client_request_id.as_bytes()).collect::<String>();
     post_cloud_with_bearer_timeout::<CloudImageGenerationLookup>(
         &app_handle,

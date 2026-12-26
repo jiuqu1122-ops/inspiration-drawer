@@ -46,7 +46,7 @@ export function CmfSheetControls({ project, view, partId, setProject }: {
   const styleChoice = (title:string,key:keyof MarkStyle,items:string[][]) => <Choices title={title} value={String(style[key])} items={items} change={v=>setStyle({[key]:v})}/>;
   function menu(label:string, icon:React.ReactNode, body:React.ReactNode) {
     return <details className="cmf-sheet-menu" name="cmf-sheet-menu" data-cmf-popover>
-      <summary>{icon}{label}<ChevronDown className="cmf-menu-chevron" /></summary><div className="cmf-popup">{body}</div></details>;
+      <summary title={label} aria-label={label}>{icon}<span>{label}</span><ChevronDown className="cmf-menu-chevron" /></summary><div className="cmf-popup">{body}</div></details>;
   }
   return <>{menu('版式',<Frame/>,<>
     <Choices title="应用范围" value={pageOnly?'one':'all'} items={ [['all','全部页'],['one','当前页']] } change={v=>setPageOnly(v==='one')}/>

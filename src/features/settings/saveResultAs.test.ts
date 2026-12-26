@@ -23,3 +23,20 @@ it('uses the normal dialog default after resetting the preference', async () => 
   await saveResultAs({ defaultPath: '零件.png' });
   expect(save).toHaveBeenCalledWith({ defaultPath: '零件.png' });
 });
+
+it('lets the user pick another drive with the same filename and filters when settings cannot be read', async () => {
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  vi.mocked(invoke).mockRejectedValue(new Error('读取结果目录设置失败'));
+  vi.mocked(save).mockResolvedValueOnce('D:\\交付\\原图.webp');
+  const filters = [{ name: 'WEBP 图片', extensions: ['webp'] }];
+  await expect(saveResultAs({ defaultPath: 'X:\\离线目录\\原图.webp', filters })).resolves.toBe('D:\\交付\\原图.webp');
+  expect(save).toHaveBeenCalledExactlyOnceWith({ defaultPath: '原图.webp', filters });
+});
+
+it('does not retry when the user cancels the fallback dialog', async () => {
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  vi.mocked(invoke).mockRejectedValue('settings unavailable');
+  vi.mocked(save).mockResolvedValueOnce(null);
+  await expect(saveResultAs({ defaultPath: '生成图片.png' })).resolves.toBeNull();
+  expect(save).toHaveBeenCalledExactlyOnceWith({ defaultPath: '生成图片.png' });
+});

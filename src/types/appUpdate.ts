@@ -21,4 +21,5 @@ export type AppUpdateResult = {
   available: boolean;
   version: string;
   prepared: boolean;
+  notes?: string | null;
 };

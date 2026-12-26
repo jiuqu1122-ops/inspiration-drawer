@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { writeFile } from '@tauri-apps/plugin-fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -6,11 +7,12 @@ import { saveResultAs } from '../../settings/saveResultAs';
 import type { ChatGeneratedMedia, ChatMessage as Message, ChatToolCall } from '../model/chatTypes';
 import { ChatImageGallery } from './ChatImageGallery';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
-import { notifyCachedChatImage } from '../../generatedImageCache';
+import { notifyCachedChatImage, subscribeToChatImageRestores, trackChatImageCache } from '../../generatedImageCache';
 import { ChatMessage } from './ChatMessage';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => 'asset:' + path }));
 vi.mock('../../settings/saveResultAs', () => ({ saveResultAs: vi.fn() }));
+vi.mock('@tauri-apps/plugin-fs', () => ({ writeFile: vi.fn() }));
 
 // Mount the actual message and gallery with a small host for React effects
 // and delegated events. Native image requests stay controllable in the test.
@@ -85,6 +87,12 @@ const render = (toolCalls: ChatToolCall[], fields?: Partial<Message>) => act(asy
     content: '', attachments: [], toolCalls, ...fields }} onPreviewMedia={show} />,
 ));
 const images = () => host.all().filter(element => element.tagName === 'IMG').map(element => element.src);
+const hasText = (text: string) => host.all().some(node => node.textContent === text);
+const imageFailed = (source: string) => act(async () => {
+  const image = host.all().find(node => node.tagName === 'IMG' && node.src === source);
+  expect(image, source).toBeDefined();
+  image!.dispatchEvent(new Event('error'));
+});
 
 it('uses a late drawer cache for the matching chat image and its reopened preview only', async () => {
   const url = 'https://cdn.example/large.png';
@@ -105,6 +113,177 @@ it('uses a late drawer cache for the matching chat image and its reopened previe
   await act(async () => root.render(<ChatImageGallery images={[media]} selectedId={media.id}
     onSelect={vi.fn()} onClose={vi.fn()} onEdit={vi.fn()} />));
   expect(images()).toContain('asset:cached.png');
+});
+
+it('prefers the local drawer original over an expired remote thumbnail even without provenance', async () => {
+  const path = 'D:/素材库/大图.png';
+  const media: ChatGeneratedMedia = { id: 'result', assetId: 'saved', type: 'image',
+    url: 'https://example.test/expired.png', thumbnail: 'https://example.test/broken.jpg' };
+  ipc.mockResolvedValue({ id: 'saved', type: 'image', path, content: '生成结果', url: 'https://asset.localhost/cache' });
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onPreview={show} />));
+  expect(images()).toEqual(['asset:' + path]);
+  await click('放大预览图片');
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ path }));
+  expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['get_asset_by_id']);
+});
+
+it('recovers a broken thumbnail and a moved original in both the gallery and its thumbnail strip', async () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/abc.png';
+  const media: ChatGeneratedMedia = { id: 'current', assetId: 'saved', type: 'image', url, path: 'old.png', thumbnail: 'old.jpg' };
+  const asset = { id: 'saved', type: 'image', sourceUrl: 'https://cdn.example/generated-images/abc.png?signature=old', path: 'new.png' };
+  ipc.mockResolvedValue(asset);
+  await act(async () => root.render(<ChatImageGallery images={[media, { id: 'other', type: 'image', path: 'other.png' }]}
+    selectedId={media.id} onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />));
+  expect(images()).toEqual(['asset:old.jpg', 'asset:other.png', 'asset:old.png']);
+  await imageFailed('asset:old.jpg');
+  await imageFailed('asset:old.png');
+  await imageFailed('asset:old.png');
+  expect(images()).toEqual(['asset:new.png', 'asset:other.png', 'asset:new.png']);
+  await click('继续编辑');
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ path: 'new.png' }));
+});
+
+it('checks the drawer once more after a remote error without creating a second asset', async () => {
+  const media: ChatGeneratedMedia = { id: 'now', type: 'image', assetId: 'saved', url: 'https://example.test/image.png' };
+  ipc.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'saved', type: 'image', path: 'late.png', sourceUrl: media.url });
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onRegenerate={show} />));
+  await imageFailed(media.url!);
+  expect(images()).toEqual(['asset:late.png']);
+  expect(show).not.toHaveBeenCalled();
+  expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['get_asset_by_id', 'get_asset_by_id']);
+});
+
+it('tries only the matching result key and direct bytes, then accepts late local recovery without replay', async () => {
+  const url = 'https://cdn.example/generated-images/result.png?signature=expired';
+  const stable = 'https://api.unmind.art/v1/ai/image-results/result.png';
+  const media: ChatGeneratedMedia = { id: 'now', type: 'image', assetId: 'saved', url };
+  ipc.mockResolvedValue({ id: 'saved', type: 'image', sourceUrl: 'https://other.example/different.png', path: 'unrelated.png' });
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onRegenerate={show} />));
+  await imageFailed(url);
+  expect(images()).toEqual([stable]);
+  await imageFailed(stable);
+  expect(images()).toEqual([stable + '?delivery=direct']);
+  await imageFailed(stable + '?delivery=direct');
+  expect(images()).toEqual([]);
+  expect(host.all().some(node => node.textContent === '图片暂时无法加载')).toBe(true);
+  await act(async () => notifyCachedChatImage({ id: 'saved', type: 'image', sourceUrl: stable, path: 'cached.png', content: '', createdAt: 1 }));
+  expect(images()).toEqual(['asset:cached.png']);
+  expect(show).not.toHaveBeenCalled();
+  expect(ipc.mock.calls.every(([cmd]) => cmd === 'get_asset_by_id')).toBe(true);
+});
+
+it('distinguishes a remote library entry from a local save and reloads only the original on request', async () => {
+  const media: ChatGeneratedMedia = { id: 'reload', type: 'image', assetId: 'saved', url: 'https://example.test/image.png' };
+  const regenerate = vi.fn();
+  ipc.mockResolvedValue(null);
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onRegenerate={regenerate} onPreview={show} />));
+  expect(hasText('已加入素材库')).toBe(true);
+  expect(hasText('已保存到素材库')).toBe(false);
+  await imageFailed(media.url!);
+  expect(hasText('已保存到素材库')).toBe(false);
+  expect(hasText('重新加载原图')).toBe(true);
+  ipc.mockResolvedValue({ id: 'saved', type: 'image', sourceUrl: media.url, path: 'D:/saved.png' });
+  await click('重新加载原图');
+  expect(images()).toEqual(['asset:D:/saved.png']);
+  expect(hasText('已保存到素材库')).toBe(true);
+  expect(hasText('重新加载原图')).toBe(false);
+  expect(regenerate).not.toHaveBeenCalled();
+  expect(ipc.mock.calls.every(([cmd]) => cmd === 'get_asset_by_id')).toBe(true);
+  await click('放大预览图片');
+  expect(show).toHaveBeenCalledWith({ ...media, path: 'D:/saved.png' });
+});
+
+it('keeps the original media for explicit actions after exhausting all display sources', async () => {
+  const media: ChatGeneratedMedia = { id: 'original', type: 'image', assetId: 'asset', prompt: 'original prompt',
+    url: 'https://example.test/image.png', path: 'D:/missing.png' };
+  const regenerate = vi.fn();
+  ipc.mockResolvedValue(null);
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onRegenerate={regenerate} onAddToCanvas={show} />));
+  await imageFailed('asset:' + media.path);
+  await imageFailed(media.url!);
+  expect(hasText('已保存到素材库')).toBe(false);
+  expect(regenerate).not.toHaveBeenCalled();
+  await click('发送到画布');
+  expect(show).toHaveBeenCalledWith(media);
+  await click('重新生成');
+  expect(regenerate).toHaveBeenCalledExactlyOnceWith(media);
+});
+
+it.each([true, false])('downloads the original via native storage, reusing an active transfer when present (%s)', async pending => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/' + 'b'.repeat(64) + '.png';
+  const media: ChatGeneratedMedia = { id: 'download', type: 'image', assetId: 'drawer', url };
+  const path = 'D:/cache/full.png';
+  const fetchLocal = vi.fn(async () => { throw new Error('webview access blocked'); });
+  vi.stubGlobal('fetch', fetchLocal);
+  ipc.mockImplementation(async cmd => cmd === 'cache_web_image' ? path
+    : cmd === 'generated_image_file_mime' ? 'image/png' : null);
+  await act(async () => root.render(<ChatImageGallery images={[media]} selectedId={media.id}
+    onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />));
+  vi.mocked(saveResultAs).mockResolvedValueOnce('E:/saved/full.png');
+  const restored: string[] = [];
+  const unsubscribe = subscribeToChatImageRestores((id, matches, fields) => {
+    const item = { id, type: 'image' as const, sourceUrl: url, content: '', createdAt: 1 };
+    expect(matches(item)).toBe(true);
+    expect(matches({ ...item, path: 'D:/other.png' })).toBe(false);
+    expect(matches({ ...item, sourceUrl: url + '2' })).toBe(false);
+    expect(matches({ ...item, id: 'other' })).toBe(false);
+    restored.push(fields.path || '');
+  });
+  try {
+    if (pending) trackChatImageCache(media.assetId!, url, Promise.resolve(path));
+    await click('下载原图');
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'cache_web_image')).toHaveLength(pending ? 0 : 1);
+    expect(fetchLocal).not.toHaveBeenCalled();
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(ipc).toHaveBeenCalledWith('save_item_source_as', {
+      source: path, dest: 'E:/saved/full.png', itemType: 'image',
+    });
+    expect(restored).toEqual(pending ? [] : [path]);
+  } finally { unsubscribe(); }
+});
+
+it('still saves the original after the local file and both remote preview modes fail', async () => {
+  const stable = 'https://api.unmind.art/v1/ai/image-results/' + 'c'.repeat(64) + '.jpg';
+  const media: ChatGeneratedMedia = {
+    id: 'lost', type: 'image', name: '我的封面.jpg', path: 'D:/lost.jpg', thumbnail: 'asset:thumb.png', url: stable,
+  };
+  ipc.mockImplementation(async (command, args) => command === 'generated_image_file_mime'
+    ? (args as { path: string }).path === media.path ? null : 'image/jpeg'
+    : command === 'cache_web_image' ? 'D:/cache/restored.jpg' : null);
+  await act(async () => root.render(<ChatImageGallery images={[media]} selectedId={media.id}
+    onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />));
+  await imageFailed('asset:' + media.path);
+  await imageFailed(stable);
+  await imageFailed(stable + '?delivery=direct');
+  vi.mocked(saveResultAs).mockResolvedValueOnce('E:/saved/我的封面.jpg');
+  await click('下载原图');
+  expect(ipc).toHaveBeenCalledWith('cache_web_image', expect.objectContaining({ url: stable, generatedResult: true }));
+  expect(ipc).toHaveBeenCalledWith('save_item_source_as', expect.objectContaining({
+    source: 'D:/cache/restored.jpg', dest: 'E:/saved/我的封面.jpg',
+  }));
+  expect(saveResultAs).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: '我的封面.jpg' }));
+});
+
+it('retries the original gallery URL without generation or a second save', async () => {
+  const media: ChatGeneratedMedia = { id: 'remote', type: 'image', url: 'https://example.test/remote.png' };
+  await act(async () => root.render(<ChatImageGallery images={[media]} selectedId={media.id}
+    onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />));
+  await imageFailed(media.url!);
+  await click('重新加载原图');
+  expect(images()).toEqual([media.url]);
+  expect(ipc).not.toHaveBeenCalled();
+  expect(show).not.toHaveBeenCalled();
+});
+
+it('keeps generated video playback and actions independent of image recovery', async () => {
+  const media: ChatGeneratedMedia = { id: 'video', type: 'video', assetId: 'saved', url: 'https://example.test/clip.mp4' };
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onAddToCanvas={show} />));
+  expect(host.all().find(node => node.tagName === 'VIDEO')?.src).toBe(media.url);
+  expect(hasText('已保存到素材库')).toBe(true);
+  expect(hasText('重新加载原图')).toBe(false);
+  await click('发送到画布');
+  expect(show).toHaveBeenCalledWith(media);
+  expect(ipc).not.toHaveBeenCalled();
 });
 
 it('collapses beyond four file cards per reply and keeps a late player mounted when more files arrive', async () => {

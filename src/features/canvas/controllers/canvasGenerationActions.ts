@@ -22,7 +22,7 @@ import { findAiCatalogModel,getAiCatalogModels,getChannelModelCapabilities,hasSe
 import { buildCanvasAiOutputRemoteResultPatch,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
 import { waitForChatImageCache, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
 import { generateCanvasMusic } from '../../canvasMusic';
-import { canvasImageOutputPlan, canvasImageNeedsRecovery, isCanvasImageRecoveryRequired } from '../../canvasImageOutputPlan';
+import { canvasImageOutputPlan, canvasImageNeedsRecovery, imageRecoveryFailure, isCanvasImageRecoveryRequired } from '../../canvasImageOutputPlan';
 import { recoverCanvasImageOutputs } from '../../canvasImageRecovery';
 import { claimCanvasAiRun,createCanvasAiClientRequestId,releaseCanvasAiRun } from '../../canvasAiRunGuard';
 import { getCanvasAiMediaType,getCanvasAiNodeTitle,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
@@ -961,6 +961,15 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       } : {}),
     };
     let temporaryReferenceShares: TemporaryReferenceShare[] = [];
+    const summarizeGenerationError = (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (mediaType === 'image') {
+        const failure = imageRecoveryFailure(detail);
+        if (failure) return failure;
+        if (shouldRetrySameCanvasAiImageCandidate(error) || /Bad Gateway|接口没有返回(?:新的|可用)图片/i.test(detail)) return '生成失败';
+      }
+      return getCanvasAiErrorSummary(detail);
+    };
     try {
       const hasServerCatalogRoute = selectedProviderCandidates.some(candidate => (
         candidate.canonicalModelId
@@ -1222,6 +1231,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         provider,
         cloudWallet: true,
         onImageCharge: options.onImageCharge,
+        canReplayMissingImage: () => Date.now() < taskDeadlineAt && isCurrentGeneration(),
         signal: options.signal,
         prompt,
         negativePrompt,
@@ -1268,10 +1278,6 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         }
         xaisReferenceRetryCount += 1;
         console.warn(`Xais 参考素材抓取失败，重新发布参考素材后重试 ${xaisReferenceRetryCount}/3:`, cause);
-        setCanvasAiOutputs(currentOutputs.map(output => output.status === 'success'
-          ? output
-          : { ...output, status: 'working' as const, error: `重新发布参考素材 ${xaisReferenceRetryCount}/3` }
-        ), { status: 'working', error: undefined });
         try {
           const freshInputs = await getCanvasImageInputsForNode(
             target,
@@ -1300,7 +1306,8 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           await new Promise<void>(resolve => window.setTimeout(resolve, 3200));
           return true;
         } catch (freshError) {
-          throw new Error(`参考素材重新发布失败：${getCanvasAiErrorSummary(freshError instanceof Error ? freshError.message : String(freshError))}`);
+          console.warn('参考素材重新发布失败', freshError);
+          throw new Error('生成失败');
         }
       };
 
@@ -1520,7 +1527,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
               lastPartialError = error;
               slotErrors[0] = error;
               const failedAt = Date.now();
-              const errorSummary = getCanvasAiErrorSummary(error instanceof Error ? error.message : String(error));
+              const errorSummary = summarizeGenerationError(error);
               setCanvasAiOutputs(currentOutputs.map(output => output.status === 'success'
                 ? output
                 : { ...output, status: 'error' as const, error: errorSummary, generatedAt: output.generatedAt || failedAt }
@@ -1619,10 +1626,6 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
                 `Wallet image slot ${index + 1}/${requestedCount} is temporarily busy; retrying ${transientRetryCount}/2`,
                 error,
               );
-              setCanvasAiOutputs(currentOutputs.map((output, outputIndex) => outputIndex === index
-                ? { ...output, status: 'working' as const, error: `渠道繁忙，自动重试 ${transientRetryCount}/2` }
-                : output
-              ), { status: 'working', error: undefined });
               await new Promise<void>(resolve => window.setTimeout(resolve, 1_500 * transientRetryCount));
               continue;
             }
@@ -1631,13 +1634,13 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
                 ? { ...output, status: 'recovery' as const, error: error.message } : output));
               return;
             }
-            lastPartialError = error;
-            slotErrors[index] = error;
             if (await retryWithFreshRemoteInputs(error)) {
               continue;
             }
+            lastPartialError = error;
+            slotErrors[index] = error;
             const failedAt = Date.now();
-            const errorSummary = getCanvasAiErrorSummary(error instanceof Error ? error.message : String(error));
+            const errorSummary = summarizeGenerationError(error);
             setCanvasAiOutputs(currentOutputs.map((output, outputIndex) => (
               outputIndex === index && output.status !== 'success'
                 ? { ...output, status: 'error' as const, error: errorSummary, generatedAt: output.generatedAt || failedAt }
@@ -1710,7 +1713,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         ? generatedOutputs.length : expectedOutputCount;
       if (generatedOutputs.length < completedOutputCount) {
         const partialError = lastPartialError
-          ? `已生成 ${generatedOutputs.length}/${expectedOutputCount} ${unit}，后续失败：${getCanvasAiErrorSummary(lastPartialError instanceof Error ? lastPartialError.message : String(lastPartialError))}`
+          ? `已生成 ${generatedOutputs.length}/${expectedOutputCount} ${unit}，后续失败：${summarizeGenerationError(lastPartialError)}`
           : `接口只返回了 ${generatedOutputs.length}/${expectedOutputCount} ${unit}`;
         setCanvasAiOutputs(currentOutputs.map(output => output.status === 'success'
           ? output
@@ -1735,7 +1738,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           canvasId: generatedCanvasId,
           generatedCount: generatedOutputs.length,
           requestedCount: completedOutputCount,
-          error: lastPartialError ? getCanvasAiErrorSummary(lastPartialError instanceof Error ? lastPartialError.message : String(lastPartialError)) : undefined,
+          error: lastPartialError ? summarizeGenerationError(lastPartialError) : undefined,
         });
       }
       void refreshCloudAccount(true);
@@ -1752,7 +1755,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         if (options.showResultToast !== false) showToast('图片结果待确认，已保留原任务编号');
         return [] as CanvasAiGeneratedOutput[];
       }
-      const errorSummary = getCanvasAiErrorSummary(message);
+      const errorSummary = summarizeGenerationError(message);
       console.warn('AI 节点生成失败:', err);
       const failedAt = Date.now();
       const failedOutputs = (currentOutputs.length > 0 ? currentOutputs : outputDrafts).map(output => output.status === 'success'
@@ -1766,7 +1769,8 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         }, 0);
       }
       if (options.showResultToast !== false) {
-        showToast(`${resultLabel}生成失败：${errorSummary.slice(0, 80)}`);
+        showToast(mediaType === 'image' && errorSummary === '生成失败'
+          ? errorSummary : `${resultLabel}生成失败：${errorSummary.slice(0, 80)}`);
         notifyCanvasAiGenerationResult({ status: 'error', label: resultLabel, mediaType, error: errorSummary });
       }
       return [] as CanvasAiGeneratedOutput[];

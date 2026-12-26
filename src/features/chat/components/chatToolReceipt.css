@@ -76,7 +76,7 @@
 .chat-tool-receipt__details ul { padding: 0; list-style: none; }
 .chat-tool-receipt__details li { padding-block: 2px; }
 .chat-tool-receipt__details small { margin-inline-start: 4px; font-size: inherit; }
-.chat-tool-receipt__details a, .chat-tool-receipt__raw-toggle { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.chat-tool-receipt__raw-toggle { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .chat-tool-receipt__raw-toggle { margin-top: 4px; padding: 0; border: 0; background: transparent; font: inherit; cursor: pointer; }
 .chat-tool-receipt__details progress { display: block; width: min(100%, 12rem); height: 4px; margin: 4px 0; accent-color: var(--chat-text-soft); }
 
