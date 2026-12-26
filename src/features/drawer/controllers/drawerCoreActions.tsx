@@ -18,7 +18,7 @@ import { buildScheduleItemsFromText,formatScheduleDateLabel,getScheduleTextConte
 import { buildCanvasAiOutputLocalCachePatch,recoverCanvasAiNodeWithUsableResults,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
 import { type CanvasAiGeneratedOutput,type CanvasAiProvider,type CanvasImageItem } from '../../canvasModel';
 import { FLOATING_NOTE_LABELS,FLOATING_NOTE_SOURCE_BRIDGE_KEY,FOLDERS_CACHE_STORAGE_KEY,MAX_FLOATING_NOTE_COUNT,TEXT_FLOATING_NOTE_SIZES,floatingNoteStorageKey,getFolderTagIds,readFloatingNoteSnapshot,readOpenFloatingNoteLabels,rememberOpenFloatingNoteLabel } from '../../floatingNotes';
-import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
+import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain,trackChatImageCache, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
 import type { PatchGeneratedAsset } from '../../../hooks/useDrawerAssetCache';
 import { getStableAiImageResultSource,getStableAiVideoResultSource } from '../../aiImageResultRecovery';
 
@@ -616,6 +616,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
       };
 
       const cachePromise = options?.cachePath ?? cacheGeneratedImage();
+      if (fromChat) trackChatImageCache(item.id, source, cachePromise);
       generatedImageCachePromisesRef.current.set(source, cachePromise);
       cachePromise
         .then((cachedPath) => {

@@ -74,6 +74,24 @@ describe('background generation recovery scheduling', () => {
     await vi.advanceTimersByTimeAsync(0);
   });
 
+  it.each(['missing', 'failed'])('releases an old %s image receipt from recovery without sending a generation', async kind => {
+    const ctx = recoveryContext();
+    const ai = ctx.canvasItems[0].ai!;
+    ai.status = 'recovery';
+    ai.error = 'IMAGE_TASK_RECOVERY_REQUIRED: 原任务回执或原始价格不完整，需要管理员核对';
+    ai.outputs![0].status = 'recovery';
+    ai.outputs![0].generatedAt = Date.now() - 3_600_000;
+    ctx.refreshCloudAccount = vi.fn(async () => undefined as never);
+    ctx.updateCanvasItemsImmediate = updater => ctx.canvasItems = updater(ctx.canvasItems);
+    if (kind === 'missing') lookups.image.mockRejectedValue('image_request_not_found: 原任务不存在');
+    else lookups.image.mockResolvedValue({ status: 'failed', images: [], error: { message: 'IMAGE_TASK_RECOVERY_REQUIRED' } });
+    runDerivedUiEffect01(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.canvasItems[0].ai?.status).toBe('error');
+    expect(ctx.canvasItems[0].ai?.outputs?.[0].status).toBe('error');
+    expect(ctx.canvasItems[0].ai?.error).toBe('生成失败');
+    expect(ctx.canvasAiTimedOutRecoverySettledRef.current.size).toBe(1);
+  });
   it('stops a malformed request instead of issuing it on every canvas update', async () => {
     lookups.image.mockRejectedValue(new Error('invalid_request: 生图请求 ID 无效'));
     const ctx = recoveryContext();

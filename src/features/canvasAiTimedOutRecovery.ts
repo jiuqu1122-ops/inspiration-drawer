@@ -1,5 +1,5 @@
 import type { CanvasAiGeneratedOutput, CanvasImageItem } from './canvasModel';
-import { canvasImageNeedsRecovery } from './canvasImageOutputPlan';
+import { canvasImageNeedsRecovery, imageRecoveryFailure } from './canvasImageOutputPlan';
 
 export const CANVAS_AI_TIMED_OUT_RECOVERY_MAX_AGE_MS = 30 * 60 * 1000;
 export const CANVAS_AI_STALE_WORKING_RECOVERY_AGE_MS = 15 * 60 * 1000;
@@ -20,11 +20,13 @@ export const getCanvasAiTimedOutRecoveryCandidates = (
   canvasItems: CanvasImageItem[],
   now = Date.now(),
 ): CanvasAiTimedOutRecoveryCandidate[] => canvasItems.flatMap((canvasItem) => {
+  const staleFailure = canvasItem.ai?.type === 'image-generator' && canvasItem.ai.status === 'recovery'
+    && imageRecoveryFailure(canvasItem.ai.error || '');
   if (
     (canvasItem.ai?.type !== 'image-generator' && canvasItem.ai?.type !== 'video-generator')
     || canvasItem.ai.credentialSource !== 'wallet'
     || !canvasItem.ai.outputs?.length
-    || canvasImageNeedsRecovery(canvasItem.ai)
+    || (!staleFailure && canvasImageNeedsRecovery(canvasItem.ai))
   ) {
     return [];
   }
@@ -36,7 +38,7 @@ export const getCanvasAiTimedOutRecoveryCandidates = (
     const generatedAt = Number(output.generatedAt || canvasItem.ai?.generatedAt || 0);
     const outputAge = generatedAt > 0 ? now - generatedAt : -1;
     const isRecoverableState = (output.status === 'error' || output.status === 'success')
-      || (mediaType === 'video' && output.status === 'recovery')
+      || ((mediaType === 'video' || staleFailure) && output.status === 'recovery')
       || (output.status === 'working' && (mediaType === 'video' || outputAge >= CANVAS_AI_STALE_WORKING_RECOVERY_AGE_MS));
     // Video requests can outlive the image reconciliation window and their
     // result is persisted by the server. Keep those historical receipts
@@ -44,7 +46,7 @@ export const getCanvasAiTimedOutRecoveryCandidates = (
     const isRecent = generatedAt > 0
       && outputAge >= 0
       && (mediaType === 'video' || outputAge <= CANVAS_AI_TIMED_OUT_RECOVERY_MAX_AGE_MS);
-    if (!clientRequestId || !isRecoverableState || !isRecent || hasUsableOutputSource(output)) {
+    if (!clientRequestId || !isRecoverableState || (!isRecent && !staleFailure) || hasUsableOutputSource(output)) {
       return [];
     }
     return [{ canvasItem, output, outputIndex, clientRequestId, mediaType }];

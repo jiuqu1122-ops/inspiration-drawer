@@ -1,12 +1,18 @@
 ﻿import { ArrowLeft, ArrowRight, Copy, Download, ImagePlus, LoaderCircle, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import { imageDownloadName, manualSaveError, saveOriginalImageAs } from '../../manualImageDownload';
+import { downloadChatOriginal } from '../runtime/chatGeneratedImageAsset';
 import { saveResultAs as save } from '../../settings/saveResultAs';
-import { writeFile } from '@tauri-apps/plugin-fs';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { generatedMediaSource, useCachedChatImage } from './ChatGeneratedImageCard';
+import { ChatImageLoadError, useGeneratedImageSource } from './ChatGeneratedImageCard';
 
 const zoomPresets = [50, 100, 150, 200];
+
+function GalleryThumbnail({ image }: { image: ChatGeneratedMedia }) {
+  const { source, onError } = useGeneratedImageSource(image);
+  return source ? <img src={source} alt="" onError={onError} /> : <span>无法加载</span>;
+}
 
 export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit }: {
   images: ChatGeneratedMedia[];
@@ -26,8 +32,8 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const index = images.findIndex(image => image.id === selectedId);
-  const image = useCachedChatImage(images[index]);
-  const intrinsic = imageSize?.id === image?.id ? imageSize : undefined;
+  const { media: image, source, onError, reload } = useGeneratedImageSource(images[index], true);
+  const intrinsic = source && imageSize?.id === image?.id ? imageSize : undefined;
   const fitWindow = zoom === 'fit';
   let imageStyle: CSSProperties | undefined;
   if (intrinsic) {
@@ -128,19 +134,16 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
     try {
       if (image.originalFile) {
         const { conversationId, path: sourcePath } = image.originalFile;
-        const destinationPath = await save({ defaultPath: image.name || sourcePath.split(/[\\/]/).pop() || '图片' });
+        const destinationPath = await save({ defaultPath: imageDownloadName({ ...image, path: sourcePath }, sourcePath) });
         if (destinationPath) await invoke('chat_copy_generated_file', { conversationId, sourcePath, destinationPath });
         return;
       }
-      const response = await fetch(generatedMediaSource(image, true));
-      if (!response.ok) throw new Error('无法读取原图');
-      const blob = await response.blob();
-      const format = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
-      const name = (image.name || image.path?.split(/[\\/]/).pop() || '生成图片').replace(/[<>:"/\\|?*]/g, '_');
-      const path = await save({ defaultPath: /\.[a-z0-9]{2,5}$/i.test(name) ? name : name + '.' + format });
-      if (path) await writeFile(path, new Uint8Array(await blob.arrayBuffer()));
+      const input = images[index];
+      await saveOriginalImageAs({ ...image, originalUrl: input?.url }, {
+        restore: url => downloadChatOriginal(image.assetId, url, input?.path),
+      });
     } catch (reason) {
-      setError(String(reason));
+      setError(manualSaveError(reason));
     } finally {
       setSaving(false);
     }
@@ -179,10 +182,10 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
         {typeof zoom === 'number' && !zoomPresets.includes(zoom) && <option value={zoom}>{Number(zoom.toPrecision(3))}%</option>}
         {zoomPresets.map(value => <option key={value} value={value}>{value}%</option>)}
       </select>
-      <button type="button" className="workbench-control" aria-label="复制图片" title="复制图片" disabled={!image} onClick={() => void copy()}>
+      <button type="button" className="workbench-control" aria-label="复制图片" title="复制图片" disabled={!source} onClick={() => void copy()}>
         <Copy />{copiedId === selectedId && <small>已复制</small>}
       </button>
-      <button type="button" className="workbench-control" aria-label="下载原图" title="下载原图" disabled={!image || saving} onClick={() => void download()}>
+      <button type="button" className="workbench-control" aria-label="下载原图" title="下载原图" disabled={(!source && !image?.originalFile && !image?.path && !image?.url) || saving} onClick={() => void download()}>
         {saving ? <LoaderCircle className="chat-spin" /> : <Download />}
       </button>
       <button type="button" className="workbench-control" aria-label="关闭预览" onClick={onClose}><X /></button>
@@ -191,11 +194,12 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
       {images.length > 1 && <nav aria-label="图片缩略图" className="chat-image-gallery__thumbs">
         {images.map((entry, position) => <button type="button" key={entry.id} aria-label={entry.name || '图片 ' + (position + 1)}
           aria-current={entry.id === selectedId ? 'true' : undefined} onClick={() => { setError(''); onSelect(entry.id); }}>
-          <img src={generatedMediaSource(entry)} alt="" />
+          <GalleryThumbnail image={entry} />
         </button>)}
       </nav>}
       <div ref={stageRef} className="chat-image-gallery__stage" data-fit={fitWindow}>
-        {image && <img ref={imageRef} key={image.id} src={generatedMediaSource(image, true)} alt={image.name || '生成图片'} draggable={false}
+        {image && !source && <ChatImageLoadError reload={reload} />}
+        {image && source && <img ref={imageRef} key={image.id} src={source} alt={image.name || '生成图片'} draggable={false}
           style={imageStyle}
           onPointerDown={event => {
             const stage = stageRef.current!;
@@ -211,12 +215,12 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
           }}
           onLostPointerCapture={() => { pan.current = null; }}
           onLoad={event => { const element = event.currentTarget; setError(''); setImageSize({ id: image.id, width: element.naturalWidth, height: element.naturalHeight }); }}
-          onError={() => setError('无法加载原图')} />}
+          onError={onError} />}
       </div>
     </div>
     <footer className="chat-image-gallery__footer">
       {error && <span role="status">{error}</span>}
-      {image && <button type="button" className="workbench-control workbench-control--outlined" onClick={() => {
+      {image && <button type="button" disabled={!source && !image.originalFile} className="workbench-control workbench-control--outlined" onClick={() => {
         onClose();
         onEdit(image.originalFile ? { ...image, path: image.originalFile.path } : image);
       }}><ImagePlus />继续编辑</button>}

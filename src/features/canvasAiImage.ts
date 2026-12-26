@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isUncertainVideoSubmit, waitForWalletVideoRequest, WalletVideoRecoveryPendingError, type WalletVideoRequest, type WalletVideoTask } from './cloudVideoTasks';
 import { getCanvasAiLookupRetryDelay, isCanvasAiLookupTerminalError } from './canvasAiTimedOutRecovery';
+import { getChatAccountScope } from './chat/storage/chatAccountScope';
+import { imageRecoveryFailure, imageTaskFailureMessage, isFailedImageReceipt, isMissingImageRequest } from './canvasImageOutputPlan';
 import type {
   CanvasAiCredentialSource,
   CanvasAiModelCandidate,
@@ -585,6 +587,7 @@ const CLOUD_WALLET_IMAGE_LOOKUP_RESULT_STATUSES = new Set([
 
 const shouldReconcileCloudWalletImageError = (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error || '');
+  if (isMissingImageRequest(message)) return true;
   if (/HTTP\s*408\b|该生图请求已经提交过|该生图重试已经由另一个请求接管/i.test(message)) return true;
   if (/(?:duplicate_request|request already submitted|already been submitted|璇ョ敓鍥捐姹傚凡缁忔彁浜よ繃)/i.test(message)) {
     return true;
@@ -598,6 +601,8 @@ const shouldReconcileCloudWalletImageError = (error: unknown) => {
 class CloudWalletImageTerminalError extends Error {
   readonly code = 'CLOUD_IMAGE_TERMINAL_FAILURE';
 }
+
+class MissingCloudImageRequest extends CloudWalletImageTerminalError {}
 
 class CloudWalletImageConfirmationError extends Error {
   readonly code = 'IMAGE_TASK_RECOVERY_REQUIRED';
@@ -615,8 +620,10 @@ export const getCloudWalletImageLookupImages = (
 
 export const getCloudWalletImageGenerationByRequest = async (
   clientRequestId: string,
+  expectedAccountKey = getChatAccountScope(),
 ) => invoke<CloudImageGenerationLookup>('get_cloud_image_generation_by_request', {
   clientRequestId: clientRequestId.trim(),
+  ...(expectedAccountKey && { expectedAccountKey }),
 });
 
 /** The video status command is deliberately kept as a raw response.  Older
@@ -694,7 +701,10 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
       0, options.imageCapabilities?.referenceImageLimit ?? (options.provider === 'new-api' ? 9 : 8),
     );
     if (options.maskImage && !inputImages.length) throw new Error('Mask 编辑需要至少一张基础参考图。');
-    const requestPromise = invoke<CloudImageGenerationResult>('generate_cloud_images', {
+    const expectedAccountKey = getChatAccountScope();
+    const identity = expectedAccountKey ? { expectedAccountKey } : {};
+    const payload = {
+      ...identity,
       request: {
         clientRequestId,
         model,
@@ -714,7 +724,7 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
           : undefined,
         count: Math.max(1, Math.min(options.imageCapabilities?.maxOutputs ?? 4, Math.round(options.count || 1))),
       },
-    });
+    };
     const startedAt = Date.now();
     const deadline = startedAt + CANVAS_AI_IMAGE_TASK_TIMEOUT_MS;
     // The POST and lookup may both complete. Report one settled receipt per
@@ -728,12 +738,16 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
     };
     let submittedResponseAt: number | undefined;
     let requestError: unknown;
-    const direct = requestPromise.then(result => {
+    const submit = () => invoke<CloudImageGenerationResult>('generate_cloud_images', payload).then(result => {
       submittedResponseAt = Date.now();
       if (result.images?.length) reportCharge(result.chargedCredits);
       return Array.from(new Set((result.images || []).map(image => image.trim()).filter(Boolean)));
     }, error => {
       submittedResponseAt = Date.now();
+      const message = getErrorMessage(error);
+      if (/^(?:HTTP\s*502[:\s]*)?(?:image_channel_failed|cloud_account_changed)\b/i.test(message.trim())) {
+        throw new CloudWalletImageTerminalError(imageTaskFailureMessage(message));
+      }
       if (!shouldReconcileCloudWalletImageError(error)) throw error;
       requestError = error;
       return [];
@@ -743,28 +757,54 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
     const reconcile = async (): Promise<string[]> => {
       await delay(1_200);
       let observedJob = false;
+      let missingCount = 0;
       let recoveryAttempts = 0;
       let recoveryFinished = false;
+      let recoveryFailure: string | undefined;
       let confirmationSince: number | undefined;
       while (!finished && Date.now() < deadline) {
         options.signal?.throwIfAborted();
         const slowJob = Date.now() - startedAt >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS;
         let nextPollMs = CLOUD_WALLET_IMAGE_RECOVERY_POLL_INTERVAL_MS * (slowJob ? 3 : 1);
         try {
-          let lookup = await getCloudWalletImageGenerationByRequest(clientRequestId);
+          const afterSubmission = submittedResponseAt !== undefined;
+          let lookup: CloudImageGenerationLookup;
+          try {
+            lookup = await getCloudWalletImageGenerationByRequest(clientRequestId, expectedAccountKey);
+          } catch (error) {
+            if (finished) return [];
+            const message = getErrorMessage(error);
+            if (isMissingImageRequest(message)) {
+              // A GET can beat the original POST. Never replay an observed task.
+              if (afterSubmission && ++missingCount >= 3) {
+                const failure = imageTaskFailureMessage(message);
+                if (observedJob) throw new CloudWalletImageTerminalError(failure);
+                throw new MissingCloudImageRequest(failure);
+              }
+              await delay(Math.min(nextPollMs, Math.max(0, deadline - Date.now())));
+              continue;
+            }
+            missingCount = 0;
+            const failure = imageRecoveryFailure(message);
+            if (failure) throw new CloudWalletImageTerminalError(failure);
+            throw error;
+          }
           if (finished) return [];
           options.signal?.throwIfAborted();
+          missingCount = 0;
+          observedJob = true;
           if (lookup.confirmationRequired && lookup.recoveryStatus === 'manual_confirmation_required'
+            && !isFailedImageReceipt(lookup.status)
             && !recoveryFinished && !getCloudWalletImageLookupImages(lookup).length) {
             // The recovery endpoint only resumes the journaled provider task by ID.
-            observedJob = true;
             recoveryAttempts += 1;
             try {
-              lookup = await invoke<CloudImageGenerationLookup>('recover_cloud_image_generation', { clientRequestId });
+              lookup = await invoke<CloudImageGenerationLookup>('recover_cloud_image_generation', { clientRequestId, ...identity });
               recoveryFinished = true;
             } catch (error) {
               if (finished) return [];
               options.signal?.throwIfAborted();
+              recoveryFailure = imageRecoveryFailure(getErrorMessage(error));
               // The shared recovery endpoint has its own rate limit. Back off and
               // check the receipt again before resuming, never send a new job.
               if (recoveryAttempts < 3 && /^(?:rate_limit_exceeded|cloud_unavailable|cloud_network_error)\b|HTTP\s*(?:429|502|503|504)\b/i.test(getErrorMessage(error))
@@ -782,23 +822,22 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
             }
             return images;
           }
-          const status = String(lookup.status || '').trim().toLowerCase();
-          if (['failed', 'failure', 'error', 'refunded', 'cancelled', 'canceled'].includes(status)) {
-            throw new CloudWalletImageTerminalError(lookup.error?.message?.trim()
-              || (requestError ? getErrorMessage(requestError) : '云端生图任务已结束，未生成图片。'));
+          if (isFailedImageReceipt(lookup.status)) {
+            throw new CloudWalletImageTerminalError(imageTaskFailureMessage(lookup.error?.message?.trim()
+              || (requestError ? getErrorMessage(requestError) : ''), lookup.error?.code));
           }
           if (lookup.confirmationRequired && lookup.recoveryStatus === 'manual_confirmation_required') {
             // An inconclusive lookup can arrive before the original submission
             // response. Keep that response eligible to win this request's race.
             confirmationSince ??= Date.now();
             if (submittedResponseAt !== undefined || Date.now() - confirmationSince >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS) {
+              if (recoveryFailure) throw new CloudWalletImageTerminalError(recoveryFailure);
               throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 云端暂时无法确认原任务结果。');
             }
             nextPollMs = Math.max(nextPollMs, 8_000);
           } else {
             confirmationSince = undefined;
           }
-          if (status) observedJob = true;
         } catch (error) {
           options.signal?.throwIfAborted();
           if (error instanceof CloudWalletImageTerminalError || error instanceof CloudWalletImageConfirmationError) throw error;
@@ -811,14 +850,33 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
       if (!finished) throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
       return [];
     };
-    const lookupResult = reconcile();
-    const first = await Promise.race([direct, lookupResult]);
-    if (first.length) return first;
-    const [submitted, recovered] = await Promise.all([direct, lookupResult]);
-    if (!submitted.length && !recovered.length) {
-      throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
+    const attempt = async () => {
+      const direct = submit();
+      const lookupResult = reconcile();
+      const first = await Promise.race([direct, lookupResult]);
+      if (first.length) return first;
+      const [submitted, recovered] = await Promise.all([direct, lookupResult]);
+      if (!submitted.length && !recovered.length) {
+        throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
+      }
+      return submitted.length ? submitted : recovered;
+    };
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof MissingCloudImageRequest)) throw error;
+      // Only an unacknowledged submission may be replayed. Reuse the exact
+      // payload, idempotency key, account and overall deadline, at most once.
+      const reason = requestError ? getErrorMessage(requestError) : '';
+      if (!expectedAccountKey || getChatAccountScope() !== expectedAccountKey || Date.now() >= deadline
+        || options.canReplayMissingImage?.() === false
+        || !payload.request.model || !payload.request.prompt
+        || (!isMissingImageRequest(reason) && !/^(?:cloud_unavailable|cloud_network_error|cloud_invalid_response|(?:cloud_request_failed:\s*)?HTTP\s*(?:408|5\d\d))\b/i.test(reason))) throw error;
+      options.signal?.throwIfAborted();
+      submittedResponseAt = undefined;
+      requestError = undefined;
+      return await attempt();
     }
-    return submitted.length ? submitted : recovered;
   } catch (error) {
     throw new Error(getErrorMessage(error));
   } finally {
@@ -1013,6 +1071,7 @@ export type CanvasAiImageOptions = CanvasAiBaseImageOptions & {
   signal?: AbortSignal;
   clientRequestId?: string;
   onImageCharge?: (clientRequestId: string, credits: string) => void;
+  canReplayMissingImage?: () => boolean;
 };
 
 export type CanvasAiVideoOptions = CanvasAiImageOptions & {

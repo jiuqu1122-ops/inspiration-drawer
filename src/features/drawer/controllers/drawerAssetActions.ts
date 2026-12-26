@@ -12,6 +12,7 @@ import { readImageDisplaySize } from '../../../utils/canvasImageSize';
 import { createCanvasAiOutputBufferItem,getCanvasAiSuccessfulOutputs } from '../../../utils/canvasItemSelectors';
 import { normalizeLocalDragPath } from '../../../utils/localMediaPaths';
 import { getDurableAiMediaSource } from '../../aiImageResultRecovery';
+import { imageDownloadName, manualSaveError, resolveOriginalImage, saveOriginalImageAs, saveResolvedImage } from '../../manualImageDownload';
 import { isCanvasAiGeneratedType,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
 import { type CanvasImageItem } from '../../canvasModel';
 import { DRAWER_ITEM_DRAG_TYPE, getNameFromUrl,normalizeDraggedUrl } from '../../dragData';
@@ -743,30 +744,33 @@ export const exportFileNameForItemImpl = (ctx: Pick<drawerAssetsActionContext, '
       ? `${created.getFullYear()}${String(created.getMonth() + 1).padStart(2, '0')}${String(created.getDate()).padStart(2, '0')}_${String(created.getHours()).padStart(2, '0')}${String(created.getMinutes()).padStart(2, '0')}${String(created.getSeconds()).padStart(2, '0')}`
       : `${Date.now()}`;
     const baseRaw = item.name || item.content || `${item.type || 'item'}_${time}_${index + 1}`;
-    let base = sanitizeExportFileName(baseRaw, `灵感卡片_${index + 1}`);
+    let base = item.type === 'image' ? imageDownloadName(item, item.path) : sanitizeExportFileName(baseRaw, `灵感卡片_${index + 1}`);
     let ext = extensionFromValue(base);
 
     if (!ext) {
       if (item.type === 'text') ext = 'txt';
-      else if (item.type === 'image') ext = extensionFromValue(item.path || item.url) || 'png';
       else if (item.type === 'video') ext = extensionFromValue(item.path || item.url) || 'mp4';
       else ext = extensionFromValue(item.path || item.url) || 'dat';
       base = `${base}.${ext}`;
     }
 
-    let candidate = base;
-    let count = 2;
-    const dot = base.lastIndexOf('.');
-    const stem = dot > 0 ? base.slice(0, dot) : base;
-    const suffix = dot > 0 ? base.slice(dot) : '';
-    while (used.has(candidate.toLowerCase())) {
-      candidate = `${stem}_${count}${suffix}`;
-      count += 1;
-    }
-    used.add(candidate.toLowerCase());
-    return candidate;
-
+    return uniqueExportName(base, used);
 };
+
+function uniqueExportName(base: string, used: Set<string>) {
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const suffix = dot > 0 ? base.slice(dot) : '';
+  let candidate = base;
+  for (let count = 2; used.has(candidate.toLowerCase()); count += 1) candidate = `${stem}_${count}${suffix}`;
+  used.add(candidate.toLowerCase());
+  return candidate;
+}
+
+async function exportOriginalImage(item: BufferItem, folder: string, used: Set<string>, feature: string, dir?: string) {
+  const image = await resolveOriginalImage(item, { dir });
+  await saveResolvedImage(image, folder + uniqueExportName(image.name, used), feature);
+}
 
 export const handleExportSelectedItemsImpl = async (ctx: Pick<drawerAssetsActionContext, 'exportFileNameForItem' | 'items' | 'selectedIds' | 'setIsSelectMode' | 'setSelectedIds' | 'showToast'>) => {
   const { exportFileNameForItem, items, selectedIds, setIsSelectMode, setSelectedIds, showToast } = ctx;
@@ -786,38 +790,37 @@ export const handleExportSelectedItemsImpl = async (ctx: Pick<drawerAssetsAction
       const used = new Set<string>();
       let exported = 0;
       let skipped = 0;
+      let failure = '';
 
       for (const [index, item] of selectedItems.entries()) {
         if ((item as any).isDirectory) {
           skipped += 1;
           continue;
         }
-        const fileName = exportFileNameForItem(item, index, used);
-        const dest = `${baseDir}${separator}${fileName}`;
-        const source = item.path || item.url || item.content || '';
         try {
-          await invoke('save_item_source_as', {
-            source,
-            dest,
+          const feature = selectedItems.length > 1 ? 'batch_render' : 'hd_export';
+          if (item.type === 'image') await exportOriginalImage(item, baseDir + separator, used, feature);
+          else await invoke('save_item_source_as', {
+            source: item.path || item.url || item.content || '',
+            dest: baseDir + separator + exportFileNameForItem(item, index, used),
             content: item.content || '',
             itemType: item.type,
-            feature: selectedItems.length > 1 ? 'batch_render' : 'hd_export',
+            feature,
           });
           exported += 1;
         } catch (err) {
-          console.warn('导出失败:', item, err);
+          failure ||= manualSaveError(err);
           skipped += 1;
         }
       }
 
-      showToast(skipped > 0 ? `已导出 ${exported} 个，跳过/失败 ${skipped} 个` : `已导出 ${exported} 个文件`);
+      showToast(skipped > 0 ? `已导出 ${exported} 个，跳过或失败 ${skipped} 个。${failure}` : `已导出 ${exported} 个文件`);
       if (exported > 0) {
         setSelectedIds([]);
         setIsSelectMode(false);
       }
     } catch (err) {
-      console.error('批量导出失败:', err);
-      showToast('导出失败');
+      showToast(manualSaveError(err));
     }
 
 };
@@ -858,12 +861,19 @@ export const downloadBufferItemsImpl = async (ctx: Pick<drawerAssetsActionContex
     try {
       if (cleanItems.length === 1) {
         const item = cleanItems[0];
+        if (item.type === 'image') {
+          const saved = await saveOriginalImageAs(item, {
+            feature: options?.feature || 'hd_export',
+            dir: webImageCacheDirRef.current,
+            onFetching: () => showToast('正在获取原图…'),
+          });
+          if (saved) showToast('已下载');
+          return;
+        }
         const fileName = exportFileNameForItem(item, 0, new Set());
         const savePath = await save({
           defaultPath: fileName,
-          filters: item.type === 'image'
-            ? [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'] }]
-            : item.type === 'text'
+          filters: item.type === 'text'
               ? [{ name: 'Text', extensions: ['txt'] }]
               : item.type === 'video'
                 ? [{ name: 'Video', extensions: ['mp4', 'mov', 'avi', 'mkv', 'webm'] }]
@@ -894,27 +904,27 @@ export const downloadBufferItemsImpl = async (ctx: Pick<drawerAssetsActionContex
       const used = new Set<string>();
       let downloaded = 0;
       let skipped = 0;
+      let failure = '';
       for (const [index, item] of cleanItems.entries()) {
-        const fileName = exportFileNameForItem(item, index, used);
-        const dest = `${baseDir}${separator}${fileName}`;
         try {
-          await invoke('save_item_source_as', {
+          const feature = options?.feature || 'batch_render';
+          if (item.type === 'image') await exportOriginalImage(item, baseDir + separator, used, feature, webImageCacheDirRef.current);
+          else await invoke('save_item_source_as', {
             source: await resolveDurableDownloadSource(item),
-            dest,
+            dest: baseDir + separator + exportFileNameForItem(item, index, used),
             content: item.content || '',
             itemType: item.type,
-            feature: options?.feature || 'batch_render',
+            feature,
           });
           downloaded += 1;
         } catch (err) {
-          console.warn('下载失败:', item, err);
+          failure ||= manualSaveError(err);
           skipped += 1;
         }
       }
-      showToast(skipped > 0 ? `已下载 ${downloaded} 个，失败 ${skipped} 个` : `已下载 ${downloaded} 个文件`);
+      showToast(skipped > 0 ? `已下载 ${downloaded} 个，失败 ${skipped} 个。${failure}` : `已下载 ${downloaded} 个文件`);
     } catch (err) {
-      console.error('下载失败:', err);
-      showToast('下载失败');
+      showToast(manualSaveError(err));
     }
 
 };

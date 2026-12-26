@@ -57,6 +57,72 @@ function deferred<T>() {
 }
 
 describe('GPT Image client job concurrency', () => {
+  it.each(['success', 'error'])('keeps retries invisible until the final image %s', async outcome => {
+    const { ctx, target, updateAi } = fixture('gpt-image-2.5', 2);
+    const busy = new Error('HTTP 503 渠道繁忙');
+    let calls = 0;
+    vi.mocked(generateCanvasAiProviderImages).mockImplementation(async () => {
+      if (++calls <= 4 || outcome === 'error') throw busy;
+      return [`https://cdn.example/image-${calls}.png`];
+    });
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout, clearTimeout, performance: { now: () => 0 } });
+    try {
+      const result = runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi, clientRequestId: 'silent-job' });
+      await vi.advanceTimersByTimeAsync(4_499);
+      expect(target.ai?.status).toBe('working');
+      expect(ctx.showToast).not.toHaveBeenCalled();
+      expect(ctx.notifyCanvasAiGenerationResult).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(target.ai?.status).toBe(outcome);
+      expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(6);
+      expect(JSON.stringify(updateAi.mock.calls)).not.toMatch(/重试|渠道|HTTP 503/);
+      expect(ctx.showToast).toHaveBeenCalledOnce();
+      expect(ctx.notifyCanvasAiGenerationResult).toHaveBeenCalledOnce();
+      if (outcome === 'error') {
+        expect(ctx.showToast).toHaveBeenCalledWith('生成失败');
+        expect(target.ai?.error).toBe('生成失败');
+      } else {
+        expect(target.ai?.error).toBeUndefined();
+        expect(target.ai?.outputs?.[0].url).toBe('https://cdn.example/image-5.png');
+      }
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['IMAGE_CHANNEL_FAILED', '生图渠道未能返回可用结果，请重新生成', '生成失败'],
+    ['PROVIDER_CONTENT_REJECTED', '参考图片未通过审核', '参考图片未通过审核'],
+    ['PROVIDER_INVALID_REQUEST', '图片参数无效', '图片参数无效'],
+  ])('only returns the final public error to Chat for %s', async (code, message, expected) => {
+    const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+    vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+    const { ctx, target } = fixture('gpt-image-2.5', 1);
+    vi.mocked(invoke).mockImplementation(async name => {
+      if (name === 'generate_cloud_images') throw new Error('HTTP 502');
+      return { status: 'failed', images: [], error: { code, message } };
+    });
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout, clearTimeout, performance: { now: () => 0 } });
+    try {
+      const result = expect(runChatMediaGeneration({
+        toolName: 'generate_image', args: { prompt: '测试' }, sourceItems: () => [],
+        buildGeneratorNode: () => target,
+        runGenerator: (node, options) => runCanvasAiGeneratorTargetImpl(ctx, node, options),
+      })).rejects.toMatchObject({ message: expected });
+      await vi.advanceTimersByTimeAsync(1_200);
+      await result;
+      expect(ctx.showToast).not.toHaveBeenCalled();
+      expect(ctx.notifyCanvasAiGenerationResult).not.toHaveBeenCalled();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('submits three same-turn Chat images before the first receipt and keeps delayed results in slot order', async () => {
     const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
     vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);

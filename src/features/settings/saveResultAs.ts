@@ -5,9 +5,11 @@ export type ResultDirectory = { directory: string; customized: boolean };
 
 export async function saveResultAs(options: SaveDialogOptions & { defaultPath: string }) {
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-    const location = await invoke<ResultDirectory>('get_result_directory');
+    // An unreadable preference must not prevent choosing another destination.
+    const location = await invoke<ResultDirectory>('get_result_directory').catch(() => null);
+    const leaf = options.defaultPath.split(/[\\/]/).pop() || '';
+    if (!location) return save({ ...options, defaultPath: leaf });
     if (location.customized) {
-      const leaf = options.defaultPath.split(/[\\/]/).pop() || '';
       const separator = location.directory.includes('\\') ? '\\' : '/';
       return save({ ...options, defaultPath: location.directory.replace(/[\\/]+$/, '') + separator + leaf });
     }

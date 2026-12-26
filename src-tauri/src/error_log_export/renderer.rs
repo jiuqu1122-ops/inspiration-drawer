@@ -46,6 +46,7 @@ fn failure(entry: Entry<'_>, since: i64, now: i64) -> Option<(DateTime<Utc>, Val
         "cloud_auth_rejected" => "cloud_auth_rejected",
         "cloud_response_failure" => "cloud_response_failure",
         "cloud_http_response" if matches!(status, Some(400..=599)) => "cloud_http_error",
+        "generated_image_delivery" => "generated_image_delivery",
         "reference_upload_completed" if d["failed"].as_u64()? > 0 => "reference_upload_failed",
         _ => return None,
     };
@@ -85,6 +86,39 @@ fn failure(entry: Entry<'_>, since: i64, now: i64) -> Option<(DateTime<Utc>, Val
                 if let Some(n) = d[key].as_u64().and_then(|n| u32::try_from(n).ok()) {
                     out[key] = json!(n);
                 }
+            }
+        }
+        "generated_image_delivery" => {
+            if let Some(stage @ ("download" | "validate" | "save")) = d["stage"].as_str() {
+                out["stage"] = json!(stage);
+            }
+            if let Some(reason) = d["reason"].as_str().filter(|reason| {
+                matches!(
+                    *reason,
+                    "http"
+                        | "timeout"
+                        | "connection"
+                        | "transport"
+                        | "incomplete"
+                        | "invalid_image"
+                        | "disk_full"
+                        | "permission"
+                        | "file_locked"
+                        | "path_too_long"
+                        | "filesystem"
+                        | "other"
+                )
+            }) {
+                out["reason"] = json!(reason);
+            }
+            if let Some(n) = status {
+                out["httpStatus"] = json!(n);
+            }
+            if let Some(ms) = d["durationMs"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+                out["durationMs"] = json!(ms);
+            }
+            if let Some(fallback) = d["fallback"].as_bool() {
+                out["fallback"] = json!(fallback);
             }
         }
         "cloud_http_response" | "cloud_auth_rejected" | "cloud_response_failure" => {
@@ -162,6 +196,57 @@ pub(super) fn collect(directory: &Path, since_ms: i64) -> io::Result<Vec<Value>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_only_typed_image_delivery_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let time = Utc::now() - chrono::Duration::minutes(1);
+        let stamp = time.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let record = |details: Value| {
+            json!({
+                "event":"generated_image_delivery", "time":stamp,
+                "context":{"account":"private"}, "windowLabel":"private",
+                "details":details,
+            })
+            .to_string()
+        };
+        let lines = [
+            record(json!({
+                "stage":"download","reason":"http","httpStatus":503,"durationMs":2300,"fallback":true,
+                "error":"private","url":"https://private.example/?token=private","account":"private",
+                "name":"private","path":"C:/private","code":"private","source":"private"
+            })),
+            record(
+                json!({"stage":"validate","reason":"invalid_image","durationMs":0,"fallback":false}),
+            ),
+            record(
+                json!({"stage":"save","reason":"disk_full","httpStatus":null,"durationMs":10,"fallback":true}),
+            ),
+            record(json!({
+                "stage":"save C:/private","reason":"http private","httpStatus":"503",
+                "durationMs":"private","fallback":"true","message":"private"
+            })),
+            record(
+                json!({"stage":{},"reason":["timeout"],"httpStatus":600,"durationMs":-1,"fallback":1}),
+            ),
+        ];
+        fs::write(dir.path().join(FILES[0]), lines.join("\n")).unwrap();
+        let events = collect(dir.path(), time.timestamp_millis()).unwrap();
+        let base = json!({"source":"renderer","time":stamp,"code":"generated_image_delivery"});
+        assert_eq!(
+            events,
+            vec![
+                json!({"source":"renderer","time":stamp,"code":"generated_image_delivery",
+                    "stage":"download","reason":"http","httpStatus":503,"durationMs":2300,"fallback":true}),
+                json!({"source":"renderer","time":stamp,"code":"generated_image_delivery",
+                    "stage":"validate","reason":"invalid_image","durationMs":0,"fallback":false}),
+                json!({"source":"renderer","time":stamp,"code":"generated_image_delivery",
+                    "stage":"save","reason":"disk_full","durationMs":10,"fallback":true}),
+                base.clone(),
+                base,
+            ]
+        );
+    }
 
     #[test]
     fn skips_noise_and_corruption_and_exports_only_allowed_fields() {

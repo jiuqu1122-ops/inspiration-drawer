@@ -2,7 +2,11 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Mo
 import { Maximize, Minus, Plus } from 'lucide-react';
 import { contrastInk } from './cmfSheetOptions';
 import { cmfCalloutLayout, cmfCalloutStyle } from './cmfCalloutLayout';
-import type { CmfPoint, CmfProject, CmfView } from './cmfProject';
+import type { CmfDimension, CmfPoint, CmfProject, CmfView } from './cmfProject';
+import { useCmfDimensions } from './CmfDimensions';
+import { CmfImageHandles, CmfImageSizeControls, type ImageResize } from './CmfImageResize';
+import { CmfOverlaySurface, type OverlayActions } from './CmfOverlaySurface';
+import { cmfOverlayRect } from './cmfOverlays';
 import type { SegmentPoint } from './cmfMobileSam';
 
 type Props = {
@@ -17,7 +21,12 @@ type Props = {
   points: SegmentPoint[];
   disabled: boolean;
   imageDisabled: boolean;
-  mode: 'pin' | 'id' | 'sam';
+  originalOnly: boolean;
+  mode: 'pin' | 'id' | 'sam' | 'dimension' | 'resize' | 'overlay';
+  overlays: OverlayActions;
+  onResizeImage: ImageResize;
+  finishResize: () => void;
+  onDimensionsChange: (dimensions: CmfDimension[]) => void;
 };
 
 const lensSize = 112;
@@ -30,10 +39,9 @@ const paperColors = {
 } as CSSProperties;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
 
-export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor, moveCard, pointImage, mask, points, disabled, imageDisabled, mode }: Props) {
+export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor, moveCard, pointImage, mask, points, disabled, imageDisabled, mode, onDimensionsChange, originalOnly, onResizeImage, finishResize, overlays }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLDivElement>(null);
-  const photo = useRef<HTMLButtonElement>(null);
   const target = useRef<{ x: number; y: number; clientX: number; clientY: number }>(null);
   const anchorStart = useRef<{ x: number; y: number }>(null);
   const cardStart = useRef<{ pointer: number; x: number; y: number; w: number; h: number; origin: CmfPoint }>(null);
@@ -51,6 +59,11 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
   }, []);
 
   const sheet = useMemo(() => cmfCalloutLayout(project, view, drag ?? cardDrag), [project, view, drag, cardDrag]);
+  const measuring = mode === 'dimension';
+  const resizing = mode === 'resize' && !originalOnly;
+  const dimension = useCmfDimensions({
+    sheet, dimensions: view.dimensions, active: measuring, disabled: disabled || imageDisabled, onChange: onDimensionsChange,
+  });
   const { image } = sheet;
   const fit = Math.max(.01, Math.min(2.5, (size.width - 48) / sheet.width, (size.height - 48) / sheet.height));
   const scale = fit * zoom;
@@ -86,9 +99,15 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
     element.scrollTop += rect.top + next.y * scale - next.clientY;
     target.current = null;
   }, [scale]);
+  const draggedLayerId = drag && view.marks.find(mark => mark.partId === drag.partId)?.overlayId;
+  const draggedLayer = draggedLayerId ? view.overlays?.find(layer => layer.id === draggedLayerId) : undefined;
+  const source = draggedLayer ? cmfOverlayRect(sheet, draggedLayer) : image;
   const pointAt = (event: PointerEvent<HTMLButtonElement>) => {
-    const area = photo.current!.getBoundingClientRect();
-    return { x: clamp((event.clientX - area.left) / area.width, 0, 1), y: clamp((event.clientY - area.top) / area.height, 0, 1) };
+    const area = frame.current!.getBoundingClientRect();
+    return {
+      x: clamp(((event.clientX - area.left) / scale - source.x) / source.width, 0, 1),
+      y: clamp(((event.clientY - area.top) / scale - source.y) / source.height, 0, 1),
+    };
   };
   function cardPosition(event: PointerEvent<HTMLButtonElement>) {
     const start = cardStart.current;
@@ -102,12 +121,13 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
     };
   }
   const magnifier = drag && {
-    left: clamp(image.x + drag.point.x * image.width - lensSize / 2, 4, sheet.width - lensSize - 4),
-    top: image.y + drag.point.y * image.height > lensSize + 18
-      ? image.y + drag.point.y * image.height - lensSize - 17 : image.y + drag.point.y * image.height + 20,
+    left: clamp(source.x + drag.point.x * source.width - lensSize / 2, 4, sheet.width - lensSize - 4),
+    top: source.y + drag.point.y * source.height > lensSize + 18
+      ? source.y + drag.point.y * source.height - lensSize - 17 : source.y + drag.point.y * source.height + 20,
   };
 
-  return <div className="cmf-stage-area">
+  return <>
+  <div className="cmf-stage-area" onKeyDown={dimension.escape}>
     <div ref={stage} className="cmf-stage" onPointerDown={event => {
       if (event.button !== 1) return;
       event.preventDefault();
@@ -123,14 +143,18 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
     }}>
     <div className="cmf-sheet-pan" style={{ minWidth: sheet.width * scale + 48, minHeight: sheet.height * scale + 48 }}>
     <div ref={frame} className="cmf-sheet-frame" style={{ width: sheet.width * scale, height: sheet.height * scale }}>
-      <div className="cmf-sheet" style={{ ...paperColors, background: sheet.options.background, width: sheet.width, height: sheet.height, transform: `scale(${scale})` }}>
-        <button type="button" ref={photo} className="cmf-photo-image" aria-label={mode === 'sam' ? '在产品图上点选分割区域' : '在产品图上放置标注'}
-          disabled={imageDisabled} onClick={pointImage} style={{ left: image.x, top: image.y, width: image.width, height: image.height }}>
+      <div className="cmf-sheet" data-measuring={measuring} style={{ ...paperColors, background: sheet.options.background, width: sheet.width, height: sheet.height, transform: `scale(${scale})` }}>
+        <button type="button" className="cmf-photo-image" aria-label={measuring ? '在产品图上点选尺寸端点' : mode === 'sam' ? '在产品图上点选分割区域' : '在产品图上放置标注'}
+          disabled={resizing || mode === 'overlay' || originalOnly || imageDisabled || dimension.editing} onClick={measuring ? dimension.pick : pointImage}
+          onPointerMove={measuring ? dimension.hover : undefined} style={{ left: image.x, top: image.y, width: image.width, height: image.height }}>
           <img src={view.image} alt={view.name} draggable={false} />
-          {mask && <span className="cmf-mask" style={{ maskImage: `url("${mask}")` }} />}
-          {points.map((point, index) => <span aria-hidden="true" key={index} className="cmf-point" data-include={point.include}
+          {!originalOnly && mask && <span className="cmf-mask" style={{ maskImage: `url("${mask}")` }} />}
+          {!originalOnly && points.map((point, index) => <span aria-hidden="true" key={index} className="cmf-point" data-include={point.include}
             style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}>{point.include ? '+' : '−'}</span>)}
         </button>
+        {!originalOnly && <>
+        {!!view.overlays?.length && <CmfOverlaySurface layers={view.overlays} actions={overlays} sheet={sheet} scale={scale}
+          disabled={disabled} editing={mode === 'overlay'} pin={mode === 'pin'} pointImage={pointImage}/>}
         <svg className="cmf-guides" aria-hidden="true" width={sheet.width} height={sheet.height}>
           {sheet.cards.map(({ mark, guide, badge, line, stroke, style }) => {
             const path = guide.visible.map(points => points.map(({ x, y }, i) => `${i ? 'L' : 'M'}${x},${y}`).join(' ')).join(' ');
@@ -143,7 +167,7 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
             </g>}
           </g>; })}
         </svg>
-        {sheet.cards.map(({ mark, part, anchor, card, badge, rows, swatch, line, w, h, ink, style, textScale, notes }) => <div key={mark.partId} className="cmf-callout" data-selected={mark.partId === partId}>
+        {sheet.cards.map(({ mark, part, anchor, card, badge, rows, colorLines, swatch, line, w, h, ink, style, textScale, notes }) => <div key={mark.partId} className="cmf-callout" data-part-id={mark.partId} data-selected={mark.partId === partId}>
           <button type="button" className="cmf-anchor" data-shape={style.point} aria-label={`移动 ${part.code} ${part.name} 的锚点`}
             title="按住并拖动锚点" style={{ left: anchor.x, top: anchor.y, color: line }} disabled={disabled || mode !== 'pin'}
             onClick={() => selectPart(mark.partId)}
@@ -169,7 +193,7 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
             }}
             onLostPointerCapture={() => { anchorStart.current = null; setDrag(undefined); }} />
           <button type="button" className="cmf-spec-card" style={{ left: card.x, top: card.y, height: h, width: w, fontSize: 12 * textScale, color: ink, background: style.framed ? style.fill : "transparent", borderColor: style.framed ? style.border : "transparent" }}
-            aria-label={`${part.code} ${part.name} CMF 卡片`} aria-pressed={mark.partId === partId} disabled={disabled} title="拖动卡片调整位置" onClick={() => selectPart(mark.partId)}
+            aria-label={`${part.code} ${part.name} CMF 卡片`} aria-pressed={mark.partId === partId} disabled={disabled || measuring || resizing || mode === 'overlay'} title="拖动卡片调整位置" onClick={() => selectPart(mark.partId)}
             onPointerDown={event => {
               if (event.button !== 0 || !event.isPrimary) return;
               selectPart(mark.partId);
@@ -189,17 +213,21 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
               <strong title={part.name}>{part.name || '未命名部件'}</strong></span>
             {rows.map((value, index) => <span className="cmf-spec-row" key={index} title={value}>
               <span className="cmf-spec-key">{'CMF'[index]}</span><span className="cmf-spec-value">
-                {index === 0 && swatch && <i aria-hidden="true" style={{ background: swatch }} />}<span>{value}</span>
+                {index === 0 && swatch && <i aria-hidden="true" style={{ background: swatch }} />}
+                {index === 0 ? <span className="cmf-spec-color">{colorLines.join('\n')}</span> : <span>{value}</span>}
               </span>
             </span>)}
             {notes.map((note,i)=><span className="cmf-card-note" key={i} title={part.note}>{note}</span>)}
           </button>
         </div>)}
+        {dimension.layer}
+        {resizing && <CmfImageHandles image={image} scale={scale} percent={view.imagePercent ?? 100} resize={onResizeImage} disabled={disabled}/>}
+        </>}
         {drag && magnifier && <div className="cmf-loupe" style={{ ...magnifier, width: lensSize, height: lensSize }} aria-hidden="true">
-          <img src={view.image} alt="" draggable={false} style={{
-            width: image.width * lensZoom, height: image.height * lensZoom,
-            left: lensSize / 2 - drag.point.x * image.width * lensZoom,
-            top: lensSize / 2 - drag.point.y * image.height * lensZoom,
+          <img src={draggedLayer?.image ?? view.image} alt="" draggable={false} style={{
+            width: source.width * lensZoom, height: source.height * lensZoom,
+            left: lensSize / 2 - drag.point.x * source.width * lensZoom,
+            top: lensSize / 2 - drag.point.y * source.height * lensZoom,
           }} />
           <span />
         </div>}
@@ -217,5 +245,8 @@ export function CmfSheetPreview({ project, view, partId, selectPart, moveAnchor,
         stage.current?.scrollTo(0, 0);
       }}><Maximize /></button>
     </div>
-  </div>;
+  </div>
+  {!originalOnly && dimension.controls}
+  {resizing && <CmfImageSizeControls percent={view.imagePercent ?? 100} resize={onResizeImage} disabled={disabled} finish={finishResize}/>}
+  </>;
 }

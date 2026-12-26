@@ -1,16 +1,21 @@
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Pipette, Plus, Search, SwatchBook, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Pipette, Plus, RotateCcw, Search, SwatchBook, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   cmfReferenceCategories, colorCode, colorSource, fetchCmfReference, needsSampling, normalizeReferenceHex,
-  readCmfCategories, readCmfEntry, readCmfSearch, readColorLibraries, readColorMatches,
+  readCmfCategories, readCmfEntry, readCmfSearch, readColorLibraries,
   type CmfReferenceCategory, type ColorLibrary, type ColorMatch, type KnowledgeHit,
 } from './cmfReference';
+import type { CmfView } from './cmfProject';
+import { CmfImageSampler } from './CmfImageSampler';
+import { queryCmfColors, type CmfColorQuery } from './cmfColorQuery';
+import './cmfColorQuery.css';
 
 type ColorTarget = { id: string; name: string; code: string };
 type ColorProps = {
+  view?: CmfView;
   targets: readonly ColorTarget[];
   targetId: string;
   targetHex?: string;
@@ -24,23 +29,32 @@ function message(error: unknown) {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : '查询失败，请重试。';
 }
 
-function ColorReference({ active, targets, targetId, targetHex, canApply, onTarget, onAddTarget, onApply }: ColorProps & { active: boolean }) {
-  const [hex, setHex] = useState(targetHex ?? '#40688A');
-  const normalized = normalizeReferenceHex(hex);
-  const [library, setLibrary] = useState('');
-  const [section, setSection] = useState('');
+type ColorResult =
+  | { state: 'pending' }
+  | { state: 'error'; message: string }
+  | { state: 'ready'; items: ColorMatch[]; selected: number };
+
+type SamplerWindow = Window & { EyeDropper?: new () => { open(options: { signal: AbortSignal }): Promise<{ sRGBHex: string }> } };
+
+function ColorReference({ active, view, targets, targetId, targetHex, canApply, onTarget, onAddTarget, onApply }: ColorProps & { active: boolean }) {
+  const [query, setQuery] = useState<CmfColorQuery>({
+    mode: 'nearest', hex: targetHex ?? '#40688A', text: '', library: '', section: '',
+  });
+  const nearest = query.mode === 'nearest';
+  const normalized = normalizeReferenceHex(query.hex);
   const [libraries, setLibraries] = useState<ColorLibrary[]>();
   const [libraryError, setLibraryError] = useState('');
   const [loadingLibraries, setLoadingLibraries] = useState(false);
   const loading = useRef(false);
-  const [result, setResult] = useState<{ hex: string; library: string; section: string; items: ColorMatch[] }>();
-  const [selected, setSelected] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [result, setResult] = useState<ColorResult>();
   const [feedback, setFeedback] = useState('');
-  const current = result?.items[selected];
-  const domain = libraries?.find(item => item.id === library);
-  const filtersChanged = result && (result.hex !== normalized || result.library !== library || result.section !== section);
+  const [samplerError, setSamplerError] = useState('');
+  const screenPicker = useRef<AbortController | null>(null);
+  const current = result?.state === 'ready' ? result.items[result.selected] : undefined;
+  const domain = libraries?.find(item => item.id === query.library);
+  const busy = result?.state === 'pending';
+  const EyeDropper = typeof window === 'undefined' ? undefined : (window as SamplerWindow).EyeDropper;
+
   async function loadLibraries() {
     if (loading.current) return;
     loading.current = true;
@@ -52,92 +66,151 @@ function ColorReference({ active, targets, targetId, targetHex, canApply, onTarg
   }
   useEffect(() => { if (active && !libraries && !libraryError) void loadLibraries(); }, [active, libraries, libraryError]);
   useEffect(() => { setFeedback(''); }, [targetId]);
+  useEffect(() => () => screenPicker.current?.abort(), [active]);
 
-  async function match() {
-    if (!normalized || busy) return;
-    setBusy(true);
-    setError('');
+  function change(fields: Partial<CmfColorQuery>) {
+    screenPicker.current?.abort();
+    const next = { ...query, ...fields };
+    setQuery(next);
+    setResult(undefined);
     setFeedback('');
-    try {
-      const items = readColorMatches(await fetchCmfReference('colorkit', 'nearest', {
-        value: normalized, library: library || undefined, section: section || undefined,
-      }));
-      setResult({ hex: normalized, library, section, items });
-      setSelected(0);
-    } catch (error) { setError(message(error)); }
-    finally { setBusy(false); }
+    setSamplerError('');
+    return next;
   }
 
-  return <div className="cmf-reference__body" hidden={!active}>
+  async function search(input = query) {
+    // A new sample, filter edit or mode switch invalidates any in-flight reply.
+    const pending = { state: 'pending' } as const;
+    setResult(pending);
+    setFeedback('');
+    try {
+      const items = await queryCmfColors(input);
+      setResult(last => last === pending ? { state: 'ready', items, selected: 0 } : last);
+    } catch (error) {
+      setResult(last => last === pending ? { state: 'error', message: message(error) } : last);
+    }
+  }
+
+  function pick(hex: string) {
+    const input = change({ hex: normalizeReferenceHex(hex) });
+    if (input.hex) void search(input);
+  }
+
+  async function sampleScreen() {
+    if (!EyeDropper) return;
+    screenPicker.current?.abort();
+    const controller = new AbortController();
+    screenPicker.current = controller;
+    setSamplerError('');
+    try {
+      const { sRGBHex } = await new EyeDropper().open({ signal: controller.signal });
+      if (!controller.signal.aborted) pick(sRGBHex);
+    } catch (error) {
+      if (!controller.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
+        setSamplerError('屏幕取色不可用，请从产品图取色或输入 HEX。');
+      }
+    } finally {
+      if (screenPicker.current === controller) screenPicker.current = null;
+    }
+  }
+
+  function apply(hex: string, color: string) {
+    onApply(hex, color);
+    setFeedback(`已应用到 ${targets.find(item => item.id === targetId)?.name ?? '所选部件'}。`);
+  }
+
+  return <div className="cmf-reference__body cmf-color" hidden={!active}>
     <div className="cmf-reference__controls">
-      <form onSubmit={event => { event.preventDefault(); void match(); }}>
-        <label htmlFor="cmf-reference-hex">源颜色</label>
-        <div className="cmf-reference__hex">
-          <input type="color" aria-label="打开颜色选择器" value={normalized || '#40688A'}
-            onChange={event => setHex(event.target.value.toUpperCase())} />
-          <input id="cmf-reference-hex" value={hex} placeholder="#40688A" spellCheck={false} maxLength={9}
-            aria-invalid={Boolean(hex && !normalized)} onChange={event => setHex(event.target.value)} />
+      <form onSubmit={event => { event.preventDefault(); void search(); }}>
+        <div className="cmf-color__mode" role="group" aria-label="查询方式">
+          <button type="button" aria-pressed={nearest} onClick={() => !nearest && change({ mode: 'nearest' })}>取色匹配</button>
+          <button type="button" aria-pressed={!nearest} onClick={() => nearest && change({ mode: 'colorSearch' })}>查色号</button>
         </div>
-        {hex && !normalized && <small>输入六位 HEX，例如 #40688A。</small>}
-        {targetHex && <button className="cmf-reference__quiet" type="button" onClick={() => setHex(targetHex)}>
-          <Pipette />使用部件当前色
-        </button>}
-        <label>色库<select aria-label="色库" value={library} onChange={event => { setLibrary(event.target.value); setSection(''); }}>
+        {nearest ? <>
+          <label htmlFor="cmf-reference-hex">源颜色</label>
+          <div className="cmf-reference__hex">
+            <input type="color" aria-label="打开颜色选择器" value={normalized || '#40688A'}
+              onChange={event => change({ hex: event.target.value.toUpperCase() })} />
+            <input id="cmf-reference-hex" value={query.hex} placeholder="#40688A" spellCheck={false} maxLength={9}
+              aria-invalid={Boolean(query.hex && !normalized)} onChange={event => change({ hex: event.target.value })} />
+          </div>
+          {query.hex && !normalized && <small>输入六位 HEX，例如 #40688A。</small>}
+          {(EyeDropper || targetHex) && <div className="cmf-color__pick">
+            {EyeDropper && <button type="button" onClick={() => void sampleScreen()}><Pipette />屏幕取色</button>}
+            {targetHex && <button type="button" onClick={() => change({ hex: targetHex })} title="使用部件当前色">
+              <RotateCcw />部件当前色
+            </button>}
+          </div>}
+          {samplerError && <p className="cmf-reference__error" role="alert">{samplerError}</p>}
+        </> : <label>色号或名称<input type="search" placeholder="输入色号或名称" maxLength={120}
+          value={query.text} onChange={event => change({ text: event.target.value })} /></label>}
+        <label>色库<select aria-label="色库" value={query.library} onChange={event => change({ library: event.target.value, section: '' })}>
           <option value="">{loadingLibraries ? '正在加载色库…' : '全部色库'}</option>
           {libraries?.map(item => <option key={item.id} value={item.id}>{item.display}</option>)}
         </select></label>
-        {Boolean(domain?.sections?.length) && <label>分区<select aria-label="分区" value={section} onChange={event => setSection(event.target.value)}>
+        {nearest && Boolean(domain?.sections?.length) && <label>分区<select aria-label="分区" value={query.section} onChange={event => change({ section: event.target.value })}>
           <option value="">全部分区</option>
           {domain?.sections?.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
         </select></label>}
         {libraryError && <div className="cmf-reference__error" role="status">{libraryError}
           <button type="button" onClick={() => void loadLibraries()}>重试加载色库</button>
         </div>}
-        <button className="cmf-primary" disabled={busy || !normalized}><Search />{busy ? '正在匹配…' : '匹配色卡'}</button>
+        <button className="cmf-primary" disabled={busy || !(nearest ? normalized : query.text.trim())}>
+          <Search />{busy ? '正在查询…' : nearest ? '匹配色卡' : '搜索色卡'}
+        </button>
       </form>
       <div className="cmf-reference__target">
         {targets.length ? <label>应用到部件<select aria-label="应用到部件" value={targetId} onChange={event => onTarget(event.target.value)}>
           <option value="">选择部件</option>
           {targets.map(item => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}
         </select></label> : <button type="button" onClick={onAddTarget}><Plus />新建部件</button>}
+        {nearest && <button type="button" className="cmf-color__original" disabled={!canApply || !normalized}
+          onClick={() => apply(normalized, normalized)}><i style={{ background: normalized }} />应用原色</button>}
         {!canApply && <small>{targetId ? '先完成当前部件的编辑，再应用色卡。' : '可以先查色号，再选择部件应用。'}</small>}
+        {feedback && <small role="status">{feedback}</small>}
       </div>
     </div>
     <div className="cmf-reference__results" aria-busy={busy}>
-      {error && <p className="cmf-reference__error" role="alert">{error}</p>}
-      {!result ? <div className="cmf-reference__empty">
-        <SwatchBook /><h3>查找最接近的色卡</h3><p>选取颜色或粘贴 HEX，按需指定色库与分区。</p>
-      </div> : <>
+      {nearest && view && <CmfImageSampler key={view.id} view={view} onPick={pick} />}
+      {!result && nearest && view && <small>用方向键逐像素微调，按住 Shift 每次移动 10 像素，回车匹配。</small>}
+      {busy && <p role="status" className="cmf-color__status">{nearest ? '正在匹配相近色…' : '正在搜索色号…'}</p>}
+      {result?.state === 'error' && <div className="cmf-reference__error cmf-color__status" role="alert">
+        {result.message}<button type="button" onClick={() => void search()}>重新查询</button>
+      </div>}
+      {!result && !(nearest && view) && <div className="cmf-reference__empty">
+        <SwatchBook /><h3>{nearest ? '查找最接近的色卡' : '按色号或名称查找色卡'}</h3>
+        <p>{nearest ? '选取颜色或粘贴 HEX，也可以添加产品图后点击取色。' : '输入色号或名称，可以指定色库缩小范围。'}</p>
+      </div>}
+      {result?.state === 'ready' && (current ? <>
         <div className="cmf-reference__heading">
-          <h3>匹配结果 <span>{result.items.length}</span></h3>
-          {filtersChanged && <small>筛选已更改，请重新匹配。</small>}
+          <h3>{nearest ? '匹配结果' : '搜索结果'} <span>{result.items.length}</span></h3>
+          {nearest && <small>ΔE00 越小，数字色差越小</small>}
         </div>
-        {current ? <>
-          <div className="cmf-reference__compare">
-            <div><i style={{ background: result.hex }} /><span>源颜色 <code>{result.hex}</code></span></div>
-            <div><i style={{ background: current.color.hex }} /><span>{colorCode(current)} <code>{current.color.hex}</code></span></div>
-          </div>
-          <ul className="cmf-reference__matches">
-            {result.items.map((item, index) => <li key={item.color.id || index}>
-              <button type="button" aria-pressed={index === selected} onClick={() => { setSelected(index); setFeedback(''); }}>
-                <i style={{ background: item.color.hex }} />
-                <span><b>{colorCode(item)}</b><small>{item.color.section || colorSource(item.color.hex_source) || item.color.hex}</small></span>
-                <small title="数字色差 ΔE00">ΔE00 {item.distance.de2000.toFixed(2)}</small>
-              </button>
-            </li>)}
-          </ul>
-          <div className="cmf-reference__actions">
-            <p>{colorSource(current.color.hex_source) && `${colorSource(current.color.hex_source)} · `}实体颜色以色卡和打样为准。</p>
-            <button type="button" title="复制色号和 HEX" onClick={() => void writeText(`${colorCode(current)} ${current.color.hex}`)
-              .then(() => setFeedback('已复制色号和 HEX。'), () => setFeedback('复制失败。'))}><Copy />复制</button>
-            <button type="button" className="cmf-primary" disabled={busy || !canApply || Boolean(filtersChanged)} onClick={() => {
-              onApply(current.color.hex, colorCode(current));
-              setFeedback(`已应用到 ${targets.find(item => item.id === targetId)?.name ?? '所选部件'}。`);
-            }}><Check />应用所选色</button>
-          </div>
-          <small className="cmf-reference__feedback" role="status">{feedback}</small>
-        </> : <div className="cmf-reference__empty"><h3>没有找到匹配色</h3><p>试试换一个色库，或选「全部色库」。</p></div>}
-      </>}
+        <div className="cmf-color__comparison">
+          {nearest && <div><i style={{ background: normalized }} /><span>源颜色<code>{normalized}</code></span></div>}
+          <div><i style={{ background: current.color.hex }} /><span>{colorCode(current)}<code>{current.color.hex}</code></span></div>
+        </div>
+        <div className="cmf-reference__actions">
+          <p>{colorSource(current.color.hex_source) && `${colorSource(current.color.hex_source)} · `}实体颜色以色卡和打样为准。</p>
+          <button type="button" title="复制色号和 HEX" onClick={() => void writeText(`${colorCode(current)} ${current.color.hex}`)
+            .then(() => setFeedback('已复制色号和 HEX。'), () => setFeedback('复制失败。'))}><Copy />复制</button>
+          <button type="button" className="cmf-primary" disabled={!canApply} onClick={() => apply(current.color.hex, colorCode(current))}>
+            <Check />应用所选色
+          </button>
+        </div>
+        <ul className="cmf-reference__matches">
+          {result.items.map((item, index) => <li key={item.color.id || index}>
+            <button type="button" aria-pressed={index === result.selected}
+              onClick={() => { setResult({ ...result, selected: index }); setFeedback(''); }}>
+              <i style={{ background: item.color.hex }} />
+              <span><b>{colorCode(item)}</b><small title={item.color.section}>{item.color.section || item.color.hex}</small></span>
+              {nearest && item.distance && <small title="数字色差 ΔE00">ΔE00 {item.distance.de2000.toFixed(2)}</small>}
+            </button>
+          </li>)}
+        </ul>
+      </> : <div className="cmf-reference__empty">
+        <h3>没有找到匹配色</h3><p>{nearest ? '试试换一个色库，或选「全部色库」。' : '试试缩短关键词，或选「全部色库」。'}</p>
+      </div>)}
     </div>
   </div>;
 }

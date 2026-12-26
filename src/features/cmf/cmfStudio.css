@@ -1,0 +1,213 @@
+/* Shared workspace. The sheet itself retains its own export typography and colours. */
+.cmf-workbench {
+  --cmf-line: color-mix(in srgb, var(--cmf-ink) 12%, var(--cmf-panel));
+  --cmf-recess: color-mix(in srgb, var(--cmf-ink) 4.5%, var(--cmf-panel));
+  --cmf-canvas: color-mix(in srgb, var(--cmf-ink) 6%, var(--cmf-panel));
+  --cmf-quiet: color-mix(in srgb, var(--cmf-ink) 67%, var(--cmf-panel));
+  --cmf-selected: color-mix(in srgb, var(--cmf-ink) 8%, var(--cmf-panel));
+  --surface-hover: var(--cmf-selected);
+  font-size: 13px;
+  background: var(--cmf-canvas);
+}
+.cmf-header, .cmf-header > .cmf-actions, .cmf-header .cmf-document, .cmf-history, .cmf-header .cmf-modes {
+  display: flex; align-items: center; flex-wrap: nowrap; white-space: nowrap;
+}
+.cmf-header { padding: 10px 16px; gap: 18px; position: relative; z-index: 4; min-width: 0; }
+.cmf-header .cmf-document { gap: 8px; flex: 1; min-width: 0; }
+.cmf-document h2 { display: flex; align-items: center; gap: 7px; font: 710 16px/1.35 system-ui; letter-spacing: -.04em; padding-right: 14px; }
+.cmf-document h2 svg { width: 20px; height: 20px; stroke-width: 1.75px; }
+.cmf-header .cmf-document input { flex: 1; min-width: 0; max-width: 280px; font-size: 13px; font-weight: 540; text-overflow: ellipsis; padding: 4px 8px; }
+.cmf-history { gap: 1px; }
+.cmf-workbench .cmf-history button { padding: 6px; min-width: 28px; }
+.cmf-header .cmf-modes { gap: 1px; background: var(--cmf-recess); border-radius: 9px; padding: 3px; }
+.cmf-header .cmf-modes button { padding: 4px 14px; min-height: 29px; color: var(--cmf-quiet); font-size: 13px; line-height: 1.35; }
+.cmf-header .cmf-modes button[aria-pressed=true] { color: var(--cmf-ink); background: var(--cmf-panel); box-shadow: 0 1px 4px #0001, 0 0 0 1px #00000006; font-weight: 600; }
+.cmf-modes small { font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--cmf-quiet); }
+.cmf-header > .cmf-actions { flex: 1; gap: 4px; justify-content: flex-end; }
+.cmf-header > .cmf-actions > button { padding-inline: 8px; font-weight: 500; }
+.cmf-header > .cmf-actions > button:not(:hover,:focus-visible) { color: var(--cmf-quiet); }
+.cmf-header > .cmf-actions > button.cmf-save { border-color: var(--cmf-line); color: var(--cmf-ink); }
+.cmf-header > .cmf-actions > button[aria-expanded=true] { background: var(--cmf-selected); }
+.cmf-export summary { gap: 7px; padding-inline: 12px; }
+.cmf-header .cmf-export-menu { min-width: 174px; padding: 6px; }
+.cmf-export-menu button { font-size: 13px; }
+.cmf-content:not([data-focused=true]) { grid-template-columns: clamp(224px,19cqw,300px) minmax(0,1fr) clamp(250px,20cqw,310px); }
+.cmf-content[data-welcome=true], .cmf-content[data-focused=true] { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
+.cmf-content[data-welcome=true] > aside { display: none; }
+.cmf-parts, .cmf-inspector { padding: 14px 15px; }
+.cmf-editor { background: var(--cmf-canvas); container: cmf-editor / inline-size; }
+.cmf-workbench .cmf-pane-tabs { margin: -14px -15px 14px; padding: 0 14px; gap: 12px; height: 46px; }
+.cmf-workbench .cmf-pane-tabs button { border: 0; background: none; color: var(--cmf-quiet); border-radius: 0; position: relative; }
+.cmf-workbench .cmf-pane-tabs button:is(:hover,[aria-pressed=true]) { color: var(--cmf-ink); }
+.cmf-pane-tabs button[aria-pressed=true]::after { content: ""; height: 2px; position: absolute; inset: auto 8px -1px; background: currentColor; border-radius: 2px; }
+.cmf-part-list li button { padding: 9px; border-radius: 9px; gap: 10px; min-height: 57px; }
+.cmf-part-list li button[aria-pressed=true] { background: var(--cmf-selected); box-shadow: none; border-color: transparent; }
+.cmf-parts .cmf-pane-filters { margin-block: 10px 13px; }
+.cmf-part-list .cmf-swatch { width: 33px; height: 33px; border-radius: 7px; border-color: #8883; }
+.cmf-part-list__text b { font-size: 13px; font-weight: 570; }
+.cmf-pane-search input { font-size: 12px; }
+.cmf-parts .cmf-pane-empty { font-size: 12px; line-height: 1.8; }
+.cmf-library > .cmf-pane-filters small { display: none; }
+.cmf-library .cmf-pane-search > button { border-color: var(--cmf-line); }
+/* Keep page settings separate from the tools that change the image. */
+.cmf-editor-tools { background: transparent; border: 0; min-width: 0; }
+.cmf-view-bar { height: 46px; padding-right: 228px; background: var(--cmf-panel); }
+.cmf-views { padding: 4px 10px; }
+.cmf-views button { font-size: 12px; min-height: 30px; }
+.cmf-views button[aria-pressed=true] { background: var(--cmf-recess); }
+.cmf-view-actions { margin-right: 6px; }
+.cmf-view-actions::after { content: ""; height: 15px; border-left: 1px solid var(--cmf-line); align-self: center; margin: 0 2px 0 4px; }
+.cmf-controls { padding: 14px 6px 0; justify-content: center; font-size: 12px; }
+.cmf-controls .cmf-tool-group {
+  position: absolute; top: 0; right: 8px; height: 45px; display: flex; align-items: center; gap: 2px; flex-wrap: nowrap;
+}
+.cmf-tool-group summary { gap: 4px; padding-inline: 6px; font-size: 12px; font-weight: 500; color: var(--cmf-quiet); }
+.cmf-tool-group .cmf-popup { left: auto; right: 0; z-index: 2; }
+.cmf-controls .cmf-segmented {
+  display: flex; gap: 3px; padding: 4px; border: 1px solid var(--cmf-line); background: var(--cmf-panel);
+  border-radius: 12px; box-shadow: 0 1px 2px #00000006, 0 4px 8px #00000004; justify-content: center;
+}
+.cmf-controls .cmf-segmented button { color: var(--cmf-quiet); font-size: 12px; min-height: 31px; padding: 5px 10px; border-radius: 8px; }
+.cmf-controls .cmf-segmented button[aria-pressed=true] { color: var(--cmf-panel); background: var(--cmf-ink); font-weight: 540; }
+.cmf-controls .cmf-segmented button[aria-pressed=true] svg { opacity: 1; }
+.cmf-controls .cmf-segmented .cmf-ai-trigger { color: var(--cmf-ink); font-weight: 550; }
+.cmf-controls .cmf-segmented .cmf-ai-trigger svg { opacity: 1; }
+.cmf-controls > button { background: var(--cmf-panel); }
+.cmf-controls:has(.cmf-tool-group:only-child) { padding: 0; }
+.cmf-view-bar:has(+.cmf-controls > .cmf-tool-group:only-child) { padding-right: 80px; }
+.cmf-stage { background: var(--cmf-canvas); }
+.cmf-sheet-frame { box-shadow: 0 0 0 1px #00000006, 0 2px 7px #00000008, 0 10px 24px #00000005; }
+.cmf-zoom { border-radius: 9px; padding: 2px; }
+.cmf-inspector { gap: 14px; }
+.cmf-inspector .cmf-inspector-heading { max-width: none; margin: -14px -15px 0; min-height: 46px; padding-inline: 16px; border-bottom: 1px solid var(--cmf-line); }
+.cmf-inspector-heading h3, .cmf-material-preview h3 { font-size: 13px; color: var(--cmf-ink); font-weight: 610; }
+.cmf-inspector-heading .cmf-part-code { padding: 3px 7px; font-size: 11px; border-radius: 5px; }
+.cmf-inspector > label, .cmf-inspector .cmf-material label { font-size: 12px; gap: 6px; }
+.cmf-inspector > label :is(input,textarea), .cmf-inspector .cmf-material input:not([type=color]) { padding: 7px 10px; font-size: 13px; }
+.cmf-inspector > label :is(input,textarea), .cmf-inspector .cmf-material input { border-color: transparent; border-radius: 7px; }
+.cmf-inspector :is(input,textarea):focus-visible { outline-width: 1px; }
+.cmf-inspector .cmf-material { gap: 11px; padding-top: 15px; }
+.cmf-inspector .cmf-field { gap: 5px; }
+.cmf-material .cmf-field-value input.cmf-hex { flex: 0 0 76px; padding-inline: 7px; font-size: 12px; }
+.cmf-inspector .cmf-material .cmf-material-link { align-items: center; gap: 3px; }
+.cmf-material-link .cmf-material-picker { border: 1px solid var(--cmf-line); border-radius: 7px; }
+.cmf-inspector .cmf-material-link > button:not(.cmf-material-picker) { min-height: 28px; padding: 4px; }
+.cmf-inspector .cmf-remove { font-size: 12px; }
+.cmf-inspector-sample { display: flex; align-items: center; gap: 10px; min-height: 80px; border-radius: 9px; background: var(--cmf-recess); padding: 4px 12px 4px 5px; }
+.cmf-inspector-sample canvas { width: 78px; height: 78px; flex: none; }
+.cmf-inspector-sample span b { display: block; font-size: 13px; color: var(--cmf-ink); margin-bottom: 4px; }
+.cmf-inspector-sample span { font-size: 12px; color: var(--cmf-quiet); overflow-wrap: anywhere; }
+.cmf-inspector-intro { text-align: center; display: grid; gap: 8px; justify-items: center; padding: 10% 6% 12%; }
+.cmf-inspector-intro > svg { width: 27px; height: 27px; margin-bottom: 3px; color: var(--cmf-quiet); stroke-width: 1.45; }
+.cmf-inspector-intro p { color: var(--cmf-quiet); line-height: 1.7; font-size: 12px; margin-bottom: 8px; }
+.cmf-inspector-intro button, .cmf-empty button { background: var(--cmf-recess); }
+.cmf-welcome { min-height: 0; flex: 1; overflow: auto; background: var(--cmf-panel); display: flex; padding: 40px 6%; }
+.cmf-welcome-inner { width: min(950px,100%); margin: auto; }
+.cmf-welcome-intro { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.cmf-welcome-intro h2 { margin-top: 40px; font-size: clamp(21px,2.3cqw,30px); font-weight: 650; letter-spacing: -.04em; }
+.cmf-welcome-intro p { margin: 10px 0 24px; color: var(--cmf-quiet); font-size: 14px; }
+.cmf-welcome-intro .cmf-actions { gap: 9px; justify-content: center; }
+.cmf-welcome-intro button { min-height: 38px; padding: 7px 16px; border: 1px solid var(--cmf-line); border-radius: 9px; font-size: 13px; }
+.cmf-welcome-stack { position: relative; width: min(100%,300px); height: 144px; }
+.cmf-welcome-stack > span { position: absolute; bottom: 0; height: 100%; }
+.cmf-welcome-stack > span:nth-child(1) { inset-inline: 0 58%; height: 86%; }
+.cmf-welcome-stack > span:nth-child(2) { inset-inline: 48% 0; height: 102%; }
+.cmf-welcome-stack > span:nth-child(3) { inset-inline: 22% 26%; height: 115%; bottom: -10%; }
+.cmf-welcome-gallery { margin-top: clamp(50px,10vh,110px); }
+.cmf-welcome-gallery > div:first-child, .cmf-welcome-boards button > span:last-child { display: flex; justify-content: space-between; align-items: center; }
+.cmf-welcome-gallery > div:first-child { margin-bottom: 13px; }
+.cmf-welcome-gallery h3 { font-size: 17px; }
+.cmf-welcome-gallery > div:first-child button { font-size: 13px; padding-right: 0; color: var(--cmf-quiet); }
+.cmf-welcome-boards { display: grid; gap: 18px; grid-template-columns: repeat(5,minmax(0,1fr)); }
+.cmf-welcome-boards button { display: block; padding: 0; border: none; font-weight: 570; }
+.cmf-welcome-board { position: relative; display: block; aspect-ratio: 1.55; background: var(--cmf-recess); overflow: hidden; border-radius: 11px; }
+.cmf-welcome-board canvas { position: absolute; height: 62%; width: 51%; bottom: 12%; }
+.cmf-welcome-board canvas:nth-child(1) { left: 1%; }
+.cmf-welcome-board canvas:nth-child(2) { right: 1%; height: 70%; }
+.cmf-welcome-board canvas:nth-child(3) { height: 85%; width: 63%; bottom: 3%; left: 17%; }
+.cmf-welcome-boards button > span:last-child { margin-top: 11px; padding-inline: 2px; }
+.cmf-welcome-boards button > span:last-child svg { color: var(--cmf-quiet); }
+.cmf-welcome-boards button:not(:disabled):hover { background: transparent; }
+.cmf-welcome-boards button:hover .cmf-welcome-board { outline: 1px solid var(--cmf-ink); outline-offset: 3px; }
+@container (max-width: 1230px) {
+  .cmf-header > .cmf-actions > button:not(.cmf-save) span { display: none; }
+  .cmf-header > .cmf-actions > button:not(.cmf-save) { padding: 6px; }
+  .cmf-header { gap: 10px; }
+}
+@container (max-width: 985px) {
+  .cmf-content:not([data-focused=true]):not([data-welcome=true]) { grid-template-columns: clamp(180px,22cqw,215px) minmax(0,1fr) 221px; }
+  .cmf-history { gap: 0; }
+  .cmf-header > .cmf-actions .cmf-save span { display: none; }
+  .cmf-header .cmf-modes button { padding-inline: 8px; }
+  .cmf-welcome-boards { gap: 11px; }
+}
+@container (max-width: 780px) {
+  .cmf-header { flex-wrap: wrap; justify-content: space-between; padding: 7px 12px; gap: 4px 8px; }
+  .cmf-header .cmf-document { flex: 1 1 100%; }
+  .cmf-header > .cmf-actions { flex: 1 0 auto; flex-wrap: wrap; }
+  .cmf-header .cmf-modes button { padding-inline: 6px; }
+  .cmf-content:not([data-focused=true]):not([data-welcome=true]) { grid-template-columns: clamp(152px,28cqw,215px) minmax(0,1fr); grid-template-rows: minmax(385px,1fr) auto; flex: auto; }
+  .cmf-inspector { grid-column: 1 / -1; border-top: 1px solid var(--cmf-line); border-left: 0; }
+  .cmf-welcome-boards { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .cmf-welcome-gallery { margin-top: 36px; }
+}
+@container cmf-editor (max-width: 720px) {
+  .cmf-tool-group summary .cmf-menu-chevron, .cmf-view-actions span { display: none; }
+  .cmf-view-actions button { padding-inline: 5px; }
+  .cmf-view-bar { padding-right: 175px; }
+  .cmf-controls .cmf-segmented button { padding-inline: 7px; }
+}
+@container cmf-editor (max-width: 630px) {
+  .cmf-controls .cmf-segmented button:not(.cmf-ai-trigger):not([aria-pressed=true]) span { display: none; }
+}
+@container cmf-editor (max-width: 570px) {
+  .cmf-tool-group summary > span { display: none; }
+  .cmf-view-bar { padding-right: 105px; }
+  .cmf-controls .cmf-segmented button:not([aria-pressed=true]):not(.cmf-ai-trigger) span { display: none; }
+  .cmf-controls .cmf-segmented button { padding-inline: 9px; }
+}
+@container cmf-editor (max-width: 445px) {
+  .cmf-controls .cmf-segmented .cmf-ai-trigger span { display: none; }
+}
+@container cmf-editor (max-width: 380px) {
+  .cmf-view-bar { padding-right: 0; }
+  .cmf-view-actions::after { display:none; }
+  .cmf-controls .cmf-tool-group { position: relative; top: auto; right: auto; height: auto; }
+  .cmf-tool-group .cmf-sheet-menu { position: static; }
+  .cmf-tool-group .cmf-popup { position: absolute; right: auto; left: 50%; transform: translateX(-50%); width: min(275px,calc(100cqw - 12px)); }
+  .cmf-controls { gap: 5px; padding-top: 3px; }
+  .cmf-controls .cmf-segmented button { padding-inline: 5px; }
+}
+
+/* The material picker is portaled into its own theme wrapper outside the workbench. */
+.cmf-workbench, .drawer-theme .cmf-material-menu {
+  --cmf-scroll-color: var(--cmf-ink, var(--foreground, #666));
+  --cmf-scroll-thumb: color-mix(in srgb, var(--cmf-scroll-color) 23%, transparent);
+}
+
+/* A non-auto scrollbar-width or scrollbar-color disables WebView2's custom thumbs. */
+.cmf-workbench, .cmf-workbench *, .drawer-theme .cmf-material-menu {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cmf-scroll-thumb) transparent;
+  @supports selector(::-webkit-scrollbar) {
+    @media (forced-colors: none) {
+      scrollbar-width: auto;
+      scrollbar-color: auto;
+      &::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+      &::-webkit-scrollbar-track, &::-webkit-scrollbar-corner { background: transparent; }
+      &::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+      &::-webkit-scrollbar-thumb {
+        border: 3px solid transparent;
+        border-radius: var(--ui-radius-pill, 999px);
+        background: var(--cmf-scroll-thumb) padding-box;
+      }
+      &::-webkit-scrollbar-thumb:hover {
+        border-width: 2px;
+        background-color: color-mix(in srgb, var(--cmf-scroll-color) 40%, transparent);
+      }
+      &::-webkit-scrollbar-thumb:active {
+        background-color: color-mix(in srgb, var(--cmf-scroll-color) 55%, transparent);
+      }
+    }
+  }
+}

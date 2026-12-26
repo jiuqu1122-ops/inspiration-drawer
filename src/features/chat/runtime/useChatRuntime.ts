@@ -152,6 +152,7 @@ normalizeImageVariants,
 resolveImageVariantToolRoute,
 } from '../tools/imageVariantNormalization';
 import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
+import { resolveChatImageReceipt } from './chatGeneratedImageAsset';
 import { defersVisualGeneration, isAnimatedGifRequest, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import {
 completedMediaToolIsMissingVisibleResult, missingMediaResultReason,
@@ -208,7 +209,7 @@ resolveValidAgentModel,
 runInternalAgentModelRequest,
 } from './agentModelResolution';
 import {
-cancelChatCompletion,publicModelFailure,isChatModelBusyError,normalizeChatStreamEvent,reconnectLabel,submissionReconnectFailure,walletCreditNotice,
+cancelChatCompletion,publicModelFailure,isChatModelBusyError,normalizeChatStreamEvent,partialResponseNotice,reconnectLabel,submissionReconnectFailure,walletCreditNotice,walletStopNotice,
 type ChatProviderResult
 } from './chatStream';
 
@@ -493,13 +494,14 @@ function stoppedVerificationMessage(gate: DeliveryVerification) {
 
 const requestFailureTitle = (error: unknown) => {
   if (walletCreditNotice(error)) return '积分不足';
+  if (partialResponseNotice(error)) return '模型回复中断';
   if (/\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) return '渠道结果未确认';
   return isChatModelBusyError(error) ? publicModelFailure(error) : '连接中断';
 };
 
 const visibleChatRequestError = (error: unknown, originalTaskCheck?: ActiveChatRequest['originalTaskCheck']) => {
-  const credits = walletCreditNotice(error);
-  if (credits) return credits;
+  const notice = walletStopNotice(error);
+  if (notice) return notice;
   const detail = String(error instanceof Error ? error.message : error || '未知错误')
     .replace(/^Error:\s*/i, '')
     .trim();
@@ -519,7 +521,7 @@ const visibleChatRequestError = (error: unknown, originalTaskCheck?: ActiveChatR
   return '请求未完成：' + (publicFailureDetail(detail) || '服务未返回具体原因。');
 };
 
-const chatRequestFailureNotice = (error: unknown) => walletCreditNotice(error) || isChatModelBusyError(error)
+const chatRequestFailureNotice = (error: unknown) => walletStopNotice(error) || isChatModelBusyError(error)
   ? publicModelFailure(error)
   : `Chat 请求失败：${String(error)}`;
 
@@ -2151,6 +2153,18 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           // not this renderer, decides whether to run the next inference.
           patchMessage(run.assistantMessageId,m=>({...m,toolCalls:mergePresentationToolCalls(m.toolCalls,[call])}),true);
           await Promise.all(messageWritesRef.current.get(run.assistantMessageId) || []);
+          // The HTTPS receipt is already visible and durable. Only verification
+          // waits for existing drawer transfers, in parallel across the batch.
+          if (run.dsh.capture && call.status === 'completed' && isChatGeneratedImageTool(call.toolName)) {
+            const result = await resolveChatImageReceipt(parseChatToolResult(call.resultJson), run.dsh.signal);
+            const resultJson = serializeChatToolResult(result);
+            if (!run.dsh.signal.aborted && resultJson !== call.resultJson) {
+              call.resultJson = resultJson;
+              await upsertChatToolCall(call);
+              patchMessage(run.assistantMessageId, message => ({ ...message,
+                toolCalls: mergePresentationToolCalls(message.toolCalls, [call]) }));
+            }
+          }
           await run.dsh.capture?.(call);
           const last=toolMessages[toolMessages.length-1];
           let output:unknown;
@@ -2213,7 +2227,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       return receipt.content.trim().toLowerCase();
     } catch (error) {
       signal?.throwIfAborted();
-      if (route === 'desktop' || route === 'rhino-target' || walletCreditNotice(error) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+      if (route === 'desktop' || route === 'rhino-target' || walletStopNotice(error) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
       return 'general';
     } finally {
       optionsRef.current.onWalletSettlementComplete?.();
@@ -4237,7 +4251,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       } catch (error) {
         check();
-        if (walletCreditNotice(error) || nativeOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+        if (walletStopNotice(error) || nativeOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
         const evidence = currentEvidence();
         const reason = String(error);
         if (submissionReconnectFailure(error)) throw error;
@@ -4266,7 +4280,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             try { analysis = await requestEvidenceAnswer(canSearch); }
             catch (recoveryError) {
               check();
-              if (walletCreditNotice(recoveryError) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(recoveryError))) throw recoveryError;
+              if (walletStopNotice(recoveryError) || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(recoveryError))) throw recoveryError;
               const detail = visibleChatRequestError(recoveryError);
               if (walletReadFailure) walletFailureDetail = detail;
               await closeUnexecutedCalls(detail);
@@ -4450,7 +4464,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const needsDiagnosis = (nativeOutcomeUnknown && uncertain) || (blocked && stopExecution.signal.aborted);
       if (needsDiagnosis && !controller.signal.aborted && !approvalFailure && !declined && !questionStopNotice
         && !steps.some(step => step.status === 'cancelled') && !expectedWalletAccount && !resume
-        && !walletCreditNotice(error) && !submissionReconnectFailure(error)
+        && !walletStopNotice(error) && !submissionReconnectFailure(error)
         && !/UPSTREAM_RESULT_UNKNOWN|TASK_TIMEOUT|后台任务查询|账户已切换/.test(String(error))) {
         dshSteering.current.delete(conversationId);
         const title = '根据工具回执继续分析';
@@ -4470,8 +4484,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const content = !cancelled && executionSource === 'rhino' && rhinoProgress.length
         ? ['任务未完成。以下是中途记录，最终状态以工具回执为准。', ...rhinoProgress, failureContent, '已执行的工具步骤已保留。'].join('\n\n') : failureContent;
       const stopped = !cancelled && !approvalFailure && controller.signal.aborted;
+      const keepPartial = !cancelled && partialResponseNotice(error)
+        && activeRequest.streamedContent && !activeRequest.verifyContentBeforeDisplay;
       patchMessage(assistantMessageId,m=>finalizeChatMessageState({...m,
-        content: stopped ? stopNotice : explanation && blocked ? [content, explanation].join('\n\n') : explanation || content,
+        content: stopped ? stopNotice : keepPartial ? [normalizeVisibleChatText(m.content).trim(), content].filter(Boolean).join('\n\n')
+          : explanation && blocked ? [content, explanation].join('\n\n') : explanation || content,
         toolCalls:mergePresentationToolCalls(m.toolCalls,[...activeCalls.values()])},stopped ? 'cancelled' : status),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
     } finally {
@@ -4769,7 +4786,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (switchTarget && retry) desktopRoute = 'clarify';
       } catch (error) {
         // Settle a stopped or failed decision as a visible, retryable turn.
-        if (preparation.signal.aborted || walletCreditNotice(error) || submissionReconnectFailure(error)
+        if (preparation.signal.aborted || walletStopNotice(error) || submissionReconnectFailure(error)
           || /UPSTREAM_RESULT_UNKNOWN|TASK_TIMEOUT|后台任务查询|账户已切换/.test(String(error))) routeFailure = { error };
         else conversationFacts = '需求预判不可用。请结合当前请求、对话和实际可用的工具判断下一步。没有执行回执时不得声称已执行。';
         desktopRoute = 'clarify';
@@ -5324,7 +5341,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           preparation.signal.throwIfAborted();
           const recoverable = canvas && productProfile && desktopRoute && !automation && !resume && !resumeRequestId && !freshRetry
             && !canvasRhinoTurnsRef.current.has(conversationId) && !preparePanelDraft && !(error instanceof FullPermissionRequired)
-            && !walletCreditNotice(error) && !submissionReconnectFailure(error)
+            && !walletStopNotice(error) && !submissionReconnectFailure(error)
             && !/UPSTREAM_RESULT_UNKNOWN|TASK_TIMEOUT|后台任务查询|账户已切换|账户.*不匹配|取消|未切换权限|cancel/i.test(String(error));
           // A standalone generator cannot edit an existing source file.
           const sourceAttached = [...contextHistory, userMessage].some(message => message.role === 'user'
@@ -5431,7 +5448,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           } catch (error) {
             const cancelled = controller.signal.aborted;
             content = cancelled ? '已停止网页分析。'
-              : walletCreditNotice(error) ?? submissionReconnectFailure(error) ?? (isChatModelBusyError(error) ? publicModelFailure(error) : publicPageAnalysisFailure(context, error));
+              : walletStopNotice(error) ?? submissionReconnectFailure(error) ?? (isChatModelBusyError(error) ? publicModelFailure(error) : publicPageAnalysisFailure(context, error));
             patchMessage(assistantMessage.id, m => finalizeChatMessageState({ ...m, content }, cancelled ? 'cancelled' : 'error'), true);
             await Promise.all(messageWritesRef.current.get(assistantMessage.id) || []);
             return true;

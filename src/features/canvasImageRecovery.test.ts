@@ -33,6 +33,23 @@ it('restores all four images with only the original ID, never invoking generatio
   expect(opts.updateAi).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'success', imageExpectedOutputCount: 4 }));
   expect(opts.addGeneratedImagesToDrawer.mock.calls[0]?.[0]).toHaveLength(4);
 });
+it.each(['image_request_not_found: 找不到原任务', 'IMAGE_TASK_RECOVERY_REQUIRED: 原任务回执或原始价格不完整，需要管理员核对', 'image_channel_failed'])(
+  'exits recovery on a permanent failure without sending another paid request (%s)', async message => {
+    vi.mocked(invoke).mockRejectedValue(message);
+    const opts = options();
+    await recoverCanvasImageOutputs(target, opts);
+    const last = opts.updateAi.mock.lastCall?.[0];
+    expect(last.status).toBe('error');
+    expect(last.error).toBe('生成失败');
+    expect(last.outputs[0].status).toBe('error');
+    expect(canvasImageNeedsRecovery({ ...target.ai, ...last })).toBe(false);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('recover_cloud_image_generation', { clientRequestId: 'original-receipt' });
+  });
+it('preserves images delivered with a partial failure', async () => {
+  vi.mocked(invoke).mockResolvedValue({ status: 'failed', images: ['https://cdn.example/partial.png'] });
+  const outputs = await recoverCanvasImageOutputs(target, options());
+  expect(outputs[0].url).toBe('https://cdn.example/partial.png');
+});
 it('retains the ID and recovery state if the original task still cannot be read', async () => {
   vi.mocked(invoke).mockRejectedValue(new Error('IMAGE_TASK_RECOVERY_REQUIRED: unavailable'));
   const opts = options();

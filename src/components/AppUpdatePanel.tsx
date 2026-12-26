@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { ArrowDownToLine, RefreshCw, X } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import { APP_DISPLAY_NAME } from '../app/appBrand';
 import type { createAppUpdateStore, UpdateView } from '../hooks/appUpdateState';
 import './appUpdatePanel.css';
 
@@ -11,13 +13,33 @@ const titles = {
   error: '更新未完成',
 };
 
-type RestartActions = {
+type UpdateActions = {
+  onDownload: (version: string) => void;
   onRestart: () => void;
   onDismiss: () => void;
 };
 
-function RestartDialog({ view, onRestart, onDismiss }: RestartActions & { view: UpdateView }) {
+const noteElements = ['p', 'br', 'strong', 'em', 'ul', 'ol', 'li', 'code', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+const versionLabel = (version = '') => `v${version.replace(/^v/i, '')}`;
+
+function ReleaseNotes({ version, notes }: Pick<UpdateView, 'version' | 'notes'>) {
+  // The release workflow includes its own version heading in the Markdown.
+  const lines = (notes || '').trim().split(/\r?\n/);
+  const heading = lines[0].replace(/^#{1,6}\s+/, '').trim();
+  if (heading === `${APP_DISPLAY_NAME} ${version}` || heading === `Inspiration Drawer ${version}`) lines.shift();
+  const body = lines.join('\n').trim();
+  return (
+    <div className="app-update-dialog__notes" role="region" aria-label="更新内容" tabIndex={0}>
+      <ReactMarkdown skipHtml allowedElements={noteElements} unwrapDisallowed>
+        {body || '此版本暂未提供更新说明。'}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+function UpdateDialog({ view, onDownload, onRestart, onDismiss }: UpdateActions & { view: UpdateView }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const reviewing = view.stage === 'available';
   const installing = view.stage === 'installing';
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -25,37 +47,41 @@ function RestartDialog({ view, onRestart, onDismiss }: RestartActions & { view: 
     return () => dialog.close();
   }, []);
   return (
-    <dialog ref={ref} className="workbench-dialog workbench-confirm-dialog app-update-dialog"
+    <dialog ref={ref} className="workbench-dialog workbench-confirm-dialog app-update-dialog" data-stage={view.stage}
       aria-labelledby="app-update-title" aria-describedby="app-update-message" data-no-drag
       onPointerDown={event => event.stopPropagation()}
       onKeyDown={event => event.stopPropagation()}
       onCancel={event => { event.preventDefault(); if (!installing) onDismiss(); }}>
       <div className="workbench-dialog__header">
-        <h3 id="app-update-title">{installing ? '正在重启并更新' : '更新已就绪'}</h3>
+        <h3 id="app-update-title">{reviewing ? `${versionLabel(view.version)} 更新内容` : installing ? '正在重启并更新' : '更新已就绪'}</h3>
       </div>
+      {reviewing && <ReleaseNotes version={view.version} notes={view.notes} />}
       <p id="app-update-message" className="workbench-dialog__description" role="status">
-        {view.message || (installing ? '更新完成后将自动打开新版。'
-          : <>新版 v{view.version} 已下载并校验。请先保存工作，重启后将自动打开新版。</>)}
+        {view.message || (reviewing ? '下载完成后，可选择立即重启或稍后重启。'
+          : installing ? '更新完成后将自动打开新版。'
+          : <>新版 {versionLabel(view.version)} 已下载并校验。请先保存工作，重启后将自动打开新版。</>)}
       </p>
       <div className="workbench-dialog__actions">
         <button type="button" disabled={installing} className="workbench-control workbench-control--outlined"
-          onClick={onDismiss}>稍后重启</button>
-        <button type="button" disabled={installing} className="workbench-control workbench-control--primary"
-          onClick={onRestart}>{installing ? '正在更新…' : '重启并更新'}</button>
+          onClick={onDismiss}>{reviewing ? '稍后再说' : '稍后重启'}</button>
+        <button type="button" disabled={installing || !view.version} className="workbench-control workbench-control--primary"
+          onClick={reviewing ? () => view.version && onDownload(view.version) : onRestart}>
+          {reviewing ? '确认下载' : installing ? '正在更新…' : '重启并更新'}
+        </button>
       </div>
     </dialog>
   );
 }
 
-export function AppUpdatePanel({ store, onUpdate, onRestart, onDismiss }: RestartActions & {
+export function AppUpdatePanel({ store, onUpdate, onDownload, onRestart, onDismiss }: UpdateActions & {
   store: ReturnType<typeof createAppUpdateStore>;
   onUpdate: () => void;
 }) {
   const view = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  if (!view || view.stage === 'available') return null;
+  if (!view) return null;
   const { stage, version, percent, message } = view;
-  if (stage === 'ready' || stage === 'installing') {
-    return <RestartDialog view={view} onRestart={onRestart} onDismiss={onDismiss} />;
+  if (stage === 'available' || stage === 'ready' || stage === 'installing') {
+    return <UpdateDialog view={view} onDownload={onDownload} onRestart={onRestart} onDismiss={onDismiss} />;
   }
   const busy = stage !== 'error';
   const Icon = busy ? RefreshCw : ArrowDownToLine;
@@ -64,7 +90,7 @@ export function AppUpdatePanel({ store, onUpdate, onRestart, onDismiss }: Restar
       onPointerDown={event => event.stopPropagation()}>
       <div className="app-update-panel__row">
         <Icon size={15} aria-hidden className={busy ? 'animate-spin' : ''} />
-        <span role="status">{titles[stage]}{version && <span className="app-update-panel__version">v{version}</span>}</span>
+        <span role="status">{titles[stage]}{version && <span className="app-update-panel__version">{versionLabel(version)}</span>}</span>
         {percent !== undefined && <span className="app-update-panel__percent">{percent}%</span>}
         {!busy && <button type="button" className="app-update-panel__action" onClick={onUpdate}>重试</button>}
         <button className="app-update-panel__dismiss" type="button" onClick={onDismiss}

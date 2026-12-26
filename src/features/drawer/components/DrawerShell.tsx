@@ -79,6 +79,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   const storeCmfProject = useCallback((project: CmfProject | null) => { cmfProject.current = project; }, []);
   const [automationPreset, setAutomationPreset] = useState<AutomationEditorPreset>();
   const [sidebarOpen, setSidebarOpen] = useState(() => uiPreferences.getItem('drawer_workbench_sidebar_open'));
+  const [chatSidebarOpen, setChatSidebarOpen] = useState(true);
   const [chatHistoryTarget, setChatHistoryTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationRequested, setNewConversationRequested] = useState(false);
   const clearNewConversationRequest = useCallback(() => setNewConversationRequested(false), []);
@@ -139,10 +140,10 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   const receivedPluginDraft = useRef('');
   const pluginEntry = pluginCatalog.catalog?.entries.find(entry => entry.id === selectedPlugin);
   const [pluginSidebarOpen,setPluginSidebarOpen] = useState(!narrow);
-  const sidebarExpanded = !showSettings && page !== 'cmf' && (page === 'plugins' ? pluginSidebarOpen
-    : sidebarOpen !== null ? sidebarOpen === 'true' : !narrow && (page === 'drawer'
-      ? uiPreferences.getItem('drawer_workbench_library_sidebar') !== 'false'
-      : page === 'chat' && uiPreferences.getItem('drawer_workbench_history_open') === 'true'));
+  const sidebarExpanded = !showSettings && page !== 'cmf' && (page === 'chat' ? chatSidebarOpen
+    : page === 'plugins' ? pluginSidebarOpen
+    : sidebarOpen !== null ? sidebarOpen === 'true'
+    : !narrow && page === 'drawer' && uiPreferences.getItem('drawer_workbench_library_sidebar') !== 'false');
   const panel = showSettings ? null : sidebarExpanded ? page : hoverPanel;
   useEffect(() => {
     if (panel !== 'canvas' && isCanvasTrashOpen) setIsCanvasTrashOpen(false);
@@ -156,11 +157,10 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     onPluginsOpenChange(false);
   }, [searchingMaterials, activeTab, setActiveTab, onPluginsOpenChange]);
   const toggleSidebar = () => {
-    if (page === 'plugins') {
-      setPanel(null); setPluginSidebarOpen(!pluginSidebarOpen); return;
-    }
-    const next = String(!sidebarExpanded);
     setPanel(null);
+    if (page === 'chat') return setChatSidebarOpen(open => !open);
+    if (page === 'plugins') return setPluginSidebarOpen(open => !open);
+    const next = String(!sidebarExpanded);
     setSidebarOpen(next);
     uiPreferences.setItem('drawer_workbench_sidebar_open', next);
   };
@@ -598,7 +598,9 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   appearance={appearance}
   canvasItemsRef={canvasItemsRef}
   page={page}
-  cmfPage={cmfVisited && <CmfWorkbench selectedImage={cmfSelectedImage} onProjectChange={storeCmfProject} onOpenMcpSettings={() => openSettingsAt('harness-mcp')} />}
+  cmfPage={cmfVisited && <CmfWorkbench selectedImage={cmfSelectedImage} model={canvasAgent.settings.apiModel}
+    modelOptions={agentModels} modelOptionsLoading={agentModelsLoading} onRefreshModelOptions={refreshAgentModels}
+    onProjectChange={storeCmfProject} onOpenMcpSettings={() => openSettingsAt('harness-mcp')} />}
   onOpenPlugins={() => navigate('plugins')}
   enterpriseAction={enterpriseAction}
   onBrowserTarget={setBrowserTarget}

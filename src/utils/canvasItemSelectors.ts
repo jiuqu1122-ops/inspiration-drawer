@@ -67,6 +67,7 @@ export const getCanvasImageUpgradeFailureKey = (canvasItem: CanvasImageItem) => 
 export const getCanvasAiOutputDisplaySource = (output?: CanvasAiGeneratedOutput | null) => (
   (output?.path ? convertFileSrc(output.path) : '') ||
   output?.url ||
+  (output?.status === 'success' && output.sourceUrl) ||
   ''
 );
 
@@ -202,7 +203,7 @@ export const createCanvasAiOutputBufferItem = (
   const generatedAt = output.generatedAt || canvasItem.ai?.generatedAt || canvasItem.item.createdAt || Date.now();
   const rawUrl = (output.url || source).trim();
   const rawPath = (output.path || '').trim();
-  const remoteSource = /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+  const remoteSource = output.sourceUrl?.trim() || (/^https?:\/\//i.test(rawUrl) ? rawUrl : '');
   return {
     id: output.id || `${canvasItem.item.id}-output-${index + 1}`,
     type: output.assetType === 'audio' ? 'file' : mediaType,

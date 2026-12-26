@@ -171,6 +171,9 @@ fn rhino_failure(text: &str) -> Option<&'static str> {
 }
 
 fn classify(text: &str, tool: Option<&str>) -> &'static str {
+    if tool.is_none() && text.contains("未能取得原图的完整核验结果") {
+        return "IMAGE_ORIGINAL_VERIFICATION_INCOMPLETE";
+    }
     // Startup can fail before the first tool call exists.
     if tool.is_none() && text.contains("RHINO_") {
         if let Some(code) = rhino_failure(text) {
@@ -462,6 +465,19 @@ mod tests {
         assert_eq!(events[2]["code"], "MODEL_CONTEXT_NETWORK");
         assert_eq!(events[2]["turn"], 1);
         assert!(!json!(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn reports_incomplete_image_verification_without_exporting_message_or_asset_details() {
+        let db = database();
+        db.execute_batch(r#"INSERT INTO chat_messages VALUES
+            ('private-image','assistant','error',102,
+            '已通过原图核验 1 张，另有 1 张未通过核验。未能取得原图的完整核验结果。请核对原图，本次未自动重新生成。C:/private https://private.example/?token=private','room');"#).unwrap();
+        assert_eq!(
+            collect(&db, 101, "account-a").unwrap(),
+            vec![json!({"source":"chat","time":"1970-01-01T00:00:00.102Z","turn":1,
+                "code":"IMAGE_ORIGINAL_VERIFICATION_INCOMPLETE"})]
+        );
     }
 
     #[test]

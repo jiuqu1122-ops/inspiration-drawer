@@ -46,6 +46,26 @@ describe('normalized Chat stream events', () => {
 describe('Chat request recovery', () => {
   beforeEach(() => invoke.mockReset());
 
+  it('never submits an already cancelled request', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(requestChatCompletion({
+      requestId: 'cancelled', messages: [], tools: [], signal: controller.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('skips network recovery if the caller cancelled while waiting', async () => {
+    const controller = new AbortController();
+    invoke.mockRejectedValueOnce(new Error('connection reset'));
+    const pending = requestChatCompletion({
+      requestId: 'stop-recovery', messages: [], tools: [], signal: controller.signal,
+    });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
   it('retries a transient failure once with the exact same request id', async () => {
     invoke
       .mockRejectedValueOnce(new Error('后台任务查询超时，任务可能仍在服务器运行'))
@@ -163,6 +183,17 @@ describe('Chat request recovery', () => {
     'provider quota exceeded', '渠道余额不足', 'PROVIDER_QUOTA_EXCEEDED'])('does not mistake provider errors for wallet debt: %s', error => {
     expect(walletCreditNotice(error)).toBeUndefined();
   });
+
+  it.each(['UPSTREAM_PARTIAL_RESPONSE', 'UPSTREAM_PARTIAL_RESPONSE：网络超时', 'UPSTREAM_PARTIAL_RESPONSE: connection reset HTTP 503'])(
+    'ends a partial response without retrying or acknowledging an incomplete reply: %s', async error => {
+      expect(isRecoverableChatRequestError(error)).toBe(false);
+      invoke.mockRejectedValueOnce(new Error(error));
+      await expect(requestChatCompletion({ requestId: 'partial', messages: [], tools: [] }))
+        .rejects.toThrow('模型回复中断，未自动重试');
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(publicModelFailure(error)).toContain('本次模型请求未扣除积分');
+    },
+  );
 
   it('classifies network and server errors without treating validation failures as recoverable', () => {
     expect(isRecoverableChatRequestError('HTTP 500')).toBe(true);

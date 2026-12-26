@@ -1,4 +1,6 @@
+/* global crypto, document, getComputedStyle, innerHeight, location */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
@@ -36,7 +38,7 @@ async function renderWorkbench(t, screen) {
             window.check = () => update.checkAndInstallAppUpdate({ silent: true });
             const start = () => update.checkAndInstallAppUpdate();
             return <>
-              <AppUpdatePanel store={update.updateStore} onUpdate={start} onDismiss={update.dismissUpdate}
+              <AppUpdatePanel store={update.updateStore} onUpdate={start} onDownload={update.confirmUpdateDownload} onDismiss={update.dismissUpdate}
                 onRestart={() => update.restartToUpdate(async () => window.calls.push('save'))} />
               <div data-drawer-shell="true" style={{display:'flex', height:'100%', pointerEvents:'auto'}}>
                 <WorkbenchRail page="chat" panel={null} docked={false} onPanelChange={noop}
@@ -81,8 +83,9 @@ async function renderWorkbench(t, screen) {
     const asset = url.origin === origin && files[url.pathname];
     return asset ? route.fulfill({ contentType: asset[0], body: asset[1] }) : route.abort();
   });
-  await page.addInitScript(() => {
+  await page.addInitScript(notes => {
     const w = globalThis;
+    w.notes = notes;
     w.calls = [];
     w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
     w.__TAURI_INTERNALS__ = {
@@ -92,8 +95,9 @@ async function renderWorkbench(t, screen) {
         if (command === 'plugin:event|listen') { w.progress = args.handler; return 1; }
         if (command === 'plugin:event|unlisten') return;
         if (command === 'prepare_app_update') {
-          const release = { available: true, version: '11.1.14' };
+          const release = { available: true, version: '11.1.14', notes: w.notes };
           if (args.checkOnly) { w.calls.push('check'); return { ...release, prepared: false }; }
+          if (args.expectedVersion !== release.version) throw Error('Unexpected version');
           w.calls.push('download');
           w.emit = stage => w.progress({ payload: { stage, progressId: args.progressId, version: release.version, loaded: 51, total: 100 } });
           w.emit('downloading');
@@ -133,7 +137,7 @@ async function renderWorkbench(t, screen) {
         throw Error(command);
       },
     };
-  });
+  }, readFileSync(join(repo, 'docs/releases/11.1.14.md'), 'utf8'));
   const capture = async name => {
     if (process.env.TEST_LOG_DIR) await page.screenshot({ path: join(process.env.TEST_LOG_DIR, name + '.png') });
   };
@@ -141,19 +145,41 @@ async function renderWorkbench(t, screen) {
   return { page, errors, capture };
 }
 
-test('Edge keeps the update in the rail until download, then offers restart or later', edge, async t => {
+test('Edge keeps checks silent, requires confirmation after release notes, then offers restart or later', edge, async t => {
   const { page, errors, capture } = await renderWorkbench(t, 'update');
   const button = page.locator('[data-update-available]');
   const dialog = page.getByRole('dialog', { name: '更新已就绪' });
   await page.getByRole('button', { name: '检查更新' }).waitFor();
   assert.equal(await button.locator('circle').evaluate(el => getComputedStyle(el).fill), 'none');
   await page.evaluate(() => globalThis.check());
-  await page.getByRole('button', { name: '下载更新' }).waitFor();
+  await page.getByRole('button', { name: '查看更新内容' }).waitFor();
   assert.equal(await button.locator('circle').evaluate(el => getComputedStyle(el).fill), 'rgb(37, 99, 235)');
   assert.equal(await button.locator('path').first().evaluate(el => getComputedStyle(el).stroke), 'rgb(255, 255, 255)');
   assert.equal(await page.locator('dialog, .app-update-panel').count(), 0);
   assert.deepEqual(await page.evaluate(() => globalThis.calls), ['check']);
   await button.click();
+  const review = page.getByRole('dialog', { name: 'v11.1.14 更新内容' });
+  await review.waitFor();
+  assert.equal(await review.evaluate(el => el.matches(':modal')), true);
+  const notes = review.getByRole('region', { name: '更新内容' });
+  assert.equal(await notes.locator('strong').first().innerText(), '共用电脑请先确认登录账号。');
+  assert.equal(await notes.locator('h2').count(), 0);
+  assert.equal(await notes.evaluate(el => el.scrollHeight > el.clientHeight), true);
+  await capture('update-notes-light');
+  await page.keyboard.press('Escape');
+  await review.waitFor({ state: 'detached' });
+  assert.equal(await button.getAttribute('data-update-available'), 'true');
+  await page.evaluate(() => globalThis.document.querySelector('#root').classList.add('dark'));
+  await button.click();
+  await review.waitFor();
+  await capture('update-notes-dark');
+  await review.getByText('稍后再说').click();
+  await review.waitFor({ state: 'detached' });
+  await page.evaluate(() => globalThis.document.querySelector('#root').classList.remove('dark'));
+  await button.click();
+  await review.waitFor();
+  assert.deepEqual(await page.evaluate(() => globalThis.calls), ['check']);
+  await review.getByText('确认下载').press('Enter');
   const progress = page.getByRole('progressbar', { name: '正在下载更新' });
   assert.equal(await progress.getAttribute('aria-valuenow'), '51');
   await capture('update-download');
@@ -182,6 +208,37 @@ test('Edge keeps the update in the rail until download, then offers restart or l
   await dialog.getByText('重启并更新').click();
   await page.waitForFunction(() => globalThis.calls.includes('relaunch'));
   assert.deepEqual(await page.evaluate(() => globalThis.calls), ['check', 'download', 'save', 'install 11.1.14', 'relaunch']);
+  assert.deepEqual(errors, []);
+});
+
+test('Edge manual checks display a safe, scrollable release preview and handle missing notes', edge, async t => {
+  const { page, errors, capture } = await renderWorkbench(t, 'update');
+  await page.setViewportSize({ width: 340, height: 390 });
+  const button = page.locator('[data-update-available]');
+  const notes = page.getByRole('region', { name: '更新内容' });
+  await page.evaluate(() => { globalThis.notes = null; });
+  await button.click();
+  await notes.getByText('此版本暂未提供更新说明。').waitFor();
+  await capture('update-notes-fallback');
+  await page.keyboard.press('Escape');
+  await notes.waitFor({ state: 'detached' });
+  await page.evaluate(() => {
+    globalThis.notes = [
+      '[说明](https://example.test) ![图片](https://example.test/p.png)',
+      '<img src="https://example.test/unsafe.png" onerror="throw Error(1)">',
+      '- 更新内容\n'.repeat(18),
+    ].join('\n\n');
+    return globalThis.check();
+  });
+  await button.click();
+  await notes.getByText('说明').waitFor();
+  assert.equal(await notes.locator('img, a').count(), 0);
+  assert.equal(await notes.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight), true);
+  await notes.focus();
+  await page.keyboard.press('End');
+  await page.waitForFunction(() => document.activeElement.scrollTop > 0);
+  assert.equal(await page.getByRole('button', { name: '确认下载' }).evaluate(el => el.getBoundingClientRect().bottom < innerHeight), true);
+  assert.deepEqual(await page.evaluate(() => globalThis.calls), ['check', 'check']);
   assert.deepEqual(errors, []);
 });
 

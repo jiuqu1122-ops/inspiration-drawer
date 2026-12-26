@@ -18,16 +18,27 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe('local test installer update policy', () => {
-  it('checks in the background, stages on click, and only installs after a separate restart click', async () => {
+  it('checks silently, requires visible release notes and confirmation, then asks separately to restart', async () => {
     vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
     const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
-    const release = { version: '12.0.0', available: true };
+    const release = { version: '12.0.0', available: true, notes: '- 新版更新说明' };
     harness.invoke.mockResolvedValueOnce({ ...release, prepared: false });
     await update.checkAndInstallAppUpdate({ silent: true });
     expect(harness.invoke).toHaveBeenCalledWith('prepare_app_update', expect.objectContaining({ checkOnly: true }));
-    expect(update.updateStore.getCurrent()).toEqual({ stage: 'available', version: release.version });
+    expect(update.updateStore.getCurrent()).toEqual({ stage: 'available', version: release.version, notes: release.notes });
     expect(update.updateStore.getSnapshot()).toBeNull();
-    expect(update.updateStore.getAction()).toBe('下载更新');
+    expect(update.updateStore.getAction()).toBe('查看更新内容');
+    await update.confirmUpdateDownload(release.version);
+    await update.checkAndInstallAppUpdate();
+    expect(update.updateStore.getSnapshot()?.notes).toBe(release.notes);
+    await update.checkAndInstallAppUpdate({ silent: true });
+    expect(update.updateStore.getSnapshot()?.notes).toBe(release.notes);
+    update.dismissUpdate();
+    await update.confirmUpdateDownload(release.version);
+    expect(update.updateStore.getSnapshot()).toBeNull();
+    await update.checkAndInstallAppUpdate();
+    await update.confirmUpdateDownload('12.0.1');
+    expect(harness.invoke).toHaveBeenCalledOnce();
     expect(harness.listen).not.toHaveBeenCalled();
     const unlisten = vi.fn();
     harness.listen.mockResolvedValueOnce(unlisten);
@@ -44,9 +55,11 @@ describe('local test installer update policy', () => {
       expect(update.updateStore.getCurrent()?.stage).toBe('verifying');
       return { ...release, prepared: true };
     });
-    await update.checkAndInstallAppUpdate();
+    await Promise.all([update.confirmUpdateDownload(release.version), update.confirmUpdateDownload(release.version)]);
     expect(unlisten).toHaveBeenCalledOnce();
-    expect(harness.invoke).toHaveBeenLastCalledWith('prepare_app_update', expect.objectContaining({ checkOnly: false }));
+    expect(harness.invoke).toHaveBeenLastCalledWith('prepare_app_update', expect.objectContaining({
+      checkOnly: false, expectedVersion: release.version,
+    }));
     expect(update.updateStore.getSnapshot()?.stage).toBe('ready');
     update.dismissUpdate();
     await update.checkAndInstallAppUpdate({ silent: true });
@@ -64,16 +77,56 @@ describe('local test installer update policy', () => {
     expect(harness.invoke).toHaveBeenLastCalledWith('install_prepared_app_update', { version: release.version });
   });
 
+  it('only checks on a first manual click and asks again if the manifest version changed', async () => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
+    const release = { available: true, version: '12.0.0', prepared: false };
+    const newer = { ...release, version: '12.0.1', notes: '第二版说明' };
+    harness.invoke.mockResolvedValueOnce(release).mockResolvedValueOnce(newer).mockResolvedValueOnce({ ...newer, prepared: true });
+    await update.checkAndInstallAppUpdate();
+    expect(harness.invoke).toHaveBeenCalledWith('prepare_app_update', expect.objectContaining({ checkOnly: true }));
+    expect(harness.listen).not.toHaveBeenCalled();
+    expect(update.updateStore.getSnapshot()?.stage).toBe('available');
+    await update.confirmUpdateDownload(release.version);
+    expect(update.updateStore.getSnapshot()).toMatchObject({
+      stage: 'available', version: newer.version, notes: newer.notes, message: expect.stringContaining('版本已变更'),
+    });
+    await update.confirmUpdateDownload(release.version);
+    expect(harness.invoke).toHaveBeenCalledTimes(2);
+    await update.confirmUpdateDownload(newer.version);
+    expect(harness.invoke).toHaveBeenLastCalledWith('prepare_app_update', expect.objectContaining({
+      checkOnly: false, expectedVersion: newer.version,
+    }));
+    expect(update.updateStore.getSnapshot()?.stage).toBe('ready');
+  });
+
+  it('does not pop up release notes after dismissing a manual check', async () => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
+    harness.invoke.mockResolvedValueOnce({ available: true, version: '12.0.0', prepared: false });
+    const check = update.checkAndInstallAppUpdate();
+    update.dismissUpdate();
+    await check;
+    expect(update.updateStore.getSnapshot()).toBeNull();
+    expect(update.updateStore.getAction()).toBe('查看更新内容');
+    expect(harness.listen).not.toHaveBeenCalled();
+  });
+
   it('never installs a failed download or lets a failed restart claim success', async () => {
     vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
     const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
-    harness.invoke.mockRejectedValueOnce(Error('SHA256 mismatch'));
+    const release = { available: true, version: '12.0.1', prepared: false };
+    harness.invoke.mockResolvedValueOnce(release).mockRejectedValueOnce(Error('SHA256 mismatch'));
     await update.checkAndInstallAppUpdate();
+    await update.confirmUpdateDownload(release.version);
     await update.restartToUpdate(vi.fn());
     expect(update.updateStore.getCurrent()?.message).toContain('校验失败');
-    expect(harness.invoke).toHaveBeenCalledTimes(1);
-    harness.invoke.mockResolvedValueOnce({ available: true, version: '12.0.1', prepared: true });
+    expect(harness.invoke).toHaveBeenCalledTimes(2);
+    harness.invoke.mockResolvedValueOnce(release).mockResolvedValueOnce({ ...release, prepared: true });
     await update.checkAndInstallAppUpdate();
+    expect(harness.invoke).toHaveBeenLastCalledWith('prepare_app_update', expect.objectContaining({ checkOnly: true }));
+    expect(update.updateStore.getSnapshot()?.stage).toBe('available');
+    await update.confirmUpdateDownload(release.version);
     harness.invoke.mockRejectedValueOnce(Error('missing package'));
     await update.restartToUpdate(async () => {});
     expect(update.updateStore.getSnapshot()?.stage).toBe('error');

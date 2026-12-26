@@ -22,6 +22,8 @@ mod license;
 mod snip_desktop;
 mod native_drag;
 mod native_drop;
+mod generated_image_download;
+use generated_image_download::DeliveryFailure;
 mod public_page_source;
 mod chat_reference_images;
 mod repositories;
@@ -217,6 +219,7 @@ struct AppUpdateResult {
     available: bool,
     version: String,
     prepared: bool,
+    notes: Option<String>,
 }
 
 // The process owns the signed update and its expected digest. The renderer
@@ -1889,7 +1892,7 @@ mod ai_image_result_url_tests {
     fn image_download_options() -> DownloadOptions {
         DownloadOptions {
             expected_content: DownloadContentExpectation::Image,
-            atomic_write: true,
+            write: super::DownloadWrite::Atomic,
         }
     }
 
@@ -2006,6 +2009,131 @@ mod ai_image_result_url_tests {
     }
 
     #[test]
+    fn generated_image_probe_recognizes_local_bytes_and_ignores_broken_sources() {
+        use super::generated_image_file_mime_impl as probe;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("原图 #1.webp");
+        let native = path.to_str().unwrap();
+        assert_eq!(probe(native).unwrap(), None);
+        assert_eq!(probe(dir.path().to_str().unwrap()).unwrap(), None);
+        assert_eq!(probe("https://example.org/image.png").unwrap(), None);
+        let png = include_bytes!("../icons/32x32.png");
+        fs::write(&path, png).unwrap();
+        assert_eq!(probe(native).unwrap().as_deref(), Some("image/png"));
+        let encoded: String = url::form_urlencoded::byte_serialize(native.as_bytes()).collect();
+        let asset = format!("http://asset.localhost/{}", encoded.replace('+', "%20"));
+        assert_eq!(probe(&asset).unwrap().as_deref(), Some("image/png"));
+        fs::write(&path, &png[..png.len() - 8]).unwrap();
+        assert_eq!(probe(native).unwrap(), None);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(probe(&asset).unwrap(), None);
+    }
+
+    #[test]
+    fn generated_image_uses_direct_bytes_after_signed_redirect_fails() {
+        let png = include_bytes!("../icons/32x32.png");
+        let (base, server) = spawn_https_server(|address| vec![
+            test_response("302 Found", None, Some(format!(
+                "https://localhost:{}/object.png?sign=temporary", address.port()
+            )), b""),
+            test_response("403 Forbidden", Some("application/xml"), None, b"expired"),
+            test_response("200 OK", Some("application/octet-stream"), None, png),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("saved.png");
+        let mime = super::download_generated_image_with_fallback(
+            &test_media_client(), &format!("{base}/result.png"), &format!("{base}/result.png?delivery=direct"),
+            &out, image_download_options(), None,
+        ).unwrap();
+        assert_eq!(mime.as_deref(), Some("image/png"));
+        assert_eq!(fs::read(&out).unwrap(), png);
+        assert!(!out.with_extension("download.tmp").exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn generated_image_does_not_replace_an_original_with_failed_or_truncated_data() {
+        let png = include_bytes!("../icons/32x32.png");
+        let (base, server) = spawn_https_server(|_| vec![
+            test_response("200 OK", Some("image/png"), None, &png[..png.len() - 8]),
+            test_response("200 OK", Some("image/png"), None, b"<html>expired</html>"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("existing.png");
+        let neighbor = out.with_extension("download.tmp");
+        fs::write(&neighbor, b"unrelated file").unwrap();
+        fs::write(&out, png).unwrap();
+        super::download_generated_image_with_fallback(
+            &test_media_client(), &format!("{base}/result.png"), &format!("{base}/result.png?delivery=direct"),
+            &out, image_download_options(), None,
+        ).unwrap_err();
+        assert_eq!(fs::read(&out).unwrap(), png);
+        assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated file");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn generated_image_cache_keeps_deep_custom_directory_for_temp_and_verified_original() {
+        let png = include_bytes!("../icons/32x32.png");
+        let (base, server) = spawn_https_server(|_| vec![
+            test_response("200 OK", Some("image/png"), None, &png[..png.len() - 8]),
+            test_response("200 OK", Some("application/octet-stream"), None, png),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("产品设计 🏞️ 原图缓存");
+        let prefix = super::display_local_path(&parent).encode_utf16().count();
+        let dir = parent.join("层".repeat(244 - prefix - 7)).join("media");
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let requested = "canvas_ai_default_0a9d28e8-e497-41df-baf9-e77f80a80fdf_z6et1-my3p1q07-360b21d6-bde8-4c40-a3d0-cc53f954b046.jpg";
+        let units = |path: &std::path::Path| super::display_local_path(path).encode_utf16().count();
+        let legacy = dir.join(format!("1797412970092528200_{requested}"));
+        assert!(units(&legacy) > 259);
+        let cache = super::generated_image_download::CacheFile::new(&dir).unwrap();
+        let tmp = cache.path().to_owned();
+        let mime = super::download_generated_image_with_fallback(
+            &test_media_client(),
+            &format!("{base}/original.jpg"),
+            &format!("{base}/original.jpg?delivery=direct"),
+            &tmp,
+            DownloadOptions {
+                expected_content: DownloadContentExpectation::ImageOrVideo,
+                write: super::DownloadWrite::ReservedCacheFile,
+            },
+            None,
+        ).unwrap();
+        server.join().unwrap();
+        let ext = mime.as_deref().and_then(super::media_ext_from_mime).unwrap();
+        let saved = cache.publish(requested, ext).unwrap();
+        assert_eq!(saved.parent(), Some(dir.as_path()));
+        assert_eq!(saved.extension().unwrap(), "png");
+        assert!(!tmp.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let visible = super::display_local_path(&saved);
+        assert_eq!(fs::read(&visible).unwrap(), png);
+        assert_eq!(screenshots::image::image_dimensions(&visible).unwrap(), (32, 32));
+        #[cfg(windows)]
+        assert!(units(&tmp) <= 259 && units(&saved) <= 259);
+        println!("PNG round trip 32x32: directory {}, legacy {}, temp {}, saved {} UTF-16 units",
+            units(&dir), units(&legacy), units(&tmp), units(&saved));
+    }
+
+    #[test]
+    fn save_as_local_original_is_not_copied_over_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("原图.png");
+        let png = include_bytes!("../icons/32x32.png");
+        fs::write(&source, png).unwrap();
+        super::copy_local_source_as(&source, &source).unwrap();
+        super::copy_local_source_as(&source, &source.canonicalize().unwrap()).unwrap();
+        let copy = dir.path().join("副本.png");
+        super::copy_local_source_as(&source, &copy).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), png);
+        assert_eq!(fs::read(copy).unwrap(), png);
+    }
+
+    #[test]
     fn downloads_a_direct_200_image_to_an_atomic_local_file() {
         let (base_url, server) = spawn_https_server(|_| {
             vec![test_response(
@@ -2021,6 +2149,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/result.png"),
             &output,
             image_download_options(),
+            None,
         )
         .expect("direct image download");
 
@@ -2080,6 +2209,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/stable.png"),
             &output,
             image_download_options(),
+            None,
         )
         .expect("redirected image download");
 
@@ -2116,6 +2246,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/stable.png"),
             &output,
             image_download_options(),
+            None,
         )
         .expect("image download after foreign probes");
         assert_eq!(fs::read(&output).unwrap(), b"\x89PNG\r\n\x1a\n");
@@ -2166,6 +2297,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/stable.png"),
             &output,
             image_download_options(),
+            None,
         )
         .expect("multi-hop image download");
 
@@ -2201,6 +2333,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/stable.png"),
             &output,
             image_download_options(),
+            None,
         );
 
         assert!(result.is_err());
@@ -2225,6 +2358,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/stable.png"),
             &output,
             image_download_options(),
+            None,
         );
 
         assert!(result.is_err());
@@ -2259,6 +2393,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/signed.png"),
             &output,
             image_download_options(),
+            None,
         );
 
         assert!(result.is_err());
@@ -2282,6 +2417,7 @@ mod ai_image_result_url_tests {
             &format!("{base_url}/signed.png"),
             &output,
             image_download_options(),
+            None,
         );
 
         assert!(result.is_err());
@@ -2319,10 +2455,18 @@ enum DownloadContentExpectation {
     ImageOrVideo,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadWrite {
+    Atomic,
+    AllowCopy,
+    // The cache owns this short, unpublished file until MIME validation finishes.
+    ReservedCacheFile,
+}
+
 #[derive(Clone, Copy)]
 struct DownloadOptions {
     expected_content: DownloadContentExpectation,
-    atomic_write: bool,
+    write: DownloadWrite,
 }
 
 fn validate_download_content_type(
@@ -2382,19 +2526,17 @@ fn download_url_to_file_with_timeout(
         has_configured_proxy && should_prefer_direct_generated_image_download(url);
     if allow_direct_first {
         let direct_result = build_direct_media_download_http_client(timeout_secs)
-            .and_then(|client| download_url_to_file_with_client(&client, url, out_path, options));
+            .and_then(|client| download_url_to_file_with_client(&client, url, out_path, options, Some(app_handle)));
         match direct_result {
             Ok(content_type) => return Ok(content_type),
             Err(direct_err) => {
-                let _ = fs::remove_file(out_path);
-                let _ = fs::remove_file(out_path.with_extension("download.tmp"));
                 return build_media_download_http_client(
                     Some(app_handle),
                     explicit_proxy,
                     timeout_secs,
                 )
                 .and_then(|client| {
-                    download_url_to_file_with_client(&client, url, out_path, options)
+                    download_url_to_file_with_client(&client, url, out_path, options, Some(app_handle))
                 })
                 .map_err(|proxy_err| {
                     format!(
@@ -2408,7 +2550,7 @@ fn download_url_to_file_with_timeout(
 
     let first_result =
         build_media_download_http_client(Some(app_handle), explicit_proxy, timeout_secs)
-            .and_then(|client| download_url_to_file_with_client(&client, url, out_path, options));
+            .and_then(|client| download_url_to_file_with_client(&client, url, out_path, options, Some(app_handle)));
     match first_result {
         Ok(content_type) => Ok(content_type),
         Err(first_err) => {
@@ -2420,10 +2562,8 @@ fn download_url_to_file_with_timeout(
                 return Err(first_err);
             }
 
-            let _ = fs::remove_file(out_path);
-            let _ = fs::remove_file(out_path.with_extension("download.tmp"));
             let direct_client = build_direct_media_download_http_client(timeout_secs)?;
-            download_url_to_file_with_client(&direct_client, url, out_path, options).map_err(
+            download_url_to_file_with_client(&direct_client, url, out_path, options, Some(app_handle)).map_err(
                 |second_err| format!("{}；无代理直连重试也失败：{}", first_err, second_err),
             )
         }
@@ -2450,7 +2590,47 @@ fn download_url_to_file_with_client(
     url: &str,
     out_path: &PathBuf,
     options: DownloadOptions,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<Option<String>, String> {
+    if matches!(options.expected_content, DownloadContentExpectation::Image | DownloadContentExpectation::ImageOrVideo) {
+        if let Some((primary, secondary)) = generated_image_download::delivery_urls(url) {
+            return download_generated_image_with_fallback(client, &primary, &secondary, out_path, options, app);
+        }
+    }
+    download_media_once(client, url, out_path, options, false).map_err(|err| err.message)
+}
+
+fn download_generated_image_with_fallback(
+    client: &Client,
+    primary: &str,
+    secondary: &str,
+    out_path: &Path,
+    options: DownloadOptions,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Option<String>, String> {
+    // The stable URL can redirect to an unreachable object-storage host.
+    // Retry only the existing file through the API's alternate delivery mode.
+    let attempt = |url: &str, fallback| {
+        let started = Instant::now();
+        download_media_once(client, url, out_path, options, true)
+            .inspect_err(|err| err.record(app, started, fallback))
+    };
+    attempt(primary, false).or_else(|first| {
+        if first.local() {
+            return Err(first.message);
+        }
+        attempt(secondary, true)
+            .map_err(|last| format!("原图下载失败：{}；备用下载失败：{}", first.message, last.message))
+    })
+}
+
+fn download_media_once(
+    client: &Client,
+    url: &str,
+    out_path: &Path,
+    options: DownloadOptions,
+    generated_image: bool,
+) -> Result<Option<String>, DeliveryFailure> {
     let mut response = client
         .get(url)
         .header(
@@ -2458,45 +2638,69 @@ fn download_url_to_file_with_client(
             "image/avif,image/webp,image/apng,image/svg+xml,image/*,video/*,*/*;q=0.8",
         )
         .send()
-        .map_err(|e| format!("下载请求失败：{}", e))?;
+        .map_err(DeliveryFailure::transfer)?;
 
     if !response.status().is_success() {
-        return Err(format!("下载失败，HTTP 状态码：{}", response.status()));
+        return Err(DeliveryFailure::http(response.status().as_u16()));
     }
-    let content_type = response
+    let mut content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string());
-    validate_download_content_type(content_type.as_deref(), options.expected_content)?;
-
-    let tmp_path = out_path.with_extension("download.tmp");
-    let _ = fs::remove_file(&tmp_path);
-    let write_result = (|| -> Result<(), String> {
-        let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
-        response
-            .copy_to(&mut file)
-            .map_err(|e| format!("写入下载文件失败：{}", e))?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    // Some storage objects have a generic MIME. For generated images, validate
+    // actual bytes before publishing instead of trusting the extension.
+    let mime = content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+    if generated_image {
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(DeliveryFailure::http(response.status().as_u16()));
+        }
+        if !mime.is_empty() && !mime.eq_ignore_ascii_case("application/octet-stream")
+            && !mime.eq_ignore_ascii_case("binary/octet-stream") {
+            validate_download_content_type(content_type.as_deref(), DownloadContentExpectation::Image)
+                .map_err(DeliveryFailure::invalid)?;
+        }
+    } else {
+        validate_download_content_type(content_type.as_deref(), options.expected_content)
+            .map_err(DeliveryFailure::invalid)?;
     }
 
-    let commit_result = if options.atomic_write {
-        rename_download(&tmp_path, out_path)
+    let reserved = options.write == DownloadWrite::ReservedCacheFile;
+    // Never derive a temporary filename from the destination: it can be too
+    // long or can already belong to a user or another simultaneous download.
+    let mut staging = None;
+    let mut file = if reserved {
+        fs::OpenOptions::new().truncate(true).write(true).open(out_path)
+            .map_err(DeliveryFailure::io)?
     } else {
-        rename_download(&tmp_path, out_path).or_else(|_| {
-            fs::copy(&tmp_path, out_path).map(|_| ())?;
-            fs::remove_file(&tmp_path)
-        })
+        let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let (file, path) = tempfile::Builder::new()
+            .prefix("").suffix(".tmp").rand_bytes(6)
+            .tempfile_in(parent).map_err(DeliveryFailure::io)?.into_parts();
+        staging = Some(path);
+        file
     };
-    if let Err(error) = commit_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error.to_string());
+    let tmp_path: &Path = staging.as_deref().unwrap_or(out_path);
+    {
+        response
+            .copy_to(&mut file)
+            .map_err(DeliveryFailure::transfer)?;
+        file.flush().map_err(DeliveryFailure::io)?;
+        file.sync_all().map_err(DeliveryFailure::io)?;
+        drop(file);
+        if generated_image {
+            content_type = Some(generated_image_download::saved_image_mime(tmp_path)?);
+        }
+    }
+    if !reserved {
+        // The TempPath guard cleans up a failed attempt or a successful copy.
+        rename_download(tmp_path, out_path).or_else(|error| {
+            if options.write == DownloadWrite::Atomic {
+                Err(error)
+            } else {
+                fs::copy(tmp_path, out_path).map(|_| ())
+            }
+        }).map_err(DeliveryFailure::io)?;
     }
     Ok(content_type)
 }
@@ -2896,11 +3100,28 @@ fn app_update_manifest_endpoints_from_config(config: &tauri::Config) -> Result<V
 
 #[cfg(test)]
 mod app_update_config_tests {
-    use super::app_update_manifest_endpoints_from_config;
+    use super::{app_update_manifest_endpoints_from_config, preview_app_update};
     use serde_json::json;
 
     fn config() -> tauri::Config {
         serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    }
+
+    #[test]
+    fn only_the_explicitly_confirmed_release_may_download() {
+        let manifest = json!({"notes": "  改进标注\n- 导出图纸  "});
+        for (check_only, expected) in [
+            (true, None), (true, Some("2.0.0")), (false, None), (false, Some("1.9.0")),
+        ] {
+            let result = preview_app_update(&manifest, "2.0.0", check_only, expected).unwrap();
+            assert!(result.available && !result.prepared);
+            assert_eq!(result.version, "2.0.0");
+            assert_eq!(result.notes.as_deref(), Some("改进标注\n- 导出图纸"));
+        }
+        assert!(preview_app_update(&manifest, "2.0.0", false, Some("2.0.0")).is_none());
+        for manifest in [json!({}), json!({"notes": "  "}), json!({"notes": []})] {
+            assert!(preview_app_update(&manifest, "2.0.0", true, None).unwrap().notes.is_none());
+        }
     }
 
     #[test]
@@ -2932,6 +3153,26 @@ mod app_update_config_tests {
         effective.plugins.0.insert("updater".into(), json!({"endpoints":[false,"not a URL"]}));
         assert!(app_update_manifest_endpoints_from_config(&effective).is_err());
     }
+}
+
+// A release can change between displaying its notes and the user's confirmation.
+// Return a fresh preview before touching the cache or starting any transfer.
+fn preview_app_update(
+    manifest: &serde_json::Value,
+    version: &str,
+    check_only: bool,
+    expected_version: Option<&str>,
+) -> Option<AppUpdateResult> {
+    if !check_only && expected_version == Some(version) {
+        return None;
+    }
+    Some(AppUpdateResult {
+        available: true,
+        version: version.to_owned(),
+        prepared: false,
+        notes: manifest.get("notes").and_then(serde_json::Value::as_str)
+            .map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned),
+    })
 }
 
 fn extract_app_update_version(raw_json: &serde_json::Value) -> Option<String> {
@@ -3846,6 +4087,7 @@ async fn download_app_update_from_source(
 async fn prepare_app_update(
     window: WebviewWindow,
     check_only: bool,
+    expected_version: Option<String>,
     app_handle: tauri::AppHandle,
     progress_id: String,
     check_timeout_ms: Option<u64>,
@@ -3862,6 +4104,7 @@ async fn prepare_app_update(
             available: true,
             version: ready.version.clone(),
             prepared: true,
+            notes: ready.update.body.clone(),
         });
     }
     let progress_id = if progress_id.trim().is_empty() {
@@ -3999,12 +4242,12 @@ async fn prepare_app_update(
             None,
             None,
         );
-        return Ok(AppUpdateResult { available: false, version, prepared: false });
+        return Ok(AppUpdateResult { available: false, version, prepared: false, notes: None });
     }
     // Periodic checks are informational only. Never download or exit a running
     // application until the user requests each step.
-    if check_only {
-        return Ok(AppUpdateResult { available: true, version, prepared: false });
+    if let Some(preview) = preview_app_update(&raw_json, &version, check_only, expected_version.as_deref()) {
+        return Ok(preview);
     }
 
     let expected_sha256 = extract_app_update_sha256(&raw_json).ok_or_else(|| {
@@ -4235,7 +4478,7 @@ async fn prepare_app_update(
                     sha256: actual_sha256,
                     size,
                 });
-                return Ok(AppUpdateResult { available: true, version, prepared: true });
+                return Ok(AppUpdateResult { available: true, version, prepared: true, notes: None });
             }
             Err(err) => {
                 let message = format!("更新源 {} 失败: {err}", source.name);
@@ -7936,6 +8179,41 @@ fn decode_data_image(input: &str) -> Result<(Vec<u8>, String), String> {
     Ok((bytes, mime))
 }
 
+// Inspect an existing original without downloading, decoding full-resolution
+// pixels, or relying on a possibly incorrect filename supplied by an old cache.
+fn generated_image_file_mime_impl(path: &str) -> Result<Option<String>, String> {
+    let input = path.trim();
+    let local = if input.starts_with("asset://") || input.starts_with("file://")
+        || input.starts_with("http://asset.localhost/") || input.starts_with("https://asset.localhost/")
+    {
+        let Some(path) = local_path_from_url_like(input) else { return Ok(None) };
+        path
+    } else {
+        PathBuf::from(input)
+    };
+    if !local.is_absolute() {
+        return Ok(None);
+    }
+    match fs::metadata(&local) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    match generated_image_download::saved_image_mime(&local) {
+        Ok(mime) => Ok(Some(mime)),
+        Err(error) if error.local() => Err(error.message),
+        Err(_) => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn generated_image_file_mime(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || generated_image_file_mime_impl(&path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 fn path_kind(path: String) -> Result<String, String> {
     let normalized = local_path_from_url_like(&path).unwrap_or_else(|| PathBuf::from(path));
@@ -8495,7 +8773,7 @@ fn local_file_extension(path: &Path) -> String {
 fn find_identical_file_in_dir(
     source: &Path,
     target_dir: &Path,
-    excluded_path: Option<&Path>,
+    generated_image: bool,
 ) -> Result<Option<PathBuf>, String> {
     let source_metadata = fs::metadata(source).map_err(|e| e.to_string())?;
     let source_len = source_metadata.len();
@@ -8503,8 +8781,6 @@ fn find_identical_file_in_dir(
     let source_canon = source
         .canonicalize()
         .unwrap_or_else(|_| source.to_path_buf());
-    let excluded_canon =
-        excluded_path.map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let mut source_hash: Option<String> = None;
 
     let entries = fs::read_dir(target_dir).map_err(|e| e.to_string())?;
@@ -8517,9 +8793,7 @@ fn find_identical_file_in_dir(
             .canonicalize()
             .unwrap_or_else(|_| candidate.clone());
         if candidate_canon == source_canon
-            || excluded_canon
-                .as_ref()
-                .is_some_and(|excluded| excluded == &candidate_canon)
+            || (generated_image && !generated_image_download::usable_cache_path(&candidate_canon))
         {
             continue;
         }
@@ -8548,6 +8822,7 @@ fn find_identical_bytes_in_dir(
     bytes: &[u8],
     extension: &str,
     target_dir: &Path,
+    generated_image: bool,
 ) -> Result<Option<PathBuf>, String> {
     let normalized_ext = extension
         .trim()
@@ -8571,7 +8846,10 @@ fn find_identical_bytes_in_dir(
             .map(|candidate_hash| candidate_hash == source_hash)
             .unwrap_or(false)
         {
-            return Ok(Some(candidate.canonicalize().unwrap_or(candidate)));
+            let existing = candidate.canonicalize().unwrap_or(candidate);
+            if !generated_image || generated_image_download::usable_cache_path(&existing) {
+                return Ok(Some(existing));
+            }
         }
     }
 
@@ -8621,7 +8899,7 @@ fn cache_local_file_to_dir_impl(
     let _cache_guard = local_media_cache_write_lock()
         .lock()
         .map_err(|_| "local media cache lock poisoned".to_string())?;
-    if let Some(existing) = find_identical_file_in_dir(&source_canon, &target_dir, None)? {
+    if let Some(existing) = find_identical_file_in_dir(&source_canon, &target_dir, false)? {
         return Ok(display_local_path(&existing));
     }
 
@@ -8746,6 +9024,19 @@ fn display_local_path(path: &std::path::Path) -> String {
     }
 }
 
+fn copy_local_source_as(source: &Path, dest: &Path) -> std::io::Result<()> {
+    if source == dest {
+        return Ok(());
+    }
+    if let Ok(existing) = dest.canonicalize() {
+        let original = source.canonicalize()?;
+        if original == existing {
+            return Ok(());
+        }
+    }
+    fs::copy(source, dest).map(|_| ())
+}
+
 fn save_item_source_as_impl(
     app_handle: tauri::AppHandle,
     source: String,
@@ -8787,12 +9078,12 @@ fn save_item_source_as_impl(
 
     let local = local_path_from_url_like(input).unwrap_or_else(|| PathBuf::from(input));
     if local.exists() && local.is_file() {
-        fs::copy(local, dest_path)
-            .map(|_| ())
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        return copy_local_source_as(&local, &dest_path).map_err(|e| e.to_string());
     }
 
+    if input.starts_with("http://asset.localhost/") || input.starts_with("https://asset.localhost/") {
+        return Err("original_image_missing".to_owned());
+    }
     if input.starts_with("http://") || input.starts_with("https://") {
         let expected_content = match kind.as_str() {
             "image" => DownloadContentExpectation::Image,
@@ -8806,7 +9097,7 @@ fn save_item_source_as_impl(
             None,
             DownloadOptions {
                 expected_content,
-                atomic_write: false,
+                write: DownloadWrite::AllowCopy,
             },
         )?;
         return Ok(());
@@ -8913,7 +9204,7 @@ fn save_data_url_in(uploads_dir: &Path, file_name: &str, data_url: &str) -> Resu
     let _cache_guard = local_media_cache_write_lock()
         .lock()
         .map_err(|_| "local media cache lock poisoned".to_string())?;
-    if let Some(existing) = find_identical_bytes_in_dir(&bytes, &extension, &uploads_dir)? {
+    if let Some(existing) = find_identical_bytes_in_dir(&bytes, &extension, &uploads_dir, false)? {
         return Ok(display_local_path(&existing));
     }
     let stamp = std::time::SystemTime::now()
@@ -10245,7 +10536,9 @@ fn image_ext_from_name_or_url(value: &str) -> Option<String> {
 
 fn media_ext_from_mime(mime: &str) -> Option<&'static str> {
     let lower = mime.to_ascii_lowercase();
-    if lower.contains("jpeg") || lower.contains("jpg") {
+    if lower.contains("avif") {
+        Some("avif")
+    } else if lower.contains("jpeg") || lower.contains("jpg") {
         Some("jpg")
     } else if lower.contains("gif") {
         Some("gif")
@@ -11459,10 +11752,7 @@ async fn cache_web_image(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let timeout = timeout_secs.unwrap_or(GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS).clamp(1, 5 * 60);
-        let output = if generated_result == Some(true) {
-            result_storage::custom(&app_handle)?.map(|dir| dir.join("media"))
-        } else { None };
-        cache_web_image_impl(app_handle, url, name, dir, proxy, timeout, output)
+        cache_web_image_impl(app_handle, url, name, dir, proxy, timeout, generated_result == Some(true))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -11479,7 +11769,7 @@ async fn cache_web_image_to_dir(
     // 专门给“设置里的网页图片缓存路径”使用，参数名保持简单的 dir。
     // 避开 cache_dir / cacheDir 在 Tauri 参数映射里的歧义。
     tauri::async_runtime::spawn_blocking(move || {
-        cache_web_image_impl(app_handle, url, name, Some(dir), proxy, GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS, None)
+        cache_web_image_impl(app_handle, url, name, Some(dir), proxy, GENERATED_MEDIA_CACHE_DOWNLOAD_TIMEOUT_SECS, false)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -11572,19 +11862,28 @@ fn cache_web_image_impl(
     cache_dir: Option<String>,
     proxy: Option<String>,
     timeout_secs: u64,
-    output: Option<PathBuf>,
+    generated_result: bool,
 ) -> Result<String, String> {
     let input = url.trim();
     if input.is_empty() {
         return Err("empty web image url".to_string());
     }
-    let nested_input = extract_nested_image_url(input);
+    // A result URL is already a file identity. Its query may be signed and
+    // must not be treated as a wrapper containing a different image URL.
+    let nested_input = if is_wallet_ai_image_result_source(input) {
+        None
+    } else {
+        extract_nested_image_url(input)
+    };
     let input = nested_input.as_deref().unwrap_or(input);
     let resolved_input = resolve_huaban_pin_image_url(&app_handle, input, proxy.as_deref())?;
     let input = resolved_input.as_deref().unwrap_or(input);
 
     // 优先使用前端传来的最新缓存路径；如果没有传，再读取后端保存的设置。
     // 这样可以避免拖拽监听和配置文件不同步时继续写入默认缓存目录。
+    let output = if generated_result {
+        result_storage::custom(&app_handle)?.map(|dir| dir.join("media"))
+    } else { None };
     let dir = output.clone().unwrap_or_else(|| cache_dir
         .as_deref()
         .map(str::trim)
@@ -11592,7 +11891,16 @@ fn cache_web_image_impl(
         .map(|value| normalize_web_image_cache_dir(&app_handle, value))
         .unwrap_or_else(|| read_web_image_cache_dir(&app_handle)));
 
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let generated_image = generated_image_download::is_image_cache(input, name.as_deref(), generated_result);
+    let started = Instant::now();
+    let save_error = |e| {
+        let issue = DeliveryFailure::io(e);
+        if generated_image {
+            issue.record(Some(&app_handle), started, false);
+        }
+        issue.message
+    };
+    fs::create_dir_all(&dir).map_err(save_error)?;
     let saved_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
     if output.is_none() {
         let _ = fs::write(web_image_cache_config_path(&app_handle), saved_dir.to_string_lossy().as_bytes());
@@ -11624,23 +11932,34 @@ fn cache_web_image_impl(
         safe_name = format!("{}.{}", safe_name, ext);
     }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let mut out_path = dir.join(format!("{}_{}", stamp, safe_name));
+    let staged = generated_image.then(|| generated_image_download::CacheFile::new(&dir))
+        .transpose().map_err(save_error)?;
+    let mut out_path = if let Some(cache) = &staged {
+        cache.path().to_owned()
+    } else {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        dir.join(format!("{}_{}", stamp, safe_name))
+    };
 
     if input.starts_with("data:") {
         let (mime, bytes) = decode_data_url(input)?;
         let mime_ext = image_ext_from_mime(&mime);
-        out_path = replace_media_extension(&out_path, mime_ext);
         let _cache_guard = local_media_cache_write_lock()
             .lock()
             .map_err(|_| "local media cache lock poisoned".to_string())?;
-        if let Some(existing) = find_identical_bytes_in_dir(&bytes, mime_ext, &dir)? {
+        if let Some(existing) = find_identical_bytes_in_dir(&bytes, mime_ext, &dir, generated_image)? {
             return Ok(display_local_path(&existing));
         }
-        fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+        if let Some(cache) = staged {
+            fs::write(cache.path(), bytes).map_err(save_error)?;
+            out_path = cache.publish(&safe_name, mime_ext).map_err(save_error)?;
+        } else {
+            out_path = replace_media_extension(&out_path, mime_ext);
+            fs::write(&out_path, bytes).map_err(|e| e.to_string())?;
+        }
         return Ok(display_local_path(&out_path));
     }
 
@@ -11653,12 +11972,12 @@ fn cache_web_image_impl(
             timeout_secs,
             DownloadOptions {
                 expected_content: DownloadContentExpectation::ImageOrVideo,
-                atomic_write: true,
+                write: if staged.is_some() { DownloadWrite::ReservedCacheFile } else { DownloadWrite::Atomic },
             },
         ) {
             Ok(value) => value,
             Err(err) => {
-                let _ = fs::remove_file(&out_path);
+                if staged.is_none() { let _ = fs::remove_file(&out_path); }
                 return Err(format!("缓存网页图片失败：{}", err));
             }
         };
@@ -11667,18 +11986,19 @@ fn cache_web_image_impl(
             .map(is_obvious_non_media_content_type)
             .unwrap_or(false)
         {
-            let _ = fs::remove_file(&out_path);
+            if staged.is_none() { let _ = fs::remove_file(&out_path); }
             return Err(format!(
                 "下载结果不是图片或视频：{}",
                 content_type.unwrap_or_default()
             ));
         }
-        if let Some(mime_ext) = content_type.as_deref().and_then(media_ext_from_mime) {
+        let mime_ext = content_type.as_deref().and_then(media_ext_from_mime);
+        if let Some(mime_ext) = mime_ext.filter(|_| staged.is_none()) {
             let next_path = replace_media_extension(&out_path, mime_ext);
             if next_path != out_path {
                 if let Err(error) = rename_download(&out_path, &next_path) {
                     let _ = fs::remove_file(&out_path);
-                    return Err(error.to_string());
+                    return Err(save_error(error));
                 }
                 out_path = next_path;
             }
@@ -11686,7 +12006,10 @@ fn cache_web_image_impl(
         let _cache_guard = local_media_cache_write_lock()
             .lock()
             .map_err(|_| "local media cache lock poisoned".to_string())?;
-        if let Some(existing) = find_identical_file_in_dir(&out_path, &dir, Some(&out_path))? {
+        if let Some(cache) = staged {
+            out_path = cache.publish(&safe_name, mime_ext.unwrap_or(&ext)).map_err(save_error)?;
+        }
+        if let Some(existing) = find_identical_file_in_dir(&out_path, &dir, generated_image)? {
             let _ = fs::remove_file(&out_path);
             return Ok(display_local_path(&existing));
         }
@@ -11753,7 +12076,7 @@ fn relocate_web_cache_file(
     let _cache_guard = local_media_cache_write_lock()
         .lock()
         .map_err(|_| "local media cache lock poisoned".to_string())?;
-    if let Some(existing) = find_identical_file_in_dir(&source_canon, &target_dir, None)? {
+    if let Some(existing) = find_identical_file_in_dir(&source_canon, &target_dir, false)? {
         let _ = fs::remove_file(&source_canon);
         return Ok(display_local_path(&existing));
     }
@@ -13013,7 +13336,7 @@ fn save_mobile_bytes(
     let _cache_guard = local_media_cache_write_lock()
         .lock()
         .map_err(|_| "local media cache lock poisoned".to_string())?;
-    if let Some(existing) = find_identical_bytes_in_dir(bytes, &extension, &out_dir)? {
+    if let Some(existing) = find_identical_bytes_in_dir(bytes, &extension, &out_dir, false)? {
         return Ok(display_local_path(&existing));
     }
     let stamp = std::time::SystemTime::now()
@@ -16646,6 +16969,7 @@ fn main() {
             prepare_app_update,
             install_prepared_app_update,
             path_kind,
+            generated_image_file_mime,
             collect_drop_media_paths,
             read_canvas_template_json,
             get_local_media_metadata,

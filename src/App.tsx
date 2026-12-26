@@ -1496,6 +1496,7 @@ function MainApp() {
     updateStore,
     updateAction,
     restartToUpdate,
+    confirmUpdateDownload,
     dismissUpdate,
     checkAndInstallAppUpdate,
     handleAppUpdatePromptClick,
@@ -6551,6 +6552,7 @@ useEffect(() => { return runWindowSnipEffect02({ closeTimerRef, drawerHeightRef,
       <AppToastHost />
       {isMainDrawerWindow && isOpen && <AppUpdatePanel store={updateStore}
         onUpdate={() => void checkAndInstallAppUpdate()}
+        onDownload={confirmUpdateDownload}
         onRestart={() => void restartToUpdate(async () => {
           if (isCanvasMode) await saveCurrentCanvasBeforeSwitch('restart');
         })}

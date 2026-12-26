@@ -1,5 +1,6 @@
 import { getRecoveredVideoTask, isVideoLookupMissing, isVideoLookupUnsupported, type WalletVideoRequest } from '../../cloudVideoTasks';
 import { createCanvasBackgroundQueue } from '../canvasBackgroundQueue';
+import { canvasImageResultSource, canvasOutputCacheSlots, isRestoredPendingImage, mapCanvasOutputCache } from '../canvasOutputCache';
 import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import React from 'react';
 import { DEFAULT_CANVAS_ID } from '../../../services/canvasApi';
@@ -13,6 +14,7 @@ import { getCanvasAiOutputForAction,getCanvasAiOutputPreviewSlots } from '../../
 import { getAutoRecoverableAiMediaResultSource } from '../../aiImageResultRecovery';
 import { getCloudWalletImageGenerationByRequest,getCloudWalletImageLookupImages,getCloudWalletVideoByRequest,getCloudWalletVideoDeliveredResults,getCloudWalletVideoStatus,getHistoricalWalletVideoResult,getNewApiVideoTaskState,getWalletVideoTaskResult,isCloudWalletVideoRequestWatched,selectCloudWalletVideoTaskPayload } from '../../canvasAiImage';
 import { buildCanvasAiOutputRemoteResultPatch } from '../../canvasAiOutputs';
+import { imageRecoveryFailure, imageTaskFailureMessage, isFailedImageReceipt } from '../../canvasImageOutputPlan';
 import { getCanvasAiMediaType } from '../../canvasAiRuntime';
 import { getCanvasAiTimedOutRecoveryCandidates,isCanvasAiImageLookupPending,getCanvasAiLookupRetrySchedule,getCanvasAiLookupRetryDelay,isCanvasAiLookupTerminalError,isCanvasAiLookupGatewayLimitError } from '../../canvasAiTimedOutRecovery';
 import { type CanvasAiGeneratedOutput,type CanvasImageItem,type CanvasItemBox } from '../../canvasModel';
@@ -58,7 +60,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
       // A multi-output canvas run sends one request per slot. Each such request
       // has its own server-side output zero.
       const requestOutputIndex = clientRequestId.endsWith(':slot:' + (outputIndex + 1)) ? 0 : outputIndex;
-      const failVideoSlot = (error: string) => {
+      const failSlot = (error: string) => {
         if (activeCanvasIdRef.current !== lookupCanvasId) return;
         let changed = false;
         updateCanvasItemsImmediate(previous => previous.map(item => {
@@ -70,7 +72,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
           const next = outputs.map((current, index) => index === outputIndex
             ? { ...current, status: 'error' as const, error } : current);
           return { ...item, ai: { ...item.ai!, outputs: next,
-            status: next.some(current => ['working', 'recovery'].includes(current.status || '')) ? 'recovery' : 'error',
+            status: isVideo && next.some(current => ['working', 'recovery'].includes(current.status || '')) ? 'recovery' : 'error',
             error,
           } };
         }));
@@ -107,7 +109,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
               }
               if (!recoveredSources.length && (task?.status === 'failed' || request.status === 'failed')) {
                 const error = task?.error || request.error || '视频生成失败';
-                failVideoSlot(error);
+                failSlot(error);
                 return;
               }
               if (!recoveredSources.length) {
@@ -120,7 +122,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
               if (!recoveredSources.length) {
                 const status = getNewApiVideoTaskState(selectCloudWalletVideoTaskPayload(legacy, requestedTaskId));
                 if (['failed', 'failure', 'error', 'cancelled', 'canceled', 'rejected'].includes(status)) {
-                  failVideoSlot('视频生成失败');
+                  failSlot('视频生成失败');
                 } else {
                   shouldPollAgain = true;
                 }
@@ -128,8 +130,12 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
               }
             }
           } else {
-            const imageLookup = lookup as { status?: string; images?: string[]; };
+            const imageLookup = lookup as Awaited<ReturnType<typeof getCloudWalletImageGenerationByRequest>>;
             if (isCanvasAiImageLookupPending(imageLookup.status)) {
+              if (imageLookup.confirmationRequired) {
+                canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
+                return;
+              }
               shouldPollAgain = true;
               return;
             }
@@ -138,6 +144,10 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
               images: imageLookup.images || [],
             });
             if (recoveredSources.length === 0) {
+              if (isFailedImageReceipt(imageLookup.status)) {
+                failSlot(imageTaskFailureMessage(imageLookup.error?.message, imageLookup.error?.code));
+                return;
+              }
               canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
               return;
             }
@@ -223,7 +233,7 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
           if (isVideo && isVideoLookupMissing(error)) {
             const submittedAt = Number(output.generatedAt || canvasItem.ai?.generatedAt);
             if (submittedAt > 0 && Date.now() - submittedAt >= 120_000) {
-              failVideoSlot('当前钱包未找到这笔视频请求。请确认登录账户后再试。');
+              failSlot('当前钱包未找到这笔视频请求。请确认登录账户后再试。');
             } else {
               shouldPollAgain = true;
             }
@@ -234,8 +244,12 @@ export const runDerivedUiEffect01 = (ctx: Pick<derivedUiEffectContext, 'activeCa
             retryDelay = 30_000;
             return;
           }
-          if (/image_request_not_found/i.test(message)
-            || (!isVideo && isCanvasAiLookupTerminalError(error) && !isCanvasAiLookupGatewayLimitError(error))) {
+          const failure = !isVideo && imageRecoveryFailure(message);
+          if (failure) {
+            failSlot(failure);
+            return;
+          }
+          if (!isVideo && isCanvasAiLookupTerminalError(error) && !isCanvasAiLookupGatewayLimitError(error)) {
             canvasAiTimedOutRecoverySettledRef.current.add(recoveryKey);
             return;
           }
@@ -272,27 +286,32 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
 
     const drawerItemsById = new Map(itemsRef.current.map(item => [item.id, item]));
     const candidates = canvasItems.flatMap((canvasItem) => (
-      getCanvasAiOutputPreviewSlots(canvasItem).map((previewOutput, outputIndex) => {
-        const output = getCanvasAiOutputForAction(canvasItem, previewOutput, outputIndex);
-        if (output.assetType === 'audio') return null;
+      canvasOutputCacheSlots(canvasItem).map((output, outputIndex) => {
+        if (!output || output.assetType === 'audio' || output.status !== 'success'
+          || (output.path && output.cacheStatus !== 'failed')) return null;
         const mediaType = output.mediaType || getCanvasAiMediaType(canvasItem.ai);
-        const source = output.sourceUrl || output.url || '';
+        const imageSource = mediaType === 'image' ? canvasImageResultSource(output) : null;
+        const source = imageSource || output.sourceUrl || output.url || '';
         const drawerItem = output.id ? drawerItemsById.get(output.id) : undefined;
         const drawerPath = drawerItem?.type === mediaType ? String(drawerItem.path || '').trim() : '';
-        const drawerSource = drawerItem?.sourceUrl || drawerItem?.originalUrl || drawerItem?.url || '';
-        const drawerCanRepair = output.status === 'success' && !output.path && !!drawerPath
-          && (!source || source === drawerSource);
+        const matchesDrawer = (item: BufferItem) => {
+          const raw = item.sourceUrl || item.originalUrl || item.url || '';
+          return imageSource ? canvasImageResultSource({ sourceUrl: raw, url: item.url }) === imageSource : source === raw;
+        };
+        const drawerCanRepair = !output.path && !!drawerPath && !!drawerItem
+          && (!source || matchesDrawer(drawerItem));
         const stableSource = getAutoRecoverableAiMediaResultSource({
           mediaType,
           status: output.status,
-          cacheStatus: output.cacheStatus,
+          cacheStatus: imageSource && isRestoredPendingImage(output) ? 'failed' : output.cacheStatus,
           path: output.path,
           source,
         });
+        const outputKey = `${canvasItem.id}:${output.id || outputIndex}:${output.clientRequestId || output.taskId || ''}`;
         const recoveryKey = drawerCanRepair
-          ? `${canvasItem.id}:${output.id || outputIndex}:drawer:${drawerPath}`
+          ? `${outputKey}:drawer:${drawerPath}`
           : stableSource
-            ? `${canvasItem.id}:${output.id || outputIndex}:${stableSource}`
+            ? `${outputKey}:${stableSource}`
           : '';
         const retryAt = recoveryKey
           ? (canvasAiOutputSourceRecoveryRetryAtRef.current.get(recoveryKey) || 0)
@@ -303,12 +322,13 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
           && !canvasAiOutputSourceRecoveryAttemptedRef.current.has(recoveryKey)
           && !canvasAiOutputSourceRecoveryInFlightRef.current.has(recoveryKey);
         return shouldRecover
-          ? { canvasItem, output, outputIndex, stableSource, recoveryKey, drawerItem, drawerPath, drawerCanRepair, mediaType }
+          ? { canvasItem, output, outputIndex, stableSource, recoveryKey, drawerItem, drawerPath, drawerCanRepair, mediaType, matchesDrawer, retryAt }
           : null;
       })
     )).filter((candidate): candidate is NonNullable<typeof candidate> => !!candidate);
 
-    candidates.slice(0, availableSlots).forEach((candidate) => {
+    // Give every new result a slot before retrying previously failed URLs.
+    candidates.sort((a, b) => a.retryAt - b.retryAt).slice(0, availableSlots).forEach((candidate) => {
       const {
         canvasItem,
         output,
@@ -319,39 +339,50 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
         drawerPath,
         drawerCanRepair,
         mediaType,
+        matchesDrawer,
       } = candidate;
       // Output IDs can survive a restored canvas or a replacement request.
       // A download belongs to the exact request and source that scheduled it.
-      const matchesRecoveryOutput = (currentOutput: CanvasAiGeneratedOutput, currentIndex: number) => (
-        (output.id ? currentOutput.id === output.id : currentIndex === outputIndex)
-        && currentOutput.clientRequestId === output.clientRequestId
-        && (currentOutput.sourceUrl || currentOutput.url || '') === (output.sourceUrl || output.url || '')
-        && (currentOutput.path || '') === (output.path || '')
-      );
+      const patchRecoveryOutputs = (patch: (current: CanvasAiGeneratedOutput) => CanvasAiGeneratedOutput) => {
+        let changed = false;
+        updateCanvasItemsImmediate(prev => {
+          const next = prev.map(item => {
+            if (item.id !== canvasItem.id) return item;
+            const updated = mapCanvasOutputCache(item, (current, index, templateId) => {
+              const sameSlot = output.id ? current.id === output.id : index === outputIndex;
+              const sameWorkflowNode = item.ai?.type === 'workflow' && !!output.nodeId
+                && (templateId || current.nodeId) === output.nodeId;
+              if ((!sameSlot && !sameWorkflowNode) || current.status !== 'success'
+                || current.clientRequestId !== output.clientRequestId || current.taskId !== output.taskId
+                || current.sourceUrl !== output.sourceUrl || current.url !== output.url
+                || (current.path || '') !== (output.path || '')) return current;
+              return patch(current);
+            });
+            if (updated !== item) changed = true;
+            return updated;
+          });
+          return changed ? next : prev;
+        });
+        if (changed) {
+          scheduleCanvasChangedNodesPatchSave([canvasItem.id]);
+          scheduleCanvasStateSave({ syncNodes: false });
+        }
+        return changed;
+      };
       canvasAiOutputSourceRecoveryAttemptedRef.current.add(recoveryKey);
       canvasAiOutputSourceRecoveryRetryAtRef.current.delete(recoveryKey);
       if (drawerCanRepair && drawerItem && drawerPath) {
         const localUrl = convertFileSrc(drawerPath);
-        updateCanvasItemsImmediate(prev => prev.map((item) => {
-          if (item.id !== canvasItem.id || !item.ai?.outputs?.length) return item;
-          let changed = false;
-          const outputs = item.ai.outputs.map((currentOutput, currentIndex) => {
-            if (!matchesRecoveryOutput(currentOutput, currentIndex)) return currentOutput;
-            changed = true;
-            return {
-              ...currentOutput,
-              mediaType,
-              url: localUrl,
-              path: drawerPath,
-              sourceUrl: currentOutput.sourceUrl || drawerItem.sourceUrl || drawerItem.originalUrl,
-              thumbnail: currentOutput.thumbnail || drawerItem.thumbnail,
-              cacheStatus: 'ready' as const,
-            };
-          });
-          return changed ? { ...item, ai: { ...item.ai, outputs } } : item;
+        patchRecoveryOutputs(current => ({
+          ...current,
+          mediaType,
+          url: localUrl,
+          path: drawerPath,
+          sourceUrl: stableSource || current.sourceUrl || drawerItem.sourceUrl || drawerItem.originalUrl,
+          thumbnail: drawerItem.thumbnail || current.thumbnail,
+          cacheStatus: 'ready',
         }));
-        scheduleCanvasChangedNodesPatchSave([canvasItem.id]);
-        scheduleCanvasStateSave({ syncNodes: false });
+        canvasAiOutputSourceRecoveryAttemptedRef.current.delete(recoveryKey);
         return;
       }
       if (!stableSource) return;
@@ -362,28 +393,16 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
         output.name || output.taskId || output.id || `recovered-${outputIndex + 1}`,
       ).then((cached) => {
         if (!cached.path) throw new Error('旧节点恢复没有返回本地缓存文件');
-        let applied = false;
-        updateCanvasItemsImmediate(prev => prev.map((item) => {
-          if (item.id !== canvasItem.id || !item.ai?.outputs?.length) return item;
-          let changed = false;
-          const outputs = item.ai.outputs.map((currentOutput, currentIndex) => {
-            if (!matchesRecoveryOutput(currentOutput, currentIndex)) return currentOutput;
-            changed = true;
-            applied = true;
-            return {
-              ...currentOutput,
-              url: cached.url,
-              path: cached.path,
-              sourceUrl: stableSource,
-              cacheStatus: 'ready' as const,
-            };
-          });
-          return changed ? { ...item, ai: { ...item.ai, outputs } } : item;
+        const applied = patchRecoveryOutputs(current => ({
+          ...current,
+          url: cached.url,
+          path: cached.path,
+          sourceUrl: stableSource,
+          cacheStatus: 'ready',
         }));
         if (!applied) return;
         if (output.id) {
-          setItems(prev => prev.map(item => item.id === output.id
-            && (item.sourceUrl || item.originalUrl || item.url || '') === (output.sourceUrl || output.url || '')
+          setItems(prev => prev.map(item => item.id === output.id && !item.path && matchesDrawer(item)
             ? {
               ...item,
               url: cached.url,
@@ -393,14 +412,13 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
             }
             : item));
         }
-        scheduleCanvasChangedNodesPatchSave([canvasItem.id]);
-        scheduleCanvasStateSave({ syncNodes: false });
         if (mediaType === 'image') {
           enqueueCanvasAiOutputThumbnailJob({
             key: `recovered:${canvasItem.id}:${output.id || outputIndex}:${cached.path}:${output.clientRequestId || ''}`,
             canvasItemId: canvasItem.id,
             outputIndex,
             outputId: output.id,
+            drawerItemId: drawerItem?.id,
             clientRequestId: output.clientRequestId,
             source: cached.url,
             path: cached.path,
@@ -415,20 +433,20 @@ export const runDerivedUiEffect02 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
           recoveryKey,
           Date.now() + CANVAS_AI_OUTPUT_SOURCE_RECOVERY_RETRY_DELAY_MS,
         );
-        canvasAiOutputSourceRecoveryAttemptedRef.current.delete(recoveryKey);
-        updateCanvasItemsImmediate(prev => prev.map((item) => {
-          if (item.id !== canvasItem.id || !item.ai?.outputs?.length) return item;
-          let changed = false;
-          const outputs = item.ai.outputs.map((currentOutput, currentIndex) => {
-            if (!matchesRecoveryOutput(currentOutput, currentIndex) || currentOutput.cacheStatus === 'ready') return currentOutput;
-            changed = true;
-            return { ...currentOutput, sourceUrl: stableSource, cacheStatus: 'failed' as const };
-          });
-          return changed ? { ...item, ai: { ...item.ai, outputs } } : item;
-        }));
+        patchRecoveryOutputs(current =>
+          (current.cacheStatus === 'ready' && !!current.path)
+            || (current.cacheStatus === 'failed' && current.sourceUrl === stableSource)
+            ? current
+            : { ...current, sourceUrl: stableSource, cacheStatus: 'failed' });
         console.warn('AI output source recovery failed; will retry from the stable API URL:', error);
       }).finally(() => {
         canvasAiOutputSourceRecoveryInFlightRef.current.delete(recoveryKey);
+        if (shouldRetrySourceRecovery || !output.path) {
+          canvasAiOutputSourceRecoveryAttemptedRef.current.delete(recoveryKey);
+        }
+        if (shouldRetrySourceRecovery && candidates.length > availableSlots) {
+          setCanvasAiOutputSourceRecoveryTick(value => value + 1);
+        }
         window.setTimeout(() => {
           setCanvasAiOutputSourceRecoveryTick(value => value + 1);
         }, shouldRetrySourceRecovery ? CANVAS_AI_OUTPUT_SOURCE_RECOVERY_RETRY_DELAY_MS : 180);
@@ -446,24 +464,25 @@ export const runDerivedUiEffect03 = (ctx: Pick<derivedUiEffectContext, 'CANVAS_A
       const changedIds = new Set<string>();
       updateCanvasItemsImmediate(prev => {
         const next = prev.map(canvasItem => {
-          if (!canvasItem.ai?.outputs?.length) return canvasItem;
-          let changed = false;
-          const outputs = canvasItem.ai.outputs.map((output) => {
+          const updated = mapCanvasOutputCache(canvasItem, (output, _index, templateId) => {
             if (output.cacheStatus !== 'pending') return output;
+            // A remote thumbnail does not mean there is a local original.
+            if (output.status === 'success' && !output.path && canvasImageResultSource(output)) {
+              if (isRestoredPendingImage(output) || (output.generatedAt && output.generatedAt <= cutoff)) {
+                return { ...output, cacheStatus: 'failed' };
+              }
+              return output;
+            }
+            if (templateId) return output;
             if (output.thumbnail) {
-              changed = true;
               return { ...output, cacheStatus: 'ready' as const };
             }
             if (output.path || !output.generatedAt || output.generatedAt > cutoff) return output;
-            changed = true;
             return { ...output, cacheStatus: 'failed' as const };
           });
-          if (changed) changedIds.add(canvasItem.id);
-          return changed ? { ...canvasItem, ai: { ...canvasItem.ai, outputs } } : canvasItem;
+          if (updated !== canvasItem) changedIds.add(canvasItem.id);
+          return updated;
         });
-        // Workflow previews can expose runtime snapshot outputs rather than
-        // top-level ai.outputs. Returning a new array without changing any
-        // item would rerun this effect forever without settling the preview.
         return changedIds.size > 0 ? next : prev;
       });
       if (changedIds.size > 0) {
