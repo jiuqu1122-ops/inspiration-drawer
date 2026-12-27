@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { version } from '../../package.json';
+import { releaseNotesFor } from '../app/releaseNotes';
 const harness = vi.hoisted(() => ({ effects: [] as Array<() => unknown>, invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('react', () => ({
   useEffect: (effect: () => unknown) => harness.effects.push(effect),
@@ -18,6 +20,46 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe('local test installer update policy', () => {
+  it('only shows current notes on a visible manual check, without offering a download', async () => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    const showToast = vi.fn();
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast });
+    const current = { version, available: false, prepared: false, notes: '公告内容' };
+    harness.invoke.mockResolvedValue(current);
+    await update.checkAndInstallAppUpdate({ silent: true });
+    expect(update.updateStore.getCurrent()).toBeNull();
+    await update.checkAndInstallAppUpdate();
+    expect(update.updateStore.getSnapshot()).toEqual({ stage: 'current', version, notes: current.notes });
+    expect(update.updateStore.getAction()).toBeNull();
+    await update.confirmUpdateDownload(version);
+    await update.restartToUpdate(vi.fn());
+    expect(harness.invoke).toHaveBeenCalledTimes(2);
+    expect(harness.listen).not.toHaveBeenCalled();
+    update.dismissUpdate();
+    expect(update.updateStore.getCurrent()).toBeNull();
+    const pending = update.checkAndInstallAppUpdate();
+    update.dismissUpdate();
+    await pending;
+    expect(update.updateStore.getSnapshot()).toBeNull();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('falls back to local release notes for missing notes and older mirrors, and keeps errors distinct', async () => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
+    const local = releaseNotesFor(version);
+    expect(local).toContain(version);
+    for (const result of [{ version, notes: ' ' }, { version: '1.0.0', notes: '旧版' }]) {
+      harness.invoke.mockResolvedValueOnce({ ...result, available: false, prepared: false });
+      await update.checkAndInstallAppUpdate();
+      expect(update.updateStore.getSnapshot()).toEqual({ stage: 'current', version, notes: local });
+      update.dismissUpdate();
+    }
+    harness.invoke.mockRejectedValueOnce(Error('offline'));
+    await update.checkAndInstallAppUpdate();
+    expect(update.updateStore.getSnapshot()?.stage).toBe('error');
+  });
+
   it('checks silently, requires visible release notes and confirmation, then asks separately to restart', async () => {
     vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
     const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });

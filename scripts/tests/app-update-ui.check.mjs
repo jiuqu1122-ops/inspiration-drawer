@@ -5,9 +5,12 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
 import { build } from 'vite';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
+const { version: bundledVersion } = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'));
 const entry = join(repo, '__update_ui__.jsx').replaceAll('\\', '/');
 const origin = 'https://app-update.test';
 
@@ -83,7 +86,7 @@ async function renderWorkbench(t, screen) {
     const asset = url.origin === origin && files[url.pathname];
     return asset ? route.fulfill({ contentType: asset[0], body: asset[1] }) : route.abort();
   });
-  await page.addInitScript(notes => {
+  await page.addInitScript(({ notes, currentVersion }) => {
     const w = globalThis;
     w.notes = notes;
     w.calls = [];
@@ -91,10 +94,14 @@ async function renderWorkbench(t, screen) {
     w.__TAURI_INTERNALS__ = {
       transformCallback: fn => fn,
       async invoke(command, args) {
-        if (command === 'plugin:app|version') return '11.1.13';
+        if (command === 'plugin:app|version') return currentVersion ?? '11.1.13';
         if (command === 'plugin:event|listen') { w.progress = args.handler; return 1; }
         if (command === 'plugin:event|unlisten') return;
         if (command === 'prepare_app_update') {
+          if (currentVersion) {
+            w.calls.push(args.checkOnly ? 'check' : 'download');
+            return { available: false, version: currentVersion, prepared: false, notes: null };
+          }
           const release = { available: true, version: '11.1.14', notes: w.notes };
           if (args.checkOnly) { w.calls.push('check'); return { ...release, prepared: false }; }
           if (args.expectedVersion !== release.version) throw Error('Unexpected version');
@@ -137,7 +144,9 @@ async function renderWorkbench(t, screen) {
         throw Error(command);
       },
     };
-  }, readFileSync(join(repo, 'docs/releases/11.1.14.md'), 'utf8'));
+  }, screen === 'update-current'
+    ? { currentVersion: bundledVersion, notes: null }
+    : { notes: readFileSync(join(repo, 'docs/releases/11.1.14.md'), 'utf8') });
   const capture = async name => {
     if (process.env.TEST_LOG_DIR) await page.screenshot({ path: join(process.env.TEST_LOG_DIR, name + '.png') });
   };
@@ -239,6 +248,49 @@ test('Edge manual checks display a safe, scrollable release preview and handle m
   await page.waitForFunction(() => document.activeElement.scrollTop > 0);
   assert.equal(await page.getByRole('button', { name: '确认下载' }).evaluate(el => el.getBoundingClientRect().bottom < innerHeight), true);
   assert.deepEqual(await page.evaluate(() => globalThis.calls), ['check', 'check']);
+  assert.deepEqual(errors, []);
+});
+
+test('Edge manual checks show the installed release notes without offering an update', edge, async t => {
+  const { page, errors, capture } = await renderWorkbench(t, 'update-current');
+  const markdown = readFileSync(join(repo, 'docs/releases', bundledVersion + '.md'), 'utf8');
+  const release = unified().use(remarkParse).parse(markdown);
+  const text = node => node.children ? node.children.map(text).join('')
+    : ['text', 'inlineCode', 'code'].includes(node.type) ? node.value : '';
+  const heading = release.children[0];
+  if (heading?.type === 'heading' && text(heading).endsWith(bundledVersion)) release.children.shift();
+  const body = text(release).replace(/\s+/g, '');
+  assert.ok(body, 'The installed release needs a non-empty announcement');
+
+  const check = page.getByRole('button', { name: '检查更新', exact: true });
+  const dialog = page.getByRole('dialog');
+  const notes = dialog.getByRole('region', { name: '更新内容' });
+  const indicator = page.locator('[data-update-available]');
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await check.click();
+    await dialog.getByText('当前已是最新版本').waitFor();
+    assert.equal(await dialog.evaluate(el => el.matches(':modal')), true);
+    assert.ok((await dialog.getByRole('heading').first().innerText()).includes(bundledVersion));
+    assert.equal((await notes.innerText()).replace(/\s+/g, ''), body);
+    assert.deepEqual(await dialog.getByRole('button').allInnerTexts(), ['知道了']);
+    assert.equal(await indicator.getAttribute('data-update-available'), 'false');
+    if (attempt === 1) {
+      await capture('update-current-notes');
+      await page.setViewportSize({ width: 340, height: 300 });
+      assert.match(await notes.evaluate(el => getComputedStyle(el).overflowY), /^(auto|scroll)$/);
+      // A short release may still fit the narrow window without scrolling.
+      if (await notes.evaluate(el => el.scrollHeight > el.clientHeight)) {
+        await notes.focus();
+        await page.keyboard.press('End');
+        await page.waitForFunction(() => document.activeElement.scrollTop > 0);
+      }
+    }
+    await dialog.getByRole('button', { name: '知道了', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+    await check.waitFor();
+    assert.equal(await indicator.locator('circle').evaluate(el => getComputedStyle(el).fill), 'none');
+    assert.deepEqual(await page.evaluate(() => globalThis.calls), Array(attempt).fill('check'));
+  }
   assert.deepEqual(errors, []);
 });
 

@@ -1,18 +1,12 @@
 import ReactMarkdown from 'react-markdown';
 import { version } from '../../../package.json';
+import { releaseNotesFor, releaseVersions } from '../releaseNotes';
 
-const notes = import.meta.glob<string>('../../../docs/releases/[0-9]*.md', {
-  query: '?raw', import: 'default', eager: true,
-});
-const pathFor = (release: string) => `../../../docs/releases/${release}.md`;
-const previousVersions = Object.keys(notes)
-  .map(path => path.split('/').pop()!.replace(/\.md$/, ''))
-  .filter(release => release !== version)
-  .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+const previousVersions = releaseVersions.filter(release => release !== version);
 
 function Notes({ release }: { release: string }) {
   return <div className="[&_li+li]:mt-1 [&_p+p]:mt-2 [&_strong]:font-semibold">
-    <ReactMarkdown>{notes[pathFor(release)]}</ReactMarkdown>
+    <ReactMarkdown>{releaseNotesFor(release)}</ReactMarkdown>
   </div>;
 }
 

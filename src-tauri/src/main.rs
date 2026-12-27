@@ -3157,6 +3157,11 @@ mod app_update_config_tests {
     }
 }
 
+fn app_update_notes(manifest: &serde_json::Value) -> Option<String> {
+    manifest.get("notes").and_then(serde_json::Value::as_str)
+        .map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
 // A release can change between displaying its notes and the user's confirmation.
 // Return a fresh preview before touching the cache or starting any transfer.
 fn preview_app_update(
@@ -3172,8 +3177,7 @@ fn preview_app_update(
         available: true,
         version: version.to_owned(),
         prepared: false,
-        notes: manifest.get("notes").and_then(serde_json::Value::as_str)
-            .map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned),
+        notes: app_update_notes(manifest),
     })
 }
 
@@ -4244,7 +4248,13 @@ async fn prepare_app_update(
             None,
             None,
         );
-        return Ok(AppUpdateResult { available: false, version, prepared: false, notes: None });
+        // Allow a revised notice for this release, never one from a stale mirror.
+        let notes = if version_order == CmpOrdering::Equal {
+            app_update_notes(&raw_json)
+        } else {
+            None
+        };
+        return Ok(AppUpdateResult { available: false, version, prepared: false, notes });
     }
     // Periodic checks are informational only. Never download or exit a running
     // application until the user requests each step.

@@ -39,7 +39,8 @@ function ReleaseNotes({ version, notes }: Pick<UpdateView, 'version' | 'notes'>)
 
 function UpdateDialog({ view, onDownload, onRestart, onDismiss }: UpdateActions & { view: UpdateView }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const reviewing = view.stage === 'available';
+  const current = view.stage === 'current';
+  const reviewing = view.stage === 'available' || current;
   const installing = view.stage === 'installing';
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -57,17 +58,22 @@ function UpdateDialog({ view, onDownload, onRestart, onDismiss }: UpdateActions 
       </div>
       {reviewing && <ReleaseNotes version={view.version} notes={view.notes} />}
       <p id="app-update-message" className="workbench-dialog__description" role="status">
-        {view.message || (reviewing ? '下载完成后，可选择立即重启或稍后重启。'
+        {view.message || (current ? '当前已是最新版本'
+          : reviewing ? '下载完成后，可选择立即重启或稍后重启。'
           : installing ? '更新完成后将自动打开新版。'
           : <>新版 {versionLabel(view.version)} 已下载并校验。请先保存工作，重启后将自动打开新版。</>)}
       </p>
       <div className="workbench-dialog__actions">
-        <button type="button" disabled={installing} className="workbench-control workbench-control--outlined"
-          onClick={onDismiss}>{reviewing ? '稍后再说' : '稍后重启'}</button>
-        <button type="button" disabled={installing || !view.version} className="workbench-control workbench-control--primary"
-          onClick={reviewing ? () => view.version && onDownload(view.version) : onRestart}>
-          {reviewing ? '确认下载' : installing ? '正在更新…' : '重启并更新'}
-        </button>
+        {current ? (
+          <button type="button" className="workbench-control workbench-control--primary" onClick={onDismiss}>知道了</button>
+        ) : <>
+          <button type="button" disabled={installing} className="workbench-control workbench-control--outlined"
+            onClick={onDismiss}>{reviewing ? '稍后再说' : '稍后重启'}</button>
+          <button type="button" disabled={installing || !view.version} className="workbench-control workbench-control--primary"
+            onClick={reviewing ? () => view.version && onDownload(view.version) : onRestart}>
+            {reviewing ? '确认下载' : installing ? '正在更新…' : '重启并更新'}
+          </button>
+        </>}
       </div>
     </dialog>
   );
@@ -80,7 +86,7 @@ export function AppUpdatePanel({ store, onUpdate, onDownload, onRestart, onDismi
   const view = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   if (!view) return null;
   const { stage, version, percent, message } = view;
-  if (stage === 'available' || stage === 'ready' || stage === 'installing') {
+  if (stage === 'available' || stage === 'current' || stage === 'ready' || stage === 'installing') {
     return <UpdateDialog view={view} onDownload={onDownload} onRestart={onRestart} onDismiss={onDismiss} />;
   }
   const busy = stage !== 'error';

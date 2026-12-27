@@ -6,17 +6,17 @@
 }
 .app-update-dialog::backdrop { background: rgb(18 18 20 / 27%); }
 .dark .app-update-dialog::backdrop { background: rgb(0 0 0 / 38%); }
-.app-update-dialog[open][data-stage="available"] {
+.app-update-dialog[open]:is([data-stage="available"], [data-stage="current"]) {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto auto;
   width: min(456px, calc(100vw - 32px));
   max-height: min(540px, calc(100dvh - 32px));
 }
-.app-update-dialog[data-stage="available"] .workbench-dialog__header {
+.app-update-dialog:is([data-stage="available"], [data-stage="current"]) .workbench-dialog__header {
   padding-bottom: 12px;
   border-bottom: 1px solid var(--drawer-border-soft);
 }
-.app-update-dialog[data-stage="available"] .workbench-dialog__description {
+.app-update-dialog:is([data-stage="available"], [data-stage="current"]) .workbench-dialog__description {
   margin-top: 0;
   padding-top: 8px;
   border-top: 1px solid var(--drawer-border-soft);

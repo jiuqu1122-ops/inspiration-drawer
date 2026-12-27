@@ -9,6 +9,7 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import type { AppUpdateResult, AppUpdateProgress } from '../types/appUpdate';
 import { createAppUpdateStore } from './appUpdateState';
 import { getLocalDateKey } from '../features/calendarModel';
+import { releaseNotesFor } from '../app/releaseNotes';
 
 const APP_UPDATE_PROMPT_SHOWN_DATE_STORAGE_KEY = 'drawer_app_update_prompt_shown_date';
 const APP_UPDATE_LAST_AUTOMATIC_CHECK_STORAGE_KEY = 'drawer_app_update_last_automatic_check';
@@ -94,9 +95,13 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
         downloadTimeoutMs: 15 * 60_000,
       });
       if (!result.available) {
-        updateStore.show(null);
+        const showNotes = !options.silent && !!updateStore.getSnapshot();
+        const sameVersion = result.version.replace(/^v/i, '') === appVersion;
+        updateStore.show(showNotes ? {
+          stage: 'current', version: appVersion,
+          notes: (sameVersion && result.notes?.trim()) || releaseNotesFor(appVersion),
+        } : null);
         if (options.hidePromptWhenUpToDate) setShowAppUpdatePromptArrow(false);
-        if (!options.silent) showToast('当前已是最新版本');
         return;
       }
       const reveal = !options.silent && (result.prepared || !!updateStore.getSnapshot());
@@ -155,7 +160,8 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
   };
 
   const dismissUpdate = () => {
-    updateStore.hide();
+    if (updateStore.getCurrent()?.stage === 'current') updateStore.show(null);
+    else updateStore.hide();
     // Keep the entry available to reopen a background download.
     setIsCheckingAppUpdate(false);
   };
