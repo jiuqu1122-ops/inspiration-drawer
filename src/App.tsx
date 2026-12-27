@@ -4992,7 +4992,7 @@ function MainApp() {
 
   const [drawerState, setDrawerState] = useState<'closed' | 'pre_open' | 'open' | 'closing'>(() => isMainDrawerWindow ? 'pre_open' : 'closed');
 
-  useEffect(() => { return runDrawerAssetsEffect06({ drawerHeightRef, drawerWidthRef, isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef }); }, []);
+  useEffect(() => { return runDrawerAssetsEffect06({ isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef }); }, []);
 
   const isPointerInsideDrawerRef = useRef(false);
   const lastDrawerPointerDownAtRef = useRef(0);

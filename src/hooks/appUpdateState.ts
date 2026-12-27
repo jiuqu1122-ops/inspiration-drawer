@@ -1,7 +1,7 @@
 import type { AppUpdateProgress } from '../types/appUpdate';
 
 export type UpdateView = {
-  stage: 'checking' | 'available' | 'downloading' | 'verifying' | 'saving' | 'ready' | 'installing' | 'error';
+  stage: 'checking' | 'current' | 'available' | 'downloading' | 'verifying' | 'saving' | 'ready' | 'installing' | 'error';
   version?: string;
   notes?: string | null;
   percent?: number;
@@ -25,7 +25,7 @@ export function createAppUpdateStore() {
     // The rail stays highlighted when the progress panel or dialog is hidden.
     // Expose a primitive so percentage changes never re-render the workbench.
     getAction: () => {
-      if (!current?.version) return null;
+      if (!current?.version || current.stage === 'current') return null;
       if (current.stage === 'ready' || current.stage === 'installing') return '更新已就绪，点击查看';
       if (current.stage === 'downloading' || current.stage === 'verifying' || current.stage === 'saving') return '查看更新进度';
       if (current.stage === 'checking') return '正在检查更新';

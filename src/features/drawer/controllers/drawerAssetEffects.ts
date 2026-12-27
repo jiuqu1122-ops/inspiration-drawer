@@ -400,14 +400,11 @@ export const runDrawerAssetsEffect05 = (ctx: Pick<drawerAssetsEffectContext, 'ad
 
 };
 
-export const runDrawerAssetsEffect06 = (ctx: Pick<drawerAssetsEffectContext, 'drawerHeightRef' | 'drawerWidthRef' | 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'startupAutoCloseSuppressedRef'>) => {
-  const { drawerHeightRef, drawerWidthRef, isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef } = ctx;
+export const runDrawerAssetsEffect06 = (ctx: Pick<drawerAssetsEffectContext, 'isPinnedRef' | 'isPointerInsideDrawerRef' | 'isPostInstallLaunchRef' | 'setDrawerState' | 'setIsOpen' | 'setIsPinned' | 'startupAutoCloseSuppressedRef'>) => {
+  const { isPinnedRef, isPointerInsideDrawerRef, isPostInstallLaunchRef, setDrawerState, setIsOpen, setIsPinned, startupAutoCloseSuppressedRef } = ctx;
     let disposed = false;
 
-    void invoke<boolean>('consume_post_install_launch', {
-      width: drawerWidthRef.current,
-      height: drawerHeightRef.current,
-    }).then((isPostInstallLaunch) => {
+    void invoke<boolean>('consume_post_install_launch').then((isPostInstallLaunch) => {
       if (disposed || !isPostInstallLaunch) return;
 
       isPostInstallLaunchRef.current = true;

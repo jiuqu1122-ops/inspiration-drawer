@@ -3,6 +3,8 @@
 Var HarnessInstallCompleted
 Var HarnessRetiredNode
 Var HarnessMainPath
+Var HarnessInstallLock
+Var HarnessUpdateBanner
 
 Caption "灵感harness"
 
@@ -95,6 +97,46 @@ FunctionEnd
   ClearErrors
 !macroend
 
+; The main EXE is extracted before the tools. A shortcut click during this
+; interval must not start a worker or clean up the installer's temp files.
+; Only the exclusive handle matters, never the presence of the lock file.
+Function BeginHarnessInstall
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+  IntOp $0 $0 & 0x400
+  IntCmp $0 0 +2
+  Abort "安装目录不可用。"
+  ; OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\.inspiration-drawer-install.lock", i 0x80000000, i 0, p 0, i 4, i 0x00200002, p 0) p.r0'
+  ${If} $0 P= -1
+    Abort "无法锁定安装目录，请等待其他更新结束后重试。"
+  ${EndIf}
+  StrCpy $HarnessInstallLock $0
+  ; Older clients already send /S /R /UPDATE. Give those users feedback too,
+  ; without showing UI for unattended installs that did not request a restart.
+  ${If} ${Silent}
+    ${GetOptions} $CMDLINE "/UPDATE" $R0
+    ${IfNot} ${Errors}
+      ${GetOptions} $CMDLINE "/R" $R0
+      ${IfNot} ${Errors}
+        Banner::show /set 76 "正在更新灵感harness" "完成后将自动打开，请稍候。"
+        StrCpy $HarnessUpdateBanner 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+Function EndHarnessInstall
+  ${If} $HarnessUpdateBanner = 1
+    Banner::destroy
+    StrCpy $HarnessUpdateBanner 0
+  ${EndIf}
+  ${If} $HarnessInstallLock != ""
+    System::Call 'kernel32::CloseHandle(p $HarnessInstallLock)'
+    StrCpy $HarnessInstallLock ""
+  ${EndIf}
+FunctionEnd
+
 ; Recheck the installed executable while waiting on the worker, in case the
 ; application restarts during the update.
 Function PrepareHarnessRuntime
@@ -145,7 +187,9 @@ Function PrepareHarnessRuntime
     Pop $1
     ${If} $0 P<> -1
       System::Call 'kernel32::CloseHandle(p r0)'
-      Goto ready
+      ; A writable file can still be started again during the long media
+      ; extraction. Retire it now, with the same rollback as a mapped Node.
+      Goto retire
     ${EndIf}
     ; Wait briefly for a normal worker shutdown. On a persistent sharing
     ; violation, move ONLY this installation's executable on the same volume.
@@ -177,16 +221,31 @@ Function PrepareHarnessRuntime
 FunctionEnd
 
 Function RestoreHarnessRuntime
-  ; If extraction was interrupted before node.exe was copied, restore the
-  ; previous path. Never remove a replacement or another installer's files.
+  ; Restore the original if extraction never reached Node or only created
+  ; an empty file. Do not overwrite a nonempty replacement.
   StrCmp $HarnessRetiredNode "" done
-  IfFileExists "$INSTDIR\h\node.exe" done
-  Rename "$HarnessRetiredNode" "$INSTDIR\h\node.exe"
+  IfFileExists "$INSTDIR\h\node.exe" 0 missing
+  ClearErrors
+  FileOpen $0 "$INSTDIR\h\node.exe" r
+  IfErrors done
+  FileSeek $0 0 END $1
+  FileClose $0
+  IfErrors done
+  StrCmp $1 "0" 0 done
+  System::Call 'kernel32::MoveFileExW(w "$HarnessRetiredNode", w "$INSTDIR\h\node.exe", i 1) i.r0'
+  StrCmp $0 0 done restored
+  missing:
+    ClearErrors
+    Rename "$HarnessRetiredNode" "$INSTDIR\h\node.exe"
+    IfErrors done
+  restored:
+    StrCpy $HarnessRetiredNode ""
   done:
 FunctionEnd
 
 Function .onInstFailed
   Call RestoreHarnessRuntime
+  Call EndHarnessInstall
 FunctionEnd
 
 !macro RequireHarnessFile name
@@ -233,6 +292,7 @@ FunctionEnd
   AllowSkipFiles off
   ; The template's own check is after PREINSTALL. Wait before touching Node.
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  Call BeginHarnessInstall
   ; Tauri includes this file before defining MAINBINARYNAME and MANUPRODUCTKEY.
   ; Resolve them at macro expansion time, not in the helper declarations.
   StrCpy $HarnessMainPath "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -243,6 +303,19 @@ FunctionEnd
   Call PrepareHarnessRuntime
 !macroend
 
+Function CompleteHarnessInstall
+  ${If} $ExistingInstallBeforeCopy = 1
+    ${If} ${FileExists} "$INSTDIR\cloudflared.exe"
+      Delete /REBOOTOK "$INSTDIR\cloudflared.exe"
+    ${EndIf}
+    FileOpen $0 "$INSTDIR\.inspiration-drawer-post-install" w
+    FileWrite $0 "1"
+    FileClose $0
+  ${EndIf}
+  ; Release before Tauri's .onInstSuccess handles /R.
+  Call EndHarnessInstall
+FunctionEnd
+
 !macro NSIS_HOOK_POSTINSTALL
   AllowSkipFiles on
   Call FinishHarnessRuntime
@@ -252,19 +325,13 @@ FunctionEnd
   !insertmacro RebrandHarnessShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$DESKTOP\${HARNESS_LINK_NAME}.lnk"
   !insertmacro RebrandHarnessShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$SMPROGRAMS\$AppStartMenuFolder\${HARNESS_LINK_NAME}.lnk"
   !insertmacro RebrandHarnessShortcut "$SMPROGRAMS\Inspiration Drawer\${PRODUCTNAME}.lnk" "$SMPROGRAMS\Inspiration Drawer\${HARNESS_LINK_NAME}.lnk"
-  ${If} $ExistingInstallBeforeCopy = 1
-    ${If} ${FileExists} "$INSTDIR\cloudflared.exe"
-      Delete /REBOOTOK "$INSTDIR\cloudflared.exe"
-    ${EndIf}
-    FileOpen $0 "$INSTDIR\.inspiration-drawer-post-install" w
-    FileWrite $0 "1"
-    FileClose $0
-  ${EndIf}
+  Call CompleteHarnessInstall
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${If} $UpdateMode <> 1
+    Delete "$INSTDIR\.inspiration-drawer-install.lock"
     !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
     !insertmacro DeleteHarnessShortcut "$DESKTOP\${HARNESS_LINK_NAME}.lnk"
     !insertmacro DeleteHarnessShortcut "$SMPROGRAMS\$AppStartMenuFolder\${HARNESS_LINK_NAME}.lnk"
