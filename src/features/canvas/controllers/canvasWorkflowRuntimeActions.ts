@@ -20,7 +20,10 @@ import { getCanvasDrawerMediaPreviewSource,getCanvasDrawerMediaSource,isCanvasDr
 import { hasHistoricalLocalMediaRoute, CANVAS_GROW_CHUNK,type CanvasAiGeneratedOutput,type CanvasImageItem,type CanvasWorkflowRuntime } from '../../canvasModel';
 import { type CanvasWorkflowNodeTemplate,type CanvasWorkflowTemplate } from '../../canvasTemplates';
 import { applyCanvasWorkflowInternalSlotBindings,collectCanvasWorkflowInternalSlotBindings,getMissingCanvasWorkflowInternalSlots,normalizeCanvasWorkflowRuntime } from '../../canvasWorkflowInternalSlots';
-import { getCanvasAiRetryNodeStatus,mergeCanvasAiRetryOutputSlot } from '../../canvasWorkflowOutputRetry';
+import {
+  canResumeWorkflowDownload, getCanvasAiRetryNodeStatus, hasPendingWorkflowImage,
+  mergeCanvasAiRetryOutputSlot, WORKFLOW_DOWNLOAD_ERROR,
+} from '../../canvasWorkflowOutputRetry';
 import { injectCanvasWorkflowUserInputContext,normalizeCanvasWorkflowUserInput,selectCanvasWorkflowUserInputTargetIds,type CanvasWorkflowUserInputConfig } from '../../canvasWorkflowUserInput';
 import { setCanvasChatVisibility } from '../../chat/runtime/canvasChatVisibility';
 import { requestCanvasWorkflowConversation } from '../../chat/runtime/canvasWorkflowProgress';
@@ -135,7 +138,7 @@ export const runCanvasExpandedWorkflowFromNodeImpl = async (ctx: Pick<canvasWork
     const groupSelectionIds = getCanvasWorkflowGroupItemIdsForSelection(group.groupId);
     pushCanvasUndoSnapshot('重新生成工作流内部节点');
     updateCanvasItemsImmediate(prev => prev.map(item => {
-      if (!runIdSet.has(item.id) || item.ai?.type !== 'image-generator') return item;
+      if (!runIdSet.has(item.id) || item.ai?.type !== 'image-generator' || hasPendingWorkflowImage(item.ai)) return item;
       return {
         ...item,
         ai: {
@@ -166,7 +169,7 @@ export const runCanvasExpandedWorkflowFromNodeImpl = async (ctx: Pick<canvasWork
       });
       if (upstreamRunnableIds.some(inputId => failedIds.has(inputId))) {
         failedIds.add(nodeId);
-        if (current.ai?.type === 'image-generator') {
+        if (current.ai?.type === 'image-generator' && !hasPendingWorkflowImage(current.ai)) {
           updateRunNodeAi(nodeId, {
             status: 'error',
             error: '上游节点生成失败，已跳过',
@@ -211,7 +214,7 @@ export const runCanvasExpandedWorkflowFromNodeImpl = async (ctx: Pick<canvasWork
       });
 
       const latest = getRunCanvasItems().find(item => item.id === nodeId);
-      if (getCanvasAiSuccessfulOutputs(latest).some(isCanvasAiImageOutputReadyForWorkflowDependency)) {
+      if (!hasPendingWorkflowImage(latest?.ai) && getCanvasAiSuccessfulOutputs(latest).some(isCanvasAiImageOutputReadyForWorkflowDependency)) {
         successCount += 1;
       } else {
         failedIds.add(nodeId);
@@ -298,13 +301,13 @@ export const retryCanvasExpandedWorkflowOutputImpl = async (ctx: Pick<canvasWork
         ai: {
           ...latest.ai,
           count: 1,
-          outputs: [],
+          outputs: fallback.workflowDownloadPending ? latest.ai.outputs?.slice(outputIndex, outputIndex + 1) : [],
         },
       } as CanvasImageItem : undefined;
     };
 
     try {
-      updateRetrySlot({ status: 'working', error: undefined, outputs: [] });
+      if (!fallback.workflowDownloadPending) updateRetrySlot({ status: 'working', error: undefined, outputs: [] });
       const singleTarget = getSingleTarget();
       if (!singleTarget) return true;
       await runCanvasAiGeneratorTarget(singleTarget, {
@@ -320,6 +323,10 @@ export const retryCanvasExpandedWorkflowOutputImpl = async (ctx: Pick<canvasWork
       const succeeded = isCanvasAiImageOutputReadyForWorkflowDependency(
         latest?.ai?.outputs?.[outputIndex],
       );
+      if (latest?.ai?.outputs?.[outputIndex]?.workflowDownloadPending || fallback.workflowDownloadPending) {
+        showToast(succeeded ? '原图已保存到本地' : WORKFLOW_DOWNLOAD_ERROR);
+        return true;
+      }
       if (!succeeded) {
         updateCanvasNodeForCanvas(runCanvasId, targetId, item => {
           if (item.ai?.type !== 'image-generator') return item;
@@ -443,17 +450,19 @@ export const retryCanvasCollapsedWorkflowOutputImpl = async (ctx: Pick<canvasWor
       error?: string,
     ) => {
       const selectedOutputs = runtimeItems.find(item => item.id === runtimeTargetId)?.ai?.outputs || [];
+      const outputs = collectFinalOutputs();
+      const pending = runtimeItems.some(item => hasPendingWorkflowImage(item.ai));
+      const workflowRuntime = createCanvasWorkflowRuntimeValue(workflow, runtimeItems, runtime.idMap, moduleNode.ai?.workflowRuntime);
       const status = getCanvasAiRetryNodeStatus(selectedOutputs, requestedStatus);
+      const ready = !pending && outputs.every(output => output.status === 'success');
+      if (status === 'success' && ready) delete workflowRuntime.settledBeforePause;
+      else if (status === 'success' && workflowRuntime.settledBeforePause) {
+        workflowRuntime.settledBeforePause = { ...workflowRuntime.settledBeforePause, [selectedSlot.node.id]: 'success' };
+      }
       updateCanvasAiGeneratorDataForCanvas(runCanvasId, moduleId, {
-        outputs: collectFinalOutputs(),
-        workflowRuntime: createCanvasWorkflowRuntimeValue(
-          workflow,
-          runtimeItems,
-          runtime.idMap,
-          moduleNode.ai?.workflowRuntime,
-        ),
-        status,
-        error: status === 'success' ? undefined : error,
+        outputs, workflowRuntime,
+        status: status === 'success' && !ready ? 'error' : status,
+        error: status === 'success' && ready ? undefined : error || moduleNode.ai?.error,
         generatedAt: Date.now(),
       });
     };
@@ -501,13 +510,13 @@ export const retryCanvasCollapsedWorkflowOutputImpl = async (ctx: Pick<canvasWor
         ai: {
           ...latest.ai,
           count: 1,
-          outputs: [],
+          outputs: fallback.workflowDownloadPending ? latest.ai.outputs?.slice(selectedSlot.index, selectedSlot.index + 1) : [],
         },
       } as CanvasImageItem : undefined;
     };
 
     try {
-      updateRuntimeRetrySlot({ status: 'working', error: undefined, outputs: [] });
+      if (!fallback.workflowDownloadPending) updateRuntimeRetrySlot({ status: 'working', error: undefined, outputs: [] });
       const singleTarget = getSingleTarget();
       if (!singleTarget) return true;
       await runCanvasAiGeneratorTarget(singleTarget, {
@@ -522,6 +531,10 @@ export const retryCanvasCollapsedWorkflowOutputImpl = async (ctx: Pick<canvasWor
       const latestOutput = runtimeItems.find(item => item.id === runtimeTargetId)
         ?.ai?.outputs?.[selectedSlot.index];
       const succeeded = isCanvasAiImageOutputReadyForWorkflowDependency(latestOutput);
+      if (latestOutput?.workflowDownloadPending || fallback.workflowDownloadPending) {
+        showToast(succeeded ? '原图已保存到本地' : WORKFLOW_DOWNLOAD_ERROR);
+        return true;
+      }
       if (!succeeded) {
         runtimeItems = runtimeItems.map(item => {
           if (item.id !== runtimeTargetId || item.ai?.type !== 'image-generator') return item;
@@ -713,9 +726,14 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
     }
 
     const runtime = instantiateCanvasWorkflowTemplateItems(workflow, { x: moduleNode.x, y: moduleNode.y }, workflowMaterialInputIds);
+    const resuming = canResumeWorkflowDownload(moduleNode.ai);
+    const previous = normalizeCanvasWorkflowRuntime(moduleNode.ai?.workflowRuntime);
+    const settled = resuming ? previous.settledBeforePause : undefined;
     let runtimeItems = hydrateCanvasWorkflowSlotAssetsFromDrawer(applyCanvasWorkflowInternalSlotBindings({
       workflow,
-      items: runtime.items,
+      items: resuming ? applyCanvasWorkflowRuntimeSnapshots(
+        workflow, runtime.items, runtime.idMap, normalizeCanvasWorkflowRuntimeSnapshots(previous),
+      ) : runtime.items,
       idMap: runtime.idMap,
       runtime: moduleNode.ai?.workflowRuntime,
     }));
@@ -834,6 +852,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
     ));
     const isToleratedDependencyFailure = (nodeId: string, dependencyId: string) => (
       workflow.id === INDUSTRIAL_DESIGN_FULL_PROCESS_WORKFLOW_ID
+      && !hasPendingWorkflowImage(runtimeItems.find(item => item.id === dependencyId)?.ai)
       && shouldTolerateIndustrialDesignDependencyFailure(
         templateNodeIdByRuntimeId.get(nodeId) || nodeId,
         templateNodeIdByRuntimeId.get(dependencyId) || dependencyId,
@@ -881,7 +900,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
       const slot = outputSlots[slotIndex];
       if (!slot) return fallbackStatus ? { ...draft, status: fallbackStatus, error: fallbackError } : draft;
       const runtimeItem = runtimeItems.find(item => item.id === slot.runtimeId);
-      const output = getCanvasAiSuccessfulOutputs(runtimeItem)[slot.index];
+      const output = runtimeItem?.ai?.outputs?.[slot.index];
       if (!output) {
         return fallbackStatus
           ? { ...draft, status: fallbackStatus, error: fallbackError, generatedAt: draft.generatedAt || Date.now() }
@@ -899,14 +918,26 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
       const slots = outputSlots.filter(slot => slot.runtimeId === item.id);
       if (!slots.length) return [];
       const covered = Math.max(...slots.map(slot => slot.index)) + 1;
-      return getCanvasAiSuccessfulOutputs(item).slice(covered).map(output => ({ ...output, nodeId: item.workflowTemplateNodeId || item.id, nodeLabel: item.item.name }));
+      return (item.ai?.outputs || []).slice(covered).filter(output => output.status === 'success')
+        .map(output => ({ ...output, nodeId: item.workflowTemplateNodeId || item.id, nodeLabel: item.item.name }));
     }));
-    const getRuntimeSnapshots = () => createCanvasWorkflowRuntimeValue(
-      workflow,
-      runtimeItems,
-      runtime.idMap,
-      moduleNode.ai?.workflowRuntime,
-    );
+    const getRuntimeSnapshots = () => {
+      const snapshot = createCanvasWorkflowRuntimeValue(workflow, runtimeItems, runtime.idMap, moduleNode.ai?.workflowRuntime);
+      if (runtimeItems.some(item => hasPendingWorkflowImage(item.ai))) {
+        const results = new Map<string, 'success' | 'failed'>();
+        for (const item of runtimeItems) {
+          const templateId = templateNodeIdByRuntimeId.get(item.id);
+          if (!templateId || hasPendingWorkflowImage(item.ai)) continue;
+          const status = runStatus.get(item.id);
+          if (status === 'success' || status === 'failed') results.set(templateId, status);
+          else if (settled?.[templateId]) results.set(templateId, settled[templateId]);
+        }
+        snapshot.settledBeforePause = Object.fromEntries(results);
+      } else {
+        delete snapshot.settledBeforePause;
+      }
+      return snapshot;
+    };
     const publishWorkflowResult = (
       status: WorkflowResultCardData['status'],
       outputs: CanvasAiGeneratedOutput[],
@@ -1080,7 +1111,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
     updateModuleAi({
       status: 'working',
       error: undefined,
-      outputs: outputDrafts,
+      outputs: resuming ? collectModuleOutputs('working') : outputDrafts,
       generatedAt: Date.now(),
       skillMeta: {
         ...(moduleNode.ai?.skillMeta || {}),
@@ -1121,13 +1152,17 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
         };
         return recoverCanvasAiNodeWithUsableResults(nextItem);
       });
+      // Save paid deliveries to the actual module before waiting for the disk.
+      if (hasPendingWorkflowImage(patch)) {
+        updateModuleAi({ outputs: collectModuleOutputs('working'), workflowRuntime: getRuntimeSnapshots() });
+      }
     };
     const markRuntimeNodeSkipped = (nodeId: string, reason = '上游依赖失败') => {
       runStatus.set(nodeId, 'skipped');
       skippedIds.add(nodeId);
       failedIds.add(nodeId);
       const current = runtimeItems.find(item => item.id === nodeId);
-      if (current?.ai?.type === 'image-generator') {
+      if (current?.ai?.type === 'image-generator' && !hasPendingWorkflowImage(current.ai)) {
         updateRuntimeItemAi(nodeId, {
           status: 'error',
           error: reason,
@@ -1160,6 +1195,17 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
       }
       runStatus.set(nodeId, 'running');
       publishWorkflowProgress();
+      const prior = settled?.[templateNodeIdByRuntimeId.get(nodeId) || ''];
+      if ((prior === 'success' || prior === 'failed') && !hasPendingWorkflowImage(current.ai)) {
+        runStatus.set(nodeId, prior);
+        if (prior === 'success') completedCount += 1;
+        else {
+          failedIds.add(nodeId);
+          recordRuntimeNodeFailure(nodeId, current.ai?.error || current.item.remark || '节点此前已失败');
+        }
+        publishWorkflowProgress();
+        return;
+      }
       if (isCanvasAgentTextTarget(current)) {
         try {
           const output = await runCanvasTextAgentTarget(current, {
@@ -1223,7 +1269,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
         publishWorkflowProgress();
         return;
       }
-      if (getCanvasAiSuccessfulOutputs(current).some(isCanvasAiAssetOutputReadyForWorkflowDependency)) {
+      if (!hasPendingWorkflowImage(current.ai) && getCanvasAiSuccessfulOutputs(current).some(isCanvasAiAssetOutputReadyForWorkflowDependency)) {
         runStatus.set(nodeId, 'success');
         completedCount += 1;
         publishWorkflowProgress();
@@ -1238,7 +1284,7 @@ export const runCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkflowRu
         requireLocalImageOutputs: true,
       });
       const latest = runtimeItems.find(item => item.id === nodeId);
-      if (getCanvasAiSuccessfulOutputs(latest).some(isCanvasAiAssetOutputReadyForWorkflowDependency)) {
+      if (!hasPendingWorkflowImage(latest?.ai) && getCanvasAiSuccessfulOutputs(latest).some(isCanvasAiAssetOutputReadyForWorkflowDependency)) {
         runStatus.set(nodeId, 'success');
         completedCount += 1;
         updateModuleAi({
@@ -1363,7 +1409,7 @@ export const generateCanvasWorkflowModuleNodeImpl = async (ctx: Pick<canvasWorkf
       showToast('工作流包含旧 API 模型，请展开并重新选择钱包模型后再运行');
       return;
     }
-    if (!hasCanvasAiGeneratedResults(target)) {
+    if (canResumeWorkflowDownload(target.ai) || !hasCanvasAiGeneratedResults(target)) {
       const result = await runCanvasWorkflowModuleNode(targetId);
       if (result) onResult?.(result);
       return;

@@ -17,16 +17,51 @@ const LEGACY_CONVERSATIONS_KEY = 'drawer_agent_conversations_v1';
 const LEGACY_MIGRATION_MARKER = 'drawer_chat_sqlite_migration_v1';
 const ACTIVE_CHAT_KEY = 'drawer_chat_active_conversation_v1';
 
-export const listChatConversations = (search = '', limit = 100, offset = 0) => (
-  invoke<ChatConversation[]>('chat_list_conversations', {
-    options: { search, archived: false, limit, offset },
-  })
-);
+const CONVERSATION_PAGE_SIZE = 200;
+
+async function readConversations(options: {
+  scope?: ChatConversationScope; archived?: boolean; search?: string; limit?: number; offset?: number; conversationId?: string;
+}) {
+  const expectedAccountKey = getChatAccountScope();
+  const rows = await invoke<ChatConversation[]>('chat_list_conversations', { options, expectedAccountKey });
+  if (getChatAccountScope() !== expectedAccountKey) throw new Error('账号已切换，请重新加载对话列表。');
+  if (!Array.isArray(rows)) throw new Error('读取会话列表失败，请稍后重试。');
+  return rows;
+}
+
+export async function listScopedChatConversations(scope: ChatConversationScope, search = '') {
+  const owner = getChatAccountScope();
+  const seen = new Set<string>();
+  const conversations: ChatConversation[] = [];
+  for (let offset = 0; ; offset += CONVERSATION_PAGE_SIZE) {
+    const rows = await readConversations({ scope, search, archived: false, limit: CONVERSATION_PAGE_SIZE, offset });
+    if (getChatAccountScope() !== owner) throw new Error('账号已切换，请重新加载对话列表。');
+    const before = seen.size;
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      if (!row.archived && chatConversationInScope(row, scope)) conversations.push(row);
+    }
+    if (rows.length < CONVERSATION_PAGE_SIZE) return conversations;
+    if (seen.size === before) throw new Error('会话列表未能继续加载，请重新打开。');
+  }
+}
+
+// Only an empty, successful ID lookup confirms that a saved binding is gone.
+export async function getChatConversation(conversationId: string, scope: ChatConversationScope) {
+  if (!conversationId || !getChatAccountScope()) throw new Error('请先确认当前账号和会话。');
+  const rows = await readConversations({ conversationId });
+  if (rows.length === 0) return undefined;
+  const row = rows[0];
+  if (rows.length !== 1 || row.id !== conversationId || !chatConversationInScope(row, scope)) {
+    throw new Error('无法核对原会话，请重新打开。');
+  }
+  if (row.archived) throw new Error('原会话已归档，请先恢复该会话。');
+  return row;
+}
 
 export const listArchivedChatConversations = (limit = 50, offset = 0) => (
-  invoke<ChatConversation[]>('chat_list_conversations', {
-    options: { archived: true, limit, offset },
-  })
+  readConversations({ scope: 'desktop', archived: true, limit, offset })
 );
 
 export const countChatConversations = () => invoke<number>('chat_conversation_count');

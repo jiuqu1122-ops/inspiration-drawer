@@ -57,6 +57,32 @@ function deferred<T>() {
 }
 
 describe('GPT Image client job concurrency', () => {
+  it('keeps a paid URL after cache HTTP 503 and merges a sibling restored during the retry', async () => {
+    const { target, ctx, updateAi } = fixture('gpt-image-2.5', 1);
+    const source = 'https://cdn.example/paid.png';
+    vi.mocked(generateCanvasAiProviderImages).mockResolvedValue([source]);
+    const retry = deferred<{ path: string; url: string; sourceUrl: string }>();
+    ctx.cacheCanvasGeneratedImageSource = vi.fn()
+      .mockRejectedValueOnce(new Error('HTTP 503 渠道繁忙')).mockReturnValueOnce(retry.promise);
+    const options = { updateAi, clientRequestId: 'paid', requireLocalImageOutputs: true };
+    await runCanvasAiGeneratorTargetImpl(ctx, target, options);
+    expect(target.ai?.outputs?.[0]).toMatchObject({
+      status: 'success', cacheStatus: 'failed', sourceUrl: source, clientRequestId: 'paid',
+    });
+    const sibling = { id: 'sibling', clientRequestId: 'paid:slot:2', status: 'recovery' as const };
+    target.ai!.outputs = [target.ai!.outputs![0], sibling];
+    const resumed = runCanvasAiGeneratorTargetImpl(ctx, target, options);
+    const found = { ...sibling, status: 'success' as const, path: 'C:/cache/found.png' };
+    target.ai!.outputs = [target.ai!.outputs![0], found];
+    retry.resolve({ path: 'C:/cache/paid.png', url: 'asset://paid', sourceUrl: source });
+    await resumed;
+    expect(target.ai?.outputs?.[0].path).toBe('C:/cache/paid.png');
+    expect(target.ai?.outputs?.[1]).toEqual(found);
+    expect(target.ai?.status).toBe('success');
+    expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(1);
+    expect(ctx.cacheCanvasGeneratedImageSource).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['success', 'error'])('keeps retries invisible until the final image %s', async outcome => {
     const { ctx, target, updateAi } = fixture('gpt-image-2.5', 2);
     const busy = new Error('HTTP 503 渠道繁忙');
@@ -226,6 +252,24 @@ describe('GPT Image client job concurrency', () => {
     expect(invoke).toHaveBeenCalledTimes(6);
   });
 
+  it('keeps a restored sibling when the original image finishes caching late', async () => {
+    const { ctx, target, updateAi } = fixture('gpt-image-2.5', 2);
+    vi.mocked(generateCanvasAiProviderImages).mockResolvedValueOnce(['https://cdn.example/first.png'])
+      .mockRejectedValueOnce(Object.assign(new Error('pending'), { code: 'IMAGE_TASK_RECOVERY_REQUIRED' }));
+    await runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi, clientRequestId: 'with-cache' });
+    const [first, second] = target.ai!.outputs!;
+    expect(second.status).toBe('recovery');
+    const onCache = vi.mocked(ctx.addGeneratedImagesToDrawer).mock.calls[0][1]?.onOutputCachePatch;
+    vi.mocked(invoke).mockResolvedValueOnce({ status: 'succeeded', images: ['https://cdn.example/second.png'] });
+    await runCanvasAiGeneratorTargetImpl(ctx, target, { updateAi });
+    onCache!(first.id, [first.url!], { path: 'first.png' });
+    expect(target.ai!.outputs).toMatchObject([
+      { id: first.id, status: 'success', path: 'first.png' },
+      { id: second.id, status: 'success', clientRequestId: second.clientRequestId, url: 'https://cdn.example/second.png' },
+    ]);
+    expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(2);
+  });
+
   it('discards active-slot completions after cancellation invalidates the request', async () => {
     const { target, ctx, updateAi } = fixture();
     const gate = deferred<string[]>();
@@ -252,7 +296,16 @@ describe('GPT Image client job concurrency', () => {
       expect(new Set(vi.mocked(generateCanvasAiProviderImages).mock.calls.map(([options]) => options.clientRequestId)).size).toBe(6);
       expect(prepareInputs).toHaveBeenCalledTimes(1);
       expect(ctx.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
-      expect(target.ai?.error).toContain(message);
+      if (/IMAGE_TASK_RECOVERY_REQUIRED|AMBIGUOUS_SUBMIT/.test(message)) {
+        expect(target.ai?.status).toBe('recovery');
+        expect(target.ai?.error).toContain('6 张结果待确认');
+        expect(target.ai?.outputs).toMatchObject(Array.from({ length: 6 }, (_, index) => ({
+          status: 'recovery', clientRequestId: `failure-slots:slot:${index + 1}`,
+        })));
+      } else {
+        expect(target.ai?.status).toBe('error');
+        expect(target.ai?.error).toContain(message);
+      }
     },
   );
 });

@@ -7,9 +7,10 @@ import { convertFileSrc,invoke } from '@tauri-apps/api/core';
 import { Brush,ChevronLeft,Clock,Copy,Download,File as FileIcon,Film,Image as ImageIcon,Link,Music,Play,Plus,RefreshCw,RotateCw,Sparkles,Type,Upload,X } from 'lucide-react';
 import { CanvasMusicNode } from '../../canvasMusic';
 import { CanvasAudioContent } from '../../canvasAudio';
-import { canvasImageNeedsRecovery } from '../../canvasImageOutputPlan';
+import { canvasImageNeedsRecovery, hasIndependentCanvasImageRequests, isPendingCanvasImageSlot, stopCanvasImageSlotRecovery } from '../../canvasImageOutputPlan';
 import { canvasImageReferencesDisabled } from '../../canvasImageReferencePolicy';
 import { CanvasAiRunButton } from '../../../components/CanvasAiRunButton';
+import { canResumeWorkflowDownload } from '../../canvasWorkflowOutputRetry';
 import { CanvasGeneratorControls } from '../../../components/CanvasGeneratorControls';
 import { CanvasGeneratorToolbar } from '../../../components/CanvasGeneratorToolbar';
 import { CanvasHorizontalRail,shouldRenderCanvasVideoReferenceRail } from '../../../components/CanvasHorizontalRail';
@@ -1183,7 +1184,9 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                 <p className="mb-2 text-xs font-semibold">{output.nodeLabel || output.name || '音频输出'}</p>
                                                 {outputSource ? <><audio controls src={outputSource} className="w-full" /><a href={outputSource} download={output.name || 'music.mp3'} target="_blank" rel="noreferrer" className="text-xs underline">下载音频</a></> : <p className="text-xs">{output.error || '音乐生成中…'}</p>}
                                               </div>;
-                                              const isOutputError = output.status === 'error';
+                                              const imageSlot = canvasItem.ai?.type === 'image-generator' ? canvasItem.ai.outputs?.[outputIndex] : undefined;
+                                              const isPendingImage = imageSlot && isPendingCanvasImageSlot(imageSlot);
+                                              const isOutputError = output.status === 'error' && !isPendingImage;
                                               const isOutputWorking = output.status === 'working';
                                               const outputMediaType = output.mediaType || canvasAiMediaType;
                                               const isOutputImageCaching = outputMediaType === 'image' && output.cacheStatus === 'pending';
@@ -1244,12 +1247,12 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                   <span className="pointer-events-none absolute left-2 top-2 z-10 max-w-[calc(100%-112px)] truncate rounded-full bg-white/86 px-2 py-0.5 text-[9px] font-black text-stone-700 shadow-sm ring-1 ring-black/[0.04] backdrop-blur-md dark:bg-stone-950/74 dark:text-white/82 dark:ring-white/[0.08]">
                                                     {outputLabel}
                                                   </span>
-                                                  {canRetryWorkflowOutput && !isOutputWorking && (
+                                                  {canRetryWorkflowOutput && !isOutputWorking && !isPendingImage && (
                                                     <button
                                                       data-no-drag="true"
                                                       type="button"
                                                       className="absolute bottom-2 right-2 z-30 flex h-8 w-8 items-center justify-center rounded-full bg-black/82 text-white opacity-0 shadow-md ring-1 ring-white/16 backdrop-blur-md transition-all hover:scale-105 hover:bg-black focus:opacity-100 group-hover/output-tile:opacity-100"
-                                                      title={`只重新生成「${outputLabel}」这张图片`}
+                                                      title={output.workflowDownloadPending ? '重试下载原图' : `只重新生成「${outputLabel}」这张图片`}
                                                       onPointerDown={(event) => {
                                                         event.preventDefault();
                                                         event.stopPropagation();
@@ -1351,8 +1354,29 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                     <span className="flex h-full w-full flex-col items-center justify-center gap-1 px-2">
                                                       <Sparkles className={`h-4 w-4 ${isOutputWorking ? 'animate-pulse' : ''}`} />
                                                       <span className="line-clamp-2 px-2 pt-5 text-[9px] font-black leading-3">
-                                                        {output.status === 'recovery' ? '结果待确认' : isOutputError ? '生成失败' : isOutputWorking ? `生成中 ${outputWorkingElapsedText}` : outputMediaType === 'video' ? '无视频' : '无图片'}
+                                                        {isPendingImage || output.status === 'recovery' ? '结果待确认' : imageSlot?.imageRecoveryClosed === 'stopped' ? '已停止跟踪' : isOutputError ? '生成失败' : isOutputWorking ? `生成中 ${outputWorkingElapsedText}` : outputMediaType === 'video' ? '无视频' : '无图片'}
                                                       </span>
+                                                      {isPendingImage && canvasItem.ai && canvasItem.ai.status !== 'working' && hasIndependentCanvasImageRequests(canvasItem.ai) && (
+                                                        <button
+                                                          type="button"
+                                                          className="p-1 text-[10px] underline underline-offset-2 hover:text-stone-900 dark:hover:text-white"
+                                                          aria-label={`停止跟踪第 ${outputIndex + 1} 张图片`}
+                                                          title={`停止查询原任务 ${imageSlot.clientRequestId}，不会取消云端生成`}
+                                                          onKeyDown={event => event.stopPropagation()}
+                                                          onClick={event => {
+                                                            event.preventDefault();
+                                                            event.stopPropagation();
+                                                            const latest = getLatestCanvasItem().ai;
+                                                            const patch = latest && stopCanvasImageSlotRecovery(latest, imageSlot);
+                                                            if (patch) {
+                                                              updateCanvasAiGeneratorData(canvasItem.id, patch, undefined, '停止跟踪图片');
+                                                              showToast('已停止查询这张图片，云端任务不会取消');
+                                                            }
+                                                          }}
+                                                        >
+                                                          停止跟踪
+                                                        </button>
+                                                      )}
                                                     </span>
                                                   )}
                                                   {isOutputError && outputSource && (
@@ -1379,7 +1403,7 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                                   )}
                                                   {didOutputImageCacheFail && !output.path && !isOutputError && (
                                                     <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 rounded-md bg-amber-50/94 px-2.5 py-1.5 text-[9px] font-black text-amber-800 shadow-sm ring-1 ring-amber-950/[0.08] backdrop-blur-md dark:bg-amber-950/86 dark:text-amber-100 dark:ring-amber-100/[0.1]">
-                                                      {resultSource ? '图片已生成，正在重试保存原图' : '图片尚未保存到本地'}
+                                                      {output.workflowDownloadPending ? '原图下载失败，可重试下载' : resultSource ? '图片已生成，正在重试保存原图' : '图片尚未保存到本地'}
                                                     </div>
                                                   )}
                                                 </div>
@@ -1938,13 +1962,14 @@ const { isSelected, isTextCanvasItem, isCanvasTextAgentRunning, isCanvasTextPlai
                                         </>
                                       )}
                                       <CanvasAiRunButton
-                                        disabled={needsWalletSelection || canvasItem.ai?.status === 'working'
+                                        disabled={(needsWalletSelection && !canvasImageNeedsRecovery(canvasItem.ai)) || canvasItem.ai?.status === 'working'
                                           || isLocalMediaBenchmarking
                                           || canvasWalletVideoModelContext?.capabilityStatus === 'unresolved'
                                           || canvasVideoResolutionRequired
                                           || canvasVideoCreditEstimate?.reason === 'resolution_required'}
                                         isWorking={canvasItem.ai?.status === 'working'}
                                         recoveryRequired={canvasImageNeedsRecovery(canvasItem.ai)}
+                                        resumeDownload={canResumeWorkflowDownload(canvasItem.ai)}
                                         isFrameInterpolation={isCanvasFrameInterpolationItem}
                                         isEnhancement={isCanvasEnhancementItem}
                                         isVideoEnhancement={isCanvasVideoEnhancementItem}

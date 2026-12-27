@@ -1,4 +1,4 @@
-import { cmfMaterialName, type CmfMaterial, type CmfPart, type CmfProject, type CmfView } from './cmfProject';
+import { cmfMaterialName, updateCmfMaterial, type CmfMaterial, type CmfPart, type CmfProject, type CmfView } from './cmfProject';
 
 export function cmfRows(project: CmfProject) {
   const materials = new Map(project.materials.map(item => [item.id, item]));
@@ -20,6 +20,7 @@ export function cmfRows(project: CmfProject) {
     else if (codes.get(part.code.trim())! > 1) missing.push('编号重复');
     if (!part.name.trim() || part.name === '新部件') missing.push('名称');
     if (!material?.color.trim() && !material?.hex) missing.push('颜色');
+    if (material?.reviewColor) missing.push('色号待复核');
     if (!material?.material.trim()) missing.push('基材');
     if (!material?.finish.trim()) missing.push('工艺');
     if (!views.length) missing.push('标注');
@@ -48,25 +49,27 @@ export function editCmfRow(project: CmfProject, id: string, field: CmfDataField,
   }
   const linked = project.materials.find(item => item.id === part.materialId);
   if ((linked?.[field] ?? '') === value) return project;
-  const spec: Omit<CmfMaterial, 'id'> = { ...(linked ?? { name: part.name || part.code, color: '', material: '', finish: '' }),
-    [field]: field === 'hex' ? value || undefined : value };
-  if (field === 'color' && /^#[0-9a-f]{6}$/i.test(value)) spec.hex = value;
-  if ((field === 'color' || field === 'hex') && linked?.pantone) spec.pantone = undefined;
-  if (linked && linked.name === cmfMaterialName(linked)) spec.name = cmfMaterialName(spec) || part.name;
+  const fallback = part.name || part.code;
+  const spec = updateCmfMaterial(linked ?? { id: newId, name: fallback, color: '', material: '', finish: '' }, {
+    [field]: field === 'hex' ? value || undefined : value,
+    ...(field === 'color' && /^#[0-9a-f]{6}$/i.test(value) && { hex: value }),
+  }, fallback);
+  if (field === 'hex' && spec.hex === linked?.hex) return project;
   if (linked && !project.parts.some(item => item.id !== id && item.materialId === linked.id)) {
-    return { ...project, materials: project.materials.map(item => item.id === linked.id ? { ...item, ...spec } : item) };
+    return { ...project, materials: project.materials.map(item => item.id === linked.id ? spec : item) };
   }
+  const copiedName = linked && spec.name === linked.name && linked.name !== cmfMaterialName(linked);
   return { ...project, parts: replace({ materialId: newId }),
-    materials: [...project.materials, { ...spec, id: newId, name: linked && spec.name === linked.name ? part.name || part.code : spec.name }] };
+    materials: [...project.materials, { ...spec, id: newId, name: copiedName ? fallback : spec.name }] };
 }
 
 export function assignSample(project: CmfProject, ids: ReadonlySet<string>, sample: CmfMaterial, newId: string): CmfProject {
-  const { name, color, hex, material, finish } = sample;
+  const { name, color, hex, material, finish, pantone, reviewColor } = sample;
   const same = project.materials.find(item => item.name === name && item.color === color && item.hex === hex
-    && item.material === material && item.finish === finish);
+    && item.material === material && item.finish === finish && item.pantone === pantone && item.reviewColor === reviewColor);
   const materialId = same?.id ?? newId;
   if (!project.parts.some(item => ids.has(item.id) && item.materialId !== materialId)) return project;
-  return { ...project, materials: same ? project.materials : [...project.materials, { id: materialId, name, color, hex, material, finish }],
+  return { ...project, materials: same ? project.materials : [...project.materials, { id: materialId, name, color, hex, material, finish, pantone, reviewColor }],
     parts: project.parts.map(item => ids.has(item.id) ? { ...item, materialId } : item) };
 }
 

@@ -78,12 +78,12 @@ export function CmfDataView({ project, rows, disabled, setProject, onAdd, onLoca
       maxLength: field === 'note' ? 2000 : field === 'hex' ? 7 : 240, defaultValue: value,
     };
     function save(input: HTMLInputElement | HTMLTextAreaElement) {
-      if (value === input.value) return;
       const next = input.value.trim();
-      const issue = dataIssue(project, part, field, next);
+      const issue = value === input.value ? '' : dataIssue(project, part, field, next);
+      input.setCustomValidity(issue);
       setError(issue ? part.code + ' · ' + issue : '');
-      input.value = issue ? value : next;
-      if (issue) return;
+      if (issue || value === input.value) return;
+      input.value = next;
       const id = crypto.randomUUID();
       setProject(previous => editCmfRow(previous, part.id, field, next, id));
     }

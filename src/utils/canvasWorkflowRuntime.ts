@@ -40,7 +40,7 @@ import { cloneDrawerValue } from './canvasSerialization';
 // normalize/clone runtime items, prompts, slot assets or image payload containers
 // just to measure a node. Writers replace ai/runtime/outputs references.
 const previewOutputFields = ['id', 'mediaType', 'assetType', 'url', 'path', 'thumbnail', 'name',
-  'status', 'cacheStatus', 'error', 'generatedAt', 'width', 'height', 'nodeId', 'nodeLabel'] as const;
+  'status', 'cacheStatus', 'workflowDownloadPending', 'error', 'generatedAt', 'width', 'height', 'nodeId', 'nodeLabel'] as const;
 const projectPreviewOutput = (output: CanvasAiGeneratedOutput): CanvasAiGeneratedOutput => {
   const fields = previewOutputFields.flatMap(key => output[key] === undefined ? [] : [[key, output[key]]]);
   return Object.freeze(Object.fromEntries(fields)) as CanvasAiGeneratedOutput;
@@ -309,6 +309,7 @@ export const createCanvasWorkflowRuntimeSnapshots = (
           status: runtimeItem.ai.status,
           error: runtimeItem.ai.error,
           generatedAt: runtimeItem.ai.generatedAt,
+          imageClientRequestId: runtimeItem.ai.imageClientRequestId,
           outputs: cloneDrawerValue(runtimeItem.ai.outputs || []),
         }
         : undefined,
@@ -375,6 +376,7 @@ export const applyCanvasWorkflowRuntimeSnapshots = (
           status: snapshot.ai.status || item.ai.status,
           error: snapshot.ai.error,
           generatedAt: snapshot.ai.generatedAt,
+          imageClientRequestId: snapshot.ai.imageClientRequestId,
           outputs: cloneDrawerValue(snapshot.ai.outputs || []),
           aspectRatio: templateNode?.ai?.aspectRatio || item.ai.aspectRatio,
           outputFormat: templateNode?.ai?.outputFormat || item.ai.outputFormat,

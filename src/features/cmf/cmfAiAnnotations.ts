@@ -1,4 +1,4 @@
-import { cmfMaterialName, type CmfMaterial, type CmfPantoneMatch, type CmfPart, type CmfPoint, type CmfProject } from './cmfProject';
+import { cmfMaterialName, hasCmfColorCode, type CmfMaterial, type CmfPantoneMatch, type CmfPart, type CmfPoint, type CmfProject } from './cmfProject';
 
 export type CmfAiAnnotation = CmfPoint & {
   name: string;
@@ -204,7 +204,7 @@ export function pendingAiColors(project: CmfProject, viewId: string, overlayId?:
     const part = parts.get(mark.partId);
     if (mark.overlayId !== overlayId || part?.note !== confirmation) return [];
     const spec = part.materialId ? materials.get(part.materialId) : undefined;
-    if (spec && (spec.pantone || spec.name !== cmfMaterialName(spec) || /\d|pantone|潘通/i.test(spec.color))) return [];
+    if (spec && (spec.pantone || spec.reviewColor || spec.name !== cmfMaterialName(spec) || hasCmfColorCode(spec.color))) return [];
     return [{ partId: part.id, point: mark.point, name: part.name, spec }];
   }).slice(0, maxAnnotations);
 }

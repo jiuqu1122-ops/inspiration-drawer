@@ -7,6 +7,7 @@ import { CANVAS_AI_PROMPT_PRESET_ADD_VALUE,CANVAS_AI_PROMPT_PRESET_MANAGE_VALUE,
 import { canUseCanvasItemAsAiTarget,canUseCanvasItemAsImageEnhancementInput,canUseCanvasItemAsInputForTarget,getCanvasInputTargetLabel,getCanvasItemNavSource,getCanvasWorkflowTemplateFromNode,hasCanvasAiGeneratedResults,isCanvasAgentTextTarget } from '../../../utils/canvasItemSelectors';
 import { CANVAS_AI_PROMPT_PRESETS,CANVAS_BUILT_IN_WORKFLOWS } from '../../../utils/canvasWorkflowDefinitions';
 import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
+import { canResumeWorkflowDownload } from '../../canvasWorkflowOutputRetry';
 import { getCanvasAiMediaType,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
 import { getCanvasGroupId,getCommonCanvasGroup } from '../../canvasGroups';
 import { formatCanvasWorkingElapsed,isCanvasAiEnhancementType } from '../../canvasLocalMediaTools';
@@ -835,7 +836,7 @@ export function CanvasOverlayPanels({ scope, showAccountStatus }: {
                                       }}
                                     >
                                       <Link aria-hidden="true" />
-                                      {hasCanvasAiGeneratedResults(target) ? '再次运行工作流' : '运行工作流'}
+                                      {canResumeWorkflowDownload(target.ai) ? '继续工作流' : hasCanvasAiGeneratedResults(target) ? '再次运行工作流' : '运行工作流'}
                                     </button>
                                     <button
                                       type="button"

@@ -1,5 +1,5 @@
 import type { ResolvedImageModelCapabilities } from './aiModelCapabilities';
-import type { CanvasAiItemData } from './canvasModel';
+import type { CanvasAiGeneratedOutput, CanvasAiItemData } from './canvasModel';
 
 /** A provider job count is independent of the number of assets returned by it. */
 export function canvasImageOutputPlan(ai: Pick<CanvasAiItemData, 'count'>, capabilities: Pick<ResolvedImageModelCapabilities, 'maxOutputs' | 'maxOutputImages' | 'outputMode'>) {
@@ -39,9 +39,52 @@ export function imageTaskFailureMessage(message?: string, code?: string) {
 
 export function isCanvasImageRecoveryRequired(error: unknown) {
   const message = error instanceof Error ? error.message : String(error || '');
-  return !imageRecoveryFailure(message) && /IMAGE_TASK_RECOVERY_REQUIRED|AMBIGUOUS_SUBMIT|IMAGE_RESULT_PERSISTENCE_FAILED/.test(message);
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+  return !imageRecoveryFailure(message)
+    && /IMAGE_TASK_RECOVERY_REQUIRED|AMBIGUOUS_SUBMIT|IMAGE_RESULT_PERSISTENCE_FAILED/.test(`${code} ${message}`);
 }
 
-export const canvasImageNeedsRecovery = (ai?: CanvasAiItemData) => ai?.type === 'image-generator'
-  && (ai.status === 'recovery' || (ai.status === 'error' && isCanvasImageRecoveryRequired(ai.error)
-    && new Set(ai.outputs?.map(output => output.clientRequestId).filter(Boolean)).size <= 1));
+export function imageSlotRecoveryFailure(message: string) {
+  // An account switch says nothing about the state of the original job.
+  if (/^cloud_account_changed\b/i.test(message.trim())) return;
+  if (/^invalid_request\b/i.test(message.trim())) return '原任务编号无效';
+  return imageRecoveryFailure(message);
+}
+
+export function hasIndependentCanvasImageRequests(ai: CanvasAiItemData) {
+  if (ai.type !== 'image-generator' || !ai.outputs || ai.outputs.length < 2) return false;
+  const first = ai.outputs.find(output => output.clientRequestId)?.clientRequestId;
+  if (!first) return false;
+  return (!!ai.imageClientRequestId && first.startsWith(`${ai.imageClientRequestId}:slot:`))
+    || ai.outputs.some(output => !!output.clientRequestId && output.clientRequestId !== first);
+}
+
+export const isPendingCanvasImageSlot = (output: CanvasAiGeneratedOutput): output is CanvasAiGeneratedOutput & { clientRequestId: string } =>
+  !!output.clientRequestId && !output.imageRecoveryClosed && !output.path && !output.url && !output.sourceUrl
+  && (output.status === 'recovery' || (output.status === 'error' && isCanvasImageRecoveryRequired(output.error)));
+
+export function canvasImageNeedsRecovery(ai?: CanvasAiItemData) {
+  if (ai?.type !== 'image-generator' || ai.status === 'working') return false;
+  if (hasIndependentCanvasImageRequests(ai)) return !!ai.outputs?.some(isPendingCanvasImageSlot);
+  return ai.status === 'recovery' || (ai.status === 'error' && isCanvasImageRecoveryRequired(ai.error));
+}
+
+export function canvasImageSlotSummary(outputs: CanvasAiGeneratedOutput[]) {
+  const completed = outputs.filter(output => output.status === 'success').length;
+  const pending = outputs.filter(isPendingCanvasImageSlot).length;
+  if (pending) return { status: 'recovery' as const, error: `已生成 ${completed}/${outputs.length} 张图片，${pending} 张结果待确认` };
+  const downloading = outputs.find(output => output.workflowDownloadPending);
+  if (downloading) return { status: downloading.cacheStatus === 'failed' ? 'error' as const : 'working' as const, error: downloading.error };
+  if (completed === outputs.length) return { status: 'success' as const, error: undefined };
+  return { status: 'error' as const, error: outputs.find(output => output.status === 'error')?.error || '生成失败' };
+}
+
+export function stopCanvasImageSlotRecovery(ai: CanvasAiItemData, slot: CanvasAiGeneratedOutput) {
+  if (ai.status === 'working' || !ai.outputs || !hasIndependentCanvasImageRequests(ai)) return;
+  const current = ai.outputs.find(output => output.id === slot.id && output.clientRequestId === slot.clientRequestId);
+  if (!current || !isPendingCanvasImageSlot(current)) return;
+  const outputs = ai.outputs.map(output => output === current
+    ? { ...output, status: 'error' as const, imageRecoveryClosed: 'stopped' as const, error: '已停止跟踪原任务' }
+    : output);
+  return { outputs, ...canvasImageSlotSummary(outputs) };
+}

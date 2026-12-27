@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CanvasImageItem, CanvasWorkflowRuntimeNodeSnapshot } from '../../canvasModel';
 import { runDerivedUiEffect01, runDerivedUiEffect02, runDerivedUiEffect03 } from './canvasDerivedEffects';
 import { getCanvasAiOutputPreviewSlots } from '../../../utils/canvasWorkflowRuntime';
+import { invoke } from '@tauri-apps/api/core';
+import { canvasImageNeedsRecovery, stopCanvasImageSlotRecovery } from '../../canvasImageOutputPlan';
+import { recoverCanvasImageOutputs } from '../../canvasImageRecovery';
+import { getCanvasAiTimedOutRecoveryCandidates } from '../../canvasAiTimedOutRecovery';
 
 const lookups = vi.hoisted(() => ({ image: vi.fn(), video: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset://${path}` }));
@@ -37,6 +41,19 @@ const recoveryContext = (): Parameters<typeof runDerivedUiEffect01>[0] => {
 };
 
 describe('background generation recovery scheduling', () => {
+  const independentContext = () => {
+    const ctx = recoveryContext();
+    ctx.canvasItems[0].ai = {
+      ...ctx.canvasItems[0].ai!, imageClientRequestId: 'parent', count: 2, status: 'error',
+      outputs: [
+        { id: 'ok', status: 'success', clientRequestId: 'parent:slot:1', url: 'https://cdn.example/first.png', path: 'first.png' },
+        { id: 'pending', status: 'error', generatedAt: Date.now(), clientRequestId: 'parent:slot:2' },
+      ],
+    };
+    ctx.updateCanvasItemsImmediate = updater => ctx.canvasItems = ctx.canvasItemsRef.current = updater(ctx.canvasItems);
+    ctx.refreshCloudAccount = vi.fn(async () => undefined as never);
+    return ctx;
+  };
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-10-11T12:00:00Z'));
@@ -48,6 +65,100 @@ describe('background generation recovery scheduling', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('keeps an inconclusive receipt out of the settled set and finds only that image after a restart', async () => {
+    const ctx = independentContext();
+    const first = ctx.canvasItems[0].ai!.outputs![0];
+    lookups.image.mockResolvedValueOnce({ status: 'processing', confirmationRequired: true })
+      .mockResolvedValueOnce({ status: 'processing', confirmationRequired: true })
+      .mockResolvedValueOnce({ status: 'succeeded', images: ['https://cdn.example/second.png'] });
+    runDerivedUiEffect01(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.canvasItems[0].ai?.status).toBe('recovery');
+    expect(ctx.canvasItems[0].ai?.outputs?.[1].status).toBe('recovery');
+    expect(canvasImageNeedsRecovery(ctx.canvasItems[0].ai)).toBe(true);
+    expect(ctx.canvasAiTimedOutRecoverySettledRef.current.size).toBe(0);
+    for (let update = 0; update < 20; update++) runDerivedUiEffect01(ctx);
+    expect(lookups.image).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(8_000);
+    runDerivedUiEffect01(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.canvasAiTimedOutRecoverySettledRef.current.size).toBe(0);
+    const restarted = independentContext();
+    restarted.canvasItems = restarted.canvasItemsRef.current = JSON.parse(JSON.stringify(ctx.canvasItems));
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    runDerivedUiEffect01(restarted);
+    await vi.advanceTimersByTimeAsync(0);
+    runDerivedUiEffect01(restarted);
+    expect(restarted.canvasItems[0].ai?.outputs?.[0]).toEqual(first);
+    expect(restarted.canvasItems[0].ai?.outputs?.[1]).toMatchObject({ status: 'success', url: 'https://cdn.example/second.png' });
+    expect(restarted.canvasItems[0].ai?.status).toBe('success');
+    expect(restarted.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(1);
+    expect(lookups.image.mock.calls).toEqual(Array(3).fill(['parent:slot:2']));
+  });
+
+  it('lets later receipts use a free lookup slot while the first two are backing off', async () => {
+    const ctx = independentContext();
+    const ai = ctx.canvasItems[0].ai!;
+    ai.status = 'recovery';
+    const ids = ['first', 'second', 'third', 'fourth'];
+    ai.outputs = ids.map(id => ({ id, clientRequestId: id, status: 'recovery' as const }));
+    lookups.image.mockResolvedValue({ status: 'processing', confirmationRequired: true });
+    ctx.setCanvasAiTimedOutRecoveryTick = () => { setTimeout(() => runDerivedUiEffect01(ctx), 1); };
+    runDerivedUiEffect01(ctx);
+    expect(lookups.image).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(lookups.image.mock.calls).toEqual(ids.map(id => [id]));
+    expect(ctx.canvasAiTimedOutRecoverySettledRef.current.size).toBe(0);
+  });
+
+  it('does not duplicate a background lookup from the control and drops an answer after tracking stops', async () => {
+    const ctx = independentContext();
+    const node = ctx.canvasItems[0];
+    node.ai!.status = 'recovery';
+    const slot = node.ai!.outputs![1];
+    slot.status = 'recovery';
+    let resolve!: (result: unknown) => void;
+    lookups.image.mockImplementation(() => new Promise(done => { resolve = done; }));
+    vi.mocked(invoke).mockClear();
+    runDerivedUiEffect01(ctx);
+    await recoverCanvasImageOutputs(node, {
+      updateAi: vi.fn(), showToast: vi.fn(), refreshCloudAccount: ctx.refreshCloudAccount,
+      addGeneratedImagesToDrawer: ctx.addGeneratedImagesToDrawer, cacheCanvasGeneratedImageSource: vi.fn(),
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    const patch = stopCanvasImageSlotRecovery(node.ai!, slot);
+    expect(patch?.outputs[1].imageRecoveryClosed).toBe('stopped');
+    ctx.updateCanvasItemsImmediate(() => [{ ...node, ai: { ...node.ai!, ...patch } }]);
+    resolve({ status: 'succeeded', images: ['https://cdn.example/late.png'] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
+    expect(canvasImageNeedsRecovery(ctx.canvasItems[0].ai)).toBe(false);
+    expect(getCanvasAiTimedOutRecoveryCandidates(JSON.parse(JSON.stringify(ctx.canvasItems)))).toEqual([]);
+  });
+
+  it('settles a failed output without releasing another pending receipt on the same node', async () => {
+    const ctx = independentContext();
+    const ai = ctx.canvasItems[0].ai!;
+    ai.status = 'recovery';
+    ai.outputs![1].status = 'recovery';
+    ai.outputs!.push({ id: 'third', clientRequestId: 'parent:slot:3', status: 'recovery', generatedAt: Date.now() });
+    lookups.image.mockResolvedValueOnce({ status: 'failed', images: [] })
+      .mockResolvedValueOnce({ status: 'processing', confirmationRequired: true })
+      .mockResolvedValueOnce({ status: 'succeeded', images: ['https://cdn.example/third.png'] });
+    runDerivedUiEffect01(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.canvasItems[0].ai?.status).toBe('recovery');
+    expect(ctx.canvasAiTimedOutRecoverySettledRef.current.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(8_000);
+    runDerivedUiEffect01(ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.canvasItems[0].ai?.status).toBe('error');
+    expect(ctx.canvasItems[0].ai?.outputs?.map(o => o.status)).toEqual(['success', 'error', 'success']);
+    expect(ctx.canvasItems[0].ai?.outputs?.[1].imageRecoveryClosed).toBe('failed');
+    expect(getCanvasAiTimedOutRecoveryCandidates(JSON.parse(JSON.stringify(ctx.canvasItems)))).toEqual([]);
+    expect(lookups.image.mock.calls).toEqual([['parent:slot:2'], ['parent:slot:3'], ['parent:slot:3']]);
   });
 
   it.each([
@@ -125,6 +236,25 @@ describe('background generation recovery scheduling', () => {
 describe('late local image cache completion', () => {
   beforeEach(() => { vi.stubGlobal('window', { setTimeout: vi.fn() }); });
   afterEach(() => { vi.unstubAllGlobals(); });
+  it('leaves a paused workflow download to its resume control', () => {
+    const node = recoveryContext().canvasItems[0];
+    node.ai = { type: 'workflow', status: 'error', outputs: [{
+      id: 'paused', clientRequestId: 'paid-image', status: 'success', cacheStatus: 'failed',
+      workflowDownloadPending: true, sourceUrl: 'https://api.unmind.art/v1/ai/image-results/workflow.png',
+    }] };
+    const cache = vi.fn(async () => ({ path: 'unwanted', url: '', sourceUrl: '' }));
+    runDerivedUiEffect02({
+      isCanvasMode: true, canvasItems: [node], itemsRef: { current: [] },
+      CANVAS_AI_OUTPUT_SOURCE_RECOVERY_RETRY_DELAY_MS: 8000,
+      canvasAiOutputSourceRecoveryAttemptedRef: { current: new Set() },
+      canvasAiOutputSourceRecoveryInFlightRef: { current: new Set() },
+      canvasAiOutputSourceRecoveryRetryAtRef: { current: new Map() },
+      cacheCanvasGeneratedImageSource: cache, updateCanvasItemsImmediate: vi.fn(), setItems: vi.fn(),
+      enqueueCanvasAiOutputThumbnailJob: vi.fn(), scheduleCanvasChangedNodesPatchSave: vi.fn(),
+      scheduleCanvasStateSave: vi.fn(), setCanvasAiOutputSourceRecoveryTick: vi.fn(),
+    });
+    expect(cache).not.toHaveBeenCalled();
+  });
   it.each(['same', 'new-request', 'new-source', 'new-path'] as const)(
     'does not let a failed old cache download change the current %s', async change => {
       const oldSource = 'https://api.unmind.art/v1/ai/image-results/old.png';

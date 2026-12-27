@@ -167,8 +167,14 @@ pub async fn chat_conversation_count(app_handle: tauri::AppHandle) -> Result<i64
 pub async fn chat_list_conversations(
     app_handle: tauri::AppHandle,
     options: ChatConversationListOptions,
+    expected_account_key: Option<String>,
 ) -> Result<Vec<ChatConversationRecord>, String> {
     let account = crate::commands::license::cached_cloud_account_key();
+    if (expected_account_key.is_some() || options.conversation_id.is_some())
+        && (account.is_none() || account != expected_account_key)
+    {
+        return Err("账号已切换，请重新加载对话列表。".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         chat_service::list_conversations(app_handle, options, account.as_deref())
     }).await.map_err(|error| error.to_string())?

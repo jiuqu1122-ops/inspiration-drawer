@@ -1,5 +1,5 @@
 import type { CanvasAiGeneratedOutput, CanvasImageItem } from './canvasModel';
-import { canvasImageNeedsRecovery, imageRecoveryFailure } from './canvasImageOutputPlan';
+import { canvasImageNeedsRecovery, hasIndependentCanvasImageRequests, imageRecoveryFailure, isPendingCanvasImageSlot } from './canvasImageOutputPlan';
 
 export const CANVAS_AI_TIMED_OUT_RECOVERY_MAX_AGE_MS = 30 * 60 * 1000;
 export const CANVAS_AI_STALE_WORKING_RECOVERY_AGE_MS = 15 * 60 * 1000;
@@ -16,6 +16,14 @@ const hasUsableOutputSource = (output: CanvasAiGeneratedOutput) => Boolean(
   String(output.path || output.url || output.sourceUrl || '').trim(),
 );
 
+// Manual recovery and the background effect can race for the same paid slot.
+const activeImageLookups = new Set<string>();
+export const claimCanvasImageLookup = (clientRequestId: string) => {
+  if (activeImageLookups.has(clientRequestId)) return;
+  activeImageLookups.add(clientRequestId);
+  return () => activeImageLookups.delete(clientRequestId);
+};
+
 export const getCanvasAiTimedOutRecoveryCandidates = (
   canvasItems: CanvasImageItem[],
   now = Date.now(),
@@ -26,27 +34,30 @@ export const getCanvasAiTimedOutRecoveryCandidates = (
     (canvasItem.ai?.type !== 'image-generator' && canvasItem.ai?.type !== 'video-generator')
     || canvasItem.ai.credentialSource !== 'wallet'
     || !canvasItem.ai.outputs?.length
-    || (!staleFailure && canvasImageNeedsRecovery(canvasItem.ai))
   ) {
     return [];
   }
+  const independent = hasIndependentCanvasImageRequests(canvasItem.ai);
+  const manualRecovery = !staleFailure && canvasImageNeedsRecovery(canvasItem.ai);
   return canvasItem.ai.outputs.flatMap((output, outputIndex) => {
+    const pendingSlot = independent && isPendingCanvasImageSlot(output);
+    if (output.imageRecoveryClosed || (manualRecovery && !pendingSlot)
+      || (independent && canvasItem.ai?.status === 'working' && output.status !== 'working')) return [];
     const clientRequestId = String(output.clientRequestId || output.taskId || '').trim();
     const mediaType: 'image' | 'video' = canvasItem.ai?.type === 'video-generator'
       ? 'video'
       : output.mediaType || 'image';
     const generatedAt = Number(output.generatedAt || canvasItem.ai?.generatedAt || 0);
     const outputAge = generatedAt > 0 ? now - generatedAt : -1;
-    const isRecoverableState = (output.status === 'error' || output.status === 'success')
+    const isRecoverableState = pendingSlot || (output.status === 'error' || output.status === 'success')
       || ((mediaType === 'video' || staleFailure) && output.status === 'recovery')
       || (output.status === 'working' && (mediaType === 'video' || outputAge >= CANVAS_AI_STALE_WORKING_RECOVERY_AGE_MS));
-    // Video requests can outlive the image reconciliation window and their
-    // result is persisted by the server. Keep those historical receipts
-    // recoverable after an app restart; image lookups retain the old bound.
+    // The age bound is for speculative image lookups. Explicitly pending
+    // independent requests and historical video receipts survive restarts.
     const isRecent = generatedAt > 0
       && outputAge >= 0
       && (mediaType === 'video' || outputAge <= CANVAS_AI_TIMED_OUT_RECOVERY_MAX_AGE_MS);
-    if (!clientRequestId || !isRecoverableState || (!isRecent && !staleFailure) || hasUsableOutputSource(output)) {
+    if (!clientRequestId || !isRecoverableState || (!isRecent && !staleFailure && !pendingSlot) || hasUsableOutputSource(output)) {
       return [];
     }
     return [{ canvasItem, output, outputIndex, clientRequestId, mediaType }];

@@ -20,9 +20,10 @@ import { buildFinalImagePrompt,truncatePromptToUtf8ByteLimit } from '../../appAg
 import { CANVAS_AI_IMAGE_TASK_TIMEOUT_MINUTES,CANVAS_AI_IMAGE_TASK_TIMEOUT_MS,CANVAS_AI_VIDEO_TASK_TIMEOUT_MINUTES,CANVAS_AI_VIDEO_TASK_TIMEOUT_MS,debugXaisImage2,filterCanvasAiVideoModelCandidates,generateCanvasAiProviderImages,generateCanvasAiProviderVideos,getCanvasAiImageOutputConcurrency,getCanvasAiPublicImageModelName,getCanvasAiSlotClientRequestId,getCanvasAiVideoModelCandidates,getDefaultNewApiImageProtocol,hydrateCanvasAiModelCandidateCapabilities,isCanvasAiImageRateLimitError,isMiniMaxH3VideoModel,isSeedanceLikeVideoModel,mergeCanvasAiReferenceSourceItems,resolveCanvasAiImageModelCapabilities,resolveCanvasAiVideoModelCapabilities,shouldRetrySameCanvasAiImageCandidate,shouldUseCanvasAiNativeImageBatchRequest } from '../../canvasAiImage';
 import { findAiCatalogModel,getAiCatalogModels,getChannelModelCapabilities,hasServerAiCatalog,normalizeVideoAspectRatioSelection,normalizeVideoDurationSelection,resolveEffectiveVideoResolution } from '../../aiModelCapabilities';
 import { buildCanvasAiOutputRemoteResultPatch,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
+import { hasPendingWorkflowDownload, WORKFLOW_DOWNLOAD_ERROR } from '../../canvasWorkflowOutputRetry';
 import { waitForChatImageCache, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
 import { generateCanvasMusic } from '../../canvasMusic';
-import { canvasImageOutputPlan, canvasImageNeedsRecovery, imageRecoveryFailure, isCanvasImageRecoveryRequired } from '../../canvasImageOutputPlan';
+import { canvasImageOutputPlan, canvasImageNeedsRecovery, canvasImageSlotSummary, imageRecoveryFailure, isCanvasImageRecoveryRequired } from '../../canvasImageOutputPlan';
 import { recoverCanvasImageOutputs } from '../../canvasImageRecovery';
 import { claimCanvasAiRun,createCanvasAiClientRequestId,releaseCanvasAiRun } from '../../canvasAiRunGuard';
 import { getCanvasAiMediaType,getCanvasAiNodeTitle,isCanvasAiGeneratorType } from '../../canvasAiRuntime';
@@ -637,13 +638,13 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
     const targetAi = target.ai;
     if (targetAi?.type === 'music-generator' && targetAi.musicClientRequestId) return generateCanvasMusic(target, options);
     if (!isCanvasAiGeneratorType(targetAi?.type)) return [] as CanvasAiGeneratedOutput[];
-    if (canvasImageNeedsRecovery(targetAi)) {
+    if (canvasImageNeedsRecovery(targetAi) || (targetAi.type === 'image-generator' && hasPendingWorkflowDownload(targetAi))) {
       return recoverCanvasImageOutputs(target, {
         canvasId: options.canvasId || activeCanvasIdRef.current,
         getLatestTarget: options.getLatestTarget || (() => canvasItemsRef.current.find(item => item.id === target.id)),
         updateAi: options.forceUpdateAi || options.updateAi, showToast, refreshCloudAccount,
-        addGeneratedImagesToDrawer, cacheCanvasGeneratedImageSource,
-        requireLocalImageOutputs: options.requireLocalImageOutputs,
+        addGeneratedImagesToDrawer, cacheCanvasGeneratedImageSource, signal: options.signal,
+        requireLocalImageOutputs: options.requireLocalImageOutputs || !!getCanvasWorkflowGroup(target),
       });
     }
     if (canvasAiCredentialSource !== 'wallet' || hasHistoricalLocalMediaRoute(targetAi)) {
@@ -1020,11 +1021,13 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       const imageOutputPlan = canvasImageOutputPlan(targetAi, resolvedImageCapabilities);
       if (mediaType === 'image') {
         const outputPlanPatch = {
+          credentialSource: 'wallet' as const,
           imageClientRequestId: clientRequestId,
           imageExpectedOutputCount: imageOutputPlan.outputCount,
           imageOutputMode: resolvedImageCapabilities.outputMode,
         };
-        if (resolvedImageCapabilities.outputMode === 'multiple_assets' || currentOutputs.length !== imageOutputPlan.outputCount) {
+        if (resolvedImageCapabilities.outputMode === 'multiple_assets' || targetAi.imageOutputMode === 'multiple_assets'
+          || currentOutputs.length !== imageOutputPlan.outputCount) {
           setCanvasAiOutputs(createCanvasAiOutputDrafts({ ...target, ai: { ...targetAi, ...outputPlanPatch } }, prompt, clientRequestId), outputPlanPatch);
         } else options.updateAi(outputPlanPatch);
       }
@@ -1312,6 +1315,20 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       };
 
       let chatCacheDeadline: number | undefined;
+      const recordWorkflowDelivery = (source: string, index: number, requestId: string) => {
+        if (!options.requireLocalImageOutputs || mediaType !== 'image' || !/^https?:\/\//i.test(source)) return;
+        const delivered: CanvasAiGeneratedOutput = {
+          ...currentOutputs[index],
+          id: currentOutputs[index]?.id || `${requestId}_${index}`,
+          taskId: requestId, clientRequestId: requestId, mediaType, prompt,
+          name: `${requestId}${index > 0 ? `_${index + 1}` : ''}`,
+          ...buildCanvasAiOutputRemoteResultPatch(source), thumbnail: undefined,
+          generatedAt: Date.now(), status: 'success', error: undefined, workflowDownloadPending: true,
+        };
+        const outputs = [...currentOutputs];
+        outputs[index] = delivered;
+        forceCanvasAiOutputs(outputs, { status: 'working', error: undefined });
+      };
       const placeGeneratedMedia = async (
         url: string,
         index: number,
@@ -1338,13 +1355,19 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           ).catch(error => {
             // A confirmed generation must not become a new cloud generation or a
             // local-render fallback just because its optional download failed.
-            if (optionalCache || (preferLocalMedia && !requireLocalImage)) return buildCanvasAiOutputRemoteResultPatch(source);
+            if ((requireLocalImage && remoteSource) || optionalCache || (preferLocalMedia && !requireLocalImage)) return buildCanvasAiOutputRemoteResultPatch(source);
             throw error;
           });
         const cached = optionalCache
           ? await waitForChatImageCache(cache, chatCacheDeadline! - Date.now()) ?? buildCanvasAiOutputRemoteResultPatch(source)
           : await cache;
         if (!isCurrentGeneration()) return;
+        if (requireLocalImage && remoteSource && !cached.path) {
+          forceCanvasAiOutputs(currentOutputs.map((output, slot) => slot === index
+            ? { ...output, cacheStatus: 'failed' as const, error: WORKFLOW_DOWNLOAD_ERROR }
+            : output));
+          return;
+        }
         if ((requireLocalImage || (preferLocalImage && !/^https:\/\//i.test(source))) && !cached.path) {
           throw new Error('图片已生成，但下载到本地失败，已停止后续工作流节点');
         }
@@ -1368,6 +1391,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           mediaType,
           url: displayUrl,
           sourceUrl: cached.sourceUrl || source,
+          workflowDownloadPending: undefined,
           path: cached.path || undefined,
           thumbnail,
           name: durableOutputName,
@@ -1406,15 +1430,17 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
             ...(optionalCache && !cached.path && { cachePath: cache.then(result => result.path || '') }),
             canvasOutputClientRequestId: outputClientRequestId,
             onOutputCachePatch: (outputId, matchSources, patch) => {
+              // A sibling can finish recovery while this download is still pending.
+              const base = getLatestGenerationNode()?.ai?.outputs || currentOutputs;
               const sourceSet = new Set(matchSources);
-              const nextOutputs = currentOutputs.map((currentOutput) => (
+              const nextOutputs = base.map((currentOutput) => (
                 currentOutput.id === outputId
                   && sourceSet.has(getCanvasAiOutputDisplaySource(currentOutput))
                   && currentOutput.clientRequestId === outputClientRequestId
                   ? recoverCanvasAiOutputWithUsableResult({ ...currentOutput, ...patch })
                   : currentOutput
               ));
-              if (nextOutputs.every((currentOutput, outputIndex) => currentOutput === currentOutputs[outputIndex])) return;
+              if (nextOutputs.every((currentOutput, outputIndex) => currentOutput === base[outputIndex])) return;
               currentOutputs = nextOutputs;
               options.updateAi({ outputs: nextOutputs });
             },
@@ -1514,6 +1540,9 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
                 .filter(url => !seenGeneratedUrls.has(url))
                 .slice(0, requestedCount);
               if (freshUrls.length === 0) throw new Error('接口没有返回新的图片数据');
+              if (!isCurrentGeneration()) return;
+              // Save every slot before the first (possibly slow) download.
+              freshUrls.forEach((source, index) => recordWorkflowDelivery(source, index, clientRequestId));
               for (const [index, freshUrl] of freshUrls.entries()) {
                 seenGeneratedUrls.add(freshUrl);
                 await placeGeneratedMedia(freshUrl, index);
@@ -1574,6 +1603,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       };
       const runOutputSlot = async (index: number) => {
         let transientRetryCount = 0;
+        const slotRequestId = getCanvasAiSlotClientRequestId(clientRequestId, index, requestedCount);
         while (true) {
           if (!isCurrentGeneration()) return;
           setCanvasAiOutputs(currentOutputs.map((output, outputIndex) => outputIndex === index
@@ -1584,7 +1614,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
           try {
             const requestOptions = {
               ...generateOptions,
-              clientRequestId: getCanvasAiSlotClientRequestId(clientRequestId, index, requestedCount),
+              clientRequestId: slotRequestId,
               count: 1,
             };
             if (mediaType === 'video') {
@@ -1612,9 +1642,18 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
               throw new Error(mediaType === 'video' ? '接口没有返回新的视频数据' : '接口没有返回新的图片数据');
             }
             seenGeneratedUrls.add(freshUrl);
+            if (!isCurrentGeneration()) return;
+            recordWorkflowDelivery(freshUrl, index, requestOptions.clientRequestId);
             await placeGeneratedMedia(freshUrl, index, requestOptions.clientRequestId);
             return;
           } catch (error) {
+            if (mediaType === 'image' && isCanvasImageRecoveryRequired(error)) {
+              setCanvasAiOutputs(currentOutputs.map((output, slot) => slot === index
+                ? { ...output, clientRequestId: slotRequestId, status: 'recovery' as const,
+                  error: `原任务结果待确认。请求 ID：${slotRequestId}` }
+                : output));
+              return;
+            }
             if (
               mediaType === 'image'
               && !options.signal?.aborted
@@ -1641,9 +1680,12 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
             slotErrors[index] = error;
             const failedAt = Date.now();
             const errorSummary = summarizeGenerationError(error);
+            const terminalImage = mediaType === 'image' && error instanceof Error
+              && 'code' in error && error.code === 'CLOUD_IMAGE_TERMINAL_FAILURE';
             setCanvasAiOutputs(currentOutputs.map((output, outputIndex) => (
               outputIndex === index && output.status !== 'success'
-                ? { ...output, status: 'error' as const, error: errorSummary, generatedAt: output.generatedAt || failedAt }
+                ? { ...output, status: 'error' as const, error: errorSummary, generatedAt: output.generatedAt || failedAt,
+                  ...(terminalImage && { imageRecoveryClosed: 'failed' as const }) }
                 : output
             )), { status: 'working', error: undefined, generatedAt: failedAt });
             return;
@@ -1668,7 +1710,10 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       }
       if (mediaType === 'image' && resolvedImageCapabilities.outputMode === 'multiple_assets') {
         const batch = await waitForCanvasAiProviderTask(generateCanvasAiProviderImages({ ...generateOptions, count: requestedCount }));
-        for (const [index, url] of [...new Set(batch)].entries()) {
+        if (!isCurrentGeneration()) return [];
+        const urls = [...new Set(batch)];
+        urls.forEach((source, index) => recordWorkflowDelivery(source.trim(), index, clientRequestId));
+        for (const [index, url] of urls.entries()) {
           seenGeneratedUrls.add(url);
           await placeGeneratedMedia(url, index);
         }
@@ -1697,10 +1742,23 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       }
 
       if (!isCurrentGeneration()) return [] as CanvasAiGeneratedOutput[];
+      if (mediaType === 'image' && currentOutputs.some(output => output.status === 'recovery')) {
+        const summary = canvasImageSlotSummary(currentOutputs);
+        forceCanvasAiOutputs(currentOutputs, { ...summary, generatedAt: Date.now() });
+        if (options.showResultToast !== false && summary.error) showToast(summary.error);
+        void refreshCloudAccount(true);
+        return generatedOutputs;
+      }
       if (mediaType === 'video' && currentOutputs.some(output => output.status === 'recovery')) {
         const error = new WalletVideoRecoveryPendingError().message;
         forceCanvasAiOutputs(currentOutputs, { status: 'recovery', error });
         if (options.showResultToast !== false) showToast(error);
+        return generatedOutputs;
+      }
+      if (currentOutputs.some(output => output.workflowDownloadPending)) {
+        forceCanvasAiOutputs(currentOutputs, { status: 'error', error: WORKFLOW_DOWNLOAD_ERROR, generatedAt: Date.now() });
+        if (options.showResultToast !== false) showToast(WORKFLOW_DOWNLOAD_ERROR);
+        void refreshCloudAccount(true);
         return generatedOutputs;
       }
       if (generatedOutputs.length === 0) {
@@ -2236,15 +2294,15 @@ export const generateCanvasAiGeneratorNodeImpl = async (ctx: Pick<canvasGenerati
         await runCanvasEnhancementNode(targetId);
         return;
       }
+      if (canvasImageNeedsRecovery(target.ai) && !getCanvasWorkflowGroup(target)) {
+        await runCanvasAiGeneratorNode(targetId);
+        return;
+      }
       if (getCanvasWorkflowGroup(target) && target.ai?.type === 'image-generator') {
         await runCanvasExpandedWorkflowFromNode(targetId);
         return;
       }
       if (target.ai?.type === 'music-generator' && target.ai.musicClientRequestId) {
-        await runCanvasAiGeneratorNode(targetId);
-        return;
-      }
-      if (target.ai?.type === 'image-generator' && canvasImageNeedsRecovery(target.ai)) {
         await runCanvasAiGeneratorNode(targetId);
         return;
       }

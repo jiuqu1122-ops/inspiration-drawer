@@ -1,6 +1,6 @@
 import { confirm } from '../../../app/components/AppConfirmation';
 import { useEffect, useState, type FormEvent } from 'react';
-import { chatConversationInScope, listChatConversations } from '../../chat/storage/chatStorage';
+import { listScopedChatConversations } from '../../chat/storage/chatStorage';
 import type { ChatConversation } from '../../chat/model/chatTypes';
 import { actOnAutomation, defaultAutomationTimeZone, describeAutomation, listAutomation, saveAutomation, subscribeAutomation,
   type AutomationCatalog, type AutomationEditorPreset, type AutomationSpec, type AutomationTask } from '../drawerAutomation';
@@ -43,9 +43,9 @@ export function WorkbenchAutomation({ openConversation, openCalendar, preset }: 
     };
     const unsubscribe = subscribeAutomation(() => void refresh());
     void refresh();
-    void listChatConversations('', 500).then(rows => {
-      if (!stopped) setConversations(rows.filter(row => !row.archived && chatConversationInScope(row, 'desktop')));
-    }).catch(() => {});
+    void listScopedChatConversations('desktop').then(rows => {
+      if (!stopped) setConversations(rows);
+    }).catch(error => { if (!stopped) setMessage(`无法读取已有对话：${String(error)}`); });
     return () => { stopped = true; unsubscribe(); };
   }, []);
   useEffect(() => {

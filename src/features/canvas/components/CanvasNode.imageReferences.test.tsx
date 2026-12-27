@@ -61,6 +61,23 @@ const findButton = (element: ReactElement, label: string) => findElement(element
   child.type === 'button' && (child.props as Record<string, unknown>)['aria-label'] === label
 ));
 
+it('offers recovery instead of a new paid run and lets the user stop only the unresolved image', () => {
+  const state = scenario();
+  const saved = { id: 'first', clientRequestId: 'a', status: 'success' as const, url: 'https://images.example.test/first.png' };
+  state.target.ai = { ...state.target.ai!, count: 2, imageClientRequestId: 'batch', status: 'recovery',
+    outputs: [saved, { id: 'second', clientRequestId: 'b', status: 'recovery' }] };
+  const persist = vi.fn();
+  Object.assign(state.scope, { updateCanvasAiGeneratorData: persist, showToast: vi.fn() });
+  const html = state.html();
+  expect(html).toContain('恢复原任务');
+  expect(html).not.toContain('再次生成');
+  expect(findButton(state.element(), '停止跟踪第 1 张图片')).toBeUndefined();
+  const stop = findButton(state.element(), '停止跟踪第 2 张图片');
+  expect(stop).toBeDefined();
+  stop!.props.onClick({ preventDefault: vi.fn(), stopPropagation: vi.fn() });
+  expect(persist.mock.calls[0][1].outputs).toMatchObject([saved, { clientRequestId: 'b', imageRecoveryClosed: 'stopped' }]);
+});
+
 describe('image resolution controls', () => {
   it.each([
     ['1k', undefined, '2k'],

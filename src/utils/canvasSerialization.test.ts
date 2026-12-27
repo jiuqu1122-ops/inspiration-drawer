@@ -124,6 +124,19 @@ describe('canvas serialization', () => {
     expect(restored.items[0]?.ai?.outputs?.[0]?.status).toBe('success');
   });
 
+  it('keeps independent receipts if the app closes before the final node status is saved', () => {
+    const node = createCanvasNode({ type: 'image-generator', credentialSource: 'wallet', status: 'working',
+      imageClientRequestId: 'run', outputs: [
+        { id: 'a', clientRequestId: 'run:slot:1', status: 'success', path: 'first.png' },
+        { id: 'b', clientRequestId: 'run:slot:2', status: 'recovery' },
+        { id: 'c', clientRequestId: 'run:slot:3', status: 'working' },
+      ] });
+    const restored = sanitizeCanvasPersistedState(JSON.parse(JSON.stringify({ items: [node] }))).items[0];
+    expect(restored.ai).toMatchObject({ status: 'recovery', imageClientRequestId: 'run',
+      outputs: [{ status: 'success', path: 'first.png' }, { status: 'recovery', clientRequestId: 'run:slot:2' },
+        { status: 'recovery', clientRequestId: 'run:slot:3' }] });
+  });
+
   it('keeps registered background runs working across canvas switches', () => {
     const node = createCanvasNode({
       type: 'image-generator',

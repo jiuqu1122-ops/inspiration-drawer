@@ -12,6 +12,9 @@ import {
   runCanvasWorkflowModuleNodeImpl,
 } from './canvasWorkflowRuntimeActions';
 import { getCanvasWorkflowGroup } from '../../../utils/canvasWorkflowRuntime';
+import { sanitizeCanvasPersistedState } from '../../../utils/canvasSerialization';
+import { canvasImageNeedsRecovery } from '../../canvasImageOutputPlan';
+import { canResumeWorkflowDownload } from '../../canvasWorkflowOutputRetry';
 import { CANVAS_BUILT_IN_WORKFLOWS } from '../../../utils/canvasWorkflowDefinitions';
 import { createCanvasAiOutputDraftsImpl } from './canvasMediaActions';
 import { getCanvasImageInputsForNodeImpl, uploadWalletReferenceInputsImpl } from './canvasInputActions';
@@ -58,8 +61,8 @@ function fixture(outputMode: 'single_asset' | 'multiple_assets' = 'multiple_asse
   return { target, ctx, updateAi };
 }
 
-function realControlScenario() {
-  const { target, ctx } = fixture();
+function realControlScenario(outputMode: 'single_asset' | 'multiple_assets' = 'multiple_assets') {
+  const { target, ctx } = fixture(outputMode);
   const ref = ctx.canvasItemsRef;
   const tokens = { current: new Map<string, string>() };
   const sessions = { current: new Map<string, CanvasImageItem[]>() };
@@ -98,8 +101,70 @@ function realControlScenario() {
     }, id),
   };
   const event = { preventDefault: vi.fn(), stopPropagation: vi.fn(), currentTarget: { disabled: false } };
-  return { target, ref, tokens, pending, control, event };
+  return { target, ref, tokens, pending, control, event, ctx };
 }
+
+it('recovers only the held independent slot through the real control after restart and never submits a third image', async () => {
+  const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+  vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+  const scenario = realControlScenario('single_asset');
+  scenario.target.ai!.count = 2;
+  const click = () => handleCanvasAiRunClickImpl(scenario.control,
+    scenario.event as unknown as Parameters<typeof handleCanvasAiRunClickImpl>[1], scenario.target.id);
+  const posted: string[] = [];
+  const checked: string[] = [];
+  let ready = false;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    const data = args as { request: { clientRequestId: string }; clientRequestId: string };
+    if (command === 'generate_cloud_images') {
+      posted.push(data.request.clientRequestId);
+      if (posted.length === 1) return { images: ['https://cdn.example/first.png'] };
+      throw new Error('IMAGE_TASK_RECOVERY_REQUIRED');
+    }
+    if (command !== 'get_cloud_image_generation_by_request' && command !== 'recover_cloud_image_generation') {
+      throw new Error(`Unexpected IPC command: ${command}`);
+    }
+    checked.push(data.clientRequestId);
+    return ready ? { status: 'succeeded', images: ['https://cdn.example/second.png'] }
+      : { status: 'processing', confirmationRequired: true, recoveryStatus: 'manual_confirmation_required', images: [] };
+  });
+  vi.useFakeTimers();
+  vi.stubGlobal('window', { setTimeout, clearTimeout, performance: { now: () => Date.now() } });
+  try {
+    click();
+    await vi.advanceTimersByTimeAsync(1_200);
+    await Promise.all(scenario.pending);
+    const parentId = scenario.target.ai!.imageClientRequestId;
+    expect(posted).toEqual([`${parentId}:slot:1`, `${parentId}:slot:2`]);
+    expect(scenario.target.ai).toMatchObject({ status: 'recovery', credentialSource: 'wallet',
+      outputs: [{ status: 'success', clientRequestId: posted[0] }, { status: 'recovery', clientRequestId: posted[1] }] });
+    const original = structuredClone(scenario.target.ai!.outputs![0]);
+    expect(canvasImageNeedsRecovery(scenario.target.ai)).toBe(true);
+    click();
+    await Promise.all(scenario.pending);
+    expect(scenario.target.ai?.status).toBe('recovery');
+    const saved = JSON.stringify({ items: scenario.ref.current });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    scenario.ref.current = sanitizeCanvasPersistedState(JSON.parse(saved)).items;
+    const restored = scenario.ref.current[0];
+    expect(canvasImageNeedsRecovery(restored.ai)).toBe(true);
+    ready = true;
+    click();
+    await Promise.all(scenario.pending);
+    expect(scenario.ref.current).toEqual([restored]);
+    expect(restored.ai).toMatchObject({ status: 'success', imageClientRequestId: parentId });
+    expect(restored.ai!.outputs![0]).toEqual(original);
+    expect(restored.ai!.outputs![1]).toMatchObject({ status: 'success', url: 'https://cdn.example/second.png', clientRequestId: posted[1] });
+    expect(canvasImageNeedsRecovery(restored.ai)).toBe(false);
+    expect(scenario.ctx.addGeneratedImagesToDrawer).toHaveBeenCalledTimes(2);
+    expect(checked).toEqual(Array(4).fill(posted[1]));
+    expect(posted).toHaveLength(2);
+    expect(scenario.tokens.current.size).toBe(0);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
 
 it.each(['recovery', 'error'] as const)('keeps a partially completed image on the original %s request through its real control', async status => {
   const scenario = realControlScenario();
@@ -471,6 +536,93 @@ it('preserves a completed historical node when its run control is used again', a
   expect(scenario.tokens.current.size).toBe(0);
   expect(invoke).not.toHaveBeenCalled();
   expect(generateCanvasAiProviderImages).not.toHaveBeenCalled();
+});
+
+it.each(['full', 'single', 'downstream', 'failed sibling'])('restores paid workflow downloads without repeating the request (%s)', async mode => {
+  const { target, ctx } = fixture('multiple_assets', 2);
+  const agent = { ...target, id: 'analysis', ai: undefined };
+  const render = { ...target, id: 'render', inputs: [agent.id], ai: { ...target.ai!, count: 2 } };
+  const next = { ...target, id: 'finish', inputs: [render.id] };
+  const nodes = mode === 'downstream' ? [agent, render, next] : [agent, render];
+  const failedSibling = vi.fn();
+  if (mode === 'failed sibling') nodes.push({ ...next, id: 'failed', inputs: [agent.id] });
+  const moduleNode: CanvasImageItem = {
+    ...target, id: 'module', ai: {
+      type: 'workflow', status: 'idle', workflow: { id: 'paid', label: '产品效果图', hint: '', nodes },
+    },
+  };
+  const ref = { current: [moduleNode] };
+  const first = 'https://cdn.example/first.png';
+  const second = 'https://cdn.example/second.png';
+  const last = 'https://cdn.example/last.png';
+  let offline = true;
+  let beforeFirstDownload = '';
+  ctx.createCanvasImagePreviewThumbnail = vi.fn(async () => 'thumbnail');
+  ctx.cacheCanvasGeneratedImageSource = vi.fn(async source => {
+    beforeFirstDownload ||= JSON.stringify(ref.current[0].ai?.workflowRuntime);
+    if (offline && source === first) throw new Error('HTTP 503');
+    return { path: 'C:/cache/' + source.split('/').pop(), url: 'asset://cached', sourceUrl: source };
+  });
+  vi.mocked(generateCanvasAiProviderImages).mockResolvedValueOnce([first, second]).mockResolvedValueOnce([last]);
+  type Run = Parameters<typeof runCanvasWorkflowModuleNodeImpl>[0];
+  const common: Run = {
+    activeCanvasIdRef: ctx.activeCanvasIdRef, canvasItemsRef: ref, commitCanvasAiPromptDraft: vi.fn(),
+    canvasSessionItemsRef: { current: new Map() }, canvasAiRunTokensRef: { current: new Map() },
+    workflowResultPublisherRef: { current: vi.fn() }, getCanvasSessionItems: () => ref.current,
+    itemsRef: { current: [] }, foldersRef: { current: [] }, isCanvasModeRef: { current: true },
+    getCanvasAiErrorSummary: message => message ?? '', markCanvasRunNodeActive: vi.fn(), markCanvasRunNodeSettled: vi.fn(),
+    notifyCanvasAiGenerationResult: vi.fn(), showToast: vi.fn(), updateCanvasSelection: vi.fn(),
+    waitForCanvasBackgroundPatches: async () => {}, hydrateCanvasWorkflowSlotAssetsFromDrawer: items => items,
+    instantiateCanvasWorkflowTemplateItems: workflow => ({
+      workflow, items: structuredClone(nodes), idMap: new Map(nodes.map(node => [node.id, node.id])),
+    }),
+    updateCanvasAiGeneratorDataForCanvas: (_canvas, _id, patch) => {
+      const current = ref.current[0];
+      return ref.current[0] = { ...current, ai: { ...current.ai!, ...patch } };
+    },
+    runCanvasTextAgentTarget: vi.fn(async (_node, options) => {
+      options.updateTextOutput('product brief');
+      return 'product brief';
+    }),
+    runCanvasAiGeneratorTarget: async (node, options) => {
+      if (node.id !== 'failed') return runCanvasAiGeneratorTargetImpl(ctx, node, options);
+      failedSibling();
+      options.updateAi({ status: 'error', error: '模型不支持该分辨率', outputs: [] });
+      return [];
+    },
+  };
+  const run = () => generateCanvasWorkflowModuleNodeImpl({
+    ...common, runCanvasWorkflowModuleNode: id => runCanvasWorkflowModuleNodeImpl(common, id),
+    appendCanvasItems: vi.fn(), cloneCanvasWorkflowModuleForRerun: () => { throw new Error('unexpected clone'); },
+  }, moduleNode.id);
+  await run();
+  expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(1);
+  expect(beforeFirstDownload).toContain(first);
+  expect(beforeFirstDownload).toContain(second);
+  const saved = JSON.stringify({ items: ref.current });
+  ref.current = sanitizeCanvasPersistedState(JSON.parse(saved)).items;
+  const receipt = () => {
+    const runtime = ref.current[0].ai?.workflowRuntime;
+    return !Array.isArray(runtime) && runtime?.nodeSnapshots?.render.ai?.outputs?.[0];
+  };
+  const requestId = vi.mocked(generateCanvasAiProviderImages).mock.calls[0][0].clientRequestId;
+  expect(receipt()).toMatchObject({ clientRequestId: requestId, sourceUrl: first, status: 'success', cacheStatus: 'failed', workflowDownloadPending: true });
+  expect(ref.current[0].ai?.status).toBe('error');
+  const resume = mode === 'single' ? () => retryCanvasCollapsedWorkflowOutputImpl({
+    ...common, pushCanvasUndoSnapshot: vi.fn(), createCanvasAiOutputDrafts: ctx.createCanvasAiOutputDrafts,
+  }, moduleNode.id, 0) : run;
+  await resume();
+  expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(1);
+  expect(receipt()).toMatchObject({ clientRequestId: requestId, sourceUrl: first, workflowDownloadPending: true });
+  offline = false;
+  await resume();
+  expect(receipt()).toMatchObject({ sourceUrl: first, clientRequestId: requestId, path: 'C:/cache/first.png', cacheStatus: 'ready' });
+  expect(ref.current[0].ai?.status).toBe(mode === 'failed sibling' ? 'error' : 'success');
+  expect(failedSibling).toHaveBeenCalledTimes(mode === 'failed sibling' ? 1 : 0);
+  expect(canResumeWorkflowDownload(ref.current[0].ai)).toBe(false);
+  expect(common.runCanvasTextAgentTarget).toHaveBeenCalledTimes(1);
+  expect(generateCanvasAiProviderImages).toHaveBeenCalledTimes(mode === 'downstream' ? 2 : 1);
+  expect(vi.mocked(ctx.cacheCanvasGeneratedImageSource).mock.calls.filter(([url]) => url === second)).toHaveLength(1);
 });
 
 it('blocks full and single-output workflow runs before cloning, clearing outputs or submitting', async () => {

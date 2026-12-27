@@ -18,19 +18,25 @@ function mergeBindings(base: WorkflowChatBinding[], updates: WorkflowChatBinding
 
 function storedBindings(storage: Pick<Storage, 'getItem'>): WorkflowChatBinding[] {
   const raw = storage.getItem(chatAccountStorageKey(KEY));
-  if (!raw) return [];
-  let value: unknown;
-  try { value = JSON.parse(raw); } catch { return []; }
-  return Array.isArray(value) ? value.filter(item => item && typeof item.canvasId === 'string'
-    && typeof item.nodeId === 'string' && typeof item.conversationId === 'string') : [];
+  if (raw === null) return [];
+  const value: unknown = JSON.parse(raw);
+  if (!Array.isArray(value)) throw new Error('工作流会话记录格式不正确。');
+  return value.filter(item => item && typeof item.canvasId === 'string'
+    && typeof item.nodeId === 'string' && typeof item.conversationId === 'string');
+}
+
+function bindingSnapshot(storage: Pick<Storage, 'getItem'>) {
+  let stored: WorkflowChatBinding[] = [];
+  let failed = storage === unavailable;
+  try { stored = storedBindings(storage); } catch { failed = true; }
+  const rows = mergeBindings(stored, pending.get(storage)?.get(chatAccountStorageKey(KEY)) ?? []).map(({ canvasId, nodeId, conversationId, result }) => ({
+    canvasId, nodeId, conversationId, result: normalizeWorkflowResultCardData(result) ?? undefined,
+  }));
+  return { rows, failed };
 }
 
 export function readWorkflowChatBindings(storage: Pick<Storage, 'getItem'> = browserStorage()): WorkflowChatBinding[] {
-  let stored: WorkflowChatBinding[] = [];
-  try { stored = storedBindings(storage); } catch { /* The current window can still show its pending updates. */ }
-  return mergeBindings(stored, pending.get(storage)?.get(chatAccountStorageKey(KEY)) ?? []).map(({ canvasId, nodeId, conversationId, result }) => ({
-    canvasId, nodeId, conversationId, result: normalizeWorkflowResultCardData(result) ?? undefined,
-  }));
+  return bindingSnapshot(storage).rows;
 }
 
 export function saveWorkflowChatBinding(binding: WorkflowChatBinding, storage: BindingStorage = browserStorage()) {
@@ -49,5 +55,9 @@ export function saveWorkflowChatBinding(binding: WorkflowChatBinding, storage: B
 }
 
 export function getWorkflowChatBinding(canvasId: string, nodeId?: string, storage: Pick<Storage, 'getItem'> = browserStorage()) {
-  return readWorkflowChatBindings(storage).filter(item => item.canvasId === canvasId && (!nodeId || item.nodeId === nodeId)).slice(-1)[0];
+  const { rows, failed } = bindingSnapshot(storage);
+  const binding = rows.filter(item => item.canvasId === canvasId && (!nodeId || item.nodeId === nodeId)).slice(-1)[0];
+  // Pending updates can still identify a chat, but a failed read cannot prove it is unbound.
+  if (failed && !binding) throw new Error('暂时无法读取工作流会话记录，请稍后重试。');
+  return binding;
 }

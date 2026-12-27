@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { canvasImageOutputPlan } from './canvasImageOutputPlan';
 import { canvasImageNeedsRecovery, recoverCanvasImageOutputs } from './canvasImageRecovery';
+import { getCanvasAiTimedOutRecoveryCandidates } from './canvasAiTimedOutRecovery';
 import type { CanvasImageItem } from './canvasModel';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => `asset://${path}` }));
@@ -73,6 +74,57 @@ it('does not replace a newer generation when an older recovery finishes late', a
   expect(opts.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
 });
 
+it('merges independent replies with live output data and only resumes the request that is still pending', async () => {
+  const node = structuredClone(target);
+  node.ai = { ...node.ai!, credentialSource: 'wallet', outputs: [
+    { id: 'a', clientRequestId: 'done', status: 'success', url: 'https://cdn.example/first.png' },
+    { id: 'b', clientRequestId: 'failed', status: 'recovery' },
+    { id: 'c', clientRequestId: 'latest', status: 'recovery' },
+    { id: 'd', clientRequestId: 'unknown', status: 'recovery' },
+  ] };
+  let latest = structuredClone(node);
+  const opts = { ...options(), getLatestTarget: () => latest,
+    updateAi: vi.fn(patch => { latest = { ...latest, ai: { ...latest.ai!, ...patch } }; }) };
+  vi.mocked(invoke).mockResolvedValueOnce({ status: 'refunded', images: [] })
+    .mockResolvedValueOnce({ status: 'succeeded', images: ['https://cdn.example/stale.png'] })
+    .mockRejectedValueOnce('cloud_account_changed');
+  const pending = recoverCanvasImageOutputs(node, opts);
+  latest.ai!.outputs![0].path = 'saved.png';
+  latest.ai!.outputs![2] = { ...latest.ai!.outputs![2], status: 'success', path: 'recovered.png' };
+  await pending;
+  expect(latest.ai?.status).toBe('recovery');
+  expect(latest.ai!.outputs!).toMatchObject([
+    { status: 'success', path: 'saved.png' }, { status: 'error', imageRecoveryClosed: 'failed' },
+    { status: 'success', path: 'recovered.png' }, { status: 'recovery', clientRequestId: 'unknown' },
+  ]);
+  expect(opts.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
+  expect(getCanvasAiTimedOutRecoveryCandidates([latest]).map(entry => entry.clientRequestId)).toEqual(['unknown']);
+  vi.mocked(invoke).mockResolvedValueOnce({ status: 'succeeded', images: ['https://cdn.example/fourth.png'] });
+  await recoverCanvasImageOutputs(latest, opts);
+  expect(latest.ai?.status).toBe('error');
+  expect(latest.ai!.outputs![3].url).toBe('https://cdn.example/fourth.png');
+  expect(getCanvasAiTimedOutRecoveryCandidates([latest])).toEqual([]);
+  expect(vi.mocked(invoke).mock.calls).toEqual(['failed', 'latest', 'unknown', 'unknown'].map(clientRequestId =>
+    ['recover_cloud_image_generation', { clientRequestId }]));
+});
+
+it('ignores a late independent answer after the node has been replaced', async () => {
+  const node = structuredClone(target);
+  node.ai!.outputs = [{ id: 'a', status: 'success', clientRequestId: 'paid-a', path: 'a.png' },
+    { id: 'b', status: 'recovery', clientRequestId: 'paid-b' }];
+  let finish!: (result: unknown) => void;
+  vi.mocked(invoke).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const latest = structuredClone(node);
+  const opts = { ...options(), getLatestTarget: () => latest };
+  const pending = recoverCanvasImageOutputs(node, opts);
+  latest.ai!.imageClientRequestId = 'other-batch';
+  finish({ status: 'succeeded', images: ['https://cdn.example/late.png'] });
+  expect(await pending).toEqual([]);
+  expect(opts.updateAi).not.toHaveBeenCalled();
+  expect(opts.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
+  expect(opts.showToast).not.toHaveBeenCalled();
+});
+
 it('does not restore an older error after another generation starts', async () => {
   let reject!: (reason: Error) => void;
   vi.mocked(invoke).mockImplementation(() => new Promise((_resolve, fail) => { reject = fail; }));
@@ -98,6 +150,36 @@ it('checks the request again after downloading recovered images locally', async 
   latest = { ...latest, ai: { ...latest.ai!, imageClientRequestId: 'new-request', status: 'working' } };
   finish({ path: 'old.png' });
   expect(await pending).toEqual([]);
-  expect(opts.updateAi).toHaveBeenCalledTimes(1);
+  expect(opts.updateAi).toHaveBeenCalledTimes(2);
+  expect(opts.updateAi.mock.lastCall?.[0].outputs[0]).toMatchObject({
+    sourceUrl: 'https://cdn.example/old.png', workflowDownloadPending: true, clientRequestId: 'original-receipt',
+  });
+  expect(opts.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('keeps the original source if a recovered workflow image cannot be saved (independent: %s)', async independent => {
+  const node = structuredClone(target);
+  if (independent) {
+    node.ai!.outputs = [
+      { id: 'done', status: 'success', clientRequestId: 'job-a', path: 'original.png' },
+      { id: 'waiting', status: 'recovery', clientRequestId: 'job-b' },
+    ];
+  }
+  const source = 'https://api.unmind.art/v1/ai/image-results/recovered.png';
+  const clientRequestId = independent ? 'job-b' : 'original-receipt';
+  vi.mocked(invoke).mockResolvedValue({ status: 'succeeded', images: [source] });
+  const opts = { ...options(), requireLocalImageOutputs: true, getLatestTarget: () => node,
+    updateAi: vi.fn(patch => Object.assign(node.ai!, patch)),
+    cacheCanvasGeneratedImageSource: vi.fn(async () => { throw new Error('no space'); }) };
+  expect(await recoverCanvasImageOutputs(node, opts)).toEqual([]);
+  const index = independent ? 1 : 0;
+  expect(opts.updateAi.mock.calls.find(([patch]) => patch.outputs)?.[0].outputs[index]).toMatchObject({
+    sourceUrl: source, clientRequestId, workflowDownloadPending: true, cacheStatus: 'pending',
+  });
+  expect(node.ai!.outputs![index]).toMatchObject({ sourceUrl: source, clientRequestId,
+    status: 'success', cacheStatus: 'failed', workflowDownloadPending: true });
+  expect(node.ai!.status).toBe('error');
+  expect(canvasImageNeedsRecovery(node.ai)).toBe(false);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('recover_cloud_image_generation', { clientRequestId });
   expect(opts.addGeneratedImagesToDrawer).not.toHaveBeenCalled();
 });
