@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod github_skills;
+#[cfg(windows)]
+mod install_guard;
 mod network_repair;
 mod model_file_actions;
 mod github_skill_commands;
@@ -15554,6 +15556,14 @@ fn recover_after_snip(
     Ok(())
 }
 
+fn position_main_at_first_open(main: &WebviewWindow) {
+    if let Err(error) = center_main_window_at_startup(main) {
+        eprintln!("main window startup placement failed: {error}");
+        let _ = main.center();
+    }
+    renderer_diagnostics::record_window_state(main, "main_startup_bounds", "first_open");
+}
+
 #[tauri::command]
 fn open_drawer(app_handle: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
     if POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
@@ -15579,11 +15589,7 @@ fn open_drawer(app_handle: tauri::AppHandle, width: f64, height: f64) -> Result<
     if first_open || is_main_workbench_active() || is_startup_close_locked() {
         apply_main_workbench_mode(&main);
         if first_open {
-            if let Err(error) = center_main_window_at_startup(&main) {
-                eprintln!("main window startup placement failed: {error}");
-                let _ = main.center();
-            }
-            renderer_diagnostics::record_window_state(&main, "main_startup_bounds", "first_open");
+            position_main_at_first_open(&main);
         }
         window_action(&main, WindowAction::Show, "open_drawer").map_err(|e| e.to_string())?;
         if first_open {
@@ -15650,22 +15656,37 @@ fn open_drawer(app_handle: tauri::AppHandle, width: f64, height: f64) -> Result<
 }
 
 #[tauri::command]
-fn consume_post_install_launch(
-    app_handle: tauri::AppHandle,
-    width: f64,
-    height: f64,
-) -> Result<bool, String> {
+fn consume_post_install_launch(app_handle: tauri::AppHandle) -> Result<bool, String> {
+    if !POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    let main = app_handle
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
     if !POST_INSTALL_LAUNCH_PENDING.swap(false, Ordering::AcqRel) {
         return Ok(false);
     }
 
+    // An explicit restart should reveal the workbench once, even with the
+    // drawer's accidental-touch protection enabled. Keep that preference.
+    apply_main_workbench_mode(&main);
+    if MAIN_STARTUP_PLACEMENT_PENDING.swap(false, Ordering::AcqRel) {
+        position_main_at_first_open(&main);
+    }
+    if renderer_diagnostics::restore_main_window(&main, "post_install_launch").is_err() {
+        window_action(&main, WindowAction::Show, "post_install_launch_fallback")
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = main.emit("startup-preview-open", ());
     set_startup_close_lock(0);
-    open_drawer(app_handle, width, height)?;
     Ok(true)
 }
 
 #[tauri::command]
 fn close_drawer(app_handle: tauri::AppHandle) -> Result<(), String> {
+    if POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let main = app_handle
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
@@ -16694,7 +16715,9 @@ fn schedule_startup_drawer_rescue(app: tauri::AppHandle) {
         // Give the frontend time to finish restoring the window after installation.
         if POST_INSTALL_LAUNCH_PENDING.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(8200));
-            POST_INSTALL_LAUNCH_PENDING.store(false, Ordering::Release);
+            if matches!(consume_post_install_launch(app.clone()), Ok(true)) {
+                return;
+            }
         }
 
         if is_anti_touch_locked() || window_is_visible(&app, "main") {
@@ -16706,6 +16729,13 @@ fn schedule_startup_drawer_rescue(app: tauri::AppHandle) {
 }
 
 fn main() {
+    // Setup replaces the EXE first. A second click must not start WebView,
+    // the cache cleaner or any bundled tools before the installer's /R launch.
+    #[cfg(windows)]
+    if std::env::current_exe().is_ok_and(|exe| install_guard::installation_in_progress(&exe)) {
+        return;
+    }
+
     tauri::Builder::default()
         .manage(renderer_diagnostics::DiagnosticState::default())
         .on_window_event(|window, event| {

@@ -33,7 +33,7 @@ describe('desktop release', () => {
     expect(cargoLock.replace(/\r\n/g, '\n')).toContain(`name = "inspiration-drawer"\nversion = "${pkg.version}"`);
     expect(tauri.identifier).toBe('com.inspirationdrawer.app'); expect(tauri.productName).toBe('Inspiration Drawer');
     expect(tauri.bundle.createUpdaterArtifacts).toBe(true);
-    expect(tauri.plugins.updater.windows.installMode).toBe('quiet');
+    expect(tauri.plugins.updater.windows.installMode).toBe('passive');
     expect(tauri.bundle.windows.nsis.installMode).toBe('currentUser');
   });
   it('links to the matching build installer and release notes', () => {

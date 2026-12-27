@@ -30,6 +30,7 @@ RequestExecutionLevel user
 Name "Harness test"
 OutFile "probe.exe"
 !include LogicLib.nsh
+!include FileFunc.nsh
 ; Tauri's original macro uses process names only. Reject the test if it
 ; survives instead of running any process management on the host.
 !macro CheckIfAppIsRunning executableName productName
@@ -77,6 +78,7 @@ Section
     IntCmp $4 0 finish finish wait_for_worker
   finish:
     Call FinishHarnessRuntime
+    Call EndHarnessInstall
     SetSilent silent
 SectionEnd
 `;
@@ -151,6 +153,7 @@ test('installer waits for its own app and releases only the locked bundled runti
   await writeFile(join(root, 'incomplete'), '');
   await assert.rejects(install(['/S', '/UPDATE']), error => error.code === 2);
   await rm(join(root, 'incomplete'));
+  assert.equal(await readFile(node, 'utf8'), 'not owned', 'an empty extraction must roll back');
   await rm(node);
   const beforeWorker = await start(main, 'process.stdin.resume()');
   await assert.rejects(install(['/S', '/UPDATE']), error => error.code === 2);
@@ -214,4 +217,112 @@ test('installer waits for its own app and releases only the locked bundled runti
   assert.equal(unrelated.proc.exitCode, null);
   assert.equal(held.proc.exitCode, null);
   assert.ok(existsSync(node));
+});
+
+// Allow only the known Tauri callback, never the generated payload or registry writes.
+const onSuccess = [
+  'Function .onInstSuccess',
+  '  ${If} $PassiveMode = 1',
+  '  ${OrIf} ${Silent}',
+  '    ${GetOptions} $CMDLINE "/R" $R0',
+  '    ${IfNot} ${Errors}',
+  '      ${GetOptions} $CMDLINE "/ARGS" $R0',
+  '      nsis_tauri_utils::RunAsUser "$INSTDIR\\${MAINBINARYNAME}.exe" "$R0"',
+  '    ${EndIf}',
+  '  ${EndIf}',
+  'FunctionEnd',
+].join('\n');
+
+test('shortcut clicks during extraction are blocked and /R starts the completed install once', {
+  skip: process.platform !== 'win32' || (!compiler && !process.env.CI) ? 'requires Windows and Tauri NSIS' : false,
+  timeout: 90000,
+}, async t => {
+  const normalize = value => value.replace(/^\s*;.*$/gm, '').replace(/\s+/g, ' ').trim();
+  if (template) {
+    const actual = template.match(/Function \.onInstSuccess\b[^]*?FunctionEnd/)?.[0];
+    assert.equal(normalize(actual || ''), normalize(onSuccess), 'review the Tauri restart callback');
+  }
+  const base = await realpath(tmpdir());
+  const root = await mkdtemp(join(base, 'drawer-restart-'));
+  const app = join(root, '灵感 harness');
+  const main = join(app, 'inspiration-drawer.exe');
+  const launches = join(app, 'launches.txt');
+  const marker = join(app, '.inspiration-drawer-post-install');
+  t.after(async () => {
+    assert.ok((await realpath(root)).startsWith(base + sep + 'drawer-restart-'));
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  await mkdir(join(app, 'h'), { recursive: true });
+  const guard = fileURLToPath(new URL('../../src-tauri/src/install_guard.rs', import.meta.url));
+  await writeFile(join(root, 'shortcut.rs'), `
+    #![windows_subsystem = "windows"]
+    #[path = ${JSON.stringify(guard)}] mod install_guard;
+    use std::{env, fs, io::Write};
+    fn main() {
+        let exe = env::current_exe().unwrap();
+        if install_guard::installation_in_progress(&exe) { std::process::exit(73); }
+        let dir = exe.parent().unwrap();
+        let mut log = fs::OpenOptions::new().create(true).append(true).open(dir.join("launches.txt")).unwrap();
+        let complete = dir.join(".inspiration-drawer-post-install").exists()
+            && fs::read(dir.join("h/node.exe")).unwrap_or_default() == b"updated runtime";
+        writeln!(log, "{} {}", complete, env::args().nth(1).unwrap_or_default()).unwrap();
+    }
+  `);
+  const options = { cwd: root, windowsHide: true, timeout: 30000 };
+  await run('rustc', ['--edition=2021', 'shortcut.rs', '-o', main], options);
+  const pluginDir = plugins || join(dirname(compiler), 'Plugins', 'x86-unicode', 'additional');
+  const probe = fixture.slice(0, fixture.indexOf('AutoCloseWindow true')) + String.raw`
+!addplugindir "${pluginDir}"
+Var PassiveMode
+AutoCloseWindow true
+Function .onInit
+  StrCpy $INSTDIR "$EXEDIR\灵感 harness"
+  IfSilent +2
+    StrCpy $PassiveMode 1
+  SetSilent silent
+FunctionEnd
+Section
+  StrCmp $PassiveMode 1 0 +2
+    SetSilent normal
+  SetOutPath "$INSTDIR"
+  !insertmacro NSIS_HOOK_PREINSTALL
+  IfFileExists "$INSTDIR\h\node.exe" 0 +2
+    Abort "old worker path still available"
+  ExecWait '"$INSTDIR\inspiration-drawer.exe" --during-media' $0
+  IntCmp $0 73 +2
+    Abort "early launch"
+  IfFileExists "$EXEDIR\abort" 0 +2
+    Abort "simulated cancellation"
+  File "/oname=h\node.exe" "new-runtime"
+  ExecWait '"$INSTDIR\inspiration-drawer.exe" --during-tools' $0
+  IntCmp $0 73 +2
+    Abort "late launch"
+  Call FinishHarnessRuntime
+  Call CompleteHarnessInstall
+SectionEnd
+` + onSuccess;
+  await writeFile(join(root, 'probe.nsi'), probe);
+  await writeFile(join(root, 'new-runtime'), 'updated runtime');
+  await run(compiler, ['/V2', '/INPUTCHARSET', 'UTF8', 'probe.nsi'], options);
+  for (const name of ['worker.mjs', 'turn-worker.mjs', 'node.exe']) await writeFile(join(app, 'h', name), 'old');
+  const install = (...args) => run(join(root, 'probe.exe'), args, options);
+  await writeFile(join(root, 'abort'), '');
+  await assert.rejects(install('/S', '/R', '/UPDATE', '/ARGS'), error => error.code === 2);
+  assert.equal(await readFile(join(app, 'h', 'node.exe'), 'utf8'), 'old');
+  assert.ok(!existsSync(marker));
+  await rm(join(root, 'abort'));
+  await install('/S', '/UPDATE');
+  assert.ok(existsSync(marker));
+  assert.ok(!existsSync(launches));
+  let expected = '';
+  for (const mode of ['/S', '/P']) {
+    await rm(marker);
+    await install(mode, '/R', '/UPDATE', '/ARGS', '--reopened');
+    expected += 'true --reopened\n';
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (existsSync(launches) && (await readFile(launches, 'utf8')).length >= expected.length) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(await readFile(launches, 'utf8'), expected);
+  }
 });
