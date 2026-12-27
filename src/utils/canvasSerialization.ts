@@ -2,6 +2,8 @@ import type { BufferItem, FloatingNoteSnapshot } from '../types';
 import type { CanvasPersistedState } from '../types/canvasRuntime';
 import { clamp } from '../features/common';
 import { restoreCanvasNodeLists } from '../features/canvas/canvasStoredData';
+import { canvasImageSlotSummary, hasIndependentCanvasImageRequests, isPendingCanvasImageSlot } from '../features/canvasImageOutputPlan';
+import { canResumeWorkflowDownload } from '../features/canvasWorkflowOutputRetry';
 import {
   CANVAS_BASE_HEIGHT,
   CANVAS_BASE_WIDTH,
@@ -216,8 +218,18 @@ const normalizeInterruptedCanvasAiRun = (
     }
   }
   if (cleanItem.ai?.status !== 'working' || activeRunNodeIds?.has(cleanItem.id)) return cleanItem;
+  // A crash can occur between saving a receipt and publishing the node summary.
+  if (cleanItem.ai.credentialSource === 'wallet' && hasIndependentCanvasImageRequests(cleanItem.ai)) {
+    const outputs = cleanItem.ai.outputs!.map(output => output.status === 'working' && output.clientRequestId
+      ? { ...output, status: 'recovery' as const, error: `原任务结果待确认。请求 ID：${output.clientRequestId}` }
+      : output);
+    if (outputs.some(isPendingCanvasImageSlot)) {
+      return { ...cleanItem, ai: { ...cleanItem.ai, outputs, ...canvasImageSlotSummary(outputs) } };
+    }
+  }
   const failedAt = cleanItem.ai.generatedAt || Date.now();
-  const interruptedError = '上次生成已中断，请重新生成';
+  const interruptedError = canResumeWorkflowDownload(cleanItem.ai)
+    ? '工作流已暂停，请继续工作流以恢复原任务' : '上次生成已中断，请重新生成';
   return {
     ...cleanItem,
     ai: {

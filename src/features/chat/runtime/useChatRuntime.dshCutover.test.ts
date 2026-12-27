@@ -20,6 +20,7 @@ import { rememberChatModel } from './chatModelSelection';
 import { PLUGIN_DRAFT_REPAIR } from '../tools/chatPluginDraft';
 import { getGeneratedFilesFromToolCall, type ChatConversation, type ChatMessage, type ChatSummary, type ChatToolCall, type PendingChatAttachment } from '../model/chatTypes';
 import { listChatMessages, writeActiveChatConversationId } from '../storage/chatStorage';
+import { setChatAccountScope } from '../storage/chatAccountScope';
 import { ChatCloudVideoFailed } from '../tools/chatLocalVideo';
 import { ChatImagePendingError } from '../tools/chatImageOutputOperation';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
@@ -154,6 +155,7 @@ const execute = vi.fn(createInspirationChatToolExecutor({
 }));
 
 beforeEach(async () => {
+  setChatAccountScope('a'.repeat(64));
   directory = await mkdtemp(join(tmpdir(), 'drawer-dsh-cutover-'));
   actualCanvasNodes.clear();
   turns.length = unexpected.length = 0; conversations.clear(); messages.clear(); toolRows.clear();
@@ -237,7 +239,10 @@ beforeEach(async () => {
       case 'chat_upsert_conversation': {
         const row = structuredClone(args.conversation as ChatConversation); conversations.set(row.id, row); return row;
       }
-      case 'chat_list_conversations': return [...conversations.values()];
+      case 'chat_list_conversations': {
+        const { conversationId } = args.options as { conversationId?: string };
+        return [...conversations.values()].filter(row => conversationId ? row.id === conversationId : !row.archived);
+      }
       case 'chat_conversation_count': return conversations.size;
       case 'chat_upsert_message': {
         const row = structuredClone(args.message as ChatMessage);
@@ -547,7 +552,7 @@ afterEach(async () => {
     expect(unexpected, 'unhandled native effects').toEqual([]);
     expect(forbiddenEffect).not.toHaveBeenCalled();
     expect(legacy(), 'model calls must use only desktop_dsh_turn').toEqual([]);
-  } finally { vi.unstubAllGlobals(); }
+  } finally { setChatAccountScope(null); vi.unstubAllGlobals(); }
 });
 
 async function start(text: string, attachments: PendingChatAttachment[] = []) {
@@ -2874,6 +2879,18 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     });
     expect(persisted(turn.t.conversationId)[0]).toMatchObject({ status: 'completed', content: summary });
     expect(ackIds()).toEqual(Array.from({ length: 6 }, (_, index) => providerId(turn.t, index + 1)));
+  });
+
+  it('does not recreate an archived automation target that is absent from the history list', async () => {
+    await renderRuntime('chat');
+    const id = crypto.randomUUID();
+    const conversationId = `chat-conversation-automation-${id}`;
+    conversations.set(conversationId, { id: conversationId, title: '原始标题', archived: true,
+      createdAt: 1, updatedAt: 1, model: 'fixture' });
+    expect(await hook.executeAutomationRun({ id, title: '日报', prompt: '整理', conversationId,
+      account: 'a'.repeat(64), createConversation: true })).toBe('failed');
+    expect(conversations.get(conversationId)).toMatchObject({ archived: true, title: '原始标题' });
+    expect(turns).toHaveLength(0);
   });
 
   it('asks before saving a scheduled chat and sends each admitted run through the wallet turn', async () => {

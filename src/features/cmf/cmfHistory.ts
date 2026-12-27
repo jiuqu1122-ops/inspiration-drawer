@@ -1,9 +1,12 @@
-import { useState, type SetStateAction } from 'react';
+import { useRef, useState, type SetStateAction } from 'react';
 import { newCmfProject, type CmfProject } from './cmfProject';
 
 type Step = { project: CmfProject; imageBytes: number };
-type History = { project: CmfProject; past: Step[]; future: Step[]; field?: string; time?: number };
-export const beginHistory = (project: CmfProject): History => ({ project, past: [], future: [] });
+type History = { project: CmfProject; saved: WeakSet<CmfProject>; past: Step[]; future: Step[]; field?: string; time?: number };
+// A saved snapshot can also be reached via undo or redo. Do not pin its images after history evicts it.
+export const beginHistory = (project: CmfProject): History => ({ project, saved: new WeakSet([project]), past: [], future: [] });
+export const markHistorySaved = (state: History, project: CmfProject): History =>
+  ({ ...state, saved: new WeakSet([project]), field: undefined });
 
 // Edits share immutable image data. Bound the extra images kept alive by removals or replacements.
 function imageCost(previous: CmfProject, current: CmfProject) {
@@ -51,7 +54,7 @@ export function recordProject(state: History, change: SetStateAction<CmfProject>
     // A merged gesture may replace or remove an image after its first frame.
     past = push(past.slice(0, -1), past[past.length - 1].project, project);
   }
-  return { project, past, future: [], field, time };
+  return { project, saved: state.saved, past, future: [], field, time };
 }
 
 export function stepHistory(state: History, direction: 'undo' | 'redo'): History {
@@ -60,20 +63,29 @@ export function stepHistory(state: History, direction: 'undo' | 'redo'): History
   if (!stack.length) return state;
   const { project } = stack[stack.length - 1];
   const opposite = push(undo ? state.future : state.past, state.project, project);
-  return { project, past: undo ? stack.slice(0, -1) : opposite, future: undo ? opposite : stack.slice(0, -1) };
+  return { project, saved: state.saved, past: undo ? stack.slice(0, -1) : opposite, future: undo ? opposite : stack.slice(0, -1) };
 }
 
 export function useCmfHistory() {
   const [history, setHistory] = useState(() => beginHistory(newCmfProject()));
+  // A blur and save can run in the same event, before React renders the committed field.
+  const current = useRef(history);
+  function replace(next: History) {
+    current.current = next;
+    setHistory(next);
+  }
   return {
     project: history.project,
+    dirty: !history.saved.has(history.project),
+    getProject() { return current.current.project; },
+    isSaved() { return current.current.saved.has(current.current.project); },
+    markSaved(project: CmfProject) { replace(markHistorySaved(current.current, project)); },
     setProject(change: SetStateAction<CmfProject>, field?: string) {
-      const time = Date.now();
-      setHistory(state => recordProject(state, change, field, time));
+      replace(recordProject(current.current, change, field));
     },
-    loadProject(project: CmfProject) { setHistory(beginHistory(project)); },
+    loadProject(project: CmfProject) { replace(beginHistory(project)); },
     canUndo: !!history.past.length,
     canRedo: !!history.future.length,
-    step(direction: 'undo' | 'redo') { setHistory(state => stepHistory(state, direction)); },
+    step(direction: 'undo' | 'redo') { replace(stepHistory(current.current, direction)); },
   };
 }

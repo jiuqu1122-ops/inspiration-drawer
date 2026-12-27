@@ -5,9 +5,11 @@ import { deleteRhinoConversationPreviews } from './rhinoStepPreviews';
 import { deleteMediaReadConversationPreviews } from './mediaReadPreviews';
 import {
   chatConversationInScope, deleteChatConversation, deleteChatConversations,
+  listScopedChatConversations,
   migrateLegacyAgentConversations, readActiveChatConversationId, writeActiveChatConversationId, upsertChatConversation,
 } from './chatStorage';
 import { setChatAccountScope } from './chatAccountScope';
+import { searchChatSessionHistory } from './chatSessionHistory';
 import { addChatProject, readChatHistoryPreferences } from './chatWorkbenchHistoryPreferences';
 import { getWorkflowChatBinding, saveWorkflowChatBinding } from './workflowChatStorage';
 import { loadChatWorkflowDraft, saveChatWorkflowDraft } from '../attachments/chatWorkflowDraftStore';
@@ -136,6 +138,39 @@ describe('chat storage per signed-in account', () => {
     const chat = conversation('new', 'new');
     await upsertChatConversation(chat);
     expect(invoke).toHaveBeenCalledWith('chat_upsert_conversation', { conversation: chat, expectedAccountKey: 'alice' });
+  });
+
+  it.each([199, 200, 201, 500])('includes the oldest of %i desktop records in full-text search', async count => {
+    setChatAccountScope('alice');
+    const records = Array.from({ length: count }, (_, index) => conversation(`chat-${index}`, '普通对话'));
+    const oldest = records[count - 1].id;
+    const offsets: number[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, raw) => {
+      const args = raw as Record<string, unknown>;
+      if (command === 'desktop_harness_capability') return { matched: args?.conversationId === oldest };
+      expect(command).toBe('chat_list_conversations');
+      expect(args).toMatchObject({ expectedAccountKey: 'alice', options: { scope: 'desktop', archived: false, limit: 200 } });
+      const { offset, limit } = args?.options as { offset: number; limit: number };
+      offsets.push(offset);
+      return records.slice(offset, offset + limit);
+    });
+    const ids = (await listScopedChatConversations('desktop')).map(row => row.id);
+    expect(ids).toEqual(records.map(row => row.id));
+    expect(offsets).toEqual(Array.from({ length: Math.floor(count / 200) + 1 }, (_, index) => index * 200));
+    expect(await searchChatSessionHistory('正文', ids, new AbortController().signal)).toEqual(new Set([oldest]));
+    vi.mocked(invoke).mockReset();
+  });
+
+  it('rejects a repeated full page or a change of owner instead of returning an incomplete list', async () => {
+    setChatAccountScope('alice');
+    const page = Array.from({ length: 200 }, (_, index) => conversation(`chat-${index}`, '普通对话'));
+    vi.mocked(invoke).mockResolvedValueOnce(page).mockResolvedValueOnce(page);
+    await expect(listScopedChatConversations('desktop')).rejects.toThrow('继续加载');
+    vi.mocked(invoke).mockResolvedValueOnce(page).mockImplementationOnce(async () => {
+      setChatAccountScope('bob');
+      return [];
+    });
+    await expect(listScopedChatConversations('desktop')).rejects.toThrow('账号已切换');
   });
 });
 

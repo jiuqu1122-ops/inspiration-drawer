@@ -19,8 +19,8 @@ import { chatModuleApiScopes, useDrawerNativeExtensions } from '../../drawer/dra
 import { useNativeDesktopPetChat } from '../runtime/desktopPluginChat';
 import { useCloudAccount } from '../../cloudAccountContext';
 import { useAutomationConversation, useDrawerAutomationRunner } from '../../drawer/drawerAutomation';
-import { getWorkflowChatBinding, saveWorkflowChatBinding } from '../storage/workflowChatStorage';
-import type { WorkflowResultCardData } from '../../agentModel';
+import { getWorkflowChatBinding, saveWorkflowChatBinding, type WorkflowChatBinding } from '../storage/workflowChatStorage';
+import { getChatAccountScope } from '../storage/chatAccountScope';
 import { createCanvasWorkflowSnapshot, workflowSnapshotHash } from '../attachments/chatWorkflowAttachments';
 import { assertRhinoResultTarget, getRhinoTools, prepareCanvasRhinoTurn, shouldForkRhinoTarget, useRhinoBridge, withRhinoTools } from '../../rhino/useRhinoBridge';
 
@@ -209,64 +209,54 @@ export function ChatHost({
     void runtime.selectConversation(memoryConversationRequest.conversationId);
   }, [memoryConversationRequest, pendingMemorySelection, runtime.loading, runtime.selectConversation]);
   const [viewMounted, setViewMounted] = useState(resolvedVisible);
-  const [workflowConversationId, setWorkflowConversationId] = useState('');
-  const [savedWorkflowResult, setSavedWorkflowResult] = useState<WorkflowResultCardData | undefined>();
+  const [workflowBinding, setWorkflowBinding] = useState<WorkflowChatBinding>();
   const restoredWorkflowCanvasRef = useRef('');
-  const activeWorkflowBindingRef = useRef<{ canvasId: string; nodeId: string } | null>(null);
-  useEffect(() => {
-    if (!inCanvas || !resolvedVisible || runtime.loading || restoredWorkflowCanvasRef.current === canvasId) return;
-    restoredWorkflowCanvasRef.current = canvasId;
-    const saved = getWorkflowChatBinding(canvasId);
-    const binding = saved && runtime.conversations.some(item => item.id === saved.conversationId) ? saved : undefined;
-    setWorkflowConversationId(binding?.conversationId || '');
-    setSavedWorkflowResult(binding?.result);
-    activeWorkflowBindingRef.current = binding || null;
-    if (binding && !pendingMemorySelection) {
-      void runtime.selectConversation(binding.conversationId);
-    }
-  }, [canvasId, inCanvas, pendingMemorySelection, resolvedVisible, runtime.conversations, runtime.loading, runtime.selectConversation]);
   const handledWorkflowConversationRequestRef = useRef('');
+  const workflowLoadVersion = useRef(0);
+  useEffect(() => () => {
+    workflowLoadVersion.current++;
+    restoredWorkflowCanvasRef.current = '';
+  }, [canvasId, chatAccountKey]);
 
   useEffect(() => {
-    if (
-      !inCanvas
-      || runtime.loading
-      || !workflowConversationRequest
-      || workflowConversationRequest.canvasId !== canvasId
-      || workflowConversationRequest.id === handledWorkflowConversationRequestRef.current
-    ) return;
-    handledWorkflowConversationRequestRef.current = workflowConversationRequest.id;
-    const binding = getWorkflowChatBinding(canvasId, workflowConversationRequest.nodeId);
-    activeWorkflowBindingRef.current = workflowConversationRequest;
-    if (binding && runtime.conversations.some(item => item.id === binding.conversationId)) {
-      setWorkflowConversationId(binding.conversationId);
-      setSavedWorkflowResult(binding.result);
-      runtime.selectConversation(binding.conversationId);
-      return;
-    }
-    setWorkflowConversationId('');
-    setSavedWorkflowResult(undefined);
-    void runtime.newConversation(workflowConversationRequest.title)
-      .then(conversation => {
-        if (conversation) {
-          saveWorkflowChatBinding({ canvasId, nodeId: workflowConversationRequest.nodeId, conversationId: conversation.id });
-          if (activeWorkflowBindingRef.current === workflowConversationRequest) setWorkflowConversationId(conversation.id);
-        }
-      })
-      .catch(error => {
-        if (handledWorkflowConversationRequestRef.current === workflowConversationRequest.id) {
-          handledWorkflowConversationRequestRef.current = '';
-        }
-        onNotice?.(`创建工作流会话失败：${String(error)}`);
-      });
-  }, [canvasId, inCanvas, onNotice, runtime.conversations, runtime.loading, runtime.newConversation, runtime.selectConversation, workflowConversationRequest]);
+    if (!inCanvas || runtime.loading || !chatAccountKey || chatAccountKey !== getChatAccountScope()) return;
+    const request = workflowConversationRequest?.canvasId === canvasId
+      && workflowConversationRequest.id !== handledWorkflowConversationRequestRef.current ? workflowConversationRequest : undefined;
+    if (!request && (!resolvedVisible || restoredWorkflowCanvasRef.current === canvasId)) return;
+    restoredWorkflowCanvasRef.current = canvasId;
+    if (request) handledWorkflowConversationRequestRef.current = request.id;
+    const version = ++workflowLoadVersion.current;
+    const current = () => workflowLoadVersion.current === version && chatAccountKey === getChatAccountScope();
+    setWorkflowBinding(undefined);
+    void (async () => {
+      const saved = getWorkflowChatBinding(canvasId, request?.nodeId);
+      if (saved && await runtime.resolveStoredConversation(saved.conversationId)) {
+        if (!current()) return;
+        setWorkflowBinding(saved);
+        if (request || !pendingMemorySelection) await runtime.selectConversation(saved.conversationId);
+        return;
+      }
+      // Opening a canvas never creates a chat. Only a new run may replace a deleted binding.
+      if (!request || !current()) return;
+      const conversation = await runtime.newConversation(request.title);
+      if (!current()) return;
+      const created = { canvasId, nodeId: request.nodeId, conversationId: conversation.id };
+      saveWorkflowChatBinding(created);
+      setWorkflowBinding(created);
+    })().catch(error => {
+      if (current()) onNotice?.(`打开工作流会话失败：${String(error)}`);
+    });
+  }, [canvasId, chatAccountKey, inCanvas, onNotice, pendingMemorySelection, resolvedVisible, runtime.loading,
+    runtime.newConversation, runtime.resolveStoredConversation, runtime.selectConversation, workflowConversationRequest]);
 
   useEffect(() => {
-    const binding = activeWorkflowBindingRef.current;
-    if (!binding || !workflowConversationId || !canvasWorkflowResult || canvasWorkflowResult.workflowNodeId !== binding.nodeId) return;
-    saveWorkflowChatBinding({ ...binding, conversationId: workflowConversationId, result: canvasWorkflowResult });
-    setSavedWorkflowResult(canvasWorkflowResult);
-  }, [canvasWorkflowResult, workflowConversationId]);
+    if (!workflowBinding || workflowBinding.canvasId !== canvasId || chatAccountKey !== getChatAccountScope()
+      || !canvasWorkflowResult || canvasWorkflowResult.workflowNodeId !== workflowBinding.nodeId
+      || canvasWorkflowResult === workflowBinding.result) return;
+    const updated = { ...workflowBinding, result: canvasWorkflowResult };
+    saveWorkflowChatBinding(updated);
+    setWorkflowBinding(updated);
+  }, [canvasId, canvasWorkflowResult, chatAccountKey, workflowBinding]);
 
   useEffect(() => {
     if (resolvedVisible) {
@@ -325,8 +315,8 @@ export function ChatHost({
         imageMaskAttachmentId={imageMaskAttachmentId}
         onImageMaskAttachmentChange={setImageMaskAttachmentId}
         workflowResult={inCanvas
-          ? workflowConversationId === runtime.activeConversationId
-            ? savedWorkflowResult
+          ? workflowBinding?.canvasId === canvasId && workflowBinding.conversationId === runtime.activeConversationId
+            ? workflowBinding.result
             : undefined
           : viewProps.workflowResult}
       />}

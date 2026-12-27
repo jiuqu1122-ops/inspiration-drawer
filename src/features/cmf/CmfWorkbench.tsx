@@ -1,11 +1,11 @@
 import { confirm } from '../../app/components/AppConfirmation';
 import { invoke } from '@tauri-apps/api/core';
 import { AlignStartVertical, Box, Boxes, PanelsTopLeft, Check, ChevronDown, Copy, Download, Eye, EyeOff, Files, FolderOpen, ImagePlus, Images, Layers, Maximize2, Minimize2, Minus, MousePointer2, Plus, Redo2, Ruler, Save, Scaling, ScanLine, Sparkles, SwatchBook, Table2, Trash2, Undo2, Upload } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type MouseEvent } from 'react';
 import { RoundedSelect } from '../../components/RoundedSelect';
 import { buildCmfCsv, buildCmfSheet, saveCmfFile } from './cmfExport';
 import { buildCmfSvg } from './cmfSvg';
-import { applyCmfBom, cmfBomLabels, cmfColor, cmfDocumentFields, cmfMaterialName, inferCmfBomMapping, parseCmfCsv, readCmfProject,
+import { applyCmfBom, cmfBomLabels, cmfColor, cmfDocumentFields, cmfMaterialName, inferCmfBomMapping, parseCmfCsv, readCmfProject, updateCmfMaterial,
   type CmfBomField, type CmfBomMapping, type CmfMark, type CmfMaterial, type CmfOverlay, type CmfPart, type CmfPoint, type CmfProject, type CmfView } from './cmfProject';
 import { cmfCalloutLayout } from './cmfCalloutLayout';
 import { maxCmfOverlays } from './cmfOverlays';
@@ -61,7 +61,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
     owner?.addEventListener('pointerdown', dismiss, true);
     return () => owner?.removeEventListener('pointerdown', dismiss, true);
   }, []);
-  const { project, setProject, loadProject, step, canUndo, canRedo } = useCmfHistory();
+  const { project, getProject, dirty, isSaved, markSaved, setProject, loadProject, step, canUndo, canRedo } = useCmfHistory();
   const [dataView, setDataView] = useState(false);
   const [focused, setFocused] = useState(false);
   const [originalOnly, setOriginalOnly] = useState(false);
@@ -97,6 +97,14 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
   const [error, setError] = useState('');
   const [bom, setBom] = useState<{ rows: string[][]; mapping: CmfBomMapping }>();
   const opening = useRef<HTMLInputElement>(null), images = useRef<HTMLInputElement>(null);
+  const [incoming, setIncoming] = useState<CmfProject>();
+  const openDialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = openDialog.current;
+    if (!dialog || !incoming) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [incoming]);
   const bomInput = useRef<HTMLInputElement>(null), idInput = useRef<HTMLInputElement>(null);
   const replacement=useRef<HTMLInputElement>(null);
   const running = useRef(false);
@@ -121,7 +129,8 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
   const shownView = view && draft ? { ...view, marks: [...view.marks, draft.mark] } : view;
   const shownPartId = draft?.part.id ?? partId;
   const material = project.materials.find(item => item.id === part?.materialId);
-  const pantone = material?.pantone && material.pantone.code === material.color && material.pantone.sourceHex === material.hex
+  const pantone = material?.pantone && material.pantone.code === material.color && typeof material.pantone.sourceHex === 'string'
+    && material.pantone.sourceHex.toUpperCase() === material.hex?.toUpperCase()
     && typeof material.pantone.section === 'string' && Number.isFinite(material.pantone.deltaE) ? material.pantone : undefined;
   const mark = view?.marks.find(item => item.partId === partId);
   const linked = material ? project.parts.filter(item => item.materialId === material.id).length : 0;
@@ -299,13 +308,13 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
     setProject(current => {
       const selected = current.parts.find(item => item.id === partId);
       if (!selected) return current;
-      if (selected.materialId) return { ...current, materials: current.materials.map(item => {
-        if (item.id !== selected.materialId) return item;
-        const spec = { ...item, [field]: value };
-        if ((field === 'color' || field === 'hex') && item[field] !== value) delete spec.pantone;
-        if (field !== 'name' && item.name === cmfMaterialName(item)) spec.name = cmfMaterialName(spec) || selected.name;
-        return spec;
-      }) };
+      if (selected.materialId) {
+        const linked = current.materials.find(item => item.id === selected.materialId);
+        if (!linked) return current;
+        const updated = updateCmfMaterial(linked, { [field]: value }, selected.name);
+        if (updated[field] === linked[field]) return current;
+        return { ...current, materials: current.materials.map(item => item === linked ? updated : item) };
+      }
       const spec = { id: newId, name: selected.name || '新材质', color: '', material: '', finish: '', [field]: value };
       return { ...current, materials: [...current.materials, spec],
         parts: current.parts.map(item => item.id === partId ? { ...item, materialId: newId } : item) };
@@ -409,26 +418,69 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
   }
 
   const saving = Boolean(busy);
-  const canSave = !saving && !!(project.parts.length || project.views.length);
+  const canSave = !saving && !!(dirty || project.parts.length || project.views.length);
   const welcome = !project.parts.length && !view && !library;
   const swatch = material && swatchHex(material);
+  function commitFields() {
+    const root = workbench.current;
+    const active = root?.ownerDocument.activeElement;
+    if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && root?.contains(active)) active.blur();
+    const invalid = root?.querySelector<HTMLInputElement>('.cmf-data td input:invalid, .cmf-hex:invalid');
+    if (!invalid) return true;
+    invalid.focus();
+    invalid.reportValidity();
+    return false;
+  }
+
+  async function writeProject(snapshot: CmfProject) {
+    const data = new TextEncoder().encode(JSON.stringify(snapshot));
+    if (data.length > maxProjectBytes) throw new Error('工程大于 192 MB，请拆成多个工程。');
+    if (!await saveCmfFile(snapshot.name || '未命名 CMF', 'drawercmf', data)) return false;
+    markSaved(snapshot);
+    return true;
+  }
+
   function saveProject() {
-    if (!canSave) return;
+    if (!canSave || !commitFields()) return;
     void run('保存工程…', async () => {
-      const data = new TextEncoder().encode(JSON.stringify(project));
-      if (data.length > maxProjectBytes) throw new Error('工程大于 192 MB，请拆成多个工程。');
-      if (await saveCmfFile(project.name || '未命名 CMF', 'drawercmf', data)) setNotice('CMF 工程已保存。');
+      if (await writeProject(getProject())) setNotice('CMF 工程已保存。');
+    });
+  }
+
+  function replaceProject(restored: CmfProject) {
+    setDocumentPage(undefined); setFocused(false); setOriginalOnly(false); loadProject(restored);
+    setViewId(restored.views[0]?.id ?? ''); selectPart(restored.parts[0]?.id ?? ''); setMode('pin'); setBom(undefined);
+    setShowReference(false); setDataView(false); setRenaming(''); setRenameView(''); setLibrary(false); setOpeningScene(undefined);
+  }
+
+  function openProject() {
+    if (!draft && commitFields()) opening.current?.click();
+  }
+
+  async function readProject(file: File) {
+    if (file.size > maxProjectBytes) throw new Error('工程文件大于 192 MB。');
+    const restored = readCmfProject(await file.text());
+    restored.views = restored.views.map(item => ({ ...item, id: crypto.randomUUID() }));
+    if (isSaved()) replaceProject(restored);
+    else setIncoming(restored);
+  }
+
+  function confirmOpen(save: boolean) {
+    if (!incoming) return;
+    setIncoming(undefined);
+    void run(save ? '保存工程…' : '打开工程…', async () => {
+      const snapshot = getProject();
+      if (save && !await writeProject(snapshot)) return;
+      if (getProject() !== snapshot) throw new Error('当前工程有新的更改，请重新打开目标工程。');
+      replaceProject(incoming);
     });
   }
 
   return <section ref={workbench} className="cmf-workbench" aria-label="CMF 工作台" tabIndex={-1} onDragEnd={() => setSheetDrag(undefined)} onKeyDown={event => {
-    if (event.defaultPrevented || showAi || showPdf || event.nativeEvent.isComposing) return;
+    if (event.defaultPrevented || showAi || showPdf || incoming || event.nativeEvent.isComposing) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
       event.preventDefault(); event.stopPropagation();
-      // Commit fields that are applied on blur before reading the project.
-      if (event.target instanceof HTMLInputElement) event.target.blur();
-      const root = event.currentTarget;
-      requestAnimationFrame(() => root.querySelector<HTMLButtonElement>('.cmf-save')?.click());
+      saveProject();
       return;
     }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && ['z', 'y'].includes(event.key.toLowerCase())) {
@@ -469,7 +521,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
       </div>
       <div className="cmf-actions">
         <button ref={referenceButton} type="button" aria-label="色卡与知识库" title="色卡与知识库" aria-expanded={showReference} onClick={() => setShowReference(value => !value)}><SwatchBook /><span>色卡与知识库</span></button>
-        <button type="button" aria-label="打开工程" title="打开工程" disabled={saving} onClick={() => opening.current?.click()}><FolderOpen/></button>
+        <button type="button" aria-label="打开工程" title={draft ? '请先应用或取消分割' : '打开工程'} disabled={saving || !!draft} onClick={openProject}><FolderOpen/></button>
         <button type="button" aria-label="添加产品图" title="添加产品图" disabled={saving} onClick={() => images.current?.click()}><ImagePlus/><span>添加产品图</span></button>
         {view && selectedImage && <button type="button" disabled={saving} onClick={() => void run('读取所选图片…', addSelectedImage)}>使用当前选图</button>}
         <button type="button" title="导入 BOM" aria-label="导入 BOM" disabled={saving} onClick={() => bomInput.current?.click()}><Upload/><span>导入 BOM</span></button>
@@ -539,13 +591,20 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
         applySample({ id: '', name, ...spec });
         setNotice(`已应用 ${color}。`);
       }} />}
-    <input hidden ref={opening} type="file" accept=".drawercmf" onChange={event => pickFile(event, '读取工程…', async file => {
-      if (file.size > maxProjectBytes) throw new Error('工程文件大于 192 MB。');
-      const restored = readCmfProject(await file.text());
-      restored.views = restored.views.map(item => ({ ...item, id: crypto.randomUUID() }));
-      setDocumentPage(undefined); setFocused(false); setOriginalOnly(false); loadProject(restored); setViewId(restored.views[0]?.id ?? ''); selectPart(restored.parts[0]?.id ?? ''); setMode('pin'); setBom(undefined);
-      setShowReference(false); setDataView(false); setRenaming(''); setLibrary(false); setOpeningScene(undefined);
-    })} />
+    {incoming && <dialog ref={openDialog} className="cmf-ai cmf-open-dialog" aria-labelledby="cmf-open-title"
+      aria-describedby="cmf-open-description" onCancel={() => setIncoming(undefined)}>
+      <header><h2 id="cmf-open-title">保存当前工程的更改？</h2></header>
+      <p id="cmf-open-description">打开“{incoming.name || '未命名 CMF'}”后，“{project.name || '未命名 CMF'}”中未保存的更改将无法撤销。</p>
+      <footer>
+        <button type="button" autoFocus onClick={() => setIncoming(undefined)}>取消</button>
+        <button type="button" onClick={() => confirmOpen(false)}>放弃更改</button>
+        <button type="button" className="cmf-primary" onClick={() => confirmOpen(true)}>保存并打开</button>
+      </footer>
+    </dialog>}
+    <input hidden ref={opening} type="file" accept=".drawercmf" onChange={event => {
+      if (draft || !commitFields()) { event.target.value = ''; return; }
+      pickFile(event, '读取工程…', readProject);
+    }} />
     <input hidden ref={images} type="file" multiple accept="image/png,image/jpeg,image/webp" onChange={event=>{
       const files=Array.from(event.target.files??[]); event.target.value='';
       if (files.length) void run('读取产品图…', () => addViews(files.map(file => ({ source: file, name: file.name }))));
@@ -760,7 +819,7 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
               }}><Check />应用蒙版</button>
             </div>
           </div>}
-        </> : welcome ? <CmfWelcome onAdd={addPart} onProduct={() => images.current?.click()} onOpen={() => opening.current?.click()}
+        </> : welcome ? <CmfWelcome onAdd={addPart} onProduct={() => images.current?.click()} onOpen={openProject}
           onSelected={selectedImage ? () => void run('读取所选图片…', addSelectedImage) : undefined}
           openScenes={openLibrary} disabled={saving}/> : <div className="cmf-empty"><ImagePlus size={28} /><h3>添加产品图</h3><p>从文件夹或软件抽屉拖入产品图，点选图片开始标注。</p>
           <div className="cmf-actions"><button className="cmf-primary" type="button" disabled={saving} onClick={() => images.current?.click()}>选择图片</button>
@@ -828,12 +887,30 @@ export function CmfWorkbench({ selectedImage, onProjectChange, onOpenMcpSettings
                   onChange={event => updateMaterial('hex', event.target.value)} />}
                 <input id={`cmf-spec-${field}`} disabled={saving} maxLength={240} value={material?.[field] ?? ''}
                   placeholder={['色名或色号', '例如 PC + ABS', '例如 喷砂、细磨砂'][index]} onChange={event => updateMaterial(field, event.target.value)} />
-                {field==='color' && <input key={material?.hex ?? material?.color} className="cmf-hex" aria-label="十六进制色值" maxLength={7} defaultValue={cmfColor(material?.hex ?? material?.color)} onBlur={e=>{const v=e.target.value.trim();if(/^#[a-f0-9]{6}$/i.test(v)) updateMaterial("hex",v);else e.target.value=cmfColor(material?.hex ?? material?.color);}}/>}
+                {field === 'color' && <input key={part.id + ':' + (material?.hex ?? material?.color)} className="cmf-hex"
+                  aria-label="十六进制色值" maxLength={7} disabled={saving} defaultValue={cmfColor(material?.hex ?? material?.color)}
+                  onBlur={event => {
+                    const input = event.currentTarget;
+                    const value = input.value.trim();
+                    input.setCustomValidity(/^#[a-f0-9]{6}$/i.test(value) ? '' : '色值需要六位 HEX，例如 #40688A。');
+                    if (input.validity.valid && value !== input.defaultValue) updateMaterial('hex', value);
+                  }}
+                  onKeyDown={event => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Escape') { event.stopPropagation(); event.currentTarget.value = event.currentTarget.defaultValue; }
+                    if (event.key === 'Enter' || event.key === 'Escape') event.currentTarget.blur();
+                  }}/>}
               </div>
               {field === 'color' && pantone
                 && <small className="cmf-pantone-match" title="数字化近似，生产请以实体色卡为准">
                   {pantone.section} · ΔE₀₀ {pantone.deltaE.toFixed(2)}
                 </small>}
+              {field === 'color' && material?.reviewColor && <small className="cmf-pantone-match" role="status">
+                HEX 已更改，请复核保留的色号。
+                <button type="button" disabled={saving} onClick={() => setProject(current => ({ ...current,
+                  materials: current.materials.map(item => item.id === material.id ? { ...item, reviewColor: undefined } : item),
+                }))}>已复核</button>
+              </small>}
             </div>)}
             {material && <label>材质名称<input disabled={saving} maxLength={240} value={material.name}
               onChange={event => updateMaterial('name', event.target.value)} /></label>}

@@ -153,13 +153,15 @@ pub struct ArchivedSearchSource {
     content: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConversationListOptions {
     pub search: Option<String>,
     pub archived: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub scope: Option<String>,
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,6 +260,10 @@ impl ChatRepository {
         &self,
         options: ChatConversationListOptions,
     ) -> Result<Vec<ChatConversationRecord>, String> {
+        // A binding lookup must distinguish archived chats from deleted ones.
+        if let Some(id) = options.conversation_id {
+            return Ok(self.get_conversation(&id)?.into_iter().collect());
+        }
         let limit = options.limit.unwrap_or(80).clamp(1, 200);
         let offset = options.offset.unwrap_or(0).max(0);
         let archived = if options.archived.unwrap_or(false) {
@@ -277,6 +283,10 @@ impl ChatRepository {
                  ORDER BY created_at ASC, id ASC LIMIT 1) AS first_user_message
             FROM chat_conversations
             WHERE archived = ?1 AND account_key = ?6
+              AND (?7 IS NULL OR ?7 = CASE
+                WHEN id GLOB 'canvas-chat-conversation-*' THEN 'canvas'
+                WHEN id GLOB 'rhino-chat-conversation-*' OR title GLOB 'Rhino 对话*' THEN 'rhino'
+                ELSE 'desktop' END)
               AND (?2 = '' OR title LIKE ?3 ESCAPE '\')
             ORDER BY updated_at DESC, id DESC
             LIMIT ?4 OFFSET ?5
@@ -284,7 +294,7 @@ impl ChatRepository {
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
-            .query_map(params![archived, search, pattern, limit, offset, self.account], |row| {
+            .query_map(params![archived, search, pattern, limit, offset, self.account, options.scope], |row| {
                 Ok(ChatConversationRecord {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -896,12 +906,64 @@ mod tests {
     }
 
     #[test]
+    fn scopes_history_before_paging_and_checks_bindings_by_id_including_archived() {
+        let mut repo = repository();
+        let canvas = "canvas-chat-conversation-old";
+        repo.upsert_conversation(ChatConversationRecord {
+            id: canvas.into(), title: "Rhino 对话画布".into(), ..conversation()
+        }).unwrap();
+        repo.upsert_conversation(ChatConversationRecord {
+            id: "legacy".into(), title: "Rhino 对话旧版".into(), ..conversation()
+        }).unwrap();
+        repo.upsert_conversation(ChatConversationRecord {
+            id: "rhino-chat-conversation-new".into(), ..conversation()
+        }).unwrap();
+        let page = |scope: &str, offset| ChatConversationListOptions {
+            scope: Some(scope.into()), limit: Some(200), offset: Some(offset), ..Default::default()
+        };
+        for i in 1..=500 {
+            repo.conn.execute(
+                "INSERT INTO chat_conversations (id,title,model,created_at,updated_at,archived,account_key)
+                 VALUES (?1,'普通会话','model',2,2,0,'test-account')",
+                [format!("desk-{i:03}")],
+            ).unwrap();
+            if [199, 200, 201, 500].contains(&i) {
+                let mut ids = Vec::new();
+                for offset in (0..=i).step_by(200) {
+                    let rows = repo.list_conversations(page("desktop", offset)).unwrap();
+                    ids.extend(rows.into_iter().map(|item| item.id));
+                }
+                assert_eq!(ids, (1..=i).rev().map(|n| format!("desk-{n:03}")).collect::<Vec<_>>());
+                let rows = repo.list_conversations(page("canvas", 0)).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, canvas);
+                assert_eq!(repo.list_conversations(page("rhino", 0)).unwrap().len(), 2);
+            }
+        }
+        let binding = || ChatConversationListOptions {
+            conversation_id: Some(canvas.into()), ..Default::default()
+        };
+        assert_eq!(repo.list_conversations(binding()).unwrap()[0].id, canvas);
+        repo.upsert_conversation(ChatConversationRecord {
+            id: canvas.into(), archived: true, ..conversation()
+        }).unwrap();
+        assert!(repo.list_conversations(page("canvas", 0)).unwrap().is_empty());
+        assert!(repo.list_conversations(binding()).unwrap()[0].archived);
+        repo.account = Some("other-account".into());
+        assert!(repo.list_conversations(binding()).unwrap().is_empty());
+        assert!(repo.list_conversations(page("desktop", 0)).unwrap().is_empty());
+        repo.account = Some("test-account".into());
+        assert!(repo.delete_conversation(canvas).unwrap());
+        assert!(repo.list_conversations(binding()).unwrap().is_empty());
+    }
+
+    #[test]
     fn account_switch_isolates_history_and_prevents_reparenting() {
         let mut repo = repository();
         repo.account = Some("alice".into());
         let id = "conversation-1";
         let list = |archived| ChatConversationListOptions {
-            archived: Some(archived), search: Some("通用聊天".into()), limit: None, offset: None,
+            archived: Some(archived), search: Some("通用聊天".into()), ..Default::default()
         };
         let page = || ChatMessageListOptions {
             conversation_id: id.into(), before_created_at: None, before_id: None, limit: None,
@@ -1079,7 +1141,7 @@ mod tests {
         let mut later = message("user-later", 3);
         later.role = "user".into(); later.content = "Another requirement".into();
         repository.upsert_message(later).unwrap();
-        let items = repository.list_conversations(ChatConversationListOptions { search: None, archived: None, limit: Some(10), offset: None }).unwrap();
+        let items = repository.list_conversations(ChatConversationListOptions { limit: Some(10), ..Default::default() }).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "conversation-1");
         assert_eq!(items[0].title, conversation().title);
@@ -1362,6 +1424,7 @@ mod tests {
                 archived: Some(false),
                 limit: Some(10),
                 offset: Some(0),
+                ..Default::default()
             })
             .expect("search conversations");
         assert_eq!(matches.len(), 1);

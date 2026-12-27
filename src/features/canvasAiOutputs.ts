@@ -56,7 +56,7 @@ export const recoverCanvasAiNodeWithUsableResults = (
     Math.round(Number(canvasItem.ai.imageExpectedOutputCount ?? canvasItem.ai.count) || outputs.length)
   );
   const allOutputsSucceeded = outputs.length >= expectedOutputCount && outputs.every(output => (
-    output.status === 'success' && hasCanvasAiOutputUsableSource(output)
+    output.status === 'success' && !output.workflowDownloadPending && hasCanvasAiOutputUsableSource(output)
   ));
   const shouldRecoverNode = (
     canvasItem.ai.status === 'error' || canvasItem.ai.status === 'working'

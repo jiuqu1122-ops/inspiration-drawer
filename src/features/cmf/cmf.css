@@ -108,6 +108,8 @@
 .cmf-document h2 { padding-right: 12px; border-right: 1px solid var(--cmf-line); }
 .cmf-document input { width: min(23ch, 100%); }
 .cmf-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.cmf-workbench :is(.cmf-data td input, .cmf-hex):invalid { outline: 1px solid var(--destructive, #ad4040); }
+.cmf-workbench .cmf-open-dialog footer { flex-wrap: wrap; justify-content: flex-end; }
 .cmf-workbench :where(button, summary, input:not([type="file"]), select) {
   border: 1px solid transparent;
   border-radius: var(--ui-radius-control, 7px);

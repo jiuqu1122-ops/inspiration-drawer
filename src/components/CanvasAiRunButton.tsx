@@ -13,6 +13,7 @@ type CanvasRunActionProps = {
 
 type CanvasAiRunButtonProps = Omit<CanvasRunActionProps, 'label'> & {
   recoveryRequired?: boolean;
+  resumeDownload?: boolean;
   isFrameInterpolation: boolean;
   isEnhancement: boolean;
   isVideoEnhancement: boolean;
@@ -52,6 +53,7 @@ export function CanvasRunAction({
 export function CanvasAiRunButton({
   disabled,
   recoveryRequired,
+  resumeDownload,
   isWorking,
   isFrameInterpolation,
   isEnhancement,
@@ -66,7 +68,7 @@ export function CanvasAiRunButton({
   onPointerDown,
   onClick,
 }: CanvasAiRunButtonProps) {
-  const label = recoveryRequired ? '恢复原任务' : isFrameInterpolation
+  const label = resumeDownload && !isWorking ? '继续工作流' : recoveryRequired ? '恢复原任务' : isFrameInterpolation
     ? (isWorking ? `补帧中 ${workingElapsedText}` : hasResults ? '再次补帧' : '补帧')
     : isEnhancement
       ? (isVideoEnhancement
@@ -87,8 +89,8 @@ export function CanvasAiRunButton({
       label={label}
       disabled={disabled}
       isWorking={isWorking}
-      creditLabel={recoveryRequired ? undefined : creditLabel}
-      creditTitle={creditTitle}
+      creditLabel={recoveryRequired || resumeDownload ? undefined : creditLabel}
+      creditTitle={resumeDownload ? '重试原图下载，继续执行尚未完成的步骤' : creditTitle}
       onPointerDown={onPointerDown}
       onClick={onClick}
     />

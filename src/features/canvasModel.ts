@@ -26,6 +26,8 @@ export type CanvasWorkflowRuntimeNodeSnapshot = {
 };
 
 export type CanvasWorkflowRuntime = {
+  /** Completed or definitively failed branches must not be resubmitted on resume. */
+  settledBeforePause?: Record<string, 'success' | 'failed'>;
   nodeSnapshots?: Record<string, CanvasWorkflowRuntimeNodeSnapshot>;
   internalSlotBindings?: Record<string, CanvasWorkflowSlotBinding>;
   [key: string]: unknown;
@@ -167,7 +169,11 @@ export type CanvasAiGeneratedOutput = {
   name?: string;
   prompt?: string;
   status?: 'working' | 'success' | 'error' | 'recovery';
+  /** A terminal receipt or an explicit stop must survive canvas reloads. */
+  imageRecoveryClosed?: 'failed' | 'stopped';
   cacheStatus?: 'pending' | 'ready' | 'failed';
+  /** Provider has delivered the image. Only the local download may be retried. */
+  workflowDownloadPending?: boolean;
   error?: string;
   generatedAt?: number;
   width?: number;

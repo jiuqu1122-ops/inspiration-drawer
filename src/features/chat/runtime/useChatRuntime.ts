@@ -96,9 +96,10 @@ import {
 chatConversationInScope,
 deleteChatConversation,
 deleteChatConversations,
+getChatConversation,
 getChatSummary,
 readChatHistory,
-listChatConversations,
+listScopedChatConversations,
 listChatMessages,
 migrateLegacyAgentConversations,
 readActiveChatConversationId,
@@ -1081,20 +1082,25 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     setReconnectLabel(active.messageId, '重新请求模型');
   }, [patchMessage, setReconnectLabel]);
 
-  const refreshConversations = useCallback(async (query = searchQuery) => {
-    if (!currentSession()) return [];
-    const next = (await listChatConversations(query, 500, 0)).filter(conversation => chatConversationInScope(conversation, conversationScope));
-    if (!currentSession()) return [];
-    conversationsRef.current = next;
-    setConversations(next);
-    return next;
-  }, [conversationScope, currentSession, searchQuery]);
+  const refreshVersion = useRef(0);
+  const refreshConversations = useCallback(async (query: string) => {
+    if (!currentSession()) return;
+    const version = ++refreshVersion.current;
+    try {
+      const next = await listScopedChatConversations(conversationScope, query);
+      if (!currentSession() || version !== refreshVersion.current) return;
+      conversationsRef.current = next;
+      setConversations(next);
+    } catch (error) {
+      if (currentSession() && version === refreshVersion.current) optionsRef.current.onNotice?.(`读取本地聊天失败：${String(error)}`);
+    }
+  }, [conversationScope, currentSession]);
 
   const loadConversation = useCallback(async (conversationId: string) => {
     if (!conversationId || !currentSession()) return;
     const scopedConversation = conversationsRef.current.find(item => item.id === conversationId);
     if (!scopedConversation || !chatConversationInScope(scopedConversation, conversationScope)) {
-      optionsRef.current.onNotice?.('???????? Chat ????????????');
+      optionsRef.current.onNotice?.('无法打开此会话，请重新选择当前模块中的会话。');
       return;
     }
     interactions.select(conversationId);
@@ -1234,7 +1240,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       try {
         await migrateLegacyAgentConversations(optionsRef.current.model);
         if (disposed || !currentSession()) return;
-        let next = (await listChatConversations('', 500, 0)).filter(conversation => chatConversationInScope(conversation, conversationScope));
+        let next = await listScopedChatConversations(conversationScope);
         if (disposed || !currentSession()) return;
         const configuredModel = optionsRef.current.model.trim();
         if (configuredModel) {
@@ -5935,15 +5941,33 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     }
   }, [cacheMessages, sendMessage]);
 
+  const resolveStoredConversation = useCallback(async (id: string) => {
+    if (!currentSession()) throw new Error('账号已切换');
+    const saved = await getChatConversation(id, conversationScope);
+    if (!currentSession()) throw new Error('账号已切换');
+    if (saved && !conversationsRef.current.some(item => item.id === id)) {
+      conversationsRef.current = [...conversationsRef.current, saved].sort((a, b) => b.updatedAt - a.updatedAt);
+      setConversations(conversationsRef.current);
+    }
+    return saved;
+  }, [conversationScope, currentSession]);
+
   const executeAutomationRun = useCallback(async (run: AutomationRun): Promise<AutomationRunResult> => {
     if (!currentSession() || optionsRef.current.productProfile !== 'chat' || conversationScope !== 'desktop') return 'failed';
     const id = run.conversationId;
     if (dshTurns.current.has(id) || busyConversationIdsRef.current.has(id) || pendingApprovalsRef.current.has(id)) return 'busy';
     let conversation = conversationsRef.current.find(item => item.id === id);
+    // Reusable automation targets also set createConversation on later runs.
+    if (!conversation) {
+      try { conversation = await resolveStoredConversation(id); }
+      catch { return 'failed'; }
+    }
+    if (!currentSession()) return 'failed';
     if (!conversation && run.createConversation) {
       const now = Date.now();
       conversation = { id, title: run.title.slice(0, 80), model: optionsRef.current.model, createdAt: now, updatedAt: now, archived: false };
       await upsertChatConversation(conversation);
+      if (!currentSession()) return 'failed';
       conversationsRef.current = [conversation, ...conversationsRef.current.filter(item => item.id !== id)];
       setConversations(conversationsRef.current);
     }
@@ -5954,7 +5978,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const status = messageCacheRef.current.get(messageId)?.status;
     if (!status && (dshTurns.current.has(id) || busyConversationIdsRef.current.has(id))) return 'busy';
     return status === 'completed' ? 'completed' : status === 'cancelled' ? 'cancelled' : 'failed';
-  }, [conversationScope, currentSession, sendMessage]);
+  }, [conversationScope, currentSession, resolveStoredConversation, sendMessage]);
 
   const selectConversation = useCallback(async (id: string) => {
     if (id === activeConversationIdRef.current) {
@@ -5968,7 +5992,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     }
     const conversation = conversationsRef.current.find(item => item.id === id);
     if (!conversation || !chatConversationInScope(conversation, conversationScope)) {
-      optionsRef.current.onNotice?.('? Chat ??????????????');
+      optionsRef.current.onNotice?.('找不到此会话，请重新打开当前模块的历史记录。');
       return;
     }
     await loadConversation(id);
@@ -6220,6 +6244,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     retryLast,
     resolveToolApproval,
     newConversation: startNewConversation,
+    resolveStoredConversation,
     selectConversation,
     renameConversation,
     archiveConversation,

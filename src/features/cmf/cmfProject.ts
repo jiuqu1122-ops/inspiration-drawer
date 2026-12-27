@@ -7,6 +7,7 @@ export type CmfPantoneMatch = {
 export type CmfMaterial = {
   id: string; name: string; color: string; hex?: string; material: string; finish: string;
   pantone?: CmfPantoneMatch;
+  reviewColor?: boolean;
 };
 export type CmfPart = { id: string; code: string; name: string; materialId: string | null; note?: string };
 export type CmfPoint = { x: number; y: number };
@@ -115,9 +116,12 @@ export function applyCmfBom(project: CmfProject, rows: string[][], mapping: CmfB
       const previous = materials.find(item => item.id === materialId);
       const color = cell('color') || previous?.color || '';
       const hex = suppliedHex ? '#' + suppliedHex.replace(/^#/, '') : color === previous?.color ? previous.hex : undefined;
-      const spec = { color, hex, material: cell('material') || previous?.material || '', finish: cell('finish') || previous?.finish || '' };
-      const match = materials.find(item => item.color === spec.color && item.hex === hex && item.material === spec.material && item.finish === spec.finish);
-      const material = match ?? { id: crypto.randomUUID(), name: cmfMaterialName(spec), ...spec };
+      const spec = updateCmfMaterial(previous ?? { id: '', name: '', color: '', material: '', finish: '' }, {
+        color, hex, material: cell('material') || previous?.material || '', finish: cell('finish') || previous?.finish || '',
+      }, name);
+      const match = materials.find(item => item.color === spec.color && item.hex === spec.hex && item.material === spec.material
+        && item.finish === spec.finish && item.name === spec.name && item.pantone === spec.pantone && item.reviewColor === spec.reviewColor);
+      const material = match ?? { ...spec, id: crypto.randomUUID() };
       if (!match) materials.push(material);
       materialId = material.id;
     }
@@ -133,6 +137,32 @@ export function applyCmfBom(project: CmfProject, rows: string[][], mapping: CmfB
 
 export function cmfMaterialName(spec: Omit<CmfMaterial, 'name' | 'id'>) {
   return [spec.material, spec.color || spec.hex, spec.finish].filter(Boolean).join(' · ').slice(0, 240);
+}
+
+export const hasCmfColorCode = (color: string) => /\d|pantone|潘通/i.test(color);
+
+// Only the saved match proves that the displayed code was generated automatically.
+export function updateCmfMaterial(previous: CmfMaterial,
+  changes: Partial<Pick<CmfMaterial, 'name' | 'color' | 'hex' | 'material' | 'finish'>>, fallbackName: string) {
+  const next = { ...previous, ...changes };
+  if (next.hex?.toUpperCase() === previous.hex?.toUpperCase()) next.hex = previous.hex;
+  if (next.color !== previous.color) {
+    delete next.pantone;
+    delete next.reviewColor;
+  } else if (next.hex !== previous.hex) {
+    if (previous.pantone?.code === previous.color) {
+      next.color = '';
+    } else if (/^#[\da-f]{6}$/i.test(previous.color)) {
+      if (next.hex && next.hex.toUpperCase() !== previous.color.toUpperCase()) next.color = '';
+    } else if (hasCmfColorCode(previous.color)) {
+      next.reviewColor = true;
+    }
+    delete next.pantone;
+  }
+  if (changes.name === undefined && previous.name === cmfMaterialName(previous)) {
+    next.name = cmfMaterialName(next) || fallbackName;
+  }
+  return next;
 }
 
 const imageSource = (value: unknown) => typeof value === 'string' && /^data:image\/(png|jpe?g|webp);base64,/i.test(value);
@@ -167,7 +197,8 @@ export function readCmfProject(source: string): CmfProject {
     || !validOptions(project.layout, defaultLayout) || !validOptions(project.style, defaultStyle)
     || !Array.isArray(project.parts) || !Array.isArray(project.materials) || !Array.isArray(project.views)
     || project.parts.length > 1_000 || project.views.length > 20
-    || project.materials.some(m => !m || (m.hex !== undefined && (typeof m.hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(m.hex))) || ![m.id, m.name, m.color, m.material, m.finish].every(string))) throw new Error('无法读取此 CMF 工程。');
+    || project.materials.some(m => !m || (m.reviewColor !== undefined && typeof m.reviewColor !== 'boolean')
+      || (m.hex !== undefined && (typeof m.hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(m.hex))) || ![m.id, m.name, m.color, m.material, m.finish].every(string))) throw new Error('无法读取此 CMF 工程。');
   const materials = new Set(project.materials.map(item => item.id));
   if (materials.size !== project.materials.length || project.parts.some(p => !p || (p.note !== undefined && !string(p.note)) || ![p.id,p.code,p.name].every(string)
     || (p.materialId !== null && !materials.has(p.materialId)))) throw new Error('CMF 部件或材质关联无效。');
