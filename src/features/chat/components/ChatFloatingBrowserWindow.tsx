@@ -1,5 +1,9 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { clamp } from '../../common';
+import type { WorkbenchBrowserWindow } from '../browser/useChatBrowserPreview';
+import { ChatWorkbenchPreview, type WorkspaceTab } from './ChatWorkbenchPreview';
+import { ChatBrowserStartPage } from './ChatWorkspaceHome';
 
 const handles = ['n', 'e', 's', 'w', 'ne', 'se', 'sw', 'nw'] as const;
 type Direction = typeof handles[number];
@@ -20,10 +24,9 @@ function fit(rect: WindowRect, width: number, height: number): WindowRect {
   };
 }
 
-export function ChatFloatingBrowserWindow({ host, children }: {
-  host: HTMLElement;
-  children: (expanded: boolean, toggleExpanded: () => void) => ReactNode;
-}) {
+export function ChatFloatingBrowserWindow({ browser }: { browser: WorkbenchBrowserWindow }) {
+  const { target: host, minimized, preview } = browser;
+  const [mode, setMode] = useState<WorkspaceTab>('workspace');
   const [bounds, setBounds] = useState<WindowRect>();
   const [expanded, setExpanded] = useState(false);
   const gesture = useRef<Gesture | undefined>(undefined);
@@ -85,10 +88,13 @@ export function ChatFloatingBrowserWindow({ host, children }: {
     if (gesture.current?.pointerId === event.pointerId) gesture.current = undefined;
   };
 
-  return <div className="chat-workbench-floating" data-expanded={expanded}
+  return createPortal(<div className="chat-workbench-floating" data-expanded={expanded} hidden={minimized}
     style={!expanded && bounds ? { ...bounds, right: 'auto', bottom: 'auto' } : undefined}
     onPointerDown={begin} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}>
-    {children(expanded, () => setExpanded(previous => !previous))}
+    <ChatWorkbenchPreview ref={preview} mode={mode} onModeChange={setMode} browserRequest={browser.request} expanded={expanded}
+      browserObscured={minimized} onMinimize={browser.onMinimize}
+      onClose={browser.onClose} onExpand={() => setExpanded(previous => !previous)}
+      workspace={(onOpenUrl, _onOpenCode, bookmarks) => <ChatBrowserStartPage onOpenUrl={onOpenUrl} bookmarks={bookmarks} />} />
     {handles.map(direction => <div className="chat-workbench-floating__resize" data-browser-resize={direction} aria-hidden="true" key={direction} />)}
-  </div>;
+  </div>, host);
 }

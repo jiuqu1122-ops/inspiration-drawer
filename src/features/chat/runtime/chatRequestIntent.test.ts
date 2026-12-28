@@ -4,6 +4,9 @@ import { buildChatRequestIntentMessages, parseDesktopDecision, parseDesktopRoute
 
 it('resolves optional image choices only from real candidates and preserves the requested action', () => {
   const ids = ['one', 'two', 'three'];
+  const gallery = Array.from({ length: 20 }, (_, i) => 'output-' + (i + 1));
+  expect(parseImageDecision('general|images=10,20', gallery).images).toEqual(['output-10', 'output-20']);
+  expect(parseImageDecision('general|images=21', gallery).images).toBeUndefined();
   expect(parseImageDecision('general|images=0', ids)).toEqual({ action:'general', images:[] });
   expect(parseImageDecision('draft+product|images=2,1,2', ids)).toEqual({ action:'draft+product', images:['two','one'] });
   for (const value of ['review', 'general|images=4', 'general|images=C:/private.png', 'run|images=2', 'general|images=0,2'])

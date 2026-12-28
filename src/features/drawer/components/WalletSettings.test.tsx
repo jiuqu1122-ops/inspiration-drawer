@@ -10,6 +10,8 @@ const account = {
   displayName: 'Wallet user',
   wallet: { availableCredits: '123', reservedCredits: '0', lifetimeGranted: '123', lifetimeConsumed: '0' },
 };
+const member = { id: 'm1', name: '设计部', joined: true, availableCredits: '2345.67000', reservedCredits: '90' };
+const enterprise = { userId: 'user', owner: null, username: 'studio.alice', selectedMemberId: null, memberships: [member] };
 const oldSettings = {
   isByokUnlocked: true,
   isCanvasAiPanelOpen: true,
@@ -32,6 +34,7 @@ function renderSettings(category: string, code = '', identity: DrawerHeaderAndSe
   };
   return renderToStaticMarkup(<AppFontSizeProvider><DrawerHeaderAndSettings
     scope={scope} page="chat" workbenchChatActive={false} appearance={{ theme: 'system', onThemeChange: vi.fn() }}
+    enterpriseAction={identity?.enterprise ? { label: '企业额度与明细', run: vi.fn() } : undefined}
     onImportMaterials={vi.fn()} onOpenDrawerChat={vi.fn()} onWriteIdea={vi.fn()}
     notes={{ create: vi.fn(), closeAll: vi.fn(), creating: false, count: 0, shortcut: '' }}
     calendar={{ filter: '', filters: [], setFilter: vi.fn(), today: vi.fn() }}
@@ -58,7 +61,36 @@ describe('wallet-only desktop controls', () => {
     const html = renderSettings('license', '', member);
     for (const label of ['设计师', 'studio.alice', '企业子账号', '个人可用积分', '123', '退出登录']) expect(html).toContain(label);
     expect(html).not.toContain(account.email);
+    expect(html).not.toContain('企业可用积分');
     expect(renderSettings('license', '', { ...member, displayName: null })).toContain('<h4>studio.alice</h4>');
+  });
+
+  it('shows a subaccount allocation before switching, even when its personal wallet is empty', () => {
+    const html = renderSettings('license', '', { ...account, email: null, wallet: { ...account.wallet, availableCredits: '0' }, enterprise });
+    expect(html).toMatch(/企业可用积分<\/h4>.*?2,345\.67<\/p>.*?设计部/u);
+    expect(html).toContain('切换额度与查看明细');
+    expect(html).toMatch(/个人可用积分 · 使用中<\/h4>.*?>0\.00<\/p>/u);
+  });
+
+  it('marks only the selected joined company and keeps the personal balance separate', () => {
+    const html = renderSettings('license', '', { ...account, enterprise: {
+      ...enterprise, username: null, selectedMemberId: 'm2', memberships: [
+        member, { ...member, id: 'm2', name: '工作室', availableCredits: '567', expiresAt: null },
+        { ...member, id: 'm3', joined: false, name: '待接受邀请', availableCredits: '876' },
+      ],
+    } });
+    expect(html.match(/企业可用积分/g)).toHaveLength(2);
+    expect(html).toMatch(/企业可用积分 · 使用中<\/h4>.*?>567\.00<\/p>.*?工作室 · 长期有效/u);
+    expect(html).toMatch(/个人可用积分<\/h4>.*?>123\.00<\/p>/u);
+    expect(html).not.toMatch(/待接受邀请|876\.00|个人可用积分 · 使用中/u);
+  });
+
+  it.each([{ expired: true }, { expiresAt: '2020-01-01T16:00:00Z' }])('marks an expired selection as suspended without falling back to personal billing', term => {
+    const html = renderSettings('license', '', { ...account, enterprise: {
+      ...enterprise, selectedMemberId: member.id, memberships: [{ ...member, ...term }],
+    } });
+    expect(html).toMatch(/企业剩余积分 · 暂停使用.*?2,345\.67.*?设计部 · 已到期/u);
+    expect(html).not.toMatch(/企业可用积分|使用中/u);
   });
 
   it('accepts normal wallet vouchers and disables the retired short code', () => {

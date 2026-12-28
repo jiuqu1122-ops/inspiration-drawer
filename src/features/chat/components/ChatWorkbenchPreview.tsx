@@ -1,4 +1,4 @@
-import { Braces, FileImage, FileText, Globe2, Maximize2, Minimize2, PanelRightClose, Plus, X } from 'lucide-react';
+import { Braces, FileImage, FileText, Globe2, Maximize2, Minimize2, Minus, PanelRightClose, Plus, X } from 'lucide-react';
 import { useCallback, useImperativeHandle, useLayoutEffect, useReducer, useRef, useState, type ReactNode, type Ref } from 'react';
 import { fileCardKey, type ChatGeneratedFile, type ChatGeneratedMedia } from '../model/chatTypes';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
@@ -16,11 +16,12 @@ export type BrowserOpenRequest = { url?: string };
 export type WorkspaceRenderer = (onOpenUrl: (url: string) => void, onOpenCode: (code: WorkspaceCode) => void, bookmarks: BrowserBookmarks) => ReactNode;
 export type WorkbenchDocumentTab = { id: string; source: ChatDocumentSource };
 
-export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onExpand, expanded, workspace, html, documents, media = [], files = [], onAddToCanvas, onEdit, onPreviewMedia, browserRequest, browserObscured }: {
+export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onMinimize, onExpand, expanded, workspace, html, documents, media = [], files = [], onAddToCanvas, onEdit, onPreviewMedia, browserRequest, browserObscured }: {
   ref?: Ref<WorkbenchBrowserHandle>;
   mode: WorkspaceTab;
   onModeChange: (mode: WorkspaceTab) => void;
   onClose: () => void;
+  onMinimize?: () => void;
   onExpand: () => void;
   expanded?: boolean;
   html?: ReactNode;
@@ -110,6 +111,7 @@ export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onExpan
           ))}
         </>}
       </div>
+      {onMinimize && <button type="button" onClick={onMinimize} aria-label="最小化浏览器" title="最小化浏览器"><Minus size={15} /></button>}
       <button type="button" onClick={onExpand} aria-label={expandLabel} title={expandLabel}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
       <button type="button" className="chat-workbench-preview__close" onClick={onClose} aria-label={browserRequest ? '关闭浏览器浮窗' : '关闭工作区面板'}
         title={browserRequest ? '关闭浏览器浮窗' : '关闭工作区面板'}>{browserRequest ? <X size={15} /> : <PanelRightClose size={15} />}</button>

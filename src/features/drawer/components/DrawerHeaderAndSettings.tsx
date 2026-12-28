@@ -20,6 +20,8 @@ import { DrawerAiClassificationBar } from '../../../components/DrawerAiClassific
 import { DrawerOrganizationPanel } from '../../../components/DrawerOrganizationPanel';
 import { BrowserExtensionSetup } from '../../browserExtension/BrowserExtensionSetup';
 import { formatCreditAmount } from '../../cloudCreditUsage';
+import type { CloudAccountSummary } from '../../../types/license';
+import { enterpriseValidity, useEnterpriseClock } from './enterpriseValidity';
 import { EagleImportSettings } from '../../eagle/EagleImportSettings';
 import { getDrawerFolderPathName } from '../../folderModel';
 import { CanvasSearchResults } from '../CanvasSearchResults';
@@ -37,6 +39,37 @@ export type DrawerHeaderAndSettingsScope = Record<string, any> & {
   setCanvasSearchCandidateLimit: React.Dispatch<React.SetStateAction<number>>;
   setActiveSettingCategory: React.Dispatch<React.SetStateAction<string>>;
 };
+
+type Enterprise = NonNullable<CloudAccountSummary['enterprise']>;
+
+function EnterpriseBalances({ memberships, selectedMemberId, action }: Pick<Enterprise, 'memberships' | 'selectedMemberId'> & {
+  action?: EnterpriseSettingsAction;
+}) {
+  const now = useEnterpriseClock(memberships);
+  return (
+    <section className="workbench-account__wallet" aria-label="企业额度">
+      <div className="grid min-w-0 gap-3">
+        {memberships.map(member => {
+          const term = enterpriseValidity(member, now);
+          return (
+            <div key={member.id} className="workbench-account__balance">
+              <div className="workbench-account__balance-heading">
+                <h4>{term.expired ? '企业剩余积分' : '企业可用积分'}{member.id === selectedMemberId && (term.expired ? ' · 暂停使用' : ' · 使用中')}</h4>
+              </div>
+              <p className="workbench-account__amount">{formatCreditAmount(member.availableCredits)}</p>
+              <p className="workbench-account__detail break-all">{member.name}{term.label && ' · ' + term.label}</p>
+            </div>
+          );
+        })}
+      </div>
+      {action && (
+        <button type="button" className="workbench-account__button" aria-haspopup="dialog" onClick={action.run}>
+          <Wallet /> 切换额度与查看明细
+        </button>
+      )}
+    </section>
+  );
+}
 
 export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onImportMaterials, appearance, onOpenDrawerChat, onWriteIdea, notes, calendar, onOpenPlugins, enterpriseAction }: {
   scope: DrawerHeaderAndSettingsScope;
@@ -64,7 +97,9 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
   void LICENSE_EDITION_LABELS;
   void LICENSE_STATE_LABELS;
 
-  const enterpriseUsername = cloudAccount?.enterprise?.username;
+  const enterprise: CloudAccountSummary['enterprise'] = cloudAccount?.enterprise;
+  const enterpriseUsername = enterprise?.username;
+  const joinedMemberships = enterprise?.memberships?.filter(member => member.joined) ?? [];
   const accountName = cloudAccount?.displayName || enterpriseUsername || licenseStatus?.customer;
   const membership = cloudAccount?.membership;
   const invite = cloudAccount?.referral;
@@ -372,10 +407,14 @@ export function DrawerHeaderAndSettings({ scope, workbenchChatActive, page, onIm
                                     )}
                                   </section>
 
+                                  {enterprise && joinedMemberships.length > 0 && (
+                                    <EnterpriseBalances memberships={joinedMemberships} selectedMemberId={enterprise.selectedMemberId}
+                                      action={enterprise.owner ? undefined : enterpriseAction} />
+                                  )}
                                   <section className="workbench-account__wallet" aria-label="可用积分">
                                     <div className="workbench-account__balance" aria-busy={isCloudAccountLoading}>
                                       <div className="workbench-account__balance-heading">
-                                        <h4>{cloudAccount?.enterprise ? '个人可用积分' : '可用积分'}</h4>
+                                        <h4>{enterprise ? '个人可用积分' : '可用积分'}{joinedMemberships.length > 0 && enterprise?.selectedMemberId === null && ' · 使用中'}</h4>
                                         <button type="button" className="workbench-account__button workbench-account__icon-button"
                                           onClick={() => void refreshCloudAccount()} disabled={isCloudAccountLoading} title="刷新账号额度" aria-label="刷新账号额度">
                                           <RefreshCw className={isCloudAccountLoading ? 'animate-spin' : undefined} />

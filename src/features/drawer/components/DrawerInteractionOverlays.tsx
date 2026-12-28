@@ -2,7 +2,7 @@ import { AnimatePresence,motion } from 'framer-motion';
 import { Check,Edit3,FolderPlus,Move,RefreshCw,X } from 'lucide-react';
 import { ChatHost, type ChatHostProps } from '../../chat/components/ChatHost';
 import { useCloudAccount } from '../../cloudAccountContext';
-import { Fragment } from 'react';
+import { Fragment, lazy, Suspense } from 'react';
 import type { ChatWorkbenchProps } from '../../chat/components/ChatView';
 import { CHAT_AUTO_IMAGE_SETTING } from '../../chat/runtime/chatImageGenerationSettings';
 import { getCanvasChatOffsetRight, setCanvasChatVisibility } from '../../chat/runtime/canvasChatVisibility';
@@ -12,6 +12,9 @@ import type { CanvasImageItem } from '../../canvasModel';
 import type { CanvasWorkflowTemplate } from '../../canvasTemplates';
 import { getCanvasWorkflowTemplateFromNode } from '../../../utils/canvasItemSelectors';
 import { createWorkflowTemplateSnapshot } from '../../chat/attachments/chatWorkflowAttachments';
+
+const ChatFloatingBrowserWindow = lazy(() => import('../../chat/components/ChatFloatingBrowserWindow')
+  .then(module => ({ default: module.ChatFloatingBrowserWindow })));
 
 export type DrawerInteractionOverlaysScope = Record<string, any> & {
   orderedFolderEntries: DrawerFolderTreeEntry[];
@@ -26,7 +29,9 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
 }) {
   const { activeChatImageAspectRatio, activeChatImageModel, activeChatImageModelChoice, activeChatImageResolution, chatImageModelRuntimeOptions, chatAutoImageAspectRatioValues, chatAutoImageResolutionValues, addChatMediaToCanvas, agentModels, agentModelsLoading, buildCanvasAgentSelectedItems, canvasAgent, canvasAgentSelectedItems, canvasAgentSidebarWidth, chatImageAspectRatioOptions, chatImageModelOptions, chatImageResolutionOptions, closeFolderModal, commitQuickText, completeChatBatchCanvasGroup, createChatBatchCanvasGroup, createFolderAndMoveSelected, drawerAgentSelectedItems, executeChatTool, fillChatBatchCanvasSlot, folderMoveSelectionIds, folderMoveTargetEntries, folderMoveTargetId, folders, handleAddFolder, handleCloseTextInput, handleDrawerPanelKeyDown, handleDrawerPanelMouseDown, handleDrawerPanelPointerDown, isCanvasChromeHidden, isCanvasMode, isDrawerAgentOpen, isInvalidFolderMoveTarget, isMovingFolders, isShortcutReveal, lastSelectedDrawerItemIdRef, moveDrawerFoldersToParent, moveFolderName, moveFolderParent, moveSelectedItemsToFolder, newFolderName, newFolderParent, orderedFolderEntries, quickText, refreshAgentModels, selectedIds, setCanvasAgentSidebarWidth, setChatImageAspectRatio, setChatImageModel, setChatImageResolution, setFolderMoveTargetId, setIsDrawerAgentOpen, setMoveFolderName, setNewFolderName, setQuickText, setSelectedIds, setShowMoveExistingFolderModal, setShowMoveFolderModal, showFolderModal, showMoveExistingFolderModal, showMoveFolderModal, showTextInput, showToast, updateCanvasSelection } = scope;
   const { chatAccountKey, loading, retryChatAccount } = useCloudAccount();
+  const browser = workbenchChat.floatingBrowser;
   const sharedChatProps = {
+    browserBridge: { window: browser, openBrowser: workbenchChat.onOpenBrowser },
     canvasId: scope.activeCanvasId,
     getActiveCanvasId,
     imageQualities: chatImageModelRuntimeOptions.find((option: { value: string; supportedQualities?: string[] }) => (
@@ -100,6 +105,10 @@ export function DrawerInteractionOverlays({ scope, workbenchChat, getActiveCanva
         }))}
       />
       </Fragment>}
+      {/* One account-scoped portal survives host, page and conversation changes. */}
+      {chatAccountKey && browser && <Suspense key={`browser-${chatAccountKey}`} fallback={null}>
+        <ChatFloatingBrowserWindow browser={browser} />
+      </Suspense>}
       {!chatAccountKey && retryChatAccount && !isCanvasMode && !showTextInput && (workbenchChat.active || isDrawerAgentOpen) && (
         <div role="status" className="absolute inset-0 flex items-center justify-center gap-3 text-sm text-stone-500 dark:text-stone-400">
           {loading ? '正在确认聊天账号…' : <>

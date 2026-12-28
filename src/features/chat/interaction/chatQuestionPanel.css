@@ -13,6 +13,7 @@
 }
 .chat-question__option:hover { background: var(--prompt-hover); }
 .chat-question__option small { display: block; }
+.chat-question__preview { width: 84px; height: 64px; object-fit: contain; border-radius: 5px; background: var(--prompt-hover); }
 .chat-question__option input { position: absolute; opacity: 0; width: 20px; height: 20px; margin: 0; cursor: pointer; }
 .chat-question__number {
   flex: 0 0 20px; height: 20px; box-sizing: border-box;

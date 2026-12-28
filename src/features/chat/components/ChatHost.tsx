@@ -290,7 +290,7 @@ export function ChatHost({
   const nativePlugins = useDrawerNativeExtensions(mainChat);
   const servesNativePlugins = nativePlugins.some(plugin =>
     chatModuleApiScopes.some(scope => plugin.moduleGrants?.includes(scope)));
-  const showView = viewMounted || resolvedVisible || servesNativePlugins || Boolean(viewProps.workbench?.floatingBrowser);
+  const showView = viewMounted || resolvedVisible || servesNativePlugins;
   const selectedItems = resolvedVisible && resolveSelectedItems
     ? resolveSelectedItems()
     : viewProps.selectedItems;

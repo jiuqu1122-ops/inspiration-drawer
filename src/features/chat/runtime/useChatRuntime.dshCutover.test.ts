@@ -3691,6 +3691,100 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     }]);
   });
 
+  it.each([
+    ['general|images=0', '把上一张图的盖子层次再丰富一点'],
+    ['general|images=1', '杯盖看起来有点单薄，能做得更立体些吗？'],
+  ])('lets the model edit a generated original by ID independently of the desktop vision selection (%s)', async (decision, followup) => {
+    routeVision = true;
+    const gate = deferred<Turn>();
+    desktopIntent = gate;
+    await renderRuntime('chat');
+    const first = await start('请生成一张带盖水杯的产品图片。');
+    const { conversationId } = first.t;
+    const original = { id: 'cup', path: 'C:/fixture/cup.png', thumbnail: 'C:/fixture/small.png', type: 'image' };
+    generateImage.mockResolvedValueOnce({ media: [original] });
+    await toolReply(first.t, 1, call('draw-cup', 'generate_image', { prompt: '带盖水杯' }));
+    await complete(first, 2, '已生成杯子图片。');
+
+    let edited!: Promise<boolean>;
+    await act(async () => {
+      edited = hook.sendMessage(followup, []);
+      const classifier = await gate.promise;
+      const context = JSON.parse(String(classifier.request.messages.find(m => m.role === 'user')?.content)).context;
+      expect(context.historyImages).toEqual([expect.objectContaining({ index: 1, source: 'generated' })]);
+      finish(classifier, 1, decision);
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    const next = turns[1];
+    expect(next.conversationId).toBe(conversationId);
+    expect(next.initialTools).toContain('edit_image');
+    const parts = next.request.messages.flatMap(m => Array.isArray(m.content) ? m.content : []);
+    const pixels = parts.filter(part => part.type === 'image_url');
+    if (decision === 'general|images=0') {
+      expect(pixels).toEqual([]);
+      const editTool = next.request.tools.map(tool => tool.function as { name: string; description: string })
+        .find(tool => tool.name === 'edit_image');
+      expect(editTool?.description).toContain('"attachmentId":"cup"');
+      expect(editTool?.description).toContain('"source":"generated"');
+      expect(editTool?.description).not.toContain(original.path);
+      expect(editTool?.description).not.toContain(original.thumbnail);
+    } else {
+      expect(parts).toContainEqual(expect.objectContaining({ text: expect.stringContaining('attachmentId: cup') }));
+      expect(pixels).toEqual([expect.objectContaining({ image_url: expect.objectContaining({ url: png }) })]);
+    }
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'revised-cup', path: 'C:/fixture/revised-cup.png', type: 'image' }] });
+    await toolReply(next, 1, call('edit-cup', 'edit_image', { prompt: '丰富盖子层次', sourceImageId: original.id }));
+    await act(async () => { finish(next, 2, '已修改杯盖。'); await edited; });
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(generateImage).toHaveBeenLastCalledWith('edit_image', expect.objectContaining({ referenceImages: [original.path] }),
+      expect.objectContaining({ conversationId }));
+  });
+
+  it('lists and edits an older generated original outside the twenty-image desktop catalog', async () => {
+    routeVision = true;
+    const gate = deferred<Turn>();
+    desktopIntent = gate;
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    // Restore one early design followed by four batches of five newer outputs.
+    for (let batch = 0; batch <= 4; batch++) {
+      const id = `gallery-${batch}`;
+      const media = Array.from({ length: batch ? 5 : 1 }, (_, n) => {
+        const key = batch ? `recent-${batch}-${n}` : 'first-cup';
+        return { id: key, type: 'image', path: `C:/fixture/${key}.png`, thumbnail: `C:/fixture/${key}-small.png` };
+      });
+      messages.set(id, { id, conversationId, role: 'assistant', content: batch ? '已生成新方案。' : '已生成最初的杯子。',
+        status: 'completed', createdAt: batch + 1, attachments: [], toolCalls: [{
+          id: `render-${batch}`, messageId: id, toolName: 'generate_image', status: 'completed', createdAt: batch + 1,
+          argumentsJson: '{}', resultJson: JSON.stringify({ media }),
+        }] });
+    }
+    await act(async () => { await hook.newConversation('Other'); });
+    await act(async () => { await hook.selectConversation(conversationId); });
+    expect(hook.messages).toHaveLength(5);
+    let done!: Promise<boolean>;
+    await act(async () => {
+      done = hook.sendMessage('给最开始的杯子加个把手。', []);
+      finish(await gate.promise, 1, 'general|images=0');
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+    });
+    const [turn] = turns;
+    const tools = turn.request.tools.map(tool => tool.function as { name: string; description: string });
+    const catalog = tools.find(tool => tool.name === 'edit_image')?.description;
+    expect(catalog).toContain('recent-4-4');
+    expect(catalog).not.toContain('first-cup');
+    expect(tools.some(tool => tool.name === 'list_chat_images')).toBe(true);
+    const result = await toolReply(turn, 1, call('older-images', 'list_chat_images', {})) as { items: { attachmentId: string }[] };
+    expect(result.items).toEqual([expect.objectContaining({ attachmentId: 'first-cup' })]);
+    expect(JSON.stringify(result.items)).not.toContain('C:/fixture/');
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'cup-with-handle', type: 'image', path: 'C:/fixture/edited.png' }] });
+    await toolReply(turn, 2, call('edit-older', 'edit_image', { prompt: '加一个把手', sourceImageId: result.items[0].attachmentId }));
+    await act(async () => { finish(turn, 3, '已加上把手。'); await done; });
+    expect(generateImage).toHaveBeenCalledExactlyOnceWith('edit_image', expect.objectContaining({
+      referenceImages: ['C:/fixture/first-cup.png'],
+    }), expect.objectContaining({ conversationId }));
+  });
+
   it('runs a canvas render followed by a reference edit without an approval round trip', async () => {
     canvasTarget = 'design-board';
     generateImage.mockResolvedValueOnce({ media: [{ id: 'poster', path: 'poster.png', type: 'image' }] });

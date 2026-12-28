@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { AnimatePresence,motion } from 'framer-motion';
 import { Archive, Cable, CalendarDays, Camera, ChevronRight, FilePlus2, FolderPlus, Gift, Globe2, ImagePlus, Info, Layers3, Link2, List, LocateFixed, LogOut, PanelLeft, Plus, QrCode, Settings, SquarePen, StickyNote, Sun, Trash2, Wallet, Workflow } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { clamp } from '../../common';
 import { APP_DISPLAY_NAME, APP_ICON_URL } from '../../../app/appBrand';
 import { DrawerAssetWindow } from './DrawerAssetWindow';
@@ -21,7 +21,8 @@ import { collectModuleProviders, defaultModuleLayout, isModuleSlot, moduleStorag
   readModuleLayout, resolveModuleSelection, type ModuleLayout, type ModuleSlot } from '../workbenchModulePreferences';
 import { WorkbenchPluginAdaptation } from './WorkbenchHarnessSettings';
 import { WorkbenchDshSettings } from './WorkbenchDshSettings';
-import type { BrowserOpenRequest } from '../../chat/components/ChatWorkbenchPreview';
+import { reduceBrowserWindow, type BrowserOrigin } from '../../chat/browser/chatBrowserWindow';
+import type { WorkbenchBrowserHandle } from '../../chat/components/ChatWorkbenchPreview';
 import type { ChatHostProps } from '../../chat/components/ChatHost';
 import { OpenNetworkSettings } from '../../chat/components/ChatNetworkRepair';
 import { WorkbenchAutomation } from './WorkbenchAutomation';
@@ -66,7 +67,9 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     label: enterprise.owner ? '企业管理' : enterprise.username ? '企业额度与明细' : '企业额度与邀请',
     run: openEnterprise,
   } : undefined;
-  const [browserRequest, setBrowserRequest] = useState<BrowserOpenRequest>();
+  const [browserWindow, dispatchBrowser] = useReducer(reduceBrowserWindow, undefined);
+  const browserPreview = useRef<WorkbenchBrowserHandle>(null);
+  const minimizeBrowser = () => dispatchBrowser({ type: 'minimize' });
   const [browserTarget, setBrowserTarget] = useState<HTMLDivElement | null>(null);
   const browserBookmarks = useChatBrowserBookmarks();
   const [floatingDrawer, setFloatingDrawer] = useState(false);
@@ -170,7 +173,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
     setFloatingDrawer(false);
     setPanel(null);
     if (next === 'plugins') {
-      setBrowserRequest(undefined);
+      minimizeBrowser();
     }
     setToolsOpen(next === 'tools');
     setAutomationOpen(next === 'automation');
@@ -260,9 +263,9 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
       else openModule(replacementModule);
     }
   });
-  const openBrowser = (url?: string) => {
+  const openBrowser = (url?: string, origin?: BrowserOrigin) => {
     setPanel(null);
-    setBrowserRequest({ url });
+    dispatchBrowser({ type: 'open', url, origin });
   };
   const openPluginAdaptation = (prompt: string) => {
     setPluginDraft({ id: crypto.randomUUID(), prompt, autoSend: true });
@@ -387,7 +390,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   const renderPanel = (current: WorkbenchPanel) => {
     if (current === 'plugins') return <WorkbenchPluginList {...pluginCatalog} selected={selectedPlugin} pinned={pinnedPlugins}
       onTogglePin={id => setPinnedPlugins(pins => pins.includes(id) ? pins.filter(pin => pin !== id) : [...pins, id])}
-      onSelect={id => { setReplacementModule(undefined); setSelectedPlugin(id); setPanel(null); setBrowserRequest(undefined); }} />;
+      onSelect={id => { setReplacementModule(undefined); setSelectedPlugin(id); setPanel(null); minimizeBrowser(); }} />;
     if (current === 'browser') return <>
       <div className="workbench-panel__header">
         <h2>常用网页</h2>
@@ -554,6 +557,11 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
               </div>
               <WorkbenchWindowControls action={runDrawerWorkbenchWindowAction} maximized={workbenchMaximized} />
             </header>}
+            {browserWindow?.minimized && !isLicenseGateActive && !snipMode.active &&
+              <button type="button" className="workbench-browser-restore" aria-label="恢复浏览器" title="恢复浏览器"
+                onClick={() => openBrowser()}>
+                <Globe2 size={15} aria-hidden="true" /><span>浏览器</span>
+              </button>}
 {floatingDrawer && modulePolicy('drawer') === 'builtin' && <DrawerAssetWindow initialFolder={activeFolderId} onClose={() => setFloatingDrawer(false)}
               onExpand={id => { if (openModule('drawer')) scope.setActiveFolderId(id); }}/>}
 <ThemeViewProvider extensions={isLicenseGateActive || snipMode.active ? [] : nativeExtensions}>
@@ -607,7 +615,7 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
   onImportMaterials={onImportMaterials}
   pluginPage={page === 'plugins' && <WorkbenchPluginWorkspace entry={pluginEntry} activeId={pluginCatalog.catalog?.selected}
     onCloseSettings={closeDshSettings}
-    obscured={isLicenseGateActive || showSettings || !!browserRequest || !!snipMode.active || (!sidebarExpanded && hoverPanel !== null)} />}
+    obscured={isLicenseGateActive || showSettings || Boolean(browserWindow && !browserWindow.minimized) || !!snipMode.active || (!sidebarExpanded && hoverPanel !== null)} />}
   openAutomation={preset => { setAutomationPreset(preset); navigate('automation'); }}
   automationPage={page === 'automation' && <WorkbenchAutomation preset={automationPreset}
     openConversation={id => { requestAutomationConversation(id); navigate('chat'); }}
@@ -648,9 +656,11 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
       onPickerChange: setHomePluginPickerOpen,
       onOpen: id => { setSelectedPlugin(id); navigate('plugins'); },
     },
-    floatingBrowser: browserRequest && browserTarget && !isLicenseGateActive && !snipMode.active ? {
-      request: browserRequest, target: browserTarget, onClose: () => {
-        setBrowserRequest(undefined);
+    onOpenBrowser: openBrowser,
+    floatingBrowser: browserWindow && browserTarget && !isLicenseGateActive ? {
+      ...browserWindow, target: browserTarget, preview: browserPreview, minimized: browserWindow.minimized || snipMode.active,
+      onMinimize: minimizeBrowser, onClose: () => {
+        dispatchBrowser({ type: 'close' });
         browserTarget.parentElement?.querySelector<HTMLButtonElement>('[data-workbench-browser-trigger]')?.focus({ preventScroll: true });
       },
     } : undefined,

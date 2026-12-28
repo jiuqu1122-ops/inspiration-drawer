@@ -272,7 +272,7 @@ export function priorWork(history: readonly ChatMessage[], conversationId: strin
 
 type TurnNeeds = {
   text: string; prior: ReturnType<typeof priorWork>; attachments: boolean; office: boolean; cad?: boolean;
-  project: boolean; rhino: boolean; blender: boolean; model: boolean;
+  project: boolean; rhino: boolean; blender: boolean; model: boolean; generatedReference?: boolean;
 };
 
 export function usesOffice({ text, prior, office }: Pick<TurnNeeds, 'text' | 'prior' | 'office'>) {
@@ -293,6 +293,8 @@ export function initialToolNames(needs: TurnNeeds, available: ReadonlySet<string
       add('local_project', 'read', 'write', 'edit', 'run_command', 'present');
   }
   if (needs.attachments || /附件|上传|\battachments?\b/i.test(text)) add('read_chat_attachment', 'import_attachment', 'read_image', 'view_image');
+  if (needs.generatedReference) add('edit_image');
+  if (available.has('list_chat_images')) add('list_chat_images', 'edit_image');
   if (needs.cad && !needs.rhino && !needs.blender)
     add('inspect_cad', 'import_attachment', 'load_workspace_dependencies', 'write', 'edit', 'run_command', 'present');
   if (/https?:\/\/|网页|联网|搜索|查[找看询]|最新|今日|新闻|调研|搜[一下索]|\b(?:research|search|news|web|latest|today)\b/i.test(text)) add('web_search', 'web_fetch');

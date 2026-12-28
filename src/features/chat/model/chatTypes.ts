@@ -43,7 +43,12 @@ export type ChatAttachment = {
   createdAt: number;
 };
 
-export type ChatVisionAttachment = ChatAttachment & { generated?: boolean; generatedOrdinal?: number };
+export type ChatVisionAttachment = ChatAttachment & {
+  generated?: boolean;
+  generatedOrdinal?: number;
+  assetId?: string;
+  generatedBy?: string;
+};
 
 export type ChatToolCall = {
   id: string;

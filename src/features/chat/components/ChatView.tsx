@@ -8,14 +8,13 @@ import { ChatImageGallery } from './ChatImageGallery';
 import { ChatActivityRing } from './ChatActivityRing';
 import { ChatWorkbenchHistory } from './ChatWorkbenchHistory';
 import { ChatHomeShortcuts, type ChatHomeModule, type ChatHomePlugins } from './ChatHomeShortcuts';
-import { ChatWorkbenchPreview, type BrowserOpenRequest, type WorkbenchDocumentTab, type WorkspaceRenderer, type WorkspaceTab } from './ChatWorkbenchPreview';
+import { ChatWorkbenchPreview, type WorkbenchDocumentTab, type WorkspaceRenderer, type WorkspaceTab } from './ChatWorkbenchPreview';
 import { ChatPermissionPicker, ChatWorkspaceControls } from './ChatWorkspaceControls';
-import { ChatBrowserStartPage, ChatWorkspaceHome } from './ChatWorkspaceHome';
-import { ChatFloatingBrowserWindow } from './ChatFloatingBrowserWindow';
+import { ChatWorkspaceHome } from './ChatWorkspaceHome';
 import { publicPageFollowupAnchor } from '../runtime/chatPublicPageSource';
 import { latestChatUsageMessage, tokenUsageScope } from '../runtime/walletChargeUsage';
 import { matchesVisibleUiReference, prepareEmbeddedBrowserHandoff, resolveEmbeddedBrowserIntent, standaloneBrowserDraft } from '../browser/chatEmbeddedBrowserIntent';
-import { useChatBrowserPreview } from '../browser/useChatBrowserPreview';
+import { useChatBrowserPreview, type BrowserBridge, type WorkbenchBrowserWindow } from '../browser/useChatBrowserPreview';
 import { ChatProjectDialog } from './ChatProjectDialog';
 import { goalPrompt } from '../tools/dshGoalProgress';
 import { ChatProjectGit } from './ChatProjectGit';
@@ -96,13 +95,15 @@ export type ChatWorkbenchProps = {
   onWorkspaceScope?: (path: string) => void;
   onNavigateModule?: (module: ChatWorkbenchModule) => void;
   homePlugins?: ChatHomePlugins;
-  floatingBrowser?: { request: BrowserOpenRequest; target: HTMLElement; onClose: () => void };
+  floatingBrowser?: WorkbenchBrowserWindow;
+  onOpenBrowser?: BrowserBridge['openBrowser'];
 };
 
 export type ChatViewProps = {
   runtime: ChatRuntime;
   permissionCard?: { kind?: 'permission' | 'rhino-restart'; conversationId: string; reason: string; resolve: (approved: boolean) => void };
   variant: 'canvas' | 'drawer';
+  browserBridge?: BrowserBridge;
   workbench?: ChatWorkbenchProps;
   visible?: boolean;
   width?: number;
@@ -143,6 +144,7 @@ export const ChatView = memo(function ChatView({
   runtime,
   permissionCard,
   variant,
+  browserBridge,
   workbench,
   visible = true,
   width,
@@ -245,16 +247,15 @@ export const ChatView = memo(function ChatView({
     } catch (error) { setWorkspaceError(String(error)); }
   };
   const shellRef = useRef<HTMLElement>(null);
-  const browserPreview = useChatBrowserPreview(sessionId, visible, shellRef, workbench?.floatingBrowser);
+  const browserPreview = useChatBrowserPreview(sessionId, visible, variant, browserBridge);
   const browserPreviewRef = useRef(browserPreview);
   browserPreviewRef.current = browserPreview;
-  const floatingBrowser = browserPreview.window;
+  const floatingBrowser = browserBridge?.window;
   const creatingBrowserSession = useRef(false);
   const browserReview = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => browserReview.current?.abort(), [sessionId, visible]);
   const [previewWidth, setPreviewWidth] = useState(45);
   const [previewMode, setPreviewMode] = useState<WorkspaceTab>('workspace');
-  const [floatingMode, setFloatingMode] = useState<WorkspaceTab>('workspace');
   const [localInput, setLocalInput] = useState('');
   const [workbenchInputs, setWorkbenchInputs] = useState(() => new Map<string, string>());
   const handlingNewConversation = useRef(false);
@@ -1665,7 +1666,7 @@ export const ChatView = memo(function ChatView({
       {inWorkbench && showPreview ? <ChatWorkbenchPreview key={sessionId} ref={browserPreview.attachDock}
         mode={previewMode === 'document' && !activeDocument ? 'workspace' : previewMode} onModeChange={setPreviewMode}
         onExpand={() => setPreviewWidth(width => width < 60 ? 66 : 45)}
-        browserObscured={Boolean(floatingBrowser)} workspace={workspaceHome}
+        browserObscured={Boolean(floatingBrowser && !floatingBrowser.minimized)} workspace={workspaceHome}
         onClose={closePreview} html={htmlPreviewPanel} {...previewResults}
         documents={{ conversationId: sessionId, tabs: documents?.tabs ?? [], activeId: documents?.activeId,
           onOpen: openDocumentPreview, onSelect: selectDocument, onClose: closeDocument }}
@@ -1673,13 +1674,6 @@ export const ChatView = memo(function ChatView({
         : showDocumentPreview && activeDocument ? <ChatDocumentPreview key={`${sessionId}:${activeDocument.id}`}
           conversationId={sessionId} source={activeDocument.source} onClose={() => closeDocument(activeDocument.id)} />
         : htmlPreviewPanel}
-      {floatingBrowser && createPortal(
-        <ChatFloatingBrowserWindow host={floatingBrowser.target}>{(expanded, toggleExpanded) => (
-          <ChatWorkbenchPreview key={sessionId} ref={browserPreview.floatingRef} mode={floatingMode} onModeChange={setFloatingMode} browserRequest={floatingBrowser.request} expanded={expanded}
-            onClose={floatingBrowser.onClose} onExpand={toggleExpanded}
-            workspace={(onOpenUrl, _onOpenCode, bookmarks) => <ChatBrowserStartPage onOpenUrl={onOpenUrl} bookmarks={bookmarks} />} />
-        )}</ChatFloatingBrowserWindow>, floatingBrowser.target,
-      )}
       {gallery}
     </section>
     </DrawerChatStatusPhrases.Provider>
@@ -1687,4 +1681,4 @@ export const ChatView = memo(function ChatView({
   );
 }, (previous, next) => previous.visible === false && next.visible === false
   && !previous.workbench?.historyTarget && !next.workbench?.historyTarget
-  && !previous.workbench?.floatingBrowser && !next.workbench?.floatingBrowser);
+  && !previous.browserBridge?.window && !next.browserBridge?.window);

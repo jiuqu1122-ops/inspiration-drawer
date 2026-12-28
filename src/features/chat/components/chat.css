@@ -251,6 +251,7 @@
   color: var(--chat-text);
   box-shadow: 0 14px 36px rgb(0 0 0 / 14%), 0 3px 10px rgb(0 0 0 / 6%);
 }
+.chat-workbench-floating[hidden] { display: none; }
 .dark .chat-workbench-floating { box-shadow: 0 14px 36px rgb(0 0 0 / 34%), 0 3px 10px rgb(0 0 0 / 17%); }
 .chat-workbench-floating[data-expanded="true"] {
   --browser-window-height: calc(100% - 2 * var(--browser-window-inset));

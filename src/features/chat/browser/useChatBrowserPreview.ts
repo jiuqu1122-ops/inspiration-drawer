@@ -1,29 +1,40 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
 import type { BrowserOpenRequest, WorkbenchBrowserHandle } from '../components/ChatWorkbenchPreview';
+import type { BrowserOrigin } from './chatBrowserWindow';
 
-type BrowserWindow = { request: BrowserOpenRequest; target: HTMLElement; onClose: () => void };
+export type WorkbenchBrowserWindow = {
+  request: BrowserOpenRequest;
+  origin: BrowserOrigin;
+  preview: RefObject<WorkbenchBrowserHandle | null>;
+  target: HTMLElement;
+  minimized: boolean;
+  onMinimize: () => void;
+  onClose: () => void;
+};
+export type BrowserBridge = {
+  window?: WorkbenchBrowserWindow;
+  openBrowser?: (url: string, origin: BrowserOrigin) => void;
+};
 type Target = { conversationId: string; url: string };
 
 /** Instance-local only: a hidden ChatHost, a different conversation or a background tab is not a URL source. */
-export function useChatBrowserPreview(conversationId: string, visible: boolean, shell: RefObject<HTMLElement | null>, launcher?: BrowserWindow) {
+export function useChatBrowserPreview(conversationId: string, visible: boolean, variant: BrowserOrigin, browser?: BrowserBridge) {
   const dock = useRef<WorkbenchBrowserHandle>(null);
-  const floating = useRef<WorkbenchBrowserHandle>(null);
   const nextDock = useRef<Target | undefined>(undefined);
-  const [local, setLocal] = useState<Target>();
   const lastSession = useRef(conversationId);
-  const switched = lastSession.current !== conversationId;
-  const window = !switched ? launcher ?? (visible && shell.current && local?.conversationId === conversationId
-    ? { target: shell.current, request: local, onClose: () => setLocal(undefined) } : undefined) : undefined;
+  const launcherOwner = useRef<string | undefined>(undefined);
+  const launcher = browser?.window;
+  const ownsWindow = launcher?.origin === variant;
 
   useLayoutEffect(() => {
+    if (!ownsWindow) launcherOwner.current = undefined;
+    else launcherOwner.current ??= conversationId;
     if (lastSession.current !== conversationId) {
       lastSession.current = conversationId;
-      // Do not replay the rail's last open request under the new conversation's key.
-      launcher?.onClose();
+      if (ownsWindow && !launcher.minimized) launcher.onMinimize();
       if (nextDock.current?.conversationId !== conversationId) nextDock.current = undefined;
     }
-    if (local && (local.conversationId !== conversationId || !visible || launcher)) setLocal(undefined);
-  }, [conversationId, launcher, local, visible]);
+  }, [conversationId, launcher, ownsWindow]);
 
   const attachDock = useCallback((panel: WorkbenchBrowserHandle | null) => {
     dock.current = panel;
@@ -34,25 +45,33 @@ export function useChatBrowserPreview(conversationId: string, visible: boolean, 
     }
   }, [conversationId]);
 
-  const front = () => window ? floating.current : dock.current; // no fallback through an obscuring float
+  const front = () => {
+    if (lastSession.current !== conversationId) return null;
+    if (!launcher || launcher.minimized) return dock.current;
+    // Never fall back to an obscured dock or expose another session's browser.
+    return ownsWindow && launcherOwner.current === conversationId ? launcher.preview.current : null;
+  };
+  const openInDock = (url: string, id: string, showDock: () => void) => {
+    if (launcher && !launcher.minimized) launcher.onMinimize();
+    if (id === conversationId && dock.current) dock.current.openUrl(url);
+    else nextDock.current = { conversationId: id, url };
+    showDock();
+  };
   return {
-    window, floatingRef: floating, attachDock,
-    getVisibleUrl: () => visible && !switched ? front()?.getVisibleUrl() : undefined,
-    readVisibleStructure: async (url: string) => visible && !switched ? front()?.readVisibleStructure(url) : undefined,
+    attachDock,
+    getVisibleUrl: () => visible ? front()?.getVisibleUrl() : undefined,
+    readVisibleStructure: async (url: string) => visible ? front()?.readVisibleStructure(url) : undefined,
     openDock(url: string, id: string, showDock: () => void) {
       // A switch commits in the layout effect above and need not cause another render.
       if (id !== conversationId || !visible || lastSession.current !== conversationId) return false;
-      window?.onClose();
-      if (dock.current) dock.current.openUrl(url);
-      else nextDock.current = { conversationId: id, url };
-      showDock();
+      openInDock(url, id, showDock);
       return true;
     },
     open(url: string, id: string, showDock?: () => void) {
-      const panel = id === conversationId && visible && !switched ? front() : null;
+      const panel = id === conversationId && visible ? front() : null;
       if (panel) panel.openUrl(url);
-      else if (showDock) { nextDock.current = { conversationId: id, url }; showDock(); }
-      else setLocal({ conversationId: id, url });
+      else if (showDock) openInDock(url, id, showDock);
+      else browser?.openBrowser?.(url, variant);
     },
   };
 }
