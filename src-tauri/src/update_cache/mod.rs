@@ -8,12 +8,14 @@ use std::sync::{Mutex, MutexGuard};
 use tauri::Manager;
 
 static INSTALLER_TEMP_ENV_LOCK: Mutex<()> = Mutex::new(());
+const INSTALLER_THEME: &str = "INSPIRATION_UPDATE_THEME";
 
 pub struct InstallerTempDirGuard {
     _lock: MutexGuard<'static, ()>,
     previous_temp: Option<std::ffi::OsString>,
     previous_tmp: Option<std::ffi::OsString>,
     previous_tmpdir: Option<std::ffi::OsString>,
+    previous_theme: Option<std::ffi::OsString>,
 }
 
 impl Drop for InstallerTempDirGuard {
@@ -21,10 +23,16 @@ impl Drop for InstallerTempDirGuard {
         restore_environment_variable("TEMP", self.previous_temp.take());
         restore_environment_variable("TMP", self.previous_tmp.take());
         restore_environment_variable("TMPDIR", self.previous_tmpdir.take());
+        if cfg!(windows) {
+            restore_environment_variable(INSTALLER_THEME, self.previous_theme.take());
+        }
     }
 }
 
-pub fn override_installer_temp_dir(path: &std::path::Path) -> InstallerTempDirGuard {
+pub fn override_installer_temp_dir(
+    path: &std::path::Path,
+    theme: Option<&str>,
+) -> InstallerTempDirGuard {
     let lock = INSTALLER_TEMP_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -33,11 +41,20 @@ pub fn override_installer_temp_dir(path: &std::path::Path) -> InstallerTempDirGu
         previous_temp: std::env::var_os("TEMP"),
         previous_tmp: std::env::var_os("TMP"),
         previous_tmpdir: std::env::var_os("TMPDIR"),
+        previous_theme: std::env::var_os(INSTALLER_THEME),
     };
     let environment_path = installer_environment_path(path);
     std::env::set_var("TEMP", &environment_path);
     std::env::set_var("TMP", &environment_path);
     std::env::set_var("TMPDIR", &environment_path);
+    if cfg!(windows) {
+        // The NSIS updater consumes this before relaunch. A failed handoff
+        // restores our original environment through the same guard as TEMP.
+        match theme {
+            Some(value @ ("light" | "dark")) => std::env::set_var(INSTALLER_THEME, value),
+            _ => std::env::remove_var(INSTALLER_THEME),
+        }
+    }
     guard
 }
 
@@ -107,8 +124,26 @@ pub fn cleanup_update_cache_on_startup(app_handle: &tauri::AppHandle) {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::installer_environment_path;
+    use super::{installer_environment_path, override_installer_temp_dir, INSTALLER_THEME};
     use std::path::Path;
+
+    #[test]
+    fn scopes_the_workbench_theme_to_the_installer_handoff() {
+        let before = std::env::var_os(INSTALLER_THEME);
+        let path = std::env::temp_dir();
+        for (input, expected) in [
+            (Some("light"), Some("light")),
+            (Some("dark"), Some("dark")),
+            (Some("system"), None),
+            (None, None),
+        ] {
+            {
+                let _guard = override_installer_temp_dir(&path, input);
+                assert_eq!(std::env::var(INSTALLER_THEME).ok().as_deref(), expected);
+            }
+            assert_eq!(std::env::var_os(INSTALLER_THEME), before);
+        }
+    }
 
     #[test]
     fn removes_windows_verbatim_prefix_for_installer_environment() {

@@ -4532,6 +4532,7 @@ async fn install_prepared_app_update(
     window: WebviewWindow,
     app_handle: tauri::AppHandle,
     version: String,
+    theme: Option<String>,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("请在主窗口更新".into());
@@ -4551,7 +4552,7 @@ async fn install_prepared_app_update(
             // On Windows the updater exits this process and NSIS restarts it.
             // Keep cleanup intent on disk before handing off to the installer.
             manager.mark_package_for_cleanup(&path, Some(&version))?;
-            let _guard = update_cache::override_installer_temp_dir(&dir);
+            let _guard = update_cache::override_installer_temp_dir(&dir, theme.as_deref());
             update.install(bytes).map_err(|err| format!("安装更新失败: {err}"))
         })();
         // Reached on a failed handoff, or a platform that returns after install.

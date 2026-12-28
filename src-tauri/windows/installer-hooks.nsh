@@ -4,9 +4,56 @@ Var HarnessInstallCompleted
 Var HarnessRetiredNode
 Var HarnessMainPath
 Var HarnessInstallLock
-Var HarnessUpdateBanner
+Var HarnessUpdateWindow
 
 Caption "灵感harness"
+
+; Tauri parses /P and /UPDATE immediately before invoking the language
+; selector in .onInit. Do not show a selector on a restart, even on machines
+; that have never saved an installer language. Older clients pass /S /R;
+; run the same passive page for them so they also have a real progress bar.
+!ifmacrodef MUI_LANGDLL_DISPLAY
+  !system 'node "${__FILEDIR__}\build-update-progress.mjs" "${NSISDIR}"' = 0
+  !addplugindir ".\harness-plugins"
+  !macroundef MUI_LANGDLL_DISPLAY
+  !macro MUI_LANGDLL_DISPLAY
+    ${If} $UpdateMode = 1
+      ${GetOptions} $CMDLINE "/R" $R0
+      ${IfNot} ${Errors}
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode = 1
+          StrCpy $HarnessUpdateWindow 1
+          StrCpy $PassiveMode 1
+          SetSilent normal
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    !insertmacro MUI_LANGDLL_VARIABLES
+    !ifdef MUI_LANGDLL_REGISTRY_VARIABLES
+      ReadRegStr $R0 "${MUI_LANGDLL_REGISTRY_ROOT}" "${MUI_LANGDLL_REGISTRY_KEY}" "${MUI_LANGDLL_REGISTRY_VALUENAME}"
+    !else
+      StrCpy $R0 ""
+    !endif
+    ${If} $R0 != ""
+      StrCpy $LANGUAGE $R0
+    ${ElseIf} $HarnessUpdateWindow != 1
+    ${AndIfNot} ${Silent}
+      LangDLL::LangDialog "Installer Language" "Please select a language." AC ${MUI_LANGDLL_LANGUAGES_CP} ""
+      Pop $LANGUAGE
+      ${If} $LANGUAGE == "cancel"
+        Abort
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  !macroend
+
+  !define MUI_CUSTOMFUNCTION_GUIINIT HarnessUpdateGuiInit
+  Function HarnessUpdateGuiInit
+    ${If} $HarnessUpdateWindow = 1
+      HarnessProgress::Show /NOUNLOAD
+    ${EndIf}
+  FunctionEnd
+!endif
 
 !define HARNESS_LINK_NAME "灵感harness"
 !define HARNESS_LINK_TARGET "$INSTDIR\inspiration-drawer.exe"
@@ -111,26 +158,10 @@ Function BeginHarnessInstall
     Abort "无法锁定安装目录，请等待其他更新结束后重试。"
   ${EndIf}
   StrCpy $HarnessInstallLock $0
-  ; Older clients already send /S /R /UPDATE. Give those users feedback too,
-  ; without showing UI for unattended installs that did not request a restart.
-  ${If} ${Silent}
-    ${GetOptions} $CMDLINE "/UPDATE" $R0
-    ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/R" $R0
-      ${IfNot} ${Errors}
-        Banner::show /set 76 "正在更新灵感harness" "完成后将自动打开，请稍候。"
-        StrCpy $HarnessUpdateBanner 1
-      ${EndIf}
-    ${EndIf}
-  ${EndIf}
   ClearErrors
 FunctionEnd
 
 Function EndHarnessInstall
-  ${If} $HarnessUpdateBanner = 1
-    Banner::destroy
-    StrCpy $HarnessUpdateBanner 0
-  ${EndIf}
   ${If} $HarnessInstallLock != ""
     System::Call 'kernel32::CloseHandle(p $HarnessInstallLock)'
     StrCpy $HarnessInstallLock ""
@@ -314,6 +345,11 @@ Function CompleteHarnessInstall
   ${EndIf}
   ; Release before Tauri's .onInstSuccess handles /R.
   Call EndHarnessInstall
+  !ifdef MUI_CUSTOMFUNCTION_GUIINIT
+    ${If} $HarnessUpdateWindow = 1
+      HarnessProgress::Complete /NOUNLOAD
+    ${EndIf}
+  !endif
 FunctionEnd
 
 !macro NSIS_HOOK_POSTINSTALL
