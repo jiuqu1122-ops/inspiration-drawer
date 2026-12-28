@@ -10,6 +10,7 @@ import type { AppUpdateResult, AppUpdateProgress } from '../types/appUpdate';
 import { createAppUpdateStore } from './appUpdateState';
 import { getLocalDateKey } from '../features/calendarModel';
 import { releaseNotesFor } from '../app/releaseNotes';
+import { uiPreferences } from '../utils/uiPreferences';
 
 const APP_UPDATE_PROMPT_SHOWN_DATE_STORAGE_KEY = 'drawer_app_update_prompt_shown_date';
 const APP_UPDATE_LAST_AUTOMATIC_CHECK_STORAGE_KEY = 'drawer_app_update_last_automatic_check';
@@ -25,6 +26,15 @@ type UseAppUpdateOptions = {
 };
 
 type CheckOptions = { silent?: boolean; hidePromptWhenUpToDate?: boolean };
+
+// The rendered workbench includes system and plugin overrides. Resolve it at
+// handoff, since the theme can change while an update downloads.
+function installerTheme() {
+  const workbench = typeof document !== 'undefined' && document.querySelector('[data-drawer-theme="true"]');
+  if (workbench) return workbench.classList.contains('dark') ? 'dark' : 'light';
+  const saved = uiPreferences.getItem('theme');
+  return saved === 'light' || saved === 'dark' ? saved : undefined;
+}
 
 export const formatAppUpdateErrorMessage = (error: unknown) => {
   if (/磁盘空间|保存更新包|更新缓存/.test(String(error))) return '无法保存更新包，请检查磁盘空间和写入权限。';
@@ -148,7 +158,8 @@ export const useAppUpdate = ({ isMainDrawerWindow, showToast }: UseAppUpdateOpti
       }
       // Windows hands off to the signed installer, exits and restarts via /R.
       // Relaunch here only on platforms where installation returns to the app.
-      await invoke('install_prepared_app_update', { version: ready.version });
+      const theme = installerTheme();
+      await invoke('install_prepared_app_update', { version: ready.version, ...(theme && { theme }) });
       updateStore.show(null);
       await relaunch().catch(() => showToast('更新已安装，请手动重启应用'));
     } catch {

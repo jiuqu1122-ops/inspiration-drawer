@@ -119,6 +119,30 @@ describe('local test installer update policy', () => {
     expect(harness.invoke).toHaveBeenLastCalledWith('install_prepared_app_update', { version: release.version });
   });
 
+  it.each(['light', 'dark'])('hands the effective %s workbench theme to the installer after saving', async theme => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    let dark = theme !== 'dark';
+    vi.stubGlobal('document', { querySelector: (selector: string) => selector === '[data-drawer-theme="true"]'
+      ? { classList: { contains: (name: string) => name === 'dark' && dark } } : null });
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
+    harness.invoke.mockResolvedValueOnce({ available: true, version: '12.0.0', prepared: true });
+    await update.checkAndInstallAppUpdate();
+    await update.restartToUpdate(async () => { dark = theme === 'dark'; });
+    expect(harness.invoke).toHaveBeenLastCalledWith('install_prepared_app_update', { version: '12.0.0', theme });
+  });
+
+  it.each(['light', 'dark', 'system', 'unknown'])('only forwards a resolved saved theme (%s) without a workbench', async saved => {
+    vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'theme' ? saved : null);
+    const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });
+    harness.invoke.mockResolvedValueOnce({ available: true, version: '12.0.0', prepared: true });
+    await update.checkAndInstallAppUpdate();
+    await update.restartToUpdate(async () => {});
+    expect(harness.invoke).toHaveBeenLastCalledWith('install_prepared_app_update', {
+      version: '12.0.0', ...(['light', 'dark'].includes(saved) && { theme: saved }),
+    });
+  });
+
   it('only checks on a first manual click and asks again if the manifest version changed', async () => {
     vi.stubEnv('VITE_DISABLE_APP_UPDATES', '');
     const update = useAppUpdate({ isMainDrawerWindow: true, showToast: vi.fn() });

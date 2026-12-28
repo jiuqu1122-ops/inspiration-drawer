@@ -219,6 +219,121 @@ test('installer waits for its own app and releases only the locked bundled runti
   assert.ok(existsSync(node));
 });
 
+// Keep the real MUI message loop and progress control, but run no installer
+// sections, restart callback, shortcut creation or language registry macros.
+test('passive updater shows its own progress window and unattended updates stay silent', {
+  skip: process.platform !== 'win32' || (!compiler && !process.env.CI) ? 'requires Windows and Tauri NSIS' : false,
+  timeout: 90000,
+}, async t => {
+  assert.ok(compiler, 'Tauri NSIS compiler not found');
+  const base = await realpath(tmpdir());
+  const root = await mkdtemp(join(base, 'drawer-progress-'));
+  t.after(async () => {
+    assert.ok((await realpath(root)).startsWith(base + sep + 'drawer-progress-'));
+    await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  });
+  const header = fixture.slice(0, fixture.indexOf('; This order matches Tauri'))
+    .replace('!include LogicLib.nsh', 'ManifestDPIAware true\nManifestDPIAwareness PerMonitorV2\n!include MUI2.nsh\n!include LogicLib.nsh');
+  const icon = fileURLToPath(new URL('../../src-tauri/icons/icon.ico', import.meta.url));
+  const probe = header + String.raw`
+Var PassiveMode
+Var UpdateMode
+!define MUI_ICON "${icon}"
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+Function .onInit
+  !insertmacro GetOptionsCall $CMDLINE "/P" $PassiveMode
+  IfErrors +2
+    StrCpy $PassiveMode 1
+  !insertmacro GetOptionsCall $CMDLINE "/UPDATE" $UpdateMode
+  IfErrors +2
+    StrCpy $UpdateMode 1
+  !insertmacro MUI_LANGDLL_DISPLAY
+FunctionEnd
+
+!macro SampleProgress delay
+  Sleep ${'${delay}'}
+  SendMessage $0 0x408 0 0 $R1
+  SendMessage $mui.InstFilesPage.ProgressBar 0x408 0 0 $R2
+  FileWrite $R9 "$R1 $R2$\r$\n"
+!macroend
+
+Section
+  FileOpen $R9 "$EXEDIR\sample.txt" w
+  ; Ignore a concurrent installer, even if it has the same title and class.
+  System::Call 'kernel32::GetCurrentProcessId() i.r2'
+  StrCpy $0 0
+  find_window:
+    System::Call 'user32::FindWindowExW(p 0,p r0,w "HarnessUpdateProgress",w "正在更新灵感harness") p.r0'
+    StrCmp $0 0 found
+    System::Call 'user32::GetWindowThreadProcessId(p r0,*i.r1)'
+    StrCmp $1 $2 found find_window
+  found:
+  IfSilent silent
+  System::Call 'user32::GetWindow(p r0,i 4) p.r1'
+  System::Call 'user32::IsWindowVisible(p r0) i.r2'
+  System::Call 'gdi32::CreateRectRgn(i 0,i 0,i 0,i 0) p.r3'
+  System::Call 'user32::GetWindowRgn(p $HWNDPARENT,p r3) i.r4'
+  System::Call 'gdi32::DeleteObject(p r3)'
+  FileWrite $R9 "$0 $1 $HWNDPARENT $2 $4$\r$\n"
+  System::Call '*(i,i,i,i) p.r3'
+  System::Call 'user32::GetWindowRect(p r0,p r3)'
+  System::Call '*$3(i.r4,i.r5,i.r6,i.r7)'
+  System::Free $3
+  IntOp $6 $6 - $4
+  IntOp $7 $7 - $5
+  System::Call 'user32::GetDpiForWindow(p r0) i.r8'
+  ; Per-pixel alpha avoids clipping the antialiased corners with a hard region.
+  System::Call 'user32::GetWindowLongW(p r0,i -20) i.r2'
+  IntOp $2 $2 & 0x80000
+  SendMessage $mui.InstFilesPage.ProgressBar 0x407 1 0 $R3
+  SendMessage $mui.InstFilesPage.ProgressBar 0x407 0 0 $R4
+  FileWrite $R9 "$6 $7 $8 $2 $R3 $R4$\r$\n"
+  ${'Nop\n'.repeat(200)}
+  !insertmacro SampleProgress 650
+  ${'Nop\n'.repeat(500)}
+  !insertmacro SampleProgress ${process.env.HARNESS_PROGRESS_SCREENSHOT === '1' ? 5000 : 650}
+  ${'Nop\n'.repeat(300)}
+  Call CompleteHarnessInstall
+  Sleep 150
+  SendMessage $0 0x408 0 0 $R1
+  FileWrite $R9 "$R1"
+  Goto done
+  silent:
+    System::Call 'user32::IsWindowVisible(p $HWNDPARENT) i.r2'
+    FileWrite $R9 "silent $0 $2"
+  done:
+  FileClose $R9
+  SetAutoClose true
+SectionEnd
+`;
+  await writeFile(join(root, 'probe.nsi'), probe);
+  const options = { cwd: root, timeout: 20000 };
+  await run(compiler, ['/V2', '/INPUTCHARSET', 'UTF8', 'probe.nsi'], { ...options, windowsHide: true });
+  for (const args of [['/P', '/R', '/UPDATE'], ['/S', '/R', '/UPDATE'], ['/S', '/UPDATE']]) {
+    const theme = process.env.INSPIRATION_UPDATE_THEME || (args[0] === '/P' ? 'light' : 'dark');
+    await run(join(root, 'probe.exe'), args, { ...options, env: { ...process.env, INSPIRATION_UPDATE_THEME: theme } });
+    const sample = (await readFile(join(root, 'sample.txt'), 'utf8')).trim();
+    await unlink(join(root, 'sample.txt'));
+    t.diagnostic(args.join(' ') + ': ' + sample.replaceAll(/\s+/g, ' '));
+    if (!args.includes('/R')) {
+      assert.equal(sample, 'silent 0 0');
+      continue;
+    }
+    const [popup, owner, parent, visible, region, width, height, dpi, layered, low, high, first, pos1, last, pos2, complete] = sample.split(/\s+/).map(Number);
+    assert.ok(popup && parent && owner === parent && visible, 'progress popup must belong to this installer');
+    assert.equal(region, 1, 'the native window must have a NULLREGION');
+    assert.equal(layered, 0x80000, 'the popup needs WS_EX_LAYERED for smooth rounded edges');
+    assert.equal(complete, 100, 'completion is announced after install finishes');
+    assert.ok(dpi > 0 && Math.abs(width * 96 / dpi - 360) <= 2 && Math.abs(height * 96 / dpi - 108) <= 2);
+    assert.ok(high > low && pos2 > pos1 && first >= 0 && first < last && last <= 100);
+    for (const [shown, pos] of [[first, pos1], [last, pos2]]) {
+      assert.ok(Math.abs(shown - (pos - low) * 100 / (high - low)) <= 3, 'popup must follow MUI control 1004');
+    }
+  }
+});
+
 // Allow only the known Tauri callback, never the generated payload or registry writes.
 const onSuccess = [
   'Function .onInstSuccess',
