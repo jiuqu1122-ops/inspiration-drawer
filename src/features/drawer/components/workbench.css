@@ -294,6 +294,37 @@
 .workbench-window-controls [data-action="close"]:hover { background: #c42b1c; color: white; }
 .workbench-window-controls button:focus-visible { outline: 2px solid var(--drawer-accent); outline-offset: -3px; }
 
+/* Float above the workbench, in the title strip outside native plugin surfaces. */
+.workbench-browser-restore {
+  position: absolute;
+  z-index: 100069;
+  right: 16px;
+  top: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border: 1px solid var(--drawer-border-soft);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--foreground);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 10%);
+  font-size: var(--workbench-body);
+  cursor: pointer;
+}
+[data-workbench-chrome="true"] > .workbench-browser-restore {
+  top: calc((var(--workbench-title-height) - 26px) / 2);
+  right: 142px;
+}
+.workbench-browser-restore svg { color: var(--drawer-accent); }
+.workbench-browser-restore:hover { background: var(--surface-hover); }
+.workbench-browser-restore:focus-visible { outline: 2px solid var(--drawer-accent); outline-offset: 1px; }
+@media (max-width: 460px) {
+  .workbench-browser-restore { padding-inline: 6px; }
+  .workbench-browser-restore span { display: none; }
+}
+
 .workbench-rail__modules,
 .workbench-rail__footer { display: grid; justify-items: center; gap: 5px; }
 .workbench-rail__modules { min-height: 0; overflow-y: auto; scrollbar-width: none; }

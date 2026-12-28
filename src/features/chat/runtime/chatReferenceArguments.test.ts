@@ -11,6 +11,22 @@ const attachments: ChatAttachment[] = [1, 2, 3].map(index => ({
 }));
 
 describe('Chat reference argument resolution', () => {
+  it('does not use a newer image when the provided history ID is missing or the base is ambiguous', () => {
+    const input = {
+      toolName: 'edit_image', currentImageAttachments: attachments, hasHistoryCatalog: true,
+      latestGenerated: { type: 'image' as const, id: 'latest', path: 'latest.png' },
+    };
+    for (const args of [{ sourceImageId: 'missing' }, { referenceImages: ['missing'] }, {}]) {
+      expect(() => resolveChatReferenceArguments({ ...input, args })).toThrow('attachmentId');
+    }
+  });
+  it('accepts an asset alias only for a generated image available in this turn', () => {
+    const generated = { ...attachments[0], generated: true, assetId: 'asset-1' };
+    const input = { toolName: 'edit_image', currentImageAttachments: [], args: { sourceImageId: 'asset-1' } };
+    expect(resolveChatReferenceArguments({ ...input, availableImageAttachments: [generated, ...attachments.slice(1)] })
+      .referenceImages).toEqual([generated.path]);
+    expect(() => resolveChatReferenceArguments({ ...input, availableImageAttachments: attachments })).toThrow('指定的图片');
+  });
   it('resolves the selected historical source even with a newer upload and generation present', () => {
     const input = {
       toolName: 'edit_image', currentImageAttachments: attachments.slice(-1), availableImageAttachments: attachments,

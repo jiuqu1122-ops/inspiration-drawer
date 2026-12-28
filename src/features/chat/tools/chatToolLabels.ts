@@ -20,6 +20,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   local_project: '本地项目',
   local_computer: '本机操作',
   search_tools: '检索可用工具',
+  list_chat_images: '查找更早的对话图片',
   desktop_control: '电脑操作',
   rhino_get_context: '读取 Rhino 上下文',
   rhino_native_get_context: '读取 Rhino 文档状态',

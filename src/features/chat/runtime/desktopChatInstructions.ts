@@ -71,7 +71,7 @@ export function withDesktopToolUsage(tool: DshProductToolDefinition): DshProduct
 
 // Keep the small first-round schema useful even when the rest of the catalog is
 // deferred. Use only known names in the scoped catalog, never external descriptions.
-export function desktopTurnTools(tools: readonly DshProductToolDefinition[], includeIndex = true) {
+export function desktopTurnTools(tools: readonly DshProductToolDefinition[], includeIndex = true, historyIndex?: string) {
   const names = new Set(tools.map(tool => tool.function.name));
   const discovery = [
     names.has('desktop_control') && 'desktop_control 观察获授权的窗口',
@@ -86,6 +86,15 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    if (name === 'edit_image' && historyIndex) {
+      hints.push('历史图片目录按时间从早到晚排列，group 相同表示同一条消息，edited 表示修改版。目录仅供定位，不代表已看到像素。'
+        + '结合对话和已加载的图片自行判断目标。续改时把目标的 attachmentId 传给 sourceImageId，其他参考图用 attachmentIds。'
+        + '宿主直接从本会话解析原图，无需导入或用文件工具读取 ID。目标明确时直接编辑，仅在仍有歧义时澄清。'
+        + historyIndex);
+      if (names.has('ask_user_question')) {
+        hints.push('仅在确实无法区分候选时，可用 ask_user_question 澄清。将每个选项的 description 填为对应的 attachmentId，label 写简短说明，界面会展示缩略图。');
+      }
+    }
     if (name === 'generate_image' && names.has('generate_image_variants')) {
       hints.push('多种独立方案共用参考图时，可用 generate_image_variants 一次并发提交各方案。');
     }

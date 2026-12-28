@@ -5,13 +5,14 @@ import { routeChatToolCall } from '../tools/chatToolRouter';
 
 type Input = {
   executionSource?: ChatExecutionSource;
+  imageOptions?: ChatQuestion['imageOptions'];
   calls: ChatProviderToolCall[]; conversationId: string; messageId: string; productCallId?: string; offered: boolean;
   interactions: ChatInteractions; scope: ReturnType<ChatInteractions['scopeFor']>; executor: ChatToolExecutor;
   finish: (outcome: QuestionOutcome, call?: ChatToolCall) => void;
 };
 
 // Persist only the official answers. The live card's continuation choice goes to the owning turn.
-export async function openChatQuestionTurn({ executionSource = 'desktop', calls, conversationId, messageId, productCallId, offered, scope, interactions, executor, finish }: Input) {
+export async function openChatQuestionTurn({ executionSource = 'desktop', calls, conversationId, messageId, productCallId, offered, scope, interactions, executor, finish, imageOptions }: Input) {
   if (!offered || calls.length !== 1 || calls[0].name !== ASK_USER_QUESTION) {
     finish({ status: 'error', reason: '澄清题必须是本轮已提供的独立调用；未执行这批工具。' }); return;
   }
@@ -33,7 +34,7 @@ export async function openChatQuestionTurn({ executionSource = 'desktop', calls,
   try {
     await routeChatToolCall({ name: ASK_USER_QUESTION, args: JSON.parse(calls[0].arguments), executor,
       context: { executionSource, conversationId, messageId, toolCallId: callId, recentMessages: [], userText: '' },
-      openInteraction: args => interactions.open(scope, { conversationId, messageId, callId }, args, settle),
+      openInteraction: args => interactions.open(scope, { conversationId, messageId, callId, imageOptions }, args, settle),
     });
   } catch { finish({ status: 'error', reason: '澄清调用无效，未执行后续操作。' }); }
 }

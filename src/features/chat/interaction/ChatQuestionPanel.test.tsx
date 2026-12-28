@@ -3,6 +3,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { ChatQuestionPanel } from './ChatQuestionPanel';
 
 describe('composer clarification panel', () => {
+  it('shows only a matching local candidate thumbnail when the model chooses to ask', () => {
+    const html = renderToStaticMarkup(<ChatQuestionPanel card={{
+      conversationId: 'c', messageId: 'm', callId: 'ask', expiresAt: Date.now() + 5000,
+      imageOptions: [{ id: 'output-b', messageId: 'result', type: 'image', path: 'asset://local/full.png',
+        thumbnailPath: 'asset://local/thumb.png', createdAt: 1 }],
+      questions: [{ id: 'which', question: '继续哪一版？', options: [
+        { label: '蓝色杯盖', description: 'output-b' }, { label: '其他', description: 'https://untrusted.example/image.png' },
+      ] }],
+    }} onAnswer={vi.fn()} onSkip={vi.fn()} onCancel={vi.fn()} />);
+    expect(html).toContain('src="asset://local/thumb.png"');
+    expect(html.match(/<img /g)).toHaveLength(1);
+    expect(html).not.toContain('full.png');
+    expect(html).not.toContain('output-b');
+  });
   it('starts blank, renders distinct single, multi and typed questions, and cannot render model markup or an approval button', () => {
     const onAnswer = vi.fn(), onCancel = vi.fn();
     const expiresAt = new Date(2026, 11, 18, 15, 5, 12).getTime();

@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from 'react';
 import { MessageCircleQuestion, Pencil, X } from 'lucide-react';
 import type { Answers, ChatQuestion } from './chatInteraction';
+import { generatedMediaSource } from '../components/ChatGeneratedImageCard';
 import './chatQuestionPanel.css';
 
 type Props = {
@@ -66,14 +67,21 @@ export function ChatQuestionPanel({ card, onAnswer, onCancel, onSkip }: Props) {
     <div className="chat-question__body">
       {card.questions.map((q, i) => <fieldset key={q.id} disabled={sending}>
         <legend>{q.header && <small>{q.header} · </small>}{q.question}{q.multiSelect && <small>（可多选）</small>}</legend>
-        {q.options?.map((o, j) => <label key={o.label} className="chat-question__option">
-          <input type={q.multiSelect ? 'checkbox' : 'radio'} name={id + '-q' + i} checked={draft[i].selected.includes(o.label)}
-            onChange={e => { const checked = e.currentTarget.checked; edit(i, a => q.multiSelect
-              ? { ...a, selected: checked ? [...a.selected, o.label] : a.selected.filter(label => label !== o.label) }
-              : { id: q.id, selected: [o.label] }); }} />
-          <span className="chat-question__number" aria-hidden="true">{j + 1}</span>
-          <span>{o.label}{o.description && <small>{o.description}</small>}</span>
-        </label>)}
+        {q.options?.map((o, j) => {
+          // Treat the model's description only as an opaque key, never as a URL.
+          const item = card.imageOptions?.find(image => image.id === o.description);
+          const preview = item && generatedMediaSource({ id: item.id, type: 'image', path: item.path, thumbnail: item.thumbnailPath || undefined });
+          return <label key={o.label} className="chat-question__option">
+            <input type={q.multiSelect ? 'checkbox' : 'radio'} name={id + '-q' + i} checked={draft[i].selected.includes(o.label)}
+              onChange={e => { const checked = e.currentTarget.checked; edit(i, a => q.multiSelect
+                ? { ...a, selected: checked ? [...a.selected, o.label] : a.selected.filter(label => label !== o.label) }
+                : { id: q.id, selected: [o.label] }); }} />
+            <span className="chat-question__number" aria-hidden="true">{j + 1}</span>
+            {preview && <img className="chat-question__preview" src={preview} alt="" referrerPolicy="no-referrer"
+              onError={event => { event.currentTarget.hidden = true; }} />}
+            <span>{o.label}{!preview && o.description && <small>{o.description}</small>}</span>
+          </label>;
+        })}
         {card.questions.length > 1 && customAnswer(i)}
       </fieldset>)}
     </div>

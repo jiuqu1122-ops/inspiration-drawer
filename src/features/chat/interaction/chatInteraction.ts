@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { z } from 'zod';
+import type { ChatVisionAttachment } from '../model/chatTypes';
 
 export const ASK_USER_QUESTION = 'ask_user_question';
 const questionRpcNames = new Set(['interaction_schema', 'interaction_open', 'interaction_answer', 'interaction_cancel']);
@@ -12,7 +13,8 @@ const opened = z.strictObject({ interactionId: z.uuid(), expiresAt: z.number().i
 const result = z.strictObject({ answers: z.array(z.strictObject({ id: text(80), selected: z.array(text(120)).max(8), custom: text(1000).optional() })).min(1).max(4) });
 export type Question = z.infer<typeof question>;
 export type Answers = z.infer<typeof result>['answers'];
-type Owner = { conversationId: string; messageId: string; callId: string };
+// Local to this UI card. Only the official question/answer fields cross IPC.
+type Owner = { conversationId: string; messageId: string; callId: string; imageOptions?: readonly ChatVisionAttachment[] };
 export type ChatQuestion = Owner & { questions: Question[]; expiresAt: number };
 export type QuestionOutcome = { status: 'completed'; answers: Answers; continueTurn: boolean; skipped?: true } | { status: 'cancelled' | 'error'; reason: string };
 type Finish = (outcome: QuestionOutcome, card?: ChatQuestion) => void;

@@ -177,8 +177,11 @@ import { desktopMcpSetupGuidance, desktopTurnTools, officialDesktopPolicy } from
 import { connectMcpTool } from '../tools/chatMcpSetup';
 import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocalFileWriter,presentDeliveryState } from './chatDeliveryLedger';
 import { isNamedResearchDeck,mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
-import { collectTurnImages,imageAttachments,isHistoricalImageContinuation,readEarlierImageMessages,recoverReferencedFileImages,selectChatImageAttachments } from './chatHistoricalAttachments';
+import { collectTurnImages, describeChatImages, imageAttachments, isHistoricalImageContinuation, readEarlierImageMessages,
+  recoverReferencedFileImages, selectChatImageAttachments, type ChatImageAttachmentSelection } from './chatHistoricalAttachments';
 import { resolveChatReferenceArguments } from './chatReferenceArguments';
+import { earlierImageDirectory, imageDirectoryEntries, LIST_CHAT_IMAGES, listChatImagesTool } from './chatImageDirectory';
+import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import { normalizeVisibleChatText } from './chatVisibleText';
 import { workspaceAttachmentNotice } from './workspaceAttachmentNotice';
 import { deliveredWorkspaceEdit, preparePresent, recentWorkspaceFiles, rejectedFileInput, replacedFileInput } from './nativeFileArguments';
@@ -307,7 +310,7 @@ type ChatRetry = {
 };
 
 type PendingApprovalRun = {
-  selectedHistoryIds?: readonly string[];
+  modelImages?: ChatImageAttachmentSelection;
   projectRevision?: string;
   assertResumeScope?: () => Promise<void>;
   dsh: { settle:(result:DshToolResult)=>void; capture?: (call: ChatToolCall) => Promise<void>; signal:AbortSignal; dispatched:boolean; allowLocalMedia?: boolean; allowedPluginBundles:Set<string>; searchBatch?: ReturnType<typeof reserveWebSearchBatch>; mcpVision: { supported: boolean; count: number; bytes: number } };
@@ -1750,7 +1753,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const previousCalls = conversationMessages.find(message => message.id === run.assistantMessageId)?.toolCalls || [];
           validatePresentationImageCall(presentationText, call.toolName, args, previousCalls.filter(previous => previous.id !== call.id));
           const generated = latestGeneratedMedia(conversationMessages);
-          const imageSelection = selectChatImageAttachments(conversationMessages, run.userText, run.selectedHistoryIds);
+          const imageSelection = run.modelImages ?? selectChatImageAttachments(conversationMessages, run.userText);
           const currentImageAttachments = imageSelection.attachments;
           const currentAssistant = conversationMessages.find(message => message.id === run.assistantMessageId);
           const availableImages = [...imageSelection.visionAttachments, ...(currentAssistant ? imageAttachments(currentAssistant) : [])];
@@ -1766,7 +1769,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             args,
             currentImageAttachments,
             referencedTarget: imageSelection.referencedTarget,
-            availableImageAttachments: availableImages,
+            availableImageAttachments: call.toolName === 'edit_image' && imageSelection.historyCatalog
+              ? [...imageSelection.historyCatalog, ...availableImages] : availableImages,
+            hasHistoryCatalog: call.toolName === 'edit_image' && !!imageSelection.historyCatalog?.length,
             latestGenerated: generated && availableImages.some(image => image.id === generated.id) ? generated : undefined,
           });
           if (call.toolName === 'add_to_canvas' && generated) {
@@ -2278,7 +2283,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     knowledgeFiles: ReturnType<typeof getTurnKnowledgeFiles> = [],
     allowSteering = true, expectedWalletAccount?: string, visionResolver?: ChatVisionAttachmentResolver,
     preparedContext?: PreparedChatRuntimeContext, retryHistory?: ChatMessage[], greeting = false, resume?: ChatResume,
-    route?: DesktopRoute | 'rhino-discussion', conversationFacts?: string, selectedHistoryIds?: readonly string[]) => {
+    route?: DesktopRoute | 'rhino-discussion', conversationFacts?: string, modelImages?: ChatImageAttachmentSelection) => {
     const readingRetry = retryScope !== undefined && retryScope !== 'regenerate';
     const agentDraft = typeof retryScope === 'object' ? retryScope : undefined;
     const retryAgentCreation = retryScope === 'agent-creation' || !!agentDraft;
@@ -2775,6 +2780,17 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (hasRhinoSkill && !tools.some(tool => tool.function.name === RHINO_MODELING_SKILL_RESOURCE_TOOL)) {
         tools.push(rhinoModelingSkillResourceTool);
       }
+      const catalog = modelImages?.historyCatalog ?? [];
+      const historyIndex = catalog.length ? JSON.stringify(imageDirectoryEntries(catalog)) : undefined;
+      const archive = currentUser && catalog.length && modelImages && tools.some(t => t.function.name === 'edit_image')
+        && catalog.length + modelImages.visionAttachments.filter(item => item.messageId === currentUser.id).length >= MAX_CHAT_VISION_IMAGES
+        ? earlierImageDirectory(currentUser, catalog, async cursor => {
+          check();
+          const page = await listChatMessages(conversationId, { ...cursor, limit: PAGE_SIZE });
+          check();
+          return page;
+        }) : undefined;
+      if (archive) tools.push(listChatImagesTool);
       if (tools.length) tools.push(searchToolsDefinition);
       const offered=new Set(tools.map(t=>t.function.name));
       const beginVerificationRepair = (gate: DeliveryVerification) => {
@@ -2892,6 +2908,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         && permission !== 'read_only' && offered.has('write') && offered.has('edit') && offered.has('present')
         && (!!prototypeBrief || requestsPrototypeImplementation(currentUserText));
       const needs = { text: userText, prior, attachments: attached || hasReferenceImage || !!documentAction, office: !!(documentGoal || presentationText),
+        generatedReference: catalog.some(image => image.generated),
         cad: cadBuild || currentUser?.attachments.some(a => nativeFileKind(chatLocalAttachmentName(a)) === 'cad')
           || nativeFileKind(prior.file?.name ?? working?.path ?? '') === 'cad' || /\.(?:step|stp)\b/i.test(userText),
         project: stagedPrototype || documentAction === 'edit', rhino: !!rhino || modelEngine === 'rhino',
@@ -3145,7 +3162,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         // Search and ranking use the original descriptions. The native host only
         // forwards an authorized tool's enriched schema after discovery.
         const authorized = roundTools.filter(t => isToolEnabled(t.function.name));
-        const enabledTools = desktopTurnTools(authorized, initial === undefined);
+        const enabledTools = desktopTurnTools(authorized, initial === undefined, historyIndex);
         const activated = new Set(initial);
         for (const call of activeCalls.values()) addDiscoveries(activated, call);
         // Match the existing Wallet schema limit. Keep the complete catalog locally even
@@ -3450,6 +3467,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
               return { output, isError: true };
             }
+          }
+          if (frame.name === LIST_CHAT_IMAGES && archive) {
+            const output = await archive.next().catch(() => ({ error: '无法加载更早的图片目录，请重试。' }));
+            check();
+            call.status = 'error' in output ? 'error' : 'completed';
+            call.completedAt = Date.now();
+            call.resultJson = serializeChatToolResult(output);
+            await upsertChatToolCall(call);
+            patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+            return { isError: 'error' in output, output };
           }
           if (directorySearch) {
             call.status = 'completed';
@@ -4053,6 +4080,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             return new Promise<DshToolResult>((resolve,reject)=>{
               const abort=()=>reject(new Error('DSH 澄清已停止'));controller.signal.addEventListener('abort',abort,{once:true});
               void openChatQuestionTurn({calls:round.toolCalls,productCallId:call.id,conversationId,messageId:assistantMessageId,executionSource,offered:!!question,scope:questionScope,interactions,executor:optionsRef.current.executeTool,
+                imageOptions: archive ? [...catalog, ...archive.listed] : catalog,
                 finish(outcome,record){controller.signal.removeEventListener('abort',abort);
                   // Manual stop can abort the turn before the receipt write finishes. Capture only the local card's reason.
                   if (outcome.status === 'cancelled') questionStopNotice = outcome.reason;
@@ -4192,8 +4220,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 }).catch(reject);
               } else resolve(receipt);
             };
+            const selection = receivedSteering.length && modelImages
+              ? selectChatImageAttachments(turnHistory(), currentUserText, []) : modelImages;
             const run:PendingApprovalRun={conversationId,assistantMessageId,userText:currentUserText,executionSource,canvasId,requestModel,providerMessages:messages,assertResumeScope,
-              selectedHistoryIds: receivedSteering.length ? undefined : selectedHistoryIds,
+              modelImages: selection && archive?.listed.length
+                ? { ...selection, historyCatalog: [...(selection.historyCatalog ?? []), ...archive.listed] } : selection,
               projectRevision: projectSkill?.projectRevision,
               calls:[call],index:0,toolMessages:[],depth:frame.round-1,emptyRecoveryCount:0,dsh:{settle,capture: completed => verifier.record([completed],canvasId,controller.signal),signal:controller.signal,dispatched:false,allowLocalMedia:localMediaAvailable && canRepairLocally(),allowedPluginBundles,mcpVision,searchBatch}};
             void continueToolCalls(run).then(()=>{if(!controller.signal.aborted && call.status==='pending')reject(new Error('DSH 产品工具未返回执行结果'));},reject);
@@ -4642,6 +4673,20 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     let routeFailure: { error: unknown } | undefined;
     let switchTarget = false;
     const preparation = new AbortController();
+    const loadImageHistory = async (id: string, recent: ChatMessage[]) => {
+      const earlier = olderImageHistoryRef.current.get(id);
+      if (!earlier || earlier.messages) return;
+      try {
+        earlier.messages = await readEarlierImageMessages(recent, earlier.cursor, async cursor => {
+          preparation.signal.throwIfAborted();
+          const page = await listChatMessages(id, { ...cursor, limit: PAGE_SIZE });
+          return { ...page, messages: page.messages.filter(message => message.conversationId === id) };
+        });
+      } catch (error) {
+        preparation.signal.throwIfAborted();
+        console.warn('读取更早的对话图片失败', error);
+      }
+    };
     const preparing = { controller: preparation, messageIds: [] as string[], preview: undefined as ChatMessage[] | undefined };
     const now = Date.now();
     const userMessageId = originalUser?.id ?? (automation ? `chat-user-automation-${automation.id}` : createChatId('chat-user'));
@@ -4684,11 +4729,15 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const context: DesktopContext = { binding, selectedRhinoSkill: !!manualRhino, attachments: previewAttachments.map(a => a.type) };
         // Reuse the existing text-only decision. Never upload pixels to decide
         // whether the main model needs them.
+        // An archived image must be visible to the selection model on the
+        // first turn after reopening, not just to the subsequent tool call.
+        const input = userRow(id, previewAttachments);
+        await loadImageHistory(id, [...prior, input]);
+        preparation.signal.throwIfAborted();
         const visualHistory = withEarlierImageSources(id, prior);
-        const candidates = collectTurnImages(visualHistory).images;
-        if (candidates.length) context.historyImages = candidates.map((image, index) => ({
-          index: index + 1, source: image.generated ? 'generated' : 'upload',
-          text: intentText(visualHistory.find(m => m.id === image.messageId)?.content ?? '', 90),
+        const candidates = collectTurnImages([...visualHistory, input]).images.filter(image => image.messageId !== input.id);
+        if (candidates.length) context.historyImages = describeChatImages(candidates).map((entry, index) => ({
+          ...entry, text: intentText(visualHistory.find(m => m.id === candidates[index].messageId)?.content ?? '', 90),
         }));
         if (binding === 'draft' && pendingRhinoWrite(prior, id)) context.priorWriteIssue = true;
         // A pending launch has a workspace ID but no document. Query only
@@ -4748,7 +4797,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           // Only a host-specific target or reference selection needs a separate
           // decision. General chat retains the same searchable tool catalog.
           const latestAssistant = [...prior].reverse().find(m => m.role === 'assistant');
-          const input = userRow(id, previewAttachments);
           const special = manualRhino || binding !== 'none' || startup || studioModel || candidates.length
             || requestedModelEngine(text, latestAssistant) || explicitlyRequestsForma(text)
             || isGeneralModelBuildRequest(text) || isCanvasRhinoModelingRequest(text)
@@ -4926,14 +4974,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       }
     }
-    if (earlier && !earlier.messages) {
-      try {
-        earlier.messages = await readEarlierImageMessages([...contextHistory, userMessage], earlier.cursor, cursor =>
-          listChatMessages(conversationId, { ...cursor, limit: PAGE_SIZE }));
-      } catch (error) {
-        console.warn('读取更早的对话图片失败', error);
-      }
-    }
+    if (earlier && !earlier.messages && !preparation.signal.aborted) await loadImageHistory(conversationId, [...contextHistory, userMessage]);
     if (!automation && !preparation.signal.aborted) {
       const restored = await recoverReferencedFileImages(withEarlierImageSources(conversationId, contextHistory), userMessage);
       if (restored) {
@@ -5038,6 +5079,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       : [...existingMessages, userMessage, assistantMessage];
     const contextMessages = freshRetry ? [...contextHistory, userMessage, assistantMessage] : nextMessages;
     const imageHistoryMessages = withEarlierImageSources(conversationId, contextMessages);
+    // Missing/invalid classifier output must not silently bind an edit to an
+    // arbitrary render. Older hosts without routing still need their existing
+    // upload-only document/Rhino attachment recovery.
+    if (useReasoningChoice && !selectedHistoryIds && imageHistoryMessages.some(m =>
+      m.conversationId === conversationId && m.role === 'assistant' && m.toolCalls.some(c => isChatGeneratedImageTool(c.toolName)))) {
+      selectedHistoryIds = [];
+    }
     const imageSelection = selectChatImageAttachments(imageHistoryMessages, userMessage.content, selectedHistoryIds);
     const diagnosticImages = continuation && diagnosticFollowUp ? rhinoReferenceImages(userMessage) : [];
     const currentRhinoImages = diagnosticImages.length ? [] : rhinoReferenceImages(userMessage);
@@ -5695,7 +5743,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       }
       await runDshSession(conversationId,assistantMessage.id,userMessage.content,requestModel,providerMessages,executionSource,canvasId,
         freshRetry?.scope,getTurnKnowledgeFiles(turnSkills),!replacement || replacement.isLatest, automation?.account ?? resume?.accountId, visionResolver, preparedContext,
-        freshRetry ? contextMessages : undefined, greeting, resume, desktopRoute, conversationFacts, selectedHistoryIds);
+        freshRetry ? contextMessages : undefined, greeting, resume, desktopRoute, conversationFacts,
+        imageSelection.historyCatalog ? imageSelection : undefined);
       optionsRef.current.onWalletSettlementComplete?.();
       return true;
     } catch (error) {

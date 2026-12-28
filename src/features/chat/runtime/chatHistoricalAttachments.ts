@@ -31,8 +31,8 @@ export function imageAttachments(message: ChatMessage): ChatVisionAttachment[] {
   if (message.role !== 'assistant') return [];
   return message.toolCalls.filter(call => call.status === 'completed').flatMap(call => [
     ...getGeneratedMediaFromToolCall(call).filter(media => media.type === 'image').map(media => ({
-      id: media.id, messageId: message.id, type: 'image' as const, path: media.path || media.url!,
-      thumbnailPath: media.thumbnail, createdAt: message.createdAt, generated: true,
+      id: media.id, assetId: media.assetId, messageId: message.id, type: 'image' as const, path: media.path || media.url!,
+      thumbnailPath: media.thumbnail, createdAt: message.createdAt, generated: true, generatedBy: call.toolName,
     })),
     ...getGeneratedFilesFromToolCall(call).filter(file => file.format === 'svg' || isChatSvg(file)).map(file => ({
       id: file.id, messageId: message.id, type: 'image' as const, path: file.path, mimeType: 'image/svg+xml',
@@ -159,11 +159,28 @@ const followsBatchPlanRevision = (messages: ChatMessage[], currentUser: ChatMess
 export type ChatImageAttachmentSelection = {
   attachments: ChatAttachment[];
   visionAttachments: ChatVisionAttachment[];
+  /** Session-scoped lookup only. Never send the entire gallery as visual input. */
+  historyCatalog?: ChatVisionAttachment[];
   sourceMessage?: ChatMessage;
   reusedFromHistory: boolean;
   toolIntentText: string;
   referencedTarget?: 'selected' | 'ambiguous';
 };
+
+// Both model rounds use the same chronological grouping. Never put local
+// filenames, remote URLs, prompts or arbitrary receipt text in a tool schema.
+export function describeChatImages(images: readonly ChatVisionAttachment[]) {
+  const groups = new Map<string, number>();
+  return images.map((image, index) => {
+    const group = groups.get(image.messageId) ?? groups.size + 1;
+    groups.set(image.messageId, group);
+    return {
+      index: index + 1, group,
+      source: image.generated ? 'generated' as const : 'upload' as const,
+      ...(image.generatedBy === 'edit_image' && { edited: true }),
+    };
+  });
+}
 
 const confirmsProposal = /^(?:好的?[，, ]*)?(?:确认(?:修改|执行|生成)?|确定(?:修改)?|是的?|对(?:的)?|可以|好(?:的)?|没问题|就这样(?:改|做)?|就按(?:这个|你说的|刚才说的)(?:改|做|来)?|按你说的(?:改|做)|go ahead|yes|confirmed|ok(?:ay)?)[。.!！\s]*$/i;
 const generatedNumbers = (text: string) => [...new Set(Array.from(
@@ -206,6 +223,19 @@ export const selectChatImageAttachments = (
   const userMessages = turn.filter(message => message.role === 'user');
   const { images, newest } = collectTurnImages(turn);
   const currentImages = images.filter(image => image.messageId === currentUser.id);
+  if (selectedHistoryIds !== undefined) {
+    // Desktop DSH: the first model chooses which pixels to inspect. The main
+    // model can still name any eligible original by ID when calling edit_image.
+    const selected = new Set(selectedHistoryIds);
+    const historyCatalog = images.filter(image => image.messageId !== currentUser.id);
+    const history = historyCatalog.filter(image => selected.has(image.id));
+    return {
+      historyCatalog, visionAttachments: [...history, ...currentImages],
+      attachments: currentImages.length ? currentImages : history,
+      reusedFromHistory: !currentImages.length && !!history.length,
+      toolIntentText: currentUserText,
+    };
+  }
   if (!currentImages.length) {
     const target = resolveGeneratedTarget(turn, currentUser, images);
     if (target) return target;
@@ -231,9 +261,7 @@ export const selectChatImageAttachments = (
       || HISTORICAL_VISUAL_REFERENCE.test(currentUserText) || isVisualRevisionFollowup(currentUserText))) {
     recent.add(newest.id);
   }
-  const selected = selectedHistoryIds && !batch ? new Set(selectedHistoryIds) : undefined;
-  const visionAttachments = images.filter(image => image.messageId === currentUser.id
-    || (selected ? selected.has(image.id) : recent.has(image.messageId)));
+  const visionAttachments = images.filter(image => image.messageId === currentUser.id || recent.has(image.messageId));
   const sourceMessage = turn.find(message => message.id === visionAttachments[visionAttachments.length - 1]?.messageId);
   if (currentImages.length > 0) {
     const recentUserContext = CURRENT_IMAGE_REFERENCE_ONLY.test(currentUserText.trim())
