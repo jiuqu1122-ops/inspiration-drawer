@@ -1,4 +1,5 @@
 import { ToolInputIssue } from '../../toolInputIssue';
+import { ImageRequestConflict } from '../runtime/chatImageGenerationSettings';
 import { ASK_USER_QUESTION } from '../interaction/chatInteraction';
 import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { validateSvgToolArguments } from './chatSvgTool';
@@ -14,7 +15,7 @@ import type { ChatToolExecutionContext, ChatToolExecutor } from '../model/chatTy
 import { compactChatToolResult } from './chatToolResult';
 import { executeFormaModel, explicitlyRequestsForma, FORMA_MODEL } from './chatFormaModel';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
-import { isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldComposeImageVariants, shouldUseIndependentImageVariants } from './chatToolDefinitions';
+import { isChatAgentCreationFollowup, isChatAgentCreationRequest, requestsSeparateVariantPrompts, requestsSingleVariantBoard } from './chatToolDefinitions';
 import { normalizeImageVariants } from './imageVariantNormalization';
 import { normalizeChatToolName } from './chatToolNames';
 import { isCanvasChatImageCall, isChatImageCreationTool } from './canvasImageApproval';
@@ -292,17 +293,14 @@ export const routeChatToolCall = async (input: {
   if ((name === 'generate_image' || name === 'edit_image' || name === 'generate_video') && !String(input.args.prompt || '').trim()) {
     throw new ToolInputIssue('生成提示词不能为空');
   }
-  if (name === 'generate_image' && Number(input.args.count) > 1
-    && shouldUseIndependentImageVariants(input.context.userText)) {
-    throw new ToolInputIssue('用户要求的是多个语义不同且独立出图的方案；请改用 generate_image_variants，为每个方案提供独立 prompt，并让每个任务只生成一张图。');
+  const multipleCopies = name === 'generate_image' && Number(input.args.count) > 1;
+  if (multipleCopies && requestsSeparateVariantPrompts(input.context.userText)) {
+    throw new ImageRequestConflict('独立方案需要不同提示词，请用 generate_image_variants 为每个方案提供独立 prompt。');
   }
-  if (name === 'generate_image' && shouldComposeImageVariants(input.context.userText)) {
-    input.args.count = 1;
+  if ((multipleCopies || name === 'generate_image_variants') && requestsSingleVariantBoard(input.context.userText)) {
+    throw new ImageRequestConflict('多个输出与同一张图的要求冲突。请核对用户要求，合图用 generate_image 描述布局并设置 count=1。');
   }
   if (name === 'generate_image_variants') {
-    if (shouldComposeImageVariants(input.context.userText)) {
-      throw new ToolInputIssue('用户明确要求把多个方案放在同一张图中；请改用 generate_image，使用一个包含同图布局的 prompt，并设置 count=1。');
-    }
     const variants = normalizeImageVariants(input.args.variants);
     if (variants.length < 2) throw new ToolInputIssue('独立方案生图至少需要两个包含名称和提示词的 variants');
     input.args.variants = variants;

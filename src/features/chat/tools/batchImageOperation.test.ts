@@ -50,19 +50,33 @@ describe('batch_image_operation', () => {
       args: {
         instruction: '分别重新排版',
         mode: 'one_per_image',
-        attachmentIds: ['attachment-2', 'attachment-4'],
+        attachmentIds: ['attachment-4', 'attachment-2'],
+        perImageInstructions: [{ imageIndex: 1, instruction: 'red' }, { imageIndex: 2, instruction: 'blue' }],
       },
       attachments: images,
       generate,
     });
-    expect(result.results.map(item => item.attachmentId)).toEqual(['attachment-2', 'attachment-4']);
+    expect(result.results.map(item => item.attachmentId)).toEqual(['attachment-4', 'attachment-2']);
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining('red') }), images[3]);
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining('blue') }), images[1]);
     expect(generate).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back to all current images when a historical plan has stale attachment ids', () => {
+  it('rejects stale or ambiguous batch plans before preparing slots or dispatching any paid job', async () => {
     const images = attachments(3);
-    expect(selectBatchImageAttachments(images, ['selection-old-1', 'selection-old-2']))
-      .toEqual(images);
+    const generate = vi.fn();
+    const onProgress = vi.fn();
+    for (const attachmentIds of [['missing-a', 'missing-b'], ['attachment-2', 'missing-b'],
+      ['attachment-1', 'attachment-1'], ['attachment-1', ' '], [], 'attachment-1']) {
+      await expect(executeBatchImageOperation({
+        args: { instruction: '调整配色', attachmentIds, outputCountPerImage: 4 },
+        attachments: images, generate, onProgress,
+      })).rejects.toThrow('attachmentIds');
+    }
+    expect(() => selectBatchImageAttachments([...images, images[0]], ['attachment-1'])).toThrow('attachmentIds');
+    expect(selectBatchImageAttachments(images, null)).toEqual(images);
+    expect(generate).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
   });
 
   it('combines the analyzed shared plan with the matching per-image instruction', async () => {

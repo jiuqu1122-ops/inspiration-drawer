@@ -86,6 +86,12 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
     const tool = withDesktopToolUsage(original);
     const { name, parameters, description } = tool.function;
     const hints: string[] = [];
+    if (name === 'skill' && names.has('list_installed_skills')) {
+      hints.push('仅按项目目录加载。GitHub 技能另用 list_installed_skills 核对 ID 和版本。');
+    }
+    if (name === 'list_installed_skills' && names.has('activate_skill')) {
+      hints.push('启用状态与会话选择分开。需要在本会话使用时，按 skillId 和 version 调用 activate_skill。');
+    }
     if (name === 'edit_image' && historyIndex) {
       hints.push('历史图片目录按时间从早到晚排列，group 相同表示同一条消息，edited 表示修改版。目录仅供定位，不代表已看到像素。'
         + '结合对话和已加载的图片自行判断目标。续改时把目标的 attachmentId 传给 sourceImageId，其他参考图用 attachmentIds。'

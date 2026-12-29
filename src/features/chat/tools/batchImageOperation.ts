@@ -70,10 +70,6 @@ const cleanMedia = (
   });
 };
 
-const normalizeAttachmentIds = (value: unknown) => Array.isArray(value)
-  ? [...new Set(value.map(String).map(id => id.trim()).filter(Boolean))]
-  : [];
-
 const normalizePerImageInstructions = (value: unknown) => {
   if (!Array.isArray(value)) return new Map<number, string>();
   return new Map(value.flatMap(entry => {
@@ -87,19 +83,27 @@ const normalizePerImageInstructions = (value: unknown) => {
 
 export const selectBatchImageAttachments = (
   attachments: ChatAttachment[],
-  attachmentIds?: string[] | null,
+  attachmentIds?: unknown,
 ) => {
   const images = attachments.filter(attachment => attachment.type === 'image' && attachment.path.trim());
-  const selectedIds = normalizeAttachmentIds(attachmentIds);
-  if (selectedIds.length === 0) return images;
-  const byId = new Map(images.map(attachment => [attachment.id, attachment]));
-  const selected = selectedIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
-  // A batch plan can be confirmed several turns after it was created. In
-  // that case an attachment id supplied by the model may no longer match the
-  // hydrated historical message (for example after an attachment cache
-  // refresh). Treat an entirely stale id list as "use the current images"
-  // instead of silently producing an empty batch and skipping canvas grouping.
-  return selected.length > 0 ? selected : images;
+  if (attachmentIds == null) return images;
+  // Resolve the entire ordered plan before creating slots or issuing any paid
+  // jobs. Dropping an ID would shift per-image instructions to different inputs.
+  if (!Array.isArray(attachmentIds) || !attachmentIds.length) {
+    throw new Error('attachmentIds 需为非空图片 ID 列表。请核对本轮图片，尚未提交批量任务。');
+  }
+  const byId = new Map<string, ChatAttachment | undefined>();
+  for (const image of images) byId.set(image.id, byId.has(image.id) ? undefined : image);
+  const seen = new Set<string>();
+  return attachmentIds.map((value, index) => {
+    const id = typeof value === 'string' ? value.trim() : '';
+    const image = byId.get(id);
+    if (!id || !image || seen.has(id)) {
+      throw new Error(`attachmentIds 第 ${index + 1} 项不存在或重复。请按原顺序核对本轮图片 ID 和逐图指令，尚未提交批量任务。`);
+    }
+    seen.add(id);
+    return image;
+  });
 };
 
 const buildResult = (
@@ -151,10 +155,7 @@ export const executeBatchImageOperation = async (input: {
   if (!instruction) throw new Error('批量图片任务 instruction 不能为空');
   const mode = String(input.args.mode || 'one_per_image');
   if (mode !== 'one_per_image') throw new Error('batch_image_operation 仅支持 one_per_image 模式');
-  const attachments = selectBatchImageAttachments(
-    input.attachments,
-    normalizeAttachmentIds(input.args.attachmentIds),
-  );
+  const attachments = selectBatchImageAttachments(input.attachments, input.args.attachmentIds);
   if (attachments.length === 0) throw new Error('当前消息中没有可批量处理的图片附件');
 
   const outputCount = Math.min(4, Math.max(1, Math.round(Number(input.args.outputCountPerImage) || 1)));

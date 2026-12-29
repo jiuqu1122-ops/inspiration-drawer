@@ -6,6 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 import { GITHUB_SKILL_TOOL_NAMES, pinGithubSkillForTurn } from './githubSkillTools';
 import { activateGithubSkill, getGithubSkillMetadata, githubSkillRequest, hydrateGithubSkill, manageGithubSkill, readGithubSkillResource, refreshGithubSkills } from './githubSkillClient';
 import { createChatSkill, getSelectedChatSkill, loadChatSkills, saveChatSkill, selectChatSkill, setGithubChatSkills } from './chatSkills';
+import { getSelectedDshSkill, selectDshSkill } from './dshSelectedSkill';
 import { makeInstalledSkillFixture, makeSkillInspectionFixture, SKILL_FIXTURE_COMMIT as commit, SKILL_FIXTURE_ID as id, SKILL_FIXTURE_TEXT as text } from './githubSkillFixture';
 import { routeChatToolCall } from '../tools/chatToolRouter';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
@@ -150,6 +151,28 @@ describe('GitHub Skills through the real router and executor (offline native fix
     await tool('inspect_github_skill', { url: 'https://github.com/fixture/skills' });
     expect((await tool('install_github_skill', { previewId: 'preview-offline-fixture', skillId: id, useInCurrentConversation: true })).result).toMatchObject({ installed: true, activated: false, activationError: expect.stringContaining('其他智能体') });
     expect(getSelectedChatSkill(context.conversationId)?.id).toBe(legacy.id);
+  });
+  it('does not mask a manually selected project skill when installation requests activation', async () => {
+    const selected = { provider: 'filesystem', name: 'design', description: 'Project method', projectRevision: 'project' };
+    selectDshSkill(context.conversationId, selected);
+    await tool('inspect_github_skill', { url: 'https://github.com/fixture/skills' });
+    const { result } = await tool('install_github_skill', { previewId: 'preview-offline-fixture', skillId: id, useInCurrentConversation: true });
+    expect(result).toMatchObject({ installed: true, activated: false, activationError: expect.stringContaining('项目技能') });
+    expect(getSelectedDshSkill(context.conversationId)).toEqual(selected);
+    expect(getSelectedChatSkill(context.conversationId)).toBeUndefined();
+    expect(invoke.mock.calls.some(([, args]) => args.request.operation === 'read')).toBe(false);
+  });
+  it('respects a manual switch while the native SKILL.md read is pending', async () => {
+    const chosen = createChatSkill('Selected manually', '', 'Method', []);
+    saveChatSkill(chosen);
+    records = [makeInstalledSkillFixture()];
+    invoke.mockImplementation(async (_cmd, args) => {
+      if (args.request.operation === 'list') return records;
+      selectChatSkill(context.conversationId, chosen.id);
+      return { content: text, nextOffset: null };
+    });
+    await expect(activateGithubSkill(context.conversationId, id, commit)).rejects.toThrow('其他智能体');
+    expect(getSelectedChatSkill(context.conversationId)?.id).toBe(chosen.id);
   });
   it('preserves old agents and single-file imports without storing package content in localStorage', async () => {
     storage.set('drawer_chat_skills_v1', JSON.stringify([{ id: 'old', name: 'Old import', instructions: 'old method', source: 'imported' }]));

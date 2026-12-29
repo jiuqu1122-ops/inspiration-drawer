@@ -1301,6 +1301,7 @@ async fn stream_wallet_task(
                                 // race the terminal code or interrupt original-task recovery.
                                 if task_reconcile::unknown_event(&event) || task_events::reference_rejection(&event)
                                     || task_events::partial_response_failure(&event)
+                                    || task_events::token_limit_failure(&event).is_some()
                                     || task_events::wallet_credit_failure(&event).is_some() {return Ok(());}
                                 if let Some(sender) = forward {
                                     // A stopped Node reader cannot discard the wallet's late final receipt.

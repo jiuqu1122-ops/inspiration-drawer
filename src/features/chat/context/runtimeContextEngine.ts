@@ -47,12 +47,24 @@ const invalid = (message: string): never => { throw new RuntimeContextError('CON
 const layerOrder: Record<RuntimeContextLayer, number> = { system: 0, project: 1, skill: 2, task: 3, conversation: 4 };
 const priority: Record<RuntimeContextLayer, number> = { system: 100, task: 90, project: 70, skill: 60, conversation: 50 };
 
-/** A deterministic UTF-8 estimate, not an assertion about a model's exact tokenizer.
- * Image pixels and transport bytes are separate budgets; inline base64 is never tokenized as prose.
- */
+// Mirror dsh_turn_context.rs. Account for mixed encoded text separately from
+// prose without double-counting binary data inside actual image parts.
+function textTokens(value: string) {
+  let dense = 0;
+  if (value.length >= 64) {
+    for (const [run] of value.matchAll(/[A-Za-z0-9+/=_-]{64,}/g)) {
+      const upper = /[A-Z]/.test(run);
+      const lower = /[a-z]/.test(run);
+      if ((upper && lower) || ((upper || lower) && /[0-9]/.test(run))) dense += run.length;
+    }
+  }
+  return dense + Math.ceil((encoder.encode(value).byteLength - dense) / 3);
+}
+
+/** A deterministic UTF-8 estimate, not an assertion about a model's exact tokenizer. */
 export function estimateRuntimeContextTokens(messages: readonly RuntimeContextMessage[], imageTokens = 1_500) {
   const cost = (value: unknown): number => {
-    if (typeof value === 'string') return Math.max(1, Math.ceil(encoder.encode(value).byteLength / 3));
+    if (typeof value === 'string') return Math.max(1, textTokens(value));
     if (Array.isArray(value)) return value.reduce<number>((sum, part) => sum + cost(part), 0);
     if (!plain(value)) return 1;
     if (value.type === 'image_url' || value.type === 'input_image') return imageTokens;

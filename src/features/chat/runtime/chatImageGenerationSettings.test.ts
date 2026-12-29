@@ -46,11 +46,30 @@ describe('applyChatImageGenerationSettings', () => {
         { value: 'animated', outputFormats: ['gif'], resolutions: ['1k'], aspectRatios: ['1:1'] },
       ],
     };
-    expect(applyChatImageGenerationSettings({ model: 'still', outputFormat: 'gif' }, settings)).toMatchObject({
+    expect(() => applyChatImageGenerationSettings({ model: 'still', outputFormat: 'gif' }, settings)).toThrow('指定模型不支持');
+    expect(applyChatImageGenerationSettings({ outputFormat: 'gif' }, settings)).toMatchObject({
       outputFormat: 'gif', model: 'animated', resolution: '1k', aspectRatio: '1:1',
     });
     expect(applyChatImageGenerationSettings({}, settings).model).toBe('still');
     expect(() => applyChatImageGenerationSettings({ outputFormat: 'gif' }, { imageModel: 'still' })).toThrow('暂无可用的 GIF 图片模型');
+  });
+
+  it('selects the explicit or manually configured GIF-capable model ahead of the first match', () => {
+    const imageModelOptions = [
+      { value: 'first', outputFormats: ['gif'] },
+      { value: 'explicit', label: 'Animation B', outputFormats: ['GIF'] },
+      { value: 'manual', outputFormats: ['gif'], supportsMask: true },
+    ];
+    const settings = { imageModelOptions, imageModel: 'manual' };
+    const args = { outputFormat: 'gif' };
+    expect(applyChatImageGenerationSettings(args, settings).model).toBe('manual');
+    expect(applyChatImageGenerationSettings({ ...args, model: 'Animation B' }, settings).model).toBe('explicit');
+    expect(() => applyChatImageGenerationSettings({ ...args, model: 'explicit' }, {
+      ...settings, imageMaskMode: 'on', imageMaskAttachmentId: 'mask',
+    })).toThrow('指定模型不支持');
+    expect(applyChatImageGenerationSettings(args, {
+      ...settings, imageMaskMode: 'on', imageMaskAttachmentId: 'mask',
+    }).model).toBe('manual');
   });
 
   it.each(['给我做个 GIF', '把这张图变成动图', '我要出动图，背景保持白色'])(

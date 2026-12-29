@@ -7,6 +7,9 @@ import { saveResultAs } from '../../settings/saveResultAs';
 import type { ChatGeneratedMedia, ChatMessage as Message, ChatToolCall } from '../model/chatTypes';
 import { ChatImageGallery } from './ChatImageGallery';
 import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
+import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
+import { ChatImageCheckGroup } from './ChatImageCheckGroup';
+import * as storedPreviews from '../storage/mediaReadPreviews';
 import { notifyCachedChatImage, subscribeToChatImageRestores, trackChatImageCache } from '../../generatedImageCache';
 import { ChatMessage } from './ChatMessage';
 
@@ -33,6 +36,7 @@ class ElementFixture extends EventTarget {
   open = false;
   constructor(name: string) { super(); this.nodeName = this.tagName = name.toUpperCase(); }
   showModal() { this.open = true; }
+  focus() {}
   close() { this.open = false; }
   get options() { return this.children; }
   setAttribute(name: string, value: string) {
@@ -65,6 +69,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
@@ -88,6 +94,18 @@ const render = (toolCalls: ChatToolCall[], fields?: Partial<Message>) => act(asy
 ));
 const images = () => host.all().filter(element => element.tagName === 'IMG').map(element => element.src);
 const hasText = (text: string) => host.all().some(node => node.textContent === text);
+function previewViewport() {
+  vi.useFakeTimers();
+  const observers: ((visible: boolean) => void)[] = [];
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private callback: (entries: { isIntersecting: boolean; boundingClientRect: { width: number; height: number } }[]) => void) {}
+    observe() { observers.push(isIntersecting => this.callback([{ isIntersecting, boundingClientRect: { width: 132, height: 90 } }])); }
+    disconnect() {}
+  });
+  return (visible: boolean, ...positions: number[]) => act(async () => {
+    for (const index of positions) observers[index](visible);
+  });
+}
 const imageFailed = (source: string) => act(async () => {
   const image = host.all().find(node => node.tagName === 'IMG' && node.src === source);
   expect(image, source).toBeDefined();
@@ -322,6 +340,80 @@ it('collapses beyond four file cards per reply and keeps a late player mounted w
   await render([first, next], { conversationId: 'another' });
   expect(files()).toHaveLength(4);
   expect(toggle()?.attributes['aria-expanded']).toBe('false');
+});
+
+it('bounds native image reads, releases distant pixels, drops late results and rechecks receipts on return', async () => {
+  const move = previewViewport();
+  const png = 'data:image/png;base64,AQ==';
+  let late!: (value: string) => void;
+  ipc.mockReturnValueOnce(new Promise(done => { late = done; })).mockResolvedValue(png);
+  await render(['a', 'b', 'c', 'd'].map(photo));
+  expect(ipc).not.toHaveBeenCalled();
+  await move(true, 0, 1);
+  expect(images()).toEqual([png]);
+  await move(false, 0, 1);
+  await act(async () => { vi.advanceTimersByTime(500); });
+  await move(true, 1);
+  expect(ipc).toHaveBeenCalledTimes(2);
+  await move(false, 1);
+  await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(images()).toEqual([]);
+  expect(host.all().find(node => node.attributes.title === 'b.jpg' && node.tagName === 'SPAN')?.style).toMatchObject({ width: '132px', height: '90px' });
+  await act(async () => late(png));
+  expect(images()).toEqual([]);
+  await move(true, 1);
+  expect(ipc).toHaveBeenCalledTimes(3);
+  expect(images()).toEqual([png]);
+  await click('放大查看 · b.jpg');
+  expect(show.mock.calls[0][1]?.map(item => item.name)).toEqual(['b.jpg']);
+});
+
+it('cancels queued reads when a chat closes and holds slots until the running native decoders return', async () => {
+  const move = previewViewport();
+  const complete: (() => void)[] = [];
+  ipc.mockImplementation(() => new Promise(done => complete.push(() => done('data:image/png;base64,AQ=='))));
+  await render(['a', 'b', 'c', 'd'].map(photo));
+  await move(true, 0, 1, 2, 3);
+  expect(ipc).toHaveBeenCalledTimes(2);
+  await render([], { conversationId: 'another' });
+  await act(async () => complete.forEach(resolve => resolve()));
+  expect(ipc).toHaveBeenCalledTimes(2);
+  expect(images()).toEqual([]);
+});
+
+it('defers native SVG rasterization until the corresponding card is near the viewport', async () => {
+  const move = previewViewport();
+  ipc.mockResolvedValue('data:image/png;base64,AQ==');
+  await act(async () => root.render(<ChatGeneratedFileCard conversationId="chat" file={{ id: 'svg', name: 'logo.svg', format: 'svg',
+    path: 'D:/logo.svg', svgReceipt: { callId: 'a', messageId: 'reply' } }} />));
+  expect(ipc).not.toHaveBeenCalled();
+  await move(true, 0);
+  expect(images()).toHaveLength(1);
+  await move(false, 0);
+  await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(images()).toEqual([]);
+});
+
+it('revokes the check thumbnail after it leaves view and retains an open dialog', async () => {
+  const move = previewViewport();
+  vi.spyOn(storedPreviews, 'loadMediaReadPreviews').mockResolvedValue([{ index: 0, blob: new Blob(['png'], { type: 'image/png' }) }]);
+  vi.spyOn(URL, 'createObjectURL').mockReturnValueOnce('blob:one').mockReturnValueOnce('blob:two');
+  const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  await act(async () => root.render(<ChatImageCheckGroup conversationId="chat"
+    items={[{ call: photo('a'), pages: [{ index: 0, label: 'photo' }] }]} />));
+  await move(true, 0);
+  await move(false, 0);
+  await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(revoke).toHaveBeenCalledWith('blob:one');
+  expect(images()).toEqual([]);
+  await move(true, 0);
+  await click('放大 photo');
+  await move(false, 0);
+  await act(async () => { vi.advanceTimersByTime(2000); });
+  expect(images()).toEqual(['blob:two', 'blob:two']);
+  expect(revoke).toHaveBeenCalledTimes(1);
+  await act(async () => root.render(null));
+  expect(revoke).toHaveBeenCalledWith('blob:two');
 });
 
 it('adds later receipts without refetching earlier images and saves the original instead of the PNG thumbnail', async () => {

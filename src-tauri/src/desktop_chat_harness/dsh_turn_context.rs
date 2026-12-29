@@ -245,7 +245,24 @@ impl CompressionTrace {
 }
 
 fn text_tokens(text: &str) -> usize {
-    text.len().saturating_add(2) / 3
+    // Match runtimeContextEngine.ts. Long mixed ASCII runs (base64, hex blobs,
+    // etc.) in *text* can cost much more than prose. Charge one per byte for
+    // those spans only. Actual image parts are accounted for in value_tokens.
+    let mut dense = 0;
+    if text.len() >= 64 {
+        for run in text.as_bytes().split(|b| {
+            !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+        }).filter(|run| run.len() >= 64) {
+            let has_upper = run.iter().any(u8::is_ascii_uppercase);
+            let has_lower = run.iter().any(u8::is_ascii_lowercase);
+            if (has_lower && has_upper)
+                || ((has_lower || has_upper) && run.iter().any(u8::is_ascii_digit))
+            {
+                dense += run.len();
+            }
+        }
+    }
+    dense + (text.len() - dense).div_ceil(3)
 }
 fn value_tokens(value: &Value) -> usize {
     match value {
@@ -456,8 +473,7 @@ fn closed_batches(
     Ok(batches)
 }
 
-// Keep whole assistant/tool pairs. A single large result may exceed the preferred
-// tail; only the hard model or wallet limit may force that result into the archive.
+// Prefer whole recent assistant/tool pairs when they fit the pressure target.
 fn recent_start(messages: &[Value], batches: &[ClosedBatch], capacity: usize) -> usize {
     let mut tokens = 0;
     let mut count = 0;
@@ -652,18 +668,30 @@ pub(super) fn check_or_compact_with_updates(
             omitted_observation_images: None,
         });
     }
-    // Only a hard overflow may consume the preferred tail, oldest batch first.
-    // Try plans without cloning protected images or editing the live history.
+    // A single very large result can occupy the whole preferred tail. Include
+    // complete batches oldest first until the pressure target is met. Protected
+    // steering/evidence can make the target unreachable, so retain a feasible
+    // hard-limit plan without altering any unclassified or incomplete exchange.
     let keep = recent_start(messages, &candidates, capacity);
+    let mut fallback = None;
     let plan = (keep..=candidates.len()).find_map(|cut| {
-        let try_plan = |updates| {
+        let mut try_plan = |updates| {
             let (tokens, count, plan) = archive_prefix(messages, &candidates[..cut], before, pressure, updates);
-            (tokens <= max_tokens && count <= MAX_MESSAGES).then_some(plan)
+            if tokens > max_tokens || count > MAX_MESSAGES {
+                return None;
+            }
+            if tokens <= pressure {
+                return Some(plan);
+            }
+            if fallback.as_ref().is_none_or(|(best, _)| tokens < *best) {
+                fallback = Some((tokens, plan));
+            }
+            None
         };
         // A progress excerpt must never cost another retained exchange.
         if first_updates.is_empty() { try_plan(None) }
         else { try_plan(Some(first_updates)).or_else(|| try_plan(None)) }
-    }).ok_or_else(|| BUDGET_ERROR.to_owned())?;
+    }).or_else(|| fallback.map(|(_, plan)| plan)).ok_or_else(|| BUDGET_ERROR.to_owned())?;
     let mut compacted = messages.clone();
     let mut batches = Vec::new();
     for (batch, summary) in plan.into_iter().rev() {
@@ -1426,6 +1454,47 @@ mod tests {
             let next = check_or_compact(&mut messages, 1, &[], 10_000, 512, &facts).unwrap();
             assert!(next.compressed_batches.is_empty());
         }
+    }
+
+    #[test]
+    fn encoded_text_is_not_admitted_as_prose_or_charged_twice_for_image_parts() {
+        let dense = "Az1+/b_0".repeat(3_000);
+        assert_eq!(text_tokens(&dense), 24_000);
+        assert_eq!(text_tokens(&"abcdef01".repeat(8)), 64);
+        assert_eq!(text_tokens(&"x".repeat(24_000)), 8_000);
+        assert_eq!(text_tokens(&format!("中{dense}文")), 24_002);
+        let image = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{dense}")}});
+        assert_eq!(value_tokens(&image), 1_500);
+
+        let mut messages = batch("encoded", json!({"payload":dense}));
+        let facts = HashMap::from([("encoded".into(), fact(false))]);
+        let trace = check_or_compact(&mut messages, 0, &[], 16_000, 512, &facts).unwrap();
+        assert!(trace.before_estimated_tokens > 24_000);
+        assert!(trace.after_estimated_tokens < 8_000);
+        assert_eq!(trace.compressed_batches[0].calls[0].call_id, "encoded");
+    }
+
+    #[test]
+    fn one_large_closed_batch_above_soft_pressure_is_archived_with_its_native_evidence() {
+        let mut messages = vec![json!({"role":"user","content":"Keep the original request"})];
+        messages.extend(batch("single", json!({"text":"x".repeat(24_000)})));
+        let original = messages.clone();
+        let facts = HashMap::from([("single".into(), fact(true))]);
+        let trace = check_or_compact(&mut messages, 1, &[], 10_000, 512, &facts).unwrap();
+        assert!(trace.before_estimated_tokens > 8_200 && trace.before_estimated_tokens < 10_000);
+        assert!(trace.after_estimated_tokens < 8_000);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], original[0]);
+        assert!(messages[1]["content"].as_str().unwrap().contains("middle pruned"));
+        let receipt = &trace.compressed_batches[0].calls[0];
+        assert_eq!(receipt.status, "failed");
+        assert_eq!(receipt.result_sha256, hash_json(&original[2]));
+
+        // Never fabricate a status when a soft target cannot be reached.
+        let mut unclassified = original.clone();
+        let unchanged = check_or_compact(&mut unclassified, 1, &[], 10_000, 512, &HashMap::new()).unwrap();
+        assert_eq!(unclassified, original);
+        assert!(unchanged.compressed_batches.is_empty());
     }
 
     #[test]

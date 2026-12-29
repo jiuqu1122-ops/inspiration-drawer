@@ -1,6 +1,9 @@
+import { ToolInputIssue } from '../../toolInputIssue';
+
 export const CHAT_AUTO_IMAGE_SETTING = '__auto__';
 
 export class ImageOutputFormatUnavailable extends Error {}
+export class ImageRequestConflict extends ToolInputIssue {}
 
 export type ChatImageModelSettingOption = {
   value: string;
@@ -102,10 +105,17 @@ export const applyChatImageGenerationSettings = (
   const configuredModel = normalized(settings.imageModel);
   const maskMode = settings.imageMaskMode === 'on' ? 'on' : 'off';
   const requestedOption = options.find(option => option.value === requestedModel || option.label?.toLowerCase() === requestedModel.toLowerCase());
-  const gifModels = gifRequested ? options.filter(option => option.outputFormats?.some(format => format.trim().toLowerCase() === 'gif')) : [];
+  const gifModels = gifRequested ? options.filter(option => !isHistoricalLocalImageChoice(option.value)
+    && (maskMode === 'off' || option.supportsMask === true)
+    && option.outputFormats?.some(format => format.trim().toLowerCase() === 'gif')) : [];
+  const explicitModel = requestedModel && !isAuto(requestedModel);
+  const requestedGif = explicitModel ? gifModels.find(option => option === requestedOption) : undefined;
+  if (explicitModel && gifModels.length && !requestedGif) {
+    throw new ImageRequestConflict('指定模型不支持本次 GIF 操作，未提交生成。请核对模型能力和 Mask 设置，按用户要求修正参数。');
+  }
   const selectedModel = gifRequested
-    ? gifModels.find(option => !isHistoricalLocalImageChoice(option.value) && (maskMode === 'off' || option.supportsMask === true))?.value
-    : requestedModel && !isAuto(requestedModel)
+    ? (requestedGif ?? gifModels.find(option => option.value === configuredModel) ?? gifModels[0])?.value
+    : explicitModel
       ? requestedOption?.value || requestedModel
       : isAuto(requestedModel) || isAuto(configuredModel)
         ? chooseModel(prompt, options, maskMode === 'on')

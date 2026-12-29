@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
 import { ReplyFileLink } from './ModelFileLink';
+import { queueImagePreview, useImagePreviewWindow } from './useImagePreviewWindow';
 
 type Props = {
   path: string; src: string; alt: string; messageId: string; conversationId: string; requestId?: string;
@@ -11,35 +12,28 @@ type Props = {
 // Only the native reader may authorize and decode a snapshot. A path in Markdown
 // alone grants neither asset URL access nor permission to open the original.
 export function useReplyImage(conversationId: string, messageId: string, path: string, callId?: string) {
-  const container = useRef<HTMLSpanElement>(null);
+  const { container, active, placeholder } = useImagePreviewWindow<HTMLSpanElement>();
   const [snapshot, setSnapshot] = useState<string | null>();
   useEffect(() => {
+    setSnapshot(undefined);
+    if (!active) return;
     let alive = true;
-    let started = false;
-    const load = () => {
-      if (started || !alive) return;
-      started = true;
-      void invoke<string>('chat_preview_reply_image', { conversationId, messageId, path, ...(callId && { callId }) })
-        .then(value => {
-          if (alive) setSnapshot(/^data:image\/(?:png|jpeg|webp);base64,/.test(value) ? value : null);
-        }).catch(() => { if (alive) setSnapshot(null); });
-    };
-    const observer = typeof IntersectionObserver === 'undefined' ? undefined :
-      new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); load(); }
-      }, { rootMargin: '320px' });
-    if (observer && container.current) observer.observe(container.current);
-    else load();
-    return () => { alive = false; observer?.disconnect(); };
-  }, [conversationId, messageId, path, callId]);
-  return { container, snapshot, setSnapshot };
+    const cancel = queueImagePreview(async () => {
+      try {
+        const value = await invoke<string>('chat_preview_reply_image', { conversationId, messageId, path, ...(callId && { callId }) });
+        if (alive) setSnapshot(/^data:image\/(?:png|jpeg|webp);base64,/.test(value) ? value : null);
+      } catch { if (alive) setSnapshot(null); }
+    });
+    return () => { alive = false; cancel(); };
+  }, [conversationId, messageId, path, callId, active]);
+  return { container, snapshot, setSnapshot, placeholder: snapshot === undefined ? placeholder : undefined };
 }
 
 export function ChatReplyImage({ path, src, alt, messageId, conversationId, requestId, onPreview }: Props) {
-  const { container, snapshot, setSnapshot } = useReplyImage(conversationId, messageId, path);
+  const { container, snapshot, setSnapshot, placeholder } = useReplyImage(conversationId, messageId, path);
   const title = alt || path.split(/[\\/]/).pop() || '图片';
-  const image = snapshot && <img src={snapshot} alt={title} onError={() => setSnapshot(null)} />;
-  return <span ref={container} className="chat-reply-image">
+  const image = snapshot && <img src={snapshot} alt={title} decoding="async" onError={() => setSnapshot(null)} />;
+  return <span ref={container} className="chat-reply-image" style={placeholder}>
     {snapshot ? (onPreview ? <button type="button" aria-label={'放大查看 · ' + title} onClick={() => {
       const media: ChatGeneratedMedia = { id: messageId + '-' + path, type: 'image', url: snapshot, name: title };
       onPreview(media, [media]);

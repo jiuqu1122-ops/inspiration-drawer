@@ -12,7 +12,8 @@ use tauri::{AppHandle, WebviewWindow};
 
 const APP_CONTEXT_CEILING: u64 = 1_000_000;
 pub(super) const FALLBACK_POLICY_TOKENS: usize = 128_000;
-const OUTPUT_POLICY_TOKENS: u64 = 4_096;
+const FALLBACK_OUTPUT_TOKENS: u64 = 4_096;
+const MAX_OUTPUT_RESERVE: u64 = 32_768;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CACHE_ITEMS: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
@@ -115,9 +116,14 @@ fn budget(account: &str, model: &str, descriptor: Option<Descriptor>) -> Result<
     let effective = declared
         .map(|n| n.min(APP_CONTEXT_CEILING))
         .unwrap_or(FALLBACK_POLICY_TOKENS as u64);
-    let reserve = OUTPUT_POLICY_TOKENS
-        .min(output.unwrap_or(OUTPUT_POLICY_TOKENS))
-        .min(effective - 1);
+    // Reserve space for the wallet's reply (including reasoning) before selecting
+    // history. This is not an output parameter and must not increase the request.
+    let preferred = if declared.is_some() || output.is_some() {
+        (effective / 4).clamp(FALLBACK_OUTPUT_TOKENS, MAX_OUTPUT_RESERVE)
+    } else {
+        FALLBACK_OUTPUT_TOKENS
+    };
+    let reserve = preferred.min(output.unwrap_or(preferred)).min(effective - 1);
     let source = if declared.is_some() {
         descriptor.as_ref().unwrap().source.clone()
     } else {
@@ -127,7 +133,7 @@ fn budget(account: &str, model: &str, descriptor: Option<Descriptor>) -> Result<
         descriptor.as_ref().unwrap().revision.clone()
     } else {
         hex::encode(Sha256::digest(format!(
-            "runtime-context-fallback-policy-v1:128000:4096:{}",
+            "runtime-context-fallback-policy-v2:{effective}:{reserve}:{}",
             descriptor
                 .as_ref()
                 .map(|d| d.revision.as_str())
@@ -565,7 +571,7 @@ mod tests {
             assert_eq!(b.declared_context_window_tokens, Some(window));
             assert_eq!(b.max_context_tokens, window.min(1_000_000) as usize);
             assert_eq!(b.model, "auto");
-            assert_eq!(b.effective_output_reserve_tokens, 4096);
+            assert_eq!(b.effective_output_reserve_tokens, (window / 4).min(32_768) as usize);
         }
         let mut capacity = known(128000);
         capacity.max_output_tokens = Some(2048);
@@ -575,6 +581,27 @@ mod tests {
                 .effective_output_reserve_tokens,
             2048
         );
+    }
+    #[test]
+    fn output_reserve_respects_small_windows_and_partial_metadata() {
+        for (window, output, expected) in [
+            (Some(2), None, 1),
+            (Some(8_192), None, 4_096),
+            (Some(32_000), Some(16_384), 8_000),
+            (Some(200_000), Some(8_192), 8_192),
+            (Some(200_000), None, 32_768),
+            (None, Some(64_000), 32_000),
+            (None, Some(1_024), 1_024),
+        ] {
+            let mut descriptor = known(window.unwrap_or(128_000));
+            descriptor.context_window_tokens = window;
+            descriptor.max_output_tokens = output;
+            if window.is_none() {
+                descriptor.source = "unknown".into();
+            }
+            let admitted = budget("a", "model", Some(descriptor)).unwrap();
+            assert_eq!(admitted.effective_output_reserve_tokens, expected);
+        }
     }
     #[test]
     fn unknown_and_legacy_endpoint_use_an_explicit_128k_policy_without_claiming_canonical_identity()
@@ -594,6 +621,7 @@ mod tests {
         ] {
             let result = budget("a", "default", capacity).unwrap();
             assert_eq!(result.max_context_tokens, 128000);
+            assert_eq!(result.effective_output_reserve_tokens, 4096);
             assert_eq!(result.capacity_source, "fallback-policy");
             assert!(result.canonical_model_id.is_none());
             assert!(result.declared_context_window_tokens.is_none());

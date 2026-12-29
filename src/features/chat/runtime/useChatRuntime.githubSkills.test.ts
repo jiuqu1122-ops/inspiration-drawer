@@ -15,7 +15,7 @@ import { useChatRuntime } from './useChatRuntime';
 import { getChatRetryContext } from './chatRetryPolicy';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { getSelectedChatSkill, setGithubChatSkills } from '../skills/chatSkills';
-import { isGithubSkillTool } from '../skills/githubSkillTools';
+import { GITHUB_SKILL_TOOL_NAMES, isGithubSkillTool } from '../skills/githubSkillTools';
 let installed: ReturnType<typeof makeInstalledSkillFixture>[] = [];
 let transport: ReturnType<typeof createDshTestTransport>;
 let workspacePermission: 'workspace' | 'read_only';
@@ -36,6 +36,10 @@ beforeEach(() => {
     async fallback(command, args) {
       const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       if (command === 'desktop_harness_permission') return workspacePermission;
+      if (command === 'desktop_harness_capability' && args.request.operation === 'project_skill_catalog') return {
+        projectRevision: 'fixture-project', skills: [{ provider: 'dsh-office', name: 'office', description: 'Office' }],
+        tool: { name: 'skill', description: 'Load a project skill', parameters: { name: { type: 'string', required: true } } },
+      };
       if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
       if (command === 'chat_upsert_message') {
         h.messages.set(args.message.id, structuredClone(args.message));
@@ -58,6 +62,8 @@ beforeEach(() => {
             return installed[0];
           case 'read':
             return { content: request.path === 'SKILL.md' ? text : 'Reference methodology', nextOffset: null, totalCharacters: text.length };
+          case 'search_resources':
+            return { skillId: id, version: commit, results: [{ path: 'references/check.md', content: 'Reference methodology', header: '' }] };
           default: throw Error('Unexpected native skill operation');
         }
       }
@@ -68,9 +74,10 @@ beforeEach(() => {
 });
 afterEach(()=>{setGithubChatSkills([]);vi.unstubAllGlobals();vi.restoreAllMocks();});
 const lastAssistant=()=>[...h.messages.values()].filter(m=>m.role === 'assistant').slice(-1)[0]!;
+const initialTools = (turn: number) => h.invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_dsh_turn')[turn][1].initialTools;
 describe('real useChatRuntime Skills continuation (synthetic local IPC; no billable calls)',()=>{
-  it('search→inspect→native user confirmation→install→use and resource read continue within the original task',async()=>{
-    const runtime=setup();h.replies.push(
+  it.each(['chat', 'canvas'] as const)('search→inspect→native user confirmation→install→use and resource read continue in %s',async profile=>{
+    const runtime=setup(profile);h.replies.push(
       reply('search_github_skills',{query:'research methodology'},'skill-search'),
       reply('inspect_github_skill',{url:'https://github.com/fixture/skills'},'skill-inspect'),
       reply('install_github_skill',{previewId:'runtime-preview',skillId:id,useInCurrentConversation:true},'skill-install'),
@@ -88,12 +95,47 @@ describe('real useChatRuntime Skills continuation (synthetic local IPC; no billa
     const final=lastAssistant();expect(final.status).toBe('completed');expect(final.content).toBe('Applied the installed methodology; scripts were not run.');expect(confirmations).toBe(1);
     expect(final.toolCalls.map(t=>t.status)).toEqual(['completed','completed','completed','completed']);
     expect(getSelectedChatSkill(final.conversationId)?.id).toBe(id);
+    expect(h.invoke.mock.calls.find(([cmd, args]) => cmd === 'github_skills_request' && args.request.operation === 'install')?.[1].request)
+      .toMatchObject({ use_in_current_conversation: true, skill_id: id });
+    if (profile === 'chat') expect(initialTools(0)).toEqual(expect.arrayContaining(GITHUB_SKILL_TOOL_NAMES));
     const continuation=h.requests[3].messages.find((m: any)=>m.role==='tool'&&m.tool_call_id==='skill-install');
     expect(JSON.parse(continuation.content)).toMatchObject({installed:true,activated:true,instructions:text,version:commit});
     expect(JSON.stringify(h.requests[4].messages)).toContain('Reference methodology');
     h.replies.push({content:'Applied again in the next message.',toolCalls:[]});await runtime.sendMessage('Use the same method again.');
     expect(h.requests[5].messages.some((m: any)=>m.role==='user'&&String(m.content).includes('END_OF_FULL_SKILL'))).toBe(true);
+    if (profile === 'chat') expect(initialTools(1)).toEqual(expect.arrayContaining(['read_skill_resource', 'search_skill_resources']));
     expect(h.invoke.mock.calls.some(([command])=>['execute_command','run_python','run_shell'].includes(command))).toBe(false);
+  });
+  it('keeps install-only separate and resolves an installed package outside the project catalog in Chat', async () => {
+    const runtime = setup('chat');
+    h.replies.push(
+      reply('inspect_github_skill', { url: 'https://github.com/fixture/skills' }, 'inspect-only'),
+      reply('install_github_skill', { previewId: 'runtime-preview', skillId: id }, 'install-only'),
+      { content: 'Installed only.', toolCalls: [] },
+    );
+    await runtime.sendMessage('只安装这个 GitHub 技能。');
+    const conversation = lastAssistant().conversationId;
+    expect(getSelectedChatSkill(conversation)).toBeUndefined();
+    expect(JSON.parse(h.requests[2].messages.find((m: any) => m.tool_call_id === 'install-only').content))
+      .toMatchObject({ installed: true, activated: false });
+    expect(h.invoke.mock.calls.some(([cmd, args]) => cmd === 'github_skills_request' && args.request.operation === 'read')).toBe(false);
+    h.replies.push(
+      reply('skill', { name: 'Fixture skill' }, 'project-miss'),
+      reply('list_installed_skills', {}, 'installed'),
+      reply('activate_skill', { skillId: id, version: commit }, 'activate'),
+      reply('search_skill_resources', { skillId: id, version: commit, query: 'methodology' }, 'lookup'),
+      { content: 'Applied the installed package.', toolCalls: [] },
+    );
+    await runtime.sendMessage('现在使用 Fixture skill。');
+    const receipt = (call: string) => JSON.parse(h.requests[7].messages.find((m: any) => m.tool_call_id === call).content);
+    expect(receipt('project-miss')).toMatchObject({ isError: true, output: { dispatched: false,
+      failureGuidance: { kind: 'inspect_read', instruction: expect.stringContaining('list_installed_skills') } } });
+    expect(receipt('installed').enabledMetadata).toEqual([expect.objectContaining({ id, version: commit })]);
+    expect(receipt('activate')).toMatchObject({ activated: true, instructions: text, version: commit });
+    expect(receipt('lookup').results[0].path).toBe('references/check.md');
+    expect(getSelectedChatSkill(conversation)?.id).toBe(id);
+    expect(confirmations).toBe(1);
+    expect(h.invoke.mock.calls.some(([cmd, args]) => cmd === 'desktop_harness_capability' && args.request.operation === 'project_skill_execute')).toBe(false);
   });
   it.each(['chat', 'canvas'] as const)('returns GitHub skill recommendations in %s without starting installation', async productProfile => {
     h.replies.push(
@@ -131,7 +173,7 @@ describe('real useChatRuntime Skills continuation (synthetic local IPC; no billa
     expect(confirmations).toBe(0);
   });
   it('native denial prevents writes, activation and repeated prompts despite a model retry',async()=>{
-    approved=false;const runtime=setup();h.replies.push(
+    approved=false;const runtime=setup('chat');h.replies.push(
       reply('inspect_github_skill',{url:'https://github.com/fixture/skills'},'inspect-denied'),
       reply('install_github_skill',{previewId:'runtime-preview',skillId:id,useInCurrentConversation:true},'install-denied'),
       reply('install_github_skill',{previewId:'runtime-preview',skillId:id},'retry-denied'),
@@ -152,10 +194,11 @@ describe('real useChatRuntime Skills continuation (synthetic local IPC; no billa
   it('offers inspection in a read-only desktop workspace and rejects a forged install before native confirmation', async () => {
     workspacePermission = 'read_only';
     h.replies.push(reply('install_github_skill', { previewId: 'runtime-preview', skillId: id }, 'readonly-install'));
-    await setup().sendMessage('Install this skill.');
+    await setup('chat').sendMessage('Install this skill.');
     const tools = h.requests[0].tools.map((tool: any) => tool.function.name);
     expect(tools).toContain('inspect_github_skill');
     expect(tools).not.toContain('install_github_skill');
+    expect(tools).not.toContain('activate_skill');
     expect(lastAssistant().status).toBe('error');
     expect(confirmations).toBe(0);
     expect(installed).toEqual([]);

@@ -31,6 +31,9 @@ describe('local creation intent', () => {
     '用 Blender 做动画先放一边，我的聊天怎么断了？',
     'Explain how to make a video using Python.',
     '做一个视频，不要用云端存储',
+    '用云端视频模型生成一段视频，再用 FFmpeg 拼接片头片尾',
+    '用云端生成动画，再用 Python 压缩视频',
+    'Generate a cloud video and trim it with FFmpeg.',
   ])('does not choose a local renderer for %s', text => {
     expect(videoExecutionPreference(text)).toBe('auto');
   });

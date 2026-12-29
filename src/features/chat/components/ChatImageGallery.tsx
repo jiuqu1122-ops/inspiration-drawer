@@ -11,7 +11,7 @@ const zoomPresets = [50, 100, 150, 200];
 
 function GalleryThumbnail({ image }: { image: ChatGeneratedMedia }) {
   const { source, onError } = useGeneratedImageSource(image);
-  return source ? <img src={source} alt="" onError={onError} /> : <span>无法加载</span>;
+  return source ? <img src={source} alt="" loading="lazy" decoding="async" onError={onError} /> : <span>无法加载</span>;
 }
 
 export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit }: {

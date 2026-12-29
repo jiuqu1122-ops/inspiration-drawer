@@ -42,10 +42,10 @@ export function ChatAttachmentList({
             {preview && onPreview && attachment.path ? (
               <button type="button" className="chat-attachment__preview" aria-label={'预览 ' + name}
                 onClick={() => onPreview(attachmentGalleryImage(attachment))}>
-                <img src={preview} alt={name} className="chat-attachment__image" />
+                <img src={preview} alt={name} className="chat-attachment__image" loading="lazy" decoding="async" />
               </button>
             ) : preview ? (
-              <img src={preview} alt={name} className="chat-attachment__image" />
+              <img src={preview} alt={name} className="chat-attachment__image" loading="lazy" decoding="async" />
             ) : (
               <span className="chat-attachment__file">
                 {attachment.type === 'image' ? <ImageIcon size={14} /> : <File size={14} />}

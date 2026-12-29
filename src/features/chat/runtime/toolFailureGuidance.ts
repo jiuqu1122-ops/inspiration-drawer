@@ -109,6 +109,10 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
     || result.confirmationRequired || result.requiresFullPermission || result.deliveryConflict || result.denied
     || result.externalWrite || result.paid || result.chargedCredits && result.chargedCredits !== '0' || blocked.test(error)) return stop(constrained);
 
+  if (isChatImageCreationTool(name) && result.code === 'IMAGE_REQUEST_CONFLICT'
+    && result.dispatched === false && !exhausted(call, args, previous)) {
+    return { kind: 'fix_input', instruction: '尚未提交生图。请按本次操作修正参数，避免超过用户要求的数量。' };
+  }
   if (allowLocalMedia && (name === 'generate_image' || name === 'edit_image') && text(args.prompt).trim()
     && Number(args.count ?? 1) === 1 && text(result.error).trim() && !result.partial && !result.succeeded
     && !getGeneratedMediaFromToolCall(call).length && !result.timedOut && !result.jobId && !result.taskId
@@ -118,6 +122,9 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
       + '能满足原要求就直接换用独立的本地方法继续，核验实际内容和目标格式，用 present 交付成品。无法满足时说明缺项，不要用占位图代替。' };
   }
 
+  if (name === 'skill' && result.code === 'PROJECT_SKILL_NOT_LISTED' && result.dispatched === false) {
+    return { kind: 'inspect_read', instruction: '此名称不在项目技能目录中。GitHub 技能有独立目录，可用 list_installed_skills 核对安装状态、ID 和版本。不要重复按项目名称加载。' };
+  }
   const command = name === 'run_command' || name === 'local_project' && args.operation === 'run'
     || name === 'local_computer' && args.operation === 'run_command';
   const read = isRecoverableRead(name, args) || extraReads.has(name);

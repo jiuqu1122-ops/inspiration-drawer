@@ -33,6 +33,10 @@ export function videoExecutionPreference(text: string): 'local' | 'cloud' | 'aut
   if (declinesCloudMedia(text) || /(?:不要|不用|无需|不需要|别|禁止)\s*(?:再\s*)?(?:用|使用|调用)?\s*(?:云端|付费)?视频(?:模型|生成)|\bno paid video\b/i.test(text)) return 'local';
   if (/(?:只|仅)\s*(?:使用|用|调用|走)?\s*云端|(?:不要|不用|别)\s*(?:回退到|切换到|在|使用|用)?\s*本地(?:$|[，。\s!！]|渲染|合成|生成)|\b(?:cloud[- ]only|only (?:use )?(?:the )?cloud|no local rendering)\b/i.test(text)) return 'cloud';
   const positive = modelingTargets(text).positive.replace(/(?:不要|不用|无需|不需要|(?<!分)别|\b(?:don't|do not|never|without|avoid|no)\b)[^，。；;,!\n]*/gi, ' ');
+  // A local post-processing step does not exclude an explicitly requested
+  // cloud generation step. Keep both tools available, with their usual checks.
+  if (/(?:只|仅)(?:能|允许)?\s*(?:用|使用|在)?\s*(?:本地|代码|脚本|FFmpeg|Python|Remotion|Blender)/i.test(positive)) return 'local';
+  if (/(?:用|通过|走|让|在)\s*(?:云端|云上|云视频模型|视频模型)(?!存储|备份)|云端(?:视频模型|生成|渲染)|\b(?:cloud[- ](?:video|rendering|generation)|(?:use|using|in|with) (?:the )?cloud\b(?! storage| backup))/i.test(positive)) return 'auto';
   if (/(?:用|通过|在)\s*(?:代码|脚本|程序|本地|FFmpeg|Python|Remotion|Blender)|\bBlender\s*(?:制作|生成|做|渲染)|本地(?:渲染|合成|生成)|\b(?:local render|render locally|with code|(?:using|use|with|in)\s+(?:ffmpeg|python|remotion|blender))\b/i.test(positive)) return 'local';
   return 'auto';
 }

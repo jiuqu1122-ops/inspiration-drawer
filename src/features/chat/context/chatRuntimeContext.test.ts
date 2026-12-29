@@ -16,6 +16,18 @@ it('uses selected canonical metadata or an explicit engineering fallback without
   expect(validateChatRuntimeContextBudget({ ...budget, canonicalModelId: null, capacitySource: 'fallback-policy' }, 'selected').canonicalModelId).toBeNull();
   expect(() => validateChatRuntimeContextBudget({ ...budget, model: 'other' }, 'selected')).toThrow('不匹配');
 });
+it('uses the native output reserve and effective window across follow-up turns', async () => {
+  const message = { role: 'user', content: '保留原始请求' };
+  const source = { id: 'u', revision: '1', kind: 'conversation-log' as const, trust: 'user' as const };
+  const input = { messages: [message], humanMessages: [{ message, source }], tools: [],
+    taskState: chatRuntimeTaskState({ goal: '', userText: message.content, calls: [] }), conversationId: 'c', runId: 'run' };
+  const initial = await composeChatRuntimeTurn(input);
+  const budgetAdmission = { accountId: 'a'.repeat(64), model: 'current', canonicalModelId: 'model', maxContextTokens: 200_000,
+    effectiveOutputReserveTokens: 32_768, capacitySource: 'route-config', capacityRevision: 'r1' };
+  const continuation = await composeChatRuntimeTurn({ ...input, prepared: { ...initial, budgetAdmission } });
+  expect(continuation.manifest.budget.maxTokens).toBe(200_000);
+  expect(continuation.manifest.budget.reservedTokens).toBe(initial.manifest.budget.reservedTokens - 4_096 + 32_768);
+});
 it('builds continuation facts from actual tool statuses and Todo receipts, not completion prose', () => {
   const state = chatRuntimeTaskState({ goal: '真实长期目标', userText: '本轮保存报告', planning: false, permission: 'workspace', calls: [
     call('todo_write', 'completed', { todos: [{ content: '模型声称完成', status: 'completed' }, { content: '核验文件', status: 'pending' }] }),
